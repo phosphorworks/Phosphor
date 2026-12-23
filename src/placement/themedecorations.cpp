@@ -27,7 +27,7 @@ constexpr std::array kColors{
     ColorSource{&DecorationPalette::text, "text"},       ColorSource{&DecorationPalette::muted, "muted"},
     ColorSource{&DecorationPalette::hover, "hover"},     ColorSource{&DecorationPalette::danger, "danger"},
     ColorSource{&DecorationPalette::ink, "ink"},         ColorSource{&DecorationPalette::shade, "shade"},
-    ColorSource{&DecorationPalette::desktop, "desktop"},
+    ColorSource{&DecorationPalette::desktop, "desktop"}, ColorSource{&DecorationPalette::shellSurface, "shellSurface"},
 };
 
 } // namespace

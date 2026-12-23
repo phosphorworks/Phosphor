@@ -1712,6 +1712,103 @@ void TestPhase14Workspaces::universalWindowGroupsDragMergeAndTearOff()
     QCOMPARE(comp.views().hot(v1)->floating, false);
     QCOMPARE(comp.views().hot(v2)->floating, false);
 
+    // The chip of the tab that is not current is glass over a blur of the windows. With no blur it is solid.
+    {
+        const TabIndicatorConfig bars = comp.tabIndicatorConfig();
+        TabIndicatorConfig chips = bars;
+        chips.style = TabIndicatorStyle::Chips;
+        comp.setTabIndicatorConfig(chips);
+        RectI chipBar;
+        std::vector<RectI> chipRects;
+        QVERIFY(comp.computeTabIndicatorLayout(gid, chipBar, chipRects));
+        const auto chipBlurs = [&] {
+            FrameArena arena;
+            OutputFramePlan plan(arena.resource());
+            OutputDamageRing::DamageList all;
+            all.add(comp.outputs().hot(dp1)->logicalGeometry);
+            buildOutputFramePlan(comp, dp1, all, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
+                                 arena, plan);
+            std::vector<QuadDrawItem> blurs;
+            for (const QuadDrawItem& item : plan.draws) {
+                if (item.op == DrawOpKind::BlurBackdrop) {
+                    blurs.push_back(item);
+                }
+            }
+            if (plan.hasLiveBlur == blurs.empty() || plan.hasStaticBlur) {
+                blurs.clear();
+            }
+            return blurs;
+        };
+        const std::vector<QuadDrawItem> blurs = chipBlurs();
+        QCOMPARE(blurs.size(), std::size_t{1});
+        QCOMPARE(blurs[0].dstPixels, chipRects[0]);
+        QCOMPARE(blurs[0].cornerRadiiPx[0], chips.chipRadiusPx);
+        QVERIFY(!blurs[0].blur.optimizedStaticBackdrop);
+        // A change of the window beside the chip changes the blur of the chip too.
+        {
+            FrameArena arena;
+            OutputFramePlan plan(arena.resource());
+            const RectI beside{chipRects[0].x, chipRects[0].y + chipRects[0].height + 4, 8, 2};
+            OutputDamageRing::DamageList damage;
+            damage.add(beside);
+            buildOutputFramePlan(comp, dp1, damage, SoftwareCursorState{}, DebugRenderMode::None,
+                                 comp.backgroundColor(), arena, plan);
+            const RectI drawn = plan.fbDamageClipsPx.extents();
+            QVERIFY(drawn.y < chipRects[0].y + chipRects[0].height);
+            QVERIFY(std::any_of(plan.draws.begin(), plan.draws.end(), [&](const QuadDrawItem& item) {
+                return item.op == DrawOpKind::BlurBackdrop && item.dstPixels == chipRects[0];
+            }));
+        }
+        QCOMPARE(comp.decorationStyle().chipColor, comp.decorationPalette().shellSurface);
+        QVERIFY(comp.decorationStyle().chipColor[3] < 1.0f);
+
+        // The scroll of a strip draws in an offscreen pass with no blur: the glass is on its solid color.
+        const auto offscreen = [&](std::int32_t shiftX) {
+            FrameArena arena;
+            std::pmr::vector<QuadDrawItem> draws(arena.resource());
+            comp.appendTabIndicatorDraws(dp1, *comp.outputs().hot(dp1), shiftX, 0, draws);
+            return std::vector<QuadDrawItem>(draws.begin(), draws.end());
+        };
+        const std::vector<QuadDrawItem> still = offscreen(0);
+        QVERIFY(still.size() >= 2);
+        QCOMPARE(still[0].op, DrawOpKind::SolidRect);
+        QCOMPARE(still[0].dstPixels, chipRects[0]);
+        QCOMPARE(still[0].colorRgba, comp.decorationPalette().surface);
+        // A chip that is partly outside the output keeps its size.
+        const std::int32_t toEdge = -(chipRects[0].x + 10);
+        const std::vector<QuadDrawItem> moved = offscreen(toEdge);
+        QCOMPARE(moved.size(), still.size());
+        for (std::size_t i = 0; i < moved.size(); ++i) {
+            QCOMPARE(moved[i].dstPixels, still[i].dstPixels.translated(toEdge, 0));
+        }
+
+        // The layers above the windows cover the chips.
+        const NodeId panel = comp.scene().createNode(NodeKind::Rect, comp.layerRoot(3), "panel");
+        comp.scene().setGeometry(panel, chipBar);
+        comp.scene().setColor(panel, {1.0f, 0.0f, 1.0f, 0.5f});
+        {
+            FrameArena arena;
+            OutputFramePlan plan(arena.resource());
+            OutputDamageRing::DamageList all;
+            all.add(comp.outputs().hot(dp1)->logicalGeometry);
+            buildOutputFramePlan(comp, dp1, all, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
+                                 arena, plan);
+            QVERIFY(!plan.draws.empty());
+            QCOMPARE(plan.draws.back().node, panel);
+        }
+        comp.scene().destroyNode(panel);
+
+        const EffectsConfig withBlur = comp.effectsConfig();
+        EffectsConfig noBlur = withBlur;
+        noBlur.blurEnabled = false;
+        comp.setEffectsConfig(noBlur);
+        QVERIFY(chipBlurs().empty());
+        QCOMPARE(comp.decorationStyle().chipColor, comp.decorationPalette().surface);
+        QCOMPARE(comp.decorationStyle().chipColor[3], 1.0f);
+        comp.setEffectsConfig(withBlur);
+        comp.setTabIndicatorConfig(bars);
+    }
+
     // Click tab 0 segment without dragging past tear-off threshold -> activates v1 without detaching.
     RectI barRect;
     std::vector<RectI> segments;
@@ -2246,6 +2343,31 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
     comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
     comp.injectPointerMotionAbsolute(35, -500.0, 500.0);
     QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Candidate);
+
+    // A tab indicator is not in the scene. The window under it must not go to the display without it.
+    QVERIFY(comp.setViewFullscreen(v1, false));
+    QVERIFY(comp.setViewGeometry(v1, RectI{0, 0, 1920, 1080}));
+    comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
+    QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Candidate);
+    const ViewId tab = createMappedTestView(comp, dp1, ws1, RectI{0, 0, 1920, 1080}, "Tab");
+    const TabGroupId tabs = comp.createTabGroup(v1);
+    QVERIFY(comp.addViewToTabGroup(tabs, tab));
+    QVERIFY(comp.activateTabInGroup(tabs, v1));
+    const TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+    for (const TabIndicatorStyle style : {TabIndicatorStyle::Bar, TabIndicatorStyle::Chips}) {
+        TabIndicatorConfig shown = indicator;
+        shown.enabled = true;
+        shown.style = style;
+        comp.setTabIndicatorConfig(shown);
+        QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Ineligible);
+        shown.enabled = false;
+        comp.setTabIndicatorConfig(shown);
+        QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Candidate);
+    }
+    comp.setTabIndicatorConfig(indicator);
+    QVERIFY(comp.removeViewFromTabGroup(tab));
+    comp.destroySurface(comp.views().hot(tab)->surface);
+    QVERIFY(comp.setViewFullscreen(v1, true));
 
     // Exercise IPC togglePortal and bind action toggle-pip.
     QVERIFY(winIpc.togglePortal(QString::number(v2.raw)));

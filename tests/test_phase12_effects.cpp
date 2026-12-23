@@ -65,6 +65,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
@@ -508,6 +509,9 @@ private Q_SLOTS:
     void effectsConfigAndIpcTarget();
     void extBackgroundEffectProtocolAndXrgbBlur();
     void multiRectAndLiveLayerBackdropBlur();
+    void stackedLiveBlursTakeTheDamageOfTheOnesBelow();
+    void aPartialRepaintOfStackedBlursMatchesAFullOne();
+    void theStaticBlurCacheServesASmallerRadius();
     void sessionLockCancelsOverviewAndHidesWorkspaces();
     void tabGroupReassignMultiOutputFractionalAndClamp();
     void closeGhostLifecycleAndDecoratedCapture();
@@ -1779,6 +1783,226 @@ void Phase12EffectsTest::extBackgroundEffectProtocolAndXrgbBlur()
 #endif
 }
 
+/// A blur samples the pixels that the blur below it changed, so the damage grows with each one.
+void Phase12EffectsTest::stackedLiveBlursTakeTheDamageOfTheOnesBelow()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(256, 256)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const OutputId outId = comp.outputs().ids().front();
+    BlurParams blur;
+    blur.strength = 1.0f;
+    blur.radiusPx = 8;
+    const std::int32_t reach = blur.sampleExtentPx(1.0);
+    const RectI damage{10, 100, 2, 2};
+    const RectI lower{0, 0, damage.right() + reach + 20, 256};
+    // The upper blur does not reach the damage, but it reaches the part of the lower one that changes.
+    const RectI upper{damage.right() + reach + 5, 0, 150, 256};
+    for (const RectI& area : {lower, upper}) {
+        const NodeId node = comp.scene().createNode(NodeKind::Blur, comp.layerRoot(2), "blur");
+        comp.scene().setGeometry(node, area);
+        comp.scene().setBlurParams(node, blur);
+    }
+    OutputDamageRing::DamageList list;
+    list.add(damage);
+    FrameArena arena;
+    OutputFramePlan plan(arena.resource());
+    buildOutputFramePlan(comp, outId, list, SoftwareCursorState{}, DebugRenderMode::None, {0.0f, 0.0f, 0.0f, 1.0f},
+                         arena, plan);
+    std::int32_t right = 0;
+    for (std::size_t i = 0; i < plan.fbDamageClipsPx.size(); ++i) {
+        right = std::max(right, plan.fbDamageClipsPx[i].right());
+    }
+    QCOMPARE(right, damage.right() + 2 * reach);
+    comp.shutdown();
+}
+
+/// The upper blur samples the lower one around the damage, so the lower one must be there with its own blur.
+void Phase12EffectsTest::aPartialRepaintOfStackedBlursMatchesAFullOne()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(256, 256)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const OutputId outId = comp.outputs().ids().front();
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    const auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 256, 256);
+    comp.setBackgroundColor({1.0f, 0.0f, 0.0f, 1.0f});
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel win;
+    QVERIFY(win.map(client, comp, 256, 256, 0xFFFF0000u, /*requestSsd=*/false));
+    const ViewId view = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(view, RectI{0, 0, 256, 256}, /*interactive=*/false));
+    pumpWayland(client.display, comp, 6);
+
+    BlurParams blur;
+    blur.strength = 1.0f;
+    blur.radiusPx = 8;
+    BlurParams gray = blur;
+    gray.saturation = 0.0f;
+    std::vector<NodeId> blurs;
+    for (const BlurParams& params : {gray, blur}) {
+        const NodeId node = comp.scene().createNode(NodeKind::Blur, comp.layerRoot(2), "blur");
+        blurs.push_back(node);
+        comp.scene().setGeometry(node, RectI{0, 0, 256, 256});
+        comp.scene().setBlurParams(node, params);
+        // Without a draw between them, the two would share one blur.
+        const NodeId between = comp.scene().createNode(NodeKind::Rect, comp.layerRoot(2), "between");
+        comp.scene().setGeometry(between, RectI{0, 0, 256, 256});
+        comp.scene().setColor(between, {0.0f, 0.0f, 0.0f, 0.01f});
+    }
+    std::uint32_t ts = 16;
+    // Two spots far from each other, such as a clock and a caret.
+    const std::vector<RectI> spots{RectI{40, 20, 4, 4}, RectI{40, 230, 4, 4}};
+    const auto paintSpots = [&](std::uint32_t color) {
+        wl_surface_attach(win.surface, win.buf.buffer, 0, 0);
+        for (const RectI& spot : spots) {
+            for (int y = spot.y; y < spot.bottom(); ++y) {
+                std::fill_n(win.buf.pixels + y * 256 + spot.x, spot.width, color);
+            }
+            wl_surface_damage_buffer(win.surface, spot.x, spot.y, spot.width, spot.height);
+        }
+        wl_surface_commit(win.surface);
+        pumpWayland(client.display, comp, 6);
+    };
+    // A frame waits while the GPU still uses each buffer of the output.
+    const auto rendered = [&](bool all) {
+        ts += 16;
+        return QTest::qWaitFor([&] {
+            return renderer.renderFrame(comp, ts, all) == 1;
+        });
+    };
+    for (int i = 0; i < 4; ++i) {
+        QVERIFY(rendered(true));
+    }
+    // The damage of a frame goes back to the age of its buffer. After some small repaints, it has no
+    // full frame. A change of the scene itself would repaint everything.
+    for (int i = 0; i < 6; ++i) {
+        paintSpots(i % 2 == 0 ? 0xFF0000FFu : 0xFFFFFFFFu);
+        QVERIFY(rendered(false));
+    }
+    QImage partial;
+    QVERIFY(renderer.captureOutput(comp, outId, partial));
+    comp.damageGlobalRect(RectI{0, 0, 256, 256});
+    QVERIFY(rendered(true));
+    QImage full;
+    QVERIFY(renderer.captureOutput(comp, outId, full));
+    int worst = 0;
+    for (int y = 0; y < 256; ++y) {
+        for (int x = 0; x < 256; ++x) {
+            const QColor a = partial.pixelColor(x, y);
+            const QColor b = full.pixelColor(x, y);
+            worst = std::max(
+                {worst, std::abs(a.red() - b.red()), std::abs(a.green() - b.green()), std::abs(a.blue() - b.blue())});
+        }
+    }
+    QVERIFY2(worst <= 2, qPrintable(QStringLiteral("The largest difference is %1").arg(worst)));
+
+    {
+        FrameArena arena;
+        OutputFramePlan plan(arena.resource());
+        OutputDamageRing::DamageList damage;
+        damage.add(RectI{124, 124, 4, 4});
+        buildOutputFramePlan(comp, outId, damage, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
+                             arena, plan);
+        const std::int32_t reach = blur.sampleExtentPx(1.0);
+        QCOMPARE(plan.fbDamageClipsPx.extents(), (RectI{124, 124, 4, 4}.outset(2 * reach)));
+        // The upper blur needs one reach more, and the lower one that it samples there needs one more again.
+        QCOMPARE(plan.renderDamagePx.extents(), (RectI{124, 124, 4, 4}.outset(4 * reach)));
+
+        // The renderer puts the old pixels back in the padding, so it never touches the damage. With too many rects
+        // for a list, the frame repaints everything.
+        // A short reach keeps the rects apart, so there are many.
+        for (const NodeId node : blurs) {
+            BlurParams shortBlur = blur;
+            shortBlur.radiusPx = 1;
+            comp.scene().setBlurParams(node, shortBlur);
+        }
+        OutputDamageRing::DamageList many;
+        for (std::int32_t n = 0; n < 16; ++n) {
+            many.add(RectI{10 + (n % 4) * 62, 10 + (n / 4) * 62, 2, 2});
+            OutputFramePlan next(arena.resource());
+            buildOutputFramePlan(comp, outId, many, SoftwareCursorState{}, DebugRenderMode::None,
+                                 comp.backgroundColor(), arena, next);
+            for (const RectI& padding : next.blurPaddingPx) {
+                QVERIFY(!next.fbDamageClipsPx.intersects(padding));
+            }
+            QCOMPARE(next.renderDamagePx.totalArea(),
+                     next.fbDamageClipsPx.totalArea() + next.blurPaddingPx.totalArea());
+        }
+    }
+}
+
+/// Each frame asks only for the radius of what it draws. Two users with different radii share one cache.
+void Phase12EffectsTest::theStaticBlurCacheServesASmallerRadius()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(128, 128)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const OutputId outId = comp.outputs().ids().front();
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    const auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 128, 128);
+    const NodeId node = comp.scene().createNode(NodeKind::Blur, comp.windowsLayerRoot(), "static-blur");
+    comp.scene().setGeometry(node, RectI{0, 0, 64, 64});
+    std::uint32_t ts = 16;
+    const auto rebuildsWith = [&](std::uint16_t radiusPx) {
+        BlurParams blur;
+        blur.strength = 1.0f;
+        blur.radiusPx = radiusPx;
+        blur.optimizedStaticBackdrop = true;
+        comp.scene().setBlurParams(node, blur);
+        const std::uint64_t before = renderer.stats().staticBlurCacheRebuilds;
+        (void)renderer.renderFrame(comp, ts += 16, /*forceRenderAll=*/true);
+        return renderer.stats().staticBlurCacheRebuilds - before;
+    };
+    QCOMPARE(rebuildsWith(12), std::uint64_t{1});
+    QCOMPARE(rebuildsWith(24), std::uint64_t{1});
+    QCOMPARE(rebuildsWith(12), std::uint64_t{0});
+    QCOMPARE(rebuildsWith(24), std::uint64_t{0});
+    // A smaller radius in the settings makes the cache again, with that radius.
+    EffectsConfig config = comp.effectsConfig();
+    config.blurRadiusPx = 6;
+    comp.setEffectsConfig(config);
+    QCOMPARE(rebuildsWith(6), std::uint64_t{1});
+    QCOMPARE(rebuildsWith(12), std::uint64_t{1});
+    // So does a smaller scale of the output.
+    QVERIFY(comp.setOutputScale(outId, 2.0));
+    QCOMPARE(rebuildsWith(12), std::uint64_t{1});
+    QVERIFY(comp.setOutputScale(outId, 1.0));
+    QCOMPARE(rebuildsWith(12), std::uint64_t{1});
+    QCOMPARE(rebuildsWith(24), std::uint64_t{1});
+}
+
 void Phase12EffectsTest::multiRectAndLiveLayerBackdropBlur()
 {
 #ifndef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
@@ -1983,6 +2207,104 @@ void Phase12EffectsTest::multiRectAndLiveLayerBackdropBlur()
                             .arg(gapRight.green())
                             .arg(gapRight.blue())));
 
+    // The overview and the desktop peek draw the same layer above their own picture, with the same blur.
+    const auto clipsOf = [&](auto buildPlan) {
+        FrameArena arena;
+        FramePlan plan(arena.resource());
+        (comp.*buildPlan)(outId, arena, plan);
+        std::vector<RectI> clips;
+        if (plan.outputPasses.size() == 1 && plan.outputPasses.front().hasLiveBlur) {
+            const OutputFramePlan& pass = plan.outputPasses.front();
+            for (std::size_t i = 0; i < pass.draws.size(); ++i) {
+                const QuadDrawItem& item = pass.draws[i];
+                // The blur is below its surface, and has the alpha of the surface as its mask.
+                if (item.op == DrawOpKind::BlurBackdrop && item.buffer.isValid() && i + 1 < pass.draws.size()
+                    && pass.draws[i + 1].surface == item.surface) {
+                    clips.assign(pass.blurClipRectsPx.begin() + item.blurClipRectOffset,
+                                 pass.blurClipRectsPx.begin() + item.blurClipRectOffset + item.blurClipRectCount);
+                }
+            }
+        }
+        return clips;
+    };
+    const std::vector<RectI> bands{RectI{0, 16, 256, 56}, RectI{0, 184, 256, 56}};
+    const auto drewBlur = [&] {
+        const std::uint64_t before = renderer.stats().liveBlurDraws;
+        (void)renderer.renderFrame(comp, 1000, /*forceRenderAll=*/true);
+        return renderer.stats().liveBlurDraws > before;
+    };
+    const EffectsConfig animated = comp.effectsConfig();
+    EffectsConfig still = animated;
+    still.animationsEnabled = false;
+    comp.setEffectsConfig(still);
+    comp.setWorkspaceOverview(true);
+    QCOMPARE(clipsOf(&Compositor::buildWorkspaceStreamPlan), bands);
+    QVERIFY(drewBlur());
+    comp.setWorkspaceOverview(false);
+    pumpWayland(client.display, comp, 6);
+    comp.setDesktopPeek(true);
+    QVERIFY(comp.isDesktopPeekActive());
+    QCOMPARE(clipsOf(&Compositor::buildDesktopPeekPlan), bands);
+    QVERIFY(drewBlur());
+    comp.setDesktopPeek(false);
+    QVERIFY(!comp.isDesktopPeekActive());
+    // The scroll of a strip moves the windows only, so the layer above them keeps its blur too.
+    StripScrollState scroll;
+    scroll.output = outId;
+    scroll.offsetLogicalPx = 20.0;
+    scroll.active = true;
+    comp.setOutputStripScrollState(outId, scroll);
+    QCOMPARE(clipsOf(&Compositor::buildStripScrollPlan), bands);
+    comp.clearOutputStripScrollState(outId);
+
+    // A change of a layer below the windows also changes the blur around it.
+    const auto damagedBy = [&](const RectI& change) {
+        zwlr_layer_surface_v1_set_layer(layerSurf, ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM);
+        wl_surface_commit(layerWlSurf);
+        pumpWayland(client.display, comp, 6);
+        OutputDamageRing* const ring = comp.outputDamageRing(outId);
+        comp.runVisibilityAndDamage();
+        ring->commitFrame(7);
+        wl_surface_damage_buffer(layerWlSurf, change.x, change.y, change.width, change.height);
+        wl_surface_commit(layerWlSurf);
+        pumpWayland(client.display, comp, 6);
+        comp.runVisibilityAndDamage();
+        const RectI damage = ring->currentDamage().extents();
+        zwlr_layer_surface_v1_set_layer(layerSurf, ZWLR_LAYER_SHELL_V1_LAYER_TOP);
+        wl_surface_commit(layerWlSurf);
+        pumpWayland(client.display, comp, 6);
+        return damage;
+    };
+    const RectI change{120, 120, 10, 10};
+    QCOMPARE(damagedBy(change), change.outset(blurReachLogical(blurParams(comp.effectsConfig()), 1.0)));
+
+    // At a fractional scale, the clips are those of the usual picture. The edge
+    // between the parts is at 31.25 pixels, so the nearest pixel is not the next one.
+    QVERIFY(comp.setOutputScale(outId, 1.25));
+    wl_region* const touching = wl_compositor_create_region(client.compositor);
+    wl_region_add(touching, 0, 15, 101, 10);
+    wl_region_add(touching, 0, 25, 60, 12);
+    ext_background_effect_surface_v1_set_blur_region(layerBg, touching);
+    wl_region_destroy(touching);
+    wl_surface_commit(layerWlSurf);
+    pumpWayland(client.display, comp, 6);
+    comp.setDesktopPeek(true);
+    const std::vector<RectI> peekClips = clipsOf(&Compositor::buildDesktopPeekPlan);
+    comp.setDesktopPeek(false);
+    QVERIFY(peekClips.size() >= 2);
+    {
+        FrameArena arena;
+        OutputFramePlan usual(arena.resource());
+        OutputDamageRing::DamageList all;
+        all.add(comp.outputs().hot(outId)->logicalGeometry);
+        buildOutputFramePlan(comp, outId, all, SoftwareCursorState{}, DebugRenderMode::None, {0.0f, 0.0f, 0.0f, 1.0f},
+                             arena, usual);
+        QCOMPARE(std::vector<RectI>(usual.blurClipRectsPx.begin(), usual.blurClipRectsPx.end()), peekClips);
+    }
+    QVERIFY(comp.setOutputScale(outId, 1.0));
+    pumpWayland(client.display, comp, 6);
+    comp.setEffectsConfig(animated);
+
     // 2. Overlapping rects in wl_region must be decomposed into pairwise-disjoint blurClipRectsPx (no double-blending).
     wl_region* overlapReg = wl_compositor_create_region(client.compositor);
     wl_region_add(overlapReg, 16, 16, 120, 48);
@@ -2048,6 +2370,8 @@ void Phase12EffectsTest::multiRectAndLiveLayerBackdropBlur()
     wl_surface_commit(win.surface);
     pumpWayland(client.display, comp, 6);
 
+    // A capture reads the last frame, which the plans above drew before the window came.
+    (void)renderer.renderFrame(comp, 2000, /*forceRenderAll=*/true);
     QImage winImg;
     QVERIFY(renderer.captureOutput(comp, outId, winImg));
     const QColor winTopBlur = winImg.pixelColor(124, 52);

@@ -7,6 +7,7 @@
 #include <core/Handle.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
+#include <placement/OverlayBackdrops.h>
 
 #include <PhosphorEngineRuntime/ISurfacePresentationHost.h>
 #include <PhosphorLayer/ILayerShellTransport.h>
@@ -48,6 +49,7 @@ class InProcessThumbnailStore;
  *  - Renders dirty mapped overlays into per-window QRhiTextureRenderTargets during
  *    Renderer's pre-frame hook. Registers backing QRhiTextures on NodeKind::Overlay
  *    nodes, damages the compositor, and emits queued QQuickWindow::frameSwapped().
+ *  - Draws the blur of the compositor behind each glass panel of an overlay (OverlayBackdrops).
  *  - Advances Qt Quick animations via an installed QAnimationDriver synchronized to the
  *    compositor's frame clock.
  *  - Routes pointer/wheel events into interactive overlays (Qt::WindowTransparentForInput
@@ -100,6 +102,8 @@ public:
     [[nodiscard]] QQuickWindow* exclusiveKeyboardWindow() const noexcept;
     [[nodiscard]] NodeId sceneNodeForWindow(const QQuickWindow* win) const noexcept;
     [[nodiscard]] RectI globalGeometryForWindow(const QQuickWindow* win) const noexcept;
+    /// The blur nodes of the panels of @p win. A node that no panel uses is not enabled.
+    [[nodiscard]] std::vector<NodeId> backdropNodesForWindow(const QQuickWindow* win) const;
     [[nodiscard]] bool isGpuMode() const noexcept
     {
         return m_gpuDevice != nullptr && m_gpuDevice->isValid() && m_renderer != nullptr && m_renderer->isInitialized();
@@ -198,6 +202,7 @@ private:
         QString scope;
 
         NodeId sceneNode;
+        OverlayBackdrops backdrops;
         std::uint64_t externalTextureId = 0;
         RectI globalGeometry;
         std::uint64_t attachOrder = 0;
@@ -232,6 +237,8 @@ private:
 
     [[nodiscard]] OutputId resolveOutputForEntry(const OverlayEntry& entry) const noexcept;
     void recomputeEntryGeometry(OverlayEntry& entry);
+    /// Renders each overlay again when the settings of the blur changed.
+    void syncBackdropBlur();
     void releaseEntryGpuResources(OverlayEntry& entry);
     void onBeforeDeviceReset();
     void onAfterDeviceReset(bool recovered);
@@ -269,6 +276,7 @@ private:
     std::shared_ptr<ThumbnailRetireContext> m_retireCtx;
 
     std::vector<std::unique_ptr<OverlayEntry>> m_entries;
+    BlurParams m_backdropBlur; ///< The blur of the last frame
     QPointer<QQuickWindow> m_hoveredWindow;
     QPointer<QQuickWindow> m_grabbedWindow;
     std::uint64_t m_hoveredEntryId = 0;

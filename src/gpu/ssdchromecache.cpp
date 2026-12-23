@@ -811,7 +811,7 @@ QImage SsdChromeCache::rasterizeTabChips(const RectI& barRectLogical, const std:
 
     const QColor accentCol = colorFromRgba(style.accentColor);
     const QColor dangerCol = colorFromRgba(style.dangerColor);
-    const QColor shellCol = colorFromRgba(style.shellSurfaceColor);
+    const QColor chipCol = colorFromRgba(style.chipColor);
     const QColor lineCol = colorFromRgba(style.inactiveBorderColor);
     const QColor inkCol = colorFromRgba(style.inkColor);
     const QColor mutedCol = colorFromRgba(style.mutedTextColor);
@@ -825,7 +825,7 @@ QImage SsdChromeCache::rasterizeTabChips(const RectI& barRectLogical, const std:
         const bool isCurrent = (static_cast<int>(i) == currentIndex);
         const bool isUrgent = (i < urgentFlags.size() && urgentFlags[i]);
 
-        const QColor fill = isUrgent ? dangerCol : (isCurrent ? accentCol : shellCol);
+        const QColor fill = isUrgent ? dangerCol : (isCurrent ? accentCol : chipCol);
         p.setBrush(fill);
         if (!isCurrent && !isUrgent) {
             p.setPen(QPen(lineCol, 1.0));

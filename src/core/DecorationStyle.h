@@ -545,6 +545,7 @@ struct DecorationPalette
     std::array<float, 4> ink{5.0f / 255.0f, 9.0f / 255.0f, 22.0f / 255.0f, 1.0f}; ///< #050916
     std::array<float, 4> shade{0.0f, 0.0f, 0.0f, 128.0f / 255.0f}; ///< #80000000
     std::array<float, 4> desktop{5.0f / 255.0f, 9.0f / 255.0f, 22.0f / 255.0f, 1.0f}; ///< #050916
+    std::array<float, 4> shellSurface{7.0f / 255.0f, 15.0f / 255.0f, 34.0f / 255.0f, 0.93f}; ///< `surface` as glass
 
     bool operator==(const DecorationPalette&) const = default;
 };
@@ -594,6 +595,9 @@ struct DecorationStyle
     std::array<float, 4> inkColor{5.0f / 255.0f, 9.0f / 255.0f, 22.0f / 255.0f, 1.0f}; // #050916 (Theme.ink)
     std::array<float, 4> shellSurfaceColor{11.0f / 255.0f, 23.0f / 255.0f, 48.0f / 255.0f,
                                            1.0f}; // #0B1730 (Theme.card)
+    /// The chip of a tab that is not the current one. The compositor sets it from its palette: glass while it can blur,
+    /// or else the solid color.
+    std::array<float, 4> chipColor{7.0f / 255.0f, 15.0f / 255.0f, 34.0f / 255.0f, 1.0f};
     std::array<float, 4> shadeColor{0.0f, 0.0f, 0.0f, 128.0f / 255.0f}; // #80000000 (Theme.shade)
     std::array<float, 4> desktopColor{5.0f / 255.0f, 9.0f / 255.0f, 22.0f / 255.0f, 1.0f}; // #050916 (Theme.desktop)
     std::array<float, 4> closeButtonColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 1.0f}; // #94A3B8 quiet

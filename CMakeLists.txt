@@ -663,6 +663,8 @@ endif()
 add_library(phosphor_placement STATIC
     src/placement/InProcessOverlayHost.h
     src/placement/inprocessoverlayhost.cpp
+    src/placement/OverlayBackdrops.h
+    src/placement/overlaybackdrops.cpp
     src/placement/OverlayPalette.h
     src/placement/overlaypalette.cpp
     src/placement/OverlayPart.h

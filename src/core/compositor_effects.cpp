@@ -46,9 +46,11 @@ constexpr float kOverviewDesktopAlpha = 0.94f;
     }
 }
 
-void appendDrawEntryScaled(const Compositor& compositor, const DrawListEntry& e, const RectI& outputBounds,
-                           double effScale, bool analyticShadows, std::pmr::vector<QuadDrawItem>& outDraws) noexcept
+/// The place and the shape of @p e in the pixels of a pass. Its destination is empty when the pass does not show it.
+[[nodiscard]] QuadDrawItem scaledDrawItem(const DrawListEntry& e, const RectI& outputBounds, double effScale,
+                                          bool analyticShadows) noexcept
 {
+    QuadDrawItem item;
     const double sx = static_cast<double>(e.globalGeometry.x - outputBounds.x) * effScale;
     const double sy = static_cast<double>(e.globalGeometry.y - outputBounds.y) * effScale;
     const double ex = static_cast<double>(e.globalGeometry.right64() - outputBounds.x) * effScale;
@@ -57,10 +59,9 @@ void appendDrawEntryScaled(const Compositor& compositor, const DrawListEntry& e,
         RectI::fromEdges(static_cast<std::int64_t>(std::lround(sx)), static_cast<std::int64_t>(std::lround(sy)),
                          static_cast<std::int64_t>(std::lround(ex)), static_cast<std::int64_t>(std::lround(ey)));
     if (dstPx.isEmpty()) {
-        return;
+        return item;
     }
 
-    QuadDrawItem item;
     item.node = e.node;
     item.surface = e.surface;
     item.dstPixels = dstPx;
@@ -93,6 +94,16 @@ void appendDrawEntryScaled(const Compositor& compositor, const DrawListEntry& e,
         item.shadowSoftnessPx = static_cast<float>(static_cast<double>(e.shadowSoftness) * effScale);
         item.shadowOffsetPx[0] = static_cast<float>(static_cast<double>(e.shadowOffset[0]) * effScale);
         item.shadowOffsetPx[1] = static_cast<float>(static_cast<double>(e.shadowOffset[1]) * effScale);
+    }
+    return item;
+}
+
+void appendDrawEntryScaled(const Compositor& compositor, const DrawListEntry& e, const RectI& outputBounds,
+                           double effScale, bool analyticShadows, std::pmr::vector<QuadDrawItem>& outDraws) noexcept
+{
+    QuadDrawItem item = scaledDrawItem(e, outputBounds, effScale, analyticShadows);
+    if (item.dstPixels.isEmpty()) {
+        return;
     }
 
     if (e.kind == NodeKind::Rect) {
@@ -165,6 +176,48 @@ void appendDrawEntryScaled(const Compositor& compositor, const DrawListEntry& e,
         }
         outDraws.push_back(item);
     }
+}
+
+/// Adds an entry of the top or the overlay layer to the pass of an output. Such a pass draws the full output, so a blur
+/// node needs no more damage than the pass has.
+void appendScreenEntry(const Compositor& compositor, const DrawListEntry& e, const OutputHot& output,
+                       bool analyticShadows, OutputFramePlan& pass) noexcept
+{
+    if (e.kind != NodeKind::Blur) {
+        appendDrawEntryScaled(compositor, e, output.logicalGeometry, output.fractionalScale, analyticShadows,
+                              pass.draws);
+        return;
+    }
+    if (!e.blur.isActive() || e.opacity <= 0.0f) {
+        return;
+    }
+    QuadDrawItem item = scaledDrawItem(e, output.logicalGeometry, output.fractionalScale, analyticShadows);
+    BlurRectList parts;
+    collectBlurLogicalRects(compositor, e, output.logicalGeometry, parts);
+    BlurRectList clips;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const RectI clip = logicalToOutputPixelsUnclamped(parts[i], output.logicalGeometry, output.fractionalScale)
+                               .intersected(item.dstPixels);
+        if (!clip.isEmpty()) {
+            clips.add(clip);
+        }
+    }
+    if (clips.isEmpty()) {
+        return;
+    }
+    item.op = DrawOpKind::BlurBackdrop;
+    item.opaque = false;
+    item.blur = e.blur;
+    item.blur.radiusPx = static_cast<std::uint16_t>(
+        std::clamp<long>(std::lround(static_cast<double>(e.blur.radiusPx) * output.fractionalScale), 1, 64));
+    linkBlurMask(compositor, e, item);
+    item.blurClipRectOffset = static_cast<std::uint32_t>(pass.blurClipRectsPx.size());
+    item.blurClipRectCount = static_cast<std::uint32_t>(clips.size());
+    for (std::size_t i = 0; i < clips.size(); ++i) {
+        pass.blurClipRectsPx.push_back(clips[i]);
+    }
+    pass.hasLiveBlur = true;
+    pass.draws.push_back(item);
 }
 
 } // namespace
@@ -270,6 +323,8 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
     }
     if (prevBlurAvail != isBackgroundBlurAvailable()) {
         m_extBackgroundEffect.notifyCapabilitiesChanged();
+        // The glass colors depend on the blur.
+        setDecorationStyle(DecorationStyle(m_configuredDecorationStyle));
     }
     damageAllOutputs();
 }
@@ -3449,13 +3504,7 @@ void Compositor::syncSurfaceBackgroundBlur(SurfaceId surfaceId)
                 m_scene.placeBefore(existingBlur, sh->contentNode);
             }
         }
-        BlurParams bp;
-        bp.strength = m_effectsConfig.blurStrength;
-        bp.radiusPx = m_effectsConfig.blurRadiusPx;
-        bp.noise = m_effectsConfig.blurNoise;
-        bp.brightness = m_effectsConfig.blurBrightness;
-        bp.contrast = m_effectsConfig.blurContrast;
-        bp.saturation = m_effectsConfig.blurSaturation;
+        BlurParams bp = blurParams(m_effectsConfig);
         bp.ignoreAlphaThreshold = 0.05f;
         // Layer surfaces on TOP/OVERLAY sit above normal windows, so blur the live
         // composited backdrop (windows + wallpaper) rather than only the static wallpaper.
@@ -3510,13 +3559,7 @@ void Compositor::syncSurfaceBackgroundBlur(SurfaceId surfaceId)
             m_scene.placeBefore(vh->blurNode, sh->containerNode);
         }
     }
-    BlurParams bp;
-    bp.strength = m_effectsConfig.blurStrength;
-    bp.radiusPx = m_effectsConfig.blurRadiusPx;
-    bp.noise = m_effectsConfig.blurNoise;
-    bp.brightness = m_effectsConfig.blurBrightness;
-    bp.contrast = m_effectsConfig.blurContrast;
-    bp.saturation = m_effectsConfig.blurSaturation;
+    BlurParams bp = blurParams(m_effectsConfig);
     bp.ignoreAlphaThreshold = 0.05f;
     // Tiled non-floating windows blur only BACKGROUND+BOTTOM (fast cached static backdrop);
     // floating windows use live backdrop blur with two-step blur damage.
@@ -3810,8 +3853,69 @@ bool Compositor::hitTestTabIndicator(double globalX, double globalY, TabGroupId&
     return false;
 }
 
+bool Compositor::tabIndicatorLayoutOn(const OutputHot& oh, TabGroupId gid, std::int32_t shiftX, std::int32_t shiftY,
+                                      RectI& outBar, std::vector<RectI>& outSegments) const
+{
+    const TabGroupHot* const gh = m_tabGroups.hot(gid);
+    const TabGroupCold* const gc = m_tabGroups.cold(gid);
+    // SSD views render their tabs integrated inside the titlebar (no stacked second tab bar).
+    if (!gh || !gc || gc->views.size() < 2 || hasIntegratedSsdTabStrip(gh->activeView)
+        || (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(gh->activeView))
+        || !computeTabIndicatorLayout(gid, outBar, outSegments)) {
+        return false;
+    }
+    outBar = outBar.translated(shiftX, shiftY);
+    return outBar.intersects(oh.logicalGeometry);
+}
+
+bool Compositor::hasTabIndicatorOver(const OutputHot& oh, const RectI& rect) const
+{
+    if (m_sessionLocked || !m_tabIndicatorConfig.enabled) {
+        return false;
+    }
+    RectI bar;
+    std::vector<RectI> segments;
+    return std::ranges::any_of(m_tabGroups.ids(), [&](TabGroupId gid) {
+        return tabIndicatorLayoutOn(oh, gid, 0, 0, bar, segments) && bar.intersects(rect);
+    });
+}
+
+bool Compositor::isGlassChip(const TabGroupHot& group, ViewId tab) const
+{
+    const ViewHot* const view = m_views.hot(tab);
+    return m_tabIndicatorConfig.style == TabIndicatorStyle::Chips && isBackgroundBlurAvailable()
+        && tab != group.activeView && !(view && view->urgent);
+}
+
+void Compositor::appendTabChipBlurs(const OutputHot& oh, std::pmr::vector<DrawListEntry>& outEntries) const
+{
+    if (m_sessionLocked || !m_tabIndicatorConfig.enabled) {
+        return;
+    }
+    RectI bar;
+    std::vector<RectI> segments;
+    for (const TabGroupId gid : m_tabGroups.ids()) {
+        if (!tabIndicatorLayoutOn(oh, gid, 0, 0, bar, segments)) {
+            continue;
+        }
+        const std::vector<ViewId>& tabs = m_tabGroups.cold(gid)->views;
+        for (std::size_t s = 0; s < segments.size() && s < tabs.size(); ++s) {
+            if (!isGlassChip(*m_tabGroups.hot(gid), tabs[s]) || !segments[s].intersects(oh.logicalGeometry)) {
+                continue;
+            }
+            DrawListEntry entry;
+            entry.kind = NodeKind::Blur;
+            entry.globalGeometry = segments[s];
+            entry.blur = blurParams(m_effectsConfig);
+            entry.cornerRadii.fill(m_tabIndicatorConfig.chipRadiusPx);
+            outEntries.push_back(entry);
+        }
+    }
+}
+
 void Compositor::appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh, std::int32_t shiftX,
-                                         std::int32_t shiftY, std::pmr::vector<QuadDrawItem>& outDraws) const
+                                         std::int32_t shiftY, std::pmr::vector<QuadDrawItem>& outDraws,
+                                         bool blurredBelow) const
 {
     (void)outputId;
     if (m_sessionLocked || oh.pixelWidth <= 0 || oh.pixelHeight <= 0) {
@@ -3821,26 +3925,12 @@ void Compositor::appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh,
     if (m_tabIndicatorConfig.enabled) {
         std::vector<RectI> segments;
         for (const TabGroupId gid : m_tabGroups.ids()) {
+            RectI shiftedBar;
+            if (!tabIndicatorLayoutOn(oh, gid, shiftX, shiftY, shiftedBar, segments)) {
+                continue;
+            }
             const TabGroupHot* const gh = m_tabGroups.hot(gid);
             const TabGroupCold* const gc = m_tabGroups.cold(gid);
-            if (!gh || !gc || gc->views.size() < 2) {
-                continue;
-            }
-            // SSD views render their tabs integrated inside the titlebar (no stacked second tab bar).
-            if (hasIntegratedSsdTabStrip(gh->activeView)) {
-                continue;
-            }
-            if (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(gh->activeView)) {
-                continue;
-            }
-            RectI barRect;
-            if (!computeTabIndicatorLayout(gid, barRect, segments)) {
-                continue;
-            }
-            const RectI shiftedBar = barRect.translated(shiftX, shiftY);
-            if (!shiftedBar.intersects(oh.logicalGeometry)) {
-                continue;
-            }
 
             bool anyPrivateTab = false;
             if (m_capturingWithoutPrivateViews) {
@@ -3851,10 +3941,29 @@ void Compositor::appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh,
                     }
                 }
             }
+            if (!blurredBelow) {
+                const auto radius = static_cast<std::uint16_t>(std::clamp<long>(
+                    std::lround(static_cast<double>(m_tabIndicatorConfig.chipRadiusPx) * effScale), 0, 65535));
+                for (std::size_t s = 0; s < segments.size() && s < gc->views.size(); ++s) {
+                    if (!isGlassChip(*gh, gc->views[s])) {
+                        continue;
+                    }
+                    QuadDrawItem back;
+                    back.op = DrawOpKind::SolidRect;
+                    back.dstPixels = logicalToOutputPixelsUnclamped(segments[s].translated(shiftX, shiftY),
+                                                                    oh.logicalGeometry, effScale);
+                    if (!back.dstPixels.intersects(RectI{0, 0, oh.pixelWidth, oh.pixelHeight})) {
+                        continue;
+                    }
+                    back.cornerRadiiPx = {radius, radius, radius, radius};
+                    back.colorRgba = m_decorationPalette.surface;
+                    back.opaque = false;
+                    outDraws.push_back(back);
+                }
+            }
             if (m_tabIndicatorConfig.style == TabIndicatorStyle::Chips && gh->indicatorTextureId != 0
                 && !anyPrivateTab) {
-                const RectI dstPx = logicalToOutputPixels(shiftedBar, oh.logicalGeometry, oh.pixelWidth, oh.pixelHeight,
-                                                          effScale, /*expandForFractionalFilter=*/false);
+                const RectI dstPx = logicalToOutputPixelsUnclamped(shiftedBar, oh.logicalGeometry, effScale);
                 if (!dstPx.isEmpty()) {
                     QuadDrawItem item;
                     item.op = DrawOpKind::ExternalTexture;
@@ -3881,9 +3990,8 @@ void Compositor::appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh,
                 const bool isCurrent = (tabVid == gh->activeView);
                 const bool isUrgent = (tvh && tvh->urgent);
                 const RectI segLogical = segments[s].translated(shiftX, shiftY);
-                const RectI segPx = logicalToOutputPixels(segLogical, oh.logicalGeometry, oh.pixelWidth, oh.pixelHeight,
-                                                          effScale, /*expandForFractionalFilter=*/false);
-                if (segPx.isEmpty()) {
+                const RectI segPx = logicalToOutputPixelsUnclamped(segLogical, oh.logicalGeometry, effScale);
+                if (!segPx.intersects(RectI{0, 0, oh.pixelWidth, oh.pixelHeight})) {
                     continue;
                 }
                 QuadDrawItem item;
@@ -3907,7 +4015,7 @@ void Compositor::appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh,
                     item.colorRgba = premulRgba(m_decorationStyle.textColor, 0.35f);
                     item.opaque = false;
                 } else {
-                    item.colorRgba = premulRgba(m_decorationStyle.shellSurfaceColor);
+                    item.colorRgba = premulRgba(m_decorationStyle.chipColor);
                     item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
                 }
                 outDraws.push_back(item);
@@ -3959,17 +4067,6 @@ constexpr std::int32_t kPortalMinVisiblePx = 48;
     }
     return RectI{geom.x - kPortalBorderDamagePad, geom.y - kPortalBorderDamagePad,
                  geom.width + 2 * kPortalBorderDamagePad, geom.height + 2 * kPortalBorderDamagePad};
-}
-
-[[nodiscard]] RectI logicalToOutputPixelsUnclamped(const RectI& logical, const RectI& outputBounds,
-                                                   double effScale) noexcept
-{
-    const double sx = static_cast<double>(logical.x - outputBounds.x) * effScale;
-    const double sy = static_cast<double>(logical.y - outputBounds.y) * effScale;
-    const double ex = static_cast<double>(logical.right64() - outputBounds.x) * effScale;
-    const double ey = static_cast<double>(logical.bottom64() - outputBounds.y) * effScale;
-    return RectI::fromEdges(static_cast<std::int64_t>(std::lround(sx)), static_cast<std::int64_t>(std::lround(sy)),
-                            static_cast<std::int64_t>(std::lround(ex)), static_cast<std::int64_t>(std::lround(ey)));
 }
 
 bool populateSurfaceQuadDrawItem(QuadDrawItem& item, SurfaceId surfaceId, const SurfaceHot& sh) noexcept
@@ -4963,8 +5060,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                         && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost))) {
                     continue;
                 }
-                appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale,
-                                      m_effectsConfig.analyticShadows, pass.draws);
+                appendScreenEntry(*this, e, *oh, m_effectsConfig.analyticShadows, pass);
             }
         }
     };
@@ -5628,15 +5724,13 @@ void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, Fram
         if (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost)) {
             continue;
         }
-        appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
-                              outPass.draws);
+        appendScreenEntry(*this, e, *oh, m_effectsConfig.analyticShadows, outPass);
     }
     for (const DrawListEntry& e : ovEntries) {
         if (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost)) {
             continue;
         }
-        appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
-                              outPass.draws);
+        appendScreenEntry(*this, e, *oh, m_effectsConfig.analyticShadows, outPass);
     }
 
     appendSoftwareCursorDraw(outputId, *oh, outPass);
@@ -5836,15 +5930,13 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
         if (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost)) {
             continue;
         }
-        appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
-                              outPass.draws);
+        appendScreenEntry(*this, e, *oh, m_effectsConfig.analyticShadows, outPass);
     }
     for (const DrawListEntry& e : ovEntries) {
         if (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost)) {
             continue;
         }
-        appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
-                              outPass.draws);
+        appendScreenEntry(*this, e, *oh, m_effectsConfig.analyticShadows, outPass);
     }
 
     appendSoftwareCursorDraw(outputId, *oh, outPass);

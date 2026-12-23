@@ -661,6 +661,7 @@ void InProcessOverlayManager::shutdown()
             if (!e.globalGeometry.isEmpty()) {
                 m_compositor->damageGlobalRect(e.globalGeometry);
             }
+            e.backdrops.destroy(m_compositor->scene());
             m_compositor->scene().destroyNode(e.sceneNode);
             e.sceneNode = {};
         }
@@ -746,6 +747,7 @@ void InProcessOverlayManager::onBeforeDeviceReset()
         if (m_compositor && e.sceneNode.isValid()) {
             m_compositor->scene().setExternalTextureId(e.sceneNode, 0);
             m_compositor->scene().setEnabled(e.sceneNode, false);
+            e.backdrops.hide(m_compositor->scene());
         }
         if (m_renderer && e.externalTextureId != 0) {
             m_renderer->unregisterExternalTexture(e.externalTextureId);
@@ -914,6 +916,12 @@ RectI InProcessOverlayManager::globalGeometryForWindow(const QQuickWindow* win) 
     return e ? e->globalGeometry : RectI{};
 }
 
+std::vector<NodeId> InProcessOverlayManager::backdropNodesForWindow(const QQuickWindow* win) const
+{
+    const OverlayEntry* e = findEntry(win);
+    return e ? e->backdrops.nodes() : std::vector<NodeId>{};
+}
+
 // ── Window Creation & Layer Attachment ───────────────────────────────────────
 
 QQuickWindow* InProcessOverlayManager::createOverlayWindow(const PhosphorLayer::WindowCreateArgs& args)
@@ -1033,6 +1041,7 @@ InProcessOverlayManager::attachOverlayWindow(QQuickWindow* win, const PhosphorLa
 
     if (m_compositor && entry->sceneNode.isValid()) {
         m_compositor->scene().reparent(entry->sceneNode, m_compositor->layerRoot(toCompositorLayer(entry->layer)));
+        entry->backdrops.restack(m_compositor->scene(), entry->sceneNode);
     }
 
     recomputeEntryGeometry(*entry);
@@ -1056,6 +1065,7 @@ void InProcessOverlayManager::detachOverlayHandle(InProcessTransportHandle* hand
 
     if (m_compositor && entry->sceneNode.isValid()) {
         m_compositor->scene().setEnabled(entry->sceneNode, false);
+        entry->backdrops.hide(m_compositor->scene());
         if (!entry->globalGeometry.isEmpty()) {
             m_compositor->damageGlobalRect(entry->globalGeometry);
         }
@@ -1087,6 +1097,7 @@ void InProcessOverlayManager::setHandleLayer(InProcessTransportHandle* handle, P
         entry->layer = layer;
         if (m_compositor && entry->sceneNode.isValid()) {
             m_compositor->scene().reparent(entry->sceneNode, m_compositor->layerRoot(toCompositorLayer(layer)));
+            entry->backdrops.restack(m_compositor->scene(), entry->sceneNode);
             if (!entry->globalGeometry.isEmpty()) {
                 m_compositor->damageGlobalRect(entry->globalGeometry);
             }
@@ -1391,6 +1402,21 @@ bool InProcessOverlayManager::ensureEntryRenderTarget(OverlayEntry& entry, const
     return true;
 }
 
+void InProcessOverlayManager::syncBackdropBlur()
+{
+    const BlurParams blur =
+        m_compositor->isBackgroundBlurAvailable() ? blurParams(m_compositor->effectsConfig()) : BlurParams{};
+    if (m_backdropBlur == blur) {
+        return;
+    }
+    m_backdropBlur = blur;
+    for (const auto& entry : m_entries) {
+        if (entry) {
+            entry->dirty = true;
+        }
+    }
+}
+
 void InProcessOverlayManager::renderPendingOverlays(std::uint32_t timestampMs)
 {
     if (m_shuttingDown || m_inPreFrame || !m_compositor) {
@@ -1410,6 +1436,8 @@ void InProcessOverlayManager::renderPendingOverlays(std::uint32_t timestampMs)
         resetFlag();
         return;
     }
+
+    syncBackdropBlur();
 
     // Snapshot window pointers so QML callbacks during polishItems() cannot
     // invalidate iteration if they add or destroy overlay windows.
@@ -1468,15 +1496,21 @@ void InProcessOverlayManager::renderPendingOverlays(std::uint32_t timestampMs)
             // another frame during polish/sync/render remain latched for next tick.
             entry->dirty = false;
             QPointer<QQuickRenderControl> rcPtr = entry->renderControl;
+            // QML runs in both steps, and can hide the window or delete it.
+            const auto stillShows = [&] {
+                entry = !m_shuttingDown && winPtr && rcPtr ? findEntry(winPtr.data()) : nullptr;
+                return entry && entry->attached && entry->renderControlInitialized && winPtr->isVisible();
+            };
             rcPtr->polishItems();
-
-            if (m_shuttingDown || !winPtr || !rcPtr) {
+            if (!stillShows()) {
                 continue;
             }
-            entry = findEntry(winPtr.data());
-            if (!entry || !entry->attached || !entry->renderControlInitialized || !winPtr->isVisible()) {
+            OverlayBackdrops::mark(*winPtr, m_backdropBlur.isActive());
+            if (!stillShows()) {
                 continue;
             }
+            entry->backdrops.update(m_compositor->scene(), *winPtr, entry->sceneNode, entry->globalGeometry,
+                                    m_backdropBlur);
 
             rcPtr->beginFrame();
             rcPtr->sync();
@@ -1534,6 +1568,7 @@ void InProcessOverlayManager::onWindowVisibilityChanged(QQuickWindow* win, bool 
         entry->hasPresentedFrame = false;
         if (m_compositor && entry->sceneNode.isValid()) {
             m_compositor->scene().setEnabled(entry->sceneNode, false);
+            entry->backdrops.hide(m_compositor->scene());
             if (!entry->globalGeometry.isEmpty()) {
                 m_compositor->damageGlobalRect(entry->globalGeometry);
             }
@@ -1574,6 +1609,7 @@ void InProcessOverlayManager::onWindowDestroyed(std::uint64_t entryId)
         if (!e.globalGeometry.isEmpty()) {
             m_compositor->damageGlobalRect(e.globalGeometry);
         }
+        e.backdrops.destroy(m_compositor->scene());
         m_compositor->scene().destroyNode(e.sceneNode);
         e.sceneNode = {};
     }

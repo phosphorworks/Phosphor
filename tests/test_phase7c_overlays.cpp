@@ -14,6 +14,7 @@
 #include <qpa/PhosphorPlatformIntegration.h>
 
 #include <PhosphorEngineRuntime/OverlayService.h>
+#include <PhosphorRendering/ShaderEffect.h>
 
 #include "xdg-shell-client-protocol.h"
 #include <wayland-client.h>
@@ -53,6 +54,8 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -781,6 +784,412 @@ private Q_SLOTS:
         win.reset();
         // Verify onWindowDestroyed removed the entry cleanly (entryId match, not cleared QPointer).
         QCOMPARE(manager.overlayWindowCount(), std::size_t{0});
+    }
+
+    /// An overlay with a glass panel has the blur of the compositor behind the panel, and only there.
+    void testBlurBehindOverlayPanels()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true)) {
+            QSKIP("Vulkan unavailable in test environment");
+        }
+        auto shutdownGpu = qScopeGuard([&]() {
+            gpu.shutdown();
+        });
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        auto shutdownRenderer = qScopeGuard([&]() {
+            renderer.shutdown();
+        });
+
+        std::vector<OutputSpec> specs(2);
+        specs[0].name = "HEADLESS-1";
+        specs[1].name = "HEADLESS-2";
+        specs[1].x = 640;
+        for (OutputSpec& spec : specs) {
+            spec.width = 640;
+            spec.height = 480;
+        }
+        QpaSyncObserverCtx obsCtx{&renderer};
+        Compositor comp;
+        comp.setObserver(CompositorObserver{
+            &obsCtx,
+            &syncQpaOutputAdded,
+            &syncQpaOutputUpdated,
+            &syncQpaOutputRemoved,
+            &syncQpaSurfaceDestroyed,
+        });
+        comp.setAnimationsForcedOff(true);
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(specs)));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+        const OutputId out = comp.outputByName("HEADLESS-1");
+        const OutputId other = comp.outputByName("HEADLESS-2");
+        QVERIFY(out.isValid() && other.isValid());
+        const RectI area = comp.outputs().hot(out)->logicalGeometry;
+        const RectI otherArea = comp.outputs().hot(other)->logicalGeometry;
+
+        // Each output is red at its left and green from x = 160, with a sharp edge.
+        Scene& scene = comp.scene();
+        for (const RectI& bounds : {area, otherArea}) {
+            const NodeId red = scene.createNode(NodeKind::Rect, comp.layerRoot(1), "red");
+            scene.setGeometry(red, RectI{bounds.x, bounds.y, 160, bounds.height});
+            scene.setColor(red, {1.0f, 0.0f, 0.0f, 1.0f});
+            const NodeId green = scene.createNode(NodeKind::Rect, comp.layerRoot(1), "green");
+            scene.setGeometry(green, RectI{bounds.x + 160, bounds.y, bounds.width - 160, bounds.height});
+            scene.setColor(green, {0.0f, 1.0f, 0.0f, 1.0f});
+        }
+
+        InProcessOverlayManager manager(&comp, &gpu, &renderer);
+        manager.start();
+        auto shutdownMgr = qScopeGuard([&]() {
+            manager.shutdown();
+        });
+        auto transport = manager.createTransport();
+        const auto screenNamed = [](const QString& name) -> QScreen* {
+            for (QScreen* const screen : QGuiApplication::screens()) {
+                if (screen->name() == name) {
+                    return screen;
+                }
+            }
+            return nullptr;
+        };
+        PhosphorLayer::WindowCreateArgs create;
+        create.screen = screenNamed(QStringLiteral("HEADLESS-1"));
+        create.layer = PhosphorLayer::Layer::Overlay;
+        create.scope = QStringLiteral("test-glass");
+        std::unique_ptr<QQuickWindow> win(transport->createWindow(create));
+        QVERIFY(win != nullptr);
+        win->setColor(Qt::transparent);
+
+        // The window is larger than its panel. The panel is clear glass, or solid blue.
+        QQmlEngine qmlEngine;
+        QQmlComponent component(&qmlEngine);
+        component.setData(QByteArrayLiteral(R"(
+            import QtQuick
+            Item {
+                id: root
+                width: 300
+                height: 200
+                property alias panel: panel
+                Rectangle {
+                    id: panel
+                    property bool backdropBlurred: false
+                    x: 10
+                    y: 20
+                    width: 240
+                    height: 160
+                    radius: 20
+                    transformOrigin: Item.TopLeft
+                    color: backdropBlurred ? "transparent" : "#0000ff"
+                }
+            }
+        )"),
+                          QUrl(QStringLiteral("qrc:/test_glass.qml")));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        std::unique_ptr<QQuickItem> root(qobject_cast<QQuickItem*>(component.create()));
+        QVERIFY(root != nullptr);
+        root->setParentItem(win->contentItem());
+        auto* const panel = root->property("panel").value<QQuickItem*>();
+        QVERIFY(panel != nullptr);
+
+        PhosphorLayer::TransportAttachArgs attach;
+        attach.screen = create.screen;
+        attach.layer = create.layer;
+        attach.anchors = PhosphorLayer::Anchor::Top | PhosphorLayer::Anchor::Left;
+        attach.margins = QMargins(40, 40, 0, 0);
+        attach.exclusiveZone = -1;
+        attach.scope = create.scope;
+        auto handle = transport->attach(win.get(), attach);
+        QVERIFY(handle != nullptr);
+        handle->setDesiredSize(QSize(300, 200));
+
+        std::uint32_t now = 16;
+        const auto frames = [&](int count) {
+            for (int i = 0; i < count; ++i) {
+                (void)renderer.renderFrame(comp, now, /*forceRenderAll=*/false);
+                QCoreApplication::processEvents();
+                now += 16;
+            }
+        };
+        // The one node that blurs, or null.
+        const auto blurNode = [&]() -> const NodeHot* {
+            const NodeHot* found = nullptr;
+            for (const NodeId id : manager.backdropNodesForWindow(win.get())) {
+                const NodeHot* const node = scene.hot(id);
+                if (node && hasNodeFlag(node->flags, NodeFlags::Enabled)) {
+                    if (found) {
+                        return nullptr;
+                    }
+                    found = node;
+                }
+            }
+            return found;
+        };
+        const auto captured = [&](OutputId output) {
+            QImage image;
+            return renderer.captureOutput(comp, output, image) ? image : QImage();
+        };
+        const auto isMixed = [](const QColor& color) {
+            return color.red() > 50 && color.green() > 50 && color.blue() < 20;
+        };
+        const auto isRed = [](const QColor& color) {
+            return color.red() > 240 && color.green() < 15;
+        };
+
+        // No panel shows, so nothing blurs.
+        frames(3);
+        std::uint64_t blurs = renderer.stats().liveBlurDraws;
+        QCOMPARE(blurs, std::uint64_t{0});
+        QVERIFY(manager.backdropNodesForWindow(win.get()).empty());
+
+        win->show();
+        frames(3);
+        const NodeHot* node = blurNode();
+        QVERIFY(node != nullptr);
+        QCOMPARE(node->kind, NodeKind::Blur);
+        QCOMPARE(node->localGeometry, (RectI{area.x + 50, area.y + 60, 240, 160}));
+        QCOMPARE(node->cornerRadii, (std::array<std::uint16_t, 4>{20, 20, 20, 20}));
+        QCOMPARE(node->nextSibling, manager.sceneNodeForWindow(win.get()));
+        QCOMPARE(node->blur.radiusPx, comp.effectsConfig().blurRadiusPx);
+        QVERIFY(panel->property("backdropBlurred").toBool());
+        QVERIFY(renderer.stats().liveBlurDraws > blurs);
+        {
+            const QImage image = captured(out);
+            QVERIFY2(isMixed(image.pixelColor(157, 140)), qPrintable(image.pixelColor(157, 140).name()));
+            QVERIFY2(isRed(image.pixelColor(157, 230)), "the window outside the panel does not blur");
+            QVERIFY2(isRed(image.pixelColor(157, 56)), "the row above the panel does not blur");
+        }
+
+        // An open panel that does not change costs no frame and no blur.
+        frames(5);
+        blurs = renderer.stats().liveBlurDraws;
+        const std::uint64_t presented = manager.presentedOverlayFrameCount();
+        const std::uint64_t skipped = renderer.stats().outputsSkippedNoDamage;
+        frames(10);
+        QCOMPARE(renderer.stats().liveBlurDraws, blurs);
+        QCOMPARE(manager.presentedOverlayFrameCount(), presented);
+        QCOMPARE(renderer.stats().outputsSkippedNoDamage, skipped + 20);
+        // A change behind the panel blurs again, with no new frame of the overlay.
+        comp.damageGlobalRect(RectI{area.x + 150, area.y + 100, 20, 20});
+        frames(1);
+        QVERIFY(renderer.stats().liveBlurDraws > blurs);
+        QCOMPARE(manager.presentedOverlayFrameCount(), presented);
+
+        // The blur follows the fade, the scale and the place of the panel, and the fade of its parent.
+        panel->setOpacity(0.5);
+        root->setOpacity(0.5);
+        panel->setScale(0.5);
+        panel->setX(20.4);
+        frames(2);
+        node = blurNode();
+        QVERIFY(node != nullptr);
+        QVERIFY(std::abs(node->opacity - 0.25f) < 0.001f);
+        // Only full pixels of the panel: 20.4 to 140.4.
+        QCOMPARE(node->localGeometry, (RectI{area.x + 61, area.y + 60, 119, 80}));
+        QCOMPARE(node->cornerRadii[0], std::uint16_t{10});
+        root->setOpacity(0);
+        frames(2);
+        QVERIFY(blurNode() == nullptr);
+        root->setOpacity(1);
+        panel->setOpacity(1);
+        panel->setScale(1);
+        panel->setX(10);
+
+        // Two panels of one window share one blur pass.
+        QQmlComponent secondCard(&qmlEngine);
+        secondCard.setData(QByteArrayLiteral("import QtQuick\nItem { property bool backdropBlurred: false\n"
+                                             "property real backdropRadius: 7\nx: 255; y: 20; width: 40; height: 30 }"),
+                           QUrl(QStringLiteral("qrc:/test_card.qml")));
+        std::unique_ptr<QQuickItem> second(qobject_cast<QQuickItem*>(secondCard.create()));
+        QVERIFY(second != nullptr);
+        second->setParentItem(root.get());
+        frames(3);
+        const std::vector<NodeId> two = manager.backdropNodesForWindow(win.get());
+        QCOMPARE(two.size(), std::size_t{2});
+        QCOMPARE(scene.hot(two[1])->localGeometry, (RectI{area.x + 295, area.y + 60, 40, 30}));
+        QCOMPARE(scene.hot(two[1])->cornerRadii[0], std::uint16_t{7});
+        blurs = renderer.stats().liveBlurDraws;
+        comp.damageGlobalRect(area);
+        frames(1);
+        QCOMPARE(renderer.stats().liveBlurDraws, blurs + 1);
+        QVERIFY(isMixed(captured(out).pixelColor(157, 140)));
+
+        // A shader that draws the transition of one card takes the blur of that card only.
+        const auto shownBlurs = [&] {
+            std::vector<RectI> rects;
+            for (const NodeId id : manager.backdropNodesForWindow(win.get())) {
+                if (hasNodeFlag(scene.hot(id)->flags, NodeFlags::Enabled)) {
+                    rects.push_back(scene.hot(id)->localGeometry);
+                }
+            }
+            return rects;
+        };
+        const std::vector<RectI> both = shownBlurs();
+        QCOMPARE(both.size(), std::size_t{2});
+        {
+            PhosphorRendering::ShaderEffect transition(second.get());
+            win->update();
+            frames(2);
+            QCOMPARE(shownBlurs(), std::vector<RectI>{both[0]});
+        }
+        win->update();
+        frames(2);
+        QCOMPARE(shownBlurs(), both);
+        // A decoration draws its card at a different place in the tree, and the effect is in the decoration.
+        {
+            QQmlComponent decorationType(&qmlEngine);
+            decorationType.setData(
+                QByteArrayLiteral("import QtQuick\nItem { property Item contentItem: null; Item { } }"),
+                QUrl(QStringLiteral("qrc:/test_decoration.qml")));
+            std::unique_ptr<QQuickItem> decoration(qobject_cast<QQuickItem*>(decorationType.create()));
+            QVERIFY(decoration != nullptr);
+            decoration->setParentItem(root.get());
+            decoration->setProperty("contentItem", QVariant::fromValue(second.get()));
+            PhosphorRendering::ShaderEffect transition(decoration->childItems().constFirst());
+            win->update();
+            frames(2);
+            QCOMPARE(shownBlurs(), std::vector<RectI>{both[0]});
+            // A card without glass takes no blur from the others.
+            decoration->setProperty("contentItem", QVariant::fromValue(decoration->childItems().constFirst()));
+            win->update();
+            frames(2);
+            QCOMPARE(shownBlurs(), both);
+        }
+        second.reset();
+
+        // The effect can be beside the card.
+        {
+            PhosphorRendering::ShaderEffect transition(root.get());
+            win->update();
+            frames(2);
+            QVERIFY(blurNode() == nullptr);
+            QVERIFY(panel->property("backdropBlurred").toBool());
+            transition.setVisible(false);
+            frames(2);
+            QVERIFY(blurNode() != nullptr);
+        }
+
+        // It follows the window to a different place, layer and output.
+        handle->setMargins(QMargins(60, 40, 0, 0));
+        handle->setLayer(PhosphorLayer::Layer::Top);
+        frames(2);
+        node = blurNode();
+        QVERIFY(node != nullptr);
+        QCOMPARE(node->localGeometry, (RectI{area.x + 70, area.y + 60, 240, 160}));
+        QCOMPARE(node->parent, comp.layerRoot(2));
+        // Both nodes follow, also the one that no panel uses now.
+        QCOMPARE(node->nextSibling, two[1]);
+        QCOMPARE(scene.hot(two[1])->nextSibling, manager.sceneNodeForWindow(win.get()));
+        QVERIFY(isMixed(captured(out).pixelColor(157, 140)));
+
+        // At a different output scale, the blur covers the same part of the panel.
+        QVERIFY(comp.setOutputScale(out, 1.25));
+        manager.onOutputChanged(out);
+        frames(2);
+        {
+            const QImage image = captured(out);
+            QVERIFY(isMixed(image.pixelColor(197, 175)));
+            QVERIFY(isRed(image.pixelColor(197, 70)));
+        }
+        QVERIFY(comp.setOutputScale(out, 1.0));
+        manager.onOutputChanged(out);
+
+        // The overview draws the panel above its picture, with the blur.
+        comp.setWorkspaceOverview(true);
+        frames(2);
+        blurs = renderer.stats().liveBlurDraws;
+        comp.damageAllOutputs();
+        frames(1);
+        QVERIFY(renderer.stats().liveBlurDraws > blurs);
+        comp.setWorkspaceOverview(false);
+        frames(2);
+
+        // With no blur in the settings, the panel is solid. It becomes glass again with the blur.
+        EffectsConfig effects = comp.effectsConfig();
+        const EffectsConfig before = effects;
+        effects.blurEnabled = false;
+        comp.setEffectsConfig(effects);
+        frames(2);
+        QVERIFY(blurNode() == nullptr);
+        QVERIFY(!panel->property("backdropBlurred").toBool());
+        blurs = renderer.stats().liveBlurDraws;
+        QCOMPARE(captured(out).pixelColor(157, 140), QColor(0, 0, 255));
+        QCOMPARE(renderer.stats().liveBlurDraws, blurs);
+        effects = before;
+        effects.blurRadiusPx = 20;
+        effects.blurStrength = 0.8f;
+        comp.setEffectsConfig(effects);
+        frames(2);
+        node = blurNode();
+        QVERIFY(node != nullptr);
+        QCOMPARE(node->blur.radiusPx, std::uint16_t{20});
+        QCOMPARE(node->blur.strength, 0.8f);
+        QVERIFY(isMixed(captured(out).pixelColor(157, 140)));
+
+        // A hidden window blurs nothing, and a deleted window has no nodes.
+        win->hide();
+        frames(2);
+        QVERIFY(blurNode() == nullptr);
+        QVERIFY(isRed(captured(out).pixelColor(157, 140)));
+        const std::vector<NodeId> nodes = manager.backdropNodesForWindow(win.get());
+        QVERIFY(!nodes.empty());
+        handle.reset();
+        attach.screen = screenNamed(QStringLiteral("HEADLESS-2"));
+        handle = transport->attach(win.get(), attach);
+        handle->setDesiredSize(QSize(300, 200));
+        win->show();
+        frames(2);
+        node = blurNode();
+        QVERIFY(node != nullptr);
+        QCOMPARE(node->localGeometry, (RectI{otherArea.x + 50, otherArea.y + 60, 240, 160}));
+        QVERIFY(isMixed(captured(other).pixelColor(157, 140)));
+        QVERIFY(isRed(captured(out).pixelColor(157, 140)));
+
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+        handle.reset();
+        QVERIFY2(blurNode() == nullptr, "a detached window blurs nothing");
+        root.reset();
+        win.reset();
+        for (const NodeId id : nodes) {
+            QVERIFY(!scene.isAlive(id));
+        }
+
+        // A panel that hides its window when it becomes glass leaves no blur.
+        win.reset(transport->createWindow(create));
+        QQmlComponent shy(&qmlEngine);
+        shy.setData(QByteArrayLiteral("import QtQuick\nRectangle { property bool backdropBlurred: false\n"
+                                      "property bool shy: true\nwidth: 200; height: 100; color: \"blue\"\n"
+                                      "onBackdropBlurredChanged: if (shy) Window.window.hide() }"),
+                    QUrl(QStringLiteral("qrc:/test_shy.qml")));
+        root.reset(qobject_cast<QQuickItem*>(shy.create()));
+        QVERIFY2(root != nullptr, qPrintable(shy.errorString()));
+        root->setParentItem(win->contentItem());
+        attach.screen = create.screen;
+        handle = transport->attach(win.get(), attach);
+        handle->setDesiredSize(QSize(300, 200));
+        win->show();
+        frames(3);
+        QVERIFY(!win->isVisible());
+        QVERIFY(blurNode() == nullptr);
+
+        // The end of the host takes the blur of an open window away.
+        root->setProperty("shy", false);
+        win->show();
+        frames(3);
+        QVERIFY(blurNode() != nullptr);
+        const std::vector<NodeId> open = manager.backdropNodesForWindow(win.get());
+        manager.shutdown();
+        for (const NodeId id : open) {
+            QVERIFY(!scene.isAlive(id));
+        }
+        root.reset();
+        handle.reset();
+        win.reset();
     }
 
     void testOverlayPointerClickThroughAndModalRouting()
