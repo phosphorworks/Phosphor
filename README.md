@@ -71,7 +71,7 @@ Build requirements:
 - A C/C++20 compiler
 - Qt 6.11 or newer (`Concurrent`, `Core`, `DBus`, `Gui` with private headers, `Network`, `Qml`, `Quick`, `QuickControls2`, `ShaderTools` with private headers, `Svg`, `WaylandClient` with private headers, `Widgets`, and `Test`)
 - Vulkan headers and a Vulkan driver (with Khronos validation layers for tests)
-- `pkg-config`, `wayland-server` 1.22 or newer, `wayland-client` 1.22 or newer, `wayland-protocols` 1.37 or newer, `libdrm` 2.4.100 or newer, `libudev`, `libinput`, `libseat`, `xkbcommon` 1.5 or newer, and `libxcb` (`xcb`, `xcb-composite`, `xcb-icccm`, `xcb-sync`, `xcb-xfixes`)
+- `pkg-config`, `wayland-server` 1.22 or newer, `wayland-client` 1.22 or newer, `wayland-protocols` 1.37 or newer, `libdrm` 2.4.100 or newer, `libpipewire` 1.0 or newer, `libudev`, `libinput`, `libseat`, `xkbcommon` 1.5 or newer, and `libxcb` (`xcb`, `xcb-composite`, `xcb-icccm`, `xcb-sync`, `xcb-xfixes`)
 - `wayland-scanner`, optional `Xwayland` for X11 clients, and optional `wayland-info`
 
 1. Run the `dev` workflow to configure, build, and test:
