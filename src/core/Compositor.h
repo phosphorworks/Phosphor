@@ -741,6 +741,8 @@ struct ViewHot
     /// Set fitAfterConfigureSerial from the next initial configure when it is 0x0: the view has no geometry of
     /// its own (a remap, or a state that ended before the initial configure).
     bool fitAtInitialConfigure = false;
+    /// The view was moved to its output or workspace before it mapped, so the placement at map keeps that output.
+    bool outputChosen = false;
     /// The geometry is that of maximized or fullscreen, not one of the view's own to go back to.
     bool geometryIsState = false;
     std::uint32_t resizeEdges = 0;
@@ -2904,6 +2906,11 @@ private:
     void discardToplevelState(XdgToplevelId toplevelId);
     /// An xdg toplevel whose initial configure has not gone out. Its client states are only flags until then.
     [[nodiscard]] bool isBeforeInitialConfigure(const ViewHot& vh) const noexcept;
+    /// The client did not map the view yet, and nothing gave the view a geometry. The client chooses the size, and the
+    /// placement at map chooses the position on the output of the view.
+    [[nodiscard]] bool hasNoSizeYet(const ViewHot& vh) const noexcept;
+    /// Puts a view with no size yet inside its output when it maps.
+    void fitAtMapOnChosenOutput(ViewHot& vh);
     /// unset_maximized or unset_fullscreen before the initial configure. A state that the compositor already
     /// applied (IPC, a script) ends as setViewMaximized/setViewFullscreen end it, so its geometry goes too.
     void unsetToplevelStateBeforeConfigure(XdgToplevelId toplevelId, bool fullscreen);

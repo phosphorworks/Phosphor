@@ -3204,7 +3204,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     if (!vh->hasExplicitGeometry && !isViewFullscreen(tl->view) && !isViewMaximized(tl->view)
                         && vh->geometry.x == 0 && vh->geometry.y == 0) {
                         const bool hasSsd = vh->serverDecorations && m_decorationStyle.enabled && !vh->noBorder;
-                        if (hasSsd && m_windowBehavior.floatingPlacement == FloatingPlacementPolicy::UnderCursor) {
+                        if (hasSsd && !vh->outputChosen
+                            && m_windowBehavior.floatingPlacement == FloatingPlacementPolicy::UnderCursor) {
                             const std::int32_t ptrX = static_cast<std::int32_t>(std::lround(m_input.pointerX()));
                             const std::int32_t ptrY = static_cast<std::int32_t>(std::lround(m_input.pointerY()));
                             for (const OutputId oid : m_outputs.ids()) {
@@ -3353,6 +3354,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                             }
                         }
                     }
+                    vh->outputChosen = false;
                     prepareViewStableIdForMap(tl->view);
                     if (!m_input.activeView().isValid()) {
                         focusView(tl->view);
@@ -9594,11 +9596,15 @@ void Compositor::relocateViewGeometryToOutput(ViewId viewId, OutputId targetOutp
     }
     const OutputId prevOutput = vh->output;
     vh->output = targetOutput;
+    vh->outputChosen = !vh->mapped;
     if (!dstOh->logicalGeometry.isEmpty()) {
         const OutputHot* const srcOh = m_outputs.hot(prevOutput);
         const RectI stateGeom = moveStateToOutput(viewId, prevOutput, targetOutput);
+        const bool clientChooses = stateGeom.isEmpty() && hasNoSizeYet(*vh);
         const RectI nextGeom = stateGeom.isEmpty() ? rectOnOutput(vh->geometry, srcOh, *dstOh) : stateGeom;
-        if (vh->geometry != nextGeom) {
+        if (clientChooses) {
+            fitAtMapOnChosenOutput(*vh);
+        } else if (vh->geometry != nextGeom) {
             const bool prevSuppress = m_suppressWorkspaceReconcile;
             m_suppressWorkspaceReconcile = true;
             (void)setViewGeometry(viewId, nextGeom, /*interactive=*/false);
@@ -11166,6 +11172,8 @@ bool Compositor::moveViewToWorkspace(ViewId viewId, WorkspaceId workspaceId)
     }
     const bool alreadySingle = (vh->workspace == workspaceId && !vh->hasPinnedWorkspaces);
     const OutputId wsOutput = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput) ? wsHot->output : OutputId{};
+    // A workspace of one output is a choice of that output too, also when the view has it already.
+    vh->outputChosen = !vh->mapped && (vh->outputChosen || wsOutput.isValid());
     if (alreadySingle && (!wsOutput.isValid() || vh->output == wsOutput)) {
         return true;
     }
@@ -11341,6 +11349,7 @@ bool Compositor::setViewWorkspaces(ViewId viewId, std::span<const WorkspaceId> w
     vh->workspace = deduped.front();
     vc->pinnedWorkspaces.assign(deduped.begin() + 1, deduped.end());
     vh->hasPinnedWorkspaces = !vc->pinnedWorkspaces.empty();
+    vh->outputChosen = !vh->mapped && (vh->outputChosen || groupOutput.isValid());
     if (crossOutput) {
         relocateViewGeometryToOutput(viewId, groupOutput);
     }
@@ -12035,6 +12044,23 @@ bool Compositor::isBeforeInitialConfigure(const ViewHot& vh) const noexcept
     return xdg && !xdg->initialConfigureSent;
 }
 
+bool Compositor::hasNoSizeYet(const ViewHot& vh) const noexcept
+{
+    return vh.toplevel.isValid() && !vh.mapped && vh.geometry.isEmpty();
+}
+
+void Compositor::fitAtMapOnChosenOutput(ViewHot& vh)
+{
+    const XdgToplevelHot* const tl = m_xdgToplevels.hot(vh.toplevel);
+    const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
+    if (xdg && xdg->initialConfigureSent) {
+        // The client has its 0x0 already, and it can be drawing its first buffer for it.
+        vh.fitAfterConfigureSerial = xdg->lastSentSerial;
+    } else {
+        vh.fitAtInitialConfigure = true;
+    }
+}
+
 void Compositor::placeUnmappedView(ViewHot& vh, const RectI& target, bool isStateGeometry)
 {
     vh.geometryIsState = isStateGeometry;
@@ -12680,12 +12706,14 @@ bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
     }
     const OutputId prevOutput = vh->output;
     vh->output = outputId;
+    vh->outputChosen = !vh->mapped;
     bool wsChanged = false;
     if (prevOutput != outputId) {
         wsChanged = reconcileViewWorkspacesForOutput(viewId, outputId);
     }
     const RectI area = oh->workArea();
     RectI target = moveStateToOutput(viewId, prevOutput, outputId);
+    const bool clientChooses = target.isEmpty() && hasNoSizeYet(*vh);
     if (target.isEmpty()) {
         const ExclusiveInsets insets = viewDecorationInsets(viewId);
         const std::int32_t availW = std::max<std::int32_t>(1, area.width - insets.left - insets.right);
@@ -12698,7 +12726,10 @@ bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
         const std::int32_t ny = area.y + insets.top + std::max<std::int32_t>(0, (availH - h) / 2);
         target = RectI{nx, ny, w, h};
     }
-    const bool ok = setViewGeometry(viewId, target, /*interactive=*/false);
+    if (clientChooses) {
+        fitAtMapOnChosenOutput(*vh);
+    }
+    const bool ok = clientChooses || setViewGeometry(viewId, target, /*interactive=*/false);
     if (ok && prevOutput != outputId) {
         syncViewVisibility(viewId);
         if (const ViewHot* const curVh = m_views.hot(viewId); curVh && curVh->output == outputId) {

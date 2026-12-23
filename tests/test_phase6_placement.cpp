@@ -2782,6 +2782,156 @@ private Q_SLOTS:
         QVERIFY(f.frameInsideOwnOutput());
     }
 
+    void testMoveToOutputBeforeMapKeepsClientSize_data()
+    {
+        QTest::addColumn<bool>("byWorkspace");
+        QTest::addColumn<bool>("afterConfigure");
+        QTest::addColumn<bool>("ssd");
+        QTest::addColumn<bool>("underCursor");
+        for (const bool byWorkspace : {false, true}) {
+            for (const bool afterConfigure : {false, true}) {
+                for (const bool ssd : {false, true}) {
+                    QTest::addRow("%s, %s, %s", byWorkspace ? "workspace" : "output",
+                                  afterConfigure ? "after the configure" : "before the configure",
+                                  ssd ? "server decorations" : "no decorations")
+                        << byWorkspace << afterConfigure << ssd << false;
+                }
+            }
+            QTest::addRow("%s, placement under the pointer", byWorkspace ? "workspace" : "output")
+                << byWorkspace << false << true << true;
+        }
+    }
+
+    /// A window that goes to another output before it has a size keeps the choice of its size. It opens inside the
+    /// work area of that output.
+    void testMoveToOutputBeforeMapKeepsClientSize()
+    {
+        QFETCH(const bool, byWorkspace);
+        QFETCH(const bool, afterConfigure);
+        QFETCH(const bool, ssd);
+        QFETCH(const bool, underCursor);
+        StateFixture f;
+        QVERIFY(f.init());
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        if (underCursor) {
+            // The pointer is on the first output.
+            WindowBehaviorConfig behavior = f.comp.windowBehaviorConfig();
+            behavior.floatingPlacement = FloatingPlacementPolicy::UnderCursor;
+            f.comp.setWindowBehaviorConfig(behavior);
+            f.comp.injectPointerMotionAbsolute(1, 300.0, 300.0);
+        }
+        f.client.pump(f.comp);
+        const auto move = [&f, byWorkspace] {
+            const ViewId vid = f.onlyViewId();
+            return byWorkspace ? f.comp.moveViewToWorkspace(vid, f.comp.activeWorkspaceForOutput(f.secondOutputId))
+                               : f.comp.moveViewToOutput(vid, f.secondOutputId);
+        };
+        TestToplevel win;
+        bool moved = false;
+        QVERIFY(f.openUnmapped(
+            win,
+            [&](xdg_toplevel*) {
+                f.client.pump(f.comp);
+                moved = afterConfigure || move();
+            },
+            ssd));
+        if (afterConfigure) {
+            // The client draws for the configure that it has, so it gets no other one.
+            const int configures = win.configureCount;
+            moved = move();
+            f.client.pump(f.comp);
+            QCOMPARE(win.configureCount, configures);
+        }
+        QVERIFY(moved);
+        QVERIFY(f.onlyView()->geometry.isEmpty());
+        QVERIFY(f.answerZeroWithOwnSize(win));
+        QVERIFY(f.onOutputAt(1280));
+        QVERIFY(f.onOwnOutputWorkspace());
+    }
+
+    /// The same with a state that the client asks for first: leaving it lets the client choose its size.
+    void testMoveToOutputBeforeInitialStateKeepsClientSize()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        bool moved = false;
+        QVERIFY(f.openWithState(win, [&f, &moved](xdg_toplevel* tl) {
+            xdg_toplevel_set_maximized(tl);
+            f.client.pump(f.comp);
+            moved = f.comp.moveViewToOutput(f.onlyViewId(), f.secondOutputId);
+        }));
+        QVERIFY(moved);
+        QVERIFY(win.lastConfigureMaximized);
+        QVERIFY(f.onOutputAt(1280));
+        xdg_toplevel_unset_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(f.answerZeroWithOwnSize(win));
+        QVERIFY(f.onOutputAt(1280));
+    }
+
+    /// The user chooses the output, and the window ends its state before the first buffer. The pointer is on the other
+    /// output, and the placement under the pointer does not take the window there.
+    void testMoveInAStateBeforeMapKeepsTheOutput()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        WindowBehaviorConfig behavior = f.comp.windowBehaviorConfig();
+        behavior.floatingPlacement = FloatingPlacementPolicy::UnderCursor;
+        f.comp.setWindowBehaviorConfig(behavior);
+        f.comp.injectPointerMotionAbsolute(1, 300.0, 300.0);
+        TestToplevel win;
+        QVERIFY(f.openUnmapped(win, [](xdg_toplevel* tl) {
+            xdg_toplevel_set_maximized(tl);
+        }));
+        QVERIFY(win.lastConfigureMaximized);
+        QVERIFY(f.comp.moveViewToOutput(f.onlyViewId(), f.secondOutputId));
+        xdg_toplevel_unset_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(f.answerZeroWithOwnSize(win));
+        QVERIFY(f.onOutputAt(1280));
+    }
+
+    /// The user chooses a workspace of the output that the window has before it maps.
+    void testMoveToWorkspaceBeforeMapKeepsTheWorkspace()
+    {
+        enum class Choice {
+            Other,
+            OtherByList,
+            Same
+        };
+        for (const Choice choice : {Choice::Other, Choice::OtherByList, Choice::Same}) {
+            StateFixture f;
+            QVERIFY(f.init());
+            f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+            WindowBehaviorConfig behavior = f.comp.windowBehaviorConfig();
+            behavior.floatingPlacement = FloatingPlacementPolicy::UnderCursor;
+            f.comp.setWindowBehaviorConfig(behavior);
+            f.comp.injectPointerMotionAbsolute(1, 300.0, 300.0);
+            TestToplevel active;
+            QVERIFY(f.openNormal(active));
+            const ViewId activeView = f.onlyViewId();
+            QVERIFY(f.comp.moveViewToOutput(activeView, f.secondOutputId));
+            f.comp.focusView(activeView);
+            TestToplevel win;
+            QVERIFY(win.createUnmapped(f.client, f.comp, "app.new", "New", [](xdg_toplevel*) { }));
+            const ViewId vid = f.comp.stackingOrder().back();
+            QVERIFY(vid != activeView);
+            f.comp.setViewServerDecorations(vid, true);
+            f.client.pump(f.comp);
+            QCOMPARE(f.comp.views().hot(vid)->output, f.secondOutputId);
+            const WorkspaceId other = choice == Choice::Same ? f.comp.views().hot(vid)->workspace
+                                                             : f.comp.createWorkspace("other", f.secondOutputId);
+            QVERIFY(choice == Choice::OtherByList
+                        ? f.comp.setViewWorkspaces(vid, std::span<const WorkspaceId>(&other, 1))
+                        : f.comp.moveViewToWorkspace(vid, other));
+            QVERIFY(win.commitSize(f.client, f.comp, 400, 300, win.lastConfigureSerial));
+            QVERIFY(f.comp.views().hot(vid)->mapped);
+            QCOMPARE(f.comp.views().hot(vid)->output, f.secondOutputId);
+            QCOMPARE(f.comp.views().hot(vid)->workspace, other);
+        }
+    }
+
     void testStateToggleBeforeClientAnswers()
     {
         StateFixture f;
