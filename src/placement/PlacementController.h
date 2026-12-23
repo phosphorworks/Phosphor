@@ -301,8 +301,9 @@ public:
         RectI placeFrame; ///< Frame of its place, without a maximized or fullscreen state
         bool inState = false;
     };
-    /// The layout that a cancelled resize goes back to. @p finalFrames are the last frames of the resize.
-    void restoreLayoutBeforeResize(const QVector<PreResizeView>& views, const QHash<QString, QRect>& finalFrames);
+    /// The layout of @p output that a cancelled resize goes back to. @p finalFrames are the last frames of the resize.
+    void restoreLayoutBeforeResize(const QVector<PreResizeView>& views, const QHash<QString, QRect>& finalFrames,
+                                   OutputId output);
     /// A tile that the engine gave during a resize of a tile on its output.
     struct SkippedTile
     {
@@ -312,7 +313,9 @@ public:
     /// Put the tiles that the resize held back into the layout that ends it. They are newer than the other targets.
     void takeSkippedTiles(std::vector<LayoutTransactionTarget>& targets);
     /// Apply a list of (windowId, QRect) updates in one atomic compositor LayoutTransaction.
-    std::uint64_t applyAtomicLayout(const QVector<PhosphorEngine::WindowFrameProposal>& frames, bool resizing);
+    /// @p output is the output of the layout, or an invalid id when each frame tells its own.
+    std::uint64_t applyAtomicLayout(const QVector<PhosphorEngine::WindowFrameProposal>& frames, bool resizing,
+                                    OutputId output = {});
 
     // ── IPlacementDragObserver ───────────────────────────────────────────
     void onDragStarted(PhosphorCompositor::WindowId window, const QString& stableId,
@@ -570,6 +573,7 @@ private:
 
     std::optional<PhosphorEngine::ResizeSessionHandle> m_activeResizeSession;
     ViewId m_activeResizeView;
+    OutputId m_activeResizeOutput; ///< The output of the layout that the resize changes
     /// The engine gave the window of the gesture a tile, and the plan left it out.
     bool m_gestureMissedTile = false;
     /// The window of such a gesture that unmapped. The next tab of its group takes the tile.

@@ -1837,6 +1837,210 @@ private Q_SLOTS:
         clientB.pump(comp);
     }
 
+    /// Each output waits for its own windows only, and a new layout replaces the targets of its own output.
+    void testLayoutsOfTwoOutputsWaitOnTheirOwn()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0},
+                                      OutputSpec{.name = "OUT-2",
+                                                 .width = 1200,
+                                                 .height = 800,
+                                                 .x = 1200,
+                                                 .scale = 1.0,
+                                                 .hasExplicitPosition = true}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        const std::uint64_t startNs = 10'000'000'000ULL;
+        comp.setClockOverrideNs(startNs);
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        std::array<TestToplevel, 3> windows;
+        std::array<ViewId, 3> views;
+        const std::array<RectI, 3> before{RectI{0, 0, 600, 800}, RectI{600, 0, 600, 800}, RectI{1200, 0, 600, 800}};
+        for (std::size_t i = 0; i < windows.size(); ++i) {
+            QVERIFY(windows[i].create(client, comp, "app.outputs", "Window", 600, 800));
+            views[i] = comp.stackingOrder().back();
+        }
+        for (std::size_t i = 0; i < windows.size(); ++i) {
+            QVERIFY(comp.setViewGeometry(views[i], before[i]));
+        }
+        client.pump(comp);
+        const auto geometry = [&](std::size_t i) {
+            return comp.views().hot(views[i])->geometry;
+        };
+        const auto lay = [&](std::initializer_list<std::pair<std::size_t, RectI>> places) {
+            std::vector<LayoutTransactionTarget> targets;
+            for (const auto& [i, rect] : places) {
+                targets.push_back(LayoutTransactionTarget{views[i], rect});
+            }
+            const std::uint64_t id = comp.beginLayoutTransaction(targets);
+            client.pump(comp);
+            return id;
+        };
+        const LayoutTransactionManager& layouts = comp.layoutTransactions();
+
+        // The layout of the second output leaves the first one waiting, and is done before it.
+        const RectI wideA{0, 0, 800, 800};
+        const RectI narrowB{800, 0, 400, 800};
+        const RectI wideC{1200, 0, 900, 800};
+        const std::uint64_t first = lay({{0, wideA}, {1, narrowB}});
+        QVERIFY(windows[0].commitSize(client, comp, 800, 800, windows[0].lastConfigureSerial));
+        comp.setClockOverrideNs(startNs + 150'000'000ULL);
+        const std::uint64_t second = lay({{2, wideC}});
+        QVERIFY(first != 0 && second != 0 && first != second);
+        QVERIFY(layouts.isActive(first));
+        QVERIFY(layouts.isActive(second));
+        QCOMPARE(comp.views().hot(views[0])->pendingGeometry, wideA);
+        QVERIFY(windows[2].commitSize(client, comp, 900, 800, windows[2].lastConfigureSerial));
+        QVERIFY(!layouts.isActive(second));
+        QVERIFY(layouts.isActive(first));
+        QCOMPARE(geometry(2), wideC);
+        QCOMPARE(geometry(0), before[0]);
+        QVERIFY(windows[1].commitSize(client, comp, 400, 800, windows[1].lastConfigureSerial));
+        QVERIFY(!layouts.hasActiveTransaction());
+        QCOMPARE(geometry(0), wideA);
+        QCOMPARE(geometry(1), narrowB);
+        QCOMPARE(layouts.timedOutCount(), std::uint64_t{0});
+
+        // Each layout has its own deadline.
+        const std::uint64_t late = lay({{0, before[0]}, {1, before[1]}});
+        comp.setClockOverrideNs(startNs + 300'000'000ULL);
+        const std::uint64_t later = lay({{2, before[2]}});
+        comp.setClockOverrideNs(startNs + 360'000'000ULL);
+        comp.applyCommits();
+        QVERIFY(!layouts.isActive(late));
+        QVERIFY(layouts.isActive(later));
+        QCOMPARE(layouts.timedOutCount(), std::uint64_t{1});
+        QCOMPARE(geometry(0), before[0]);
+        QCOMPARE(geometry(2), wideC);
+
+        // A layout that takes a window to the other output replaces the targets there. The first output goes on.
+        const std::uint64_t old = lay({{0, wideA}, {1, narrowB}});
+        const RectI besideC{2100, 0, 300, 800};
+        const std::uint64_t moves = lay({{1, besideC}, {2, RectI{1200, 0, 900, 700}}});
+        QVERIFY(!layouts.isActive(later));
+        QVERIFY(layouts.isActive(old));
+        QVERIFY(layouts.isActive(moves));
+        QCOMPARE(layouts.entryFor(views[1])->targetGeometry, besideC);
+        QVERIFY(windows[0].commitSize(client, comp, 800, 800, windows[0].lastConfigureSerial));
+        QVERIFY(!layouts.isActive(old));
+        QCOMPARE(geometry(0), wideA);
+
+        // A new layout of the output replaces the one that waits there.
+        const std::uint64_t replaces = lay({{2, before[2]}});
+        QVERIFY(!layouts.isActive(moves));
+        QVERIFY(!layouts.entryFor(views[1]));
+        QVERIFY(layouts.isActive(replaces));
+
+        // A scrolled strip keeps columns outside its output: below all outputs, or for the most part on the next one.
+        const OutputId out1 = comp.outputByName("OUT-1");
+        const OutputId out2 = comp.outputByName("OUT-2");
+        const auto strip = [&](std::size_t i, RectI rect, OutputId output) {
+            const LayoutTransactionTarget target{.view = views[i], .targetGeometry = rect, .output = output};
+            const std::uint64_t id = comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+            client.pump(comp);
+            return id;
+        };
+        const std::uint64_t parked = strip(0, RectI{0, 5000, 500, 700}, out1);
+        const std::uint64_t otherParked = strip(2, RectI{1200, 5000, 500, 700}, out2);
+        QVERIFY(layouts.isActive(parked));
+        QVERIFY(layouts.isActive(otherParked));
+        const std::uint64_t straddles = strip(0, RectI{960, 0, 600, 700}, out1);
+        QVERIFY(!layouts.isActive(parked));
+        QVERIFY(layouts.isActive(otherParked));
+        QVERIFY(layouts.hasTransactionOn(out1));
+        const std::uint64_t beside = strip(2, RectI{1200, 0, 700, 600}, out2);
+        QVERIFY(!layouts.isActive(otherParked));
+        QVERIFY(layouts.isActive(straddles));
+        // A new layout of the first output replaces the column that is on the second one for the most part.
+        const std::uint64_t next = strip(1, RectI{0, 0, 420, 800}, out1);
+        QVERIFY(!layouts.isActive(straddles));
+        QVERIFY(layouts.isActive(beside));
+        // Without an output from the caller, a target outside all of them belongs to the output of its view.
+        const std::uint64_t unnamed = strip(2, RectI{1200, 5000, 640, 640}, OutputId{});
+        QVERIFY(!layouts.isActive(beside));
+        QVERIFY(layouts.isActive(next));
+        QCOMPARE(layouts.entryFor(views[2])->output, out2);
+        QVERIFY(layouts.isActive(unnamed));
+    }
+
+    /// A strip keeps columns outside its output, and a free window can reach over the edge of its own. Their layouts
+    /// leave the ones of the other output waiting.
+    void testLayoutOfAStripWaitsBesideTheOtherOutput()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-striplayouts")));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll, ""));
+        QVERIFY(f.settle());
+        std::array<ViewId, 3> columns;
+        for (std::size_t i = 0; i < columns.size(); ++i) {
+            QVERIFY(f.open(i, "app.striplayouts", 300, 200));
+            columns[i] = f.comp.stackingOrder().back();
+        }
+        const OutputId out1 = f.comp.outputByName("OUT-1");
+        const OutputId out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(f.open(3, "app.striplayouts.free", 300, 200));
+        const ViewId free = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.setViewFloating(free, true));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.moveViewToOutput(free, out2));
+        QVERIFY(f.settle());
+        // The second column begins near the right edge, so most of it is on the next output.
+        f.comp.focusView(columns.front());
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(free)->output, out2);
+
+        const LayoutTransactionManager& layouts = f.comp.layoutTransactions();
+        auto* const strip = f.placement->runtime()->scrollingService();
+        const LayoutTransactionTarget other{.view = free, .targetGeometry = RectI{1500, 100, 400, 300}};
+        const std::uint64_t otherId =
+            f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&other, 1), 60'000'000'000ULL);
+        QVERIFY(layouts.isActive(otherId));
+        const auto resizeColumn = [&](double width) {
+            strip->setColumnWidthProportion(QStringLiteral("OUT-1"), width);
+            QCoreApplication::processEvents();
+            return layouts.activeTransactionId();
+        };
+        const std::uint64_t stripId = resizeColumn(0.9);
+        QVERIFY(stripId != otherId);
+        QVERIFY(layouts.isActive(otherId));
+        bool beside = false;
+        for (const ViewId column : columns) {
+            if (const LayoutTransactionEntry* const entry = layouts.entryFor(column)) {
+                QCOMPARE(entry->output, out1);
+                beside = beside || f.comp.outputForFrame(entry->targetGeometry) == out2;
+            }
+        }
+        QVERIFY(beside);
+        const std::uint64_t nextId = resizeColumn(0.8);
+        QVERIFY(!layouts.isActive(stripId));
+        QVERIFY(layouts.isActive(nextId));
+        QVERIFY(layouts.isActive(otherId));
+        QVERIFY(f.settle());
+
+        // The user makes the free window larger, until most of it is on the output of the strip.
+        const RectI place = f.comp.views().hot(free)->geometry;
+        f.comp.focusView(columns.back());
+        QVERIFY(f.settle());
+        const std::uint64_t waiting = resizeColumn(0.7);
+        QVERIFY(layouts.isActive(waiting));
+        const double y = place.y + place.height / 2.0;
+        f.comp.injectPointerMotionAbsolute(100, place.x + 1.0, y);
+        f.comp.injectPointerButton(101, BTN_LEFT, true);
+        QVERIFY(f.comp.beginInteractiveResize(free, XDG_TOPLEVEL_RESIZE_EDGE_LEFT, BTN_LEFT));
+        QVERIFY(!f.comp.interactiveGrab().handledByPlacement);
+        f.comp.injectPointerMotionAbsolute(110, 301.0, y);
+        QVERIFY(layouts.isActive(waiting));
+        f.comp.injectPointerButton(120, BTN_LEFT, false);
+        const RectI wide = f.comp.views().hot(free)->geometry;
+        QCOMPARE(wide.width, place.width + place.x - 300);
+        QCOMPARE(f.comp.outputForFrame(wide), out1);
+        QVERIFY(layouts.isActive(waiting));
+        QVERIFY(!layouts.entryFor(free));
+        QVERIFY(f.settle());
+    }
+
     void testLayoutTransactionAtomicAndTimeoutCrop()
     {
         ScopedTestEnv runtimeDir;

@@ -1729,8 +1729,8 @@ void TestPhase10Xwayland::netWmSyncRequestAndSizeHintsInLayoutTransaction()
     const std::uint64_t txId = comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
     QVERIFY(txId != 0);
     QVERIFY(comp.layoutTransactions().hasActiveTransaction());
-    QCOMPARE(comp.layoutTransactions().activeEntries().size(), std::size_t{1});
-    QCOMPARE(comp.layoutTransactions().activeEntries()[0].targetGeometry, (RectI{10, 20, 300, 220}));
+    QVERIFY(comp.layoutTransactions().entryFor(vid));
+    QCOMPARE(comp.layoutTransactions().entryFor(vid)->targetGeometry, (RectI{10, 20, 300, 220}));
 
     // X11 client receives _NET_WM_SYNC_REQUEST and advances its XSyncCounter.
     bool gotSyncReq = false;
@@ -2009,12 +2009,7 @@ void TestPhase10Xwayland::layoutRetargetAndCancelOfSyncWindows()
         }
     };
     const auto entryOf = [&](ViewId view) -> const LayoutTransactionEntry* {
-        for (const LayoutTransactionEntry& e : comp.layoutTransactions().activeEntries()) {
-            if (e.view == view) {
-                return &e;
-            }
-        }
-        return nullptr;
+        return comp.layoutTransactions().entryFor(view);
     };
     // The client acks, then draws: the layout holds the commit that follows the ack.
     const auto ack = [&](SyncWindow& w, std::uint16_t width, std::uint16_t height) {

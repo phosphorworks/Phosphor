@@ -1196,9 +1196,8 @@ void PlacementController::connectRuntimeSignals()
                              }
                              OutputId activeResizeOutput;
                              if (m_activeResizeSession.has_value() && m_activeResizeView.isValid()) {
-                                 if (const ViewHot* const rvh = m_compositor->views().hot(m_activeResizeView)) {
-                                     activeResizeOutput = rvh->output;
-                                 }
+                                 // The resized tile can have most of its area on another output now.
+                                 activeResizeOutput = m_activeResizeOutput;
                              }
                              std::vector<LayoutTransactionTarget> targets;
                              targets.reserve(static_cast<std::size_t>(plan.tiles.size()));
@@ -1413,7 +1412,7 @@ void PlacementController::connectRuntimeSignals()
         QObject::connect(
             wt, &PhosphorEngineRuntime::WindowTracker::applyGeometryRequested, this,
             [this](const QString& windowId, int x, int y, int width, int height, const QString& zoneId,
-                   const QString& /*screenId*/, bool sizeOnly, int /*purpose*/) {
+                   const QString& screenId, bool sizeOnly, int /*purpose*/) {
                 if (!m_compositor || width <= 0 || height <= 0) {
                     return;
                 }
@@ -1436,7 +1435,8 @@ void PlacementController::connectRuntimeSignals()
                     && (height == live.height || height == std::min(live.height, area.height));
                 const LayoutTransactionTarget target{vid, m_compositor->frameToContentGeometry(vid, frame),
                                                      /*resizing=*/false,
-                                                     !zoneId.isEmpty() || !isLiveSize ? frame : RectI{}};
+                                                     !zoneId.isEmpty() || !isLiveSize ? frame : RectI{},
+                                                     outputIdForScreenId(screenId)};
                 recordEngineMoveTargets({target});
                 (void)m_compositor->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
             });
@@ -2746,6 +2746,7 @@ void PlacementController::applyWindowGeometries(const PhosphorProtocol::WindowGe
             .targetGeometry = m_compositor->frameToContentGeometry(vid, frame),
             .resizing = false,
             .placeFrame = frame,
+            .output = outputIdForScreenId(entry.screenId),
         });
     }
     if (!targets.empty()) {
@@ -2993,6 +2994,7 @@ LayoutTransactionTarget PlacementController::layoutTarget(ViewId id, RectI frame
         .targetGeometry = m_compositor->frameToContentGeometry(id, frame),
         .resizing = resizing,
         .placeFrame = placeFrame,
+        .output = outputIdForScreenId(screenId),
     };
 }
 
@@ -3027,7 +3029,7 @@ void PlacementController::takeSkippedTiles(std::vector<LayoutTransactionTarget>&
 }
 
 std::uint64_t PlacementController::applyAtomicLayout(const QVector<PhosphorEngine::WindowFrameProposal>& frames,
-                                                     bool resizing)
+                                                     bool resizing, OutputId output)
 {
     if (!m_compositor || (frames.isEmpty() && (resizing || m_skippedTiles.isEmpty()))) {
         return 0;
@@ -3043,7 +3045,11 @@ std::uint64_t PlacementController::applyAtomicLayout(const QVector<PhosphorEngin
             continue;
         }
         const RectI frame{entry.geometry.x(), entry.geometry.y(), entry.geometry.width(), entry.geometry.height()};
-        targets.push_back(layoutTarget(vid, frame, screenIdAtRect(frame), resizing));
+        LayoutTransactionTarget target = layoutTarget(vid, frame, screenIdAtRect(frame), resizing);
+        if (output.isValid()) {
+            target.output = output;
+        }
+        targets.push_back(target);
     }
     if (!resizing) {
         takeSkippedTiles(targets);
@@ -3211,9 +3217,9 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
                                                 QVariantList{outcomeWindowId, outcome.zoneId, screenId});
                     }
                     const RectI frame{outcome.x, outcome.y, outcome.width, outcome.height};
-                    const LayoutTransactionTarget target{targetVid,
-                                                         m_compositor->frameToContentGeometry(targetVid, frame),
-                                                         /*resizing=*/false, /*placeFrame=*/frame};
+                    const LayoutTransactionTarget target{
+                        targetVid, m_compositor->frameToContentGeometry(targetVid, frame),
+                        /*resizing=*/false, /*placeFrame=*/frame, outputIdForScreenId(outcome.targetScreenId)};
                     recordEngineMoveTargets({target});
                     (void)m_compositor->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
                 }
@@ -3965,6 +3971,7 @@ bool PlacementController::handleViewMoveResizeStarted(ViewId id, bool isResize, 
     m_lastResizeTxFrame = 0;
     const ViewHot* const resizedVh = m_compositor->views().hot(id);
     const OutputId resizedOutput = resizedVh ? resizedVh->output : OutputId{};
+    m_activeResizeOutput = resizedOutput;
     for (const ViewId vid : m_compositor->views().ids()) {
         const ViewHot* const vh = m_compositor->views().hot(vid);
         if (vh && m_compositor->isViewVisibleOnActiveWorkspace(vid) && vh->output == resizedOutput
@@ -4033,14 +4040,14 @@ bool PlacementController::canDispatchInteractiveResizeTx(bool allowSupersedeOthe
     if (!m_compositor) {
         return false;
     }
-    if (m_compositor->layoutTransactions().hasActiveTransaction()) {
-        if (!allowSupersedeOtherTx) {
-            return false;
-        }
-        if (m_inFlightResizeTxId != 0
-            && m_compositor->layoutTransactions().activeTransactionId() == m_inFlightResizeTxId) {
-            return false;
-        }
+    if (m_compositor->layoutTransactions().isActive(m_inFlightResizeTxId)) {
+        return false;
+    }
+    // A layout of another output does not hold the resize.
+    const LayoutTransactionManager& layouts = m_compositor->layoutTransactions();
+    if (!allowSupersedeOtherTx
+        && (layouts.entryFor(m_activeResizeView) || layouts.hasTransactionOn(m_activeResizeOutput))) {
+        return false;
     }
     const std::uint64_t curFrame = m_compositor->presentedFrameSequence();
     if (curFrame > 0 && m_lastResizeTxFrame == curFrame) {
@@ -4056,13 +4063,12 @@ void PlacementController::dispatchInteractiveResizeFrames(const QVector<Phosphor
     }
     m_pendingInteractiveResizeFrames.clear();
     m_inFlightResizeTxId = 0;
-    const std::uint64_t txId = applyAtomicLayout(frames, /*resizing=*/true);
+    const std::uint64_t txId = applyAtomicLayout(frames, /*resizing=*/true, m_activeResizeOutput);
     if (txId != 0) {
         ++m_interactiveResizeTxCount;
         if (m_compositor && m_activeResizeSession.has_value()) {
             m_lastResizeTxFrame = m_compositor->presentedFrameSequence();
-            if (m_compositor->layoutTransactions().hasActiveTransaction()
-                && m_compositor->layoutTransactions().activeTransactionId() == txId) {
+            if (m_compositor->layoutTransactions().isActive(txId)) {
                 m_inFlightResizeTxId = txId;
             }
         }
@@ -4095,7 +4101,7 @@ void PlacementController::handleFrameFinished(std::uint64_t /*frameSequence*/)
 }
 
 void PlacementController::restoreLayoutBeforeResize(const QVector<PreResizeView>& views,
-                                                    const QHash<QString, QRect>& finalFrames)
+                                                    const QHash<QString, QRect>& finalFrames, OutputId output)
 {
     if (!m_compositor) {
         return;
@@ -4125,6 +4131,7 @@ void PlacementController::restoreLayoutBeforeResize(const QVector<PreResizeView>
         }
         LayoutTransactionTarget target = layoutTarget(pre.view, frame, screenIdAtRect(frame), /*resizing=*/false);
         target.placeFrame = pre.placeFrame;
+        target.output = output;
         targets.push_back(target);
     }
     takeSkippedTiles(targets);
@@ -4183,27 +4190,23 @@ void PlacementController::handleViewMoveResizeFinished(ViewId id, bool isResize,
     if (m_runtime && m_runtime->windowTracker()) {
         if (cancelled) {
             m_runtime->windowTracker()->cancelInteractiveResize(session);
-            restoreLayoutBeforeResize(preViews, finalFrames);
+            restoreLayoutBeforeResize(preViews, finalFrames, m_activeResizeOutput);
         } else {
-            const std::uint64_t prevActiveTx =
-                m_compositor ? m_compositor->layoutTransactions().activeTransactionId() : 0;
-            const std::uint64_t prevCompletedTx =
-                m_compositor ? m_compositor->layoutTransactions().completedCount() : 0;
+            const std::uint64_t prevStarted = m_compositor ? m_compositor->layoutTransactions().startedCount() : 0;
             (void)m_runtime->windowTracker()->commitInteractiveResize(session, finalFrames);
             if (!m_skippedTiles.isEmpty()) {
                 // The held tiles have the sizes from before the resize, so the engine gives all of them again.
                 layOutAgain(id);
             }
-            const bool commitStartedTx = m_compositor
-                && (m_compositor->layoutTransactions().activeTransactionId() != prevActiveTx
-                    || m_compositor->layoutTransactions().completedCount() != prevCompletedTx);
+            const bool commitStartedTx =
+                m_compositor && m_compositor->layoutTransactions().startedCount() != prevStarted;
             if (!commitStartedTx && (!finalFrames.isEmpty() || !m_skippedTiles.isEmpty())) {
                 QVector<PhosphorEngine::WindowFrameProposal> settled;
                 settled.reserve(finalFrames.size());
                 for (auto it = finalFrames.cbegin(); it != finalFrames.cend(); ++it) {
                     settled.push_back(PhosphorEngine::WindowFrameProposal{it.key(), it.value()});
                 }
-                (void)applyAtomicLayout(settled, /*resizing=*/false);
+                (void)applyAtomicLayout(settled, /*resizing=*/false, m_activeResizeOutput);
             }
         }
     }

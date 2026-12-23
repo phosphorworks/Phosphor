@@ -5732,7 +5732,7 @@ void Compositor::finishFrame(std::uint32_t timestampMs)
         m_placementObserver.onFrameFinished(m_placementObserver.userData, m_presentedFrameSequence);
     }
     if (m_interactiveGrab.kind == InteractiveGrabKind::Resize && !m_interactiveGrab.handledByPlacement
-        && m_interactiveGrab.hasPendingResizeGeometry && !m_layoutTransactions.hasActiveTransaction()) {
+        && m_interactiveGrab.hasPendingResizeGeometry && !layoutWaitsFor(m_interactiveGrab.view)) {
         dispatchInteractiveResizeGeometry(m_interactiveGrab.pendingResizeGeometry);
     }
     m_display.flushClients();
@@ -6892,14 +6892,10 @@ void Compositor::sendToplevelActivation(XdgToplevelId toplevelId, bool activated
     if (!xdg || !xdg->configured || !vh || !vh->mapped) {
         return;
     }
-    if (m_layoutTransactions.hasActiveTransaction()) {
-        for (const LayoutTransactionEntry& entry : m_layoutTransactions.activeEntries()) {
-            if (entry.view == tl->view && !entry.targetGeometry.isEmpty()) {
-                (void)m_xdgShell.sendToplevelConfigure(toplevelId, entry.targetGeometry.width,
-                                                       entry.targetGeometry.height);
-                return;
-            }
-        }
+    if (const LayoutTransactionEntry* const entry = m_layoutTransactions.entryFor(tl->view);
+        entry && !entry->targetGeometry.isEmpty()) {
+        (void)m_xdgShell.sendToplevelConfigure(toplevelId, entry->targetGeometry.width, entry->targetGeometry.height);
+        return;
     }
     // Only the activated state changes. vh->geometry follows the committed size, which is the old
     // size while a resize (for example to fullscreen) is pending, so it must not go into this configure.
@@ -14727,30 +14723,34 @@ void Compositor::notifyViewMetadataChanged(ViewId viewId)
     }
 }
 
+bool Compositor::layoutWaitsFor(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    return m_layoutTransactions.entryFor(viewId) || (vh && m_layoutTransactions.hasTransactionOn(vh->output));
+}
+
 bool Compositor::tryCompleteLayoutTransaction(std::uint64_t nowNs)
 {
-    const std::uint64_t activeId = m_layoutTransactions.activeTransactionId();
-    const std::uint64_t prevTimedOut = m_layoutTransactions.timedOutCount();
-    if (!m_layoutTransactions.tryComplete(*this, nowNs)) {
-        return false;
-    }
-    const bool timedOut = (m_layoutTransactions.timedOutCount() > prevTimedOut);
+    bool completedAny = false;
+    while (const auto completion = m_layoutTransactions.tryComplete(*this, nowNs)) {
+        completedAny = true;
+        if (m_interactiveGrab.kind == InteractiveGrabKind::Resize && !m_interactiveGrab.handledByPlacement
+            && m_interactiveGrab.inFlightResizeTxId == completion->id) {
+            m_interactiveGrab.inFlightResizeTxId = 0;
+        }
 
-    if (m_interactiveGrab.kind == InteractiveGrabKind::Resize && !m_interactiveGrab.handledByPlacement
-        && m_interactiveGrab.inFlightResizeTxId == activeId) {
-        m_interactiveGrab.inFlightResizeTxId = 0;
-    }
+        if (m_placementObserver.onLayoutTransactionCompleted) {
+            m_placementObserver.onLayoutTransactionCompleted(m_placementObserver.userData, completion->id,
+                                                             completion->timedOut);
+        }
 
-    if (m_placementObserver.onLayoutTransactionCompleted) {
-        m_placementObserver.onLayoutTransactionCompleted(m_placementObserver.userData, activeId, timedOut);
+        if (m_interactiveGrab.kind == InteractiveGrabKind::Resize && !m_interactiveGrab.handledByPlacement
+            && m_interactiveGrab.hasPendingResizeGeometry && !layoutWaitsFor(m_interactiveGrab.view)
+            && (m_presentedFrameSequence == 0 || m_interactiveGrab.lastResizeTxFrame != m_presentedFrameSequence)) {
+            dispatchInteractiveResizeGeometry(m_interactiveGrab.pendingResizeGeometry);
+        }
     }
-
-    if (m_interactiveGrab.kind == InteractiveGrabKind::Resize && !m_interactiveGrab.handledByPlacement
-        && m_interactiveGrab.hasPendingResizeGeometry && !m_layoutTransactions.hasActiveTransaction()
-        && (m_presentedFrameSequence == 0 || m_interactiveGrab.lastResizeTxFrame != m_presentedFrameSequence)) {
-        dispatchInteractiveResizeGeometry(m_interactiveGrab.pendingResizeGeometry);
-    }
-    return true;
+    return completedAny;
 }
 
 void Compositor::dispatchInteractiveResizeGeometry(const RectI& geometry)
@@ -14761,13 +14761,19 @@ void Compositor::dispatchInteractiveResizeGeometry(const RectI& geometry)
     const ViewId grabbedView = m_interactiveGrab.view;
     m_interactiveGrab.hasPendingResizeGeometry = false;
     m_interactiveGrab.inFlightResizeTxId = 0;
-    const LayoutTransactionTarget target{grabbedView, geometry, /*resizing=*/true};
+    // The resize belongs to the output of the view, as layoutWaitsFor() judges it, also when an edge leaves that
+    // output.
+    const ViewHot* const grabbed = m_views.hot(grabbedView);
+    const LayoutTransactionTarget target{.view = grabbedView,
+                                         .targetGeometry = geometry,
+                                         .resizing = true,
+                                         .output = grabbed ? grabbed->output : OutputId{}};
     const std::uint64_t txId = beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1),
                                                       LayoutTransactionManager::kInteractiveResizeTimeoutNs);
     if (txId != 0 && m_interactiveGrab.kind == InteractiveGrabKind::Resize && !m_interactiveGrab.handledByPlacement
         && m_interactiveGrab.view == grabbedView) {
         m_interactiveGrab.lastResizeTxFrame = m_presentedFrameSequence;
-        if (m_layoutTransactions.hasActiveTransaction() && m_layoutTransactions.activeTransactionId() == txId) {
+        if (m_layoutTransactions.isActive(txId)) {
             m_interactiveGrab.inFlightResizeTxId = txId;
         }
     }
@@ -15137,11 +15143,8 @@ void Compositor::cropViewUntilLayoutCompletes(ViewId viewId)
 
 bool Compositor::releaseViewFromLayoutTransaction(ViewId viewId, const RectI& geometry)
 {
-    const auto& entries = m_layoutTransactions.activeEntries();
-    const bool heldXwaylandCommit = std::any_of(entries.cbegin(), entries.cend(), [viewId](const auto& entry) {
-        return entry.view == viewId && entry.isXwayland && entry.lockedCommit.isValid();
-    });
-    if (heldXwaylandCommit) {
+    if (const LayoutTransactionEntry* const entry = m_layoutTransactions.entryFor(viewId);
+        entry && entry->isXwayland && entry->lockedCommit.isValid()) {
         cropViewUntilLayoutCompletes(viewId);
     }
     m_layoutTransactions.removeView(*this, viewId);
@@ -15211,11 +15214,8 @@ RectI Compositor::placeFrame(ViewId viewId, const RectI& place) const noexcept
 
 RectI Compositor::waitingPlace(ViewId viewId) const noexcept
 {
-    const auto& entries = m_layoutTransactions.activeEntries();
-    const auto entry = std::find_if(entries.begin(), entries.end(), [viewId](const LayoutTransactionEntry& candidate) {
-        return candidate.view == viewId;
-    });
-    if (!m_layoutTransactions.hasActiveTransaction() || entry == entries.end()) {
+    const LayoutTransactionEntry* const entry = m_layoutTransactions.entryFor(viewId);
+    if (!entry) {
         return {};
     }
     // The target of a view in a state can be the area of that state.
@@ -15853,9 +15853,7 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
                                              m_interactiveGrab.edges, dxTotal, dyTotal);
             if (nextRect != m_interactiveGrab.lastRequestedGeometry) {
                 m_interactiveGrab.lastRequestedGeometry = nextRect;
-                const bool resizeTxInFlight = m_interactiveGrab.inFlightResizeTxId != 0
-                    && m_layoutTransactions.hasActiveTransaction()
-                    && m_layoutTransactions.activeTransactionId() == m_interactiveGrab.inFlightResizeTxId;
+                const bool resizeTxInFlight = m_layoutTransactions.isActive(m_interactiveGrab.inFlightResizeTxId);
                 const bool sameFramePaced =
                     m_presentedFrameSequence > 0 && m_interactiveGrab.lastResizeTxFrame == m_presentedFrameSequence;
                 if (resizeTxInFlight || sameFramePaced) {
@@ -16058,8 +16056,7 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
             } else if (!grab.handledByPlacement) {
                 const RectI finalRect = settleGrabGeometry(grab, cancelled);
                 // The view takes finalRect at once, so the cancel sends it nothing first.
-                const LayoutTransactionTarget next{grab.view, finalRect, /*resizing=*/false};
-                m_layoutTransactions.cancel(*this, std::span<const LayoutTransactionTarget>(&next, 1));
+                m_layoutTransactions.cancelView(*this, grab.view);
                 (void)setViewGeometry(grab.view, finalRect, /*interactive=*/false, /*forceConfigure=*/true);
                 // The cancel cropped the view at its old geometry. The client can have drawn
                 // finalRect already, and then no commit follows to end the crop. Observers of

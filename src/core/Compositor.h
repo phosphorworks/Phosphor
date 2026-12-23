@@ -2578,7 +2578,9 @@ public:
     /// Send an X11 window its view's geometry again after a layout that configured it was
     /// cancelled, and end the view's crop when the committed content fits that geometry.
     void restoreXwaylandViewAfterCancelledLayout(ViewId viewId);
-    /// Take @p viewId out of the active layout transaction, so that it applies no target to it,
+    /// True while a layout waits that has a target for @p viewId, or for another view on its output.
+    [[nodiscard]] bool layoutWaitsFor(ViewId viewId) const noexcept;
+    /// Take @p viewId out of its layout transaction, so that it applies no target to it,
     /// and give the view @p geometry with a configure. A commit that the transaction held shows
     /// the old target, which can be larger than @p geometry. An XWayland view then crops its
     /// content to @p geometry until a commit fits. Returns what setViewGeometry() returns.
