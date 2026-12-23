@@ -3096,6 +3096,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         std::vector<PreparedDraw> debugOverlays;
         bool rebuildStaticCache = false;
         std::uint16_t staticBlurRadiusPx = 0;
+        long staticSettingsRadiusPx = 0;
         std::uint32_t staticKawaseFirstSlot = 0;
         std::uint32_t staticKawasePassCount = 0;
         std::vector<PreparedDraw> staticBackdropPrepared;
@@ -3446,17 +3447,24 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
 
         // Check whether this output's cached static-background blur buffer needs a rebuild.
-        const std::uint16_t targetStaticRadius = std::max(maxStaticBlurRadius, out.maxStaticBlurRadiusPx);
+        std::uint16_t targetStaticRadius = std::max(maxStaticBlurRadius, out.maxStaticBlurRadiusPx);
         const QRhiTexture::Format staticCacheFmt = po.effectiveHdr ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8;
         if (out.hasStaticBlur && (targetStaticRadius > 0 || out.rebuildStaticBlurCache)) {
             StaticBlurCacheEntry& cache = m_staticBlurCaches[out.output];
             const QSize outSz(out.pixelWidth, out.pixelHeight);
-            const bool stale = !cache.valid || cache.pixelSize != outSz || cache.format != staticCacheFmt
-                || cache.cachedRevision != out.staticBlurCacheRevision || cache.cachedRadiusPx != targetStaticRadius
-                || out.rebuildStaticBlurCache;
+            // In pixels, so that a new scale of the output counts as a change of the settings.
+            const OutputHot* const cacheOutput = compositor.outputs().hot(out.output);
+            const long settingsRadius = std::lround(static_cast<double>(compositor.effectsConfig().blurRadiusPx)
+                                                    * (cacheOutput ? cacheOutput->fractionalScale : 1.0));
+            const bool stale = !cache.fits(outSz, out.staticBlurCacheRevision, targetStaticRadius)
+                || cache.format != staticCacheFmt || out.rebuildStaticBlurCache;
+            if (cache.settingsRadiusPx == settingsRadius) {
+                targetStaticRadius = std::max(targetStaticRadius, cache.cachedRadiusPx);
+            }
             if (stale && ensureStaticBlurCacheTargets(cache, outSz, staticCacheFmt)) {
                 po.rebuildStaticCache = true;
                 po.staticBlurRadiusPx = targetStaticRadius;
+                po.staticSettingsRadiusPx = settingsRadius;
                 po.staticBackdropPrepared.reserve(out.staticBackdropDraws.size());
                 for (const auto& sItem : out.staticBackdropDraws) {
                     PreparedDraw spd;
@@ -3764,6 +3772,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                                   po.staticKawasePassCount, po.staticKawaseFirstSlot)) {
                 cache.cachedRevision = out.staticBlurCacheRevision;
                 cache.cachedRadiusPx = po.staticBlurRadiusPx;
+                cache.settingsRadiusPx = po.staticSettingsRadiusPx;
                 cache.valid = true;
                 ++m_stats.staticBlurCacheRebuilds;
             } else {
@@ -4101,7 +4110,14 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
 
             // out.renderDamagePx is pairwise disjoint (FixedRectList invariant), so
             // iterating every rect clips accurately without double-blending overlaps.
+            const PooledRenderTarget* sharedNoBlur = nullptr;
+            const PooledRenderTarget* sharedBlur = nullptr;
+            std::uint16_t sharedBlurRadiusPx = 0;
             for (const auto& pd : po.draws) {
+                // Blur nodes with no other draw between them, such as the panels of one overlay, share one blur pass.
+                if (pd.isCustomShader || pd.item->op != DrawOpKind::BlurBackdrop) {
+                    sharedBlur = nullptr;
+                }
                 if (pd.isCustomShader) {
                     for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
                         if (m_customShaders.emitCustomDraw(pd.planDrawIndex, cb, activeSceneRt, activeSceneRpDesc,
@@ -4180,9 +4196,17 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                         ++m_stats.staticBlurFastDraws;
                     } else {
                         // Close the active pass, copy sceneTex, and run Dual-Kawase once for this blur node.
-                        // Then resume the pass and composite strictly inside fbDamageClipsPx.
-                        const auto& clips = !out.fbDamageClipsPx.isEmpty() ? out.fbDamageClipsPx : out.renderDamagePx;
+                        // Then resume the pass. The composite covers the padding too, because a blur above this one
+                        // samples it there. The padding is restored after the pass.
+                        const auto& clips = out.renderDamagePx;
                         if (!sceneTex || !blurClipsIntersect(clips)) {
+                            continue;
+                        }
+                        if (sharedBlur && sharedBlurRadiusPx == pd.item->blur.radiusPx) {
+                            if (QRhiShaderResourceBindings* const blurSrb = makeBlurCompositeSrb(
+                                    sharedBlur->texture.get(), sharedNoBlur->texture.get(), pd.blurMaskTex)) {
+                                emitBlurClips(clips, blurSrb);
+                            }
                             continue;
                         }
                         const QSize outSz(out.pixelWidth, out.pixelHeight);
@@ -4215,6 +4239,9 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                         if (blurSrb) {
                             emitBlurClips(clips, blurSrb);
                             ++m_stats.liveBlurDraws;
+                            sharedNoBlur = liveNoBlur;
+                            sharedBlur = liveBlur;
+                            sharedBlurRadiusPx = pd.item->blur.radiusPx;
                         }
                     }
                     continue;
@@ -4952,11 +4979,8 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 if (outPlan.hasStaticBlur) {
                     const auto cit = m_staticBlurCaches.find(outId);
                     const QRhiTexture::Format wantFmt = outPlan.hdrEnabled ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8;
-                    const bool stale = (cit == m_staticBlurCaches.end() || !cit->second.valid
-                                        || cit->second.pixelSize != outSize || cit->second.format != wantFmt
-                                        || cit->second.cachedRevision != outPlan.staticBlurCacheRevision
-                                        || (outPlan.maxStaticBlurRadiusPx > 0
-                                            && cit->second.cachedRadiusPx != outPlan.maxStaticBlurRadiusPx));
+                    const bool stale = cit == m_staticBlurCaches.end() || cit->second.format != wantFmt
+                        || !cit->second.fits(outSize, outPlan.staticBlurCacheRevision, outPlan.maxStaticBlurRadiusPx);
                     if (stale) {
                         compositor.buildStaticBackdropDraws(outId, compositor.frameArena(),
                                                             outPlan.staticBackdropDraws);
@@ -5106,11 +5130,8 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             if (outPlan.hasStaticBlur) {
                 const auto cit = m_staticBlurCaches.find(outId);
                 const QRhiTexture::Format wantFmt = outPlan.hdrEnabled ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8;
-                const bool stale =
-                    (cit == m_staticBlurCaches.end() || !cit->second.valid || cit->second.pixelSize != outSize
-                     || cit->second.format != wantFmt || cit->second.cachedRevision != outPlan.staticBlurCacheRevision
-                     || (outPlan.maxStaticBlurRadiusPx > 0
-                         && cit->second.cachedRadiusPx != outPlan.maxStaticBlurRadiusPx));
+                const bool stale = cit == m_staticBlurCaches.end() || cit->second.format != wantFmt
+                    || !cit->second.fits(outSize, outPlan.staticBlurCacheRevision, outPlan.maxStaticBlurRadiusPx);
                 if (stale) {
                     compositor.buildStaticBackdropDraws(outId, compositor.frameArena(), outPlan.staticBackdropDraws);
                     outPlan.rebuildStaticBlurCache = true;
@@ -5986,9 +6007,8 @@ PooledRenderTarget* Renderer::renderOutputOffscreenToTarget(Compositor& composit
         if (outPlan.hasStaticBlur) {
             const auto cit = m_staticBlurCaches.find(outputId);
             const QSize outSize(width, height);
-            const bool stale = cit == m_staticBlurCaches.end() || !cit->second.valid || cit->second.pixelSize != outSize
-                || cit->second.cachedRevision != outPlan.staticBlurCacheRevision
-                || (outPlan.maxStaticBlurRadiusPx > 0 && cit->second.cachedRadiusPx != outPlan.maxStaticBlurRadiusPx);
+            const bool stale = cit == m_staticBlurCaches.end()
+                || !cit->second.fits(outSize, outPlan.staticBlurCacheRevision, outPlan.maxStaticBlurRadiusPx);
             if (stale) {
                 compositor.buildStaticBackdropDraws(outputId, captureArena, outPlan.staticBackdropDraws);
                 outPlan.rebuildStaticBlurCache = true;

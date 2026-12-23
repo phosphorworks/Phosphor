@@ -1972,6 +1972,10 @@ public:
     void setDecorationStyle(const DecorationStyle& style);
     /// The colors of the shell. The decorations and the overview follow a change at once.
     void setDecorationPalette(const DecorationPalette& palette);
+    [[nodiscard]] const DecorationPalette& decorationPalette() const noexcept
+    {
+        return m_decorationPalette;
+    }
     [[nodiscard]] const DecorationStyle& decorationStyle() const noexcept
     {
         return m_decorationStyle;
@@ -2029,6 +2033,15 @@ public:
     [[nodiscard]] bool computeTabIndicatorLayout(TabGroupId groupId, RectI& outBarRect,
                                                  std::vector<RectI>& outSegmentRects) const;
 
+    /// The tab indicator of @p gid, shifted by (@p shiftX, @p shiftY). False when @p oh does not show one.
+    [[nodiscard]] bool tabIndicatorLayoutOn(const OutputHot& oh, TabGroupId gid, std::int32_t shiftX,
+                                            std::int32_t shiftY, RectI& outBar, std::vector<RectI>& outSegments) const;
+    /// Whether a tab indicator draws over @p rect on @p oh. It is not in the scene, so a window under it must be
+    /// composited: a plane of its own would hide the indicator.
+    [[nodiscard]] bool hasTabIndicatorOver(const OutputHot& oh, const RectI& rect) const;
+    /// Whether the chip of @p tab is glass: not the current tab, not urgent, and the scene can blur.
+    [[nodiscard]] bool isGlassChip(const TabGroupHot& group, ViewId tab) const;
+
     /// Hit-test compositor-native tab indicators at (@p globalX, @p globalY).
     [[nodiscard]] bool hitTestTabIndicator(double globalX, double globalY, TabGroupId& outGroup, ViewId& outView) const;
 
@@ -2047,9 +2060,12 @@ public:
     /// Mark or clear the urgent attention flag on @p viewId, updating titlebar chrome and tab indicators.
     bool setViewUrgent(ViewId viewId, bool urgent);
 
-    /// Emit compositor-native tab indicator draws for @p outputId, shifted by (@p shiftX, @p shiftY).
+    /// Emit compositor-native tab indicator draws for @p outputId, shifted by (@p shiftX, @p shiftY). An offscreen pass
+    /// has no blur, so without @p blurredBelow the glass chips get their solid color below them.
     void appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh, std::int32_t shiftX, std::int32_t shiftY,
-                                 std::pmr::vector<QuadDrawItem>& outDraws) const;
+                                 std::pmr::vector<QuadDrawItem>& outDraws, bool blurredBelow = false) const;
+    /// The blurs behind the glass chips on @p oh, as draw entries with no node.
+    void appendTabChipBlurs(const OutputHot& oh, std::pmr::vector<DrawListEntry>& outEntries) const;
     /// Returns true when it sent a configure with the new size of an unmapped maximized view.
     bool setViewServerDecorations(ViewId viewId, bool enabled);
     void syncViewDecorations(ViewId viewId);
@@ -2724,6 +2740,10 @@ public:
     {
         return layerRootNode(layer);
     }
+    [[nodiscard]] bool isLayerAboveWindows(NodeId layer) const noexcept
+    {
+        return layer == m_layerTop || layer == m_layerOverlay || layer == m_layerLock;
+    }
 
     /// Scene root node for normal application windows.
     [[nodiscard]] NodeId windowsLayerRoot() const noexcept
@@ -3265,6 +3285,8 @@ private:
     double m_xwaylandScale = 1.0;
     DecorationMode m_decorationMode = DecorationMode::ServerSide;
     DecorationPalette m_decorationPalette;
+    /// The color of a tab chip that is not current: glass where the scene blurs, else solid.
+    [[nodiscard]] const std::array<float, 4>& chipColor() const noexcept;
     DecorationStyle m_configuredDecorationStyle;
     DecorationStyle m_decorationStyle{};
     TabIndicatorConfig m_tabIndicatorConfig{};

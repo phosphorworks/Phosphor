@@ -482,7 +482,17 @@ private:
         QRhiTexture::Format format = QRhiTexture::RGBA8;
         std::uint64_t cachedRevision = 0;
         std::uint16_t cachedRadiusPx = 0;
+        long settingsRadiusPx = 0; ///< The blur radius of the settings when the cache was made
         bool valid = false;
+
+        /// Whether the cache can serve a frame that asks for @p radiusPx. A frame asks only for what its damage
+        /// touches, so one that asks for less uses the wider blur. Else two users with different radii would make the
+        /// cache again in every frame. A change of the settings is a new revision, which starts with the radius asked
+        /// for.
+        [[nodiscard]] bool fits(const QSize& size, std::uint64_t revision, std::uint16_t radiusPx) const noexcept
+        {
+            return valid && pixelSize == size && cachedRevision == revision && cachedRadiusPx >= radiusPx;
+        }
     };
 
     struct PendingSnapshotCopy

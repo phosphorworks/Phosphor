@@ -2350,6 +2350,25 @@ void TestPhase5DmabufSync::recordedOutputComposesWithoutPlanes()
     }
     QVERIFY(backend->planeFrames > 0);
 
+    if (overlay) {
+        // A blur beside the window reads its pixels, so the window stays in the picture. A blur far away does not.
+        const NodeId blurNode = comp.scene().createNode(NodeKind::Blur, comp.layerRoot(2), "blur");
+        BlurParams blur;
+        blur.strength = 1.0f;
+        blur.radiusPx = 4;
+        comp.scene().setBlurParams(blurNode, blur);
+        const auto usesPlane = [&](const RectI& blurRect) {
+            comp.scene().setGeometry(blurNode, blurRect);
+            commitFrame();
+            const int before = backend->planeFrames;
+            const bool shown = renderWhenReady(renderer, comp, ts += 16);
+            return shown ? std::optional(backend->planeFrames > before) : std::nullopt;
+        };
+        QCOMPARE(usesPlane(RectI{66, 0, 20, 40}), std::optional(false));
+        QCOMPARE(usesPlane(RectI{100, 90, 20, 20}), std::optional(true));
+        comp.scene().destroyNode(blurNode);
+    }
+
     // A recording reads the swapchain, so each frame composes and the stream shows the client.
     QTemporaryDir dir;
     QVERIFY(dir.isValid());

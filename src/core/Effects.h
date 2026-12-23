@@ -141,6 +141,27 @@ struct BlurParams
     }
 };
 
+/// How far from a pixel the blur @p params samples on an output of @p scale, in logical pixels.
+[[nodiscard]] inline std::int32_t blurReachLogical(const BlurParams& params, double scale) noexcept
+{
+    return std::max(
+        1,
+        static_cast<std::int32_t>(std::ceil(static_cast<double>(params.sampleExtentPx(scale)) / std::max(0.1, scale))));
+}
+
+/// The blur that the settings ask for, for a live backdrop with no mask.
+[[nodiscard]] constexpr BlurParams blurParams(const EffectsConfig& config) noexcept
+{
+    BlurParams params;
+    params.strength = config.blurStrength;
+    params.radiusPx = config.blurRadiusPx;
+    params.noise = config.blurNoise;
+    params.brightness = config.blurBrightness;
+    params.contrast = config.blurContrast;
+    params.saturation = config.blurSaturation;
+    return params;
+}
+
 /// Lifecycle category for 2D appearance animations.
 enum class TransformAnimationKind : std::uint8_t {
     Open = 0,
