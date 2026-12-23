@@ -39,6 +39,7 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 using namespace Phosphor;
@@ -168,6 +169,7 @@ public:
             return false;
         }
         m_ipcSocket = lines[1];
+        m_checkExit = true;
         return true;
     }
 
@@ -211,14 +213,19 @@ public:
         return m_proc.readAllStandardError();
     }
 
+    /// Ends phosphor. A process that start() began must end with status 0, so a crash at the exit fails the test.
     void stop()
     {
         if (m_proc.state() != QProcess::NotRunning) {
             m_proc.terminate();
-            if (!m_proc.waitForFinished(5000)) {
+            if (!m_proc.waitForFinished(15000)) {
                 m_proc.kill();
                 m_proc.waitForFinished(2000);
             }
+        }
+        if (std::exchange(m_checkExit, false)) {
+            QVERIFY2(m_proc.exitStatus() == QProcess::NormalExit, m_proc.readAllStandardError().constData());
+            QCOMPARE(m_proc.exitCode(), 0);
         }
     }
 
@@ -228,6 +235,7 @@ private:
     QProcessEnvironment m_env;
     QProcess m_proc;
     QString m_ipcSocket;
+    bool m_checkExit = false;
 };
 
 QImage solidImage(int width, int height, QRgb color)
