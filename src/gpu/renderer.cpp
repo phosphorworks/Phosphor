@@ -4390,12 +4390,16 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
         // An offscreen capture of a recorded output (screencopy, the portal, test.capture) renders its own frame,
         // which the output does not present. It must not replace the staged frame.
-        if (const auto rit = m_recordings.find(po.plan->output);
-            rit != m_recordings.end() && po.target.texture() && !po.target.isCaptureTarget()) {
+        if (stagesFrames(po.plan->output) && po.target.texture() && !po.target.isCaptureTarget()) {
             const bool swizzle10Rb =
                 po.target.dmabufSwapchain && isSwizzled10BitDrmFormat(po.target.dmabufSwapchain->drmFormat());
-            rit->second.staged = stageRecordedFrame(cb, po.target.texture(), swizzle10Rb, rit->second);
-            rit->second.stageFailed = rit->second.stageFailed || !rit->second.staged;
+            if (const auto rit = m_recordings.find(po.plan->output); rit != m_recordings.end()) {
+                rit->second.staged = stageFrame(cb, po.target.texture(), swizzle10Rb, rit->second.staging);
+                rit->second.stageFailed = rit->second.stageFailed || !rit->second.staged;
+            }
+            if (m_frameCapture && m_frameCapture->output == po.plan->output) {
+                m_frameCapture->staged = stageFrame(cb, po.target.texture(), swizzle10Rb, m_frameCapture->staging);
+            }
         }
     }
 
@@ -4470,6 +4474,9 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         if (endRes == QRhi::FrameOpDeviceLost) {
             m_pendingDeviceLost = true;
             ++m_stats.deviceLostCount;
+        }
+        if (m_frameCapture) {
+            m_frameCapture->staged = false;
         }
         for (auto& po : preparedOutputs) {
             if (!po.target.isCaptureTarget()) {
@@ -4621,9 +4628,9 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         if (backend && !isSecondaryOutput && backend->supportsDirectScanout(outId)) {
             const DirectScanoutPlan scanoutPlan = compositor.evaluateOutputDirectScanout(outId);
             const bool hasDirectDamage = !ring || ring->hasCurrentDamage() || forceRerender;
-            // A recording reads swapchain buffers, so a recorded output composites every frame.
+            // A copy of a frame reads the swapchain buffer, so an output that stages frames composites them.
             if (hasDirectDamage && scanoutPlan.status == DirectScanoutStatus::Candidate && scanoutPlan.isDmabuf
-                && scanoutPlan.transformMatchesOutput && !isRecording(outId)) {
+                && scanoutPlan.transformMatchesOutput && !stagesFrames(outId)) {
                 int scanoutSyncFd = -1;
                 if (m_dmabufPool.releaseForDirectScanout(scanoutPlan.buffer, scanoutSyncFd)) {
                     if (compositor.trySubmitDirectScanout(outId, scanoutPlan, presentNs, scanoutSyncFd)) {
@@ -4885,7 +4892,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                     return;
                 }
                 bool overlayStagedForPass = false;
-                if (!useSecondaryBlit && outPlan.overlayPlane.eligible && !isRecording(outId)
+                if (!useSecondaryBlit && outPlan.overlayPlane.eligible && !stagesFrames(outId)
                     && compositor.tryStageOverlayPlane(outId, outPlan.overlayPlane)) {
                     overlayStagedForPass = true;
                     const auto prevIt = m_lastOverlayRectPx.find(outId);
@@ -5381,6 +5388,10 @@ bool Renderer::recoverFromDeviceLoss(Compositor& compositor)
     while (!m_recordings.empty()) {
         endRecording(m_recordings.begin()->first, compositor.currentMonotonicNs(), deviceLostReason());
     }
+    if (m_frameCapture) {
+        releaseStagedFrame(m_frameCapture->staging);
+        m_frameCapture->staged = false;
+    }
 
     // Notify host subsystems (such as in-process QQuickRenderControl overlays and surface chrome caches)
     // to release all QRhi and Vulkan resources before destroying QRhi and VkDevice.
@@ -5542,11 +5553,51 @@ bool Renderer::captureOutput(Compositor& compositor, OutputId outputId, QImage& 
         outImage = std::move(captured);
         return true;
     }
-    if (readbackLastPresented(compositor, outputId, outImage)) {
+    if (!hostHoldsLastFrame(compositor, outputId) && readbackLastPresented(compositor, outputId, outImage)) {
         return true;
     }
-    (void)renderFrame(compositor, 0, /*forceRenderAll=*/true);
-    return readbackLastPresented(compositor, outputId, outImage);
+    return captureNextFrame(compositor, outputId, outImage);
+}
+
+bool Renderer::captureNextFrame(Compositor& compositor, OutputId outputId, QImage& outImage)
+{
+    m_frameCapture.emplace().output = outputId;
+    (void)renderFrame(compositor, static_cast<std::uint32_t>(compositor.currentMonotonicNs() / 1'000'000ULL),
+                      /*forceRenderAll=*/true);
+    FrameCapture capture = std::move(*m_frameCapture);
+    m_frameCapture.reset();
+    const bool ok = capture.staged && !m_pendingDeviceLost
+        && readBackTexture(capture.staging.texture.get(), capture.staging.swizzle10Rb, outImage);
+    releaseStagedFrame(capture.staging);
+    // The output shows no new frame while the host holds all of its buffers. Then only the last one is left to read.
+    return ok || readbackLastPresented(compositor, outputId, outImage);
+}
+
+void Renderer::releaseStagedFrame(StagedFrame& staging)
+{
+    if (staging.texture && m_device) {
+        // A copy into it can still run on the GPU.
+        m_device->deferredDestroy().enqueue(std::move(staging.texture), m_frameSerial);
+    }
+}
+
+bool Renderer::hostHoldsLastFrame(const Compositor& compositor, OutputId outputId) const
+{
+    const IBackend* const backend = compositor.backend();
+    if (!backend || backend->framePacing() != FramePacing::HostCallback) {
+        return false;
+    }
+    std::uint64_t bufferKey = 0;
+    if (m_secondaryGpuOutputs.contains(outputId) && m_secondaryGpuBlitter.hasOutput(outputId)) {
+        bufferKey = m_secondaryGpuBlitter.lastPresentedBufferKey(outputId);
+    }
+    if (bufferKey == 0) {
+        const auto swapchain = m_dmabufSwapchains.find(outputId);
+        if (swapchain != m_dmabufSwapchains.end() && swapchain->second && swapchain->second->lastPresented()) {
+            bufferKey = swapchain->second->lastPresented()->bufferKey;
+        }
+    }
+    return bufferKey != 0 && backend->isDmabufBufferBusy(outputId, bufferKey);
 }
 
 bool Renderer::readbackLastPresented(Compositor& compositor, OutputId outputId, QImage& outImage)
@@ -5645,10 +5696,7 @@ void Renderer::endRecording(OutputId outputId, std::uint64_t endNs, const QStrin
     }
     StoppedRecording stopped{std::move(it->second.output), {}};
     std::unique_ptr<OutputRecorder> recorder = std::move(it->second.recorder);
-    if (it->second.staging && m_device) {
-        // A copy into it may still run on the GPU.
-        m_device->deferredDestroy().enqueue(std::move(it->second.staging), m_frameSerial);
-    }
+    releaseStagedFrame(it->second.staging);
     m_recordings.erase(it);
     stopped.stats = recorder->finish(endNs);
     if (stopped.stats.error.isEmpty() && !reason.isEmpty()) {
@@ -5670,7 +5718,7 @@ bool Renderer::readBackPendingRecording(OutputRecording& rec)
     rec.pending = false;
     const auto started = std::chrono::steady_clock::now();
     QImage frame;
-    const bool ok = rec.staging && readBackTexture(rec.staging.get(), rec.swizzle10Rb, frame);
+    const bool ok = rec.staging.texture && readBackTexture(rec.staging.texture.get(), rec.staging.swizzle10Rb, frame);
     rec.recorder->addReadbackTime(static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()));
     if (ok) {
@@ -5679,27 +5727,26 @@ bool Renderer::readBackPendingRecording(OutputRecording& rec)
     return ok;
 }
 
-bool Renderer::stageRecordedFrame(QRhiCommandBuffer* cb, QRhiTexture* source, bool swizzle10Rb, OutputRecording& rec)
+bool Renderer::stageFrame(QRhiCommandBuffer* cb, QRhiTexture* source, bool swizzle10Rb, StagedFrame& staging)
 {
     QRhi* const rhi = m_device ? m_device->rhi() : nullptr;
     if (!rhi || !cb || !source || !source->flags().testFlag(QRhiTexture::UsedAsTransferSource)) {
         return false;
     }
-    if (!rec.staging || rec.staging->pixelSize() != source->pixelSize() || rec.staging->format() != source->format()) {
-        if (rec.staging) {
-            m_device->deferredDestroy().enqueue(std::move(rec.staging), m_frameSerial);
-        }
-        std::unique_ptr<QRhiTexture> staging(
+    if (!staging.texture || staging.texture->pixelSize() != source->pixelSize()
+        || staging.texture->format() != source->format()) {
+        releaseStagedFrame(staging);
+        std::unique_ptr<QRhiTexture> texture(
             rhi->newTexture(source->format(), source->pixelSize(), 1, QRhiTexture::UsedAsTransferSource));
-        if (!staging || !staging->create()) {
+        if (!texture || !texture->create()) {
             return false;
         }
-        rec.staging = std::move(staging);
+        staging.texture = std::move(texture);
     }
     QRhiResourceUpdateBatch* const batch = rhi->nextResourceUpdateBatch();
-    batch->copyTexture(rec.staging.get(), source);
+    batch->copyTexture(staging.texture.get(), source);
     cb->resourceUpdate(batch);
-    rec.swizzle10Rb = swizzle10Rb;
+    staging.swizzle10Rb = swizzle10Rb;
     return true;
 }
 
@@ -5814,7 +5861,8 @@ bool Renderer::tryReadbackSwapchainToRgba(Compositor& compositor, OutputId outpu
         || static_cast<std::int64_t>(dstStride) < static_cast<std::int64_t>(width) * 4) {
         return false;
     }
-    if (m_lastPresentedWasDirectScanout.contains(outputId) || m_lastPresentedUsedOverlay.contains(outputId)) {
+    if (m_lastPresentedWasDirectScanout.contains(outputId) || m_lastPresentedUsedOverlay.contains(outputId)
+        || hostHoldsLastFrame(compositor, outputId)) {
         return false;
     }
     QImage img;

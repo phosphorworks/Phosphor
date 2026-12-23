@@ -105,7 +105,8 @@ period of the output, also while the screen does not change. So a player reads i
 - A recorded output uses neither direct scanout nor overlay planes, so that each frame goes through the compositor.
 - An HDR output records the PQ-encoded BT.2020 frames that it presents, at 8 bits for each channel. A 10-bit buffer
   loses its 2 low bits. The stream does not tone-map them to SDR.
-- A capture of a recorded output (`test.capture`, screencopy or the portal) does not change the recorded frames.
+- A capture of a recorded output (`test.capture`, screencopy or the portal) does not change the recorded frames. In a
+  windowed session, `test.capture` can present one more frame, and the recording then has that frame too.
 - The frames form a grid of refresh periods from the first frame. When no new frame comes, the writer repeats the last
   one as real time passes, 200 ms behind it.
 - The path can be a FIFO. Phosphor opens it when the reader opens it.

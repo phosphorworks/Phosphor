@@ -35,6 +35,7 @@
 #include <QtPlugin>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <csignal>
@@ -691,6 +692,24 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
                  0);
         const QImage captured = QImage(capturePath).convertToFormat(QImage::Format_RGBA8888);
         QCOMPARE(captured.size(), QSize(200, 160));
+
+        // A capture does not wait until the host gives the presented buffer back. The host does that only when it has
+        // the next frame, so each wait would last one second. The second fastest call counts, so a slow machine
+        // passes.
+        std::array<qint64, 4> callMs{};
+        for (qint64& ms : callMs) {
+            QElapsedTimer captureClock;
+            captureClock.start();
+            QCOMPARE(runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"),
+                             QStringLiteral("test.capture"), QStringLiteral("--arg"), QStringLiteral("outputName="),
+                             QStringLiteral("--arg"), QStringLiteral("pngPath=") + capturePath},
+                            captureOut),
+                     0);
+            ms = captureClock.elapsed();
+            QCOMPARE(QImage(capturePath).convertToFormat(QImage::Format_RGBA8888), captured);
+        }
+        std::sort(callMs.begin(), callMs.end());
+        QVERIFY2(callMs[1] < 900, qPrintable(QStringLiteral("%1 ms").arg(callMs[1])));
         const qint64 frameBytes = 200 * 160 * 4;
         QFile recording(recordPath);
         QVERIFY(recording.open(QIODevice::ReadOnly));
