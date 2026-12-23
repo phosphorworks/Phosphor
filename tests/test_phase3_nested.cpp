@@ -732,8 +732,12 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
         std::array<qint64, 5> stoppedHostMs{};
         timeCaptures(stoppedHostMs);
         hostPeriodMs = 0;
-        QVERIFY2(stoppedHostMs[2] < 1700, qPrintable(QStringLiteral("%1 ms").arg(stoppedHostMs[2])));
-        QVERIFY2(slowHostMs[6] < 900, qPrintable(QStringLiteral("%1 ms").arg(slowHostMs[6])));
+        // The captures that do not wait show how fast the machine is. Only the time above theirs is a wait.
+        const auto wait = [&callMs](qint64 ms) {
+            return QStringLiteral("%1 ms, without a wait %2 ms").arg(ms).arg(callMs[1]);
+        };
+        QVERIFY2(stoppedHostMs[2] - callMs[1] < 1700, qPrintable(wait(stoppedHostMs[2])));
+        QVERIFY2(slowHostMs[6] - callMs[1] < 900, qPrintable(wait(slowHostMs[6])));
         const qint64 frameBytes = 200 * 160 * 4;
         QFile recording(recordPath);
         QVERIFY(recording.open(QIODevice::ReadOnly));
@@ -998,6 +1002,26 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
         return 0;
     };
 
+    // Whether ffmpeg opened the FIFO of record.sh. Before that, the recording has no reader.
+    const auto readsStream = [](qint64 pid) {
+        const QDir fdDir(QStringLiteral("/proc/%1/fd").arg(pid));
+        const QStringList fds = fdDir.entryList(QDir::AllEntries | QDir::System | QDir::NoDotAndDotDot);
+        return std::any_of(fds.cbegin(), fds.cend(), [&](const QString& fd) {
+            return QFile::symLinkTarget(fdDir.filePath(fd)).endsWith(QLatin1String("/frames.fifo"));
+        });
+    };
+    // All output of the process until now. A check also reads it when it passes, so the process object keeps it.
+    const auto outputOf = [](QProcess& proc) -> QByteArray {
+        const QByteArray output =
+            proc.property("output").toByteArray() + proc.readAllStandardOutput() + proc.readAllStandardError();
+        proc.setProperty("output", output);
+        return output;
+    };
+    // QProcess::waitForFinished() is false for a process that ended before the call.
+    const auto hasEnded = [](QProcess& proc, int timeoutMs) {
+        return proc.state() == QProcess::NotRunning || proc.waitForFinished(timeoutMs);
+    };
+
     // A raw stream needs no encoder.
     {
         QProcess rawProc;
@@ -1007,8 +1031,9 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
         QVERIFY2(sleepPid > 0, "record.sh started no sleep");
         QVERIFY2(holdsMarker(scriptPid) == true, "record.sh did not inherit the marker, so the check tests nothing");
         QVERIFY2(holdsMarker(sleepPid) == false, "the sleep of record.sh inherited a descriptor of the caller");
-        QVERIFY2(rawProc.waitForFinished(10000), "record.sh did not finish");
-        QCOMPARE(rawProc.exitCode(), 0);
+        QVERIFY2(hasEnded(rawProc, 10000),
+                 (QByteArrayLiteral("record.sh did not finish: ") + outputOf(rawProc)).constData());
+        QVERIFY2(rawProc.exitCode() == 0, outputOf(rawProc).constData());
         QVERIFY(!groupLeft(static_cast<pid_t>(scriptPid)));
     }
     const QFileInfo recorded(m_runtimeDir->path() + QStringLiteral("/harness-record.rgba"));
@@ -1029,8 +1054,9 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
         const QString termPath = m_runtimeDir->path() + QStringLiteral("/harness-term.rgba");
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(termPath).size() > 0, 10000);
         termProc.terminate();
-        QVERIFY2(termProc.waitForFinished(10000), "record.sh did not stop after SIGTERM");
-        QCOMPARE(termProc.exitCode(), 143);
+        QVERIFY2(hasEnded(termProc, 10000),
+                 (QByteArrayLiteral("record.sh did not stop after SIGTERM: ") + outputOf(termProc)).constData());
+        QVERIFY2(termProc.exitCode() == 143, outputOf(termProc).constData());
         QVERIFY(!groupLeft(termGroup));
         QVERIFY(!recordingLeft());
     }
@@ -1066,8 +1092,9 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
         const auto intGroup = static_cast<pid_t>(intProc.processId());
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(slowStarted), 10000);
         ::kill(-intGroup, SIGINT);
-        QVERIFY2(intProc.waitForFinished(10000), "record.sh did not stop after SIGINT");
-        QCOMPARE(intProc.exitCode(), 130);
+        QVERIFY2(hasEnded(intProc, 10000),
+                 (QByteArrayLiteral("record.sh did not stop after SIGINT: ") + outputOf(intProc)).constData());
+        QVERIFY2(intProc.exitCode() == 130, outputOf(intProc).constData());
         QVERIFY(!groupLeft(intGroup));
         QVERIFY2(!recordingLeft(), "a SIGINT during test.recordStart left the recording running");
         QVERIFY(!workLeft());
@@ -1095,12 +1122,77 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
     });
     QVERIFY2(holdsMarker(scriptPid) == true, "record.sh did not inherit the marker, so the check tests nothing");
     QVERIFY2(holdsMarker(ffmpegPid) == false, "ffmpeg inherited a descriptor of the caller");
-    QVERIFY2(ffProc.waitForFinished(40000), "record.sh with ffmpeg did not finish");
-    QCOMPARE(ffProc.exitCode(), 0);
+    QVERIFY2(hasEnded(ffProc, 40000),
+             (QByteArrayLiteral("record.sh with ffmpeg did not finish: ") + outputOf(ffProc)).constData());
+    QVERIFY2(ffProc.exitCode() == 0, outputOf(ffProc).constData());
     QVERIFY(!groupLeft(static_cast<pid_t>(scriptPid)));
     QVERIFY(::kill(static_cast<pid_t>(ffmpegPid), 0) != 0);
     QVERIFY(QFileInfo(m_runtimeDir->path() + QStringLiteral("/harness-ffmpeg.mp4")).size() > 0);
     QVERIFY(!recordingLeft());
+
+    // On a busy machine ffmpeg starts late, here after the time to record. The recording waits for it. This ffmpeg
+    // starts when the test makes a file.
+    const QString startFfmpeg = m_runtimeDir->path() + QStringLiteral("/start-ffmpeg");
+    const auto allowFfmpeg = [&startFfmpeg]() {
+        QFile file(startFfmpeg);
+        return file.open(QIODevice::WriteOnly);
+    };
+    const QString lateDir = m_runtimeDir->path() + QStringLiteral("/late");
+    QVERIFY(QDir().mkpath(lateDir));
+    QFile lateFfmpeg(lateDir + QStringLiteral("/ffmpeg"));
+    QVERIFY(lateFfmpeg.open(QIODevice::WriteOnly));
+    lateFfmpeg.write("#!/bin/sh\nwhile [ ! -e \"" + QFile::encodeName(startFfmpeg) + "\" ]; do sleep 0.1; done\nexec \""
+                     + QFile::encodeName(QStandardPaths::findExecutable(QStringLiteral("ffmpeg"))) + "\" \"$@\"\n");
+    lateFfmpeg.close();
+    QVERIFY(lateFfmpeg.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    QProcessEnvironment lateEnv = workEnv;
+    lateEnv.insert(QStringLiteral("PATH"), lateDir + QLatin1Char(':') + workEnv.value(QStringLiteral("PATH")));
+    {
+        QProcess lateProc;
+        startRecord(lateProc, {QStringLiteral("harness-late.mp4"), QStringLiteral("1")}, lateEnv);
+        const qint64 latePid = findChild(static_cast<qint64>(lateProc.processId()), "ffmpeg");
+        QVERIFY2(latePid > 0, "record.sh started no ffmpeg");
+        const auto killFfmpeg = qScopeGuard([&stopFfmpeg, latePid]() {
+            stopFfmpeg(latePid);
+        });
+        QVERIFY2(!hasEnded(lateProc, 2000), outputOf(lateProc).constData());
+        QVERIFY(allowFfmpeg());
+        QVERIFY2(hasEnded(lateProc, 40000),
+                 (QByteArrayLiteral("record.sh with a late ffmpeg did not finish: ") + outputOf(lateProc)).constData());
+        QVERIFY2(lateProc.exitCode() == 0, outputOf(lateProc).constData());
+        QVERIFY(QFileInfo(m_runtimeDir->path() + QStringLiteral("/harness-late.mp4")).size() > 0);
+        QVERIFY(!recordingLeft());
+        QVERIFY(!workLeft());
+    }
+
+    // A Ctrl-C before ffmpeg opens the FIFO ends soon too. Without the release of the FIFO, the script would wait
+    // 30 s and then kill ffmpeg. No video exists, so the status is 1.
+    {
+        QVERIFY(QFile::remove(startFfmpeg));
+        QProcess earlyProc;
+        startRecord(earlyProc, {QStringLiteral("harness-early.mp4"), QStringLiteral("30")}, lateEnv);
+        const auto earlyGroup = static_cast<pid_t>(earlyProc.processId());
+        const qint64 earlyFfmpeg = findChild(earlyGroup, "ffmpeg");
+        QVERIFY2(earlyFfmpeg > 0, "record.sh started no ffmpeg");
+        const auto killFfmpeg = qScopeGuard([&stopFfmpeg, earlyFfmpeg]() {
+            stopFfmpeg(earlyFfmpeg);
+        });
+        QVERIFY(!readsStream(earlyFfmpeg));
+        ::kill(-earlyGroup, SIGINT);
+        // The recording stops while it has no reader. Only after that, ffmpeg opens the FIFO.
+        QTRY_VERIFY2_WITH_TIMEOUT(outputOf(earlyProc).contains("no reader opened the FIFO"),
+                                  outputOf(earlyProc).constData(), 20000);
+        QVERIFY(allowFfmpeg());
+        QElapsedTimer earlyTimer;
+        earlyTimer.start();
+        QVERIFY2(hasEnded(earlyProc, 40000),
+                 (QByteArrayLiteral("record.sh did not stop after SIGINT: ") + outputOf(earlyProc)).constData());
+        QVERIFY2(earlyTimer.elapsed() < 25000, "record.sh waited for the ffmpeg kill");
+        QVERIFY2(earlyProc.exitCode() == 1, outputOf(earlyProc).constData());
+        QVERIFY(!groupLeft(earlyGroup));
+        QVERIFY(!recordingLeft());
+        QVERIFY(!workLeft());
+    }
 
     // A Ctrl-C to the process group, and a second one during the cleanup, stop the recording. ffmpeg runs in a session
     // of its own, so it reads the end of the stream and finishes its file. The script then exits with 130, not 1.
@@ -1115,12 +1207,14 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
         });
         // The FIFO is in the work folder, so the later check of its removal tests something.
         QVERIFY2(workLeft(), "record.sh made no work folder in TMPDIR");
+        QTRY_VERIFY2_WITH_TIMEOUT(readsStream(intFfmpeg), "ffmpeg did not open the stream", 30000);
         QTest::qWait(500);
         ::kill(-intGroup, SIGINT);
         QTest::qWait(50);
         ::kill(-intGroup, SIGINT);
-        QVERIFY2(intProc.waitForFinished(40000), "record.sh did not stop after SIGINT");
-        QVERIFY2(intProc.exitCode() == 130, intProc.readAllStandardError().constData());
+        QVERIFY2(hasEnded(intProc, 40000),
+                 (QByteArrayLiteral("record.sh did not stop after SIGINT: ") + outputOf(intProc)).constData());
+        QVERIFY2(intProc.exitCode() == 130, outputOf(intProc).constData());
         QVERIFY(!groupLeft(intGroup));
         QVERIFY(::kill(static_cast<pid_t>(intFfmpeg), 0) != 0);
         QVERIFY(QFileInfo(m_runtimeDir->path() + QStringLiteral("/harness-int.mp4")).size() > 0);
@@ -1128,12 +1222,11 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
         QVERIFY(!workLeft());
     }
 
-    // A run of 0 seconds ends soon, also when ffmpeg did not open the FIFO before the stop. Without the release of
-    // the FIFO, the script would wait 30 s and then kill ffmpeg.
+    // A run of 0 seconds stops as soon as ffmpeg opens the FIFO, maybe before the first frame.
     QElapsedTimer zeroTimer;
     zeroTimer.start();
     QVERIFY(runRecord({QStringLiteral("harness-zero.mp4"), QStringLiteral("0")}, 40000) >= 0);
-    QVERIFY2(zeroTimer.elapsed() < 10000, "record.sh waited for the ffmpeg kill");
+    QVERIFY2(zeroTimer.elapsed() < 25000, "record.sh waited for the ffmpeg kill");
     QVERIFY(!recordingLeft());
 
     // A SIGKILL to the process group skips the cleanup. ffmpeg is in a session of its own, but it gets SIGTERM when
@@ -1162,9 +1255,10 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
         const auto stopKillFfmpeg = qScopeGuard([&stopFfmpeg, killFfmpeg]() {
             stopFfmpeg(killFfmpeg);
         });
+        QTRY_VERIFY2_WITH_TIMEOUT(readsStream(killFfmpeg), "ffmpeg did not open the stream", 30000);
         QTest::qWait(500);
         ::kill(-killGroup, SIGKILL);
-        QVERIFY(killProc.waitForFinished(10000));
+        QVERIFY(hasEnded(killProc, 10000));
         QTRY_VERIFY2_WITH_TIMEOUT(processEnded(killFfmpeg), "ffmpeg outlived the script that started it", 10000);
         QProcess ctl;
         ctl.setProcessEnvironment(scriptEnv);

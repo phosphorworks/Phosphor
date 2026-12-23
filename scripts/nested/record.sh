@@ -164,6 +164,27 @@ if [[ "${RAW}" == 0 ]]; then
         -video_size "${WIDTH}x${HEIGHT}" -framerate "${REFRESH_MILLIHZ}/1000" -i "${FIFO}" -c:v libx264 \
         -preset veryfast -pix_fmt yuv420p "${VIDEO_PATH}") &
     FFMPEG_PID=$!
+    # The seconds count from the moment when ffmpeg reads the stream. On a busy machine ffmpeg can start later than
+    # the recording should end, and a stop before that leaves no video.
+    ffmpeg_reads() {
+        local fd
+        for fd in /proc/"${FFMPEG_PID}"/fd/*; do
+            [[ "${fd}" -ef "${FIFO}" ]] && return 0
+        done
+        return 1
+    }
+    READ_DEADLINE=$((SECONDS + 30))
+    while ! ffmpeg_reads; do
+        if ! kill -0 "${FFMPEG_PID}" 2>/dev/null; then
+            echo "error: ffmpeg ended before it read the stream" >&2
+            exit 1
+        fi
+        if ((SECONDS >= READ_DEADLINE)); then
+            echo "error: the stream did not start within 30 s" >&2
+            exit 1
+        fi
+        sleep 0.05
+    done
 fi
 
 # A background sleep lets the INT and TERM traps run at once.
