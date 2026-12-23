@@ -18,9 +18,13 @@ Phosphor wires `ext_background_effect_v1` blur regions and explicit scene `NodeK
 - **Static backdrop cache**: Tiled windows sample a per-output cached blur buffer (`optimized_blur_buffer`). Phosphor builds this buffer from the `BACKGROUND` and `BOTTOM` layers only, and rebuilds it only when those layers or the blur radius change. Static blur draws require zero Kawase passes per frame and zero damage expansion.
 - **Live backdrop blur**: Floating windows and layer surfaces copy the framebuffer backdrop, run Dual-Kawase passes (`kawase_down.frag`, `kawase_up.frag`), and composite with `blur_composite.frag`. Panels, popouts, and drawers blur the live windows and wallpaper beneath them. Each Kawase pass clamps UV coordinates to texel centers (`[0.5 / tex_w, (valid_w - 0.5) / tex_w]`) to prevent edge bleed. Multi-rect `ext_background_effect_v1` blur regions preserve every clipped rectangle as pairwise-disjoint scissor clips so gaps between disconnected rectangles stay unblurred.
 
+The top and overlay layers keep their blur while an animation or the overview draws the output: a workspace switch, the overview, the desktop peek and a scroll of the strip.
+
+The panels that Phosphor draws itself use the same blur. An overlay item with the property `backdropBlurred` gets one blur node, which follows its place, corners (`backdropRadius`, or `radius`), scale and opacity. Phosphor sets the property to `true` while the blur shows, and the item then uses its glass color. While blur is off, the property is `false` and the item uses its solid color. The chips of tabs that are not current blur the scene behind them too. While the strip scrolls, they are solid. Blur nodes with no other draw between them share one Dual-Kawase pass.
+
 Live backdrop blur uses two-step damage expansion:
 
-1. Expand frame damage by the blur sampling extent and intersect the result with the blur bounds (`fbDamageClipsPx`).
+1. For each blur from the bottom to the top, expand the damage below it by the blur sampling extent and intersect the result with the blur bounds (`fbDamageClipsPx`).
 2. Expand that intersected region again by the blur sampling extent and subtract `fbDamageClipsPx` (`blurPaddingPx`).
 
 When only part of an output is damaged, Phosphor saves `blurPaddingPx` before rendering the expanded backdrop and restores it after compositing the blur. When the full output is damaged, Phosphor skips the save and restore copies.

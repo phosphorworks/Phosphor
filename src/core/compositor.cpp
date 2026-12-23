@@ -221,6 +221,7 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
     }
     m_fallbackSdrColorDesc =
         makeDefaultSdrImageDescription(m_globalSdrBrightnessNits, m_wpColorManagement.allocateIdentity());
+    m_decorationStyle.chipColor = chipColor();
 
     // Ensure at least one workspace exists before backend outputs and views attach.
     if (m_workspaces.empty()) {
@@ -3487,22 +3488,26 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             // The scene change that shows it again damages every output.
             sc->committedRegions.accumulatedDamage.clear();
         } else {
+            // The glass above the static backdrop blurs these pixels, and shows them around the damage.
+            const std::int32_t blurReach = staticBackdropTouched && isBackgroundBlurAvailable()
+                ? blurReachLogical(blurParams(m_effectsConfig), 1.0)
+                : 0;
             const RectI newGlobalRect = m_scene.globalGeometry(sh->contentNode);
             if (!wasMapped || oldGlobalRect != newGlobalRect || snapshot.scaleChanged || snapshot.transformChanged
                 || snapshot.opaqueRegionChanged || snapshot.alphaMultiplierChanged || snapshot.viewportSourceChanged
                 || snapshot.viewportDestChanged || snapshot.blurRegionChanged) {
                 if (!oldGlobalRect.isEmpty()) {
-                    damageGlobalRect(oldGlobalRect);
+                    damageGlobalRect(oldGlobalRect.outset(blurReach));
                 }
                 if (!newGlobalRect.isEmpty()) {
-                    damageGlobalRect(newGlobalRect);
+                    damageGlobalRect(newGlobalRect.outset(blurReach));
                 }
                 sc->committedRegions.accumulatedDamage.clear();
             } else if (!sc->committedRegions.accumulatedDamage.isEmpty()) {
                 for (const RectI& r : sc->committedRegions.accumulatedDamage.rects()) {
                     const RectI globalDmg = r.translated(newGlobalRect.x, newGlobalRect.y).intersected(newGlobalRect);
                     if (!globalDmg.isEmpty()) {
-                        damageGlobalRect(globalDmg);
+                        damageGlobalRect(globalDmg.outset(blurReach));
                     }
                 }
                 sc->committedRegions.accumulatedDamage.clear();
@@ -13151,6 +13156,11 @@ void Compositor::setDecorationPalette(const DecorationPalette& palette)
     setDecorationStyle(DecorationStyle(m_configuredDecorationStyle));
 }
 
+const std::array<float, 4>& Compositor::chipColor() const noexcept
+{
+    return isBackgroundBlurAvailable() ? m_decorationPalette.shellSurface : m_decorationPalette.surface;
+}
+
 void Compositor::setDecorationStyle(const DecorationStyle& style)
 {
     const bool enabledChanged = (m_decorationStyle.enabled != style.enabled);
@@ -13179,6 +13189,7 @@ void Compositor::setDecorationStyle(const DecorationStyle& style)
 
     m_configuredDecorationStyle = style;
     m_decorationStyle = style.withPalette(m_decorationPalette);
+    m_decorationStyle.chipColor = chipColor();
     m_decorationStyle.titleBarHeight = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
     m_decorationStyle.borderWidth = std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
     m_decorationStyle.inactiveBorderWidth = std::clamp<std::int32_t>(m_decorationStyle.inactiveBorderWidth, 0, 32);

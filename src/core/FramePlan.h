@@ -648,6 +648,21 @@ struct FramePlan
                                           std::int32_t outputPixelW, std::int32_t outputPixelH, double scale,
                                           bool expandForFractionalFilter = false) noexcept;
 
+/// The parts of a blur node that blur, in global logical coordinates, pairwise disjoint.
+using BlurRectList = FixedRectList<64, RectListOverflow::CollapseToBounds>;
+
+/// The nearest pixels of @p logical, also outside the output, so that a texture on them keeps its proportions.
+[[nodiscard]] RectI logicalToOutputPixelsUnclamped(const RectI& logical, const RectI& outputLogicalBounds,
+                                                   double scale) noexcept;
+
+/// Writes the parts of the blur node @p entry inside @p clipBounds to @p outRects: the blur region of its client, or
+/// the bounds of the node when it has no region.
+void collectBlurLogicalRects(const Compositor& compositor, const DrawListEntry& entry, const RectI& clipBounds,
+                             BlurRectList& outRects) noexcept;
+
+/// Gives the blur draw @p item the alpha of its client surface as a mask. A blur node with no surface has no mask.
+void linkBlurMask(const Compositor& compositor, const DrawListEntry& entry, QuadDrawItem& item) noexcept;
+
 /// Query direct scanout eligibility for one output's flattened draw list,
 /// applying pure-black opaque background elision for letterboxed surfaces
 /// when fractional-scale edge expansion allows it (workspace#32 section 2).

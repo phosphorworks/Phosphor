@@ -71,6 +71,14 @@ struct RectI
         return fromEdges(x1, y1, x2, y2);
     }
 
+    /// This rect with @p margin more on each side. An empty rect stays empty.
+    [[nodiscard]] constexpr RectI outset(std::int32_t margin) const noexcept
+    {
+        return isEmpty() ? RectI{}
+                         : fromEdges(static_cast<std::int64_t>(x) - margin, static_cast<std::int64_t>(y) - margin,
+                                     right64() + margin, bottom64() + margin);
+    }
+
     [[nodiscard]] constexpr RectI united(const RectI& o) const noexcept
     {
         if (isEmpty()) {
