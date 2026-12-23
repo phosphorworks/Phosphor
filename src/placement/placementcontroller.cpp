@@ -1538,6 +1538,16 @@ void PlacementController::connectRuntimeSignals()
                              }
                          });
 
+        QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::parkReseated, this,
+                         [this, wt](const QString& windowId, const QString& /*outputUuid*/) {
+                             // The window floated while its output was away. The engine has it in its place again,
+                             // and says nothing more about the float.
+                             const ViewId vid = resolveViewByWindowId(windowId);
+                             if (vid.isValid()) {
+                                 applyEngineFloatingState(vid, wt->isWindowFloating(windowId));
+                             }
+                         });
+
         QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::parkDropped, this,
                          [this](const QString& windowId, const QString& outputUuid) {
                              if (m_screenChangeHandler) {

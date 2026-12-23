@@ -691,6 +691,8 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
     if (m_scriptingObserver.onOutputProfileChanged && !m_shuttingDown) {
         m_scriptingObserver.onOutputProfileChanged(m_scriptingObserver.userData, id);
     }
+    // The windows return at the end of the scope, when the output has its stored place and scale.
+    m_appearedOutputs.push_back(id);
     return id;
 }
 
@@ -956,6 +958,10 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
     m_extWorkspace.notifyWorkspacesChanged();
     notifyOutputStateChanged(id);
     notifyXwaylandOutputsChanged();
+    if (enabled) {
+        const OutputChangeScope changes(*this);
+        m_appearedOutputs.push_back(id);
+    }
     return true;
 }
 
@@ -1346,13 +1352,19 @@ void Compositor::onWlOutputResourceDestroyed(wl_resource* outputRes)
 
 bool Compositor::removeOutput(OutputId id)
 {
-    const OutputHot* const h = m_outputs.hot(id);
+    const OutputHot* h = m_outputs.hot(id);
     if (!h) {
         return false;
     }
     std::string removedOutputName;
     if (const OutputCold* const oc = m_outputs.cold(id)) {
         removedOutputName = oc->name;
+    }
+    if (const ViewHot* const grabbed = m_views.hot(m_interactiveGrab.view); !m_shuttingDown && grabbed
+        && (grabbed->output == id || m_interactiveGrab.startOutput == id) && m_interactiveGrab.portalId == 0) {
+        // The grab holds coordinates of this output, or a cancel would go back to it.
+        endInteractiveGrab(/*cancelled=*/true);
+        h = m_outputs.hot(id);
     }
     releaseOutputDirectScanoutPins(id);
     m_wpColorManagement.onOutputRemoved(id);
@@ -1502,8 +1514,16 @@ bool Compositor::removeOutput(OutputId id)
     if (sceneNode.isValid()) {
         m_scene.destroyNode(sceneNode);
     }
+    const OutputHot removedOutput = *h;
     m_outputs.erase(id);
-    const OutputId fallbackOutput = m_outputs.empty() ? OutputId{} : m_outputs.ids().front();
+    // When only outputs that are off are left, one of them keeps the views until another output comes or goes on.
+    OutputId fallbackOutput = m_outputs.empty() ? OutputId{} : m_outputs.ids().front();
+    for (const OutputId oid : m_outputs.ids()) {
+        if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->enabled) {
+            fallbackOutput = oid;
+            break;
+        }
+    }
     bool migratedWorkspaces = false;
     if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide && m_workspaceStream.slideOutput == id) {
         destroyMotionTrack(m_workspaceStream.motionTrackId);
@@ -1566,12 +1586,88 @@ bool Compositor::removeOutput(OutputId id)
         }
     }
     m_wpColorManagement.syncAllSurfaceFeedbackPreferred();
+    struct Orphan
+    {
+        ViewId view;
+        RectI from; ///< The output that its places are on.
+        bool onlyNewOutput = false; ///< It goes to its new output, also when another one shows its place.
+    };
+    std::vector<Orphan> orphans;
+    const bool oneRow = m_workspaceConfig.mode != WorkspaceSwitchMode::PerOutput;
     for (const ViewId vid : m_views.ids()) {
-        if (ViewHot* const vh = m_views.hot(vid); vh && vh->output == id) {
-            vh->output = fallbackOutput;
-            if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) {
+        ViewHot* const vh = m_views.hot(vid);
+        if (!vh || shownTabFor(vid) != vid) {
+            continue;
+        }
+        const OutputId homeId = vh->fullscreenHomeOutput;
+        const OutputHot* const home = m_outputs.hot(homeId);
+        const OutputCold* const homeCold = m_outputs.cold(homeId);
+        if (homeId.isValid() && !home) {
+            vh->fullscreenHomeOutput = {};
+        }
+        if (vh->output != id) {
+            if (homeId == id && !m_shuttingDown) {
+                // The view is fullscreen on another output. It keeps that one until its home comes back.
+                orphans.push_back({.view = vid, .from = removedOutput.logicalGeometry});
+                rememberOutputOfView(vid, id, removedOutputName, removedOutput.logicalGeometry, /*homeOnly=*/true);
+            }
+        } else if (oneRow && home && homeCold) {
+            // A client made the view fullscreen here, so its own output is the home and not this one.
+            vh->output = home->enabled ? homeId : fallbackOutput;
+            vh->fullscreenHomeOutput = {};
+            if (!m_shuttingDown) {
+                orphans.push_back({.view = vid,
+                                   .from = home->enabled ? removedOutput.logicalGeometry : home->logicalGeometry,
+                                   .onlyNewOutput = true});
+                if (!home->enabled) {
+                    rememberOutputOfView(vid, homeId, homeCold->name, home->logicalGeometry, /*homeOnly=*/true);
+                }
+            }
+        } else {
+            // Another output can cover the same area.
+            const OutputId covering = oneRow ? outputForFrame(vh->geometry) : OutputId{};
+            vh->output = covering.isValid() ? covering : fallbackOutput;
+            if (!m_shuttingDown) {
+                orphans.push_back({.view = vid, .from = removedOutput.logicalGeometry});
+                rememberOutputOfView(vid, id, removedOutputName, removedOutput.logicalGeometry);
+            }
+            if (!oneRow) {
                 syncViewVisibility(vid);
             }
+        }
+    }
+    // A hidden tab does not follow the moves of its group, so the shown tab tells where the group is.
+    std::vector<ViewId> regrouped;
+    for (const ViewId vid : m_views.ids()) {
+        const ViewId shown = shownTabFor(vid);
+        ViewHot* const vh = m_views.hot(vid);
+        const ViewHot* const shownHot = m_views.hot(shown);
+        if (!vh || !shownHot || shown == vid) {
+            continue;
+        }
+        if (vh->output == id || !m_outputs.alive(vh->fullscreenHomeOutput)) {
+            vh->fullscreenHomeOutput = {};
+        }
+        const bool moves = vh->output == id;
+        if (moves) {
+            vh->output = shownHot->output;
+            const ViewCold* const shownCold = m_views.cold(shown);
+            ViewCold* const vc = m_views.cold(vid);
+            if (!oneRow && shownCold && vc && vh->workspace != shownHot->workspace) {
+                vh->workspace = shownHot->workspace;
+                vh->hasPinnedWorkspaces = shownHot->hasPinnedWorkspaces;
+                vc->pinnedWorkspaces = shownCold->pinnedWorkspaces;
+                regrouped.push_back(vid);
+            }
+        }
+        if (!m_shuttingDown) {
+            if (moves) {
+                orphans.push_back({.view = vid, .from = removedOutput.logicalGeometry, .onlyNewOutput = true});
+            }
+            shareOutputReturn(vid, shown);
+        }
+        if (moves && !oneRow) {
+            syncViewVisibility(vid);
         }
     }
     if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) {
@@ -1606,6 +1702,17 @@ bool Compositor::removeOutput(OutputId id)
         m_placementObserver.onOutputRemoved(m_placementObserver.userData, id);
     }
     notifyXwaylandOutputsChanged();
+    // The observers know the new output of the views by now, so they do not take this for a move by the user.
+    for (const Orphan& orphan : orphans) {
+        bringViewFromRemovedOutput(orphan.view, orphan.from, orphan.onlyNewOutput);
+    }
+    if (m_placementObserver.onViewStateChanged && !m_shuttingDown) {
+        for (const ViewId vid : regrouped) {
+            if (m_views.alive(vid)) {
+                m_placementObserver.onViewStateChanged(m_placementObserver.userData, vid);
+            }
+        }
+    }
     if (m_scriptingObserver.onOutputRemoved && !m_shuttingDown) {
         m_scriptingObserver.onOutputRemoved(m_scriptingObserver.userData, id, removedOutputName);
     }
@@ -9918,6 +10025,228 @@ void Compositor::relocateViewGeometryToOutput(ViewId viewId, OutputId targetOutp
     }
 }
 
+void Compositor::bringViewFromRemovedOutput(ViewId viewId, const RectI& removedGeometry, bool onlyNewOutput)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    const OutputHot* const target = vh ? m_outputs.hot(vh->output) : nullptr;
+    if (!target || target->logicalGeometry.isEmpty()) {
+        return;
+    }
+    // An observer can have laid the view out again, and another output can cover the same area.
+    // With onlyNewOutput, no other output counts.
+    const auto isLeftBehind = [this, onlyNewOutput, output = vh->output](const RectI& rect) noexcept {
+        const OutputId at = enabledOutputAt(rect, OutputId{});
+        return !rect.isEmpty() && (onlyNewOutput ? at != output : !at.isValid());
+    };
+    for (RectI* const place : {&vh->preFullscreenGeometry, &vh->preMaximizedGeometry}) {
+        if (isLeftBehind(*place)) {
+            *place = placeOnOutput(viewId, *place, removedGeometry, *target);
+        }
+    }
+    const RectI waiting = waitingPlace(viewId);
+    // A layout that waits for the client and has a place on a live output moves the view itself.
+    if (waiting.isEmpty() ? !isLeftBehind(vh->geometry) : !isLeftBehind(waiting)) {
+        return;
+    }
+    putViewOnOutput(viewId, placeOnOutput(viewId, waiting.isEmpty() ? vh->geometry : waiting, removedGeometry, *target),
+                    *target);
+}
+
+RectI Compositor::placeOnOutput(ViewId viewId, const RectI& place, const RectI& sourceGeometry,
+                                const OutputHot& target) const noexcept
+{
+    OutputHot source;
+    source.logicalGeometry = sourceGeometry;
+    const RectI moved = rectOnOutput(place, &source, target);
+    const RectI area = target.workArea();
+    return area.isEmpty() ? moved : clampContentGeometryToUsableArea(viewId, moved, area);
+}
+
+void Compositor::putViewOnOutput(ViewId viewId, const RectI& place, const OutputHot& target)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return;
+    }
+    RectI next = place;
+    if (vh->geometryIsState) {
+        next = isViewFullscreen(viewId) ? target.logicalGeometry : frameToContentGeometry(viewId, target.workArea());
+    }
+    const bool waitsForLayout = m_layoutTransactions.entryFor(viewId) != nullptr;
+    if (waitsForLayout) {
+        if (vh->geometryIsState) {
+            storePlace(viewId, place);
+        }
+        (void)releaseViewFromLayoutTransaction(viewId, next);
+        return;
+    }
+    // A view of the same size gets no configure, so a client that still chooses its size goes on with that.
+    const bool sameSize = next.width == vh->geometry.width && next.height == vh->geometry.height;
+    const std::uint32_t fitSerial = vh->fitAfterConfigureSerial;
+    const bool fitAtInitial = vh->fitAtInitialConfigure;
+    (void)setViewGeometry(viewId, next, /*interactive=*/false);
+    if (ViewHot* const moved = m_views.hot(viewId); moved && sameSize) {
+        moved->fitAfterConfigureSerial = fitSerial;
+        moved->fitAtInitialConfigure = fitAtInitial;
+    }
+}
+
+void Compositor::rememberOutputOfView(ViewId viewId, OutputId removed, const std::string& outputName,
+                                      const RectI& outputGeometry, bool homeOnly)
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    const OutputHot* const now = vh ? m_outputs.hot(vh->output) : nullptr;
+    if (!vh || (!vh->mapped && !vh->minimized && now && now->enabled)) {
+        return; // A view that maps later is placed on the output that it has then, so it only needs one that is on.
+    }
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid()) {
+        return; // The view stays with its workspace, on the output that took it.
+    }
+    if (const auto it = std::find_if(m_outputReturns.begin(), m_outputReturns.end(),
+                                     [viewId](const OutputReturn& entry) {
+                                         return entry.view == viewId;
+                                     });
+        it != m_outputReturns.end()) {
+        if (it->refuge == removed) {
+            // The view is a guest on the output that goes away now. It still goes back to its first output.
+            it->refuge = vh->output;
+            it->refugeGeometry = outputGeometry;
+            it->homeOnly = it->homeOnly || homeOnly;
+            return;
+        }
+        m_outputReturns.erase(it); // It was moved to the output that goes away now.
+    }
+    RectI place = waitingPlace(viewId);
+    if (!place.isEmpty() && enabledOutputAt(place, OutputId{}).isValid()) {
+        return; // A layout moves it to another output already.
+    }
+    if (place.isEmpty()) {
+        place = !vh->geometryIsState   ? vh->geometry
+            : isViewFullscreen(viewId) ? vh->preFullscreenGeometry
+                                       : vh->preMaximizedGeometry;
+    }
+    // A layout can have given a view that is fullscreen on another output a place there.
+    const OutputHot* const placeOutput = homeOnly ? m_outputs.hot(enabledOutputAt(place, OutputId{})) : nullptr;
+    m_outputReturns.push_back({.view = viewId,
+                               .outputName = outputName,
+                               .outputGeometry = placeOutput ? placeOutput->logicalGeometry : outputGeometry,
+                               .place = place,
+                               .refuge = vh->output,
+                               .refugeGeometry = outputGeometry,
+                               .homeOnly = homeOnly});
+}
+
+void Compositor::forgetOutputOfView(ViewId viewId) noexcept
+{
+    // The tabs of a group move together.
+    const ViewHot* const vh = m_views.hot(viewId);
+    const TabGroupId group = vh ? vh->tabGroup : TabGroupId{};
+    std::erase_if(m_outputReturns, [&](const OutputReturn& entry) {
+        const ViewHot* const other = m_views.hot(entry.view);
+        return entry.view == viewId || (group.isValid() && other && other->tabGroup == group);
+    });
+}
+
+void Compositor::shareOutputReturn(ViewId hiddenTab, ViewId shownTab)
+{
+    std::erase_if(m_outputReturns, [hiddenTab](const OutputReturn& entry) {
+        return entry.view == hiddenTab;
+    });
+    const auto it = std::find_if(m_outputReturns.begin(), m_outputReturns.end(), [shownTab](const OutputReturn& entry) {
+        return entry.view == shownTab;
+    });
+    if (it != m_outputReturns.end()) {
+        OutputReturn shared = *it;
+        shared.view = hiddenTab;
+        m_outputReturns.push_back(std::move(shared));
+    }
+}
+
+void Compositor::returnViewsToOutput(OutputId id)
+{
+    const OutputHot* const oh = m_outputs.hot(id);
+    const OutputCold* const oc = m_outputs.cold(id);
+    if (m_shuttingDown || !oh || !oc || !oh->enabled) {
+        return;
+    }
+    const bool perOutput = m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput;
+    const OutputHot target = *oh;
+    const std::string name = oc->name;
+    const bool moves =
+        m_interactiveGrab.kind == InteractiveGrabKind::Move || m_interactiveGrab.kind == InteractiveGrabKind::Resize;
+    const ViewId grabbedView = m_interactiveGrab.view;
+    const ViewHot* const grabbedHot = m_views.hot(grabbedView);
+    const TabGroupId grabbedGroup = grabbedHot ? grabbedHot->tabGroup : TabGroupId{};
+    // The observers can move views, so the entries are taken out first.
+    std::vector<OutputReturn> entries;
+    std::swap(entries, m_outputReturns);
+    for (OutputReturn& entry : entries) {
+        ViewHot* const vh = m_views.hot(entry.view);
+        const OutputHot* const now = vh ? m_outputs.hot(vh->output) : nullptr;
+        const bool homeless = vh && vh->output == entry.refuge && (!now || !now->enabled);
+        const bool grabbed =
+            vh && moves && (entry.view == grabbedView || (grabbedGroup.isValid() && vh->tabGroup == grabbedGroup));
+        if (grabbed && vh->output.isValid()) {
+            m_outputReturns.push_back(std::move(entry)); // The end of the grab decides, wherever the view is now.
+            continue;
+        }
+        // A client can make the view fullscreen on another output while it waits.
+        const bool isGuest = vh && vh->fullscreenHomeOutput.isValid() && vh->fullscreenHomeOutput == entry.refuge
+            && vh->output.isValid();
+        if (!vh || (vh->output != entry.refuge && !isGuest)) {
+            continue; // Something else moved the view since.
+        }
+        if (perOutput) {
+            // The workspaces of a removed output stay on the output that took them, and their windows stay with them.
+            // So only a view that had no output left gets one, that of its workspace.
+            const WorkspaceHot* const workspace = m_workspaces.hot(vh->workspace);
+            if (vh->output.isValid()) {
+                continue;
+            }
+            if (workspace && workspace->output.isValid() && workspace->output != id) {
+                m_outputReturns.push_back(std::move(entry));
+                continue;
+            }
+            vh->output = id;
+            bringViewFromRemovedOutput(entry.view, entry.refugeGeometry, /*onlyNewOutput=*/true);
+            syncViewVisibility(entry.view);
+            continue;
+        }
+        const RectI refugeArea = now ? now->logicalGeometry : entry.refugeGeometry;
+        if (!vh->mapped && !vh->minimized) {
+            if (homeless) {
+                vh->output = id;
+                bringViewFromRemovedOutput(entry.view, refugeArea, /*onlyNewOutput=*/true);
+            }
+            continue;
+        }
+        if (entry.outputName == name) {
+            const RectI from = m_outputs.alive(entry.refuge) ? m_outputs.hot(entry.refuge)->logicalGeometry : RectI{};
+            const RectI place =
+                entry.place.isEmpty() ? RectI{} : placeOnOutput(entry.view, entry.place, entry.outputGeometry, target);
+            for (RectI* const state : {&vh->preFullscreenGeometry, &vh->preMaximizedGeometry}) {
+                if (!state->isEmpty()) {
+                    *state = place.isEmpty() ? placeOnOutput(entry.view, *state, from, target) : place;
+                }
+            }
+            if ((entry.homeOnly || isGuest) && !homeless && vh->output != id && isViewFullscreen(entry.view)) {
+                vh->fullscreenHomeOutput = id;
+                continue;
+            }
+            putViewOnOutput(entry.view, place.isEmpty() ? placeOnOutput(entry.view, vh->geometry, from, target) : place,
+                            target);
+            continue;
+        }
+        if (homeless) {
+            // No output that is on was left for the view, so this one takes it until its own output comes back.
+            vh->output = id;
+            entry.refuge = id;
+            bringViewFromRemovedOutput(entry.view, refugeArea, /*onlyNewOutput=*/true);
+        }
+        m_outputReturns.push_back(std::move(entry));
+    }
+}
+
 bool Compositor::reconcileViewWorkspacesForOutput(ViewId viewId, OutputId outputId)
 {
     if (m_workspaceConfig.mode != WorkspaceSwitchMode::PerOutput || !outputId.isValid() || !m_outputs.alive(outputId)) {
@@ -10062,6 +10391,10 @@ void Compositor::setWorkspaceConfig(const WorkspaceConfig& config)
     m_workspaceConfig = std::move(sanitized);
     if (modeChanged) {
         m_workspaceStream.slideOutput = {};
+        // The windows stay where the old mode left them. Only those with no output still wait for one.
+        std::erase_if(m_outputReturns, [](const OutputReturn& entry) {
+            return entry.refuge.isValid();
+        });
     }
     std::vector<ViewId> remappedViews;
     if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) {
@@ -12354,6 +12687,9 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
                 vh->fullscreenHomeOutput = vh->output;
             }
             workspaceChanged = assignViewOutput(viewId, targetOutput);
+            if (vh->output == vh->fullscreenHomeOutput) {
+                vh->fullscreenHomeOutput = {};
+            }
         }
     } else {
         // The area of a maximized view is that of its output, so the output comes back before the area is computed.
@@ -13254,6 +13590,7 @@ bool Compositor::isRuleShieldedView(ViewId viewId) const noexcept
 
 bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
 {
+    forgetOutputOfView(viewId);
     ViewHot* const vh = m_views.hot(viewId);
     const OutputHot* const oh = m_outputs.hot(outputId);
     if (!vh || !oh) {
@@ -15667,6 +16004,7 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
             m_interactiveGrab = InteractiveGrabState{};
             bool transitioned = false;
             if (removeViewFromTabGroup(tearView)) {
+                forgetOutputOfView(tearView);
                 if (!origGeom.isEmpty()) {
                     const ViewHot* const tvh = m_views.hot(tearView);
                     const std::int32_t tbH = (tvh && m_decorationStyle.enabled && tvh->serverDecorations
@@ -16052,6 +16390,12 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
     }
 
     const bool isResize = (grab.kind == InteractiveGrabKind::Resize);
+    const bool pointerMoved = std::lround(m_input.pointerX() - grab.startPointerX) != 0
+        || std::lround(m_input.pointerY() - grab.startPointerY) != 0;
+    if (!cancelled && (pointerMoved || grab.restarted)) {
+        // The user chose this place. A click on the title bar is a move without motion, and it chooses nothing.
+        forgetOutputOfView(grab.view);
+    }
     if (!isResize && activeHeldMoveForView(grab.view)) {
         endHeldMove(grab.view);
     } else {
@@ -16109,6 +16453,19 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
     if (m_placementObserver.onViewMoveResizeFinished) {
         m_placementObserver.onViewMoveResizeFinished(m_placementObserver.userData, grab.view, isResize,
                                                      cancelled || mergedIntoGroup);
+    }
+    if (!m_shuttingDown) {
+        // Its output can have come back during the grab, or another one when the view was on an output that is off.
+        const auto waits = std::find_if(m_outputReturns.begin(), m_outputReturns.end(), [&](const OutputReturn& entry) {
+            return entry.view == grab.view;
+        });
+        if (waits != m_outputReturns.end()) {
+            OutputId next = outputByName(waits->outputName);
+            if (const OutputHot* const own = m_outputs.hot(next); !own || !own->enabled) {
+                next = defaultWorkspaceOutput();
+            }
+            returnViewsToOutput(next);
+        }
     }
     if (!m_shuttingDown) {
         if (const ViewHot* const curVh = m_views.hot(grab.view); curVh && curVh->mapped && curVh->toplevel.isValid()) {
@@ -18719,6 +19076,9 @@ void Compositor::endOutputChanges() noexcept
 {
     if (m_outputChangeDepth <= 0 || --m_outputChangeDepth > 0) {
         return;
+    }
+    for (const OutputId id : std::exchange(m_appearedOutputs, {})) {
+        returnViewsToOutput(id);
     }
     if (m_xwaylandOutputsPending) {
         m_xwaylandOutputsPending = false;
