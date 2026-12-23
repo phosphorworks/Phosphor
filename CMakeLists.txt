@@ -679,6 +679,8 @@ target_link_libraries(phosphor_placement
         PhosphorAnimationQmlplugin
         PhosphorComponents::PhosphorComponentsQml
         PhosphorComponentsQmlplugin
+        PhosphorDesign::PhosphorDesignQml
+        PhosphorDesignQmlplugin
         PhosphorCompositor::PhosphorCompositor
         PhosphorEngine::PhosphorEngine
         PhosphorEngineRules::PhosphorEngineRules

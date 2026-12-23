@@ -16,7 +16,7 @@ qt6-declarative
 qt6-shadertools
 qt6-svg
 qt6-wayland
-# KF6: phosphor-components draws icons through Kirigami.
+# KF6: settings/modules/phosphor and phosphor-placement-settings use Kirigami.
 kirigami
 # Wayland server, client, protocols, and compositor hardware/session libraries.
 wayland
@@ -38,6 +38,8 @@ vulkan-swrast
 vulkan-tools
 vulkan-validation-layers
 mesa
+# phosphor-audio captures desktop audio through PipeWire.
+libpipewire
 # dbus-run-session gives the D-Bus tests a private session bus.
 dbus
 # scripts/nested/record.sh encodes H.264 with it in test_phase3_nested.

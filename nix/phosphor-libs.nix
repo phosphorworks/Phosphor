@@ -20,6 +20,7 @@
   qt6,
   wayland,
   vulkan-headers,
+  pipewire,
   src,
   version,
   archives,
@@ -45,6 +46,8 @@ stdenv.mkDerivation {
     qt6.qtwayland
     wayland
     vulkan-headers
+    # phosphor-audio captures desktop audio through PipeWire.
+    pipewire
   ];
 
   dontWrapQtApps = true;
