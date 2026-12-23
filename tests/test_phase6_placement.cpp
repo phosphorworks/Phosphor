@@ -19,6 +19,7 @@
 #include <PhosphorEngineRuntime/RuleService.h>
 #include <PhosphorEngineRuntime/ScrollingService.h>
 #include <PhosphorEngineRuntime/Settings.h>
+#include <PhosphorEngineRuntime/SettingsService.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
 #include <PhosphorIdentity/WindowId.h>
@@ -8070,6 +8071,44 @@ private Q_SLOTS:
             qPrintable(QStringLiteral("%1,%2 %3x%4").arg(after.x).arg(after.y).arg(after.width).arg(after.height)));
     }
 
+    /// The engine refuses the settings that nothing applies here, and takes the others.
+    void testEngineHasNoSettingWithoutAnEffect()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-unapplied")));
+        auto* const service = f.placement->runtime()->settingsService();
+        QVERIFY(service != nullptr);
+        const QStringList keys = service->getSettingKeys();
+        for (const char* const name :
+             {"showWindowBorder", "windowBorderWidth", "windowBorderColorActiveRaw", "hideWindowTitleBars",
+              "windowOpacity", "windowTintColorRaw", "focusFadeDuration", "decorationMinimumWindowWidth",
+              "animationMinimumWindowWidth", "openEditorShortcut", "workspaceFocusUpShortcut",
+              "workspaceMoveToMonitorRightShortcut", "workspaceFocusSlot1Shortcut", "workspaceMoveSlot9Shortcut"}) {
+            QVERIFY2(!keys.contains(QLatin1String(name)), name);
+        }
+        QVERIFY(!service->setSetting(QStringLiteral("windowBorderWidth"), 9));
+        QVERIFY(service->setSetting(QStringLiteral("innerGap"), 9));
+    }
+
+    /// The workspaces of the compositor come and go, so a window rule keeps the number that the user gave. With a fixed
+    /// count, the rule follows its workspace.
+    void testDynamicWorkspacesHoldTheWindowRules()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-renumber")));
+        auto* const rules = f.placement->runtime()->ruleService();
+        QVERIFY(rules != nullptr);
+        for (const bool dynamic : {true, false}) {
+            f.comp.setWorkspaceConfig(WorkspaceConfig{.dynamic = dynamic, .count = 1});
+            const WorkspaceId removed = f.comp.createWorkspace(dynamic ? "Gone A" : "Gone B");
+            QVERIFY(f.comp.createWorkspace(dynamic ? "Stays A" : "Stays B").isValid());
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.removeWorkspace(removed));
+            QVERIFY(f.settle());
+            QCOMPARE(rules->windowRulesHeldOnRenumber(), dynamic);
+        }
+    }
+
     /// A workspace that changes from tiling to scrolling places the windows that it has, and gives
     /// the bar the cells of the strip, with no new window.
     void testTilingToScrollingPlacesTheOpenWindows()
@@ -9957,6 +9996,7 @@ private Q_SLOTS:
         QTest::newRow("tiles, finish") << false << false;
         QTest::newRow("tiles, cancel") << false << true;
         QTest::newRow("strip, finish") << true << false;
+        QTest::newRow("strip, cancel") << true << true;
     }
     void testWindowThatJoinsAGroupInAResize()
     {
