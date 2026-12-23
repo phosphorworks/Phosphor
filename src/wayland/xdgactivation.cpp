@@ -174,7 +174,7 @@ void XdgActivationGlobal::getActivationToken(wl_client* client, wl_resource* res
                     surfaceResource ? b->compositor->surfaceIdFromResource(surfaceResource) : SurfaceId{};
             },
         .commit =
-            [](wl_client* /*c*/, wl_resource* r) {
+            [](wl_client* c, wl_resource* r) {
                 auto* b = static_cast<TokenBinding*>(wl_resource_get_user_data(r));
                 if (!b || !b->owner || !b->compositor) {
                     return;
@@ -207,14 +207,14 @@ void XdgActivationGlobal::getActivationToken(wl_client* client, wl_resource* res
                 }
 
                 const std::string tokenStr = b->owner->generateToken();
-                b->owner->m_tokens.emplace(tokenStr,
-                                           TokenState{
-                                               .appId = b->appId,
-                                               .sourceSurface = b->sourceSurface,
-                                               .serial = b->serial,
-                                               .hasSerial = b->hasSerial,
-                                               .createdAtNs = nowNs,
-                                           });
+                b->owner->m_tokens.emplace(
+                    tokenStr,
+                    TokenState{
+                        .appId = b->appId,
+                        .sourceSurface = b->sourceSurface,
+                        .byUserAction = b->hasSerial && b->compositor->seat().isRecentInputSerial(c, b->serial),
+                        .createdAtNs = nowNs,
+                    });
                 xdg_activation_token_v1_send_done(r, tokenStr.c_str());
             },
         .destroy = resourceDestroy,
@@ -254,7 +254,8 @@ void XdgActivationGlobal::activate(wl_client* /*client*/, wl_resource* resource,
     if (!targetSurface.isValid()) {
         return;
     }
-    self->m_compositor->handleSurfaceActivationRequest(targetSurface, state.sourceSurface, state.appId);
+    self->m_compositor->handleSurfaceActivationRequest(targetSurface, state.sourceSurface, state.appId,
+                                                       state.byUserAction);
 }
 
 } // namespace Phosphor

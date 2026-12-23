@@ -2924,7 +2924,7 @@ void TestPhase9ScanoutInput::focusKeyboardAndCursorPoliciesRuntime()
     comp.focusView(v2);
 
     // Extreme focus-stealing prevention blocks activation of v1 while v2 is active and marks v1 urgent.
-    comp.handleSurfaceActivationRequest(s1, SurfaceId{}, "app.one");
+    comp.handleSurfaceActivationRequest(s1, SurfaceId{}, "app.one", /*byUserAction=*/false);
     QCOMPARE(comp.activeView(), v2);
     QVERIFY(comp.views().hot(v1)->urgent);
 
@@ -2932,7 +2932,7 @@ void TestPhase9ScanoutInput::focusKeyboardAndCursorPoliciesRuntime()
     fc.focusStealingPrevention = FocusStealingPrevention::None;
     fc.warpMouseToFocus = false;
     comp.setFocusConfig(fc);
-    comp.handleSurfaceActivationRequest(s1, SurfaceId{}, "app.one");
+    comp.handleSurfaceActivationRequest(s1, SurfaceId{}, "app.one", /*byUserAction=*/false);
     QCOMPARE(comp.activeView(), v1);
 
     // 3. Focus-follows-mouse delay.

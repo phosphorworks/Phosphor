@@ -26,13 +26,15 @@ enum class FocusPolicy : std::uint8_t {
     Sloppy = 2,
 };
 
-/// Focus-stealing prevention policy for client activation requests.
+/// Focus-stealing prevention policy for client activation requests. A request that does not get the focus marks the
+/// window as urgent. The first request after a window maps needs no user action: clients ask for the focus
+/// when they show a window, and the user started the program.
 enum class FocusStealingPrevention : std::uint8_t {
-    None = 0,
-    Low = 1,
-    Medium = 2,
-    High = 3,
-    Extreme = 4,
+    None = 0, ///< Every request gets the focus.
+    Low = 1, ///< A request needs a token that comes from an input event of the user, as for all higher levels.
+    Medium = 2, ///< The token also comes from the client of the active window, or the user gave no input for a second.
+    High = 3, ///< The token also comes from the client of the active window.
+    Extreme = 4, ///< No request gets the focus.
 };
 
 /// Focus and pointer interaction settings.
