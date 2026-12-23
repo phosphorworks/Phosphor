@@ -599,6 +599,7 @@ void WlTabletV2Global::sendToolDown(std::uint32_t toolId)
     }
     it->second.tipDown = true;
     const std::uint32_t serial = wl_display_next_serial(m_display);
+    m_compositor->seat().recordInputSerial(it->second.focusedClient, serial, /*press=*/true);
     for (const auto& [res, b] : m_toolBindings) {
         if (b && !b->removed && b->inProximity && b->toolId == toolId && b->client == it->second.focusedClient) {
             zwp_tablet_tool_v2_send_down(res, serial);
@@ -734,6 +735,7 @@ void WlTabletV2Global::sendToolButton(std::uint32_t toolId, std::uint32_t button
         held.erase(pos);
     }
     const std::uint32_t serial = wl_display_next_serial(m_display);
+    m_compositor->seat().recordInputSerial(it->second.focusedClient, serial, pressed);
     const std::uint32_t state =
         pressed ? ZWP_TABLET_TOOL_V2_BUTTON_STATE_PRESSED : ZWP_TABLET_TOOL_V2_BUTTON_STATE_RELEASED;
     for (const auto& [res, b] : m_toolBindings) {

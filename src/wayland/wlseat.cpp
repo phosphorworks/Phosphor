@@ -230,6 +230,8 @@ void WlSeatGlobal::sendKeyboardEnterToClient(wl_client* client, wl_resource* sur
     if (!m_compositor || !client || !surfaceRes) {
         return;
     }
+    recordInputSerial(client, serial);
+    m_keyboardEnterSerial = serial;
     wl_array keys;
     wl_array_init(&keys);
     for (const std::uint32_t keycode : m_compositor->input().pressedKeys()) {
@@ -304,6 +306,7 @@ void WlSeatGlobal::sendKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
             wl_keyboard_send_key(res, serial, timeMs, evdevKeycode, state);
         }
     }
+    recordInputSerial(client, serial, pressed);
 }
 
 void WlSeatGlobal::sendKeyRepeat(std::uint32_t timeMs, std::uint32_t evdevKeycode)
@@ -324,6 +327,7 @@ void WlSeatGlobal::sendKeyRepeat(std::uint32_t timeMs, std::uint32_t evdevKeycod
             wl_keyboard_send_key(res, serial, timeMs, evdevKeycode, WL_KEYBOARD_KEY_STATE_REPEATED);
         }
     }
+    recordInputSerial(client, serial);
 #else
     (void)timeMs;
     (void)evdevKeycode;
@@ -353,6 +357,7 @@ void WlSeatGlobal::recordPointerFocusEnterSerial(wl_client* client, std::uint32_
     if (!client) {
         return;
     }
+    recordInputSerial(client, serial);
     if (m_pointerFocusSerialClient != client) {
         m_pointerFocusSerialClient = client;
         m_pointerFocusEnterSerialCount = 0;
@@ -586,6 +591,7 @@ void WlSeatGlobal::sendPointerButton(std::uint32_t timeMs, std::uint32_t button,
     }
     const std::uint32_t serial = m_compositor->display().nextSerial();
     const std::uint32_t state = pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED;
+    recordInputSerial(client, serial, pressed);
     bool delivered = false;
     for (auto& [res, binding] : m_pointerBindings) {
         if (binding && binding->client == client) {
@@ -620,6 +626,47 @@ bool WlSeatGlobal::matchesLastButtonPress(wl_client* client, std::uint32_t seria
         *outButton = m_lastButtonCode;
     }
     return true;
+}
+
+void WlSeatGlobal::recordInputSerial(wl_client* client, std::uint32_t serial, bool press) noexcept
+{
+    if (press) {
+        dropInputSerialsOfOthers(client);
+    }
+    m_inputSerials[m_inputSerialNext] = {.client = client, .serial = serial};
+    m_inputSerialNext = (m_inputSerialNext + 1) % MaxInputSerials;
+}
+
+void WlSeatGlobal::dropInputSerialsOfOthers(const wl_client* client) noexcept
+{
+    std::replace_if(
+        m_inputSerials.begin(), m_inputSerials.end(),
+        [client](const InputSerial& input) {
+            return input.client != client;
+        },
+        InputSerial{});
+}
+
+void WlSeatGlobal::recordPressFor(SurfaceId surfaceId) noexcept
+{
+    if (const wl_client* const client = surfaceClient(surfaceId)) {
+        dropInputSerialsOfOthers(client);
+    }
+}
+
+bool WlSeatGlobal::isRecentInputSerial(wl_client* client, std::uint32_t serial) const noexcept
+{
+    if (!client || serial == 0) {
+        return false;
+    }
+    if (serial == m_keyboardEnterSerial && m_compositor
+        && surfaceClient(m_compositor->input().keyboardFocus()) == client) {
+        // Some clients give this one for each request, however much the user typed since.
+        return true;
+    }
+    return std::any_of(m_inputSerials.begin(), m_inputSerials.end(), [&](const InputSerial& input) {
+        return input.client == client && input.serial == serial;
+    });
 }
 
 bool WlSeatGlobal::matchesPointerWarpSerial(wl_resource* pointerRes, wl_client* client,
@@ -1249,7 +1296,8 @@ void WlSeatGlobal::seatGetKeyboard(wl_client* client, wl_resource* resource, std
                     std::memcpy(ptr, &keycode, sizeof(std::uint32_t));
                 }
             }
-            const std::uint32_t serial = self->m_compositor->display().nextSerial();
+            // The same enter as that of the other keyboards of the client, so the same serial.
+            const std::uint32_t serial = self->m_keyboardEnterSerial;
             const XkbModifierWireState mods = self->m_compositor->input().keymap().wireState();
             wl_keyboard_send_enter(kbRes, serial, surfRes, &keys);
             wl_keyboard_send_modifiers(kbRes, serial, mods.depressed, mods.latched, mods.locked, mods.group);

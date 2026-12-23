@@ -273,6 +273,7 @@ struct TestClient
     int pointerEnterCount = 0;
     int pointerLeaveCount = 0;
     std::uint32_t lastButtonSerial = 0;
+    std::uint32_t pointerEnterSerial = 0;
     int buttonReleaseCount = 0;
 
     bool connect(const std::string& socketName, Compositor& comp)
@@ -301,7 +302,9 @@ struct TestClient
                         self->pointer = wl_seat_get_pointer(self->seat);
                         static const wl_pointer_listener kPtrListener = []() {
                             wl_pointer_listener l{};
-                            l.enter = [](void* d, wl_pointer*, std::uint32_t, wl_surface*, wl_fixed_t, wl_fixed_t) {
+                            l.enter = [](void* d, wl_pointer*, std::uint32_t serial, wl_surface*, wl_fixed_t,
+                                         wl_fixed_t) {
+                                static_cast<TestClient*>(d)->pointerEnterSerial = serial;
                                 ++static_cast<TestClient*>(d)->pointerEnterCount;
                             };
                             l.leave = [](void* d, wl_pointer*, std::uint32_t, wl_surface*) {
@@ -763,6 +766,42 @@ public:
 
 using namespace Phase6Test;
 
+/// The user clicks in the middle of the view, and the client gets the events.
+void clickView(TestClient& client, Compositor& comp, ViewId view)
+{
+    const RectI area = comp.views().hot(view)->geometry;
+    comp.injectPointerMotionAbsolute(1, area.x + area.width / 2.0, area.y + area.height / 2.0);
+    comp.injectPointerButton(1, 272 /* BTN_LEFT */, true);
+    comp.injectPointerButton(1, 272 /* BTN_LEFT */, false);
+    client.pump(comp);
+}
+
+/// Records the serial of the last keyboard enter and of the last key that the client gets.
+wl_keyboard* listenToKeys(TestClient& c, std::array<std::uint32_t, 2>& serials)
+{
+    static const wl_keyboard_listener kKeys = {
+        .keymap =
+            [](void*, wl_keyboard*, std::uint32_t, int fd, std::uint32_t) {
+                ::close(fd);
+            },
+        .enter =
+            [](void* d, wl_keyboard*, std::uint32_t serial, wl_surface*, wl_array*) {
+                static_cast<std::uint32_t*>(d)[0] = serial;
+            },
+        .leave = [](void*, wl_keyboard*, std::uint32_t, wl_surface*) { },
+        .key =
+            [](void* d, wl_keyboard*, std::uint32_t serial, std::uint32_t, std::uint32_t, std::uint32_t) {
+                static_cast<std::uint32_t*>(d)[1] = serial;
+            },
+        .modifiers = [](void*, wl_keyboard*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+                        std::uint32_t) { },
+        .repeat_info = [](void*, wl_keyboard*, std::int32_t, std::int32_t) { },
+    };
+    wl_keyboard* const keyboard = wl_seat_get_keyboard(c.seat);
+    wl_keyboard_add_listener(keyboard, &kKeys, serials.data());
+    return keyboard;
+}
+
 /// Two outputs and one client, for the cases where a toplevel asks for maximized or fullscreen. Each case opens
 /// one window and destroys it before the next. The helpers return false on a failure, so that each call is in a
 /// QVERIFY and the case stops there.
@@ -1109,6 +1148,8 @@ private Q_SLOTS:
                 },
         };
         xdg_activation_token_v1_add_listener(tokenObj, &kTokListener, &receivedToken);
+        clickView(client, comp, viewA);
+        xdg_activation_token_v1_set_serial(tokenObj, client.lastButtonSerial, client.seat);
         xdg_activation_token_v1_set_app_id(tokenObj, "app.b");
         xdg_activation_token_v1_set_surface(tokenObj, winA.surface);
         xdg_activation_token_v1_commit(tokenObj);
@@ -1132,6 +1173,452 @@ private Q_SLOTS:
         winB.destroy();
         winA.destroy();
         client.pump(comp);
+    }
+
+    void testActivationNeedsUserAction_data()
+    {
+        QTest::addColumn<QString>("proof");
+        QTest::addColumn<int>("policy");
+        QTest::addColumn<bool>("focused");
+        const auto row = [](const char* name, const char* proof, FocusStealingPrevention policy, bool focused) {
+            QTest::newRow(name) << QString::fromLatin1(proof) << static_cast<int>(policy) << focused;
+        };
+        // Qt's alert() asks for its token with no serial.
+        row("no serial", "none", FocusStealingPrevention::Low, false);
+        row("no serial, no prevention", "none", FocusStealingPrevention::None, true);
+        row("serial that no event had", "invented", FocusStealingPrevention::Low, false);
+        row("serial of another client", "foreign", FocusStealingPrevention::Low, false);
+        row("keyboard focus of another client", "foreign focus", FocusStealingPrevention::Low, false);
+        row("serial from before other input", "old", FocusStealingPrevention::Low, false);
+        row("serial from before a click on another title bar", "title bar", FocusStealingPrevention::Low, false);
+        row("serial from before a right click on another title bar", "title bar, right", FocusStealingPrevention::Low,
+            false);
+        row("click", "click", FocusStealingPrevention::Low, true);
+        row("key", "key", FocusStealingPrevention::Low, true);
+        // Firefox and Chromium give the serial of the keyboard focus, and Qt that of the pointer enter.
+        row("keyboard focus", "keyboard", FocusStealingPrevention::Low, true);
+        row("pointer enter", "pointer", FocusStealingPrevention::Low, true);
+        row("click, medium", "click", FocusStealingPrevention::Medium, false);
+        row("click, high", "click", FocusStealingPrevention::High, false);
+    }
+
+    /// A window that is not active gets the focus only when its client shows that the user acted. Without that it
+    /// becomes urgent.
+    void testActivationNeedsUserAction()
+    {
+        QFETCH(const QString, proof);
+        QFETCH(const int, policy);
+        QFETCH(const bool, focused);
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1280, .height = 720, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        comp.setClockOverrideNs(1'000'000'000ULL);
+        FocusConfig focus = comp.input().focusConfig();
+        focus.focusStealingPrevention = static_cast<FocusStealingPrevention>(policy);
+        comp.setFocusConfig(focus);
+
+        TestClient client;
+        TestClient other;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        QVERIFY(other.connect(comp.display().socketName(), comp));
+        TestToplevel win;
+        TestToplevel active;
+        QVERIFY(win.create(client, comp, "app.alert", "Alert", 400, 300));
+        QVERIFY(active.create(other, comp, "app.active", "Active", 400, 300));
+        const ViewId alertView = comp.stackingOrder().at(0);
+        const ViewId activeView = comp.stackingOrder().at(1);
+        QVERIFY(comp.setViewGeometry(alertView, RectI{50, 100, 400, 300}));
+        QVERIFY(comp.setViewGeometry(activeView, RectI{700, 100, 400, 300}));
+        std::array<std::uint32_t, 2> otherKeySerials{};
+        wl_keyboard* const otherKeyboard = listenToKeys(other, otherKeySerials);
+        const auto otherKeyboardGuard = qScopeGuard([otherKeyboard] {
+            wl_keyboard_destroy(otherKeyboard);
+        });
+        std::array<std::uint32_t, 2> keySerials{};
+        wl_keyboard* const keyboard = listenToKeys(client, keySerials);
+        const auto keyboardGuard = qScopeGuard([keyboard] {
+            wl_keyboard_destroy(keyboard);
+        });
+        client.pump(comp);
+
+        // The user acts in the other window first, then in this one. Another window is active when the request comes.
+        clickView(other, comp, activeView);
+        client.pump(comp);
+        comp.focusView(activeView);
+        comp.focusView(alertView);
+        clickView(client, comp, alertView);
+        comp.injectKey(2, 30 /* KEY_A */, true);
+        comp.injectKey(2, 30 /* KEY_A */, false);
+        client.pump(comp);
+        comp.focusView(activeView);
+        if (proof.startsWith(QLatin1String("title bar"))) {
+            const std::uint32_t button = proof == QLatin1String("title bar") ? 272 /* BTN_LEFT */ : 273 /* BTN_RIGHT */;
+            comp.setViewServerDecorations(activeView, true);
+            const RectI frame = comp.viewFrameGeometry(activeView);
+            QVERIFY(frame.y < comp.views().hot(activeView)->geometry.y);
+            comp.injectPointerMotionAbsolute(3, frame.x + frame.width / 2.0,
+                                             (frame.y + comp.views().hot(activeView)->geometry.y) / 2.0);
+            comp.injectPointerButton(3, button, true);
+            comp.injectPointerButton(3, button, false);
+        }
+        if (proof == QLatin1String("old") || proof == QLatin1String("foreign")) {
+            // One click in the other window is enough.
+            clickView(other, comp, activeView);
+        }
+        client.pump(comp);
+        other.pump(comp);
+        QVERIFY(client.lastButtonSerial != 0 && other.lastButtonSerial != 0);
+        QVERIFY(client.pointerEnterSerial != 0 && keySerials[0] != 0 && keySerials[1] != 0);
+        QCOMPARE(comp.activeView(), activeView);
+
+        std::string token;
+        xdg_activation_token_v1* const tokenObj = xdg_activation_v1_get_activation_token(client.activation);
+        static const xdg_activation_token_v1_listener kListener = {
+            .done =
+                [](void* data, xdg_activation_token_v1*, const char* value) {
+                    *static_cast<std::string*>(data) = value;
+                },
+        };
+        xdg_activation_token_v1_add_listener(tokenObj, &kListener, &token);
+        if (proof == QLatin1String("invented")) {
+            xdg_activation_token_v1_set_serial(tokenObj, 0, client.seat);
+        } else if (proof == QLatin1String("foreign")) {
+            xdg_activation_token_v1_set_serial(tokenObj, other.lastButtonSerial, client.seat);
+        } else if (proof == QLatin1String("foreign focus")) {
+            QVERIFY(otherKeySerials[0] != 0);
+            xdg_activation_token_v1_set_serial(tokenObj, otherKeySerials[0], client.seat);
+        } else if (proof == QLatin1String("key")) {
+            xdg_activation_token_v1_set_serial(tokenObj, keySerials[1], client.seat);
+        } else if (proof == QLatin1String("keyboard")) {
+            xdg_activation_token_v1_set_serial(tokenObj, keySerials[0], client.seat);
+        } else if (proof == QLatin1String("pointer")) {
+            xdg_activation_token_v1_set_serial(tokenObj, client.pointerEnterSerial, client.seat);
+        } else if (proof != QLatin1String("none")) {
+            xdg_activation_token_v1_set_serial(tokenObj, client.lastButtonSerial, client.seat);
+        }
+        xdg_activation_token_v1_set_surface(tokenObj, win.surface);
+        xdg_activation_token_v1_commit(tokenObj);
+        client.pump(comp);
+        QVERIFY(!token.empty());
+        xdg_activation_v1_activate(client.activation, token.c_str(), win.surface);
+        client.pump(comp);
+
+        QCOMPARE(comp.activeView(), focused ? alertView : activeView);
+        QCOMPARE(comp.views().hot(alertView)->urgent, !focused);
+        xdg_activation_token_v1_destroy(tokenObj);
+    }
+
+    void testNewWindowGetsTheFocusOnce_data()
+    {
+        QTest::addColumn<QString>("request");
+        QTest::addColumn<int>("policy");
+        QTest::addColumn<bool>("focused");
+        const auto row = [](const char* name, const char* request, FocusStealingPrevention policy, bool focused) {
+            QTest::newRow(name) << QString::fromLatin1(request) << static_cast<int>(policy) << focused;
+        };
+        row("first request", "first", FocusStealingPrevention::Low, true);
+        row("request before the window maps", "before map", FocusStealingPrevention::Low, true);
+        row("request before the window maps, extreme", "before map", FocusStealingPrevention::Extreme, false);
+        row("high, from the active program, before the map", "active before map", FocusStealingPrevention::High, true);
+        row("high, from the active program, then its own", "active, own", FocusStealingPrevention::High, true);
+        row("locked session", "locked", FocusStealingPrevention::Low, false);
+        row("window shown again", "shown again", FocusStealingPrevention::Low, true);
+        row("second request", "second", FocusStealingPrevention::Low, false);
+        row("request after the window had the focus", "had focus", FocusStealingPrevention::Low, false);
+        row("first request comes late", "late", FocusStealingPrevention::Low, false);
+        row("medium, the user gives no input", "first", FocusStealingPrevention::Medium, true);
+        row("medium, the user types", "typing", FocusStealingPrevention::Medium, false);
+        row("medium, second request after a refused one", "refused", FocusStealingPrevention::Medium, false);
+        row("high", "first", FocusStealingPrevention::High, false);
+        row("extreme", "first", FocusStealingPrevention::Extreme, false);
+    }
+
+    /// Qt and Firefox ask for the focus with no serial when they show a window. A program that the user starts must not
+    /// open behind the window that is active.
+    void testNewWindowGetsTheFocusOnce()
+    {
+        QFETCH(const QString, request);
+        QFETCH(const int, policy);
+        QFETCH(const bool, focused);
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1280, .height = 720, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        std::uint64_t nowNs = 10'000'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        FocusConfig focus = comp.input().focusConfig();
+        focus.focusStealingPrevention = static_cast<FocusStealingPrevention>(policy);
+        comp.setFocusConfig(focus);
+
+        TestClient other;
+        TestClient client;
+        QVERIFY(other.connect(comp.display().socketName(), comp));
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel active;
+        QVERIFY(active.create(other, comp, "app.active", "Active", 400, 300));
+        const ViewId activeView = comp.stackingOrder().at(0);
+        TestToplevel win;
+        QVERIFY(win.createUnmapped(client, comp, "app.new", "New"));
+        const ViewId newView = comp.stackingOrder().at(1);
+
+        clickView(other, comp, activeView);
+        QVERIFY(other.lastButtonSerial != 0);
+        nowNs += 2'000'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        const auto requestFocus = [&](bool fromActive = false) {
+            TestClient& source = fromActive ? other : client;
+            std::string token;
+            xdg_activation_token_v1* const tokenObj = xdg_activation_v1_get_activation_token(source.activation);
+            static const xdg_activation_token_v1_listener kListener = {
+                .done =
+                    [](void* data, xdg_activation_token_v1*, const char* value) {
+                        *static_cast<std::string*>(data) = value;
+                    },
+            };
+            xdg_activation_token_v1_add_listener(tokenObj, &kListener, &token);
+            if (fromActive) {
+                xdg_activation_token_v1_set_serial(tokenObj, other.lastButtonSerial, other.seat);
+            }
+            xdg_activation_token_v1_set_surface(tokenObj, fromActive ? active.surface : win.surface);
+            xdg_activation_token_v1_commit(tokenObj);
+            source.pump(comp);
+            xdg_activation_v1_activate(client.activation, token.c_str(), win.surface);
+            xdg_activation_token_v1_destroy(tokenObj);
+            source.pump(comp);
+            client.pump(comp);
+        };
+        if (request.startsWith(QLatin1String("active"))) {
+            requestFocus(/*fromActive=*/true);
+        }
+        if (request == QLatin1String("before map") || request == QLatin1String("active, own")) {
+            requestFocus();
+        }
+        if (request == QLatin1String("locked")) {
+            comp.setSessionLocked(true);
+        }
+        QVERIFY(win.commitSize(client, comp, 400, 300, win.lastConfigureSerial));
+        QVERIFY(comp.views().hot(newView)->mapped);
+        if (request == QLatin1String("second")) {
+            requestFocus();
+            QCOMPARE(comp.activeView(), newView);
+            comp.focusView(activeView);
+        } else if (request == QLatin1String("had focus") || request == QLatin1String("shown again")) {
+            comp.focusView(newView);
+            comp.focusView(activeView);
+        } else if (request == QLatin1String("late")) {
+            nowNs += 60'000'000'000ULL;
+            comp.setClockOverrideNs(nowNs);
+        } else if (request == QLatin1String("typing") || request == QLatin1String("refused")) {
+            comp.injectKey(1, 30 /* KEY_A */, true);
+            comp.injectKey(1, 30 /* KEY_A */, false);
+        }
+        if (request == QLatin1String("refused")) {
+            requestFocus();
+            QVERIFY(comp.views().hot(newView)->urgent);
+            nowNs += 2'000'000'000ULL;
+            comp.setClockOverrideNs(nowNs);
+        }
+        if (request == QLatin1String("shown again")) {
+            wl_surface_attach(win.surface, nullptr, 0, 0);
+            wl_surface_commit(win.surface);
+            client.pump(comp);
+            QVERIFY(!comp.views().hot(newView)->mapped);
+            wl_surface_commit(win.surface);
+            client.pump(comp);
+            QVERIFY(win.commitSize(client, comp, 400, 300, win.lastConfigureSerial));
+            QVERIFY(comp.views().hot(newView)->mapped);
+        }
+        if (request != QLatin1String("before map") && !request.startsWith(QLatin1String("active"))) {
+            QCOMPARE(comp.activeView(), activeView);
+            requestFocus();
+        }
+
+        QCOMPARE(comp.activeView(), focused ? newView : activeView);
+        QCOMPARE(comp.views().hot(newView)->urgent, !focused);
+    }
+
+    /// A request from before the first map counts for that map only.
+    void testActivationBeforeMapCountsOnce()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel active;
+        QVERIFY(f.openNormal(active));
+        const ViewId activeView = f.onlyViewId();
+        TestToplevel win;
+        QVERIFY(win.createUnmapped(f.client, f.comp, "app.new", "New"));
+        const ViewId newView = f.comp.stackingOrder().back();
+        QVERIFY(newView != activeView);
+        const SurfaceId surface = f.comp.views().hot(newView)->surface;
+        f.comp.handleSurfaceActivationRequest(surface, SurfaceId{}, "app.new", /*byUserAction=*/false);
+        QCOMPARE(f.comp.activeView(), activeView);
+        QVERIFY(win.commitSize(f.client, f.comp, 400, 300, win.lastConfigureSerial));
+        QCOMPARE(f.comp.activeView(), newView);
+
+        f.comp.focusView(activeView);
+        wl_surface_attach(win.surface, nullptr, 0, 0);
+        wl_surface_commit(win.surface);
+        f.client.pump(f.comp);
+        wl_surface_commit(win.surface);
+        f.client.pump(f.comp);
+        QVERIFY(win.commitSize(f.client, f.comp, 400, 300, win.lastConfigureSerial));
+        QVERIFY(f.comp.views().hot(newView)->mapped);
+        QCOMPARE(f.comp.activeView(), activeView);
+        QVERIFY(!f.comp.views().hot(newView)->urgent);
+    }
+
+    /// A click on the tab of another client in the title bar is input for that client.
+    void testClickOnATabMakesOtherSerialsOld()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        const ViewId firstTab = f.onlyViewId();
+        TestClient other;
+        QVERIFY(other.connect(f.comp.display().socketName(), f.comp));
+        TestToplevel otherWin;
+        QVERIFY(otherWin.create(other, f.comp, "app.other", "Other", 400, 300));
+        const ViewId secondTab = f.comp.stackingOrder().back();
+        QVERIFY(secondTab != firstTab);
+        for (const ViewId tab : {firstTab, secondTab}) {
+            f.comp.setViewServerDecorations(tab, true);
+            QVERIFY(f.comp.setViewGeometry(tab, StateFixture::kNormal));
+        }
+        const TabGroupId group = f.comp.createTabGroup(firstTab);
+        QVERIFY(f.comp.addViewToTabGroup(group, secondTab));
+        QVERIFY(f.comp.activateTabInGroup(group, firstTab));
+        f.client.pump(f.comp);
+        clickView(f.client, f.comp, firstTab);
+        const std::uint32_t serial = f.client.lastButtonSerial;
+        const SurfaceCold* const surface = f.comp.surfaces().cold(f.comp.views().hot(firstTab)->surface);
+        wl_client* const client = wl_resource_get_client(surface->resource);
+        QVERIFY(f.comp.seat().isRecentInputSerial(client, serial));
+        RectI bar;
+        std::vector<RectI> segments;
+        QVERIFY(f.comp.computeTabIndicatorLayout(group, bar, segments));
+        QCOMPARE(segments.size(), std::size_t{2});
+        f.comp.injectPointerMotionAbsolute(2, segments[1].x + segments[1].width / 3.0,
+                                           segments[1].y + segments[1].height / 2.0);
+        f.comp.injectPointerButton(2, 272 /* BTN_LEFT */, true);
+        f.comp.injectPointerButton(2, 272 /* BTN_LEFT */, false);
+        QCOMPARE(f.comp.tabGroups().hot(group)->activeView, secondTab);
+        QVERIFY(!f.comp.seat().isRecentInputSerial(client, serial));
+    }
+
+    /// Another window lies below the title bar. A right click on the title bar is not for it.
+    void testRightClickOnTitleBarStaysOffTheWindowBelow()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel below;
+        QVERIFY(f.openNormal(below));
+        const ViewId belowView = f.onlyViewId();
+        TestToplevel above;
+        QVERIFY(above.create(f.client, f.comp, "app.above", "Above", 300, 200));
+        const ViewId aboveView = f.comp.stackingOrder().back();
+        QVERIFY(aboveView != belowView);
+        f.comp.setViewServerDecorations(aboveView, true);
+        QVERIFY(f.comp.setViewGeometry(aboveView, RectI{150, 200, 300, 200}));
+        f.comp.focusView(aboveView);
+        f.client.pump(f.comp);
+        const RectI frame = f.comp.viewFrameGeometry(aboveView);
+        QVERIFY(frame.y < 200);
+        f.comp.injectPointerMotionAbsolute(1, 300, (frame.y + 200) / 2.0);
+        f.client.lastButtonSerial = 0;
+        f.comp.injectPointerButton(1, 273 /* BTN_RIGHT */, true);
+        f.comp.injectPointerButton(1, 273 /* BTN_RIGHT */, false);
+        f.client.pump(f.comp);
+        QCOMPARE(f.client.lastButtonSerial, std::uint32_t{0});
+        QCOMPARE(f.comp.activeView(), aboveView);
+        // The button works again on the window itself.
+        f.comp.injectPointerMotionAbsolute(2, 300, 300);
+        f.comp.injectPointerButton(2, 273 /* BTN_RIGHT */, true);
+        f.comp.injectPointerButton(2, 273 /* BTN_RIGHT */, false);
+        f.client.pump(f.comp);
+        QVERIFY(f.client.lastButtonSerial != 0);
+    }
+
+    /// Firefox gives the serial of its keyboard enter with each request. That one stays good as long as the window
+    /// has the keyboard focus, after a lot of typing and after a click on a panel that takes no focus.
+    void testKeyboardEnterSerialStaysGoodWithTheFocus()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel target;
+        QVERIFY(f.openNormal(target));
+        const ViewId targetView = f.onlyViewId();
+        TestClient browser;
+        QVERIFY(browser.connect(f.comp.display().socketName(), f.comp));
+        TestToplevel win;
+        QVERIFY(win.create(browser, f.comp, "app.browser", "Browser", 400, 300));
+        const ViewId browserView = f.comp.stackingOrder().back();
+        QVERIFY(browserView != targetView);
+        QVERIFY(f.comp.setViewGeometry(browserView, RectI{700, 100, 400, 300}));
+        std::array<std::uint32_t, 2> serials{};
+        wl_keyboard* const keyboard = listenToKeys(browser, serials);
+        const auto keyboardGuard = qScopeGuard([keyboard] {
+            wl_keyboard_destroy(keyboard);
+        });
+        browser.pump(f.comp);
+        f.comp.focusView(targetView);
+        f.comp.focusView(browserView);
+        browser.pump(f.comp);
+        const std::uint32_t enterSerial = serials[0];
+        QVERIFY(enterSerial != 0);
+        // Another part of the client gets a keyboard of its own later. It sees the same enter.
+        std::array<std::uint32_t, 2> laterSerials{};
+        wl_keyboard* const later = listenToKeys(browser, laterSerials);
+        const auto laterGuard = qScopeGuard([later] {
+            wl_keyboard_destroy(later);
+        });
+        browser.pump(f.comp);
+        QCOMPARE(laterSerials[0], enterSerial);
+
+        const auto activates = [&] {
+            std::string token;
+            xdg_activation_token_v1* const request = xdg_activation_v1_get_activation_token(browser.activation);
+            static const xdg_activation_token_v1_listener kListener = {
+                .done =
+                    [](void* data, xdg_activation_token_v1*, const char* value) {
+                        *static_cast<std::string*>(data) = value;
+                    },
+            };
+            xdg_activation_token_v1_add_listener(request, &kListener, &token);
+            xdg_activation_token_v1_set_serial(request, enterSerial, browser.seat);
+            xdg_activation_token_v1_set_surface(request, win.surface);
+            xdg_activation_token_v1_commit(request);
+            browser.pump(f.comp);
+            // The browser gives the token to the other program, which activates its own window with it.
+            xdg_activation_v1_activate(f.client.activation, token.c_str(), target.surface);
+            f.client.pump(f.comp);
+            xdg_activation_token_v1_destroy(request);
+            return !token.empty() && f.comp.views().alive(browserView) && f.comp.activeView() == targetView;
+        };
+        for (int i = 0; i < 20; ++i) {
+            f.comp.injectKey(2, 30 /* KEY_A */, true);
+            f.comp.injectKey(2, 30 /* KEY_A */, false);
+        }
+        browser.pump(f.comp);
+        QCOMPARE(serials[0], enterSerial);
+        f.comp.injectPointerMotionAbsolute(3, 600, StateFixture::kPanelHeight / 2.0);
+        f.comp.injectPointerButton(3, 272 /* BTN_LEFT */, true);
+        f.comp.injectPointerButton(3, 272 /* BTN_LEFT */, false);
+        QCOMPARE(f.comp.activeView(), browserView);
+        QVERIFY(activates());
+
+        // The browser lost the focus, and the user types in another window.
+        TestToplevel third;
+        QVERIFY(third.create(f.client, f.comp, "app.third", "Third", 400, 300));
+        const ViewId thirdView = f.comp.stackingOrder().back();
+        f.comp.focusView(thirdView);
+        f.comp.injectKey(4, 30 /* KEY_A */, true);
+        f.comp.injectKey(4, 30 /* KEY_A */, false);
+        QVERIFY(!activates());
+        QCOMPARE(f.comp.activeView(), thirdView);
     }
 
     void testXdgDialogIconAndForeign()

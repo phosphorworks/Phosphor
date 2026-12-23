@@ -745,6 +745,8 @@ struct ViewHot
     bool geometryIsState = false;
     std::uint32_t resizeEdges = 0;
     std::uint64_t tagMask = 0; ///< Bitmask of normalized multi-tag memberships (workspace#106)
+    /// The time of the map, or 0 after the first focus or the first activation request.
+    std::uint64_t mappedWithoutFocusNs = 0;
 };
 
 struct ViewCold
@@ -757,6 +759,15 @@ struct ViewCold
     std::uint32_t mapGeneration = 0; ///< Incremented on each map transition so remaps rotate stableId
     std::vector<WorkspaceId> pinnedWorkspaces; ///< Additional workspaces when a view is pinned to multiple workspaces
     std::vector<std::string> tags; ///< Sorted normalized multi-tag labels assigned to this view (workspace#106)
+    struct ActivationRequest
+    {
+        SurfaceId sourceSurface;
+        std::string appId;
+        bool byUserAction = false;
+    };
+    static constexpr std::size_t MaxActivationsBeforeMap = 4;
+    /// Clients can ask for the focus before the first buffer. The map judges the requests in their order.
+    std::vector<ActivationRequest> activationsBeforeMap;
 };
 
 /// Hot per-tab-group state (Phase 12).
@@ -2491,7 +2502,10 @@ public:
     }
 
     // Phase 6 Wayland protocol callbacks into core.
-    void handleSurfaceActivationRequest(SurfaceId targetSurface, SurfaceId sourceSurface, std::string_view appId);
+    /// Focuses the view, or marks it as urgent when the focus policy does not allow that. @p byUserAction is true when
+    /// the client proves that an input event of the user led to the request.
+    void handleSurfaceActivationRequest(SurfaceId targetSurface, SurfaceId sourceSurface, std::string_view appId,
+                                        bool byUserAction);
     void setToplevelParent(XdgToplevelId childToplevel, XdgToplevelId parentToplevel);
     void setToplevelDialog(XdgToplevelId toplevelId, bool isDialog);
     void setToplevelModal(XdgToplevelId toplevelId, bool isModal);
@@ -2859,7 +2873,8 @@ private:
     void updateShakeToFind(std::uint64_t nowNs, double dx, double dy);
     void applyDeferredFocusTarget(ViewId target, bool clearFocus);
     [[nodiscard]] bool isModifierEvdevKeycode(std::uint32_t evdevKeycode) const noexcept;
-    [[nodiscard]] bool shouldAllowActivation(SurfaceId targetSurface, SurfaceId sourceSurface) const noexcept;
+    [[nodiscard]] bool shouldAllowActivation(SurfaceId targetSurface, SurfaceId sourceSurface, bool isNewView,
+                                             bool byUserAction) const noexcept;
     [[nodiscard]] double outputScaleAtPointer() const noexcept;
     void resolveDefaultCursorMetrics(std::uint32_t shape, std::int32_t& outW, std::int32_t& outH, std::int32_t& outHotX,
                                      std::int32_t& outHotY, std::uint64_t& outSpriteSerial) noexcept;
@@ -2886,6 +2901,12 @@ private:
     void drainCommits();
     void syncViewVisibility(ViewId viewId);
     void prepareViewStableIdForMap(ViewId viewId);
+    /// Gives a view that just mapped the focus when no view has it. Otherwise the client can ask for it once per map.
+    void offerFocusToNewView(ViewId viewId);
+    /// Handles the activation requests that came before the view mapped.
+    void applyActivationsBeforeMap(ViewId viewId);
+    /// Returns true if the view mapped a short time ago, and had no focus and no activation request since.
+    [[nodiscard]] bool awaitsFirstActivation(const ViewHot& view) const noexcept;
     bool syncToplevelDialogFloating(XdgToplevelId toplevelId);
     /// The geometry that maximized or fullscreen gives the view on its output, empty without an output.
     [[nodiscard]] RectI maximizedGeometryFor(ViewId viewId) const noexcept;

@@ -72,6 +72,17 @@ public:
     [[nodiscard]] bool matchesLastButtonPress(wl_client* client, std::uint32_t serial,
                                               std::uint32_t* outButton = nullptr) const noexcept;
 
+    /// Remembers a serial that @p client got with an input or focus event. A press gives the attention of the user to
+    /// @p client, so it makes the serials of the other clients too old.
+    void recordInputSerial(wl_client* client, std::uint32_t serial, bool press = false) noexcept;
+    /// A press that no client gets, but that is for the client of @p surfaceId: on the title bar of its window, or a
+    /// key that an input method takes. It makes the serials of the other clients too old.
+    void recordPressFor(SurfaceId surfaceId) noexcept;
+    /// Returns true if @p client got @p serial with one of its last events (a button, a key, an enter or a tablet
+    /// tool), and the user pressed nothing in another client since. The serial of the enter that gave @p client the
+    /// keyboard focus counts as long as it has that focus.
+    [[nodiscard]] bool isRecentInputSerial(wl_client* client, std::uint32_t serial) const noexcept;
+
     /// Returns true if @p pointerRes belongs to this seat for @p client and @p serial matches
     /// an enter serial delivered to @p client during its current pointer focus.
     [[nodiscard]] bool matchesPointerWarpSerial(wl_resource* pointerRes, wl_client* client,
@@ -287,6 +298,17 @@ private:
     wl_client* m_lastButtonClient = nullptr;
     SurfaceId m_lastButtonSurface;
     std::uint32_t m_lastButtonCode = 0;
+
+    struct InputSerial
+    {
+        wl_client* client = nullptr;
+        std::uint32_t serial = 0;
+    };
+    static constexpr std::size_t MaxInputSerials = 32;
+    std::array<InputSerial, MaxInputSerials> m_inputSerials{};
+    std::size_t m_inputSerialNext = 0;
+    void dropInputSerialsOfOthers(const wl_client* client) noexcept;
+    std::uint32_t m_keyboardEnterSerial = 0; ///< Of the surface that has the keyboard focus.
 
     static constexpr std::size_t MaxPointerFocusEnterSerials = 16;
     wl_client* m_pointerFocusSerialClient = nullptr;

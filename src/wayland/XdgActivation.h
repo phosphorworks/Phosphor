@@ -51,8 +51,8 @@ private:
     {
         std::string appId;
         SurfaceId sourceSurface;
-        std::uint32_t serial = 0;
-        bool hasSerial = false;
+        /// The client asked for the token with the serial of a recent input event of the user.
+        bool byUserAction = false;
         std::uint64_t createdAtNs = 0;
     };
 

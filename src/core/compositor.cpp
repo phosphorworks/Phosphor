@@ -3354,9 +3354,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                         }
                     }
                     prepareViewStableIdForMap(tl->view);
-                    if (!m_input.activeView().isValid()) {
-                        focusView(tl->view);
-                    }
+                    offerFocusToNewView(tl->view);
                     m_foreignToplevel.onViewMapped(tl->view);
                     if (m_placementObserver.onViewMapped) {
                         m_placementObserver.onViewMapped(m_placementObserver.userData, tl->view);
@@ -3371,6 +3369,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     if (m_scriptingObserver.onViewMapped && !m_shuttingDown) {
                         m_scriptingObserver.onViewMapped(m_scriptingObserver.userData, tl->view);
                     }
+                    applyActivationsBeforeMap(tl->view);
                 } else if (!contentVisible && viewWasMapped) {
                     m_xdgSessionManagement.onToplevelUnmapped(xdg->toplevel);
                     m_wlDataDevice.onToplevelUnmappedOrDestroyed(xdg->toplevel);
@@ -6994,6 +6993,7 @@ void Compositor::focusView(ViewId viewId)
 
     const bool wasUrgent = nextVh->urgent;
     nextVh->urgent = false;
+    nextVh->mappedWithoutFocusNs = 0;
     if (wasUrgent && nextVh->tabGroup.isValid()) {
         if (TabGroupHot* const tgh = m_tabGroups.hot(nextVh->tabGroup)) {
             ++tgh->indicatorCacheRevision;
@@ -7953,7 +7953,8 @@ bool Compositor::isModifierEvdevKeycode(std::uint32_t evdevKeycode) const noexce
     }
 }
 
-bool Compositor::shouldAllowActivation(SurfaceId targetSurface, SurfaceId sourceSurface) const noexcept
+bool Compositor::shouldAllowActivation(SurfaceId targetSurface, SurfaceId sourceSurface, bool isNewView,
+                                       bool byUserAction) const noexcept
 {
     const ViewId activeVid = m_input.activeView();
     if (!activeVid.isValid()) {
@@ -7970,8 +7971,12 @@ bool Compositor::shouldAllowActivation(SurfaceId targetSurface, SurfaceId source
     if (policy == FocusStealingPrevention::None) {
         return true;
     }
-    if (policy == FocusStealingPrevention::Extreme) {
+    // A client that only wants attention asks for its token without a serial.
+    if (policy == FocusStealingPrevention::Extreme || (!byUserAction && !isNewView)) {
         return false;
+    }
+    if (policy == FocusStealingPrevention::Low) {
+        return true;
     }
 
     auto surfaceClient = [this](SurfaceId sid) noexcept -> wl_client* {
@@ -7994,16 +7999,7 @@ bool Compositor::shouldAllowActivation(SurfaceId targetSurface, SurfaceId source
     const std::uint64_t nowNs = currentMonotonicNs();
     const std::uint64_t quietNs =
         (m_lastUserInputNs > 0 && nowNs >= m_lastUserInputNs) ? (nowNs - m_lastUserInputNs) : UINT64_MAX;
-    if (policy == FocusStealingPrevention::Medium) {
-        return quietNs >= 1'000ULL * 1'000'000ULL;
-    }
-    // FocusStealingPrevention::Low: block only during an active input burst when unauthenticated.
-    const wl_client* const targetClient = surfaceClient(targetSurface);
-    const bool sameClient = (activeClient != nullptr && targetClient == activeClient);
-    if (sameClient || sourceSurface.isValid()) {
-        return true;
-    }
-    return quietNs >= 100ULL * 1'000'000ULL;
+    return quietNs >= 1'000ULL * 1'000'000ULL;
 }
 
 void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double globalX, double globalY, double dxUnaccel,
@@ -8457,6 +8453,26 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         double ly = 0.0;
         ViewId hitView;
         const SurfaceId hitSurf = surfaceAt(m_input.pointerX(), m_input.pointerY(), lx, ly, &hitView);
+        if (!m_sessionLocked && !m_wlSeat.isPointerLocked()) {
+            ViewId pressedView;
+            const DecorationHitPart part = hitTestDecoration(m_input.pointerX(), m_input.pointerY(), pressedView);
+            const ViewHot* const pressedHot = part != DecorationHitPart::None ? m_views.hot(pressedView) : nullptr;
+            if (pressedHot && !isSurfaceAboveViewDecoration(hitSurf, hitView, pressedView)) {
+                m_wlSeat.recordPressFor(pressedHot->surface);
+                const bool onTitleBar =
+                    part == DecorationHitPart::TitleBar || ssdButtonForHitPart(part) != SsdButton::None;
+                const bool hasAction = button == 272 /* BTN_LEFT */
+                    || (button == 274 /* BTN_MIDDLE */ && part == DecorationHitPart::TitleBar
+                        && m_windowBehavior.titlebarMiddleClick != TitlebarAction::None);
+                if (onTitleBar && !hasAction) {
+                    // The window below the title bar gets nothing of this press.
+                    if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+                        m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
+                    }
+                    return;
+                }
+            }
+        }
         if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && button == 274 /* BTN_MIDDLE */
             && m_windowBehavior.titlebarMiddleClick != TitlebarAction::None) {
             ViewId midView;
@@ -8503,6 +8519,8 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                             focusView(hitTabView);
                             m_inPointerFocusUpdate = prevInPointerUpdate;
                         }
+                        // The press is for the tab that shows now, not for the one before.
+                        m_wlSeat.recordPressFor(m_input.keyboardFocus());
                         const ViewHot* const tvh = m_views.hot(hitTabView);
                         if (!m_sessionLocked && tvh && tvh->mapped && tvh->tabGroup == hitTabGroup) {
                             // Begin a lightweight TabTearOff grab: releasing before kTabTearOffThresholdPx
@@ -8550,6 +8568,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                             focusView(hitTabView);
                             m_inPointerFocusUpdate = prevInPointerUpdate;
                         }
+                        m_wlSeat.recordPressFor(m_input.keyboardFocus());
                         const ViewHot* const tvh = m_views.hot(hitTabView);
                         if (!m_sessionLocked && tvh && tvh->mapped && tvh->tabGroup == hitTabGroup) {
                             m_interactiveGrab = InteractiveGrabState{};
@@ -9227,6 +9246,8 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
         const bool grabbed = m_textInputMethod.forwardKeyToGrab(timeMs, evdevKeycode, pressed);
         if (!grabbed) {
             m_wlSeat.sendKey(timeMs, evdevKeycode, pressed);
+        } else if (pressed) {
+            m_wlSeat.recordPressFor(m_input.keyboardFocus());
         }
     }
     if (modsChanged && !skipReleaseAfterFocusChange) {
@@ -10549,6 +10570,37 @@ void Compositor::prepareViewStableIdForMap(ViewId viewId)
         vc->stableId = (vh->isXwayland ? "x11-" : "phosphor-view-") + std::to_string(m_nextStableViewId++);
     }
     ++vc->mapGeneration;
+}
+
+void Compositor::offerFocusToNewView(ViewId viewId)
+{
+    if (ViewHot* const vh = m_views.hot(viewId)) {
+        vh->mappedWithoutFocusNs = currentMonotonicNs();
+    }
+    if (!m_input.activeView().isValid()) {
+        focusView(viewId);
+    }
+}
+
+void Compositor::applyActivationsBeforeMap(ViewId viewId)
+{
+    ViewCold* const vc = m_views.cold(viewId);
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vc || !vh || !vh->mapped) {
+        return;
+    }
+    const SurfaceId surface = vh->surface;
+    const std::vector<ViewCold::ActivationRequest> requests = std::exchange(vc->activationsBeforeMap, {});
+    for (const ViewCold::ActivationRequest& request : requests) {
+        handleSurfaceActivationRequest(surface, request.sourceSurface, request.appId, request.byUserAction);
+    }
+}
+
+bool Compositor::awaitsFirstActivation(const ViewHot& view) const noexcept
+{
+    // Clients ask when they show the window. A later request is a call for attention.
+    constexpr std::uint64_t MaxAgeNs = 5'000'000'000ULL;
+    return view.mappedWithoutFocusNs != 0 && currentMonotonicNs() - view.mappedWithoutFocusNs <= MaxAgeNs;
 }
 
 void Compositor::syncViewVisibility(ViewId viewId)
@@ -13928,9 +13980,7 @@ void Compositor::setXwaylandViewMapped(ViewId viewId, bool mapped)
 
     if (mapped && !wasMapped) {
         prepareViewStableIdForMap(viewId);
-        if (!m_input.activeView().isValid()) {
-            focusView(viewId);
-        }
+        offerFocusToNewView(viewId);
         m_foreignToplevel.onViewMapped(viewId);
         if (m_placementObserver.onViewMapped) {
             m_placementObserver.onViewMapped(m_placementObserver.userData, viewId);
@@ -15512,14 +15562,26 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
 }
 
 void Compositor::handleSurfaceActivationRequest(SurfaceId targetSurface, SurfaceId sourceSurface,
-                                                std::string_view appId)
+                                                std::string_view appId, bool byUserAction)
 {
     const ViewId viewId = viewIdFromSurface(targetSurface);
     ViewHot* const vh = m_views.hot(viewId);
-    if (!vh || !vh->mapped) {
+    if (!vh) {
         return;
     }
-    if (isViewVisibleOnActiveWorkspace(viewId) && shouldAllowActivation(targetSurface, sourceSurface)) {
+    if (!vh->mapped) {
+        ViewCold* const vc = m_views.cold(viewId);
+        if (vc && vc->activationsBeforeMap.size() < ViewCold::MaxActivationsBeforeMap) {
+            vc->activationsBeforeMap.push_back(
+                {.sourceSurface = sourceSurface, .appId = std::string(appId), .byUserAction = byUserAction});
+        }
+        return;
+    }
+    const bool isNewView = awaitsFirstActivation(*vh);
+    vh->mappedWithoutFocusNs = 0;
+    // The lock screen has the focus, so the window can only ask for attention.
+    if (!m_sessionLocked && isViewVisibleOnActiveWorkspace(viewId)
+        && shouldAllowActivation(targetSurface, sourceSurface, isNewView, byUserAction)) {
         raiseView(viewId);
         focusView(viewId);
     } else if (!vh->urgent) {
