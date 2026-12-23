@@ -44,6 +44,7 @@
 #include <memory>
 #include <optional>
 #include <poll.h>
+#include <span>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
@@ -603,6 +604,9 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
 
     // Pump host compositor so nested Phosphor renders innerClient, reads back to host SHM,
     // commits to host xdg_toplevel, and host Phosphor renders that xdg_toplevel.
+    int hostPeriodMs = 0;
+    QElapsedTimer hostStepClock;
+    hostStepClock.start();
     auto runCtl = [&](const QStringList& args, QByteArray& outStdout) -> int {
         QProcess ctl;
         const auto ctlGuard = qScopeGuard([&]() {
@@ -613,8 +617,11 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
         QElapsedTimer waitT;
         waitT.start();
         while (ctl.state() != QProcess::NotRunning && waitT.elapsed() < 10000) {
-            hostComp.display().dispatchPending(5);
-            (void)hostRenderer.renderFrame(hostComp, static_cast<std::uint32_t>(hostClock.elapsed()));
+            if (hostStepClock.elapsed() >= hostPeriodMs) {
+                hostStepClock.restart();
+                hostComp.display().dispatchPending(5);
+                (void)hostRenderer.renderFrame(hostComp, static_cast<std::uint32_t>(hostClock.elapsed()));
+            }
             ctl.waitForFinished(10);
         }
         if (ctl.state() != QProcess::NotRunning) {
@@ -696,20 +703,37 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
         // A capture does not wait until the host gives the presented buffer back. The host does that only when it has
         // the next frame, so each wait would last one second. The second fastest call counts, so a slow machine
         // passes.
+        const auto timeCaptures = [&](std::span<qint64> callMs) {
+            for (qint64& ms : callMs) {
+                QElapsedTimer captureClock;
+                captureClock.start();
+                QCOMPARE(runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"),
+                                 QStringLiteral("test.capture"), QStringLiteral("--arg"), QStringLiteral("outputName="),
+                                 QStringLiteral("--arg"), QStringLiteral("pngPath=") + capturePath},
+                                captureOut),
+                         0);
+                ms = captureClock.elapsed();
+                QCOMPARE(QImage(capturePath).convertToFormat(QImage::Format_RGBA8888), captured);
+            }
+            std::ranges::sort(callMs);
+        };
         std::array<qint64, 4> callMs{};
-        for (qint64& ms : callMs) {
-            QElapsedTimer captureClock;
-            captureClock.start();
-            QCOMPARE(runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"),
-                             QStringLiteral("test.capture"), QStringLiteral("--arg"), QStringLiteral("outputName="),
-                             QStringLiteral("--arg"), QStringLiteral("pngPath=") + capturePath},
-                            captureOut),
-                     0);
-            ms = captureClock.elapsed();
-            QCOMPARE(QImage(capturePath).convertToFormat(QImage::Format_RGBA8888), captured);
-        }
-        std::sort(callMs.begin(), callMs.end());
+        timeCaptures(callMs);
         QVERIFY2(callMs[1] < 900, qPrintable(QStringLiteral("%1 ms").arg(callMs[1])));
+
+        // A slow host takes no frame for a while, so captures use up all three buffers. Each third capture then waits
+        // for the host, but only until it takes its next frame.
+        hostPeriodMs = 300;
+        std::array<qint64, 9> slowHostMs{};
+        timeCaptures(slowHostMs);
+
+        // A host that takes no frame at all costs each capture one wait of a second, not two.
+        hostPeriodMs = 60000;
+        std::array<qint64, 5> stoppedHostMs{};
+        timeCaptures(stoppedHostMs);
+        hostPeriodMs = 0;
+        QVERIFY2(stoppedHostMs[2] < 1700, qPrintable(QStringLiteral("%1 ms").arg(stoppedHostMs[2])));
+        QVERIFY2(slowHostMs[6] < 900, qPrintable(QStringLiteral("%1 ms").arg(slowHostMs[6])));
         const qint64 frameBytes = 200 * 160 * 4;
         QFile recording(recordPath);
         QVERIFY(recording.open(QIODevice::ReadOnly));

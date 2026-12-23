@@ -143,6 +143,12 @@ public:
     /// Returns nullptr if all slots are currently held by the host.
     [[nodiscard]] Slot* acquireNext(BusyFn isBusy = nullptr, void* busyUserData = nullptr) noexcept;
 
+    /// The buffer that acquireNext() tries first. A host that takes newer frames gives it back.
+    [[nodiscard]] std::uint64_t oldestBufferKey() const noexcept
+    {
+        return m_slots[m_nextAcquire].bufferKey;
+    }
+
     /// Wait on host implicit read fences (DMA_BUF_IOCTL_EXPORT_SYNC_FILE) and
     /// re-acquire queue ownership from VK_QUEUE_FAMILY_FOREIGN_EXT before QRhi
     /// renders into @p slot.
