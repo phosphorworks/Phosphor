@@ -2272,7 +2272,8 @@ void PlacementController::evaluateWindowRules(ViewId id, bool isInitialOpen)
             && effectiveKeepFloatingAboveForScreen(engineScreenForView(id));
         if (layerToken.has_value() || wantKeepFloatingAbove) {
             if (!m_preRuleLayers.contains(id.raw) && liveVh) {
-                m_preRuleLayers.insert(id.raw, PreRuleLayerSnapshot{liveVh->keepAbove, liveVh->keepBelow});
+                m_preRuleLayers.insert(
+                    id.raw, PreRuleLayerSnapshot{.keepAbove = liveVh->keepAbove, .keepBelow = liveVh->keepBelow});
             }
             bool targetAbove = false;
             bool targetBelow = false;
@@ -2284,6 +2285,10 @@ void PlacementController::evaluateWindowRules(ViewId id, bool isInitialOpen)
                 }
             } else {
                 targetAbove = true;
+            }
+            if (const auto own = m_preRuleLayers.find(id.raw); own != m_preRuleLayers.end()) {
+                own->ruleAbove = targetAbove;
+                own->ruleBelow = targetBelow;
             }
             // Write BOTH flags explicitly so a layer flip can never leave a stale opposite flag.
             (void)m_compositor->setViewKeepAbove(id, targetAbove);
@@ -3988,6 +3993,14 @@ void PlacementController::handleViewUnmapped(ViewId id)
     m_fullscreenViews.remove(id.raw);
     m_minimizedViews.remove(id.raw);
     m_maximizedViews.remove(id.raw);
+    if (const auto layer = m_preRuleLayers.constFind(id.raw);
+        layer != m_preRuleLayers.cend() && m_compositor && m_compositor->views().alive(id)) {
+        // The rules apply again at the next map. Without them, the window has the layer from before.
+        const PreRuleLayerSnapshot before = *layer;
+        const QScopedValueRollback<bool> guard(m_applyingRuleState, true);
+        (void)m_compositor->setViewKeepAbove(id, before.keepAbove);
+        (void)m_compositor->setViewKeepBelow(id, before.keepBelow);
+    }
     clearWindowRuleState(id);
     if (m_activeResizeSession.has_value() && m_activeResizeView == id) {
         if (m_runtime && m_runtime->windowTracker()) {
@@ -4145,6 +4158,15 @@ void PlacementController::handleViewMetadataChanged(ViewId id)
 void PlacementController::handleViewStateChanged(ViewId id)
 {
     queueZoneFrames();
+    if (const auto own = m_preRuleLayers.find(id.raw);
+        own != m_preRuleLayers.end() && !m_applyingRuleState && m_compositor) {
+        const ViewHot* const vh = m_compositor->views().hot(id);
+        if (vh && (vh->keepAbove != own->ruleAbove || vh->keepBelow != own->ruleBelow)) {
+            // The user or the client chose another layer. The rule applies again, and this layer comes after it.
+            own->keepAbove = vh->keepAbove;
+            own->keepBelow = vh->keepBelow;
+        }
+    }
     if (m_liveViews.contains(id.raw)) {
         publishViewMetadata(id);
         if (const auto holder = m_tileHolders.constFind(id.raw); holder != m_tileHolders.cend()) {

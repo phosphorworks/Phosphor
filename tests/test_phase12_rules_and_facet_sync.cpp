@@ -792,6 +792,115 @@ private Q_SLOTS:
         client.pump(comp);
     }
 
+    /// A rule or the option "keep floating above" gives a Wayland window another layer. The window goes away and comes
+    /// back, and then the rule or the option ends. The window has its own layer again.
+    void testWindowThatMapsAgainKeepsItsOwnLayer_data()
+    {
+        QTest::addColumn<QString>("layer");
+        QTest::addColumn<bool>("ownAbove");
+        QTest::addColumn<bool>("losesOwn");
+        QTest::addColumn<bool>("ownBelow");
+        QTest::newRow("a rule puts it above")
+            << QString(PhosphorEngineRules::WindowLayerToken::Above) << false << false << false;
+        QTest::newRow("a rule puts it above, and the user puts it below")
+            << QString(PhosphorEngineRules::WindowLayerToken::Above) << false << false << true;
+        QTest::newRow("a rule puts it above, and it was above until the user changed it")
+            << QString(PhosphorEngineRules::WindowLayerToken::Above) << true << true << false;
+        QTest::newRow("a rule puts it below")
+            << QString(PhosphorEngineRules::WindowLayerToken::Below) << false << false << false;
+        QTest::newRow("a rule puts it below, and it was above")
+            << QString(PhosphorEngineRules::WindowLayerToken::Below) << true << false << false;
+        QTest::newRow("the option keeps it above") << QString() << false << false << false;
+    }
+    void testWindowThatMapsAgainKeepsItsOwnLayer()
+    {
+        QFETCH(QString, layer);
+        QFETCH(bool, ownAbove);
+        QFETCH(bool, losesOwn);
+        QFETCH(bool, ownBelow);
+        OutputSpec spec{};
+        spec.name = "HEADLESS-1";
+        spec.width = 640;
+        spec.height = 480;
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec})));
+        const auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        const auto placementGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+        const auto setLayer = [&](bool on) {
+            if (layer.isEmpty()) {
+                placement.runtime()->settings()->setSnappingKeepFloatingAbove(on);
+            } else {
+                QList<PhosphorRules::Rule> rules;
+                if (on) {
+                    rules.append(makeAppRule(
+                        QStringLiteral("Layer"), 100, QStringLiteral("layer.app"),
+                        {PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetWindowLayer),
+                                                   QJsonObject{{PhosphorEngineRules::ActionParam::Value, layer}}}}));
+                }
+                QVERIFY(placement.runtime()->ruleService()->setAllRules(serializeRules(rules)));
+            }
+            QCoreApplication::processEvents();
+        };
+        setLayer(false);
+
+        Stage7WaylandClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        MappedTestWindow win;
+        QVERIFY(win.map(client, comp, "layer.app", "Layer", 240, 180, 0xFFFF0000u));
+        const ViewId vid = comp.views().ids().front();
+        (void)comp.setViewFloating(vid, true);
+        (void)comp.setViewKeepAbove(vid, ownAbove);
+        const bool isBelow = layer == PhosphorEngineRules::WindowLayerToken::Below;
+        const auto hasLayer = [&](bool above, bool below) {
+            const ViewHot* const vh = comp.views().hot(vid);
+            return vh && vh->keepAbove == above && vh->keepBelow == below;
+        };
+        QVERIFY(hasLayer(ownAbove, false));
+        setLayer(true);
+        QVERIFY(hasLayer(!isBelow, isBelow));
+        if (losesOwn) {
+            // The user takes the own layer away. The rule still counts, and the old layer does not come back.
+            QVERIFY(comp.setViewKeepAbove(vid, false));
+            QCoreApplication::processEvents();
+            QVERIFY(hasLayer(!isBelow, isBelow));
+            ownAbove = false;
+        }
+        if (ownBelow) {
+            // The rule still counts, and the choice of the user is the own layer now.
+            QVERIFY(comp.setViewKeepBelow(vid, true));
+            QCoreApplication::processEvents();
+            QVERIFY(hasLayer(!isBelow, isBelow));
+        }
+
+        wl_surface_attach(win.surface, nullptr, 0, 0);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QVERIFY(!comp.views().hot(vid)->mapped);
+        QVERIFY(hasLayer(ownAbove, ownBelow));
+
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        wl_surface_attach(win.surface, win.buffer.buffer, 0, 0);
+        wl_surface_damage_buffer(win.surface, 0, 0, 240, 180);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QVERIFY(comp.views().hot(vid)->mapped);
+        (void)comp.setViewFloating(vid, true);
+        QCoreApplication::processEvents();
+        QVERIFY(hasLayer(!isBelow, isBelow));
+
+        setLayer(false);
+        QVERIFY(hasLayer(ownAbove, ownBelow));
+    }
+
     void testReducedMotionClampingConfigAndIpc()
     {
         // 1. PhosphorConfigManager JSON load and serialization of accessibility.reducedMotion.

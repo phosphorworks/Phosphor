@@ -622,8 +622,10 @@ private:
 
     struct PreRuleLayerSnapshot
     {
-        bool keepAbove = false;
+        bool keepAbove = false; ///< The own layer of the window
         bool keepBelow = false;
+        bool ruleAbove = false; ///< The layer that the rule gave it
+        bool ruleBelow = false;
     };
     QHash<std::uint64_t, PreRuleLayerSnapshot> m_preRuleLayers;
     QHash<std::uint64_t, bool> m_preRuleNoBorder;
