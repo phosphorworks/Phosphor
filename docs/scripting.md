@@ -90,7 +90,7 @@ Hooks return action tables constructed through the frozen `phosphor` global tabl
 | `phosphor.toggleActiveTag` | `(tag)` | Toggles an active tag filter on the active output or globally. |
 | `phosphor.groupWindows` | `(anchorWindowId, windowId)` | Groups a managed window into the anchor window's tab group. |
 | `phosphor.ungroupWindow` | `(windowId)` | Removes the window from its tab group. |
-| `phosphor.setWorkspaceLayoutMode` | `(workspace?, mode, scriptId?)` | Sets the layout mode for a workspace (defaults to the active workspace). |
+| `phosphor.setWorkspaceLayoutMode` | `(workspace?, mode, scriptId?)` | Sets the layout mode for a workspace (defaults to the active workspace). The action is rejected when the placement engine cannot save the mode. The workspace then keeps its old mode. |
 | `phosphor.bindScratchpad` | `(name, windowId, scope?, project?)` | Binds a managed window to a global, workspace, or project scratchpad. |
 | `phosphor.toggleScratchpad` | `(name)` | Shows or hides the highest-priority scratchpad matching `name`. |
 | `phosphor.showScratchpad` | `(name)` | Shows and focuses the scratchpad matching `name`. |

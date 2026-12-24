@@ -19,6 +19,7 @@
 #include <QJsonObject>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QScopeGuard>
 #include <QTest>
 #include <QTimer>
 #include <QVariantList>
@@ -1046,6 +1047,8 @@ function plugin.onAction(name, args, ctx)
             phosphor.ungroupWindow(args.w2),
             phosphor.removeWindowTag(args.w1, "vault"),
         }
+    elseif name == "scrollMode" then
+        return phosphor.setWorkspaceLayoutMode(nil, "scroll")
     elseif name == "badActions" then
         return {
             phosphor.focusDirection("sideways"),
@@ -1220,6 +1223,28 @@ return plugin
     QVERIFY(badRes.ok);
     QCOMPARE(badRes.appliedActions, 0);
     QCOMPARE(badRes.rejectedActions, 6);
+
+    // Placement refuses the mode, and then takes the same mode.
+    bool saves = false;
+    PlacementObserver observer;
+    observer.userData = &saves;
+    observer.onWorkspaceLayoutModeChanged = [](void* data, WorkspaceId, WorkspaceLayoutMode, std::string_view, bool) {
+        return *static_cast<bool*>(data);
+    };
+    comp->setPlacementObserver(observer);
+    const auto clearObserver = qScopeGuard([&] {
+        comp->setPlacementObserver(PlacementObserver{});
+    });
+    const auto scrollMode = [&] {
+        return host.invokeAction(QStringLiteral("ws106.hooks"), QStringLiteral("scrollMode"), {});
+    };
+    QCOMPARE(comp->workspaceLayoutMode(comp->activeWorkspace()), WorkspaceLayoutMode::Luau);
+    QCOMPARE(scrollMode().rejectedActions, 1);
+    QCOMPARE(comp->workspaceLayoutMode(comp->activeWorkspace()), WorkspaceLayoutMode::Luau);
+    QCOMPARE(comp->workspaceLayoutScriptId(comp->activeWorkspace()), std::string_view("custom/grid.luau"));
+    saves = true;
+    QCOMPARE(scrollMode().appliedActions, 1);
+    QCOMPARE(comp->workspaceLayoutMode(comp->activeWorkspace()), WorkspaceLayoutMode::Scroll);
 }
 
 QTEST_GUILESS_MAIN(Phase13dScriptingTest)

@@ -8692,6 +8692,7 @@ private Q_SLOTS:
             auto* const m = static_cast<ModePlacer*>(userData);
             m->comp->syncAllViewTiledStates();
             (void)m->comp->setViewGeometry(m->view, RectI{30, 30, 640, 480});
+            return true;
         };
         comp.setPlacementObserver(modeObserver);
         QVERIFY(comp.isViewTiled(viewId));
@@ -13439,6 +13440,494 @@ private Q_SLOTS:
         QVERIFY(writeRules(off));
         QTRY_VERIFY(ipc.setLayoutMode({}, QStringLiteral("default")));
         QVERIFY(!isOff());
+    }
+
+    void testModeThatTheEngineCannotSave_data()
+    {
+        QTest::addColumn<QString>("from");
+        QTest::addColumn<QString>("to");
+        QTest::newRow("a mode") << QStringLiteral("default") << QStringLiteral("scroll");
+        QTest::newRow("another mode") << QStringLiteral("scroll") << QStringLiteral("snap");
+        QTest::newRow("no own mode") << QStringLiteral("scroll") << QStringLiteral("default");
+        QTest::newRow("off") << QStringLiteral("scroll") << QStringLiteral("off");
+        QTest::newRow("the end of off") << QStringLiteral("off") << QStringLiteral("default");
+    }
+
+    /// A refused mode changes nothing: not the engine, and not the gestures of the touchpad. The same mode works after
+    /// the repair of the file.
+    void testModeThatTheEngineCannotSave()
+    {
+        QFETCH(const QString, from);
+        QFETCH(const QString, to);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-modeunsaved")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        WorkspacesIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
+        auto* const layouts = f.placement->runtime()->layoutManager();
+        const QString screen = f.placement->screenIdForOutput(f.comp.primaryOutput());
+        const QString path = f.placement->runtime()->settings()->rulesFilePath();
+        const auto readRules = [&] {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        const auto writeRules = [&](const QByteArray& text) {
+            QFile file(path);
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(text) == text.size();
+        };
+        QVERIFY(ipc.setLayoutMode({}, QStringLiteral("snap")));
+        QVERIFY(ipc.setLayoutMode({}, from));
+        QVERIFY(f.settle());
+        const WorkspaceLayoutMode stored = f.comp.workspaceLayoutMode(workspace);
+        const WorkspaceLayoutMode running = f.placement->runningLayoutMode(workspace);
+        const bool explicitBefore = layouts->hasExplicitAssignment(screen, 1, {});
+        const auto gestures = f.placement->placementModeForScreen(screen);
+        const QByteArray good = readRules();
+        QVERIFY(!good.isEmpty());
+
+        QVERIFY(writeRules(QByteArrayLiteral("{ broken")));
+        QVERIFY(!ipc.setLayoutMode({}, to));
+        QCOMPARE(f.comp.workspaceLayoutMode(workspace), stored);
+        QCOMPARE(f.placement->runningLayoutMode(workspace), running);
+        QCOMPARE(layouts->hasExplicitAssignment(screen, 1, {}), explicitBefore);
+        QCOMPARE(f.placement->placementModeForScreen(screen), gestures);
+
+        QVERIFY(writeRules(good));
+        const QByteArray action = QByteArrayLiteral("layout-mode ") + to.toUtf8();
+        f.comp.executeBindAction(std::string_view(action.constData(), static_cast<std::size_t>(action.size())));
+        QVERIFY(f.comp.workspaceLayoutMode(workspace) != stored);
+        QVERIFY(readRules() != good);
+        QCOMPARE(layouts->hasExplicitAssignment(screen, 1, {}), to != QStringLiteral("default"));
+        if (to == QStringLiteral("scroll")) {
+            QCOMPARE(f.placement->runningLayoutMode(workspace), WorkspaceLayoutMode::Scroll);
+        } else if (to == QStringLiteral("snap")) {
+            QCOMPARE(f.placement->runningLayoutMode(workspace), WorkspaceLayoutMode::Snap);
+        } else if (to == QStringLiteral("off")) {
+            QCOMPARE(f.placement->runningLayoutMode(workspace), WorkspaceLayoutMode::Default);
+            QCOMPARE(f.placement->placementModeForScreen(screen),
+                     PhosphorEngine::TouchpadGestures::PlacementMode::None);
+        }
+    }
+
+    /// The settings turn scrolling off for a workspace that scrolls. The gestures act on the mode that runs then.
+    void testGesturesFollowTheRunningMode()
+    {
+        using GestureMode = PhosphorEngine::TouchpadGestures::PlacementMode;
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-gesturemode")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const QString screen = f.placement->screenIdForOutput(f.comp.primaryOutput());
+        auto* const settings = f.placement->runtime()->settings();
+        settings->setSnappingEnabled(true);
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.settle());
+        QCOMPARE(f.placement->placementModeForScreen(screen), GestureMode::Scroll);
+        settings->setScrollingEnabled(false);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Scroll);
+        QCOMPARE(f.placement->placementModeForScreen(screen), GestureMode::Snap);
+        settings->setSnappingEnabled(false);
+        QVERIFY(f.settle());
+        QCOMPARE(f.placement->placementModeForScreen(screen), GestureMode::None);
+    }
+
+    void testStoredModeThatTheEngineCannotSave_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::newRow("off") << QStringLiteral("off");
+        QTest::newRow("scroll") << QStringLiteral("scroll");
+        QTest::newRow("default") << QStringLiteral("default");
+    }
+
+    /// A stored mode comes back while the rules file is broken, and a monitor is new. The user chooses the same mode to
+    /// save it.
+    void testStoredModeThatTheEngineCannotSave()
+    {
+        QFETCH(const QString, mode);
+        const bool off = mode == QStringLiteral("off");
+        const bool scroll = mode == QStringLiteral("scroll");
+        const WorkspaceLayoutMode stored = off ? WorkspaceLayoutMode::Off
+            : scroll                           ? WorkspaceLayoutMode::Scroll
+                                               : WorkspaceLayoutMode::Default;
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-storedunsaved")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        WorkspacesIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
+        QVERIFY(ipc.setLayoutMode({}, QStringLiteral("snap")));
+        QFile file(f.placement->runtime()->settings()->rulesFilePath());
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray good = file.readAll();
+        file.close();
+        const auto write = [&](const QByteArray& text) {
+            const bool written =
+                file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(text) == text.size();
+            file.close();
+            return written;
+        };
+        QVERIFY(write(QByteArrayLiteral("{ broken")));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, stored, {}, /*chosen=*/false));
+        QCOMPARE(f.comp.workspaceLayoutMode(workspace), stored);
+        const OutputId second = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(second.isValid());
+        QVERIFY(f.comp.removeOutput(second));
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        QVERIFY(f.settle());
+        for (int i = 0; i < 2; ++i) {
+            QVERIFY(!ipc.setLayoutMode({}, mode));
+            QCOMPARE(f.comp.workspaceLayoutMode(workspace), stored);
+        }
+        QVERIFY(write(good));
+        QVERIFY(ipc.setLayoutMode({}, mode));
+        const QString screen = f.placement->screenIdForOutput(f.comp.primaryOutput());
+        // "Off" keeps the assignment for later, and "default" has none.
+        QCOMPARE(f.placement->runtime()->layoutManager()->hasExplicitAssignment(screen, 1, {}), off || scroll);
+        QCOMPARE(f.placement->runningLayoutMode(workspace) == WorkspaceLayoutMode::Scroll, scroll);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QVERIFY(file.readAll() != good);
+    }
+
+    /// The user turned snapping off for the workspace in the settings. A refused "off" must not make that entry the
+    /// one of the workspace, or the next mode would delete it.
+    void testRefusedOffKeepsTheEntryOfTheUser()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-ownentry")));
+        constexpr auto kMode = PhosphorZones::AssignmentEntry::Snapping;
+        auto* const settings = f.placement->runtime()->settings();
+        const QStringList own{f.placement->screenIdForOutput(f.comp.primaryOutput()) + QStringLiteral("/1")};
+        WorkspacesIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
+        QVERIFY(ipc.setLayoutMode({}, QStringLiteral("scroll")));
+        QVERIFY(settings->setDisabledDesktops(kMode, own));
+        QFile file(settings->rulesFilePath());
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray good = file.readAll();
+        file.close();
+        const auto write = [&](const QByteArray& text) {
+            const bool written =
+                file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(text) == text.size();
+            file.close();
+            return written;
+        };
+        QVERIFY(write(QByteArrayLiteral("{ broken")));
+        QVERIFY(!ipc.setLayoutMode({}, QStringLiteral("off")));
+        QVERIFY(write(good));
+        QVERIFY(ipc.setLayoutMode({}, QStringLiteral("default")));
+        QCOMPARE(settings->disabledDesktops(kMode), own);
+    }
+
+    /// The user switches the mode for this session only. A new monitor must not end that, and a choice of the saved
+    /// mode must end it.
+    void testNewMonitorKeepsTheSwitchOfTheSession()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-sessionswitch")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const QString screen = f.placement->screenIdForOutput(f.comp.primaryOutput());
+        auto* const layouts = f.placement->runtime()->layoutManager();
+        f.placement->runtime()->settings()->setSessionOnlyLayoutSwitches(true);
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        {
+            const PhosphorZones::LayoutRegistry::LayoutSwitchScope scope(layouts);
+            Entry entry = layouts->assignmentWriteSeed(screen, 1, {});
+            entry.mode = Entry::Snapping;
+            layouts->setAssignmentEntryDirect(screen, 1, {}, entry);
+        }
+        QVERIFY(f.settle());
+        QCOMPARE(layouts->modeForScreen(screen, 1, {}), Entry::Snapping);
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        QVERIFY(f.settle());
+        QCOMPARE(layouts->modeForScreen(screen, 1, {}), Entry::Snapping);
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        QCOMPARE(layouts->modeForScreen(screen, 1, {}), Entry::Scrolling);
+    }
+
+    void testPartOfOffIsCleanedUp_data()
+    {
+        QTest::addColumn<QString>("next");
+        QTest::newRow("another mode") << QStringLiteral("default");
+        QTest::newRow("the same mode") << QStringLiteral("scroll");
+    }
+
+    /// The file breaks after the engine saved the first of the three lists. The next choice removes that entry.
+    void testPartOfOffIsCleanedUp()
+    {
+        QFETCH(const QString, next);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-partoff")));
+        constexpr auto kMode = PhosphorZones::AssignmentEntry::Autotile;
+        auto* const settings = f.placement->runtime()->settings();
+        QFile file(settings->rulesFilePath());
+        const auto write = [&](const QByteArray& text) {
+            const bool written =
+                file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(text) == text.size();
+            file.close();
+            return written;
+        };
+        WorkspacesIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
+        QVERIFY(ipc.setLayoutMode({}, QStringLiteral("scroll")));
+        QByteArray saved;
+        const auto once = connect(settings, &PhosphorEngineRuntime::Settings::disabledDesktopsChanged, settings, [&] {
+            if (saved.isEmpty() && file.open(QIODevice::ReadOnly)) {
+                saved = file.readAll();
+                file.close();
+                (void)write(QByteArrayLiteral("{ broken"));
+            }
+        });
+        QVERIFY(!ipc.setLayoutMode({}, QStringLiteral("off")));
+        QVERIFY(disconnect(once));
+        QVERIFY(!saved.isEmpty());
+        QCOMPARE(settings->disabledDesktops(kMode).size(), 1);
+        QCOMPARE(f.comp.workspaceLayoutMode(f.comp.activeWorkspace()), WorkspaceLayoutMode::Scroll);
+        QVERIFY(write(saved));
+        QVERIFY(ipc.setLayoutMode({}, next));
+        QVERIFY(settings->disabledDesktops(kMode).isEmpty());
+    }
+
+    /// The file breaks after the engine removed the first of the three entries of "off". The workspace stays off, and
+    /// the same choice after the repair adds the entry again.
+    void testPartOfTheEndOfOffIsCleanedUp()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-partend")));
+        constexpr auto kMode = PhosphorZones::AssignmentEntry::Autotile;
+        auto* const settings = f.placement->runtime()->settings();
+        QFile file(settings->rulesFilePath());
+        const auto write = [&](const QByteArray& text) {
+            const bool written =
+                file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(text) == text.size();
+            file.close();
+            return written;
+        };
+        WorkspacesIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
+        QVERIFY(ipc.setLayoutMode({}, QStringLiteral("off")));
+        QCOMPARE(settings->disabledDesktops(kMode).size(), 1);
+        QByteArray saved;
+        const auto once = connect(settings, &PhosphorEngineRuntime::Settings::disabledDesktopsChanged, settings, [&] {
+            if (saved.isEmpty() && file.open(QIODevice::ReadOnly)) {
+                saved = file.readAll();
+                file.close();
+                (void)write(QByteArrayLiteral("{ broken"));
+            }
+        });
+        QVERIFY(!ipc.setLayoutMode({}, QStringLiteral("scroll")));
+        QVERIFY(disconnect(once));
+        QVERIFY(!saved.isEmpty());
+        QVERIFY(settings->disabledDesktops(kMode).isEmpty());
+        QCOMPARE(f.comp.workspaceLayoutMode(f.comp.activeWorkspace()), WorkspaceLayoutMode::Off);
+        QVERIFY(write(saved));
+        QVERIFY(ipc.setLayoutMode({}, QStringLiteral("off")));
+        QCOMPARE(settings->disabledDesktops(kMode).size(), 1);
+    }
+
+    void testEndOfOffLaysOutTheWindows_data()
+    {
+        QTest::addColumn<QString>("before");
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<bool>("isHidden");
+        QTest::addColumn<bool>("isRefusedFirst");
+        const auto rows = [](const char* before, const char* mode, bool isHidden) {
+            for (const bool isRefusedFirst : {false, true}) {
+                QTest::addRow("%s, off, %s%s%s", before, mode, isHidden ? ", hidden" : "",
+                              isRefusedFirst ? ", refused in part, then again" : "")
+                    << QString::fromLatin1(before) << QString::fromLatin1(mode) << isHidden << isRefusedFirst;
+            }
+        };
+        rows("scroll", "snap", false);
+        rows("snap", "snap", false);
+        rows("scroll", "snap", true);
+        rows("snap", "snap", true);
+        rows("scroll", "autotile", false);
+        rows("autotile", "scroll", false);
+    }
+
+    /// The user moves a window while its workspace is off. The end of "off" gives it the place of the new mode, also
+    /// when the engine saved the mode and a part of the lists in a refused choice before.
+    void testEndOfOffLaysOutTheWindows()
+    {
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        QFETCH(const QString, before);
+        QFETCH(const QString, mode);
+        QFETCH(const bool, isHidden);
+        QFETCH(const bool, isRefusedFirst);
+        const bool snaps = mode == QStringLiteral("snap");
+        const bool scrolls = mode == QStringLiteral("scroll");
+        const Mode engineMode = snaps ? Mode::Snapping : scrolls ? Mode::Scrolling : Mode::Autotile;
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-endofoff")));
+        auto* const runtime = f.placement->runtime();
+        auto* const settings = runtime->settings();
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const QString screen = f.placement->screenIdForOutput(f.comp.primaryOutput());
+        WorkspacesIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
+        const ViewId vid = f.openSnapped(RectI{8, 8, 588, 784});
+        QVERIFY(vid.isValid());
+        const QString id = f.placement->canonicalIdForView(vid);
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        if (snaps) {
+            // The engine applies all zones once more 400 ms after its start. That must not hide a missing layout.
+            QTest::qWait(600);
+        }
+        QVERIFY(ipc.setLayoutMode({}, before));
+        QVERIFY(f.settle());
+        QVERIFY(ipc.setLayoutMode({}, QStringLiteral("off")));
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(vid));
+        const RectI moved{420, 260, 300, 200};
+        QVERIFY(f.comp.setViewGeometry(vid, moved));
+        QVERIFY(f.settle());
+        const QString number = QString::number(f.comp.workspacePosition(workspace));
+        if (isHidden) {
+            QVERIFY(f.comp.activateWorkspace(second));
+            QVERIFY(f.settle());
+        }
+        if (isRefusedFirst) {
+            QFile file(settings->rulesFilePath());
+            const auto write = [&](const QByteArray& text) {
+                const bool written =
+                    file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(text) == text.size();
+                file.close();
+                return written;
+            };
+            QByteArray saved;
+            const auto once =
+                connect(settings, &PhosphorEngineRuntime::Settings::disabledDesktopsChanged, settings, [&] {
+                    if (saved.isEmpty() && file.open(QIODevice::ReadOnly)) {
+                        saved = file.readAll();
+                        file.close();
+                        (void)write(QByteArrayLiteral("{ broken"));
+                    }
+                });
+            QVERIFY(!ipc.setLayoutMode(number, mode));
+            QVERIFY(disconnect(once));
+            QVERIFY(!saved.isEmpty());
+            // The engine has the new mode, but the workspace stays off.
+            QCOMPARE(runtime->layoutManager()->modeForScreen(screen, 1, {}), engineMode);
+            QCOMPARE(settings->disabledDesktops(engineMode).size(), 1);
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Off);
+            QCOMPARE(f.placement->runningLayoutMode(workspace), WorkspaceLayoutMode::Default);
+            QCOMPARE(f.comp.views().hot(vid)->geometry, moved);
+            QVERIFY(write(saved));
+        }
+        QVERIFY(ipc.setLayoutMode(number, mode));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateWorkspace(workspace));
+        QVERIFY(f.settle());
+        QCOMPARE(f.placement->runningLayoutMode(workspace),
+                 snaps         ? WorkspaceLayoutMode::Snap
+                     : scrolls ? WorkspaceLayoutMode::Scroll
+                               : WorkspaceLayoutMode::Autotile);
+        if (snaps) {
+            const QRect zone = runtime->windowTracker()->zoneGeometryRect(
+                runtime->windowTracker()->getZoneForWindow(id), QStringLiteral("OUT-1"));
+            QVERIFY(zone.isValid());
+            QCOMPARE(f.comp.viewFrameGeometry(vid), (RectI{zone.x(), zone.y(), zone.width(), zone.height()}));
+            return;
+        }
+        QTRY_VERIFY(f.settle() && f.comp.views().hot(vid)->geometry != moved);
+        QCOMPARE(runtime->scrollEngine()->isWindowTracked(id), scrolls);
+        QCOMPARE(runtime->autotileEngine()->isWindowTracked(id), !scrolls);
+        f.checkLayout(scrolls, vid);
+    }
+
+    void testEndOfOffOutOfViewFollowsTheSettings_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<QString>("monitorOff");
+        QTest::addColumn<bool>("isScrollingOff");
+        QTest::addColumn<bool>("snaps");
+        const auto row = [](const char* mode, const char* monitorOff, bool isScrollingOff, bool snaps) {
+            QTest::addRow("%s, turned off on the monitor: %s%s", mode, monitorOff,
+                          isScrollingOff ? ", no scrolling in the settings" : "")
+                << QString::fromLatin1(mode) << QString::fromLatin1(monitorOff) << isScrollingOff << snaps;
+        };
+        row("snap", "nothing", false, true);
+        row("snap", "snap", false, false);
+        row("scroll", "nothing", true, true);
+        row("scroll", "snap", true, false);
+        row("scroll", "scroll", false, true);
+        row("scroll", "scroll", true, true);
+        row("autotile", "autotile", false, true);
+    }
+
+    /// The end of "off" on a workspace out of view puts its window into the zone only where the engine snaps. The
+    /// engine also snaps where the settings turn off the mode of the workspace.
+    void testEndOfOffOutOfViewFollowsTheSettings()
+    {
+        QFETCH(const QString, mode);
+        QFETCH(const QString, monitorOff);
+        QFETCH(const bool, isScrollingOff);
+        QFETCH(const bool, snaps);
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-endofoffset")));
+        auto* const runtime = f.placement->runtime();
+        auto* const settings = runtime->settings();
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const QString number = QString::number(f.comp.workspacePosition(workspace));
+        WorkspacesIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
+        const RectI zone{8, 8, 388, 784};
+        const ViewId vid = f.openSnapped(zone);
+        QVERIFY(vid.isValid());
+        QCOMPARE(f.comp.viewFrameGeometry(vid), zone);
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        // The engine applies all zones once more 400 ms after its start. That must not hide a missing layout.
+        QTest::qWait(600);
+        settings->setScrollingEnabled(!isScrollingOff);
+        QVERIFY(ipc.setLayoutMode({}, QStringLiteral("off")));
+        const RectI moved{420, 260, 300, 200};
+        QVERIFY(f.comp.setViewGeometry(vid, moved));
+        QVERIFY(f.settle());
+        const RectI free = f.comp.viewFrameGeometry(vid);
+        QVERIFY(f.comp.activateWorkspace(second));
+        if (monitorOff != QStringLiteral("nothing")) {
+            const Mode listed = monitorOff == QStringLiteral("snap") ? Mode::Snapping
+                : monitorOff == QStringLiteral("scroll")             ? Mode::Scrolling
+                                                                     : Mode::Autotile;
+            QVERIFY(settings->setDisabledMonitors(listed, {QStringLiteral("OUT-1")}));
+        }
+        QVERIFY(f.settle());
+        QVERIFY(ipc.setLayoutMode(number, mode));
+        QVERIFY(f.settle());
+        QCOMPARE(f.placement->runningLayoutMode(workspace),
+                 snaps ? WorkspaceLayoutMode::Snap : WorkspaceLayoutMode::Default);
+        // The window has its place before the user shows the workspace.
+        QCOMPARE(f.comp.activeWorkspace(), second);
+        QCOMPARE(f.comp.viewFrameGeometry(vid), snaps ? zone : free);
+        QVERIFY(f.comp.activateWorkspace(workspace));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(vid), snaps ? zone : free);
+    }
+
+    /// The user repairs the file and adds an own entry in it. The first change of the workspace keeps the entry.
+    void testRepairedRulesKeepTheEntryOfTheUser()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-repairentry")));
+        constexpr auto kMode = PhosphorZones::AssignmentEntry::Snapping;
+        auto* const settings = f.placement->runtime()->settings();
+        const QString screen = f.placement->screenIdForOutput(f.comp.primaryOutput());
+        const QString own = screen + QStringLiteral("/7");
+        QVERIFY(settings->setDisabledDesktops(kMode, {own}));
+        QFile file(settings->rulesFilePath());
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray repaired = file.readAll();
+        file.close();
+        QVERIFY(settings->setDisabledDesktops(kMode, {}));
+
+        const auto write = [&](const QByteArray& text) {
+            const bool written =
+                file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(text) == text.size();
+            file.close();
+            return written;
+        };
+        QVERIFY(write(QByteArrayLiteral("{ broken")));
+        WorkspacesIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
+        QVERIFY(!ipc.setLayoutMode({}, QStringLiteral("off")));
+        QVERIFY(write(repaired));
+        QVERIFY(ipc.setLayoutMode({}, QStringLiteral("off")));
+        QVERIFY(settings->disabledDesktops(kMode).contains(own));
+        QVERIFY(settings->disabledDesktops(kMode).contains(screen + QStringLiteral("/1")));
     }
 
     /// The first workspace of a window is off. The window has a zone on another one, to which it is pinned.
