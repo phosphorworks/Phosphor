@@ -2409,8 +2409,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         // The blur behind the window reads what is below it on the output, so it is not in the chain. A pack with a
         // backdrop draws its own.
         if (!grp.chain->anyNeedsBackdrop && !hasActive3D) {
-            // The packs of a chain also cut and fade the window, so the blur follows them. The radii of the frame
-            // hold for the border of the style already.
+            // The packs of a chain also cut and fade the window, so the blur follows them.
             float chainOpacity = 1.0f;
             std::array<std::uint16_t, 4> cutRadiiPx{0, 0, 0, 0};
             for (const ResolvedStage& stage : grp.chain->stages) {
@@ -2418,13 +2417,18 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                     chainOpacity *=
                         static_cast<float>(std::clamp(paramOf(stage, QLatin1StringView("opacity")), 0.0, 1.0));
                 }
-                if (!grp.chain->fromBuiltinSsd) {
-                    const std::array<std::uint16_t, 4> stageRadiiPx = cutCornerRadiiPx(stage, effScale);
-                    for (std::size_t c = 0; c < 4; ++c) {
-                        cutRadiiPx[c] = std::max(cutRadiiPx[c], stageRadiiPx[c]);
-                    }
+                const std::array<std::uint16_t, 4> stageRadiiPx = cutCornerRadiiPx(stage, effScale);
+                for (std::size_t c = 0; c < 4; ++c) {
+                    cutRadiiPx[c] = std::max(cutRadiiPx[c], stageRadiiPx[c]);
                 }
             }
+            // The packs see the border of the style as a part of the frame, and the window starts inside it.
+            const auto insetPx = static_cast<std::int32_t>(std::lround(grp.chain->builtinSsdBorderWidth * effScale));
+            for (std::uint16_t& radius : cutRadiiPx) {
+                radius = static_cast<std::uint16_t>(std::max(0, static_cast<std::int32_t>(radius) - insetPx));
+            }
+            // The frame rounds away from its middle and a draw rounds to the nearest pixel, so 1 px can differ.
+            const std::int32_t slackPx = insetPx + 1;
             for (const std::size_t rawIdx : grp.drawIndices) {
                 if (outputPlan.draws[rawIdx].op != DrawOpKind::BlurBackdrop) {
                     continue;
@@ -2432,10 +2436,11 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 QuadDrawItem blur = outputPlan.draws[rawIdx];
                 blur.opacity *= chainOpacity;
                 // Only a corner of the frame is cut. The region of the client can end before it.
-                const bool isAtTop = blur.dstPixels.y <= grp.framePx.y;
-                const bool isAtBottom = blur.dstPixels.bottom64() >= grp.framePx.bottom64();
-                const bool isAtLeft = blur.dstPixels.x <= grp.framePx.x;
-                const bool isAtRight = blur.dstPixels.right64() >= grp.framePx.right64();
+                // A title bar above the content belongs to the box of the corners, see the reach.
+                const bool isAtTop = blur.dstPixels.y + std::min(blur.cornerReachPx, 0) <= grp.framePx.y + slackPx;
+                const bool isAtBottom = blur.dstPixels.bottom64() >= grp.framePx.bottom64() - slackPx;
+                const bool isAtLeft = blur.dstPixels.x <= grp.framePx.x + slackPx;
+                const bool isAtRight = blur.dstPixels.right64() >= grp.framePx.right64() - slackPx;
                 const std::array<bool, 4> reaches{isAtTop && isAtLeft, isAtTop && isAtRight, isAtBottom && isAtRight,
                                                   isAtBottom && isAtLeft};
                 for (std::size_t c = 0; c < 4; ++c) {
