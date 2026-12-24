@@ -15980,6 +15980,23 @@ void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& target
     }
     // The place can be new.
     settleXwaylandTab(viewId, targetRect);
+    if (m_interactiveGrab.kind == InteractiveGrabKind::Move && m_interactiveGrab.view == viewId) {
+        // The user can still cancel the move, and then the view goes back to its place in the layout.
+        if (isViewMaximized(viewId) == m_interactiveGrab.startedMaximized
+            && isViewFullscreen(viewId) == m_interactiveGrab.startedFullscreen) {
+            m_interactiveGrab.layoutGeometry = targetRect;
+        }
+        m_interactiveGrab.gotLayout = true;
+        m_interactiveGrab.startPlace = ownGeometry(viewId);
+        keepGrabTabInsets();
+        if (const ViewHot* const placed = m_views.hot(viewId)) {
+            m_interactiveGrab.startTabWidth = placed->tabWidth;
+            m_interactiveGrab.startTabHeight = placed->tabHeight;
+            if (placed->output.isValid()) {
+                m_interactiveGrab.startOutput = placed->output;
+            }
+        }
+    }
     if (oldGeom != targetRect && m_placementObserver.onViewGeometryChanged) {
         m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, targetRect);
     }
@@ -16074,7 +16091,8 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
     m_interactiveGrab.startPointerX = m_input.pointerX();
     m_interactiveGrab.startPointerY = m_input.pointerY();
     // An open layout did not move the view yet, and the view moves from where the user sees it.
-    m_interactiveGrab.startGeometry = m_layoutTransactions.entryFor(viewId) ? vh->geometry : requestedGeometry(viewId);
+    m_interactiveGrab.startedInLayout = m_layoutTransactions.entryFor(viewId) != nullptr;
+    m_interactiveGrab.startGeometry = m_interactiveGrab.startedInLayout ? vh->geometry : requestedGeometry(viewId);
     m_interactiveGrab.startPlace = ownGeometry(viewId);
     keepGrabTabInsets();
     // A tab in an open layout has the place that the layout gives it.
@@ -16745,19 +16763,22 @@ RectI Compositor::settleGrabGeometry(const InteractiveGrabState& grab, bool canc
     const bool maximized = isViewMaximized(grab.view);
     const bool startedInState = grab.startedMaximized || grab.startedFullscreen;
     const bool resizes = grab.kind == InteractiveGrabKind::Resize;
+    const bool moved = !grab.layoutGeometry.isEmpty();
     if (!fullscreen && !maximized) {
-        // The start geometry is the area of a state that ended during the grab.
-        const bool stateEnded = (startedInState || grab.restarted) && !grab.startPlace.isEmpty();
+        // The start geometry is the area of a state that ended during the grab, or the place before a layout that
+        // ended since. A layout that still waits for the client gives its place itself.
+        const bool layoutEnded = grab.gotLayout || (grab.startedInLayout && !m_layoutTransactions.entryFor(grab.view));
+        const bool takesPlace = !grab.startPlace.isEmpty() && (startedInState || grab.restarted || layoutEnded);
         return !cancelled && resizes ? grab.lastRequestedGeometry
             : !cancelled             ? vh->geometry
-            : stateEnded             ? takeTabPlace(grab.view, grab.startPlace)
+            : takesPlace             ? takeTabPlace(grab.view, grab.startPlace)
                                      : grab.startGeometry;
     }
     if (cancelled) {
         storePlace(grab.view, grab.startPlace);
         if (!grab.restarted && fullscreen == grab.startedFullscreen && maximized == grab.startedMaximized) {
             // A strip can give a maximized view its column, so this is not always the area of the state.
-            return grab.startGeometry;
+            return moved ? grab.layoutGeometry : grab.startGeometry;
         }
     } else if (resizes) {
         const bool userChoseNoSize = grab.clientChooses && grab.lastRequestedGeometry == grab.startGeometry;

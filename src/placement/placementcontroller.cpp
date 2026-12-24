@@ -3305,9 +3305,15 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
     m_transport->callAsync(
         this, QString(PhosphorProtocol::Service::Interface::WindowDrag), QStringLiteral("endDrag"),
         QVariantList{dragId, cursorX, cursorY, modifiers, mouseButtons, effectiveCancelled},
-        [this, fallbackVid = vid, fallbackDragId = dragId](const PhosphorCompositor::TransportReply& reply) {
+        [this, fallbackVid = vid, fallbackDragId = dragId,
+         effectiveCancelled](const PhosphorCompositor::TransportReply& reply) {
             if (!reply.ok || !m_compositor || reply.count() < 1) {
                 return;
+            }
+            if (effectiveCancelled && m_compositor->views().alive(fallbackVid)
+                && isViewManagedByPlacement(fallbackVid)) {
+                // The engine left the window out of each layout during the drag, so its tile can be another one now.
+                layOutAgain(fallbackVid);
             }
             const QVariant raw = reply.unwrappedAt(0);
             if (!raw.canConvert<PhosphorProtocol::DragOutcome>()) {
@@ -4524,7 +4530,7 @@ void PlacementController::announceOpenWindows(const QSet<QString>& screens)
     const ViewId active = m_compositor->activeView();
     if (auto* const tiling = m_runtime->tilingService(); tiling && opened && m_compositor->views().cold(active)) {
         const QString screenId = screenIdForView(active);
-        // While the session is locked, the active view can be one of a workspace that does not show.
+        // The engine makes this window its current one, so it must be one that shows.
         if (screens.contains(screenId) && m_compositor->isViewVisibleOnActiveWorkspace(active)) {
             tiling->notifyWindowFocused(engineWindowIdForView(active), screenId);
         }
