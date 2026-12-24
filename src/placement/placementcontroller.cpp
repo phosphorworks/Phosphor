@@ -2964,6 +2964,10 @@ void PlacementController::publishViewMetadata(ViewId id)
             extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::WindowTag),
                             utf8ToQString(vc->windowTag));
         }
+        // The engine has one window for a tab group. The other tabs are not windows of the workspace.
+        if (m_tileHolders.contains(id.raw)) {
+            extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::SkipTaskbar), true);
+        }
         const std::vector<WorkspaceId> viewWs = m_compositor->viewWorkspaces(id);
         if (!vh->sticky && wsPos > 0 && viewWs.size() >= 2) {
             QVariantList desktopPositions;
@@ -2981,9 +2985,10 @@ void PlacementController::publishViewMetadata(ViewId id)
                                 desktopPositions);
             }
         }
-        const bool isEffectiveDialog = m_compositor->isEffectiveDialog(vh->toplevel);
+        const auto windowType = m_compositor->isEffectiveDialog(vh->toplevel) ? PhosphorProtocol::WindowType::Dialog
+                                                                              : PhosphorProtocol::WindowType::Normal;
         wt->setWindowMetadata(stableId, appId, appId, title, QString(), 0, desktopNumber, QString(),
-                              isEffectiveDialog ? 1 : 0, extended);
+                              static_cast<int>(windowType), extended);
         wt->setFrameGeometry(stableId, frame.x, frame.y, frame.width, frame.height);
     }
 }
@@ -4447,6 +4452,9 @@ void PlacementController::syncTabGroupTiles()
         }
         const ViewId id{it.key()};
         const ViewId oldHolder{it.value()};
+        if (m_liveViews.contains(id.raw)) {
+            publishViewMetadata(id);
+        }
         openInEngine(id);
         // The first tab left its group or closes, and this tab stays: it takes the tile in place. A scrolling
         // strip has no swap of two windows, so there the tab opens as a new column.
@@ -4489,6 +4497,7 @@ void PlacementController::syncTabGroupTiles()
         if (auto* const snap = m_runtime->windowTracker() ? m_runtime->windowTracker()->snapEngine() : nullptr) {
             snap->uncommitSnap(canonicalId);
         }
+        publishViewMetadata(id);
         m_runtime->tilingService()->windowClosed(canonicalId);
     }
 }
