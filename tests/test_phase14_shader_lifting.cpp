@@ -968,30 +968,48 @@ void TestPhase14ShaderLifting::borderOfAnUnfocusedWindowLiesOnItsSurface_data()
 {
     QTest::addColumn<bool>("dark");
     QTest::addColumn<QColor>("userColor");
-    QTest::addColumn<QColor>("ruleColor");
+    QTest::addColumn<QString>("ruleActive");
+    QTest::addColumn<QString>("ruleInactive");
     QTest::addColumn<bool>("ruleShowsBorder");
+    QTest::addColumn<bool>("urgent");
     QTest::addColumn<QColor>("onBlack");
     QTest::addColumn<QColor>("onWhite");
+    const QColor none;
+    const QString no;
     // The line of the theme over the surface of the theme, and the same color on each wallpaper.
-    QTest::newRow("dark theme") << true << QColor() << QColor() << false << QColor(27, 36, 55) << QColor(27, 36, 55);
-    QTest::newRow("light theme") << false << QColor() << QColor() << false << QColor(217, 221, 226)
-                                 << QColor(217, 221, 226);
+    const QColor darkLine(27, 36, 55);
+    const QColor lightLine(217, 221, 226);
+    QTest::newRow("dark theme") << true << none << no << no << false << false << darkLine << darkLine;
+    QTest::newRow("light theme") << false << none << no << no << false << false << lightLine << lightLine;
     // A color that the user or a rule chose keeps its own alpha.
-    const QColor half(255, 0, 0, 128);
-    QTest::newRow("color of the user") << false << half << QColor() << false << QColor(128, 0, 0)
-                                       << QColor(255, 127, 127);
-    QTest::newRow("color of a rule") << false << QColor() << half << false << QColor(128, 0, 0)
-                                     << QColor(255, 127, 127);
+    const QString half = QStringLiteral("#80ff0000");
+    const QColor halfOnBlack(128, 0, 0);
+    const QColor halfOnWhite(255, 127, 127);
+    QTest::newRow("color of the user") << false << QColor(half) << no << no << false << false << halfOnBlack
+                                       << halfOnWhite;
+    QTest::newRow("color of a rule") << false << none << no << half << false << false << halfOnBlack << halfOnWhite;
     QTest::newRow("color of a rule that shows the border")
-        << false << QColor() << half << true << QColor(128, 0, 0) << QColor(255, 127, 127);
+        << false << none << no << half << true << false << halfOnBlack << halfOnWhite;
+    QTest::newRow("a rule with only the active color sets both")
+        << false << none << half << no << false << false << halfOnBlack << halfOnWhite;
+    // The accent of a rule is the one of the live theme.
+    const QString accent = QStringLiteral("accent");
+    const QColor lightAccent(37, 99, 235);
+    QTest::newRow("accent in a rule") << false << none << accent << no << false << false << lightAccent << lightAccent;
+    QTest::newRow("accent in a rule that shows the border")
+        << false << none << accent << no << true << false << lightAccent << lightAccent;
+    const QColor danger(244, 63, 94);
+    QTest::newRow("an urgent window with a rule") << false << none << half << half << false << true << danger << danger;
 }
 
 void TestPhase14ShaderLifting::borderOfAnUnfocusedWindowLiesOnItsSurface()
 {
     QFETCH(const bool, dark);
     QFETCH(const QColor, userColor);
-    QFETCH(const QColor, ruleColor);
+    QFETCH(const QString, ruleActive);
+    QFETCH(const QString, ruleInactive);
     QFETCH(const bool, ruleShowsBorder);
+    QFETCH(const bool, urgent);
     QFETCH(const QColor, onBlack);
     QFETCH(const QColor, onWhite);
 
@@ -1011,6 +1029,7 @@ void TestPhase14ShaderLifting::borderOfAnUnfocusedWindowLiesOnItsSurface()
     DecorationStyle style = rig.comp.decorationStyle();
     style.enabled = true;
     // Wide enough for a pixel that the soft edges of the border do not reach.
+    style.borderWidth = 8; // an urgent window has this one
     style.inactiveBorderWidth = 8;
     style.shadowEnabled = false;
     if (userColor.isValid()) {
@@ -1020,6 +1039,7 @@ void TestPhase14ShaderLifting::borderOfAnUnfocusedWindowLiesOnItsSurface()
     if (!dark) {
         DecorationPalette light;
         light.surface = rgba(QColor(QStringLiteral("#F8FAFC")));
+        light.accent = rgba(QColor(QStringLiteral("#2563EB")));
         light.line = rgba(QColor(QStringLiteral("#210B1730")));
         rig.comp.setDecorationPalette(light);
     }
@@ -1038,16 +1058,24 @@ void TestPhase14ShaderLifting::borderOfAnUnfocusedWindowLiesOnItsSurface()
     const ViewId vid = rig.comp.views().ids().front();
     rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 140});
     rig.comp.setViewServerDecorations(vid, true);
-    if (ruleColor.isValid()) {
+    if (!ruleActive.isEmpty() || !ruleInactive.isEmpty()) {
         SurfaceDecorationController::ViewRuleOverrides rule;
         if (ruleShowsBorder) {
             rule.borderVisible = true;
             rule.borderWidth = 8;
         }
-        rule.borderColorInactive = ruleColor.name(QColor::HexArgb);
+        if (!ruleActive.isEmpty()) {
+            rule.borderColorActive = ruleActive;
+        }
+        if (!ruleInactive.isEmpty()) {
+            rule.borderColorInactive = ruleInactive;
+        }
         rig.surfaceCtrl.setViewRuleOverrides(vid, rule);
     }
     rig.comp.focusView(ViewId{});
+    if (urgent) {
+        QVERIFY(rig.comp.setViewUrgent(vid, true));
+    }
     QVERIFY(!rig.comp.activeView().isValid());
 
     for (const bool white : {false, true}) {
