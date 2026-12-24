@@ -16791,11 +16791,6 @@ RectI Compositor::settleGrabGeometry(const InteractiveGrabState& grab, bool canc
         storePlace(grab.view, takeWaitingPlace(grab.view));
         return target;
     }
-    if (waiting && !fullscreen && !maximized) {
-        // The layout gives the place and the size when the client answers. Another size here would be a second
-        // configure, and the client would answer that one.
-        return RectI{grab.startGeometry.x, grab.startGeometry.y, vh->geometry.width, vh->geometry.height};
-    }
     if (!fullscreen && !maximized) {
         // The start geometry is the area of a state that ended during the grab, or the place before a layout that
         // ended since.
@@ -16960,7 +16955,14 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
                    && (cancelled
                        || (!hasTiledPlace(grab.view) && (isViewMaximized(grab.view) || isViewFullscreen(grab.view))))) {
             // A move takes a maximized or fullscreen view to an output, where it has the area of its state.
-            (void)setViewGeometry(grab.view, settleGrabGeometry(grab, cancelled), /*interactive=*/false);
+            RectI finalRect = settleGrabGeometry(grab, cancelled);
+            if (cancelled && !vh->isXwayland && m_layoutTransactions.entryFor(grab.view)) {
+                // The layout gives the place and the size when the client answers. Another size here would be a second
+                // configure, and the client would answer that one.
+                finalRect.width = vh->geometry.width;
+                finalRect.height = vh->geometry.height;
+            }
+            (void)setViewGeometry(grab.view, finalRect, /*interactive=*/false);
         }
     }
 

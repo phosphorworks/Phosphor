@@ -1918,6 +1918,123 @@ private Q_SLOTS:
         QCOMPARE(f.comp.viewFrameGeometry(view), (RectI{now.x(), now.y(), now.width(), now.height()}));
     }
 
+    /// A layout completes during a move, and another one opens. The cancel takes the window to the place of the first
+    /// one until the client answers the second.
+    void testCancelledMoveWaitsAtTheLastPlace()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.lastplace", "Cancel", 400, 300));
+        const ViewId view = f.onlyViewId();
+        f.comp.setViewServerDecorations(view, false);
+        QVERIFY(f.comp.setViewGeometry(view, RectI{200, 100, 400, 300}));
+        f.comp.injectPointerMotionAbsolute(1, 300, 200);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        f.comp.injectPointerMotionAbsolute(2, 330, 220);
+        const auto layOut = [&](const RectI& place) {
+            const LayoutTransactionTarget target{.view = view, .targetGeometry = place, .placeFrame = place};
+            const bool begun = f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0;
+            f.client.pump(f.comp);
+            return begun;
+        };
+        QVERIFY(layOut(RectI{600, 100, 500, 400}));
+        QVERIFY(window.commitSize(f.client, f.comp, 500, 400, window.lastConfigureSerial));
+        QVERIFY(!f.comp.layoutTransactions().hasActiveTransaction());
+        QVERIFY(layOut(RectI{700, 150, 450, 350}));
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        QCOMPARE(f.comp.views().hot(view)->geometry, (RectI{600, 100, 500, 400}));
+        f.client.pump(f.comp);
+        QCOMPARE(window.lastConfigureWidth, 450);
+        QVERIFY(window.commitSize(f.client, f.comp, 450, 350, window.lastConfigureSerial));
+        QCOMPARE(f.comp.views().hot(view)->geometry, (RectI{700, 150, 450, 350}));
+    }
+
+    /// A maximized window still draws its old size when a layout takes it to another output during a move. The cancel
+    /// sends nothing after the configure of the layout.
+    void testCancelledMoveOfALateMaximizedWindow()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.latemax", "Cancel", 400, 300));
+        const ViewId view = f.onlyViewId();
+        f.comp.setViewServerDecorations(view, false);
+        QVERIFY(f.comp.setViewGeometry(view, RectI{200, 100, 400, 300}));
+        QVERIFY(f.comp.setViewMaximized(view, true));
+        f.client.pump(f.comp);
+        QVERIFY(window.commitSize(f.client, f.comp, 400, 300, 0));
+        f.comp.injectPointerMotionAbsolute(1, 300, 60);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        const RectI place{1400, 100, 500, 400};
+        const RectI area = f.comp.outputs().hot(f.comp.outputForFrame(place))->workArea();
+        QVERIFY(area.height != f.usable.height);
+        const LayoutTransactionTarget target{.view = view, .targetGeometry = area, .placeFrame = place};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        f.client.pump(f.comp);
+        QCOMPARE(window.lastConfigureWidth, area.width);
+        QCOMPARE(window.lastConfigureHeight, area.height);
+        QVERIFY(window.commitSize(f.client, f.comp, area.width, area.height, window.lastConfigureSerial));
+        QCOMPARE(f.comp.views().hot(view)->geometry, area);
+        QVERIFY(f.comp.setViewMaximized(view, false));
+        QCOMPARE(f.comp.views().hot(view)->geometry, place);
+    }
+
+    /// A window gets another zone during its move, and the user cancels before the client answers. The client gets the
+    /// size of the zone one time.
+    void testCancelledMoveSendsANewZoneOnce()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneonce")));
+        const ViewId view = f.openSnapped(RectI{8, 8, 388, 784});
+        QVERIFY(view.isValid());
+        auto* const tracker = f.placement->runtime()->windowTracker();
+        f.comp.injectPointerMotionAbsolute(1, 100, 20);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        f.comp.injectPointerMotionAbsolute(2, 130, 60);
+        QVERIFY(f.settle());
+        f.placement->runtime()->settings()->setOuterGap(24);
+        QCoreApplication::processEvents();
+        const QString id = f.placement->canonicalIdForView(view);
+        const QString zone = tracker->getZoneForWindow(id);
+        const QRect now = tracker->zoneGeometryRect(zone, QStringLiteral("OUT-1"));
+        QCOMPARE(now.x(), 24);
+        f.windows[0].configureLog.clear();
+        Q_EMIT tracker->applyGeometryRequested(id, now.x(), now.y(), now.width(), now.height(), zone,
+                                               QStringLiteral("OUT-1"), false, 0);
+        QVERIFY(f.comp.layoutTransactions().entryFor(view) != nullptr);
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        f.client.pump(f.comp);
+        QCOMPARE(f.windows[0].configureLog.size(), std::size_t{1});
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(view), (RectI{now.x(), now.y(), now.width(), now.height()}));
+    }
+
+    /// The user drops a window on one that is smaller than its zone. The group keeps that size.
+    void testDropAsATabKeepsTheSizeInAZone()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-dropsize")));
+        const ViewId target = f.openSnapped(RectI{8, 8, 388, 784});
+        QVERIFY(target.isValid());
+        const RectI smaller{8, 8, 300, 600};
+        QVERIFY(f.comp.setViewGeometry(target, f.comp.frameToContentGeometry(target, smaller)));
+        QVERIFY(f.open(1, "app.dropsize", 300, 200));
+        const ViewId dropped = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(dropped, true);
+        QVERIFY(f.comp.setViewGeometry(dropped, RectI{700, 300, 300, 200}));
+        QVERIFY(f.settle());
+        f.comp.injectPointerMotionAbsolute(1, 720, 310);
+        QVERIFY(f.comp.beginInteractiveMove(dropped));
+        f.comp.injectPointerMotionAbsolute(2, 100, 20);
+        QCOMPARE(f.comp.interactiveGrab().tabDropTarget, target);
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(dropped)->tabGroup.isValid());
+        QCOMPARE(f.comp.viewFrameGeometry(f.comp.shownTabFor(target)), smaller);
+    }
+
     /// The user makes a window narrower than its zone. A click on the title bar and a cancelled move keep that size.
     void testCancelledMoveKeepsTheSizeInAZone_data()
     {
