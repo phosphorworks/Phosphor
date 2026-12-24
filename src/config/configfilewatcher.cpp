@@ -4,9 +4,8 @@
 #include <config/ConfigFileWatcher.h>
 
 #include <QByteArray>
-#include <QDir>
 #include <QFile>
-#include <QFileInfo>
+#include <QStringList>
 
 #include <sys/stat.h>
 #include <utility>
@@ -35,83 +34,50 @@ ConfigFileFingerprint ConfigFileFingerprint::read(const QString& path)
 ConfigFileWatcher::ConfigFileWatcher(const QString& path, ConfigFileWatcherHooks hooks, QObject* parent)
     : QObject(parent)
     , m_path(path)
-    , m_dir(path.isEmpty() ? QString() : QFileInfo(path).absolutePath())
     , m_hooks(std::move(hooks))
 {
+    m_watcher.setDebounceInterval(static_cast<int>(ReloadDelay.count()));
     m_delay.setSingleShot(true);
     m_delay.setInterval(ReloadDelay);
     connect(&m_delay, &QTimer::timeout, this, &ConfigFileWatcher::onReloadDelayElapsed);
-    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, &ConfigFileWatcher::onPathChanged);
-    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, &ConfigFileWatcher::onPathChanged);
+    connect(&m_watcher, &PhosphorFsLoader::WatchedFileSet::filesChanged, this,
+            &ConfigFileWatcher::onReloadDelayElapsed);
+    if (!m_path.isEmpty()) {
+        m_watcher.setPaths(QStringList{m_path});
+    }
     // The first load is over. The file can have changed since then.
     onLoaded();
 }
 
 void ConfigFileWatcher::onLoaded()
 {
-    ensureWatchPaths();
     scheduleReloadIfChanged();
 }
 
 void ConfigFileWatcher::onSessionLockedChanged(bool locked)
 {
-    if (!locked) {
-        scheduleReloadIfChanged();
+    if (locked) {
+        m_delay.stop();
+        return;
     }
+    scheduleReloadIfChanged();
 }
 
 void ConfigFileWatcher::stop()
 {
     m_stopped = true;
     m_delay.stop();
-}
-
-void ConfigFileWatcher::ensureWatchPaths()
-{
-    if (m_dir.isEmpty()) {
-        return;
-    }
-    if (QFileInfo::exists(m_dir)) {
-        if (!m_ancestorDir.isEmpty()) {
-            (void)m_watcher.removePath(m_ancestorDir);
-            m_ancestorDir.clear();
-        }
-        if (!m_watcher.directories().contains(m_dir)) {
-            (void)m_watcher.addPath(m_dir);
-        }
-        if (QFileInfo::exists(m_path) && !m_watcher.files().contains(m_path)) {
-            (void)m_watcher.addPath(m_path);
-        }
-        return;
-    }
-    // Walk up to the nearest existing ancestor, so that the creation of the directory starts the watch later.
-    QDir probe(m_dir);
-    while (!probe.exists() && probe.cdUp()) { }
-    const QString ancestor = probe.exists() ? probe.absolutePath() : QString();
-    if (!ancestor.isEmpty() && ancestor != m_ancestorDir) {
-        if (!m_ancestorDir.isEmpty()) {
-            (void)m_watcher.removePath(m_ancestorDir);
-        }
-        if (m_watcher.addPath(ancestor)) {
-            m_ancestorDir = ancestor;
-        }
-    }
-}
-
-void ConfigFileWatcher::onPathChanged()
-{
-    ensureWatchPaths();
-    scheduleReloadIfChanged();
+    m_watcher.setPaths(QStringList{});
 }
 
 void ConfigFileWatcher::onReloadDelayElapsed()
 {
-    ensureWatchPaths();
     if (!isReloadNeeded()) {
         return;
     }
     switch (m_hooks.lock()) {
     case ConfigWatchLock::Unlocked:
+        m_delay.stop();
         m_hooks.reload();
         break;
     case ConfigWatchLock::Locking:
@@ -128,6 +94,8 @@ void ConfigFileWatcher::scheduleReloadIfChanged()
 {
     if (isReloadNeeded()) {
         m_delay.start();
+    } else {
+        m_delay.stop();
     }
 }
 

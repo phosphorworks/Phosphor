@@ -781,6 +781,7 @@ target_link_libraries(phosphor_session
     PUBLIC
         phosphor_core
         phosphor_xwayland
+        PhosphorFsLoader::PhosphorFsLoader
         PhosphorSurface::PhosphorSurface
         Qt6::Core
         Qt6::DBus
