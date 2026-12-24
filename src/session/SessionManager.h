@@ -111,8 +111,8 @@ private:
  * @brief Manages Phosphor's desktop session lifecycle (workspace#6 Phase 11).
  *
  * Handles systemd/D-Bus activation environment export, XDG autostart discovery
- * and launching, logind PrepareForSleep delay inhibitor and startup LockedHint
- * lock, org.freedesktop.ScreenSaver D-Bus idle-inhibit forwarding into
+ * and launching, logind PrepareForSleep delay inhibitor, the logind LockedHint,
+ * the lock at startup when LockedHint is set, org.freedesktop.ScreenSaver D-Bus idle-inhibit forwarding into
  * ExtIdleGlobal, and clean logout.
  */
 class SessionManager final : public QObject
@@ -316,6 +316,9 @@ private:
     void releaseSleepInhibitor() noexcept;
     void queryLogindLockedHintAsync();
     void querySessionLockedHintProperty(const QString& sessionPath);
+    /// Tell logind whether the session is locked. Waits for the read of the hint at the start, which needs the old
+    /// value.
+    void syncLockedHint();
     void setupScreenSaverBridge();
     void teardownScreenSaverBridge();
     void syncExternalIdleInhibit();
@@ -347,6 +350,8 @@ private:
     QProcess* m_helperProcess = nullptr; // The helper that runs. This object is its parent.
     QStringList m_exportedFontVariables; // The font names in the activation environment.
     bool m_logindConnected = false;
+    QString m_logindSessionPath; // Empty until the read of LockedHint at the start ended.
+    bool m_lockedHint = false; // The LockedHint that logind has.
     bool m_screenSaverRegistered = false;
     bool m_screenSaverAliasRegistered = false;
     bool m_waitingForSleepLock = false;

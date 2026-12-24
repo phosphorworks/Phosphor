@@ -292,6 +292,7 @@ void SessionManager::stop()
         m_reloadCommandsPending = false;
         m_reloadCommandsDelayBeganLocked = false;
         m_reloadCommandsTimer.stop();
+        m_logindSessionPath.clear();
         teardownLogind();
         teardownScreenSaverBridge();
 
@@ -817,6 +818,7 @@ void SessionManager::handleSessionLockedChanged(bool locked)
     m_sessionLockedActive = locked;
     if (changed) {
         m_lockedSinceNs = locked ? currentMonotonicNs() : 0ULL;
+        syncLockedHint();
         emitScreenSaverActiveChanged(locked);
     }
     Q_EMIT lockedChanged(locked);
@@ -1722,15 +1724,47 @@ void SessionManager::querySessionLockedHintProperty(const QString& sessionPath)
 
     const std::uint64_t gen = m_sessionGeneration;
     auto* watcher = new QDBusPendingCallWatcher(bus.asyncCall(msg), this);
-    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, gen](QDBusPendingCallWatcher* w) {
+    QObject::connect(
+        watcher, &QDBusPendingCallWatcher::finished, this, [this, gen, sessionPath](QDBusPendingCallWatcher* w) {
+            w->deleteLater();
+            if (!m_running || m_sessionGeneration != gen) {
+                return;
+            }
+            QDBusPendingReply<QDBusVariant> reply(*w);
+            m_lockedHint = reply.isValid() && reply.value().variant().toBool();
+            m_logindSessionPath = sessionPath;
+            if (m_lockedHint && !isSessionLocked()) {
+                qCInfo(lcPhosphorSession) << "logind LockedHint is active at startup; launching lock client";
+                if (requestLock()) {
+                    // The hint stays set until the lock client locks the session and the user unlocks it.
+                    return;
+                }
+            }
+            syncLockedHint();
+        });
+}
+
+void SessionManager::syncLockedHint()
+{
+    // A lock that does not cover all outputs yet is no reason to clear the hint.
+    const bool locking = isSessionLocked() && !m_sessionLockedActive;
+    if (m_logindSessionPath.isEmpty() || locking || m_lockedHint == m_sessionLockedActive) {
+        return;
+    }
+    QDBusConnection bus = QDBusConnection::systemBus();
+    if (!bus.isConnected()) {
+        return;
+    }
+    m_lockedHint = m_sessionLockedActive;
+    QDBusMessage msg = QDBusMessage::createMethodCall(m_options.logindService, m_logindSessionPath,
+                                                      QStringLiteral("org.freedesktop.login1.Session"),
+                                                      QStringLiteral("SetLockedHint"));
+    msg << m_lockedHint;
+    auto* watcher = new QDBusPendingCallWatcher(bus.asyncCall(msg), this);
+    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, this, [](QDBusPendingCallWatcher* w) {
         w->deleteLater();
-        if (!m_running || m_sessionGeneration != gen) {
-            return;
-        }
-        QDBusPendingReply<QDBusVariant> reply(*w);
-        if (reply.isValid() && reply.value().variant().toBool() && !isSessionLocked()) {
-            qCInfo(lcPhosphorSession) << "logind LockedHint is active at startup; launching lock client";
-            (void)requestLock();
+        if (w->isError()) {
+            qCWarning(lcPhosphorSession) << "Failed to set the logind LockedHint:" << w->error().message();
         }
     });
 }

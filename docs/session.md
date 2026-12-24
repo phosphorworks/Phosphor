@@ -28,7 +28,8 @@ When session integration is active, Phosphor performs these steps at startup:
 3. Re-export `DISPLAY` and `XAUTHORITY` after rootless XWayland binds its socket.
 4. Register `org.freedesktop.ScreenSaver` (`Inhibit` and `UnInhibit`) on the session D-Bus and forward active inhibits to `ExtIdleGlobal`.
 5. Acquire a `systemd-logind` sleep delay inhibitor asynchronously and subscribe to `PrepareForSleep`.
-6. Read the session's logind `LockedHint` property asynchronously and launch the lock client when it is `true`.
+6. Read the session's logind `LockedHint` property asynchronously and launch the lock client when it is `true`. The
+   hint is `true` when Phosphor ended while the session was locked.
 7. Discover and launch XDG autostart entries from `$XDG_CONFIG_HOME/autostart` and `$XDG_CONFIG_DIRS/autostart`.
 
 When `QT_QPA_PLATFORMTHEME` is unset, Phosphor defaults it to `xdgdesktopportal` so Qt applications route file dialogs to
@@ -39,6 +40,9 @@ Before system suspend, `PrepareForSleep(true)` checks whether `ext_session_lock_
 launching a duplicate lock command. Phosphor holds the sleep delay inhibitor until `ext_session_lock_v1.locked` latches
 on all outputs or the 2000 ms timeout expires. On `PrepareForSleep(false)`, Phosphor turns all outputs back on, notifies
 user activity, and re-acquires the delay inhibitor.
+
+Phosphor sets the logind `LockedHint` when the lock is on all outputs, and clears it after the unlock. Tools such as
+`loginctl show-session` read it.
 
 While the session is locked, only the lock surfaces get input. Phosphor still records which window is active, with the
 same focus rules as in an unlocked session. A window that opens behind the lock screen and may take the focus gets it

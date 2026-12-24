@@ -1799,6 +1799,47 @@ set_property(TEST test_session_screensaver APPEND PROPERTY ENVIRONMENT_MODIFICAT
     "XDG_SESSION_ID=unset:"
 )
 
+# The logind LockedHint, with a fake logind on a private bus.
+add_executable(test_session_locked_hint
+    test_session_locked_hint.cpp
+)
+target_link_libraries(test_session_locked_hint
+    PRIVATE
+        phosphor_core
+        phosphor_session
+        Qt6::Core
+        Qt6::DBus
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_session_locked_hint PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+set(test_session_locked_hint_private_bus OFF)
+if(PHOSPHOR_DBUS_RUN_SESSION AND EXISTS "${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf")
+    add_test(NAME test_session_locked_hint
+        COMMAND "${PHOSPHOR_DBUS_RUN_SESSION}"
+                "--config-file=${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf"
+                "--"
+                "$<TARGET_FILE:test_session_locked_hint>"
+    )
+    set(test_session_locked_hint_private_bus ON)
+else()
+    message(WARNING "test_session_locked_hint cannot start a private bus, because dbus-run-session or "
+                    "test-session-bus.conf is missing")
+    add_test(NAME test_session_locked_hint COMMAND test_session_locked_hint)
+endif()
+phosphor_configure_test_properties(test_session_locked_hint)
+if(test_session_locked_hint_private_bus)
+    set_property(TEST test_session_locked_hint APPEND PROPERTY ENVIRONMENT "PHOSPHOR_TEST_PRIVATE_BUS=1")
+endif()
+set_property(TEST test_session_locked_hint APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
+
 set(TEST_PROTOCOL_UPGRADES_EXTRA_HEADERS
     "${TEST_POINTER_CONSTRAINTS_CLIENT_HDR}"
     "${TEST_WLR_LAYER_SHELL_CLIENT_HDR}"
