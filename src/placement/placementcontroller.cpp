@@ -4296,7 +4296,12 @@ void PlacementController::takePlaceAfterCancel(ViewId id, const MoveStart& start
         return;
     }
     const PhosphorProtocol::WindowGeometryList zone = zoneGeometryFor(id);
-    if (!zone.isEmpty() && zone.constFirst().toRect() != start.zone) {
+    const LayoutTransactionEntry* const waiting =
+        m_compositor->layoutTransactions().entryFor(m_compositor->shownTabFor(id));
+    const auto isWaiting = [waiting](const QRect& rect) {
+        return waiting && waiting->placeFrame == RectI{rect.x(), rect.y(), rect.width(), rect.height()};
+    };
+    if (!zone.isEmpty() && zone.constFirst().toRect() != start.zone && !isWaiting(zone.constFirst().toRect())) {
         applyWindowGeometries(zone, /*reapplyOnly=*/true);
     }
 }
