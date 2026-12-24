@@ -278,7 +278,7 @@ SettingsFlickable {
                                     horizontalAlignment: Text.AlignHCenter
                                     elide: Text.ElideRight
                                     textFormat: Text.PlainText
-                                    font.bold: true
+                                    font.weight: Font.DemiBold
                                     text: monitorTile.tilePrimary ? PhosphorI18n.i18n("★ %1", monitorTile.tileName) : monitorTile.tileName
                                 }
 
