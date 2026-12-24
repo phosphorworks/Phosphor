@@ -2669,10 +2669,19 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
     const OutputId placeOutput = shownBeforeVh ? shownBeforeVh->output : OutputId{};
     const WorkspaceId placeWorkspace = shownBeforeVh ? shownBeforeVh->workspace : WorkspaceId{};
     vh->tabGroup = {};
-    if (shownBefore != viewId && vh->mapped && !groupFrame.isEmpty()) {
+    if (shownBefore != viewId && vh->mapped) {
         // The tab did not move with its group while it was hidden, so it takes the place of now.
-        placeShownTab(viewId, placeGeometry(viewId, groupFrame), placeOutput, placeWorkspace, /*skipAnimation=*/true);
-        fitTabToFrame(viewId, TabFrames{groupFrame, ownFrames.waitingArea});
+        RectI frame = groupFrame;
+        if (frame.isEmpty()) {
+            // The tab that shows opened maximized or fullscreen. This tab keeps its own place, on the output of now.
+            const OutputHot* const from = m_outputs.hot(vh->output);
+            const OutputHot* const to = m_outputs.hot(placeOutput);
+            frame = to && vh->output != placeOutput && !ownFrames.place.isEmpty()
+                ? rectOnOutput(ownFrames.place, from, *to)
+                : ownFrames.place;
+        }
+        placeShownTab(viewId, placeGeometry(viewId, frame), placeOutput, placeWorkspace, /*skipAnimation=*/true);
+        fitTabToFrame(viewId, TabFrames{frame, ownFrames.waitingArea});
     } else {
         fitTabToFrame(viewId, ownFrames);
     }
