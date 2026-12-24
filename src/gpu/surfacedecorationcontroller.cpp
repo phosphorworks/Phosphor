@@ -1000,6 +1000,26 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
         }
         return raw;
     };
+    struct RuleBorderColors
+    {
+        QString active;
+        QString inactive;
+    };
+    // A rule with only the active color sets both.
+    const auto ruleBorderColors = [&](const ViewRuleOverrides& rule) {
+        RuleBorderColors colors;
+        if (rule.borderColorActive.has_value()) {
+            colors.active = resolveRuleColorToken(*rule.borderColorActive, m_themeColors.accent);
+        }
+        if (rule.borderColorInactive.has_value()) {
+            colors.inactive =
+                resolveRuleColorToken(*rule.borderColorInactive,
+                                      m_themeColors.inactive.isValid() ? m_themeColors.inactive : m_themeColors.accent);
+        } else {
+            colors.inactive = colors.active;
+        }
+        return colors;
+    };
 
     if (ruleOv) {
         const QString borderId = QStringLiteral("border");
@@ -1100,22 +1120,12 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
                     bp.insert(QStringLiteral("useThemeNeutral"), false);
                     bp.insert(QStringLiteral("useWindowAccent"), false);
                 }
-                const QColor inactiveSystemColor =
-                    m_themeColors.inactive.isValid() ? m_themeColors.inactive : m_themeColors.accent;
-                if (ruleOv->borderColorActive.has_value()) {
-                    const QString resolved = resolveRuleColorToken(*ruleOv->borderColorActive, m_themeColors.accent);
-                    if (!resolved.isEmpty()) {
-                        bp.insert(QStringLiteral("activeColor"), resolved);
-                        if (!ruleOv->borderColorInactive.has_value()) {
-                            bp.insert(QStringLiteral("inactiveColor"), resolved);
-                        }
-                    }
+                const RuleBorderColors colors = ruleBorderColors(*ruleOv);
+                if (!colors.active.isEmpty()) {
+                    bp.insert(QStringLiteral("activeColor"), colors.active);
                 }
-                if (ruleOv->borderColorInactive.has_value()) {
-                    const QString resolved = resolveRuleColorToken(*ruleOv->borderColorInactive, inactiveSystemColor);
-                    if (!resolved.isEmpty()) {
-                        bp.insert(QStringLiteral("inactiveColor"), resolved);
-                    }
+                if (!colors.inactive.isEmpty()) {
+                    bp.insert(QStringLiteral("inactiveColor"), colors.inactive);
                 }
                 allPackParams.insert(borderId, bp);
             }
@@ -1189,10 +1199,20 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
                                                     && std::abs(style.activeBorderColor[2] - (246.0f / 255.0f)) < 0.005f
                                                     && style.activeBorderColor[3] >= 0.99f);
                 const float floatingAccentAlpha = (!isTiled && isDefaultAccentBorder) ? 0.82f : 1.0f;
-                const QString activeHex = isUrgent ? rgbaToHexArgb(style.dangerColor)
-                                                   : rgbaToHexArgb(style.activeBorderColor, floatingAccentAlpha);
-                const QString inactiveHex =
+                QString activeHex = isUrgent ? rgbaToHexArgb(style.dangerColor)
+                                             : rgbaToHexArgb(style.activeBorderColor, floatingAccentAlpha);
+                QString inactiveHex =
                     isUrgent ? rgbaToHexArgb(style.dangerColor) : rgbaToHexArgb(style.inactiveFrameColor);
+                if (ruleOv && !isUrgent) {
+                    // A rule can set only the colors. The border of the style then takes them.
+                    const RuleBorderColors colors = ruleBorderColors(*ruleOv);
+                    if (!colors.active.isEmpty()) {
+                        activeHex = colors.active;
+                    }
+                    if (!colors.inactive.isEmpty()) {
+                        inactiveHex = colors.inactive;
+                    }
+                }
                 QVariantMap bp;
                 bp.insert(QStringLiteral("borderWidth"), effBw);
                 bp.insert(QStringLiteral("cornerRadius"), cornerRad);
