@@ -10884,6 +10884,27 @@ private Q_SLOTS:
         QCOMPARE(f.content(f.a), (RectI{200, 100, 400, 400}));
     }
 
+    /// The place of a tab is lower than its client allows. The user drags its right border, the window becomes
+    /// maximized, the group ends, and the pointer moves again. The height of the place stays.
+    void testMotionAfterTheGroupEndsKeepsTheOtherSide()
+    {
+        ChipFixture f;
+        QVERIFY(f.openWithMinimum(400));
+        f.comp.injectPointerMotionAbsolute(1, 590, 300);
+        QVERIFY(f.comp.beginInteractiveResize(f.a, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT));
+        f.comp.injectPointerMotionAbsolute(2, 690, 300);
+        f.client.pump(f.comp);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 500, 400, f.first.lastConfigureSerial));
+        QVERIFY(f.comp.setViewMaximized(f.a, true));
+        f.client.pump(f.comp);
+        f.second.destroy();
+        f.client.pump(f.comp);
+        QVERIFY(!f.comp.views().hot(f.a)->tabGroup.isValid());
+        f.comp.injectPointerMotionAbsolute(3, 700, 300);
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        QCOMPARE(f.comp.views().hot(f.a)->preMaximizedGeometry.height, 300);
+    }
+
     /// The scale of Xwayland changes, and with it the minimum of an X11 tab. The window manager gives the window its
     /// new minimum. The client chose nothing, so the place stays.
     void testScaleOfXwaylandIsNoChoiceOfATab()

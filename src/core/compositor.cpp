@@ -16723,7 +16723,19 @@ RectI Compositor::settleGrabGeometry(const InteractiveGrabState& grab, bool canc
         const bool userChoseNoSize = grab.clientChooses && grab.lastRequestedGeometry == grab.startGeometry;
         if ((!startedInState || grab.restarted) && !userChoseNoSize) {
             // The state began during the grab. The view goes back to the size that the user chose.
-            storePlace(grab.view, grab.lastRequestedGeometry);
+            RectI place = grab.lastRequestedGeometry;
+            if (!grab.restarted && !grab.startPlace.isEmpty()) {
+                // A side that the user does not drag has the limits of the client in the request, and not in the place.
+                constexpr std::uint32_t horizontal = XDG_TOPLEVEL_RESIZE_EDGE_LEFT | XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+                constexpr std::uint32_t vertical = XDG_TOPLEVEL_RESIZE_EDGE_TOP | XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
+                if ((grab.edges & horizontal) == 0) {
+                    place.width = grab.startPlace.width;
+                }
+                if ((grab.edges & vertical) == 0) {
+                    place.height = grab.startPlace.height;
+                }
+            }
+            storePlace(grab.view, place);
         }
     } else if (vh->output != grab.startOutput) {
         // The view leaves the state on the output where the user dropped it.
