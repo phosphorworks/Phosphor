@@ -732,6 +732,28 @@ void Phase12SurfaceDecorationsTest::designLanguageSsdTitlebarChromeAndInteractio
     (void)rig.renderer.renderFrame(rig.comp, 32, /*forceRenderAll=*/true);
     QCOMPARE(rig.surfaceCtrl.chromeCache().titlebarRasterizeCount(), std::uint64_t{1});
 
+    // The title has the font of the shell, and the one of the settings while the shell has none.
+    const auto titleBar = [&rig](std::uint32_t timeMs) {
+        QImage frame;
+        (void)rig.renderer.renderFrame(rig.comp, timeMs, /*forceRenderAll=*/true);
+        return rig.renderer.captureOutput(rig.comp, rig.outId, frame) ? frame.copy(154, 66, 156, 32) : QImage();
+    };
+    const QImage ownFont = titleBar(33);
+    rig.comp.setShellInterfaceFont("JetBrains Mono");
+    const QImage shellFont = titleBar(34);
+    QVERIFY(!shellFont.isNull());
+    QVERIFY(shellFont != ownFont);
+    AppearanceConfig appearance = rig.comp.appearanceConfig();
+    appearance.interfaceFont = "JetBrains Mono";
+    rig.comp.setShellInterfaceFont("Manrope");
+    rig.comp.setAppearanceConfig(appearance);
+    QCOMPARE(titleBar(35), ownFont);
+    rig.comp.setShellInterfaceFont({});
+    QCOMPARE(titleBar(36), shellFont);
+    appearance.interfaceFont.clear();
+    rig.comp.setAppearanceConfig(appearance);
+    QCOMPARE(titleBar(37), ownFont);
+
     // Verify 160 ms focus fade launch on focus loss when animations are enabled.
     EffectsConfig fx = rig.comp.effectsConfig();
     fx.animationsEnabled = true;

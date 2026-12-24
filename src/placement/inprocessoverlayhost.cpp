@@ -1987,8 +1987,8 @@ void InProcessOverlayManager::syncOverlayFonts()
         return;
     }
     const AppearanceConfig& appearance = m_compositor->appearanceConfig();
-    if (m_interfaceFontSource != appearance.interfaceFont || m_fixedWidthFontSource != appearance.fixedWidthFont) {
-        m_interfaceFontSource = appearance.interfaceFont;
+    if (m_interfaceFontSource != m_compositor->interfaceFont() || m_fixedWidthFontSource != appearance.fixedWidthFont) {
+        m_interfaceFontSource = m_compositor->interfaceFont();
         m_fixedWidthFontSource = appearance.fixedWidthFont;
         m_fontsSyncedTo = 0;
     }

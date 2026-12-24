@@ -5,7 +5,11 @@
 #include <core/DecorationStyle.h>
 #include <placement/ThemeDecorations.h>
 
+#include <PhosphorDesign/Fonts.h>
+
 #include <QColor>
+#include <QGuiApplication>
+#include <QLocale>
 #include <QMetaMethod>
 #include <QMetaProperty>
 
@@ -49,6 +53,21 @@ ThemeDecorations::ThemeDecorations(QObject* theme, Compositor* compositor)
         }
     }
     apply();
+
+    const QMetaProperty font = meta->property(meta->indexOfProperty("desktopFont"));
+    if (font.hasNotifySignal()) {
+        connect(theme, font.notifySignal(), this, metaObject()->method(metaObject()->indexOfSlot("applyFont()")));
+        // A font that this program adds or removes can change the answer.
+        connect(qGuiApp, &QGuiApplication::fontDatabaseChanged, this, &ThemeDecorations::applyFont);
+        applyFont();
+    }
+}
+
+void ThemeDecorations::applyFont()
+{
+    const QString family = parent()->property("desktopFont").toString();
+    const bool usable = !family.isEmpty() && PhosphorDesign::isInterfaceFont(family, QLocale());
+    m_compositor->setShellInterfaceFont(usable ? family.toStdString() : std::string());
 }
 
 void ThemeDecorations::apply()

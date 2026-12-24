@@ -2065,6 +2065,14 @@ public:
                                          std::string_view surfaceShaderPack);
 
     void setAppearanceConfig(const AppearanceConfig& config);
+    /// The interface font that the shell publishes, or empty when there is none that this program can use.
+    void setShellInterfaceFont(const std::string& family);
+    /// The font of the title bars and the overlays: the one of the shell, then the one of the settings. Empty, or a
+    /// family that is not installed, is the bundled Manrope of Phosphor.Design.
+    [[nodiscard]] const std::string& interfaceFont() const noexcept
+    {
+        return m_shellInterfaceFont.empty() ? m_appearanceConfig.interfaceFont : m_shellInterfaceFont;
+    }
     // Draws each title bar again, for a change that no setting holds, such as a new font in the font database.
     void redrawTitlebars();
     [[nodiscard]] const AppearanceConfig& appearanceConfig() const noexcept
@@ -3738,6 +3746,7 @@ private:
     RenderCompatibilityConfig m_renderCompat{};
     WindowBehaviorConfig m_windowBehavior{};
     AppearanceConfig m_appearanceConfig{};
+    std::string m_shellInterfaceFont;
     PluginActionInvoker m_pluginActionInvoker;
     bool m_swipeGestureActive = false;
     bool m_swipeFired = false;
