@@ -3247,11 +3247,14 @@ private:
     /// The client committed a size, which is now in the geometry of the view. @p acknowledged is true when the commit
     /// has an acknowledgement, and @p drew when it has a buffer or a new window geometry.
     void takeTabSize(ViewId viewId, bool acknowledged, bool drew) noexcept;
-    /// The tab @p viewId gets the content @p content for its place, also when the limits of its client make it another
-    /// size than the one of the place. @p settled is true when the client has this size already.
-    void acceptTabContent(ViewId viewId, const RectI& content, bool settled) noexcept;
-    /// The content that the tab @p viewId gets at @p place. An X11 window takes each size, so its limits apply here. A
-    /// Wayland client keeps its own.
+    /// The X11 tab @p viewId has the content @p content now. An X11 window takes each size at once, so the next other
+    /// size is the choice of its client.
+    void settleXwaylandTab(ViewId viewId, const RectI& content) noexcept;
+    /// Size to ask the client for, so that the tab has its place: without the strip and without the limits of the
+    /// client. Empty without a group.
+    [[nodiscard]] RectI askedTabContent(const ViewHot& vh) const noexcept;
+    /// The geometry that @p viewId gets at @p place. An X11 window takes each size, so its limits apply here, and never
+    /// in a place that is stored. A Wayland client keeps its own limits.
     [[nodiscard]] RectI limitTabContent(ViewId viewId, const RectI& place) const noexcept;
     /// The X11 client of the tab @p viewId took or asked for @p size.
     void takeXwaylandTabSize(ViewId viewId, const RectI& size) noexcept;

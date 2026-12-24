@@ -10273,7 +10273,7 @@ void Compositor::putViewOnOutput(ViewId viewId, const RectI& place, const Output
     if (!vh) {
         return;
     }
-    RectI next = place;
+    RectI next = limitTabContent(viewId, place);
     if (vh->geometryIsState) {
         next = isViewFullscreen(viewId) ? target.logicalGeometry : frameToContentGeometry(viewId, target.workArea());
     }
@@ -12815,6 +12815,7 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
             const RectI area = oh->workArea();
             target = clampContentGeometryToUsableArea(viewId, target, area);
         }
+        target = limitTabContent(viewId, target);
     } else {
         // Maximized from the initial configure: no size of its own to go back to, so the client chooses one. A
         // geometry that is already its own (a rule placed it before the initial configure) stays.
@@ -12961,6 +12962,7 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
                 target = clampContentGeometryToUsableArea(viewId, target, area);
             }
         }
+        target = limitTabContent(viewId, target);
     }
 
     if (clientChoosesSize) {
@@ -15944,10 +15946,8 @@ void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& target
         keepTabFrameSize(viewId, placeFrame);
         storePlace(viewId, placeGeometry(viewId, placeFrame));
     }
-    // An X11 window has the size already when it answered the layout, and it sends no other answer.
-    if (const ViewHot* const placed = m_views.hot(viewId)) {
-        acceptTabContent(viewId, targetRect, /*settled=*/placed->isXwayland && !cropLateClient);
-    }
+    // The place can be new.
+    settleXwaylandTab(viewId, targetRect);
     if (oldGeom != targetRect && m_placementObserver.onViewGeometryChanged) {
         m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, targetRect);
     }
@@ -16433,8 +16433,10 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
         const RectI moved{targetX, targetY, vh->geometry.width, vh->geometry.height};
         if (moved != vh->geometry) {
             const RectI oldGeom = vh->geometry;
+            // The client can still draw its old size. The move keeps the size that it was asked for.
+            const RectI requested = requestedGeometry(m_interactiveGrab.view);
             vh->geometry = moved;
-            vh->pendingGeometry = moved;
+            vh->pendingGeometry = RectI{moved.x, moved.y, requested.width, requested.height};
             if (vh->tabGroup.isValid()) {
                 if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup);
                     tgh && tgh->activeView == m_interactiveGrab.view) {
@@ -16607,18 +16609,25 @@ void Compositor::shiftGrabStart(ViewId viewId, const RectI& from, const RectI& t
     if (from.isEmpty() || to.isEmpty()) {
         return;
     }
+    // The size that the window had and the one that it gets, so a second call for the same change shifts nothing.
+    const RectI had = limitTabContent(viewId, from);
+    const RectI gets = limitTabContent(viewId, to);
     for (RectI* const rect :
          {&grab.startGeometry, &grab.startPlace, &grab.lastRequestedGeometry, &grab.pendingResizeGeometry}) {
         if (!rect->isEmpty()) {
-            *rect = RectI{rect->x + to.x - from.x, rect->y + to.y - from.y,
-                          std::max<std::int32_t>(1, rect->width + to.width - from.width),
-                          std::max<std::int32_t>(1, rect->height + to.height - from.height)};
+            *rect = RectI{rect->x + gets.x - had.x, rect->y + gets.y - had.y,
+                          std::max<std::int32_t>(1, rect->width + gets.width - had.width),
+                          std::max<std::int32_t>(1, rect->height + gets.height - had.height)};
         }
     }
     followPlace(grab.startPlace);
     if (!grab.startedMaximized && !grab.startedFullscreen && !grab.restarted) {
         followPlace(grab.startGeometry);
+        grab.startGeometry = limitTabContent(viewId, grab.startGeometry);
     }
+    // The start place is a place, and it gets the limits when the window goes back to it.
+    grab.lastRequestedGeometry = limitTabContent(viewId, grab.lastRequestedGeometry);
+    grab.pendingResizeGeometry = limitTabContent(viewId, grab.pendingResizeGeometry);
 }
 
 void Compositor::keepGrabTabInsets() noexcept
@@ -16675,7 +16684,7 @@ RectI Compositor::settleGrabGeometry(const InteractiveGrabState& grab, bool canc
         const bool stateEnded = (startedInState || grab.restarted) && !grab.startPlace.isEmpty();
         return !cancelled && resizes ? grab.lastRequestedGeometry
             : !cancelled             ? vh->geometry
-            : stateEnded             ? grab.startPlace
+            : stateEnded             ? limitTabContent(grab.view, grab.startPlace)
                                      : grab.startGeometry;
     }
     if (cancelled) {
