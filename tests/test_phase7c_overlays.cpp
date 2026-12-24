@@ -9,6 +9,7 @@
 #include <gpu/SsdChromeCache.h>
 #include <placement/InProcessOverlayHost.h>
 #include <placement/OverlayPalette.h>
+#include <placement/ThemeDecorations.h>
 #include <placement/OverviewView.h>
 #include <placement/PlacementController.h>
 #include <placement/ShellCheatsheet.h>
@@ -34,6 +35,7 @@
 #include <QImage>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocale>
 #include <QMouseEvent>
 #include <QPalette>
 #include <QPauseAnimation>
@@ -1548,6 +1550,72 @@ private Q_SLOTS:
         manager.renderPendingOverlays(1016);
         QCOMPARE(fonts(first), (QStringList{manrope, jetBrainsMono}));
         QCOMPARE(fonts(second), (QStringList{manrope, jetBrainsMono}));
+    }
+
+    /// The font that the shell publishes wins over the setting, at the start and after each change.
+    /// One that is not usable, or none, gives way to the setting.
+    void testTheFontOfTheShellWinsOverTheSetting()
+    {
+        // The bundled fonts have the letters of this language.
+        const QLocale locale;
+        const auto restoreLocale = qScopeGuard([&locale]() {
+            QLocale::setDefault(locale);
+        });
+        QLocale::setDefault(QLocale(QLocale::English));
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        OutputSpec outSpec;
+        outSpec.name = "HEADLESS-1";
+        outSpec.width = 320;
+        outSpec.height = 240;
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{outSpec})));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+        InProcessOverlayManager manager(&comp, nullptr, nullptr);
+        manager.start();
+        auto shutdownManager = qScopeGuard([&]() {
+            manager.shutdown();
+        });
+        QQmlEngine engine;
+        manager.configureOverlayQmlEngine(engine);
+        std::uint32_t now = 1000;
+        const auto overlayFont = [&]() {
+            manager.renderPendingOverlays(now += 16);
+            return engine.singletonInstance<QObject*>("Phosphor.Design", "Metrics")->property("fontUi").toString();
+        };
+        const QString manrope = QStringLiteral("Manrope");
+        const QString jetBrainsMono = QStringLiteral("JetBrains Mono");
+
+        // The stand-in for a Theme that follows a shell.
+        QQmlComponent component(&engine);
+        component.setData("import QtQml\nQtObject { property string desktopFont: \"JetBrains Mono\" }", QUrl());
+        const std::unique_ptr<QObject> theme(component.create());
+        QVERIFY2(theme, qPrintable(component.errorString()));
+        QCOMPARE(overlayFont(), manrope);
+        new ThemeDecorations(theme.get(), &comp);
+        QCOMPARE(comp.interfaceFont(), std::string("JetBrains Mono"));
+        QCOMPARE(overlayFont(), jetBrainsMono);
+
+        // The setting changes nothing while the shell has a font.
+        AppearanceConfig appearance = comp.appearanceConfig();
+        appearance.interfaceFont = "Manrope";
+        comp.setAppearanceConfig(appearance);
+        QCOMPARE(overlayFont(), jetBrainsMono);
+
+        // A change of the shell draws the title bars again.
+        const std::uint64_t revision = comp.decorationStyle().themeRevision;
+        theme->setProperty("desktopFont", QStringLiteral("Phosphor No Such Font"));
+        QCOMPARE(comp.interfaceFont(), std::string("Manrope"));
+        QVERIFY(comp.decorationStyle().themeRevision > revision);
+        QCOMPARE(overlayFont(), manrope);
+
+        theme->setProperty("desktopFont", jetBrainsMono);
+        QCOMPARE(overlayFont(), jetBrainsMono);
+        // The shell ends.
+        theme->setProperty("desktopFont", QString());
+        QCOMPARE(overlayFont(), manrope);
     }
 
     /// A QML Timer is a pause animation. It keeps its time when another

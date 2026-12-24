@@ -14085,6 +14085,19 @@ void Compositor::setAppearanceConfig(const AppearanceConfig& config)
     }
 }
 
+void Compositor::setShellInterfaceFont(const std::string& family)
+{
+    if (m_shellInterfaceFont == family) {
+        return;
+    }
+    const std::string before = interfaceFont();
+    m_shellInterfaceFont = family;
+    if (interfaceFont() != before) {
+        // The overlays take the font in the next frame.
+        redrawTitlebars();
+    }
+}
+
 void Compositor::redrawTitlebars()
 {
     ++m_decorationStyle.themeRevision;

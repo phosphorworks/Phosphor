@@ -275,9 +275,9 @@ private:
         QThread* mainThread = nullptr;
     };
 
-    /// Gives the two fonts of the appearance settings to Phosphor.Design in each overlay engine. It
-    /// runs on every frame tick and does work only after a change: setAppearanceConfig() damages the
-    /// outputs, so a change always has a frame.
+    /// Gives the interface font and the fixed-width font of the compositor to Phosphor.Design in each
+    /// overlay engine. It runs on every frame tick and does work only after a change. The compositor
+    /// damages the outputs then, so a change always has a frame.
     void syncOverlayFonts();
 
     /// Metrics of Phosphor.Design, one for each overlay engine, and the settings that they have.

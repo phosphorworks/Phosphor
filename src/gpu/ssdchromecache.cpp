@@ -1039,9 +1039,9 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer,
     m_loadedThemeRevision = compositor.decorationStyle().themeRevision;
     const DecorationStyle& style = compositor.decorationStyle();
     const AppearanceConfig& appearance = compositor.appearanceConfig();
-    if (m_interfaceFontSource != appearance.interfaceFont) {
-        m_interfaceFontSource = appearance.interfaceFont;
-        m_uiFontFamily = QString::fromStdString(appearance.interfaceFont);
+    if (m_interfaceFontSource != compositor.interfaceFont()) {
+        m_interfaceFontSource = compositor.interfaceFont();
+        m_uiFontFamily = QString::fromStdString(compositor.interfaceFont());
     }
     if (m_iconThemeSource != appearance.iconTheme) {
         m_iconThemeSource = appearance.iconTheme;
