@@ -1979,9 +1979,10 @@ void PlacementController::syncTabIndicatorConfigFromSettings()
     cfg.barGapPx = std::max(0, TabIndicatorConfig{}.barGapPx + extraGap);
     cfg.chipGapPx = std::max(0, TabIndicatorConfig{}.chipGapPx + extraGap);
     const int radius = settings->scrollingTabIndicatorCornerRadius();
-    cfg.chipRadiusPx = (radius < 0)
-        ? static_cast<std::uint16_t>(cfg.chipThicknessPx / 2)
-        : static_cast<std::uint16_t>(std::clamp(radius, 0, Defaults::scrollingTabIndicatorCornerRadiusMax()));
+    // A negative value makes the ends round.
+    const auto radiusPx = static_cast<std::uint16_t>(
+        radius < 0 ? widthPx / 2 : std::clamp(radius, 0, Defaults::scrollingTabIndicatorCornerRadiusMax()));
+    (cfg.style == TabIndicatorStyle::Chips ? cfg.chipRadiusPx : cfg.barRadiusPx) = radiusPx;
     m_compositor->setTabIndicatorConfig(cfg);
 }
 
