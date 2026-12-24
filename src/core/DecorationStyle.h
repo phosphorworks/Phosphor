@@ -280,6 +280,7 @@ struct TabIndicatorConfig
     std::int32_t spacingPx = 4;
     std::int32_t barThicknessPx = 4;
     std::int32_t chipThicknessPx = 28;
+    std::uint16_t barRadiusPx = 2;
     std::uint16_t chipRadiusPx = 6;
     /// The space between the edge of the column and the indicator.
     std::int32_t edgeGapPx = 2;

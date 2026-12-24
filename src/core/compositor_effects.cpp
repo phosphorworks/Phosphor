@@ -4482,7 +4482,8 @@ void Compositor::appendTabIndicatorDraws(const OutputHot& oh, double scale, TabG
     }
 
     const std::uint16_t rawRad = (m_tabIndicatorConfig.style == TabIndicatorStyle::Bar)
-        ? static_cast<std::uint16_t>(std::max<std::int32_t>(1, m_tabIndicatorConfig.barThicknessPx / 2))
+        ? static_cast<std::uint16_t>(
+              std::min<std::int32_t>(m_tabIndicatorConfig.barRadiusPx, m_tabIndicatorConfig.barThicknessPx / 2))
         : m_tabIndicatorConfig.chipRadiusPx;
     const auto scaledRad =
         static_cast<std::uint16_t>(std::clamp<long>(std::lround(static_cast<double>(rawRad) * effScale), 0, 65535));

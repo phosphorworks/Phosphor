@@ -1142,6 +1142,42 @@ private Q_SLOTS:
         QCOMPARE(tabCfg.edge, TabIndicatorEdge::Top);
         QVERIFY(std::abs(tabCfg.fraction - 0.75f) < 1e-4f);
 
+        // The thickness and the radius follow the style, until the user sets them. The setting counts for bars too.
+        QCOMPARE(tabCfg.chipThicknessPx, 28);
+        QCOMPARE(int(tabCfg.chipRadiusPx), 6);
+        settings->setScrollingTabIndicatorStyle(1);
+        QCoreApplication::processEvents();
+        QCOMPARE(comp.tabIndicatorConfig().style, TabIndicatorStyle::Bar);
+        QCOMPARE(comp.tabIndicatorConfig().barThicknessPx, 4);
+        QCOMPARE(int(comp.tabIndicatorConfig().barRadiusPx), 2);
+        settings->setScrollingTabIndicatorWidth(10);
+        settings->setScrollingTabIndicatorCornerRadius(0);
+        QCoreApplication::processEvents();
+        QCOMPARE(int(comp.tabIndicatorConfig().barRadiusPx), 0);
+        settings->setScrollingTabIndicatorCornerRadius(-1);
+        QCoreApplication::processEvents();
+        QCOMPARE(int(comp.tabIndicatorConfig().barRadiusPx), 5);
+        // A file that has only a style gives the values of that style.
+        QVERIFY(settings->save());
+        {
+            const QString path = settings->configFilePath();
+            QFile file(path);
+            QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(path));
+            QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
+            file.close();
+            QJsonObject scrolling = root.value(QLatin1String("Scrolling")).toObject();
+            QVERIFY(scrolling.contains(QLatin1String("TabIndicator")));
+            scrolling.insert(QLatin1String("TabIndicator"), QJsonObject{{QStringLiteral("Style"), 0}});
+            root.insert(QLatin1String("Scrolling"), scrolling);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            QVERIFY(file.write(QJsonDocument(root).toJson()) > 0);
+        }
+        placement.runtime()->settingsService()->reloadSettings();
+        QCoreApplication::processEvents();
+        QCOMPARE(comp.tabIndicatorConfig().style, TabIndicatorStyle::Chips);
+        QCOMPARE(comp.tabIndicatorConfig().chipThicknessPx, 28);
+        QCOMPARE(int(comp.tabIndicatorConfig().chipRadiusPx), 6);
+
         // Live animationsEnabled toggle propagates directly to Compositor (Settings defaults to true).
         settings->setAnimationsEnabled(false);
         QCoreApplication::processEvents();

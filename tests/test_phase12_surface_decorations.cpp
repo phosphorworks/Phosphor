@@ -1493,6 +1493,18 @@ void Phase12SurfaceDecorationsTest::scrollTabIndicatorsBarAndChipsModesAndClickH
                  qPrintable(QStringLiteral("channel %1 is %2, not %3").arg(c).arg(seg1Got[c]).arg(wanted)));
     }
 
+    // The corners take the radius of the config: the corner pixel is weaker with 2 px and has the full color with 0.
+    const auto cornerBlue = [&](const QImage& img) {
+        return img.pixelColor(segments[0].x, segments[0].y).blue();
+    };
+    QVERIFY2(cornerBlue(barImg) < seg0Col.blue() - 30, qPrintable(QString::number(cornerBlue(barImg))));
+    barCfg.barRadiusPx = 0;
+    rig.comp.setTabIndicatorConfig(barCfg);
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 24, /*forceRenderAll=*/true) >= 1u);
+    QImage squareImg;
+    QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, squareImg));
+    QVERIFY2(std::abs(cornerBlue(squareImg) - seg0Col.blue()) <= 2, qPrintable(QString::number(cornerBlue(squareImg))));
+
     // 2. Chips mode (28 px, Top edge): verify SsdChromeCache rasterization & idle caching.
     TabIndicatorConfig chipsCfg;
     chipsCfg.enabled = true;
