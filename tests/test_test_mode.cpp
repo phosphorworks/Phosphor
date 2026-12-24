@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // The switches of a --test-mode Phosphor that a nested test harness uses: --session-bus, --animations,
-// config.reload of the placement engine's settings file, and the raw frame recording of test.recordStart. The
-// process cases start the phosphor binary.
+// config.reload of the placement engine's settings file, the read of a config file that changed while the session was
+// locked, and the raw frame recording of test.recordStart. The process cases start the phosphor binary.
 
 #include <gpu/OutputRecorder.h>
 #include <session/TestSessionBus.h>
@@ -24,14 +24,20 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QSaveFile>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUrl>
+
+#include <wayland-client.h>
+
+#include "ext-session-lock-v1-client-protocol.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstring>
 #include <fcntl.h>
 #include <limits>
 #include <poll.h>
@@ -124,6 +130,12 @@ public:
         return m_runtime.path();
     }
 
+    /// The path of the Wayland socket, after start().
+    [[nodiscard]] QString waylandSocketPath() const
+    {
+        return QDir(m_runtime.path()).filePath(m_waylandSocket);
+    }
+
     [[nodiscard]] QString configHome() const
     {
         return m_home.path() + QStringLiteral("/.config");
@@ -168,6 +180,7 @@ public:
         if (lines.size() < 2) {
             return false;
         }
+        m_waylandSocket = lines[0];
         m_ipcSocket = lines[1];
         m_checkExit = true;
         return true;
@@ -234,8 +247,89 @@ private:
     QTemporaryDir m_home;
     QProcessEnvironment m_env;
     QProcess m_proc;
+    QString m_waylandSocket;
     QString m_ipcSocket;
     bool m_checkExit = false;
+};
+
+/// A lock client. It locks the session of a phosphor process with ext_session_lock_v1.
+class LockClient
+{
+public:
+    explicit LockClient(const QString& socketPath)
+        : m_display(wl_display_connect(QFile::encodeName(socketPath).constData()))
+    {
+        if (!m_display) {
+            return;
+        }
+        m_registry = wl_display_get_registry(m_display);
+        static const wl_registry_listener kListener = {
+            [](void* data, wl_registry* registry, std::uint32_t name, const char* interface, std::uint32_t) {
+                if (std::strcmp(interface, ext_session_lock_manager_v1_interface.name) == 0) {
+                    static_cast<LockClient*>(data)->m_manager = static_cast<ext_session_lock_manager_v1*>(
+                        wl_registry_bind(registry, name, &ext_session_lock_manager_v1_interface, 1));
+                }
+            },
+            [](void*, wl_registry*, std::uint32_t) { },
+        };
+        wl_registry_add_listener(m_registry, &kListener, this);
+        wl_display_roundtrip(m_display);
+    }
+
+    ~LockClient()
+    {
+        if (m_lock) {
+            (void)unlock();
+        }
+        if (m_manager) {
+            ext_session_lock_manager_v1_destroy(m_manager);
+        }
+        if (m_registry) {
+            wl_registry_destroy(m_registry);
+        }
+        if (m_display) {
+            wl_display_disconnect(m_display);
+        }
+    }
+
+    LockClient(const LockClient&) = delete;
+    LockClient& operator=(const LockClient&) = delete;
+
+    /// Lock the session. True when the compositor confirms the lock.
+    [[nodiscard]] bool lock()
+    {
+        if (!m_manager || m_lock) {
+            return false;
+        }
+        m_locked = false;
+        m_lock = ext_session_lock_manager_v1_lock(m_manager);
+        static const ext_session_lock_v1_listener kListener = {
+            [](void* data, ext_session_lock_v1*) {
+                static_cast<LockClient*>(data)->m_locked = true;
+            },
+            [](void*, ext_session_lock_v1*) { },
+        };
+        ext_session_lock_v1_add_listener(m_lock, &kListener, this);
+        return wl_display_roundtrip(m_display) >= 0 && m_locked;
+    }
+
+    /// Unlock the session. True when the compositor handled the request.
+    [[nodiscard]] bool unlock()
+    {
+        if (!m_lock) {
+            return false;
+        }
+        ext_session_lock_v1_unlock_and_destroy(m_lock);
+        m_lock = nullptr;
+        return wl_display_roundtrip(m_display) >= 0;
+    }
+
+private:
+    wl_display* m_display = nullptr;
+    wl_registry* m_registry = nullptr;
+    ext_session_lock_manager_v1* m_manager = nullptr;
+    ext_session_lock_v1* m_lock = nullptr;
+    bool m_locked = false;
 };
 
 QImage solidImage(int width, int height, QRgb color)
@@ -346,6 +440,7 @@ private Q_SLOTS:
     void animationsStayOnWithTheSwitch();
     void configReloadReloadsTheEngineSettings();
     void configReloadKeepsUnsavedEngineEdits();
+    void configChangeWhileLockedAppliesAfterUnlock();
     void recorderRepeatsFramesOnTheGrid();
     void recorderKeepsTheDurationOffTheGrid();
     void recorderKeepsTheDurationWhenTheReaderIsSlow();
@@ -550,6 +645,50 @@ void TestTestMode::configReloadReloadsTheEngineSettings()
     QCOMPARE(
         phosphor.call(QStringLiteral("effects.status")).object.value(QStringLiteral("animationsEnabled")).toBool(true),
         false);
+}
+
+void TestTestMode::configChangeWhileLockedAppliesAfterUnlock()
+{
+    PhosphorProcess phosphor;
+    QVERIFY(phosphor.isValid());
+    const QString configDir = phosphor.configHome() + QStringLiteral("/phosphor");
+    QVERIFY(QDir().mkpath(configDir));
+    // Different lengths, so that the size alone tells the versions apart.
+    const auto writeConfig = [&configDir](int titleBarHeight) {
+        QSaveFile file(configDir + QStringLiteral("/config.json"));
+        const QByteArray json = "{\"decorations\":{\"titleBarHeight\":" + QByteArray::number(titleBarHeight) + "}"
+            + QByteArray(titleBarHeight - 30, ' ') + "}";
+        return file.open(QIODevice::WriteOnly) && file.write(json) == json.size() && file.commit();
+    };
+    const auto titleBarHeight = [&phosphor]() {
+        return phosphor.call(QStringLiteral("config.list"))
+            .object.value(QStringLiteral("decorations"))
+            .toObject()
+            .value(QStringLiteral("titleBarHeight"))
+            .toInt();
+    };
+    const auto isLocked = [&phosphor]() {
+        return phosphor.call(QStringLiteral("session.status")).object.value(QStringLiteral("locked")).toBool();
+    };
+
+    QVERIFY(writeConfig(32));
+    QVERIFY2(phosphor.start({QStringLiteral("--null-rhi")}), phosphor.readStderr().constData());
+    QCOMPARE(titleBarHeight(), 32);
+    // While unlocked, the watcher applies a change.
+    QVERIFY(writeConfig(40));
+    QTRY_COMPARE_WITH_TIMEOUT(titleBarHeight(), 40, 10000);
+
+    LockClient locker(phosphor.waylandSocketPath());
+    QVERIFY(locker.lock());
+    QVERIFY(isLocked());
+    QVERIFY(writeConfig(44));
+    // Longer than the 150 ms that the watcher waits after a change.
+    QTest::qWait(600);
+    QCOMPARE(titleBarHeight(), 40);
+
+    QVERIFY(locker.unlock());
+    QVERIFY(!isLocked());
+    QTRY_COMPARE_WITH_TIMEOUT(titleBarHeight(), 44, 10000);
 }
 
 void TestTestMode::configReloadKeepsUnsavedEngineEdits()

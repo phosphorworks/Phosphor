@@ -760,6 +760,8 @@ endif()
 # Session lifecycle, JSON config & reload, surface-pack theme loader, logind sleep
 # lock inhibitor, XDG autostart, and org.freedesktop.ScreenSaver bridge (Phase 11).
 add_library(phosphor_session STATIC
+    src/config/ConfigFileWatcher.h
+    src/config/configfilewatcher.cpp
     src/config/ProjectSessionStore.h
     src/config/projectsessionstore.cpp
     src/config/SurfacePackTheme.h

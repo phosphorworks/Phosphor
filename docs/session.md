@@ -186,6 +186,10 @@ Call `config.reload` or `binds.reload` to reload the JSON file live. Both target
 reapplying the active configuration. `config.reload` also reloads the placement engine settings file. An engine setting
 that changed in the last 500 ms and is not saved yet keeps its new value.
 
+Phosphor watches the JSON file and reloads it after a change, unless `configWatchReload` is `false`. It does not do this
+while the session is locked. After the unlock, it compares the file with the loaded version and reloads it when the two
+differ. When `config.reload` runs in a locked session, the `startup.execOnReload` commands run once after the unlock.
+
 ## Test mode
 
 `--test-mode` registers the `test` IPC target for test harnesses: `test.capture`, `test.dump`, `test.setDebugMode`,

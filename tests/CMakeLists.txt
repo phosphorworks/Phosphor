@@ -41,6 +41,8 @@ endfunction()
 phosphor_add_test(test_dod_core test_dod_core.cpp)
 phosphor_add_test(test_commit_queue test_commit_queue.cpp)
 phosphor_add_test(test_phase2_core test_phase2_core.cpp)
+phosphor_add_test(test_config_file_watcher test_config_file_watcher.cpp)
+target_link_libraries(test_config_file_watcher PRIVATE phosphor_session)
 
 set(XDG_OUTPUT_CLIENT_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/xdg-output-unstable-v1-client-protocol.h")
 
@@ -1694,15 +1696,24 @@ set_property(TEST test_placement_drop_proxy APPEND PROPERTY ENVIRONMENT_MODIFICA
     "XDG_SESSION_ID=unset:"
 )
 
-# The switches of a --test-mode Phosphor (--session-bus, --animations, config.reload of the engine settings) and the
-# test recording.
+# The switches of a --test-mode Phosphor (--session-bus, --animations, config.reload of the engine settings), the config
+# file that changes while the session is locked, and the test recording.
 # The test starts the phosphor binary on a private session bus of its own.
-add_executable(test_test_mode test_test_mode.cpp)
+add_executable(test_test_mode
+    test_test_mode.cpp
+    "${TEST_SESSION_LOCK_CLIENT_HDR}"
+)
 add_dependencies(test_test_mode phosphor phosphorctl)
+target_include_directories(test_test_mode
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
 target_link_libraries(test_test_mode
     PRIVATE
+        phosphor_core
         phosphor_gpu
         phosphor_session
+        PkgConfig::WAYLAND_CLIENT
         Qt6::Core
         Qt6::DBus
         Qt6::Test
