@@ -287,7 +287,7 @@ int main(int argc, char* argv[])
         qunsetenv("QT_QPA_PLATFORM");
     }
     QCoreApplication::setApplicationName(QStringLiteral("phosphor"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+    QCoreApplication::setApplicationVersion(QStringLiteral(PHOSPHOR_VERSION_STRING));
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("Phosphor Wayland compositor"));

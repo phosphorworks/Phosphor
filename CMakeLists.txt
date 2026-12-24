@@ -811,6 +811,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
+# The version of the compositor and of phosphorctl, from the project() call above.
+add_library(phosphor_version INTERFACE)
+target_compile_definitions(phosphor_version INTERFACE PHOSPHOR_VERSION_STRING="${PROJECT_VERSION}")
+
 # IPC target bridges (accessibility, outputs, windows, workspaces, placement, plugins, session, config, binds, effects, and --test-mode test target).
 add_library(phosphor_ipc_targets STATIC
     src/ipc/AccessibilityIpcTarget.h
@@ -851,6 +855,8 @@ target_link_libraries(phosphor_ipc_targets
         PkgConfig::XKBCOMMON
         Qt6::Core
         Qt6::Gui
+    PRIVATE
+        phosphor_version
 )
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -876,6 +882,7 @@ target_link_libraries(phosphor
         phosphor_placement
         phosphor_scripting
         phosphor_ipc_targets
+        phosphor_version
         PhosphorIpc::PhosphorIpc
         PhosphorShortcuts::PhosphorShortcuts
         Qt6::Core
@@ -894,6 +901,7 @@ add_executable(phosphorctl
 
 target_link_libraries(phosphorctl
     PRIVATE
+        phosphor_version
         PhosphorIpc::PhosphorIpc
         PhosphorIpc::PhosphorIpcCli
         Qt6::Core

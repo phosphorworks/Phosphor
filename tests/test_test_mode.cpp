@@ -441,6 +441,7 @@ private Q_SLOTS:
     void configReloadReloadsTheEngineSettings();
     void configReloadKeepsUnsavedEngineEdits();
     void configChangeWhileLockedAppliesAfterUnlock();
+    void programsReportTheProjectVersion();
     void recorderRepeatsFramesOnTheGrid();
     void recorderKeepsTheDurationOffTheGrid();
     void recorderKeepsTheDurationWhenTheReaderIsSlow();
@@ -689,6 +690,28 @@ void TestTestMode::configChangeWhileLockedAppliesAfterUnlock()
     QVERIFY(locker.unlock());
     QVERIFY(!isLocked());
     QTRY_COMPARE_WITH_TIMEOUT(titleBarHeight(), 44, 10000);
+}
+
+void TestTestMode::programsReportTheProjectVersion()
+{
+    const QString version = QStringLiteral(PHOSPHOR_PROJECT_VERSION);
+    for (const QString& program : {QStringLiteral(PHOSPHOR_BINARY_PATH), QStringLiteral(PHOSPHORCTL_BINARY_PATH)}) {
+        QProcess process;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
+        process.setProcessEnvironment(env);
+        process.start(program, {QStringLiteral("--version")});
+        QVERIFY2(process.waitForFinished(15000), qPrintable(program));
+        QCOMPARE(process.exitCode(), 0);
+        const QString output = QString::fromUtf8(process.readAllStandardOutput()).trimmed();
+        QVERIFY2(output.endsWith(QLatin1Char(' ') + version), qPrintable(output));
+    }
+
+    PhosphorProcess phosphor;
+    QVERIFY(phosphor.isValid());
+    QVERIFY2(phosphor.start({QStringLiteral("--null-rhi")}), phosphor.readStderr().constData());
+    const QJsonObject status = phosphor.call(QStringLiteral("session.status")).object;
+    QCOMPARE(status.value(QStringLiteral("version")).toString(), version);
 }
 
 void TestTestMode::configReloadKeepsUnsavedEngineEdits()
