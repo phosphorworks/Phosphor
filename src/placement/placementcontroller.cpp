@@ -2882,12 +2882,16 @@ void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& p
     const ViewHot* const vh = m_compositor->views().hot(id);
     const ViewCold* const vc = m_compositor->views().cold(id);
     // A hidden first tab stays behind until it shows, so the tab that crosses moves the tile of the group.
+    // A first tab that leaves its group while it is hidden follows a tile that moved before.
     const ViewId holder = tileHolderFor(id);
-    const QString engineScreen = m_tilingHandler && holder != id
+    const bool heldTile = std::find(m_tileHolders.cbegin(), m_tileHolders.cend(), id.raw) != m_tileHolders.cend();
+    const QString engineScreen = m_tilingHandler && (holder != id || heldTile)
         ? m_tilingHandler->notifiedScreenForWindow(engineWindowIdForView(id))
         : QString();
     const QString tileScreen = engineScreen.isEmpty() ? prevScreen : engineScreen;
-    const bool movesTile = tileScreen != currentScreen;
+    // A tab that left its group has no tile yet. It gets one when the change of the group arrives.
+    const bool waitsForTile = holder == id && m_tileHolders.contains(id.raw);
+    const bool movesTile = tileScreen != currentScreen && !waitsForTile;
     if (vh && vc && !vh->floating && m_tilingHandler && movesTile) {
         const bool isEffectiveDialog = m_compositor->isEffectiveDialog(vh->toplevel);
         if (!isEffectiveDialog) {

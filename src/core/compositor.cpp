@@ -15758,7 +15758,8 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
     m_interactiveGrab.triggerButton = triggerButton;
     m_interactiveGrab.startPointerX = m_input.pointerX();
     m_interactiveGrab.startPointerY = m_input.pointerY();
-    m_interactiveGrab.startGeometry = requestedGeometry(viewId);
+    // An open layout did not move the view yet, and the view moves from where the user sees it.
+    m_interactiveGrab.startGeometry = m_layoutTransactions.entryFor(viewId) ? vh->geometry : requestedGeometry(viewId);
     m_interactiveGrab.startPlace = ownGeometry(viewId);
     m_interactiveGrab.startOutput = vh->output;
     m_interactiveGrab.startedMaximized = isViewMaximized(viewId);

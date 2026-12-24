@@ -2230,7 +2230,8 @@ public:
     /// state, or its client chooses a size now.
     [[nodiscard]] RectI ownGeometry(ViewId viewId) const noexcept;
     /// Geometry of the view, or the one asked for while the client did not acknowledge it. A client can still commit
-    /// frames of its old size then, and the geometry takes the size of each. An open layout does not count.
+    /// frames of its old size then, and the geometry takes the size of each. For a view in an open layout, ask the
+    /// entry of the layout: the target of the layout can come back here.
     [[nodiscard]] RectI requestedGeometry(ViewId viewId) const noexcept;
     /// Frame of the place @p place, with the insets that placeGeometry() removes.
     [[nodiscard]] RectI placeFrame(ViewId viewId, const RectI& place) const noexcept;
