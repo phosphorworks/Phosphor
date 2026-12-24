@@ -147,6 +147,8 @@ struct X11WindowRecord
         bool ruleBelow = false;
     };
     std::optional<OwnLayer> ownLayer;
+    /// The record has states that _NET_WM_STATE does not have. See XwaylandWm::writeNetWmState().
+    bool hasUnwrittenStates = false;
     /// The surface that Xwayland destroys after the last unmap of the window. The compositor can see its end late.
     SurfaceId surfaceBeforeUnmap;
     bool activatesAtMap = false; ///< The client asked for the focus after the map of its window, before its first frame
@@ -285,11 +287,15 @@ private:
     void readProtocolsProperty(X11WindowRecord& rec);
     void readSyncCounterProperty(X11WindowRecord& rec);
     void readNetWmStateProperty(X11WindowRecord& rec);
+    /// Bring the states of @p rec up to date with what the client asked for last, by its property or by a message.
+    void refreshNetWmStates(X11WindowRecord& rec);
     void readMotifHintsProperty(X11WindowRecord& rec);
     void readTransientForProperty(X11WindowRecord& rec);
     void readPidProperty(X11WindowRecord& rec);
 
-    void writeNetWmState(const X11WindowRecord& rec);
+    /// Write the states of @p rec to _NET_WM_STATE. While the window is withdrawn, the property is the one of the
+    /// client, and a write here could replace a newer one of the client. The record then keeps the states for the map.
+    void writeNetWmState(X11WindowRecord& rec);
     void writeWmState(xcb_window_t win, std::uint32_t state);
     void sendConfigureWindow(X11WindowRecord& rec, const RectI& x11Rect, bool sendSyntheticNotify);
     [[nodiscard]] bool sendSyncRequest(X11WindowRecord& rec, std::uint64_t& outSerial);

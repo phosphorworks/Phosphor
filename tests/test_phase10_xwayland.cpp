@@ -2134,6 +2134,15 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain_data()
         << none << none << 0 << QStringLiteral("an icon, then the states") << old << old << false << 1.0;
     QTest::newRow("an icon becomes maximized")
         << none << maximized << 0 << QStringLiteral("an icon, then the states") << old << old << false << 1.0;
+    // The client writes its states while the window manager works on a message of the client.
+    QTest::newRow("a window becomes maximized during a message for an icon")
+        << none << maximized << 0 << QStringLiteral("during a message for an icon") << old << old << false << 1.0;
+    QTest::newRow("a window becomes maximized during a message for another state")
+        << none << maximized << 0 << QStringLiteral("during a message for another state") << old << old << false << 1.0;
+    QTest::newRow("an icon becomes maximized during a message for the focus")
+        << none << maximized << 0 << QStringLiteral("during a message for the focus") << old << old << false << 1.0;
+    QTest::newRow("maximized goes during a message for another state")
+        << maximized << none << 0 << QStringLiteral("during a message for another state") << old << old << false << 1.0;
     QTest::newRow("an icon stays an icon")
         << none << none << 0 << QStringLiteral("an icon that stays") << old << old << false << 1.0;
     QTest::newRow("an icon stays an icon until it becomes active")
@@ -2380,7 +2389,7 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
         xcb_icccm_wm_hints_set_iconic(&wmHints);
         xcb_icccm_set_wm_hints(xconn, window, &wmHints);
     }
-    if ((after != before || isIconBeforeStates) && !byMessage) {
+    const auto writeStates = [&] {
         std::vector<xcb_atom_t> atoms;
         if (after == QStringLiteral("maximized")) {
             atoms = {horz, vert};
@@ -2391,6 +2400,46 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
         }
         xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmState, XCB_ATOM_ATOM, 32,
                             static_cast<std::uint32_t>(atoms.size()), atoms.data());
+    };
+    const bool duringMessage = when.startsWith(QStringLiteral("during a message"));
+    if ((after != before || isIconBeforeStates) && !byMessage && !duringMessage) {
+        writeStates();
+    }
+    if (duringMessage) {
+        const bool forFocus = when == QStringLiteral("during a message for the focus");
+        if (forFocus) {
+            QVERIFY(iconifyWindow());
+        }
+        // The window manager calls the observer before the end of its work, so the server has the states of the client
+        // before each later request of the window manager.
+        std::function<void()> write = [&] {
+            writeStates();
+            std::free(xcb_get_input_focus_reply(xconn, xcb_get_input_focus(xconn), nullptr));
+        };
+        PlacementObserver atMessage;
+        atMessage.userData = &write;
+        atMessage.onViewStateChanged = [](void* userData, ViewId) {
+            if (const auto once = std::exchange(*static_cast<std::function<void()>*>(userData), nullptr)) {
+                once();
+            }
+        };
+        comp.setPlacementObserver(atMessage);
+        const auto noObserverNow = qScopeGuard([&comp] {
+            comp.setPlacementObserver(PlacementObserver{});
+        });
+        if (forFocus) {
+            sendToRoot(internXAtom(comp, nullptr, xconn, "_NET_ACTIVE_WINDOW"), 1, 0);
+        } else if (when == QStringLiteral("during a message for an icon")) {
+            sendToRoot(internXAtom(comp, nullptr, xconn, "WM_CHANGE_STATE"), XCB_ICCCM_WM_STATE_ICONIC, 0);
+        } else {
+            sendToRoot(netWmState, 1, internXAtom(comp, nullptr, xconn, "_NET_WM_STATE_ABOVE"));
+        }
+        QVERIFY(pumpUntil(
+            comp, nullptr,
+            [&]() {
+                return !write;
+            },
+            3000));
     }
     const bool isLarger = (asked & kLargerThanOutput) != 0;
     const auto ask = [&] {
