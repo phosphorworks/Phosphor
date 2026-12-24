@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -605,22 +606,6 @@ struct WindowBorder
 {
     return {radii[0] > titleBarHeight ? radii[0] : std::uint16_t{0},
             radii[1] > titleBarHeight ? radii[1] : std::uint16_t{0}, radii[2], radii[3]};
-}
-
-/// The corners of a @p region of a content box with the size @p width x @p height and the corners @p radii. Only an
-/// edge on the edge of the box gives round corners. The top edge is not here, see the reach of Scene::setCornerRadii().
-[[nodiscard]] constexpr std::array<std::uint16_t, 4> regionCornerRadii(std::array<std::uint16_t, 4> radii,
-                                                                       const RectI& region, std::int32_t width,
-                                                                       std::int32_t height) noexcept
-{
-    const bool isAtLeft = region.x <= 0;
-    const bool isAtRight = region.right64() >= width;
-    const bool isAtBottom = region.bottom64() >= height;
-    radii[0] = isAtLeft ? radii[0] : std::uint16_t{0};
-    radii[1] = isAtRight ? radii[1] : std::uint16_t{0};
-    radii[2] = isAtRight && isAtBottom ? radii[2] : std::uint16_t{0};
-    radii[3] = isAtLeft && isAtBottom ? radii[3] : std::uint16_t{0};
-    return radii;
 }
 
 /// @p top over @p bottom, as straight RGBA.

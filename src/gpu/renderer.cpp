@@ -2275,6 +2275,7 @@ void Renderer::fillBlurCompositeParams(const QuadDrawItem& item, std::int32_t rt
     outParams.shadowParams[0] = item.blur.saturation;
     outParams.shadowParams[1] = item.blur.ignoreAlphaThreshold;
     outParams.shadowParams[2] = m_device->rhi()->isYUpInFramebuffer() ? 1.0f : 0.0f;
+    outParams.shadowParams[3] = 0.0f;
 }
 
 void Renderer::fillWobblyParams(const QuadDrawItem& item, const WobblyMeshPixels& mesh, std::int32_t rtWidth,

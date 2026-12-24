@@ -1765,66 +1765,36 @@ void Phase12EffectsTest::extBackgroundEffectProtocolAndXrgbBlur()
     QVERIFY2(blurredLeft.red() > 10,
              qPrintable(QStringLiteral("Expected XRGB8888 blur bleed across x=128, got r=%1").arg(blurredLeft.red())));
 
-    // A region that starts below the top of the content takes the top corners of the whole frame.
+    // The client can blur a part of the window. The blur stays inside the corners of the whole frame.
     DecorationStyle style = comp.decorationStyle();
     style.enabled = true;
     style.titleBarHeight = 32;
     comp.setDecorationStyle(style);
     comp.setViewServerDecorations(vid, true);
-    wl_region* lowerReg = wl_compositor_create_region(client.compositor);
-    wl_region_add(lowerReg, 0, 40, 80, 80);
-    ext_background_effect_surface_v1_set_blur_region(bgSurf, lowerReg);
-    wl_region_destroy(lowerReg);
-    wl_surface_commit(win.surface);
-    pumpWayland(client.display, comp, 6);
-    for (const bool synced : {false, true}) {
-        if (synced) {
-            style.cornerRadii = {20, 20, 20, 20};
-            comp.setDecorationStyle(style);
-        }
-        blurNodeHot = comp.scene().hot(vh->blurNode);
-        QVERIFY(blurNodeHot);
-        QCOMPARE(blurNodeHot->localGeometry.y, 40);
-        QCOMPARE(comp.scene().hot(sh->contentNode)->cornerReach, -32);
-        QCOMPARE(blurNodeHot->cornerReach, -72);
-    }
-    // Only an edge on the edge of the content gives round corners.
+    const auto clip = [&] {
+        const NodeHot* const blur = comp.scene().hot(vh->blurNode);
+        return blur->cutoutLocalGeometry.translated(blur->localGeometry.x, blur->localGeometry.y);
+    };
     using Radii = std::array<std::uint16_t, 4>;
-    const std::array<std::pair<RectI, Radii>, 3> regions{{
-        {RectI{0, 40, 80, 80}, Radii{0, 0, 20, 20}},
-        {RectI{0, 0, 40, 120}, Radii{0, 0, 0, 20}},
-        {RectI{0, 0, 80, 40}, Radii{0, 0, 0, 0}},
-    }};
-    for (const auto& [rect, radii] : regions) {
+    const RectI frameBox{0, -32, sh->committed.surfaceWidth, sh->committed.surfaceHeight + 32};
+    for (const RectI& rect : {RectI{0, 40, 80, 80}, RectI{5, 40, 50, 75}, RectI{0, 0, 80, 40}}) {
         wl_region* region = wl_compositor_create_region(client.compositor);
         wl_region_add(region, rect.x, rect.y, rect.width, rect.height);
         ext_background_effect_surface_v1_set_blur_region(bgSurf, region);
         wl_region_destroy(region);
         wl_surface_commit(win.surface);
-        pumpWayland(client.display, comp, 6);
-        blurNodeHot = comp.scene().hot(vh->blurNode);
-        QVERIFY(blurNodeHot);
-        QVERIFY(blurNodeHot->localGeometry == rect);
-        QVERIFY(blurNodeHot->cornerRadii == radii);
-    }
-    // A radius that is larger than the title bar also rounds the top corners of the content.
-    style.cornerRadii = {40, 40, 40, 40};
-    comp.setDecorationStyle(style);
-    const std::array<std::pair<RectI, Radii>, 2> wide{{
-        {RectI{0, 0, 80, 40}, Radii{40, 40, 0, 0}},
-        {RectI{0, 0, 40, 120}, Radii{40, 0, 0, 40}},
-    }};
-    for (const auto& [rect, radii] : wide) {
-        wl_region* region = wl_compositor_create_region(client.compositor);
-        wl_region_add(region, rect.x, rect.y, rect.width, rect.height);
-        ext_background_effect_surface_v1_set_blur_region(bgSurf, region);
-        wl_region_destroy(region);
-        wl_surface_commit(win.surface);
-        pumpWayland(client.display, comp, 6);
-        blurNodeHot = comp.scene().hot(vh->blurNode);
-        QVERIFY(blurNodeHot);
-        QVERIFY(blurNodeHot->localGeometry == rect);
-        QVERIFY(blurNodeHot->cornerRadii == radii);
+        // The second radius is larger than the title bar, so it also rounds the top corners of the content.
+        for (const std::uint16_t radius : {std::uint16_t{20}, std::uint16_t{40}}) {
+            style.cornerRadii = {radius, radius, radius, radius};
+            comp.setDecorationStyle(style);
+            pumpWayland(client.display, comp, 6);
+            blurNodeHot = comp.scene().hot(vh->blurNode);
+            QVERIFY(blurNodeHot);
+            QVERIFY(blurNodeHot->localGeometry == rect);
+            QVERIFY(clip() == frameBox);
+            const std::uint16_t top = radius > 32 ? radius : std::uint16_t{0};
+            QVERIFY((blurNodeHot->cutoutCornerRadii == Radii{top, top, radius, radius}));
+        }
     }
     // The frame can be larger than the content until the client draws in the new size.
     ViewHot* const larger = comp.views().hot(vid);
@@ -1832,9 +1802,20 @@ void Phase12EffectsTest::extBackgroundEffectProtocolAndXrgbBlur()
     larger->geometry.width += 60;
     larger->geometry.height += 60;
     comp.syncViewDecorations(vid);
-    QVERIFY((comp.scene().hot(vh->blurNode)->cornerRadii == Radii{40, 0, 0, 40}));
-    larger->geometry = frame;
+    QVERIFY(clip() == frameBox);
+    // The frame is smaller than the content of a client that is late, and it crops the content.
+    larger->geometry.width = sh->committed.surfaceWidth - 30;
+    larger->geometry.height = sh->committed.surfaceHeight - 5;
+    larger->croppedLateClient = true;
     comp.syncViewDecorations(vid);
+    QVERIFY((clip() == RectI{0, -32, larger->geometry.width, larger->geometry.height + 32}));
+    larger->croppedLateClient = false;
+    larger->geometry = frame;
+    // Without round corners the blur has no box.
+    style.cornerRadii = {0, 0, 0, 0};
+    comp.setDecorationStyle(style);
+    comp.syncViewDecorations(vid);
+    QVERIFY(comp.scene().hot(vh->blurNode)->cutoutLocalGeometry.isEmpty());
     comp.setViewServerDecorations(vid, false);
 
     // Committing an out-of-bounds blur region must disable blur rather than falling back to full surface.
