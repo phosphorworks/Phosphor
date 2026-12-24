@@ -32,7 +32,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-    uses: phosphorworks/workspace/.github/workflows/cpp-ci.yml@v11
+    uses: phosphorworks/workspace/.github/workflows/cpp-ci.yml@v12
     with:
       pin-file: cmake/PhosphorCompositorDependencies.cmake
       # Run in the suite CI images of the packaging repository.
