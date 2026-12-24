@@ -1120,6 +1120,133 @@ class TestPhase6Placement final : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    /// A group moves to another place, and a hidden tab leaves it. The tab shows at the place of the group.
+    void testHiddenTabLeavesAtThePlaceOfItsGroup_data()
+    {
+        QTest::addColumn<RectI>("place");
+        QTest::addColumn<bool>("maximized");
+        QTest::addColumn<int>("tabs");
+        QTest::newRow("on its output") << RectI{500, 200, 500, 400} << false << 2;
+        QTest::newRow("on another output") << RectI{1500, 200, 500, 400} << false << 2;
+        QTest::newRow("on another output, maximized") << RectI{1500, 200, 500, 400} << true << 2;
+        QTest::newRow("the group stays") << RectI{1500, 200, 500, 400} << false << 3;
+    }
+    void testHiddenTabLeavesAtThePlaceOfItsGroup()
+    {
+        QFETCH(RectI, place);
+        QFETCH(bool, maximized);
+        QFETCH(int, tabs);
+        StateFixture f;
+        QVERIFY(f.init());
+        std::array<TestToplevel, 3> windows;
+        std::vector<ViewId> views;
+        for (int i = 0; i < tabs; ++i) {
+            QVERIFY(windows[static_cast<std::size_t>(i)].create(f.client, f.comp, "app.tab", "Tab", 400, 300));
+            views.push_back(f.comp.stackingOrder().back());
+            f.comp.setViewServerDecorations(views.back(), false);
+            QVERIFY(f.comp.setViewGeometry(views.back(), RectI{200, 100, 400, 300}));
+        }
+        const TabGroupId group = f.comp.createTabGroup(views[0]);
+        for (int i = 1; i < tabs; ++i) {
+            QVERIFY(f.comp.addViewToTabGroup(group, views[static_cast<std::size_t>(i)]));
+        }
+        const ViewId leaver = views[1];
+        if (maximized) {
+            QVERIFY(f.comp.activateTabInGroup(group, leaver));
+            QVERIFY(f.comp.setViewMaximized(leaver, true));
+        }
+        QVERIFY(f.comp.activateTabInGroup(group, views[0]));
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.setViewGeometry(views[0], place));
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.removeViewFromTabGroup(leaver));
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.views().hot(leaver)->output, f.comp.views().hot(views[0])->output);
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(leaver, false));
+            f.client.pump(f.comp);
+        }
+        QCOMPARE(f.comp.views().hot(leaver)->geometry, place);
+        QCOMPARE(f.comp.views().hot(views[0])->geometry, place);
+        QCOMPARE(f.comp.views().hot(views[0])->tabGroup.isValid(), tabs == 3);
+    }
+
+    /// A layout waits for the client, and the user presses the border or the title bar and moves nothing. The size of
+    /// the layout stays.
+    void testPressInAnOpenLayoutKeepsItsSize_data()
+    {
+        QTest::addColumn<bool>("resize");
+        QTest::addColumn<bool>("cancelled");
+        QTest::newRow("border") << true << false;
+        QTest::newRow("border, cancelled") << true << true;
+        QTest::newRow("title bar, cancelled") << false << true;
+    }
+    void testPressInAnOpenLayoutKeepsItsSize()
+    {
+        QFETCH(bool, resize);
+        QFETCH(bool, cancelled);
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.press", "Press", 400, 300));
+        const ViewId view = f.onlyViewId();
+        QVERIFY(f.comp.setViewGeometry(view, RectI{200, 100, 400, 300}));
+        f.client.pump(f.comp);
+        const LayoutTransactionTarget target{.view = view, .targetGeometry = {200, 100, 600, 400}};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
+        f.client.pump(f.comp);
+        QCOMPARE(window.lastConfigureWidth, 600);
+        f.comp.injectPointerMotionAbsolute(1, 590, 390);
+        QVERIFY(resize ? f.comp.beginInteractiveResize(view, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT)
+                       : f.comp.beginInteractiveMove(view));
+        f.comp.endInteractiveGrab(cancelled);
+        f.client.pump(f.comp);
+        QCOMPARE(window.lastConfigureWidth, 600);
+        QCOMPARE(window.lastConfigureHeight, 400);
+        QVERIFY(window.commitSize(f.client, f.comp, 600, 400, window.lastConfigureSerial));
+        QCOMPARE(f.comp.views().hot(view)->geometry, (RectI{200, 100, 600, 400}));
+    }
+
+    /// A layout waits for the client, and the user drags the title bar. The window stays under the pointer.
+    void testMoveInAnOpenLayoutStaysUnderThePointer()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.drag", "Drag", 400, 300));
+        const ViewId view = f.onlyViewId();
+        QVERIFY(f.comp.setViewGeometry(view, RectI{100, 100, 400, 300}));
+        f.client.pump(f.comp);
+        const LayoutTransactionTarget target{.view = view, .targetGeometry = {600, 100, 600, 400}};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
+        f.comp.injectPointerMotionAbsolute(1, 150, 110);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        f.comp.injectPointerMotionAbsolute(2, 200, 130);
+        QCOMPARE(f.comp.views().hot(view)->geometry.x, 150);
+        QCOMPARE(f.comp.views().hot(view)->geometry.y, 120);
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+    }
+
+    /// The client draws one more frame of its old size, and the user presses the border and moves nothing. The size
+    /// that the compositor asked for stays.
+    void testPressOnTheBorderKeepsTheRequest()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.press", "Press", 400, 300));
+        const ViewId view = f.onlyViewId();
+        QVERIFY(f.comp.setViewGeometry(view, RectI{200, 100, 600, 400}));
+        f.client.pump(f.comp);
+        QVERIFY(window.commitSize(f.client, f.comp, 400, 300, 0));
+        f.comp.injectPointerMotionAbsolute(1, 590, 390);
+        QVERIFY(f.comp.beginInteractiveResize(view, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT));
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        f.client.pump(f.comp);
+        QCOMPARE(window.lastConfigureWidth, 600);
+        QCOMPARE(window.lastConfigureHeight, 400);
+    }
+
     void testXdgActivationV1()
     {
         ScopedTestEnv runtimeDir;

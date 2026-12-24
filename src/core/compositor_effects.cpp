@@ -2475,6 +2475,15 @@ RectI Compositor::ownGeometry(ViewId viewId) const noexcept
         // The geometry is still that of the state that the view left, also when the view closes now.
         return {};
     }
+    return requestedGeometry(viewId);
+}
+
+RectI Compositor::requestedGeometry(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return {};
+    }
     const XdgToplevelHot* const tl = m_xdgToplevels.hot(vh->toplevel);
     const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
     if (xdg && vh->geometryConfigureSerial != 0 && !vh->pendingGeometry.isEmpty()
@@ -2626,6 +2635,13 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
     const RectI groupGeom = ownTabGroupGeometry(*gh);
     const ViewHot* const shownVh = m_views.hot(gh->activeView);
     const OutputId groupOutput = shownVh ? shownVh->output : OutputId{};
+    const auto placeHiddenTab = [this, viewId, groupGeom, groupOutput, wasHidden = gh->activeView != viewId] {
+        if (const ViewHot* const left = m_views.hot(viewId);
+            wasHidden && left && left->mapped && !groupGeom.isEmpty()) {
+            // The tab did not move with its group while it was hidden, so it takes the place of now.
+            placeShownTab(viewId, groupGeom, groupOutput, /*skipAnimation=*/true);
+        }
+    };
     gc->views.erase(std::remove(gc->views.begin(), gc->views.end(), viewId), gc->views.end());
     gh->tabCount = static_cast<std::uint32_t>(gc->views.size());
 
@@ -2656,6 +2672,7 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
             ++removedVh->titlebarCacheRevision;
         }
         m_tabGroups.erase(gid);
+        placeHiddenTab();
         syncViewVisibility(viewId);
         for (const ViewId rem : remaining) {
             placeShownTab(rem, groupGeom, groupOutput, /*skipAnimation=*/false);
@@ -2685,6 +2702,7 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
             removedVh->hoveredTabClose = false;
             ++removedVh->titlebarCacheRevision;
         }
+        placeHiddenTab();
         syncViewVisibility(viewId);
         for (const ViewId member : members) {
             if (m_hoveredTabView == member) {
