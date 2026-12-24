@@ -2147,6 +2147,15 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain_data()
     QTest::newRow("a window becomes maximized by a message, then the user changes another state")
         << none << maximized << 0 << QStringLiteral("a message before a write of the window manager") << old << old
         << false << 1.0;
+    // The client does not wait until the window manager knows of the unmap.
+    const QString directly = QStringLiteral("directly after the unmap");
+    QTest::newRow("a window becomes maximized directly after its unmap")
+        << none << maximized << 0 << directly << old << old << false << 1.0;
+    QTest::newRow("maximized goes directly after the unmap")
+        << maximized << none << 0 << directly << old << old << false << 1.0;
+    QTest::newRow("a window becomes maximized directly after its unmap, then the user changes another state")
+        << none << maximized << 0 << QStringLiteral("directly after the unmap, before a write of the window manager")
+        << old << old << false << 1.0;
     QTest::newRow("a window becomes maximized, then the user changes another state")
         << none << maximized << 0 << QStringLiteral("before a change of the user") << old << old << false << 1.0;
     QTest::newRow("an icon stays an icon")
@@ -2361,7 +2370,29 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
                        reinterpret_cast<const char*>(&message));
         xcb_flush(xconn);
     };
+    const auto writeStates = [&] {
+        std::vector<xcb_atom_t> atoms;
+        if (after == QStringLiteral("maximized")) {
+            atoms = {horz, vert};
+        } else if (after == QStringLiteral("half")) {
+            atoms = {horz};
+        } else if (after == QStringLiteral("fullscreen")) {
+            atoms = {fullscreenAtom};
+        }
+        xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmState, XCB_ATOM_ATOM, 32,
+                            static_cast<std::uint32_t>(atoms.size()), atoms.data());
+    };
     xcb_unmap_window(xconn, window);
+    const bool isDirect = when.startsWith(QStringLiteral("directly after the unmap"));
+    const bool isDirectBeforeOwnWrite = isDirect && when.endsWith(QStringLiteral("window manager"));
+    if (isDirect) {
+        writeStates();
+    }
+    if (isDirectBeforeOwnWrite) {
+        // The client wrote its states for the next map without the sticky one, and they win.
+        std::free(xcb_get_input_focus_reply(xconn, xcb_get_input_focus(xconn), nullptr));
+        QVERIFY(comp.setViewSticky(view, true));
+    }
     const bool beforeOwnWrite = when == QStringLiteral("a message before a write of the window manager");
     if (beforeOwnWrite) {
         sendToRoot(netWmState, 1, horz);
@@ -2403,20 +2434,8 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
         xcb_icccm_wm_hints_set_iconic(&wmHints);
         xcb_icccm_set_wm_hints(xconn, window, &wmHints);
     }
-    const auto writeStates = [&] {
-        std::vector<xcb_atom_t> atoms;
-        if (after == QStringLiteral("maximized")) {
-            atoms = {horz, vert};
-        } else if (after == QStringLiteral("half")) {
-            atoms = {horz};
-        } else if (after == QStringLiteral("fullscreen")) {
-            atoms = {fullscreenAtom};
-        }
-        xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmState, XCB_ATOM_ATOM, 32,
-                            static_cast<std::uint32_t>(atoms.size()), atoms.data());
-    };
     const bool duringMessage = when.startsWith(QStringLiteral("during a message"));
-    if ((after != before || isIconBeforeStates) && !byMessage && !duringMessage && !beforeOwnWrite) {
+    if ((after != before || isIconBeforeStates) && !byMessage && !duringMessage && !beforeOwnWrite && !isDirect) {
         writeStates();
     }
     const bool beforeUser = when == QStringLiteral("before a change of the user");

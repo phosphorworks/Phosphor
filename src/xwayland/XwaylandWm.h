@@ -12,6 +12,9 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <deque>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -281,6 +284,11 @@ private:
     void updateRootResourceManager();
     void updateClientListProperties();
     void handleEvent(xcb_generic_event_t* event);
+    /// The next event that hasUnreadUnmap() kept, or else the one that @p poll gives. The caller frees it.
+    [[nodiscard]] xcb_generic_event_t* nextEvent(xcb_generic_event_t* (*poll)(xcb_connection_t*));
+    /// True when an unmap of @p window has arrived, but dispatchEvents() has not handled it yet. It does not wait for
+    /// the X server, because a client that holds the server would stop the compositor.
+    [[nodiscard]] bool hasUnreadUnmap(xcb_window_t window);
 
     void onCreateNotify(const xcb_create_notify_event_t& ev);
     void onDestroyNotify(const xcb_destroy_notify_event_t& ev);
@@ -354,6 +362,15 @@ private:
     int m_wakeFd = -1;
     bool m_wakePending = false;
     bool m_dispatching = false;
+    struct FreeEvent
+    {
+        void operator()(xcb_generic_event_t* event) const noexcept
+        {
+            std::free(event);
+        }
+    };
+    /// Events that hasUnreadUnmap() took from the connection, in their order.
+    std::deque<std::unique_ptr<xcb_generic_event_t, FreeEvent>> m_unreadEvents;
     double m_xwaylandScale = 1.0;
     XwaylandScaleMode m_scaleMode = XwaylandScaleMode::AppScale;
 
