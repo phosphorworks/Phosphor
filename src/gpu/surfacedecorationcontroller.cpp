@@ -2389,9 +2389,9 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         m_lastViewLiftTier[grp.viewId] = ShaderLiftTier::OffscreenChain;
         ++m_tier2OffscreenViewCount;
 
-        // The blur behind the window reads what is below it on the output, so it is not in the chain. A chain of the
-        // style adds no backdrop of its own.
-        if (grp.chain->fromBuiltinSsd && !hasActive3D) {
+        // The blur behind the window reads what is below it on the output, so it is not in the chain. A pack with a
+        // backdrop draws its own.
+        if (!grp.chain->anyNeedsBackdrop && !hasActive3D) {
             for (const std::size_t rawIdx : grp.drawIndices) {
                 if (outputPlan.draws[rawIdx].op == DrawOpKind::BlurBackdrop) {
                     rebuiltDraws.push_back(outputPlan.draws[rawIdx]);
