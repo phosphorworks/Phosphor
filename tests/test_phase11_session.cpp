@@ -66,6 +66,7 @@
 #include <unistd.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -1956,6 +1957,59 @@ private Q_SLOTS:
         QVERIFY(spawnedCommands[1].contains(QStringLiteral("unset-environment")));
     }
 
+    void reloadCommandsRunAfterALockThatFails()
+    {
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<PresentingMockBackend>(std::vector<OutputSpec>{makeOutputSpec(800, 600)}),
+                          "phosphor-p11-failed-lock"));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        int launches = 0;
+        SessionManagerOptions opts;
+        opts.enableStartupCommands = true;
+        opts.processLauncher = [&launches](const QStringList&, const QProcessEnvironment&, const QString&) {
+            ++launches;
+            return true;
+        };
+        SessionManager mgr(&comp, std::move(opts));
+        QVERIFY(mgr.start());
+        auto sessGuard = qScopeGuard([&mgr]() {
+            mgr.stop();
+        });
+        mgr.setStartupCommands({}, {{QStringLiteral("my-hook")}});
+        QSignalSpy lockedSpy(&mgr, &SessionManager::lockedChanged);
+
+        // The second round is the unlock with a changed config file: a reload comes after the failed lock, but later
+        // than the delay that began while the session was locked. It replaces the run that waits.
+        for (const bool reloadAfterwards : {false, true}) {
+            launches = 0;
+            DecoTestClient lockClient;
+            QVERIFY(lockClient.connect(comp.display().socketName(), comp));
+            QVERIFY(lockClient.sessionLockMgr != nullptr);
+            ext_session_lock_v1* const lock = ext_session_lock_manager_v1_lock(lockClient.sessionLockMgr);
+            pumpWayland(lockClient.display, comp, 6);
+            QVERIFY(comp.isSessionLocked());
+            QVERIFY(comp.sessionLock().hasPendingLockedOutputs());
+            mgr.runReloadCommands();
+            QTest::qWait(SessionManager::PendingReloadCommandsDelay - std::chrono::milliseconds(50));
+            QCOMPARE(launches, 0);
+            // No output showed the locked frame, so the client can still give up the lock.
+            ext_session_lock_v1_destroy(lock);
+            pumpWayland(lockClient.display, comp, 6);
+            QVERIFY(!comp.isSessionLocked());
+            QCOMPARE(lockedSpy.size(), 0);
+            if (reloadAfterwards) {
+                QTest::qWait(150);
+                QCOMPARE(launches, 0);
+                mgr.runReloadCommands();
+                QCOMPARE(launches, 1);
+            }
+            QTest::qWait(2 * SessionManager::PendingReloadCommandsDelay + std::chrono::milliseconds(200));
+            QCOMPARE(launches, 1);
+        }
+    }
+
     void testTier1PerOutputEdidPersistenceAndIdleTimeouts()
     {
         Compositor comp;
@@ -2443,15 +2497,34 @@ private Q_SLOTS:
         QCOMPARE(launchedStartup.at(0), QStringList({QStringLiteral("my-bar"), QStringLiteral("--top")}));
         QCOMPARE(launchedStartup.at(1), QStringList({QStringLiteral("my-hook"), QStringLiteral("--reload")}));
 
-        // Second runReloadCommands only re-runs execOnReload, never execOnce, and is suppressed while locked.
+        // Second runReloadCommands only re-runs execOnReload, and never execOnce.
         startupMgr.runReloadCommands();
         QCOMPARE(launchedStartup.size(), 3);
         QCOMPARE(launchedStartup.at(2), QStringList({QStringLiteral("my-hook"), QStringLiteral("--reload")}));
 
+        // The reloads of a locked session run the commands once, after the unlock.
         comp.setSessionLocked(true);
+        startupMgr.runReloadCommands();
         startupMgr.runReloadCommands();
         QCOMPARE(launchedStartup.size(), 3);
         comp.setSessionLocked(false);
+        QTRY_COMPARE(launchedStartup.size(), 4);
+        QCOMPARE(launchedStartup.at(3), QStringList({QStringLiteral("my-hook"), QStringLiteral("--reload")}));
+
+        // A lock with no reload runs nothing.
+        comp.setSessionLocked(true);
+        comp.setSessionLocked(false);
+        QTest::qWait(SessionManager::PendingReloadCommandsDelay + std::chrono::milliseconds(200));
+        QCOMPARE(launchedStartup.size(), 4);
+
+        // A reload just after the unlock, as for a changed config file, replaces the run that waits.
+        comp.setSessionLocked(true);
+        startupMgr.runReloadCommands();
+        comp.setSessionLocked(false);
+        startupMgr.runReloadCommands();
+        QCOMPARE(launchedStartup.size(), 5);
+        QTest::qWait(SessionManager::PendingReloadCommandsDelay + std::chrono::milliseconds(200));
+        QCOMPARE(launchedStartup.size(), 5);
 
         // Structured config validation & schema via ConfigIpcTarget (parity with reload aliases & payload rules).
         ConfigIpcTarget configTarget(&cfg4, &comp, nullptr, &startupMgr, nullptr);
