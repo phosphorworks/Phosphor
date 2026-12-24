@@ -599,7 +599,7 @@ private:
     QVector<PhosphorEngine::WindowFrameProposal> m_pendingInteractiveResizeFrames;
     QHash<QString, QRect> m_lastProposedResizeFrames;
     QSet<std::uint64_t> m_liveViews;
-    bool m_zoneFramesQueued = false;
+    std::uint64_t m_zoneFramesRequest = 0; ///< The last call of queueZoneFrames()
     QHash<std::uint64_t, QString> m_viewLastScreen;
     /// The effective minimum size (hints plus decoration insets) each live view had when the
     /// engines last heard of it, so reportMinSizeIfChanged sends only a real change.

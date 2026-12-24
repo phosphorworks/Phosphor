@@ -4939,10 +4939,17 @@ void Compositor::releaseUnmappedView(ViewId viewId)
     }
     // The group reads its new place from the open layout, so the view leaves the layout after the group.
     clearViewEffects(viewId);
+    // While a layout is open, only its place fits the border of now.
+    const TabFrames frames = tabFrames(viewId);
     m_layoutTransactions.onViewDestroyed(*this, viewId);
-    if (ViewHot* const vh = m_views.hot(viewId)) {
-        // A new map is a new window for the engine, and it has no zone yet.
+    if (ViewHot* const vh = m_views.hot(viewId); vh && vh->hasZoneFrame) {
+        // A new map is a new window for the engine, and it has no zone yet. The frame of the place stays the same.
+        const RectI before = vh->geometry;
         vh->hasZoneFrame = false;
+        fitTabToFrame(viewId, frames);
+        if (vh->isXwayland && vh->geometry != before && m_xwaylandHooks.onViewConfigure) {
+            m_xwaylandHooks.onViewConfigure(m_xwaylandHooks.userData, viewId, vh->geometry, /*interactive=*/false);
+        }
     }
     // During a session lock, another view can be the active one already, and then no focus change follows.
     if (m_sessionLocked && m_activatedView == viewId) {

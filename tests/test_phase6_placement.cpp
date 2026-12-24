@@ -11923,17 +11923,41 @@ private Q_SLOTS:
     }
 
     /// A workspace changes from snapping to tiling. The window in a zone goes to its tile with one size.
+    void testZoneThatBecomesATileSendsOneSize_data()
+    {
+        QTest::addColumn<bool>("byRule");
+        QTest::newRow("assignment") << false;
+        QTest::newRow("rule") << true;
+    }
     void testZoneThatBecomesATileSendsOneSize()
     {
+        QFETCH(bool, byRule);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonetotile")));
         const ViewId vid = f.openSnapped(RectI{8, 8, 388, 784});
         QVERIFY(vid.isValid());
-        f.windows[0].configureLog.clear();
+        auto* const rules = f.placement->runtime()->ruleService();
+        const QString snaps = rules->getAllRules();
         auto* const layouts = f.placement->runtime()->layoutService();
-        layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), 1, QString(),
-                                    QStringLiteral("p6-test-split"));
-        layouts->applyAssignmentChanges();
+        const auto tile = [&]() {
+            layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), 1, QString(),
+                                        QStringLiteral("p6-test-split"));
+        };
+        if (byRule) {
+            tile();
+            const QString tiles = rules->getAllRules();
+            QVERIFY(tiles != snaps);
+            QVERIFY(rules->setAllRules(snaps));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.views().hot(vid)->hasZoneFrame);
+            QCOMPARE(f.comp.viewFrameGeometry(vid), (RectI{8, 8, 388, 784}));
+            f.windows[0].configureLog.clear();
+            QVERIFY(rules->setAllRules(tiles));
+        } else {
+            f.windows[0].configureLog.clear();
+            tile();
+            layouts->applyAssignmentChanges();
+        }
         QVERIFY(f.settle());
         QVERIFY(f.comp.isViewTiled(vid));
         QCOMPARE(f.comp.viewFrameGeometry(vid), (RectI{0, 0, 1200, 800}));
@@ -11984,20 +12008,116 @@ private Q_SLOTS:
         QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
     }
 
-    /// A window in a zone unmaps. It has no zone when it maps again.
+    /// A window in a zone unmaps. It has no zone when it maps again, and its place keeps its frame.
+    void testUnmappedWindowLeavesTheFrameOfItsZone_data()
+    {
+        QTest::addColumn<bool>("maximized");
+        QTest::newRow("normal") << false;
+        QTest::newRow("maximized") << true;
+    }
     void testUnmappedWindowLeavesTheFrameOfItsZone()
     {
+        QFETCH(bool, maximized);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneunmap")));
-        const ViewId vid = f.openSnapped(RectI{8, 8, 388, 784});
+        const RectI frame{8, 8, 388, 784};
+        const ViewId vid = f.openSnapped(frame);
         QVERIFY(vid.isValid());
         QVERIFY(f.comp.views().hot(vid)->hasZoneFrame);
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(vid, true));
+            QVERIFY(f.settle());
+        }
         wl_surface_attach(f.windows[0].surface, nullptr, 0, 0);
         wl_surface_commit(f.windows[0].surface);
         f.client.pump(f.comp);
         QVERIFY(f.comp.views().alive(vid));
         QVERIFY(!f.comp.views().hot(vid)->mapped);
         QVERIFY(!f.comp.views().hot(vid)->hasZoneFrame);
+        QVERIFY(!f.comp.isViewMaximized(vid));
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+    }
+
+    /// An X11 window in a zone unmaps. The client gets the size without the frame of the zone, for its next map.
+    /// It gets no size over its maximum.
+    void testUnmappedX11WindowLeavesTheFrameOfItsZone_data()
+    {
+        QTest::addColumn<int>("maxWidth");
+        QTest::newRow("free size") << 0;
+        QTest::newRow("maximum") << 384;
+    }
+    void testUnmappedX11WindowLeavesTheFrameOfItsZone()
+    {
+        QFETCH(int, maxWidth);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonex11unmap")));
+        const QString zone = f.assignColumns();
+        QVERIFY(!zone.isEmpty());
+        const RectI frame{8, 8, 388, 784};
+        ViewSizeHints hints;
+        hints.maxWidth = maxWidth;
+        const ViewId vid =
+            f.comp.createXwaylandView(SurfaceId{}, RectI{100, 100, 300, 200}, "Snapped", "org.test.snapped", hints);
+        f.comp.setViewServerDecorations(vid, true);
+        f.comp.setXwaylandViewMapped(vid, true);
+        QVERIFY(f.settle());
+        f.placement->runtime()->windowTracker()->snapEngine()->commitSnap(f.placement->canonicalIdForView(vid), zone,
+                                                                          QStringLiteral("OUT-1"));
+        QVERIFY(f.comp.setViewGeometry(vid, f.comp.frameToContentGeometry(vid, frame)));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(vid)->hasZoneFrame);
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+        RectI asked;
+        XwaylandHooks hooks;
+        hooks.userData = &asked;
+        hooks.onViewConfigure = [](void* userData, ViewId, const RectI& geometry, bool) {
+            *static_cast<RectI*>(userData) = geometry;
+        };
+        f.comp.setXwaylandHooks(hooks);
+        const auto unhook = qScopeGuard([&f]() {
+            f.comp.setXwaylandHooks(XwaylandHooks{});
+        });
+        f.comp.setXwaylandViewMapped(vid, false);
+        QVERIFY(!f.comp.views().hot(vid)->hasZoneFrame);
+        QCOMPARE(f.comp.viewFrameGeometry(vid), (RectI{8, 8, maxWidth > 0 ? 386 : 388, 784}));
+        QCOMPARE(asked, f.comp.views().hot(vid)->geometry);
+    }
+
+    /// A window unmaps before it draws the size of its first zone. It keeps the frame that the zone gave it.
+    void testWindowUnmapsBeforeItFillsItsZone_data()
+    {
+        QTest::addColumn<bool>("maximized");
+        QTest::newRow("normal") << false;
+        QTest::newRow("maximized") << true;
+    }
+    void testWindowUnmapsBeforeItFillsItsZone()
+    {
+        QFETCH(bool, maximized);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneopenunmap")));
+        const QString zone = f.assignColumns();
+        QVERIFY(!zone.isEmpty() && f.open(0, "app.openunmap", 300, 200));
+        const ViewId vid = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(vid, true);
+        QVERIFY(f.settle());
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(vid, true));
+            QVERIFY(f.settle());
+        }
+        f.placement->runtime()->snapService()->moveWindowToZoneOnScreen(f.placement->canonicalIdForView(vid), zone,
+                                                                        QStringLiteral("OUT-1"));
+        QCoreApplication::processEvents();
+        const LayoutTransactionEntry* const entry = f.comp.layoutTransactions().entryFor(vid);
+        QVERIFY(entry != nullptr);
+        const RectI frame = entry->placeFrame;
+        QVERIFY(!frame.isEmpty());
+        QVERIFY(f.comp.views().hot(vid)->hasZoneFrame);
+        wl_surface_attach(f.windows[0].surface, nullptr, 0, 0);
+        wl_surface_commit(f.windows[0].surface);
+        f.client.pump(f.comp);
+        QVERIFY(!f.comp.views().hot(vid)->mapped);
+        QVERIFY(!f.comp.views().hot(vid)->hasZoneFrame);
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
     }
 
     /// A free window leaves fullscreen on a hidden workspace while a tiled one shows. It keeps its size.
@@ -12037,7 +12157,7 @@ private Q_SLOTS:
         QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
         auto* const settings = f.placement->runtime()->settings();
         settings->setDisabledMonitors(PhosphorZones::AssignmentEntry::Snapping, {QStringLiteral("OUT-2")});
-        const RectI frame{8, 8, 588, 784};
+        const RectI frame{8, 8, 388, 784};
         const ViewId vid = f.openSnapped(frame);
         QVERIFY(vid.isValid());
         f.comp.injectPointerMotionAbsolute(1, 100, 20);
