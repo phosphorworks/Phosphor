@@ -99,15 +99,9 @@ function(_phosphor_compositor_download name dir)
     endif()
     if(NOT _have STREQUAL PHOSPHOR_COMPOSITOR_DEP_${name}_SHA256)
         message(STATUS "Downloading ${PHOSPHOR_COMPOSITOR_DEP_${name}_URL}")
-        file(DOWNLOAD "${PHOSPHOR_COMPOSITOR_DEP_${name}_URL}" "${_file}.part"
-             EXPECTED_HASH SHA256=${PHOSPHOR_COMPOSITOR_DEP_${name}_SHA256} STATUS _status)
-        list(GET _status 0 _code)
-        if(NOT _code EQUAL 0)
-            file(REMOVE "${_file}.part")
-            list(GET _status 1 _why)
-            message(FATAL_ERROR "Could not download ${PHOSPHOR_COMPOSITOR_DEP_${name}_URL}: ${_why}")
-        endif()
-        file(RENAME "${_file}.part" "${_file}")
+        _phosphor_compositor_download_file("${PHOSPHOR_COMPOSITOR_DEP_${name}_URL}" "${_file}"
+            "${PHOSPHOR_COMPOSITOR_DEP_${name}_SHA256}"
+            "Run the script again: it keeps the archives that it has." INACTIVITY_TIMEOUT 60)
     endif()
     message(STATUS "${PHOSPHOR_COMPOSITOR_DEP_${name}_FILE}: ok")
 endfunction()
@@ -127,6 +121,36 @@ function(_phosphor_compositor_extract archive dest stamp)
         file(RENAME "${dest}.tmp" "${dest}")
     endif()
     file(TOUCH "${stamp}")
+endfunction()
+
+# _phosphor_compositor_download_file(<url> <file> <sha256> <hint> <limit>...): <url> as <file>.
+# To a .part file, renamed only once its hash checks, so a broken download
+# never sits under the real name. Three tries, because a network fault is often
+# short. A wrong hash or an HTTP error such as 404 gets no second one. <hint>
+# ends the message of a failed download, and <limit> is the time limit that
+# file(DOWNLOAD) gets.
+function(_phosphor_compositor_download_file url file sha256 hint)
+    foreach(try RANGE 1 3)
+        file(DOWNLOAD "${url}" "${file}.part" ${ARGN} STATUS status LOG log)
+        list(GET status 0 code)
+        if(code EQUAL 0 OR try EQUAL 3
+           OR (code EQUAL 22 AND NOT log MATCHES "returned error: (408|429|5[0-9][0-9])"))
+            break()
+        endif()
+        message(STATUS "Could not download ${url} (${status}). Trying again in 5 seconds")
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 5)
+    endforeach()
+    if(NOT code EQUAL 0)
+        file(REMOVE "${file}.part")
+        list(GET status 1 why)
+        message(FATAL_ERROR "Could not download ${url}: ${why}. ${hint}")
+    endif()
+    file(SHA256 "${file}.part" have)
+    if(NOT have STREQUAL sha256)
+        file(REMOVE "${file}.part")
+        message(FATAL_ERROR "${url} does not match its pin:\n  expected ${sha256}\n  got      ${have}")
+    endif()
+    file(RENAME "${file}.part" "${file}")
 endfunction()
 
 # ─── Script mode: download pinned archives ───────────────────────────────────
@@ -175,15 +199,11 @@ if(NOT PHOSPHOR_DEPS_ARCHIVES AND NOT COMMAND CPMAddPackage)
         file(SHA256 "${_pc_cpm}" _pc_cpm_have)
     endif()
     if(NOT _pc_cpm_have STREQUAL PHOSPHOR_COMPOSITOR_CPM_SHA256)
-        file(DOWNLOAD
+        _phosphor_compositor_download_file(
             "https://github.com/cpm-cmake/CPM.cmake/releases/download/v${PHOSPHOR_COMPOSITOR_CPM_VERSION}/CPM.cmake"
-            "${_pc_cpm}.part" EXPECTED_HASH SHA256=${PHOSPHOR_COMPOSITOR_CPM_SHA256} STATUS _pc_cpm_status)
-        list(GET _pc_cpm_status 0 _pc_cpm_code)
-        if(NOT _pc_cpm_code EQUAL 0)
-            file(REMOVE "${_pc_cpm}.part")
-            message(FATAL_ERROR "Could not download CPM.cmake (${_pc_cpm_status}).")
-        endif()
-        file(RENAME "${_pc_cpm}.part" "${_pc_cpm}")
+            "${_pc_cpm}" "${PHOSPHOR_COMPOSITOR_CPM_SHA256}"
+            "Configure with network access once, or pass -DPHOSPHOR_DEPS_ARCHIVES=<dir>."
+            TIMEOUT 60)
     endif()
     include("${_pc_cpm}")
 endif()
