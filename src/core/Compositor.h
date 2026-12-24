@@ -3256,6 +3256,10 @@ private:
     /// The geometry that @p viewId gets at @p place. An X11 window takes each size, so its limits apply here, and never
     /// in a place that is stored. A Wayland client keeps its own limits.
     [[nodiscard]] RectI limitTabContent(ViewId viewId, const RectI& place) const noexcept;
+    /// The view gets the content place @p place. A tab stores it without limits. Returns the geometry to ask for.
+    [[nodiscard]] RectI takeTabPlace(ViewId viewId, const RectI& place) noexcept;
+    /// The place that an open layout gives @p viewId, or empty. A tab stores it, because a state ends the wait.
+    [[nodiscard]] RectI takeWaitingPlace(ViewId viewId) noexcept;
     /// The X11 client of the tab @p viewId took or asked for @p size.
     void takeXwaylandTabSize(ViewId viewId, const RectI& size) noexcept;
     /// For each side, whether the content @p own belongs to the place of the tab.

@@ -10273,10 +10273,9 @@ void Compositor::putViewOnOutput(ViewId viewId, const RectI& place, const Output
     if (!vh) {
         return;
     }
-    RectI next = limitTabContent(viewId, place);
-    if (vh->geometryIsState) {
-        next = isViewFullscreen(viewId) ? target.logicalGeometry : frameToContentGeometry(viewId, target.workArea());
-    }
+    const RectI next = !vh->geometryIsState ? takeTabPlace(viewId, place)
+        : isViewFullscreen(viewId)          ? target.logicalGeometry
+                                            : frameToContentGeometry(viewId, target.workArea());
     const bool waitsForLayout = m_layoutTransactions.entryFor(viewId) != nullptr;
     if (waitsForLayout) {
         if (vh->geometryIsState) {
@@ -12768,7 +12767,7 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
         return true;
     }
     // A layout that waits for the client already gave the view a new place.
-    const RectI waiting = waitingPlace(viewId);
+    const RectI waiting = takeWaitingPlace(viewId);
     storePlace(viewId, waiting);
     if (tl) {
         tl->maximized = maximized;
@@ -12815,7 +12814,7 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
             const RectI area = oh->workArea();
             target = clampContentGeometryToUsableArea(viewId, target, area);
         }
-        target = limitTabContent(viewId, target);
+        target = takeTabPlace(viewId, target);
     } else {
         // Maximized from the initial configure: no size of its own to go back to, so the client chooses one. A
         // geometry that is already its own (a rule placed it before the initial configure) stays.
@@ -12882,7 +12881,7 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
         (void)setViewShaded(viewId, false);
     }
     // A layout that waits for the client already gave the view a new place.
-    const RectI waiting = waitingPlace(viewId);
+    const RectI waiting = takeWaitingPlace(viewId);
     storePlace(viewId, waiting);
     bool workspaceChanged = false;
     if (fullscreen) {
@@ -12962,7 +12961,7 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
                 target = clampContentGeometryToUsableArea(viewId, target, area);
             }
         }
-        target = limitTabContent(viewId, target);
+        target = takeTabPlace(viewId, target);
     }
 
     if (clientChoosesSize) {
@@ -15893,7 +15892,10 @@ void Compositor::placeFullscreenView(const LayoutTransactionTarget& target)
             moved->fullscreenHomeOutput = {};
         }
     }
-    storePlace(target.view, placeGeometry(target.view, target.placeFrame));
+    if (!target.placeFrame.isEmpty()) {
+        keepTabFrameSize(target.view, target.placeFrame);
+        storePlace(target.view, placeGeometry(target.view, target.placeFrame));
+    }
     if (const ViewHot* const placed = m_views.hot(target.view); placed && placed->toplevel.isValid()) {
         m_xdgSessionManagement.onToplevelStateChanged(placed->toplevel, /*persistNow=*/true);
     }
@@ -16045,6 +16047,8 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
     m_interactiveGrab.startGeometry = m_layoutTransactions.entryFor(viewId) ? vh->geometry : requestedGeometry(viewId);
     m_interactiveGrab.startPlace = ownGeometry(viewId);
     keepGrabTabInsets();
+    m_interactiveGrab.startTabWidth = vh->tabWidth;
+    m_interactiveGrab.startTabHeight = vh->tabHeight;
     m_interactiveGrab.startOutput = vh->output;
     m_interactiveGrab.startedMaximized = isViewMaximized(viewId);
     m_interactiveGrab.startedFullscreen = isViewFullscreen(viewId);
@@ -16684,7 +16688,7 @@ RectI Compositor::settleGrabGeometry(const InteractiveGrabState& grab, bool canc
         const bool stateEnded = (startedInState || grab.restarted) && !grab.startPlace.isEmpty();
         return !cancelled && resizes ? grab.lastRequestedGeometry
             : !cancelled             ? vh->geometry
-            : stateEnded             ? limitTabContent(grab.view, grab.startPlace)
+            : stateEnded             ? takeTabPlace(grab.view, grab.startPlace)
                                      : grab.startGeometry;
     }
     if (cancelled) {
