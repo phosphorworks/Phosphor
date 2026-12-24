@@ -2143,6 +2143,12 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain_data()
         << none << maximized << 0 << QStringLiteral("during a message for the focus") << old << old << false << 1.0;
     QTest::newRow("maximized goes during a message for another state")
         << maximized << none << 0 << QStringLiteral("during a message for another state") << old << old << false << 1.0;
+    // The window manager reads the message after it wrote the property itself.
+    QTest::newRow("a window becomes maximized by a message, then the user changes another state")
+        << none << maximized << 0 << QStringLiteral("a message before a write of the window manager") << old << old
+        << false << 1.0;
+    QTest::newRow("a window becomes maximized, then the user changes another state")
+        << none << maximized << 0 << QStringLiteral("before a change of the user") << old << old << false << 1.0;
     QTest::newRow("an icon stays an icon")
         << none << none << 0 << QStringLiteral("an icon that stays") << old << old << false << 1.0;
     QTest::newRow("an icon stays an icon until it becomes active")
@@ -2342,14 +2348,6 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
     QVERIFY(before.isEmpty() || (firstArea != whole) == (decorated && before == QStringLiteral("maximized")));
     QVERIFY(hasGeometry(firstArea));
 
-    xcb_unmap_window(xconn, window);
-    xcb_flush(xconn);
-    QVERIFY(isMapped(false));
-    const bool byMessage = when.startsWith(QStringLiteral("a message"));
-    const bool isIconBeforeStates = when == QStringLiteral("an icon, then the states");
-    const bool becomesActive = when == QStringLiteral("an icon that becomes active");
-    const bool byProperty = when == QStringLiteral("an icon by its property, a message follows");
-    const bool staysIcon = when == QStringLiteral("an icon that stays") || becomesActive || byProperty;
     const auto sendToRoot = [&](xcb_atom_t type, std::uint32_t first, std::uint32_t second) {
         xcb_client_message_event_t message{};
         message.response_type = XCB_CLIENT_MESSAGE;
@@ -2363,6 +2361,22 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
                        reinterpret_cast<const char*>(&message));
         xcb_flush(xconn);
     };
+    xcb_unmap_window(xconn, window);
+    const bool beforeOwnWrite = when == QStringLiteral("a message before a write of the window manager");
+    if (beforeOwnWrite) {
+        sendToRoot(netWmState, 1, horz);
+        sendToRoot(netWmState, 1, vert);
+        // The server has the requests now, but the window manager does not read its events before it writes.
+        std::free(xcb_get_input_focus_reply(xconn, xcb_get_input_focus(xconn), nullptr));
+        QVERIFY(comp.setViewSticky(view, true));
+    }
+    xcb_flush(xconn);
+    QVERIFY(isMapped(false));
+    const bool byMessage = when == QStringLiteral("a message removes the state");
+    const bool isIconBeforeStates = when == QStringLiteral("an icon, then the states");
+    const bool becomesActive = when == QStringLiteral("an icon that becomes active");
+    const bool byProperty = when == QStringLiteral("an icon by its property, a message follows");
+    const bool staysIcon = when == QStringLiteral("an icon that stays") || becomesActive || byProperty;
     const auto iconifyWindow = [&] {
         sendToRoot(internXAtom(comp, nullptr, xconn, "WM_CHANGE_STATE"), XCB_ICCCM_WM_STATE_ICONIC, 0);
         return pumpUntil(
@@ -2402,8 +2416,24 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
                             static_cast<std::uint32_t>(atoms.size()), atoms.data());
     };
     const bool duringMessage = when.startsWith(QStringLiteral("during a message"));
-    if ((after != before || isIconBeforeStates) && !byMessage && !duringMessage) {
+    if ((after != before || isIconBeforeStates) && !byMessage && !duringMessage && !beforeOwnWrite) {
         writeStates();
+    }
+    const bool beforeUser = when == QStringLiteral("before a change of the user");
+    if (beforeUser) {
+        // The title tells that the window manager has read the states.
+        const std::string title = "states written";
+        xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8,
+                            static_cast<std::uint32_t>(title.size()), title.data());
+        xcb_flush(xconn);
+        QVERIFY(pumpUntil(
+            comp, nullptr,
+            [&]() {
+                return comp.views().cold(view)->title == title;
+            },
+            3000));
+        QVERIFY(comp.setViewSticky(view, true));
+        QVERIFY(comp.setViewKeepAbove(view, true));
     }
     if (duringMessage) {
         const bool forFocus = when == QStringLiteral("during a message for the focus");
@@ -2557,6 +2587,10 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
     QVERIFY2(hasGeometry(expected), qPrintable(actual()));
     QVERIFY(hasState(after));
     QCOMPARE(comp.isViewVisibleOnActiveWorkspace(view), !staysIcon);
+    QCOMPARE(comp.views().hot(view)->sticky, beforeOwnWrite || beforeUser);
+    // The states that the client wrote during its message are newer than the message.
+    QCOMPARE(comp.views().hot(view)->keepAbove,
+             beforeUser || byProperty || when == QStringLiteral("a new state after the property"));
     if (becomesActive) {
         sendToRoot(internXAtom(comp, nullptr, xconn, "_NET_ACTIVE_WINDOW"), 1, 0);
         QVERIFY(pumpUntil(
@@ -2600,22 +2634,27 @@ void TestPhase10Xwayland::firstMapOfAnX11WindowTakesItsStates_data()
 {
     QTest::addColumn<QList<QByteArray>>("states");
     QTest::addColumn<bool>("startsIconic");
+    QTest::addColumn<bool>("byMessage");
     using States = QList<QByteArray>;
     const States maximized{"_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT"};
-    QTest::newRow("no state") << States{} << false;
-    QTest::newRow("an icon") << States{} << true;
-    QTest::newRow("an icon with the hidden state") << States{"_NET_WM_STATE_HIDDEN"} << true;
-    QTest::newRow("an icon, maximized") << maximized << true;
-    QTest::newRow("an icon, fullscreen") << States{"_NET_WM_STATE_FULLSCREEN"} << true;
-    QTest::newRow("an icon, above") << States{"_NET_WM_STATE_ABOVE"} << true;
-    QTest::newRow("above and below") << States{"_NET_WM_STATE_ABOVE", "_NET_WM_STATE_BELOW"} << false;
-    QTest::newRow("only the hidden state") << States{"_NET_WM_STATE_HIDDEN"} << false;
-    QTest::newRow("above") << States{"_NET_WM_STATE_ABOVE"} << false;
-    QTest::newRow("below") << States{"_NET_WM_STATE_BELOW"} << false;
-    QTest::newRow("on all workspaces") << States{"_NET_WM_STATE_STICKY"} << false;
+    QTest::newRow("no state") << States{} << false << false;
+    QTest::newRow("an icon") << States{} << true << false;
+    QTest::newRow("an icon with the hidden state") << States{"_NET_WM_STATE_HIDDEN"} << true << false;
+    QTest::newRow("an icon, maximized") << maximized << true << false;
+    QTest::newRow("an icon, fullscreen") << States{"_NET_WM_STATE_FULLSCREEN"} << true << false;
+    QTest::newRow("an icon, above") << States{"_NET_WM_STATE_ABOVE"} << true << false;
+    QTest::newRow("above and below") << States{"_NET_WM_STATE_ABOVE", "_NET_WM_STATE_BELOW"} << false << false;
+    QTest::newRow("only the hidden state") << States{"_NET_WM_STATE_HIDDEN"} << false << false;
+    QTest::newRow("above") << States{"_NET_WM_STATE_ABOVE"} << false << false;
+    QTest::newRow("below") << States{"_NET_WM_STATE_BELOW"} << false << false;
+    QTest::newRow("on all workspaces") << States{"_NET_WM_STATE_STICKY"} << false << false;
+    QTest::newRow("above, by a message") << States{"_NET_WM_STATE_ABOVE"} << false << true;
+    QTest::newRow("maximized, by a message") << maximized << false << true;
+    QTest::newRow("an icon, maximized by a message") << maximized << true << true;
 }
 
-/// The client writes its states before the first map. The view has them, and only WM_HINTS can ask for an icon.
+/// The client writes its states before the first map or sends them in messages. The view has them, and only WM_HINTS
+/// can ask for an icon.
 void TestPhase10Xwayland::firstMapOfAnX11WindowTakesItsStates()
 {
     if (!hasXwaylandBinary()) {
@@ -2623,6 +2662,7 @@ void TestPhase10Xwayland::firstMapOfAnX11WindowTakesItsStates()
     }
     QFETCH(QList<QByteArray>, states);
     QFETCH(bool, startsIconic);
+    QFETCH(bool, byMessage);
     ScopedTestEnv env;
     QVERIFY(env.tempDir.isValid());
     Compositor comp;
@@ -2669,8 +2709,23 @@ void TestPhase10Xwayland::firstMapOfAnX11WindowTakesItsStates()
     for (const QByteArray& state : states) {
         wanted.push_back(internXAtom(comp, nullptr, xconn, state.constData()));
     }
-    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmState, XCB_ATOM_ATOM, 32,
-                        static_cast<std::uint32_t>(wanted.size()), wanted.data());
+    if (byMessage) {
+        for (const xcb_atom_t state : wanted) {
+            xcb_client_message_event_t add{};
+            add.response_type = XCB_CLIENT_MESSAGE;
+            add.format = 32;
+            add.window = window;
+            add.type = netWmState;
+            add.data.data32[0] = 1;
+            add.data.data32[1] = state;
+            xcb_send_event(xconn, 0, screen->root,
+                           XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                           reinterpret_cast<const char*>(&add));
+        }
+    } else {
+        xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmState, XCB_ATOM_ATOM, 32,
+                            static_cast<std::uint32_t>(wanted.size()), wanted.data());
+    }
     QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, window, 400, 300, 0xFF228844u));
     ViewId view;
     QVERIFY(pumpUntil(
@@ -2956,29 +3011,36 @@ void TestPhase10Xwayland::layerOfARuleDoesNotStayWithAnX11Window()
         QCOMPARE(comp.views().hot(view)->keepAbove, choosesOther && isBelow);
         QCOMPARE(comp.views().hot(view)->keepBelow, choosesOther && !isBelow);
         if (isIcon) {
-            // A state of the client does not make an icon of a withdrawn window.
+            // A state of the client does not make an icon of a withdrawn window. Its property is the one of the client.
             send(netWmState, 1, sticky);
             QVERIFY(pumpUntil(
                 comp, nullptr,
                 [&]() {
-                    return valuesOf(netWmState, XCB_ATOM_ATOM).contains(sticky);
+                    return comp.views().hot(view)->sticky;
                 },
                 4000));
+            QVERIFY(valuesOf(netWmState, XCB_ATOM_ATOM).contains(layer));
+            QVERIFY(!valuesOf(netWmState, XCB_ATOM_ATOM).contains(sticky));
             QCOMPARE(valuesOf(wmState, wmState), withdrawn);
         }
         const bool isLate = way == QStringLiteral("a late write of the old states");
         if (isLate || way == QStringLiteral("a request for the focus before the map")) {
             send(internXAtom(comp, nullptr, xconn, "_NET_ACTIVE_WINDOW"), 1, 0);
-            // The window manager has read the property and written the own layer.
+            const std::string title = "message sent";
+            xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8,
+                                static_cast<std::uint32_t>(title.size()), title.data());
+            xcb_flush(xconn);
+            // The window manager had the message before the title. It does not change the property of the client.
             QVERIFY(pumpUntil(
                 comp, nullptr,
                 [&]() {
-                    return !valuesOf(netWmState, XCB_ATOM_ATOM).contains(layer);
+                    return comp.views().cold(view)->title == title;
                 },
                 4000));
+            QVERIFY(valuesOf(netWmState, XCB_ATOM_ATOM).contains(layer));
         }
         if (isLate) {
-            // The client did not see that the layer of the rule is gone from the property.
+            // The client writes the states that it saw while the rule was in force.
             xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmState, XCB_ATOM_ATOM, 32, 1, &layer);
         }
         QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, window, 400, 300, 0xFF884422u));

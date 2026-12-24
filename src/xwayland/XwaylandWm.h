@@ -149,6 +149,20 @@ struct X11WindowRecord
     std::optional<OwnLayer> ownLayer;
     /// The record has states that _NET_WM_STATE does not have. See XwaylandWm::writeNetWmState().
     bool hasUnwrittenStates = false;
+    /// The sequence number of the last request of the WM that wrote _NET_WM_STATE.
+    std::uint16_t lastStateWriteSequence = 0;
+    bool isStateWritePending = false; ///< The PropertyNotify of that request did not come yet
+    /// The states that the view had at its last change. The record of a window without a mapped view can have others.
+    struct ViewStates
+    {
+        bool maximized = false;
+        bool fullscreen = false;
+        bool minimized = false;
+        bool above = false;
+        bool below = false;
+        bool sticky = false;
+    };
+    ViewStates viewStates;
     /// The surface that Xwayland destroys after the last unmap of the window. The compositor can see its end late.
     SurfaceId surfaceBeforeUnmap;
     bool activatesAtMap = false; ///< The client asked for the focus after the map of its window, before its first frame
@@ -287,6 +301,8 @@ private:
     void readProtocolsProperty(X11WindowRecord& rec);
     void readSyncCounterProperty(X11WindowRecord& rec);
     void readNetWmStateProperty(X11WindowRecord& rec);
+    /// Whether the client wrote the _NET_WM_STATE of a PropertyNotify, and not the WM. Each event counts one time.
+    [[nodiscard]] bool isStateWriteOfClient(X11WindowRecord& rec, std::uint16_t sequence);
     /// Bring the states of @p rec up to date with what the client asked for last, by its property or by a message.
     void refreshNetWmStates(X11WindowRecord& rec);
     void readMotifHintsProperty(X11WindowRecord& rec);

@@ -893,6 +893,7 @@ void XwaylandWm::handleOverrideRedirectChange(X11WindowRecord& rec, bool newOver
                 m_viewToWindow.erase(rec.view);
                 m_compositor->destroyXwaylandView(rec.view);
                 rec.view = {};
+                rec.viewStates = {};
             }
         } else if (rec.overrideRedirect && !newOverrideRedirect) {
             if (rec.surface.isValid()) {
@@ -901,6 +902,7 @@ void XwaylandWm::handleOverrideRedirectChange(X11WindowRecord& rec, bool newOver
         }
     }
     rec.overrideRedirect = newOverrideRedirect;
+    rec.hasUnwrittenStates = false;
 }
 
 void XwaylandWm::onCreateNotify(const xcb_create_notify_event_t& ev)
@@ -1117,10 +1119,12 @@ void XwaylandWm::onPropertyNotify(const xcb_property_notify_event_t& ev)
         readTransientForProperty(*rec);
     } else if (ev.atom == m_atoms.netWmPid) {
         readPidProperty(*rec);
-    } else if (ev.atom == m_atoms.netWmState && !rec->overrideRedirect && !rec->mapped && !rec->isMapPending) {
-        // The client writes the states for its next map. They replace those of its messages before.
-        rec->hasUnwrittenStates = false;
-        readNetWmStateProperty(*rec);
+    } else if (ev.atom == m_atoms.netWmState) {
+        if (isStateWriteOfClient(*rec, ev.sequence) && !rec->mapped && !rec->isMapPending) {
+            // The client writes the states for its next map. They replace those of its messages before.
+            rec->hasUnwrittenStates = false;
+            readNetWmStateProperty(*rec);
+        }
     }
 
     if (metaChanged && m_compositor && rec->view.isValid()) {
@@ -1295,13 +1299,6 @@ void XwaylandWm::onClientMessage(const xcb_client_message_event_t& ev)
             }
             if (wasSticky != nextSticky) {
                 (void)m_compositor->setViewSticky(rec->view, nextSticky);
-            }
-            if (!viewMapped) {
-                // The calls above can write the old states of the view to the record.
-                rec->maximizedHorz = nextMaxH;
-                rec->maximizedVert = nextMaxV;
-                rec->fullscreen = nextFs;
-                rec->minimized = nextMin;
             }
         }
         writeNetWmState(*rec);
@@ -1564,6 +1561,18 @@ void XwaylandWm::readSyncCounterProperty(X11WindowRecord& rec)
     std::free(r);
 }
 
+bool XwaylandWm::isStateWriteOfClient(X11WindowRecord& rec, std::uint16_t sequence)
+{
+    if (!rec.isStateWritePending) {
+        return true;
+    }
+    // An event has the sequence number of the last request of the WM that the server had. The first event with the
+    // number of the write is the one of that write, and an older event is of a value that the write replaced.
+    const auto age = static_cast<std::int16_t>(static_cast<std::uint16_t>(sequence - rec.lastStateWriteSequence));
+    rec.isStateWritePending = age < 0;
+    return age > 0;
+}
+
 void XwaylandWm::refreshNetWmStates(X11WindowRecord& rec)
 {
     if (rec.hasUnwrittenStates) {
@@ -1681,7 +1690,7 @@ void XwaylandWm::writeNetWmState(X11WindowRecord& rec)
     if (!m_conn) {
         return;
     }
-    rec.hasUnwrittenStates = !rec.overrideRedirect && !rec.mapped && !rec.isMapPending;
+    rec.hasUnwrittenStates = !rec.mapped && !rec.isMapPending;
     if (rec.hasUnwrittenStates) {
         return;
     }
@@ -1713,8 +1722,11 @@ void XwaylandWm::writeNetWmState(X11WindowRecord& rec)
     if (rec.demandsAttention) {
         states.push_back(m_atoms.netWmStateDemandsAttention);
     }
-    xcb_change_property(m_conn, XCB_PROP_MODE_REPLACE, rec.window, m_atoms.netWmState, XCB_ATOM_ATOM, 32,
-                        static_cast<std::uint32_t>(states.size()), states.empty() ? nullptr : states.data());
+    const xcb_void_cookie_t cookie =
+        xcb_change_property(m_conn, XCB_PROP_MODE_REPLACE, rec.window, m_atoms.netWmState, XCB_ATOM_ATOM, 32,
+                            static_cast<std::uint32_t>(states.size()), states.empty() ? nullptr : states.data());
+    rec.lastStateWriteSequence = static_cast<std::uint16_t>(cookie.sequence);
+    rec.isStateWritePending = true;
 }
 
 void XwaylandWm::writeWmState(xcb_window_t win, std::uint32_t state)
@@ -1860,17 +1872,8 @@ bool XwaylandWm::isViewMapped(const X11WindowRecord& rec) const
 
 void XwaylandWm::setMinimized(X11WindowRecord& rec, bool minimized)
 {
-    const bool maximizedHorz = rec.maximizedHorz;
-    const bool maximizedVert = rec.maximizedVert;
-    const bool fullscreen = rec.fullscreen;
     rec.minimized = minimized;
     (void)m_compositor->setViewMinimized(rec.view, minimized);
-    if (!isViewMapped(rec)) {
-        // The call above can write the old states of the view to the record.
-        rec.maximizedHorz = maximizedHorz;
-        rec.maximizedVert = maximizedVert;
-        rec.fullscreen = fullscreen;
-    }
 }
 
 void XwaylandWm::applyRequestsWhileUnmapped(X11WindowRecord& rec)
@@ -2225,29 +2228,43 @@ void XwaylandWm::onViewStateChanged(ViewId viewId, bool maximized, bool fullscre
         return;
     }
     const ViewHot* const vh = m_compositor->views().hot(viewId);
-    if (vh && m_compositor->isXwaylandViewUnmapping(viewId)) {
+    if (!vh) {
+        return;
+    }
+    using States = X11WindowRecord::ViewStates;
+    const States now{maximized, fullscreen, minimized, vh->keepAbove, vh->keepBelow, vh->sticky};
+    const States last = std::exchange(rec->viewStates, now);
+    // While the view is not mapped, the record has what the client asks for, and the view can still have its old
+    // states. Then only a state that changes now is new.
+    const auto isNew = [&](bool States::* state) {
+        return vh->mapped || now.*state != last.*state;
+    };
+    const bool isUnmapping = m_compositor->isXwaylandViewUnmapping(viewId);
+    if (isUnmapping) {
         // The rules end. The client can have written new states already, so the property does not change here.
         rec->ownLayer = X11WindowRecord::OwnLayer{vh->keepAbove, vh->keepBelow, rec->above, rec->below};
-        if ((rec->maximizedHorz && rec->maximizedVert) == maximized && rec->fullscreen == fullscreen
-            && rec->minimized == minimized) {
+        if (!isNew(&States::maximized) && !isNew(&States::fullscreen) && !isNew(&States::minimized)) {
             return;
         }
     }
-    if ((rec->maximizedHorz && rec->maximizedVert) != maximized) {
+    if (isNew(&States::maximized) && (rec->maximizedHorz && rec->maximizedVert) != maximized) {
         rec->maximizedHorz = maximized;
         rec->maximizedVert = maximized;
     }
-    rec->fullscreen = fullscreen;
-    rec->minimized = minimized;
-    if (vh && vh->mapped) {
-        // The user can change these states too. While the view is not mapped, the record has what the client asks for.
-        rec->sticky = vh->sticky;
-        rec->above = vh->keepAbove;
-        rec->below = vh->keepBelow;
+    if (isNew(&States::fullscreen)) {
+        rec->fullscreen = fullscreen;
+    }
+    if (isNew(&States::minimized)) {
+        rec->minimized = minimized;
+    }
+    if (!isUnmapping) {
+        rec->sticky = isNew(&States::sticky) ? now.sticky : rec->sticky;
+        rec->above = isNew(&States::above) ? now.above : rec->above;
+        rec->below = isNew(&States::below) ? now.below : rec->below;
     }
     writeNetWmState(*rec);
     const bool willMap = rec->mapped || rec->isMapPending;
-    writeWmState(rec->window, !willMap ? kWmStateWithdrawn : (minimized ? kWmStateIconic : kWmStateNormal));
+    writeWmState(rec->window, !willMap ? kWmStateWithdrawn : (rec->minimized ? kWmStateIconic : kWmStateNormal));
     flush();
 }
 
