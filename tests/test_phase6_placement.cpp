@@ -1476,6 +1476,197 @@ private Q_SLOTS:
         f.comp.endInteractiveGrab(/*cancelled=*/false);
     }
 
+    /// The client is late, and the user moves the window. The size that the compositor asked for stays.
+    void testMoveOfALateClientKeepsTheRequest()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.late", "Late", 400, 300));
+        const ViewId view = f.onlyViewId();
+        QVERIFY(f.comp.setViewGeometry(view, RectI{200, 100, 600, 400}));
+        f.client.pump(f.comp);
+        QVERIFY(window.commitSize(f.client, f.comp, 400, 300, 0));
+        f.comp.injectPointerMotionAbsolute(1, 300, 110);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        f.comp.injectPointerMotionAbsolute(2, 350, 160);
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        QCOMPARE(f.comp.ownGeometry(view), (RectI{250, 150, 600, 400}));
+        f.comp.injectPointerMotionAbsolute(3, 640, 540);
+        QVERIFY(f.comp.beginInteractiveResize(view, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT));
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        f.client.pump(f.comp);
+        QCOMPARE(window.lastConfigureWidth, 600);
+        QCOMPARE(window.lastConfigureHeight, 400);
+    }
+
+    /// A layout completes while the user moves the window, and the user cancels the move. The window has its place in
+    /// the layout.
+    void testCancelledMoveGoesBackToTheNewLayout_data()
+    {
+        QTest::addColumn<bool>("openAtStart");
+        QTest::addColumn<bool>("grouped");
+        QTest::newRow("the layout was open") << true << false;
+        QTest::newRow("the layout begins in the move") << false << false;
+        QTest::newRow("the layout of a tab was open") << true << true;
+        QTest::newRow("the layout of a tab begins in the move") << false << true;
+    }
+    void testCancelledMoveGoesBackToTheNewLayout()
+    {
+        QFETCH(bool, openAtStart);
+        QFETCH(bool, grouped);
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.cancel", "Cancel", 400, 300));
+        const ViewId view = f.onlyViewId();
+        QVERIFY(f.comp.setViewGeometry(view, RectI{100, 100, 400, 300}));
+        f.client.pump(f.comp);
+        QVERIFY(window.commitSize(f.client, f.comp, 400, 300, window.lastConfigureSerial));
+        if (grouped) {
+            QVERIFY(f.comp.createTabGroup(view).isValid());
+        }
+        const RectI place{600, 100, 600, 400};
+        const LayoutTransactionTarget target{.view = view, .targetGeometry = place};
+        const auto beginLayout = [&] {
+            return f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0;
+        };
+        if (openAtStart) {
+            QVERIFY(beginLayout());
+        }
+        f.comp.injectPointerMotionAbsolute(1, 150, 110);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        f.comp.injectPointerMotionAbsolute(2, 200, 130);
+        if (!openAtStart) {
+            QVERIFY(beginLayout());
+        }
+        f.client.pump(f.comp);
+        QVERIFY(window.commitSize(f.client, f.comp, 600, 400, window.lastConfigureSerial));
+        QVERIFY(!f.comp.layoutTransactions().hasActiveTransaction());
+        f.comp.injectPointerMotionAbsolute(3, 220, 140);
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.views().hot(view)->geometry, place);
+        QCOMPARE(f.comp.views().hot(view)->tabWidth.place, grouped ? 600 : 0);
+    }
+
+    /// A state begins and ends during the move before the client answers the layout. The layout gave the place already.
+    void testCancelledMoveKeepsALayoutThatAStateEnds()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.statecancel", "Cancel", 400, 300));
+        const ViewId view = f.onlyViewId();
+        QVERIFY(f.comp.setViewGeometry(view, RectI{100, 100, 400, 300}));
+        f.client.pump(f.comp);
+        QVERIFY(window.commitSize(f.client, f.comp, 400, 300, window.lastConfigureSerial));
+        const RectI place{600, 100, 600, 400};
+        const LayoutTransactionTarget target{.view = view, .targetGeometry = place};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
+        f.comp.injectPointerMotionAbsolute(1, 150, 110);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        QVERIFY(f.comp.setViewMaximized(view, true));
+        QVERIFY(f.comp.setViewMaximized(view, false));
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        QCOMPARE(f.comp.views().hot(view)->geometry, place);
+    }
+
+    /// The window has no state while a layout completes, and it has its state again when the user cancels the move.
+    void testCancelledMoveOfAMaximizedWindowKeepsItsArea()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.maxcancel", "Cancel", 400, 300));
+        const ViewId view = f.onlyViewId();
+        QVERIFY(f.comp.setViewGeometry(view, RectI{100, 100, 400, 300}));
+        QVERIFY(f.comp.setViewMaximized(view, true));
+        f.client.pump(f.comp);
+        const RectI area = f.comp.views().hot(view)->geometry;
+        QVERIFY(window.commitSize(f.client, f.comp, area.width, area.height, window.lastConfigureSerial));
+        f.comp.injectPointerMotionAbsolute(1, 150, 110);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        QVERIFY(f.comp.setViewMaximized(view, false));
+        const RectI place{600, 100, 600, 400};
+        const LayoutTransactionTarget target{.view = view, .targetGeometry = place};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
+        f.client.pump(f.comp);
+        QVERIFY(window.commitSize(f.client, f.comp, 600, 400, window.lastConfigureSerial));
+        QVERIFY(!f.comp.layoutTransactions().hasActiveTransaction());
+        QVERIFY(f.comp.setViewMaximized(view, true));
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        QCOMPARE(f.comp.views().hot(view)->geometry, area);
+        QVERIFY(f.comp.setViewMaximized(view, false));
+        QCOMPARE(f.comp.views().hot(view)->geometry, place);
+    }
+
+    /// A layout takes the window to the second output during a move, and that output goes away.
+    void testCancelledMoveLeavesNoWindowOnALostOutput()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.lostcancel", "Cancel", 400, 300));
+        const ViewId view = f.onlyViewId();
+        QVERIFY(f.comp.setViewGeometry(view, RectI{100, 100, 400, 300}));
+        f.client.pump(f.comp);
+        QVERIFY(window.commitSize(f.client, f.comp, 400, 300, window.lastConfigureSerial));
+        const LayoutTransactionTarget target{.view = view, .targetGeometry = RectI{1400, 100, 600, 400}};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
+        f.comp.injectPointerMotionAbsolute(1, 150, 110);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        f.client.pump(f.comp);
+        QVERIFY(window.commitSize(f.client, f.comp, 600, 400, window.lastConfigureSerial));
+        QVERIFY(!f.comp.layoutTransactions().hasActiveTransaction());
+        f.comp.injectPointerMotionAbsolute(2, 170, 120);
+        QCOMPARE(f.comp.views().hot(view)->output, f.firstOutput);
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        QCOMPARE(f.comp.views().hot(view)->output, f.firstOutput);
+        const RectI frame = f.comp.views().hot(view)->geometry;
+        QVERIFY(frame.x < f.firstArea.right() && frame.right() > f.firstArea.x);
+    }
+
+    /// The engine leaves a window out of the layout while the user moves it. A cancelled move gives it its tile of now.
+    void testCancelledMoveOfATileTakesTheTileOfNow_data()
+    {
+        QTest::addColumn<bool>("scrolling");
+        QTest::addColumn<bool>("opens");
+        QTest::newRow("tiling, a window closes") << false << false;
+        QTest::newRow("tiling, a window opens") << false << true;
+        QTest::newRow("scrolling, a window closes") << true << false;
+        QTest::newRow("scrolling, a window opens") << true << true;
+    }
+    void testCancelledMoveOfATileTakesTheTileOfNow()
+    {
+        QFETCH(bool, scrolling);
+        QFETCH(bool, opens);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tilecancel")));
+        QVERIFY(scrolling ? f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll)
+                          : f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Autotile,
+                                                          "p6-test-split"));
+        QVERIFY(f.open(0, "app.tilecancel", 300, 200));
+        QVERIFY(f.open(1, "app.tilecancel", 300, 200));
+        const ViewId view = f.comp.stackingOrder().back();
+        const RectI tile = f.comp.views().hot(view)->geometry;
+        f.comp.injectPointerMotionAbsolute(1, tile.x + 50, tile.y + 20);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        f.comp.injectPointerMotionAbsolute(2, tile.x + 60, tile.y + 60);
+        QVERIFY(f.settle());
+        if (opens) {
+            QVERIFY(f.open(2, "app.tilecancel", 300, 200));
+        } else {
+            f.windows[0].destroy();
+        }
+        QVERIFY(f.settle());
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        QVERIFY(f.settle());
+        QVERIFY(opens || f.comp.views().hot(view)->geometry != tile);
+        f.checkLayout(scrolling, view);
+    }
+
     /// The client draws one more frame of its old size, and the user presses the border and moves nothing. The size
     /// that the compositor asked for stays.
     void testPressOnTheBorderKeepsTheRequest()
@@ -4357,6 +4548,45 @@ private Q_SLOTS:
         const OutputId back = f.comp.addOutput(StateFixture::secondSpec());
         QCOMPARE(f.comp.views().hot(secondTab)->output, f.firstOutput);
         QCOMPARE(f.comp.views().hot(firstTab)->output, back);
+    }
+
+    /// The user drags a tab out of its group while its client is late. The size that the compositor asked for stays.
+    void testTornOffTabKeepsTheRequest()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        std::array<TestToplevel, 2> windows;
+        std::array<ViewId, 2> tabs;
+        for (std::size_t i = 0; i < tabs.size(); ++i) {
+            QVERIFY(windows[i].create(f.client, f.comp, "app.latetab", "Tab", 400, 300));
+            tabs[i] = f.comp.stackingOrder().back();
+            QVERIFY(f.comp.setViewGeometry(tabs[i], RectI{200, 100, 400, 300}));
+        }
+        const TabGroupId group = f.comp.createTabGroup(tabs[0]);
+        QVERIFY(f.comp.addViewToTabGroup(group, tabs[1]));
+        QVERIFY(f.comp.activateTabInGroup(group, tabs[1]));
+        f.client.pump(f.comp);
+        QVERIFY(windows[1].commitSize(f.client, f.comp, 400, 300, windows[1].lastConfigureSerial));
+        QVERIFY(f.comp.setViewGeometry(tabs[1], RectI{200, 100, 600, 400}));
+        f.client.pump(f.comp);
+        QVERIFY(windows[1].commitSize(f.client, f.comp, 400, 300, 0));
+        RectI bar;
+        std::vector<RectI> segments;
+        QVERIFY(f.comp.computeTabIndicatorLayout(group, bar, segments));
+        const double x = segments[1].x + segments[1].width / 2.0;
+        const double y = segments[1].y + segments[1].height / 2.0;
+        f.comp.injectPointerMotionAbsolute(1, x, y);
+        f.comp.injectPointerButton(2, BTN_LEFT, true);
+        QCOMPARE(f.comp.interactiveGrab().kind, InteractiveGrabKind::TabTearOff);
+        f.comp.injectPointerMotionAbsolute(3, x + 40.0, y + 40.0);
+        QCOMPARE(f.comp.interactiveGrab().kind, InteractiveGrabKind::Move);
+        f.comp.injectPointerButton(4, BTN_LEFT, false);
+        f.client.pump(f.comp);
+        // The window has the 18 px of the bars again.
+        const RectI own = f.comp.ownGeometry(tabs[1]);
+        QCOMPARE((RectI{0, 0, own.width, own.height}), (RectI{0, 0, 618, 400}));
+        QCOMPARE(windows[1].lastConfigureWidth, 618);
+        QCOMPARE(windows[1].lastConfigureHeight, 400);
     }
 
     /// A guest that something moved to a third output belongs there. It returns to that one, not to its first output.

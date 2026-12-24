@@ -640,6 +640,9 @@ struct InteractiveGrabState
     std::int32_t startTabTop = 0; ///< What a tab indicator takes from startPlace at the top
     TabSize startTabWidth; ///< Width of the view in its group, which a cancel brings back
     TabSize startTabHeight; ///< Height of the view in its group, which a cancel brings back
+    RectI layoutGeometry; ///< Geometry from a layout in the move, while the view had the states of the start
+    bool startedInLayout = false; ///< A layout waited for the client at the start of the move
+    bool gotLayout = false; ///< A layout gave the view a place during the move
     OutputId startOutput;
     bool startedMaximized = false;
     bool startedFullscreen = false;
