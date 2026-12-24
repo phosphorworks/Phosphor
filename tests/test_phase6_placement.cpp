@@ -11543,9 +11543,9 @@ private Q_SLOTS:
             QVERIFY(f.comp.activateWorkspace(ws));
             QVERIFY(f.settle());
             QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
-            QCOMPARE(f.comp.views().hot(vid)->geometry.x - frame.x, f.comp.isViewTiled(vid) ? 2 : 1);
+            QCOMPARE(f.comp.isViewTiled(vid), ws == ws1);
+            QCOMPARE(f.comp.views().hot(vid)->geometry.x - frame.x, ws == ws1 ? 2 : 1);
         }
-        QVERIFY(f.comp.isViewTiled(vid));
     }
 
     /// The engine keeps the zone of a window when the user turns the placement off. The window floats then, and it has
@@ -11640,9 +11640,9 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QVERIFY(f.comp.activateTabInGroup(group, views[1]));
         QVERIFY(f.settle());
-        const RectI place = f.comp.views().hot(views[1])->preMaximizedGeometry;
-        QCoreApplication::processEvents();
-        QCOMPARE(f.comp.views().hot(views[1])->preMaximizedGeometry, place);
+        QVERIFY(f.comp.setViewMaximized(views[1], false));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(views[1]), frame);
     }
 
     /// The managed screens are those of the workspace in view. A window of the other workspace has no part in it.
@@ -11920,6 +11920,84 @@ private Q_SLOTS:
         QVERIFY(f.comp.isViewTiled(vid));
         const QRect rect = f.placement->runtime()->windowTracker()->zoneGeometryRect(zone, screen);
         QCOMPARE(f.comp.viewFrameGeometry(vid), (RectI{rect.x(), rect.y(), rect.width(), rect.height()}));
+    }
+
+    /// A workspace changes from snapping to tiling. The window in a zone goes to its tile with one size.
+    void testZoneThatBecomesATileSendsOneSize()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonetotile")));
+        const ViewId vid = f.openSnapped(RectI{8, 8, 388, 784});
+        QVERIFY(vid.isValid());
+        f.windows[0].configureLog.clear();
+        auto* const layouts = f.placement->runtime()->layoutService();
+        layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), 1, QString(),
+                                    QStringLiteral("p6-test-split"));
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(vid));
+        QCOMPARE(f.comp.viewFrameGeometry(vid), (RectI{0, 0, 1200, 800}));
+        QVERIFY(!f.windows[0].configureLog.empty());
+        for (const auto& configure : f.windows[0].configureLog) {
+            QCOMPARE(configure.width, f.windows[0].lastConfigureWidth);
+            QCOMPARE(configure.height, f.windows[0].lastConfigureHeight);
+        }
+    }
+
+    /// The placement of a hidden workspace goes off and on while a tiled workspace shows. The window keeps its frame.
+    void testHiddenZoneFollowsItsWorkspace()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-hiddenzone")));
+        const RectI frame{8, 8, 388, 784};
+        const ViewId vid = f.openSnapped(frame);
+        QVERIFY(vid.isValid());
+        const WorkspaceId first = f.comp.activeWorkspace();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        QVERIFY(f.comp.setWorkspaceLayoutMode(second, WorkspaceLayoutMode::Autotile));
+        for (const bool on : {false, true}) {
+            QVERIFY(f.comp.activateWorkspace(second));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.setWorkspaceLayoutMode(first, on ? WorkspaceLayoutMode::Snap : WorkspaceLayoutMode::Off));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.activateWorkspace(first));
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.isViewTiled(vid), on);
+            QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+        }
+    }
+
+    /// The user chooses tiling without an algorithm. The engine lets the window go, and its frame is that of a free
+    /// one.
+    void testZoneWithoutAnAlgorithmGivesNoTileFrame()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonenone")));
+        const RectI frame{8, 8, 388, 784};
+        const ViewId vid = f.openSnapped(frame);
+        QVERIFY(vid.isValid());
+        auto* const layouts = f.placement->runtime()->layoutService();
+        layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), 1, QString(), QStringLiteral("none"));
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(vid));
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+    }
+
+    /// A window in a zone unmaps. It has no zone when it maps again.
+    void testUnmappedWindowLeavesTheFrameOfItsZone()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneunmap")));
+        const ViewId vid = f.openSnapped(RectI{8, 8, 388, 784});
+        QVERIFY(vid.isValid());
+        QVERIFY(f.comp.views().hot(vid)->hasZoneFrame);
+        wl_surface_attach(f.windows[0].surface, nullptr, 0, 0);
+        wl_surface_commit(f.windows[0].surface);
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.views().alive(vid));
+        QVERIFY(!f.comp.views().hot(vid)->mapped);
+        QVERIFY(!f.comp.views().hot(vid)->hasZoneFrame);
     }
 
     /// A free window leaves fullscreen on a hidden workspace while a tiled one shows. It keeps its size.
