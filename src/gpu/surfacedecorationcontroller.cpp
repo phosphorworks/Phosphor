@@ -2435,18 +2435,20 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 }
                 QuadDrawItem blur = outputPlan.draws[rawIdx];
                 blur.opacity *= chainOpacity;
-                // Only a corner of the frame is cut. The region of the client can end before it.
-                // A title bar above the content belongs to the box of the corners, see the reach.
-                const bool isAtTop = blur.dstPixels.y + std::min(blur.cornerReachPx, 0) <= grp.framePx.y + slackPx;
+                // Only a corner of the frame is cut. The region of the client can end before the lower ones. The upper
+                // ones stay at the top of the frame, also when a title bar or a part without blur is above the region.
+                const std::int32_t reachPx = std::min(grp.framePx.y + insetPx - blur.dstPixels.y, 0);
                 const bool isAtBottom = blur.dstPixels.bottom64() >= grp.framePx.bottom64() - slackPx;
                 const bool isAtLeft = blur.dstPixels.x <= grp.framePx.x + slackPx;
                 const bool isAtRight = blur.dstPixels.right64() >= grp.framePx.right64() - slackPx;
-                const std::array<bool, 4> reaches{isAtTop && isAtLeft, isAtTop && isAtRight, isAtBottom && isAtRight,
-                                                  isAtBottom && isAtLeft};
+                const std::array<bool, 4> reaches{isAtLeft, isAtRight, isAtBottom && isAtRight, isAtBottom && isAtLeft};
                 for (std::size_t c = 0; c < 4; ++c) {
                     if (reaches[c]) {
                         blur.cornerRadiiPx[c] = std::max(blur.cornerRadiiPx[c], cutRadiiPx[c]);
                     }
+                }
+                if (blur.cornerRadiiPx[0] > 0 || blur.cornerRadiiPx[1] > 0) {
+                    blur.cornerReachPx = reachPx;
                 }
                 rebuiltDraws.push_back(blur);
             }
