@@ -3010,6 +3010,26 @@ RectI Compositor::limitTabContent(ViewId viewId, const RectI& place) const noexc
                                                     : place;
 }
 
+RectI Compositor::takeTabPlace(ViewId viewId, const RectI& place) noexcept
+{
+    if (const ViewHot* const vh = m_views.hot(viewId); vh && vh->tabGroup.isValid() && !place.isEmpty()) {
+        keepTabFrameSize(viewId, tabFrameOf(viewId, place));
+    }
+    return limitTabContent(viewId, place);
+}
+
+RectI Compositor::takeWaitingPlace(ViewId viewId) noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    const LayoutTransactionEntry* const entry = m_layoutTransactions.entryFor(viewId);
+    if (!vh || !entry || !vh->tabGroup.isValid() || entry->placeFrame.isEmpty()) {
+        return waitingPlace(viewId);
+    }
+    // The target has the limits of the client in it, and the frame has not.
+    keepTabFrameSize(viewId, entry->placeFrame);
+    return placeGeometry(viewId, entry->placeFrame);
+}
+
 void Compositor::takeXwaylandTabSize(ViewId viewId, const RectI& size) noexcept
 {
     ViewHot* const vh = m_views.hot(viewId);

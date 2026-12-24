@@ -1917,6 +1917,7 @@ void TestPhase10Xwayland::tabGroupOfRealX11Windows()
     spec.scale = 1.0;
     OutputSpec second = spec;
     second.name = "HEADLESS-2";
+    second.height = 1440;
     second.x = 1280;
     second.hasExplicitPosition = true;
     QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec, second}), "phosphor-p10-tabs"));
@@ -1960,6 +1961,8 @@ void TestPhase10Xwayland::tabGroupOfRealX11Windows()
         if (i == 0) {
             xcb_size_hints_t hints{};
             xcb_icccm_size_hints_set_min_size(&hints, 200, 400);
+            xcb_icccm_size_hints_set_base_size(&hints, 200, 20);
+            xcb_icccm_size_hints_set_resize_inc(&hints, 1, 20);
             xcb_icccm_set_wm_normal_hints(xconn, windows[i], &hints);
         }
         QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, windows[i], 400, 400, 0xFF228844u));
@@ -2024,6 +2027,27 @@ void TestPhase10Xwayland::tabGroupOfRealX11Windows()
     QVERIFY(comp.removeViewFromTabGroup(views[1]));
     QVERIFY(hasHeight(0, 400));
     QVERIFY(hasHeight(1, 400));
+
+    QVERIFY(comp.addViewToTabGroup(comp.createTabGroup(views[0]), views[1]));
+    QVERIFY(hasHeight(1, 365));
+    // The place is higher than the other output, and its size is no step of the client. The place comes back whole.
+    const auto placeGroup = [&](const RectI& frame, OutputId output) {
+        const LayoutTransactionTarget target{.view = views[0],
+                                             .targetGeometry = {frame.x, frame.y + 35, frame.width, frame.height - 35},
+                                             .placeFrame = frame,
+                                             .output = output};
+        return comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0;
+    };
+    QVERIFY(placeGroup(RectI{1400, 100, 400, 1000}, back));
+    QVERIFY(hasHeight(0, 960));
+    QVERIFY(comp.removeOutput(back));
+    QVERIFY(comp.views().hot(views[0])->geometry.height < 720);
+    const OutputId again = comp.addOutput(second);
+    QCOMPARE(comp.views().hot(views[0])->output, again);
+    QVERIFY(hasHeight(0, 960));
+    QCOMPARE(comp.ownFrame(views[0]).height, 1000);
+    QVERIFY(placeGroup(RectI{200, 100, 400, 400}, comp.outputs().ids()[0]));
+    QVERIFY(hasHeight(0, 400));
     for (const xcb_window_t window : windows) {
         xcb_destroy_window(xconn, window);
     }

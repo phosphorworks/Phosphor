@@ -10717,6 +10717,7 @@ private Q_SLOTS:
         QTest::newRow("maximized") << QStringLiteral("maximized") << false;
         QTest::newRow("fullscreen") << QStringLiteral("fullscreen") << false;
         QTest::newRow("maximized, the group ends in the state") << QStringLiteral("maximized") << true;
+        QTest::newRow("fullscreen, the group ends in the state") << QStringLiteral("fullscreen") << true;
     }
     void testX11TabReturnsWithItsMinimum()
     {
@@ -10732,6 +10733,13 @@ private Q_SLOTS:
             return from == QStringLiteral("fullscreen") ? f.comp.setViewFullscreen(f.a, on)
                                                         : f.comp.setViewMaximized(f.a, on);
         };
+        if (endsInState) {
+            // The frame of the group is smaller than the minimum too.
+            const LayoutTransactionTarget small{.view = f.a,
+                                                .targetGeometry = {200, 135, 400, 265},
+                                                .placeFrame = {200, 100, 400, 300}};
+            QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&small, 1)) != 0);
+        }
         QVERIFY(setState(true));
         // The place in the group is smaller than the minimum.
         QVERIFY(f.comp.activateTabInGroup(f.group, f.b));
@@ -10742,6 +10750,112 @@ private Q_SLOTS:
         QVERIFY(setState(false));
         QCOMPARE(f.height(), 400);
         QCOMPARE(f.comp.ownFrame(f.a).height, 400);
+    }
+
+    /// A layout gives a tab a frame that is smaller than its minimum, while the tab is fullscreen or becomes maximized.
+    /// The frame counts after the state, and not the minimum.
+    void testStateKeepsTheFrameOfALayout_data()
+    {
+        QTest::addColumn<bool>("x11");
+        QTest::newRow("a layout for a fullscreen X11 tab") << true;
+        QTest::newRow("a state in an open layout") << false;
+    }
+    void testStateKeepsTheFrameOfALayout()
+    {
+        QFETCH(bool, x11);
+        if (x11) {
+            X11TabFixture f;
+            ViewSizeHints hints;
+            hints.minHeight = 400;
+            QVERIFY(f.open(500, hints));
+            QVERIFY(f.join());
+            QVERIFY(f.comp.setViewFullscreen(f.a, true));
+            const LayoutTransactionTarget small{.view = f.a,
+                                                .targetGeometry = {200, 135, 400, 265},
+                                                .placeFrame = {200, 100, 400, 300}};
+            (void)f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&small, 1));
+            QVERIFY(f.comp.setViewFullscreen(f.a, false));
+            QCOMPARE(f.height(), 400);
+            QCOMPARE(f.comp.ownFrame(f.a).height, 300);
+            QVERIFY(f.comp.activateTabInGroup(f.group, f.b));
+            QCOMPARE(f.comp.views().hot(f.b)->geometry.height, 265);
+            return;
+        }
+        ChipFixture f;
+        QVERIFY(f.openWithMinimum(400));
+        const auto layout = [&f](int height) {
+            const LayoutTransactionTarget target{.view = f.a,
+                                                 .targetGeometry = {200, 135, 400, height - 35},
+                                                 .placeFrame = {200, 100, 400, height}};
+            const bool began = f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0;
+            f.client.pump(f.comp);
+            return began;
+        };
+        QVERIFY(layout(500));
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 465, f.first.lastConfigureSerial));
+        QVERIFY(layout(300));
+        QVERIFY(f.comp.layoutTransactions().entryFor(f.a) != nullptr);
+        QVERIFY(f.comp.setViewMaximized(f.a, true));
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.setViewMaximized(f.a, false));
+        f.client.pump(f.comp);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 400, f.first.lastConfigureSerial));
+        QCOMPARE(f.comp.ownFrame(f.a).height, 300);
+        QCOMPARE(f.endGroup().height, 300);
+    }
+
+    /// The group ends during a move that the user cancels. The window has its place from before the move, also when a
+    /// state begins or ends during the move, or when its client answers late.
+    void testCancelledMoveAfterTheGroupEnds_data()
+    {
+        QTest::addColumn<QString>("during");
+        QTest::newRow("a state begins") << QStringLiteral("begins");
+        QTest::newRow("a state ends, X11") << QStringLiteral("ends");
+        QTest::newRow("the client answers") << QStringLiteral("answers");
+    }
+    void testCancelledMoveAfterTheGroupEnds()
+    {
+        QFETCH(QString, during);
+        if (during == QStringLiteral("ends")) {
+            X11TabFixture f;
+            ViewSizeHints hints;
+            hints.minHeight = 280;
+            QVERIFY(f.open(300, hints));
+            QVERIFY(f.comp.setViewMaximized(f.a, true));
+            QVERIFY(f.join());
+            f.comp.injectPointerMotionAbsolute(1, 300, 200);
+            QVERIFY(f.comp.beginInteractiveMove(f.a));
+            QVERIFY(f.comp.setViewMaximized(f.a, false));
+            QCOMPARE(f.height(), 280);
+            QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+            f.comp.endInteractiveGrab(/*cancelled=*/true);
+            QCOMPARE(f.comp.views().hot(f.a)->geometry, (RectI{200, 100, 400, 300}));
+            return;
+        }
+        const bool answers = during == QStringLiteral("answers");
+        ChipFixture f;
+        if (answers) {
+            QVERIFY(f.open(RectI{200, 100, 400, 300}));
+        } else {
+            QVERIFY(f.openWithMinimum(400));
+        }
+        f.comp.injectPointerMotionAbsolute(1, 300, 200);
+        QVERIFY(f.comp.beginInteractiveMove(f.a));
+        if (answers) {
+            // The client chooses a size between the content and the frame of the group.
+            QVERIFY(f.first.commitSize(f.client, f.comp, 400, 280, f.first.lastConfigureSerial));
+        } else {
+            QVERIFY(f.comp.setViewMaximized(f.a, true));
+            f.client.pump(f.comp);
+        }
+        QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+        f.client.pump(f.comp);
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        if (!answers) {
+            QVERIFY(f.comp.setViewMaximized(f.a, false));
+        }
+        f.client.pump(f.comp);
+        QCOMPARE(f.content(f.a), (RectI{200, 100, 400, 300}));
     }
 
     /// An X11 window with a minimum gets or loses its tab during a grab, and the user cancels. It has its minimum, and
