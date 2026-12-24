@@ -2283,9 +2283,8 @@ void TestPhase10Xwayland::layoutRetargetAndCancelOfSyncWindows()
     QCOMPARE(comp.views().hot(b.view)->geometry, (RectI{400, 0, 420, 310}));
     QVERIFY(!comp.views().hot(b.view)->croppedLateClient);
 
-    // A layout that leaves A out cancels the layout that A has not acked. A keeps no pending
-    // target, the late ack of the old request completes nothing, and A's own geometry counts
-    // again.
+    // A layout that leaves A out ends the layout that A has not acked. A takes its target at once,
+    // and the late ack of the old request completes nothing.
     // A layout that A is part of again cancels its first layout without a configure at A's
     // geometry: the new target is A's next size.
     a.request.reset();
@@ -2313,17 +2312,16 @@ void TestPhase10Xwayland::layoutRetargetAndCancelOfSyncWindows()
         3000));
     QCOMPARE(std::count(configuresOfA.cbegin(), configuresOfA.cend(), RectI{0, 0, 420, 310}), std::ptrdiff_t{0});
 
-    // A new target for A crops it. When a layout without A cancels this one, the content of A
-    // fits A's geometry, so the crop ends with the cancel.
+    // A new target for A crops it. When a layout without A replaces this one, A takes its target
+    // now, and the crop lasts until the client draws that size.
     QVERIFY(comp.layoutTransactions().retarget(comp, a.view, RectI{10, 20, 360, 260}, comp.currentMonotonicNs()));
     QVERIFY(comp.views().hot(a.view)->croppedLateClient);
     const LayoutTransactionTarget onlyB{b.view, RectI{400, 0, 380, 280}, false};
     QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&onlyB, 1), timeoutNs) != 0);
     QVERIFY(entryOf(a.view) == nullptr);
     QCOMPARE(comp.views().hot(a.view)->pendingGeometry, comp.views().hot(a.view)->geometry);
-    QVERIFY(!comp.views().hot(a.view)->croppedLateClient);
-    // The X window already took the cancelled target, and the window manager ignored that report
-    // while it waited for the ack. The cancel sends the view's geometry again, so both agree.
+    QVERIFY(comp.views().hot(a.view)->croppedLateClient);
+    // The X window took that target already, so both agree.
     const auto xGeometryOf = [&](xcb_window_t win) {
         const xcb_get_geometry_cookie_t gc = xcb_get_geometry(xconn, win);
         xcb_get_geometry_reply_t* const reply =
@@ -2341,9 +2339,17 @@ void TestPhase10Xwayland::layoutRetargetAndCancelOfSyncWindows()
             return xGeometryOf(a.win) == comp.views().hot(a.view)->geometry;
         },
         2000));
-    QCOMPARE(xGeometryOf(a.win), (RectI{0, 0, 420, 310}));
-    QCOMPARE(comp.views().hot(a.view)->geometry, (RectI{0, 0, 420, 310}));
-    ack(a, 340, 250);
+    QCOMPARE(xGeometryOf(a.win), (RectI{10, 20, 360, 260}));
+    QCOMPARE(comp.views().hot(a.view)->geometry, (RectI{10, 20, 360, 260}));
+    ack(a, 360, 260);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            comp.tickFrame(frameMs += 16);
+            return !comp.views().hot(a.view)->croppedLateClient;
+        },
+        3000));
+    QCOMPARE(comp.views().hot(a.view)->geometry, (RectI{10, 20, 360, 260}));
     QVERIFY(pumpUntil(
         comp, nullptr,
         [&]() {
@@ -2392,8 +2398,8 @@ void TestPhase10Xwayland::layoutRetargetAndCancelOfSyncWindows()
         3000));
     QCOMPARE(comp.layoutTransactions().timedOutCount(), std::uint64_t{0});
 
-    // A cancel releases B's held commit before the queue draws it. The crop holds while that
-    // commit is larger than B.
+    // The cancel of a step of a resize releases B's held commit before the queue draws it. The crop
+    // holds while that commit is larger than B.
     const RectI geomA = comp.views().hot(a.view)->geometry;
     const RectI geomB = comp.views().hot(b.view)->geometry;
     // B commits now, so Xwayland waits for the next frame callback. The X resize and B's drawing
@@ -2410,8 +2416,8 @@ void TestPhase10Xwayland::layoutRetargetAndCancelOfSyncWindows()
     a.request.reset();
     b.request.reset();
     const LayoutTransactionTarget both[2] = {
-        {a.view, RectI{geomA.x, geomA.y, geomA.width + 10, geomA.height + 10}, false},
-        {b.view, RectI{geomB.x, geomB.y, 450, 330}, false}};
+        {a.view, RectI{geomA.x, geomA.y, geomA.width + 10, geomA.height + 10}, true},
+        {b.view, RectI{geomB.x, geomB.y, 450, 330}, true}};
     QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(both, 2), timeoutNs) != 0);
     QVERIFY(pumpUntil(
         comp, nullptr,
@@ -2431,7 +2437,7 @@ void TestPhase10Xwayland::layoutRetargetAndCancelOfSyncWindows()
         3000));
     QCOMPARE(comp.surfaces().hot(surfaceB)->committed.surfaceWidth, geomB.width);
     a.request.reset();
-    const LayoutTransactionTarget aAgain{a.view, RectI{geomA.x, geomA.y, geomA.width + 20, geomA.height + 20}, false};
+    const LayoutTransactionTarget aAgain{a.view, RectI{geomA.x, geomA.y, geomA.width + 20, geomA.height + 20}, true};
     QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&aAgain, 1), timeoutNs) != 0);
     QVERIFY(pumpUntil(
         comp, nullptr,
@@ -2445,8 +2451,8 @@ void TestPhase10Xwayland::layoutRetargetAndCancelOfSyncWindows()
     QVERIFY(comp.views().hot(b.view)->croppedLateClient);
     QCOMPARE(comp.views().hot(b.view)->geometry, geomB);
 
-    // A target that beginTransaction() skips sends its view nothing, so the cancel gives that
-    // view its geometry again.
+    // A target that beginTransaction() skips sends its view nothing, so the cancel of the resize
+    // step gives that view its geometry again.
     QVERIFY(pumpUntil(
         comp, nullptr,
         [&]() {
@@ -2627,10 +2633,10 @@ void TestPhase10Xwayland::layoutRetargetAndCancelOfSyncWindows()
     QCOMPARE(comp.scene().hot(clipNode)->localGeometry.height, shrunkB.height);
 
     // The last target of a view counts, as in beginTransaction(). An empty last target sends the
-    // view nothing, so the cancel gives it its geometry again.
+    // view nothing, so the cancel of the resize step gives it its geometry again.
     b.request.reset();
     const LayoutTransactionTarget growB{b.view, RectI{shrunkB.x, shrunkB.y, shrunkB.width + 20, shrunkB.height + 20},
-                                        false};
+                                        true};
     QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&growB, 1), timeoutNs) != 0);
     QVERIFY(pumpUntil(
         comp, nullptr,

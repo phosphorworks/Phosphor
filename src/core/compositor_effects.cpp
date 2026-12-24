@@ -2676,7 +2676,7 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
         // The next lines fit the tab to a frame with this border.
         vh->hasZoneFrame = inZone && isFirst;
     }
-    if (shownBefore != viewId && vh->mapped) {
+    if (shownBefore != viewId) {
         // The tab did not move with its group while it was hidden, so it takes the place of now.
         RectI frame = groupFrame;
         if (frame.isEmpty()) {
@@ -2687,7 +2687,16 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
                 ? rectOnOutput(ownFrames.place, from, *to)
                 : ownFrames.place;
         }
-        placeShownTab(viewId, placeGeometry(viewId, frame), placeOutput, placeWorkspace, /*skipAnimation=*/true);
+        if (vh->mapped) {
+            placeShownTab(viewId, placeGeometry(viewId, frame), placeOutput, placeWorkspace, /*skipAnimation=*/true);
+        } else if (m_outputs.alive(placeOutput)) {
+            // The tab closes where its group is, so it opens there again.
+            (void)moveStateToOutput(viewId, vh->output, placeOutput);
+            vh->output = placeOutput;
+            if (m_workspaces.alive(placeWorkspace) && !vh->hasPinnedWorkspaces) {
+                vh->workspace = placeWorkspace;
+            }
+        }
         fitTabToFrame(viewId, TabFrames{frame, ownFrames.waitingArea});
     } else {
         fitTabToFrame(viewId, ownFrames);

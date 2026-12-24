@@ -10222,6 +10222,15 @@ void Compositor::keepFullscreenOutput(ViewId viewId)
     vh->fullscreenHomeOutput = {};
 }
 
+bool Compositor::setGeometryOnNewOutput(ViewId viewId, const RectI& geometry)
+{
+    if (!m_layoutTransactions.entryFor(viewId)) {
+        return setViewGeometry(viewId, geometry, /*interactive=*/false);
+    }
+    // The layout is one of the output that the view leaves. It would take the view back when it completes.
+    return releaseViewFromLayoutTransaction(viewId, geometry);
+}
+
 void Compositor::relocateViewGeometryToOutput(ViewId viewId, OutputId targetOutput)
 {
     ViewHot* const vh = m_views.hot(viewId);
@@ -10239,10 +10248,10 @@ void Compositor::relocateViewGeometryToOutput(ViewId viewId, OutputId targetOutp
         const RectI nextGeom = stateGeom.isEmpty() ? rectOnOutput(vh->geometry, srcOh, *dstOh) : stateGeom;
         if (clientChooses) {
             fitAtMapOnChosenOutput(*vh);
-        } else if (vh->geometry != nextGeom) {
+        } else if (vh->geometry != nextGeom || m_layoutTransactions.entryFor(viewId)) {
             const bool prevSuppress = m_suppressWorkspaceReconcile;
             m_suppressWorkspaceReconcile = true;
-            (void)setViewGeometry(viewId, nextGeom, /*interactive=*/false);
+            (void)setGeometryOnNewOutput(viewId, nextGeom);
             m_suppressWorkspaceReconcile = prevSuppress;
             if (ViewHot* const refreshed = m_views.hot(viewId)) {
                 refreshed->output = targetOutput;
@@ -12748,6 +12757,10 @@ bool Compositor::setViewFloating(ViewId viewId, bool floating)
         if (!mvh) {
             continue;
         }
+        if (floating && hasTiledPlace(member)) {
+            // The content of the tile stays, with the border of a free window. A zone keeps its outer frame.
+            mvh->hasZoneFrame = false;
+        }
         mvh->floating = floating;
         if (XdgToplevelHot* const tl = mvh->toplevel.isValid() ? m_xdgToplevels.hot(mvh->toplevel) : nullptr) {
             tl->autoFloatedByDialog = false;
@@ -13858,7 +13871,7 @@ bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
     if (clientChooses) {
         fitAtMapOnChosenOutput(*vh);
     }
-    const bool ok = clientChooses || setViewGeometry(viewId, target, /*interactive=*/false);
+    const bool ok = clientChooses || setGeometryOnNewOutput(viewId, target);
     if (ok && prevOutput != outputId) {
         syncViewVisibility(viewId);
         if (const ViewHot* const curVh = m_views.hot(viewId); curVh && curVh->output == outputId) {
@@ -14181,13 +14194,14 @@ bool Compositor::setViewServerDecorations(ViewId viewId, bool enabled)
 
 bool Compositor::isViewTiled(ViewId viewId) const noexcept
 {
-    return !isViewMaximized(viewId) && !isViewFullscreen(viewId) && hasTileFrame(viewId);
+    return !isViewMaximized(viewId) && !isViewFullscreen(viewId) && (hasTileFrame(viewId) || hasTiledPlace(viewId));
 }
 
 bool Compositor::hasTileFrame(ViewId viewId) const noexcept
 {
     const ViewHot* const vh = m_views.hot(viewId);
-    return vh && (vh->hasZoneFrame || hasTiledPlace(viewId));
+    // Placement tells when the content fits the border of a tile. Its answer about the place can change before that.
+    return vh && (vh->hasZoneFrame || (!m_placementObserver.isViewManagedByPlacement && hasTiledPlace(viewId)));
 }
 
 bool Compositor::hasTiledPlace(ViewId viewId) const noexcept
