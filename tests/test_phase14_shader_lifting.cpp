@@ -1304,6 +1304,25 @@ void TestPhase14ShaderLifting::borderHasTheSizeOfARule()
 
 void TestPhase14ShaderLifting::sizeOfARuleKeepsThePlaceOfTheBorder()
 {
+    // A rule that only shows the border does not move one that the style has.
+    DecorationStyle uneven;
+    uneven.borderWidth = 2;
+    uneven.inactiveBorderWidth = 8;
+    const WindowBorderRule shown{.shown = true};
+    for (const bool active : {false, true}) {
+        const WindowBorder with = uneven.resolvedBorder(shown, false, active, false);
+        const WindowBorder without = uneven.resolvedBorder({}, false, active, false);
+        QCOMPARE(with.width, without.width);
+        QCOMPARE(with.outside, without.outside);
+        QVERIFY(with.frameRadii == without.frameRadii);
+    }
+    // Without a border in the style, there is no place outside, and the new one covers the edge of the window.
+    uneven.borderWidth = 0;
+    uneven.inactiveBorderWidth = 0;
+    const WindowBorder added = uneven.resolvedBorder(shown, false, true, false);
+    QCOMPARE(added.width, 1);
+    QCOMPARE(added.outside, 0);
+
     using Radii = std::array<std::uint16_t, 4>;
     DecorationStyle style;
     // Without a rule, the border is the one of the style in each state.
@@ -1491,7 +1510,7 @@ void TestPhase14ShaderLifting::ruleKeepsTheDecorationOfTheStyle()
     if (showsTint) {
         rule.opacityTintVisible = true;
         rule.tintColor = QStringLiteral("#ff0000ff");
-        rule.tintStrength = 1.0;
+        rule.tintStrength = 0.5;
     }
     if (ruleWidth >= 0) {
         rule.borderWidth = ruleWidth;
@@ -1532,7 +1551,12 @@ void TestPhase14ShaderLifting::ruleKeepsTheDecorationOfTheStyle()
     }
     const QColor window = with.pixelColor(310, 230);
     if (showsTint) {
-        QVERIFY2(window.blue() > 200 && window.red() < 60, qPrintable(window.name()));
+        QVERIFY2(isNear(window, QColor(100, 20, 228)), qPrintable(window.name()));
+        // The tint lies over the border too.
+        const QPoint band(ruleWidth > 0 ? 204 : 198, 230);
+        if (styleWidth > 0) {
+            QVERIFY2(isNear(with.pixelColor(band), QColor(0, 128, 128)), qPrintable(with.pixelColor(band).name()));
+        }
     } else {
         QVERIFY2(isNear(window, QColor(200, 40, 200)), qPrintable(window.name()));
     }
@@ -1584,22 +1608,60 @@ void TestPhase14ShaderLifting::blurStaysBelowAWideBorder()
     scene.setBlurParams(blur, params);
     scene.placeBefore(blur, rig.comp.surfaces().hot(vh->surface)->containerNode);
 
+    // A sharp edge behind the window. The left side is black.
+    const NodeId white = scene.createNode(NodeKind::Rect, rig.comp.layerRoot(0), "white");
+    scene.setGeometry(white, RectI{310, 0, 330, 480});
+    scene.setColor(white, {1.0f, 1.0f, 1.0f, 1.0f});
+    scene.setOpaque(white, true);
+
+    SurfaceDecorationController::ViewRuleOverrides wide;
+    wide.borderWidth = 10;
+    wide.borderColorActive = QStringLiteral("#80ff0000");
+    // The compositor does not decorate this window, so the tint is alone in the chain.
+    SurfaceDecorationController::ViewRuleOverrides tint;
+    tint.opacityTintVisible = true;
+    tint.tintColor = QStringLiteral("#ff402040");
+    tint.tintStrength = 0.01;
+    struct Case
+    {
+        const SurfaceDecorationController::ViewRuleOverrides* rule;
+        bool decorated;
+        ShaderLiftTier tier;
+    };
+    const std::array<Case, 3> cases{{
+        {nullptr, true, ShaderLiftTier::MainPass},
+        {&wide, true, ShaderLiftTier::OffscreenChain},
+        {&tint, false, ShaderLiftTier::OffscreenChain},
+    }};
     std::uint32_t timeMs = 0;
-    for (const int width : {-1, 10}) {
-        if (width > 0) {
-            SurfaceDecorationController::ViewRuleOverrides rule;
-            rule.borderWidth = width;
-            rule.borderColorActive = QStringLiteral("#80ff0000");
-            rig.surfaceCtrl.setViewRuleOverrides(vid, rule);
+    for (const Case& now : cases) {
+        rig.comp.setViewServerDecorations(vid, now.decorated);
+        rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 140});
+        if (now.rule) {
+            rig.surfaceCtrl.setViewRuleOverrides(vid, *now.rule);
         }
-        // The later frames read the composite of an earlier one.
+        const std::uint64_t hits = rig.surfaceCtrl.staticCompositeCacheHits();
         for (int frame = 0; frame < 4; ++frame) {
             timeMs += 16;
             const std::uint64_t blurs = rig.renderer.stats().liveBlurDraws;
             QCOMPARE(rig.renderer.renderFrame(rig.comp, timeMs, /*forceRenderAll=*/true), std::uint32_t{1});
-            QCOMPARE(rig.surfaceCtrl.lastLiftTierForView(vid),
-                     width > 0 ? ShaderLiftTier::OffscreenChain : ShaderLiftTier::MainPass);
+            QCOMPARE(rig.surfaceCtrl.lastLiftTierForView(vid), now.tier);
             QVERIFY(rig.renderer.stats().liveBlurDraws > blurs);
+            QImage img;
+            QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, img));
+            // The blur brings light to the black side, and the window (64, 32, 64) lies over it.
+            const QColor content = img.pixelColor(306, 230);
+            QVERIFY2(content.green() > 45 && content.green() < 150, qPrintable(content.name()));
+            QVERIFY2(std::abs(content.red() - content.green() - 32) <= 4, qPrintable(content.name()));
+            if (now.rule == &wide) {
+                const QColor band = img.pixelColor(306, 295);
+                QVERIFY2(band.green() > 12 && band.green() < 120, qPrintable(band.name()));
+                QVERIFY2(std::abs(band.red() - band.green() - 128) <= 4, qPrintable(band.name()));
+            }
+        }
+        if (now.tier == ShaderLiftTier::OffscreenChain) {
+            // The blur is there also when the frame takes the composite of an earlier one.
+            QVERIFY(rig.surfaceCtrl.staticCompositeCacheHits() > hits);
         }
     }
     QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});

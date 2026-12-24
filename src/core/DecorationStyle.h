@@ -607,6 +607,22 @@ struct WindowBorder
             radii[1] > titleBarHeight ? radii[1] : std::uint16_t{0}, radii[2], radii[3]};
 }
 
+/// The corners of a @p region of a content box with the size @p width x @p height and the corners @p radii. Only an
+/// edge on the edge of the box gives round corners. The top edge is not here, see the reach of Scene::setCornerRadii().
+[[nodiscard]] constexpr std::array<std::uint16_t, 4> regionCornerRadii(std::array<std::uint16_t, 4> radii,
+                                                                       const RectI& region, std::int32_t width,
+                                                                       std::int32_t height) noexcept
+{
+    const bool isAtLeft = region.x <= 0;
+    const bool isAtRight = region.right64() >= width;
+    const bool isAtBottom = region.bottom64() >= height;
+    radii[0] = isAtLeft ? radii[0] : std::uint16_t{0};
+    radii[1] = isAtRight ? radii[1] : std::uint16_t{0};
+    radii[2] = isAtRight && isAtBottom ? radii[2] : std::uint16_t{0};
+    radii[3] = isAtLeft && isAtBottom ? radii[3] : std::uint16_t{0};
+    return radii;
+}
+
 /// @p top over @p bottom, as straight RGBA.
 [[nodiscard]] constexpr std::array<float, 4> colorOver(const std::array<float, 4>& top,
                                                        const std::array<float, 4>& bottom) noexcept
@@ -799,7 +815,8 @@ struct DecorationStyle
     {
         WindowBorder border;
         border.width = std::clamp<std::int32_t>(resolvedBorderWidth(tiled, active, maximized, urgent), 0, 20);
-        if (rule.shown && border.width == 0 && !maximized) {
+        const bool isNew = rule.shown && border.width == 0 && !maximized;
+        if (isNew) {
             border.width = tiled ? kDefaultTiledBorderWidth : kDefaultFloatingBorderWidth;
         }
         border.outside = border.width;
@@ -808,7 +825,7 @@ struct DecorationStyle
         if (maximized) {
             return border;
         }
-        if (rule.width >= 0 || rule.shown) {
+        if (rule.width >= 0 || isNew) {
             const std::int32_t room = std::clamp<std::int32_t>(resolvedBorderWidth(tiled, true, maximized), 0, 20);
             if (rule.width >= 0) {
                 border.width = std::clamp<std::int32_t>(rule.width, 0, 20);
@@ -820,7 +837,7 @@ struct DecorationStyle
             border.radii.fill(static_cast<std::uint16_t>(std::clamp<std::int32_t>(rule.radius, 0, 64 - border.width)));
             border.frameRadii = border.radii;
         }
-        if (rule.width >= 0 || rule.shown) {
+        if (rule.width >= 0 || isNew) {
             for (std::uint16_t& radius : border.frameRadii) {
                 if (radius > 0) {
                     radius = static_cast<std::uint16_t>(radius + border.width - border.outside);

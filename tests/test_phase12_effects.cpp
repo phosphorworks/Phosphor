@@ -1765,7 +1765,7 @@ void Phase12EffectsTest::extBackgroundEffectProtocolAndXrgbBlur()
     QVERIFY2(blurredLeft.red() > 10,
              qPrintable(QStringLiteral("Expected XRGB8888 blur bleed across x=128, got r=%1").arg(blurredLeft.red())));
 
-    // A region that starts below the top of the content has the corners of the whole frame, title bar included.
+    // A region that starts below the top of the content takes the top corners of the whole frame.
     DecorationStyle style = comp.decorationStyle();
     style.enabled = true;
     style.titleBarHeight = 32;
@@ -1787,6 +1787,25 @@ void Phase12EffectsTest::extBackgroundEffectProtocolAndXrgbBlur()
         QCOMPARE(blurNodeHot->localGeometry.y, 40);
         QCOMPARE(comp.scene().hot(sh->contentNode)->cornerReach, -32);
         QCOMPARE(blurNodeHot->cornerReach, -72);
+    }
+    // Only an edge on the edge of the content gives round corners.
+    using Radii = std::array<std::uint16_t, 4>;
+    const std::array<std::pair<RectI, Radii>, 3> regions{{
+        {RectI{0, 40, 80, 80}, Radii{0, 0, 20, 20}},
+        {RectI{0, 0, 40, 120}, Radii{0, 0, 0, 20}},
+        {RectI{0, 0, 80, 40}, Radii{0, 0, 0, 0}},
+    }};
+    for (const auto& [rect, radii] : regions) {
+        wl_region* region = wl_compositor_create_region(client.compositor);
+        wl_region_add(region, rect.x, rect.y, rect.width, rect.height);
+        ext_background_effect_surface_v1_set_blur_region(bgSurf, region);
+        wl_region_destroy(region);
+        wl_surface_commit(win.surface);
+        pumpWayland(client.display, comp, 6);
+        blurNodeHot = comp.scene().hot(vh->blurNode);
+        QVERIFY(blurNodeHot);
+        QVERIFY(blurNodeHot->localGeometry == rect);
+        QVERIFY(blurNodeHot->cornerRadii == radii);
     }
     comp.setViewServerDecorations(vid, false);
 
