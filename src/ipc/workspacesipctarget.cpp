@@ -445,6 +445,11 @@ bool WorkspacesIpcTarget::setWindowSticky(const QString& windowId, bool sticky)
     return m_compositor->setViewSticky(vid, sticky);
 }
 
+static QString layoutModeNotSaved()
+{
+    return QStringLiteral("The placement engine cannot save the layout mode. See its rules.json.");
+}
+
 bool WorkspacesIpcTarget::setLayoutMode(const QString& workspace, const QString& mode, const QString& scriptId)
 {
     if (!m_compositor) {
@@ -464,15 +469,12 @@ bool WorkspacesIpcTarget::setLayoutMode(const QString& workspace, const QString&
         return false;
     }
     const QByteArray scriptUtf8 = scriptId.toUtf8();
+    bool refused = false;
     if (!m_compositor->setWorkspaceLayoutMode(
-            wid, parsed, std::string_view(scriptUtf8.constData(), static_cast<std::size_t>(scriptUtf8.size())))) {
-        sendErrorReply(QStringLiteral("Invalid layout script identifier: %1").arg(scriptId));
-        return false;
-    }
-    // The workspace can have this mode already from a try that the engine did not save.
-    if (m_placement && !m_placement->isWorkspaceLayoutModeSaved(wid)
-        && !m_placement->chooseWorkspaceLayoutMode(wid, parsed)) {
-        sendErrorReply(QStringLiteral("The placement engine cannot save the layout mode. See its rules.json."));
+            wid, parsed, std::string_view(scriptUtf8.constData(), static_cast<std::size_t>(scriptUtf8.size())),
+            /*chosen=*/true, &refused)) {
+        sendErrorReply(refused ? layoutModeNotSaved()
+                               : QStringLiteral("Invalid layout script identifier: %1").arg(scriptId));
         return false;
     }
     return true;
@@ -511,7 +513,11 @@ bool WorkspacesIpcTarget::cycleLayoutMode(const QString& workspace)
         sendErrorReply(QStringLiteral("Unknown workspace: %1").arg(workspace));
         return false;
     }
-    return m_compositor->cycleWorkspaceLayoutMode(wid);
+    if (!m_compositor->cycleWorkspaceLayoutMode(wid)) {
+        sendErrorReply(layoutModeNotSaved());
+        return false;
+    }
+    return true;
 }
 
 QVariantMap WorkspacesIpcTarget::listTags(const QString& output)

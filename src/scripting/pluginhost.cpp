@@ -1554,10 +1554,13 @@ bool PluginHost::executeSingleAction(const std::shared_ptr<LoadedPlugin>& plugin
             return false;
         }
         const QByteArray scriptUtf8 = scriptId.toUtf8();
+        bool refused = false;
         if (!m_compositor->setWorkspaceLayoutMode(
-                ws, parsed, std::string_view(scriptUtf8.constData(), static_cast<std::size_t>(scriptUtf8.size())))) {
+                ws, parsed, std::string_view(scriptUtf8.constData(), static_cast<std::size_t>(scriptUtf8.size())),
+                /*chosen=*/true, &refused)) {
             if (rejectReason) {
-                *rejectReason = QStringLiteral("Invalid layout scriptId: %1").arg(scriptId);
+                *rejectReason = refused ? QStringLiteral("The placement engine cannot save the layout mode")
+                                        : QStringLiteral("Invalid layout scriptId: %1").arg(scriptId);
             }
             return false;
         }

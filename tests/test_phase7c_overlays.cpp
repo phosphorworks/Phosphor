@@ -2162,6 +2162,10 @@ private Q_SLOTS:
         const QString entry = controller.screenIdForOutput(output) + QStringLiteral("/1");
         const QString connector = QStringLiteral("HEADLESS-1/1");
         settings->setDisabledDesktops(Mode::Autotile, {entry, connector});
+        frames(2);
+        // The engine snaps where the settings turn off only the tiling.
+        QCOMPARE(model->mode(), QStringLiteral("snapping"));
+        settings->setDisabledDesktops(Mode::Snapping, {entry, connector});
         QVERIFY(comp.addOutput(OutputSpec{.name = "HEADLESS-2", .width = 640, .height = 480, .x = 4000}).isValid());
         frames(2);
         QVERIFY(settings->disabledDesktops(Mode::Autotile).contains(entry));
@@ -2174,6 +2178,7 @@ private Q_SLOTS:
         frames(2);
         QVERIFY(!settings->disabledDesktops(Mode::Autotile).contains(entry));
         QVERIFY(!settings->disabledDesktops(Mode::Autotile).contains(connector));
+        QVERIFY(!settings->disabledDesktops(Mode::Snapping).contains(entry));
         QCOMPARE(model->mode(), QStringLiteral("tiling"));
 
         // An action has no target on an output with no window.

@@ -259,6 +259,8 @@ public:
     [[nodiscard]] WorkspaceLayoutMode runningLayoutMode(WorkspaceId workspace, OutputId output) const;
     /// The mode that places the windows of @p workspace on the screen or the part of a screen @p screenId.
     [[nodiscard]] WorkspaceLayoutMode runningLayoutMode(WorkspaceId workspace, const QString& screenId) const;
+    /// The mode that the touchpad gestures act on, for the workspace that @p screenId shows.
+    [[nodiscard]] PhosphorEngine::TouchpadGestures::PlacementMode placementModeForScreen(const QString& screenId) const;
     /// Return true when @p id, or the first tab of its group, has a zone and snapping runs there. The engine keeps the
     /// zone of a window that floats and while snapping is off, but then the zone does not place the window.
     [[nodiscard]] bool isPlacedByZone(ViewId id) const;
@@ -268,10 +270,8 @@ public:
     /// "snapping", "tiling" and "scrolling" for each engine that the settings turn on, then "off".
     [[nodiscard]] QStringList availableLayoutModes() const;
     /// Gives @p workspace the mode that the user picks, also when it has that mode and the settings turned it off.
-    /// False when the engine cannot save it, and then the placement of the workspace stays as it was.
+    /// False when the engine cannot save it, and then the workspace keeps its old mode.
     bool chooseWorkspaceLayoutMode(WorkspaceId workspace, WorkspaceLayoutMode mode);
-    /// False after the engine refused to save the last mode of @p workspace, for example with a broken rules file.
-    [[nodiscard]] bool isWorkspaceLayoutModeSaved(WorkspaceId workspace) const;
     /// The id that the engine has for the screen of @p id.
     [[nodiscard]] QString screenIdForOutput(OutputId id) const;
     /// Runs one action of the overview on the workspace that @p output shows: "snap-all", "retile", "promote",
@@ -405,8 +405,9 @@ private:
     static void cbWorkspacesUpdated(void* userData);
     static void cbWindowSwitchChanged(void* userData);
     static bool cbWorkspaceHasSettings(void* userData, WorkspaceId id);
-    static void cbWorkspaceLayoutModeChanged(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
+    static bool cbWorkspaceLayoutModeChanged(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
                                              std::string_view scriptId, bool chosen);
+    static bool cbIsWorkspaceLayoutModeSaved(void* userData, WorkspaceId workspace);
     static void cbTabGroupsChanged(void* userData);
     static void cbPortalsChanged(void* userData);
     static void cbScratchpadsChanged(void* userData);
@@ -463,16 +464,22 @@ private:
     void dispatchInteractiveResizeFrames(const QVector<PhosphorEngine::WindowFrameProposal>& frames);
     void handleWorkspaceChanged(WorkspaceId activeWorkspace);
     void handleWorkspacesUpdated();
-    void handleWorkspaceLayoutModeChanged(WorkspaceId workspace, bool chosen);
+    bool handleWorkspaceLayoutModeChanged(WorkspaceId workspace, bool chosen);
     /// Tells the engine which workspace each output shows.
     void reportScreenDesktops();
     void handleTabGroupsChanged();
     void handlePortalsChanged();
     void handleScratchpadsChanged();
-    /// False when the engine cannot save one of its lists. That list stays as it was.
-    [[nodiscard]] bool setWorkspacePlacementDisabled(const QStringList& screenIds, int desktop, bool disabled);
+    /// Put the windows of a workspace out of view back into their zones. The engine lays out only the workspace that a
+    /// screen shows, and no switch of the workspace does it later.
+    void layOutHiddenZones(WorkspaceId workspace, const QStringList& screenIds, int desktop);
+    /// False when the engine cannot save one of its lists. That list and the ones after it stay as they were.
+    /// @p isPartial is true then when a list before it was saved.
+    [[nodiscard]] bool setWorkspacePlacementDisabled(const QStringList& screenIds, int desktop, bool disabled,
+                                                     bool* isPartial = nullptr);
     /// @p chosen is true when the user picks the mode, and then the placement of the workspace is on again.
-    void applyWorkspaceLayoutMode(WorkspaceId workspace, bool chosen = false);
+    /// False when the engine cannot save a mode that the user picked.
+    bool applyWorkspaceLayoutMode(WorkspaceId workspace, bool chosen = false);
     bool handlePointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers);
     bool handlePointerSwipeUpdate(std::uint32_t timeMs, double dx, double dy);
     bool handlePointerSwipeEnd(std::uint32_t timeMs, bool cancelled);
@@ -535,7 +542,6 @@ private:
     /// Gives the window the frame of its tile or its zone before it takes @p nextFrame.
     void takeFrameOfPlace(ViewId id, const RectI& nextFrame);
     [[nodiscard]] bool scrollAxisVerticalForScreen(const QString& screenId) const;
-    [[nodiscard]] PhosphorEngine::TouchpadGestures::PlacementMode placementModeForScreen(const QString& screenId) const;
     struct GestureTarget
     {
         OutputId output;
@@ -598,7 +604,8 @@ private:
     std::unique_ptr<SwitcherView> m_switcherView;
     /// Workspaces whose placement this controller turned off (WorkspaceLayoutMode::Off).
     std::unordered_set<std::uint64_t> m_offWorkspaces;
-    std::unordered_set<std::uint64_t> m_unsavedModeWorkspaces; ///< See isWorkspaceLayoutModeSaved()
+    /// Workspaces whose mode the engine did not save, or not completely. Only a saved choice of the user ends the mark.
+    std::unordered_set<std::uint64_t> m_unsavedModeWorkspaces;
     PhosphorAnimation::QtQuickClockManager m_clockManager;
     /// The engine keeps a pointer to it, so it lives longer.
     std::unique_ptr<ShellCheatsheet> m_shellCheatsheet;

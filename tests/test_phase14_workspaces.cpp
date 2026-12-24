@@ -1604,6 +1604,7 @@ void TestPhase14Workspaces::mixedPerWorkspaceLayoutModesAndBinds()
         ++t->count;
         t->mode = mode;
         t->script = std::string(script);
+        return true;
     };
     comp.setPlacementObserver(obs);
     const auto clearObsGuard = qScopeGuard([&]() {

@@ -11767,8 +11767,11 @@ bool isValidLayoutScriptId(std::string_view scriptId) noexcept
 }
 
 bool Compositor::setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode, std::string_view scriptId,
-                                        bool chosen)
+                                        bool chosen, bool* refused)
 {
+    if (refused) {
+        *refused = false;
+    }
     WorkspaceHot* const wh = m_workspaces.hot(id);
     WorkspaceCold* const wc = m_workspaces.cold(id);
     if (!wh || !wc) {
@@ -11790,11 +11793,13 @@ bool Compositor::setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode
         }
         cleanedScript.assign(scriptId.data(), scriptId.size());
     }
-    if (wh->layoutMode == mode && wc->layoutScriptId == cleanedScript) {
+    const bool isSaved = !chosen || !m_placementObserver.isWorkspaceLayoutModeSaved
+        || m_placementObserver.isWorkspaceLayoutModeSaved(m_placementObserver.userData, id);
+    if (isSaved && wh->layoutMode == mode && wc->layoutScriptId == cleanedScript) {
         return true;
     }
-    wh->layoutMode = mode;
-    wc->layoutScriptId = std::move(cleanedScript);
+    const WorkspaceLayoutMode oldMode = std::exchange(wh->layoutMode, mode);
+    const std::string oldScript = std::exchange(wc->layoutScriptId, std::move(cleanedScript));
     std::vector<ViewId> workspaceViews;
     for (const ViewId vid : m_views.ids()) {
         ViewHot* const vh = m_views.hot(vid);
@@ -11810,9 +11815,26 @@ bool Compositor::setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode
             syncViewDecorations(vid);
         }
     }
-    if (m_placementObserver.onWorkspaceLayoutModeChanged) {
-        m_placementObserver.onWorkspaceLayoutModeChanged(m_placementObserver.userData, id, wh->layoutMode,
-                                                         wc->layoutScriptId, chosen);
+    const bool taken = !m_placementObserver.onWorkspaceLayoutModeChanged
+        || m_placementObserver.onWorkspaceLayoutModeChanged(m_placementObserver.userData, id, wh->layoutMode,
+                                                            wc->layoutScriptId, chosen);
+    if (!taken) {
+        // Placement can have changed the row of the workspaces, so look the workspace up again.
+        if (WorkspaceHot* const hot = m_workspaces.hot(id)) {
+            hot->layoutMode = oldMode;
+        }
+        if (WorkspaceCold* const cold = m_workspaces.cold(id)) {
+            cold->layoutScriptId = oldScript;
+        }
+        for (const ViewId vid : workspaceViews) {
+            if (ViewHot* const vh = m_views.hot(vid); vh && vh->serverDecorations) {
+                ++vh->titlebarCacheRevision;
+                syncViewDecorations(vid);
+            }
+        }
+    }
+    if (refused) {
+        *refused = !taken;
     }
     for (const ViewId vid : workspaceViews) {
         releaseTiledStates(vid);
@@ -11821,7 +11843,7 @@ bool Compositor::setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode
     if (m_placementObserver.onWorkspacesUpdated) {
         m_placementObserver.onWorkspacesUpdated(m_placementObserver.userData);
     }
-    return true;
+    return taken;
 }
 
 WorkspaceLayoutMode Compositor::workspaceLayoutMode(WorkspaceId id) const noexcept

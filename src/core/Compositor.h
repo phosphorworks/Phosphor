@@ -949,8 +949,11 @@ struct PlacementObserver
     /// Whether the user has placement settings for the place of @p id in the row. An empty workspace with such
     /// settings stays while another one follows it, because its removal would delete them.
     bool (*workspaceHasSettings)(void* userData, WorkspaceId id) = nullptr;
-    void (*onWorkspaceLayoutModeChanged)(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
+    /// False when placement cannot save a mode that the user chose. The workspace then keeps its old mode.
+    bool (*onWorkspaceLayoutModeChanged)(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
                                          std::string_view scriptId, bool chosen) = nullptr;
+    /// False while a stored mode of @p workspace is not saved. The user can choose the same mode to save it.
+    bool (*isWorkspaceLayoutModeSaved)(void* userData, WorkspaceId workspace) = nullptr;
     void (*onTabGroupsChanged)(void* userData) = nullptr;
     void (*onPortalsChanged)(void* userData) = nullptr;
     void (*onScratchpadsChanged)(void* userData) = nullptr;
@@ -1961,8 +1964,10 @@ public:
 
     // ── Per-workspace layout modes & multi-tag views (workspace#106) ─────
     /// @p chosen is false when a stored mode comes back, which leaves a placement that the user turned off alone.
+    /// False for a mode that is not valid, and when placement cannot save the mode, which @p refused tells. The
+    /// workspace keeps its old mode then.
     bool setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode, std::string_view scriptId = {},
-                                bool chosen = true);
+                                bool chosen = true, bool* refused = nullptr);
     [[nodiscard]] WorkspaceLayoutMode workspaceLayoutMode(WorkspaceId id) const noexcept;
     [[nodiscard]] std::string_view workspaceLayoutScriptId(WorkspaceId id) const noexcept;
     bool cycleWorkspaceLayoutMode(WorkspaceId id);
