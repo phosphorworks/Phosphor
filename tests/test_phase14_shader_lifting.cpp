@@ -431,6 +431,8 @@ private Q_SLOTS:
     void borderOfAnUnfocusedWindowLiesOnItsSurface_data();
     void borderOfAnUnfocusedWindowLiesOnItsSurface();
     void borderFillsItsPixelsOnAStraightEdge();
+    void ruleKeepsTheDecorationOfTheStyle_data();
+    void ruleKeepsTheDecorationOfTheStyle();
     void blurStaysBelowAWideBorder();
     void cornersShrinkWithTheWindow();
     void borderHasTheSizeOfARule_data();
@@ -1093,8 +1095,7 @@ void TestPhase14ShaderLifting::borderOfAnUnfocusedWindowLiesOnItsSurface()
         QCOMPARE(rig.renderer.renderFrame(rig.comp, white ? 32 : 16, /*forceRenderAll=*/true), std::uint32_t{1});
         QImage img;
         QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, img));
-        // The border of a rule that shows it lies inside the frame, and the border of the style lies outside.
-        const QColor seen = img.pixelColor(ruleShowsBorder ? 204 : 196, 230);
+        const QColor seen = img.pixelColor(196, 230);
         const QColor expected = white ? onWhite : onBlack;
         QVERIFY2(std::abs(seen.red() - expected.red()) <= 2 && std::abs(seen.green() - expected.green()) <= 2
                      && std::abs(seen.blue() - expected.blue()) <= 2,
@@ -1405,6 +1406,138 @@ void TestPhase14ShaderLifting::windowBehindShowsThroughAWideBorder()
         const QColor overGround = img.pixelColor(204, 190);
         QVERIFY2(isColor(overGround, QColor(128, 0, 0)), qPrintable(overGround.name()));
     }
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void TestPhase14ShaderLifting::ruleKeepsTheDecorationOfTheStyle_data()
+{
+    QTest::addColumn<int>("styleWidth");
+    QTest::addColumn<bool>("showsBorder");
+    QTest::addColumn<bool>("showsTint");
+    QTest::addColumn<int>("ruleWidth");
+    QTest::newRow("a rule that shows the border") << 4 << true << false << -1;
+    QTest::newRow("a rule that shows a border that the style does not have") << 0 << true << false << -1;
+    QTest::newRow("a rule that shows a wide border") << 4 << true << false << 12;
+    QTest::newRow("a rule that shows a tint") << 4 << false << true << -1;
+    QTest::newRow("a rule that shows a tint without a border") << 0 << false << true << -1;
+    QTest::newRow("a rule that shows a tint and has a wide border") << 4 << false << true << 12;
+    QTest::newRow("a rule that shows a tint and a border") << 4 << true << true << -1;
+}
+
+/// A rule that shows the border or a tint adds to the decoration of the style. The window keeps its shadow.
+void TestPhase14ShaderLifting::ruleKeepsTheDecorationOfTheStyle()
+{
+    QFETCH(const int, styleWidth);
+    QFETCH(const bool, showsBorder);
+    QFETCH(const bool, showsTint);
+    QFETCH(const int, ruleWidth);
+
+    LiftRig rig;
+    if (!rig.initGpu()) {
+        QSKIP("Vulkan unavailable");
+    }
+    QVERIFY(rig.initCompositorAndRenderer(640, 480));
+    for (const char* const pack : {"border", "shadow", "opacity-tint"}) {
+        QVERIFY(rig.waitForSurfacePack(QString::fromLatin1(pack)));
+    }
+    EffectsConfig fx = rig.comp.effectsConfig();
+    fx.animationsEnabled = false;
+    rig.comp.setEffectsConfig(fx);
+    rig.comp.setBackgroundColor({1.0f, 1.0f, 1.0f, 1.0f});
+    DecorationStyle style = rig.comp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 32;
+    style.borderWidth = styleWidth;
+    style.inactiveBorderWidth = styleWidth;
+    style.activeBorderColor = {0.0f, 1.0f, 0.0f, 1.0f};
+    style.cornerRadii = {8, 8, 8, 8};
+    style.shadowEnabled = true;
+    style.shadowRadius = 24;
+    style.shadowOffsetX = 0;
+    style.shadowOffsetY = 6;
+    style.shadowColor = {0.0f, 0.0f, 0.0f, 0.9f};
+    rig.comp.setDecorationStyle(style);
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 140, 0xFFC828C8u, "Rule"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewServerDecorations(vid, true);
+    rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 140});
+    rig.comp.focusView(vid);
+
+    std::uint32_t timeMs = 0;
+    const auto picture = [&]() {
+        timeMs += 16;
+        QImage img;
+        if (rig.renderer.renderFrame(rig.comp, timeMs, /*forceRenderAll=*/true) != 1u
+            || !rig.renderer.captureOutput(rig.comp, rig.outId, img)) {
+            return QImage();
+        }
+        return img;
+    };
+    const QImage before = picture();
+    QVERIFY(!before.isNull());
+    SurfaceDecorationController::ViewRuleOverrides rule;
+    if (showsBorder) {
+        rule.borderVisible = true;
+    }
+    if (showsTint) {
+        rule.opacityTintVisible = true;
+        rule.tintColor = QStringLiteral("#ff0000ff");
+        rule.tintStrength = 1.0;
+    }
+    if (ruleWidth >= 0) {
+        rule.borderWidth = ruleWidth;
+    }
+    rig.surfaceCtrl.setViewRuleOverrides(vid, rule);
+    const QImage with = picture();
+    QVERIFY(!with.isNull());
+
+    const auto isNear = [](const QColor& a, const QColor& b) {
+        return std::abs(a.red() - b.red()) <= 3 && std::abs(a.green() - b.green()) <= 3
+            && std::abs(a.blue() - b.blue()) <= 3;
+    };
+    // The shadow is there, and the rule does not change it.
+    const QPoint inShadow(310, 312);
+    QVERIFY(before.pixelColor(inShadow).red() < 220);
+    const bool newBorder = styleWidth == 0 && showsBorder;
+    if (!newBorder) {
+        QVERIFY2(isNear(with.pixelColor(inShadow), before.pixelColor(inShadow)),
+                 qPrintable(with.pixelColor(inShadow).name()));
+    } else {
+        QVERIFY(with.pixelColor(inShadow).red() < 220);
+    }
+    const QColor green(0, 255, 0);
+    const auto isBand = [&](const QPoint& at) {
+        const QColor c = with.pixelColor(at);
+        return c.green() > 200 && c.red() < 60;
+    };
+    if (styleWidth > 0 && !showsTint) {
+        QVERIFY2(isNear(with.pixelColor(198, 230), green), qPrintable(with.pixelColor(198, 230).name()));
+    }
+    if (newBorder) {
+        // The style has no place for a border, so the band covers the edge of the window.
+        const QColor edge = with.pixelColor(200, 230);
+        QVERIFY2(edge.green() > 150 && edge.red() < 100, qPrintable(edge.name()));
+    }
+    if (ruleWidth > 0 && !showsTint) {
+        QVERIFY2(isBand(QPoint(204, 230)), qPrintable(with.pixelColor(204, 230).name()));
+    }
+    const QColor window = with.pixelColor(310, 230);
+    if (showsTint) {
+        QVERIFY2(window.blue() > 200 && window.red() < 60, qPrintable(window.name()));
+    } else {
+        QVERIFY2(isNear(window, QColor(200, 40, 200)), qPrintable(window.name()));
+    }
+    rig.surfaceCtrl.clearViewRuleOverrides(vid);
+    QCOMPARE(picture(), before);
     QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
 }
 

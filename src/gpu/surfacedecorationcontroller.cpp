@@ -474,16 +474,16 @@ void SurfaceDecorationController::syncBorderRules()
         const auto it = m_viewRuleOverrides.find(vid);
         if (it != m_viewRuleOverrides.end() && !m_compositor->isRuleShieldedView(vid)) {
             const ViewRuleOverrides& rule = it->second;
-            const bool hasSize = rule.borderWidth.has_value() || rule.borderRadius.has_value();
-            const bool ownChain = rule.excluded || rule.hasChainOverride || rule.borderVisible.value_or(false)
-                || rule.opacityTintVisible.value_or(false);
-            if (hasSize && !ownChain
+            const bool hasBorder =
+                rule.borderWidth.has_value() || rule.borderRadius.has_value() || rule.borderVisible.value_or(false);
+            if (hasBorder && !rule.excluded && !rule.hasChainOverride
                 && !hasEngagedChainInTree(m_decorationTree, surfacePathForView(*m_compositor, vid))) {
                 // A border that the rule hides covers nothing, so only the corners stay.
                 if (rule.borderVisible.value_or(true)) {
                     border.width = static_cast<std::int16_t>(std::clamp(rule.borderWidth.value_or(-1), -1, 20));
                 }
                 border.radius = static_cast<std::int16_t>(std::clamp(rule.borderRadius.value_or(-1), -1, 50));
+                border.shown = rule.borderVisible.value_or(false);
             }
         }
         changed = m_compositor->setViewBorderRule(vid, border) || changed;
@@ -1057,6 +1057,12 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
         return colors;
     };
 
+    const bool isMaximized = compositor.isViewMaximized(viewId) || compositor.isViewFullscreen(viewId);
+    // The style draws the border and the shadow of a window with decorations of the compositor, unless a profile or a
+    // rule sets a chain. A rule can still change that border, or put a tint in the chain.
+    const bool styleDrawsBorder = compositor.decorationStyle().enabled && vh->serverDecorations && !vh->noBorder
+        && !isMaximized && (!ruleOv || !ruleOv->hasChainOverride) && !hasEngagedChainInTree(m_decorationTree, path);
+
     if (ruleOv) {
         const QString borderId = QStringLiteral("border");
         const QString tintId = QStringLiteral("opacity-tint");
@@ -1128,7 +1134,7 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
         if (!hasCustomPacks) {
             if (ruleOv->borderVisible.has_value()) {
                 if (*ruleOv->borderVisible) {
-                    if (!enabledIds.contains(borderId) && m_registry.hasEffect(borderId)) {
+                    if (!styleDrawsBorder && !enabledIds.contains(borderId) && m_registry.hasEffect(borderId)) {
                         enabledIds.prepend(borderId);
                     }
                 } else {
@@ -1193,104 +1199,99 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
         }
     }
 
-    const bool isMaximized = compositor.isViewMaximized(viewId) || compositor.isViewFullscreen(viewId);
-
     // Synthesize Tier 1 border and shadow packs from DecorationStyle when no profile or rule sets a chain.
     std::int32_t pendingBuiltinSsdBorderWidth = 0;
     std::int32_t builtinBorderOverWindow = 0;
-    if (enabledIds.isEmpty() && (!ruleOv || !ruleOv->hasChainOverride)
-        && !hasEngagedChainInTree(m_decorationTree, path)) {
+    if (styleDrawsBorder) {
         const DecorationStyle& style = compositor.decorationStyle();
-        const bool showSsd =
-            style.enabled && vh->serverDecorations && !vh->noBorder && !compositor.isViewFullscreen(viewId);
-        if (showSsd && !isMaximized) {
-            if (!style.themeSurfaceShaderPack.empty()) {
-                const QString pairedId = QString::fromStdString(style.themeSurfaceShaderPack);
-                if (m_registry.hasEffect(pairedId) && !enabledIds.contains(pairedId)) {
-                    enabledIds.append(pairedId);
-                }
-            }
-            const bool isActive = (compositor.activeView() == viewId);
-            const bool isTiled = viewTiled(compositor, viewId);
-            const bool isUrgent = vh->urgent;
-            const WindowBorder windowBorder =
-                style.resolvedBorder(vh->borderRule, isTiled, isActive, isMaximized, isUrgent);
-            const std::int32_t effBw = windowBorder.width;
-            const auto rgbaToHexArgb = [](const std::array<float, 4>& c, float alphaScale = 1.0f) -> QString {
-                return QColor::fromRgbF(std::clamp(c[0], 0.0f, 1.0f), std::clamp(c[1], 0.0f, 1.0f),
-                                        std::clamp(c[2], 0.0f, 1.0f), std::clamp(c[3] * alphaScale, 0.0f, 1.0f))
-                    .name(QColor::HexArgb);
-            };
-            const std::array<std::uint16_t, 4>& effRadii = windowBorder.radii;
-            const bool roundBottom = (effRadii[2] > 0 || effRadii[3] > 0);
-            const int cornerRad = std::clamp<int>(static_cast<int>(effRadii[0]), 0, 64);
-
-            const QString borderId = QStringLiteral("border");
-            const bool borderAllowed = (!ruleOv || !ruleOv->borderVisible.has_value() || *ruleOv->borderVisible);
-            const bool willAddBorder =
-                borderAllowed && effBw > 0 && m_registry.hasEffect(borderId) && !enabledIds.contains(borderId);
-
-            // Append border before shadow so sequential Tier 2 and snapshot passes keep outer drop shadows intact.
-            if (willAddBorder) {
-                const bool isDefaultAccentBorder = (std::abs(style.activeBorderColor[0] - (59.0f / 255.0f)) < 0.005f
-                                                    && std::abs(style.activeBorderColor[1] - (130.0f / 255.0f)) < 0.005f
-                                                    && std::abs(style.activeBorderColor[2] - (246.0f / 255.0f)) < 0.005f
-                                                    && style.activeBorderColor[3] >= 0.99f);
-                const float floatingAccentAlpha = (!isTiled && isDefaultAccentBorder) ? 0.82f : 1.0f;
-                QString activeHex = isUrgent ? rgbaToHexArgb(style.dangerColor)
-                                             : rgbaToHexArgb(style.activeBorderColor, floatingAccentAlpha);
-                QString inactiveHex =
-                    isUrgent ? rgbaToHexArgb(style.dangerColor) : rgbaToHexArgb(style.inactiveFrameColor);
-                if (ruleOv && !isUrgent) {
-                    // A rule can set only the colors. The border of the style then takes them.
-                    const RuleBorderColors colors = ruleBorderColors(*ruleOv);
-                    if (!colors.active.isEmpty()) {
-                        activeHex = colors.active;
-                    }
-                    if (!colors.inactive.isEmpty()) {
-                        inactiveHex = colors.inactive;
-                    }
-                }
-                QVariantMap bp;
-                bp.insert(QStringLiteral("borderWidth"), effBw);
-                bp.insert(QStringLiteral("cornerRadius"), cornerRad);
-                bp.insert(QStringLiteral("roundBottomCorners"), roundBottom);
-                // Half a pixel to each side. A straight edge on a pixel boundary then fills its pixels, and a round
-                // corner stays smooth.
-                bp.insert(QStringLiteral("edgeSoftness"), 0.5);
-                bp.insert(QStringLiteral("activeColor"), activeHex);
-                bp.insert(QStringLiteral("inactiveColor"), inactiveHex);
-                bp.insert(QStringLiteral("useThemeNeutral"), false);
-                bp.insert(QStringLiteral("useSystemAccent"), false);
-                bp.insert(QStringLiteral("useWindowAccent"), false);
-                enabledIds.append(borderId);
-                allPackParams.insert(borderId, bp);
-                pendingBuiltinSsdBorderWidth = windowBorder.outside;
-                builtinBorderOverWindow = effBw - windowBorder.outside;
-            }
-
-            const QString shadowId = QStringLiteral("shadow");
-            if (style.resolvedShadowEnabled(isTiled, isMaximized) && m_registry.hasEffect(shadowId)
-                && !enabledIds.contains(shadowId)) {
-                const int shadowCornerRad =
-                    willAddBorder ? std::clamp<int>(cornerRad > 0 ? cornerRad + effBw : 0, 0, 64) : cornerRad;
-                QVariantMap sp;
-                sp.insert(QStringLiteral("shadowSize"), std::clamp<int>(style.shadowRadius, 4, 128));
-                sp.insert(QStringLiteral("shadowStrength"), 1.0);
-                sp.insert(QStringLiteral("shadowColor"), rgbaToHexArgb(style.shadowColor));
-                sp.insert(QStringLiteral("offsetX"), std::clamp<int>(style.shadowOffsetX, -12, 12));
-                sp.insert(QStringLiteral("offsetY"), std::clamp<int>(style.shadowOffsetY, -12, 12));
-                sp.insert(QStringLiteral("cornerRadius"), shadowCornerRad);
-                sp.insert(QStringLiteral("roundBottomCorners"), roundBottom);
-                sp.insert(QStringLiteral("useThemeTint"), false);
-                enabledIds.append(shadowId);
-                allPackParams.insert(shadowId, sp);
-            }
-
-            if (!enabledIds.isEmpty()) {
-                outChain.fromBuiltinSsd = true;
+        // Only the tint of a rule can be in the chain here. It goes over the border and below the shadow.
+        const QStringList tintIds = std::exchange(enabledIds, {});
+        if (!style.themeSurfaceShaderPack.empty()) {
+            const QString pairedId = QString::fromStdString(style.themeSurfaceShaderPack);
+            if (m_registry.hasEffect(pairedId) && !enabledIds.contains(pairedId)) {
+                enabledIds.append(pairedId);
             }
         }
+        const bool isActive = (compositor.activeView() == viewId);
+        const bool isTiled = viewTiled(compositor, viewId);
+        const bool isUrgent = vh->urgent;
+        const WindowBorder windowBorder =
+            style.resolvedBorder(vh->borderRule, isTiled, isActive, isMaximized, isUrgent);
+        const std::int32_t effBw = windowBorder.width;
+        const auto rgbaToHexArgb = [](const std::array<float, 4>& c, float alphaScale = 1.0f) -> QString {
+            return QColor::fromRgbF(std::clamp(c[0], 0.0f, 1.0f), std::clamp(c[1], 0.0f, 1.0f),
+                                    std::clamp(c[2], 0.0f, 1.0f), std::clamp(c[3] * alphaScale, 0.0f, 1.0f))
+                .name(QColor::HexArgb);
+        };
+        const std::array<std::uint16_t, 4>& effRadii = windowBorder.radii;
+        const bool roundBottom = (effRadii[2] > 0 || effRadii[3] > 0);
+        const int cornerRad = std::clamp<int>(static_cast<int>(effRadii[0]), 0, 64);
+
+        const QString borderId = QStringLiteral("border");
+        const bool borderAllowed = (!ruleOv || !ruleOv->borderVisible.has_value() || *ruleOv->borderVisible);
+        const bool willAddBorder =
+            borderAllowed && effBw > 0 && m_registry.hasEffect(borderId) && !enabledIds.contains(borderId);
+
+        // Append border before shadow so sequential Tier 2 and snapshot passes keep outer drop shadows intact.
+        if (willAddBorder) {
+            const bool isDefaultAccentBorder = (std::abs(style.activeBorderColor[0] - (59.0f / 255.0f)) < 0.005f
+                                                && std::abs(style.activeBorderColor[1] - (130.0f / 255.0f)) < 0.005f
+                                                && std::abs(style.activeBorderColor[2] - (246.0f / 255.0f)) < 0.005f
+                                                && style.activeBorderColor[3] >= 0.99f);
+            const float floatingAccentAlpha = (!isTiled && isDefaultAccentBorder) ? 0.82f : 1.0f;
+            QString activeHex = isUrgent ? rgbaToHexArgb(style.dangerColor)
+                                         : rgbaToHexArgb(style.activeBorderColor, floatingAccentAlpha);
+            QString inactiveHex = isUrgent ? rgbaToHexArgb(style.dangerColor) : rgbaToHexArgb(style.inactiveFrameColor);
+            if (ruleOv && !isUrgent) {
+                // A rule can set only the colors. The border of the style then takes them.
+                const RuleBorderColors colors = ruleBorderColors(*ruleOv);
+                if (!colors.active.isEmpty()) {
+                    activeHex = colors.active;
+                }
+                if (!colors.inactive.isEmpty()) {
+                    inactiveHex = colors.inactive;
+                }
+            }
+            QVariantMap bp;
+            bp.insert(QStringLiteral("borderWidth"), effBw);
+            bp.insert(QStringLiteral("cornerRadius"), cornerRad);
+            bp.insert(QStringLiteral("roundBottomCorners"), roundBottom);
+            // Half a pixel to each side. A straight edge on a pixel boundary then fills its pixels, and a round
+            // corner stays smooth.
+            bp.insert(QStringLiteral("edgeSoftness"), 0.5);
+            bp.insert(QStringLiteral("activeColor"), activeHex);
+            bp.insert(QStringLiteral("inactiveColor"), inactiveHex);
+            bp.insert(QStringLiteral("useThemeNeutral"), false);
+            bp.insert(QStringLiteral("useSystemAccent"), false);
+            bp.insert(QStringLiteral("useWindowAccent"), false);
+            enabledIds.append(borderId);
+            allPackParams.insert(borderId, bp);
+            pendingBuiltinSsdBorderWidth = windowBorder.outside;
+            builtinBorderOverWindow = effBw - windowBorder.outside;
+        }
+
+        const bool styleHasLayer = !enabledIds.isEmpty();
+        enabledIds.append(tintIds);
+
+        const QString shadowId = QStringLiteral("shadow");
+        if (style.resolvedShadowEnabled(isTiled, isMaximized) && m_registry.hasEffect(shadowId)
+            && !enabledIds.contains(shadowId)) {
+            const int shadowCornerRad =
+                willAddBorder ? std::clamp<int>(cornerRad > 0 ? cornerRad + effBw : 0, 0, 64) : cornerRad;
+            QVariantMap sp;
+            sp.insert(QStringLiteral("shadowSize"), std::clamp<int>(style.shadowRadius, 4, 128));
+            sp.insert(QStringLiteral("shadowStrength"), 1.0);
+            sp.insert(QStringLiteral("shadowColor"), rgbaToHexArgb(style.shadowColor));
+            sp.insert(QStringLiteral("offsetX"), std::clamp<int>(style.shadowOffsetX, -12, 12));
+            sp.insert(QStringLiteral("offsetY"), std::clamp<int>(style.shadowOffsetY, -12, 12));
+            sp.insert(QStringLiteral("cornerRadius"), shadowCornerRad);
+            sp.insert(QStringLiteral("roundBottomCorners"), roundBottom);
+            sp.insert(QStringLiteral("useThemeTint"), false);
+            enabledIds.append(shadowId);
+            allPackParams.insert(shadowId, sp);
+        }
+
+        outChain.fromBuiltinSsd = styleHasLayer || enabledIds.contains(shadowId);
     }
 
     if (enabledIds.isEmpty()) {

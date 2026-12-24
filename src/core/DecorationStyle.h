@@ -574,6 +574,7 @@ struct WindowBorderRule
 {
     std::int16_t width = -1; ///< Logical px, 0 for no border
     std::int16_t radius = -1; ///< Logical px, for all four corners
+    bool shown = false; ///< Show a border also where the style has none
 
     [[nodiscard]] bool operator==(const WindowBorderRule&) const noexcept = default;
 };
@@ -798,15 +799,20 @@ struct DecorationStyle
     {
         WindowBorder border;
         border.width = std::clamp<std::int32_t>(resolvedBorderWidth(tiled, active, maximized, urgent), 0, 20);
+        if (rule.shown && border.width == 0 && !maximized) {
+            border.width = tiled ? kDefaultTiledBorderWidth : kDefaultFloatingBorderWidth;
+        }
         border.outside = border.width;
         border.radii = resolvedCornerRadii(tiled, maximized);
         border.frameRadii = border.radii;
         if (maximized) {
             return border;
         }
-        if (rule.width >= 0) {
+        if (rule.width >= 0 || rule.shown) {
             const std::int32_t room = std::clamp<std::int32_t>(resolvedBorderWidth(tiled, true, maximized), 0, 20);
-            border.width = std::clamp<std::int32_t>(rule.width, 0, 20);
+            if (rule.width >= 0) {
+                border.width = std::clamp<std::int32_t>(rule.width, 0, 20);
+            }
             border.outside = std::min(border.width, room);
         }
         if (rule.radius >= 0) {
@@ -814,7 +820,7 @@ struct DecorationStyle
             border.radii.fill(static_cast<std::uint16_t>(std::clamp<std::int32_t>(rule.radius, 0, 64 - border.width)));
             border.frameRadii = border.radii;
         }
-        if (rule.width >= 0) {
+        if (rule.width >= 0 || rule.shown) {
             for (std::uint16_t& radius : border.frameRadii) {
                 if (radius > 0) {
                     radius = static_cast<std::uint16_t>(radius + border.width - border.outside);

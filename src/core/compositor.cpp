@@ -14130,8 +14130,8 @@ bool Compositor::setViewBorderRule(ViewId viewId, const WindowBorderRule& rule)
 RectI Compositor::viewRectInsideBorder(ViewId viewId) const noexcept
 {
     const ViewHot* const vh = m_views.hot(viewId);
-    if (!vh || vh->borderRule.width <= 0 || !m_decorationStyle.enabled || !vh->serverDecorations || vh->noBorder
-        || isViewFullscreen(viewId)) {
+    if (!vh || (vh->borderRule.width <= 0 && !vh->borderRule.shown) || !m_decorationStyle.enabled
+        || !vh->serverDecorations || vh->noBorder || isViewFullscreen(viewId)) {
         return {};
     }
     const WindowBorder border =
