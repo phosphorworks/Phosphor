@@ -7104,6 +7104,36 @@ void Compositor::warpPointerToView(ViewId viewId)
     }
 }
 
+bool Compositor::showAndFocusView(ViewId viewId)
+{
+    // Each step can tell observers, which can close the window.
+    const auto mappedView = [this, viewId]() {
+        const ViewHot* const vh = m_views.hot(viewId);
+        return vh && vh->mapped ? vh : nullptr;
+    };
+    const ViewHot* vh = mappedView();
+    if (vh && vh->minimized) {
+        (void)setViewMinimized(viewId, false);
+        vh = mappedView();
+    }
+    if (vh && vh->tabGroup.isValid()) {
+        if (const TabGroupHot* const group = m_tabGroups.hot(vh->tabGroup); group && group->activeView != viewId) {
+            (void)activateTabInGroup(vh->tabGroup, viewId);
+            vh = mappedView();
+        }
+    }
+    if (vh && vh->workspace.isValid() && !isViewVisibleOnActiveWorkspace(viewId)) {
+        (void)activateWorkspace(vh->workspace, vh->output);
+        vh = mappedView();
+    }
+    if (!vh) {
+        return false;
+    }
+    raiseView(viewId);
+    focusView(viewId);
+    return true;
+}
+
 void Compositor::focusView(ViewId viewId)
 {
     // During a session lock, this records the active view. The keyboard stays with the lock surface that has it, and

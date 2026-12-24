@@ -1874,6 +1874,7 @@ add_executable(test_focus_while_locked
     test_focus_while_locked.cpp
     "${TEST_SESSION_LOCK_CLIENT_HDR}"
     "${TEST_TEXT_INPUT_V3_CLIENT_HDR}"
+    "${TEST_WLR_FOREIGN_TOPLEVEL_CLIENT_HDR}"
     "${TEST_WLR_LAYER_SHELL_CLIENT_HDR}"
     "${TEST_XDG_ACTIVATION_CLIENT_HDR}"
 )

@@ -369,36 +369,7 @@ bool WindowsIpcTarget::focus(const QString& windowId)
         sendErrorReply(QStringLiteral("Unknown window: %1").arg(windowId));
         return false;
     }
-    const ViewHot* vh = m_compositor->views().hot(vid);
-    if (!vh || !vh->mapped) {
-        return false;
-    }
-    if (vh->minimized) {
-        (void)m_compositor->setViewMinimized(vid, false);
-        vh = m_compositor->views().hot(vid);
-        if (!vh || !vh->mapped) {
-            return false;
-        }
-    }
-    if (vh->tabGroup.isValid()) {
-        if (const TabGroupHot* const tgh = m_compositor->tabGroups().hot(vh->tabGroup); tgh && tgh->activeView != vid) {
-            (void)m_compositor->activateTabInGroup(vh->tabGroup, vid);
-            vh = m_compositor->views().hot(vid);
-            if (!vh || !vh->mapped) {
-                return false;
-            }
-        }
-    }
-    if (!m_compositor->isViewVisibleOnActiveWorkspace(vid) && vh->workspace.isValid()) {
-        (void)m_compositor->activateWorkspace(vh->workspace, vh->output);
-        vh = m_compositor->views().hot(vid);
-        if (!vh || !vh->mapped) {
-            return false;
-        }
-    }
-    m_compositor->raiseView(vid);
-    m_compositor->focusView(vid);
-    return true;
+    return m_compositor->showAndFocusView(vid);
 }
 
 bool WindowsIpcTarget::focusDirection(const QString& direction)

@@ -1755,6 +1755,9 @@ public:
     /// Set the active view (updates XDG_TOPLEVEL_STATE_ACTIVATED and keyboard focus). During a session lock, this
     /// only records the view, and the unlock updates the clients.
     void focusView(ViewId viewId);
+    /// Focus a window that the user chose in a list, such as a taskbar. A minimized window, a hidden tab and a window
+    /// on another workspace show first. False when there is no such window.
+    bool showAndFocusView(ViewId viewId);
 
     /// Focus the nearest visible window in @p direction from the active view.
     /// Returns false when no candidate exists in that direction (boundary).
