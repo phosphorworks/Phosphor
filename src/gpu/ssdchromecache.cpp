@@ -1093,7 +1093,8 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer,
             const bool isMaximized = compositor.isViewMaximized(vid);
             const bool isTiled = viewTiled(vid);
             const bool isPinned = vh->sticky || vh->keepAbove;
-            const std::array<std::uint16_t, 4> resolvedRadii = style.resolvedCornerRadii(isTiled, isMaximized);
+            const std::array<std::uint16_t, 4> resolvedRadii =
+                style.resolvedBorder(vh->borderRule, isTiled, isActive, isMaximized, vh->urgent).frameRadii;
             const std::uint16_t topRad = std::max(resolvedRadii[0], resolvedRadii[1]);
             const float focusVal =
                 std::clamp(vh->focusFadeActive ? vh->focusFade : (isActive ? 1.0f : 0.0f), 0.0f, 1.0f);
@@ -1226,8 +1227,8 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer,
             }
             const bool isActive = (compositor.activeView() == vid);
             const bool isTiled = viewTiled(vid);
-            const std::int32_t bw = std::clamp<std::int32_t>(
-                style.resolvedBorderWidth(isTiled, isActive, /*maximized=*/false, vh->urgent), 0, 20);
+            const std::int32_t bw =
+                style.resolvedBorder(vh->borderRule, isTiled, isActive, /*maximized=*/false, vh->urgent).outside;
             const std::int32_t bodyH = vh->shaded ? 0 : vh->geometry.height;
             const std::int32_t outerW = vh->geometry.width + 2 * bw;
             const std::int32_t outerH = bodyH + tbH + 2 * bw;

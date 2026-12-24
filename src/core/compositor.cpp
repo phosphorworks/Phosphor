@@ -14116,6 +14116,17 @@ void Compositor::setViewFrameTexture(ViewId viewId, std::uint64_t externalTextur
     syncViewDecorations(viewId);
 }
 
+bool Compositor::setViewBorderRule(ViewId viewId, const WindowBorderRule& rule)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->borderRule == rule) {
+        return false;
+    }
+    vh->borderRule = rule;
+    syncViewDecorations(viewId);
+    return true;
+}
+
 void Compositor::setTabIndicatorConfig(const TabIndicatorConfig& config)
 {
     TabIndicatorConfig next = config;
@@ -14595,9 +14606,10 @@ void Compositor::syncViewDecorations(ViewId viewId)
     const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
     const bool isActive = (m_input.activeView() == viewId);
     const bool tiled = isViewTiled(viewId);
-    const std::int32_t bw =
-        std::clamp<std::int32_t>(m_decorationStyle.resolvedBorderWidth(tiled, isActive, maximized, vh->urgent), 0, 20);
-    const std::array<std::uint16_t, 4> radii = m_decorationStyle.resolvedCornerRadii(tiled, maximized);
+    const WindowBorder border =
+        m_decorationStyle.resolvedBorder(vh->borderRule, tiled, isActive, maximized, vh->urgent);
+    const std::int32_t bw = border.outside;
+    const std::array<std::uint16_t, 4>& radii = border.frameRadii;
 
     // Lazily create SSD titlebar and button scene nodes inside viewRootNode.
     // Border and shadow rendering run through Tier 1 surface shader packs in SurfaceDecorationController.
@@ -14775,7 +14787,7 @@ void Compositor::syncViewDecorations(ViewId viewId)
         .titlebarCacheRevision = vh->titlebarCacheRevision,
         .themeRevision = m_decorationStyle.themeRevision,
         .radii = radii,
-        .borderWidth = bw,
+        .borderWidth = border.width,
         .titleBarHeight = tbH,
         .active = isActive,
         .tiled = tiled,
@@ -20150,7 +20162,9 @@ void Compositor::syncViewInactiveDim(ViewId viewId)
     const bool showSsd = vh->serverDecorations && m_decorationStyle.enabled && !vh->noBorder && !maximized;
     if (showSsd) {
         const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
-        const auto radii = m_decorationStyle.resolvedCornerRadii(isViewTiled(viewId), maximized);
+        const auto radii =
+            m_decorationStyle.resolvedBorder(vh->borderRule, isViewTiled(viewId), /*active=*/false, maximized)
+                .frameRadii;
         dimRadii = (tbH > 0) ? std::array<std::uint16_t, 4>{0, 0, radii[2], radii[3]} : radii;
     }
     m_scene.raiseToTop(vh->ssdDimOverlayNode);

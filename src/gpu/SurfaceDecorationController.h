@@ -255,7 +255,8 @@ private:
     {
         std::vector<ResolvedStage> stages;
         std::int32_t paddingLogical = 0;
-        std::int32_t builtinSsdBorderWidth = 0;
+        std::int32_t builtinSsdBorderWidth = 0; ///< The part of the border of the style outside the frame
+        bool builtinBorderCoversWindow = false; ///< A rule made the border wider than its place outside the frame
         int leadingStaticCount = 0;
         bool fromBuiltinSsd = false;
         bool anyAnimated = false;
@@ -358,6 +359,9 @@ private:
     [[nodiscard]] const ResolvedChain* cachedViewChain(const Compositor& compositor, ViewId viewId);
     /// Whether @p viewId is tiled, from the column that preFrameSync() fills once for each tick.
     [[nodiscard]] bool viewTiled(const Compositor& compositor, ViewId viewId) const noexcept;
+    /// Give the views the border sizes of their rules. Only the border of the style takes them here: a chain with a
+    /// pack of its own draws its own border.
+    void syncBorderRules();
     [[nodiscard]] bool resolveViewChainUncached(const Compositor& compositor, ViewId viewId, ResolvedChain& outChain);
     [[nodiscard]] RectI viewFrameLogical(const Compositor& compositor, ViewId viewId) const noexcept;
     [[nodiscard]] std::uint64_t computeViewContentFingerprint(const Compositor& compositor,

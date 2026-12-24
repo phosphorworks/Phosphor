@@ -751,6 +751,7 @@ struct ViewHot
     RectI ssdBounds;
     SsdDamageKey ssdDamageKey; ///< What syncViewDecorations() last damaged ssdBounds for
     InactiveDimKey inactiveDimKey;
+    WindowBorderRule borderRule; ///< See Compositor::setViewBorderRule()
     RectI iconGeometry; ///< Optional panel/taskbar icon rect for minimize/unminimize animations (iIconRect)
     ViewSizeHints sizeHints{};
     std::uint64_t lastTitleBarClickMs = 0;
@@ -2098,6 +2099,9 @@ public:
     void setViewTitlebarTexture(ViewId viewId, std::uint64_t externalTextureId);
     /// Bind or clear the GPU-rasterized SVG 9-slice frame and corner ornament texture for @p viewId.
     void setViewFrameTexture(ViewId viewId, std::uint64_t externalTextureId);
+    /// Give @p viewId the border size of a rule. The size of the window does not change. An empty rule gives the
+    /// border of the style back. Returns whether the rule changed.
+    bool setViewBorderRule(ViewId viewId, const WindowBorderRule& rule);
 
     /// Configure compositor-native scrolling tab indicators (bar or chips on left or top edge).
     void setTabIndicatorConfig(const TabIndicatorConfig& config);

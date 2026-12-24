@@ -431,6 +431,9 @@ private Q_SLOTS:
     void borderOfAnUnfocusedWindowLiesOnItsSurface_data();
     void borderOfAnUnfocusedWindowLiesOnItsSurface();
     void borderFillsItsPixelsOnAStraightEdge();
+    void borderHasTheSizeOfARule_data();
+    void borderHasTheSizeOfARule();
+    void sizeOfARuleKeepsThePlaceOfTheBorder();
     void builtInSsdBorderSurvivesFullDamageInPieces();
     void defaultOpenCloseAnimationPackAndReducedMotionPlainFade();
 };
@@ -1163,6 +1166,162 @@ void TestPhase14ShaderLifting::borderFillsItsPixelsOnAStraightEdge()
         }
     }
     QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void TestPhase14ShaderLifting::borderHasTheSizeOfARule_data()
+{
+    QTest::addColumn<int>("width");
+    QTest::addColumn<int>("radius");
+    QTest::addColumn<QString>("color");
+    QTest::addColumn<bool>("hidden");
+    QTest::addColumn<QPoint>("at");
+    QTest::addColumn<QColor>("seen");
+    // The frame is 200,128 to 420,300. The border of the style is 2 px wide outside it, with a radius of 8.
+    const QString green = QStringLiteral("#ff00ff00");
+    const QString halfRed = QStringLiteral("#80ff0000");
+    const QColor band(0, 255, 0);
+    const QColor window(200, 40, 200);
+    const QColor ground(0, 0, 0);
+    const auto row = [](const char* name, int width, int radius, const QString& color, bool hidden, QPoint at,
+                        const QColor& seen) {
+        QTest::newRow(name) << width << radius << color << hidden << at << seen;
+    };
+    row("a wide border covers the edge of the window", 10, -1, green, false, {204, 230}, band);
+    row("a wide border covers the title bar", 10, -1, green, false, {310, 132}, band);
+    row("a wide border ends in the window", 10, -1, green, false, {211, 230}, window);
+    row("a wide border does not leave its place", 10, -1, green, false, {196, 230}, ground);
+    row("a wide border that lets light through shows no window", 10, -1, halfRed, false, {204, 230}, QColor(128, 0, 0));
+    row("no border", 0, -1, green, false, {199, 230}, ground);
+    row("the window stays without a border", 0, -1, green, false, {202, 230}, window);
+    row("no border in a rule that hides it", 10, -1, green, true, {204, 230}, window);
+    row("round corners", -1, 30, green, false, {204, 296}, ground);
+    row("round corners without a border", 0, 30, green, false, {204, 296}, ground);
+    row("round corners in a rule that hides the border", -1, 30, green, true, {204, 296}, ground);
+    row("square corners", -1, 0, green, false, {201, 298}, window);
+    row("the band follows the round corners", 10, 30, green, false, {207, 293}, band);
+    row("the window does not leave a wide round border", 10, 30, green, false, {201, 299}, ground);
+}
+
+void TestPhase14ShaderLifting::borderHasTheSizeOfARule()
+{
+    QFETCH(const int, width);
+    QFETCH(const int, radius);
+    QFETCH(const QString, color);
+    QFETCH(const bool, hidden);
+    QFETCH(const QPoint, at);
+    QFETCH(const QColor, seen);
+
+    LiftRig rig;
+    if (!rig.initGpu()) {
+        QSKIP("Vulkan unavailable");
+    }
+    QVERIFY(rig.initCompositorAndRenderer(640, 480));
+    QVERIFY(rig.waitForSurfacePack(QStringLiteral("border")));
+    EffectsConfig fx = rig.comp.effectsConfig();
+    fx.animationsEnabled = false;
+    rig.comp.setEffectsConfig(fx);
+    rig.comp.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
+
+    DecorationStyle style = rig.comp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 32;
+    style.borderWidth = 2;
+    style.inactiveBorderWidth = 2;
+    style.cornerRadii = {8, 8, 8, 8};
+    style.shadowEnabled = false;
+    rig.comp.setDecorationStyle(style);
+
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 140, 0xFFC828C8u, "Border size"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+    QCOMPARE(rig.comp.views().size(), std::size_t{1});
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewServerDecorations(vid, true);
+    rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 140});
+    rig.comp.focusView(vid);
+
+    std::uint32_t timeMs = 0;
+    const auto picture = [&]() {
+        timeMs += 16;
+        QImage img;
+        // A capture reads the last frame.
+        if (rig.renderer.renderFrame(rig.comp, timeMs, /*forceRenderAll=*/true) != 1u
+            || !rig.renderer.captureOutput(rig.comp, rig.outId, img)) {
+            return QImage();
+        }
+        return img;
+    };
+    const QImage before = picture();
+    QVERIFY(!before.isNull());
+    const RectI geometry = rig.comp.views().hot(vid)->geometry;
+    const ExclusiveInsets insets = rig.comp.viewDecorationInsets(vid);
+
+    SurfaceDecorationController::ViewRuleOverrides rule;
+    if (width >= 0) {
+        rule.borderWidth = width;
+    }
+    if (radius >= 0) {
+        rule.borderRadius = radius;
+    }
+    if (hidden) {
+        rule.borderVisible = false;
+    }
+    rule.borderColorActive = color;
+    rig.surfaceCtrl.setViewRuleOverrides(vid, rule);
+    const QImage with = picture();
+    QVERIFY(!with.isNull());
+    const QColor pixel = with.pixelColor(at);
+    QVERIFY2(std::abs(pixel.red() - seen.red()) <= 2 && std::abs(pixel.green() - seen.green()) <= 2
+                 && std::abs(pixel.blue() - seen.blue()) <= 2,
+             qPrintable(QStringLiteral("%1, expected %2").arg(pixel.name(), seen.name())));
+    // The rule does not change the size of the window.
+    QVERIFY(rig.comp.views().hot(vid)->geometry == geometry);
+    QVERIFY(rig.comp.viewDecorationInsets(vid) == insets);
+
+    // Without the rule, the window has the border of the style again.
+    rig.surfaceCtrl.clearViewRuleOverrides(vid);
+    QCOMPARE(picture(), before);
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void TestPhase14ShaderLifting::sizeOfARuleKeepsThePlaceOfTheBorder()
+{
+    using Radii = std::array<std::uint16_t, 4>;
+    DecorationStyle style;
+    // Without a rule, the border is the one of the style in each state.
+    for (const bool tiled : {false, true}) {
+        for (const bool active : {false, true}) {
+            for (const bool maximized : {false, true}) {
+                const WindowBorder border = style.resolvedBorder({}, tiled, active, maximized);
+                QCOMPARE(border.width, style.resolvedBorderWidth(tiled, active, maximized));
+                QCOMPARE(border.outside, border.width);
+                QVERIFY(border.radii == style.resolvedCornerRadii(tiled, maximized));
+                QVERIFY(border.frameRadii == border.radii);
+            }
+        }
+    }
+    // The place outside a tiled window is 2 px, with the focus and without it.
+    const WindowBorderRule wide{.width = 6, .radius = 12};
+    for (const bool active : {false, true}) {
+        const WindowBorder border = style.resolvedBorder(wide, /*tiled=*/true, active, /*maximized=*/false);
+        QCOMPARE(border.width, 6);
+        QCOMPARE(border.outside, 2);
+        QVERIFY((border.radii == Radii{12, 12, 12, 12}));
+        QVERIFY((border.frameRadii == Radii{16, 16, 16, 16}));
+    }
+    // Square corners stay square, and a maximized window has no border.
+    const WindowBorder square = style.resolvedBorder({.width = 6, .radius = 0}, false, true, false);
+    QVERIFY((square.frameRadii == Radii{0, 0, 0, 0}));
+    const WindowBorder maximized = style.resolvedBorder(wide, false, true, /*maximized=*/true);
+    QCOMPARE(maximized.width, 0);
+    QVERIFY((maximized.frameRadii == Radii{0, 0, 0, 0}));
 }
 
 void TestPhase14ShaderLifting::builtInSsdBorderSurvivesFullDamageInPieces()

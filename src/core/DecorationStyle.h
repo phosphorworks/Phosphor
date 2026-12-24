@@ -569,6 +569,26 @@ struct DecorationPalette
     bool operator==(const DecorationPalette&) const = default;
 };
 
+/// The border size that a rule gives one window. A negative value leaves the one of the style.
+struct WindowBorderRule
+{
+    std::int16_t width = -1; ///< Logical px, 0 for no border
+    std::int16_t radius = -1; ///< Logical px, for all four corners
+
+    [[nodiscard]] bool operator==(const WindowBorderRule&) const noexcept = default;
+};
+
+/// The border of one window, from the style and the rule of the window.
+struct WindowBorder
+{
+    std::int32_t width = 0; ///< Width of the band in logical px
+    std::int32_t outside = 0; ///< The part of the band outside the frame. The rest covers the edge of the window.
+    std::array<std::uint16_t, 4> radii{}; ///< Inner edge of the band: TL, TR, BR, BL
+    std::array<std::uint16_t, 4> frameRadii{}; ///< Corners of the window, which follow the band that covers them
+
+    [[nodiscard]] bool operator==(const WindowBorder&) const noexcept = default;
+};
+
 /// @p top over @p bottom, as straight RGBA.
 [[nodiscard]] constexpr std::array<float, 4> colorOver(const std::array<float, 4>& top,
                                                        const std::array<float, 4>& bottom) noexcept
@@ -752,6 +772,36 @@ struct DecorationStyle
                     kDefaultTiledCornerRadius};
         }
         return cornerRadii;
+    }
+
+    /// The border of a window with @p rule. The size of a window comes from the style alone, so a rule never moves or
+    /// resizes one: a band that is wider than the border of the style covers the edge of the window.
+    [[nodiscard]] constexpr WindowBorder resolvedBorder(const WindowBorderRule& rule, bool tiled, bool active,
+                                                        bool maximized, bool urgent = false) const noexcept
+    {
+        WindowBorder border;
+        border.width = std::clamp<std::int32_t>(resolvedBorderWidth(tiled, active, maximized, urgent), 0, 20);
+        border.outside = border.width;
+        border.radii = resolvedCornerRadii(tiled, maximized);
+        border.frameRadii = border.radii;
+        if (maximized) {
+            return border;
+        }
+        if (rule.radius >= 0) {
+            border.radii.fill(static_cast<std::uint16_t>(rule.radius));
+            border.frameRadii = border.radii;
+        }
+        if (rule.width >= 0) {
+            const std::int32_t room = std::clamp<std::int32_t>(resolvedBorderWidth(tiled, true, maximized), 0, 20);
+            border.width = std::clamp<std::int32_t>(rule.width, 0, 20);
+            border.outside = std::min(border.width, room);
+            for (std::uint16_t& radius : border.frameRadii) {
+                if (radius > 0) {
+                    radius = static_cast<std::uint16_t>(radius + border.width - border.outside);
+                }
+            }
+        }
+        return border;
     }
 
     /// Floating elevation shadows render on floating windows only, never on tiled or maximized frames (ChromeSpec).
