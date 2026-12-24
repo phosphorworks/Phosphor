@@ -132,12 +132,6 @@ public:
     }
     void setDecorationTree(const PhosphorSurfaceShaders::DecorationProfileTree& tree);
 
-    [[nodiscard]] const PhosphorSurfaceShaders::SurfaceThemeColors& themeColors() const noexcept
-    {
-        return m_themeColors;
-    }
-    void setThemeColors(const PhosphorSurfaceShaders::SurfaceThemeColors& colors);
-
     [[nodiscard]] const PerformancePolicy& performancePolicy() const noexcept
     {
         return m_policy;
@@ -343,9 +337,9 @@ private:
     /// while this key is the same.
     struct ChainInputsKey
     {
-        std::uint64_t configRevision = 0; ///< Profile tree, presets, pack registry, theme colors, rules, policy
+        std::uint64_t configRevision = 0; ///< Profile tree, presets, pack registry, rules, policy
         std::uint64_t bakerRevision = 0; ///< Bake state and generation of every shader program
-        std::uint64_t themeRevision = 0; ///< DecorationStyle of the compositor
+        std::uint64_t themeRevision = 0; ///< DecorationStyle and DecorationPalette of the compositor
         std::uint32_t viewBits = 0; ///< The state of the view that the chain reads (ChainViewBit)
 
         [[nodiscard]] bool operator==(const ChainInputsKey&) const noexcept = default;
@@ -402,7 +396,6 @@ private:
     PhosphorSurfaceShaders::SurfaceShaderRegistry m_registry;
     PhosphorShaders::ShaderPresetRegistry m_presetRegistry;
     PhosphorSurfaceShaders::DecorationProfileTree m_decorationTree;
-    PhosphorSurfaceShaders::SurfaceThemeColors m_themeColors;
     PerformancePolicy m_policy{};
     SsdChromeCache m_chromeCache;
 

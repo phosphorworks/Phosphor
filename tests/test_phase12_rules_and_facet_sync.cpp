@@ -1306,10 +1306,10 @@ private Q_SLOTS:
         // SetBorderColorActive("accent") and SetBorderColorInactive("accent") resolve live theme accent/inactive
         // colors.
         {
-            PhosphorSurfaceShaders::SurfaceThemeColors theme;
-            theme.accent = QColor(QStringLiteral("#ffe09020"));
-            theme.inactive = QColor(QStringLiteral("#ff405070"));
-            surf->setThemeColors(theme);
+            DecorationPalette theme = comp.decorationPalette();
+            theme.accent = {224.0f / 255.0f, 144.0f / 255.0f, 32.0f / 255.0f, 1.0f}; // #E09020
+            theme.muted = {64.0f / 255.0f, 80.0f / 255.0f, 112.0f / 255.0f, 1.0f}; // #405070
+            comp.setDecorationPalette(theme);
 
             PhosphorRules::Rule accentRule = makeAppRule(
                 QStringLiteral("AccentBorderRule"), 105, QStringLiteral("deco.app"),
@@ -1341,7 +1341,7 @@ private Q_SLOTS:
                                     .arg(qGreen(activeAccentPx))
                                     .arg(qBlue(activeAccentPx))));
 
-            // Unfocus vid so inactiveColor takes effect and resolves m_themeColors.inactive (#405070).
+            // Unfocus vid so inactiveColor takes effect and resolves the muted color of the theme (#405070).
             comp.focusView(ViewId{});
             QVERIFY(renderer.renderFrame(comp, 104, /*forceRenderAll=*/true));
             if (gpu.rhi()) {

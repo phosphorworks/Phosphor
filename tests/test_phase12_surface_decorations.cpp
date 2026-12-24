@@ -566,9 +566,9 @@ void Phase12SurfaceDecorationsTest::unchangedFrameResolvesNoDecorationChain()
     style.borderWidth = style.borderWidth + 2;
     rig.comp.setDecorationStyle(style);
     expectResolves("decoration style", 2);
-    PhosphorSurfaceShaders::SurfaceThemeColors colors = rig.surfaceCtrl.themeColors();
-    colors.accent = QColor(0x10, 0xE0, 0x40, 0xFF);
-    rig.surfaceCtrl.setThemeColors(colors);
+    DecorationPalette palette = rig.comp.decorationPalette();
+    palette.accent = {16.0f / 255.0f, 224.0f / 255.0f, 64.0f / 255.0f, 1.0f};
+    rig.comp.setDecorationPalette(palette);
     expectResolves("theme colors", 2);
     SurfaceDecorationController::ViewRuleOverrides overrides;
     overrides.borderVisible = false;

@@ -333,17 +333,26 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
     return false;
 }
 
+/// The colors of the live theme for a pack that asks for them.
+PhosphorSurfaceShaders::SurfaceThemeColors themeColorsOf(const DecorationPalette& palette)
+{
+    const auto toColor = [](const std::array<float, 4>& c) {
+        return QColor::fromRgbF(std::clamp(c[0], 0.0f, 1.0f), std::clamp(c[1], 0.0f, 1.0f),
+                                std::clamp(c[2], 0.0f, 1.0f), std::clamp(c[3], 0.0f, 1.0f));
+    };
+    PhosphorSurfaceShaders::SurfaceThemeColors colors;
+    colors.accent = toColor(palette.accent);
+    colors.inactive = toColor(palette.muted);
+    colors.background = toColor(palette.surface);
+    colors.foreground = toColor(palette.text);
+    return colors;
+}
+
 } // namespace
 
 SurfaceDecorationController::SurfaceDecorationController()
 {
     ensurePhosphorDecorationSurfacesRegistered();
-
-    // Seed theme colors from the formal Phosphor Window Chrome dark palette (Theme.qml).
-    m_themeColors.accent = QColor(0x3B, 0x82, 0xF6, 0xFF);
-    m_themeColors.inactive = QColor(0x94, 0xA3, 0xB8, 0xFF);
-    m_themeColors.background = QColor(0x07, 0x0F, 0x22, 0xFF);
-    m_themeColors.foreground = QColor(0xE6, 0xED, 0xFF, 0xFF);
 
     m_effectsChangedConn =
         QObject::connect(&m_registry, &PhosphorSurfaceShaders::SurfaceShaderRegistry::effectsChanged, [this]() {
@@ -472,16 +481,6 @@ void SurfaceDecorationController::setDecorationTree(const PhosphorSurfaceShaders
         return;
     }
     m_decorationTree = tree;
-    ++m_configRevision;
-    invalidateChainCaches();
-    if (m_compositor) {
-        m_compositor->damageAllOutputs();
-    }
-}
-
-void SurfaceDecorationController::setThemeColors(const PhosphorSurfaceShaders::SurfaceThemeColors& colors)
-{
-    m_themeColors = colors;
     ++m_configRevision;
     invalidateChainCaches();
     if (m_compositor) {
@@ -994,6 +993,7 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
     QStringList enabledIds = flatProfile.enabledChain();
     QVariantMap allPackParams = flatProfile.effectiveParameters();
 
+    const PhosphorSurfaceShaders::SurfaceThemeColors themeColors = themeColorsOf(compositor.decorationPalette());
     const auto resolveRuleColorToken = [](const QString& raw, const QColor& systemColor) -> QString {
         if (raw.compare(QLatin1StringView("accent"), Qt::CaseInsensitive) == 0) {
             return systemColor.isValid() ? systemColor.name(QColor::HexArgb) : QString();
@@ -1009,12 +1009,10 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
     const auto ruleBorderColors = [&](const ViewRuleOverrides& rule) {
         RuleBorderColors colors;
         if (rule.borderColorActive.has_value()) {
-            colors.active = resolveRuleColorToken(*rule.borderColorActive, m_themeColors.accent);
+            colors.active = resolveRuleColorToken(*rule.borderColorActive, themeColors.accent);
         }
         if (rule.borderColorInactive.has_value()) {
-            colors.inactive =
-                resolveRuleColorToken(*rule.borderColorInactive,
-                                      m_themeColors.inactive.isValid() ? m_themeColors.inactive : m_themeColors.accent);
+            colors.inactive = resolveRuleColorToken(*rule.borderColorInactive, themeColors.inactive);
         } else {
             colors.inactive = colors.active;
         }
@@ -1113,7 +1111,7 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
                     if ((!ruleOv->borderColorActive.has_value() || !ruleOv->borderColorInactive.has_value())
                         && m_registry.hasEffect(borderId)) {
                         // Preserve live theme colors for the un-overridden slot before clearing metadata accent flags.
-                        PhosphorSurfaceShaders::resolveThemeParamColors(m_registry.effect(borderId), bp, m_themeColors);
+                        PhosphorSurfaceShaders::resolveThemeParamColors(m_registry.effect(borderId), bp, themeColors);
                     }
                     // Disable host theme/accent overrides so the resolved rule colors win over metadata defaults.
                     bp.insert(QStringLiteral("useSystemAccent"), false);
@@ -1147,7 +1145,7 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
                     tp.insert(QStringLiteral("strength"), clamped);
                 }
                 if (ruleOv->tintColor.has_value()) {
-                    const QString resolved = resolveRuleColorToken(*ruleOv->tintColor, m_themeColors.accent);
+                    const QString resolved = resolveRuleColorToken(*ruleOv->tintColor, themeColors.accent);
                     if (!resolved.isEmpty()) {
                         tp.insert(QStringLiteral("tintColor"), resolved);
                     }
@@ -1308,7 +1306,7 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
         if (squareCorners) {
             (void)PhosphorSurfaceShaders::resolveWindowStateParams(eff, friendly, isMaximized, /*squareCorners=*/true);
         }
-        PhosphorSurfaceShaders::resolveThemeParamColors(eff, friendly, m_themeColors);
+        PhosphorSurfaceShaders::resolveThemeParamColors(eff, friendly, themeColors);
 
         const std::uint64_t progId = requestBakePack(eff.id);
         if (progId == 0) {
