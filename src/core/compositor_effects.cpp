@@ -3141,6 +3141,12 @@ void Compositor::fitTabToFrame(ViewId viewId, const TabFrames& frames, bool skip
         // The view closes, and its session keeps this place.
         if (inState) {
             storePlace(viewId, place);
+            if (vh->isXwayland && isViewMaximized(viewId) && !isViewFullscreen(viewId)) {
+                // An X11 window stays maximized for its next map, without the strip and on the output of now.
+                if (const RectI area = maximizedGeometryFor(viewId); !area.isEmpty()) {
+                    placeUnmappedView(*vh, area, /*isStateGeometry=*/true);
+                }
+            }
         } else if (!place.isEmpty()) {
             placeUnmappedView(*vh, limitTabContent(viewId, place), vh->geometryIsState);
         }

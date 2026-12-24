@@ -12231,6 +12231,107 @@ private Q_SLOTS:
         QCOMPARE(asked.geometry, f.comp.views().hot(tabs[0])->geometry);
     }
 
+    /// A maximized X11 window unmaps, and it stays maximized for its next map. It gets its area without the room of the
+    /// chips. A layout that is open gives it its output, and a place outside of the outputs does not count.
+    void testUnmappedX11WindowKeepsItsMaximizedArea_data()
+    {
+        QTest::addColumn<QString>("way");
+        QTest::newRow("tab") << QStringLiteral("tab");
+        QTest::newRow("open layout on another output") << QStringLiteral("other");
+        QTest::newRow("open layout without a place") << QStringLiteral("other, no place");
+        QTest::newRow("open layout off the screen") << QStringLiteral("parked");
+    }
+    void testUnmappedX11WindowKeepsItsMaximizedArea()
+    {
+        QFETCH(QString, way);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-x11maxunmap")));
+        f.comp.setTabIndicatorConfig(ChipFixture::chips());
+        const OutputId first = f.comp.primaryOutput();
+        const OutputId second = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(second.isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.open(0, "app.waits", 300, 200));
+        const ViewId waits = f.comp.stackingOrder().back();
+        std::array<ViewId, 2> tabs;
+        for (ViewId& tab : tabs) {
+            tab = f.comp.createXwaylandView(SurfaceId{}, RectI{100, 100, 300, 300}, "Tab", "org.test.tab",
+                                            ViewSizeHints{});
+            f.comp.setViewServerDecorations(tab, false);
+            f.comp.setXwaylandViewMapped(tab, true);
+        }
+        const ViewId vid = tabs[0];
+        QVERIFY(f.comp.setViewMaximized(vid, true));
+        QVERIFY(f.settle());
+        RectI area = f.comp.views().hot(vid)->geometry;
+
+        struct Asked
+        {
+            ViewId view;
+            RectI geometry;
+        } asked{.view = vid, .geometry = area};
+        XwaylandHooks hooks;
+        hooks.userData = &asked;
+        hooks.onViewConfigure = [](void* userData, ViewId view, const RectI& geometry, bool) {
+            if (auto* const last = static_cast<Asked*>(userData); last->view == view) {
+                last->geometry = geometry;
+            }
+        };
+        f.comp.setXwaylandHooks(hooks);
+        const auto unhook = qScopeGuard([&f]() {
+            f.comp.setXwaylandHooks(XwaylandHooks{});
+        });
+        OutputId output = first;
+        if (way != QStringLiteral("tab")) {
+            LayoutTransactionTarget target{.view = vid,
+                                           .targetGeometry = {0, 5000, 600, 800},
+                                           .placeFrame = {0, 5000, 600, 800},
+                                           .output = first};
+            if (way.startsWith(QStringLiteral("other"))) {
+                output = second;
+                area = RectI{1200, 0, 1000, 700};
+                target.targetGeometry = area;
+                target.placeFrame = way == QStringLiteral("other") ? RectI{1300, 50, 300, 300} : RectI{};
+                target.output = {};
+            }
+            // The other window does not answer, so the layout stays open.
+            const std::array<LayoutTransactionTarget, 2> targets{
+                target,
+                LayoutTransactionTarget{.view = waits,
+                                        .targetGeometry = {0, 0, 500, 700},
+                                        .placeFrame = {0, 0, 500, 700}},
+            };
+            QVERIFY(f.comp.beginLayoutTransaction(targets) != 0);
+            QVERIFY(f.comp.layoutTransactions().entryFor(vid) != nullptr);
+            QCOMPARE(asked.geometry, target.targetGeometry);
+        } else {
+            const TabGroupId group = f.comp.createTabGroup(vid);
+            QVERIFY(f.comp.addViewToTabGroup(group, tabs[1]));
+            QVERIFY(f.comp.activateTabInGroup(group, vid));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.isViewMaximized(vid));
+            QVERIFY(f.comp.views().hot(vid)->geometry.height < area.height - 30);
+        }
+        f.comp.setXwaylandViewMapped(vid, false);
+        QVERIFY(f.comp.isViewMaximized(vid));
+        QCOMPARE(f.comp.views().hot(vid)->output, output);
+        QCOMPARE(f.comp.views().hot(vid)->geometry, area);
+        QCOMPARE(asked.geometry, area);
+        // The client answers the last configure, and the window manager reports the unmap again.
+        f.comp.updateXwaylandViewGeometryFromClient(vid, asked.geometry);
+        QCOMPARE(f.comp.views().hot(vid)->output, output);
+        f.comp.setXwaylandViewMapped(vid, false);
+        f.comp.setXwaylandViewMapped(vid, true);
+        QCOMPARE(f.comp.views().hot(vid)->output, output);
+        QCOMPARE(f.comp.views().hot(vid)->geometry, area);
+
+        // The window goes back to a place on its output.
+        QVERIFY(f.comp.setViewMaximized(vid, false));
+        QCoreApplication::processEvents();
+        QCOMPARE(f.comp.outputForFrame(f.comp.views().hot(vid)->geometry), output);
+    }
+
     /// A free window leaves fullscreen on a hidden workspace while a tiled one shows. It keeps its size.
     void testHiddenWindowThatLeavesFullscreenKeepsItsSize()
     {
