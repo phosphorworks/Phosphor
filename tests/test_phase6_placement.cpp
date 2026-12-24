@@ -9051,6 +9051,79 @@ private Q_SLOTS:
         pumpAll();
     }
 
+    void testTheOtherTabsAreNoWindowsOfTheDesktop_data()
+    {
+        QTest::addColumn<bool>("floating");
+        QTest::newRow("in no zone") << false;
+        QTest::newRow("floating") << true;
+    }
+    /// The engine has one window for a tab group, so its lists do not have the other tabs.
+    void testTheOtherTabsAreNoWindowsOfTheDesktop()
+    {
+        QFETCH(const bool, floating);
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        Compositor comp;
+        std::vector<OutputSpec> specs = {
+            OutputSpec{.name = "OUT-1", .width = 1920, .height = 1080, .x = 0, .y = 0, .scale = 1.0},
+        };
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p6-tabrows"));
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-p6-tabrows-test");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto stopPlacement = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel first;
+        TestToplevel second;
+        QVERIFY(first.create(client, comp, "org.example.first", "First", 640, 480));
+        const ViewId firstTab = comp.stackingOrder().back();
+        QVERIFY(second.create(client, comp, "org.example.second", "Second", 640, 480));
+        const ViewId secondTab = comp.stackingOrder().back();
+        QVERIFY(firstTab != secondTab);
+        const auto skipsTaskbar = [&](ViewId view) {
+            QCoreApplication::processEvents();
+            const QString id = QString::fromStdString(comp.views().cold(view)->stableId);
+            const auto meta = placement.runtime()->windowRegistry()->metadata(id);
+            return meta && meta->skipTaskbar.value_or(false);
+        };
+        const auto rows = [&] {
+            QCoreApplication::processEvents();
+            QStringList ids;
+            for (const auto& row : placement.runtime()->windowTracker()->getWindowStatesForDesktop(QString(), 1)) {
+                ids.append(row.windowId);
+            }
+            return ids;
+        };
+        const QString secondId = placement.canonicalIdForView(secondTab);
+        PhosphorZones::AssignmentEntry snapping;
+        snapping.mode = PhosphorZones::AssignmentEntry::Snapping;
+        placement.runtime()->layoutManager()->setAssignmentEntryDirect(QStringLiteral("OUT-1"), 0, QString(), snapping);
+        for (const ViewId view : {firstTab, secondTab}) {
+            placement.runtime()->windowTracker()->setWindowFloating(placement.canonicalIdForView(view), floating);
+        }
+        QVERIFY(!skipsTaskbar(secondTab));
+        QVERIFY(rows().contains(secondId));
+
+        const TabGroupId group = comp.createTabGroup(firstTab);
+        QVERIFY(comp.addViewToTabGroup(group, secondTab));
+        client.pump(comp);
+        QVERIFY(!skipsTaskbar(firstTab));
+        QVERIFY(skipsTaskbar(secondTab));
+        QVERIFY(!rows().contains(secondId));
+
+        QVERIFY(comp.removeViewFromTabGroup(secondTab));
+        client.pump(comp);
+        QVERIFY(!skipsTaskbar(firstTab));
+        QVERIFY(!skipsTaskbar(secondTab));
+        QVERIFY(rows().contains(secondId));
+    }
+
     void testWindowCorrelationIconsAndInactiveDesktopGeometry()
     {
         ScopedTestEnv env;
@@ -9307,6 +9380,22 @@ private Q_SLOTS:
         QVERIFY(meta.has_value());
         QCOMPARE(meta->virtualDesktop, 1);
         QCOMPARE(meta->virtualDesktops, QList<int>({1, 2}));
+        QCOMPARE(meta->windowType, PhosphorProtocol::WindowType::Normal);
+
+        // A modal dialog is a dialog for the engines too, and a window again without it.
+        const auto windowType = [&placement, &expectedStable] {
+            QCoreApplication::processEvents();
+            const auto now = placement.runtime()->windowRegistry()->metadata(expectedStable);
+            return now ? now->windowType : PhosphorProtocol::WindowType::Unknown;
+        };
+        QVERIFY(client.wmDialog != nullptr);
+        xdg_dialog_v1* const dialog = xdg_wm_dialog_v1_get_xdg_dialog(client.wmDialog, win.toplevel);
+        xdg_dialog_v1_set_modal(dialog);
+        client.pump(comp);
+        QCOMPARE(windowType(), PhosphorProtocol::WindowType::Dialog);
+        xdg_dialog_v1_destroy(dialog);
+        client.pump(comp);
+        QCOMPARE(windowType(), PhosphorProtocol::WindowType::Normal);
 
         QVERIFY(comp.setViewSticky(vid, true));
         QCoreApplication::processEvents();
