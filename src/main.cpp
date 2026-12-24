@@ -794,6 +794,9 @@ int main(int argc, char* argv[])
         return compositor.sessionLock().hasPendingLockedOutputs() ? Phosphor::ConfigWatchLock::Locking
                                                                   : Phosphor::ConfigWatchLock::Locked;
     };
+    configWatcherHooks.loaded = [&configManager]() {
+        return configManager.loadedFingerprint();
+    };
     configWatcherHooks.reload = [&configIpcTarget]() {
         (void)configIpcTarget.reload();
     };
@@ -802,11 +805,11 @@ int main(int argc, char* argv[])
                      &Phosphor::ConfigFileWatcher::onSessionLockedChanged);
 
     configIpcTarget.setOnReloadedCallback([&bindsIpcTarget, &configWatcher]() {
-        configWatcher.markLoaded();
+        configWatcher.onLoaded();
         bindsIpcTarget.emitReloaded();
     });
     bindsIpcTarget.setOnReloadedCallback([&configIpcTarget, &configWatcher](bool ok) {
-        configWatcher.markLoaded();
+        configWatcher.onLoaded();
         configIpcTarget.emitReloaded(ok);
     });
 

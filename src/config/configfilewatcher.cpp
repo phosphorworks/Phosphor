@@ -37,20 +37,20 @@ ConfigFileWatcher::ConfigFileWatcher(const QString& path, ConfigFileWatcherHooks
     , m_path(path)
     , m_dir(path.isEmpty() ? QString() : QFileInfo(path).absolutePath())
     , m_hooks(std::move(hooks))
-    , m_loaded(ConfigFileFingerprint::read(path))
 {
     m_delay.setSingleShot(true);
     m_delay.setInterval(ReloadDelay);
     connect(&m_delay, &QTimer::timeout, this, &ConfigFileWatcher::onReloadDelayElapsed);
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, &ConfigFileWatcher::onPathChanged);
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, &ConfigFileWatcher::onPathChanged);
-    ensureWatchPaths();
+    // The first load is over. The file can have changed since then.
+    onLoaded();
 }
 
-void ConfigFileWatcher::markLoaded()
+void ConfigFileWatcher::onLoaded()
 {
-    m_loaded = ConfigFileFingerprint::read(m_path);
     ensureWatchPaths();
+    scheduleReloadIfChanged();
 }
 
 void ConfigFileWatcher::onSessionLockedChanged(bool locked)
@@ -133,7 +133,7 @@ void ConfigFileWatcher::scheduleReloadIfChanged()
 
 bool ConfigFileWatcher::isReloadNeeded() const
 {
-    return !m_stopped && m_hooks.enabled() && ConfigFileFingerprint::read(m_path) != m_loaded;
+    return !m_stopped && m_hooks.enabled() && ConfigFileFingerprint::read(m_path) != m_hooks.loaded();
 }
 
 } // namespace Phosphor

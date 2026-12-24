@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// ConfigFileWatcher: when it reloads the config file, with the session unlocked, locked and between the two.
+// ConfigFileWatcher: when it reloads the config file, with the session unlocked, locked and between the two, and after
+// a write at a chosen moment of a load.
 
 #include <config/ConfigFileWatcher.h>
 
@@ -13,6 +14,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <functional>
 #include <memory>
 #include <utility>
 
@@ -32,7 +34,21 @@ struct Fixture
     ConfigWatchLock lock = ConfigWatchLock::Unlocked;
     int reloads = 0;
     int reloadsWhileLocked = 0;
+    ConfigFileFingerprint loaded;
+    /// Runs one time, in the next load, after the load took the fingerprint and read the file.
+    std::function<void()> duringLoad;
     std::unique_ptr<ConfigFileWatcher> watcher;
+
+    void load()
+    {
+        loaded = ConfigFileFingerprint::read(path);
+        if (const std::function<void()> action = std::exchange(duringLoad, {})) {
+            action();
+        }
+        if (watcher) {
+            watcher->onLoaded();
+        }
+    }
 
     void startWatcher()
     {
@@ -43,10 +59,13 @@ struct Fixture
         hooks.lock = [this]() {
             return lock;
         };
+        hooks.loaded = [this]() {
+            return loaded;
+        };
         hooks.reload = [this]() {
             ++reloads;
             reloadsWhileLocked += lock == ConfigWatchLock::Unlocked ? 0 : 1;
-            watcher->markLoaded();
+            load();
         };
         watcher = std::make_unique<ConfigFileWatcher>(path, std::move(hooks));
     }
@@ -85,6 +104,10 @@ private Q_SLOTS:
     void loadWhileLockedCountsAsLoaded();
     void disabledWatchDoesNotReloadAfterUnlock();
     void stopEndsTheReloads();
+    void writeDuringALoadReloadsOnceMore();
+    void writeDuringALoadWhileLockedReloadsAfterUnlock();
+    void writeBeforeTheWatcherStartsReloadsOnce();
+    void writeBeforeALoadDoesNotReload();
 
 private:
     std::unique_ptr<Fixture> m_f;
@@ -95,6 +118,10 @@ void TestConfigFileWatcher::init()
     m_f = std::make_unique<Fixture>();
     QVERIFY(m_f->dir.isValid());
     if (qstrcmp(QTest::currentTestFunction(), "reloadsWhenTheDirectoryAppears") != 0) {
+        QVERIFY(m_f->change());
+    }
+    m_f->load();
+    if (qstrcmp(QTest::currentTestFunction(), "writeBeforeTheWatcherStartsReloadsOnce") == 0) {
         QVERIFY(m_f->change());
     }
     m_f->startWatcher();
@@ -182,7 +209,7 @@ void TestConfigFileWatcher::loadWhileLockedCountsAsLoaded()
 {
     m_f->setLocked(true);
     QVERIFY(m_f->change());
-    m_f->watcher->markLoaded();
+    m_f->load();
     m_f->setLocked(false);
     QTest::qWait(kSettleMs);
     QCOMPARE(m_f->reloads, 0);
@@ -206,6 +233,54 @@ void TestConfigFileWatcher::stopEndsTheReloads()
     m_f->watcher->stop();
     QVERIFY(m_f->change());
     m_f->setLocked(false);
+    QTest::qWait(kSettleMs);
+    QCOMPARE(m_f->reloads, 0);
+}
+
+void TestConfigFileWatcher::writeDuringALoadReloadsOnceMore()
+{
+    bool written = false;
+    m_f->duringLoad = [this, &written]() {
+        written = m_f->change();
+    };
+    QVERIFY(m_f->change());
+    QTRY_COMPARE(m_f->reloads, 2);
+    QVERIFY(written);
+    // The second load read the last version, so no loop follows.
+    QTest::qWait(kSettleMs);
+    QCOMPARE(m_f->reloads, 2);
+}
+
+void TestConfigFileWatcher::writeDuringALoadWhileLockedReloadsAfterUnlock()
+{
+    m_f->setLocked(true);
+    bool written = false;
+    m_f->duringLoad = [this, &written]() {
+        written = m_f->change();
+    };
+    m_f->load();
+    QVERIFY(written);
+    QTest::qWait(kSettleMs);
+    QCOMPARE(m_f->reloads, 0);
+    m_f->setLocked(false);
+    QTRY_COMPARE(m_f->reloads, 1);
+    QTest::qWait(kSettleMs);
+    QCOMPARE(m_f->reloads, 1);
+}
+
+void TestConfigFileWatcher::writeBeforeTheWatcherStartsReloadsOnce()
+{
+    // init() wrote the file after the first load and before it made the watcher.
+    QTRY_COMPARE(m_f->reloads, 1);
+    QTest::qWait(kSettleMs);
+    QCOMPARE(m_f->reloads, 1);
+}
+
+void TestConfigFileWatcher::writeBeforeALoadDoesNotReload()
+{
+    // A settings page or an IPC call saves the file and then loads it.
+    QVERIFY(m_f->change());
+    m_f->load();
     QTest::qWait(kSettleMs);
     QCOMPARE(m_f->reloads, 0);
 }
