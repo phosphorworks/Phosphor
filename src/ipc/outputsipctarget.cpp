@@ -3,6 +3,7 @@
 
 #include <ipc/OutputsIpcTarget.h>
 
+#include <backend/IBackend.h>
 #include <core/Compositor.h>
 #include <placement/PlacementController.h>
 
@@ -349,6 +350,17 @@ bool OutputsIpcTarget::setEnabled(const QString& name, bool enabled)
     if (!m_compositor || !oid.isValid()) {
         sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
         return false;
+    }
+    // The hardware goes first. An output that is off only here still shows its last frame.
+    if (IBackend* const backend = m_compositor->backend();
+        backend && m_compositor->outputs().hot(oid)->enabled != enabled) {
+        OutputConfigProposal proposal;
+        proposal.output = oid;
+        proposal.enabled = enabled;
+        if (!backend->applyOutputConfiguration({proposal}, /*commit=*/true)) {
+            sendErrorReply(QStringLiteral("Failed to turn output %1 on or off").arg(name));
+            return false;
+        }
     }
     return m_compositor->setOutputEnabled(oid, enabled);
 }

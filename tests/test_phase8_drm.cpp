@@ -263,6 +263,9 @@ struct MockKmsState
 
     bool timestampMonotonic = true;
     bool rejectAllTestOnly = false;
+    /// Reject a CRTC that goes on with no primary FB, as real drivers do.
+    bool rejectActiveWithoutFb = false;
+    bool failDumbBuffer = false;
     bool rejectCursorPlane = false;
     bool failCommit = false;
     int failBlobAfterCount = -1;
@@ -329,6 +332,24 @@ public:
         const bool isTest = (flags & DRM_MODE_ATOMIC_TEST_ONLY) != 0;
         if (isTest && m_state->rejectAllTestOnly) {
             return -EINVAL;
+        }
+        if (m_state->rejectActiveWithoutFb) {
+            const bool goesOn = std::any_of(updates.begin(), updates.end(), [this](const AtomicPropUpdate& u) {
+                return u.value == 1
+                    && std::any_of(m_state->crtcs.begin(), m_state->crtcs.end(), [&u](const KmsCrtcInfo& c) {
+                           return u.objectId == c.crtcId && u.propId == c.props.active;
+                       });
+            });
+            const bool hasFb = std::any_of(updates.begin(), updates.end(), [this](const AtomicPropUpdate& u) {
+                return u.value != 0
+                    && std::any_of(m_state->planes.begin(), m_state->planes.end(), [&u](const KmsPlaneInfo& p) {
+                           return p.type == KmsPlaneType::Primary && u.objectId == p.planeId
+                               && u.propId == p.props.fbId;
+                       });
+            });
+            if (goesOn && !hasFb) {
+                return -EINVAL;
+            }
         }
         if (m_state->rejectCursorPlane) {
             for (const AtomicPropUpdate& u : updates) {
@@ -420,6 +441,9 @@ public:
     bool createDumbBuffer(int /*drmFd*/, std::uint32_t width, std::uint32_t height, std::uint32_t /*drmFormat*/,
                           KmsDumbBuffer& outBuffer) override
     {
+        if (m_state->failDumbBuffer) {
+            return false;
+        }
         outBuffer.handle = m_state->nextDumbHandle++;
         outBuffer.fbId = m_state->nextFbId++;
         outBuffer.width = width;
@@ -2140,6 +2164,64 @@ void Phase8DrmTest::testKmsDpmsPowerOffWakeAndDeferredPageFlip()
     QVERIFY(findProp(hdmiWakeCommit, 31, 3002, val) && val != 0); // Primary FB_ID != 0
     kmsState->pendingFlips.push_back(KmsPageFlipEvent{21, 100'000'000ULL, 1});
     QVERIFY(drm->dispatchPageFlips());
+
+    // An output that a configuration turns on has no frame yet, so it starts with a black FB. Each request goes to the
+    // driver, also one that comes before the first frame.
+    kmsState->rejectActiveWithoutFb = true;
+    KmsOutput* const hdmiOut = drm->kms().findOutputById(hdmi1);
+    QVERIFY(hdmiOut != nullptr);
+    OutputConfigProposal hdmiConfig;
+    hdmiConfig.output = hdmi1;
+    hdmiConfig.enabled = false;
+    kmsState->atomicCalls.clear();
+    QVERIFY(drm->applyOutputConfiguration({hdmiConfig}, /*commit=*/true));
+    QVERIFY(findProp(kmsState->atomicCalls.back(), 21, 2001, val) && val == 0); // CRTC ACTIVE = 0
+    QVERIFY(!drm->canPresentOutput(hdmi1));
+    const std::size_t fbsWhileOff = kmsState->liveFbs.size();
+    hdmiConfig.enabled = true;
+    QVERIFY(drm->applyOutputConfiguration({hdmiConfig}, /*commit=*/false));
+    QVERIFY(!drm->canPresentOutput(hdmi1));
+    kmsState->rejectAllTestOnly = true;
+    QVERIFY(!drm->applyOutputConfiguration({hdmiConfig}, /*commit=*/true));
+    QVERIFY(!drm->canPresentOutput(hdmi1));
+    kmsState->rejectAllTestOnly = false;
+    QCOMPARE(kmsState->liveFbs.size(), fbsWhileOff);
+    QVERIFY(drm->applyOutputConfiguration({hdmiConfig}, /*commit=*/true));
+    QVERIFY(drm->canPresentOutput(hdmi1));
+    const RecordedAtomicCall hdmiEnableCommit = kmsState->atomicCalls.back();
+    QVERIFY(findProp(hdmiEnableCommit, 21, 2001, val) && val == 1); // CRTC ACTIVE = 1
+    QVERIFY(findProp(hdmiEnableCommit, 21, 2002, val) && val != 0); // CRTC MODE_ID != 0
+    QVERIFY(findProp(hdmiEnableCommit, 31, 3002, val) && val == hdmiOut->blackBuffer.fbId);
+    hdmiConfig.hasMode = true;
+    hdmiConfig.width = 1280;
+    hdmiConfig.height = 720;
+    hdmiConfig.refreshMilliHz = 60000;
+    QVERIFY(drm->applyOutputConfiguration({hdmiConfig}, /*commit=*/true));
+    QCOMPARE(hdmiOut->blackBuffer.width, 1280u);
+    hdmiConfig.width = 1920;
+    hdmiConfig.height = 1080;
+    QVERIFY(drm->applyOutputConfiguration({hdmiConfig}, /*commit=*/true));
+    QCOMPARE(hdmiOut->blackBuffer.width, 1920u);
+    QCOMPARE(kmsState->liveFbs.size(), fbsWhileOff + 1);
+    // A request that fails leaves the black FB that is on the screen alone.
+    kmsState->failDumbBuffer = true;
+    QVERIFY(!drm->applyOutputConfiguration({hdmiConfig}, /*commit=*/true));
+    kmsState->failDumbBuffer = false;
+    kmsState->failCommit = true;
+    QVERIFY(!drm->applyOutputConfiguration({hdmiConfig}, /*commit=*/true));
+    kmsState->failCommit = false;
+    QCOMPARE(kmsState->liveFbs.size(), fbsWhileOff + 1);
+    QCOMPARE(kmsState->liveFbs.count(hdmiOut->blackBuffer.fbId), std::size_t{1});
+    QCOMPARE(hdmiOut->currentFbId, hdmiOut->blackBuffer.fbId);
+    // The black FB goes when a frame is on the screen in its place, and not before.
+    const std::uint32_t blackFb = hdmiOut->blackBuffer.fbId;
+    QVERIFY(drm->presentDmabufFrame(hdmi1, hdmiBuf, -1, fullDmg));
+    QVERIFY(findProp(kmsState->atomicCalls.back(), 31, 3002, val) && val != 0 && val != blackFb);
+    QCOMPARE(kmsState->liveFbs.count(blackFb), std::size_t{1});
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{21, 150'000'000ULL, 2});
+    QVERIFY(drm->dispatchPageFlips());
+    QCOMPARE(kmsState->liveFbs.count(blackFb), std::size_t{0});
+    kmsState->rejectActiveWithoutFb = false;
 
     // 2. DPMS OFF on active DP-1 keeps connector routing, sets ACTIVE=0, and disables planes.
     //    It also unpins scanout FBs and pauses 144 Hz frame pacing.

@@ -178,6 +178,9 @@ void KmsDevice::destroyOutputResources(KmsOutput& out)
             m_ops->destroyDumbBuffer(m_drmFd, buf);
         }
     }
+    if (out.blackBuffer.handle != 0 || out.blackBuffer.fbId != 0) {
+        m_ops->destroyDumbBuffer(m_drmFd, out.blackBuffer);
+    }
     out.hwCursorActive = false;
     out.hwCursorVisible = false;
     out.cursorCommitPending = false;
@@ -1186,6 +1189,22 @@ bool KmsDevice::applyOutputConfiguration(const std::vector<OutputConfigProposal>
 
     std::vector<KmsStagedOutputState> staged;
     staged.reserve(proposals.size());
+    std::vector<std::pair<std::uint32_t, KmsDumbBuffer>> blackBuffers;
+    // Whatever the list holds at the end is not on a screen.
+    struct BlackBufferGuard
+    {
+        IKmsOps& ops;
+        int drmFd;
+        std::vector<std::pair<std::uint32_t, KmsDumbBuffer>>& buffers;
+        ~BlackBufferGuard()
+        {
+            for (auto& [connectorId, buffer] : buffers) {
+                if (buffer.handle != 0 || buffer.fbId != 0) {
+                    ops.destroyDumbBuffer(drmFd, buffer);
+                }
+            }
+        }
+    } const blackBufferGuard{*m_ops, m_drmFd, blackBuffers};
 
     for (const OutputConfigProposal& prop : proposals) {
         const KmsOutput* const out = findOutputById(prop.output);
@@ -1242,7 +1261,7 @@ bool KmsDevice::applyOutputConfiguration(const std::vector<OutputConfigProposal>
             }
 
             // Attach the existing primary FB only when its dimensions match the target mode.
-            if (out->currentFbId != 0) {
+            if (out->currentFbId != 0 && out->currentFbId != out->blackBuffer.fbId) {
                 const KmsFbRecord* const fbRec = findFramebufferById(out->outputId, out->currentFbId);
                 const std::int32_t targetW = st.hasMode ? st.mode.width : out->currentMode.width;
                 const std::int32_t targetH = st.hasMode ? st.mode.height : out->currentMode.height;
@@ -1251,6 +1270,16 @@ bool KmsDevice::applyOutputConfiguration(const std::vector<OutputConfigProposal>
                     st.primaryFbWidth = fbRec ? fbRec->width : targetW;
                     st.primaryFbHeight = fbRec ? fbRec->height : targetH;
                 }
+            } else if (st.hasMode && out->powerOn) {
+                // Drivers reject ACTIVE=1 without an FB, so an output that has no frame yet starts black.
+                KmsDumbBuffer& black = blackBuffers.emplace_back(st.connectorId, KmsDumbBuffer{}).second;
+                if (!m_ops->createDumbBuffer(m_drmFd, static_cast<std::uint32_t>(st.mode.width),
+                                             static_cast<std::uint32_t>(st.mode.height), DRM_FORMAT_XRGB8888, black)) {
+                    return false;
+                }
+                st.primaryFbId = black.fbId;
+                st.primaryFbWidth = st.mode.width;
+                st.primaryFbHeight = st.mode.height;
             }
         }
         staged.push_back(std::move(st));
@@ -1261,6 +1290,12 @@ bool KmsDevice::applyOutputConfiguration(const std::vector<OutputConfigProposal>
         return false;
     }
     if (commit) {
+        // The old buffer goes after the commit, because the screen shows it until then.
+        for (auto& [connectorId, buffer] : blackBuffers) {
+            if (KmsOutput* const out = findOutputByConnector(connectorId)) {
+                std::swap(out->blackBuffer, buffer);
+            }
+        }
         for (const OutputConfigProposal& prop : proposals) {
             clearOverlayPlanes(prop.output);
         }
@@ -1548,6 +1583,13 @@ void KmsDevice::releaseRetiredFramebuffers()
             it = m_retiredFbs.erase(it);
         } else {
             ++it;
+        }
+    }
+    for (KmsOutput& out : m_outputs) {
+        // With no current FB on an output that is on, the plane can still show the black buffer.
+        const bool replaced = out.currentFbId != 0 && out.currentFbId != out.blackBuffer.fbId;
+        if (out.blackBuffer.fbId != 0 && !out.flipPending && (replaced || !out.enabled || !out.powerOn)) {
+            m_ops->destroyDumbBuffer(m_drmFd, out.blackBuffer);
         }
     }
 }
