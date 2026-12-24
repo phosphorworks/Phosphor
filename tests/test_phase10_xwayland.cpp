@@ -707,6 +707,8 @@ private Q_SLOTS:
     void tabGroupOfRealX11Windows();
     void stateOfRealX11WindowThatMapsAgain_data();
     void stateOfRealX11WindowThatMapsAgain();
+    void x11WindowHasItsStatesBeforeItsFirstFrame();
+    void statesAfterTheFirstFrameReachTheServerBeforeAnUnmap();
     void firstMapOfAMaximizedX11WindowKeepsItsMinimum();
     void firstMapOfAnX11WindowTakesItsStates_data();
     void firstMapOfAnX11WindowTakesItsStates();
@@ -2156,6 +2158,18 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain_data()
     QTest::newRow("a window becomes maximized directly after its unmap, then the user changes another state")
         << none << maximized << 0 << QStringLiteral("directly after the unmap, before a write of the window manager")
         << old << old << false << 1.0;
+    // The client writes its states while the window manager works on its map request.
+    const QString duringMap = QStringLiteral("an icon first, then during the map request");
+    QTest::newRow("a window becomes maximized during its map request")
+        << none << maximized << 0 << duringMap << old << old << false << 1.0;
+    QTest::newRow("maximized goes during the map request")
+        << maximized << none << 0 << duringMap << old << old << false << 1.0;
+    QTest::newRow("an icon becomes maximized during its map request")
+        << none << maximized << 0 << QStringLiteral("an icon by its property, then during the map request") << old
+        << old << false << 1.0;
+    QTest::newRow("a window becomes maximized before the window manager knows of the map")
+        << none << maximized << 0 << QStringLiteral("an icon first, then before the MapNotify") << old << old << false
+        << 1.0;
     QTest::newRow("a window becomes maximized, then the user changes another state")
         << none << maximized << 0 << QStringLiteral("before a change of the user") << old << old << false << 1.0;
     QTest::newRow("an icon stays an icon")
@@ -2382,6 +2396,20 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
         xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmState, XCB_ATOM_ATOM, 32,
                             static_cast<std::uint32_t>(atoms.size()), atoms.data());
     };
+    // The window manager reads a new title from the server, so the server then has each earlier write of it.
+    const auto windowManagerReads = [&](const std::string& title) {
+        xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8,
+                            static_cast<std::uint32_t>(title.size()), title.data());
+        xcb_flush(xconn);
+        return pumpUntil(
+            comp, nullptr,
+            [&]() {
+                return comp.views().cold(view)->title == title;
+            },
+            3000);
+    };
+    // A write on its way at the unmap could replace the states that the client writes after it.
+    QVERIFY(windowManagerReads("before the unmap"));
     xcb_unmap_window(xconn, window);
     const bool isDirect = when.startsWith(QStringLiteral("directly after the unmap"));
     const bool isDirectBeforeOwnWrite = isDirect && when.endsWith(QStringLiteral("window manager"));
@@ -2407,7 +2435,10 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
     const bool isIconBeforeStates = when == QStringLiteral("an icon, then the states");
     const bool becomesActive = when == QStringLiteral("an icon that becomes active");
     const bool byProperty = when == QStringLiteral("an icon by its property, a message follows");
-    const bool staysIcon = when == QStringLiteral("an icon that stays") || becomesActive || byProperty;
+    const bool duringMapRequest = when.endsWith(QStringLiteral("during the map request"));
+    const bool beforeMapNotify = when.endsWith(QStringLiteral("before the MapNotify"));
+    const bool isIconByProperty = byProperty || (duringMapRequest && when.contains(QStringLiteral("by its property")));
+    const bool staysIcon = when == QStringLiteral("an icon that stays") || becomesActive || isIconByProperty;
     const auto iconifyWindow = [&] {
         sendToRoot(internXAtom(comp, nullptr, xconn, "WM_CHANGE_STATE"), XCB_ICCCM_WM_STATE_ICONIC, 0);
         return pumpUntil(
@@ -2426,7 +2457,7 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
             3000));
     }
     const bool activeBeforeMap = when == QStringLiteral("an icon, active before the map");
-    if (isIconBeforeStates || activeBeforeMap || (staysIcon && !byProperty)) {
+    if (isIconBeforeStates || activeBeforeMap || (staysIcon && !isIconByProperty)) {
         QVERIFY(iconifyWindow());
     }
     if (staysIcon) {
@@ -2435,22 +2466,14 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
         xcb_icccm_set_wm_hints(xconn, window, &wmHints);
     }
     const bool duringMessage = when.startsWith(QStringLiteral("during a message"));
-    if ((after != before || isIconBeforeStates) && !byMessage && !duringMessage && !beforeOwnWrite && !isDirect) {
+    if ((after != before || isIconBeforeStates) && !byMessage && !duringMessage && !beforeOwnWrite && !isDirect
+        && !duringMapRequest && !beforeMapNotify) {
         writeStates();
     }
     const bool beforeUser = when == QStringLiteral("before a change of the user");
     if (beforeUser) {
-        // The title tells that the window manager has read the states.
-        const std::string title = "states written";
-        xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8,
-                            static_cast<std::uint32_t>(title.size()), title.data());
-        xcb_flush(xconn);
-        QVERIFY(pumpUntil(
-            comp, nullptr,
-            [&]() {
-                return comp.views().cold(view)->title == title;
-            },
-            3000));
+        // The window manager reads the title after the states.
+        QVERIFY(windowManagerReads("states written"));
         QVERIFY(comp.setViewSticky(view, true));
         QVERIFY(comp.setViewKeepAbove(view, true));
     }
@@ -2516,7 +2539,7 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
         std::free(
             pollXcbReply<xcb_get_geometry_reply_t>(comp, nullptr, xconn, xcb_get_geometry(xconn, window).sequence));
     };
-    if (byProperty) {
+    if (isIconByProperty) {
         const xcb_atom_t hidden = internXAtom(comp, nullptr, xconn, "_NET_WM_STATE_HIDDEN");
         xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmState, XCB_ATOM_ATOM, 32, 1, &hidden);
     }
@@ -2538,7 +2561,7 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
             },
             3000));
     }
-    if (when == QStringLiteral("an icon first")) {
+    if (when.startsWith(QStringLiteral("an icon first"))) {
         QVERIFY(iconifyWindow());
     }
     if (when == QStringLiteral("after the map")) {
@@ -2579,7 +2602,22 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
         bool maximized = false;
         bool fullscreen = false;
         OutputId output{};
+        std::function<void()> write{};
     } atMap{.comp = &comp};
+    if (duringMapRequest) {
+        // The window manager decides about the icon after it read the states and before it can write them.
+        atMap.write = [&] {
+            writeStates();
+            std::free(xcb_get_input_focus_reply(xconn, xcb_get_input_focus(xconn), nullptr));
+        };
+    }
+    if (beforeMapNotify) {
+        // The server keeps the map of the window manager back until the end of the grab.
+        atMap.write = [&] {
+            xcb_grab_server(xconn);
+            std::free(xcb_get_input_focus_reply(xconn, xcb_get_input_focus(xconn), nullptr));
+        };
+    }
     PlacementObserver observer;
     observer.userData = &atMap;
     observer.onViewMapped = [](void* userData, ViewId id) {
@@ -2588,6 +2626,11 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
         at->maximized = at->comp->isViewMaximized(id);
         at->fullscreen = at->comp->isViewFullscreen(id);
         at->output = at->comp->views().hot(id)->output;
+    };
+    observer.onViewStateChanged = [](void* userData, ViewId) {
+        if (const auto once = std::exchange(static_cast<AtMap*>(userData)->write, nullptr)) {
+            once();
+        }
     };
     comp.setPlacementObserver(observer);
     const auto noObserver = qScopeGuard([&comp] {
@@ -2598,14 +2641,51 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
     // A panel is new on the output.
     const RectI area = isLarger ? full : RectI{full.x, full.y + 40, full.width, full.height - 40};
     comp.outputs().hot(output)->usableArea = area;
+    if (beforeMapNotify) {
+        xcb_map_window(xconn, window);
+        xcb_flush(xconn);
+        QVERIFY(pumpUntil(comp, nullptr, [&]() {
+            return !atMap.write;
+        }));
+        xcb_ungrab_server(xconn);
+        // The window manager reads no event in this time.
+        bool isViewable = false;
+        for (int i = 0; i < 300 && !isViewable; ++i) {
+            auto* const reply =
+                xcb_get_window_attributes_reply(xconn, xcb_get_window_attributes(xconn, window), nullptr);
+            isViewable = reply && reply->map_state == XCB_MAP_STATE_VIEWABLE;
+            std::free(reply);
+            if (!isViewable) {
+                QTest::qSleep(10);
+            }
+        }
+        QVERIFY(isViewable);
+        writeStates();
+        std::free(xcb_get_input_focus_reply(xconn, xcb_get_input_focus(xconn), nullptr));
+    }
     QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, window, 400 * factor, 300 * factor, 0xFF884422u));
     QVERIFY(isMapped(true));
+    QVERIFY(!atMap.write);
     const RectI expected = after == QStringLiteral("maximized") ? contentOf(after, area)
         : after == QStringLiteral("fullscreen")                 ? full
                                                                 : place;
     QVERIFY2(hasGeometry(expected), qPrintable(actual()));
     QVERIFY(hasState(after));
     QCOMPARE(comp.isViewVisibleOnActiveWorkspace(view), !staysIcon);
+    const auto hasHiddenState = [&] {
+        const xcb_atom_t hidden = internXAtom(comp, nullptr, xconn, "_NET_WM_STATE_HIDDEN");
+        auto* const reply = pollXcbReply<xcb_get_property_reply_t>(
+            comp, nullptr, xconn, xcb_get_property(xconn, 0, window, netWmState, XCB_ATOM_ATOM, 0, 16).sequence);
+        const auto freeReply = qScopeGuard([reply] {
+            std::free(reply);
+        });
+        if (!reply) {
+            return false;
+        }
+        const auto* const atoms = static_cast<const xcb_atom_t*>(xcb_get_property_value(reply));
+        return std::find(atoms, atoms + reply->value_len, hidden) != atoms + reply->value_len;
+    };
+    QCOMPARE(hasHiddenState(), staysIcon);
     QCOMPARE(comp.views().hot(view)->sticky, beforeOwnWrite || beforeUser);
     // The states that the client wrote during its message are newer than the message.
     QCOMPARE(comp.views().hot(view)->keepAbove,
@@ -2647,6 +2727,177 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
     QCOMPARE(comp.views().hot(view)->output, output);
     xcb_destroy_window(xconn, window);
     xcb_flush(xconn);
+}
+
+/// A client can wait with its first frame until its window is not hidden. The property has the decision of the window
+/// manager about the icon at the map.
+void TestPhase10Xwayland::x11WindowHasItsStatesBeforeItsFirstFrame()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    Compositor comp;
+    OutputSpec spec;
+    spec.name = "HEADLESS-1";
+    spec.width = 1280;
+    spec.height = 720;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p10-frame"));
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.scaleMode = XwaylandScaleMode::AppScale;
+    opts.displayNumberStart = 120;
+    QVERIFY(xwMgr.start(comp, opts));
+    const auto cleanup = qScopeGuard([&]() {
+        xwMgr.stop();
+        comp.shutdown();
+    });
+    QVERIFY(pumpUntil(comp, nullptr, [&]() {
+        return xwMgr.isReady();
+    }));
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+    xcb_connection_t* const xconn = connectXcbWhilePumping(comp, nullptr, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    const auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    const xcb_screen_t* const screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    const xcb_atom_t netWmState = internXAtom(comp, nullptr, xconn, "_NET_WM_STATE");
+    const auto createWindow = [&] {
+        const xcb_window_t window = xcb_generate_id(xconn);
+        const std::uint32_t vals[2] = {screen->white_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+        xcb_create_window(xconn, XCB_COPY_FROM_PARENT, window, screen->root, 0, 0, 400, 300, 0,
+                          XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK,
+                          vals);
+        return window;
+    };
+    const auto mappedViews = [&] {
+        int count = 0;
+        for (const ViewId id : comp.views().ids()) {
+            count += comp.views().hot(id)->mapped ? 1 : 0;
+        }
+        return count;
+    };
+    const xcb_atom_t hidden = internXAtom(comp, nullptr, xconn, "_NET_WM_STATE_HIDDEN");
+    const xcb_window_t window = createWindow();
+    // Without a background, Xwayland has nothing to show until the client draws.
+    const std::uint32_t noBackground = XCB_BACK_PIXMAP_NONE;
+    xcb_change_window_attributes(xconn, window, XCB_CW_BACK_PIXMAP, &noBackground);
+    // The property has the hidden state from before, but the client asks for no icon.
+    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmState, XCB_ATOM_ATOM, 32, 1, &hidden);
+    xcb_map_window(xconn, window);
+    xcb_flush(xconn);
+    QVERIFY(pumpUntil(comp, nullptr, [&]() {
+        auto* const reply = pollXcbReply<xcb_get_property_reply_t>(
+            comp, nullptr, xconn, xcb_get_property(xconn, 0, window, netWmState, XCB_ATOM_ATOM, 0, 16).sequence);
+        const bool isShown = reply && reply->value_len == 0;
+        std::free(reply);
+        return isShown;
+    }));
+    QCOMPARE(mappedViews(), 0);
+    drawSolidX11Window(xconn, window, 400, 300, 0xFF884422u);
+    QVERIFY(pumpUntil(comp, nullptr, [&]() {
+        return mappedViews() == 1;
+    }));
+}
+
+/// The window manager writes the states of a window at its first frame, while another window keeps the focus. The
+/// client unmaps the window at once and writes the states for its next map.
+void TestPhase10Xwayland::statesAfterTheFirstFrameReachTheServerBeforeAnUnmap()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    Compositor comp;
+    OutputSpec spec;
+    spec.name = "HEADLESS-1";
+    spec.width = 1280;
+    spec.height = 720;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p10-flush"));
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.scaleMode = XwaylandScaleMode::AppScale;
+    opts.displayNumberStart = 120;
+    QVERIFY(xwMgr.start(comp, opts));
+    const auto cleanup = qScopeGuard([&]() {
+        xwMgr.stop();
+        comp.shutdown();
+    });
+    QVERIFY(pumpUntil(comp, nullptr, [&]() {
+        return xwMgr.isReady();
+    }));
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+    xcb_connection_t* const xconn = connectXcbWhilePumping(comp, nullptr, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    const auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    const xcb_screen_t* const screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    const xcb_atom_t netWmState = internXAtom(comp, nullptr, xconn, "_NET_WM_STATE");
+    const auto createWindow = [&] {
+        const xcb_window_t window = xcb_generate_id(xconn);
+        const std::uint32_t vals[2] = {screen->white_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+        xcb_create_window(xconn, XCB_COPY_FROM_PARENT, window, screen->root, 0, 0, 400, 300, 0,
+                          XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK,
+                          vals);
+        return window;
+    };
+    const auto mappedViews = [&] {
+        int count = 0;
+        for (const ViewId id : comp.views().ids()) {
+            count += comp.views().hot(id)->mapped ? 1 : 0;
+        }
+        return count;
+    };
+    const std::array<xcb_atom_t, 2> maximized{internXAtom(comp, nullptr, xconn, "_NET_WM_STATE_MAXIMIZED_HORZ"),
+                                              internXAtom(comp, nullptr, xconn, "_NET_WM_STATE_MAXIMIZED_VERT")};
+    const xcb_window_t active = createWindow();
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, active, 400, 300, 0xFF228844u));
+    QVERIFY(pumpUntil(comp, nullptr, [&]() {
+        return mappedViews() == 1 && comp.input().activeView().isValid();
+    }));
+    const xcb_window_t window = createWindow();
+    struct AtMap
+    {
+        std::function<void()> unmap;
+    } atMap;
+    // The compositor tells of the map directly after the window manager wrote the states.
+    atMap.unmap = [&] {
+        // The server has no order between two clients that write at the same time. A write that was sent arrives in
+        // this time, and a write that waits in the buffer does not.
+        QTest::qSleep(200);
+        xcb_unmap_window(xconn, window);
+        xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmState, XCB_ATOM_ATOM, 32,
+                            static_cast<std::uint32_t>(maximized.size()), maximized.data());
+        std::free(xcb_get_input_focus_reply(xconn, xcb_get_input_focus(xconn), nullptr));
+    };
+    PlacementObserver observer;
+    observer.userData = &atMap;
+    observer.onViewMapped = [](void* userData, ViewId) {
+        if (const auto once = std::exchange(static_cast<AtMap*>(userData)->unmap, nullptr)) {
+            once();
+        }
+    };
+    comp.setPlacementObserver(observer);
+    const auto noObserver = qScopeGuard([&comp] {
+        comp.setPlacementObserver(PlacementObserver{});
+    });
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, window, 400, 300, 0xFF884422u));
+    QVERIFY(pumpUntil(comp, nullptr, [&]() {
+        return !atMap.unmap && mappedViews() == 1;
+    }));
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, window, 400, 300, 0xFF884422u));
+    QVERIFY(pumpUntil(comp, nullptr, [&]() {
+        for (const ViewId id : comp.views().ids()) {
+            if (comp.views().hot(id)->mapped && comp.isViewMaximized(id)) {
+                return true;
+            }
+        }
+        return false;
+    }));
 }
 
 void TestPhase10Xwayland::firstMapOfAnX11WindowTakesItsStates_data()

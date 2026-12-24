@@ -11,6 +11,7 @@
 #include <xcb/xcb.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
@@ -284,11 +285,15 @@ private:
     void updateRootResourceManager();
     void updateClientListProperties();
     void handleEvent(xcb_generic_event_t* event);
-    /// The next event that hasUnreadUnmap() kept, or else the one that @p poll gives. The caller frees it.
+    /// The next event that readArrivedEvents() kept, or else the one that @p poll gives. The caller frees it.
     [[nodiscard]] xcb_generic_event_t* nextEvent(xcb_generic_event_t* (*poll)(xcb_connection_t*));
     /// True when an unmap of @p window has arrived, but dispatchEvents() has not handled it yet. It does not wait for
     /// the X server, because a client that holds the server would stop the compositor.
     [[nodiscard]] bool hasUnreadUnmap(xcb_window_t window);
+    /// The same for a write of _NET_WM_STATE by the client of @p rec.
+    [[nodiscard]] bool hasUnreadStateWrite(const X11WindowRecord& rec);
+    /// Take the events that have arrived from the connection, and wake the event loop for them.
+    void readArrivedEvents();
 
     void onCreateNotify(const xcb_create_notify_event_t& ev);
     void onDestroyNotify(const xcb_destroy_notify_event_t& ev);
@@ -317,9 +322,9 @@ private:
     void readTransientForProperty(X11WindowRecord& rec);
     void readPidProperty(X11WindowRecord& rec);
 
-    /// Write the states of @p rec to _NET_WM_STATE. While the window is withdrawn, the property is the one of the
-    /// client, and a write here could replace a newer one of the client. The record then keeps the states for the map.
-    /// A client waits for the withdrawn WM_STATE before it writes (ICCCM 4.1.4). Before that, the WM can still write.
+    /// Write the states of @p rec to _NET_WM_STATE. From the unmap of the window to its MapNotify, the property is the
+    /// one of the client, and a write here could replace a newer one of the client. The record then keeps the states
+    /// for the map.
     void writeNetWmState(X11WindowRecord& rec);
     void writeWmState(xcb_window_t win, std::uint32_t state);
     void sendConfigureWindow(X11WindowRecord& rec, const RectI& x11Rect, bool sendSyntheticNotify);
@@ -369,7 +374,8 @@ private:
             std::free(event);
         }
     };
-    /// Events that hasUnreadUnmap() took from the connection, in their order.
+    static constexpr std::size_t kMaxEventsPerDispatch = 256;
+    /// Events that readArrivedEvents() took from the connection, in their order.
     std::deque<std::unique_ptr<xcb_generic_event_t, FreeEvent>> m_unreadEvents;
     double m_xwaylandScale = 1.0;
     XwaylandScaleMode m_scaleMode = XwaylandScaleMode::AppScale;
