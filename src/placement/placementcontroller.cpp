@@ -80,6 +80,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <linux/input-event-codes.h>
@@ -2254,7 +2255,8 @@ void PlacementController::evaluateWindowRules(ViewId id, bool isInitialOpen)
         const ViewHot* const liveVh = m_compositor->views().hot(id);
         const bool wantKeepFloatingAbove = !layerToken.has_value() && !verdictRes.isExcluded() && liveVh
             && liveVh->floating && !m_compositor->isViewFullscreen(id)
-            && m_compositor->isViewVisibleOnActiveWorkspace(id) && effectiveKeepFloatingAboveForScreen(query.screenId);
+            && m_compositor->isViewVisibleOnActiveWorkspace(id)
+            && effectiveKeepFloatingAboveForScreen(engineScreenForView(id));
         if (layerToken.has_value() || wantKeepFloatingAbove) {
             if (!m_preRuleLayers.contains(id.raw) && liveVh) {
                 m_preRuleLayers.insert(id.raw, PreRuleLayerSnapshot{liveVh->keepAbove, liveVh->keepBelow});
@@ -2605,6 +2607,97 @@ QString PlacementController::screenIdAtRect(const RectI& rect) const
     return {};
 }
 
+QString PlacementController::screenPartOf(ViewId id, const QString& screenId) const
+{
+    const auto* const screens = m_runtime ? m_runtime->screenManager() : nullptr;
+    if (!screens || !m_compositor || screenId.isEmpty() || !screens->hasVirtualScreens(screenId)) {
+        return screenId;
+    }
+    // A hidden tab is where its group is, and a maximized window is where its own place is.
+    const ViewId shown = m_compositor->shownTabFor(id);
+    const RectI own = m_compositor->ownFrame(shown);
+    const RectI frame = own.isEmpty() ? m_compositor->viewFrameGeometry(shown) : own;
+    if (frame.isEmpty()) {
+        return screenId;
+    }
+    // The window tracker takes the same center, and both must name the same part.
+    const QString part =
+        screens->virtualScreenAt(QRect(frame.x, frame.y, frame.width, frame.height).center(), screenId);
+    return part.isEmpty() ? screenId : part;
+}
+
+QString PlacementController::heldScreenFor(ViewId id) const
+{
+    const QString owner = m_runtime ? canonicalIdForView(tileHolderFor(id)) : QString();
+    if (owner.isEmpty()) {
+        return {};
+    }
+    const std::array<const PhosphorEngine::PlacementEngineBase*, 2> engines{m_runtime->autotileEngine(),
+                                                                            m_runtime->scrollEngine()};
+    for (const auto* const engine : engines) {
+        if (const QString held = engine ? engine->heldScreenForWindow(owner) : QString(); !held.isEmpty()) {
+            return held;
+        }
+    }
+    auto* const windows = m_runtime->windowTracker();
+    return windows && !windows->getZoneForWindow(owner).isEmpty() ? windows->service()->screenForWindow(owner)
+                                                                  : QString();
+}
+
+QString PlacementController::engineScreenFor(ViewId id, const QString& screenId) const
+{
+    const auto* const screens = m_runtime ? m_runtime->screenManager() : nullptr;
+    if (!screens || screenId.isEmpty() || !screens->hasVirtualScreens(screenId)) {
+        return screenId;
+    }
+    // The part that holds the window has it, also when the frame of the window is over another part. A floating window
+    // is where the user put it.
+    const ViewHot* const vh = m_compositor ? m_compositor->views().hot(m_compositor->shownTabFor(id)) : nullptr;
+    const QString held = vh && vh->floating ? QString() : heldScreenFor(id);
+    return PhosphorIdentity::VirtualScreenId::samePhysical(held, screenId) ? held : screenPartOf(id, screenId);
+}
+
+void PlacementController::settleDroppedView(ViewId id)
+{
+    if (!m_compositor || !m_compositor->views().alive(id) || !m_tilingHandler || !m_screenChangeHandler) {
+        return;
+    }
+    const QString held = heldScreenFor(id);
+    // The engine can have put the window on another output, and its client did not answer that layout yet.
+    const LayoutTransactionEntry* const waiting =
+        m_compositor->layoutTransactions().entryFor(m_compositor->shownTabFor(id));
+    const QString screenId = screenPartOf(
+        id, waiting && waiting->output.isValid() ? screenIdForOutput(waiting->output) : screenIdForView(id));
+    if (held.isEmpty() || screenId.isEmpty() || held == screenId) {
+        return;
+    }
+    if (!PhosphorIdentity::VirtualScreenId::isVirtual(held)
+        && !PhosphorIdentity::VirtualScreenId::isVirtual(screenId)) {
+        // The engines and the workspaces follow a window from one whole output to another.
+        return;
+    }
+    const ViewId holder = tileHolderFor(id);
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    if (vh && vh->floating) {
+        // An engine that tiles there takes the window as a floating one.
+        if (auto* const windows = m_runtime->windowTracker();
+            windows && windows->dragEndedOnScreen(canonicalIdForView(holder), screenId, /*floatIfSnapped=*/true)) {
+            return;
+        }
+    } else {
+        (void)m_tilingHandler->handleWindowScreenCrossing(canonicalIdForView(holder), held, screenId,
+                                                          minSizeForEngines(id), /*eligibleForTiling=*/true);
+        syncTiledStates();
+    }
+    m_screenChangeHandler->reportCrossing(PhosphorHost::toWindowId(holder), held, screenId);
+    queueZoneFrames();
+}
+
+QString PlacementController::engineScreenForView(ViewId id) const
+{
+    return engineScreenFor(id, screenIdForView(id));
+}
+
 bool PlacementController::isManagedScreen(const QString& screenId) const
 {
     if (!m_tilingHandler || screenId.isEmpty()) {
@@ -2612,6 +2705,10 @@ bool PlacementController::isManagedScreen(const QString& screenId) const
     }
     if (m_tilingHandler->isManagedScreen(screenId)) {
         return true;
+    }
+    if (PhosphorIdentity::VirtualScreenId::isVirtual(screenId)) {
+        // Another part of the output says nothing about this one.
+        return m_tilingHandler->isManagedScreen(PhosphorIdentity::VirtualScreenId::extractPhysicalId(screenId));
     }
     const QSet<QString>& managedScreens = m_tilingHandler->managedScreens();
     for (const QString& managed : managedScreens) {
@@ -3013,17 +3110,18 @@ void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& p
     const ViewCold* const vc = m_compositor->views().cold(id);
     // A hidden first tab stays behind until it shows, so the tab that crosses moves the tile of the group.
     const ViewId holder = tileHolderFor(id);
+    const QString nextScreen = engineScreenFor(id, currentScreen);
     const QString engineScreen = m_tilingHandler && holder != id
         ? m_tilingHandler->notifiedScreenForWindow(engineWindowIdForView(id))
         : QString();
-    const QString tileScreen = engineScreen.isEmpty() ? prevScreen : engineScreen;
+    const QString tileScreen = engineScreen.isEmpty() ? engineScreenFor(id, prevScreen) : engineScreen;
     const bool movesTile = tileScreen != currentScreen && !leftGroupWithTileOn(id, currentScreen);
     if (vh && vc && !vh->floating && m_tilingHandler && movesTile) {
         const bool isEffectiveDialog = m_compositor->isEffectiveDialog(vh->toplevel);
         if (!isEffectiveDialog) {
             const QString canonicalId = canonicalIdForView(holder);
             const QSize minSz = minSizeForEngines(id);
-            (void)m_tilingHandler->handleWindowScreenCrossing(canonicalId, tileScreen, currentScreen, minSz,
+            (void)m_tilingHandler->handleWindowScreenCrossing(canonicalId, tileScreen, nextScreen, minSz,
                                                               /*eligibleForTiling=*/true);
             syncTiledStates();
         }
@@ -3031,9 +3129,9 @@ void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& p
     if (m_screenChangeHandler) {
         if (holder != id && m_compositor->shownTabFor(id) == id) {
             // The first tab has the zone of the group, and the group leaves it.
-            m_screenChangeHandler->reportCrossing(PhosphorHost::toWindowId(holder), prevScreen, currentScreen);
+            m_screenChangeHandler->reportCrossing(PhosphorHost::toWindowId(holder), prevScreen, nextScreen);
         }
-        m_screenChangeHandler->reportCrossing(PhosphorHost::toWindowId(id), prevScreen, currentScreen);
+        m_screenChangeHandler->reportCrossing(PhosphorHost::toWindowId(id), prevScreen, nextScreen);
     }
     queueZoneFrames();
 }
@@ -3134,7 +3232,7 @@ LayoutTransactionTarget PlacementController::layoutTarget(ViewId id, RectI frame
 {
     const RectI placeFrame = resizing ? RectI{} : frame;
     if (m_compositor->isViewMaximized(m_compositor->shownTabFor(id)) && m_tilingHandler
-        && !m_tilingHandler->isScrollingScreen(screenId)) {
+        && !m_tilingHandler->isScrollingScreen(engineScreenFor(id, screenId))) {
         const OutputHot* const output = m_compositor->outputs().hot(outputIdForScreenId(screenId));
         if (output && !output->workArea().isEmpty()) {
             frame = output->workArea();
@@ -3278,7 +3376,7 @@ void PlacementController::onDragStarted(PhosphorCompositor::WindowId window, con
     if (m_snapHandler && window.isValid()) {
         m_snapHandler->storePreSnapGeometry(window, frameGeometry);
     }
-    const QString startScreenId = vid.isValid() ? screenIdForView(vid) : QString();
+    const QString startScreenId = vid.isValid() ? engineScreenForView(vid) : QString();
     const int mouseButtons = activeQtMouseButtons();
     m_transport->callFireAndForget(this, QString(PhosphorProtocol::Service::Interface::WindowDrag),
                                    QStringLiteral("beginDrag"),
@@ -3401,6 +3499,9 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
             case PhosphorProtocol::DragOutcome::CancelSnap:
             case PhosphorProtocol::DragOutcome::NoOp:
                 break;
+            }
+            if (!effectiveCancelled && outcome.action != PhosphorProtocol::DragOutcome::ApplySnap) {
+                settleDroppedView(targetVid);
             }
         });
 }
@@ -3801,7 +3902,7 @@ void PlacementController::handleViewMapped(ViewId id)
             && !m_compositor->isViewFullscreen(id)) {
             const bool isEffectiveDialog = m_compositor->isEffectiveDialog(vh->toplevel);
             const QString canonicalId = canonicalIdForView(*vc);
-            const QString screenId = screenIdForView(id);
+            const QString screenId = engineScreenForView(id);
             if (!screenId.isEmpty() && !isEffectiveDialog) {
                 const QSize minSz = minSizeForEngines(id);
                 if (m_tilingHandler && m_tilingHandler->isManagedScreen(screenId)) {
@@ -3853,6 +3954,7 @@ void PlacementController::handleViewUnmapped(ViewId id)
             if (m_snapHandler) {
                 m_snapHandler->onWindowClosed(canonicalId);
             }
+            const QString screenId = engineScreenForView(id);
             if (m_tilingHandler) {
                 m_tilingHandler->cleanupWindow(canonicalId);
                 m_tilingHandler->desktopMoveStash().forget(canonicalId);
@@ -3861,7 +3963,7 @@ void PlacementController::handleViewUnmapped(ViewId id)
                 ts->windowClosed(canonicalId);
             }
             if (auto* wt = m_runtime->windowTracker()) {
-                wt->windowClosed(canonicalId, screenIdForView(id));
+                wt->windowClosed(canonicalId, screenId);
             }
         }
         if (!m_activeResizeSession.has_value()) {
@@ -3870,12 +3972,17 @@ void PlacementController::handleViewUnmapped(ViewId id)
             if (m_unmappedWithMissedTile == id) {
                 m_unmappedWithMissedTile = {};
                 const QString screenId = screenIdForView(id);
-                for (const ViewId other : m_compositor->views().ids()) {
-                    // The engine lays out for a window that it shows now.
-                    if (m_compositor->isViewVisibleOnActiveWorkspace(other) && !m_compositor->isViewFullscreen(other)
-                        && m_compositor->hasTiledPlace(other) && screenIdForView(other) == screenId) {
+                QSet<QString> laidOut;
+                // A layout writes to the clients, and a client that is gone takes its windows with it.
+                const std::vector<ViewId> views = m_compositor->views().ids();
+                for (const ViewId other : views) {
+                    // The engine lays out for a window that it shows now. Each part of a split screen has its own
+                    // layout.
+                    if (m_compositor->views().alive(other) && m_compositor->isViewVisibleOnActiveWorkspace(other)
+                        && !m_compositor->isViewFullscreen(other) && m_compositor->hasTiledPlace(other)
+                        && screenIdForView(other) == screenId && !laidOut.contains(engineScreenForView(other))) {
+                        laidOut.insert(engineScreenForView(other));
                         layOutAgain(other);
-                        break;
                     }
                 }
             }
@@ -3943,7 +4050,7 @@ void PlacementController::handleViewFocusChanged(ViewId id)
             // tab that holds its tile.
             const ViewCold* const holder = m_compositor->views().cold(tileHolderFor(id));
             const QString stableId = utf8ToQString(holder ? holder->stableId : vc->stableId);
-            const QString screenId = screenIdForView(id);
+            const QString screenId = engineScreenForView(id);
             if (auto* wt = m_runtime->windowTracker()) {
                 wt->windowActivated(stableId, screenId);
             }
@@ -4020,7 +4127,7 @@ void PlacementController::handleViewStateChanged(ViewId id)
                         if (liveVh && liveVh->mapped && !liveVh->minimized && !liveVh->floating
                             && !m_compositor->isViewFullscreen(id)
                             && !m_compositor->isEffectiveDialog(liveVh->toplevel)) {
-                            const QString screenId = screenIdForView(id);
+                            const QString screenId = engineScreenForView(id);
                             if (isManagedScreen(screenId)) {
                                 const QSize minSz = minSizeForEngines(id);
                                 (void)m_tilingHandler->notifyWindowOpened(canonicalId, screenId, minSz,
@@ -4049,7 +4156,7 @@ void PlacementController::handleViewStateChanged(ViewId id)
             if (!isFs) {
                 // The tiling engine takes no fullscreen window, so a window that opened or got the tile of its group
                 // in that state has no place yet.
-                restorePlaces({screenIdForView(id)});
+                restorePlaces({engineScreenForView(id)});
             }
         }
         const ViewHot* const vh = m_compositor->views().hot(id);
@@ -4060,7 +4167,7 @@ void PlacementController::handleViewStateChanged(ViewId id)
             } else {
                 m_minimizedViews.remove(id.raw);
                 // The mode can have changed while the window was minimized, and then no engine has a place for it.
-                restorePlaces({screenIdForView(id)});
+                restorePlaces({engineScreenForView(id)});
             }
         }
         const bool maximized = m_compositor->isViewMaximized(id);
@@ -4070,7 +4177,7 @@ void PlacementController::handleViewStateChanged(ViewId id)
             } else {
                 m_maximizedViews.remove(id.raw);
                 // The layout can have changed while the window kept the maximized area.
-                restorePlaces({screenIdForView(id)});
+                restorePlaces({engineScreenForView(id)});
             }
         }
         if (!m_applyingRuleState && m_liveViews.contains(id.raw)) {
@@ -4120,7 +4227,7 @@ bool PlacementController::handleViewMoveResizeStarted(ViewId id, bool isResize, 
     }
     const QString stableId = utf8ToQString(vc->stableId);
     const QString canonicalId = engineWindowIdForView(id);
-    const QString screenId = screenIdForView(id);
+    const QString screenId = engineScreenForView(id);
     const PhosphorEngine::ResizeEdges resizeEdges = toResizeEdges(edges);
     if (resizeEdges == PhosphorEngine::ResizeEdges{}) {
         return false;
@@ -4397,7 +4504,7 @@ void PlacementController::layOutAgain(ViewId id)
     if (!m_runtime) {
         return;
     }
-    const QString screenId = screenIdForView(id);
+    const QString screenId = engineScreenForView(id);
     if (auto* const scrolling = m_runtime->scrollingService();
         scrolling && m_tilingHandler && m_tilingHandler->isScrollingScreen(screenId)) {
         scrolling->reapplyWindowGeometry(engineWindowIdForView(id));
@@ -4553,7 +4660,7 @@ void PlacementController::openInEngine(ViewId id)
         return;
     }
     const QString canonicalId = canonicalIdForView(id);
-    const QString screenId = screenIdForView(id);
+    const QString screenId = engineScreenForView(id);
     if (canonicalId.isEmpty() || screenId.isEmpty()) {
         return;
     }
@@ -4584,7 +4691,7 @@ void PlacementController::setEngineFullscreenHold(ViewId id, bool held)
         return;
     }
     const QString canonicalId = engineWindowIdForView(id);
-    const QString screenId = screenIdForView(id);
+    const QString screenId = engineScreenForView(id);
     if (held) {
         if (scrolling->setWindowFullscreenFloat(canonicalId, screenId, true) && m_tilingHandler) {
             m_tilingHandler->setFullscreenHold(canonicalId, true);
@@ -4630,7 +4737,7 @@ void PlacementController::announceOpenWindows(const QSet<QString>& screens)
             || !m_compositor->isViewVisibleOnActiveWorkspace(m_compositor->shownTabFor(vid))) {
             continue;
         }
-        const QString screenId = screenIdForView(vid);
+        const QString screenId = engineScreenForView(vid);
         if (screenId.isEmpty() || !screens.contains(screenId) || !m_tilingHandler->isManagedScreen(screenId)) {
             continue;
         }
@@ -4650,7 +4757,7 @@ void PlacementController::announceOpenWindows(const QSet<QString>& screens)
     // focus must be the current one: a scrolling screen shows the column of that window.
     const ViewId active = m_compositor->activeView();
     if (auto* const tiling = m_runtime->tilingService(); tiling && opened && m_compositor->views().cold(active)) {
-        const QString screenId = screenIdForView(active);
+        const QString screenId = engineScreenForView(active);
         // The engine makes this window its current one, so it must be one that shows.
         if (screens.contains(screenId) && m_compositor->isViewVisibleOnActiveWorkspace(active)) {
             tiling->notifyWindowFocused(engineWindowIdForView(active), screenId);
@@ -4699,7 +4806,7 @@ void PlacementController::syncTabGroupTiles()
         const ViewHot* const oldHot = m_compositor->views().hot(oldHolder);
         const ViewHot* const vh = m_compositor->views().hot(id);
         const bool takesTile = !oldHot || !oldHot->mapped || (vh && vh->tabGroup.isValid());
-        const QString screenId = screenIdForView(id);
+        const QString screenId = engineScreenForView(id);
         if (auto* const tiles = m_runtime->autotileService(); tiles && takesTile && m_tilingHandler
             && m_tilingHandler->isManagedScreen(screenId) && !m_tilingHandler->isScrollingScreen(screenId)) {
             const QString oldId = canonicalIdForView(oldHolder);
@@ -4714,7 +4821,7 @@ void PlacementController::syncTabGroupTiles()
             auto* const scrolling = m_runtime->scrollingService();
             if (scrolling && m_tilingHandler && m_tilingHandler->isFullscreenHeld(oldId)) {
                 m_tilingHandler->setFullscreenHold(oldId, false);
-                (void)scrolling->setWindowFullscreenFloat(oldId, screenIdForView(oldHolder), false);
+                (void)scrolling->setWindowFullscreenFloat(oldId, engineScreenForView(oldHolder), false);
             }
         }
     }
@@ -4770,8 +4877,8 @@ void PlacementController::handleTabGroupsChanged()
         for (const auto& map : {previousHolders, m_tileHolders}) {
             for (auto it = map.cbegin(); it != map.cend(); ++it) {
                 if (keptOut(it.key()) || keptOut(it.value())) {
-                    screens.insert(screenIdForView(ViewId{it.key()}));
-                    screens.insert(screenIdForView(ViewId{it.value()}));
+                    screens.insert(engineScreenForView(ViewId{it.key()}));
+                    screens.insert(engineScreenForView(ViewId{it.value()}));
                 }
             }
         }

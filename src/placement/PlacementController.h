@@ -482,6 +482,17 @@ private:
     [[nodiscard]] QString canonicalIdFromTexts(const QString& stableId, const QString& appId,
                                                CompositeIdCache* compositeCache = nullptr) const;
     [[nodiscard]] QString screenIdForView(ViewId id) const;
+    /// The part of the split screen @p screenId that has the center of the own frame of @p id, or @p screenId.
+    [[nodiscard]] QString screenPartOf(ViewId id, const QString& screenId) const;
+    /// The screen where an engine holds the window or its tab group, or nothing.
+    [[nodiscard]] QString heldScreenFor(ViewId id) const;
+    /// The user dropped @p id. When no layout took it there, it leaves the screen that still holds it.
+    void settleDroppedView(ViewId id);
+    /// The name that the engines use on @p screenId for the window or its tab group. On a split screen, that is one of
+    /// its parts.
+    [[nodiscard]] QString engineScreenFor(ViewId id, const QString& screenId) const;
+    /// engineScreenFor() on the output of the window.
+    [[nodiscard]] QString engineScreenForView(ViewId id) const;
     /// The QString form of a UTF-8 id of the core, converted once and again only when the bytes change.
     struct IdText
     {
