@@ -4,6 +4,7 @@
 #include <backend/HeadlessBackend.h>
 #include <backend/WaylandBackend.h>
 #include <backend/drm/DrmBackend.h>
+#include <config/ConfigFileWatcher.h>
 #include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
 #include <core/FrameTimer.h>
@@ -35,9 +36,6 @@
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QFileSystemWatcher>
 #include <QGuiApplication>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -50,7 +48,7 @@
 #include <memory>
 #include <pthread.h>
 #include <string>
-#include <sys/stat.h>
+#include <utility>
 #include <vector>
 
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
@@ -778,90 +776,32 @@ int main(int argc, char* argv[])
     Phosphor::PluginsIpcTarget pluginsIpcTarget(&pluginHost, &ipcRouter);
     configIpcTarget.setPluginHost(&pluginHost);
     bindsIpcTarget.setPluginHost(&pluginHost);
-    // Watch config.json (or its parent / nearest existing ancestor directory when
-    // absent at startup) and trigger a debounced reload only when config.json's
-    // stat fingerprint actually changed since the last load/IPC reload.
-    struct ConfigFileFingerprint
-    {
-        bool exists = false;
-        dev_t dev = 0;
-        ino_t ino = 0;
-        off_t size = 0;
-        time_t mtimeSec = 0;
-        long mtimeNsec = 0;
+    Phosphor::ConfigFileWatcherHooks configWatcherHooks;
+    configWatcherHooks.enabled = [&configManager]() {
+        return configManager.data().configWatchReload;
+    };
+    configWatcherHooks.lock = [&compositor]() {
+        if (!compositor.isSessionLocked()) {
+            return Phosphor::ConfigWatchLock::Unlocked;
+        }
+        return compositor.sessionLock().hasPendingLockedOutputs() ? Phosphor::ConfigWatchLock::Locking
+                                                                  : Phosphor::ConfigWatchLock::Locked;
+    };
+    configWatcherHooks.reload = [&configIpcTarget]() {
+        (void)configIpcTarget.reload();
+    };
+    Phosphor::ConfigFileWatcher configWatcher(configManager.configPath(), std::move(configWatcherHooks));
+    QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, &configWatcher,
+                     &Phosphor::ConfigFileWatcher::onSessionLockedChanged);
 
-        bool operator==(const ConfigFileFingerprint&) const noexcept = default;
-    };
-    const QString watchedConfigPath = configManager.configPath();
-    const QString watchedConfigDir = QFileInfo(watchedConfigPath).absolutePath();
-    auto readConfigFingerprint = [&watchedConfigPath]() -> ConfigFileFingerprint {
-        ConfigFileFingerprint fp;
-        if (watchedConfigPath.isEmpty()) {
-            return fp;
-        }
-        const QByteArray nativePath = QFile::encodeName(watchedConfigPath);
-        struct stat st{};
-        if (::stat(nativePath.constData(), &st) == 0) {
-            fp.exists = true;
-            fp.dev = st.st_dev;
-            fp.ino = st.st_ino;
-            fp.size = st.st_size;
-            fp.mtimeSec = st.st_mtim.tv_sec;
-            fp.mtimeNsec = st.st_mtim.tv_nsec;
-        }
-        return fp;
-    };
-    ConfigFileFingerprint lastLoadedConfigFp = readConfigFingerprint();
-    QFileSystemWatcher configWatcher;
-    QString watchedAncestorDir;
-    QTimer configReloadDebounce;
-    configReloadDebounce.setSingleShot(true);
-    configReloadDebounce.setInterval(150);
-    auto ensureConfigWatchPaths = [&]() {
-        if (!watchedConfigDir.isEmpty() && QFileInfo::exists(watchedConfigDir)) {
-            if (!watchedAncestorDir.isEmpty()) {
-                (void)configWatcher.removePath(watchedAncestorDir);
-                watchedAncestorDir.clear();
-            }
-            if (!configWatcher.directories().contains(watchedConfigDir)) {
-                (void)configWatcher.addPath(watchedConfigDir);
-            }
-            if (!watchedConfigPath.isEmpty() && QFileInfo::exists(watchedConfigPath)
-                && !configWatcher.files().contains(watchedConfigPath)) {
-                (void)configWatcher.addPath(watchedConfigPath);
-            }
-            return;
-        }
-        if (watchedConfigDir.isEmpty()) {
-            return;
-        }
-        // Walk up to the nearest existing ancestor so creating the config dir later activates the watcher.
-        QDir probe(watchedConfigDir);
-        while (!probe.exists() && probe.cdUp()) { }
-        const QString ancestor = probe.exists() ? probe.absolutePath() : QString();
-        if (!ancestor.isEmpty() && ancestor != watchedAncestorDir) {
-            if (!watchedAncestorDir.isEmpty()) {
-                (void)configWatcher.removePath(watchedAncestorDir);
-            }
-            if (configWatcher.addPath(ancestor)) {
-                watchedAncestorDir = ancestor;
-            }
-        }
-    };
-    ensureConfigWatchPaths();
-
-    configIpcTarget.setOnReloadedCallback(
-        [&bindsIpcTarget, &lastLoadedConfigFp, &readConfigFingerprint, &ensureConfigWatchPaths]() {
-            lastLoadedConfigFp = readConfigFingerprint();
-            ensureConfigWatchPaths();
-            bindsIpcTarget.emitReloaded();
-        });
-    bindsIpcTarget.setOnReloadedCallback(
-        [&configIpcTarget, &lastLoadedConfigFp, &readConfigFingerprint, &ensureConfigWatchPaths](bool ok) {
-            lastLoadedConfigFp = readConfigFingerprint();
-            ensureConfigWatchPaths();
-            configIpcTarget.emitReloaded(ok);
-        });
+    configIpcTarget.setOnReloadedCallback([&bindsIpcTarget, &configWatcher]() {
+        configWatcher.markLoaded();
+        bindsIpcTarget.emitReloaded();
+    });
+    bindsIpcTarget.setOnReloadedCallback([&configIpcTarget, &configWatcher](bool ok) {
+        configWatcher.markLoaded();
+        configIpcTarget.emitReloaded(ok);
+    });
 
     (void)ipcRouter.registerTarget(QStringLiteral("outputs"), &outputsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("windows"), &windowsIpcTarget);
@@ -916,31 +856,6 @@ int main(int argc, char* argv[])
     if (fullSession) {
         sessionManager.runStartupCommands();
     }
-
-    QObject::connect(&configWatcher, &QFileSystemWatcher::fileChanged, &app, [&](const QString&) {
-        ensureConfigWatchPaths();
-        if (configManager.data().configWatchReload && !compositor.isSessionLocked()
-            && readConfigFingerprint() != lastLoadedConfigFp) {
-            configReloadDebounce.start();
-        }
-    });
-    QObject::connect(&configWatcher, &QFileSystemWatcher::directoryChanged, &app, [&](const QString&) {
-        ensureConfigWatchPaths();
-        if (configManager.data().configWatchReload && !compositor.isSessionLocked()
-            && readConfigFingerprint() != lastLoadedConfigFp) {
-            configReloadDebounce.start();
-        }
-    });
-    QObject::connect(&configReloadDebounce, &QTimer::timeout, &app, [&]() {
-        ensureConfigWatchPaths();
-        if (!configManager.data().configWatchReload || compositor.isSessionLocked()) {
-            return;
-        }
-        if (readConfigFingerprint() == lastLoadedConfigFp) {
-            return;
-        }
-        (void)configIpcTarget.reload();
-    });
 
     // Handle SIGINT and SIGTERM through libwayland's signalfd event source on
     // the main thread (completely async-signal-safe).
@@ -1063,7 +978,7 @@ int main(int argc, char* argv[])
     }
 
     const int exitCode = app.exec();
-    configReloadDebounce.stop();
+    configWatcher.stop();
     configIpcTarget.setOnReloadedCallback({});
     bindsIpcTarget.setOnReloadedCallback({});
     frameNotifier.setEnabled(false);
