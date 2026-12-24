@@ -980,6 +980,8 @@ void TestPhase14ShaderLifting::borderOfAnUnfocusedWindowLiesOnItsSurface_data()
     const QColor half(255, 0, 0, 128);
     QTest::newRow("color of the user") << false << half << QColor() << false << QColor(128, 0, 0)
                                        << QColor(255, 127, 127);
+    QTest::newRow("color of a rule") << false << QColor() << half << false << QColor(128, 0, 0)
+                                     << QColor(255, 127, 127);
     QTest::newRow("color of a rule that shows the border")
         << false << QColor() << half << true << QColor(128, 0, 0) << QColor(255, 127, 127);
 }
