@@ -411,6 +411,8 @@ void SurfaceDecorationController::detach()
         m_renderer->setSurfaceDeviceResetCallbacks(nullptr, nullptr, nullptr);
     }
     m_passStageId = 0;
+    m_viewRuleOverrides.clear();
+    syncBorderRules();
     m_compositor = nullptr;
     m_renderer = nullptr;
     m_packProgramIds.clear();
@@ -421,7 +423,6 @@ void SurfaceDecorationController::detach()
     m_lastPaddedCanvasByView.clear();
     m_viewClocks.clear();
     m_lastSeenContentSerials.clear();
-    m_viewRuleOverrides.clear();
     m_lastViewLiftTier.clear();
 }
 
@@ -439,6 +440,7 @@ void SurfaceDecorationController::setViewRuleOverrides(ViewId viewId, ViewRuleOv
     }
     m_viewRuleOverrides[viewId] = std::move(overrides);
     ++m_configRevision;
+    syncBorderRules();
     invalidateChainCaches();
     if (m_compositor) {
         m_compositor->damageAllOutputs();
@@ -449,10 +451,41 @@ void SurfaceDecorationController::clearViewRuleOverrides(ViewId viewId)
 {
     if (m_viewRuleOverrides.erase(viewId) > 0) {
         ++m_configRevision;
+        syncBorderRules();
         invalidateChainCaches();
         if (m_compositor) {
             m_compositor->damageAllOutputs();
         }
+    }
+}
+
+void SurfaceDecorationController::syncBorderRules()
+{
+    if (!m_compositor) {
+        return;
+    }
+    bool changed = false;
+    for (const ViewId vid : m_compositor->views().ids()) {
+        WindowBorderRule border;
+        const auto it = m_viewRuleOverrides.find(vid);
+        if (it != m_viewRuleOverrides.end() && !m_compositor->isRuleShieldedView(vid)) {
+            const ViewRuleOverrides& rule = it->second;
+            const bool hasSize = rule.borderWidth.has_value() || rule.borderRadius.has_value();
+            const bool ownChain = rule.excluded || rule.hasChainOverride || rule.borderVisible.value_or(false)
+                || rule.opacityTintVisible.value_or(false);
+            if (hasSize && !ownChain
+                && !hasEngagedChainInTree(m_decorationTree, surfacePathForView(*m_compositor, vid))) {
+                // A border that the rule hides covers nothing, so only the corners stay.
+                if (rule.borderVisible.value_or(true)) {
+                    border.width = static_cast<std::int16_t>(std::clamp(rule.borderWidth.value_or(-1), -1, 20));
+                }
+                border.radius = static_cast<std::int16_t>(std::clamp(rule.borderRadius.value_or(-1), -1, 50));
+            }
+        }
+        changed = m_compositor->setViewBorderRule(vid, border) || changed;
+    }
+    if (changed) {
+        ++m_configRevision;
     }
 }
 
@@ -482,6 +515,7 @@ void SurfaceDecorationController::setDecorationTree(const PhosphorSurfaceShaders
     }
     m_decorationTree = tree;
     ++m_configRevision;
+    syncBorderRules();
     invalidateChainCaches();
     if (m_compositor) {
         m_compositor->damageAllOutputs();
@@ -1159,6 +1193,7 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
 
     // Synthesize Tier 1 border and shadow packs from DecorationStyle when no profile or rule sets a chain.
     std::int32_t pendingBuiltinSsdBorderWidth = 0;
+    std::int32_t builtinBorderOverWindow = 0;
     if (enabledIds.isEmpty() && (!ruleOv || !ruleOv->hasChainOverride)
         && !hasEngagedChainInTree(m_decorationTree, path)) {
         const DecorationStyle& style = compositor.decorationStyle();
@@ -1174,14 +1209,15 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
             const bool isActive = (compositor.activeView() == viewId);
             const bool isTiled = viewTiled(compositor, viewId);
             const bool isUrgent = vh->urgent;
-            const std::int32_t effBw =
-                std::clamp<std::int32_t>(style.resolvedBorderWidth(isTiled, isActive, isMaximized, isUrgent), 0, 20);
+            const WindowBorder windowBorder =
+                style.resolvedBorder(vh->borderRule, isTiled, isActive, isMaximized, isUrgent);
+            const std::int32_t effBw = windowBorder.width;
             const auto rgbaToHexArgb = [](const std::array<float, 4>& c, float alphaScale = 1.0f) -> QString {
                 return QColor::fromRgbF(std::clamp(c[0], 0.0f, 1.0f), std::clamp(c[1], 0.0f, 1.0f),
                                         std::clamp(c[2], 0.0f, 1.0f), std::clamp(c[3] * alphaScale, 0.0f, 1.0f))
                     .name(QColor::HexArgb);
             };
-            const std::array<std::uint16_t, 4> effRadii = style.resolvedCornerRadii(isTiled, isMaximized);
+            const std::array<std::uint16_t, 4>& effRadii = windowBorder.radii;
             const bool roundBottom = (effRadii[2] > 0 || effRadii[3] > 0);
             const int cornerRad = std::clamp<int>(static_cast<int>(effRadii[0]), 0, 64);
 
@@ -1225,7 +1261,8 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
                 bp.insert(QStringLiteral("useWindowAccent"), false);
                 enabledIds.append(borderId);
                 allPackParams.insert(borderId, bp);
-                pendingBuiltinSsdBorderWidth = effBw;
+                pendingBuiltinSsdBorderWidth = windowBorder.outside;
+                builtinBorderOverWindow = effBw - windowBorder.outside;
             }
 
             const QString shadowId = QStringLiteral("shadow");
@@ -1319,8 +1356,9 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
             continue;
         }
 
-        if (outChain.fromBuiltinSsd && eff.id == QLatin1StringView("border") && pendingBuiltinSsdBorderWidth > 0) {
+        if (outChain.fromBuiltinSsd && eff.id == QLatin1StringView("border")) {
             outChain.builtinSsdBorderWidth = pendingBuiltinSsdBorderWidth;
+            outChain.builtinBorderCoversWindow = builtinBorderOverWindow > 0;
         }
 
         const double pad = PhosphorSurfaceShaders::paddingRequest(eff, friendly);
@@ -1797,6 +1835,9 @@ void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
         }
     }
 
+    // A view can take another path of the profile tree, for example when it starts to float.
+    syncBorderRules();
+
     // 1. Synchronize cached SSD titlebar & chips-mode tab indicator textures before visibility/damage planning.
     m_chromeCache.sync(*m_compositor, *m_renderer, &m_tickTiled);
 
@@ -2203,7 +2244,10 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         } else if (grp.chain->fromBuiltinSsd) {
             canLiftMainPassLayers = (viewOpacity >= 0.999f);
             for (const ResolvedStage& st : grp.chain->stages) {
-                if (!isUnderlayHaloStage(st) && st.effect.id != QLatin1StringView("border")) {
+                // On the main pass the window stays below the band. The pack must cut it out below a translucent one.
+                const bool showsWindow = grp.chain->builtinBorderCoversWindow
+                    && st.effect.id == QLatin1StringView("border") && !isOpaqueBorderStage(st);
+                if (showsWindow || (!isUnderlayHaloStage(st) && st.effect.id != QLatin1StringView("border"))) {
                     canLiftMainPassLayers = false;
                     break;
                 }
