@@ -460,9 +460,7 @@ void SessionManager::onIdleDpmsResumed(void* userData)
         return;
     }
     self->m_dpmsOffByIdle = false;
-    for (const OutputId oid : self->m_compositor->outputs().ids()) {
-        (void)self->m_compositor->setOutputPowerMode(oid, true);
-    }
+    self->m_compositor->turnAllOutputsOn();
 }
 
 void SessionManager::syncIdleWatchers()
@@ -498,9 +496,7 @@ void SessionManager::syncIdleWatchers()
             &SessionManager::onIdleDpmsTriggered, &SessionManager::onIdleDpmsResumed);
     if (m_options.idleDpmsTimeoutSec <= 0 && m_dpmsOffByIdle) {
         m_dpmsOffByIdle = false;
-        for (const OutputId oid : m_compositor->outputs().ids()) {
-            (void)m_compositor->setOutputPowerMode(oid, true);
-        }
+        m_compositor->turnAllOutputsOn();
     }
 }
 
@@ -885,9 +881,7 @@ void SessionManager::handlePrepareForSleep(bool goingToSleep)
     m_waitingForSleepLock = false;
     m_sleepLockTimer.stop();
     if (m_compositor) {
-        for (const OutputId oid : m_compositor->outputs().ids()) {
-            (void)m_compositor->setOutputPowerMode(oid, true);
-        }
+        m_compositor->turnAllOutputsOn();
         m_compositor->notifyUserActivity();
     }
     if (isLockOrphaned()) {
