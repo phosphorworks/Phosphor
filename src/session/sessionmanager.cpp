@@ -226,6 +226,8 @@ SessionManager::SessionManager(Compositor* compositor, SessionManagerOptions opt
     m_reloadCommandsTimer.setSingleShot(true);
     m_reloadCommandsTimer.setInterval(PendingReloadCommandsDelay);
     QObject::connect(&m_reloadCommandsTimer, &QTimer::timeout, this, &SessionManager::onReloadCommandsDelayElapsed);
+    m_lockRestartTimer.setSingleShot(true);
+    QObject::connect(&m_lockRestartTimer, &QTimer::timeout, this, &SessionManager::onLockRestartDelayElapsed);
 }
 
 SessionManager::~SessionManager()
@@ -240,6 +242,75 @@ void SessionManager::onCompositorSessionLockedChanged(void* userData, bool locke
     }
 }
 
+void SessionManager::onCompositorLockClientLost(void* userData)
+{
+    auto* const self = static_cast<SessionManager*>(userData);
+    if (!self || !self->m_running) {
+        return;
+    }
+    qCWarning(lcPhosphorSession) << "The lock client is gone. The session stays locked.";
+    self->startLockRestartTimer();
+}
+
+bool SessionManager::isLockOrphaned() const noexcept
+{
+    return isSessionLocked() && m_compositor->sessionLock().isOrphaned();
+}
+
+void SessionManager::startLockRestartTimer()
+{
+    m_lockClientSettles = false;
+    const int factor = std::min(1 << std::min(m_lockRestarts, 30), MaxLockRestartDelayFactor);
+    m_lockRestartTimer.start(m_options.lockRestartDelay * factor);
+}
+
+void SessionManager::lockAtStartup()
+{
+    qCInfo(lcPhosphorSession) << "logind LockedHint is active at startup; launching lock client";
+    // The desktop shell that the lock command calls can still be starting.
+    m_lockingAtStartup = true;
+    (void)launchLockCommand();
+    startLockRestartTimer();
+}
+
+void SessionManager::onLockRestartDelayElapsed()
+{
+    if (!m_running) {
+        return;
+    }
+    const bool openAtStartup = m_lockingAtStartup && !isSessionLocked();
+    if (!isLockOrphaned() && !openAtStartup) {
+        // A lock client has the lock. When it still has it after this wait, it works, and a later crash gets all the
+        // starts again.
+        if (m_lockClientSettles) {
+            m_lockRestarts = 0;
+        } else if (isSessionLocked()) {
+            m_lockClientSettles = true;
+            m_lockRestartTimer.start(m_options.lockRestartDelay * LockClientSettleFactor);
+        }
+        return;
+    }
+    if (m_lockRestarts >= MaxLockRestarts && openAtStartup) {
+        qCCritical(lcPhosphorSession) << "No lock client locked the session at startup. The session is open:"
+                                      << m_options.lockCommand;
+        m_lockingAtStartup = false;
+        m_lockRestarts = 0;
+        syncLockedHint();
+        return;
+    }
+    if (m_lockRestarts >= MaxLockRestarts) {
+        qCCritical(lcPhosphorSession)
+            << "No lock client took over the lock. The session stays locked. Call session.lock"
+            << "to start the lock command again:" << m_options.lockCommand;
+        // The user can start a lock client by hand. When that one dies, the starts begin again.
+        m_lockRestarts = 0;
+        return;
+    }
+    ++m_lockRestarts;
+    (void)launchLockCommand();
+    startLockRestartTimer();
+}
+
 bool SessionManager::start()
 {
     if (m_running) {
@@ -249,11 +320,15 @@ bool SessionManager::start()
     ++m_sessionGeneration;
 
     if (m_compositor) {
-        m_compositor->setSessionObserver(SessionObserver{this, &SessionManager::onCompositorSessionLockedChanged});
+        m_compositor->setSessionObserver(SessionObserver{this, &SessionManager::onCompositorSessionLockedChanged,
+                                                         &SessionManager::onCompositorLockClientLost});
         syncIdleWatchers();
     }
     m_sessionLockedActive = isSessionLocked();
     m_lockedSinceNs = m_sessionLockedActive ? currentMonotonicNs() : 0ULL;
+    if (isLockOrphaned()) {
+        startLockRestartTimer();
+    }
 
     if (m_options.exportEnvironment) {
         // A session that crashed left its names in the user manager.
@@ -292,6 +367,9 @@ void SessionManager::stop()
         m_reloadCommandsPending = false;
         m_reloadCommandsDelayBeganLocked = false;
         m_reloadCommandsTimer.stop();
+        m_lockRestartTimer.stop();
+        m_lockRestarts = 0;
+        m_lockingAtStartup = false;
         m_logindSessionPath.clear();
         teardownLogind();
         teardownScreenSaverBridge();
@@ -712,9 +790,20 @@ QProcessEnvironment SessionManager::childProcessEnvironment() const
 
 bool SessionManager::requestLock()
 {
-    if (isSessionLocked()) {
+    const bool orphaned = isLockOrphaned();
+    if (isSessionLocked() && !orphaned) {
         return true;
     }
+    const bool launched = launchLockCommand();
+    if (launched && orphaned) {
+        m_lockRestarts = 0;
+        startLockRestartTimer();
+    }
+    return launched;
+}
+
+bool SessionManager::launchLockCommand()
+{
     if (m_options.lockCommand.isEmpty() || m_options.lockCommand.first().isEmpty()) {
         qCWarning(lcPhosphorSession) << "Lock requested with empty lockCommand";
         return false;
@@ -740,8 +829,7 @@ void SessionManager::checkStartupLockedHint()
 {
     if (m_options.lockedHintReader) {
         if (m_options.lockedHintReader() && !isSessionLocked()) {
-            qCInfo(lcPhosphorSession) << "logind LockedHint is active at startup; launching lock client";
-            (void)requestLock();
+            lockAtStartup();
         }
         return;
     }
@@ -802,6 +890,9 @@ void SessionManager::handlePrepareForSleep(bool goingToSleep)
         }
         m_compositor->notifyUserActivity();
     }
+    if (isLockOrphaned()) {
+        (void)requestLock();
+    }
     if (m_options.connectLogind || m_options.sleepInhibitorAcquirer) {
         acquireSleepInhibitor();
     }
@@ -820,6 +911,11 @@ void SessionManager::handleSessionLockedChanged(bool locked)
         m_lockedSinceNs = locked ? currentMonotonicNs() : 0ULL;
         syncLockedHint();
         emitScreenSaverActiveChanged(locked);
+    }
+    m_lockingAtStartup = false;
+    if (!locked) {
+        m_lockRestartTimer.stop();
+        m_lockRestarts = 0;
     }
     Q_EMIT lockedChanged(locked);
     if (!locked && m_reloadCommandsPending) {
@@ -1724,24 +1820,22 @@ void SessionManager::querySessionLockedHintProperty(const QString& sessionPath)
 
     const std::uint64_t gen = m_sessionGeneration;
     auto* watcher = new QDBusPendingCallWatcher(bus.asyncCall(msg), this);
-    QObject::connect(
-        watcher, &QDBusPendingCallWatcher::finished, this, [this, gen, sessionPath](QDBusPendingCallWatcher* w) {
-            w->deleteLater();
-            if (!m_running || m_sessionGeneration != gen) {
-                return;
-            }
-            QDBusPendingReply<QDBusVariant> reply(*w);
-            m_lockedHint = reply.isValid() && reply.value().variant().toBool();
-            m_logindSessionPath = sessionPath;
-            if (m_lockedHint && !isSessionLocked()) {
-                qCInfo(lcPhosphorSession) << "logind LockedHint is active at startup; launching lock client";
-                if (requestLock()) {
-                    // The hint stays set until the lock client locks the session and the user unlocks it.
-                    return;
-                }
-            }
-            syncLockedHint();
-        });
+    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, this,
+                     [this, gen, sessionPath](QDBusPendingCallWatcher* w) {
+                         w->deleteLater();
+                         if (!m_running || m_sessionGeneration != gen) {
+                             return;
+                         }
+                         QDBusPendingReply<QDBusVariant> reply(*w);
+                         m_lockedHint = reply.isValid() && reply.value().variant().toBool();
+                         m_logindSessionPath = sessionPath;
+                         if (m_lockedHint && !isSessionLocked()) {
+                             // The hint stays set until the lock client locks the session and the user unlocks it.
+                             lockAtStartup();
+                             return;
+                         }
+                         syncLockedHint();
+                     });
 }
 
 void SessionManager::syncLockedHint()

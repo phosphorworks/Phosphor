@@ -72,6 +72,8 @@ struct SessionManagerOptions
     std::function<void()> quitCallback;
     std::function<int()> sleepInhibitorAcquirer;
     std::function<bool()> lockedHintReader;
+    /// The wait before the first new start of the lock command after its client died. Each later wait is twice as long.
+    std::chrono::milliseconds lockRestartDelay{1000};
 };
 
 class SessionManager;
@@ -203,8 +205,21 @@ public:
     /// waits, and the commands run once, PendingReloadCommandsDelay after the unlock.
     void runReloadCommands();
 
-    /// Spawn the configured lock client (or report true if already locked).
+    /// Spawn the configured lock client. True without a spawn when a lock client holds the lock. When the session is
+    /// locked and its lock client is gone, this starts a new one, which takes over the lock.
     bool requestLock();
+
+    /// The starts of the lock command after a lock client died. The waits between them add up to about two minutes.
+    static constexpr int MaxLockRestarts = 8;
+    static constexpr int MaxLockRestartDelayFactor = 32;
+    /// After a lock client held the lock for this many first waits, a crash gets all the starts again.
+    static constexpr int LockClientSettleFactor = 60;
+
+    /// The starts since the last lock client that worked.
+    [[nodiscard]] int lockRestarts() const noexcept
+    {
+        return m_lockRestarts;
+    }
 
     /// Request clean compositor shutdown.
     bool requestQuit();
@@ -288,6 +303,7 @@ private Q_SLOTS:
     void onDbusPrepareForSleep(bool goingToSleep);
     void onSleepLockTimeout();
     void onReloadCommandsDelayElapsed();
+    void onLockRestartDelayElapsed();
 
 private:
     struct ScreenSaverInhibitEntry
@@ -298,12 +314,17 @@ private:
     };
 
     static void onCompositorSessionLockedChanged(void* userData, bool locked);
+    static void onCompositorLockClientLost(void* userData);
     static void onIdleLockTriggered(void* userData);
     static void onIdleDpmsTriggered(void* userData);
     static void onIdleDpmsResumed(void* userData);
 
     void syncIdleWatchers();
     void clearIdleWatchers();
+    [[nodiscard]] bool isLockOrphaned() const noexcept;
+    bool launchLockCommand();
+    void startLockRestartTimer();
+    void lockAtStartup();
 
     void exportActivationEnvironment(bool startTarget);
     // Also unsets `more`, the names of an unset that did not end.
@@ -381,6 +402,10 @@ private:
 
     QTimer m_sleepLockTimer;
     QTimer m_reloadCommandsTimer;
+    QTimer m_lockRestartTimer;
+    int m_lockRestarts = 0;
+    bool m_lockClientSettles = false; // The timer waits to see that the new lock client lives.
+    bool m_lockingAtStartup = false; // LockedHint was set at startup, and no lock client locked the session yet.
     std::unique_ptr<ScreenSaverBridgeObject> m_screenSaverBridge;
     std::unique_ptr<ScreenSaverBridgeObject> m_screenSaverAliasBridge;
     std::unique_ptr<QDBusServiceWatcher> m_screenSaverWatcher;

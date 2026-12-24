@@ -17,6 +17,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <chrono>
 #include <memory>
 #include <vector>
 
@@ -83,6 +84,7 @@ struct Desktop
         SessionManagerOptions options;
         options.lockCommand = QStringList{QStringLiteral("mock-lock")};
         options.connectLogind = true;
+        options.lockRestartDelay = std::chrono::milliseconds(1);
         options.processLauncher = [this](const QStringList&, const QProcessEnvironment&, const QString&) {
             ++lockLaunches;
             return launches;
@@ -178,15 +180,19 @@ private Q_SLOTS:
         m_session->reads = 0;
         Desktop next;
         QVERIFY(next.start());
-        QTRY_COMPARE(next.lockLaunches, 1);
+        // The first starts can fail, because the desktop shell still starts.
+        QTRY_VERIFY(next.lockLaunches >= 2);
         // The hint stays set while the lock client starts.
         next.comp.setSessionLocked(true);
+        const int launches = next.lockLaunches;
+        QTest::qWait(100);
+        QCOMPARE(next.lockLaunches, launches);
         next.comp.setSessionLocked(false);
         QTRY_COMPARE(m_session->calls, QList<bool>({false}));
         QVERIFY(!m_session->hint);
     }
 
-    /// No lock client starts, so the session stays open, and the hint says so.
+    /// No try starts a lock client, so the session stays open, and the hint says so.
     void hintClearsWhenTheLockFailsAtTheStart()
     {
         m_session->hint = true;
@@ -194,7 +200,7 @@ private Q_SLOTS:
         desktop.launches = false;
         QVERIFY(desktop.start());
         QTRY_COMPARE(m_session->calls, QList<bool>({false}));
-        QCOMPARE(desktop.lockLaunches, 1);
+        QCOMPARE(desktop.lockLaunches, 1 + SessionManager::MaxLockRestarts);
     }
 };
 

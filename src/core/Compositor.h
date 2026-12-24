@@ -861,6 +861,8 @@ struct SessionObserver
 {
     void* userData = nullptr;
     void (*onSessionLockedChanged)(void* userData, bool locked) = nullptr;
+    /// The lock client is gone and did not unlock. The session stays locked until another lock client unlocks it.
+    void (*onSessionLockClientLost)(void* userData) = nullptr;
 };
 
 /// Accepted system bell request metadata (xdg_system_bell_v1, workspace#188).
@@ -2715,6 +2717,8 @@ public:
                                                                 wl_resource* resource);
     void destroySessionLockSurface(SessionLockSurfaceId id);
     void setSessionLocked(bool locked);
+    /// Take the lock surfaces of a lock client that is gone off the screen, and tell the session observer.
+    void onSessionLockClientLost();
     void notifySessionLockLatched();
     [[nodiscard]] bool isSessionLocked() const noexcept
     {
@@ -3162,6 +3166,7 @@ private:
     /// @p mayMoveFocus as in updatePointerFocusAt().
     void syncTopLayerFullscreenVisibility(bool mayMoveFocus = true);
     void focusLockSurface();
+    void retireSessionLockSurfaces();
     void updateInteractiveGrabMotion(double globalX, double globalY);
     bool tryCompleteLayoutTransaction(std::uint64_t nowNs);
     [[nodiscard]] bool hasAdjacentOutput(OutputId outputId, std::uint32_t edge) const noexcept;

@@ -29,7 +29,8 @@ When session integration is active, Phosphor performs these steps at startup:
 4. Register `org.freedesktop.ScreenSaver` (`Inhibit` and `UnInhibit`) on the session D-Bus and forward active inhibits to `ExtIdleGlobal`.
 5. Acquire a `systemd-logind` sleep delay inhibitor asynchronously and subscribe to `PrepareForSleep`.
 6. Read the session's logind `LockedHint` property asynchronously and launch the lock client when it is `true`. The
-   hint is `true` when Phosphor ended while the session was locked.
+   hint is `true` when Phosphor ended while the session was locked. Phosphor tries the lock command up to eight more
+   times. When no lock client locks the session, it clears the hint, and the session stays open.
 7. Discover and launch XDG autostart entries from `$XDG_CONFIG_HOME/autostart` and `$XDG_CONFIG_DIRS/autostart`.
 
 When `QT_QPA_PLATFORMTHEME` is unset, Phosphor defaults it to `xdgdesktopportal` so Qt applications route file dialogs to
@@ -47,6 +48,36 @@ Phosphor sets the logind `LockedHint` when the lock is on all outputs, and clear
 While the session is locked, only the lock surfaces get input. Phosphor still records which window is active, with the
 same focus rules as in an unlocked session. A window that opens behind the lock screen and may take the focus gets it
 after the unlock. Until then, no window gets a key, the pointer or the activated state.
+
+### When the lock client dies
+
+When the lock client dies, the session stays locked, also when it dies before the lock is complete. All outputs are
+black, and no window gets input. Phosphor then starts `session.lockCommand` again. It makes up to eight tries in about
+two minutes, and the wait between them grows from 1 s to 32 s. The next lock client takes over the lock. You unlock the
+session as usual. The restart also runs at once after a system resume.
+
+A lock client that lives keeps the lock, also when it does not answer. A second lock client then gets `finished`. Only
+the current lock client can unlock the session.
+
+When no lock client takes over, the session stays locked. `phosphorctl` has no command that unlocks it. To get back in:
+
+1. Switch to a different VT, such as `Ctrl+Alt+F3`, and log in.
+2. Set `PHOSPHOR_SOCKET` to the socket of the locked session, `$XDG_RUNTIME_DIR/phosphor-<WAYLAND_DISPLAY>.sock`.
+3. Start the program that locks the session when it does not run. With the default lock command, that is
+   `systemctl --user restart lambent.service`.
+4. Run `phosphorctl call session.lock`. It starts the lock command again, and reports an error when the command does not
+   start. A success says only that the command started.
+
+You can also bind a key to the action `lock` with `allowWhenLocked` set to `true`. It starts the lock command again from
+the black screen.
+
+Each lock client can take over the lock, so a different one works too, such as `swaylock` in `session.lockCommand`. When
+you start a lock client by hand and it dies, Phosphor starts the one in `session.lockCommand`. An empty
+`session.lockCommand` is not valid, and Phosphor then uses the default.
+
+A program of the same user can take the place of a lock client that died. It can then unlock the session, or show a
+false lock screen that reads the password. Such a program has the rights of the user already. Sandboxed programs that
+use the security context protocol cannot see the lock protocol.
 
 On shutdown, Phosphor stops `phosphor-session.target` and unsets `WAYLAND_DISPLAY`, `DISPLAY`, `XAUTHORITY`,
 `PHOSPHOR_SOCKET`, and any Phosphor-defaulted `QT_QPA_PLATFORMTHEME` from the `systemd --user` environment.
