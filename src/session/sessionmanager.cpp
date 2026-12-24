@@ -207,7 +207,7 @@ namespace {
 // The variables that name a font. They exist only while the user selects a font.
 QStringList fontVariables()
 {
-    return {QStringLiteral("PHOSPHOR_INTERFACE_FONT"), QStringLiteral("PHOSPHOR_FIXED_FONT")};
+    return {QStringLiteral("PHOSPHOR_FIXED_FONT")};
 }
 
 } // namespace
@@ -757,18 +757,12 @@ QProcessEnvironment SessionManager::childProcessEnvironment() const
     }
     if (m_compositor) {
         const AppearanceConfig& appearance = m_compositor->appearanceConfig();
-        // No name for the bundled fonts: only the programs of the suite have them.
-        if (!appearance.interfaceFont.empty()) {
-            env.insert(QStringLiteral("PHOSPHOR_INTERFACE_FONT"), QString::fromStdString(appearance.interfaceFont));
-        } else {
-            env.remove(QStringLiteral("PHOSPHOR_INTERFACE_FONT"));
-        }
+        // No name for the bundled font: only the programs of the suite have it.
         if (!appearance.fixedWidthFont.empty()) {
             env.insert(QStringLiteral("PHOSPHOR_FIXED_FONT"), QString::fromStdString(appearance.fixedWidthFont));
         } else {
             env.remove(QStringLiteral("PHOSPHOR_FIXED_FONT"));
         }
-        env.insert(QStringLiteral("PHOSPHOR_INTERFACE_FONT_SIZE"), QString::number(appearance.interfaceFontSize));
         env.insert(QStringLiteral("PHOSPHOR_FIXED_FONT_SIZE"), QString::number(appearance.fixedWidthFontSize));
         if (!appearance.iconTheme.empty()) {
             env.insert(QStringLiteral("PHOSPHOR_ICON_THEME"), QString::fromStdString(appearance.iconTheme));
@@ -1543,10 +1537,8 @@ void SessionManager::exportActivationEnvironment(bool startTarget)
     if (m_options.cursorSize > 0) {
         vars.append(QStringLiteral("XCURSOR_SIZE"));
     }
-    for (const QLatin1String key :
-         {QLatin1String("PHOSPHOR_INTERFACE_FONT"), QLatin1String("PHOSPHOR_INTERFACE_FONT_SIZE"),
-          QLatin1String("PHOSPHOR_FIXED_FONT"), QLatin1String("PHOSPHOR_FIXED_FONT_SIZE"),
-          QLatin1String("PHOSPHOR_ICON_THEME"), QLatin1String("PHOSPHOR_COLOR_SCHEME")}) {
+    for (const QLatin1String key : {QLatin1String("PHOSPHOR_FIXED_FONT"), QLatin1String("PHOSPHOR_FIXED_FONT_SIZE"),
+                                    QLatin1String("PHOSPHOR_ICON_THEME"), QLatin1String("PHOSPHOR_COLOR_SCHEME")}) {
         const QString k(key);
         if (env.contains(k) && !vars.contains(k)) {
             vars.append(k);
@@ -1611,8 +1603,6 @@ void SessionManager::unsetActivationEnvironment(const QStringList& more)
         QStringLiteral("PHOSPHOR_SOCKET"),
         QStringLiteral("XCURSOR_THEME"),
         QStringLiteral("XCURSOR_SIZE"),
-        QStringLiteral("PHOSPHOR_INTERFACE_FONT"),
-        QStringLiteral("PHOSPHOR_INTERFACE_FONT_SIZE"),
         QStringLiteral("PHOSPHOR_FIXED_FONT"),
         QStringLiteral("PHOSPHOR_FIXED_FONT_SIZE"),
         QStringLiteral("PHOSPHOR_ICON_THEME"),

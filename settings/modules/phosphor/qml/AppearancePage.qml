@@ -27,7 +27,7 @@ SettingsFlickable {
     }
 
     function ensureStagedFontsInModel() {
-        const extras = [root.controller.interfaceFont, root.controller.fixedWidthFont];
+        const extras = [root.controller.fixedWidthFont];
         let changed = false;
         const next = root.fontFamilyOptions.slice();
         const nextSet = Object.assign({}, root._cachedFontSet);
@@ -99,45 +99,6 @@ SettingsFlickable {
 
             contentItem: ColumnLayout {
                 spacing: Kirigami.Units.smallSpacing
-
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Interface font")
-                    description: PhosphorI18n.i18n("Default font family for compositor chrome and desktop surfaces.")
-                    searchAnchor: "interfaceFont"
-
-                    WideComboBox {
-                        width: Kirigami.Units.gridUnit * 14
-                        Accessible.name: PhosphorI18n.i18n("Interface font")
-                        textRole: "text"
-                        valueRole: "value"
-                        model: root.withBundledFont("Manrope")
-                        storedValue: root.controller.interfaceFont
-                        onActivated: root.controller.interfaceFont = String(currentValue)
-                    }
-                }
-
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Interface size")
-                    description: PhosphorI18n.i18n("Point size for interface text.")
-
-                    SettingsSpinBox {
-                        id: uiFontSizeSpin
-
-                        from: root.controller.minFontSizePt
-                        to: root.controller.maxFontSizePt
-                        stepSize: 1
-                        editable: true
-                        unitText: PhosphorI18n.i18nc("points unit suffix", "pt")
-                        accessibleName: PhosphorI18n.i18n("Interface font size")
-                        onValueModified: newValue => root.controller.interfaceFontSize = newValue
-
-                        Binding on value {
-                            value: root.controller.interfaceFontSize
-                            when: !uiFontSizeSpin.editing
-                            restoreMode: Binding.RestoreNone
-                        }
-                    }
-                }
 
                 SettingsRow {
                     title: PhosphorI18n.i18n("Fixed-width font")

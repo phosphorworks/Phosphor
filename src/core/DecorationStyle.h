@@ -487,12 +487,9 @@ enum class PortalColorScheme : std::uint8_t {
     return false;
 }
 
-/// Fonts, font rendering, icon theme, and portal color scheme settings (workspace#119 comment 2).
+/// The fixed-width font, font rendering, icon theme, and portal color scheme settings (workspace#119 comment 2).
 struct AppearanceConfig
 {
-    /// Empty, or a family that is not installed: the bundled Manrope of Phosphor.Design.
-    std::string interfaceFont;
-    std::int32_t interfaceFontSize = 10; ///< Clamped to [6, 36] pt
     /// Empty, or a family that is not installed: the bundled JetBrains Mono of Phosphor.Design.
     std::string fixedWidthFont;
     std::int32_t fixedWidthFontSize = 10; ///< Clamped to [6, 36] pt

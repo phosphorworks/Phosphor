@@ -119,38 +119,6 @@ AppearancePageController::AppearancePageController(const QString& id, PhosphorCo
     refreshIconThemes();
 }
 
-QString AppearancePageController::interfaceFont() const
-{
-    return m_staged.interfaceFont;
-}
-
-void AppearancePageController::setInterfaceFont(const QString& family)
-{
-    const QString norm = sanitizeFontFamily(family, m_staged.interfaceFont);
-    if (m_staged.interfaceFont == norm) {
-        return;
-    }
-    m_staged.interfaceFont = norm;
-    updateDirty();
-    Q_EMIT stateChanged();
-}
-
-int AppearancePageController::interfaceFontSize() const noexcept
-{
-    return m_staged.interfaceFontSize;
-}
-
-void AppearancePageController::setInterfaceFontSize(int sizePt)
-{
-    const int clamped = std::clamp(sizePt, kMinFontSizePt, kMaxFontSizePt);
-    if (m_staged.interfaceFontSize == clamped) {
-        return;
-    }
-    m_staged.interfaceFontSize = clamped;
-    updateDirty();
-    Q_EMIT stateChanged();
-}
-
 QString AppearancePageController::fixedWidthFont() const
 {
     return m_staged.fixedWidthFont;
@@ -396,8 +364,6 @@ void AppearancePageController::apply()
                 }
             };
 
-            setOrRemoveStr(QLatin1String("interfaceFont"), target.interfaceFont, defaults.interfaceFont);
-            setOrRemoveInt(QLatin1String("interfaceFontSize"), target.interfaceFontSize, defaults.interfaceFontSize);
             setOrRemoveStr(QLatin1String("fixedWidthFont"), target.fixedWidthFont, defaults.fixedWidthFont);
             setOrRemoveInt(QLatin1String("fixedWidthFontSize"), target.fixedWidthFontSize, defaults.fixedWidthFontSize);
             setOrRemoveStr(QLatin1String("subpixelRendering"), target.subpixelRendering, defaults.subpixelRendering);
@@ -466,11 +432,6 @@ bool AppearancePageController::loadFromStore(State& outState, QString& errorOut)
     if (!m_store->readSectionObject(QStringLiteral("appearance"), obj, errorOut)) {
         return false;
     }
-    if (obj.value(QLatin1String("interfaceFont")).isString()) {
-        outState.interfaceFont =
-            sanitizeFontFamily(obj.value(QLatin1String("interfaceFont")).toString(), outState.interfaceFont);
-    }
-    outState.interfaceFontSize = readClampedSize(obj, QLatin1String("interfaceFontSize"), outState.interfaceFontSize);
     if (obj.value(QLatin1String("fixedWidthFont")).isString()) {
         outState.fixedWidthFont =
             sanitizeFontFamily(obj.value(QLatin1String("fixedWidthFont")).toString(), outState.fixedWidthFont);

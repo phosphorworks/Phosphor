@@ -208,8 +208,7 @@ void validateJsonObjectOffline(const QJsonObject& root, QVariantList& errors, QV
 
     if (root.value(QLatin1String("appearance")).isObject()) {
         const QJsonObject aObj = root.value(QLatin1String("appearance")).toObject();
-        for (const QLatin1String key :
-             {QLatin1String("interfaceFont"), QLatin1String("fixedWidthFont"), QLatin1String("iconTheme")}) {
+        for (const QLatin1String key : {QLatin1String("fixedWidthFont"), QLatin1String("iconTheme")}) {
             if (aObj.contains(key)) {
                 const QJsonValue v = aObj.value(key);
                 // An empty font is the bundled one. An icon theme needs a name.
@@ -222,13 +221,11 @@ void validateJsonObjectOffline(const QJsonObject& root, QVariantList& errors, QV
                 }
             }
         }
-        for (const QLatin1String key : {QLatin1String("interfaceFontSize"), QLatin1String("fixedWidthFontSize")}) {
-            if (aObj.contains(key)) {
-                const QJsonValue v = aObj.value(key);
-                if (!v.isDouble() || !std::isfinite(v.toDouble()) || v.toDouble() < 6.0 || v.toDouble() > 36.0) {
-                    addDiag(errors, QStringLiteral("appearance.") + key, QStringLiteral("error"),
-                            QCoreApplication::translate("phosphor", "Expected a font size in [6, 36] pt."));
-                }
+        if (aObj.contains(QLatin1String("fixedWidthFontSize"))) {
+            const QJsonValue v = aObj.value(QLatin1String("fixedWidthFontSize"));
+            if (!v.isDouble() || !std::isfinite(v.toDouble()) || v.toDouble() < 6.0 || v.toDouble() > 36.0) {
+                addDiag(errors, QStringLiteral("appearance.fixedWidthFontSize"), QStringLiteral("error"),
+                        QCoreApplication::translate("phosphor", "Expected a font size in [6, 36] pt."));
             }
         }
         if (aObj.contains(QLatin1String("subpixelRendering"))) {
