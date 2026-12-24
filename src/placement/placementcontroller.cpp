@@ -2829,6 +2829,8 @@ void PlacementController::applyWindowGeometries(const PhosphorProtocol::WindowGe
         if (!vid.isValid()) {
             continue;
         }
+        const RectI frame{entry.x, entry.y, entry.width, entry.height};
+        RectI shownFrame = frame;
         if (reapplyOnly) {
             // The engine names the first tab of a group, and the tab that shows gets the place.
             const ViewId shown = m_compositor->shownTabFor(vid);
@@ -2846,12 +2848,16 @@ void PlacementController::applyWindowGeometries(const PhosphorProtocol::WindowGe
                     || !PhosphorIdentity::VirtualScreenId::samePhysical(liveScreen, entry.screenId))) {
                 continue;
             }
+            if (const OutputHot* const output = m_compositor->outputs().hot(vh->output);
+                output && m_compositor->isViewMaximized(shown)) {
+                // The window keeps its area, and goes back to the zone when it leaves the state.
+                shownFrame = output->workArea();
+            }
         }
-        const RectI frame{entry.x, entry.y, entry.width, entry.height};
         updateZoneFrame(vid, frame);
         targets.push_back(LayoutTransactionTarget{
             .view = vid,
-            .targetGeometry = m_compositor->frameToContentGeometry(vid, frame),
+            .targetGeometry = m_compositor->frameToContentGeometry(vid, shownFrame),
             .resizing = false,
             .placeFrame = frame,
             .output = outputIdForScreenId(entry.screenId),
@@ -3310,10 +3316,8 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
             if (!reply.ok || !m_compositor || reply.count() < 1) {
                 return;
             }
-            if (effectiveCancelled && m_compositor->views().alive(fallbackVid)
-                && isViewManagedByPlacement(fallbackVid)) {
-                // The engine left the window out of each layout during the drag, so its tile can be another one now.
-                layOutAgain(fallbackVid);
+            if (effectiveCancelled) {
+                takePlaceAfterCancel(fallbackVid);
             }
             const QVariant raw = reply.unwrappedAt(0);
             if (!raw.canConvert<PhosphorProtocol::DragOutcome>()) {
@@ -4269,6 +4273,27 @@ void PlacementController::restoreLayoutBeforeResize(const QVector<PreResizeView>
     if (!targets.empty()) {
         recordEngineMoveTargets(targets);
         (void)m_compositor->beginLayoutTransaction(targets);
+    }
+}
+
+void PlacementController::takePlaceAfterCancel(ViewId id)
+{
+    if (!m_compositor->views().alive(id)) {
+        return;
+    }
+    if (isViewManagedByPlacement(id)) {
+        layOutAgain(id);
+        return;
+    }
+    if (!isPlacedByZone(id)) {
+        return;
+    }
+    const ViewId holder = tileHolderFor(id);
+    for (const auto& entry : m_runtime->windowTracker()->getUpdatedWindowGeometries()) {
+        if (resolveViewByWindowId(entry.windowId) == holder) {
+            applyWindowGeometries({entry}, /*reapplyOnly=*/true);
+            return;
+        }
     }
 }
 

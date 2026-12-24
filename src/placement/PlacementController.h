@@ -421,6 +421,8 @@ private:
     void handleViewMoveResizeFinished(ViewId id, bool isResize, bool cancelled);
     /// The engine gives all tiles of the screen of @p id again.
     void layOutAgain(ViewId id);
+    /// The user cancelled the move of @p id. No layout had it during the move, so its tile or zone can be another one.
+    void takePlaceAfterCancel(ViewId id);
     void handleLayoutTransactionCompleted(std::uint64_t txId, bool timedOut);
     void handleFrameFinished(std::uint64_t frameSequence);
     [[nodiscard]] bool canDispatchInteractiveResizeTx(bool allowSupersedeOtherTx) const noexcept;

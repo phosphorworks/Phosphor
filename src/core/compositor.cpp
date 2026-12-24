@@ -12793,6 +12793,9 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
     // A layout that waits for the client already gave the view a new place.
     const RectI waiting = takeWaitingPlace(viewId);
     storePlace(viewId, waiting);
+    if (!waiting.isEmpty()) {
+        keepGrabLayout(viewId, waiting, outputForFrame(waiting), {});
+    }
     if (tl) {
         tl->maximized = maximized;
     } else if (vh->isXwayland) {
@@ -12907,6 +12910,9 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
     // A layout that waits for the client already gave the view a new place.
     const RectI waiting = takeWaitingPlace(viewId);
     storePlace(viewId, waiting);
+    if (!waiting.isEmpty()) {
+        keepGrabLayout(viewId, waiting, outputForFrame(waiting), {});
+    }
     bool workspaceChanged = false;
     if (fullscreen) {
         if (!prevFs) {
@@ -15908,6 +15914,28 @@ void Compositor::storePlace(ViewId viewId, const RectI& place) noexcept
     }
 }
 
+void Compositor::keepGrabLayout(ViewId viewId, const RectI& place, OutputId output, const RectI& area) noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    InteractiveGrabState& grab = m_interactiveGrab;
+    if (!vh || grab.kind != InteractiveGrabKind::Move || grab.view != viewId) {
+        return;
+    }
+    grab.gotLayout = true;
+    const bool sameStates =
+        isViewMaximized(viewId) == grab.startedMaximized && isViewFullscreen(viewId) == grab.startedFullscreen;
+    grab.layoutArea = sameStates ? area : RectI{};
+    if (output.isValid()) {
+        grab.startOutput = output;
+    }
+    if (!place.isEmpty()) {
+        grab.startPlace = place;
+        keepGrabTabInsets();
+        grab.startTabWidth = vh->tabWidth;
+        grab.startTabHeight = vh->tabHeight;
+    }
+}
+
 void Compositor::placeFullscreenView(const LayoutTransactionTarget& target)
 {
     const ViewHot* const vh = m_views.hot(target.view);
@@ -15926,6 +15954,7 @@ void Compositor::placeFullscreenView(const LayoutTransactionTarget& target)
         keepTabFrameSize(target.view, target.placeFrame);
         storePlace(target.view, placeGeometry(target.view, target.placeFrame));
     }
+    keepGrabLayout(target.view, ownGeometry(target.view), outputForFrame(target.targetGeometry), {});
     if (const ViewHot* const placed = m_views.hot(target.view); placed && placed->toplevel.isValid()) {
         m_xdgSessionManagement.onToplevelStateChanged(placed->toplevel, /*persistNow=*/true);
     }
@@ -15980,23 +16009,8 @@ void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& target
     }
     // The place can be new.
     settleXwaylandTab(viewId, targetRect);
-    if (m_interactiveGrab.kind == InteractiveGrabKind::Move && m_interactiveGrab.view == viewId) {
-        // The user can still cancel the move, and then the view goes back to its place in the layout.
-        if (isViewMaximized(viewId) == m_interactiveGrab.startedMaximized
-            && isViewFullscreen(viewId) == m_interactiveGrab.startedFullscreen) {
-            m_interactiveGrab.layoutGeometry = targetRect;
-        }
-        m_interactiveGrab.gotLayout = true;
-        m_interactiveGrab.startPlace = ownGeometry(viewId);
-        keepGrabTabInsets();
-        if (const ViewHot* const placed = m_views.hot(viewId)) {
-            m_interactiveGrab.startTabWidth = placed->tabWidth;
-            m_interactiveGrab.startTabHeight = placed->tabHeight;
-            if (placed->output.isValid()) {
-                m_interactiveGrab.startOutput = placed->output;
-            }
-        }
-    }
+    const bool inState = isViewMaximized(viewId) || isViewFullscreen(viewId);
+    keepGrabLayout(viewId, inState ? ownGeometry(viewId) : targetRect, vh->output, inState ? targetRect : RectI{});
     if (oldGeom != targetRect && m_placementObserver.onViewGeometryChanged) {
         m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, targetRect);
     }
@@ -16665,6 +16679,7 @@ void Compositor::shiftGrabStart(ViewId viewId, const RectI& from, const RectI& t
                              std::max<std::int32_t>(1, rect.height - dy)};
             }
         };
+        shift(grab.layoutArea);
         shift(grab.startPlace);
         followPlace(grab.startPlace);
         if (!grab.startedFullscreen || grab.restarted) {
@@ -16763,10 +16778,13 @@ RectI Compositor::settleGrabGeometry(const InteractiveGrabState& grab, bool canc
     const bool maximized = isViewMaximized(grab.view);
     const bool startedInState = grab.startedMaximized || grab.startedFullscreen;
     const bool resizes = grab.kind == InteractiveGrabKind::Resize;
-    const bool moved = !grab.layoutGeometry.isEmpty();
     if (!fullscreen && !maximized) {
         // The start geometry is the area of a state that ended during the grab, or the place before a layout that
-        // ended since. A layout that still waits for the client gives its place itself.
+        // ended since. A layout that still waits for the client gives its place itself. An X11 window gets no other
+        // configure then, so it must not get the old size here.
+        if (cancelled && vh->isXwayland && m_layoutTransactions.entryFor(grab.view)) {
+            return takeWaitingPlace(grab.view);
+        }
         const bool layoutEnded = grab.gotLayout || (grab.startedInLayout && !m_layoutTransactions.entryFor(grab.view));
         const bool takesPlace = !grab.startPlace.isEmpty() && (startedInState || grab.restarted || layoutEnded);
         return !cancelled && resizes ? grab.lastRequestedGeometry
@@ -16778,7 +16796,9 @@ RectI Compositor::settleGrabGeometry(const InteractiveGrabState& grab, bool canc
         storePlace(grab.view, grab.startPlace);
         if (!grab.restarted && fullscreen == grab.startedFullscreen && maximized == grab.startedMaximized) {
             // A strip can give a maximized view its column, so this is not always the area of the state.
-            return moved ? grab.layoutGeometry : grab.startGeometry;
+            if (const RectI& area = grab.gotLayout ? grab.layoutArea : grab.startGeometry; !area.isEmpty()) {
+                return area;
+            }
         }
     } else if (resizes) {
         const bool userChoseNoSize = grab.clientChooses && grab.lastRequestedGeometry == grab.startGeometry;

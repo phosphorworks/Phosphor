@@ -1550,9 +1550,26 @@ private Q_SLOTS:
         QCOMPARE(f.comp.views().hot(view)->tabWidth.place, grouped ? 600 : 0);
     }
 
-    /// A state begins and ends during the move before the client answers the layout. The layout gave the place already.
+    /// A state begins during the move before the client answers the layout. The layout gave the place already.
+    void testCancelledMoveKeepsALayoutThatAStateEnds_data()
+    {
+        QTest::addColumn<bool>("openAtStart");
+        QTest::addColumn<bool>("inMove");
+        QTest::addColumn<bool>("stateStays");
+        QTest::addColumn<bool>("fullscreen");
+        QTest::newRow("the layout was open") << true << false << false << false;
+        QTest::newRow("the layout begins in the move") << false << true << false << false;
+        QTest::newRow("the layout begins in the move, fullscreen") << false << true << false << true;
+        QTest::newRow("another layout replaces it") << true << true << false << false;
+        QTest::newRow("the window stays maximized") << false << true << true << false;
+        QTest::newRow("the window stays fullscreen") << false << true << true << true;
+    }
     void testCancelledMoveKeepsALayoutThatAStateEnds()
     {
+        QFETCH(bool, openAtStart);
+        QFETCH(bool, inMove);
+        QFETCH(bool, stateStays);
+        QFETCH(bool, fullscreen);
         StateFixture f;
         QVERIFY(f.init());
         TestToplevel window;
@@ -1561,20 +1578,75 @@ private Q_SLOTS:
         QVERIFY(f.comp.setViewGeometry(view, RectI{100, 100, 400, 300}));
         f.client.pump(f.comp);
         QVERIFY(window.commitSize(f.client, f.comp, 400, 300, window.lastConfigureSerial));
+        RectI place{600, 100, 600, 400};
+        const auto beginLayout = [&] {
+            const LayoutTransactionTarget target{.view = view, .targetGeometry = place, .placeFrame = place};
+            return f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0;
+        };
+        const auto setState = [&](bool on) {
+            return fullscreen ? f.comp.setViewFullscreen(view, on) : f.comp.setViewMaximized(view, on);
+        };
+        f.comp.setViewServerDecorations(view, false);
+        if (openAtStart) {
+            QVERIFY(beginLayout());
+        }
+        f.comp.injectPointerMotionAbsolute(1, 150, 110);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        if (inMove) {
+            place = RectI{500, 120, 640, 380};
+            QVERIFY(beginLayout());
+        }
+        QVERIFY(setState(true));
+        if (!stateStays) {
+            QVERIFY(setState(false));
+        }
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        if (stateStays) {
+            QCOMPARE(f.comp.views().hot(view)->geometry, fullscreen ? f.firstArea : f.usable);
+            QVERIFY(setState(false));
+        }
+        QCOMPARE(f.comp.views().hot(view)->geometry, place);
+    }
+
+    /// A window without a size of its own leaves a state, and a layout gives it its first one during the move.
+    void testCancelledMoveKeepsTheFirstPlaceOfAWindow()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.firstplace", "Cancel", 400, 300, [](xdg_toplevel* toplevel) {
+            xdg_toplevel_set_maximized(toplevel);
+        }));
+        const ViewId view = f.onlyViewId();
+        QVERIFY(f.comp.isViewMaximized(view));
+        QVERIFY(f.comp.setViewMaximized(view, false));
+        QVERIFY(f.comp.views().hot(view)->fitAfterConfigureSerial != 0);
         const RectI place{600, 100, 600, 400};
         const LayoutTransactionTarget target{.view = view, .targetGeometry = place};
         QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
         f.comp.injectPointerMotionAbsolute(1, 150, 110);
         QVERIFY(f.comp.beginInteractiveMove(view));
-        QVERIFY(f.comp.setViewMaximized(view, true));
-        QVERIFY(f.comp.setViewMaximized(view, false));
+        f.client.pump(f.comp);
+        QVERIFY(window.commitSize(f.client, f.comp, 600, 400, window.lastConfigureSerial));
+        QVERIFY(!f.comp.layoutTransactions().hasActiveTransaction());
         f.comp.endInteractiveGrab(/*cancelled=*/true);
         QCOMPARE(f.comp.views().hot(view)->geometry, place);
     }
 
-    /// The window has no state while a layout completes, and it has its state again when the user cancels the move.
+    /// The window has no state while a layout completes, and it has its state again when the user cancels the move. It
+    /// has the area of the output that the layout gave it.
+    void testCancelledMoveOfAMaximizedWindowKeepsItsArea_data()
+    {
+        QTest::addColumn<RectI>("place");
+        QTest::addColumn<bool>("losesOutput");
+        QTest::newRow("on its output") << RectI{600, 100, 600, 400} << false;
+        QTest::newRow("on the second output") << RectI{1400, 100, 600, 400} << false;
+        QTest::newRow("the first output goes away") << RectI{1400, 100, 600, 400} << true;
+    }
     void testCancelledMoveOfAMaximizedWindowKeepsItsArea()
     {
+        QFETCH(RectI, place);
+        QFETCH(bool, losesOutput);
         StateFixture f;
         QVERIFY(f.init());
         TestToplevel window;
@@ -1588,17 +1660,174 @@ private Q_SLOTS:
         f.comp.injectPointerMotionAbsolute(1, 150, 110);
         QVERIFY(f.comp.beginInteractiveMove(view));
         QVERIFY(f.comp.setViewMaximized(view, false));
-        const RectI place{600, 100, 600, 400};
         const LayoutTransactionTarget target{.view = view, .targetGeometry = place};
         QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
         f.client.pump(f.comp);
         QVERIFY(window.commitSize(f.client, f.comp, 600, 400, window.lastConfigureSerial));
         QVERIFY(!f.comp.layoutTransactions().hasActiveTransaction());
+        const OutputId home = f.comp.views().hot(view)->output;
         QVERIFY(f.comp.setViewMaximized(view, true));
+        if (losesOutput) {
+            QVERIFY(f.comp.removeOutput(f.firstOutput));
+        }
         f.comp.endInteractiveGrab(/*cancelled=*/true);
-        QCOMPARE(f.comp.views().hot(view)->geometry, area);
+        QCOMPARE(f.comp.views().hot(view)->output, home);
+        QCOMPARE(f.comp.views().hot(view)->geometry,
+                 f.comp.frameToContentGeometry(view, f.comp.outputs().hot(home)->workArea()));
         QVERIFY(f.comp.setViewMaximized(view, false));
         QCOMPARE(f.comp.views().hot(view)->geometry, place);
+    }
+
+    /// A layout gives a fullscreen window its place at once, also during a move that the user cancels.
+    void testCancelledMoveOfAFullscreenWindowTakesTheLayout_data()
+    {
+        QTest::addColumn<RectI>("place");
+        QTest::addColumn<bool>("startsInState");
+        QTest::newRow("on its output") << RectI{600, 100, 600, 400} << true;
+        QTest::newRow("on the second output") << RectI{1400, 100, 600, 400} << true;
+        QTest::newRow("the state begins in the move") << RectI{600, 100, 600, 400} << false;
+    }
+    void testCancelledMoveOfAFullscreenWindowTakesTheLayout()
+    {
+        QFETCH(RectI, place);
+        QFETCH(bool, startsInState);
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.fullcancel", "Cancel", 400, 300));
+        const ViewId view = f.onlyViewId();
+        f.comp.setViewServerDecorations(view, false);
+        QVERIFY(f.comp.setViewGeometry(view, RectI{100, 100, 400, 300}));
+        if (startsInState) {
+            QVERIFY(f.comp.setViewFullscreen(view, true));
+        }
+        f.comp.injectPointerMotionAbsolute(1, 150, 110);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        if (!startsInState) {
+            QVERIFY(f.comp.setViewFullscreen(view, true));
+        }
+        const LayoutTransactionTarget target{.view = view, .targetGeometry = place, .placeFrame = place};
+        (void)f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+        if (!startsInState) {
+            QVERIFY(f.comp.setViewFullscreen(view, false));
+        }
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        if (startsInState) {
+            const OutputId output = f.comp.outputForFrame(place);
+            QCOMPARE(f.comp.views().hot(view)->output, output);
+            QCOMPARE(f.comp.views().hot(view)->geometry, f.comp.outputs().hot(output)->logicalGeometry);
+            QVERIFY(f.comp.setViewFullscreen(view, false));
+        }
+        QCOMPARE(f.comp.views().hot(view)->geometry, place);
+    }
+
+    /// A layout completes for a maximized tab during a move, and then the group ends. The area has no strip then.
+    void testCancelledMoveOfAMaximizedTabFollowsTheEndOfItsGroup()
+    {
+        ChipFixture f;
+        QVERIFY(f.open(RectI{200, 100, 400, 300}));
+        QVERIFY(f.comp.activateTabInGroup(f.group, f.a));
+        QVERIFY(f.comp.setViewMaximized(f.a, true));
+        f.client.pump(f.comp);
+        const RectI inGroup = f.comp.views().hot(f.a)->geometry;
+        QVERIFY(f.first.commitSize(f.client, f.comp, inGroup.width, inGroup.height, f.first.lastConfigureSerial));
+        f.comp.injectPointerMotionAbsolute(1, 150, 110);
+        QVERIFY(f.comp.beginInteractiveMove(f.a));
+        const LayoutTransactionTarget target{.view = f.a,
+                                             .targetGeometry = inGroup,
+                                             .placeFrame = RectI{600, 100, 500, 400}};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
+        f.client.pump(f.comp);
+        QVERIFY(f.first.commitSize(f.client, f.comp, inGroup.width, inGroup.height, f.first.lastConfigureSerial));
+        QVERIFY(!f.comp.layoutTransactions().hasActiveTransaction());
+        QVERIFY(f.comp.interactiveGrab().gotLayout);
+        QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+        f.client.pump(f.comp);
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        const RectI alone = f.comp.frameToContentGeometry(f.a, f.usable);
+        QVERIFY(alone != inGroup);
+        QCOMPARE(f.comp.views().hot(f.a)->geometry, alone);
+    }
+
+    /// The user cancels the move of an X11 window while a layout waits for it. Its last configure is that of the
+    /// layout.
+    void testCancelledMoveOfAnX11WindowKeepsTheConfigureOfTheLayout()
+    {
+        X11TabFixture f;
+        QVERIFY(f.open(300, ViewSizeHints{}));
+        static RectI last;
+        last = {};
+        XwaylandHooks hooks;
+        hooks.onViewConfigure = [](void*, ViewId, const RectI& geometry, bool) {
+            last = geometry;
+        };
+        hooks.onBeginTransactionConfigure = [](void*, ViewId, const RectI& geometry, bool, std::uint64_t* serial) {
+            last = geometry;
+            *serial = 7;
+            return true;
+        };
+        f.comp.setXwaylandHooks(hooks);
+        const auto noHooks = qScopeGuard([&f] {
+            f.comp.setXwaylandHooks(XwaylandHooks{});
+        });
+        f.comp.injectPointerMotionAbsolute(1, 250, 110);
+        QVERIFY(f.comp.beginInteractiveMove(f.a));
+        f.comp.injectPointerMotionAbsolute(2, 270, 130);
+        const RectI place{600, 100, 500, 400};
+        const LayoutTransactionTarget target{.view = f.a, .targetGeometry = place};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
+        QVERIFY(f.comp.layoutTransactions().entryFor(f.a) != nullptr);
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        QCOMPARE(last, place);
+    }
+
+    /// The gap at the edge of the screen changes while a window of a zone is maximized. The window keeps its area, and
+    /// it goes back to its zone of now.
+    void testMaximizedWindowOfAZoneKeepsItsArea()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonemax")));
+        const ViewId view = f.openSnapped(RectI{8, 8, 588, 784});
+        QVERIFY(view.isValid());
+        QVERIFY(f.comp.setViewMaximized(view, true));
+        QVERIFY(f.settle());
+        const RectI area = f.comp.views().hot(view)->geometry;
+        f.placement->runtime()->settings()->setOuterGap(24);
+        auto* const tracker = f.placement->runtime()->windowTracker();
+        Q_EMIT tracker->updatedWindowGeometriesReady(tracker->getUpdatedWindowGeometries());
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(view)->geometry, area);
+        QVERIFY(f.comp.setViewMaximized(view, false));
+        QVERIFY(f.settle());
+        const QRect now = tracker->zoneGeometryRect(tracker->getZoneForWindow(f.placement->canonicalIdForView(view)),
+                                                    QStringLiteral("OUT-1"));
+        QCOMPARE(now.x(), 24);
+        QCOMPARE(f.comp.viewFrameGeometry(view), (RectI{now.x(), now.y(), now.width(), now.height()}));
+    }
+
+    /// The gap at the edge of the screen changes while the user moves a window of a zone. A cancelled move gives it its
+    /// zone of now.
+    void testCancelledMoveOfAZoneTakesTheZoneOfNow()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonecancel")));
+        const RectI frame{8, 8, 588, 784};
+        const ViewId view = f.openSnapped(frame);
+        QVERIFY(view.isValid());
+        f.comp.injectPointerMotionAbsolute(1, 100, 20);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        f.comp.injectPointerMotionAbsolute(2, 110, 60);
+        QVERIFY(f.settle());
+        f.placement->runtime()->settings()->setOuterGap(24);
+        QVERIFY(f.settle());
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        QVERIFY(f.settle());
+        auto* const tracker = f.placement->runtime()->windowTracker();
+        const QString zone = tracker->getZoneForWindow(f.placement->canonicalIdForView(view));
+        QVERIFY(!zone.isEmpty());
+        const QRect now = tracker->zoneGeometryRect(zone, QStringLiteral("OUT-1"));
+        QCOMPARE(now.x(), 24);
+        QCOMPARE(f.comp.viewFrameGeometry(view), (RectI{now.x(), now.y(), now.width(), now.height()}));
     }
 
     /// A layout takes the window to the second output during a move, and that output goes away.
