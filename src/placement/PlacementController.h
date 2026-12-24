@@ -424,12 +424,18 @@ private:
     {
         ViewId holder; ///< See tileHolderFor()
         QRect zone;
-        bool missedTile = false; ///< The layout changed while the user held the window, and it leaves the window out
+        QString screenId;
+        RectI workArea;
+        OutputId output;
+        bool missedTile = false; ///< The layout can have changed while the user held the window, and it left it out
     };
+    /// The layout of @p screenId can have another tile for the window that the user holds.
+    void noteLayoutChange(const QString& screenId);
     /// The engine gives all tiles of the screen of @p id again.
     void layOutAgain(ViewId id);
     /// The user cancelled the move of @p id. No layout had it during the move, so its tile or zone can be another one.
     void takePlaceAfterCancel(ViewId id, const MoveStart& start);
+    [[nodiscard]] RectI workAreaForView(ViewId id) const;
     /// The zone that the engine gives @p id now, or that of its tab group.
     [[nodiscard]] PhosphorProtocol::WindowGeometryList zoneGeometryFor(ViewId id) const;
     void handleLayoutTransactionCompleted(std::uint64_t txId, bool timedOut);

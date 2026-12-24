@@ -2065,8 +2065,15 @@ private Q_SLOTS:
 
     /// The gap at the edge of the screen changes while the user moves a window of a zone. A cancelled move gives it its
     /// zone of now.
+    void testCancelledMoveOfAZoneTakesTheZoneOfNow_data()
+    {
+        QTest::addColumn<bool>("holdsAgain");
+        QTest::newRow("one move") << false;
+        QTest::newRow("the user holds the window again at once") << true;
+    }
     void testCancelledMoveOfAZoneTakesTheZoneOfNow()
     {
+        QFETCH(bool, holdsAgain);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonecancel")));
         const RectI frame{8, 8, 588, 784};
@@ -2079,6 +2086,12 @@ private Q_SLOTS:
         f.placement->runtime()->settings()->setOuterGap(24);
         QVERIFY(f.settle());
         f.comp.endInteractiveGrab(/*cancelled=*/true);
+        if (holdsAgain) {
+            // The answer to the first move comes during the second one.
+            QVERIFY(f.comp.beginInteractiveMove(view));
+            QVERIFY(f.settle());
+            f.comp.endInteractiveGrab(/*cancelled=*/true);
+        }
         QVERIFY(f.settle());
         auto* const tracker = f.placement->runtime()->windowTracker();
         const QString zone = tracker->getZoneForWindow(f.placement->canonicalIdForView(view));
@@ -2115,43 +2128,101 @@ private Q_SLOTS:
         QVERIFY(frame.x < f.firstArea.right() && frame.right() > f.firstArea.x);
     }
 
-    /// The engine leaves a window out of the layout while the user moves it. A cancelled move gives it its tile of now.
+    /// The engine leaves a window out of the layout while the user holds it. A cancelled move and a click give it its
+    /// tile of now.
     void testCancelledMoveOfATileTakesTheTileOfNow_data()
     {
         QTest::addColumn<bool>("scrolling");
-        QTest::addColumn<bool>("opens");
-        QTest::newRow("tiling, a window closes") << false << false;
-        QTest::newRow("tiling, a window opens") << false << true;
-        QTest::newRow("scrolling, a window closes") << true << false;
-        QTest::newRow("scrolling, a window opens") << true << true;
+        QTest::addColumn<QString>("change");
+        QTest::addColumn<int>("windows");
+        QTest::addColumn<bool>("isClick");
+        const QString closes = QStringLiteral("closes");
+        const QString opens = QStringLiteral("opens");
+        const QString gap = QStringLiteral("gap");
+        QTest::newRow("tiling, a window closes") << false << closes << 2 << false;
+        QTest::newRow("tiling, a window opens") << false << opens << 2 << false;
+        QTest::newRow("tiling, the gap changes") << false << gap << 2 << false;
+        QTest::newRow("scrolling, a window closes") << true << closes << 2 << false;
+        QTest::newRow("scrolling, a window opens") << true << opens << 2 << false;
+        QTest::newRow("scrolling, the gap changes") << true << gap << 2 << false;
+        QTest::newRow("scrolling, the gap of one window changes") << true << gap << 1 << false;
+        QTest::newRow("scrolling, the gap of one window changes, held again")
+            << true << QStringLiteral("gap, held again") << 1 << false;
+        QTest::newRow("scrolling, a larger minimum of one window") << true << QStringLiteral("minimum") << 1 << false;
+        QTest::newRow("click, tiling, a window closes") << false << closes << 2 << true;
+        QTest::newRow("click, scrolling, a window closes") << true << closes << 2 << true;
+        QTest::newRow("click, scrolling, the gap changes") << true << gap << 2 << true;
+        QTest::newRow("click, scrolling, the gap of one window changes") << true << gap << 1 << true;
     }
     void testCancelledMoveOfATileTakesTheTileOfNow()
     {
         QFETCH(bool, scrolling);
-        QFETCH(bool, opens);
+        QFETCH(QString, change);
+        QFETCH(int, windows);
+        QFETCH(bool, isClick);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tilecancel")));
         QVERIFY(scrolling ? f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll)
                           : f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Autotile,
                                                           "p6-test-split"));
-        QVERIFY(f.open(0, "app.tilecancel", 300, 200));
-        QVERIFY(f.open(1, "app.tilecancel", 300, 200));
+        for (int i = 0; i < windows; ++i) {
+            QVERIFY(f.open(static_cast<std::size_t>(i), "app.tilecancel", 300, 200));
+        }
         const ViewId view = f.comp.stackingOrder().back();
         const RectI tile = f.comp.views().hot(view)->geometry;
         f.comp.injectPointerMotionAbsolute(1, tile.x + 50, tile.y + 20);
         QVERIFY(f.comp.beginInteractiveMove(view));
-        f.comp.injectPointerMotionAbsolute(2, tile.x + 60, tile.y + 60);
-        QVERIFY(f.settle());
-        if (opens) {
-            QVERIFY(f.open(2, "app.tilecancel", 300, 200));
-        } else {
-            f.windows[0].destroy();
+        if (!isClick) {
+            f.comp.injectPointerMotionAbsolute(2, tile.x + 60, tile.y + 60);
         }
         QVERIFY(f.settle());
-        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        if (change == QStringLiteral("opens")) {
+            QVERIFY(f.open(static_cast<std::size_t>(windows), "app.tilecancel", 300, 200));
+        } else if (change == QStringLiteral("closes")) {
+            f.windows[0].destroy();
+        } else if (change == QStringLiteral("minimum")) {
+            xdg_toplevel_set_min_size(f.windows[0].toplevel, tile.width + 200, 0);
+            wl_surface_commit(f.windows[0].surface);
+        } else {
+            f.placement->runtime()->settings()->setOuterGap(24);
+        }
         QVERIFY(f.settle());
-        QVERIFY(opens || f.comp.views().hot(view)->geometry != tile);
+        f.comp.endInteractiveGrab(/*cancelled=*/!isClick);
+        if (change == QStringLiteral("gap, held again")) {
+            // The answer to the first move comes during the second one.
+            QVERIFY(f.comp.beginInteractiveMove(view));
+            QVERIFY(f.settle());
+            f.comp.endInteractiveGrab(/*cancelled=*/true);
+        }
+        QVERIFY(f.settle());
+        QVERIFY(change == QStringLiteral("opens") || f.comp.views().hot(view)->geometry != tile);
         f.checkLayout(scrolling, view);
+    }
+
+    /// A client asks for a move of its window, and the window gets the focus with that. The strip scrolls to it.
+    void testClickOnAColumnOutsideTheScreen()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-farclick")));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll));
+        std::array<ViewId, 4> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.farclick", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        const auto isOnScreen = [&f](ViewId view) {
+            const RectI g = f.comp.views().hot(view)->geometry;
+            return g.x >= 0 && g.y >= 0 && g.right() <= 1200 && g.bottom() <= 800;
+        };
+        const auto outside = std::find_if_not(views.begin(), views.end(), isOnScreen);
+        QVERIFY(outside != views.end());
+        const ViewId far = *outside;
+        f.comp.injectPointerMotionAbsolute(1, 300, 300);
+        QVERIFY(f.comp.beginInteractiveMove(far));
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        QVERIFY(f.settle());
+        QVERIFY(isOnScreen(far));
+        f.checkLayout(/*scrolling=*/true, far);
     }
 
     /// The client draws one more frame of its old size, and the user presses the border and moves nothing. The size
@@ -14584,8 +14655,15 @@ private Q_SLOTS:
     }
 
     /// A cancelled move gives a maximized column of a strip its column back, not the area of the output.
+    void testCancelledMoveOfAMaximizedColumn_data()
+    {
+        QTest::addColumn<bool>("hasColumn");
+        QTest::newRow("the size of the column") << true;
+        QTest::newRow("the maximized area") << false;
+    }
     void testCancelledMoveOfAMaximizedColumn()
     {
+        QFETCH(bool, hasColumn);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-maxcolumn")));
         QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll, ""));
@@ -14596,18 +14674,22 @@ private Q_SLOTS:
         f.comp.focusView(a);
         QVERIFY(f.comp.setViewMaximized(a, true));
         QVERIFY(f.settle());
-        // The next layout of the strip gives the window its column.
-        f.placement->runtime()->scrollingService()->reapplyWindowGeometry(
-            QString::fromStdString(f.comp.views().cold(a)->stableId));
-        QVERIFY(f.settle());
-        const RectI column = f.comp.views().hot(a)->geometry;
-        QVERIFY(column != (RectI{0, 0, 1200, 800}));
+        if (hasColumn) {
+            // The next layout of the strip gives the window its column.
+            f.placement->runtime()->scrollingService()->reapplyWindowGeometry(
+                QString::fromStdString(f.comp.views().cold(a)->stableId));
+            QVERIFY(f.settle());
+        }
+        const RectI place = f.comp.views().hot(a)->geometry;
+        QCOMPARE(place != (RectI{0, 0, 1200, 800}), hasColumn);
         f.comp.injectPointerMotionAbsolute(100, 300.0, 300.0);
         f.comp.injectPointerButton(101, BTN_LEFT, true);
         QVERIFY(f.comp.beginInteractiveMove(a, BTN_LEFT));
         f.comp.injectPointerMotionAbsolute(110, 400.0, 340.0);
         f.comp.endInteractiveGrab(/*cancelled=*/true);
-        QCOMPARE(f.comp.views().hot(a)->geometry, column);
+        QCOMPARE(f.comp.views().hot(a)->geometry, place);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(a)->geometry, place);
     }
 
     /// A state begins and ends during a resize. The cancel gives the window the place from before the resize.
@@ -15946,17 +16028,18 @@ private Q_SLOTS:
         QFETCH(bool, comesBack);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-dragback")));
-        const RectI frame{8, 8, 388, 784};
+        // The edge of the screen is too far away to pull the window.
+        const RectI frame{100, 100, 388, 600};
         const ViewId view = f.openSnapped(frame);
         QVERIFY(view.isValid());
         auto* const tracker = f.placement->runtime()->windowTracker();
         const QString id = f.placement->canonicalIdForView(view);
         QVERIFY(!tracker->getZoneForWindow(id).isEmpty());
-        f.comp.injectPointerMotionAbsolute(1, 100, 20);
+        f.comp.injectPointerMotionAbsolute(1, 200, 112);
         QVERIFY(f.comp.beginInteractiveMove(view));
-        f.comp.injectPointerMotionAbsolute(2, 400, 220);
+        f.comp.injectPointerMotionAbsolute(2, 500, 212);
         if (comesBack) {
-            f.comp.injectPointerMotionAbsolute(3, 100, 20);
+            f.comp.injectPointerMotionAbsolute(3, 200, 112);
             QCOMPARE(f.comp.viewFrameGeometry(view), frame);
         }
         f.comp.endInteractiveGrab(/*cancelled=*/false);
@@ -15968,12 +16051,16 @@ private Q_SLOTS:
     void testClickOnATileSendsNothing_data()
     {
         QTest::addColumn<bool>("scrolling");
-        QTest::newRow("tiling") << false;
-        QTest::newRow("scrolling") << true;
+        QTest::addColumn<bool>("drags");
+        QTest::newRow("tiling") << false << false;
+        QTest::newRow("scrolling") << true << false;
+        QTest::newRow("tiling, a cancelled drag") << false << true;
+        QTest::newRow("scrolling, a cancelled drag") << true << true;
     }
     void testClickOnATileSendsNothing()
     {
         QFETCH(bool, scrolling);
+        QFETCH(bool, drags);
         ModeFixture f;
         f.step = 7;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tileclick")));
@@ -15992,7 +16079,11 @@ private Q_SLOTS:
         const RectI frame = f.comp.viewFrameGeometry(views[1]);
         f.comp.injectPointerMotionAbsolute(1, frame.x + 40, frame.y + 5);
         QVERIFY(f.comp.beginInteractiveMove(views[1]));
-        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        if (drags) {
+            f.comp.injectPointerMotionAbsolute(2, frame.x + 90, frame.y + 85);
+            QVERIFY(f.comp.viewFrameGeometry(views[1]) != frame);
+        }
+        f.comp.endInteractiveGrab(/*cancelled=*/drags);
         QVERIFY(f.settle());
         QCOMPARE(f.comp.layoutTransactions().startedCount(), layouts);
         QVERIFY(f.comp.isViewTiled(views[1]));
