@@ -1205,6 +1205,7 @@ private Q_SLOTS:
     {
         QTest::addColumn<QString>("action");
         QTest::newRow("the hidden tab leaves") << QStringLiteral("hidden");
+        QTest::newRow("the hidden tab with pins leaves") << QStringLiteral("pinned");
         QTest::newRow("the shown tab leaves") << QStringLiteral("shown");
         QTest::newRow("the hidden tab shows") << QStringLiteral("switch");
     }
@@ -1224,6 +1225,10 @@ private Q_SLOTS:
         const TabGroupId group = f.comp.createTabGroup(views[0]);
         QVERIFY(f.comp.addViewToTabGroup(group, views[1]));
         f.client.pump(f.comp);
+        if (action == QStringLiteral("pinned")) {
+            QVERIFY(f.comp.pinViewToWorkspace(views[1], f.comp.createWorkspace("second", f.firstOutput)));
+            QVERIFY(f.comp.views().hot(views[1])->hasPinnedWorkspaces);
+        }
         QVERIFY(f.comp.setViewGeometry(views[0], RectI{1500, 200, 400, 300}));
         f.client.pump(f.comp);
         const WorkspaceId groupWorkspace = f.comp.views().hot(views[0])->workspace;
@@ -1233,7 +1238,7 @@ private Q_SLOTS:
         f.client.pump(f.comp);
         QVERIFY(action == QStringLiteral("switch")
                     ? f.comp.activateTabInGroup(group, views[1])
-                    : f.comp.removeViewFromTabGroup(views[action == QStringLiteral("hidden") ? 1 : 0]));
+                    : f.comp.removeViewFromTabGroup(views[action == QStringLiteral("shown") ? 0 : 1]));
         f.client.pump(f.comp);
         QCOMPARE(f.comp.views().hot(views[1])->output, f.secondOutputId);
         QCOMPARE(f.comp.views().hot(views[1])->workspace, groupWorkspace);
@@ -9967,6 +9972,7 @@ private Q_SLOTS:
         }
         QVERIFY(f.comp.removeViewFromTabGroup(first));
         QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->crossingAwaitsSettle(PhosphorCompositor::WindowId{first.raw}));
         QVERIFY(f.settle());
         QVERIFY(tileOf(first) >= 0);
         QVERIFY(tileOf(shown) >= 0);

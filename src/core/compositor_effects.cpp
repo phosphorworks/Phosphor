@@ -2503,12 +2503,20 @@ void Compositor::placeShownTab(ViewId viewId, RectI groupGeometry, OutputId grou
     }
     // The tab did not move with its group while it was hidden. It takes the workspace first, or the new output gives it
     // the one that shows.
-    const bool workspaceChanged =
-        m_workspaces.alive(groupWorkspace) && !vh->hasPinnedWorkspaces && vh->workspace != groupWorkspace;
+    const OutputId output = m_outputs.alive(groupOutput) ? groupOutput : vh->output;
+    // The workspaces that the user chose for this tab count, but not those of an output that it leaves.
+    const auto isOnOutput = [this, output](WorkspaceId id) {
+        const WorkspaceHot* const workspace = m_workspaces.hot(id);
+        return workspace && workspace->output == output;
+    };
+    const ViewCold* const vc = m_views.cold(viewId);
+    const bool keepsPins = vh->hasPinnedWorkspaces && vc
+        && (m_workspaceConfig.mode != WorkspaceSwitchMode::PerOutput || isOnOutput(vh->workspace)
+            || std::any_of(vc->pinnedWorkspaces.cbegin(), vc->pinnedWorkspaces.cend(), isOnOutput));
+    const bool workspaceChanged = m_workspaces.alive(groupWorkspace) && !keepsPins && vh->workspace != groupWorkspace;
     if (workspaceChanged) {
         vh->workspace = groupWorkspace;
     }
-    const OutputId output = m_outputs.alive(groupOutput) ? groupOutput : vh->output;
     RectI target = moveStateToOutput(viewId, vh->output, output);
     if (target.isEmpty()) {
         target = groupGeometry;

@@ -3773,8 +3773,7 @@ void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geom
         const QString pendingEngine = m_pendingEngineScreen.take(id.raw);
         if (pendingEngine == currentScreen) {
             // Engine-initiated layout transaction already accounts for the destination screen.
-        } else if (m_screenChangeHandler && m_screenChangeHandler->isScreenChangeInProgress()
-                   && !leftGroupWithTileOn(id, currentScreen)) {
+        } else if (m_screenChangeHandler && m_screenChangeHandler->isScreenChangeInProgress()) {
             m_screenChangeHandler->deferCrossing(PhosphorHost::toWindowId(id), prevScreen);
         } else if (!m_dragTracker || m_dragTracker->draggedWindow() != PhosphorHost::toWindowId(id)) {
             handleWindowScreenCrossing(id, prevScreen, currentScreen);
