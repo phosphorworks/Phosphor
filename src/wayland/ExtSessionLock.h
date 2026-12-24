@@ -62,6 +62,12 @@ public:
         return m_pendingLockedOutputsMask != 0;
     }
 
+    /// Whether the lock is not confirmed yet because this output has shown no locked frame.
+    [[nodiscard]] bool isWaitingFor(std::uint32_t outputBitIndex) const noexcept
+    {
+        return outputBitIndex < 64 && (m_pendingLockedOutputsMask & (std::uint64_t{1} << outputBitIndex)) != 0;
+    }
+
     /// Send ext_session_lock_surface_v1.configure and return its serial.
     std::uint32_t sendSurfaceConfigure(SessionLockSurfaceId lockSurfId, std::uint32_t width, std::uint32_t height);
 

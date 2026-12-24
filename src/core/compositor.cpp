@@ -1012,7 +1012,9 @@ bool Compositor::setOutputPowerMode(OutputId id, bool powerOn)
     if (!oh) {
         return false;
     }
+    // A later request decides about the output, and not the unlock.
     if (oh->powerOn == powerOn) {
+        std::erase(m_outputsOffForLock, id);
         return true;
     }
     const bool hwPower = m_backend && m_backend->supportsHardwareOutputPower(id);
@@ -1050,6 +1052,7 @@ bool Compositor::setOutputPowerMode(OutputId id, bool powerOn)
         }
         return false;
     }
+    std::erase(m_outputsOffForLock, id);
     oh = m_outputs.hot(id);
     if (!oh) {
         return false;
@@ -1385,6 +1388,10 @@ bool Compositor::removeOutput(OutputId id)
     const NodeId sceneNode = h->sceneNode;
     const bool wasPrimary = h->primary;
     const std::uint64_t bit = bitIndex < 64 ? (std::uint64_t{1} << bitIndex) : 0;
+    if (bitIndex < 64) {
+        m_lockedFlipMask &= ~bit;
+        m_lockedFrameDiscards[bitIndex] = 0;
+    }
 
     // Clear any mirror links pointing to the removed output and promote a replacement primary if needed.
     OutputId nextPrimaryCandidate;
@@ -5396,7 +5403,13 @@ void Compositor::commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, s
     }
 
     m_wlFifo.onOutputPresented(outputId);
-    m_extSessionLock.onOutputPresented(outputId);
+    if (!asyncPresent) {
+        m_extSessionLock.onOutputPresented(outputId);
+    } else if (m_sessionLocked) {
+        // The output still shows the frame before this one. One flip is in flight at most, so the next flip of the
+        // primary plane is the one of this frame.
+        m_lockedFlipMask |= outBit;
+    }
     m_extImageCopyCapture.onOutputPresented(outputId);
 }
 
@@ -5455,6 +5468,12 @@ void Compositor::onBackendPageFlipped(OutputId outputId, std::uint64_t presentTi
         }
         const std::uint32_t tsMs = static_cast<std::uint32_t>(effectiveTimeNs / 1'000'000ULL);
         flushFrameCallbacks(tsMs, outputId);
+        const std::uint64_t outBit = std::uint64_t{1} << oh->bitIndex;
+        if ((m_lockedFlipMask & outBit) != 0) {
+            m_lockedFlipMask &= ~outBit;
+            m_lockedFrameDiscards[oh->bitIndex] = 0;
+            m_extSessionLock.onOutputPresented(outputId);
+        }
     }
     m_display.flushClients();
 }
@@ -5464,6 +5483,12 @@ void Compositor::onBackendPageFlipDiscarded(OutputId outputId)
     const OutputHot* const oh = m_outputs.hot(outputId);
     if (!oh || oh->bitIndex >= 64) {
         return;
+    }
+    const std::uint64_t outBit = std::uint64_t{1} << oh->bitIndex;
+    bool cannotShowLock = false;
+    if ((m_lockedFlipMask & outBit) != 0) {
+        m_lockedFlipMask &= ~outBit;
+        cannotShowLock = ++m_lockedFrameDiscards[oh->bitIndex] >= MaxLockedFrameDiscards;
     }
     auto& scanState = m_outputScanoutStates[oh->bitIndex];
     if (scanState.pendingScanoutBuffer.isValid()) {
@@ -5482,6 +5507,24 @@ void Compositor::onBackendPageFlipDiscarded(OutputId outputId)
         toDiscard.swap(pending);
         m_wlPresentation.sendDiscarded(toDiscard);
         m_display.flushClients();
+    }
+    if (cannotShowLock) {
+        m_lockedFrameDiscards[oh->bitIndex] = 0;
+        giveUpOnLockedFrame(outputId);
+    }
+}
+
+void Compositor::giveUpOnLockedFrame(OutputId outputId)
+{
+    // An output that does not go off either can still show the desktop. Then the lock waits, and this runs again after
+    // the next dropped frames.
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || !oh->powerOn || !m_extSessionLock.isWaitingFor(oh->bitIndex)) {
+        return;
+    }
+    if (setOutputPowerMode(outputId, false)) {
+        m_outputsOffForLock.push_back(outputId);
+        m_extSessionLock.onOutputPresented(outputId);
     }
 }
 
@@ -17298,6 +17341,11 @@ void Compositor::setSessionLocked(bool locked)
         saveKeyboardLayoutOf(m_input.activeView());
     }
     m_sessionLocked = locked;
+    m_lockedFlipMask = 0;
+    m_lockedFrameDiscards.fill(0);
+    for (const OutputId id : std::exchange(m_outputsOffForLock, {})) {
+        (void)setOutputPowerMode(id, true);
+    }
 
     if (locked) {
         const bool wasOverview = m_workspaceStream.overviewActive;
