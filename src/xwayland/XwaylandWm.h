@@ -311,6 +311,7 @@ private:
 
     /// Write the states of @p rec to _NET_WM_STATE. While the window is withdrawn, the property is the one of the
     /// client, and a write here could replace a newer one of the client. The record then keeps the states for the map.
+    /// A client waits for the withdrawn WM_STATE before it writes (ICCCM 4.1.4). Before that, the WM can still write.
     void writeNetWmState(X11WindowRecord& rec);
     void writeWmState(xcb_window_t win, std::uint32_t state);
     void sendConfigureWindow(X11WindowRecord& rec, const RectI& x11Rect, bool sendSyntheticNotify);
