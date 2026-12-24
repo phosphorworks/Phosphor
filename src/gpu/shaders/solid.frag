@@ -16,7 +16,7 @@ layout(std140, binding = 0) uniform QuadParams {
     ivec4 flags;
     vec4 cutoutRectPx;   // x, y (relative to dstRectPx.xy), width, height
     vec4 cutoutRadiiPx;  // TL, TR, BR, BL in framebuffer pixels
-    vec4 shadowParams;   // x = shadowSoftnessPx (0 = crisp solid/border), yz = shadowOffsetPx, w reserved
+    vec4 shadowParams;   // x = shadowSoftnessPx (0 = crisp solid/border), yz = shadowOffsetPx, w = corner reach px
 };
 
 float roundedBoxSdf(vec2 p, vec2 halfSize, vec4 radii)
@@ -47,8 +47,10 @@ void main()
         mask *= cutMask * falloff;
     } else {
         if (any(greaterThan(cornerRadiiPx, vec4(0.0)))) {
-            vec2 halfSize = dstRectPx.zw * 0.5;
-            float d = roundedBoxSdf(vLocalPx - halfSize, halfSize, cornerRadiiPx);
+            // The corners can belong to a box that is taller than this quad: below it by w > 0, above it by w < 0.
+            float reach = shadowParams.w;
+            vec2 halfSize = vec2(dstRectPx.z, dstRectPx.w + abs(reach)) * 0.5;
+            float d = roundedBoxSdf(vLocalPx - vec2(0.0, min(reach, 0.0)) - halfSize, halfSize, cornerRadiiPx);
             mask *= 1.0 - smoothstep(-0.5, 0.5, d);
         }
         if (hasCutout) {

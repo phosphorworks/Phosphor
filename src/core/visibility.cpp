@@ -64,7 +64,14 @@ void buildEntryOpaqueRegion(const Compositor& compositor, const DrawListEntry& e
         if (!entry.cutoutGlobalGeometry.isEmpty()) {
             outOpaque.subtract(entry.cutoutGlobalGeometry);
         }
-        subtractCornerSquares(outOpaque, entry.globalGeometry, entry.cornerRadii);
+        RectI cornerBox = entry.globalGeometry;
+        cornerBox.y += std::min(entry.cornerReach, 0);
+        cornerBox.height += std::abs(entry.cornerReach);
+        subtractCornerSquares(outOpaque, cornerBox, entry.cornerRadii);
+        // What is behind the window can show through a border that covers its edge.
+        if (const RectI inner = compositor.viewRectInsideBorder(entry.view); !inner.isEmpty()) {
+            outOpaque.intersectWith(inner);
+        }
         outOpaque.intersectWith(clipBounds);
     }
 }

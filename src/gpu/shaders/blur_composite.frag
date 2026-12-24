@@ -17,7 +17,7 @@ layout(std140, binding = 0) uniform QuadParams {
     ivec4 flags;         // x = maskBufferTransform, y = maskFormatFlags, z = hasMaskTex, w = hasGrading
     vec4 cutoutRectPx;   // optional local cutout x, y, w, h
     vec4 cutoutRadiiPx;  // cutout radii
-    vec4 shadowParams;   // x = saturation, y = ignoreAlphaThreshold, z = backdropYFlip (0 or 1), w = reserved
+    vec4 shadowParams;   // x = saturation, y = ignoreAlphaThreshold, z = backdropYFlip (0 or 1), w = corner reach px
 };
 
 layout(binding = 1) uniform sampler2D uBlurTex;
@@ -44,8 +44,10 @@ void main()
 {
     float mask = outputSizePx.w;
     if (any(greaterThan(cornerRadiiPx, vec4(0.0)))) {
-        vec2 halfSize = dstRectPx.zw * 0.5;
-        float d = roundedBoxSdf(vLocalPx - halfSize, halfSize, cornerRadiiPx);
+        // The corners can belong to a box that is taller than this quad: below it by w > 0, above it by w < 0.
+        float reach = shadowParams.w;
+        vec2 halfSize = vec2(dstRectPx.z, dstRectPx.w + abs(reach)) * 0.5;
+        float d = roundedBoxSdf(vLocalPx - vec2(0.0, min(reach, 0.0)) - halfSize, halfSize, cornerRadiiPx);
         mask *= 1.0 - smoothstep(-0.5, 0.5, d);
     }
     if (cutoutRectPx.z > 0.0 && cutoutRectPx.w > 0.0) {

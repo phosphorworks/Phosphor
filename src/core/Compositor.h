@@ -2102,6 +2102,8 @@ public:
     /// Give @p viewId the border size of a rule. The size of the window does not change. An empty rule gives the
     /// border of the style back. Returns whether the rule changed.
     bool setViewBorderRule(ViewId viewId, const WindowBorderRule& rule);
+    /// The global part of the frame of @p viewId that its border does not cover. Empty when the border covers nothing.
+    [[nodiscard]] RectI viewRectInsideBorder(ViewId viewId) const noexcept;
 
     /// Configure compositor-native scrolling tab indicators (bar or chips on left or top edge).
     void setTabIndicatorConfig(const TabIndicatorConfig& config);

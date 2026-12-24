@@ -72,6 +72,7 @@ constexpr float kOverviewDesktopAlpha = 0.94f;
         item.cornerRadiiPx[c] = static_cast<std::uint16_t>(
             std::clamp<long>(std::lround(static_cast<double>(e.cornerRadii[c]) * effScale), 0, 65535));
     }
+    item.cornerReachPx = static_cast<std::int32_t>(std::lround(e.cornerReach * effScale));
 
     if (!e.cutoutGlobalGeometry.isEmpty()) {
         const double csx = static_cast<double>(e.cutoutGlobalGeometry.x - outputBounds.x) * effScale;
@@ -4013,7 +4014,7 @@ void Compositor::syncSurfaceBackgroundBlur(SurfaceId surfaceId)
     m_scene.setSurface(vh->blurNode, surfaceId);
     m_scene.setGeometry(vh->blurNode, blurLocal);
     if (const NodeHot* const contentHot = m_scene.hot(sh->contentNode)) {
-        m_scene.setCornerRadii(vh->blurNode, contentHot->cornerRadii);
+        m_scene.setCornerRadii(vh->blurNode, contentHot->cornerRadii, contentHot->cornerReach);
     }
     m_scene.setBlurParams(vh->blurNode, bp);
     m_scene.setEnabled(vh->blurNode, true);

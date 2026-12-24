@@ -197,7 +197,7 @@ struct ShmClient
     };
 
     bool createWindow(Compositor& comp, Window& out, std::int32_t w, std::int32_t h, std::uint32_t argbPixel,
-                      const char* title = "Lift Test")
+                      const char* title = "Lift Test", std::uint32_t format = WL_SHM_FORMAT_ARGB8888)
     {
         out.surface = wl_compositor_create_surface(compositor);
         out.xdgSurface = xdg_wm_base_get_xdg_surface(wmBase, out.surface);
@@ -231,7 +231,7 @@ struct ShmClient
         }
         out.pool = wl_shm_create_pool(shm, fd, static_cast<std::int32_t>(out.shmBytes));
         ::close(fd);
-        out.buffer = wl_shm_pool_create_buffer(out.pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+        out.buffer = wl_shm_pool_create_buffer(out.pool, 0, w, h, stride, format);
         wl_surface_attach(out.surface, out.buffer, 0, 0);
         wl_surface_damage_buffer(out.surface, 0, 0, w, h);
         wl_surface_commit(out.surface);
@@ -434,6 +434,8 @@ private Q_SLOTS:
     void borderHasTheSizeOfARule_data();
     void borderHasTheSizeOfARule();
     void sizeOfARuleKeepsThePlaceOfTheBorder();
+    void windowBehindShowsThroughAWideBorder();
+    void sizeOfARuleFollowsTheChainOfTheView();
     void builtInSsdBorderSurvivesFullDamageInPieces();
     void defaultOpenCloseAnimationPackAndReducedMotionPlainFade();
 };
@@ -1198,7 +1200,13 @@ void TestPhase14ShaderLifting::borderHasTheSizeOfARule_data()
     row("round corners without a border", 0, 30, green, false, {204, 296}, ground);
     row("round corners in a rule that hides the border", -1, 30, green, true, {204, 296}, ground);
     row("square corners", -1, 0, green, false, {201, 298}, window);
-    row("the band follows the round corners", 10, 30, green, false, {207, 293}, band);
+    row("the band follows the round corners", 10, 30, green, false, {213, 286}, band);
+    // The radius is larger than half of the title bar, so the corner goes on in the content.
+    row("the title bar has round corners", -1, 30, green, false, {206, 134}, ground);
+    row("the title bar has round corners without a border", 0, 30, green, false, {206, 134}, ground);
+    row("the title bar has round corners with a hidden border", -1, 30, green, true, {206, 134}, ground);
+    row("the corner goes on below the title bar", 0, 50, green, false, {200, 161}, ground);
+    row("the title bar does not leave a wide round border", 10, 30, green, false, {201, 129}, ground);
     row("the window does not leave a wide round border", 10, 30, green, false, {201, 299}, ground);
 }
 
@@ -1316,12 +1324,133 @@ void TestPhase14ShaderLifting::sizeOfARuleKeepsThePlaceOfTheBorder()
         QVERIFY((border.radii == Radii{12, 12, 12, 12}));
         QVERIFY((border.frameRadii == Radii{16, 16, 16, 16}));
     }
+    // The outer edge of the band has a radius of 64 px at most, as the shadow below it.
+    const WindowBorder largest = style.resolvedBorder({.width = 20, .radius = 50}, false, true, false);
+    QCOMPARE(largest.radii[0] + largest.width, 64);
     // Square corners stay square, and a maximized window has no border.
     const WindowBorder square = style.resolvedBorder({.width = 6, .radius = 0}, false, true, false);
     QVERIFY((square.frameRadii == Radii{0, 0, 0, 0}));
     const WindowBorder maximized = style.resolvedBorder(wide, false, true, /*maximized=*/true);
     QCOMPARE(maximized.width, 0);
     QVERIFY((maximized.frameRadii == Radii{0, 0, 0, 0}));
+}
+
+void TestPhase14ShaderLifting::windowBehindShowsThroughAWideBorder()
+{
+    LiftRig rig;
+    if (!rig.initGpu()) {
+        QSKIP("Vulkan unavailable");
+    }
+    QVERIFY(rig.initCompositorAndRenderer(640, 480));
+    QVERIFY(rig.waitForSurfacePack(QStringLiteral("border")));
+    EffectsConfig fx = rig.comp.effectsConfig();
+    fx.animationsEnabled = false;
+    rig.comp.setEffectsConfig(fx);
+    rig.comp.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
+    DecorationStyle style = rig.comp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 32;
+    style.borderWidth = 2;
+    style.inactiveBorderWidth = 2;
+    style.shadowEnabled = false;
+    rig.comp.setDecorationStyle(style);
+
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    // Opaque buffers, so the front window hides what is behind it. The window behind is within its frame.
+    ShmClient::Window back;
+    ShmClient::Window front;
+    auto windowGuard = qScopeGuard([&]() {
+        client.destroyWindow(front);
+        client.destroyWindow(back);
+    });
+    QVERIFY(client.createWindow(rig.comp, back, 60, 40, 0xFFFFFFFFu, "Behind", WL_SHM_FORMAT_XRGB8888));
+    QCOMPARE(rig.comp.views().size(), std::size_t{1});
+    const ViewId backId = rig.comp.views().ids().front();
+    QVERIFY(client.createWindow(rig.comp, front, 220, 140, 0xFFC828C8u, "Front", WL_SHM_FORMAT_XRGB8888));
+    ViewId frontId;
+    for (const ViewId id : rig.comp.views().ids()) {
+        if (id != backId) {
+            frontId = id;
+        }
+    }
+    QVERIFY(frontId.isValid());
+    rig.comp.setViewServerDecorations(backId, false);
+    rig.comp.setViewGeometry(backId, RectI{202, 210, 60, 40});
+    rig.comp.setViewServerDecorations(frontId, true);
+    rig.comp.setViewGeometry(frontId, RectI{200, 160, 220, 140});
+    rig.comp.focusView(frontId);
+
+    SurfaceDecorationController::ViewRuleOverrides rule;
+    rule.borderWidth = 10;
+    rule.borderColorActive = QStringLiteral("#80ff0000");
+    rig.surfaceCtrl.setViewRuleOverrides(frontId, rule);
+
+    const auto isColor = [](const QColor& seen, const QColor& expected) {
+        return std::abs(seen.red() - expected.red()) <= 2 && std::abs(seen.green() - expected.green()) <= 2
+            && std::abs(seen.blue() - expected.blue()) <= 2;
+    };
+    // More frames must not add more color to the border.
+    for (std::uint32_t frame = 1; frame <= 6; ++frame) {
+        QCOMPARE(rig.renderer.renderFrame(rig.comp, frame * 16, /*forceRenderAll=*/true), std::uint32_t{1});
+        QImage img;
+        QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, img));
+        const QColor overWindow = img.pixelColor(205, 230);
+        QVERIFY2(isColor(overWindow, QColor(255, 127, 127)), qPrintable(overWindow.name()));
+        const QColor overGround = img.pixelColor(204, 190);
+        QVERIFY2(isColor(overGround, QColor(128, 0, 0)), qPrintable(overGround.name()));
+    }
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void TestPhase14ShaderLifting::sizeOfARuleFollowsTheChainOfTheView()
+{
+    LiftRig rig;
+    if (!rig.initGpu()) {
+        QSKIP("Vulkan unavailable");
+    }
+    QVERIFY(rig.initCompositorAndRenderer(640, 480));
+    QVERIFY(rig.waitForSurfacePack(QStringLiteral("glow")));
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 140, 0xFFC828C8u, "Chain"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewServerDecorations(vid, true);
+    rig.comp.setViewFloating(vid, false);
+
+    // Only a floating window has a pack of its own.
+    PhosphorSurfaceShaders::DecorationProfile glow;
+    glow.chain = QStringList{QStringLiteral("glow")};
+    PhosphorSurfaceShaders::DecorationProfileTree tree;
+    tree.setOverride(QStringLiteral("window.floating"), glow);
+    rig.surfaceCtrl.setDecorationTree(tree);
+    SurfaceDecorationController::ViewRuleOverrides rule;
+    rule.borderWidth = 6;
+    rule.borderRadius = 20;
+    rig.surfaceCtrl.setViewRuleOverrides(vid, rule);
+    const WindowBorderRule size{.width = 6, .radius = 20};
+    QVERIFY(rig.comp.views().hot(vid)->borderRule == size);
+
+    std::uint32_t timeMs = 0;
+    for (const bool floating : {true, false}) {
+        rig.comp.setViewFloating(vid, floating);
+        timeMs += 16;
+        rig.renderer.renderFrame(rig.comp, timeMs, /*forceRenderAll=*/true);
+        QVERIFY(rig.comp.views().hot(vid)->borderRule == (floating ? WindowBorderRule{} : size));
+    }
+    // The compositor keeps no size when the controller goes.
+    rig.surfaceCtrl.detach();
+    QVERIFY(rig.comp.views().hot(vid)->borderRule == WindowBorderRule{});
 }
 
 void TestPhase14ShaderLifting::builtInSsdBorderSurvivesFullDamageInPieces()

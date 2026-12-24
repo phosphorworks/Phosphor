@@ -397,6 +397,7 @@ struct QuadDrawItem
     std::array<float, 4> colorRgba{1.0f, 1.0f, 1.0f, 1.0f};
     /// Per-corner radii in framebuffer pixels (clockwise TL, TR, BR, BL).
     std::array<std::uint16_t, 4> cornerRadiiPx{0, 0, 0, 0};
+    std::int32_t cornerReachPx = 0; ///< See Scene::setCornerRadii()
     /// Per-corner radii for the inner cutout in framebuffer pixels (clockwise TL, TR, BR, BL).
     std::array<std::uint16_t, 4> cutoutCornerRadiiPx{0, 0, 0, 0};
 
