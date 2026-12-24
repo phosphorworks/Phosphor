@@ -220,6 +220,10 @@ private Q_SLOTS:
         FlippingMockBackend* const backend = owned.get();
         QVERIFY(s.init(std::move(owned)));
         const std::vector<OutputId> outputs(s.comp.outputs().ids().begin(), s.comp.outputs().ids().end());
+        const auto manager = makeSessionManager(s.comp, []() {
+            return true;
+        });
+        manager->setIdleDpmsTimeoutSec(600);
         LockScreen lock;
         QVERIFY(lock.lock(s.comp));
         s.comp.commitOutputFrame(outputs[0], 1, 16'000'000ULL);
@@ -246,8 +250,34 @@ private Q_SLOTS:
         // The output can still show the desktop, so it is off until the unlock.
         QVERIFY(s.comp.outputs().hot(outputs[0])->powerOn);
         QVERIFY(!s.comp.outputs().hot(outputs[1])->powerOn);
+        // An output that does not come on at the unlock comes on when the user does something later.
+        backend->powerChangeWorks = false;
         s.comp.setSessionLocked(false);
+        QVERIFY(!s.comp.outputs().hot(outputs[1])->powerOn);
+        // The idle timeout comes in between, and the output does not come on after that either.
+        backend->powerChangeWorks = true;
+        std::uint64_t now = s.comp.currentMonotonicNs();
+        s.comp.idle().notifyUserActivity(now);
+        now += 601'000'000'000ULL;
+        s.comp.setClockOverrideNs(now);
+        s.comp.idle().advanceTimers(now);
+        QVERIFY(!s.comp.outputs().hot(outputs[0])->powerOn);
+        backend->powerChangeWorks = false;
+        s.comp.notifyUserActivity();
+        QVERIFY(!s.comp.outputs().hot(outputs[0])->powerOn);
+        QVERIFY(!s.comp.outputs().hot(outputs[1])->powerOn);
+        s.comp.setClockOverrideNs(now += 1'000'000'000ULL);
+        s.comp.notifyUserActivity();
+        // At most one try per second.
+        backend->powerChangeWorks = true;
+        s.comp.setClockOverrideNs(now += 999'999'999ULL);
+        s.comp.notifyUserActivity();
+        QVERIFY(!s.comp.outputs().hot(outputs[1])->powerOn);
+        s.comp.setClockOverrideNs(now += 1);
+        s.comp.notifyUserActivity();
         QVERIFY(s.comp.outputs().hot(outputs[1])->powerOn);
+        // The idle resume of the other output failed too.
+        QVERIFY(s.comp.outputs().hot(outputs[0])->powerOn);
     }
 
     /// An output that IPC sets off goes off in the hardware too. Without that, it still shows the desktop after

@@ -1014,7 +1014,7 @@ bool Compositor::setOutputPowerMode(OutputId id, bool powerOn)
     }
     // A later request decides about the output, and not the unlock.
     if (oh->powerOn == powerOn) {
-        std::erase(m_outputsOffForLock, id);
+        std::erase(m_outputsToTurnOn, id);
         return true;
     }
     const bool hwPower = m_backend && m_backend->supportsHardwareOutputPower(id);
@@ -1052,7 +1052,7 @@ bool Compositor::setOutputPowerMode(OutputId id, bool powerOn)
         }
         return false;
     }
-    std::erase(m_outputsOffForLock, id);
+    std::erase(m_outputsToTurnOn, id);
     oh = m_outputs.hot(id);
     if (!oh) {
         return false;
@@ -5523,8 +5523,28 @@ void Compositor::giveUpOnLockedFrame(OutputId outputId)
         return;
     }
     if (setOutputPowerMode(outputId, false)) {
-        m_outputsOffForLock.push_back(outputId);
+        m_outputsToTurnOn.push_back(outputId);
         m_extSessionLock.onOutputPresented(outputId);
+    }
+}
+
+void Compositor::retryOutputsToTurnOn(std::uint64_t nowNs)
+{
+    m_outputsToTurnOnTriedNs = nowNs;
+    for (const OutputId id : std::exchange(m_outputsToTurnOn, {})) {
+        if (!setOutputPowerMode(id, true) && m_outputs.hot(id)) {
+            m_outputsToTurnOn.push_back(id);
+        }
+    }
+}
+
+void Compositor::turnAllOutputsOn()
+{
+    for (const OutputId id : m_outputs.ids()) {
+        if (!setOutputPowerMode(id, true)
+            && std::find(m_outputsToTurnOn.begin(), m_outputsToTurnOn.end(), id) == m_outputsToTurnOn.end()) {
+            m_outputsToTurnOn.push_back(id);
+        }
     }
 }
 
@@ -17343,9 +17363,7 @@ void Compositor::setSessionLocked(bool locked)
     m_sessionLocked = locked;
     m_lockedFlipMask = 0;
     m_lockedFrameDiscards.fill(0);
-    for (const OutputId id : std::exchange(m_outputsOffForLock, {})) {
-        (void)setOutputPowerMode(id, true);
-    }
+    retryOutputsToTurnOn(currentMonotonicNs());
 
     if (locked) {
         const bool wasOverview = m_workspaceStream.overviewActive;
@@ -17645,6 +17663,10 @@ void Compositor::notifyUserActivity()
     // Input on the lock screen is no use of a window, so it does not protect the focus of the active one.
     if (!m_sessionLocked) {
         m_lastUserInputNs = nowNs;
+        // Each try can be a modeset, so not for each input event.
+        if (!m_outputsToTurnOn.empty() && nowNs - m_outputsToTurnOnTriedNs >= 1'000'000'000ULL) {
+            retryOutputsToTurnOn(nowNs);
+        }
     }
     m_extIdle.notifyUserActivity(nowNs);
 }

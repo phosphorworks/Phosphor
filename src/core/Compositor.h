@@ -2730,6 +2730,9 @@ public:
     }
 
     void notifyUserActivity();
+    /// Turn each output on. An output that does not come on gets another try at the unlock, and then when the user
+    /// does something.
+    void turnAllOutputsOn();
     void advanceIdleTimers(std::uint64_t nowNs);
 
     [[nodiscard]] WlViewporterGlobal& viewporter() noexcept
@@ -3425,9 +3428,12 @@ private:
     std::uint64_t m_lockedFlipMask = 0;
     /// The locked frames that each output dropped, without one that it showed in between.
     std::array<std::uint8_t, 64> m_lockedFrameDiscards{};
-    /// The outputs that are off until the unlock, because they could not show a locked frame.
-    std::vector<OutputId> m_outputsOffForLock;
+    /// The outputs to turn on after the unlock. They could not show a locked frame, or an earlier try failed.
+    std::vector<OutputId> m_outputsToTurnOn;
+    std::uint64_t m_outputsToTurnOnTriedNs = 0;
     void giveUpOnLockedFrame(OutputId outputId);
+    /// Turn the outputs of m_outputsToTurnOn on. An output that does not come on stays in the list for the next try.
+    void retryOutputsToTurnOn(std::uint64_t nowNs);
     bool m_pointerOverOverlay = false;
     void cancelActivePointerGestures(std::uint32_t timeMs);
     void enterPointerOverOverlay(std::uint32_t timeMs);
