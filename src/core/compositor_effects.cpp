@@ -3142,7 +3142,7 @@ void Compositor::fitTabToFrame(ViewId viewId, const TabFrames& frames, bool skip
         if (inState) {
             storePlace(viewId, place);
         } else if (!place.isEmpty()) {
-            placeUnmappedView(*vh, place, vh->geometryIsState);
+            placeUnmappedView(*vh, limitTabContent(viewId, place), vh->geometryIsState);
         }
         return;
     }

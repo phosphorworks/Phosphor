@@ -1682,6 +1682,8 @@ void PlacementController::connectRuntimeSignals()
             reloadWindowRules();
             // A rule can turn an engine off on a screen.
             Q_EMIT runningLayoutModesChanged();
+            // The engine reads the rules one event later, and only then it queues its message about the screens.
+            QMetaObject::invokeMethod(this, &PlacementController::queueZoneFrames, Qt::QueuedConnection);
         });
     }
 
@@ -2670,23 +2672,30 @@ void PlacementController::updateZoneFrame(ViewId id, const RectI& nextFrame)
 
 void PlacementController::queueZoneFrames()
 {
-    if (m_zoneFramesQueued || !m_running) {
+    if (!m_running) {
         return;
     }
     // The engine reports a zone before it sends the geometry, and that goes first, so the client gets one size. The
     // engine also queues its message about the screens that begin to tile. The second call comes after that message.
-    m_zoneFramesQueued = true;
+    // A later request takes the place of this one, because its message can be later too.
+    const std::uint64_t request = ++m_zoneFramesRequest;
     QMetaObject::invokeMethod(
         this,
-        [this]() {
-            QMetaObject::invokeMethod(this, &PlacementController::syncZoneFrames, Qt::QueuedConnection);
+        [this, request]() {
+            QMetaObject::invokeMethod(
+                this,
+                [this, request]() {
+                    if (request == m_zoneFramesRequest) {
+                        syncZoneFrames();
+                    }
+                },
+                Qt::QueuedConnection);
         },
         Qt::QueuedConnection);
 }
 
 void PlacementController::syncZoneFrames()
 {
-    m_zoneFramesQueued = false;
     const QSet<std::uint64_t> live = m_liveViews;
     for (const std::uint64_t raw : live) {
         const ViewId id{raw};
