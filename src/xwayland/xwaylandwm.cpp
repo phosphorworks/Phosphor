@@ -742,8 +742,7 @@ void XwaylandWm::dispatchEvents()
             drainWakeupFd();
         };
 
-        constexpr int kMaxEventsPerDispatch = 256;
-        int dispatched = 0;
+        std::size_t dispatched = 0;
         while (dispatched < kMaxEventsPerDispatch) {
             if (xcb_connection_has_error(m_conn) != 0) {
                 detachOnError();
@@ -817,19 +816,43 @@ xcb_generic_event_t* XwaylandWm::nextEvent(xcb_generic_event_t* (*poll)(xcb_conn
     return event;
 }
 
-bool XwaylandWm::hasUnreadUnmap(xcb_window_t window)
+void XwaylandWm::readArrivedEvents()
 {
-    while (xcb_generic_event_t* const event = xcb_poll_for_event(m_conn)) {
+    while (m_unreadEvents.size() < kMaxEventsPerDispatch) {
+        xcb_generic_event_t* const event = xcb_poll_for_event(m_conn);
+        if (!event) {
+            break;
+        }
         m_unreadEvents.emplace_back(event);
     }
-    if (m_unreadEvents.empty()) {
-        return false;
+    if (!m_unreadEvents.empty()) {
+        // The socket can be empty now, so nothing else wakes the event loop for these events.
+        scheduleDispatch();
     }
-    // The socket can be empty now, so nothing else wakes the event loop for these events.
-    scheduleDispatch();
+}
+
+bool XwaylandWm::hasUnreadUnmap(xcb_window_t window)
+{
+    readArrivedEvents();
     return std::any_of(m_unreadEvents.cbegin(), m_unreadEvents.cend(), [window](const auto& event) {
         return (event->response_type & ~0x80u) == XCB_UNMAP_NOTIFY
             && reinterpret_cast<const xcb_unmap_notify_event_t*>(event.get())->window == window;
+    });
+}
+
+bool XwaylandWm::hasUnreadStateWrite(const X11WindowRecord& rec)
+{
+    readArrivedEvents();
+    // The events stay unread, so only a copy of the record follows them.
+    X11WindowRecord copy;
+    copy.isStateWritePending = rec.isStateWritePending;
+    copy.lastStateWriteSequence = rec.lastStateWriteSequence;
+    return std::any_of(m_unreadEvents.cbegin(), m_unreadEvents.cend(), [&](const auto& event) {
+        if ((event->response_type & ~0x80u) != XCB_PROPERTY_NOTIFY) {
+            return false;
+        }
+        const auto* const ev = reinterpret_cast<const xcb_property_notify_event_t*>(event.get());
+        return ev->window == rec.window && ev->atom == m_atoms.netWmState && isStateWriteOfClient(copy, ev->sequence);
     });
 }
 
@@ -992,6 +1015,16 @@ void XwaylandWm::onMapNotify(const xcb_map_notify_event_t& ev)
     rec->mapped = true;
     rec->isMapPending = false;
     readAllWindowProperties(*rec);
+    if (rec->hasUnwrittenStates && !rec->overrideRedirect) {
+        // The client can have written its states before it knew of the map, and the event of that still waits.
+        if (hasUnreadStateWrite(*rec)) {
+            const bool minimized = rec->minimized;
+            readNetWmStateProperty(*rec);
+            rec->minimized = minimized;
+        }
+        // From now on the property has the states of the record. The client can wait for them before it draws.
+        writeNetWmState(*rec);
+    }
     if (!rec->overrideRedirect && rec->view.isValid() && m_compositor) {
         m_compositor->updateXwaylandViewMetadata(rec->view, rec->title, rec->appId, rec->logicalSizeHints);
         (void)m_compositor->setViewNoBorder(rec->view, rec->noDecorations);
@@ -1147,10 +1180,16 @@ void XwaylandWm::onPropertyNotify(const xcb_property_notify_event_t& ev)
     } else if (ev.atom == m_atoms.netWmPid) {
         readPidProperty(*rec);
     } else if (ev.atom == m_atoms.netWmState) {
-        if (isStateWriteOfClient(*rec, ev.sequence) && !rec->mapped && !rec->isMapPending) {
+        if (isStateWriteOfClient(*rec, ev.sequence) && !rec->mapped) {
             // The client writes the states for its next map. They replace those of its messages before.
+            const bool minimized = rec->minimized;
             rec->hasUnwrittenStates = false;
             readNetWmStateProperty(*rec);
+            if (rec->isMapPending) {
+                // The map request decided about the icon, and only the record has that decision until the map.
+                rec->minimized = minimized;
+                rec->hasUnwrittenStates = true;
+            }
         }
     }
 
@@ -1717,7 +1756,7 @@ void XwaylandWm::writeNetWmState(X11WindowRecord& rec)
     if (!m_conn) {
         return;
     }
-    rec.hasUnwrittenStates = !rec.mapped && !rec.isMapPending;
+    rec.hasUnwrittenStates = !rec.mapped;
     if (rec.hasUnwrittenStates) {
         return;
     }
@@ -1760,6 +1799,8 @@ void XwaylandWm::writeNetWmState(X11WindowRecord& rec)
                             static_cast<std::uint32_t>(states.size()), states.empty() ? nullptr : states.data());
     rec.lastStateWriteSequence = static_cast<std::uint16_t>(cookie.sequence);
     rec.isStateWritePending = true;
+    // A write that waits in the buffer could still replace the states that the client writes after its next unmap.
+    flush();
 }
 
 void XwaylandWm::writeWmState(xcb_window_t win, std::uint32_t state)
