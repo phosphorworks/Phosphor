@@ -812,6 +812,11 @@ struct Session
         } else {
             backend = std::make_unique<PresentingMockBackend>(outputSpecs(outputCount));
         }
+        return init(std::move(backend));
+    }
+
+    bool init(std::unique_ptr<IBackend> backend)
+    {
         if (!comp.init(std::move(backend))) {
             return false;
         }

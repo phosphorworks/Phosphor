@@ -1348,6 +1348,10 @@ public:
     /// Discard queued presentation feedback and unpin any pending direct-scanout
     /// buffer when an in-flight page flip is aborted (VT switch away or hotplug).
     void onBackendPageFlipDiscarded(OutputId outputId);
+    /// An output that drops this many locked frames one after the other cannot show one, for example because each
+    /// modeset fails. It goes off until the unlock, because it can still show the desktop, and the lock stops waiting
+    /// for it. A lock that is never confirmed cannot be unlocked.
+    static constexpr std::uint8_t MaxLockedFrameDiscards = 60;
     /// Evaluate direct scanout eligibility for @p outputId, updating debounced
     /// dmabuf_feedback scanout tranches and preferred_buffer_transform.
     [[nodiscard]] DirectScanoutPlan evaluateOutputDirectScanout(OutputId outputId);
@@ -3417,6 +3421,13 @@ private:
     bool handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t keysym, std::uint32_t mods);
     void updateOverviewHoverAt(double globalX, double globalY) noexcept;
     bool m_sessionLockLatchedNotified = false;
+    /// The outputs whose next flip of the primary plane shows a locked frame. One bit for each output.
+    std::uint64_t m_lockedFlipMask = 0;
+    /// The locked frames that each output dropped, without one that it showed in between.
+    std::array<std::uint8_t, 64> m_lockedFrameDiscards{};
+    /// The outputs that are off until the unlock, because they could not show a locked frame.
+    std::vector<OutputId> m_outputsOffForLock;
+    void giveUpOnLockedFrame(OutputId outputId);
     bool m_pointerOverOverlay = false;
     void cancelActivePointerGestures(std::uint32_t timeMs);
     void enterPointerOverOverlay(std::uint32_t timeMs);

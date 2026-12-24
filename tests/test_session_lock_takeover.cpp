@@ -16,6 +16,46 @@ using namespace std::chrono_literals;
 
 namespace {
 
+/// A backend that reports each page flip later, as KMS does.
+class FlippingMockBackend final : public IBackend
+{
+public:
+    explicit FlippingMockBackend(std::vector<OutputSpec> specs)
+        : m_inner(std::move(specs))
+    {
+    }
+
+    std::string_view name() const noexcept override
+    {
+        return "mock-flip";
+    }
+
+    [[nodiscard]] bool deliversAsyncPresentation() const noexcept override
+    {
+        return true;
+    }
+
+    bool start(Compositor& compositor) override
+    {
+        return m_inner.start(compositor);
+    }
+
+    void stop(Compositor& compositor) override
+    {
+        m_inner.stop(compositor);
+    }
+
+    bool setOutputPowerMode(OutputId, bool) override
+    {
+        return powerChangeWorks;
+    }
+
+    bool powerChangeWorks = true;
+
+private:
+    HeadlessBackend m_inner;
+};
+
 /// Tell the compositor that each output has shown a locked frame.
 void presentAll(Compositor& comp)
 {
@@ -128,6 +168,74 @@ private Q_SLOTS:
         presentAll(s.comp);
         second.client.pump(s.comp);
         QVERIFY(second.confirmed);
+    }
+
+    /// `locked` waits for the flip that shows the locked frame. The commit of the frame is not enough, because the
+    /// output still shows the desktop then.
+    void testLockWaitsForTheFlip()
+    {
+        Session s;
+        QVERIFY(s.init(std::make_unique<FlippingMockBackend>(Session::outputSpecs(1))));
+        const OutputId output = s.comp.outputs().ids().front();
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        const auto isConfirmed = [&]() {
+            lock.client.pump(s.comp);
+            return lock.confirmed;
+        };
+        // The flip of a frame from before the lock.
+        s.comp.onBackendPageFlipped(output, 0, 1, 0, true);
+        QVERIFY(!isConfirmed());
+        s.comp.commitOutputFrame(output, 1, 16'000'000ULL);
+        QVERIFY(!isConfirmed());
+        // A flip of the cursor plane alone.
+        s.comp.onBackendPageFlipped(output, 0, 2, 0, false);
+        QVERIFY(!isConfirmed());
+        // The backend drops the frame.
+        s.comp.onBackendPageFlipDiscarded(output);
+        s.comp.onBackendPageFlipped(output, 0, 3, 0, true);
+        QVERIFY(!isConfirmed());
+        s.comp.commitOutputFrame(output, 2, 32'000'000ULL);
+        s.comp.onBackendPageFlipped(output, 0, 4, 0, true);
+        QVERIFY(isConfirmed());
+    }
+
+    /// An output whose frames all fail must not keep the lock from the confirmation. The user could not unlock.
+    void testOutputThatDropsEachFrame()
+    {
+        Session s;
+        auto owned = std::make_unique<FlippingMockBackend>(Session::outputSpecs(2));
+        FlippingMockBackend* const backend = owned.get();
+        QVERIFY(s.init(std::move(owned)));
+        const std::vector<OutputId> outputs(s.comp.outputs().ids().begin(), s.comp.outputs().ids().end());
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        s.comp.commitOutputFrame(outputs[0], 1, 16'000'000ULL);
+        s.comp.onBackendPageFlipped(outputs[0], 0, 1, 0, true);
+        const auto dropFrames = [&]() {
+            for (int frame = 1; frame <= Compositor::MaxLockedFrameDiscards; ++frame) {
+                lock.client.pump(s.comp);
+                if (lock.confirmed) {
+                    return false;
+                }
+                s.comp.commitOutputFrame(outputs[1], frame, frame * 16'000'000ULL);
+                s.comp.onBackendPageFlipDiscarded(outputs[1]);
+            }
+            lock.client.pump(s.comp);
+            return true;
+        };
+        // The output does not go off either, so it can still show the desktop.
+        backend->powerChangeWorks = false;
+        QVERIFY(dropFrames());
+        QVERIFY(!lock.confirmed);
+        backend->powerChangeWorks = true;
+        QVERIFY(dropFrames());
+        QVERIFY(lock.confirmed);
+        // The output can still show the desktop, so it is off until the unlock.
+        QVERIFY(s.comp.outputs().hot(outputs[0])->powerOn);
+        QVERIFY(!s.comp.outputs().hot(outputs[1])->powerOn);
+        s.comp.setSessionLocked(false);
+        QVERIFY(s.comp.outputs().hot(outputs[1])->powerOn);
     }
 
     void testAClientThatGivesUp()
