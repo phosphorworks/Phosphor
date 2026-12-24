@@ -57,8 +57,8 @@
             "Id": "appearance",
             "Name": "Fonts and icons",
             "Icon": "preferences-desktop-font",
-            "Keywords": ["font", "interface", "monospace", "fixed", "subpixel", "hinting", "icon", "theme", "portal", "color scheme", "dark", "light"],
-            "Anchors": ["interfaceFont", "fixedWidthFont", "fontRendering", "iconTheme", "portalColorScheme"]
+            "Keywords": ["font", "monospace", "fixed", "subpixel", "hinting", "icon", "theme", "portal", "color scheme", "dark", "light"],
+            "Anchors": ["fixedWidthFont", "fontRendering", "iconTheme", "portalColorScheme"]
         },
         {
             "Id": "effects",
@@ -150,7 +150,7 @@
         {"Page": "workspaces", "Anchor": "namedWorkspaces", "Title": "Named workspaces", "Keywords": ["workspace", "name", "order"]},
         {"Page": "gestures", "Anchor": "gestureBindings", "Title": "Actions for more gestures", "Keywords": ["gesture", "pinch", "swipe", "action", "command"]},
         {"Page": "decorations", "Anchor": "decorationMode", "Title": "Window decoration mode", "Keywords": ["ssd", "csd", "titlebar", "border", "decoration"]},
-        {"Page": "appearance", "Anchor": "interfaceFont", "Title": "Interface and fixed-width fonts", "Keywords": ["font", "interface", "monospace", "fixed-width", "size"]},
+        {"Page": "appearance", "Anchor": "fixedWidthFont", "Title": "Fixed-width font", "Keywords": ["font", "monospace", "fixed-width", "size"]},
         {"Page": "appearance", "Anchor": "fontRendering", "Title": "Font rendering and hinting", "Keywords": ["subpixel", "rgb", "bgr", "grayscale", "hinting", "xft"]},
         {"Page": "appearance", "Anchor": "iconTheme", "Title": "Icon theme and portal color scheme", "Keywords": ["icon", "theme", "portal", "color scheme", "dark", "light"]},
         {"Page": "decorations", "Anchor": "cornerRadius", "Title": "Window corner radius", "Keywords": ["corner", "radius", "rounded", "border"]},

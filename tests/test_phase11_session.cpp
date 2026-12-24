@@ -1871,7 +1871,6 @@ private Q_SLOTS:
         // The names of fonts from a session that crashed go away first.
         QVERIFY(spawnedCommands.size() >= 5);
         QVERIFY(spawnedCommands[0].contains(QStringLiteral("unset-environment")));
-        QVERIFY(spawnedCommands[0].contains(QStringLiteral("PHOSPHOR_INTERFACE_FONT")));
         QVERIFY(spawnedCommands[0].contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
         spawnedCommands.erase(spawnedCommands.begin());
 
@@ -2908,8 +2907,6 @@ private Q_SLOTS:
             QVERIFY(f.open(QIODevice::WriteOnly));
             f.write(R"json({
                 "appearance": {
-                    "interfaceFont": "Noto Sans",
-                    "interfaceFontSize": 11,
                     "fixedWidthFont": "Fira Code",
                     "fixedWidthFontSize": 12,
                     "subpixelRendering": "BGR",
@@ -2952,7 +2949,7 @@ private Q_SLOTS:
 
         // Verify invalid appearance / screenEdges diagnostics are caught.
         const QVariantMap badRes = PhosphorConfigManager::validateJsonBytes(
-            R"json({"appearance":{"interfaceFontSize":99,"subpixelRendering":"invalid","fontHinting":"bogus","portalColorScheme":"neon"},"gestures":{"screenEdges":{"top":"bogus"}}})json",
+            R"json({"appearance":{"fixedWidthFontSize":99,"subpixelRendering":"invalid","fontHinting":"bogus","portalColorScheme":"neon"},"gestures":{"screenEdges":{"top":"bogus"}}})json",
             QStringLiteral("mem"));
         QCOMPARE(badRes.value(QStringLiteral("valid")).toBool(), false);
         QVERIFY(badRes.value(QStringLiteral("errors")).toList().size() >= 5);
@@ -2962,8 +2959,10 @@ private Q_SLOTS:
                 .value(QStringLiteral("valid"))
                 .toBool();
         };
-        QVERIFY(isValid(R"json({"appearance":{"interfaceFont":"","fixedWidthFont":""}})json"));
+        QVERIFY(isValid(R"json({"appearance":{"fixedWidthFont":""}})json"));
         QVERIFY(!isValid(R"json({"appearance":{"iconTheme":""}})json"));
+        // A file from before still loads: the interface font now comes from the shell.
+        QVERIFY(isValid(R"json({"appearance":{"interfaceFont":"Noto Sans","interfaceFontSize":11}})json"));
 
         std::vector<OutputSpec> specs;
         OutputSpec s1;
@@ -2987,8 +2986,6 @@ private Q_SLOTS:
         cfg.applyTo(comp, nullptr, &session);
 
         // 1. Appearance config applied + exported to child environment.
-        QCOMPARE(QString::fromStdString(comp.appearanceConfig().interfaceFont), QStringLiteral("Noto Sans"));
-        QCOMPARE(comp.appearanceConfig().interfaceFontSize, 11);
         QCOMPARE(QString::fromStdString(comp.appearanceConfig().fixedWidthFont), QStringLiteral("Fira Code"));
         QCOMPARE(comp.appearanceConfig().fixedWidthFontSize, 12);
         QCOMPARE(comp.appearanceConfig().subpixelRendering, SubpixelRendering::Bgr);
@@ -2997,20 +2994,16 @@ private Q_SLOTS:
         QCOMPARE(comp.appearanceConfig().portalColorScheme, PortalColorScheme::Dark);
 
         const QProcessEnvironment env = session.childProcessEnvironment();
-        QCOMPARE(env.value(QStringLiteral("PHOSPHOR_INTERFACE_FONT")), QStringLiteral("Noto Sans"));
         QCOMPARE(env.value(QStringLiteral("PHOSPHOR_FIXED_FONT")), QStringLiteral("Fira Code"));
         QCOMPARE(env.value(QStringLiteral("PHOSPHOR_ICON_THEME")), QStringLiteral("Papirus-Dark"));
         QCOMPARE(env.value(QStringLiteral("PHOSPHOR_COLOR_SCHEME")), QStringLiteral("dark"));
 
-        // Other programs do not have the bundled fonts, so they get no name. The sizes stay.
+        // Other programs do not have the bundled font, so they get no name. The size stays.
         AppearanceConfig bundled = comp.appearanceConfig();
-        bundled.interfaceFont.clear();
         bundled.fixedWidthFont.clear();
         comp.setAppearanceConfig(bundled);
         const QProcessEnvironment bundledEnv = session.childProcessEnvironment();
-        QVERIFY(!bundledEnv.contains(QStringLiteral("PHOSPHOR_INTERFACE_FONT")));
         QVERIFY(!bundledEnv.contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
-        QCOMPARE(bundledEnv.value(QStringLiteral("PHOSPHOR_INTERFACE_FONT_SIZE")), QStringLiteral("11"));
         QCOMPARE(bundledEnv.value(QStringLiteral("PHOSPHOR_FIXED_FONT_SIZE")), QStringLiteral("12"));
 
         // 2. Per-output VFR override + OutputsIpcTarget::setOutputVfr.
@@ -3205,7 +3198,6 @@ private Q_SLOTS:
     // environment that Phosphor inherited, and from the activation environment.
     void clearedFontLeavesNoNameInTheEnvironment()
     {
-        ScopedEnvVar inheritedInterface("PHOSPHOR_INTERFACE_FONT", QByteArrayLiteral("Old Sans"));
         ScopedEnvVar inheritedFixed("PHOSPHOR_FIXED_FONT", QByteArrayLiteral("Old Mono"));
         Compositor comp;
         OutputSpec spec;
@@ -3226,28 +3218,24 @@ private Q_SLOTS:
             return true;
         };
         SessionManager mgr(&comp, std::move(opts));
-        QVERIFY(!mgr.childProcessEnvironment().contains(QStringLiteral("PHOSPHOR_INTERFACE_FONT")));
         QVERIFY(!mgr.childProcessEnvironment().contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
 
         AppearanceConfig named = comp.appearanceConfig();
-        named.interfaceFont = "Noto Sans";
         named.fixedWidthFont = "Fira Code";
         comp.setAppearanceConfig(named);
         QVERIFY(mgr.start());
 
         AppearanceConfig cleared = named;
-        cleared.interfaceFont.clear();
+        cleared.fixedWidthFont.clear();
         comp.setAppearanceConfig(cleared);
         helperCalls.clear();
         mgr.syncAppearanceEnvironment();
         // The unset comes before the export.
         QVERIFY(helperCalls.size() >= 2);
         QVERIFY(helperCalls.first().contains(QStringLiteral("unset-environment")));
-        QVERIFY(helperCalls.first().contains(QStringLiteral("PHOSPHOR_INTERFACE_FONT")));
-        QVERIFY(!helperCalls.first().contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
+        QVERIFY(helperCalls.first().contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
         QVERIFY(helperCalls.at(1).contains(QStringLiteral("dbus-update-activation-environment")));
-        QVERIFY(!helperCalls.at(1).contains(QStringLiteral("PHOSPHOR_INTERFACE_FONT")));
-        QVERIFY(helperCalls.at(1).contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
+        QVERIFY(!helperCalls.at(1).contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
 
         // A cursor change in the same apply exports first. The name goes away with that export.
         comp.setAppearanceConfig(named);
@@ -3257,7 +3245,7 @@ private Q_SLOTS:
         mgr.setCursorEnvironment(QStringLiteral("Adwaita"), 48);
         mgr.syncAppearanceEnvironment();
         QVERIFY(helperCalls.first().contains(QStringLiteral("unset-environment")));
-        QVERIFY(helperCalls.first().contains(QStringLiteral("PHOSPHOR_INTERFACE_FONT")));
+        QVERIFY(helperCalls.first().contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
 
         // Nothing to unset the next time.
         helperCalls.clear();
@@ -3374,7 +3362,7 @@ private Q_SLOTS:
             comp.shutdown();
         });
         AppearanceConfig named = comp.appearanceConfig();
-        named.interfaceFont = "Noto Sans";
+        named.fixedWidthFont = "Fira Code";
         comp.setAppearanceConfig(named);
         SessionManagerOptions opts;
         opts.waylandDisplay = QStringLiteral("wayland-p11-font-order");
@@ -3384,7 +3372,7 @@ private Q_SLOTS:
         QVERIFY(mgr.start());
 
         AppearanceConfig cleared = named;
-        cleared.interfaceFont.clear();
+        cleared.fixedWidthFont.clear();
         comp.setAppearanceConfig(cleared);
         mgr.syncAppearanceEnvironment();
         // A last change, whose value marks the end of the work.
@@ -3405,10 +3393,10 @@ private Q_SLOTS:
         };
         QTRY_VERIFY_WITH_TIMEOUT(indexOfLast(lines(), "end --user import-environment", "P11_LAST") >= 0, 10000);
         const QList<QByteArray> all = lines();
-        const qsizetype unset = indexOfLast(all, "begin --user unset-environment", "PHOSPHOR_INTERFACE_FONT");
+        const qsizetype unset = indexOfLast(all, "begin --user unset-environment", "PHOSPHOR_FIXED_FONT");
         QVERIFY(unset >= 0);
-        QVERIFY(indexOfLast(all, "import-environment", "PHOSPHOR_INTERFACE_FONT") < unset);
-        QVERIFY(indexOfLast(all, "--systemd", "PHOSPHOR_INTERFACE_FONT") < unset);
+        QVERIFY(indexOfLast(all, "import-environment", "PHOSPHOR_FIXED_FONT") < unset);
+        QVERIFY(indexOfLast(all, "--systemd", "PHOSPHOR_FIXED_FONT") < unset);
         // One helper at a time: each begin has its end before the next one.
         for (qsizetype i = 0; i + 1 < all.size(); i += 2) {
             QVERIFY(all[i].startsWith("begin "));

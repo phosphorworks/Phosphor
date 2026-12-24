@@ -14067,13 +14067,11 @@ void Compositor::setActiveDecorationThemeRuntime(const DecorationThemeLayoutMetr
 void Compositor::setAppearanceConfig(const AppearanceConfig& config)
 {
     AppearanceConfig next = config;
-    next.interfaceFontSize = std::clamp<std::int32_t>(next.interfaceFontSize, 6, 36);
     next.fixedWidthFontSize = std::clamp<std::int32_t>(next.fixedWidthFontSize, 6, 36);
     if (m_appearanceConfig == next) {
         return;
     }
-    const bool chromeChanged =
-        (m_appearanceConfig.interfaceFont != next.interfaceFont) || (m_appearanceConfig.iconTheme != next.iconTheme);
+    const bool chromeChanged = m_appearanceConfig.iconTheme != next.iconTheme;
     const bool fixedWidthFontChanged = m_appearanceConfig.fixedWidthFont != next.fixedWidthFont;
     m_appearanceConfig = std::move(next);
     if (fixedWidthFontChanged) {
@@ -14085,17 +14083,14 @@ void Compositor::setAppearanceConfig(const AppearanceConfig& config)
     }
 }
 
-void Compositor::setShellInterfaceFont(const std::string& family)
+void Compositor::setInterfaceFont(const std::string& family)
 {
-    if (m_shellInterfaceFont == family) {
+    if (m_interfaceFont == family) {
         return;
     }
-    const std::string before = interfaceFont();
-    m_shellInterfaceFont = family;
-    if (interfaceFont() != before) {
-        // The overlays take the font in the next frame.
-        redrawTitlebars();
-    }
+    m_interfaceFont = family;
+    // The overlays take the font in the next frame.
+    redrawTitlebars();
 }
 
 void Compositor::redrawTitlebars()

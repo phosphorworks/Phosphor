@@ -2216,23 +2216,13 @@ bool PhosphorConfigManager::reload()
         }
     }
 
-    // 16. Appearance: fonts, font rendering, icon theme, and portal color scheme (workspace#119 comment 2).
+    // 16. Appearance: the fixed-width font, font rendering, icon theme and portal scheme (workspace#119 comment 2).
     if (root.contains(QLatin1String("appearance"))) {
         const QJsonValue appVal = root.value(QLatin1String("appearance"));
         if (!appVal.isObject()) {
             qCWarning(lcPhosphorConfig) << "Ignoring non-object appearance section";
         } else {
             const QJsonObject aObj = appVal.toObject();
-            if (aObj.value(QLatin1String("interfaceFont")).isString()) {
-                const QString f = aObj.value(QLatin1String("interfaceFont")).toString().trimmed();
-                if (f.size() <= 128) {
-                    next.appearance.interfaceFont = f.toStdString();
-                }
-            }
-            if (aObj.contains(QLatin1String("interfaceFontSize"))) {
-                (void)parseClampedInt(aObj.value(QLatin1String("interfaceFontSize")), 6, 36,
-                                      next.appearance.interfaceFontSize);
-            }
             if (aObj.value(QLatin1String("fixedWidthFont")).isString()) {
                 const QString f = aObj.value(QLatin1String("fixedWidthFont")).toString().trimmed();
                 if (f.size() <= 128) {
@@ -3158,8 +3148,6 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     renMap.insert(QStringLiteral("vfrIdle"), m_data.render.vfrIdle);
 
     QVariantMap appearanceMap;
-    appearanceMap.insert(QStringLiteral("interfaceFont"), QString::fromStdString(m_data.appearance.interfaceFont));
-    appearanceMap.insert(QStringLiteral("interfaceFontSize"), m_data.appearance.interfaceFontSize);
     appearanceMap.insert(QStringLiteral("fixedWidthFont"), QString::fromStdString(m_data.appearance.fixedWidthFont));
     appearanceMap.insert(QStringLiteral("fixedWidthFontSize"), m_data.appearance.fixedWidthFontSize);
     appearanceMap.insert(QStringLiteral("subpixelRendering"),
@@ -3583,8 +3571,7 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
 
     if (root.value(QLatin1String("appearance")).isObject()) {
         const QJsonObject aObj = root.value(QLatin1String("appearance")).toObject();
-        for (const QLatin1String key :
-             {QLatin1String("interfaceFont"), QLatin1String("fixedWidthFont"), QLatin1String("iconTheme")}) {
+        for (const QLatin1String key : {QLatin1String("fixedWidthFont"), QLatin1String("iconTheme")}) {
             if (aObj.contains(key)) {
                 const QJsonValue v = aObj.value(key);
                 // An empty font is the bundled one. An icon theme needs a name.
@@ -3596,13 +3583,11 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
                 }
             }
         }
-        for (const QLatin1String key : {QLatin1String("interfaceFontSize"), QLatin1String("fixedWidthFontSize")}) {
-            if (aObj.contains(key)) {
-                const QJsonValue v = aObj.value(key);
-                if (!v.isDouble() || !std::isfinite(v.toDouble()) || v.toDouble() < 6.0 || v.toDouble() > 36.0) {
-                    addDiag(errors, QStringLiteral("appearance.") + key, QStringLiteral("error"),
-                            QStringLiteral("Expected a font size in [6, 36] pt."));
-                }
+        if (aObj.contains(QLatin1String("fixedWidthFontSize"))) {
+            const QJsonValue v = aObj.value(QLatin1String("fixedWidthFontSize"));
+            if (!v.isDouble() || !std::isfinite(v.toDouble()) || v.toDouble() < 6.0 || v.toDouble() > 36.0) {
+                addDiag(errors, QStringLiteral("appearance.fixedWidthFontSize"), QStringLiteral("error"),
+                        QStringLiteral("Expected a font size in [6, 36] pt."));
             }
         }
         if (aObj.contains(QLatin1String("subpixelRendering"))) {

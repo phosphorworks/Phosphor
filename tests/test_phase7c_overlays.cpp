@@ -1497,9 +1497,9 @@ private Q_SLOTS:
         QTRY_COMPARE(QGuiApplication::palette().color(QPalette::Highlight).rgb(), QColor(255, 136, 0).rgb());
     }
 
-    /// The fonts of the appearance settings reach the text of the overlays, at
-    /// the start and after each change.
-    void testTheOverlaysUseTheFontsOfTheAppearanceSettings()
+    /// The two fonts of the compositor reach the text of the overlays, at the
+    /// start and after each change.
+    void testTheOverlaysUseTheFontsOfTheCompositor()
     {
         ScopedTestEnv env;
         QVERIFY(env.dir.isValid());
@@ -1514,9 +1514,7 @@ private Q_SLOTS:
         });
         // The bundled fonts, one for the other: no other font is sure to be there.
         AppearanceConfig appearance = comp.appearanceConfig();
-        QVERIFY(appearance.interfaceFont.empty());
-        appearance.interfaceFont = "JetBrains Mono";
-        comp.setAppearanceConfig(appearance);
+        comp.setInterfaceFont("JetBrains Mono");
 
         InProcessOverlayManager manager(&comp, nullptr, nullptr);
         manager.start();
@@ -1534,7 +1532,7 @@ private Q_SLOTS:
         QCOMPARE(fonts(first), (QStringList{jetBrainsMono, jetBrainsMono}));
 
         // An engine that starts later has the same fonts.
-        appearance.interfaceFont.clear();
+        comp.setInterfaceFont({});
         appearance.fixedWidthFont = "Manrope";
         comp.setAppearanceConfig(appearance);
         QQmlEngine second;
@@ -1544,7 +1542,7 @@ private Q_SLOTS:
         QCOMPARE(fonts(second), (QStringList{manrope, manrope}));
 
         // A family that is not installed is the bundled one.
-        appearance.interfaceFont = "Phosphor No Such Font";
+        comp.setInterfaceFont("Phosphor No Such Font");
         appearance.fixedWidthFont = "Phosphor No Such Font";
         comp.setAppearanceConfig(appearance);
         manager.renderPendingOverlays(1016);
@@ -1552,9 +1550,9 @@ private Q_SLOTS:
         QCOMPARE(fonts(second), (QStringList{manrope, jetBrainsMono}));
     }
 
-    /// The font that the shell publishes wins over the setting, at the start and after each change.
-    /// One that is not usable, or none, gives way to the setting.
-    void testTheFontOfTheShellWinsOverTheSetting()
+    /// The font that the shell publishes applies at the start and after each change. One that is not
+    /// usable, or none, gives way to the bundled font.
+    void testTheOverlaysFollowTheFontOfTheShell()
     {
         // The bundled fonts have the letters of this language.
         const QLocale locale;
@@ -1598,16 +1596,10 @@ private Q_SLOTS:
         QCOMPARE(comp.interfaceFont(), std::string("JetBrains Mono"));
         QCOMPARE(overlayFont(), jetBrainsMono);
 
-        // The setting changes nothing while the shell has a font.
-        AppearanceConfig appearance = comp.appearanceConfig();
-        appearance.interfaceFont = "Manrope";
-        comp.setAppearanceConfig(appearance);
-        QCOMPARE(overlayFont(), jetBrainsMono);
-
         // A change of the shell draws the title bars again.
         const std::uint64_t revision = comp.decorationStyle().themeRevision;
         theme->setProperty("desktopFont", QStringLiteral("Phosphor No Such Font"));
-        QCOMPARE(comp.interfaceFont(), std::string("Manrope"));
+        QCOMPARE(comp.interfaceFont(), std::string());
         QVERIFY(comp.decorationStyle().themeRevision > revision);
         QCOMPARE(overlayFont(), manrope);
 

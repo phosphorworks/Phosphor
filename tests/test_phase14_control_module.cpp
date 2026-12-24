@@ -1677,12 +1677,9 @@ private Q_SLOTS:
         AppearancePageController appCtrl(QStringLiteral("phosphor:appearance"), &store);
         QVERIFY(!appCtrl.isDirty());
         // The default is the bundled font, which has no name in the file.
-        QCOMPARE(appCtrl.interfaceFont(), QString());
         QCOMPARE(appCtrl.fixedWidthFont(), QString());
         QCOMPARE(appCtrl.portalColorScheme(), QStringLiteral("follow"));
 
-        appCtrl.setInterfaceFont(QStringLiteral("IBM Plex Sans"));
-        appCtrl.setInterfaceFontSize(11);
         appCtrl.setFixedWidthFont(QStringLiteral("Iosevka"));
         appCtrl.setFixedWidthFontSize(12);
         appCtrl.setSubpixelRendering(QStringLiteral("grayscale"));
@@ -1694,15 +1691,13 @@ private Q_SLOTS:
         QVERIFY(!appCtrl.isDirty());
 
         AppearancePageController appReload(QStringLiteral("phosphor:appearance"), &store);
-        QCOMPARE(appReload.interfaceFont(), QStringLiteral("IBM Plex Sans"));
-        QCOMPARE(appReload.interfaceFontSize(), 11);
         QCOMPARE(appReload.fixedWidthFont(), QStringLiteral("Iosevka"));
         QCOMPARE(appReload.fixedWidthFontSize(), 12);
         // The user goes back to the bundled font, and then to the saved one.
-        appReload.setInterfaceFont(QString());
-        QCOMPARE(appReload.interfaceFont(), QString());
+        appReload.setFixedWidthFont(QString());
+        QCOMPARE(appReload.fixedWidthFont(), QString());
         QVERIFY(appReload.isDirty());
-        appReload.setInterfaceFont(QStringLiteral("IBM Plex Sans"));
+        appReload.setFixedWidthFont(QStringLiteral("Iosevka"));
         QVERIFY(!appReload.isDirty());
         QCOMPARE(appReload.subpixelRendering(), QStringLiteral("grayscale"));
         QCOMPARE(appReload.fontHinting(), QStringLiteral("full"));

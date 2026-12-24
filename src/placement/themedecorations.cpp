@@ -67,7 +67,7 @@ void ThemeDecorations::applyFont()
 {
     const QString family = parent()->property("desktopFont").toString();
     const bool usable = !family.isEmpty() && PhosphorDesign::isInterfaceFont(family, QLocale());
-    m_compositor->setShellInterfaceFont(usable ? family.toStdString() : std::string());
+    m_compositor->setInterfaceFont(usable ? family.toStdString() : std::string());
 }
 
 void ThemeDecorations::apply()
