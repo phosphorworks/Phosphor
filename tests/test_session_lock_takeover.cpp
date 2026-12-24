@@ -51,6 +51,16 @@ public:
         return powerChangeWorks;
     }
 
+    [[nodiscard]] bool supportsHardwareOutputPower(OutputId) const noexcept override
+    {
+        return hardwarePower;
+    }
+
+    [[nodiscard]] bool hasPendingPageFlip(OutputId) const noexcept override
+    {
+        return flipPending;
+    }
+
     [[nodiscard]] bool applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals,
                                                 bool commit) override
     {
@@ -61,6 +71,8 @@ public:
     }
 
     bool powerChangeWorks = true;
+    bool hardwarePower = true;
+    bool flipPending = false;
     bool configurationWorks = true;
     std::vector<OutputConfigProposal> commits;
 
@@ -278,6 +290,48 @@ private Q_SLOTS:
         QVERIFY(s.comp.outputs().hot(outputs[1])->powerOn);
         // The idle resume of the other output failed too.
         QVERIFY(s.comp.outputs().hot(outputs[0])->powerOn);
+    }
+
+    void testOutputThatGetsNoFrame_data()
+    {
+        QTest::addColumn<bool>("hardwarePower");
+        QTest::newRow("a flip is in flight") << true;
+        QTest::newRow("no hardware power") << false;
+    }
+
+    /// An output that goes off for the lock can show the desktop until the hardware is off, or until it shows black.
+    void testOutputThatGetsNoFrame()
+    {
+        QFETCH(const bool, hardwarePower);
+        Session s;
+        auto owned = std::make_unique<FlippingMockBackend>(Session::outputSpecs(1));
+        FlippingMockBackend* const backend = owned.get();
+        backend->hardwarePower = hardwarePower;
+        QVERIFY(s.init(std::move(owned)));
+        const OutputId output = s.comp.outputs().ids().front();
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        backend->flipPending = hardwarePower;
+        const std::uint64_t start = s.comp.currentMonotonicNs();
+        for (std::uint64_t t = 0; t <= Compositor::MaxLockedFrameFailureNs; t += Second / 2) {
+            QVERIFY(s.comp.outputs().hot(output)->powerOn);
+            s.comp.setClockOverrideNs(start + t);
+            s.comp.onOutputFrameFailed(output);
+        }
+        QVERIFY(!s.comp.outputs().hot(output)->powerOn);
+        lock.client.pump(s.comp);
+        QVERIFY(!lock.confirmed);
+        if (hardwarePower) {
+            backend->flipPending = false;
+            s.comp.onHardwareOutputPoweredOff(output);
+        } else {
+            s.comp.commitOutputFrame(output, 1, 16'000'000ULL);
+            s.comp.onBackendPageFlipped(output, 0, 1, 0, true);
+        }
+        lock.client.pump(s.comp);
+        QVERIFY(lock.confirmed);
+        s.comp.setSessionLocked(false);
+        QVERIFY(s.comp.outputs().hot(output)->powerOn);
     }
 
     /// An output that IPC sets off goes off in the hardware too. Without that, it still shows the desktop after

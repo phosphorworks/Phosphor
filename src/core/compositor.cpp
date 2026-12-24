@@ -1391,6 +1391,7 @@ bool Compositor::removeOutput(OutputId id)
     if (bitIndex < 64) {
         m_lockedFlipMask &= ~bit;
         m_lockedFrameDiscards[bitIndex] = 0;
+        m_lockedFrameFailures[bitIndex] = {};
     }
 
     // Clear any mirror links pointing to the removed output and promote a replacement primary if needed.
@@ -5409,6 +5410,7 @@ void Compositor::commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, s
         // The output still shows the frame before this one. One flip is in flight at most, so the next flip of the
         // primary plane is the one of this frame.
         m_lockedFlipMask |= outBit;
+        m_lockedFrameFailures[oh->bitIndex] = {};
     }
     m_extImageCopyCapture.onOutputPresented(outputId);
 }
@@ -5514,6 +5516,26 @@ void Compositor::onBackendPageFlipDiscarded(OutputId outputId)
     }
 }
 
+void Compositor::onOutputFrameFailed(OutputId outputId)
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || !m_extSessionLock.isWaitingFor(oh->bitIndex)) {
+        return;
+    }
+    // A longer pause means that nothing asked for a frame, for example on another VT.
+    constexpr std::uint64_t MaxPauseNs = 1'000'000'000ULL;
+    const std::uint64_t nowNs = currentMonotonicNs();
+    LockedFrameFailure& failure = m_lockedFrameFailures[oh->bitIndex];
+    if (failure.lastNs == 0 || nowNs - failure.lastNs > MaxPauseNs) {
+        failure.firstNs = nowNs;
+    }
+    failure.lastNs = nowNs;
+    if (nowNs - failure.firstNs >= MaxLockedFrameFailureNs) {
+        failure = {};
+        giveUpOnLockedFrame(outputId);
+    }
+}
+
 void Compositor::giveUpOnLockedFrame(OutputId outputId)
 {
     // An output that does not go off either can still show the desktop. Then the lock waits, and this runs again after
@@ -5522,9 +5544,10 @@ void Compositor::giveUpOnLockedFrame(OutputId outputId)
     if (!oh || !oh->powerOn || !m_extSessionLock.isWaitingFor(oh->bitIndex)) {
         return;
     }
+    // The lock stops waiting when the hardware is off, which can be after a flip in flight. A backend that cannot turn
+    // the hardware off shows a black frame, and the lock waits for that frame.
     if (setOutputPowerMode(outputId, false)) {
         m_outputsToTurnOn.push_back(outputId);
-        m_extSessionLock.onOutputPresented(outputId);
     }
 }
 
@@ -17363,6 +17386,7 @@ void Compositor::setSessionLocked(bool locked)
     m_sessionLocked = locked;
     m_lockedFlipMask = 0;
     m_lockedFrameDiscards.fill(0);
+    m_lockedFrameFailures.fill({});
     retryOutputsToTurnOn(currentMonotonicNs());
 
     if (locked) {

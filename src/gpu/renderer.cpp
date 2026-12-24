@@ -4546,6 +4546,9 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
 {
     PHOSPHOR_ZONE_SCOPED_N("Renderer::renderFrame");
     if (!m_initialized || !m_device || !m_device->rhi()) {
+        for (const OutputId outId : compositor.outputs().ids()) {
+            compositor.onOutputFrameFailed(outId);
+        }
         return 0;
     }
 
@@ -4600,6 +4603,8 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
     const bool backendWantsDmabuf = backend && backend->supportsDmabufPresent() && m_device->canExportDmabuf();
     std::uint32_t directScanoutOutputs = 0;
     auto directScanoutFlipped = compositor.frameArena().makeVector<OutputId>(compositor.outputs().size());
+    // The outputs that need a frame and get none in this call.
+    auto failedOutputs = compositor.frameArena().makeVector<OutputId>(compositor.outputs().size());
 
     struct BackendOutputCtx
     {
@@ -4701,6 +4706,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             const bool hasPendingDamage = !ring || ring->hasCurrentDamage() || forceRerender;
             if (hasPendingDamage) {
                 deferredAnyOutputForGpuBusy = true;
+                failedOutputs.push_back(outId);
             }
             return;
         }
@@ -4838,6 +4844,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 return;
             }
             if (useSecondaryBlit && !m_secondaryGpuBlitter.hasFreeScanoutSlot(outId, isBusyFn, &cbCtx)) {
+                failedOutputs.push_back(outId);
                 return;
             }
             DmabufSwapchain::Slot* slot =
@@ -4845,9 +4852,11 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             if (dsc->consumeDeviceLost()) {
                 m_pendingDeviceLost = true;
                 ++m_stats.deviceLostCount;
+                failedOutputs.push_back(outId);
                 return;
             }
             if (!slot) {
+                failedOutputs.push_back(outId);
                 return;
             }
 
@@ -5017,6 +5026,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 backend->waitForDmabufRelease(outId, slot->bufferKey);
             }
             if (!dsc->prepareSlotForRender(*m_device, *slot)) {
+                failedOutputs.push_back(outId);
                 if (dsc->consumeDeviceLost()) {
                     m_pendingDeviceLost = true;
                     ++m_stats.deviceLostCount;
@@ -5048,6 +5058,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         }
         const bool resized = !scPtr->isValid() || scPtr->pixelSize() != outSize;
         if (!scPtr->ensureSize(rhi, outSize)) {
+            failedOutputs.push_back(outId);
             return;
         }
         if (resized) {
@@ -5062,6 +5073,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
 
         HeadlessSwapchain::Slot* slot = scPtr->acquireNext();
         if (!slot) {
+            failedOutputs.push_back(outId);
             return;
         }
 
@@ -5207,6 +5219,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 if (skippedOut.isValid()) {
                     compositor.clearStagedOverlayPlane(skippedOut);
                     m_lastPresentedUsedOverlay.erase(skippedOut);
+                    failedOutputs.push_back(skippedOut);
                 }
             }
         }
@@ -5319,6 +5332,10 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 }
             }
         }
+    }
+
+    for (const OutputId failed : failedOutputs) {
+        compositor.onOutputFrameFailed(failed);
     }
 
     // Flush standalone hardware cursor updates for outputs that did not submit a primary flip this tick.
