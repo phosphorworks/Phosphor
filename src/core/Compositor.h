@@ -2662,6 +2662,11 @@ public:
     /// with a state asks for the area that it had.
     void setPlaceOfUnmappedState(ViewId viewId, const RectI& place, bool stateEnds);
     void setXwaylandViewMapped(ViewId viewId, bool mapped);
+    /// The view unmaps now, and placement takes the states of its rules from it.
+    [[nodiscard]] bool isXwaylandViewUnmapping(ViewId viewId) const noexcept
+    {
+        return viewId.isValid() && m_unmappingXwaylandView == viewId;
+    }
     void destroyXwaylandView(ViewId viewId);
     void mapXwaylandOverrideRedirect(SurfaceId surfaceId, const RectI& geometry);
     void updateXwaylandOverrideRedirect(SurfaceId surfaceId, const RectI& geometry);
@@ -2713,6 +2718,8 @@ public:
     }
 
     // Phase 6 Wayland protocol callbacks into core.
+    /// Tells the X11 window manager the states of the view, so the client can read them.
+    void notifyXwaylandViewState(ViewId viewId);
     /// Focuses the view, or marks it as urgent when the focus policy does not allow that. @p byUserAction is true when
     /// the client proves that an input event of the user led to the request.
     void handleSurfaceActivationRequest(SurfaceId targetSurface, SurfaceId sourceSurface, std::string_view appId,
@@ -3445,6 +3452,7 @@ private:
     [[nodiscard]] bool canTakeFocus(ViewId viewId) const;
     /// Move the active window one workspace forward or back, and go there with it.
     void moveActiveViewToAdjacentWorkspace(WorkspaceDirection direction);
+    ViewId m_unmappingXwaylandView;
     std::vector<WorkspaceId> m_workspaceOrder;
     std::vector<FrameCallbackId> m_pendingFrameCallbacks;
     bool m_frameCallbacksDeferredForTick = false; ///< The last full flush kept a callback for a tick of its output

@@ -936,13 +936,19 @@ void XwaylandWm::onMapRequest(const xcb_map_request_event_t& ev)
     const RectI logicalGeom = inState ? asked : clampRectToSizeHints(asked, rec->logicalSizeHints);
     sendConfigureWindow(*rec, logicalToX11(logicalGeom), /*sendSyntheticNotify=*/false);
     const ViewHot* const vh = m_compositor && rec->view.isValid() ? m_compositor->views().hot(rec->view) : nullptr;
-    if (vh && (rec->minimized || vh->minimized)) {
+    if (rec->isMapPending && rec->startsIconic) {
+        // The client maps its window two times. It can have asked for the focus after the first one, so the wish to
+        // start as an icon does not count again.
+    } else if (vh && (rec->minimized || vh->minimized)) {
         // A client that maps its window wants to see it, unless it asks for an icon (ICCCM 4.1.4). It can have written
         // its states without the hidden one.
         setMinimized(*rec, rec->startsIconic);
+    } else if (!vh) {
+        rec->minimized = rec->startsIconic;
     }
-    writeWmState(rec->window, vh && rec->minimized ? kWmStateIconic : kWmStateNormal);
+    writeWmState(rec->window, rec->minimized ? kWmStateIconic : kWmStateNormal);
     writeNetWmState(*rec);
+    rec->isMapPending = true;
     xcb_map_window(m_conn, rec->window);
     flush();
 }
@@ -955,6 +961,7 @@ void XwaylandWm::onMapNotify(const xcb_map_notify_event_t& ev)
     }
     handleOverrideRedirectChange(*rec, ev.override_redirect != 0);
     rec->mapped = true;
+    rec->isMapPending = false;
     readAllWindowProperties(*rec);
     if (!rec->overrideRedirect && rec->view.isValid() && m_compositor) {
         m_compositor->updateXwaylandViewMetadata(rec->view, rec->title, rec->appId, rec->logicalSizeHints);
@@ -971,6 +978,9 @@ void XwaylandWm::onUnmapNotify(const xcb_unmap_notify_event_t& ev)
         return;
     }
     rec->mapped = false;
+    rec->isMapPending = false;
+    rec->activatesAtMap = false;
+    rec->surfaceBeforeUnmap = rec->surface;
     rec->askedMask = 0;
     writeWmState(rec->window, kWmStateWithdrawn);
     if (m_compositor) {
@@ -1170,7 +1180,8 @@ void XwaylandWm::onClientMessage(const xcb_client_message_event_t& ev)
         return;
     }
 
-    if ((ev.type == m_atoms.netWmState || ev.type == m_atoms.wmChangeState) && !isViewMapped(*rec)) {
+    if ((ev.type == m_atoms.netWmState || ev.type == m_atoms.wmChangeState || ev.type == m_atoms.netActiveWindow)
+        && !isViewMapped(*rec)) {
         // The client can have written other states since its window went away.
         readNetWmStateProperty(*rec);
     }
@@ -1230,6 +1241,14 @@ void XwaylandWm::onClientMessage(const xcb_client_message_event_t& ev)
 
         handleAtom(prop1);
         handleAtom(prop2);
+        if (nextAbove && nextBelow) {
+            // The newer one counts, and below when both are new.
+            if (wasBelow && !wasAbove) {
+                nextBelow = false;
+            } else {
+                nextAbove = false;
+            }
+        }
 
         rec->maximizedHorz = nextMaxH;
         rec->maximizedVert = nextMaxV;
@@ -1239,6 +1258,15 @@ void XwaylandWm::onClientMessage(const xcb_client_message_event_t& ev)
         rec->below = nextBelow;
         rec->sticky = nextSticky;
         rec->demandsAttention = nextUrgent;
+
+        if (wasAbove != nextAbove || wasBelow != nextBelow) {
+            // This is a new choice, also when it is the layer that a rule gave.
+            rec->ownLayer.reset();
+        }
+        if (nextMin && !wasMin) {
+            // The later request counts.
+            rec->activatesAtMap = false;
+        }
 
         const bool nowMax = nextMaxH && nextMaxV;
         if (rec->view.isValid()) {
@@ -1257,7 +1285,8 @@ void XwaylandWm::onClientMessage(const xcb_client_message_event_t& ev)
             if (wasAbove != nextAbove) {
                 (void)m_compositor->setViewKeepAbove(rec->view, nextAbove);
             }
-            if (wasBelow != nextBelow) {
+            // The other layer ends with the call above. A second call would end the layer that the client chose now.
+            if (wasBelow != nextBelow && !nextAbove) {
                 (void)m_compositor->setViewKeepBelow(rec->view, nextBelow);
             }
             if (wasSticky != nextSticky) {
@@ -1268,21 +1297,38 @@ void XwaylandWm::onClientMessage(const xcb_client_message_event_t& ev)
                 rec->maximizedHorz = nextMaxH;
                 rec->maximizedVert = nextMaxV;
                 rec->fullscreen = nextFs;
+                rec->minimized = nextMin;
             }
         }
         writeNetWmState(*rec);
         return;
     }
 
-    if (ev.type == m_atoms.netActiveWindow && rec->view.isValid()) {
-        m_compositor->raiseView(rec->view);
-        m_compositor->focusView(rec->view);
+    // The request can come between the map and the MapNotify, and at the first map before there is a view.
+    const bool willMap = rec->mapped || rec->isMapPending;
+    if (ev.type == m_atoms.netActiveWindow && !rec->overrideRedirect && (rec->view.isValid() || willMap)) {
+        const ViewHot* const vh = m_compositor->views().hot(rec->view);
+        if (rec->minimized || (vh && vh->minimized)) {
+            // A window that becomes active shows again.
+            setMinimized(*rec, false);
+            writeWmState(rec->window, willMap ? kWmStateNormal : kWmStateWithdrawn);
+            writeNetWmState(*rec);
+        }
+        const bool viewMapped = isViewMapped(*rec);
+        // The old surface can still show the view. Its end takes the focus away, so the request counts for the new
+        // surface too.
+        rec->activatesAtMap =
+            willMap && (!viewMapped || (rec->surface.isValid() && rec->surface == rec->surfaceBeforeUnmap));
+        if (viewMapped) {
+            activateView(*rec);
+        }
         return;
     }
 
-    if (ev.type == m_atoms.wmChangeState && ev.data.data32[0] == kWmStateIconic && rec->view.isValid()) {
+    if (ev.type == m_atoms.wmChangeState && ev.data.data32[0] == kWmStateIconic && !rec->overrideRedirect) {
+        rec->activatesAtMap = false;
         setMinimized(*rec, true);
-        writeWmState(rec->window, kWmStateIconic);
+        writeWmState(rec->window, willMap ? kWmStateIconic : kWmStateWithdrawn);
         writeNetWmState(*rec);
         return;
     }
@@ -1448,6 +1494,8 @@ void XwaylandWm::readWmHintsProperty(X11WindowRecord& rec)
     if (!m_conn) {
         return;
     }
+    // The client can delete its hints.
+    rec.startsIconic = false;
     xcb_icccm_wm_hints_t hints{};
     if (xcb_icccm_get_wm_hints_reply(m_conn, xcb_icccm_get_wm_hints(m_conn, rec.window), &hints, nullptr) != 0) {
         if ((hints.flags & XCB_ICCCM_WM_HINT_INPUT) != 0) {
@@ -1556,6 +1604,10 @@ void XwaylandWm::readNetWmStateProperty(X11WindowRecord& rec)
         }
     }
     std::free(r);
+    if (takeOwnLayer(rec)) {
+        // The next read must not find the layer of the rule.
+        writeNetWmState(rec);
+    }
 }
 
 void XwaylandWm::readMotifHintsProperty(X11WindowRecord& rec)
@@ -1812,6 +1864,7 @@ void XwaylandWm::applyRequestsWhileUnmapped(X11WindowRecord& rec)
     const bool maximizedVert = rec.maximizedVert;
     const bool maximized = maximizedHorz && maximizedVert;
     const bool fullscreen = rec.fullscreen;
+    const bool minimized = rec.minimized;
     const bool stateEnds = !fullscreen && !maximized;
     if (!inState && stateEnds) {
         return;
@@ -1846,6 +1899,7 @@ void XwaylandWm::applyRequestsWhileUnmapped(X11WindowRecord& rec)
     rec.maximizedHorz = maximizedHorz;
     rec.maximizedVert = maximizedVert;
     rec.fullscreen = fullscreen;
+    rec.minimized = minimized;
     writeNetWmState(rec);
     if (const ViewHot* const vh = m_compositor->views().hot(rec.view); vh && stateEnds) {
         // The place can be the same as the old area, and then the compositor sent nothing. The client can have another
@@ -1855,6 +1909,46 @@ void XwaylandWm::applyRequestsWhileUnmapped(X11WindowRecord& rec)
             flush();
         }
     }
+}
+
+bool XwaylandWm::takeOwnLayer(X11WindowRecord& rec)
+{
+    const auto& own = rec.ownLayer;
+    if (!own || rec.above != own->ruleAbove || rec.below != own->ruleBelow
+        || (own->above == own->ruleAbove && own->below == own->ruleBelow)) {
+        return false;
+    }
+    rec.above = own->above;
+    rec.below = own->below;
+    return true;
+}
+
+void XwaylandWm::applyStatesBeforeMap(X11WindowRecord& rec)
+{
+    // A new surface can replace the old one while the window stays mapped, and then nothing read the property.
+    (void)takeOwnLayer(rec);
+    rec.ownLayer.reset();
+    // Each change writes the states of the view to the record, but the record has what the client asks for.
+    const bool sticky = rec.sticky;
+    const bool above = rec.above;
+    const bool below = rec.below && !above;
+    rec.below = below;
+    if (rec.minimized) {
+        setMinimized(rec, true);
+    }
+    // The property of a window that was mapped has each of these states of the view, so the client removed a state that
+    // is not there. The window rules apply again at the map.
+    const bool isAgain = std::exchange(rec.hasViewMapped, true);
+    if (sticky || isAgain) {
+        (void)m_compositor->setViewSticky(rec.view, sticky);
+    }
+    if (above || isAgain) {
+        (void)m_compositor->setViewKeepAbove(rec.view, above);
+    }
+    if (below || isAgain) {
+        (void)m_compositor->setViewKeepBelow(rec.view, below);
+    }
+    writeNetWmState(rec);
 }
 
 void XwaylandWm::syncMappedState(X11WindowRecord& rec)
@@ -1884,8 +1978,10 @@ void XwaylandWm::syncMappedState(X11WindowRecord& rec)
     if (rec.view.isValid()) {
         const SurfaceHot* const sh = rec.surface.isValid() ? m_compositor->surfaces().hot(rec.surface) : nullptr;
         const bool surfaceReady = (sh && sh->committed.mapped);
-        if (rec.mapped && surfaceReady && !isViewMapped(rec)) {
+        const bool wasViewMapped = isViewMapped(rec);
+        if (rec.mapped && surfaceReady && !wasViewMapped) {
             applyRequestsWhileUnmapped(rec);
+            applyStatesBeforeMap(rec);
         }
         m_compositor->setXwaylandViewMapped(rec.view, rec.mapped && surfaceReady);
         if (rec.mapped && surfaceReady) {
@@ -1895,8 +1991,27 @@ void XwaylandWm::syncMappedState(X11WindowRecord& rec)
             if (rec.fullscreen) {
                 (void)m_compositor->setViewFullscreen(rec.view, true);
             }
+            if (rec.activatesAtMap && !wasViewMapped && isViewMapped(rec)) {
+                // The end of the old surface unmaps the view again, and then the request counts for the new surface.
+                rec.activatesAtMap = rec.surface == rec.surfaceBeforeUnmap;
+                if (!rec.minimized) {
+                    activateView(rec);
+                }
+            }
         }
     }
+}
+
+void XwaylandWm::activateView(const X11WindowRecord& rec)
+{
+    if (!m_compositor->isViewVisibleOnActiveWorkspace(rec.view)) {
+        // A window of another workspace asks for attention, as in handleSurfaceActivationRequest(). The active window
+        // keeps the focus.
+        (void)m_compositor->setViewUrgent(rec.view, true);
+        return;
+    }
+    m_compositor->raiseView(rec.view);
+    m_compositor->focusView(rec.view);
 }
 
 void XwaylandWm::destroyWindowRecord(xcb_window_t win)
@@ -2091,12 +2206,30 @@ void XwaylandWm::onViewStateChanged(ViewId viewId, bool maximized, bool fullscre
     if (!rec || !m_conn) {
         return;
     }
-    rec->maximizedHorz = maximized;
-    rec->maximizedVert = maximized;
+    const ViewHot* const vh = m_compositor->views().hot(viewId);
+    if (vh && m_compositor->isXwaylandViewUnmapping(viewId)) {
+        // The rules end. The client can have written new states already, so the property does not change here.
+        rec->ownLayer = X11WindowRecord::OwnLayer{vh->keepAbove, vh->keepBelow, rec->above, rec->below};
+        if ((rec->maximizedHorz && rec->maximizedVert) == maximized && rec->fullscreen == fullscreen
+            && rec->minimized == minimized) {
+            return;
+        }
+    }
+    if ((rec->maximizedHorz && rec->maximizedVert) != maximized) {
+        rec->maximizedHorz = maximized;
+        rec->maximizedVert = maximized;
+    }
     rec->fullscreen = fullscreen;
     rec->minimized = minimized;
+    if (vh && vh->mapped) {
+        // The user can change these states too. While the view is not mapped, the record has what the client asks for.
+        rec->sticky = vh->sticky;
+        rec->above = vh->keepAbove;
+        rec->below = vh->keepBelow;
+    }
     writeNetWmState(*rec);
-    writeWmState(rec->window, minimized ? kWmStateIconic : (rec->mapped ? kWmStateNormal : kWmStateWithdrawn));
+    const bool willMap = rec->mapped || rec->isMapPending;
+    writeWmState(rec->window, !willMap ? kWmStateWithdrawn : (minimized ? kWmStateIconic : kWmStateNormal));
     flush();
 }
 
