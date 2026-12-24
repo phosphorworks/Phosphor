@@ -23,8 +23,10 @@ class Compositor;
  *        ext_session_lock_v1, and ext_session_lock_surface_v1.
  *
  * Privileged protocol hidden from sandboxed clients. Enforces the full
- * ext-session-lock-v1 state machine, including remaining locked behind an
- * opaque black backdrop if the locking client crashes without unlock_and_destroy.
+ * ext-session-lock-v1 state machine. When the lock client dies, also before it got
+ * `locked`, the session stays locked behind an opaque black backdrop. The next lock
+ * client then takes over the lock. Only unlock_and_destroy of the current lock client
+ * unlocks the session.
  */
 class ExtSessionLockGlobal
 {
@@ -47,6 +49,12 @@ public:
     [[nodiscard]] bool isLocked() const noexcept
     {
         return m_locked;
+    }
+
+    /// The session is locked and its lock client is gone.
+    [[nodiscard]] bool isOrphaned() const noexcept
+    {
+        return m_locked && m_activeLockResource == nullptr;
     }
 
     [[nodiscard]] bool hasPendingLockedOutputs() const noexcept
@@ -77,6 +85,7 @@ private:
         bool lockedSent = false;
         bool finishedSent = false;
         bool unlockedByClient = false;
+        bool takeover = false; ///< The session was locked before this lock.
     };
 
     struct LockSurfaceBinding
@@ -98,6 +107,7 @@ private:
     static void lockSurfAckConfigure(wl_client* client, wl_resource* resource, std::uint32_t serial);
 
     void maybeEmitPendingLocked();
+    void orphanLock(LockBinding& binding);
 
     Compositor* m_compositor = nullptr;
     wl_global* m_global = nullptr;

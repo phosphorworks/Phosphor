@@ -1,0 +1,388 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// A lock client that dies leaves the session locked, and the next lock client takes over the lock.
+
+#include "SessionLockClients.h"
+
+#include <session/SessionManager.h>
+
+#include <chrono>
+#include <functional>
+
+using namespace Phosphor;
+using namespace Phosphor::LockTest;
+using namespace std::chrono_literals;
+
+namespace {
+
+/// Tell the compositor that each output has shown a locked frame.
+void presentAll(Compositor& comp)
+{
+    for (const OutputId id : comp.outputs().ids()) {
+        comp.sessionLock().onOutputPresented(id);
+    }
+}
+
+/// A session manager that starts nothing. @p onLaunch says whether the start succeeds, and can lock the session.
+std::unique_ptr<SessionManager> makeSessionManager(Compositor& comp, std::function<bool()> onLaunch,
+                                                   std::chrono::milliseconds firstDelay = 1ms)
+{
+    SessionManagerOptions options;
+    options.lockCommand = QStringList{QStringLiteral("mock-lock")};
+    options.lockRestartDelay = firstDelay;
+    options.processLauncher = [onLaunch = std::move(onLaunch)](const QStringList&, const QProcessEnvironment&,
+                                                               const QString&) {
+        return onLaunch();
+    };
+    auto manager = std::make_unique<SessionManager>(&comp, std::move(options));
+    manager->start();
+    return manager;
+}
+
+} // namespace
+
+class TestSessionLockTakeover : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void testTakeover_data()
+    {
+        QTest::addColumn<int>("outputs");
+        QTest::addColumn<bool>("confirmed");
+        QTest::newRow("after locked") << 1 << true;
+        QTest::newRow("before locked") << 1 << false;
+        QTest::newRow("two outputs, after locked") << 2 << true;
+        QTest::newRow("two outputs, before locked") << 2 << false;
+    }
+
+    /// Two clients die one after the other. The third one unlocks, and the window that opened during the lock gets the
+    /// focus.
+    void testTakeover()
+    {
+        QFETCH(const int, outputs);
+        QFETCH(const bool, confirmed);
+        Session s;
+        QVERIFY(s.init(outputs, confirmed));
+        LockScreen first;
+        QVERIFY(first.lock(s.comp));
+        QCOMPARE(first.confirmed, confirmed);
+        QVERIFY(s.openNew());
+        s.clearLogs();
+        first.crash(s.comp);
+        QVERIFY(s.comp.isSessionLocked());
+        QVERIFY(s.comp.sessionLock().isOrphaned());
+
+        LockScreen second;
+        QVERIFY(second.lock(s.comp));
+        QVERIFY(!second.finished);
+        // The protocol allows `locked` only after each output shows a locked frame.
+        QCOMPARE(second.confirmed, confirmed);
+        second.crash(s.comp);
+        QVERIFY(s.comp.isSessionLocked());
+        // The black backdrop is a locked frame too.
+        presentAll(s.comp);
+        QVERIFY(!s.comp.sessionLock().hasPendingLockedOutputs());
+
+        LockScreen third;
+        QVERIFY(third.lock(s.comp));
+        QVERIFY(third.confirmed);
+        QVERIFY(!third.finished);
+        QVERIFY(!s.comp.sessionLock().isOrphaned());
+        QCOMPARE(s.comp.sessionLockSurfaces().ids().size(), std::size_t(outputs));
+        s.useAllInput();
+        third.client.pump(s.comp);
+        QVERIFY(third.client.events.contains(QStringLiteral("key 30 1")));
+        QCOMPARE(s.oldClient.events, QStringList());
+        QCOMPARE(s.newClient.events, QStringList());
+        QVERIFY(!s.newWindow->activated);
+
+        third.unlock(s.comp);
+        s.pump();
+        QVERIFY(!s.comp.isSessionLocked());
+        QCOMPARE(s.comp.input().keyboardFocus(), s.surfaceOf(s.newView));
+        QVERIFY(s.newWindow->activated);
+
+        // The next lock is a new one.
+        LockScreen next;
+        QVERIFY(next.lock(s.comp));
+        next.crash(s.comp);
+        QVERIFY(s.comp.isSessionLocked());
+    }
+
+    /// `locked` waits for a locked frame of each output, also for the client that takes over.
+    void testTakeoverWaitsForTheLockedFrames()
+    {
+        Session s;
+        QVERIFY(s.init(2, false));
+        LockScreen first;
+        QVERIFY(first.lock(s.comp));
+        first.crash(s.comp);
+        LockScreen second;
+        QVERIFY(second.lock(s.comp));
+        QVERIFY(!second.confirmed);
+        s.comp.sessionLock().onOutputPresented(s.comp.outputs().ids().front());
+        second.client.pump(s.comp);
+        QVERIFY(!second.confirmed);
+        presentAll(s.comp);
+        second.client.pump(s.comp);
+        QVERIFY(second.confirmed);
+    }
+
+    void testAClientThatGivesUp()
+    {
+        Session s;
+        QVERIFY(s.init(1, false));
+        // The first client can cancel its own lock before `locked`.
+        LockScreen canceled;
+        QVERIFY(canceled.lock(s.comp));
+        canceled.giveUp(s.comp);
+        QVERIFY(!s.comp.isSessionLocked());
+
+        LockScreen first;
+        QVERIFY(first.lock(s.comp));
+        first.crash(s.comp);
+        // A client that took over cannot. Its lock surfaces give the outputs back.
+        LockScreen second;
+        QVERIFY(second.lock(s.comp));
+        second.giveUp(s.comp);
+        QVERIFY(s.comp.isSessionLocked());
+        QVERIFY(s.comp.sessionLock().isOrphaned());
+        LockScreen third;
+        QVERIFY(third.lock(s.comp));
+        QVERIFY(!third.finished);
+        QCOMPARE(wl_display_get_error(third.client.display), 0);
+    }
+
+    /// The first client lives and does not answer. It keeps the lock.
+    void testLiveClientKeepsTheLock()
+    {
+        Session s;
+        QVERIFY(s.init());
+        LockScreen first;
+        QVERIFY(first.lock(s.comp));
+        const SurfaceId keyboard = s.comp.input().keyboardFocus();
+        QVERIFY(keyboard.isValid());
+        {
+            LockScreen second;
+            QVERIFY(second.lock(s.comp));
+            QVERIFY(second.finished);
+            QVERIFY(!second.confirmed);
+            QCOMPARE(s.comp.input().keyboardFocus(), keyboard);
+            second.crash(s.comp);
+        }
+        QVERIFY(!s.comp.sessionLock().isOrphaned());
+        QCOMPARE(s.comp.input().keyboardFocus(), keyboard);
+        first.unlock(s.comp);
+        QVERIFY(!s.comp.isSessionLocked());
+    }
+
+    /// An output that comes while there is no lock client is black, and the next client covers it.
+    void testOutputComesInBetween()
+    {
+        Session s;
+        QVERIFY(s.init());
+        LockScreen first;
+        QVERIFY(first.lock(s.comp));
+        first.crash(s.comp);
+        QVERIFY(s.comp.addOutput(OutputSpec{.name = "OUT-2", .width = 1280, .height = 720, .x = 1280}).isValid());
+        LockScreen second;
+        QVERIFY(second.lock(s.comp));
+        QVERIFY(second.confirmed);
+        QCOMPARE(second.client.outputs.size(), std::size_t{2});
+        QCOMPARE(s.comp.sessionLockSurfaces().ids().size(), std::size_t{2});
+        second.unlock(s.comp);
+        QVERIFY(!s.comp.isSessionLocked());
+    }
+
+    /// The lock command runs again until a lock client takes over, and not after that.
+    void testLockCommandRunsAgain()
+    {
+        Session s;
+        QVERIFY(s.init());
+        LockScreen first;
+        LockScreen second;
+        int launches = 0;
+        const auto manager = makeSessionManager(s.comp, [&]() {
+            // The first starts fail, as with a shell that needs some seconds to come back.
+            if (++launches == 3) {
+                second.lock(s.comp);
+            }
+            return launches != 2;
+        });
+        QVERIFY(first.lock(s.comp));
+        QVERIFY(manager->requestLock());
+        QCOMPARE(launches, 0);
+        first.crash(s.comp);
+        QTRY_VERIFY(second.confirmed);
+        QTest::qWait(50);
+        QCOMPARE(launches, 3);
+        QVERIFY(manager->requestLock());
+        QCOMPARE(launches, 3);
+        second.unlock(s.comp);
+        QVERIFY(!manager->isSessionLocked());
+    }
+
+    /// The starts have a limit. After it, a request starts the lock command again, and says whether that worked.
+    void testLockCommandHasALimit()
+    {
+        Session s;
+        QVERIFY(s.init());
+        int launches = 0;
+        bool starts = true;
+        const auto manager = makeSessionManager(s.comp, [&]() {
+            ++launches;
+            return starts;
+        });
+        LockScreen first;
+        QVERIFY(first.lock(s.comp));
+        first.crash(s.comp);
+        QTRY_COMPARE(launches, SessionManager::MaxLockRestarts);
+        QTest::qWait(100);
+        QCOMPARE(launches, SessionManager::MaxLockRestarts);
+        QVERIFY(s.comp.isSessionLocked());
+
+        starts = false;
+        QVERIFY(!manager->requestLock());
+        QCOMPARE(launches, SessionManager::MaxLockRestarts + 1);
+        starts = true;
+        QVERIFY(manager->requestLock());
+        QTRY_COMPARE(launches, 2 * SessionManager::MaxLockRestarts + 2);
+    }
+
+    /// A lock client that dies each time it starts does not start without end.
+    void testClientThatDiesEachTime()
+    {
+        Session s;
+        QVERIFY(s.init());
+        int launches = 0;
+        const auto manager = makeSessionManager(s.comp, [&]() {
+            ++launches;
+            LockScreen broken;
+            broken.lock(s.comp);
+            broken.crash(s.comp);
+            return true;
+        });
+        LockScreen first;
+        QVERIFY(first.lock(s.comp));
+        first.crash(s.comp);
+        QTRY_COMPARE(launches, SessionManager::MaxLockRestarts);
+        QTest::qWait(100);
+        QCOMPARE(launches, SessionManager::MaxLockRestarts);
+        QVERIFY(s.comp.isSessionLocked());
+    }
+
+    /// After the last start, the user starts a lock client by hand. The lock command runs again when that client dies.
+    void testClientOfTheUserAfterTheLimit()
+    {
+        Session s;
+        QVERIFY(s.init());
+        int launches = 0;
+        const auto manager = makeSessionManager(s.comp, [&]() {
+            ++launches;
+            return true;
+        });
+        LockScreen first;
+        QVERIFY(first.lock(s.comp));
+        first.crash(s.comp);
+        QTRY_COMPARE(launches, SessionManager::MaxLockRestarts);
+        QTRY_COMPARE(manager->lockRestarts(), 0);
+        LockScreen byHand;
+        QVERIFY(byHand.lock(s.comp));
+        QVERIFY(!byHand.finished);
+        byHand.crash(s.comp);
+        QTRY_COMPARE(launches, 2 * SessionManager::MaxLockRestarts);
+    }
+
+    /// The lock client dies while no session manager runs.
+    void testStartWithNoLockClient()
+    {
+        Session s;
+        QVERIFY(s.init());
+        LockScreen first;
+        QVERIFY(first.lock(s.comp));
+        first.crash(s.comp);
+        int launches = 0;
+        const auto manager = makeSessionManager(s.comp, [&]() {
+            ++launches;
+            return true;
+        });
+        QCOMPARE(launches, 0);
+        QTRY_VERIFY(launches > 0);
+    }
+
+    /// A lock client that took over and worked for a time gets all the starts again when it dies.
+    void testClientThatWorkedForATime()
+    {
+        Session s;
+        QVERIFY(s.init());
+        LockScreen first;
+        LockScreen second;
+        int launches = 0;
+        const auto manager = makeSessionManager(s.comp, [&]() {
+            // Only the last start works.
+            if (++launches == SessionManager::MaxLockRestarts) {
+                second.lock(s.comp);
+            }
+            return true;
+        });
+        QVERIFY(first.lock(s.comp));
+        first.crash(s.comp);
+        QTRY_VERIFY(second.confirmed);
+        QCOMPARE(manager->lockRestarts(), SessionManager::MaxLockRestarts);
+        QTRY_COMPARE(manager->lockRestarts(), 0);
+        QVERIFY(!s.comp.sessionLock().isOrphaned());
+        second.crash(s.comp);
+        QTRY_COMPARE(launches, 2 * SessionManager::MaxLockRestarts);
+    }
+
+    /// The machine can sleep without a lock client, because the session is locked. After the sleep, the lock command
+    /// runs at once.
+    void testSleepInBetween()
+    {
+        Session s;
+        QVERIFY(s.init());
+        int launches = 0;
+        const auto manager = makeSessionManager(
+            s.comp,
+            [&]() {
+                ++launches;
+                return true;
+            },
+            1h);
+        LockScreen first;
+        QVERIFY(first.lock(s.comp));
+        first.crash(s.comp);
+        manager->handlePrepareForSleep(true);
+        QVERIFY(!manager->isWaitingForSleepLock());
+        QCOMPARE(launches, 0);
+        manager->handlePrepareForSleep(false);
+        QCOMPARE(launches, 1);
+        QVERIFY(s.comp.isSessionLocked());
+    }
+
+    /// The sleep waits for the locked frames, also when the lock client died before them.
+    void testSleepWaitsForTheLockedFrames()
+    {
+        Session s;
+        QVERIFY(s.init(1, false));
+        const auto manager = makeSessionManager(
+            s.comp,
+            []() {
+                return true;
+            },
+            1h);
+        LockScreen first;
+        QVERIFY(first.lock(s.comp));
+        first.crash(s.comp);
+        manager->handlePrepareForSleep(true);
+        QVERIFY(manager->isWaitingForSleepLock());
+        presentAll(s.comp);
+        QVERIFY(!manager->isWaitingForSleepLock());
+        QVERIFY(s.comp.isSessionLocked());
+    }
+};
+
+QTEST_GUILESS_MAIN(TestSessionLockTakeover)
+#include "test_session_lock_takeover.moc"

@@ -17337,23 +17337,7 @@ void Compositor::setSessionLocked(bool locked)
         focusLockSurface();
     } else {
         m_scene.setEnabled(m_layerLock, false);
-        for (const SessionLockSurfaceId lsid : m_sessionLockSurfaces.ids()) {
-            if (SessionLockSurfaceHot* const lh = m_sessionLockSurfaces.hot(lsid)) {
-                lh->active = false;
-                lh->output = {};
-                if (SessionLockSurfaceCold* const lc = m_sessionLockSurfaces.cold(lsid)) {
-                    lc->pendingConfigures.clear();
-                }
-                if (SurfaceHot* const sh = m_surfaces.hot(lh->surface)) {
-                    m_wlSeat.onSurfaceUnmapped(lh->surface);
-                    sh->committed.mapped = false;
-                    m_scene.setEnabled(sh->containerNode, false);
-                    m_scene.setEnabled(sh->contentNode, false);
-                    m_scene.reparent(sh->containerNode, m_scene.root());
-                    clearSurfaceOutputs(lh->surface);
-                }
-            }
-        }
+        retireSessionLockSurfaces();
         m_scene.setEnabled(m_layerBackground, true);
         m_scene.setEnabled(m_layerBottom, true);
         m_scene.setEnabled(m_layerWindows, true);
@@ -17394,6 +17378,40 @@ void Compositor::setSessionLocked(bool locked)
         if (m_sessionObserver.onSessionLockedChanged) {
             m_sessionObserver.onSessionLockedChanged(m_sessionObserver.userData, false);
         }
+    }
+}
+
+void Compositor::retireSessionLockSurfaces()
+{
+    for (const SessionLockSurfaceId lsid : m_sessionLockSurfaces.ids()) {
+        if (SessionLockSurfaceHot* const lh = m_sessionLockSurfaces.hot(lsid)) {
+            lh->active = false;
+            lh->output = {};
+            if (SessionLockSurfaceCold* const lc = m_sessionLockSurfaces.cold(lsid)) {
+                lc->pendingConfigures.clear();
+            }
+            if (SurfaceHot* const sh = m_surfaces.hot(lh->surface)) {
+                m_wlSeat.onSurfaceUnmapped(lh->surface);
+                sh->committed.mapped = false;
+                m_scene.setEnabled(sh->containerNode, false);
+                m_scene.setEnabled(sh->contentNode, false);
+                m_scene.reparent(sh->containerNode, m_scene.root());
+                clearSurfaceOutputs(lh->surface);
+            }
+        }
+    }
+}
+
+void Compositor::onSessionLockClientLost()
+{
+    if (!m_sessionLocked) {
+        return;
+    }
+    retireSessionLockSurfaces();
+    focusLockSurface();
+    damageAllOutputs();
+    if (m_sessionObserver.onSessionLockClientLost) {
+        m_sessionObserver.onSessionLockClientLost(m_sessionObserver.userData);
     }
 }
 

@@ -100,7 +100,7 @@ void ExtSessionLockGlobal::onOutputResized(OutputId outputId)
 
 void ExtSessionLockGlobal::onOutputPresented(OutputId outputId)
 {
-    if (!m_compositor || m_pendingLockedOutputsMask == 0 || !m_activeLockResource) {
+    if (!m_compositor || m_pendingLockedOutputsMask == 0) {
         return;
     }
     if (const OutputHot* const oh = m_compositor->outputs().hot(outputId); oh && oh->bitIndex < 64) {
@@ -111,7 +111,7 @@ void ExtSessionLockGlobal::onOutputPresented(OutputId outputId)
 
 void ExtSessionLockGlobal::onOutputAvailabilityChanged()
 {
-    if (!m_compositor || m_pendingLockedOutputsMask == 0 || !m_activeLockResource) {
+    if (!m_compositor || m_pendingLockedOutputsMask == 0) {
         return;
     }
     std::uint64_t liveEnabledMask = 0;
@@ -127,17 +127,27 @@ void ExtSessionLockGlobal::onOutputAvailabilityChanged()
 
 void ExtSessionLockGlobal::maybeEmitPendingLocked()
 {
-    if (m_pendingLockedOutputsMask != 0 || !m_activeLockResource) {
+    if (m_pendingLockedOutputsMask != 0 || !m_locked) {
         return;
     }
-    const auto it = m_lockBindings.find(m_activeLockResource);
-    if (it == m_lockBindings.end() || !it->second || it->second->lockedSent || it->second->finishedSent) {
-        return;
+    // Without a lock client, the outputs show the black backdrop, and the session is locked all the same.
+    if (const auto it = m_lockBindings.find(m_activeLockResource);
+        it != m_lockBindings.end() && it->second && !it->second->lockedSent && !it->second->finishedSent) {
+        it->second->lockedSent = true;
+        ext_session_lock_v1_send_locked(m_activeLockResource);
     }
-    it->second->lockedSent = true;
-    ext_session_lock_v1_send_locked(m_activeLockResource);
     if (m_compositor) {
         m_compositor->notifySessionLockLatched();
+    }
+}
+
+void ExtSessionLockGlobal::orphanLock(LockBinding& binding)
+{
+    // The outputs that have not shown a locked frame yet stay in the mask.
+    binding.active = false;
+    m_activeLockResource = nullptr;
+    if (m_compositor) {
+        m_compositor->onSessionLockClientLost();
     }
 }
 
@@ -197,31 +207,32 @@ void ExtSessionLockGlobal::mgrLock(wl_client* client, wl_resource* resource, std
         }
         ExtSessionLockGlobal* owner = b->owner;
         if (owner->m_activeLockResource == r) {
-            owner->m_activeLockResource = nullptr;
-            owner->m_pendingLockedOutputsMask = 0;
-            if (b->active && !b->lockedSent && !b->finishedSent) {
-                b->active = false;
-                owner->m_locked = false;
-                if (owner->m_compositor) {
-                    owner->m_compositor->setSessionLocked(false);
-                }
-            }
-            // Per ext-session-lock-v1, if the locking client disconnects after locked
-            // was sent without calling unlock_and_destroy, the session MUST remain
-            // locked behind the opaque black backdrop.
+            // Per ext-session-lock-v1, the session stays locked when the lock client dies after
+            // locked. It stays locked before locked too: the user asked for a lock.
+            owner->orphanLock(*b);
         }
         owner->m_lockBindings.erase(r);
     });
 
-    if (self->m_locked) {
+    if (self->m_locked && self->m_activeLockResource) {
         raw->finishedSent = true;
         ext_session_lock_v1_send_finished(lockRes);
         return;
     }
 
-    self->m_locked = true;
     self->m_activeLockResource = lockRes;
     raw->active = true;
+    if (self->m_locked) {
+        // The last lock client is gone. The outputs show the locked frame already, or
+        // maybeEmitPendingLocked() sends locked when they do.
+        raw->takeover = true;
+        if (self->m_pendingLockedOutputsMask == 0) {
+            raw->lockedSent = true;
+            ext_session_lock_v1_send_locked(lockRes);
+        }
+        return;
+    }
+    self->m_locked = true;
 
     // On presentation backends (nested Wayland / DRM), wait until every enabled output
     // presents a locked frame before sending locked (ext-session-lock-v1 spec) and before
@@ -253,7 +264,10 @@ void ExtSessionLockGlobal::lockDestroy(wl_client*, wl_resource* resource)
                                "cannot destroy an active session lock without unlock_and_destroy");
         return;
     }
-    if (bind && bind->owner && bind->active && !bind->lockedSent && !bind->finishedSent) {
+    if (bind && bind->owner && bind->active && bind->takeover) {
+        // Only unlock_and_destroy ends a lock that an earlier client began.
+        bind->owner->orphanLock(*bind);
+    } else if (bind && bind->owner && bind->active && !bind->lockedSent && !bind->finishedSent) {
         bind->active = false;
         bind->owner->m_activeLockResource = nullptr;
         bind->owner->m_pendingLockedOutputsMask = 0;
