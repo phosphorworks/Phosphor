@@ -2121,6 +2121,34 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             && !st.effect.isMultipass && !st.effect.bufferFeedback && !st.effect.needsBackdrop;
     };
 
+    const auto paramOf = [](const ResolvedStage& st, QLatin1StringView id) -> double {
+        const auto* const declared = st.effect.findParameter(id);
+        return declared ? st.friendlyParams.value(QString(id), declared->defaultValue).toDouble() : 0.0;
+    };
+
+    // The outer radii of the corners that a border pack cuts off, in output pixels. Without a band it cuts nothing.
+    const auto cutCornerRadiiPx = [&](const ResolvedStage& st, double effScale) -> std::array<std::uint16_t, 4> {
+        if (!st.effect.id.startsWith(QLatin1StringView("border"))) {
+            return {0, 0, 0, 0};
+        }
+        // The border-double pack has two lines and a gap in place of one width.
+        const double width =
+            std::max(0.0,
+                     paramOf(st, QLatin1StringView("borderWidth")) + paramOf(st, QLatin1StringView("outerWidth"))
+                         + paramOf(st, QLatin1StringView("gapWidth")) + paramOf(st, QLatin1StringView("innerWidth")));
+        const double radius = std::max(0.0, paramOf(st, QLatin1StringView("cornerRadius")));
+        if (width <= 0.001 || radius <= 0.001) {
+            return {0, 0, 0, 0};
+        }
+        const auto top =
+            static_cast<std::uint16_t>(std::clamp<long>(std::lround((radius + width) * effScale), 0, 65535));
+        const auto* const roundBottom = st.effect.findParameter(QStringLiteral("roundBottomCorners"));
+        const bool roundsBottom = !roundBottom
+            || st.friendlyParams.value(QStringLiteral("roundBottomCorners"), roundBottom->defaultValue).toBool();
+        const std::uint16_t bottom = roundsBottom ? top : std::uint16_t{0};
+        return {top, top, bottom, bottom};
+    };
+
     std::pmr::vector<QuadDrawItem> rebuiltDraws(outputPlan.draws.get_allocator());
     rebuiltDraws.reserve(outputPlan.draws.size() + groups.size() * 2u);
     std::pmr::vector<bool> groupEmitted(groups.size(), false, frameMemory);
@@ -2320,19 +2348,8 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                     extraOpacity = static_cast<float>(
                         std::clamp(stage.friendlyParams.value(QStringLiteral("opacity"), 1.0).toDouble(), 0.0, 1.0));
                 } else if (stage.effect.id == QLatin1StringView("border") && emitNonSsdBorderOverlay) {
-                    const double bwLogical = std::clamp(
-                        stage.friendlyParams.value(QStringLiteral("borderWidth"), 2.0).toDouble(), 0.0, 20.0);
-                    const double radLogical = std::clamp(
-                        stage.friendlyParams.value(QStringLiteral("cornerRadius"), 8.0).toDouble(), 0.0, 64.0);
-                    if (radLogical > 0.001 && bwLogical > 0.001) {
-                        const bool roundBottom =
-                            stage.friendlyParams.value(QStringLiteral("roundBottomCorners"), true).toBool();
-                        const auto outerTopPx = static_cast<std::uint16_t>(
-                            std::clamp<long>(std::lround((radLogical + bwLogical) * effScale), 0, 65535));
-                        const auto outerBotPx = roundBottom ? outerTopPx : std::uint16_t{0};
-                        minOuterRadiiPx = {outerTopPx, outerTopPx, outerBotPx, outerBotPx};
-                        applyMinOuterCornerRadii = (outerTopPx > 0);
-                    }
+                    minOuterRadiiPx = cutCornerRadiiPx(stage, effScale);
+                    applyMinOuterCornerRadii = minOuterRadiiPx[0] > 0;
                 }
             }
             for (const std::size_t rawIdx : grp.drawIndices) {
@@ -2392,10 +2409,41 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         // The blur behind the window reads what is below it on the output, so it is not in the chain. A pack with a
         // backdrop draws its own.
         if (!grp.chain->anyNeedsBackdrop && !hasActive3D) {
-            for (const std::size_t rawIdx : grp.drawIndices) {
-                if (outputPlan.draws[rawIdx].op == DrawOpKind::BlurBackdrop) {
-                    rebuiltDraws.push_back(outputPlan.draws[rawIdx]);
+            // The packs of a chain also cut and fade the window, so the blur follows them. The radii of the frame
+            // hold for the border of the style already.
+            float chainOpacity = 1.0f;
+            std::array<std::uint16_t, 4> cutRadiiPx{0, 0, 0, 0};
+            for (const ResolvedStage& stage : grp.chain->stages) {
+                if (stage.effect.id == QLatin1StringView("opacity-tint")) {
+                    chainOpacity *=
+                        static_cast<float>(std::clamp(paramOf(stage, QLatin1StringView("opacity")), 0.0, 1.0));
                 }
+                if (!grp.chain->fromBuiltinSsd) {
+                    const std::array<std::uint16_t, 4> stageRadiiPx = cutCornerRadiiPx(stage, effScale);
+                    for (std::size_t c = 0; c < 4; ++c) {
+                        cutRadiiPx[c] = std::max(cutRadiiPx[c], stageRadiiPx[c]);
+                    }
+                }
+            }
+            for (const std::size_t rawIdx : grp.drawIndices) {
+                if (outputPlan.draws[rawIdx].op != DrawOpKind::BlurBackdrop) {
+                    continue;
+                }
+                QuadDrawItem blur = outputPlan.draws[rawIdx];
+                blur.opacity *= chainOpacity;
+                // Only a corner of the frame is cut. The region of the client can end before it.
+                const bool isAtTop = blur.dstPixels.y <= grp.framePx.y;
+                const bool isAtBottom = blur.dstPixels.bottom64() >= grp.framePx.bottom64();
+                const bool isAtLeft = blur.dstPixels.x <= grp.framePx.x;
+                const bool isAtRight = blur.dstPixels.right64() >= grp.framePx.right64();
+                const std::array<bool, 4> reaches{isAtTop && isAtLeft, isAtTop && isAtRight, isAtBottom && isAtRight,
+                                                  isAtBottom && isAtLeft};
+                for (std::size_t c = 0; c < 4; ++c) {
+                    if (reaches[c]) {
+                        blur.cornerRadiiPx[c] = std::max(blur.cornerRadiiPx[c], cutRadiiPx[c]);
+                    }
+                }
+                rebuiltDraws.push_back(blur);
             }
         }
 
