@@ -68,6 +68,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLoggingCategory>
 #include <QMetaObject>
 #include <QPointer>
 #include <QProcessEnvironment>
@@ -90,6 +91,8 @@
 namespace Phosphor {
 
 namespace {
+
+Q_LOGGING_CATEGORY(lcPhosphorPlacement, "phosphor.placement")
 
 /// The shortcuts of the engine that nothing handles here. The compositor owns the workspaces and their keys, and it
 /// has no layout editor and no settings program of the engine to open.
@@ -1140,6 +1143,7 @@ void PlacementController::stop()
     m_switcherView.reset();
     m_overviewView.reset();
     m_offWorkspaces.clear();
+    m_unsavedModeWorkspaces.clear();
     if (m_transport) {
         m_transport->detach();
         m_transport.reset();
@@ -5109,13 +5113,14 @@ QStringList PlacementController::availableLayoutModes() const
     return modes;
 }
 
-void PlacementController::setWorkspacePlacementDisabled(const QStringList& screenIds, int desktop, bool disabled)
+bool PlacementController::setWorkspacePlacementDisabled(const QStringList& screenIds, int desktop, bool disabled)
 {
     using Mode = PhosphorZones::AssignmentEntry::Mode;
     auto* const settings = m_runtime->settings();
     if (!settings) {
-        return;
+        return false;
     }
+    bool saved = true;
     // The engine has one list for each mode, and it moves the entries when a workspace gets a different number.
     for (const Mode mode : {Mode::Snapping, Mode::Autotile, Mode::Scrolling}) {
         QStringList entries = settings->disabledDesktops(mode);
@@ -5131,9 +5136,10 @@ void PlacementController::setWorkspacePlacementDisabled(const QStringList& scree
             }
         }
         if (entries != before) {
-            settings->setDisabledDesktops(mode, entries);
+            saved = settings->setDisabledDesktops(mode, entries) && saved;
         }
     }
+    return saved;
 }
 
 bool PlacementController::runPlacementAction(const QString& action, OutputId output)
@@ -5182,7 +5188,7 @@ bool PlacementController::runPlacementAction(const QString& action, OutputId out
     return true;
 }
 
-void PlacementController::chooseWorkspaceLayoutMode(WorkspaceId workspace, WorkspaceLayoutMode mode)
+bool PlacementController::chooseWorkspaceLayoutMode(WorkspaceId workspace, WorkspaceLayoutMode mode)
 {
     if (m_compositor->workspaceLayoutMode(workspace) != mode) {
         (void)m_compositor->setWorkspaceLayoutMode(workspace, mode);
@@ -5190,6 +5196,12 @@ void PlacementController::chooseWorkspaceLayoutMode(WorkspaceId workspace, Works
         // The settings can have turned the placement off since the user chose this mode.
         applyWorkspaceLayoutMode(workspace, /*chosen=*/true);
     }
+    return isWorkspaceLayoutModeSaved(workspace);
+}
+
+bool PlacementController::isWorkspaceLayoutModeSaved(WorkspaceId workspace) const
+{
+    return !m_unsavedModeWorkspaces.contains(workspace.raw);
 }
 
 void PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace, bool chosen)
@@ -5236,12 +5248,20 @@ void PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace, bool c
     const bool off = wh->layoutMode == WorkspaceLayoutMode::Off;
     // A mode that the user chooses, or the end of Off, turns the placement on again. A start or a new output applies
     // the stored mode, and then the choice of the settings stays.
-    const bool wasOff = m_offWorkspaces.erase(workspace.raw) != 0;
+    const bool wasOff = m_offWorkspaces.contains(workspace.raw);
     if (off) {
         m_offWorkspaces.insert(workspace.raw);
     }
+    m_unsavedModeWorkspaces.erase(workspace.raw);
     if (off || wasOff || (chosen && wh->layoutMode != WorkspaceLayoutMode::Default)) {
-        setWorkspacePlacementDisabled(targetScreens, desktopNum, off);
+        if (!setWorkspacePlacementDisabled(targetScreens, desktopNum, off)) {
+            // The workspace stays in the set of the ones that are off, so the next try writes the lists again.
+            m_unsavedModeWorkspaces.insert(workspace.raw);
+            qCWarning(lcPhosphorPlacement) << "The placement of workspace" << desktopNum
+                                           << "did not change, because the engine cannot save its rules";
+        } else if (!off) {
+            m_offWorkspaces.erase(workspace.raw);
+        }
     }
     if (off) {
         return;

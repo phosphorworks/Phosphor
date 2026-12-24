@@ -469,6 +469,12 @@ bool WorkspacesIpcTarget::setLayoutMode(const QString& workspace, const QString&
         sendErrorReply(QStringLiteral("Invalid layout script identifier: %1").arg(scriptId));
         return false;
     }
+    // The workspace can have this mode already from a try that the engine did not save.
+    if (m_placement && !m_placement->isWorkspaceLayoutModeSaved(wid)
+        && !m_placement->chooseWorkspaceLayoutMode(wid, parsed)) {
+        sendErrorReply(QStringLiteral("The placement engine cannot save the layout mode. See its rules.json."));
+        return false;
+    }
     return true;
 }
 
