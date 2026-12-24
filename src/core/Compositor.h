@@ -640,7 +640,7 @@ struct InteractiveGrabState
     std::int32_t startTabTop = 0; ///< What a tab indicator takes from startPlace at the top
     TabSize startTabWidth; ///< Width of the view in its group, which a cancel brings back
     TabSize startTabHeight; ///< Height of the view in its group, which a cancel brings back
-    RectI layoutGeometry; ///< Geometry from a layout in the move, while the view had the states of the start
+    RectI layoutArea; ///< Area that a layout gave the view in the move, in the state of the start
     bool startedInLayout = false; ///< A layout waited for the client at the start of the move
     bool gotLayout = false; ///< A layout gave the view a place during the move
     OutputId startOutput;
@@ -2313,6 +2313,9 @@ public:
     void storePlace(ViewId viewId, const RectI& place) noexcept;
     /// A layout gives the fullscreen view a place or an output. The view keeps the area of its output.
     void placeFullscreenView(const LayoutTransactionTarget& target);
+    /// Record in a move grab that a layout gave @p viewId the @p place on @p output, and @p area in its state. A cancel
+    /// of the move brings the view there.
+    void keepGrabLayout(ViewId viewId, const RectI& place, OutputId output, const RectI& area) noexcept;
     /// The press of @p button began a grab that ended early, so no client gets its release. A button that a mouse bind
     /// took is left out, because the bind takes its release.
     void consumeButtonRelease(std::uint32_t button) noexcept;
