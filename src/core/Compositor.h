@@ -1352,6 +1352,10 @@ public:
     /// modeset fails. It goes off until the unlock, because it can still show the desktop, and the lock stops waiting
     /// for it. A lock that is never confirmed cannot be unlocked.
     static constexpr std::uint8_t MaxLockedFrameDiscards = 60;
+    /// The renderer could not make the frame that @p outputId needs. A busy GPU causes this for a short time, so an
+    /// output goes off for the lock only after MaxLockedFrameFailureNs with no other result.
+    void onOutputFrameFailed(OutputId outputId);
+    static constexpr std::uint64_t MaxLockedFrameFailureNs = 5'000'000'000ULL;
     /// Evaluate direct scanout eligibility for @p outputId, updating debounced
     /// dmabuf_feedback scanout tranches and preferred_buffer_transform.
     [[nodiscard]] DirectScanoutPlan evaluateOutputDirectScanout(OutputId outputId);
@@ -3428,6 +3432,13 @@ private:
     std::uint64_t m_lockedFlipMask = 0;
     /// The locked frames that each output dropped, without one that it showed in between.
     std::array<std::uint8_t, 64> m_lockedFrameDiscards{};
+    /// The time of the first and the last frame that failed for each output that the lock waits for.
+    struct LockedFrameFailure
+    {
+        std::uint64_t firstNs = 0;
+        std::uint64_t lastNs = 0;
+    };
+    std::array<LockedFrameFailure, 64> m_lockedFrameFailures{};
     /// The outputs to turn on after the unlock. They could not show a locked frame, or an earlier try failed.
     std::vector<OutputId> m_outputsToTurnOn;
     std::uint64_t m_outputsToTurnOnTriedNs = 0;
