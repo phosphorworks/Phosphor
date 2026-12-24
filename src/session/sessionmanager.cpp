@@ -34,6 +34,7 @@
 #include <limits>
 #include <memory>
 #include <unordered_set>
+#include <utility>
 
 namespace Phosphor {
 
@@ -212,6 +213,9 @@ SessionManager::SessionManager(Compositor* compositor, SessionManagerOptions opt
     m_options.cursorSize = std::clamp(m_options.cursorSize, 16, 96);
     m_sleepLockTimer.setSingleShot(true);
     QObject::connect(&m_sleepLockTimer, &QTimer::timeout, this, &SessionManager::onSleepLockTimeout);
+    m_reloadCommandsTimer.setSingleShot(true);
+    m_reloadCommandsTimer.setInterval(PendingReloadCommandsDelay);
+    QObject::connect(&m_reloadCommandsTimer, &QTimer::timeout, this, &SessionManager::onReloadCommandsDelayElapsed);
 }
 
 SessionManager::~SessionManager()
@@ -273,6 +277,9 @@ void SessionManager::stop()
     if (m_running) {
         m_running = false;
         m_execOnceRan = false;
+        m_reloadCommandsPending = false;
+        m_reloadCommandsDelayBeganLocked = false;
+        m_reloadCommandsTimer.stop();
         teardownLogind();
         teardownScreenSaverBridge();
 
@@ -579,11 +586,37 @@ void SessionManager::runStartupCommands()
     runReloadCommands();
 }
 
-void SessionManager::runReloadCommands()
+void SessionManager::onReloadCommandsDelayElapsed()
 {
-    if (!m_running || !m_options.enableStartupCommands || isSessionLocked()) {
+    if (!m_reloadCommandsPending) {
         return;
     }
+    if (!isSessionLocked() && std::exchange(m_reloadCommandsDelayBeganLocked, false)) {
+        // The lock ended without a call of handleSessionLockedChanged(). Wait the full delay from now.
+        m_reloadCommandsTimer.start();
+        return;
+    }
+    runReloadCommands();
+}
+
+void SessionManager::runReloadCommands()
+{
+    if (!m_running || !m_options.enableStartupCommands) {
+        return;
+    }
+    if (isSessionLocked()) {
+        m_reloadCommandsPending = true;
+        if (m_compositor->sessionLock().hasPendingLockedOutputs()) {
+            // A lock that fails before its confirmation ends without a call of handleSessionLockedChanged(), so look
+            // again.
+            m_reloadCommandsDelayBeganLocked = true;
+            m_reloadCommandsTimer.start();
+        }
+        return;
+    }
+    m_reloadCommandsPending = false;
+    m_reloadCommandsDelayBeganLocked = false;
+    m_reloadCommandsTimer.stop();
     const QProcessEnvironment env = childProcessEnvironment();
     for (const QStringList& cmd : m_execOnReloadCommands) {
         if (!launchDetachedProcess(cmd, env)) {
@@ -774,6 +807,10 @@ void SessionManager::handleSessionLockedChanged(bool locked)
         emitScreenSaverActiveChanged(locked);
     }
     Q_EMIT lockedChanged(locked);
+    if (!locked && m_reloadCommandsPending) {
+        m_reloadCommandsDelayBeganLocked = false;
+        m_reloadCommandsTimer.start();
+    }
 }
 
 void SessionManager::onDbusPrepareForSleep(bool goingToSleep)

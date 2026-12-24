@@ -14,6 +14,7 @@
 #include <QTimer>
 #include <QVariantMap>
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -190,9 +191,15 @@ public:
         return m_xdgAutostartPreference;
     }
 
+    /// The wait after the unlock for the commands of a reload that ran while the session was locked. It is longer than
+    /// ConfigFileWatcher::ReloadDelay. When the unlock also reloads a changed config file, that reload runs the
+    /// commands, and they do not run twice.
+    static constexpr std::chrono::milliseconds PendingReloadCommandsDelay{500};
+
     /// Launch configured execOnce commands (at most once per session) and execOnReload commands.
     void runStartupCommands();
-    /// Launch configured execOnReload commands after a live configuration reload.
+    /// Launch configured execOnReload commands after a live configuration reload. While the session is locked, it
+    /// waits, and the commands run once, PendingReloadCommandsDelay after the unlock.
     void runReloadCommands();
 
     /// Spawn the configured lock client (or report true if already locked).
@@ -279,6 +286,7 @@ Q_SIGNALS:
 private Q_SLOTS:
     void onDbusPrepareForSleep(bool goingToSleep);
     void onSleepLockTimeout();
+    void onReloadCommandsDelayElapsed();
 
 private:
     struct ScreenSaverInhibitEntry
@@ -344,6 +352,8 @@ private:
     bool m_dpmsOffByIdle = false;
     bool m_xdgAutostartPreference = true;
     bool m_execOnceRan = false;
+    bool m_reloadCommandsPending = false;
+    bool m_reloadCommandsDelayBeganLocked = false;
     QMap<QString, QString> m_extraEnvironment;
     QList<QStringList> m_execOnceCommands;
     QList<QStringList> m_execOnReloadCommands;
@@ -351,6 +361,7 @@ private:
     std::unordered_map<quint32, ScreenSaverInhibitEntry> m_screenSaverThrottles;
 
     QTimer m_sleepLockTimer;
+    QTimer m_reloadCommandsTimer;
     std::unique_ptr<ScreenSaverBridgeObject> m_screenSaverBridge;
     std::unique_ptr<ScreenSaverBridgeObject> m_screenSaverAliasBridge;
     std::unique_ptr<QDBusServiceWatcher> m_screenSaverWatcher;
