@@ -15130,6 +15130,34 @@ void Compositor::updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI
     }
 }
 
+RectI Compositor::placeOfState(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return {};
+    }
+    return isViewMaximized(viewId) ? vh->preMaximizedGeometry
+        : isViewFullscreen(viewId) ? vh->preFullscreenGeometry
+                                   : RectI{};
+}
+
+void Compositor::setPlaceOfUnmappedState(ViewId viewId, const RectI& place, bool stateEnds)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    const OutputId output = outputForFrame(place);
+    const OutputHot* const oh = m_outputs.hot(output);
+    if (!vh || vh->mapped || !oh || (!isViewMaximized(viewId) && !isViewFullscreen(viewId))) {
+        return;
+    }
+    (void)moveStateToOutput(viewId, vh->output, output);
+    (void)assignViewOutput(viewId, output);
+    // While the state stays, some clients ask for its area again. That is no place to go back to.
+    const RectI area = oh->workArea();
+    if (stateEnds || place.width < area.width || place.height < area.height) {
+        storePlace(viewId, place);
+    }
+}
+
 void Compositor::setXwaylandViewMapped(ViewId viewId, bool mapped)
 {
     ViewHot* const vh = m_views.hot(viewId);
@@ -15168,6 +15196,13 @@ void Compositor::setXwaylandViewMapped(ViewId viewId, bool mapped)
 
     if (mapped && !wasMapped) {
         prepareViewStableIdForMap(viewId);
+        // An X11 window keeps its state while it is not mapped. Its area can change in that time.
+        if (const RectI area = isViewFullscreen(viewId) ? fullscreenGeometryFor(viewId)
+                : isViewMaximized(viewId)               ? maximizedGeometryFor(viewId)
+                                                        : RectI{};
+            !area.isEmpty() && vh->geometry != area) {
+            (void)setViewGeometry(viewId, area, /*interactive=*/false, /*forceConfigure=*/true, /*skipAnimation=*/true);
+        }
         offerFocusToNewView(viewId);
         m_foreignToplevel.onViewMapped(viewId);
         if (m_placementObserver.onViewMapped) {

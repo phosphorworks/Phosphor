@@ -2655,6 +2655,12 @@ public:
     /// in for an XWayland scale change on a Wayland view.
     [[nodiscard]] bool setXwaylandViewSizeHints(ViewId viewId, const ViewSizeHints& hints);
     void updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI& geometry);
+    /// The place that a maximized or fullscreen view goes back to. Empty for a view without a state.
+    [[nodiscard]] RectI placeOfState(ViewId viewId) const noexcept;
+    /// The client asks for @p place while its maximized or fullscreen view is not mapped. The state fills the output of
+    /// that place at the next map, and the view goes back to the place after the state. With @p stateEnds, the client
+    /// also removed the state.
+    void setPlaceOfUnmappedState(ViewId viewId, const RectI& place, bool stateEnds);
     void setXwaylandViewMapped(ViewId viewId, bool mapped);
     void destroyXwaylandView(ViewId viewId);
     void mapXwaylandOverrideRedirect(SurfaceId surfaceId, const RectI& geometry);

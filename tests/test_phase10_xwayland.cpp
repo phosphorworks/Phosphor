@@ -43,6 +43,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace Phosphor;
@@ -704,6 +705,9 @@ private Q_SLOTS:
     void normalHintsChangeAfterMapNotifiesPlacement();
     void layoutRetargetAndCancelOfSyncWindows();
     void tabGroupOfRealX11Windows();
+    void stateOfRealX11WindowThatMapsAgain_data();
+    void stateOfRealX11WindowThatMapsAgain();
+    void firstMapOfAMaximizedX11WindowKeepsItsMinimum();
     void configureEchoesAndScaleModeAtAnOutputChange();
     void clipboardAndPrimaryBridgeWithIncrBothDirections();
     void xdndV5DragAndDropBridgeBothDirections();
@@ -2051,6 +2055,301 @@ void TestPhase10Xwayland::tabGroupOfRealX11Windows()
     for (const xcb_window_t window : windows) {
         xcb_destroy_window(xconn, window);
     }
+    xcb_flush(xconn);
+}
+
+void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain_data()
+{
+    // What the client does while its window is not mapped.
+    QTest::addColumn<QString>("before");
+    QTest::addColumn<QString>("after");
+    QTest::addColumn<int>("asked");
+    QTest::addColumn<bool>("late");
+    QTest::addColumn<RectI>("place");
+    const QString maximized = QStringLiteral("maximized");
+    const QString fullscreen = QStringLiteral("fullscreen");
+    const QString half = QStringLiteral("half");
+    const QString none;
+    constexpr int position = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y;
+    constexpr int size = XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
+    const RectI old{200, 100, 400, 300};
+    const RectI chosen{1400, 200, 420, 320};
+    // The place is that of the window without a state. A state fills the output of the place.
+    QTest::newRow("maximized stays") << maximized << maximized << 0 << false << old;
+    QTest::newRow("maximized stays, moves") << maximized << maximized << (position | size) << false << chosen;
+    QTest::newRow("maximized goes") << maximized << none << 0 << false << old;
+    QTest::newRow("maximized goes, moves") << maximized << none << (position | size) << false << chosen;
+    QTest::newRow("maximized goes, only a position")
+        << maximized << none << position << false << RectI{1400, 200, 400, 300};
+    QTest::newRow("maximized goes, only a size") << maximized << none << size << false << RectI{200, 100, 420, 320};
+    QTest::newRow("maximized goes, only a raise")
+        << maximized << none << int(XCB_CONFIG_WINDOW_STACK_MODE) << false << old;
+    QTest::newRow("maximized goes, moves after the map") << maximized << none << (position | size) << true << chosen;
+    QTest::newRow("one half of maximized stays") << maximized << half << 0 << false << old;
+    QTest::newRow("fullscreen stays, moves") << fullscreen << fullscreen << (position | size) << false << chosen;
+    QTest::newRow("fullscreen goes") << fullscreen << none << 0 << false << old;
+    QTest::newRow("fullscreen goes, moves") << fullscreen << none << (position | size) << false << chosen;
+    QTest::newRow("fullscreen becomes maximized") << fullscreen << maximized << 0 << false << old;
+    QTest::newRow("fullscreen becomes maximized, moves")
+        << fullscreen << maximized << (position | size) << false << chosen;
+    QTest::newRow("maximized becomes fullscreen, moves")
+        << maximized << fullscreen << (position | size) << false << chosen;
+}
+
+/// A window with a maximum size gets a state and unmaps. It maps again with the state and the place that its client
+/// wants then.
+void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+    QFETCH(QString, before);
+    QFETCH(QString, after);
+    QFETCH(int, asked);
+    QFETCH(bool, late);
+    QFETCH(RectI, place);
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    Compositor comp;
+    OutputSpec spec;
+    spec.name = "HEADLESS-1";
+    spec.width = 1280;
+    spec.height = 720;
+    spec.scale = 1.0;
+    OutputSpec second = spec;
+    second.name = "HEADLESS-2";
+    second.width = 1000;
+    second.x = 1280;
+    second.hasExplicitPosition = true;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec, second}), "phosphor-p10-remap"));
+
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.scaleMode = XwaylandScaleMode::AppScale;
+    opts.displayNumberStart = 120;
+    QVERIFY(xwMgr.start(comp, opts));
+    auto cleanup = qScopeGuard([&]() {
+        xwMgr.stop();
+        comp.shutdown();
+    });
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xwMgr.isReady();
+        },
+        5000));
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+    xcb_connection_t* xconn = connectXcbWhilePumping(comp, nullptr, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    const xcb_atom_t netWmState = internXAtom(comp, nullptr, xconn, "_NET_WM_STATE");
+    QVERIFY(netWmState != XCB_ATOM_NONE);
+    const xcb_atom_t horz = internXAtom(comp, nullptr, xconn, "_NET_WM_STATE_MAXIMIZED_HORZ");
+    const xcb_atom_t vert = internXAtom(comp, nullptr, xconn, "_NET_WM_STATE_MAXIMIZED_VERT");
+    const xcb_atom_t fullscreenAtom = internXAtom(comp, nullptr, xconn, "_NET_WM_STATE_FULLSCREEN");
+
+    const xcb_window_t window = xcb_generate_id(xconn);
+    const std::uint32_t vals[2] = {screen->white_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+    xcb_create_window(xconn, XCB_COPY_FROM_PARENT, window, screen->root, 0, 0, 400, 300, 0,
+                      XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, vals);
+    xcb_size_hints_t hints{};
+    xcb_icccm_size_hints_set_max_size(&hints, 500, 400);
+    xcb_icccm_set_wm_normal_hints(xconn, window, &hints);
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, window, 400, 300, 0xFF228844u));
+    ViewId view;
+    const auto isMapped = [&](bool mapped) {
+        return pumpUntil(
+            comp, nullptr,
+            [&]() {
+                for (const ViewId id : comp.views().ids()) {
+                    if (comp.views().hot(id)->mapped == mapped) {
+                        view = id;
+                        return true;
+                    }
+                }
+                return false;
+            },
+            4000);
+    };
+    QVERIFY(isMapped(true));
+    comp.setViewServerDecorations(view, false);
+    QVERIFY(comp.setViewGeometry(view, RectI{200, 100, 400, 300}));
+    const auto hasState = [&](const QString& state) {
+        return comp.isViewMaximized(view) == (state == QStringLiteral("maximized"))
+            && comp.isViewFullscreen(view) == (state == QStringLiteral("fullscreen"));
+    };
+    const auto hasGeometry = [&](const RectI& geometry) {
+        return pumpUntil(
+            comp, nullptr,
+            [&]() {
+                auto* const reply = pollXcbReply<xcb_get_geometry_reply_t>(comp, nullptr, xconn,
+                                                                           xcb_get_geometry(xconn, window).sequence);
+                const RectI drawn = reply ? RectI{reply->x, reply->y, reply->width, reply->height} : RectI{};
+                std::free(reply);
+                return drawn == geometry && comp.views().hot(view)->geometry == geometry;
+            },
+            3000);
+    };
+    QVERIFY(before == QStringLiteral("fullscreen") ? comp.setViewFullscreen(view, true)
+                                                   : comp.setViewMaximized(view, true));
+    QVERIFY(hasGeometry(RectI{0, 0, 1280, 720}));
+
+    xcb_unmap_window(xconn, window);
+    xcb_flush(xconn);
+    QVERIFY(isMapped(false));
+    if (after != before) {
+        std::vector<xcb_atom_t> atoms;
+        if (after == QStringLiteral("maximized")) {
+            atoms = {horz, vert};
+        } else if (after == QStringLiteral("half")) {
+            atoms = {horz};
+        } else if (after == QStringLiteral("fullscreen")) {
+            atoms = {fullscreenAtom};
+        }
+        xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmState, XCB_ATOM_ATOM, 32,
+                            static_cast<std::uint32_t>(atoms.size()), atoms.data());
+    }
+    const auto ask = [&] {
+        const std::array<std::pair<int, std::uint32_t>, 5> values{
+            {{XCB_CONFIG_WINDOW_X, 1400},
+             {XCB_CONFIG_WINDOW_Y, 200},
+             {XCB_CONFIG_WINDOW_WIDTH, 420},
+             {XCB_CONFIG_WINDOW_HEIGHT, 320},
+             {XCB_CONFIG_WINDOW_STACK_MODE, XCB_STACK_MODE_ABOVE}}};
+        std::vector<std::uint32_t> sent;
+        for (const auto& [bit, value] : values) {
+            if (asked & bit) {
+                sent.push_back(value);
+            }
+        }
+        xcb_configure_window(xconn, window, static_cast<std::uint16_t>(asked), sent.data());
+        xcb_flush(xconn);
+        // The reply comes after the window manager had the request.
+        std::free(
+            pollXcbReply<xcb_get_geometry_reply_t>(comp, nullptr, xconn, xcb_get_geometry(xconn, window).sequence));
+    };
+    if (late) {
+        xcb_map_window(xconn, window);
+        xcb_flush(xconn);
+        QVERIFY(pumpUntil(
+            comp, nullptr,
+            [&]() {
+                auto* const reply = pollXcbReply<xcb_get_window_attributes_reply_t>(
+                    comp, nullptr, xconn, xcb_get_window_attributes(xconn, window).sequence);
+                const bool viewable = reply && reply->map_state == XCB_MAP_STATE_VIEWABLE;
+                std::free(reply);
+                return viewable;
+            },
+            3000));
+    }
+    if (asked != 0) {
+        ask();
+    }
+    const OutputId output = comp.outputForFrame(place);
+    const RectI full = comp.outputs().hot(output)->logicalGeometry;
+    // A panel is new on the output.
+    const RectI area{full.x, full.y + 40, full.width, full.height - 40};
+    comp.outputs().hot(output)->usableArea = area;
+    const RectI expected = after == QStringLiteral("maximized") ? area
+        : after == QStringLiteral("fullscreen")                 ? full
+                                                                : place;
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, window, 400, 300, 0xFF884422u));
+    QVERIFY(isMapped(true));
+    QVERIFY2(hasGeometry(expected),
+             qPrintable(QStringLiteral("%1,%2 %3x%4")
+                            .arg(comp.views().hot(view)->geometry.x)
+                            .arg(comp.views().hot(view)->geometry.y)
+                            .arg(comp.views().hot(view)->geometry.width)
+                            .arg(comp.views().hot(view)->geometry.height)));
+    QVERIFY(hasState(after));
+    QCOMPARE(comp.views().hot(view)->output, output);
+    if (after == QStringLiteral("half")) {
+        auto* const reply = pollXcbReply<xcb_get_property_reply_t>(
+            comp, nullptr, xconn, xcb_get_property(xconn, 0, window, netWmState, XCB_ATOM_ATOM, 0, 16).sequence);
+        QVERIFY(reply);
+        const auto freeReply = qScopeGuard([reply] {
+            std::free(reply);
+        });
+        const auto* const atoms = static_cast<const xcb_atom_t*>(xcb_get_property_value(reply));
+        const auto count = static_cast<std::ptrdiff_t>(reply->value_len);
+        QVERIFY(std::find(atoms, atoms + count, horz) != atoms + count);
+        QVERIFY(std::find(atoms, atoms + count, vert) == atoms + count);
+    }
+    // The state ends, and the window goes back to its place on that output.
+    QVERIFY(comp.setViewFullscreen(view, false));
+    QVERIFY(comp.setViewMaximized(view, false));
+    QVERIFY(hasGeometry(place));
+    QCOMPARE(comp.views().hot(view)->output, output);
+    xcb_destroy_window(xconn, window);
+    xcb_flush(xconn);
+}
+
+/// A window of 1 x 1 opens maximized. After the state it has the minimum size of its client.
+void TestPhase10Xwayland::firstMapOfAMaximizedX11WindowKeepsItsMinimum()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    Compositor comp;
+    OutputSpec spec;
+    spec.name = "HEADLESS-1";
+    spec.width = 1280;
+    spec.height = 720;
+    spec.scale = 1.0;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p10-firstmax"));
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.scaleMode = XwaylandScaleMode::AppScale;
+    opts.displayNumberStart = 120;
+    QVERIFY(xwMgr.start(comp, opts));
+    auto cleanup = qScopeGuard([&]() {
+        xwMgr.stop();
+        comp.shutdown();
+    });
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xwMgr.isReady();
+        },
+        5000));
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+    xcb_connection_t* xconn = connectXcbWhilePumping(comp, nullptr, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    const xcb_atom_t netWmState = internXAtom(comp, nullptr, xconn, "_NET_WM_STATE");
+    const std::array<xcb_atom_t, 2> atoms{internXAtom(comp, nullptr, xconn, "_NET_WM_STATE_MAXIMIZED_HORZ"),
+                                          internXAtom(comp, nullptr, xconn, "_NET_WM_STATE_MAXIMIZED_VERT")};
+    const xcb_window_t window = xcb_generate_id(xconn);
+    const std::uint32_t vals[2] = {screen->white_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+    xcb_create_window(xconn, XCB_COPY_FROM_PARENT, window, screen->root, 0, 0, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
+                      screen->root_visual, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, vals);
+    xcb_size_hints_t hints{};
+    xcb_icccm_size_hints_set_min_size(&hints, 400, 300);
+    xcb_icccm_set_wm_normal_hints(xconn, window, &hints);
+    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmState, XCB_ATOM_ATOM, 32, 2, atoms.data());
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, window, 400, 300, 0xFF228844u));
+    ViewId view;
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            for (const ViewId id : comp.views().ids()) {
+                view = comp.views().hot(id)->mapped && comp.isViewMaximized(id) ? id : view;
+            }
+            return view.isValid();
+        },
+        4000));
+    QVERIFY(comp.setViewMaximized(view, false));
+    QCOMPARE(comp.views().hot(view)->geometry.width, 400);
+    QCOMPARE(comp.views().hot(view)->geometry.height, 300);
+    xcb_destroy_window(xconn, window);
     xcb_flush(xconn);
 }
 

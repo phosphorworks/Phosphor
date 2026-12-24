@@ -16,6 +16,7 @@
 #include <cstring>
 #include <sys/eventfd.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace Phosphor {
@@ -928,7 +929,11 @@ void XwaylandWm::onMapRequest(const xcb_map_request_event_t& ev)
     readAllWindowProperties(*rec);
 
     // Clamp initial geometry to size hints and configure cleanly before mapping.
-    const RectI logicalGeom = clampRectToSizeHints(x11ToLogical(rec->x11Geometry), rec->logicalSizeHints);
+    // A window that is maximized or fullscreen since its last map has the size of its area.
+    const bool inState = m_compositor && rec->view.isValid()
+        && (m_compositor->isViewMaximized(rec->view) || m_compositor->isViewFullscreen(rec->view));
+    const RectI asked = x11ToLogical(rec->x11Geometry);
+    const RectI logicalGeom = inState ? asked : clampRectToSizeHints(asked, rec->logicalSizeHints);
     sendConfigureWindow(*rec, logicalToX11(logicalGeom), /*sendSyntheticNotify=*/false);
     writeWmState(rec->window, kWmStateNormal);
     writeNetWmState(*rec);
@@ -960,6 +965,7 @@ void XwaylandWm::onUnmapNotify(const xcb_unmap_notify_event_t& ev)
         return;
     }
     rec->mapped = false;
+    rec->askedMask = 0;
     writeWmState(rec->window, kWmStateWithdrawn);
     if (m_compositor) {
         if (rec->overrideRedirect) {
@@ -1020,6 +1026,18 @@ void XwaylandWm::onConfigureRequest(const xcb_configure_request_event_t& ev)
     const RectI clampedLogical = clampRectToSizeHints(x11ToLogical(target), rec->logicalSizeHints);
     const RectI clampedX11 = logicalToX11(clampedLogical);
     sendConfigureWindow(*rec, clampedX11, /*sendSyntheticNotify=*/true);
+    if (!isViewMapped(*rec)) {
+        const auto take = [&](std::uint16_t bit, std::int32_t& value, std::int32_t next) {
+            if (ev.value_mask & bit) {
+                rec->askedMask |= bit;
+                value = next;
+            }
+        };
+        take(XCB_CONFIG_WINDOW_X, rec->askedGeometry.x, clampedLogical.x);
+        take(XCB_CONFIG_WINDOW_Y, rec->askedGeometry.y, clampedLogical.y);
+        take(XCB_CONFIG_WINDOW_WIDTH, rec->askedGeometry.width, clampedLogical.width);
+        take(XCB_CONFIG_WINDOW_HEIGHT, rec->askedGeometry.height, clampedLogical.height);
+    }
     if (m_compositor && rec->view.isValid()) {
         m_compositor->updateXwaylandViewGeometryFromClient(rec->view, clampedLogical);
     }
@@ -1741,6 +1759,46 @@ void XwaylandWm::associateSurfaceWithWindow(X11WindowRecord& rec, SurfaceId surf
     }
 }
 
+bool XwaylandWm::isViewMapped(const X11WindowRecord& rec) const
+{
+    const ViewHot* const vh = m_compositor && rec.view.isValid() ? m_compositor->views().hot(rec.view) : nullptr;
+    return vh && vh->mapped;
+}
+
+void XwaylandWm::applyRequestsWhileUnmapped(X11WindowRecord& rec)
+{
+    const std::uint16_t asked = std::exchange(rec.askedMask, std::uint16_t{0});
+    if (!m_compositor->isViewMaximized(rec.view) && !m_compositor->isViewFullscreen(rec.view)) {
+        return;
+    }
+    // The end of a state writes the states of the view to the record, but the record has what the client asks for now.
+    const bool maximizedHorz = rec.maximizedHorz;
+    const bool maximizedVert = rec.maximizedVert;
+    const bool fullscreen = rec.fullscreen;
+    if (RectI place = m_compositor->placeOfState(rec.view); asked != 0) {
+        const auto take = [asked](std::uint16_t bit, std::int32_t& value, std::int32_t next) {
+            value = (asked & bit) ? next : value;
+        };
+        take(XCB_CONFIG_WINDOW_X, place.x, rec.askedGeometry.x);
+        take(XCB_CONFIG_WINDOW_Y, place.y, rec.askedGeometry.y);
+        take(XCB_CONFIG_WINDOW_WIDTH, place.width, rec.askedGeometry.width);
+        take(XCB_CONFIG_WINDOW_HEIGHT, place.height, rec.askedGeometry.height);
+        const bool stateEnds = !fullscreen && (!maximizedHorz || !maximizedVert);
+        m_compositor->setPlaceOfUnmappedState(rec.view, place, stateEnds);
+    }
+
+    if (!fullscreen) {
+        (void)m_compositor->setViewFullscreen(rec.view, false);
+    }
+    if (!maximizedHorz || !maximizedVert) {
+        (void)m_compositor->setViewMaximized(rec.view, false);
+    }
+    rec.maximizedHorz = maximizedHorz;
+    rec.maximizedVert = maximizedVert;
+    rec.fullscreen = fullscreen;
+    writeNetWmState(rec);
+}
+
 void XwaylandWm::syncMappedState(X11WindowRecord& rec)
 {
     if (!m_compositor) {
@@ -1768,6 +1826,9 @@ void XwaylandWm::syncMappedState(X11WindowRecord& rec)
     if (rec.view.isValid()) {
         const SurfaceHot* const sh = rec.surface.isValid() ? m_compositor->surfaces().hot(rec.surface) : nullptr;
         const bool surfaceReady = (sh && sh->committed.mapped);
+        if (rec.mapped && surfaceReady && !isViewMapped(rec)) {
+            applyRequestsWhileUnmapped(rec);
+        }
         m_compositor->setXwaylandViewMapped(rec.view, rec.mapped && surfaceReady);
         if (rec.mapped && surfaceReady) {
             if (rec.maximizedHorz && rec.maximizedVert) {
