@@ -569,6 +569,19 @@ struct DecorationPalette
     bool operator==(const DecorationPalette&) const = default;
 };
 
+/// @p top over @p bottom, as straight RGBA.
+[[nodiscard]] constexpr std::array<float, 4> colorOver(const std::array<float, 4>& top,
+                                                       const std::array<float, 4>& bottom) noexcept
+{
+    const float below = bottom[3] * (1.0f - top[3]);
+    const float alpha = top[3] + below;
+    if (alpha <= 0.0f) {
+        return {0.0f, 0.0f, 0.0f, 0.0f};
+    }
+    return {(top[0] * top[3] + bottom[0] * below) / alpha, (top[1] * top[3] + bottom[1] * below) / alpha,
+            (top[2] * top[3] + bottom[2] * below) / alpha, alpha};
+}
+
 /// Visual geometry and palette for server-side decorations matching the formal Phosphor Window Chrome spec
 /// (ChromeSpec.qml / WindowFrame.qml / TitleBar.qml / TabStrip.qml in design-language#22).
 /// Qt-free POD for Phosphor's DOD core.
@@ -604,6 +617,10 @@ struct DecorationStyle
                                            1.0f}; // #3B82F6 (Theme.accent)
     std::array<float, 4> inactiveBorderColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f,
                                              36.0f / 255.0f}; // #2494A3B8 (Theme.line)
+    /// The border of a window without the focus. The line of the theme lies on the surface of the window, so the border
+    /// does not take a color from what is behind the window. A color that the user set keeps its own alpha.
+    /// withPalette() sets it.
+    std::array<float, 4> inactiveFrameColor = colorOver(DecorationPalette{}.line, DecorationPalette{}.surface);
     std::array<float, 4> textColor{230.0f / 255.0f, 237.0f / 255.0f, 1.0f, 1.0f}; // #E6EDFF (Theme.text)
     std::array<float, 4> mutedTextColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f,
                                         1.0f}; // #94A3B8 (Theme.muted)
@@ -649,20 +666,24 @@ struct DecorationStyle
     {
         const DecorationStyle defaults{};
         DecorationStyle out = *this;
+        // Returns false for a color that the user set.
         const auto take = [&defaults](std::array<float, 4>& color, std::array<float, 4> DecorationStyle::* member,
                                       const std::array<float, 4>& next) {
             // The settings store a color as eight bits for each channel.
             const std::array<float, 4>& preset = defaults.*member;
-            if (std::equal(color.begin(), color.end(), preset.begin(), [](float a, float b) {
-                    return std::abs(a - b) < 1.0f / 512.0f;
-                })) {
+            const bool isPreset = std::equal(color.begin(), color.end(), preset.begin(), [](float a, float b) {
+                return std::abs(a - b) < 1.0f / 512.0f;
+            });
+            if (isPreset) {
                 color = next;
             }
+            return isPreset;
         };
         take(out.activeTitleColor, &DecorationStyle::activeTitleColor, palette.card);
         take(out.inactiveTitleColor, &DecorationStyle::inactiveTitleColor, palette.surface);
         take(out.activeBorderColor, &DecorationStyle::activeBorderColor, palette.accent);
-        take(out.inactiveBorderColor, &DecorationStyle::inactiveBorderColor, palette.line);
+        const bool isThemeLine = take(out.inactiveBorderColor, &DecorationStyle::inactiveBorderColor, palette.line);
+        out.inactiveFrameColor = isThemeLine ? colorOver(palette.line, palette.surface) : out.inactiveBorderColor;
         take(out.textColor, &DecorationStyle::textColor, palette.text);
         take(out.mutedTextColor, &DecorationStyle::mutedTextColor, palette.muted);
         take(out.hoverFillColor, &DecorationStyle::hoverFillColor, palette.hover);

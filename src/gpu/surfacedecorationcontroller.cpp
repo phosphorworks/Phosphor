@@ -1192,7 +1192,7 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
                 const QString activeHex = isUrgent ? rgbaToHexArgb(style.dangerColor)
                                                    : rgbaToHexArgb(style.activeBorderColor, floatingAccentAlpha);
                 const QString inactiveHex =
-                    isUrgent ? rgbaToHexArgb(style.dangerColor) : rgbaToHexArgb(style.inactiveBorderColor);
+                    isUrgent ? rgbaToHexArgb(style.dangerColor) : rgbaToHexArgb(style.inactiveFrameColor);
                 QVariantMap bp;
                 bp.insert(QStringLiteral("borderWidth"), effBw);
                 bp.insert(QStringLiteral("cornerRadius"), cornerRad);

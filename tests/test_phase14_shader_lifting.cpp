@@ -428,6 +428,8 @@ private Q_SLOTS:
     void tier1SharedDualKawaseBackdropGlassAndFloatingTier2();
     void tier2OffscreenChainAndAnimationClassification();
     void builtInSsdBorderAndShadowUnificationThroughTier1();
+    void borderOfAnUnfocusedWindowLiesOnItsSurface_data();
+    void borderOfAnUnfocusedWindowLiesOnItsSurface();
     void builtInSsdBorderSurvivesFullDamageInPieces();
     void defaultOpenCloseAnimationPackAndReducedMotionPlainFade();
 };
@@ -959,6 +961,109 @@ void TestPhase14ShaderLifting::builtInSsdBorderAndShadowUnificationThroughTier1(
         QVERIFY(outPass.customShaderDraws.empty());
     }
 
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void TestPhase14ShaderLifting::borderOfAnUnfocusedWindowLiesOnItsSurface_data()
+{
+    QTest::addColumn<bool>("dark");
+    QTest::addColumn<QColor>("userColor");
+    QTest::addColumn<QColor>("ruleColor");
+    QTest::addColumn<bool>("ruleShowsBorder");
+    QTest::addColumn<QColor>("onBlack");
+    QTest::addColumn<QColor>("onWhite");
+    // The line of the theme over the surface of the theme, and the same color on each wallpaper.
+    QTest::newRow("dark theme") << true << QColor() << QColor() << false << QColor(27, 36, 55) << QColor(27, 36, 55);
+    QTest::newRow("light theme") << false << QColor() << QColor() << false << QColor(217, 221, 226)
+                                 << QColor(217, 221, 226);
+    // A color that the user or a rule chose keeps its own alpha.
+    const QColor half(255, 0, 0, 128);
+    QTest::newRow("color of the user") << false << half << QColor() << false << QColor(128, 0, 0)
+                                       << QColor(255, 127, 127);
+    QTest::newRow("color of a rule that shows the border")
+        << false << QColor() << half << true << QColor(128, 0, 0) << QColor(255, 127, 127);
+}
+
+void TestPhase14ShaderLifting::borderOfAnUnfocusedWindowLiesOnItsSurface()
+{
+    QFETCH(const bool, dark);
+    QFETCH(const QColor, userColor);
+    QFETCH(const QColor, ruleColor);
+    QFETCH(const bool, ruleShowsBorder);
+    QFETCH(const QColor, onBlack);
+    QFETCH(const QColor, onWhite);
+
+    LiftRig rig;
+    if (!rig.initGpu()) {
+        QSKIP("Vulkan unavailable");
+    }
+    QVERIFY(rig.initCompositorAndRenderer(640, 480));
+    QVERIFY(rig.waitForSurfacePack(QStringLiteral("border")));
+    EffectsConfig fx = rig.comp.effectsConfig();
+    fx.animationsEnabled = false;
+    rig.comp.setEffectsConfig(fx);
+
+    const auto rgba = [](const QColor& color) {
+        return std::array<float, 4>{color.redF(), color.greenF(), color.blueF(), color.alphaF()};
+    };
+    DecorationStyle style = rig.comp.decorationStyle();
+    style.enabled = true;
+    // Wide enough for a pixel that the soft edges of the border do not reach.
+    style.inactiveBorderWidth = 8;
+    style.shadowEnabled = false;
+    if (userColor.isValid()) {
+        style.inactiveBorderColor = rgba(userColor);
+    }
+    rig.comp.setDecorationStyle(style);
+    if (!dark) {
+        DecorationPalette light;
+        light.surface = rgba(QColor(QStringLiteral("#F8FAFC")));
+        light.line = rgba(QColor(QStringLiteral("#210B1730")));
+        rig.comp.setDecorationPalette(light);
+    }
+
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 140, 0xFF182430u, "Unfocused"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+    QCOMPARE(rig.comp.views().size(), std::size_t{1});
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 140});
+    rig.comp.setViewServerDecorations(vid, true);
+    if (ruleColor.isValid()) {
+        SurfaceDecorationController::ViewRuleOverrides rule;
+        if (ruleShowsBorder) {
+            rule.borderVisible = true;
+            rule.borderWidth = 8;
+        }
+        rule.borderColorInactive = ruleColor.name(QColor::HexArgb);
+        rig.surfaceCtrl.setViewRuleOverrides(vid, rule);
+    }
+    rig.comp.focusView(ViewId{});
+    QVERIFY(!rig.comp.activeView().isValid());
+
+    for (const bool white : {false, true}) {
+        const float ground = white ? 1.0f : 0.0f;
+        rig.comp.setBackgroundColor({ground, ground, ground, 1.0f});
+        // A capture reads the last frame, and that frame has the old background.
+        QCOMPARE(rig.renderer.renderFrame(rig.comp, white ? 32 : 16, /*forceRenderAll=*/true), std::uint32_t{1});
+        QImage img;
+        QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, img));
+        // The border of a rule that shows it lies inside the frame, and the border of the style lies outside.
+        const QColor seen = img.pixelColor(ruleShowsBorder ? 204 : 196, 230);
+        const QColor expected = white ? onWhite : onBlack;
+        QVERIFY2(std::abs(seen.red() - expected.red()) <= 2 && std::abs(seen.green() - expected.green()) <= 2
+                     && std::abs(seen.blue() - expected.blue()) <= 2,
+                 qPrintable(QStringLiteral("%1 on %2, expected %3")
+                                .arg(seen.name(), white ? QStringLiteral("white") : QStringLiteral("black"),
+                                     expected.name())));
+    }
     QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
 }
 
