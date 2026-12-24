@@ -10,7 +10,7 @@ int main(int argc, char** argv)
 {
     PhosphorIpcCli::Program program;
     program.name = QStringLiteral("phosphorctl");
-    program.version = QStringLiteral("0.1.0");
+    program.version = QStringLiteral(PHOSPHOR_VERSION_STRING);
     program.description = QStringLiteral("Control a running Phosphor Wayland compositor over its IPC socket.");
     program.defaultSocket = []() -> QString {
         const QString envSocket = qEnvironmentVariable("PHOSPHOR_SOCKET");

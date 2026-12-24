@@ -190,6 +190,9 @@ Phosphor watches the JSON file and reloads it after a change, unless `configWatc
 while the session is locked. After the unlock, it compares the file with the loaded version and reloads it when the two
 differ. When `config.reload` runs in a locked session, the `startup.execOnReload` commands run once after the unlock.
 
+The `version` field of `session.status` is the version of the running compositor. After an update, it can differ from
+`phosphorctl --version` until the next login.
+
 ## Test mode
 
 `--test-mode` registers the `test` IPC target for test harnesses: `test.capture`, `test.dump`, `test.setDebugMode`,

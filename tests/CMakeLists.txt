@@ -1697,7 +1697,7 @@ set_property(TEST test_placement_drop_proxy APPEND PROPERTY ENVIRONMENT_MODIFICA
 )
 
 # The switches of a --test-mode Phosphor (--session-bus, --animations, config.reload of the engine settings), the config
-# file that changes while the session is locked, and the test recording.
+# file that changes while the session is locked, the version of the programs, and the test recording.
 # The test starts the phosphor binary on a private session bus of its own.
 add_executable(test_test_mode
     test_test_mode.cpp
@@ -1720,6 +1720,7 @@ target_link_libraries(test_test_mode
 )
 target_compile_definitions(test_test_mode
     PRIVATE
+        PHOSPHOR_PROJECT_VERSION="${PROJECT_VERSION}"
         PHOSPHOR_BINARY_PATH="$<TARGET_FILE:phosphor>"
         PHOSPHORCTL_BINARY_PATH="$<TARGET_FILE:phosphorctl>"
 )

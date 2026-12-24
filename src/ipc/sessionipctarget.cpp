@@ -108,13 +108,16 @@ bool SessionIpcTarget::lock()
 
 QVariantMap SessionIpcTarget::status()
 {
+    QVariantMap status;
     if (m_session) {
-        return m_session->statusMap();
+        status = m_session->statusMap();
+    } else {
+        status.insert(QStringLiteral("running"), m_compositor != nullptr);
+        status.insert(QStringLiteral("locked"), m_compositor ? m_compositor->isSessionLocked() : false);
     }
-    QVariantMap fallback;
-    fallback.insert(QStringLiteral("running"), m_compositor != nullptr);
-    fallback.insert(QStringLiteral("locked"), m_compositor ? m_compositor->isSessionLocked() : false);
-    return fallback;
+    // The version of the running compositor. After an update, phosphorctl can have a newer one.
+    status.insert(QStringLiteral("version"), QStringLiteral(PHOSPHOR_VERSION_STRING));
+    return status;
 }
 
 QVariantMap SessionIpcTarget::saveProjectSession(const QString& name)
