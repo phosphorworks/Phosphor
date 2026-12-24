@@ -1171,6 +1171,65 @@ private Q_SLOTS:
         QCOMPARE(f.comp.views().hot(views[0])->tabGroup.isValid(), tabs == 3);
     }
 
+    /// The tab that shows opened maximized and has no place. A hidden tab that leaves still goes to the output of its
+    /// group.
+    void testHiddenTabLeavesAMaximizedGroupOnItsOutput()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel shownWindow;
+        QVERIFY(shownWindow.create(f.client, f.comp, "app.tabmax", "Shown", 400, 300, [](xdg_toplevel* toplevel) {
+            xdg_toplevel_set_maximized(toplevel);
+        }));
+        const ViewId shown = f.onlyViewId();
+        QVERIFY(f.comp.isViewMaximized(shown));
+        QVERIFY(f.comp.ownGeometry(shown).isEmpty());
+        TestToplevel hiddenWindow;
+        QVERIFY(hiddenWindow.create(f.client, f.comp, "app.tabmax", "Hidden", 400, 300));
+        const ViewId hidden = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.setViewGeometry(hidden, RectI{200, 100, 400, 300}));
+        const TabGroupId group = f.comp.createTabGroup(shown);
+        QVERIFY(f.comp.addViewToTabGroup(group, hidden));
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.moveViewToOutput(shown, f.secondOutputId));
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.removeViewFromTabGroup(hidden));
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.views().hot(shown)->output, f.secondOutputId);
+        QCOMPARE(f.comp.views().hot(hidden)->output, f.secondOutputId);
+    }
+
+    /// Each output has its own workspaces, and the group is on one that does not show. A hidden tab that leaves stays
+    /// on the workspace of its group.
+    void testHiddenTabLeavesOnTheWorkspaceOfItsGroup()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        std::array<TestToplevel, 2> windows;
+        std::vector<ViewId> views;
+        for (TestToplevel& window : windows) {
+            QVERIFY(window.create(f.client, f.comp, "app.tabws", "Tab", 400, 300));
+            views.push_back(f.comp.stackingOrder().back());
+            QVERIFY(f.comp.setViewGeometry(views.back(), RectI{200, 100, 400, 300}));
+        }
+        const TabGroupId group = f.comp.createTabGroup(views[0]);
+        QVERIFY(f.comp.addViewToTabGroup(group, views[1]));
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.setViewGeometry(views[0], RectI{1500, 200, 400, 300}));
+        f.client.pump(f.comp);
+        const WorkspaceId groupWorkspace = f.comp.views().hot(views[0])->workspace;
+        QCOMPARE(groupWorkspace, f.comp.activeWorkspaceForOutput(f.secondOutputId));
+        const WorkspaceId other = f.comp.createWorkspace("other", f.secondOutputId);
+        QVERIFY(f.comp.activateWorkspace(other, f.secondOutputId));
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.removeViewFromTabGroup(views[1]));
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.views().hot(views[1])->output, f.secondOutputId);
+        QCOMPARE(f.comp.views().hot(views[1])->workspace, groupWorkspace);
+        QVERIFY(!f.comp.isViewVisibleOnActiveWorkspace(views[1]));
+    }
+
     /// A layout waits for the client, and the user presses the border or the title bar and moves nothing. The size of
     /// the layout stays.
     void testPressInAnOpenLayoutKeepsItsSize_data()
@@ -1208,8 +1267,15 @@ private Q_SLOTS:
     }
 
     /// A layout waits for the client, and the user drags the title bar. The window stays under the pointer.
+    void testMoveInAnOpenLayoutStaysUnderThePointer_data()
+    {
+        QTest::addColumn<bool>("waiting");
+        QTest::newRow("the client is ready") << false;
+        QTest::newRow("a request waits") << true;
+    }
     void testMoveInAnOpenLayoutStaysUnderThePointer()
     {
+        QFETCH(bool, waiting);
         StateFixture f;
         QVERIFY(f.init());
         TestToplevel window;
@@ -1217,6 +1283,10 @@ private Q_SLOTS:
         const ViewId view = f.onlyViewId();
         QVERIFY(f.comp.setViewGeometry(view, RectI{100, 100, 400, 300}));
         f.client.pump(f.comp);
+        if (waiting) {
+            // The client did not answer this request before the layout began.
+            QVERIFY(f.comp.setViewGeometry(view, RectI{100, 100, 500, 300}));
+        }
         const LayoutTransactionTarget target{.view = view, .targetGeometry = {600, 100, 600, 400}};
         QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
         f.comp.injectPointerMotionAbsolute(1, 150, 110);
@@ -9840,6 +9910,49 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QCOMPARE(tiles(), 2);
         QVERIFY(f.comp.views().hot(b)->geometry.width < 700);
+    }
+
+    /// The group moved to another output while its first tab was hidden. The first tab leaves the group and keeps the
+    /// tile, and the other tiles keep their order.
+    void testHiddenFirstTabKeepsTheTileOnAnotherOutput()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tabfirst")));
+        const OutputId out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1200, 800, 60000, 1200, 0, 1.0});
+        QVERIFY(
+            f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        QVERIFY(f.settle());
+        QVERIFY(f.placement->tilingHandler()->isManagedScreen(QStringLiteral("OUT-2")));
+        // The controller holds back a change of the output until the new output settles.
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        std::array<ViewId, 3> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.tabfirst", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        const auto [first, shown, other] = views;
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(f.comp.addViewToTabGroup(group, shown));
+        QVERIFY(f.comp.activateTabInGroup(group, shown));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.moveViewToOutput(shown, out2));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.moveViewToOutput(other, out2));
+        QVERIFY(f.settle());
+        const auto tileOf = [&](ViewId view) {
+            const QString json = f.placement->runtime()->tilingService()->currentTilesJson(QStringLiteral("OUT-2"));
+            return json.indexOf(f.placement->canonicalIdForView(view));
+        };
+        QVERIFY(tileOf(first) >= 0);
+        QVERIFY(tileOf(other) > tileOf(first));
+        QVERIFY(f.comp.removeViewFromTabGroup(first));
+        QVERIFY(f.settle());
+        QVERIFY(tileOf(first) >= 0);
+        QVERIFY(tileOf(shown) >= 0);
+        QVERIFY(tileOf(other) > tileOf(first));
+        for (const ViewId view : views) {
+            QCOMPARE(f.comp.views().hot(view)->output, out2);
+        }
     }
 
     /// The engine knows a tab group by its first tab. What the user does with another tab changes the one tile of
