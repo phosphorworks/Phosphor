@@ -2259,8 +2259,15 @@ void XwaylandWm::onViewStateChanged(ViewId viewId, bool maximized, bool fullscre
     }
     if (!isUnmapping) {
         rec->sticky = isNew(&States::sticky) ? now.sticky : rec->sticky;
-        rec->above = isNew(&States::above) ? now.above : rec->above;
-        rec->below = isNew(&States::below) ? now.below : rec->below;
+        const bool isNewAbove = isNew(&States::above);
+        const bool isNewBelow = isNew(&States::below);
+        if (!vh->mapped && (isNewAbove || isNewBelow)) {
+            // This choice is newer than the layer from before the rule.
+            (void)takeOwnLayer(*rec);
+            rec->ownLayer.reset();
+        }
+        rec->above = isNewAbove ? now.above : rec->above && !(isNewBelow && now.below);
+        rec->below = isNewBelow ? now.below : rec->below && !(isNewAbove && now.above);
     }
     writeNetWmState(*rec);
     const bool willMap = rec->mapped || rec->isMapPending;

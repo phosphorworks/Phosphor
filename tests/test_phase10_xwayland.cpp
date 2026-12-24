@@ -2799,9 +2799,12 @@ void TestPhase10Xwayland::layerOfARuleDoesNotStayWithAnX11Window_data()
     const QString active = QStringLiteral("a request for the focus before the map");
     const QString late = QStringLiteral("a late write of the old states");
     const QString other = QStringLiteral("the client chooses the other layer");
+    const QString userSame = QStringLiteral("the user chooses the layer after the unmap");
+    const QString userOther = QStringLiteral("the user chooses the other layer after the unmap");
     for (const bool isBelow : {false, true}) {
         const char* const layer = isBelow ? "below" : "above";
-        for (const QString& way : {plain, surfaceFirst, newSurface, atOnce, icon, active, late, other}) {
+        for (const QString& way :
+             {plain, surfaceFirst, newSurface, atOnce, icon, active, late, other, userSame, userOther}) {
             QTest::addRow("%s, %s", layer, way.isEmpty() ? "the window unmaps" : qPrintable(way)) << isBelow << way;
         }
     }
@@ -2970,6 +2973,8 @@ void TestPhase10Xwayland::layerOfARuleDoesNotStayWithAnX11Window()
     const SurfaceId oldSurface = comp.views().hot(view)->surface;
     const bool keepsSurface = way == QStringLiteral("only the surface goes");
     const bool isIcon = way == QStringLiteral("an icon");
+    const bool userChoosesSame = way == QStringLiteral("the user chooses the layer after the unmap");
+    const bool userChoosesOther = way == QStringLiteral("the user chooses the other layer after the unmap");
 
     if (way == QStringLiteral("only the surface goes")) {
         // Xwayland draws again only after the frame callback of its last frame.
@@ -3023,6 +3028,9 @@ void TestPhase10Xwayland::layerOfARuleDoesNotStayWithAnX11Window()
             QVERIFY(!valuesOf(netWmState, XCB_ATOM_ATOM).contains(sticky));
             QCOMPARE(valuesOf(wmState, wmState), withdrawn);
         }
+        if (userChoosesSame || userChoosesOther) {
+            QVERIFY(isBelow == userChoosesSame ? comp.setViewKeepBelow(view, true) : comp.setViewKeepAbove(view, true));
+        }
         const bool isLate = way == QStringLiteral("a late write of the old states");
         if (isLate || way == QStringLiteral("a request for the focus before the map")) {
             send(internXAtom(comp, nullptr, xconn, "_NET_ACTIVE_WINDOW"), 1, 0);
@@ -3053,8 +3061,9 @@ void TestPhase10Xwayland::layerOfARuleDoesNotStayWithAnX11Window()
             return rule.maps >= 2 && vh->mapped && (keepsSurface || vh->surface != oldSurface);
         },
         4000));
-    QCOMPARE(rule.ownAbove, choosesOther && isBelow);
-    QCOMPARE(rule.ownBelow, choosesOther && !isBelow);
+    const bool ownIsOther = choosesOther || userChoosesOther;
+    QCOMPARE(rule.ownAbove, isBelow ? ownIsOther : userChoosesSame);
+    QCOMPARE(rule.ownBelow, isBelow ? userChoosesSame : ownIsOther);
     QCOMPARE(comp.views().hot(view)->keepAbove, !isBelow);
     QCOMPARE(comp.views().hot(view)->keepBelow, isBelow);
     QCOMPARE(comp.views().hot(view)->sticky,
