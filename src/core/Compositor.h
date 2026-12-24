@@ -2229,6 +2229,9 @@ public:
     /// The place of a view without its maximized or fullscreen state. Empty when it has no place: it opened in the
     /// state, or its client chooses a size now.
     [[nodiscard]] RectI ownGeometry(ViewId viewId) const noexcept;
+    /// Geometry of the view, or the one asked for while the client did not acknowledge it. A client can still commit
+    /// frames of its old size then, and the geometry takes the size of each. An open layout does not count.
+    [[nodiscard]] RectI requestedGeometry(ViewId viewId) const noexcept;
     /// Frame of the place @p place, with the insets that placeGeometry() removes.
     [[nodiscard]] RectI placeFrame(ViewId viewId, const RectI& place) const noexcept;
     /// Geometry of a place with the frame @p placeFrame, without the insets of the maximized and fullscreen states.

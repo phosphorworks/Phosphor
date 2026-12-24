@@ -15758,7 +15758,7 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
     m_interactiveGrab.triggerButton = triggerButton;
     m_interactiveGrab.startPointerX = m_input.pointerX();
     m_interactiveGrab.startPointerY = m_input.pointerY();
-    m_interactiveGrab.startGeometry = vh->geometry;
+    m_interactiveGrab.startGeometry = requestedGeometry(viewId);
     m_interactiveGrab.startPlace = ownGeometry(viewId);
     m_interactiveGrab.startOutput = vh->output;
     m_interactiveGrab.startedMaximized = isViewMaximized(viewId);
@@ -15828,12 +15828,14 @@ bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std:
     m_interactiveGrab.triggerButton = triggerButton;
     m_interactiveGrab.startPointerX = m_input.pointerX();
     m_interactiveGrab.startPointerY = m_input.pointerY();
-    m_interactiveGrab.startGeometry = vh->geometry;
+    // The end of the resize replaces the target of an open layout, so the resize starts from it.
+    const LayoutTransactionEntry* const layout = m_layoutTransactions.entryFor(viewId);
+    m_interactiveGrab.startGeometry = layout ? layout->targetGeometry : requestedGeometry(viewId);
     m_interactiveGrab.startPlace = ownGeometry(viewId);
     m_interactiveGrab.startOutput = vh->output;
     m_interactiveGrab.startedMaximized = isViewMaximized(viewId);
     m_interactiveGrab.startedFullscreen = isViewFullscreen(viewId);
-    m_interactiveGrab.lastRequestedGeometry = vh->geometry;
+    m_interactiveGrab.lastRequestedGeometry = m_interactiveGrab.startGeometry;
 
     // Revoke client and overlay pointer focus while the compositor owns the interactive grab.
     clearOverlayPointerFocus();
