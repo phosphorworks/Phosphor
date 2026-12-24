@@ -14689,7 +14689,9 @@ void Compositor::syncViewDecorations(ViewId viewId)
             m_scene.setCornerRadii(sh->contentNode, contentRadii, contentReach);
             if (const NodeHot* const blur = m_scene.hot(vh->blurNode)) {
                 const RectI region = blur->localGeometry;
-                m_scene.setCornerRadii(vh->blurNode, regionCornerRadii(contentRadii, region, w, h),
+                const NodeHot* const content = m_scene.hot(sh->contentNode);
+                const RectI area = content ? content->localGeometry : RectI{0, 0, w, h};
+                m_scene.setCornerRadii(vh->blurNode, regionCornerRadii(contentRadii, region, area.width, area.height),
                                        contentReach - region.y);
             }
         }

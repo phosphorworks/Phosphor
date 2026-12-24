@@ -1573,6 +1573,8 @@ void TestPhase14ShaderLifting::blurStaysBelowAWideBorder()
     }
     QVERIFY(rig.initCompositorAndRenderer(640, 480));
     QVERIFY(rig.waitForSurfacePack(QStringLiteral("border")));
+    QVERIFY(rig.waitForSurfacePack(QStringLiteral("opacity-tint")));
+    rig.comp.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
     EffectsConfig fx = rig.comp.effectsConfig();
     fx.animationsEnabled = false;
     rig.comp.setEffectsConfig(fx);
@@ -1664,6 +1666,41 @@ void TestPhase14ShaderLifting::blurStaysBelowAWideBorder()
             QVERIFY(rig.surfaceCtrl.staticCompositeCacheHits() > hits);
         }
     }
+
+    // A border that the window did not have cuts the corners, so no blur shows outside them. On the right the
+    // desktop is white, and the edge of the white moves to the corner, so a blur there is gray.
+    scene.setGeometry(white, RectI{419, 0, 221, 480});
+    const auto capture = [&](const SurfaceDecorationController::ViewRuleOverrides& rule, QImage& out) {
+        rig.surfaceCtrl.setViewRuleOverrides(vid, rule);
+        timeMs += 16;
+        (void)rig.renderer.renderFrame(rig.comp, timeMs, /*forceRenderAll=*/true);
+        return rig.surfaceCtrl.lastLiftTierForView(vid) == ShaderLiftTier::OffscreenChain
+            && rig.renderer.captureOutput(rig.comp, rig.outId, out);
+    };
+    SurfaceDecorationController::ViewRuleOverrides cut;
+    cut.borderVisible = true;
+    cut.borderWidth = 4;
+    cut.borderRadius = 20;
+    cut.borderColorActive = QStringLiteral("#80ff0000");
+    cut.borderColorInactive = QStringLiteral("#80ff0000");
+    QImage cutImg;
+    QVERIFY(capture(cut, cutImg));
+    for (const int y : {161, 298}) {
+        const QColor corner = cutImg.pixelColor(418, y);
+        QVERIFY2(corner.green() <= 2, qPrintable(corner.name()));
+    }
+    // The blur is still inside: the middle of the right edge gets light.
+    QVERIFY(cutImg.pixelColor(412, 230).green() > 45);
+
+    // A pack that fades the window away takes the blur with it.
+    SurfaceDecorationController::ViewRuleOverrides gone;
+    gone.hasChainOverride = true;
+    gone.chainOverride = {QStringLiteral("opacity-tint")};
+    gone.chainParams.insert(QStringLiteral("opacity-tint"),
+                            QVariantMap{{QStringLiteral("opacity"), 0.0}, {QStringLiteral("tintStrength"), 0.2}});
+    QImage goneImg;
+    QVERIFY(capture(gone, goneImg));
+    QVERIFY2(goneImg.pixelColor(412, 230).green() <= 2, qPrintable(goneImg.pixelColor(412, 230).name()));
     QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
 }
 

@@ -1807,6 +1807,34 @@ void Phase12EffectsTest::extBackgroundEffectProtocolAndXrgbBlur()
         QVERIFY(blurNodeHot->localGeometry == rect);
         QVERIFY(blurNodeHot->cornerRadii == radii);
     }
+    // A radius that is larger than the title bar also rounds the top corners of the content.
+    style.cornerRadii = {40, 40, 40, 40};
+    comp.setDecorationStyle(style);
+    const std::array<std::pair<RectI, Radii>, 2> wide{{
+        {RectI{0, 0, 80, 40}, Radii{40, 40, 0, 0}},
+        {RectI{0, 0, 40, 120}, Radii{40, 0, 0, 40}},
+    }};
+    for (const auto& [rect, radii] : wide) {
+        wl_region* region = wl_compositor_create_region(client.compositor);
+        wl_region_add(region, rect.x, rect.y, rect.width, rect.height);
+        ext_background_effect_surface_v1_set_blur_region(bgSurf, region);
+        wl_region_destroy(region);
+        wl_surface_commit(win.surface);
+        pumpWayland(client.display, comp, 6);
+        blurNodeHot = comp.scene().hot(vh->blurNode);
+        QVERIFY(blurNodeHot);
+        QVERIFY(blurNodeHot->localGeometry == rect);
+        QVERIFY(blurNodeHot->cornerRadii == radii);
+    }
+    // The frame can be larger than the content until the client draws in the new size.
+    ViewHot* const larger = comp.views().hot(vid);
+    const RectI frame = larger->geometry;
+    larger->geometry.width += 60;
+    larger->geometry.height += 60;
+    comp.syncViewDecorations(vid);
+    QVERIFY((comp.scene().hot(vh->blurNode)->cornerRadii == Radii{40, 0, 0, 40}));
+    larger->geometry = frame;
+    comp.syncViewDecorations(vid);
     comp.setViewServerDecorations(vid, false);
 
     // Committing an out-of-bounds blur region must disable blur rather than falling back to full surface.
