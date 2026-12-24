@@ -13537,6 +13537,15 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
     return true;
 }
 
+void Compositor::notifyXwaylandViewState(ViewId viewId)
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (vh && vh->isXwayland && m_xwaylandHooks.onViewStateChanged) {
+        m_xwaylandHooks.onViewStateChanged(m_xwaylandHooks.userData, viewId, vh->xwaylandMaximized,
+                                           vh->xwaylandFullscreen, vh->minimized);
+    }
+}
+
 bool Compositor::setViewSticky(ViewId viewId, bool sticky)
 {
     ViewHot* const vh = m_views.hot(viewId);
@@ -13562,6 +13571,7 @@ bool Compositor::setViewSticky(ViewId viewId, bool sticky)
         focusTopmostMappedView();
     }
     m_foreignToplevel.onViewUpdated(viewId);
+    notifyXwaylandViewState(viewId);
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
@@ -13586,6 +13596,7 @@ bool Compositor::setViewKeepAbove(ViewId viewId, bool keepAbove)
     if (!vh->ssdBounds.isEmpty()) {
         damageGlobalRect(vh->ssdBounds);
     }
+    notifyXwaylandViewState(viewId);
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
@@ -13613,6 +13624,7 @@ bool Compositor::setViewKeepBelow(ViewId viewId, bool keepBelow)
             }
         }
     }
+    notifyXwaylandViewState(viewId);
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
@@ -15127,7 +15139,12 @@ void Compositor::updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI
     }
     if (vh->surface.isValid()) {
         syncSurfaceTreeMoved(vh->surface);
+    }
+    // The surface goes away at the unmap, and the client can move its window to another output after that.
+    if (vh->surface.isValid()) {
         syncViewOutputToClientFrame(viewId);
+    } else {
+        syncViewOutputToFrame(viewId);
     }
     if (oldGeom != geometry && m_placementObserver.onViewGeometryChanged) {
         m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, geometry);
@@ -15228,7 +15245,9 @@ void Compositor::setXwaylandViewMapped(ViewId viewId, bool mapped)
             focusTopmostMappedView();
         }
         if (m_placementObserver.onViewUnmapped) {
+            const ViewId outer = std::exchange(m_unmappingXwaylandView, viewId);
             m_placementObserver.onViewUnmapped(m_placementObserver.userData, viewId);
+            m_unmappingXwaylandView = outer;
         }
         if (m_scriptingObserver.onViewUnmapped && !m_shuttingDown) {
             m_scriptingObserver.onViewUnmapped(m_scriptingObserver.userData, viewId);

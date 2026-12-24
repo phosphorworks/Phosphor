@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -134,6 +135,21 @@ struct X11WindowRecord
 
     /// Geometry in X11 coordinate space.
     RectI x11Geometry{0, 0, 1, 1};
+    bool hasViewMapped = false; ///< The view had the states of the client at a map before
+    bool isMapPending = false; ///< The WM asked the server to map the window, and MapNotify did not come yet
+    /// The layer of the window from before a rule. The property can still have the layer of the rule until the next
+    /// map, also after a late write of the client.
+    struct OwnLayer
+    {
+        bool above = false;
+        bool below = false;
+        bool ruleAbove = false;
+        bool ruleBelow = false;
+    };
+    std::optional<OwnLayer> ownLayer;
+    /// The surface that Xwayland destroys after the last unmap of the window. The compositor can see its end late.
+    SurfaceId surfaceBeforeUnmap;
+    bool activatesAtMap = false; ///< The client asked for the focus after the map of its window, before its first frame
     /// What the client asked for since its view unmapped, as XCB_CONFIG_WINDOW_* bits and logical values.
     std::uint16_t askedMask = 0;
     RectI askedGeometry;
@@ -281,6 +297,11 @@ private:
                              std::uint32_t d2 = 0, std::uint32_t d3 = 0, std::uint32_t d4 = 0);
 
     void associateSurfaceWithWindow(X11WindowRecord& rec, SurfaceId surfaceId);
+    /// Placement took the layer of a rule from the view at its unmap. The record takes that layer, unless the client
+    /// wrote another one. Returns true when the record changed, and then the property still has the layer of the rule.
+    static bool takeOwnLayer(X11WindowRecord& rec);
+    void applyStatesBeforeMap(X11WindowRecord& rec);
+    void activateView(const X11WindowRecord& rec);
     void syncMappedState(X11WindowRecord& rec);
     /// A client can move its maximized or fullscreen window and remove the state while the window is not mapped. The
     /// view follows before it maps.
