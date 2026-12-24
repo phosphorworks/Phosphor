@@ -10,6 +10,7 @@
 #include <gpu/Renderer.h>
 #include <gpu/ShaderParamDecode.h>
 
+#include <PhosphorShaders/ShaderParamPreamble.h>
 #include <PhosphorSurface/DecorationSurfaceRegistry.h>
 #include <PhosphorSurface/SurfaceChainCompose.h>
 #include <PhosphorSurface/SurfaceWindowStateResolve.h>
@@ -82,19 +83,22 @@ void ensurePhosphorDecorationSurfacesRegistered()
                  std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(plan.pixelHeight / effScale)))};
 }
 
-[[nodiscard]] RectI surfaceLogicalRectToOutputPx(const RectI& logicalRect, const RectI& outputLogical,
-                                                 double scale) noexcept
+/// The slot of the scalar parameter @p id of a pack. -1 when the pack has none. The parameters take the slots in the
+/// order in which the pack declares them, as in SurfaceShaderRegistry::translateSurfaceParams().
+[[nodiscard]] int scalarParamSlot(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect, QLatin1StringView id)
 {
-    const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
-    const auto x0 =
-        static_cast<std::int32_t>(std::floor(static_cast<double>(logicalRect.x - outputLogical.x) * effScale));
-    const auto y0 =
-        static_cast<std::int32_t>(std::floor(static_cast<double>(logicalRect.y - outputLogical.y) * effScale));
-    const auto x1 =
-        static_cast<std::int32_t>(std::ceil(static_cast<double>(logicalRect.right64() - outputLogical.x) * effScale));
-    const auto y1 =
-        static_cast<std::int32_t>(std::ceil(static_cast<double>(logicalRect.bottom64() - outputLogical.y) * effScale));
-    return RectI::fromEdges(x0, y0, x1, y1);
+    int slot = 0;
+    for (const auto& param : effect.parameters) {
+        if (param.type == QLatin1StringView("color") || !PhosphorShaders::isValidParamId(param.id)) {
+            continue;
+        }
+        if (param.id == id) {
+            return slot < static_cast<int>(ShaderParamBlock::kParamVectors * ShaderParamBlock::kParamComponents) ? slot
+                                                                                                                 : -1;
+        }
+        ++slot;
+    }
+    return -1;
 }
 
 [[nodiscard]] bool surfaceIsViewDrivenByAnimation(const Compositor& compositor, ViewId viewId) noexcept
@@ -188,7 +192,8 @@ void hashSurfaceSubtreeFingerprint(const Compositor& compositor, NodeId nodeId, 
 
 void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& vh, NodeId nodeId,
                                    std::int32_t parentOriginX, std::int32_t parentOriginY, float parentOpacity,
-                                   const RectI& canvasLogical, double scale, std::pmr::vector<QuadDrawItem>& outDraws)
+                                   const RectI& outputLogical, const RectI& canvasPx, double scale,
+                                   std::pmr::vector<QuadDrawItem>& outDraws)
 {
     if (!nodeId.isValid()) {
         return;
@@ -205,7 +210,9 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
     const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
     const RectI globalGeom{parentOriginX + nh->localGeometry.x, parentOriginY + nh->localGeometry.y,
                            nh->localGeometry.width, nh->localGeometry.height};
-    const RectI dstPx = surfaceLogicalRectToOutputPx(globalGeom, canvasLogical, effScale);
+    // The same pixels as on the output, so a window does not move when its chain needs a capture.
+    const RectI dstPx =
+        logicalToOutputPixelsUnclamped(globalGeom, outputLogical, effScale).translated(-canvasPx.x, -canvasPx.y);
     if (!dstPx.isEmpty()) {
         std::array<std::uint16_t, 4> scaledRadii{0, 0, 0, 0};
         for (std::size_t c = 0; c < 4; ++c) {
@@ -312,8 +319,8 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
         if (!cnh) {
             break;
         }
-        appendViewSubtreeCaptureDraws(compositor, vh, child, globalGeom.x, globalGeom.y, accumOpacity, canvasLogical,
-                                      effScale, outDraws);
+        appendViewSubtreeCaptureDraws(compositor, vh, child, globalGeom.x, globalGeom.y, accumOpacity, outputLogical,
+                                      canvasPx, effScale, outDraws);
         child = cnh->nextSibling;
     }
 }
@@ -1376,6 +1383,13 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
         stage.friendlyParams = std::move(friendly);
         stage.params = translateParams(stage.effect, stage.friendlyParams);
         ++m_paramTranslationCount;
+        if (outChain.fromBuiltinSsd && eff.id == QLatin1StringView("border")) {
+            stage.styleBorder.widthSlot = scalarParamSlot(eff, QLatin1StringView("borderWidth"));
+            stage.styleBorder.radiusSlot = scalarParamSlot(eff, QLatin1StringView("cornerRadius"));
+            stage.styleBorder.outside = pendingBuiltinSsdBorderWidth;
+            stage.styleBorder.over = builtinBorderOverWindow;
+            stage.styleBorder.radius = stage.friendlyParams.value(QStringLiteral("cornerRadius")).toInt();
+        }
         if (!stage.effect.textures.isEmpty()) {
             const QDir effectDir(stage.effect.sourceDir);
             const std::size_t limit =
@@ -1459,8 +1473,8 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
 
 SurfaceDecorationController::ChainCacheKey
 SurfaceDecorationController::buildChainCacheKey(const Compositor& compositor, ViewId viewId, const ResolvedChain& chain,
-                                                const RectI& canvasPx, const RectI& framePx, double effScale,
-                                                std::uint64_t staticBackdropRev) const noexcept
+                                                const RectI& canvasPx, const RectI& framePx, const RectI& outputLogical,
+                                                double effScale, std::uint64_t staticBackdropRev) const noexcept
 {
     const ViewHot* const vh = compositor.views().hot(viewId);
     const int leadingStatic = chain.leadingStaticCount;
@@ -1476,7 +1490,15 @@ SurfaceDecorationController::buildChainCacheKey(const Compositor& compositor, Vi
         }
     }
 
+    // At a fractional scale, the parts of a window can round to other pixels after a move.
+    const auto phaseOf = [effScale](std::int64_t logical) {
+        const double px = static_cast<double>(logical) * effScale;
+        return static_cast<std::int32_t>(std::lround((px - std::floor(px)) * 1000.0)) % 1000;
+    };
+
     ChainCacheKey key;
+    key.phaseX = vh ? phaseOf(std::int64_t{vh->geometry.x} - outputLogical.x) : 0;
+    key.phaseY = vh ? phaseOf(std::int64_t{vh->geometry.y} - outputLogical.y) : 0;
     key.canvasPxW = canvasPx.width;
     key.canvasPxH = canvasPx.height;
     key.canvasPosX = prefixUsesBackdrop ? canvasPx.x : 0;
@@ -1601,6 +1623,17 @@ void SurfaceDecorationController::populateStageCustomDraw(const Compositor& comp
     }
 
     stage.params.applyTo(outData);
+    if (stage.styleBorder.widthSlot >= 0) {
+        // The band and the round corner of the window fill whole pixels, and the pack scales its parameters.
+        const auto put = [&outData, effScale](int slot, std::int32_t px) {
+            if (slot >= 0) {
+                outData.customParams[static_cast<std::size_t>(slot / 4)][static_cast<std::size_t>(slot % 4)] =
+                    static_cast<float>(px / effScale);
+            }
+        };
+        put(stage.styleBorder.widthSlot, stage.styleBorder.widthPx(effScale));
+        put(stage.styleBorder.radiusSlot, stage.styleBorder.radiusPx(effScale));
+    }
     bindPackUserTextures(stage, outData);
 }
 
@@ -1679,6 +1712,27 @@ RectI SurfaceDecorationController::expandBuiltInSsdFrame(const RectI& baseFrameL
     }
     return RectI{baseFrameLogical.x - ssdBw, baseFrameLogical.y - ssdBw, baseFrameLogical.width + 2 * ssdBw,
                  baseFrameLogical.height + 2 * ssdBw};
+}
+
+std::int32_t SurfaceDecorationController::bandOutsidePx(std::int32_t widthLogical, double scale) noexcept
+{
+    return widthLogical > 0 ? std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(widthLogical * scale)))
+                            : 0;
+}
+
+SurfaceDecorationController::ChainPixels
+SurfaceDecorationController::chainPixels(const ResolvedChain& chain, const RectI& baseFrameLogical,
+                                         const RectI& canvasLogical, const RectI& outputLogical, double scale) noexcept
+{
+    ChainPixels pixels;
+    pixels.frame = logicalToOutputPixelsUnclamped(baseFrameLogical, outputLogical, scale);
+    if (chain.fromBuiltinSsd && !pixels.frame.isEmpty()) {
+        const std::int32_t bandPx = bandOutsidePx(chain.builtinSsdBorderWidth, scale);
+        pixels.frame = RectI{pixels.frame.x - bandPx, pixels.frame.y - bandPx, pixels.frame.width + 2 * bandPx,
+                             pixels.frame.height + 2 * bandPx};
+    }
+    pixels.canvas = logicalToOutputPixelsUnclamped(canvasLogical, outputLogical, scale).united(pixels.frame);
+    return pixels;
 }
 
 void SurfaceDecorationController::tickViewClock(ViewId viewId, std::uint64_t nowNs, bool shouldPause,
@@ -1997,8 +2051,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         const std::int32_t pad = chain.paddingLogical;
         const RectI canvasLogical{frameLogical.x - pad, frameLogical.y - pad, frameLogical.width + 2 * pad,
                                   frameLogical.height + 2 * pad};
-        const RectI framePx = surfaceLogicalRectToOutputPx(frameLogical, outLogical, effScale);
-        const RectI canvasPx = surfaceLogicalRectToOutputPx(canvasLogical, outLogical, effScale);
+        const auto [framePx, canvasPx] = chainPixels(chain, baseFrameLogical, canvasLogical, outLogical, effScale);
         if (canvasPx.width <= 0 || canvasPx.height <= 0 || framePx.width <= 0 || framePx.height <= 0) {
             continue;
         }
@@ -2055,8 +2108,9 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             if (const Transform3DState* const tr3d = compositor.activeTransform3DForView(grp.viewId);
                 tr3d && !tr3d->isIdentity()) {
                 const RectI projLogical = tr3d->projectedBounds(vh->geometry, grp.canvasLogical);
-                const RectI clampedProj = surfaceLogicalRectToOutputPx(projLogical, outLogical, effScale)
-                                              .intersected(RectI{0, 0, outputPlan.pixelWidth, outputPlan.pixelHeight});
+                const RectI clampedProj = logicalToOutputPixels(projLogical, outLogical, outputPlan.pixelWidth,
+                                                                outputPlan.pixelHeight, effScale,
+                                                                /*expandForFractionalFilter=*/false);
                 if (!clampedProj.isEmpty() && !outputPlan.renderDamagePx.coversRect(clampedProj)) {
                     needFullRebuild = true;
                     break;
@@ -2140,8 +2194,10 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         if (width <= 0.001 || radius <= 0.001) {
             return {0, 0, 0, 0};
         }
-        const auto top =
-            static_cast<std::uint16_t>(std::clamp<long>(std::lround((radius + width) * effScale), 0, 65535));
+        const long topPx = st.styleBorder.widthSlot >= 0
+            ? st.styleBorder.radiusPx(effScale) + st.styleBorder.widthPx(effScale)
+            : std::lround((radius + width) * effScale);
+        const auto top = static_cast<std::uint16_t>(std::clamp<long>(topPx, 0, 65535));
         const auto* const roundBottom = st.effect.findParameter(QStringLiteral("roundBottomCorners"));
         const bool roundsBottom = !roundBottom
             || st.friendlyParams.value(QStringLiteral("roundBottomCorners"), roundBottom->defaultValue).toBool();
@@ -2352,8 +2408,35 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                     applyMinOuterCornerRadii = minOuterRadiiPx[0] > 0;
                 }
             }
+            // The window and a band beside it end on the same curve in a corner, and both have a soft edge there. The
+            // wallpaper would show through the two edges, so the window goes a little below an opaque band.
+            std::int32_t belowBandPx = 0;
+            const std::int32_t bandPx = bandOutsidePx(grp.chain->builtinSsdBorderWidth, effScale);
+            const RectI windowPx{grp.framePx.x + bandPx, grp.framePx.y + bandPx, grp.framePx.width - 2 * bandPx,
+                                 grp.framePx.height - 2 * bandPx};
+            if (grp.chain->fromBuiltinSsd && !grp.chain->builtinBorderCoversWindow) {
+                for (const ResolvedStage& stage : grp.chain->stages) {
+                    if (stage.styleBorder.widthSlot >= 0 && isOpaqueBorderStage(stage)) {
+                        // Not farther than a thin band, or the window shows at its outer edge.
+                        belowBandPx = std::min(stage.styleBorder.widthPx(effScale) + 1,
+                                               3 + stage.styleBorder.radiusPx(effScale) / 20);
+                    }
+                }
+            }
             for (const std::size_t rawIdx : grp.drawIndices) {
                 QuadDrawItem rawCopy = outputPlan.draws[rawIdx];
+                if (belowBandPx > 0) {
+                    // Only a corner of the window. A button of the title bar has round corners too.
+                    const bool isAtLeft = rawCopy.dstPixels.x == windowPx.x;
+                    const bool isAtRight = rawCopy.dstPixels.right64() == windowPx.right64();
+                    const std::array<bool, 4> meetsBand{isAtLeft, isAtRight, isAtRight, isAtLeft};
+                    for (std::size_t c = 0; c < 4; ++c) {
+                        if (meetsBand[c]) {
+                            rawCopy.cornerRadiiPx[c] = static_cast<std::uint16_t>(
+                                std::max(static_cast<std::int32_t>(rawCopy.cornerRadiiPx[c]) - belowBandPx, 0));
+                        }
+                    }
+                }
                 if (extraOpacity < 0.999f) {
                     rawCopy.opacity *= extraOpacity;
                     rawCopy.opaque = false;
@@ -2423,11 +2506,11 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 }
             }
             // The packs see the border of the style as a part of the frame, and the window starts inside it.
-            const auto insetPx = static_cast<std::int32_t>(std::lround(grp.chain->builtinSsdBorderWidth * effScale));
+            const std::int32_t insetPx = bandOutsidePx(grp.chain->builtinSsdBorderWidth, effScale);
             for (std::uint16_t& radius : cutRadiiPx) {
                 radius = static_cast<std::uint16_t>(std::max(0, static_cast<std::int32_t>(radius) - insetPx));
             }
-            // The frame rounds away from its middle and a draw rounds to the nearest pixel, so 1 px can differ.
+            // The region of the client can round to another pixel than the frame.
             const std::int32_t slackPx = insetPx + 1;
             for (const std::size_t rawIdx : grp.drawIndices) {
                 if (outputPlan.draws[rawIdx].op != DrawOpKind::BlurBackdrop) {
@@ -2456,7 +2539,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
 
         const int leadingStatic = grp.chain->leadingStaticCount;
         const ChainCacheKey cacheKey = buildChainCacheKey(compositor, grp.viewId, *grp.chain, grp.canvasPx, grp.framePx,
-                                                          effScale, liveStaticBackdropRev);
+                                                          outLogical, effScale, liveStaticBackdropRev);
 
         const ChainCacheMapKey mapKey{grp.viewId, outputPlan.output};
         auto& cacheEntry = m_chainCaches[mapKey];
@@ -2509,8 +2592,8 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             basePass.pixelHeight = grp.canvasPx.height;
             basePass.scale = effScale;
             basePass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
-            appendViewSubtreeCaptureDraws(compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, grp.canvasLogical, effScale,
-                                          basePass.draws);
+            appendViewSubtreeCaptureDraws(compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, outLogical, grp.canvasPx,
+                                          effScale, basePass.draws);
             prevStageTargetId = baseTargetId;
         }
 
@@ -2745,7 +2828,8 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
         }
     }
 
-    const RectI frameLogical = expandBuiltInSsdFrame(viewFrameLogical(compositor, viewId), chain);
+    const RectI baseFrameLogical = viewFrameLogical(compositor, viewId);
+    const RectI frameLogical = expandBuiltInSsdFrame(baseFrameLogical, chain);
     if (frameLogical.isEmpty()) {
         return false;
     }
@@ -2766,8 +2850,7 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
             std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(canvasLogical.height * scale)));
     }
     const RectI outLogical = surfaceOutputLogicalBounds(compositor, outputId, syntheticOutPlan);
-    const RectI outCanvasPx = surfaceLogicalRectToOutputPx(canvasLogical, outLogical, scale);
-    const RectI outFramePx = surfaceLogicalRectToOutputPx(frameLogical, outLogical, scale);
+    const auto [outFramePx, outCanvasPx] = chainPixels(chain, baseFrameLogical, canvasLogical, outLogical, scale);
     const std::int32_t pxW = std::max<std::int32_t>(1, outCanvasPx.width);
     const std::int32_t pxH = std::max<std::int32_t>(1, outCanvasPx.height);
     const RectI localCanvasPx{0, 0, pxW, pxH};
@@ -2778,8 +2861,8 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
     // Fast path: copy the live all-static cached composite directly if its full ChainCacheKey matches and
     // its GPU copy has already completed.
     if (outputId.isValid() && chain.leadingStaticCount == static_cast<int>(chain.stages.size())) {
-        const ChainCacheKey expectedKey = buildChainCacheKey(compositor, viewId, chain, outCanvasPx, outFramePx, scale,
-                                                             compositor.staticBackdropRevision());
+        const ChainCacheKey expectedKey = buildChainCacheKey(compositor, viewId, chain, outCanvasPx, outFramePx,
+                                                             outLogical, scale, compositor.staticBackdropRevision());
         const ChainCacheMapKey mapKey{viewId, outputId};
         if (const auto cit = m_chainCaches.find(mapKey); cit != m_chainCaches.end() && cit->second.valid
             && cit->second.externalId != 0 && cit->second.texture && cit->second.key == expectedKey
@@ -2854,7 +2937,8 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
     basePass.pixelHeight = pxH;
     basePass.scale = scale;
     basePass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
-    appendViewSubtreeCaptureDraws(compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, canvasLogical, scale, basePass.draws);
+    appendViewSubtreeCaptureDraws(compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, outLogical, outCanvasPx, scale,
+                                  basePass.draws);
 
     const double timeSec = viewTimeSeconds(viewId);
     std::uint32_t prevTargetId = baseTargetId;

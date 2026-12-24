@@ -26,6 +26,8 @@
 // QRhi: Qt ships the rhi/ headers only in its private include directory, and no public API covers them.
 #include <rhi/qrhi.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -234,6 +236,26 @@ public:
     [[nodiscard]] double viewTimeSeconds(ViewId viewId) const noexcept;
 
 private:
+    /// The border of the style, in logical pixels. The pack `border` draws it.
+    struct StyleBorder
+    {
+        int widthSlot = -1; ///< The slot of `borderWidth`. -1 when the stage is another pack
+        int radiusSlot = -1;
+        std::int32_t outside = 0; ///< The part outside the frame of the window
+        std::int32_t over = 0; ///< The part over the window
+        std::int32_t radius = 0;
+
+        [[nodiscard]] std::int32_t widthPx(double scale) const noexcept
+        {
+            const std::int32_t overPx = static_cast<std::int32_t>(std::lround(over * scale));
+            return std::max<std::int32_t>(1, bandOutsidePx(outside, scale) + overPx);
+        }
+        [[nodiscard]] std::int32_t radiusPx(double scale) const noexcept
+        {
+            return static_cast<std::int32_t>(std::lround(radius * scale));
+        }
+    };
+
     struct ResolvedStage
     {
         PhosphorSurfaceShaders::SurfaceShaderEffect effect;
@@ -247,8 +269,17 @@ private:
         std::uint64_t sharedBackdropProgramId = 0;
         std::uint64_t sharedBackdropProgramGeneration = 0;
         double requestedBlurRadiusLogical = 0.0;
+        StyleBorder styleBorder;
         bool useSharedBlurredBackdrop = false;
         bool isStaticCacheable = false;
+    };
+
+    /// The pixels of a chain on an output. The edges of a window go to the nearest pixel, and the band of the style is
+    /// whole pixels beside them.
+    struct ChainPixels
+    {
+        RectI frame;
+        RectI canvas;
     };
 
     struct ResolvedChain
@@ -269,6 +300,8 @@ private:
     {
         std::int32_t canvasPxW = 0;
         std::int32_t canvasPxH = 0;
+        std::int32_t phaseX = 0; ///< The place of the window inside a pixel, in thousandths
+        std::int32_t phaseY = 0;
         std::int32_t canvasPosX = 0;
         std::int32_t canvasPosY = 0;
         std::int32_t frameOffsetX = 0;
@@ -373,12 +406,17 @@ private:
                                  std::int32_t frameNum, CustomShaderDrawData& outData);
     [[nodiscard]] ChainCacheKey buildChainCacheKey(const Compositor& compositor, ViewId viewId,
                                                    const ResolvedChain& chain, const RectI& canvasPx,
-                                                   const RectI& framePx, double effScale,
+                                                   const RectI& framePx, const RectI& outputLogical, double effScale,
                                                    std::uint64_t staticBackdropRev) const noexcept;
     [[nodiscard]] bool ensureChainCacheTexture(CachedChainEntry& entry, const QSize& pixelSize);
     void releaseChainCacheEntry(CachedChainEntry& entry, bool deferDestroy);
     void releaseChainCacheForViewOutput(ViewId viewId, OutputId outputId, bool deferDestroy);
     void releaseAllChainCaches(bool deferDestroy);
+    /// The width of the part of the band outside the window. A band of the style is at least one pixel wide.
+    [[nodiscard]] static std::int32_t bandOutsidePx(std::int32_t widthLogical, double scale) noexcept;
+    [[nodiscard]] static ChainPixels chainPixels(const ResolvedChain& chain, const RectI& baseFrameLogical,
+                                                 const RectI& canvasLogical, const RectI& outputLogical,
+                                                 double scale) noexcept;
     [[nodiscard]] static RectI expandBuiltInSsdFrame(const RectI& baseFrameLogical,
                                                      const ResolvedChain& chain) noexcept;
     void onRegistryEffectsChanged();

@@ -438,6 +438,8 @@ private Q_SLOTS:
     void ruleKeepsTheDecorationOfTheStyle();
     void blurStaysBelowAWideBorder();
     void cornersShrinkWithTheWindow();
+    void borderTouchesTheWindowAtEachScale_data();
+    void borderTouchesTheWindowAtEachScale();
     void borderHasTheSizeOfARule_data();
     void borderHasTheSizeOfARule();
     void sizeOfARuleKeepsThePlaceOfTheBorder();
@@ -1171,6 +1173,140 @@ void TestPhase14ShaderLifting::borderFillsItsPixelsOnAStraightEdge()
                 check(x, line);
             }
             check(200, QColor(0x18, 0x24, 0x30));
+        }
+    }
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void TestPhase14ShaderLifting::borderTouchesTheWindowAtEachScale_data()
+{
+    QTest::addColumn<double>("scale");
+    QTest::addColumn<int>("ruleWidth");
+    QTest::addColumn<bool>("translucent");
+    for (const double scale : {1.0, 1.25, 1.5}) {
+        const int percent = static_cast<int>(scale * 100.0);
+        QTest::addRow("style at %d", percent) << scale << 0 << false;
+        QTest::addRow("rule at %d", percent) << scale << 5 << false;
+        QTest::addRow("translucent rule at %d", percent) << scale << 5 << true;
+    }
+}
+
+/// The border has whole pixels, and no wallpaper shows between it and the window, also not in the round corners.
+void TestPhase14ShaderLifting::borderTouchesTheWindowAtEachScale()
+{
+    QFETCH(double, scale);
+    QFETCH(int, ruleWidth);
+    QFETCH(bool, translucent);
+    LiftRig rig;
+    if (!rig.initGpu()) {
+        QSKIP("Vulkan unavailable");
+    }
+    QVERIFY(rig.initCompositorAndRenderer(640, 480));
+    QVERIFY(rig.comp.setOutputScale(rig.outId, scale));
+    QVERIFY(rig.waitForSurfacePack(QStringLiteral("border")));
+    EffectsConfig fx = rig.comp.effectsConfig();
+    fx.animationsEnabled = false;
+    rig.comp.setEffectsConfig(fx);
+    DecorationStyle style = rig.comp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 32;
+    style.cornerRadii = {10, 10, 10, 10};
+    style.borderWidth = 2;
+    style.activeBorderColor = {1.0f, 0.0f, 0.0f, 1.0f};
+    style.inactiveBorderWidth = 1;
+    style.inactiveBorderColor = {1.0f, 0.0f, 0.0f, 1.0f};
+    style.shadowEnabled = false;
+    rig.comp.setDecorationStyle(style);
+    rig.comp.setBackgroundColor({0.0f, 1.0f, 0.0f, 1.0f});
+
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 140, 0xFF000060u, "Gap"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewServerDecorations(vid, true);
+    if (ruleWidth > 0) {
+        SurfaceDecorationController::ViewRuleOverrides rule;
+        rule.borderWidth = ruleWidth;
+        const QString color = translucent ? QStringLiteral("#80ff0000") : QStringLiteral("#ffff0000");
+        rule.borderColorActive = color;
+        rule.borderColorInactive = color;
+        rig.surfaceCtrl.setViewRuleOverrides(vid, rule);
+    }
+
+    std::uint32_t frame = 0;
+    for (const bool focused : {false, true}) {
+        rig.comp.focusView(focused ? vid : ViewId{});
+        // The border of a rule uses all the room that the style has outside the window.
+        const int outside = focused || ruleWidth > 0 ? 2 : 1;
+        const int outsidePx = static_cast<int>(std::lround(outside * scale));
+        const int overPx = ruleWidth > 0 ? static_cast<int>(std::lround((ruleWidth - outside) * scale)) : 0;
+        // Each place of the window inside a pixel.
+        for (int step = 0; step < 4; ++step) {
+            const RectI geometry{100 + step, 90 + step, 220, 140};
+            rig.comp.setViewGeometry(vid, geometry);
+            QImage img;
+            // The second frame can come from the cached composite.
+            for (int pass = 0; pass < 2; ++pass) {
+                frame += 16;
+                QCOMPARE(rig.renderer.renderFrame(rig.comp, frame, /*forceRenderAll=*/true), std::uint32_t{1});
+            }
+            QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, img));
+            const int left = static_cast<int>(std::lround(geometry.x * scale));
+            const int right = static_cast<int>(std::lround((geometry.x + geometry.width) * scale));
+            const int bottom = static_cast<int>(std::lround((geometry.y + geometry.height) * scale));
+            const int midX = (left + right) / 2;
+            const int midY = static_cast<int>(std::lround((geometry.y + 80) * scale));
+            const auto name = [&](const QPoint& at) {
+                return QStringLiteral("%1 at %2,%3, focused %4, step %5")
+                    .arg(img.pixelColor(at).name())
+                    .arg(at.x())
+                    .arg(at.y())
+                    .arg(focused)
+                    .arg(step);
+            };
+            // From outside to inside: the wallpaper, the band, and the window.
+            const auto edge = [&](const QPoint& first, const QPoint& in) {
+                const QColor before = img.pixelColor(first - in);
+                if (before != QColor(0, 255, 0)) {
+                    return name(first - in);
+                }
+                for (int i = 0; i < outsidePx + overPx; ++i) {
+                    const QColor band = img.pixelColor(first + i * in);
+                    const bool ok = translucent ? std::abs(band.red() - 128) <= 2 && std::abs(band.green() - 127) <= 2
+                                                : band == QColor(255, 0, 0);
+                    if (!ok) {
+                        return name(first + i * in);
+                    }
+                }
+                const QPoint window = first + (outsidePx + overPx) * in;
+                return img.pixelColor(window) == QColor(0, 0, 0x60) ? QString() : name(window);
+            };
+            QCOMPARE(edge({left - outsidePx, midY}, {1, 0}), QString());
+            QCOMPARE(edge({right + outsidePx - 1, midY}, {-1, 0}), QString());
+            QCOMPARE(edge({midX, bottom + outsidePx - 1}, {0, -1}), QString());
+            if (translucent) {
+                continue;
+            }
+            // In the bottom corners, the wallpaper ends at the band and does not come back. The story draws its border
+            // over the body of the window. Two soft edges on each other can leave 3% here.
+            for (int y = bottom - 24; y < bottom + outsidePx; ++y) {
+                for (const bool fromLeft : {true, false}) {
+                    int last = 255;
+                    for (int i = 0; i < 24; ++i) {
+                        const QPoint at(fromLeft ? left - outsidePx + i : right + outsidePx - 1 - i, y);
+                        const int green = img.pixelColor(at).green();
+                        QVERIFY2(green <= last + 8, qPrintable(name(at)));
+                        last = green;
+                    }
+                }
+            }
         }
     }
     QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
