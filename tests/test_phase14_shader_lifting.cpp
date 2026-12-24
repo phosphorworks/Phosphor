@@ -17,6 +17,7 @@
 #include <PhosphorSurface/DecorationProfileTree.h>
 
 #include <QColor>
+#include <QFile>
 #include <QGuiApplication>
 #include <QImage>
 #include <QScopeGuard>
@@ -38,6 +39,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
@@ -1702,31 +1705,35 @@ void TestPhase14ShaderLifting::blurStaysBelowAWideBorder()
     QVERIFY2(cutImg.pixelColor(134, 215).green() > 45, qPrintable(cutImg.pixelColor(134, 215).name()));
     QVERIFY(rig.comp.setOutputScale(rig.outId, 1.0));
 
-    // The outer radius of 64 px is larger than the title bar, so the pack also cuts the top of the content.
+    // The outer radius of 54 px is larger than the title bar, so the pack also cuts the top of the content.
     rig.comp.setViewServerDecorations(vid, true);
     rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 140});
     scene.setGeometry(white, RectI{420, 0, 220, 480});
     SurfaceDecorationController::ViewRuleOverrides large;
-    large.hasChainOverride = true;
-    large.chainOverride = {QStringLiteral("border")};
-    large.chainParams.insert(QStringLiteral("border"),
-                             QVariantMap{{QStringLiteral("borderWidth"), 4},
-                                         {QStringLiteral("cornerRadius"), 60},
-                                         {QStringLiteral("activeColor"), QStringLiteral("#80ff0000")},
-                                         {QStringLiteral("inactiveColor"), QStringLiteral("#80ff0000")}});
+    large.borderVisible = true;
+    large.borderWidth = 4;
+    large.borderRadius = 50;
+    large.borderColorActive = QStringLiteral("#80ff0000");
+    large.borderColorInactive = QStringLiteral("#80ff0000");
     QVERIFY(capture(large, cutImg));
     QVERIFY2(cutImg.pixelColor(418, 161).green() <= 2, qPrintable(cutImg.pixelColor(418, 161).name()));
 
     // The pack that belongs to a theme is in the chain of the style. It has a radius of its own.
     style.cornerRadii = {0, 0, 0, 0};
     style.activeBorderColor = {0.0f, 0.0f, 0.0f, 1.0f};
-    style.themeSurfaceShaderPack = "border-gradient";
+    QTemporaryDir theme;
+    QVERIFY(theme.isValid());
+    QFile manifest(theme.filePath(QStringLiteral("manifest.json")));
+    QVERIFY(manifest.open(QIODevice::WriteOnly));
+    manifest.write(R"json({"id":"gradient","name":"Gradient","surfaceShaderPack":"border-gradient"})json");
+    manifest.close();
+    const std::string noTheme = std::exchange(style.decorationTheme, theme.path().toStdString());
     rig.comp.setDecorationStyle(style);
     QVERIFY(rig.waitForSurfacePack(QStringLiteral("border-gradient")));
     QVERIFY(capture({}, cutImg));
     QVERIFY2(cutImg.pixelColor(419, 299).green() <= 2, qPrintable(cutImg.pixelColor(419, 299).name()));
     QVERIFY(cutImg.pixelColor(412, 230).green() > 45);
-    style.themeSurfaceShaderPack.clear();
+    style.decorationTheme = noTheme;
     rig.comp.setDecorationStyle(style);
     rig.comp.setViewServerDecorations(vid, false);
     rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 140});
