@@ -10248,7 +10248,7 @@ void Compositor::bringViewFromRemovedOutput(ViewId viewId, const RectI& removedG
             *place = placeOnOutput(viewId, *place, removedGeometry, *target);
         }
     }
-    const RectI waiting = waitingPlace(viewId);
+    const RectI waiting = takeWaitingPlace(viewId);
     // A layout that waits for the client and has a place on a live output moves the view itself.
     if (waiting.isEmpty() ? !isLeftBehind(vh->geometry) : !isLeftBehind(waiting)) {
         return;
@@ -10320,7 +10320,7 @@ void Compositor::rememberOutputOfView(ViewId viewId, OutputId removed, const std
         }
         m_outputReturns.erase(it); // It was moved to the output that goes away now.
     }
-    RectI place = waitingPlace(viewId);
+    RectI place = takeWaitingPlace(viewId);
     if (!place.isEmpty() && enabledOutputAt(place, OutputId{}).isValid()) {
         return; // A layout moves it to another output already.
     }
@@ -16047,6 +16047,8 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
     m_interactiveGrab.startGeometry = m_layoutTransactions.entryFor(viewId) ? vh->geometry : requestedGeometry(viewId);
     m_interactiveGrab.startPlace = ownGeometry(viewId);
     keepGrabTabInsets();
+    // A tab in an open layout has the place that the layout gives it.
+    (void)takeWaitingPlace(viewId);
     m_interactiveGrab.startTabWidth = vh->tabWidth;
     m_interactiveGrab.startTabHeight = vh->tabHeight;
     m_interactiveGrab.startOutput = vh->output;
@@ -16122,6 +16124,8 @@ bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std:
     m_interactiveGrab.startGeometry = layout ? layout->targetGeometry : requestedGeometry(viewId);
     m_interactiveGrab.startPlace = ownGeometry(viewId);
     keepGrabTabInsets();
+    // A tab in an open layout has the place that the layout gives it.
+    (void)takeWaitingPlace(viewId);
     m_interactiveGrab.startTabWidth = vh->tabWidth;
     m_interactiveGrab.startTabHeight = vh->tabHeight;
     m_interactiveGrab.startOutput = vh->output;
@@ -16606,7 +16610,23 @@ void Compositor::shiftGrabStart(ViewId viewId, const RectI& from, const RectI& t
         shift(grab.startPlace);
         followPlace(grab.startPlace);
         if (!grab.startedFullscreen || grab.restarted) {
+            // The end of the resize stores the last request as the place. A side that the user did not change can have
+            // the limits of the client, so it takes that side of the place.
+            const RectI start = grab.startGeometry;
             shift(grab.startGeometry);
+            for (RectI* const rect : {&grab.lastRequestedGeometry, &grab.pendingResizeGeometry}) {
+                // After a restart the start place is older than the start of the resize.
+                const bool hasPlace = !rect->isEmpty() && !grab.startPlace.isEmpty() && !grab.restarted;
+                const bool keepsWidth = hasPlace && rect->width == start.width;
+                const bool keepsHeight = hasPlace && rect->height == start.height;
+                shift(*rect);
+                if (keepsWidth) {
+                    rect->width = grab.startPlace.width;
+                }
+                if (keepsHeight) {
+                    rect->height = grab.startPlace.height;
+                }
+            }
         }
         return;
     }
@@ -16672,12 +16692,14 @@ RectI Compositor::settleGrabGeometry(const InteractiveGrabState& grab, bool canc
         return {};
     }
     if (cancelled && vh->tabGroup.isValid()) {
-        if (grab.startTabWidth.place > 0) {
-            vh->tabWidth = grab.startTabWidth;
-        }
-        if (grab.startTabHeight.place > 0) {
-            vh->tabHeight = grab.startTabHeight;
-        }
+        // A move asks the client for nothing. While its place stays, an answer during the move counts.
+        const auto restore = [resizes = grab.kind == InteractiveGrabKind::Resize](TabSize& tab, const TabSize& start) {
+            if (start.place > 0 && (resizes || tab.place != start.place)) {
+                tab = start;
+            }
+        };
+        restore(vh->tabWidth, grab.startTabWidth);
+        restore(vh->tabHeight, grab.startTabHeight);
     }
     const bool fullscreen = isViewFullscreen(grab.view);
     const bool maximized = isViewMaximized(grab.view);

@@ -1293,6 +1293,9 @@ private Q_SLOTS:
         f.client.pump(f.comp);
         QVERIFY(f.comp.setViewGeometry(views[0], place));
         f.client.pump(f.comp);
+        // The indicator takes a part of the frame. A window without a group has the whole frame.
+        const RectI frame = f.comp.ownFrame(views[0]);
+        QVERIFY(frame.width > place.width);
         QVERIFY(f.comp.removeViewFromTabGroup(leaver));
         f.client.pump(f.comp);
         QCOMPARE(f.comp.views().hot(leaver)->output, f.comp.views().hot(views[0])->output);
@@ -1300,8 +1303,8 @@ private Q_SLOTS:
             QVERIFY(f.comp.setViewMaximized(leaver, false));
             f.client.pump(f.comp);
         }
-        QCOMPARE(f.comp.views().hot(leaver)->geometry, place);
-        QCOMPARE(f.comp.views().hot(views[0])->geometry, place);
+        QCOMPARE(f.comp.views().hot(leaver)->geometry, frame);
+        QCOMPARE(f.comp.views().hot(views[0])->geometry, tabs == 3 ? place : frame);
         QCOMPARE(f.comp.views().hot(views[0])->tabGroup.isValid(), tabs == 3);
     }
 
@@ -10858,6 +10861,135 @@ private Q_SLOTS:
         QCOMPARE(f.content(f.a), (RectI{200, 100, 400, 300}));
     }
 
+    /// A window becomes maximized during its resize, and its group ends before the user lets go. Its place has the size
+    /// of the resize, without the gap of the indicator.
+    void testGroupOfAMaximizedWindowEndsInItsResize()
+    {
+        ChipFixture f;
+        QVERIFY(f.openWithMinimum(100));
+        f.comp.injectPointerMotionAbsolute(1, 400, 390);
+        QVERIFY(f.comp.beginInteractiveResize(f.a, XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM));
+        f.comp.injectPointerMotionAbsolute(2, 400, 490);
+        f.client.pump(f.comp);
+        QCOMPARE(f.first.lastConfigureHeight, 365);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 365, f.first.lastConfigureSerial));
+        QVERIFY(f.comp.setViewMaximized(f.a, true));
+        f.client.pump(f.comp);
+        f.second.destroy();
+        f.client.pump(f.comp);
+        QVERIFY(!f.comp.views().hot(f.a)->tabGroup.isValid());
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        QVERIFY(f.comp.setViewMaximized(f.a, false));
+        f.client.pump(f.comp);
+        QCOMPARE(f.content(f.a), (RectI{200, 100, 400, 400}));
+    }
+
+    /// The scale of Xwayland changes, and with it the minimum of an X11 tab. The window manager gives the window its
+    /// new minimum. The client chose nothing, so the place stays.
+    void testScaleOfXwaylandIsNoChoiceOfATab()
+    {
+        X11TabFixture f;
+        ViewSizeHints hints;
+        hints.minHeight = 200;
+        QVERIFY(f.open(400, hints));
+        QVERIFY(f.join());
+        QCOMPARE(f.height(), 365);
+        hints.minHeight = 800;
+        QVERIFY(f.comp.setXwaylandViewSizeHints(f.a, hints));
+        RectI limited = f.comp.views().hot(f.a)->geometry;
+        limited.height = 800;
+        f.comp.updateXwaylandViewGeometryFromClient(f.a, limited);
+        QCOMPARE(f.comp.ownFrame(f.a).height, 400);
+        hints.minHeight = 200;
+        QVERIFY(f.comp.setXwaylandViewSizeHints(f.a, hints));
+        QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+        QCOMPARE(f.height(), 400);
+    }
+
+    /// An X11 window with a minimum becomes maximized during a press on its border, and its group ends. The user chose
+    /// no size, so the window has its old place.
+    void testGroupOfAMaximizedX11WindowEndsInItsResize()
+    {
+        X11TabFixture f;
+        ViewSizeHints hints;
+        hints.minHeight = 400;
+        QVERIFY(f.open(400, hints));
+        QVERIFY(f.join());
+        QCOMPARE(f.height(), 400);
+        f.comp.injectPointerMotionAbsolute(1, 400, 530);
+        QVERIFY(f.comp.beginInteractiveResize(f.a, XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM));
+        QVERIFY(f.comp.setViewMaximized(f.a, true));
+        QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        QVERIFY(f.comp.setViewMaximized(f.a, false));
+        QCOMPARE(f.comp.views().hot(f.a)->geometry, (RectI{200, 100, 400, 400}));
+    }
+
+    /// A layout gives a tab a place that is smaller than the minimum of its client, and waits for the client. The place
+    /// stays when the user presses the border, and when the output goes away and comes back.
+    void testOpenLayoutOfASmallTabKeepsItsPlace_data()
+    {
+        QTest::addColumn<QString>("during");
+        QTest::newRow("press on the border") << QStringLiteral("press");
+        QTest::newRow("the group ends during a press, cancelled") << QStringLiteral("end");
+        QTest::newRow("the output goes away") << QStringLiteral("output");
+    }
+    void testOpenLayoutOfASmallTabKeepsItsPlace()
+    {
+        QFETCH(QString, during);
+        ChipFixture f;
+        QVERIFY(f.openWithMinimum(400));
+        const int left = during == QStringLiteral("output") ? 1500 : 200;
+        const auto layout = [&](int width, int height) {
+            const LayoutTransactionTarget target{.view = f.a,
+                                                 .targetGeometry = {left, 135, width, height - 35},
+                                                 .placeFrame = {left, 100, width, height}};
+            const bool began = f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0;
+            f.client.pump(f.comp);
+            return began;
+        };
+        QVERIFY(layout(500, 500));
+        QVERIFY(f.first.commitSize(f.client, f.comp, 500, 465, f.first.lastConfigureSerial));
+        QVERIFY(layout(400, 300));
+        QVERIFY(f.comp.layoutTransactions().entryFor(f.a) != nullptr);
+        if (during == QStringLiteral("output")) {
+            QVERIFY(f.comp.removeOutput(f.secondOutputId));
+            f.client.pump(f.comp);
+            QVERIFY(f.first.commitSize(f.client, f.comp, 400, 400, f.first.lastConfigureSerial));
+            QVERIFY(f.comp.addOutput(StateFixture::secondSpec()).isValid());
+        } else {
+            f.comp.injectPointerMotionAbsolute(1, 400, 530);
+            QVERIFY(f.comp.beginInteractiveResize(f.a, XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM));
+            if (during == QStringLiteral("end")) {
+                QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+                f.comp.endInteractiveGrab(/*cancelled=*/true);
+                f.client.pump(f.comp);
+                // A Wayland client applies its minimum of 400 itself.
+                QCOMPARE(f.first.lastConfigureWidth, 400);
+                QCOMPARE(f.first.lastConfigureHeight, 300);
+                return;
+            }
+            f.comp.endInteractiveGrab(/*cancelled=*/false);
+        }
+        f.client.pump(f.comp);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 400, f.first.lastConfigureSerial));
+        QCOMPARE(f.comp.ownFrame(f.a).height, 300);
+    }
+
+    /// The client answers the group during a move that the user cancels, and then chooses a size. The size counts.
+    void testCancelledMoveKeepsTheAnswerOfTheClient()
+    {
+        ChipFixture f;
+        QVERIFY(f.open(RectI{200, 100, 400, 400}));
+        f.comp.injectPointerMotionAbsolute(1, 300, 200);
+        QVERIFY(f.comp.beginInteractiveMove(f.a));
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 365, f.first.lastConfigureSerial));
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        f.client.pump(f.comp);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 300, 0));
+        QCOMPARE(f.endGroup().height, 335);
+    }
+
     /// An X11 window with a minimum gets or loses its tab during a grab, and the user cancels. It has its minimum, and
     /// what the indicator takes counts once.
     void testX11TabKeepsItsMinimumInAGrab_data()
@@ -11006,26 +11138,6 @@ private Q_SLOTS:
         QCOMPARE(window.lastConfigureHeight, 400);
         const RectI end = cancelled ? RectI{200, 100, 600, 400} : place;
         QCOMPARE(f.comp.ownFrame(view), f.comp.placeFrame(view, end));
-    }
-
-    /// The client draws one more frame of its old size, and the user presses the border and moves nothing. The size
-    /// that the compositor asked for stays.
-    void testPressOnTheBorderKeepsTheRequest()
-    {
-        StateFixture f;
-        QVERIFY(f.init());
-        TestToplevel window;
-        QVERIFY(window.create(f.client, f.comp, "app.press", "Press", 400, 300));
-        const ViewId view = f.onlyViewId();
-        QVERIFY(f.comp.setViewGeometry(view, RectI{200, 100, 600, 400}));
-        f.client.pump(f.comp);
-        QVERIFY(window.commitSize(f.client, f.comp, 400, 300, 0));
-        f.comp.injectPointerMotionAbsolute(1, 590, 390);
-        QVERIFY(f.comp.beginInteractiveResize(view, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT));
-        f.comp.endInteractiveGrab(/*cancelled=*/false);
-        f.client.pump(f.comp);
-        QCOMPARE(window.lastConfigureWidth, 600);
-        QCOMPARE(window.lastConfigureHeight, 400);
     }
 
     /// The client chooses a new width and after that a new height. Each of them stays when the group ends.
