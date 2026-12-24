@@ -5,6 +5,7 @@
 
 #include "SessionLockClients.h"
 
+#include <ipc/OutputsIpcTarget.h>
 #include <session/SessionManager.h>
 
 #include <chrono>
@@ -50,7 +51,18 @@ public:
         return powerChangeWorks;
     }
 
+    [[nodiscard]] bool applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals,
+                                                bool commit) override
+    {
+        if (commit) {
+            commits.insert(commits.end(), proposals.begin(), proposals.end());
+        }
+        return configurationWorks;
+    }
+
     bool powerChangeWorks = true;
+    bool configurationWorks = true;
+    std::vector<OutputConfigProposal> commits;
 
 private:
     HeadlessBackend m_inner;
@@ -236,6 +248,49 @@ private Q_SLOTS:
         QVERIFY(!s.comp.outputs().hot(outputs[1])->powerOn);
         s.comp.setSessionLocked(false);
         QVERIFY(s.comp.outputs().hot(outputs[1])->powerOn);
+    }
+
+    /// An output that IPC sets off goes off in the hardware too. Without that, it still shows the desktop after
+    /// `locked`.
+    void testOutputThatIpcSetsOff()
+    {
+        Session s;
+        auto owned = std::make_unique<FlippingMockBackend>(Session::outputSpecs(2));
+        FlippingMockBackend* const backend = owned.get();
+        QVERIFY(s.init(std::move(owned)));
+        const std::vector<OutputId> outputs(s.comp.outputs().ids().begin(), s.comp.outputs().ids().end());
+        const QString name = QString::fromStdString(s.comp.outputs().cold(outputs[1])->name);
+        OutputsIpcTarget target(&s.comp, nullptr, nullptr);
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        s.comp.commitOutputFrame(outputs[0], 1, 16'000'000ULL);
+        s.comp.onBackendPageFlipped(outputs[0], 0, 1, 0, true);
+        backend->commits.clear();
+
+        // The hardware refuses, so the output can still show the desktop and the lock waits for it.
+        backend->configurationWorks = false;
+        QVERIFY(!target.setEnabled(name, false));
+        QVERIFY(s.comp.outputs().hot(outputs[1])->enabled);
+        lock.client.pump(s.comp);
+        QVERIFY(!lock.confirmed);
+
+        backend->configurationWorks = true;
+        backend->commits.clear();
+        QVERIFY(target.setEnabled(name, false));
+        QCOMPARE(backend->commits.size(), std::size_t{1});
+        QCOMPARE(backend->commits.front().output, outputs[1]);
+        QVERIFY(!backend->commits.front().enabled);
+        QVERIFY(!s.comp.outputs().hot(outputs[1])->enabled);
+        lock.client.pump(s.comp);
+        QVERIFY(lock.confirmed);
+
+        // No change, so no modeset.
+        QVERIFY(target.setEnabled(name, false));
+        QCOMPARE(backend->commits.size(), std::size_t{1});
+        QVERIFY(target.setEnabled(name, true));
+        QCOMPARE(backend->commits.size(), std::size_t{2});
+        QVERIFY(backend->commits.back().enabled);
+        QVERIFY(s.comp.outputs().hot(outputs[1])->enabled);
     }
 
     void testAClientThatGivesUp()

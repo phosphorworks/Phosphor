@@ -1956,6 +1956,7 @@ target_include_directories(test_session_lock_takeover
 target_link_libraries(test_session_lock_takeover
     PRIVATE
         phosphor_core
+        phosphor_ipc_targets
         phosphor_session
         PkgConfig::WAYLAND_SERVER
         PkgConfig::WAYLAND_CLIENT

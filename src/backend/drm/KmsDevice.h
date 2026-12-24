@@ -117,6 +117,9 @@ struct KmsOutput
     std::array<KmsDumbBuffer, 2> shmFallbackBuffers{};
     std::size_t shmFallbackSlot = 0;
 
+    /// A black buffer for a modeset that has no frame to show. It lives until a frame replaces it on the screen.
+    KmsDumbBuffer blackBuffer{};
+
     // Hardware overlay plane staging & active scanout tracking (Phase 13b).
     bool overlayStaged = false;
     bool overlayActive = false;
