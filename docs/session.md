@@ -40,6 +40,10 @@ launching a duplicate lock command. Phosphor holds the sleep delay inhibitor unt
 on all outputs or the 2000 ms timeout expires. On `PrepareForSleep(false)`, Phosphor turns all outputs back on, notifies
 user activity, and re-acquires the delay inhibitor.
 
+While the session is locked, only the lock surfaces get input. Phosphor still records which window is active, with the
+same focus rules as in an unlocked session. A window that opens behind the lock screen and may take the focus gets it
+after the unlock. Until then, no window gets a key, the pointer or the activated state.
+
 On shutdown, Phosphor stops `phosphor-session.target` and unsets `WAYLAND_DISPLAY`, `DISPLAY`, `XAUTHORITY`,
 `PHOSPHOR_SOCKET`, and any Phosphor-defaulted `QT_QPA_PLATFORMTHEME` from the `systemd --user` environment.
 

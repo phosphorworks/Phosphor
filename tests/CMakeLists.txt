@@ -1869,3 +1869,31 @@ set_property(TEST test_session_management APPEND PROPERTY ENVIRONMENT_MODIFICATI
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"
 )
+
+add_executable(test_focus_while_locked
+    test_focus_while_locked.cpp
+    "${TEST_SESSION_LOCK_CLIENT_HDR}"
+    "${TEST_TEXT_INPUT_V3_CLIENT_HDR}"
+    "${TEST_WLR_LAYER_SHELL_CLIENT_HDR}"
+    "${TEST_XDG_ACTIVATION_CLIENT_HDR}"
+)
+add_dependencies(test_focus_while_locked phosphor_wayland_backend)
+target_include_directories(test_focus_while_locked
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_focus_while_locked
+    PRIVATE
+        phosphor_core
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Core
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_focus_while_locked PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_focus_while_locked COMMAND test_focus_while_locked)
+phosphor_configure_test_properties(test_focus_while_locked)

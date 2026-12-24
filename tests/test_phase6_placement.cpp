@@ -1542,7 +1542,7 @@ private Q_SLOTS:
         row("request before the window maps, extreme", "before map", FocusStealingPrevention::Extreme, false);
         row("high, from the active program, before the map", "active before map", FocusStealingPrevention::High, true);
         row("high, from the active program, then its own", "active, own", FocusStealingPrevention::High, true);
-        row("locked session", "locked", FocusStealingPrevention::Low, false);
+        row("locked session", "locked", FocusStealingPrevention::Low, true);
         row("window shown again", "shown again", FocusStealingPrevention::Low, true);
         row("second request", "second", FocusStealingPrevention::Low, false);
         row("request after the window had the focus", "had focus", FocusStealingPrevention::Low, false);
