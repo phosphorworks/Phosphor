@@ -624,7 +624,8 @@ bool DrmBackend::dispatchPageFlipsForKms(KmsDevice& kms)
         ++m_pageFlipsCompleted;
         if (const KmsOutput* const out = kms.findOutputByCrtc(ev.crtcId); out && out->outputId.isValid()) {
             const OutputId outputId = out->outputId;
-            if (ev.poweredOff) {
+            // A configuration can turn the hardware off before the flip completes. Then no power-off is pending here.
+            if (ev.poweredOff || !out->powerOn) {
                 if (m_compositor) {
                     m_compositor->onBackendPageFlipDiscarded(outputId);
                     m_compositor->releaseOutputDirectScanoutPins(outputId);
@@ -636,8 +637,6 @@ bool DrmBackend::dispatchPageFlipsForKms(KmsDevice& kms)
                 if (m_compositor) {
                     m_compositor->syncBackendOutputPowerMode(outputId, true);
                 }
-            } else if (!out->powerOn) {
-                continue;
             }
             if (m_compositor) {
                 const std::uint64_t tsNs = monotonicHwClock ? ev.presentTimeNs : 0;
@@ -862,47 +861,76 @@ bool DrmBackend::applyOutputConfiguration(const std::vector<OutputConfigProposal
     if (m_secondaryCards.empty()) {
         return m_kms.applyOutputConfiguration(proposals, commit);
     }
-    std::vector<OutputConfigProposal> primaryProps;
-    std::vector<std::vector<OutputConfigProposal>> secProps(m_secondaryCards.size());
+    struct CardConfig
+    {
+        KmsDevice* kms = nullptr;
+        std::vector<OutputConfigProposal> proposals;
+        std::vector<KmsDevice::OutputConfig> before;
+    };
+    std::vector<CardConfig> cards;
     for (const OutputConfigProposal& prop : proposals) {
-        if (m_kms.findOutputById(prop.output) != nullptr) {
-            primaryProps.push_back(prop);
-            continue;
-        }
-        bool matched = false;
-        for (std::size_t i = 0; i < m_secondaryCards.size(); ++i) {
-            if (m_secondaryCards[i].kms && m_secondaryCards[i].kms->findOutputById(prop.output) != nullptr) {
-                secProps[i].push_back(prop);
-                matched = true;
-                break;
-            }
-        }
-        if (!matched) {
+        KmsDevice* const kms = kmsForOutput(prop.output);
+        if (!kms || !kms->findOutputById(prop.output)) {
             return false;
         }
+        auto card = std::find_if(cards.begin(), cards.end(), [kms](const CardConfig& c) {
+            return c.kms == kms;
+        });
+        if (card == cards.end()) {
+            card = cards.insert(cards.end(), CardConfig{kms, {}, {}});
+        }
+        card->proposals.push_back(prop);
     }
     // Always validate every touched card first before committing any card.
-    if (!primaryProps.empty() && !m_kms.applyOutputConfiguration(primaryProps, /*commit=*/false)) {
-        return false;
-    }
-    for (std::size_t i = 0; i < m_secondaryCards.size(); ++i) {
-        if (!secProps[i].empty() && !m_secondaryCards[i].kms->applyOutputConfiguration(secProps[i], /*commit=*/false)) {
+    for (const CardConfig& card : cards) {
+        if (!card.kms->applyOutputConfiguration(card.proposals, /*commit=*/false)) {
             return false;
         }
     }
     if (!commit) {
         return true;
     }
-    bool ok = true;
-    if (!primaryProps.empty()) {
-        ok = m_kms.applyOutputConfiguration(primaryProps, /*commit=*/true) && ok;
+    for (std::size_t i = 0; i < cards.size(); ++i) {
+        cards[i].before = cards[i].kms->outputConfigs(cards[i].proposals);
+        if (cards[i].kms->applyOutputConfiguration(cards[i].proposals, /*commit=*/true)) {
+            continue;
+        }
+        // The caller keeps the old state, so the cards that changed already go back to it.
+        std::optional<OutputChangeScope> changes;
+        if (m_compositor) {
+            changes.emplace(*m_compositor);
+        }
+        for (std::size_t done = i; done-- > 0;) {
+            const bool restored = cards[done].kms->restoreOutputConfigs(cards[done].before);
+            for (const KmsDevice::OutputConfig& config : cards[done].before) {
+                syncOutputAfterRollback(*cards[done].kms, config.output, restored);
+            }
+        }
+        return false;
     }
-    for (std::size_t i = 0; i < m_secondaryCards.size(); ++i) {
-        if (!secProps[i].empty()) {
-            ok = m_secondaryCards[i].kms->applyOutputConfiguration(secProps[i], /*commit=*/true) && ok;
+    return true;
+}
+
+void DrmBackend::syncOutputAfterRollback(const KmsDevice& kms, OutputId outputId, bool restored)
+{
+    const KmsOutput* const out = kms.findOutputById(outputId);
+    if (!out || !m_compositor) {
+        return;
+    }
+    if (!restored) {
+        // The hardware keeps the new state, so the compositor takes it too.
+        (void)m_compositor->setOutputEnabled(outputId, out->enabled);
+        if (out->enabled) {
+            (void)m_compositor->setOutputMode(outputId, out->currentMode.width, out->currentMode.height,
+                                              out->currentMode.refreshMilliHz);
         }
     }
-    return ok;
+    if (out->enabled) {
+        m_compositor->invalidateOutputBuffers(outputId);
+        if (out->powerOn && m_frameReadyCallback) {
+            m_frameReadyCallback(m_frameReadyUserData, outputId);
+        }
+    }
 }
 
 bool DrmBackend::supportsHardwareOutputPower(OutputId outputId) const noexcept

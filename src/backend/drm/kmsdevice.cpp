@@ -401,7 +401,11 @@ bool KmsDevice::setOutputHdr(OutputId outputId, bool enabled, const ColorImageDe
     out->fullModesetRequired = true;
     m_scanoutConfigCache.clear();
 
-    if (m_sessionActive && out->enabled && out->powerOn && out->currentFbId != 0 && !out->flipPending) {
+    // After a hotplug changed the mode, the frame on the screen does not fit. The next frame brings both changes.
+    const bool frameFitsMode =
+        out->currentMode.width == out->committedMode.width && out->currentMode.height == out->committedMode.height;
+    if (m_sessionActive && out->enabled && out->powerOn && out->currentFbId != 0 && !out->flipPending
+        && frameFitsMode) {
         KmsStagedOutputState st;
         st.connectorId = out->connectorId;
         st.crtcId = out->crtcId;
@@ -415,6 +419,7 @@ bool KmsDevice::setOutputHdr(OutputId outputId, bool enabled, const ColorImageDe
         st.primaryFbHeight = out->currentMode.height;
         applyCurrentPrimaryRectToStaged(*out, st);
         st.fullModesetRequired = true;
+        st.clearLinkStatus = out->clearLinkStatus;
         if (out->currentMode.width > 0 && out->currentMode.height > 0) {
             st.hasMode = true;
             st.mode = out->currentMode;
@@ -1071,6 +1076,7 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
         out->desiredAdaptiveSync = st.adaptiveSync;
         if (st.hasMode) {
             out->currentMode = st.mode;
+            out->committedMode = st.mode;
         }
         if (rec.modeBlobId != 0) {
             destroyCompositorBlob(out->activeModeBlobId);
@@ -1157,8 +1163,11 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
                     out->currentSrcW16 = st.primarySrcW16;
                     out->currentSrcH16 = st.primarySrcH16;
                 }
-                out->fullModesetRequired = false;
-                out->clearLinkStatus = false;
+                // A commit without a mode does not take the place of a modeset that is still due.
+                if (st.fullModesetRequired || st.hasMode) {
+                    out->fullModesetRequired = false;
+                    out->clearLinkStatus = false;
+                }
             } else if (st.hasMode) {
                 // Mode changed without a matching-size FB yet: keep fullModesetRequired for the next frame.
                 out->currentFbId = 0;
@@ -1260,18 +1269,24 @@ bool KmsDevice::applyOutputConfiguration(const std::vector<OutputConfigProposal>
                 st.hasMode = true;
             }
 
-            // Attach the existing primary FB only when its dimensions match the target mode.
+            const std::int32_t targetW = st.hasMode ? st.mode.width : out->currentMode.width;
+            const std::int32_t targetH = st.hasMode ? st.mode.height : out->currentMode.height;
             if (out->currentFbId != 0 && out->currentFbId != out->blackBuffer.fbId) {
-                const KmsFbRecord* const fbRec = findFramebufferById(out->outputId, out->currentFbId);
-                const std::int32_t targetW = st.hasMode ? st.mode.width : out->currentMode.width;
-                const std::int32_t targetH = st.hasMode ? st.mode.height : out->currentMode.height;
-                if (!fbRec || (fbRec->width == targetW && fbRec->height == targetH)) {
+                if (out->currentHasCustomRect && targetW == out->committedMode.width
+                    && targetH == out->committedMode.height) {
+                    // The frame of a client can have another size than the mode. It stays, because nothing repaints an
+                    // output that does not change.
                     st.primaryFbId = out->currentFbId;
-                    st.primaryFbWidth = fbRec ? fbRec->width : targetW;
-                    st.primaryFbHeight = fbRec ? fbRec->height : targetH;
+                    applyCurrentPrimaryRectToStaged(*out, st);
+                } else if (const auto [fbW, fbH] = framebufferSize(*out, out->currentFbId);
+                           fbW == targetW && fbH == targetH) {
+                    st.primaryFbId = out->currentFbId;
+                    st.primaryFbWidth = fbW;
+                    st.primaryFbHeight = fbH;
                 }
-            } else if (st.hasMode && out->powerOn) {
-                // Drivers reject ACTIVE=1 without an FB, so an output that has no frame yet starts black.
+            }
+            if (st.primaryFbId == 0 && st.hasMode && out->powerOn) {
+                // Drivers reject ACTIVE=1 without an FB that covers the mode, so an output with no such frame is black.
                 KmsDumbBuffer& black = blackBuffers.emplace_back(st.connectorId, KmsDumbBuffer{}).second;
                 if (!m_ops->createDumbBuffer(m_drmFd, static_cast<std::uint32_t>(st.mode.width),
                                              static_cast<std::uint32_t>(st.mode.height), DRM_FORMAT_XRGB8888, black)) {
@@ -1294,13 +1309,83 @@ bool KmsDevice::applyOutputConfiguration(const std::vector<OutputConfigProposal>
         for (auto& [connectorId, buffer] : blackBuffers) {
             if (KmsOutput* const out = findOutputByConnector(connectorId)) {
                 std::swap(out->blackBuffer, buffer);
+                out->currentFbKey = 0;
+                out->currentOverlayFbKey = 0;
+                // The flip of an older frame can still complete, but that frame is not on the screen any more.
+                out->pendingFbKey = 0;
+                out->pendingOverlayFbKey = 0;
+                if (out->pendingFlipKind != KmsPendingFlipKind::CursorOnly) {
+                    out->pendingFlipKind = KmsPendingFlipKind::None;
+                }
             }
         }
+        releaseRetiredFramebuffers();
         for (const OutputConfigProposal& prop : proposals) {
+            // A flip that completes later must not bring back the rectangle from before the commit.
+            if (KmsOutput* const out = findOutputById(prop.output)) {
+                out->pendingHasCustomRect = out->currentHasCustomRect;
+            }
             clearOverlayPlanes(prop.output);
         }
     }
     return true;
+}
+
+std::vector<KmsDevice::OutputConfig> KmsDevice::outputConfigs(const std::vector<OutputConfigProposal>& proposals) const
+{
+    std::vector<OutputConfig> configs;
+    configs.reserve(proposals.size());
+    for (const OutputConfigProposal& prop : proposals) {
+        if (const KmsOutput* const out = findOutputById(prop.output)) {
+            configs.push_back(OutputConfig{prop.output, out->enabled, out->desiredAdaptiveSync, out->currentMode});
+        }
+    }
+    return configs;
+}
+
+bool KmsDevice::restoreOutputConfigs(const std::vector<OutputConfig>& configs)
+{
+    std::vector<OutputConfigProposal> proposals;
+    std::vector<std::pair<OutputId, KmsMode>> failedModes;
+    proposals.reserve(configs.size());
+    failedModes.reserve(configs.size());
+    for (const OutputConfig& config : configs) {
+        KmsOutput* const out = findOutputById(config.output);
+        if (!out) {
+            continue;
+        }
+        // A proposal with no mode takes the current one, which can be a mode that the connector does not list.
+        failedModes.emplace_back(config.output, std::exchange(out->currentMode, config.mode));
+        OutputConfigProposal prop;
+        prop.output = config.output;
+        prop.enabled = config.enabled;
+        prop.hasAdaptiveSync = true;
+        prop.adaptiveSync = config.adaptiveSync;
+        proposals.push_back(prop);
+    }
+    if (applyOutputConfiguration(proposals, /*commit=*/true)) {
+        return true;
+    }
+    for (const auto& [id, mode] : failedModes) {
+        if (KmsOutput* const out = findOutputById(id)) {
+            out->currentMode = mode;
+        }
+    }
+    return false;
+}
+
+std::pair<std::int32_t, std::int32_t> KmsDevice::framebufferSize(const KmsOutput& out,
+                                                                 std::uint32_t fbId) const noexcept
+{
+    if (const KmsFbRecord* const record = findFramebufferById(out.outputId, fbId)) {
+        return {record->width, record->height};
+    }
+    for (const KmsDumbBuffer& buffer : out.shmFallbackBuffers) {
+        if (buffer.fbId == fbId) {
+            return {static_cast<std::int32_t>(buffer.width), static_cast<std::int32_t>(buffer.height)};
+        }
+    }
+    return {0, 0};
 }
 
 KmsStagedOutputState KmsDevice::buildPowerOffStagedState(const KmsOutput& out, bool detachConnector) const noexcept
@@ -2620,6 +2705,10 @@ void KmsDevice::flushPendingCursor(OutputId outputId, void* flipUserData)
         || !out->enabled || !out->powerOn || out->flipPending || out->currentFbId == 0) {
         return;
     }
+    // This commit has no mode. The next frame does the modeset and brings the cursor too.
+    if (out->fullModesetRequired) {
+        return;
+    }
 
     KmsStagedOutputState st;
     st.connectorId = out->connectorId;
@@ -3012,6 +3101,43 @@ void KmsDevice::onSessionPaused()
     releaseRetiredFramebuffers();
 }
 
+bool KmsDevice::turnAllPipesOff()
+{
+    std::vector<AtomicPropUpdate> updates;
+    const auto clearProp = [&updates](std::uint32_t objectId, std::uint32_t propId) {
+        if (objectId != 0 && propId != 0) {
+            updates.push_back(AtomicPropUpdate{objectId, propId, 0});
+        }
+    };
+    for (const KmsConnectorInfo& conn : m_connectors) {
+        clearProp(conn.connectorId, conn.props.crtcId);
+    }
+    for (const KmsCrtcInfo& crtc : m_crtcs) {
+        clearProp(crtc.crtcId, crtc.props.active);
+        clearProp(crtc.crtcId, crtc.props.modeId);
+    }
+    for (const KmsPlaneInfo& plane : m_planes) {
+        clearProp(plane.planeId, plane.props.fbId);
+        clearProp(plane.planeId, plane.props.crtcId);
+    }
+    if (m_ops->atomicCommit(m_drmFd, updates, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) != 0) {
+        return false;
+    }
+    for (KmsOutput& out : m_outputs) {
+        out.currentFbId = 0;
+        out.currentFbKey = 0;
+        out.currentHasCustomRect = false;
+        out.fullModesetRequired = true;
+        out.hwCursorActive = false;
+        out.hwCursorVisible = false;
+        out.cursorCommitPending = false;
+        out.cursorFbId = 0;
+    }
+    m_scanoutConfigCache.clear();
+    releaseRetiredFramebuffers();
+    return true;
+}
+
 void KmsDevice::onSessionResumed()
 {
     m_sessionActive = true;
@@ -3030,12 +3156,21 @@ void KmsDevice::onSessionResumed()
             powerOffStates.push_back(buildPowerOffStagedState(out, /*detachConnector=*/true));
         }
     }
-    if (!powerOffStates.empty()) {
-        if (!testOrCommitStaged(powerOffStates, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr)
-            && powerOffStates.size() > 1) {
-            for (const KmsStagedOutputState& st : powerOffStates) {
-                (void)testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
-            }
+    // Each output gets its own modeset with its next frame, so each one must work on its own. It does not when the
+    // other session used a CRTC of ours for another connector, or a CRTC that we do not use.
+    bool routingWorks = powerOffStates.empty()
+        || testOrCommitStaged(powerOffStates, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
+    for (std::size_t i = 0; routingWorks && i < m_outputs.size(); ++i) {
+        const KmsOutput& out = m_outputs[i];
+        if (out.enabled && out.powerOn && out.outputId.isValid()) {
+            OutputConfigProposal prop;
+            prop.output = out.outputId;
+            routingWorks = applyOutputConfiguration({prop}, /*commit=*/false);
+        }
+    }
+    if (!routingWorks && !turnAllPipesOff()) {
+        for (const KmsStagedOutputState& st : powerOffStates) {
+            (void)testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
         }
     }
 }

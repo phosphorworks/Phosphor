@@ -10,6 +10,8 @@
 #include <gpu/Renderer.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
+#include "ext-session-lock-v1-client-protocol.h"
+
 #include <QDir>
 #include <QElapsedTimer>
 #include <QGuiApplication>
@@ -23,9 +25,11 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 
 #include <drm_fourcc.h>
 #include <drm_mode.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
+#include <wayland-client.h>
 
 #include <algorithm>
 #include <cmath>
@@ -33,6 +37,7 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -129,6 +134,28 @@ drmModeModeInfo makeRawMode(std::uint16_t w, std::uint16_t h, std::uint32_t cloc
     m.type = preferred ? DRM_MODE_TYPE_PREFERRED : 0;
     std::snprintf(m.name, sizeof(m.name), "%ux%u", static_cast<unsigned>(w), static_cast<unsigned>(h));
     return m;
+}
+
+void pumpWayland(Compositor& comp, wl_display* cDisp, int rounds = 8)
+{
+    const int cFd = wl_display_get_fd(cDisp);
+    for (int i = 0; i < rounds; ++i) {
+        (void)wl_display_flush(cDisp);
+        comp.display().dispatchPending(0);
+        comp.display().flushClients();
+        (void)wl_display_dispatch_pending(cDisp);
+        if (wl_display_prepare_read(cDisp) == 0) {
+            struct pollfd pfd{};
+            pfd.fd = cFd;
+            pfd.events = POLLIN;
+            if (::poll(&pfd, 1, 5) > 0 && (pfd.revents & POLLIN) != 0) {
+                (void)wl_display_read_events(cDisp);
+            } else {
+                wl_display_cancel_read(cDisp);
+            }
+            (void)wl_display_dispatch_pending(cDisp);
+        }
+    }
 }
 
 KmsConnectorInfo makeConnector(std::uint32_t id, std::uint32_t type, std::uint32_t typeId, bool connected,
@@ -228,6 +255,8 @@ struct MockKmsState
 
     bool rejectAllTestOnly = false;
     bool failCommit = false;
+    /// The commits that still succeed before each later one fails. Negative means no limit.
+    int commitsBeforeFailure = -1;
     bool failHandleEvents = false;
 };
 
@@ -285,6 +314,10 @@ public:
             return -EINVAL;
         }
         if (!isTest && m_state->failCommit) {
+            return -EBUSY;
+        }
+        if (!isTest && m_state->commitsBeforeFailure >= 0 && m_state->commitsBeforeFailure-- == 0) {
+            m_state->commitsBeforeFailure = 0;
             return -EBUSY;
         }
         return 0;
@@ -569,7 +602,14 @@ public:
 
     bool isDmabufBufferBusy(OutputId /*outputId*/, std::uint64_t /*bufferKey*/) const noexcept override
     {
-        return false;
+        return buffersBusy;
+    }
+
+    bool buffersBusy = false;
+
+    bool supportsHardwareOutputPower(OutputId /*outputId*/) const noexcept override
+    {
+        return true;
     }
 
     void retireDmabufBuffer(OutputId outputId, std::uint64_t bufferKey) override
@@ -905,6 +945,181 @@ private Q_SLOTS:
         QCOMPARE(comp.outputs().ids().size(), std::size_t{1});
         QVERIFY(comp.outputs().hot(primaryOut) != nullptr);
         QVERIFY(comp.outputs().hot(secondaryOut) == nullptr);
+    }
+
+    void testFailedCommitPutsTheOtherCardBack_data()
+    {
+        QTest::addColumn<bool>("turnOff");
+        QTest::addColumn<bool>("restoreWorks");
+        QTest::newRow("off, put back") << true << true;
+        QTest::newRow("off, stays off") << true << false;
+        QTest::newRow("mode, put back") << false << true;
+        QTest::newRow("mode, stays") << false << false;
+    }
+
+    /// One configuration changes two cards, and the commit of the second card fails.
+    void testFailedCommitPutsTheOtherCardBack()
+    {
+        QFETCH(const bool, turnOff);
+        QFETCH(const bool, restoreWorks);
+        ScopedTestEnv env;
+        QVERIFY(env.isValid());
+        const auto makeCard = [](std::uint32_t base) {
+            auto state = std::make_shared<MockKmsState>();
+            state->crtcs.push_back(makeCrtc(base, 0));
+            state->planes.push_back(makePlane(base + 10, 1u << 0, KmsPlaneType::Primary));
+            state->connectors.push_back(makeConnector(base + 20, DRM_MODE_CONNECTOR_HDMIA, 1, true, 1u << 0));
+            return state;
+        };
+        const auto firstCard = makeCard(10);
+        const auto secondCard = makeCard(110);
+
+        DrmBackendOptions opts;
+        opts.preferredCardPath = "/dev/dri/card0";
+        opts.primaryDrmDeviceIdOverride = makedev(226, 0);
+        opts.seatOps = std::make_unique<MockSeatOps>();
+        opts.kmsOps = std::make_unique<MockKmsOps>(firstCard);
+        opts.enableLibinput = false;
+        opts.enableUdev = false;
+        opts.discoverSecondaryCards = false;
+        SecondaryCardConfig secCfg;
+        secCfg.cardPath = "/dev/dri/card1";
+        secCfg.overrideDrmDeviceId = makedev(226, 1);
+        secCfg.kmsOps = std::make_unique<MockKmsOps>(secondCard);
+        opts.secondaryCards.push_back(std::move(secCfg));
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<DrmBackend>(std::move(opts))));
+        const auto compGuard = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+        auto* const drm = static_cast<DrmBackend*>(comp.backend());
+        const OutputId first = comp.outputByName("HDMI-A-1");
+        const OutputId second = comp.outputByName("card1-HDMI-A-1");
+        QVERIFY(first.isValid() && second.isValid());
+        std::vector<OutputId> repainted;
+        drm->setFrameReadyCallback(
+            [](void* ud, OutputId id) {
+                static_cast<std::vector<OutputId>*>(ud)->push_back(id);
+            },
+            &repainted);
+
+        OutputConfigProposal firstConfig;
+        firstConfig.output = first;
+        firstConfig.enabled = !turnOff;
+        firstConfig.hasMode = !turnOff;
+        firstConfig.width = 1280;
+        firstConfig.height = 720;
+        OutputConfigProposal secondConfig = firstConfig;
+        secondConfig.output = second;
+        secondConfig.enabled = true;
+        secondConfig.hasMode = true;
+        firstCard->commitsBeforeFailure = restoreWorks ? -1 : 1;
+        secondCard->failCommit = true;
+        QVERIFY(!drm->applyOutputConfiguration({firstConfig, secondConfig}, /*commit=*/true));
+
+        const KmsOutput* const out = drm->kms().findOutputById(first);
+        QVERIFY(out != nullptr);
+        QCOMPARE(out->enabled, !turnOff || restoreWorks);
+        QCOMPARE(out->currentMode.width, turnOff || restoreWorks ? 1920 : 1280);
+        // The compositor has the state of the hardware in each case.
+        QCOMPARE(comp.outputs().hot(first)->enabled, out->enabled);
+        QCOMPARE(comp.outputs().hot(first)->pixelWidth, out->currentMode.width);
+        QCOMPARE(drm->canPresentOutput(first), out->enabled);
+        QCOMPARE(std::find(repainted.begin(), repainted.end(), first) != repainted.end(), out->enabled);
+        QVERIFY(comp.outputs().hot(second)->enabled);
+        QCOMPARE(comp.outputs().hot(second)->pixelWidth, 1920);
+        QCOMPARE(drm->secondaryKms(0)->findOutputById(second)->currentMode.width, 1920);
+    }
+
+    /// An output that gets no frame, because each buffer stays busy, does not keep the lock from the confirmation.
+    void testLockWhenTheRendererMakesNoFrame()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.isValid());
+        GpuDevice device;
+        if (!device.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true) || !device.canExportDmabuf()) {
+            QSKIP("Software Vulkan with dma-buf export is not available on this host");
+        }
+        const std::vector<DrmFormatModifier> formats{DrmFormatModifier{DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR},
+                                                     DrmFormatModifier{DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR},
+                                                     DrmFormatModifier{DRM_FORMAT_XBGR8888, DRM_FORMAT_MOD_LINEAR},
+                                                     DrmFormatModifier{DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR}};
+        auto owned = std::make_unique<MockMultiGpuBackend>(std::vector<MockMultiGpuBackend::OutputCfg>{
+            {"PRIMARY-1", 0, 0, 160, 120, makedev(226, 10), false, formats}});
+        MockMultiGpuBackend* const backend = owned.get();
+        Compositor comp;
+        QVERIFY(comp.init(std::move(owned)));
+        const OutputId output = backend->outputOrder().front();
+        Renderer renderer;
+        QVERIFY(renderer.init(&device));
+        const auto rendererGuard = qScopeGuard([&]() {
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+        });
+        renderer.attachCompositor(comp);
+        std::uint64_t now = 1'000'000'000ULL;
+        comp.setClockOverrideNs(now);
+
+        wl_display* const display = wl_display_connect(comp.display().socketName().c_str());
+        QVERIFY(display != nullptr);
+        ext_session_lock_manager_v1* manager = nullptr;
+        wl_registry* const registry = wl_display_get_registry(display);
+        static const wl_registry_listener kRegistryListener = {
+            .global =
+                [](void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t) {
+                    if (std::string_view(iface) == ext_session_lock_manager_v1_interface.name) {
+                        *static_cast<ext_session_lock_manager_v1**>(data) = static_cast<ext_session_lock_manager_v1*>(
+                            wl_registry_bind(reg, name, &ext_session_lock_manager_v1_interface, 1));
+                    }
+                },
+            .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+        };
+        wl_registry_add_listener(registry, &kRegistryListener, &manager);
+        pumpWayland(comp, display);
+        QVERIFY(manager != nullptr);
+
+        backend->buffersBusy = true;
+        bool confirmed = false;
+        ext_session_lock_v1* const lock = ext_session_lock_manager_v1_lock(manager);
+        static const ext_session_lock_v1_listener kLockListener = {
+            .locked =
+                [](void* data, ext_session_lock_v1*) {
+                    *static_cast<bool*>(data) = true;
+                },
+            .finished = [](void*, ext_session_lock_v1*) { },
+        };
+        ext_session_lock_v1_add_listener(lock, &kLockListener, &confirmed);
+        const auto clientGuard = qScopeGuard([&]() {
+            ext_session_lock_v1_destroy(lock);
+            ext_session_lock_manager_v1_destroy(manager);
+            wl_registry_destroy(registry);
+            wl_display_disconnect(display);
+        });
+        pumpWayland(comp, display);
+        QVERIFY(comp.isSessionLocked());
+
+        comp.damageAllOutputs();
+        const auto renderFor = [&](std::uint64_t durationNs) {
+            for (const std::uint64_t end = now + durationNs; now < end;) {
+                now += 100'000'000ULL;
+                comp.setClockOverrideNs(now);
+                (void)renderer.renderFrame(comp, static_cast<std::uint32_t>(now / 1'000'000ULL));
+            }
+            pumpWayland(comp, display);
+        };
+        renderFor(Compositor::MaxLockedFrameFailureNs);
+        QVERIFY(!confirmed);
+        QVERIFY(comp.outputs().hot(output)->powerOn);
+        // Time with no request for a frame does not count.
+        now += 10 * Compositor::MaxLockedFrameFailureNs;
+        renderFor(Compositor::MaxLockedFrameFailureNs);
+        QVERIFY(!confirmed);
+        renderFor(200'000'000ULL);
+        QVERIFY(confirmed);
+        QVERIFY(!comp.outputs().hot(output)->powerOn);
+        comp.setSessionLocked(false);
+        QVERIFY(comp.outputs().hot(output)->powerOn);
     }
 
     void testRealVulkanCrossDeviceLinearCopyAndBlit()

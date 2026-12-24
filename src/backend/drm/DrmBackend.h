@@ -221,6 +221,9 @@ private:
 
     void registerEpollFd(int fd, std::uint32_t tag);
     void unregisterEpollFd(int fd);
+    /// Repaint an output after a configuration of several cards failed. When its card could not go back to the old
+    /// state, the compositor takes the state of the hardware.
+    void syncOutputAfterRollback(const KmsDevice& kms, OutputId outputId, bool restored);
     [[nodiscard]] KmsDevice* kmsForOutput(OutputId outputId, dev_t* outDev = nullptr,
                                           bool* outIsSecondary = nullptr) noexcept;
     [[nodiscard]] const KmsDevice* kmsForOutput(OutputId outputId, dev_t* outDev = nullptr,

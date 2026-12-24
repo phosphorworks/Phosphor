@@ -36,6 +36,7 @@
 #include <cerrno>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -242,6 +243,17 @@ struct RecordedAtomicCall
     std::uint32_t flags = 0;
 };
 
+/// The value that @p call gives a property, or none when the call leaves it alone.
+std::optional<std::uint64_t> valueInCall(const RecordedAtomicCall& call, std::uint32_t objectId, std::uint32_t propId)
+{
+    for (const AtomicPropUpdate& u : call.updates) {
+        if (u.objectId == objectId && u.propId == propId) {
+            return u.value;
+        }
+    }
+    return std::nullopt;
+}
+
 struct MockKmsState
 {
     std::vector<KmsConnectorInfo> connectors;
@@ -266,6 +278,11 @@ struct MockKmsState
     /// Reject a CRTC that goes on with no primary FB, as real drivers do.
     bool rejectActiveWithoutFb = false;
     bool failDumbBuffer = false;
+    /// A CRTC that another session left on, for a connector that we use with another CRTC. The kernel rejects each
+    /// request that leaves this CRTC on with no connector.
+    std::uint32_t foreignCrtc = 0;
+    /// Reject each request that turns more than one CRTC off.
+    bool rejectSeveralCrtcsOff = false;
     bool rejectCursorPlane = false;
     bool failCommit = false;
     int failBlobAfterCount = -1;
@@ -332,6 +349,25 @@ public:
         const bool isTest = (flags & DRM_MODE_ATOMIC_TEST_ONLY) != 0;
         if (isTest && m_state->rejectAllTestOnly) {
             return -EINVAL;
+        }
+        if (m_state->rejectSeveralCrtcsOff
+            && std::count_if(updates.begin(), updates.end(),
+                             [](const AtomicPropUpdate& u) {
+                                 return u.propId == 2001 && u.value == 0;
+                             })
+                > 1) {
+            return -EINVAL;
+        }
+        if (m_state->foreignCrtc != 0) {
+            const bool turnsOff = std::any_of(updates.begin(), updates.end(), [this](const AtomicPropUpdate& u) {
+                return u.objectId == m_state->foreignCrtc && u.propId == 2001 && u.value == 0;
+            });
+            if (!turnsOff) {
+                return -EINVAL;
+            }
+            if (!isTest) {
+                m_state->foreignCrtc = 0;
+            }
         }
         if (m_state->rejectActiveWithoutFb) {
             const bool goesOn = std::any_of(updates.begin(), updates.end(), [this](const AtomicPropUpdate& u) {
@@ -602,7 +638,12 @@ private Q_SLOTS:
     void testSessionHotkeys();
     void testWritebackConnectorExcludedAndCapturesScanout();
     void testKmsDpmsPowerOffWakeAndDeferredPageFlip();
+    void testResumeWithTheRoutingOfAnotherSession_data();
+    void testResumeWithTheRoutingOfAnotherSession();
+    void testModeChangeWithAFrameOfAnotherSize_data();
+    void testModeChangeWithAFrameOfAnotherSize();
     void testKmsDpmsVtSwitchHotplugAndHeadlessFallback();
+    void testKmsDpmsWaylandProtocolsAndFailureRollback_data();
     void testKmsDpmsWaylandProtocolsAndFailureRollback();
     void testLiveVkmsAtomicScanoutAndWriteback();
 };
@@ -983,6 +1024,7 @@ void Phase8DrmTest::testHardwareCursorTestOnlyFallbackAndShmRelease()
 
     // Flushing standalone cursor commit on an active scanout FB clears cursorCommitPending cleanly.
     kmsOut->currentFbId = 500;
+    kmsOut->fullModesetRequired = false;
     comp.backend()->flushHardwareCursor(oid);
     QVERIFY(!kmsOut->cursorCommitPending);
     QVERIFY(drm->hasPendingPageFlip(oid));
@@ -2371,6 +2413,274 @@ void Phase8DrmTest::testKmsDpmsPowerOffWakeAndDeferredPageFlip()
     QCOMPARE(wokenOutputs.front(), dp1);
 }
 
+void Phase8DrmTest::testResumeWithTheRoutingOfAnotherSession_data()
+{
+    QTest::addColumn<bool>("oneIsOff");
+    QTest::newRow("both outputs on") << false;
+    QTest::newRow("one output off") << true;
+}
+
+/// Another session used a CRTC that Phosphor does not use. The outputs that are off go off all the same, and the others
+/// show their next frame.
+void Phase8DrmTest::testResumeWithTheRoutingOfAnotherSession()
+{
+    QFETCH(const bool, oneIsOff);
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    auto kmsState = std::make_shared<MockKmsState>();
+    kmsState->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 1u << 0),
+                            makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 1u << 1)};
+    kmsState->crtcs = {makeCrtc(20, 0), makeCrtc(21, 1), makeCrtc(22, 2)};
+    kmsState->planes = {makePlane(30, 1u << 0, KmsPlaneType::Primary), makePlane(31, 1u << 1, KmsPlaneType::Primary),
+                        makePlane(40, 1u << 0, KmsPlaneType::Cursor)};
+    kmsState->rejectActiveWithoutFb = true;
+    auto seatState = std::make_shared<MockSeatState>();
+    DrmBackendOptions opts;
+    opts.enableUdev = false;
+    opts.enableLibinput = false;
+    opts.seatOps = std::make_unique<MockSeatOps>(seatState);
+    opts.kmsOps = std::make_unique<MockKmsOps>(kmsState);
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<DrmBackend>(std::move(opts))));
+    const auto compGuard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    auto* const drm = static_cast<DrmBackend*>(comp.backend());
+    const OutputId dp1 = comp.outputByName("DP-1");
+    const OutputId hdmi1 = comp.outputByName("HDMI-A-1");
+    QVERIFY(dp1.isValid() && hdmi1.isValid());
+    KmsOutput* const dpOut = drm->kms().findOutputById(dp1);
+    QVERIFY(dpOut != nullptr);
+
+    // DP-1 shows the cursor and a frame that is smaller than the mode.
+    DirectScanoutBuffer small;
+    small.dmabuf.bufferKey = 900;
+    small.dmabuf.width = 1280;
+    small.dmabuf.height = 720;
+    small.dmabuf.drmFormat = DRM_FORMAT_XRGB8888;
+    small.dmabuf.modifier = DRM_FORMAT_MOD_LINEAR;
+    small.dmabuf.planeCount = 1;
+    small.dmabuf.planes[0] = DmabufPlane{400, 0, 1280 * 4};
+    small.crtcW = 1920;
+    small.crtcH = 1080;
+    small.srcW16 = 1280u << 16;
+    small.srcH16 = 720u << 16;
+    QVERIFY(drm->presentDirectScanout(dp1, small, -1, {}));
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 100'000'000ULL, 1});
+    QVERIFY(drm->dispatchPageFlips());
+    const std::vector<std::uint8_t> cursorPixels(16 * 16 * 4, 255);
+    SoftwareCursorState cursor;
+    cursor.visible = true;
+    QVERIFY(drm->updateHardwareCursor(dp1, cursor, cursorPixels.data(), 16, 16, 16 * 4, 1));
+    drm->flushHardwareCursor(dp1);
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 116'000'000ULL, 2});
+    QVERIFY(drm->dispatchPageFlips());
+    QVERIFY(drm->isDmabufBufferBusy(dp1, 900));
+    QVERIFY(dpOut->hwCursorVisible && dpOut->cursorFbId != 0);
+    if (oneIsOff) {
+        QVERIFY(comp.setOutputPowerMode(hdmi1, false));
+    }
+
+    // With the routing of our own, a resume turns off only what must be off.
+    const auto turnsOff = [&](std::uint32_t crtcId) {
+        return std::any_of(
+            kmsState->atomicCalls.begin(), kmsState->atomicCalls.end(), [&](const RecordedAtomicCall& call) {
+                return (call.flags & DRM_MODE_ATOMIC_TEST_ONLY) == 0
+                    && std::any_of(call.updates.begin(), call.updates.end(), [&](const AtomicPropUpdate& u) {
+                           return u.objectId == crtcId && u.propId == 2001 && u.value == 0;
+                       });
+            });
+    };
+    seatState->triggerDisable();
+    kmsState->atomicCalls.clear();
+    seatState->triggerEnable();
+    QVERIFY(!turnsOff(20));
+    QCOMPARE(turnsOff(21), oneIsOff);
+    QVERIFY(drm->isDmabufBufferBusy(dp1, 900));
+    // A cursor that moves before the next frame does not take the place of the modeset.
+    cursor.logicalX = 50;
+    QVERIFY(drm->updateHardwareCursor(dp1, cursor, cursorPixels.data(), 16, 16, 16 * 4, 1));
+    drm->flushHardwareCursor(dp1);
+    QVERIFY(dpOut->cursorCommitPending);
+    QVERIFY(dpOut->fullModesetRequired);
+    QVERIFY(drm->presentDirectScanout(dp1, small, -1, {}));
+    QVERIFY(valueInCall(kmsState->atomicCalls.back(), 20, 2002).value_or(0) != 0); // CRTC MODE_ID
+    QVERIFY(valueInCall(kmsState->atomicCalls.back(), 40, 3002) == dpOut->cursorFbId);
+    QVERIFY(!dpOut->fullModesetRequired);
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 150'000'000ULL, 3});
+    QVERIFY(drm->dispatchPageFlips());
+
+    seatState->triggerDisable();
+    kmsState->foreignCrtc = 22;
+    kmsState->atomicCalls.clear();
+    seatState->triggerEnable();
+    QCOMPARE(kmsState->foreignCrtc, 0u);
+    QVERIFY(turnsOff(21));
+    QCOMPARE(drm->canPresentOutput(hdmi1), !oneIsOff);
+    // The planes are off too, so the frame and the cursor from before are not on the screen.
+    QVERIFY(!drm->isDmabufBufferBusy(dp1, 900));
+    QCOMPARE(dpOut->currentFbId, 0u);
+    QCOMPARE(dpOut->cursorFbId, 0u);
+    QVERIFY(!dpOut->hwCursorVisible);
+    DmabufExportInfo frame;
+    frame.bufferKey = 1001;
+    frame.width = 1920;
+    frame.height = 1080;
+    frame.drmFormat = DRM_FORMAT_XRGB8888;
+    frame.modifier = DRM_FORMAT_MOD_LINEAR;
+    frame.planeCount = 1;
+    frame.planes[0] = DmabufPlane{401, 0, 1920 * 4};
+    QVERIFY(drm->presentDmabufFrame(dp1, frame, -1, {}));
+    QVERIFY((kmsState->atomicCalls.back().flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0);
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 200'000'000ULL, 2});
+    QVERIFY(drm->dispatchPageFlips());
+
+    // Without a request that turns all pipes off, each output that must be off goes off on its own.
+    (void)comp.setOutputPowerMode(dp1, false);
+    (void)comp.setOutputPowerMode(hdmi1, false);
+    seatState->triggerDisable();
+    kmsState->rejectSeveralCrtcsOff = true;
+    kmsState->atomicCalls.clear();
+    seatState->triggerEnable();
+    const auto goesOffAlone = [&](std::uint32_t crtcId, std::uint32_t otherCrtcId) {
+        return std::any_of(kmsState->atomicCalls.begin(), kmsState->atomicCalls.end(),
+                           [&](const RecordedAtomicCall& call) {
+                               return (call.flags & DRM_MODE_ATOMIC_TEST_ONLY) == 0
+                                   && valueInCall(call, crtcId, 2001) == 0u && !valueInCall(call, otherCrtcId, 2001);
+                           });
+    };
+    QVERIFY(goesOffAlone(20, 21));
+    QVERIFY(goesOffAlone(21, 20));
+}
+
+void Phase8DrmTest::testModeChangeWithAFrameOfAnotherSize_data()
+{
+    QTest::addColumn<bool>("shm");
+    QTest::addColumn<bool>("flipInFlight");
+    QTest::addColumn<bool>("cursorFlip");
+    QTest::addColumn<bool>("newMonitor");
+    QTest::addColumn<int>("frameWidth");
+    QTest::newRow("frame on the screen") << false << false << false << false << 960;
+    QTest::newRow("flip in flight") << false << true << false << false << 960;
+    QTest::newRow("cursor flip in flight") << false << true << true << false << 960;
+    QTest::newRow("frame that fits, in flight") << false << true << false << false << 1280;
+    QTest::newRow("monitor with other modes") << false << false << false << true << 960;
+    QTest::newRow("software frame") << true << false << false << false << 1920;
+}
+
+/// A mode change with a frame of another size on the screen shows black until the next frame. Without a mode change,
+/// the frame stays.
+void Phase8DrmTest::testModeChangeWithAFrameOfAnotherSize()
+{
+    QFETCH(const bool, shm);
+    QFETCH(const bool, flipInFlight);
+    QFETCH(const bool, cursorFlip);
+    QFETCH(const bool, newMonitor);
+    QFETCH(const int, frameWidth);
+    const std::int32_t frameHeight = frameWidth * 9 / 16;
+    const bool fits = frameWidth == 1280;
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    auto kmsState = std::make_shared<MockKmsState>();
+    kmsState->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 1u << 0)};
+    kmsState->crtcs = {makeCrtc(20, 0)};
+    kmsState->planes = {makePlane(30, 1u << 0, KmsPlaneType::Primary), makePlane(40, 1u << 0, KmsPlaneType::Cursor)};
+    kmsState->rejectActiveWithoutFb = true;
+    DrmBackendOptions opts;
+    opts.enableUdev = false;
+    opts.enableLibinput = false;
+    opts.seatOps = std::make_unique<MockSeatOps>(std::make_shared<MockSeatState>());
+    opts.kmsOps = std::make_unique<MockKmsOps>(kmsState);
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<DrmBackend>(std::move(opts))));
+    const auto compGuard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    auto* const drm = static_cast<DrmBackend*>(comp.backend());
+    const OutputId dp1 = comp.outputByName("DP-1");
+    QVERIFY(dp1.isValid());
+    KmsOutput* const out = drm->kms().findOutputById(dp1);
+    QVERIFY(out != nullptr);
+    const auto completeFlip = [&]() {
+        kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 100'000'000ULL, 1});
+        return drm->dispatchPageFlips();
+    };
+    if (shm) {
+        const std::vector<std::uint8_t> pixels(1920 * 1080 * 4, 255);
+        QVERIFY(drm->presentShmFrame(dp1, pixels.data(), 1920, 1080, 1920 * 4, {}));
+    } else {
+        // A client frame that the plane scales to the mode.
+        DirectScanoutBuffer frame;
+        frame.dmabuf.bufferKey = 1001;
+        frame.dmabuf.width = frameWidth;
+        frame.dmabuf.height = frameHeight;
+        frame.dmabuf.drmFormat = DRM_FORMAT_XRGB8888;
+        frame.dmabuf.modifier = DRM_FORMAT_MOD_LINEAR;
+        frame.dmabuf.planeCount = 1;
+        frame.dmabuf.planes[0] = DmabufPlane{401, 0, static_cast<std::uint32_t>(frameWidth) * 4};
+        frame.crtcW = 1920;
+        frame.crtcH = 1080;
+        frame.srcW16 = static_cast<std::uint32_t>(frameWidth) << 16;
+        frame.srcH16 = static_cast<std::uint32_t>(frameHeight) << 16;
+        QVERIFY(drm->presentDirectScanout(dp1, frame, -1, {}));
+    }
+    if (!flipInFlight || cursorFlip) {
+        QVERIFY(completeFlip());
+    }
+    if (cursorFlip) {
+        const std::vector<std::uint8_t> pixels(16 * 16 * 4, 255);
+        SoftwareCursorState cursor;
+        cursor.visible = true;
+        QVERIFY(drm->updateHardwareCursor(dp1, cursor, pixels.data(), 16, 16, 16 * 4, 1));
+        drm->flushHardwareCursor(dp1);
+        QVERIFY(out->flipPending);
+    }
+    const std::uint32_t frameFb = out->currentFbId;
+
+    OutputConfigProposal config;
+    config.output = dp1;
+    config.enabled = true;
+    QVERIFY(drm->applyOutputConfiguration({config}, /*commit=*/true));
+    QCOMPARE(out->currentFbId, frameFb);
+    QVERIFY(valueInCall(kmsState->atomicCalls.back(), 30, 3002) == frameFb);
+    QVERIFY(valueInCall(kmsState->atomicCalls.back(), 30, 3010) == static_cast<std::uint64_t>(frameWidth) << 16);
+
+    drm->retireDmabufBuffer(dp1, 1001);
+    QCOMPARE(kmsState->liveFbs.count(frameFb), std::size_t{1});
+    if (newMonitor) {
+        std::erase_if(kmsState->connectors[0].modes, [](const KmsMode& mode) {
+            return mode.width != 1280;
+        });
+        QVERIFY(drm->handleHotplug());
+        QCOMPARE(out->currentMode.width, 1280);
+    }
+    config.hasMode = true;
+    config.width = 1280;
+    config.height = 720;
+    QVERIFY(drm->applyOutputConfiguration({config}, /*commit=*/true));
+    if (flipInFlight) {
+        kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 200'000'000ULL, 2});
+        std::vector<KmsPageFlipEvent> flips;
+        QVERIFY(drm->kms().drainPageFlips(flips));
+        QCOMPARE(flips.size(), std::size_t{1});
+        QCOMPARE(flips.front().wasCursorOnly, cursorFlip);
+    }
+    QVERIFY(!out->currentHasCustomRect);
+    if (fits) {
+        QCOMPARE(out->currentFbId, frameFb);
+        QCOMPARE(kmsState->liveFbs.count(frameFb), std::size_t{1});
+        return;
+    }
+    QVERIFY(out->blackBuffer.fbId != 0);
+    QVERIFY(valueInCall(kmsState->atomicCalls.back(), 30, 3002) == out->blackBuffer.fbId);
+    QCOMPARE(out->currentFbId, out->blackBuffer.fbId);
+    QCOMPARE(out->blackBuffer.width, 1280u);
+    QCOMPARE(kmsState->liveFbs.count(out->blackBuffer.fbId), std::size_t{1});
+    // The old frame is not on the screen any more. A software buffer stays for the next frame.
+    QVERIFY(!drm->isDmabufBufferBusy(dp1, 1001));
+    QCOMPARE(kmsState->liveFbs.count(frameFb), std::size_t{shm ? 1u : 0u});
+}
+
 void Phase8DrmTest::testKmsDpmsVtSwitchHotplugAndHeadlessFallback()
 {
     ScopedTestEnv env;
@@ -2567,8 +2877,16 @@ void Phase8DrmTest::testKmsDpmsVtSwitchHotplugAndHeadlessFallback()
     QCOMPARE(blankPlan.backgroundColor[3], 1.0f);
 }
 
+void Phase8DrmTest::testKmsDpmsWaylandProtocolsAndFailureRollback_data()
+{
+    QTest::addColumn<bool>("configurationTurnsOff");
+    QTest::newRow("the flip turns off") << false;
+    QTest::newRow("a configuration turns off first") << true;
+}
+
 void Phase8DrmTest::testKmsDpmsWaylandProtocolsAndFailureRollback()
 {
+    QFETCH(const bool, configurationTurnsOff);
     ScopedTestEnv env;
     QVERIFY(env.isValid());
 
@@ -2869,6 +3187,13 @@ void Phase8DrmTest::testKmsDpmsWaylandProtocolsAndFailureRollback()
     pumpWayland(comp, cDisp);
     QCOMPARE(ps.discardedCount, 0);
 
+    if (configurationTurnsOff) {
+        OutputConfigProposal unchanged;
+        unchanged.output = dp1;
+        unchanged.enabled = true;
+        QVERIFY(drm->applyOutputConfiguration({unchanged}, /*commit=*/true));
+        QVERIFY(!dpOut->pendingPowerOff);
+    }
     kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 148'000'000ULL, 4});
     QVERIFY(drm->dispatchPageFlips());
     pumpWayland(comp, cDisp);

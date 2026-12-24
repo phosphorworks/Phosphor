@@ -620,6 +620,7 @@ public:
     static constexpr std::uint32_t kPropConnMaxBpc = 101;
     static constexpr std::uint32_t kPropConnHdrMeta = 102;
     static constexpr std::uint32_t kPropConnColorspace = 103;
+    static constexpr std::uint32_t kPropConnLinkStatus = 1099;
     static constexpr std::uint32_t kPropCrtcActive = 200;
     static constexpr std::uint32_t kPropCrtcModeId = 201;
     static constexpr std::uint32_t kPropPlaneFbId = 300;
@@ -682,6 +683,8 @@ public:
         conn.props.maxBpc = kPropConnMaxBpc;
         conn.props.hdrOutputMetadata = kPropConnHdrMeta;
         conn.props.colorspace = kPropConnColorspace;
+        conn.props.linkStatus = kPropConnLinkStatus;
+        conn.hasLinkStatus = true;
         conn.hasMaxBpc = true;
         conn.minBpc = 8;
         conn.maxBpc = 12;
@@ -1704,6 +1707,28 @@ void Phase13bHdrColorYuvTest::drmHdrMetadataOverlayPlanesAndScanoutGuard()
     primaryBuf.planes[0] = {10, 0, 1920 * 4};
     QVERIFY(rawDrm->presentDmabufFrame(outId, primaryBuf, -1, {}));
     QVERIFY(rawDrm->dispatchPageFlips());
+
+    // A hotplug changed the mode, and the frame on the screen has the old size. HDR waits for the next frame.
+    KmsOutput* const kmsOut = rawDrm->kms().findOutputById(outId);
+    QVERIFY(kmsOut != nullptr);
+    const KmsMode shownMode = kmsOut->currentMode;
+    kmsOut->currentMode.width = 1280;
+    kmsOut->currentMode.height = 720;
+    rawOps->commits.clear();
+    QVERIFY(rawDrm->setOutputHdr(outId, true, {}));
+    QVERIFY(rawOps->commits.empty());
+    QVERIFY(kmsOut->hdrUpdatePending);
+    kmsOut->currentMode = shownMode;
+    // The modeset for HDR also resets a link that went bad.
+    kmsOut->clearLinkStatus = true;
+    QVERIFY(rawDrm->setOutputHdr(outId, false, {}));
+    QVERIFY(!kmsOut->hdrUpdatePending);
+    QVERIFY(!kmsOut->clearLinkStatus);
+    const std::vector<AtomicPropUpdate>& updates = rawOps->commits.back().updates;
+    QVERIFY(std::any_of(updates.begin(), updates.end(), [](const AtomicPropUpdate& u) {
+        return u.objectId == MockHdrKmsOps::kConnId && u.propId == MockHdrKmsOps::kPropConnLinkStatus
+            && u.value == DRM_MODE_LINK_STATUS_GOOD;
+    }));
 
     // 1. Enable HDR -> commits HDR_OUTPUT_METADATA blob + Colorspace=BT2020_RGB + max bpc >= 10.
     rawOps->commits.clear();
