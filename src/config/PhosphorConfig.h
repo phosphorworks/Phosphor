@@ -4,6 +4,7 @@
 #pragma once
 
 #include <backend/IBackend.h>
+#include <config/ConfigFileFingerprint.h>
 #include <core/AccessibilityState.h>
 #include <core/Compositor.h>
 #include <core/DecorationStyle.h>
@@ -214,6 +215,13 @@ public:
     /// Returns true if a matching entry was found and applied.
     bool applyOutputConfig(Compositor& compositor, OutputId outputId) const;
 
+    /// The fingerprint of the config file from just before the last reload() read it. The file differs from it when
+    /// somebody wrote the file during or after that load.
+    [[nodiscard]] const ConfigFileFingerprint& loadedFingerprint() const noexcept
+    {
+        return m_loadedFingerprint;
+    }
+
     [[nodiscard]] const PhosphorConfigData& data() const noexcept
     {
         return m_data;
@@ -247,6 +255,7 @@ private:
     bool applyOutputConfigInternal(Compositor& compositor, OutputId outputId, bool applyMirror) const;
 
     QString m_configPath;
+    ConfigFileFingerprint m_loadedFingerprint;
     PhosphorConfigData m_data{};
     std::vector<ConfigBindEntry> m_cliBinds;
     QStringList m_loadedSurfacePacks;

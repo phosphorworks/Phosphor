@@ -322,6 +322,8 @@ void PhosphorConfigManager::setCliBinds(std::vector<ConfigBindEntry> cliBinds)
 
 bool PhosphorConfigManager::reload()
 {
+    // Before the read. A write that comes later then gives a different fingerprint, and the watcher sees it.
+    m_loadedFingerprint = ConfigFileFingerprint::read(m_configPath);
     m_lastError.clear();
     PhosphorConfigData next{};
     if (m_idleTimersOffByDefault) {

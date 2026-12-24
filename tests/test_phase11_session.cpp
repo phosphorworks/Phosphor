@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <backend/HeadlessBackend.h>
+#include <config/ConfigFileWatcher.h>
 #include <config/PhosphorConfig.h>
 #include <config/SurfacePackTheme.h>
 #include <core/Compositor.h>
@@ -1963,6 +1964,69 @@ private Q_SLOTS:
         QCOMPARE(spawnedCommands.size(), std::size_t{2});
         QCOMPARE(spawnedCommands[0].contains(QStringLiteral("stop")), true);
         QVERIFY(spawnedCommands[1].contains(QStringLiteral("unset-environment")));
+    }
+
+    /// The real load path with a write at two chosen moments: after the first load and before the watcher starts, and
+    /// inside config.reload, after it read the file and before it reports the end of the load.
+    void configWriteDuringALoadIsNotLost()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath(QStringLiteral("config.json"));
+        const auto writeHeight = [&path](int height) {
+            // The padding gives each version a size of its own.
+            return writeTextFile(path,
+                                 "{\"decorations\":{\"titleBarHeight\":" + QByteArray::number(height) + "}"
+                                     + QByteArray(height - 30, ' ') + "}");
+        };
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(640, 480)}),
+                          "phosphor-p11-load-race"));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+
+        PhosphorConfigManager config(path);
+        QVERIFY(writeHeight(32));
+        QVERIFY(config.reload());
+        QVERIFY(writeHeight(34));
+
+        ConfigIpcTarget target(&config, &comp, nullptr, nullptr, nullptr);
+        ConfigFileWatcherHooks hooks;
+        hooks.enabled = []() {
+            return true;
+        };
+        hooks.lock = []() {
+            return ConfigWatchLock::Unlocked;
+        };
+        hooks.loaded = [&config]() {
+            return config.loadedFingerprint();
+        };
+        hooks.reload = [&target]() {
+            (void)target.reload();
+        };
+        ConfigFileWatcher watcher(path, std::move(hooks));
+        target.setOnReloadedCallback([&watcher]() {
+            watcher.onLoaded();
+        });
+        QSignalSpy reloads(&target, &ConfigIpcTarget::reloaded);
+        QTRY_COMPARE(comp.decorationStyle().titleBarHeight, 34);
+        QCOMPARE(reloads.size(), 1);
+
+        bool written = false;
+        QObject::connect(
+            &target, &ConfigIpcTarget::reloaded, &target,
+            [&]() {
+                written = writeHeight(38);
+            },
+            Qt::SingleShotConnection);
+        QVERIFY(writeHeight(36));
+        QTRY_COMPARE(comp.decorationStyle().titleBarHeight, 38);
+        QVERIFY(written);
+        // One reload for each version, and no loop.
+        QTest::qWait(500);
+        QCOMPARE(reloads.size(), 3);
+        QCOMPARE(comp.decorationStyle().titleBarHeight, 38);
     }
 
     void reloadCommandsRunAfterALockThatFails()
