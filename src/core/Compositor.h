@@ -629,6 +629,7 @@ struct InteractiveGrabState
     ViewId tabDropTarget; ///< Highlighted drop target view during Move
     std::uint64_t portalId = 0; ///< Active PortalMirror id during PortalMove / PortalResize
     bool portalDragged = false; ///< True once PortalMove exceeds click threshold
+    bool moved = false; ///< The user moved the view during Move. Without it, the grab is a click
     std::uint32_t edges = 0;
     std::uint32_t triggerButton = 0;
     double startPointerX = 0.0;

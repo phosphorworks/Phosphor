@@ -16361,6 +16361,8 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
                                           /*interactive=*/false, /*forceConfigure=*/false, /*skipAnimation=*/true);
                 }
                 transitioned = beginInteractiveMove(tearView, triggerBtn);
+                // The user already dragged the tab to this place.
+                m_interactiveGrab.moved = transitioned;
             }
             if (!transitioned) {
                 if (triggerBtn != 0 && m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
@@ -16379,9 +16381,15 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
     }
 
     if (m_interactiveGrab.kind == InteractiveGrabKind::Move) {
+        if (!m_interactiveGrab.moved && dxTotal == 0 && dyTotal == 0) {
+            // A click can have a motion of less than a pixel. The snap to an edge must not move the view then.
+            return;
+        }
         std::int32_t targetX = m_interactiveGrab.startGeometry.x + dxTotal;
         std::int32_t targetY = m_interactiveGrab.startGeometry.y + dyTotal;
         const std::int32_t snapPx = std::clamp<std::int32_t>(m_windowBehavior.snapResistancePx, 0, 64);
+        // The top of the work area can hold the view while the user drags the pointer far away.
+        m_interactiveGrab.moved = m_interactiveGrab.moved || std::abs(dxTotal) > snapPx || std::abs(dyTotal) > snapPx;
         if (snapPx > 0) {
             const ExclusiveInsets ins = viewDecorationInsets(m_interactiveGrab.view);
             const std::int32_t frameL = targetX - ins.left;
@@ -16470,6 +16478,8 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
         }
         const RectI moved{targetX, targetY, vh->geometry.width, vh->geometry.height};
         if (moved != vh->geometry) {
+            // The edge of a screen or of another window can hold the view while the pointer moves some pixels.
+            m_interactiveGrab.moved = true;
             const RectI oldGeom = vh->geometry;
             // The client can still draw its old size. The move keeps the size that it was asked for.
             const RectI requested = requestedGeometry(m_interactiveGrab.view);
@@ -16845,8 +16855,10 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
     }
 
     const bool isResize = (grab.kind == InteractiveGrabKind::Resize);
-    const bool pointerMoved = std::lround(m_input.pointerX() - grab.startPointerX) != 0
-        || std::lround(m_input.pointerY() - grab.startPointerY) != 0;
+    // A move can end at the point where it began.
+    const bool pointerMoved = isResize ? std::lround(m_input.pointerX() - grab.startPointerX) != 0
+            || std::lround(m_input.pointerY() - grab.startPointerY) != 0
+                                       : grab.moved;
     if (!cancelled && (pointerMoved || grab.restarted)) {
         // The user chose this place. A click on the title bar is a move without motion, and it chooses nothing.
         forgetOutputOfView(grab.view);
@@ -16906,8 +16918,11 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
     }
 
     if (m_placementObserver.onViewMoveResizeFinished) {
+        // A click on the title bar moves nothing. The frame can still differ from that of the start, because the client
+        // can round its size or still draw an older one.
+        const bool isClick = !isResize && !pointerMoved;
         m_placementObserver.onViewMoveResizeFinished(m_placementObserver.userData, grab.view, isResize,
-                                                     cancelled || mergedIntoGroup);
+                                                     cancelled || mergedIntoGroup || isClick);
     }
     if (!m_shuttingDown) {
         // Its output can have come back during the grab, or another one when the view was on an output that is off.
