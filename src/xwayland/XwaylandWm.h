@@ -133,6 +133,9 @@ struct X11WindowRecord
 
     /// Geometry in X11 coordinate space.
     RectI x11Geometry{0, 0, 1, 1};
+    /// What the client asked for since its view unmapped, as XCB_CONFIG_WINDOW_* bits and logical values.
+    std::uint16_t askedMask = 0;
+    RectI askedGeometry;
     /// The sequence number of the last ConfigureWindow request that the WM sent for this window.
     /// A ConfigureNotify of an older request uses the X11 pixels of the scale it was sent at.
     std::uint16_t lastConfigureSequence = 0;
@@ -278,6 +281,10 @@ private:
 
     void associateSurfaceWithWindow(X11WindowRecord& rec, SurfaceId surfaceId);
     void syncMappedState(X11WindowRecord& rec);
+    /// A client can move its maximized or fullscreen window and remove the state while the window is not mapped. The
+    /// view follows before it maps.
+    void applyRequestsWhileUnmapped(X11WindowRecord& rec);
+    [[nodiscard]] bool isViewMapped(const X11WindowRecord& rec) const;
     void handleOverrideRedirectChange(X11WindowRecord& rec, bool newOverrideRedirect);
     [[nodiscard]] X11WindowRecord* ensureWindowRecord(xcb_window_t win, bool overrideRedirect, bool queryGeometry);
     void destroyWindowRecord(xcb_window_t win);
