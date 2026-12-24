@@ -233,6 +233,21 @@ public:
 
     /// Return true when tiling or scrolling placement manages @p id instead of floating clamping.
     [[nodiscard]] bool isViewManagedByPlacement(ViewId id) const;
+    /// Where the engines have a window or its tab group.
+    struct EnginePlace
+    {
+        QString screenId; ///< The screen, or the part of a split screen
+        WorkspaceLayoutMode mode = WorkspaceLayoutMode::Default; ///< The mode that places the windows there
+        bool isHeld = false; ///< The engine of that mode has a tile, a column or a zone for the window
+        [[nodiscard]] bool isTiling() const noexcept
+        {
+            return mode == WorkspaceLayoutMode::Scroll || mode == WorkspaceLayoutMode::Autotile
+                || mode == WorkspaceLayoutMode::Luau;
+        }
+    };
+    /// The one answer to the screen, the mode and the tile of @p id, from the engines. A window that no engine has is
+    /// on the screen where it, or the tab that shows for it, is.
+    [[nodiscard]] EnginePlace enginePlaceFor(ViewId id) const;
 
     /// Reload window rules from EngineRuntime::ruleService() and re-evaluate every live view.
     void reloadWindowRules();
@@ -242,6 +257,8 @@ public:
     [[nodiscard]] WorkspaceLayoutMode runningLayoutMode(WorkspaceId workspace) const;
     /// The mode that places the windows of @p workspace on @p output.
     [[nodiscard]] WorkspaceLayoutMode runningLayoutMode(WorkspaceId workspace, OutputId output) const;
+    /// The mode that places the windows of @p workspace on the screen or the part of a screen @p screenId.
+    [[nodiscard]] WorkspaceLayoutMode runningLayoutMode(WorkspaceId workspace, const QString& screenId) const;
     /// Return true when @p id, or the first tab of its group, has a zone and snapping runs there. The engine keeps the
     /// zone of a window that floats and while snapping is off, but then the zone does not place the window.
     [[nodiscard]] bool isPlacedByZone(ViewId id) const;
@@ -296,8 +313,7 @@ public:
 
     /// The target of a window that the tiling engine places. A maximized window covers the output of its tile, and
     /// takes the tile when it leaves the state.
-    [[nodiscard]] LayoutTransactionTarget layoutTarget(ViewId id, RectI frame, const QString& screenId,
-                                                       bool resizing) const;
+    [[nodiscard]] LayoutTransactionTarget layoutTarget(ViewId id, RectI frame, const QString& screenId, bool resizing);
     /// A view when a resize starts.
     struct PreResizeView
     {
@@ -484,8 +500,6 @@ private:
     [[nodiscard]] QString screenIdForView(ViewId id) const;
     /// The part of the split screen @p screenId that has the center of the own frame of @p id, or @p screenId.
     [[nodiscard]] QString screenPartOf(ViewId id, const QString& screenId) const;
-    /// The screen where an engine holds the window or its tab group, or nothing.
-    [[nodiscard]] QString heldScreenFor(ViewId id) const;
     /// The user dropped @p id. When no layout took it there, it leaves the screen that still holds it.
     void settleDroppedView(ViewId id);
     /// The name that the engines use on @p screenId for the window or its tab group. On a split screen, that is one of
@@ -511,6 +525,11 @@ private:
     /// Snaps the window that the user chose in Snap Assist to the zone at @p zone.
     void snapChosenWindow(const QString& windowId, const QString& zoneId, const QRect& zone);
     [[nodiscard]] bool isManagedScreen(const QString& screenId) const;
+    /// The id of @p id for the engines, from the caches of the frame path.
+    [[nodiscard]] QString cachedCanonicalId(ViewId id) const;
+    [[nodiscard]] WorkspaceLayoutMode cachedLayoutMode(WorkspaceId workspace, const QString& screenId) const;
+    /// Gives the window the frame of its tile or its zone before it takes @p nextFrame.
+    void takeFrameOfPlace(ViewId id, const RectI& nextFrame);
     [[nodiscard]] bool scrollAxisVerticalForScreen(const QString& screenId) const;
     [[nodiscard]] PhosphorEngine::TouchpadGestures::PlacementMode placementModeForScreen(const QString& screenId) const;
     struct GestureTarget
@@ -684,6 +703,9 @@ private:
     /// isViewManagedByPlacement() runs for each mapped view in each frame. These hold its strings, so a
     /// frame with the same ids allocates none. handleViewDestroyed() and handleOutputRemoved() erase them.
     mutable std::unordered_map<ViewId, ViewIdTexts> m_viewIdTexts;
+    /// runningLayoutMode() of each workspace on each screen, for the frame path. Any change of the modes, the
+    /// workspaces or the outputs clears it.
+    mutable QHash<std::uint64_t, QHash<QString, WorkspaceLayoutMode>> m_layoutModes;
     mutable std::unordered_map<OutputId, IdText> m_outputNameTexts;
     mutable std::uint64_t m_idTextConversions = 0;
 };

@@ -740,7 +740,8 @@ struct ViewHot
     OutputId fullscreenHomeOutput;
     WorkspaceId workspace;
     TabGroupId tabGroup;
-    bool hasZoneFrame = false; ///< The border of a tile, for a zone. See Compositor::setViewZoneFrame().
+    /// The content fits the border of a tile, for a zone or a tile. See Compositor::setViewZoneFrame().
+    bool hasZoneFrame = false;
     TabSize tabWidth;
     TabSize tabHeight;
     RectI geometry;
@@ -2144,7 +2145,7 @@ public:
     [[nodiscard]] bool isViewTiled(ViewId viewId) const noexcept;
     /// True when the view has a place in a tiling or scrolling layout, also while it is maximized or fullscreen.
     [[nodiscard]] bool hasTiledPlace(ViewId viewId) const noexcept;
-    /// True when the place of the view has the border of a tile: hasTiledPlace(), or a zone.
+    /// True when the content of the view fits the border of a tile, for a tile or a zone.
     [[nodiscard]] bool hasTileFrame(ViewId viewId) const noexcept;
     /// Gives the view the frame of a zone, or takes it away. The outer frame stays, and the content makes room for the
     /// border. With @p fits false the content and the tiled states wait for the geometry that the caller
@@ -3559,6 +3560,8 @@ private:
     bool ensurePerOutputWorkspaces();
     void damageSingleOutput(OutputId outputId) noexcept;
     void relocateViewGeometryToOutput(ViewId viewId, OutputId targetOutput);
+    /// setViewGeometry() for a view that moves to another output. An open layout of the old output lets the view go.
+    bool setGeometryOnNewOutput(ViewId viewId, const RectI& geometry);
     /// Moves a view, and the places that its states go back to, from an output that is gone to the output it has now.
     /// A place that another output shows stays, unless @p onlyNewOutput.
     void bringViewFromRemovedOutput(ViewId viewId, const RectI& removedGeometry, bool onlyNewOutput);

@@ -102,7 +102,7 @@ void LayoutTransactionManager::cancelEntry(Compositor& compositor, LayoutTransac
 
 template<typename Replaced, typename GetsTarget>
 void LayoutTransactionManager::cancelEntries(Compositor& compositor, const Replaced& replaced,
-                                             const GetsTarget& getsTarget)
+                                             const GetsTarget& getsTarget, bool finishes)
 {
     // The entries leave first, so an observer sees no half-cancelled transaction.
     std::vector<LayoutTransactionEntry> cancelled;
@@ -118,8 +118,19 @@ void LayoutTransactionManager::cancelEntries(Compositor& compositor, const Repla
         return transaction.entries.empty();
     });
 
+    bool applied = false;
     for (LayoutTransactionEntry& entry : cancelled) {
-        cancelEntry(compositor, entry, getsTarget(entry.view));
+        // Only the last step of a resize counts, and that one gives the place.
+        if (finishes && !entry.isResizeStep && !getsTarget(entry.view)) {
+            applyEntry(compositor, entry, /*timedOut=*/true);
+            applied = true;
+        } else {
+            cancelEntry(compositor, entry, getsTarget(entry.view));
+        }
+    }
+    if (applied) {
+        compositor.drainUnlockedCommits();
+        compositor.damageAllOutputs();
     }
 }
 
@@ -154,7 +165,9 @@ void LayoutTransactionManager::cancel(Compositor& compositor, std::span<const La
                            })
             || std::find(nextOutputs.cbegin(), nextOutputs.cend(), entry.output) != nextOutputs.cend();
     };
-    cancelEntries(compositor, replaced, targetedNext);
+    // The next layout of an output can leave a window out, for example when it is for one other window. The engine
+    // sends the place of the first window only once, so that window takes it now.
+    cancelEntries(compositor, replaced, targetedNext, /*finishes=*/!nextTargets.empty());
 }
 
 void LayoutTransactionManager::cancelView(Compositor& compositor, ViewId view)
@@ -187,6 +200,7 @@ std::optional<LayoutTransactionEntry> LayoutTransactionManager::openEntry(Compos
     entry.toplevel = vh->toplevel;
     entry.isXwayland = vh->isXwayland;
     entry.resizing = target.resizing;
+    entry.isResizeStep = target.resizing;
     entry.placeFrame = target.placeFrame;
     entry.output = outputOf(compositor, target);
 
@@ -422,6 +436,21 @@ void LayoutTransactionManager::removeView(Compositor& compositor, ViewId view)
     endEntry(compositor, entry, /*keepPending=*/false);
 }
 
+void LayoutTransactionManager::applyEntry(Compositor& compositor, LayoutTransactionEntry& entry, bool timedOut)
+{
+    bool stillExternallyLocked = false;
+    if (entry.lockedCommit.isValid()) {
+        const CommitId commitId = entry.lockedCommit;
+        (void)compositor.commitQueues().unlock(commitId);
+        stillExternallyLocked = compositor.commitQueues().lockCount(commitId) > 0;
+        entry.lockedCommit = {};
+    }
+    const bool cropLateClient = timedOut && (!entry.committed || stillExternallyLocked);
+    compositor.applyTransactionViewGeometry(entry.view, entry.targetGeometry, cropLateClient, entry.configureSerial,
+                                            entry.placeFrame);
+    endEntry(compositor, entry, /*keepPending=*/true);
+}
+
 std::optional<LayoutTransactionManager::Completion> LayoutTransactionManager::tryComplete(Compositor& compositor,
                                                                                           std::uint64_t nowNs)
 {
@@ -466,17 +495,7 @@ std::optional<LayoutTransactionManager::Completion> LayoutTransactionManager::tr
 
     // Apply all target geometries atomically in the same frame and unlock held commits.
     for (LayoutTransactionEntry& entry : completedEntries) {
-        bool stillExternallyLocked = false;
-        if (entry.lockedCommit.isValid()) {
-            const CommitId commitId = entry.lockedCommit;
-            (void)compositor.commitQueues().unlock(commitId);
-            stillExternallyLocked = compositor.commitQueues().lockCount(commitId) > 0;
-            entry.lockedCommit = {};
-        }
-        const bool cropLateClient = completion.timedOut && (!entry.committed || stillExternallyLocked);
-        compositor.applyTransactionViewGeometry(entry.view, entry.targetGeometry, cropLateClient, entry.configureSerial,
-                                                entry.placeFrame);
-        endEntry(compositor, entry, /*keepPending=*/true);
+        applyEntry(compositor, entry, completion.timedOut);
     }
 
     // Drain the newly unlocked commits into the scene in the exact same frame.

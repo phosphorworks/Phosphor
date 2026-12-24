@@ -13167,14 +13167,21 @@ private Q_SLOTS:
     }
 
     /// A free window leaves fullscreen on a hidden workspace while a tiled one shows. It keeps its size.
+    void testHiddenWindowThatLeavesFullscreenKeepsItsSize_data()
+    {
+        QTest::addColumn<RectI>("place");
+        QTest::newRow("in the screen") << RectI{100, 100, 800, 600};
+        QTest::newRow("at the edge of the screen") << RectI{1, 100, 800, 600};
+    }
     void testHiddenWindowThatLeavesFullscreenKeepsItsSize()
     {
+        QFETCH(RectI, place);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-hiddenfs")));
         QVERIFY(f.open(0, "app.hiddenfs", 800, 600));
         const ViewId vid = f.comp.stackingOrder().back();
         f.comp.setViewServerDecorations(vid, true);
-        QVERIFY(f.comp.setViewGeometry(vid, RectI{100, 100, 800, 600}));
+        QVERIFY(f.comp.setViewGeometry(vid, place));
         QVERIFY(f.settle());
         const RectI before = f.comp.views().hot(vid)->geometry;
         const WorkspaceId first = f.comp.activeWorkspace();
@@ -16358,6 +16365,785 @@ private Q_SLOTS:
         const QString tiled = tilesLeft ? f.left : f.right;
         QVERIFY(f.tilePart(tiled));
         QCOMPARE(f.heldPart(first), tiled == own ? own : QString());
+    }
+
+    /// The assignment of a workspace says tiling, but nothing tiles there. Its windows float.
+    void testWorkspaceWithoutAnAlgorithmHasNoTiles_data()
+    {
+        QTest::addColumn<QString>("algorithm");
+        QTest::addColumn<bool>("hidden");
+        QTest::newRow("none") << QStringLiteral("none") << false;
+        QTest::newRow("none, hidden") << QStringLiteral("none") << true;
+        QTest::newRow("the default is none") << QString() << false;
+        QTest::newRow("the default is none, hidden") << QString() << true;
+    }
+    void testWorkspaceWithoutAnAlgorithmHasNoTiles()
+    {
+        QFETCH(QString, algorithm);
+        QFETCH(bool, hidden);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-optout")));
+        if (algorithm.isEmpty()) {
+            f.placement->runtime()->settings()->setDefaultAutotileAlgorithm(QStringLiteral("none"));
+        }
+        f.placement->runtime()->layoutService()->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), 1, QString(),
+                                                                    algorithm);
+        f.placement->runtime()->layoutService()->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        QVERIFY(f.open(0, "app.optout", 300, 200));
+        const ViewId vid = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(vid, true);
+        QVERIFY(f.settle());
+        if (hidden) {
+            QVERIFY(f.comp.activateWorkspace(f.comp.createWorkspace("second")));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(!f.comp.isViewTiled(vid));
+        QVERIFY(!f.placement->isViewManagedByPlacement(vid));
+    }
+
+    /// A window is in a zone, and the user chooses tiling without an algorithm. The engine keeps the zone for later and
+    /// lets the window go.
+    void testSnappedWindowIsFreeWithoutAnAlgorithm_data()
+    {
+        QTest::addColumn<bool>("hidden");
+        QTest::newRow("in view") << false;
+        QTest::newRow("hidden") << true;
+    }
+    void testSnappedWindowIsFreeWithoutAnAlgorithm()
+    {
+        QFETCH(bool, hidden);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snapnone")));
+        const ViewId vid = f.openSnapped(RectI{8, 8, 388, 784});
+        QVERIFY(vid.isValid());
+        const WorkspaceId first = f.comp.activeWorkspace();
+        if (hidden) {
+            QVERIFY(f.comp.activateWorkspace(f.comp.createWorkspace("second")));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.isViewTiled(vid));
+        }
+        auto* const layouts = f.placement->runtime()->layoutService();
+        layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), 1, QString(), QStringLiteral("none"));
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        QVERIFY(
+            !f.placement->runtime()->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(vid)).isEmpty());
+        QCOMPARE(f.placement->runningLayoutMode(first), WorkspaceLayoutMode::Default);
+        QVERIFY(!f.comp.isViewTiled(vid));
+    }
+
+    /// A hidden workspace tiles with the default algorithm, and the user takes the default away.
+    void testHiddenWindowFollowsTheDefaultAlgorithm_data()
+    {
+        QTest::addColumn<bool>("suppressed");
+        QTest::newRow("the default is none") << false;
+        QTest::newRow("no workspace gets the default") << true;
+    }
+    void testHiddenWindowFollowsTheDefaultAlgorithm()
+    {
+        QFETCH(bool, suppressed);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-hiddendefault")));
+        auto* const settings = f.placement->runtime()->settings();
+        settings->setDefaultAutotileAlgorithm(QStringLiteral("p6-test-split"));
+        settings->setSuppressDefaultLayoutAssignment(false);
+        QVERIFY(f.open(0, "app.hiddendefault", 800, 600));
+        const ViewId vid = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(vid, true);
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        auto* const layouts = f.placement->runtime()->layoutService();
+        layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 2, QString(), 1, QString(), QString());
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.moveViewToWorkspace(vid, second));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(vid));
+        const auto setDefault = [&](bool on) {
+            suppressed
+                ? settings->setSuppressDefaultLayoutAssignment(!on)
+                : settings->setDefaultAutotileAlgorithm(on ? QStringLiteral("p6-test-split") : QStringLiteral("none"));
+        };
+        setDefault(false);
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(vid));
+        setDefault(true);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(vid));
+    }
+
+    /// A rule tiles a hidden workspace, and the user turns its mode off or on. The screens in view do not change.
+    void testHiddenWindowFollowsTheTilingSwitch_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::addColumn<bool>("on");
+        QTest::newRow("tiling goes off") << 1 << false;
+        QTest::newRow("tiling goes on") << 1 << true;
+        QTest::newRow("scrolling goes off") << 2 << false;
+        QTest::newRow("scrolling goes on") << 2 << true;
+    }
+    void testHiddenWindowFollowsTheTilingSwitch()
+    {
+        QFETCH(int, mode);
+        QFETCH(bool, on);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-hiddenoff")));
+        QVERIFY(f.open(0, "app.hiddenoff", 800, 600));
+        const ViewId vid = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(vid, true);
+        QVERIFY(f.settle());
+        const RectI frame = f.comp.viewFrameGeometry(vid);
+        const auto setMode = [&](bool enabled) {
+            auto* const settings = f.placement->runtime()->settings();
+            mode == 1 ? settings->setAutotileEnabled(enabled) : settings->setScrollingEnabled(enabled);
+        };
+        if (on) {
+            setMode(false);
+            QVERIFY(f.settle());
+        }
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        f.placement->runtime()->layoutService()->setAssignmentEntry(
+            QStringLiteral("OUT-1"), 2, QString(), mode, QString(),
+            mode == 1 ? QStringLiteral("p6-test-split") : QString());
+        f.placement->runtime()->layoutService()->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.moveViewToWorkspace(vid, second));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.workspaces().hot(second)->layoutMode, WorkspaceLayoutMode::Default);
+        QCOMPARE(f.comp.isViewTiled(vid), !on);
+        setMode(on);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.isViewTiled(vid), on);
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+    }
+
+    /// Each part of a split screen has its own mode. The mode of the whole screen does not count.
+    void testWindowFollowsItsPartOfASplitScreen()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-split")));
+        const QString left = PhosphorIdentity::VirtualScreenId::make(QStringLiteral("OUT-1"), 0);
+        const QString right = PhosphorIdentity::VirtualScreenId::make(QStringLiteral("OUT-1"), 1);
+        auto* const layouts = f.placement->runtime()->layoutService();
+        layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), 1, QString(),
+                                    QStringLiteral("p6-test-split"));
+        layouts->applyAssignmentChanges();
+        PhosphorScreens::VirtualScreenConfig config{QStringLiteral("OUT-1"), {}};
+        config.screens.append({left, QStringLiteral("OUT-1"), QStringLiteral("Left"), QRectF(0, 0, 0.5, 1), 0});
+        config.screens.append({right, QStringLiteral("OUT-1"), QStringLiteral("Right"), QRectF(0.5, 0, 0.5, 1), 1});
+        QVERIFY(f.placement->runtime()->screenManager()->setVirtualScreenConfig(QStringLiteral("OUT-1"), config));
+        const QString zone = f.assignColumns(left);
+        QVERIFY(!zone.isEmpty());
+        QVERIFY(!f.assignColumns(right).isEmpty());
+        QVERIFY(f.settle());
+
+        std::array<ViewId, 2> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.split", 200, 200));
+            views[i] = f.comp.stackingOrder().back();
+            f.comp.setViewServerDecorations(views[i], true);
+            QVERIFY(f.comp.setViewGeometry(views[i], RectI{i == 0 ? 100 : 700, 100, 200, 200}));
+            QVERIFY(f.settle());
+        }
+        const auto [snapped, free] = views;
+        QVERIFY(!f.comp.isViewTiled(snapped));
+        QVERIFY(!f.comp.isViewTiled(free));
+        f.placement->runtime()->windowTracker()->snapEngine()->commitSnap(f.placement->canonicalIdForView(snapped),
+                                                                          zone, left);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(snapped));
+
+        // The right part begins to tile. A window without a zone in the left part stays free.
+        QVERIFY(f.open(2, "app.split", 200, 200));
+        const ViewId other = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.setViewGeometry(other, RectI{100, 400, 200, 200}));
+        QVERIFY(f.settle());
+        layouts->setAssignmentEntry(right, 1, QString(), 1, QString(), QStringLiteral("p6-test-split"));
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(snapped));
+        QVERIFY(!f.comp.isViewTiled(other));
+        QVERIFY(f.comp.isViewTiled(free));
+    }
+
+    /// A hidden tab goes to another output alone. The group stays in its zone, also when the first tab is the hidden
+    /// one.
+    void testHiddenTabThatMovesKeepsTheZone_data()
+    {
+        QTest::addColumn<int>("shownTab");
+        QTest::addColumn<bool>("perOutput");
+        QTest::newRow("the first tab shows") << 0 << false;
+        QTest::newRow("the first tab moves") << 1 << false;
+        QTest::newRow("the first tab shows, workspaces for each output") << 0 << true;
+        QTest::newRow("the first tab moves, workspaces for each output") << 1 << true;
+    }
+    void testHiddenTabThatMovesKeepsTheZone()
+    {
+        QFETCH(int, shownTab);
+        QFETCH(bool, perOutput);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-hiddenmove")));
+        if (perOutput) {
+            f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        }
+        const OutputId out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(out2.isValid());
+        QVERIFY(f.settle());
+        // The controller collects the crossings for a short time after a new output.
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        const RectI frame{8, 8, 388, 784};
+        std::array<ViewId, 2> tabs;
+        tabs[0] = f.openSnapped(frame);
+        QVERIFY(tabs[0].isValid());
+        const TabGroupId group = f.comp.createTabGroup(tabs[0]);
+        QVERIFY(f.open(1, "app.hiddenmove", 300, 200));
+        tabs[1] = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(tabs[1], true);
+        QVERIFY(f.comp.addViewToTabGroup(group, tabs[1]));
+        QVERIFY(f.settle());
+        const ViewId shown = tabs[shownTab];
+        QVERIFY(f.comp.activateTabInGroup(group, shown));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(shown), frame);
+
+        QVERIFY(f.comp.moveViewToOutput(tabs[1 - shownTab], out2));
+        QVERIFY(f.settle());
+        QVERIFY(!f.placement->runtime()
+                     ->windowTracker()
+                     ->getZoneForWindow(f.placement->canonicalIdForView(tabs[0]))
+                     .isEmpty());
+        QVERIFY(f.comp.isViewTiled(shown));
+        QCOMPARE(f.comp.viewFrameGeometry(shown), frame);
+    }
+
+    /// A hidden first tab goes to another tiled output alone and shows again. The group keeps its tile, also when the
+    /// mode of its output changes in between.
+    void testHiddenFirstTabThatMovesKeepsTheTile_data()
+    {
+        QTest::addColumn<bool>("modeChanges");
+        QTest::newRow("the mode stays") << false;
+        QTest::newRow("the output begins to scroll") << true;
+    }
+    void testHiddenFirstTabThatMovesKeepsTheTile()
+    {
+        QFETCH(bool, modeChanges);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-hiddentile")));
+        const OutputId out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(out2.isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        auto* const layouts = f.placement->runtime()->layoutService();
+        for (const QString& screen : {QStringLiteral("OUT-1"), QStringLiteral("OUT-2")}) {
+            layouts->setAssignmentEntry(screen, 1, QString(), 1, QString(), QStringLiteral("p6-test-split"));
+        }
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        std::array<ViewId, 3> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.hiddentile", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        const auto [first, shown, other] = views;
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(f.comp.addViewToTabGroup(group, shown));
+        QVERIFY(f.comp.activateTabInGroup(group, shown));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(shown));
+        QVERIFY(f.comp.views().hot(shown)->output != out2);
+        const RectI place = f.comp.viewFrameGeometry(shown);
+
+        QVERIFY(f.comp.moveViewToOutput(first, out2));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(shown), place);
+        if (modeChanges) {
+            layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), 2, QString(), QString());
+            layouts->applyAssignmentChanges();
+            QVERIFY(f.settle());
+            QVERIFY(f.placement->runtime()->scrollEngine()->isWindowTracked(f.placement->canonicalIdForView(first)));
+            QVERIFY(f.comp.views().hot(shown)->output != out2);
+            return;
+        }
+        f.windows[2].configureLog.clear();
+        QVERIFY(f.comp.activateTabInGroup(group, first));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(first), place);
+        for (const auto& configure : f.windows[2].configureLog) {
+            QCOMPARE(configure.width, f.comp.views().hot(other)->geometry.width);
+            QCOMPARE(configure.height, f.comp.views().hot(other)->geometry.height);
+        }
+    }
+
+    /// A group leaves its zone while the outputs change, and another tab that is there already shows before the report.
+    void testLateReportOfAHiddenTabMovesItsGroup()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-latereport")));
+        const OutputId out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(out2.isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        std::array<ViewId, 3> tabs;
+        tabs[0] = f.openSnapped(RectI{8, 8, 388, 784});
+        QVERIFY(tabs[0].isValid());
+        const TabGroupId group = f.comp.createTabGroup(tabs[0]);
+        for (std::size_t i = 1; i < tabs.size(); ++i) {
+            QVERIFY(f.open(i, "app.latereport", 300, 200));
+            tabs[i] = f.comp.stackingOrder().back();
+            QVERIFY(f.comp.addViewToTabGroup(group, tabs[i]));
+        }
+        QVERIFY(f.comp.activateTabInGroup(group, tabs[1]));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.moveViewToOutput(tabs[2], out2));
+        QVERIFY(f.settle());
+        const auto zone = [&] {
+            return f.placement->runtime()->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(tabs[0]));
+        };
+        QVERIFY(!zone().isEmpty());
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-3", 800, 600, 60000, 2200, 0, 1.0}).isValid());
+        QVERIFY(f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.comp.moveViewToOutput(tabs[1], out2));
+        QVERIFY(f.comp.activateTabInGroup(group, tabs[2]));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.settle());
+        QTRY_COMPARE(zone(), QString());
+    }
+
+    /// A hidden tab is on another output when it becomes the first tab. The group keeps its tile.
+    void testHiddenTabThatBecomesTheFirstKeepsTheTile()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-newfirst")));
+        const OutputId out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(out2.isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        auto* const layouts = f.placement->runtime()->layoutService();
+        layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), 1, QString(),
+                                    QStringLiteral("p6-test-split"));
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        std::array<ViewId, 4> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.newfirst", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        const auto [first, hidden, shown, other] = views;
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(f.comp.addViewToTabGroup(group, hidden));
+        QVERIFY(f.comp.addViewToTabGroup(group, shown));
+        QVERIFY(f.comp.activateTabInGroup(group, shown));
+        QVERIFY(f.settle());
+        const RectI place = f.comp.viewFrameGeometry(shown);
+        const RectI otherPlace = f.comp.viewFrameGeometry(other);
+        QVERIFY(place != otherPlace);
+        QVERIFY(f.comp.moveViewToOutput(hidden, out2));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(shown), place);
+
+        f.windows[0].destroy();
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.tabGroups().cold(group)->views.front(), hidden);
+        QCOMPARE(f.comp.viewFrameGeometry(shown), place);
+        QCOMPARE(f.comp.viewFrameGeometry(other), otherPlace);
+    }
+
+    /// A tiled group goes away while its output snaps, and comes back when the output tiles again. It gets a tile.
+    void testGroupThatComesBackGetsATile()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-comesback")));
+        const OutputId out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(out2.isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        auto* const layouts = f.placement->runtime()->layoutService();
+        const auto setMode = [&](int mode) {
+            layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), mode, QString(),
+                                        mode == 1 ? QStringLiteral("p6-test-split") : QString());
+            layouts->applyAssignmentChanges();
+        };
+        setMode(1);
+        QVERIFY(f.settle());
+        std::array<ViewId, 2> tabs;
+        for (std::size_t i = 0; i < tabs.size(); ++i) {
+            QVERIFY(f.open(i, "app.comesback", 300, 200));
+            tabs[i] = f.comp.stackingOrder().back();
+        }
+        const TabGroupId group = f.comp.createTabGroup(tabs[0]);
+        QVERIFY(f.comp.addViewToTabGroup(group, tabs[1]));
+        QVERIFY(f.comp.activateTabInGroup(group, tabs[0]));
+        QVERIFY(f.settle());
+        const OutputId out1 = f.comp.views().hot(tabs[0])->output;
+        QVERIFY(out1 != out2);
+        const auto screenInEngine = [&f, holder = f.placement->canonicalIdForView(tabs[0])] {
+            const auto key = f.placement->runtime()->autotileEngine()->heldKeyForWindow(holder);
+            return key ? key->screenId : QString();
+        };
+        QCOMPARE(screenInEngine(), QStringLiteral("OUT-1"));
+
+        setMode(0);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.moveViewToOutput(tabs[0], out2));
+        QVERIFY(f.settle());
+        setMode(1);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.moveViewToOutput(tabs[0], out1));
+        QVERIFY(f.settle());
+        QCOMPARE(screenInEngine(), QStringLiteral("OUT-1"));
+        QCOMPARE(f.comp.viewFrameGeometry(tabs[0]), (RectI{0, 0, 1200, 800}));
+    }
+
+    /// The engine has the state of the tab that shows for the first tab. The first tab has its own again when it leaves
+    /// the group.
+    void testFirstTabThatLeavesHasItsOwnStateInTheEngine()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-ownstate")));
+        std::array<ViewId, 2> tabs;
+        for (std::size_t i = 0; i < tabs.size(); ++i) {
+            QVERIFY(f.open(i, "app.ownstate", 300, 200));
+            tabs[i] = f.comp.stackingOrder().back();
+        }
+        QVERIFY(f.comp.setViewSticky(tabs[1], true));
+        const TabGroupId group = f.comp.createTabGroup(tabs[0]);
+        QVERIFY(f.comp.addViewToTabGroup(group, tabs[1]));
+        QVERIFY(f.comp.activateTabInGroup(group, tabs[1]));
+        // The group can give its state to the tabs. This tab has its own here.
+        if (f.comp.views().hot(tabs[0])->sticky) {
+            QVERIFY(f.comp.setViewSticky(tabs[0], false));
+        }
+        QVERIFY(f.settle());
+        const auto stickyInEngine = [&](ViewId id) {
+            const auto meta = f.placement->runtime()->windowRegistry()->metadata(
+                QString::fromStdString(f.comp.views().cold(id)->stableId));
+            return meta && meta->isSticky.value_or(false);
+        };
+        QVERIFY(f.comp.views().hot(tabs[1])->sticky);
+        QVERIFY(!f.comp.views().hot(tabs[0])->sticky);
+        QVERIFY(stickyInEngine(tabs[0]));
+        QVERIFY(f.comp.removeViewFromTabGroup(tabs[0]));
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.views().hot(tabs[0])->sticky);
+        QVERIFY(!stickyInEngine(tabs[0]));
+        QVERIFY(stickyInEngine(tabs[1]));
+    }
+
+    /// Snapping goes off while a tiled workspace shows. The hidden window has no zone frame then, and it keeps its
+    /// outer size.
+    void testHiddenWindowFollowsTheSnappingSwitch()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-hiddensnapoff")));
+        const RectI frame{8, 8, 388, 784};
+        const ViewId vid = f.openSnapped(frame);
+        QVERIFY(vid.isValid());
+        const WorkspaceId first = f.comp.activeWorkspace();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        QVERIFY(f.comp.setWorkspaceLayoutMode(second, WorkspaceLayoutMode::Autotile));
+        QVERIFY(f.comp.activateWorkspace(second));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(vid));
+        f.placement->runtime()->settings()->setSnappingEnabled(false);
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(vid));
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+        QVERIFY(f.comp.activateWorkspace(first));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+    }
+
+    /// A window goes to another output before it answers the layout of its first one. The layout does not take it back.
+    void testMoveToAnOutputEndsTheOpenLayout_data()
+    {
+        QTest::addColumn<bool>("withWorkspace");
+        QTest::addColumn<bool>("maximized");
+        QTest::newRow("to an output") << false << false;
+        QTest::newRow("to a workspace of an output") << true << false;
+        QTest::newRow("to an output, maximized") << false << true;
+    }
+    void testMoveToAnOutputEndsTheOpenLayout()
+    {
+        QFETCH(bool, withWorkspace);
+        QFETCH(bool, maximized);
+        StateFixture f;
+        QVERIFY(f.init());
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.moveopen", "Move", 400, 300));
+        const ViewId view = f.onlyViewId();
+        f.comp.setViewServerDecorations(view, false);
+        QVERIFY(f.comp.setViewGeometry(view, RectI{100, 100, 400, 300}));
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(view, true));
+        }
+        f.client.pump(f.comp);
+        const OutputId other = f.comp.outputForFrame(RectI{1400, 100, 400, 300});
+        QVERIFY(other.isValid() && other != f.firstOutput);
+        const RectI place{600, 100, 500, 400};
+        const LayoutTransactionTarget target{.view = view, .targetGeometry = place, .placeFrame = place};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
+        QVERIFY(f.comp.layoutTransactions().entryFor(view) != nullptr);
+        QVERIFY(withWorkspace ? f.comp.moveViewToWorkspace(view, f.comp.activeWorkspaceForOutput(other))
+                              : f.comp.moveViewToOutput(view, other));
+        QVERIFY(f.comp.layoutTransactions().entryFor(view) == nullptr);
+        f.client.pump(f.comp);
+        const RectI now = f.comp.views().hot(view)->geometry;
+        QCOMPARE(window.lastConfigureWidth, now.width);
+        QCOMPARE(window.lastConfigureHeight, now.height);
+        QVERIFY(window.commitSize(f.client, f.comp, now.width, now.height, window.lastConfigureSerial));
+        QCOMPARE(f.comp.views().hot(view)->output, other);
+        QCOMPARE(f.comp.views().hot(view)->geometry, now);
+        if (maximized) {
+            QCOMPARE(now, f.comp.outputs().hot(other)->workArea());
+        }
+    }
+
+    /// The next layout of an output is for another window. The first window takes the place that it was told.
+    void testNextLayoutKeepsThePlaceOfAnotherWindow_data()
+    {
+        QTest::addColumn<bool>("answered");
+        QTest::addColumn<bool>("isFree");
+        QTest::newRow("the client is late") << false << false;
+        QTest::newRow("the client drew the size") << true << false;
+        QTest::newRow("a free window, the client is late") << false << true;
+        QTest::newRow("a free window, the client drew the size") << true << true;
+    }
+    void testNextLayoutKeepsThePlaceOfAnotherWindow()
+    {
+        QFETCH(bool, answered);
+        QFETCH(bool, isFree);
+        StateFixture f;
+        QVERIFY(f.init());
+        std::array<TestToplevel, 3> windows;
+        std::array<ViewId, 3> views;
+        for (std::size_t i = 0; i < windows.size(); ++i) {
+            QVERIFY(windows[i].create(f.client, f.comp, "app.nextlayout", "Next", 400, 300));
+            views[i] = f.comp.stackingOrder().back();
+            f.comp.setViewServerDecorations(views[i], false);
+        }
+        f.client.pump(f.comp);
+        const RectI place{20, 60, 500, 400};
+        // The third window does not answer, so the first layout stays open.
+        const std::array<LayoutTransactionTarget, 2> first{
+            LayoutTransactionTarget{.view = views[0], .targetGeometry = place, .placeFrame = isFree ? RectI{} : place},
+            LayoutTransactionTarget{.view = views[2], .targetGeometry = {20, 500, 300, 120}},
+        };
+        QVERIFY(f.comp.beginLayoutTransaction(first) != 0);
+        f.client.pump(f.comp);
+        const auto answer = [&] {
+            return windows[0].commitSize(f.client, f.comp, place.width, place.height, windows[0].lastConfigureSerial);
+        };
+        if (answered) {
+            QVERIFY(answer());
+        }
+        QVERIFY(f.comp.layoutTransactions().entryFor(views[0]) != nullptr);
+        const LayoutTransactionTarget second{.view = views[1], .targetGeometry = {600, 60, 500, 400}};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&second, 1)) != 0);
+        QCOMPARE(f.comp.views().hot(views[0])->geometry, place);
+        if (!answered) {
+            QVERIFY(f.comp.views().hot(views[0])->croppedLateClient);
+            QVERIFY(answer());
+        }
+        QVERIFY(!f.comp.views().hot(views[0])->croppedLateClient);
+        QCOMPARE(f.comp.views().hot(views[0])->geometry, place);
+    }
+
+    /// A layout for another window replaces a step of a resize. The end of the resize gives the place, not that step.
+    void testNextLayoutDropsAStepOfAResize()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        std::array<TestToplevel, 2> windows;
+        std::array<ViewId, 2> views;
+        for (std::size_t i = 0; i < windows.size(); ++i) {
+            QVERIFY(windows[i].create(f.client, f.comp, "app.resizestep", "Step", 400, 300));
+            views[i] = f.comp.stackingOrder().back();
+            f.comp.setViewServerDecorations(views[i], false);
+        }
+        f.client.pump(f.comp);
+        const RectI before = f.comp.views().hot(views[0])->geometry;
+        const LayoutTransactionTarget step{.view = views[0], .targetGeometry = {20, 60, 500, 400}, .resizing = true};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&step, 1)) != 0);
+        QVERIFY(f.comp.layoutTransactions().entryFor(views[0]) != nullptr);
+        const LayoutTransactionTarget next{.view = views[1], .targetGeometry = {600, 60, 500, 400}};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&next, 1)) != 0);
+        QVERIFY(f.comp.layoutTransactions().entryFor(views[0]) == nullptr);
+        QCOMPARE(f.comp.views().hot(views[0])->geometry, before);
+    }
+
+    /// An X11 window gets the frame of a zone and leaves it. Its outer frame stays, its client gets each size once, and
+    /// it keeps its minimum.
+    void testX11WindowFitsTheFrameOfItsZone_data()
+    {
+        QTest::addColumn<int>("minimum");
+        QTest::newRow("no limit") << 0;
+        QTest::newRow("the size is the minimum") << 300;
+    }
+    void testX11WindowFitsTheFrameOfItsZone()
+    {
+        QFETCH(int, minimum);
+        X11TabFixture f;
+        ViewSizeHints hints;
+        hints.minHeight = minimum;
+        QVERIFY(f.open(300, hints));
+        f.comp.setViewServerDecorations(f.a, true);
+        QVERIFY(f.comp.setViewGeometry(f.a, RectI{200, 100, 400, 300}));
+        const RectI frame = f.comp.viewFrameGeometry(f.a);
+        const RectI content = f.comp.views().hot(f.a)->geometry;
+        static std::vector<RectI> sent;
+        sent.clear();
+        XwaylandHooks hooks;
+        hooks.onViewConfigure = [](void*, ViewId, const RectI& geometry, bool) {
+            sent.push_back(geometry);
+        };
+        f.comp.setXwaylandHooks(hooks);
+        const auto noHooks = qScopeGuard([&f] {
+            f.comp.setXwaylandHooks(XwaylandHooks{});
+        });
+        f.comp.setViewZoneFrame(f.a, true);
+        const RectI tiled = f.comp.views().hot(f.a)->geometry;
+        QVERIFY(tiled.width < content.width);
+        QVERIFY(tiled.height >= minimum);
+        QVERIFY(!sent.empty());
+        QCOMPARE(sent.back(), tiled);
+        if (minimum == 0) {
+            QCOMPARE(f.comp.viewFrameGeometry(f.a), frame);
+        }
+        f.comp.updateXwaylandViewGeometryFromClient(f.a, tiled);
+        QCOMPARE(f.comp.views().hot(f.a)->geometry, tiled);
+        f.comp.setViewZoneFrame(f.a, false);
+        const RectI after = f.comp.views().hot(f.a)->geometry;
+        QCOMPARE(sent.back(), after);
+        if (minimum == 0) {
+            QCOMPARE(after, content);
+            QCOMPARE(f.comp.viewFrameGeometry(f.a), frame);
+        }
+        // The window does not grow with each zone.
+        for (int round = 0; round < 3; ++round) {
+            f.comp.setViewZoneFrame(f.a, true);
+            QCOMPARE(f.comp.views().hot(f.a)->geometry, tiled);
+            f.comp.setViewZoneFrame(f.a, false);
+            QCOMPARE(f.comp.views().hot(f.a)->geometry, after);
+        }
+    }
+
+    /// A resize holds the tile of a window back, and the window is over the part of the screen with zones. It gets the
+    /// tile with the frame of a tile.
+    void testHeldTileOfAWindowOverAZone_data()
+    {
+        QTest::addColumn<bool>("cancels");
+        QTest::newRow("finish") << false;
+        QTest::newRow("cancel") << true;
+    }
+    void testHeldTileOfAWindowOverAZone()
+    {
+        QFETCH(bool, cancels);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-heldzone")));
+        const QString left = PhosphorIdentity::VirtualScreenId::make(QStringLiteral("OUT-1"), 0);
+        const QString right = PhosphorIdentity::VirtualScreenId::make(QStringLiteral("OUT-1"), 1);
+        PhosphorScreens::VirtualScreenConfig config{QStringLiteral("OUT-1"), {}};
+        config.screens.append({left, QStringLiteral("OUT-1"), QStringLiteral("Left"), QRectF(0, 0, 0.5, 1), 0});
+        config.screens.append({right, QStringLiteral("OUT-1"), QStringLiteral("Right"), QRectF(0.5, 0, 0.5, 1), 1});
+        QVERIFY(f.placement->runtime()->screenManager()->setVirtualScreenConfig(QStringLiteral("OUT-1"), config));
+        QVERIFY(!f.assignColumns(left).isEmpty());
+        QVERIFY(f.settle());
+        std::array<ViewId, 3> views;
+        const auto open = [&](std::size_t i) {
+            if (!f.open(i, "app.heldzone", 200, 200)) {
+                return false;
+            }
+            views[i] = f.comp.stackingOrder().back();
+            f.comp.setViewServerDecorations(views[i], true);
+            return f.settle();
+        };
+        for (const std::size_t i : {0u, 1u, 2u}) {
+            QVERIFY(open(i));
+            QVERIFY(f.comp.setViewGeometry(views[i], RectI{i == 0 ? 100 : 800, 100, 200, 200}));
+            QVERIFY(f.settle());
+        }
+        auto* const layouts = f.placement->runtime()->layoutService();
+        layouts->setAssignmentEntry(right, 1, QString(), 1, QString(), QStringLiteral("p6-test-split"));
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        const auto retile = [&] {
+            f.placement->runtime()->tilingService()->retile(right);
+            return f.settle();
+        };
+        const auto [held, resized, other] = views;
+        const auto* const engine = f.placement->runtime()->autotileEngine();
+        QVERIFY(engine->isWindowTiled(f.placement->canonicalIdForView(resized)));
+        QVERIFY(engine->isWindowTiled(f.placement->canonicalIdForView(other)));
+        QVERIFY(!f.comp.isViewTiled(held));
+        f.comp.focusView(resized);
+        const RectI tile = f.comp.viewFrameGeometry(resized);
+        const RectI otherTile = f.comp.viewFrameGeometry(other);
+        QVERIFY(tile.x >= 600 && otherTile.x >= 600);
+        const bool atRight = otherTile.x > tile.x;
+        const double edge = atRight ? tile.x + tile.width : tile.x;
+        f.comp.injectPointerMotionAbsolute(100, edge, 300.0);
+        f.comp.injectPointerButton(101, BTN_LEFT, true);
+        QVERIFY(f.comp.beginInteractiveResize(
+            resized, atRight ? XDG_TOPLEVEL_RESIZE_EDGE_RIGHT : XDG_TOPLEVEL_RESIZE_EDGE_LEFT, BTN_LEFT));
+        f.comp.injectPointerMotionAbsolute(110, atRight ? edge - 40.0 : edge + 40.0, 300.0);
+        QVERIFY(f.settle());
+        // The other tile of that part follows the resize.
+        QVERIFY(f.comp.viewFrameGeometry(other) != otherTile);
+        // The engine takes the window into the right part. Its tile waits for the end of the resize.
+        f.placement->runtime()->tilingService()->windowOpened(f.placement->canonicalIdForView(held), right, 0, 0);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.viewFrameGeometry(held).x < 600);
+        if (cancels) {
+            f.comp.endInteractiveGrab(/*cancelled=*/true);
+        } else {
+            f.comp.injectPointerButton(120, BTN_LEFT, false);
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(held));
+        const RectI place = f.comp.viewFrameGeometry(held);
+        QVERIFY(place.x >= 600);
+        const RectI content = f.comp.views().hot(held)->geometry;
+        QVERIFY(retile());
+        QCOMPARE(f.comp.viewFrameGeometry(held), place);
+        QCOMPARE(f.comp.views().hot(held)->geometry, content);
+    }
+
+    /// A group moves to another output, and a hidden tab closes there. The tab has the output of its group.
+    void testHiddenTabClosesWhereItsGroupIs_data()
+    {
+        QTest::addColumn<bool>("maximized");
+        QTest::newRow("a free tab") << false;
+        QTest::newRow("a maximized tab") << true;
+    }
+    void testHiddenTabClosesWhereItsGroupIs()
+    {
+        QFETCH(bool, maximized);
+        ChipFixture f;
+        QVERIFY(f.open(RectI{200, 100, 400, 300}));
+        const ViewId shown = f.comp.shownTabFor(f.a);
+        const ViewId hidden = shown == f.a ? f.b : f.a;
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(hidden, true));
+        }
+        const OutputId other = f.comp.outputForFrame(RectI{1500, 200, 500, 400});
+        QVERIFY(other.isValid() && other != f.firstOutput);
+        QVERIFY(f.comp.setViewGeometry(shown, RectI{1500, 200, 500, 400}));
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.views().hot(shown)->output, other);
+        const RectI frame = f.comp.viewFrameGeometry(shown);
+        TestToplevel& window = hidden == f.a ? f.first : f.second;
+        wl_surface_attach(window.surface, nullptr, 0, 0);
+        wl_surface_commit(window.surface);
+        f.client.pump(f.comp);
+        const ViewHot* const vh = f.comp.views().hot(hidden);
+        QVERIFY(vh && !vh->mapped);
+        QCOMPARE(vh->output, other);
+        QCOMPARE(vh->workspace, f.comp.views().hot(shown)->workspace);
+        if (!maximized) {
+            QCOMPARE(vh->geometry.x, frame.x);
+            QCOMPARE(vh->geometry.width, frame.width);
+        }
     }
 };
 

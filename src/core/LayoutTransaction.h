@@ -44,7 +44,8 @@ struct LayoutTransactionEntry
     bool isXwayland = false;
     bool xwaylandSyncAcked = false;
     bool committed = false;
-    bool resizing = false;
+    bool resizing = false; ///< The client was told that a resize runs
+    bool isResizeStep = false; ///< See LayoutTransactionTarget::resizing
     RectI placeFrame{}; ///< See LayoutTransactionTarget::placeFrame
     OutputId output{}; ///< The output whose layout gave the target
 };
@@ -182,9 +183,13 @@ private:
     };
 
     LayoutTransactionEntry* findEntry(ViewId view) noexcept;
-    /// Cancel the entries that @p replaced accepts. An X11 view that @p getsTarget accepts keeps its configure.
+    /// Cancel the entries that @p replaced accepts. An X11 view that @p getsTarget accepts keeps its configure. With
+    /// @p finishes, a view without a next target takes the place that the engine gave it.
     template<typename Replaced, typename GetsTarget>
-    void cancelEntries(Compositor& compositor, const Replaced& replaced, const GetsTarget& getsTarget);
+    void cancelEntries(Compositor& compositor, const Replaced& replaced, const GetsTarget& getsTarget,
+                       bool finishes = false);
+    /// Give the view of @p entry its target. With @p timedOut, a client that did not draw yet is cropped.
+    static void applyEntry(Compositor& compositor, LayoutTransactionEntry& entry, bool timedOut);
     /// End an entry whose target gets no apply. An X11 view that @p getsTarget keeps its configure.
     static void cancelEntry(Compositor& compositor, LayoutTransactionEntry& entry, bool getsTarget);
     /// Send the configure of @p target. Nothing when the view is not mapped or the target is empty.
