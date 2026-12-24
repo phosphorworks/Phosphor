@@ -14,6 +14,7 @@
 
 #include <PhosphorEngineRules/ActionParams.h>
 #include <PhosphorEngineRules/ActionTypes.h>
+#include <PhosphorEngineRuntime/Enums.h>
 #include <PhosphorEngineRuntime/LayoutService.h>
 #include <PhosphorEngineRuntime/OverlayControlService.h>
 #include <PhosphorEngineRuntime/RuleService.h>
@@ -23,11 +24,14 @@
 #include <PhosphorEngineRuntime/SnapService.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
+#include <PhosphorIdentity/VirtualScreenId.h>
 #include <PhosphorIdentity/WindowId.h>
 #include <PhosphorIpc/IpcRouter.h>
 #include <PhosphorRules/MatchExpression.h>
 #include <PhosphorRules/Rule.h>
 #include <PhosphorRules/RuleSet.h>
+#include <PhosphorScreens/Manager.h>
+#include <PhosphorScreens/VirtualScreen.h>
 #include <PhosphorScrollEngine/ScrollEngine.h>
 #include <PhosphorSnapEngine/SnapEngine.h>
 #include <PhosphorTileEngine/AutotileEngine.h>
@@ -1274,6 +1278,48 @@ struct ModeFixture
         layOutAgain(scrolling, known);
         QVERIFY(settle());
         QCOMPARE(now, comp.views().hot(view)->geometry);
+    }
+};
+
+/// OUT-1 has a left and a right part. New windows are free until a part tiles.
+struct SplitFixture : ModeFixture
+{
+    const QString left = PhosphorIdentity::VirtualScreenId::make(QStringLiteral("OUT-1"), 0);
+    const QString right = PhosphorIdentity::VirtualScreenId::make(QStringLiteral("OUT-1"), 1);
+
+    bool init(const QString& name, double border)
+    {
+        if (!ModeFixture::init(name)) {
+            return false;
+        }
+        const QString output = QStringLiteral("OUT-1");
+        PhosphorScreens::VirtualScreenConfig config{output, {}};
+        config.screens.append({left, output, QStringLiteral("Left"), QRectF(0, 0, border, 1), 0});
+        config.screens.append({right, output, QStringLiteral("Right"), QRectF(border, 0, 1 - border, 1), 1});
+        return placement->runtime()->screenManager()->setVirtualScreenConfig(output, config) && settle();
+    }
+
+    ViewId openAt(std::size_t index, const RectI& geometry)
+    {
+        if (!open(index, "app.part", 200, 200)) {
+            return {};
+        }
+        const ViewId view = comp.stackingOrder().back();
+        return comp.setViewGeometry(view, geometry) && settle() ? view : ViewId{};
+    }
+
+    bool tilePart(const QString& part)
+    {
+        auto* const layouts = placement->runtime()->layoutService();
+        layouts->setAssignmentEntry(part, 1, QString(), 1, QString(), QStringLiteral("p6-test-split"));
+        layouts->applyAssignmentChanges();
+        return settle();
+    }
+
+    /// The part where the tiling engine has the window, or nothing.
+    QString heldPart(ViewId view) const
+    {
+        return placement->runtime()->autotileEngine()->heldScreenForWindow(placement->canonicalIdForView(view));
     }
 };
 
@@ -16088,6 +16134,230 @@ private Q_SLOTS:
         QCOMPARE(f.comp.layoutTransactions().startedCount(), layouts);
         QVERIFY(f.comp.isViewTiled(views[1]));
         QCOMPARE(f.comp.views().hot(views[1])->geometry, before);
+    }
+
+    /// Each part of a split screen is a screen for the engines. A window that opens in a part gets a tile there, and a
+    /// resize changes the tiles of that part only.
+    void testTilesInAPartOfAScreen()
+    {
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-parttiles"), 0.75));
+        const ViewId free = f.openAt(0, RectI{950, 100, 200, 200});
+        QVERIFY(free.isValid());
+        QVERIFY(f.tilePart(f.left));
+        // A new window opens near the top left corner of the screen, which is in the left part.
+        std::array<ViewId, 2> tiles;
+        for (std::size_t i = 0; i < tiles.size(); ++i) {
+            QVERIFY(f.open(i + 1, "app.parttiles", 200, 200));
+            tiles[i] = f.comp.stackingOrder().back();
+            QVERIFY(f.settle());
+            QCOMPARE(f.heldPart(tiles[i]), f.left);
+            QVERIFY(f.comp.viewFrameGeometry(tiles[i]).right() <= 900);
+        }
+        QCOMPARE(f.heldPart(free), QString());
+
+        const auto [other, resized] = tiles;
+        const RectI freeFrame = f.comp.viewFrameGeometry(free);
+        const RectI tile = f.comp.viewFrameGeometry(resized);
+        const RectI otherTile = f.comp.viewFrameGeometry(other);
+        const bool atRight = otherTile.x > tile.x;
+        const double edge = atRight ? tile.x + tile.width : tile.x;
+        f.comp.injectPointerMotionAbsolute(100, edge, 300.0);
+        f.comp.injectPointerButton(101, BTN_LEFT, true);
+        QVERIFY(f.comp.beginInteractiveResize(
+            resized, atRight ? XDG_TOPLEVEL_RESIZE_EDGE_RIGHT : XDG_TOPLEVEL_RESIZE_EDGE_LEFT, BTN_LEFT));
+        f.comp.injectPointerMotionAbsolute(110, atRight ? edge - 40.0 : edge + 40.0, 300.0);
+        QVERIFY(f.settle());
+        f.comp.injectPointerButton(120, BTN_LEFT, false);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.viewFrameGeometry(resized).width < tile.width);
+        QVERIFY(f.comp.viewFrameGeometry(other).width > otherTile.width);
+        QCOMPARE(f.comp.viewFrameGeometry(free), freeFrame);
+    }
+
+    /// The user drags a tile from one part to the other. It leaves the first part, and the other tile there takes the
+    /// room.
+    void testTileThatTheUserDropsInTheOtherPart_data()
+    {
+        QTest::addColumn<bool>("tilesRight");
+        QTest::addColumn<bool>("snaps");
+        QTest::newRow("a part that tiles") << true << true;
+        QTest::newRow("a part that snaps") << false << true;
+        QTest::newRow("a part with no layout") << false << false;
+    }
+    void testTileThatTheUserDropsInTheOtherPart()
+    {
+        QFETCH(bool, tilesRight);
+        QFETCH(bool, snaps);
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-partdrop"), 0.5));
+        if (!snaps) {
+            // Without snapping, the engines tile each screen that has no other choice.
+            f.placement->runtime()->settings()->setSnappingEnabled(false);
+            auto* const layouts = f.placement->runtime()->layoutService();
+            layouts->setAssignmentEntry(f.right, 1, QString(), 0, QString(), QString());
+            layouts->applyAssignmentChanges();
+        }
+        QVERIFY(f.settle());
+        const ViewId stays = f.openAt(0, RectI{100, 100, 200, 200});
+        const ViewId moves = f.openAt(1, RectI{200, 300, 200, 200});
+        QVERIFY(stays.isValid() && moves.isValid());
+        QVERIFY(f.tilePart(f.left));
+        if (tilesRight) {
+            QVERIFY(f.tilePart(f.right));
+        }
+        QCOMPARE(f.heldPart(stays), f.left);
+        QCOMPARE(f.heldPart(moves), f.left);
+        const RectI before = f.comp.viewFrameGeometry(stays);
+        const RectI frame = f.comp.viewFrameGeometry(moves);
+        const double x = frame.x + 40.0;
+        const double y = frame.y + 5.0;
+        f.comp.injectPointerMotionAbsolute(1, x, y);
+        QVERIFY(f.comp.beginInteractiveMove(moves));
+        f.comp.injectPointerMotionAbsolute(2, x + 300.0, y + 60.0);
+        QVERIFY(f.settle());
+        f.comp.injectPointerMotionAbsolute(3, x + 560.0, y + 60.0);
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        QVERIFY(f.settle());
+        QCOMPARE(f.heldPart(moves), tilesRight ? f.right : QString());
+        QVERIFY(f.comp.viewFrameGeometry(moves).x >= 500);
+        QCOMPARE(f.heldPart(stays), f.left);
+        const RectI after = f.comp.viewFrameGeometry(stays);
+        QVERIFY(after.width * after.height > before.width * before.height);
+        // The part does not take the window back when it gets the focus.
+        f.comp.focusView(stays);
+        f.comp.focusView(moves);
+        QVERIFY(f.settle());
+        QCOMPARE(f.heldPart(moves), tilesRight ? f.right : QString());
+        QCOMPARE(f.comp.viewFrameGeometry(stays), after);
+    }
+
+    /// The user inserts a tile in the layout of another output, and most of its frame is still on the first one. The
+    /// tile stays where the user put it, also before its client has the new size.
+    void testTileThatTheUserInsertsOnAnotherOutput_data()
+    {
+        QTest::addColumn<bool>("isSplit");
+        QTest::newRow("from a part of a screen") << true;
+        QTest::newRow("from a whole screen") << false;
+    }
+    void testTileThatTheUserInsertsOnAnotherOutput()
+    {
+        QFETCH(bool, isSplit);
+        SplitFixture f;
+        const QString name = QStringLiteral("phosphor-test-p6-partinsert");
+        QVERIFY(isSplit ? f.init(name, 0.5) : f.ModeFixture::init(name));
+        const OutputId out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(out2.isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        // Each drag inserts the window in the layout under the pointer.
+        f.placement->runtime()->settings()->setAutotileDragInsertTriggers({QVariantMap{
+            {QStringLiteral("modifier"), static_cast<int>(PhosphorEngineRuntime::DragModifier::AlwaysActive)},
+            {QStringLiteral("mouseButton"), 0}}});
+        const QString first = isSplit ? f.right : QStringLiteral("OUT-1");
+        const QString second = QStringLiteral("OUT-2");
+        const ViewId there = f.openAt(0, RectI{1600, 200, 200, 200});
+        const ViewId moves = f.openAt(1, RectI{800, 200, 200, 200});
+        QVERIFY(there.isValid() && moves.isValid());
+        QVERIFY(f.tilePart(first));
+        QVERIFY(f.tilePart(second));
+        QCOMPARE(f.heldPart(there), second);
+        QCOMPARE(f.heldPart(moves), first);
+        const RectI frame = f.comp.viewFrameGeometry(moves);
+        // The drag reports a motion only some time after the last one, so the test gives the time of each.
+        std::uint64_t nowNs = f.comp.currentMonotonicNs();
+        f.comp.setClockOverrideNs(nowNs);
+        f.comp.injectPointerMotionAbsolute(1, frame.right() - 20.0, frame.y + 5.0);
+        QVERIFY(f.comp.beginInteractiveMove(moves));
+        f.comp.setClockOverrideNs(nowNs += 1'000'000'000ULL);
+        f.comp.injectPointerMotionAbsolute(2, 1230.0, frame.y + 60.0);
+        QVERIFY(f.settle());
+        f.comp.setClockOverrideNs(nowNs += 1'000'000'000ULL);
+        f.comp.injectPointerMotionAbsolute(3, 1260.0, frame.y + 80.0);
+        QVERIFY(f.comp.viewFrameGeometry(moves).x + frame.width / 2 < 1200);
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        QVERIFY(f.settle());
+        QCOMPARE(f.heldPart(moves), second);
+        QCOMPARE(f.comp.views().hot(moves)->output, out2);
+        QVERIFY(f.comp.isViewTiled(moves));
+    }
+
+    /// The center of the window is below the output. It is still in one part, and that part takes it.
+    void testWindowBelowTheOutputIsInAPart()
+    {
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-partbelow"), 0.5));
+        const ViewId view = f.openAt(0, RectI{100, 720, 200, 200});
+        QVERIFY(view.isValid());
+        const RectI frame = f.comp.viewFrameGeometry(view);
+        QVERIFY(frame.y + frame.height / 2 > 800);
+        QVERIFY(f.tilePart(f.left));
+        QCOMPARE(f.heldPart(view), f.left);
+    }
+
+    /// The center of the window is at the border of two parts. The window moves there from another output, and one
+    /// part gets it and keeps it.
+    void testWindowThatMovesToTheBorderOfTwoParts()
+    {
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-partborder"), 0.5));
+        const OutputId out1 = f.comp.outputForFrame(RectI{0, 0, 100, 100});
+        const OutputId out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(out2.isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        const ViewId view = f.openAt(0, RectI{1600, 200, 200, 200});
+        QVERIFY(view.isValid());
+        QCOMPARE(f.comp.views().hot(view)->output, out2);
+        QVERIFY(f.tilePart(f.left));
+        QVERIFY(f.tilePart(f.right));
+        QCOMPARE(f.heldPart(view), QString());
+        QVERIFY(f.comp.moveViewToOutput(view, out1));
+        QVERIFY(f.settle());
+        QVERIFY(!f.heldPart(view).isEmpty());
+        QCOMPARE(f.comp.viewFrameGeometry(view).x < 600, f.heldPart(view) == f.left);
+        QVERIFY(f.comp.moveViewToOutput(view, out2));
+        QVERIFY(f.settle());
+        QCOMPARE(f.heldPart(view), QString());
+    }
+
+    /// A part begins to tile. It takes the windows whose own place is in it, also when the area of a state or the old
+    /// place of a hidden tab is in another part.
+    void testPartThatBeginsToTileTakesItsWindows_data()
+    {
+        QTest::addColumn<bool>("group");
+        QTest::addColumn<bool>("tilesLeft");
+        QTest::newRow("a maximized window, its part") << false << false;
+        QTest::newRow("a maximized window, the other part") << false << true;
+        QTest::newRow("a group that moved, its part") << true << false;
+        QTest::newRow("a group that moved, the other part") << true << true;
+    }
+    void testPartThatBeginsToTileTakesItsWindows()
+    {
+        QFETCH(bool, group);
+        QFETCH(bool, tilesLeft);
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-parttakes"), 0.5));
+        // The center of the maximized area is in the left part, and the own place of that window is in the right part.
+        const ViewId first = f.openAt(0, RectI{group ? 100 : 800, 100, 200, 200});
+        QVERIFY(first.isValid());
+        const QString own = f.right;
+        if (group) {
+            const TabGroupId tabs = f.comp.createTabGroup(first);
+            const ViewId shown = f.openAt(1, RectI{100, 100, 200, 200});
+            QVERIFY(shown.isValid());
+            QVERIFY(f.comp.addViewToTabGroup(tabs, shown));
+            QVERIFY(f.comp.activateTabInGroup(tabs, shown));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.setViewGeometry(shown, RectI{800, 100, 200, 200}));
+            QVERIFY(f.settle());
+        } else {
+            QVERIFY(f.comp.setViewMaximized(first, true));
+            QVERIFY(f.settle());
+        }
+        const QString tiled = tilesLeft ? f.left : f.right;
+        QVERIFY(f.tilePart(tiled));
+        QCOMPARE(f.heldPart(first), tiled == own ? own : QString());
     }
 };
 
