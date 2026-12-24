@@ -17,6 +17,7 @@
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace Phosphor {
@@ -64,6 +65,8 @@ struct KmsOutput
     bool fullModesetRequired = true;
     bool clearLinkStatus = false;
     KmsMode currentMode{};
+    /// The mode of the last commit. A hotplug can change currentMode before the next one.
+    KmsMode committedMode{};
     std::uint32_t currentScanoutFormat = DRM_FORMAT_XRGB8888;
     std::uint32_t activeModeBlobId = 0;
     std::uint32_t activeGammaBlobId = 0;
@@ -256,6 +259,18 @@ public:
     /// Atomically validate or commit a multi-output zwlr_output_manager_v1 configuration.
     [[nodiscard]] bool applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals, bool commit);
 
+    /// The part of the state of an output that applyOutputConfiguration() changes.
+    struct OutputConfig
+    {
+        OutputId output;
+        bool enabled = true;
+        bool adaptiveSync = false;
+        KmsMode mode{};
+    };
+    [[nodiscard]] std::vector<OutputConfig> outputConfigs(const std::vector<OutputConfigProposal>& proposals) const;
+    /// Commit a configuration that outputConfigs() returned. On failure, the state stays as it is.
+    [[nodiscard]] bool restoreOutputConfigs(const std::vector<OutputConfig>& configs);
+
     /// Toggle CRTC ACTIVE (DPMS power mode) on @p outputId.
     [[nodiscard]] bool setOutputPowerMode(OutputId outputId, bool powerOn);
 
@@ -340,7 +355,8 @@ public:
     /// Suspend commits and drop in-flight flip tracking (on VT switch away).
     void onSessionPaused();
 
-    /// Resume after VT switch active: mark all outputs for full modeset.
+    /// Resume after VT switch active: mark all outputs for full modeset, and turn off the ones that must be off.
+    /// Another session can leave a routing that no request for one output can replace. Then all pipes go off first.
     void onSessionResumed();
 
     [[nodiscard]] bool isSessionActive() const noexcept
@@ -398,6 +414,11 @@ private:
     void disableHardwareCursorPlane(KmsOutput& out);
     [[nodiscard]] const KmsConnectorInfo* findWritebackConnector(const KmsOutput& out) const noexcept;
     [[nodiscard]] const KmsFbRecord* findFramebufferById(OutputId outputId, std::uint32_t fbId) const noexcept;
+    /// The size of a framebuffer of @p out, or zero when it is not known.
+    [[nodiscard]] std::pair<std::int32_t, std::int32_t> framebufferSize(const KmsOutput& out,
+                                                                        std::uint32_t fbId) const noexcept;
+    /// Turn off each connector, CRTC and plane of the card, also those that no output of ours uses.
+    [[nodiscard]] bool turnAllPipesOff();
     [[nodiscard]] bool ensureCursorBuffers(KmsOutput& out);
     [[nodiscard]] bool ensureShmFallbackBuffers(KmsOutput& out, std::uint32_t width, std::uint32_t height);
 

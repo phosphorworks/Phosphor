@@ -1216,6 +1216,11 @@ set_property(TEST test_phase13d_scripting APPEND PROPERTY ENVIRONMENT_MODIFICATI
 
 add_executable(test_phase13e_multigpu
     test_phase13e_multigpu.cpp
+    "${TEST_SESSION_LOCK_CLIENT_HDR}"
+)
+target_include_directories(test_phase13e_multigpu
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
 )
 target_link_libraries(test_phase13e_multigpu
     PRIVATE
@@ -1224,6 +1229,8 @@ target_link_libraries(test_phase13e_multigpu
         phosphor_qpa
         phosphor_gpu
         PkgConfig::LIBDRM
+        PkgConfig::WAYLAND_CLIENT
+        PkgConfig::WAYLAND_SERVER
         Qt6::Gui
         Qt6::Test
 )
