@@ -1174,23 +1174,30 @@ void PlacementController::connectRuntimeSignals()
         return;
     }
 
-    // An engine sends no tile for a window that the user moves, and nothing at all when it has no other tile. So the
-    // change of the layout tells that the window can need another place.
+    // An engine sends no tile for a window that the user moves, and nothing at all when it has no other tile. The
+    // scrolling engine also tells of no change that only the settings or the work area cause.
     const auto watchLayoutOf = [this](PhosphorEngine::PlacementEngineBase* engine) {
         if (engine) {
-            QObject::connect(engine, &PhosphorEngine::PlacementEngineBase::placementChanged, this, [this] {
-                m_moveStart.missedTile = true;
-            });
+            QObject::connect(engine, &PhosphorEngine::PlacementEngineBase::placementChanged, this,
+                             &PlacementController::noteLayoutChange);
         }
     };
     watchLayoutOf(m_runtime->autotileEngine());
     watchLayoutOf(m_runtime->scrollEngine());
+    if (auto* const settings = m_runtime->settings()) {
+        QObject::connect(settings, &PhosphorEngineRuntime::ISettings::settingsChanged, this, [this] {
+            m_moveStart.missedTile = true;
+        });
+    }
 
     if (auto* tiling = m_runtime->tilingService()) {
         QObject::connect(tiling, &PhosphorEngineRuntime::TilingService::windowsTileRequested, this,
                          [this](const PhosphorProtocol::TileRequestList& requests) {
                              if (!m_compositor || !m_tilingHandler || requests.isEmpty()) {
                                  return;
+                             }
+                             for (const auto& request : requests) {
+                                 noteLayoutChange(request.screenId);
                              }
                              PhosphorCompositor::TilingBatchPlanOptions options;
                              // The end of the resize needs the tile of the resized window too.
@@ -1692,6 +1699,7 @@ void PlacementController::connectRuntimeSignals()
     if (auto* rules = m_runtime->ruleService()) {
         QObject::connect(rules, &PhosphorEngineRuntime::RuleService::rulesChanged, this, [this](bool /*persisted*/) {
             reloadWindowRules();
+            m_moveStart.missedTile = true;
             // A rule can turn an engine off on a screen.
             Q_EMIT runningLayoutModesChanged();
             // The engine reads the rules one event later, and only then it queues its message about the screens.
@@ -2807,6 +2815,11 @@ void PlacementController::reportMinSizeIfChanged(ViewId id)
         return;
     }
     m_reportedMinSizes.insert(id.raw, minSize);
+    if (const ViewHot* const vh = m_compositor->views().hot(m_compositor->shownTabFor(id));
+        vh && vh->interactiveMoving) {
+        // The scrolling engine does not tell that the last column got another width.
+        m_moveStart.missedTile = true;
+    }
     // Every engine that tracks the window takes it (a tiled or scrolling slot, or a float
     // that keeps the minimum for its return) and relayouts only when its own value changed.
     tiling->windowMinSizeUpdated(canonicalId, minSize.width(), minSize.height());
@@ -4082,14 +4095,20 @@ bool PlacementController::handleViewMoveResizeStarted(ViewId id, bool isResize, 
     if (m_dragTracker) {
         m_dragTracker->setPointerButtonsHeld(m_compositor && !m_compositor->input().pressedButtons().empty());
     }
-    m_gestureMissedTile = false;
+    // The window gets the focus while its move begins. A layout for the new focus left it out already.
+    const bool missedAtBegin = std::exchange(m_gestureMissedTile, false);
     m_unmappedWithMissedTile = {};
     if (!isResize) {
         const PhosphorProtocol::WindowGeometryList zone = zoneGeometryFor(id);
-        m_moveStart = {.holder = tileHolderFor(id), .zone = zone.isEmpty() ? QRect{} : zone.constFirst().toRect()};
+        const ViewHot* const vh = m_compositor ? m_compositor->views().hot(id) : nullptr;
+        m_moveStart = {.holder = tileHolderFor(id),
+                       .zone = zone.isEmpty() ? QRect{} : zone.constFirst().toRect(),
+                       .screenId = screenIdForView(id),
+                       .workArea = workAreaForView(id),
+                       .output = vh ? vh->output : OutputId{}};
     }
     m_host.notifyWindowMoveResizeStarted(id, isResize, hostEdges);
-    m_moveStart.missedTile = false;
+    m_moveStart.missedTile = missedAtBegin;
 
     if (!isResize || !m_compositor || !m_runtime || !m_runtime->windowTracker()) {
         return false;
@@ -4148,6 +4167,11 @@ void PlacementController::handleViewMoveResizeUpdated(ViewId id, bool isResize, 
                                                       std::int32_t dyTotal)
 {
     if (!isResize) {
+        if (const ViewHot* const vh = m_compositor ? m_compositor->views().hot(id) : nullptr;
+            vh && vh->output != m_moveStart.output) {
+            // The layout of the other output can have taken the window.
+            m_moveStart.missedTile = true;
+        }
         if (m_dragTracker) {
             m_dragTracker->updateCursorPosition(QPointF(pointerX, pointerY));
         }
@@ -4297,13 +4321,38 @@ void PlacementController::restoreLayoutBeforeResize(const QVector<PreResizeView>
     }
 }
 
+void PlacementController::noteLayoutChange(const QString& screenId)
+{
+    if (screenId.isEmpty() || screenId == m_moveStart.screenId
+        || PhosphorIdentity::VirtualScreenId::samePhysical(screenId, m_moveStart.screenId)) {
+        m_moveStart.missedTile = true;
+    }
+}
+
+RectI PlacementController::workAreaForView(ViewId id) const
+{
+    const ViewHot* const vh = m_compositor ? m_compositor->views().hot(id) : nullptr;
+    const OutputHot* const output = vh ? m_compositor->outputs().hot(vh->output) : nullptr;
+    return output ? output->workArea() : RectI{};
+}
+
 void PlacementController::takePlaceAfterCancel(ViewId id, const MoveStart& start)
 {
     if (!m_compositor->views().alive(id)) {
         return;
     }
+    const ViewHot* const shown = m_compositor->views().hot(m_compositor->shownTabFor(id));
+    const bool isHeldAgain = shown && shown->interactiveMoving;
     if (isViewManagedByPlacement(id)) {
-        if (start.missedTile) {
+        if (isHeldAgain) {
+            // The engine leaves the window out again. The end of this move lays it out.
+            m_moveStart.missedTile =
+                m_moveStart.missedTile || start.missedTile || workAreaForView(id) != start.workArea;
+            return;
+        }
+        // The window has its old place again. While the layout is the same, a client that rounds its size would get
+        // that size again.
+        if (start.missedTile || workAreaForView(id) != start.workArea) {
             layOutAgain(id);
         }
         return;
@@ -4312,6 +4361,11 @@ void PlacementController::takePlaceAfterCancel(ViewId id, const MoveStart& start
     // a zone that changed during the move applies. A window that the user dropped on another one has the place of that
     // group.
     if (tileHolderFor(id) != start.holder) {
+        return;
+    }
+    if (isHeldAgain) {
+        // The user holds the window again, and this move ends with the zone of now.
+        m_moveStart.zone = start.zone;
         return;
     }
     const PhosphorProtocol::WindowGeometryList zone = zoneGeometryFor(id);
