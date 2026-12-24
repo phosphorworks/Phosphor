@@ -17029,6 +17029,68 @@ private Q_SLOTS:
         }
     }
 
+    /// Each output has its own workspaces. A window goes to another output, and the engine does not know it yet. Its
+    /// tile has the mode of the workspace that the engine names, not the mode of the new workspace on the old output.
+    void testWindowOnItsWayToAnotherOutputHasTheModeOfItsTile()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-onitsway")));
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        const OutputId out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(out2.isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.open(0, "app.onitsway", 300, 200));
+        const ViewId view = f.comp.stackingOrder().back();
+        const OutputId out1 = f.comp.views().hot(view)->output;
+        QVERIFY(out1 != out2);
+        const auto desktopOf = [&f](OutputId output) {
+            return static_cast<int>(f.comp.workspacePosition(f.comp.activeWorkspaceForOutput(output)));
+        };
+        QVERIFY(desktopOf(out1) > 0 && desktopOf(out2) > 0);
+        QVERIFY(desktopOf(out1) != desktopOf(out2));
+        const QString screen = QStringLiteral("OUT-1");
+        auto* const layouts = f.placement->runtime()->layoutService();
+        layouts->setAssignmentEntry(screen, desktopOf(out1), QString(), 1, QString(), QStringLiteral("p6-test-split"));
+        layouts->setAssignmentEntry(screen, desktopOf(out2), QString(), 0, QString(), QString());
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        QCOMPARE(f.placement->enginePlaceFor(view).screenId, screen);
+        QVERIFY(f.placement->enginePlaceFor(view).isHeld);
+
+        // The geometry changes before the engine hears of the new workspace, and the change of the screen waits until
+        // the outputs are stable again.
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-3", 800, 600, 60000, 2200, 0, 1.0}).isValid());
+        QVERIFY(f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        struct Seen
+        {
+            OutputId output;
+            WorkspaceId workspace;
+            std::optional<PhosphorEngine::PlacementStateKey> key;
+            PlacementController::EnginePlace place;
+        };
+        std::optional<Seen> seen;
+        QObject::connect(f.placement.get(), &PlacementController::viewGeometryChanged, f.placement.get(),
+                         [&](ViewId id) {
+                             if (id == view && !seen) {
+                                 const ViewHot* const vh = f.comp.views().hot(view);
+                                 seen = Seen{vh->output, vh->workspace,
+                                             f.placement->runtime()->autotileEngine()->heldKeyForWindow(
+                                                 f.placement->canonicalIdForView(view)),
+                                             f.placement->enginePlaceFor(view)};
+                             }
+                         });
+        QVERIFY(f.comp.moveViewToOutput(view, out2));
+        QVERIFY(seen.has_value());
+        QCOMPARE(seen->output, out2);
+        QCOMPARE(seen->workspace, f.comp.activeWorkspaceForOutput(out2));
+        QVERIFY(seen->key.has_value());
+        QCOMPARE(seen->key->screenId, screen);
+        QCOMPARE(seen->place.screenId, screen);
+        QCOMPARE(seen->place.mode, WorkspaceLayoutMode::Autotile);
+        QVERIFY(seen->place.isHeld);
+    }
+
     /// The next layout of an output is for another window. The first window takes the place that it was told.
     void testNextLayoutKeepsThePlaceOfAnotherWindow_data()
     {
