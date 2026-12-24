@@ -2668,7 +2668,14 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
     const ViewHot* const shownBeforeVh = m_views.hot(shownBefore);
     const OutputId placeOutput = shownBeforeVh ? shownBeforeVh->output : OutputId{};
     const WorkspaceId placeWorkspace = shownBeforeVh ? shownBeforeVh->workspace : WorkspaceId{};
+    // The first tab has the zone of the group and takes it along.
+    const bool inZone = shownBeforeVh && shownBeforeVh->hasZoneFrame;
+    const bool isFirst = gc && !gc->views.empty() && gc->views.front() == viewId;
     vh->tabGroup = {};
+    if (!groupFrame.isEmpty() && !ownFrames.place.isEmpty()) {
+        // The next lines fit the tab to a frame with this border.
+        vh->hasZoneFrame = inZone && isFirst;
+    }
     if (shownBefore != viewId && vh->mapped) {
         // The tab did not move with its group while it was hidden, so it takes the place of now.
         RectI frame = groupFrame;
@@ -2727,6 +2734,9 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
         m_tabGroups.erase(gid);
         syncViewVisibility(viewId);
         for (const ViewId rem : remaining) {
+            if (ViewHot* const rvh = m_views.hot(rem); rvh && !groupFrame.isEmpty()) {
+                rvh->hasZoneFrame = inZone && !isFirst;
+            }
             if (waitingPlace(rem).isEmpty()) {
                 // The next line gives the view this place. A place that waits stays until fitTabToFrame().
                 shiftGrabStart(rem, ownGeometry(rem), placeGeometry(rem, groupFrame));
@@ -2739,7 +2749,10 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
         const bool activeChanged = (gh->activeView == viewId);
         if (activeChanged) {
             gh->activeView = gc->views.front();
-            if (const ViewHot* const nextVh = m_views.hot(gh->activeView)) {
+            if (ViewHot* const nextVh = m_views.hot(gh->activeView)) {
+                if (!groupFrame.isEmpty()) {
+                    nextVh->hasZoneFrame = inZone && !isFirst;
+                }
                 const RectI place = placeGeometry(gh->activeView, groupFrame);
                 gh->geometry = place.isEmpty() ? nextVh->geometry : place;
             }
@@ -2817,6 +2830,10 @@ bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
     const bool reversedTab = (prevIt != gc->views.end() && nextIt != gc->views.end() && nextIt < prevIt);
     // The tabs can have different insets, so the group keeps its frame and not the geometry of its content.
     const RectI groupFrame = tabFrames(prevActive).place;
+    if (ViewHot* const nextVh = m_views.hot(viewId); nextVh && !groupFrame.isEmpty()) {
+        const ViewHot* const prevVh = m_views.hot(prevActive);
+        nextVh->hasZoneFrame = prevVh && prevVh->hasZoneFrame;
+    }
     const RectI groupGeom = placeGeometry(viewId, groupFrame);
     const ViewHot* const shownVh = m_views.hot(prevActive);
     const OutputId groupOutput = shownVh ? shownVh->output : OutputId{};
@@ -2944,7 +2961,7 @@ void Compositor::keepTabFrameSize(ViewId viewId, const RectI& frame) noexcept
     }
     const bool keeps = vh->tabGroup.isValid() && !frame.isEmpty();
     // The strip stays in the size. The frame can be smaller than the strip, and it must not grow with each group.
-    const ExclusiveInsets insets = decorationInsetsFor(*vh, hasTiledPlace(viewId), /*maximized=*/false);
+    const ExclusiveInsets insets = decorationInsetsFor(*vh, hasTileFrame(viewId), /*maximized=*/false);
     const ExclusiveInsets strip = tabStrip(*vh);
     const std::int32_t width = std::max(1, frame.width - insets.left - insets.right + strip.left);
     const std::int32_t height = std::max(1, frame.height - insets.top - insets.bottom + strip.top);
@@ -3111,7 +3128,7 @@ void Compositor::takeTabSize(ViewId viewId, bool acknowledged, bool drew) noexce
     take(vh->tabHeight, vh->geometry.height, strip.top, asked.height, limited.height);
 }
 
-void Compositor::fitTabToFrame(ViewId viewId, const TabFrames& frames)
+void Compositor::fitTabToFrame(ViewId viewId, const TabFrames& frames, bool skipAnimation)
 {
     ViewHot* const vh = m_views.hot(viewId);
     if (!vh) {
@@ -3153,7 +3170,7 @@ void Compositor::fitTabToFrame(ViewId viewId, const TabFrames& frames)
         if (inState) {
             storePlace(viewId, place);
         } else if (const RectI target = limitTabContent(viewId, place); !target.isEmpty() && vh->geometry != target) {
-            (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true);
+            (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true, skipAnimation);
         } else {
             settleXwaylandTab(viewId, target);
         }
@@ -3162,6 +3179,31 @@ void Compositor::fitTabToFrame(ViewId viewId, const TabFrames& frames)
         }
     }
     notifyViewSizeHintsChanged(viewId);
+}
+
+void Compositor::setViewZoneFrame(ViewId viewId, bool hasZone, bool fits)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->hasZoneFrame == hasZone) {
+        return;
+    }
+    const bool hadTileFrame = hasTileFrame(viewId);
+    const TabFrames frames = tabFrames(viewId);
+    vh->hasZoneFrame = hasZone;
+    if (hasTileFrame(viewId) == hadTileFrame) {
+        return;
+    }
+    if (fits && vh->mapped && !frames.place.isEmpty()) {
+        fitTabToFrame(viewId, frames, /*skipAnimation=*/true);
+    }
+    if (!fits) {
+        // The configure of the next geometry carries the tiled states.
+        holdTiledStates(viewId);
+    }
+    syncViewDecorations(viewId);
+    if (!fits) {
+        releaseTiledStates(viewId);
+    }
 }
 
 ViewId Compositor::shownTabFor(ViewId viewId) const noexcept

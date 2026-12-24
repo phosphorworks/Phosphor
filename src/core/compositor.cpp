@@ -3783,7 +3783,7 @@ void Compositor::syncViewOutputToClientFrame(ViewId viewId)
     if (!vh) {
         return;
     }
-    if (isViewTiled(viewId) || isViewMaximized(viewId) || isViewFullscreen(viewId)) {
+    if (hasTiledPlace(viewId) || isViewMaximized(viewId) || isViewFullscreen(viewId)) {
         const OutputHot* const oh = m_outputs.hot(vh->output);
         if (oh && oh->enabled && !vh->geometry.intersected(oh->logicalGeometry).isEmpty()) {
             return;
@@ -14151,7 +14151,13 @@ bool Compositor::setViewServerDecorations(ViewId viewId, bool enabled)
 
 bool Compositor::isViewTiled(ViewId viewId) const noexcept
 {
-    return !isViewMaximized(viewId) && !isViewFullscreen(viewId) && hasTiledPlace(viewId);
+    return !isViewMaximized(viewId) && !isViewFullscreen(viewId) && hasTileFrame(viewId);
+}
+
+bool Compositor::hasTileFrame(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    return vh && (vh->hasZoneFrame || hasTiledPlace(viewId));
 }
 
 bool Compositor::hasTiledPlace(ViewId viewId) const noexcept
@@ -15812,7 +15818,7 @@ RectI Compositor::placeGeometry(ViewId viewId, const RectI& placeFrame) const no
         return {};
     }
     // The place has a border, which the state has not.
-    const ExclusiveInsets insets = decorationInsetsFor(*vh, hasTiledPlace(viewId), /*maximized=*/false);
+    const ExclusiveInsets insets = decorationInsetsFor(*vh, hasTileFrame(viewId), /*maximized=*/false);
     return RectI{placeFrame.x + insets.left, placeFrame.y + insets.top,
                  std::max<std::int32_t>(1, placeFrame.width - insets.left - insets.right),
                  std::max<std::int32_t>(1, placeFrame.height - insets.top - insets.bottom)};
@@ -15824,7 +15830,7 @@ RectI Compositor::placeFrame(ViewId viewId, const RectI& place) const noexcept
     if (!vh || place.isEmpty()) {
         return {};
     }
-    const ExclusiveInsets insets = decorationInsetsFor(*vh, hasTiledPlace(viewId), /*maximized=*/false);
+    const ExclusiveInsets insets = decorationInsetsFor(*vh, hasTileFrame(viewId), /*maximized=*/false);
     return RectI{place.x - insets.left, place.y - insets.top, place.width + insets.left + insets.right,
                  place.height + insets.top + insets.bottom};
 }

@@ -20,6 +20,7 @@
 #include <PhosphorEngineRuntime/ScrollingService.h>
 #include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/SettingsService.h>
+#include <PhosphorEngineRuntime/SnapService.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
 #include <PhosphorIdentity/WindowId.h>
@@ -1222,6 +1223,33 @@ struct ModeFixture
     bool open(std::size_t index, const char* appId, std::int32_t w, std::int32_t h)
     {
         return windows[index].create(client, comp, appId, appId, w, h) && settle();
+    }
+
+    /// The screen gets a layout of two columns on @p desktop. Returns the id of the left zone.
+    QString assignColumns(const QString& screen = QStringLiteral("OUT-1"), int desktop = 1)
+    {
+        auto* const layouts = placement->runtime()->layoutService();
+        const QString layoutId = layouts->createLayout(QStringLiteral("TwoColumns"), QStringLiteral("columns"));
+        layouts->setAssignmentEntry(screen, desktop, QString(), 0, layoutId, QString());
+        layouts->applyAssignmentChanges();
+        const QJsonObject layout = QJsonDocument::fromJson(layouts->getLayout(layoutId).toUtf8()).object();
+        const QJsonArray zones = layout.value(QStringLiteral("zones")).toArray();
+        return zones.at(0).toObject().value(QStringLiteral("id")).toString();
+    }
+
+    /// Opens a window with a title bar and a frame of @p frame, and gives it the left zone of OUT-1.
+    ViewId openSnapped(const RectI& frame)
+    {
+        const QString zone = assignColumns();
+        if (zone.isEmpty() || !open(0, "app.snapped", 300, 200)) {
+            return {};
+        }
+        const ViewId vid = comp.stackingOrder().back();
+        comp.setViewServerDecorations(vid, true);
+        placement->runtime()->windowTracker()->snapEngine()->commitSnap(placement->canonicalIdForView(vid), zone,
+                                                                        QStringLiteral("OUT-1"));
+        const bool placed = comp.setViewGeometry(vid, comp.frameToContentGeometry(vid, frame)) && settle();
+        return placed && comp.isViewTiled(vid) && comp.viewFrameGeometry(vid) == frame ? vid : ViewId{};
     }
 
     /// The engine sends the layout of OUT-1 again. @p tab is a window on it.
@@ -9675,10 +9703,13 @@ private Q_SLOTS:
         f.comp.injectPointerMotionAbsolute(102, 1000.0, 260.0);
         f.comp.injectPointerMotionAbsolute(103, 900.0, 320.0);
         const RectI dropped = f.comp.viewFrameGeometry(shown);
+        // The window keeps its zone and the frame of a tile until the user drops it.
+        QVERIFY(f.comp.isViewTiled(shown));
         f.comp.injectPointerButton(104, BTN_LEFT, false);
         QVERIFY(f.settle());
 
         QVERIFY(rt->windowTracker()->getZoneForWindow(canonicalId).isEmpty());
+        QVERIFY(!f.comp.isViewTiled(shown));
         const RectI after = f.comp.viewFrameGeometry(shown);
         QCOMPARE(after.width, free.width);
         QCOMPARE(after.height, free.height);
@@ -11365,6 +11396,676 @@ private Q_SLOTS:
         QCOMPARE(f.comp.views().hot(a)->geometry, alone);
     }
 
+    /// A window in a zone has the decorations of a tile. Its frame stays when the border gets wider or narrower, and a
+    /// border of the user counts in both states.
+    void testSnappedWindowHasTheFrameOfATile_data()
+    {
+        QTest::addColumn<int>("border");
+        QTest::addColumn<QString>("state");
+        QTest::addColumn<QString>("end");
+        QTest::newRow("leaves the zone") << 1 << QString() << QStringLiteral("unsnap");
+        QTest::newRow("floats") << 1 << QString() << QStringLiteral("float");
+        QTest::newRow("maximized") << 1 << QStringLiteral("maximized") << QStringLiteral("unsnap");
+        QTest::newRow("border of the user") << 5 << QString() << QStringLiteral("unsnap");
+    }
+    void testSnappedWindowHasTheFrameOfATile()
+    {
+        QFETCH(int, border);
+        QFETCH(QString, state);
+        QFETCH(QString, end);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snapframe")));
+        auto* const rt = f.placement->runtime();
+        const QString zone = f.assignColumns();
+        QVERIFY(!zone.isEmpty());
+        DecorationStyle style = f.comp.decorationStyle();
+        style.borderWidth = border;
+        f.comp.setDecorationStyle(style);
+        QVERIFY(f.open(0, "app.snapframe", 300, 200));
+        const ViewId vid = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(vid, true);
+        QVERIFY(f.comp.setViewGeometry(vid, RectI{150, 160, 300, 200}));
+        QVERIFY(f.settle());
+        const RectI frame = f.comp.viewFrameGeometry(vid);
+        const RectI content = f.comp.views().hot(vid)->geometry;
+        QVERIFY(!f.comp.isViewTiled(vid));
+        QCOMPARE(content.x - frame.x, border);
+
+        const bool maximized = !state.isEmpty();
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(vid, true));
+            QVERIFY(f.settle());
+        }
+        const QString id = f.placement->canonicalIdForView(vid);
+        auto* const snap = rt->windowTracker()->snapEngine();
+        snap->commitSnap(id, zone, QStringLiteral("OUT-1"));
+        QVERIFY(f.settle());
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(vid, false));
+            QVERIFY(f.settle());
+        }
+        const int tiledBorder = border == 1 ? 2 : border;
+        QVERIFY(f.comp.isViewTiled(vid));
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+        QCOMPARE(f.comp.views().hot(vid)->geometry.x - frame.x, tiledBorder);
+        QCOMPARE(f.windows[0].lastConfigureWidth, frame.width - 2 * tiledBorder);
+
+        if (end == QStringLiteral("float")) {
+            QVERIFY(f.comp.setViewFloating(vid, true));
+        }
+        snap->uncommitSnap(id);
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(vid));
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+        QCOMPARE(f.comp.views().hot(vid)->geometry, content);
+    }
+
+    /// No layout places a window in a zone again, so the end of a move gives a window in a state its area and its
+    /// output, as it does for a floating window.
+    void testMoveOfASnappedWindowInAState_data()
+    {
+        QTest::addColumn<bool>("fullscreen");
+        QTest::addColumn<double>("dropX");
+        QTest::newRow("maximized to the other output") << false << 1500.0;
+        QTest::newRow("fullscreen to the other output") << true << 1500.0;
+        QTest::newRow("maximized on its output") << false << 400.0;
+        QTest::newRow("fullscreen on its output") << true << 400.0;
+    }
+    void testMoveOfASnappedWindowInAState()
+    {
+        QFETCH(bool, fullscreen);
+        QFETCH(double, dropX);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snapstate")));
+        const OutputId second = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(second.isValid());
+        const ViewId vid = f.openSnapped(RectI{0, 0, 600, 800});
+        QVERIFY(vid.isValid());
+        const OutputId first = f.comp.views().hot(vid)->output;
+        const auto setState = [&](bool on) {
+            return fullscreen ? f.comp.setViewFullscreen(vid, on) : f.comp.setViewMaximized(vid, on);
+        };
+        QVERIFY(setState(true));
+        QVERIFY(f.settle());
+        f.comp.injectPointerMotionAbsolute(100, 300.0, 300.0);
+        f.comp.injectPointerButton(101, BTN_LEFT, true);
+        QVERIFY(f.comp.beginInteractiveMove(vid, BTN_LEFT));
+        f.comp.injectPointerMotionAbsolute(110, dropX, 300.0);
+        QVERIFY(f.settle());
+        f.comp.injectPointerButton(120, BTN_LEFT, false);
+        QVERIFY(f.settle());
+
+        const bool moves = dropX > 1200.0;
+        const RectI area = moves ? RectI{1200, 0, 1000, 700} : RectI{0, 0, 1200, 800};
+        QCOMPARE(f.comp.views().hot(vid)->output, moves ? second : first);
+        const RectI own = f.comp.views().hot(vid)->geometry;
+        QCOMPARE(fullscreen ? own : f.comp.viewFrameGeometry(vid), area);
+        QVERIFY(setState(false));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output, moves ? second : first);
+        QCOMPARE(f.comp.viewFrameGeometry(vid).intersected(area), f.comp.viewFrameGeometry(vid));
+    }
+
+    /// The engine places only the windows in view again when an output changes. The others stay on their output.
+    void testSnappedWindowOnAHiddenWorkspaceStaysOnItsOutput()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snaphidden")));
+        const ViewId vid = f.openSnapped(RectI{600, 0, 600, 800});
+        QVERIFY(vid.isValid());
+        const WorkspaceId ws1 = f.comp.activeWorkspace();
+        const WorkspaceId ws2 = f.comp.createWorkspace("second");
+        QVERIFY(f.comp.activateWorkspace(ws2));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.resizeOutput(f.comp.views().hot(vid)->output, 800, 600, 1.0));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateWorkspace(ws1));
+        QVERIFY(f.settle());
+        const RectI frame = f.comp.viewFrameGeometry(vid);
+        QCOMPARE(frame.intersected(RectI{0, 0, 800, 600}), frame);
+    }
+
+    /// A window on every workspace has its zone on one of them. The border changes with the workspace, and the frame
+    /// does not.
+    void testStickySnappedWindowKeepsItsFrame()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snapsticky")));
+        // The left zone of the layout. The engine gives the window this place on each return.
+        const RectI frame{8, 8, 388, 784};
+        const ViewId vid = f.openSnapped(frame);
+        QVERIFY(vid.isValid());
+        const WorkspaceId ws1 = f.comp.activeWorkspace();
+        const WorkspaceId ws2 = f.comp.createWorkspace("second");
+        QVERIFY(f.comp.setViewSticky(vid, true));
+        QVERIFY(f.settle());
+        for (const WorkspaceId ws : {ws2, ws1, ws2, ws1}) {
+            QVERIFY(f.comp.activateWorkspace(ws));
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+            QCOMPARE(f.comp.views().hot(vid)->geometry.x - frame.x, f.comp.isViewTiled(vid) ? 2 : 1);
+        }
+        QVERIFY(f.comp.isViewTiled(vid));
+    }
+
+    /// The engine keeps the zone of a window when the user turns the placement off. The window floats then, and it has
+    /// the frame of a floating window until snapping runs again.
+    void testZoneWithoutSnappingGivesNoTileFrame_data()
+    {
+        QTest::addColumn<QString>("way");
+        QTest::newRow("the workspace is off") << QStringLiteral("workspace");
+        QTest::newRow("snapping is off") << QStringLiteral("setting");
+        QTest::newRow("snapping is off on the screen") << QStringLiteral("screen");
+        QTest::newRow("a rule turns snapping off") << QStringLiteral("rule");
+    }
+    void testZoneWithoutSnappingGivesNoTileFrame()
+    {
+        QFETCH(QString, way);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snapoff")));
+        const RectI frame{0, 0, 600, 800};
+        const ViewId vid = f.openSnapped(frame);
+        QVERIFY(vid.isValid());
+        auto* const settings = f.placement->runtime()->settings();
+        const auto disableScreen = [&](bool off) {
+            settings->setDisabledMonitors(PhosphorZones::AssignmentEntry::Snapping,
+                                          off ? QStringList{QStringLiteral("OUT-1")} : QStringList{});
+            return true;
+        };
+        auto* const rules = f.placement->runtime()->ruleService();
+        const QString rulesOn = rules->getAllRules();
+        QString rulesOff;
+        if (way == QLatin1String("rule")) {
+            disableScreen(true);
+            rulesOff = rules->getAllRules();
+            disableScreen(false);
+            QVERIFY(rulesOff != rulesOn);
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.isViewTiled(vid));
+        }
+        const auto setSnapping = [&](bool on) {
+            if (way == QLatin1String("screen")) {
+                return disableScreen(!on);
+            }
+            if (way == QLatin1String("rule")) {
+                return rules->setAllRules(on ? rulesOn : rulesOff);
+            }
+            if (way == QLatin1String("workspace")) {
+                return f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(),
+                                                     on ? WorkspaceLayoutMode::Snap : WorkspaceLayoutMode::Off);
+            }
+            // With snapping off, the screen would take the next mode that the settings allow.
+            settings->setAutotileEnabled(false);
+            settings->setScrollingEnabled(false);
+            settings->setSnappingEnabled(on);
+            return true;
+        };
+        QVERIFY(setSnapping(false));
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(vid));
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+        QCOMPARE(f.comp.views().hot(vid)->geometry.x, 1);
+        QVERIFY(setSnapping(true));
+        QVERIFY(f.settle());
+        QVERIFY(
+            !f.placement->runtime()->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(vid)).isEmpty());
+        QVERIFY(f.comp.isViewTiled(vid));
+        QCOMPARE(f.comp.views().hot(vid)->geometry.x - f.comp.viewFrameGeometry(vid).x, 2);
+    }
+
+    /// A hidden maximized tab of a floating group shows after the group gets a zone. Its place gets the border once.
+    void testMaximizedTabOfASnappedGroupKeepsItsPlace()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snapmaxtab")));
+        const RectI frame{8, 8, 388, 784};
+        const QString zone = f.assignColumns();
+        QVERIFY(!zone.isEmpty());
+        std::array<ViewId, 2> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.snapmaxtab", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            f.comp.setViewServerDecorations(views[i], true);
+        }
+        const TabGroupId group = f.comp.createTabGroup(views[0]);
+        QVERIFY(f.comp.addViewToTabGroup(group, views[1]));
+        QVERIFY(f.comp.activateTabInGroup(group, views[1]));
+        QVERIFY(f.comp.setViewMaximized(views[1], true));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateTabInGroup(group, views[0]));
+        QVERIFY(f.settle());
+        f.placement->runtime()->windowTracker()->snapEngine()->commitSnap(f.placement->canonicalIdForView(views[0]),
+                                                                          zone, QStringLiteral("OUT-1"));
+        QVERIFY(f.comp.setViewGeometry(views[0], f.comp.frameToContentGeometry(views[0], frame)));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateTabInGroup(group, views[1]));
+        QVERIFY(f.settle());
+        const RectI place = f.comp.views().hot(views[1])->preMaximizedGeometry;
+        QCoreApplication::processEvents();
+        QCOMPARE(f.comp.views().hot(views[1])->preMaximizedGeometry, place);
+    }
+
+    /// The managed screens are those of the workspace in view. A window of the other workspace has no part in it.
+    void testWorkspaceSwitchKeepsAHiddenWindow_data()
+    {
+        QTest::addColumn<bool>("scrolling");
+        QTest::newRow("tiling") << false;
+        QTest::newRow("scrolling") << true;
+    }
+    void testWorkspaceSwitchKeepsAHiddenWindow()
+    {
+        QFETCH(bool, scrolling);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-hiddenfit")));
+        f.step = 10;
+        QVERIFY(f.open(0, "app.hiddenfit", 800, 600));
+        const ViewId vid = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(vid, true);
+        QVERIFY(f.settle());
+        const WorkspaceId first = f.comp.activeWorkspace();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        QVERIFY(f.comp.setWorkspaceLayoutMode(second,
+                                              scrolling ? WorkspaceLayoutMode::Scroll : WorkspaceLayoutMode::Autotile));
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(vid));
+        const RectI before = f.comp.views().hot(vid)->geometry;
+        const auto sawOneSize = [&f] {
+            const auto& log = f.windows[0].configureLog;
+            return std::all_of(log.cbegin(), log.cend(), [&log](const auto& configure) {
+                return configure.width == log.front().width && configure.height == log.front().height;
+            });
+        };
+        f.windows[0].configureLog.clear();
+        for (int trip = 0; trip < 3; ++trip) {
+            QVERIFY(f.comp.activateWorkspace(second));
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.views().hot(vid)->geometry, before);
+            QVERIFY(f.comp.activateWorkspace(first));
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.views().hot(vid)->geometry, before);
+        }
+
+        // The hidden window gets another workspace while the tiled one shows.
+        const WorkspaceId third = f.comp.createWorkspace("third");
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateWorkspace(second));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.moveViewToWorkspace(vid, third));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.activeWorkspace(), second);
+        QCOMPARE(f.comp.views().hot(vid)->geometry, before);
+        QVERIFY(f.comp.activateWorkspace(third));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->geometry, before);
+        QVERIFY(sawOneSize());
+    }
+
+    /// A tag view shows a window in a zone of another workspace, and the user turns snapping off.
+    void testWindowOfATagViewFollowsSnapping()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tagzone")));
+        const RectI frame{8, 8, 588, 784};
+        const ViewId vid = f.openSnapped(frame);
+        QVERIFY(vid.isValid());
+        const std::array<std::string, 1> tags{"look"};
+        QVERIFY(f.comp.setViewTags(vid, tags));
+        QVERIFY(f.comp.activateWorkspace(f.comp.createWorkspace("second")));
+        QVERIFY(f.comp.setActiveTags(tags));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(vid));
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+        // With snapping off, the screen would take the next mode that the settings allow.
+        f.placement->runtime()->settings()->setAutotileEnabled(false);
+        f.placement->runtime()->settings()->setScrollingEnabled(false);
+        f.placement->runtime()->settings()->setSnappingEnabled(false);
+        QVERIFY(f.settle());
+        QVERIFY(
+            !f.placement->runtime()->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(vid)).isEmpty());
+        QVERIFY(!f.comp.isViewTiled(vid));
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+    }
+
+    /// The first tab holds the zone of the group. The group goes to another output while another tab shows, and leaves
+    /// the zone. Then the first tab shows again.
+    void testTabThatLosesItsZoneFillsTheGroup_data()
+    {
+        QTest::addColumn<bool>("maximized");
+        QTest::addColumn<bool>("shownTabLeaves");
+        QTest::addColumn<bool>("zoneIsLate");
+        QTest::newRow("normal") << false << false << false;
+        QTest::newRow("maximized") << true << false << false;
+        QTest::newRow("the shown tab leaves") << false << true << false;
+        // The engine takes the zone while the first tab gets its place.
+        QTest::newRow("normal, late zone") << false << false << true;
+        QTest::newRow("maximized, late zone") << true << false << true;
+        QTest::newRow("the shown tab leaves, late zone") << false << true << true;
+    }
+    void testTabThatLosesItsZoneFillsTheGroup()
+    {
+        QFETCH(bool, maximized);
+        QFETCH(bool, shownTabLeaves);
+        QFETCH(bool, zoneIsLate);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-lostzone")));
+        const OutputId out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(out2.isValid());
+        QVERIFY(f.settle());
+        // The controller collects the crossings for a short time after a new output.
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        const ViewId first = f.openSnapped(RectI{8, 8, 588, 784});
+        QVERIFY(first.isValid());
+        const QString zone =
+            f.placement->runtime()->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(first));
+        const TabGroupId group = f.comp.createTabGroup(first);
+        ViewId shown;
+        for (std::size_t i = 1; i < 3; ++i) {
+            QVERIFY(f.open(i, "app.lostzone", 300, 200));
+            shown = f.comp.stackingOrder().back();
+            f.comp.setViewServerDecorations(shown, true);
+            QVERIFY(f.comp.addViewToTabGroup(group, shown));
+            QVERIFY(f.settle());
+        }
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(first, true));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(f.comp.activateTabInGroup(group, shown));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.moveViewToOutput(shown, out2));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(first)->output != out2);
+        const auto zoneOfFirst = [&] {
+            return f.placement->runtime()->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(first));
+        };
+        QCOMPARE(zoneOfFirst(), QString());
+        QVERIFY(!f.comp.isViewTiled(shown));
+        if (zoneIsLate) {
+            f.placement->runtime()->windowTracker()->snapEngine()->commitSnap(f.placement->canonicalIdForView(first),
+                                                                              zone, QStringLiteral("OUT-1"));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.isViewTiled(shown));
+        }
+        const RectI place = f.comp.viewFrameGeometry(shown);
+
+        if (shownTabLeaves) {
+            QVERIFY(f.comp.removeViewFromTabGroup(shown));
+        } else {
+            QVERIFY(f.comp.activateTabInGroup(group, first));
+        }
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(first)->output, out2);
+        QCOMPARE(zoneOfFirst(), QString());
+        QVERIFY(!f.comp.isViewTiled(first));
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(first, false));
+            QVERIFY(f.settle());
+        }
+        QCOMPARE(f.comp.viewFrameGeometry(first), place);
+    }
+
+    /// Snapping is off on the first screen. A group goes to a zone of the second one, and then its hidden tab shows.
+    void testTabThatShowsInAZoneFillsIt_data()
+    {
+        QTest::addColumn<bool>("maximized");
+        QTest::newRow("normal") << false;
+        QTest::newRow("maximized") << true;
+    }
+    void testTabThatShowsInAZoneFillsIt()
+    {
+        QFETCH(bool, maximized);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonetab")));
+        const OutputId out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(out2.isValid());
+        QVERIFY(f.settle());
+        f.placement->runtime()->settings()->setDisabledMonitors(PhosphorZones::AssignmentEntry::Snapping,
+                                                                {QStringLiteral("OUT-1")});
+        const QString zone = f.assignColumns(QStringLiteral("OUT-2"));
+        QVERIFY(!zone.isEmpty());
+        std::array<ViewId, 2> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.zonetab", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            f.comp.setViewServerDecorations(views[i], true);
+            QVERIFY(f.comp.setViewGeometry(views[i], RectI{100, 100, 300, 200}));
+            QVERIFY(f.settle());
+        }
+        const TabGroupId group = f.comp.createTabGroup(views[0]);
+        QVERIFY(f.comp.addViewToTabGroup(group, views[1]));
+        QVERIFY(f.comp.activateTabInGroup(group, views[1]));
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(views[1], true));
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateTabInGroup(group, views[0]));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(views[1])->output != out2);
+
+        const RectI frame{1208, 8, 488, 684};
+        f.placement->runtime()->windowTracker()->snapEngine()->commitSnap(f.placement->canonicalIdForView(views[0]),
+                                                                          zone, QStringLiteral("OUT-2"));
+        QVERIFY(f.comp.setViewGeometry(views[0], f.comp.frameToContentGeometry(views[0], frame)));
+        QVERIFY(f.settle());
+        QCoreApplication::processEvents();
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(views[0]));
+        const RectI place = f.comp.viewFrameGeometry(views[0]);
+
+        f.windows[1].configureLog.clear();
+        QVERIFY(f.comp.activateTabInGroup(group, views[1]));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(views[1])->output, out2);
+        // The client gets the size for the border of the zone at once.
+        QVERIFY(!f.windows[1].configureLog.empty());
+        for (const auto& configure : f.windows[1].configureLog) {
+            QCOMPARE(configure.width, f.windows[1].lastConfigureWidth);
+            QCOMPARE(configure.height, f.windows[1].lastConfigureHeight);
+        }
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(views[1], false));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(f.comp.isViewTiled(views[1]));
+        QCOMPARE(f.comp.viewFrameGeometry(views[1]), place);
+    }
+
+    /// The engine gives a window a zone and then its geometry. The client gets one size, and the frame fills the zone,
+    /// also when the window comes from an output without snapping.
+    void testSnapSendsOneSize_data()
+    {
+        QTest::addColumn<QString>("screen");
+        QTest::addColumn<bool>("maximized");
+        QTest::newRow("on its output") << QStringLiteral("OUT-1") << false;
+        QTest::newRow("on another output") << QStringLiteral("OUT-2") << false;
+        QTest::newRow("a maximized window on its output") << QStringLiteral("OUT-1") << true;
+    }
+    void testSnapSendsOneSize()
+    {
+        QFETCH(QString, screen);
+        QFETCH(bool, maximized);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-onesize")));
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        if (screen == QStringLiteral("OUT-2")) {
+            f.placement->runtime()->settings()->setDisabledMonitors(PhosphorZones::AssignmentEntry::Snapping,
+                                                                    {QStringLiteral("OUT-1")});
+        }
+        const QString zone = f.assignColumns(screen);
+        QVERIFY(!zone.isEmpty());
+        QVERIFY(f.open(0, "app.onesize", 300, 200));
+        const ViewId vid = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(vid, true);
+        QVERIFY(f.comp.setViewGeometry(vid, RectI{100, 100, 300, 200}));
+        QVERIFY(!maximized || f.comp.setViewMaximized(vid, true));
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(vid));
+
+        f.windows[0].configureLog.clear();
+        f.placement->runtime()->snapService()->moveWindowToZoneOnScreen(f.placement->canonicalIdForView(vid), zone,
+                                                                        screen);
+        QVERIFY(f.settle());
+        if (!maximized) {
+            QVERIFY(!f.windows[0].configureLog.empty());
+            for (const auto& configure : f.windows[0].configureLog) {
+                QCOMPARE(configure.width, f.windows[0].lastConfigureWidth);
+                QCOMPARE(configure.height, f.windows[0].lastConfigureHeight);
+            }
+        } else if (f.comp.isViewMaximized(vid)) {
+            QVERIFY(f.comp.setViewMaximized(vid, false));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(f.comp.isViewTiled(vid));
+        const QRect rect = f.placement->runtime()->windowTracker()->zoneGeometryRect(zone, screen);
+        QCOMPARE(f.comp.viewFrameGeometry(vid), (RectI{rect.x(), rect.y(), rect.width(), rect.height()}));
+    }
+
+    /// A free window leaves fullscreen on a hidden workspace while a tiled one shows. It keeps its size.
+    void testHiddenWindowThatLeavesFullscreenKeepsItsSize()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-hiddenfs")));
+        QVERIFY(f.open(0, "app.hiddenfs", 800, 600));
+        const ViewId vid = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(vid, true);
+        QVERIFY(f.comp.setViewGeometry(vid, RectI{100, 100, 800, 600}));
+        QVERIFY(f.settle());
+        const RectI before = f.comp.views().hot(vid)->geometry;
+        const WorkspaceId first = f.comp.activeWorkspace();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        QVERIFY(f.comp.setWorkspaceLayoutMode(second, WorkspaceLayoutMode::Autotile));
+        for (int trip = 0; trip < 2; ++trip) {
+            QVERIFY(f.comp.setViewFullscreen(vid, true));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.activateWorkspace(second));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.setViewFullscreen(vid, false));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.activateWorkspace(first));
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.views().hot(vid)->geometry, before);
+        }
+    }
+
+    /// The user drags a window from its zone over an output without snapping, and cancels. It fills its zone again.
+    void testCancelledMoveOverAnOutputWithoutSnapping()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-canceloff")));
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        auto* const settings = f.placement->runtime()->settings();
+        settings->setDisabledMonitors(PhosphorZones::AssignmentEntry::Snapping, {QStringLiteral("OUT-2")});
+        const RectI frame{8, 8, 588, 784};
+        const ViewId vid = f.openSnapped(frame);
+        QVERIFY(vid.isValid());
+        f.comp.injectPointerMotionAbsolute(1, 100, 20);
+        QVERIFY(f.comp.beginInteractiveMove(vid));
+        f.comp.injectPointerMotionAbsolute(2, 1600, 60);
+        QVERIFY(f.settle());
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+        Q_EMIT f.placement->runningLayoutModesChanged();
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(vid));
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+    }
+
+    /// Snapping goes off while the workspace of a window in a zone is hidden. The window has the same frame when it
+    /// shows.
+    void testSnappingGoesOffForAHiddenWindow()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-hiddensnapoff")));
+        const RectI frame{8, 8, 588, 784};
+        const ViewId vid = f.openSnapped(frame);
+        QVERIFY(vid.isValid());
+        const WorkspaceId first = f.comp.activeWorkspace();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        QVERIFY(f.comp.activateWorkspace(second));
+        QVERIFY(f.settle());
+        auto* const settings = f.placement->runtime()->settings();
+        settings->setAutotileEnabled(false);
+        settings->setScrollingEnabled(false);
+        settings->setSnappingEnabled(false);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateWorkspace(first));
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(vid));
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+    }
+
+    /// The first workspace of a window is off. The window has a zone on another one, to which it is pinned.
+    void testZoneOnAPinnedWorkspaceGivesTheTileFrame()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-pinnedzone")));
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        const QString zone = f.assignColumns(QStringLiteral("OUT-1"), 2);
+        QVERIFY(!zone.isEmpty());
+        QVERIFY(f.open(0, "app.pinnedzone", 300, 200));
+        const ViewId vid = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(vid, true);
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Off));
+        QVERIFY(f.comp.pinViewToWorkspace(vid, second));
+        QVERIFY(f.comp.activateWorkspace(second));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(vid)->workspace != second);
+        f.placement->runtime()->windowTracker()->snapEngine()->commitSnap(f.placement->canonicalIdForView(vid), zone,
+                                                                          QStringLiteral("OUT-1"));
+        QVERIFY(f.settle());
+        QVERIFY(
+            !f.placement->runtime()->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(vid)).isEmpty());
+        QVERIFY(f.comp.isViewTiled(vid));
+    }
+
+    /// The engine keeps the zone of a window on a hidden workspace when the window begins to float.
+    void testFloatOfAHiddenSnappedWindowKeepsItsFrame()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snaphiddenfloat")));
+        const RectI frame{0, 0, 600, 800};
+        const ViewId vid = f.openSnapped(frame);
+        QVERIFY(vid.isValid());
+        QVERIFY(f.comp.activateWorkspace(f.comp.createWorkspace("second")));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewFloating(vid, true));
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(vid));
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+        QVERIFY(f.comp.setViewFloating(vid, false));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+    }
+
+    /// A free resize of a window in a zone goes on after a state that begins and ends during it.
+    void testResizeOfASnappedWindowGoesOnAfterAState()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snapresize")));
+        const ViewId vid = f.openSnapped(RectI{100, 100, 500, 400});
+        QVERIFY(vid.isValid());
+        f.comp.injectPointerMotionAbsolute(100, 600.0, 300.0);
+        f.comp.injectPointerButton(101, BTN_LEFT, true);
+        QVERIFY(f.comp.beginInteractiveResize(vid, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT, BTN_LEFT));
+        f.comp.injectPointerMotionAbsolute(110, 620.0, 300.0);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewMaximized(vid, true));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewMaximized(vid, false));
+        QVERIFY(f.settle());
+        const int before = f.comp.views().hot(vid)->geometry.width;
+        f.comp.injectPointerMotionAbsolute(120, 660.0, 300.0);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->geometry.width, before + 40);
+        f.comp.injectPointerButton(130, BTN_LEFT, false);
+        QVERIFY(f.settle());
+    }
+
     /// A tab that had a zone gives it up when it joins a group. The group follows the zone and the frame of its
     /// first tab, whichever tab shows.
     void testSnappedTabGroupHasOneZone()
@@ -11400,6 +12101,9 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QCOMPARE(wt->getZoneForWindow(ids[0]), zone(0));
         QVERIFY(wt->getZoneForWindow(ids[1]).isEmpty());
+        // Each tab has the frame of a tile, also the one that has no zone of its own.
+        QVERIFY(f.comp.isViewTiled(views[0]));
+        QVERIFY(f.comp.isViewTiled(views[1]));
 
         // The zone changes. The engine names the first tab, and the tab that shows gets the place.
         PhosphorProtocol::WindowGeometryEntry entry;
