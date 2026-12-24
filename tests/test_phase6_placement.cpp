@@ -1241,6 +1241,23 @@ struct ModeFixture
         return zones.at(0).toObject().value(QStringLiteral("id")).toString();
     }
 
+    /// The user chooses tiling for @p desktop of OUT-1. A choice for the session is in no rule.
+    void chooseTiling(int desktop, bool forTheSession)
+    {
+        const QString screen = QStringLiteral("OUT-1");
+        const QString algorithm = QStringLiteral("p6-test-split");
+        if (forTheSession) {
+            placement->runtime()->settings()->setSessionOnlyLayoutSwitches(true);
+            auto* const layouts = placement->runtime()->layoutManager();
+            const PhosphorZones::LayoutRegistry::LayoutSwitchScope layoutSwitch(layouts);
+            layouts->assignLayoutById(screen, desktop, QString(), QStringLiteral("autotile:") + algorithm);
+        } else {
+            auto* const layouts = placement->runtime()->layoutService();
+            layouts->setAssignmentEntry(screen, desktop, QString(), 1, QString(), algorithm);
+            layouts->applyAssignmentChanges();
+        }
+    }
+
     /// Opens a window with a title bar and a frame of @p frame, and gives it the left zone of OUT-1.
     ViewId openSnapped(const RectI& frame)
     {
@@ -17089,6 +17106,67 @@ private Q_SLOTS:
         QCOMPARE(seen->place.screenId, screen);
         QCOMPARE(seen->place.mode, WorkspaceLayoutMode::Autotile);
         QVERIFY(seen->place.isHeld);
+    }
+
+    /// A workspace goes away. The next one takes its number, and the assignment of the user moves with it.
+    void testHiddenWindowKeepsItsModeWhenAWorkspaceGoes_data()
+    {
+        QTest::addColumn<bool>("forTheSession");
+        QTest::newRow("a saved choice") << false;
+        QTest::newRow("a choice for the session") << true;
+    }
+    void testHiddenWindowKeepsItsModeWhenAWorkspaceGoes()
+    {
+        QFETCH(bool, forTheSession);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-rowmode")));
+        QVERIFY(f.open(0, "app.rowmode", 300, 200));
+        const ViewId view = f.comp.stackingOrder().back();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        const WorkspaceId third = f.comp.createWorkspace("third");
+        QVERIFY(f.settle());
+        f.chooseTiling(3, forTheSession);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.moveViewToWorkspace(view, third));
+        QVERIFY(f.settle());
+        QCOMPARE(f.placement->enginePlaceFor(view).mode, WorkspaceLayoutMode::Autotile);
+
+        // The row has its new numbers now, and the choices move with it only after this signal. An answer from this
+        // moment must not stay.
+        std::optional<WorkspaceLayoutMode> between;
+        QObject::connect(f.placement->runtime()->virtualDesktopManager(),
+                         &PhosphorWorkspaces::VirtualDesktopManager::desktopsChanged, f.placement.get(), [&] {
+                             if (!between) {
+                                 between = f.placement->enginePlaceFor(view).mode;
+                             }
+                         });
+        QVERIFY(f.comp.removeWorkspace(second));
+        QVERIFY(between.has_value());
+        QCOMPARE(*between, WorkspaceLayoutMode::Snap);
+        QCOMPARE(f.comp.workspacePosition(third), 2u);
+        QCOMPARE(f.placement->runningLayoutMode(third, QStringLiteral("OUT-1")), WorkspaceLayoutMode::Autotile);
+        QCOMPARE(f.placement->enginePlaceFor(view).mode, WorkspaceLayoutMode::Autotile);
+        QVERIFY(f.settle());
+        QCOMPARE(f.placement->enginePlaceFor(view).mode, WorkspaceLayoutMode::Autotile);
+    }
+
+    /// The user chooses tiling for a hidden workspace, for this session only. That changes no rule.
+    void testHiddenWindowFollowsAChoiceForTheSession()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-sessionmode")));
+        QVERIFY(f.open(0, "app.sessionmode", 300, 200));
+        const ViewId view = f.comp.stackingOrder().back();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.moveViewToWorkspace(view, second));
+        QVERIFY(f.settle());
+        QCOMPARE(f.placement->enginePlaceFor(view).mode, WorkspaceLayoutMode::Snap);
+        const QString rules = f.placement->runtime()->ruleService()->getAllRules();
+        f.chooseTiling(2, /*forTheSession=*/true);
+        QCOMPARE(f.placement->runtime()->ruleService()->getAllRules(), rules);
+        QCOMPARE(f.placement->runningLayoutMode(second, QStringLiteral("OUT-1")), WorkspaceLayoutMode::Autotile);
+        QCOMPARE(f.placement->enginePlaceFor(view).mode, WorkspaceLayoutMode::Autotile);
     }
 
     /// The next layout of an output is for another window. The first window takes the place that it was told.
