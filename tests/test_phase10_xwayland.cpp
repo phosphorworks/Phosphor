@@ -2801,10 +2801,11 @@ void TestPhase10Xwayland::layerOfARuleDoesNotStayWithAnX11Window_data()
     const QString other = QStringLiteral("the client chooses the other layer");
     const QString userSame = QStringLiteral("the user chooses the layer after the unmap");
     const QString userOther = QStringLiteral("the user chooses the other layer after the unmap");
+    const QString userLast = QStringLiteral("the user chooses the layer after the client wrote the other one");
     for (const bool isBelow : {false, true}) {
         const char* const layer = isBelow ? "below" : "above";
         for (const QString& way :
-             {plain, surfaceFirst, newSurface, atOnce, icon, active, late, other, userSame, userOther}) {
+             {plain, surfaceFirst, newSurface, atOnce, icon, active, late, other, userSame, userOther, userLast}) {
             QTest::addRow("%s, %s", layer, way.isEmpty() ? "the window unmaps" : qPrintable(way)) << isBelow << way;
         }
     }
@@ -2973,7 +2974,9 @@ void TestPhase10Xwayland::layerOfARuleDoesNotStayWithAnX11Window()
     const SurfaceId oldSurface = comp.views().hot(view)->surface;
     const bool keepsSurface = way == QStringLiteral("only the surface goes");
     const bool isIcon = way == QStringLiteral("an icon");
-    const bool userChoosesSame = way == QStringLiteral("the user chooses the layer after the unmap");
+    const bool userChoosesLast =
+        way == QStringLiteral("the user chooses the layer after the client wrote the other one");
+    const bool userChoosesSame = userChoosesLast || way == QStringLiteral("the user chooses the layer after the unmap");
     const bool userChoosesOther = way == QStringLiteral("the user chooses the other layer after the unmap");
 
     if (way == QStringLiteral("only the surface goes")) {
@@ -3028,23 +3031,32 @@ void TestPhase10Xwayland::layerOfARuleDoesNotStayWithAnX11Window()
             QVERIFY(!valuesOf(netWmState, XCB_ATOM_ATOM).contains(sticky));
             QCOMPARE(valuesOf(wmState, wmState), withdrawn);
         }
+        const auto setTitle = [&](const std::string& title) {
+            xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8,
+                                static_cast<std::uint32_t>(title.size()), title.data());
+            xcb_flush(xconn);
+            // The window manager had the earlier requests of the client before the title.
+            return pumpUntil(
+                comp, nullptr,
+                [&]() {
+                    return comp.views().cold(view)->title == title;
+                },
+                4000);
+        };
+        if (userChoosesLast) {
+            const xcb_atom_t otherLayer =
+                internXAtom(comp, nullptr, xconn, isBelow ? "_NET_WM_STATE_ABOVE" : "_NET_WM_STATE_BELOW");
+            xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmState, XCB_ATOM_ATOM, 32, 1, &otherLayer);
+            QVERIFY(setTitle("states written"));
+        }
         if (userChoosesSame || userChoosesOther) {
             QVERIFY(isBelow == userChoosesSame ? comp.setViewKeepBelow(view, true) : comp.setViewKeepAbove(view, true));
         }
         const bool isLate = way == QStringLiteral("a late write of the old states");
         if (isLate || way == QStringLiteral("a request for the focus before the map")) {
             send(internXAtom(comp, nullptr, xconn, "_NET_ACTIVE_WINDOW"), 1, 0);
-            const std::string title = "message sent";
-            xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8,
-                                static_cast<std::uint32_t>(title.size()), title.data());
-            xcb_flush(xconn);
-            // The window manager had the message before the title. It does not change the property of the client.
-            QVERIFY(pumpUntil(
-                comp, nullptr,
-                [&]() {
-                    return comp.views().cold(view)->title == title;
-                },
-                4000));
+            // The window manager does not change the property of the client.
+            QVERIFY(setTitle("message sent"));
             QVERIFY(valuesOf(netWmState, XCB_ATOM_ATOM).contains(layer));
         }
         if (isLate) {
