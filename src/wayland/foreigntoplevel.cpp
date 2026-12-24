@@ -412,7 +412,7 @@ void ForeignToplevelGlobal::sendWlrHandleUpdate(WlrManagerBinding& mgr, WlrHandl
     if (vh->minimized) {
         pushState(ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED);
     }
-    if ((tl && tl->activated) || (!tl && m_compositor->activeView() == hb.view)) {
+    if (m_compositor->activatedView() == hb.view) {
         pushState(ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED);
     }
     if (m_compositor->isViewFullscreen(hb.view)

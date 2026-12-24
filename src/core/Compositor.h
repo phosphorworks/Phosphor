@@ -1752,7 +1752,8 @@ public:
     [[nodiscard]] SurfaceId surfaceAt(double globalX, double globalY, double& outLocalX, double& outLocalY,
                                       ViewId* outView = nullptr, ViewId excludeView = {}) const noexcept;
 
-    /// Set the active view (updates XDG_TOPLEVEL_STATE_ACTIVATED and keyboard focus).
+    /// Set the active view (updates XDG_TOPLEVEL_STATE_ACTIVATED and keyboard focus). During a session lock, this
+    /// only records the view, and the unlock updates the clients.
     void focusView(ViewId viewId);
 
     /// Focus the nearest visible window in @p direction from the active view.
@@ -1942,6 +1943,12 @@ public:
     [[nodiscard]] std::vector<std::string> activeTagsForOutput(OutputId outputId = {}) const;
     [[nodiscard]] std::uint64_t activeTagMaskForOutput(OutputId outputId) const noexcept;
     [[nodiscard]] bool isTagViewActive(OutputId outputId = {}) const noexcept;
+
+    /// The view that was told last that it is active. During a session lock, activeView() can be another one.
+    [[nodiscard]] ViewId activatedView() const noexcept
+    {
+        return m_activatedView;
+    }
 
     [[nodiscard]] ViewId activeView() const noexcept
     {
@@ -3002,8 +3009,10 @@ private:
                                                ViewId currentView, std::uint32_t depth, double& outLocalX,
                                                double& outLocalY, ViewId* outView,
                                                ViewId excludeView = {}) const noexcept;
-    void updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion);
-    void updatePointerAfterGrabOrUnlock(std::uint32_t timeMs);
+    /// Without @p mayMoveFocus, focus-follows-mouse gives the window under the pointer no focus.
+    void updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion,
+                              bool mayMoveFocus = true);
+    void updatePointerAfterGrabOrUnlock(std::uint32_t timeMs, bool mayMoveFocus = true);
     void recordPointerActivityForCursor(std::uint64_t nowNs, double dx, double dy);
     void updateShakeToFind(std::uint64_t nowNs, double dx, double dy);
     void applyDeferredFocusTarget(ViewId target, bool clearFocus);
@@ -3018,6 +3027,14 @@ private:
     void clampPointerToOutputs(double& globalX, double& globalY) const noexcept;
     void focusTopmostMappedView();
     void sendToplevelActivation(XdgToplevelId toplevelId, bool activated);
+    /// Tell a window that it is active or no longer active. During a session lock, the unlock does it.
+    void sendViewActivation(ViewId viewId, bool activated);
+    /// Keep the layout group that the user types with for this view (per-window layouts only).
+    void saveKeyboardLayoutOf(ViewId viewId);
+    /// Change to the layout group of this view (per-window layouts only).
+    void useKeyboardLayoutOf(ViewId viewId);
+    /// Put the pointer on this view when the focus settings ask for it.
+    void warpPointerToView(ViewId viewId);
 
     void applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapshot&& snapshot);
     void unlockSynchronizedChildren(SurfaceId parentSurface);
@@ -3139,7 +3156,8 @@ private:
     [[nodiscard]] SurfaceId exclusiveLayerKeyboardTarget() const noexcept;
     void updateLayerKeyboardFocus();
     /// Hide each top-layer surface on an output that a fullscreen view covers, and show it again after.
-    void syncTopLayerFullscreenVisibility();
+    /// @p mayMoveFocus as in updatePointerFocusAt().
+    void syncTopLayerFullscreenVisibility(bool mayMoveFocus = true);
     void focusLockSurface();
     void updateInteractiveGrabMotion(double globalX, double globalY);
     bool tryCompleteLayoutTransaction(std::uint64_t nowNs);
@@ -3285,6 +3303,7 @@ private:
     std::unordered_map<wl_resource*, BufferId> m_bufferResourceMap;
     std::unordered_map<BufferId, std::unique_ptr<BufferDestroyNode>> m_bufferDestroyNodes;
     std::vector<ViewId> m_stackingOrder;
+    ViewId m_activatedView;
     /// The windows in the order of their last focus, the latest one first.
     std::vector<ViewId> m_focusHistory;
     WindowSwitch m_windowSwitch;

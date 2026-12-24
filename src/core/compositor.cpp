@@ -556,6 +556,7 @@ void Compositor::shutdown()
     m_pointerNeedsCursorSprite = false;
     m_sessionLocked = false;
     m_sessionLockLatchedNotified = false;
+    m_activatedView = {};
     m_ssdConsumedButtonCount = 0;
     m_overviewConsumedKeyCount = 0;
     m_layerRules.clear();
@@ -4929,6 +4930,10 @@ void Compositor::releaseUnmappedView(ViewId viewId)
     // The group reads its new place from the open layout, so the view leaves the layout after the group.
     clearViewEffects(viewId);
     m_layoutTransactions.onViewDestroyed(*this, viewId);
+    // During a session lock, another view can be the active one already, and then no focus change follows.
+    if (m_sessionLocked && m_activatedView == viewId) {
+        sendViewActivation(viewId, false);
+    }
 }
 
 void Compositor::destroyXdgToplevel(XdgToplevelId id)
@@ -7025,14 +7030,86 @@ void Compositor::sendToplevelActivation(XdgToplevelId toplevelId, bool activated
     (void)m_xdgShell.sendToplevelStateConfigure(toplevelId);
 }
 
-void Compositor::focusView(ViewId viewId)
+void Compositor::sendViewActivation(ViewId viewId, bool activated)
 {
-    if (m_sessionLocked) {
-        focusLockSurface();
+    const ViewHot* const vh = m_views.hot(viewId);
+    // The unlock tells the windows. Only a window that is no longer mapped loses the state now, or it would have the
+    // state when it maps again.
+    if (m_sessionLocked && (activated || (vh && vh->mapped))) {
         return;
     }
-    const SurfaceId exclusiveLayer = exclusiveLayerKeyboardTarget();
-    const bool suppressWaylandKb = exclusiveLayer.isValid() || hasExclusiveOverlayKeyboard();
+    if (activated) {
+        m_activatedView = viewId;
+    } else if (m_activatedView == viewId) {
+        m_activatedView = {};
+    }
+    if (!vh) {
+        return;
+    }
+    if (vh->toplevel.isValid()) {
+        sendToplevelActivation(vh->toplevel, activated);
+    } else if (vh->isXwayland && m_xwaylandHooks.onViewActivated) {
+        m_xwaylandHooks.onViewActivated(m_xwaylandHooks.userData, viewId, activated);
+    }
+}
+
+void Compositor::saveKeyboardLayoutOf(ViewId viewId)
+{
+    // The layout that the user selects on the lock screen belongs to no window.
+    if (ViewHot* const vh = m_views.hot(viewId); vh && !m_sessionLocked && m_input.keyboardConfig().perWindowLayout) {
+        vh->xkbLayoutGroup = m_input.keymap().wireState().group;
+    }
+}
+
+void Compositor::useKeyboardLayoutOf(ViewId viewId)
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || m_sessionLocked || !m_input.keyboardConfig().perWindowLayout || m_input.keymap().layoutCount() <= 1
+        || !m_input.keymap().setActiveGroup(vh->xkbLayoutGroup)) {
+        return;
+    }
+    const XkbModifierWireState mods = m_input.keymap().wireState();
+    if (!m_textInputMethod.forwardModifiersToGrab(mods)) {
+        m_wlSeat.sendModifiers(mods);
+    }
+}
+
+void Compositor::warpPointerToView(ViewId viewId)
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (vh && !m_inPointerFocusUpdate && m_input.focusConfig().warpMouseToFocus && !m_sessionLocked
+        && m_interactiveGrab.kind == InteractiveGrabKind::None && !m_wlSeat.isPointerLocked()
+        && !m_wlDataDevice.isDragActive() && !vh->geometry.isEmpty()) {
+        const auto curPx = static_cast<std::int32_t>(std::lround(m_input.pointerX()));
+        const auto curPy = static_cast<std::int32_t>(std::lround(m_input.pointerY()));
+        const RectI frameGeom = viewFrameGeometry(viewId);
+        if (!vh->geometry.contains(curPx, curPy) && !frameGeom.contains(curPx, curPy)) {
+            double cx = static_cast<double>(vh->geometry.x) + static_cast<double>(vh->geometry.width) * 0.5;
+            double cy = static_cast<double>(vh->geometry.y) + static_cast<double>(vh->geometry.height) * 0.5;
+            clampPointerToOutputs(cx, cy);
+            m_input.setPointerPosition(cx, cy);
+            syncSoftwareCursorPosition();
+            m_inPointerFocusUpdate = true;
+            double lx = 0.0;
+            double ly = 0.0;
+            const SurfaceId warpSurf = surfaceAt(cx, cy, lx, ly);
+            if (warpSurf != m_input.pointerFocus()) {
+                m_wlPointerGestures.onPointerFocusChanged(warpSurf, 0);
+                m_wlSeat.setPointerFocus(warpSurf, lx, ly);
+                m_wlSeat.sendPointerFrame();
+            }
+            m_inPointerFocusUpdate = false;
+            syncBackendHardwareCursor();
+        }
+    }
+}
+
+void Compositor::focusView(ViewId viewId)
+{
+    // During a session lock, this records the active view. The keyboard stays with the lock surface that has it, and
+    // setSessionLocked() gives the view the rest.
+    const bool suppressWaylandKb =
+        m_sessionLocked || exclusiveLayerKeyboardTarget().isValid() || hasExclusiveOverlayKeyboard();
     const ViewId prevView = m_input.activeView();
     if (prevView == viewId) {
         if (viewId.isValid()) {
@@ -7058,15 +7135,9 @@ void Compositor::focusView(ViewId viewId)
 
     m_input.setActiveView(ViewId{});
 
+    saveKeyboardLayoutOf(prevView);
+    sendViewActivation(prevView, false);
     if (ViewHot* prevVh = m_views.hot(prevView)) {
-        if (m_input.keyboardConfig().perWindowLayout) {
-            prevVh->xkbLayoutGroup = m_input.keymap().wireState().group;
-        }
-        if (prevVh->toplevel.isValid()) {
-            sendToplevelActivation(prevVh->toplevel, false);
-        } else if (prevVh->isXwayland && m_xwaylandHooks.onViewActivated) {
-            m_xwaylandHooks.onViewActivated(m_xwaylandHooks.userData, prevView, false);
-        }
         if (m_effectsConfig.animationsEnabled && effectiveFocusFadeMs() > 0) {
             prevVh->focusFadeStart = prevVh->focusFade;
             prevVh->focusFadeTarget = 0.0f;
@@ -7136,50 +7207,14 @@ void Compositor::focusView(ViewId viewId)
         nextVh->focusFadeActive = false;
     }
     ++nextVh->titlebarCacheRevision;
-    if (nextVh->toplevel.isValid()) {
-        sendToplevelActivation(nextVh->toplevel, true);
-    } else if (nextVh->isXwayland && m_xwaylandHooks.onViewActivated) {
-        m_xwaylandHooks.onViewActivated(m_xwaylandHooks.userData, viewId, true);
-    }
+    sendViewActivation(viewId, true);
     syncViewDecorations(viewId);
     syncViewInactiveDim(viewId);
     if (!suppressWaylandKb) {
         m_wlSeat.setKeyboardFocus(nextVh->surface);
     }
-    if (m_input.keyboardConfig().perWindowLayout && m_input.keymap().layoutCount() > 1) {
-        if (m_input.keymap().setActiveGroup(nextVh->xkbLayoutGroup)) {
-            const XkbModifierWireState mods = m_input.keymap().wireState();
-            const bool grabbedMods = m_textInputMethod.forwardModifiersToGrab(mods);
-            if (!grabbedMods) {
-                m_wlSeat.sendModifiers(mods);
-            }
-        }
-    }
-    if (!m_inPointerFocusUpdate && m_input.focusConfig().warpMouseToFocus && !m_sessionLocked
-        && m_interactiveGrab.kind == InteractiveGrabKind::None && !m_wlSeat.isPointerLocked()
-        && !m_wlDataDevice.isDragActive() && !nextVh->geometry.isEmpty()) {
-        const auto curPx = static_cast<std::int32_t>(std::lround(m_input.pointerX()));
-        const auto curPy = static_cast<std::int32_t>(std::lround(m_input.pointerY()));
-        const RectI frameGeom = viewFrameGeometry(viewId);
-        if (!nextVh->geometry.contains(curPx, curPy) && !frameGeom.contains(curPx, curPy)) {
-            double cx = static_cast<double>(nextVh->geometry.x) + static_cast<double>(nextVh->geometry.width) * 0.5;
-            double cy = static_cast<double>(nextVh->geometry.y) + static_cast<double>(nextVh->geometry.height) * 0.5;
-            clampPointerToOutputs(cx, cy);
-            m_input.setPointerPosition(cx, cy);
-            syncSoftwareCursorPosition();
-            m_inPointerFocusUpdate = true;
-            double lx = 0.0;
-            double ly = 0.0;
-            const SurfaceId warpSurf = surfaceAt(cx, cy, lx, ly);
-            if (warpSurf != m_input.pointerFocus()) {
-                m_wlPointerGestures.onPointerFocusChanged(warpSurf, 0);
-                m_wlSeat.setPointerFocus(warpSurf, lx, ly);
-                m_wlSeat.sendPointerFrame();
-            }
-            m_inPointerFocusUpdate = false;
-            syncBackendHardwareCursor();
-        }
-    }
+    useKeyboardLayoutOf(viewId);
+    warpPointerToView(viewId);
     m_foreignToplevel.onViewUpdated(viewId);
     if (m_placementObserver.onViewFocusChanged) {
         m_placementObserver.onViewFocusChanged(m_placementObserver.userData, viewId);
@@ -7552,7 +7587,7 @@ void Compositor::clearOverlayPointerFocus()
     }
 }
 
-void Compositor::updatePointerAfterGrabOrUnlock(std::uint32_t timeMs)
+void Compositor::updatePointerAfterGrabOrUnlock(std::uint32_t timeMs, bool mayMoveFocus)
 {
     if (isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
         m_pointerOverOverlay = false;
@@ -7564,7 +7599,7 @@ void Compositor::updatePointerAfterGrabOrUnlock(std::uint32_t timeMs)
     }
     if (m_workspaceStream.overviewActive || m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
         m_pointerOverOverlay = false;
-        updatePointerFocusAt(m_input.pointerX(), m_input.pointerY(), timeMs, /*sendMotion=*/false);
+        updatePointerFocusAt(m_input.pointerX(), m_input.pointerY(), timeMs, /*sendMotion=*/false, mayMoveFocus);
         return;
     }
     if (!m_sessionLocked && m_overlayInputHooks.onPointerMotion
@@ -7578,7 +7613,7 @@ void Compositor::updatePointerAfterGrabOrUnlock(std::uint32_t timeMs)
         return;
     }
     m_pointerOverOverlay = false;
-    updatePointerFocusAt(m_input.pointerX(), m_input.pointerY(), timeMs, /*sendMotion=*/false);
+    updatePointerFocusAt(m_input.pointerX(), m_input.pointerY(), timeMs, /*sendMotion=*/false, mayMoveFocus);
 }
 
 void Compositor::clampPointerToOutputs(double& globalX, double& globalY) const noexcept
@@ -7983,7 +8018,8 @@ bool Compositor::isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView,
             || m_scene.isAncestor(m_layerLock, hitSh->containerNode));
 }
 
-void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion)
+void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion,
+                                      bool mayMoveFocus)
 {
     if (isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
         if (m_input.pointerFocus().isValid()) {
@@ -8154,7 +8190,12 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
 
     const FocusConfig& focusCfg = m_input.focusConfig();
     const FocusPolicy policy = focusCfg.policy;
-    if (policy == FocusPolicy::FollowMouse || policy == FocusPolicy::Sloppy) {
+    if (!mayMoveFocus) {
+        // A target from before must not take the focus later either.
+        m_pendingFfmView = ViewId{};
+        m_pendingFfmClearFocus = false;
+        m_pendingFfmDeadlineNs = 0;
+    } else if (policy == FocusPolicy::FollowMouse || policy == FocusPolicy::Sloppy) {
         const std::uint64_t nowNs = currentMonotonicNs();
         constexpr std::uint64_t kScrollSuppressWindowNs = 500ULL * 1'000'000ULL;
         const bool scrollSuppressed = focusCfg.focusFollowsMouseMaxScrollAmount > 0.0
@@ -16512,8 +16553,7 @@ void Compositor::handleSurfaceActivationRequest(SurfaceId targetSurface, Surface
     }
     const bool isNewView = awaitsFirstActivation(*vh);
     vh->mappedWithoutFocusNs = 0;
-    // The lock screen has the focus, so the window can only ask for attention.
-    if (!m_sessionLocked && isViewVisibleOnActiveWorkspace(viewId)
+    if (isViewVisibleOnActiveWorkspace(viewId)
         && shouldAllowActivation(targetSurface, sourceSurface, isNewView, byUserAction)) {
         raiseView(viewId);
         focusView(viewId);
@@ -17224,6 +17264,9 @@ void Compositor::setSessionLocked(bool locked)
         return;
     }
     endWindowSwitch(false);
+    if (locked) {
+        saveKeyboardLayoutOf(m_input.activeView());
+    }
     m_sessionLocked = locked;
 
     if (locked) {
@@ -17286,8 +17329,27 @@ void Compositor::setSessionLocked(bool locked)
         m_scene.setEnabled(m_layerWindows, true);
         m_scene.setEnabled(m_layerTop, true);
         m_scene.setEnabled(m_layerOverlay, true);
+        const ViewId wasActivated = m_activatedView;
+        const ViewId active = m_input.activeView();
+        const bool activeChanged = wasActivated != active;
+        if (activeChanged) {
+            sendViewActivation(wasActivated, false);
+            sendViewActivation(active, true);
+            m_foreignToplevel.onViewUpdated(wasActivated);
+            m_foreignToplevel.onViewUpdated(active);
+        }
+        // Before the keyboard moves, because a focus change saves the layout of the view that loses the focus.
+        useKeyboardLayoutOf(active);
         updateLayerKeyboardFocus();
-        updatePointerAfterGrabOrUnlock(0);
+        // The active view can be another one now, when the recorded view does not show.
+        if (activeChanged) {
+            warpPointerToView(m_input.activeView());
+        }
+        // The unlock is no motion of the pointer, so focus-follows-mouse does not replace the active view. The lock
+        // showed the top layer over fullscreen views. It hides here, because the next commit would move the focus.
+        const bool mayMoveFocus = !active.isValid();
+        syncTopLayerFullscreenVisibility(mayMoveFocus);
+        updatePointerAfterGrabOrUnlock(0, mayMoveFocus);
     }
     m_wlDataDevice.onSessionLockChanged(locked);
     m_extImageCopyCapture.onSessionLockChanged(locked);
@@ -17321,20 +17383,23 @@ void Compositor::focusLockSurface()
     if (!m_sessionLocked) {
         return;
     }
+    // The user can type on the lock surface of any output, so the one that has the keyboard keeps it.
+    const SurfaceId current = m_input.keyboardFocus();
+    SurfaceId target;
     for (const SessionLockSurfaceId lsid : m_sessionLockSurfaces.ids()) {
         const SessionLockSurfaceHot* const lh = m_sessionLockSurfaces.hot(lsid);
         if (!lh || !lh->active || !lh->configured) {
             continue;
         }
-        if (const SurfaceHot* const sh = m_surfaces.hot(lh->surface); sh && sh->committed.mapped) {
-            m_wlSeat.setKeyboardFocus(lh->surface);
-            return;
+        const SurfaceHot* const sh = m_surfaces.hot(lh->surface);
+        if (sh && sh->committed.mapped && (!target.isValid() || lh->surface == current)) {
+            target = lh->surface;
         }
     }
-    m_wlSeat.setKeyboardFocus(SurfaceId{});
+    m_wlSeat.setKeyboardFocus(target);
 }
 
-void Compositor::syncTopLayerFullscreenVisibility()
+void Compositor::syncTopLayerFullscreenVisibility(bool mayMoveFocus)
 {
     // wlr-layer-shell order: a fullscreen view draws above the top layer and below the overlay layer.
     // A top-layer surface with exclusive keyboard interactivity (a launcher) stays visible, because
@@ -17410,7 +17475,7 @@ void Compositor::syncTopLayerFullscreenVisibility()
         updateLayerKeyboardFocus();
         // The surface under a pointer that does not move changed. Pick it again.
         if (m_interactiveGrab.kind == InteractiveGrabKind::None) {
-            updatePointerAfterGrabOrUnlock(0);
+            updatePointerAfterGrabOrUnlock(0, mayMoveFocus);
         }
     }
 }
@@ -17481,7 +17546,10 @@ void Compositor::updateLayerKeyboardFocus()
 void Compositor::notifyUserActivity()
 {
     const std::uint64_t nowNs = currentMonotonicNs();
-    m_lastUserInputNs = nowNs;
+    // Input on the lock screen is no use of a window, so it does not protect the focus of the active one.
+    if (!m_sessionLocked) {
+        m_lastUserInputNs = nowNs;
+    }
     m_extIdle.notifyUserActivity(nowNs);
 }
 
