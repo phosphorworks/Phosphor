@@ -612,15 +612,7 @@ void ForeignToplevelGlobal::wlrHandleActivate(wl_client*, wl_resource* resource,
     if (!h || !h->owner || !h->owner->m_compositor || h->closed || !h->view.isValid()) {
         return;
     }
-    Compositor& comp = *h->owner->m_compositor;
-    if (comp.isSessionLocked()) {
-        return;
-    }
-    if (const ViewHot* const vh = comp.views().hot(h->view); vh && vh->minimized) {
-        (void)comp.setViewMinimized(h->view, false);
-    }
-    comp.raiseView(h->view);
-    comp.focusView(h->view);
+    (void)h->owner->m_compositor->showAndFocusView(h->view);
 }
 
 void ForeignToplevelGlobal::wlrHandleClose(wl_client*, wl_resource* resource)

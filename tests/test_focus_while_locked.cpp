@@ -18,6 +18,7 @@
 #endif
 #include "ext-session-lock-v1-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
+#include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
@@ -36,6 +37,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -658,6 +660,92 @@ private:
     std::vector<std::unique_ptr<Pane>> m_panes;
 };
 
+/// A client that activates windows through wlr-foreign-toplevel-management, as a taskbar does.
+class Taskbar
+{
+public:
+    Taskbar() = default;
+    Taskbar(const Taskbar&) = delete;
+    Taskbar& operator=(const Taskbar&) = delete;
+
+    ~Taskbar()
+    {
+        for (const auto& [handle, appId] : m_appIds) {
+            zwlr_foreign_toplevel_handle_v1_destroy(handle);
+        }
+        if (m_manager) {
+            zwlr_foreign_toplevel_manager_v1_destroy(m_manager);
+        }
+        if (m_registry) {
+            wl_registry_destroy(m_registry);
+        }
+    }
+
+    bool activate(Compositor& comp, const std::string& appId)
+    {
+        if (!m_client.connect(comp)) {
+            return false;
+        }
+        m_registry = wl_display_get_registry(m_client.display);
+        static const wl_registry_listener kRegistry = {
+            .global =
+                [](void* d, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t) {
+                    if (std::string_view(iface) == zwlr_foreign_toplevel_manager_v1_interface.name) {
+                        addManager(d, reg, name);
+                    }
+                },
+            .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+        };
+        wl_registry_add_listener(m_registry, &kRegistry, this);
+        m_client.pump(comp);
+        for (const auto& [handle, handleAppId] : m_appIds) {
+            if (handleAppId == appId) {
+                zwlr_foreign_toplevel_handle_v1_activate(handle, m_client.seat);
+                m_client.pump(comp);
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    Client m_client;
+    wl_registry* m_registry = nullptr;
+    zwlr_foreign_toplevel_manager_v1* m_manager = nullptr;
+    std::map<zwlr_foreign_toplevel_handle_v1*, std::string> m_appIds;
+
+    static void addManager(void* d, wl_registry* reg, std::uint32_t name)
+    {
+        auto* const self = static_cast<Taskbar*>(d);
+        self->m_manager = static_cast<zwlr_foreign_toplevel_manager_v1*>(
+            wl_registry_bind(reg, name, &zwlr_foreign_toplevel_manager_v1_interface, 1));
+        static const zwlr_foreign_toplevel_manager_v1_listener kManager = {
+            .toplevel = &addWindow,
+            .finished = [](void*, zwlr_foreign_toplevel_manager_v1*) { },
+        };
+        zwlr_foreign_toplevel_manager_v1_add_listener(self->m_manager, &kManager, self);
+    }
+
+    static void addWindow(void* d, zwlr_foreign_toplevel_manager_v1*, zwlr_foreign_toplevel_handle_v1* handle)
+    {
+        static_cast<Taskbar*>(d)->m_appIds[handle] = {};
+        static const zwlr_foreign_toplevel_handle_v1_listener kHandle = {
+            .title = [](void*, zwlr_foreign_toplevel_handle_v1*, const char*) { },
+            .app_id =
+                [](void* data, zwlr_foreign_toplevel_handle_v1* changed, const char* appId) {
+                    static_cast<Taskbar*>(data)->m_appIds[changed] = appId;
+                },
+            .output_enter = [](void*, zwlr_foreign_toplevel_handle_v1*, wl_output*) { },
+            .output_leave = [](void*, zwlr_foreign_toplevel_handle_v1*, wl_output*) { },
+            .state = [](void*, zwlr_foreign_toplevel_handle_v1*, wl_array*) { },
+            .done = [](void*, zwlr_foreign_toplevel_handle_v1*) { },
+            .closed = [](void*, zwlr_foreign_toplevel_handle_v1*) { },
+            .parent = [](void*, zwlr_foreign_toplevel_handle_v1*, zwlr_foreign_toplevel_handle_v1*) { },
+        };
+        zwlr_foreign_toplevel_handle_v1_add_listener(handle, &kHandle, d);
+    }
+};
+
 /// A session with one window, "old", which has the focus. The window "new" comes from another client.
 struct Session
 {
@@ -811,7 +899,8 @@ private Q_SLOTS:
     {
         QTest::addColumn<QString>("way");
         QTest::addColumn<int>("policy");
-        for (const char* const way : {"request", "focus call", "back and forth", "old closes", "workspace"}) {
+        for (const char* const way : {"request", "focus call", "back and forth", "old closes", "workspace", "taskbar",
+                                      "taskbar, minimized", "taskbar, other workspace"}) {
             QTest::newRow(way) << QString::fromLatin1(way) << static_cast<int>(FocusPolicy::Click);
         }
         QTest::newRow("request, focus follows the pointer")
@@ -850,7 +939,19 @@ private Q_SLOTS:
 
         const double lockPointerX = s.comp.input().pointerX();
         QVERIFY(s.openNew(way == QLatin1String("request")));
-        if (way == QLatin1String("focus call")) {
+        Taskbar taskbar;
+        if (way.startsWith(QLatin1String("taskbar"))) {
+            if (way == QLatin1String("taskbar, minimized")) {
+                QVERIFY(s.comp.setViewMinimized(s.newView, true));
+            }
+            if (way == QLatin1String("taskbar, other workspace")) {
+                QVERIFY(s.comp.moveViewToWorkspace(s.newView, s.comp.createWorkspace("other")));
+                QVERIFY(!s.comp.isViewVisibleOnActiveWorkspace(s.newView));
+            }
+            QVERIFY(taskbar.activate(s.comp, "new"));
+            QVERIFY(!s.comp.views().hot(s.newView)->minimized);
+            QVERIFY(s.comp.isViewVisibleOnActiveWorkspace(s.newView));
+        } else if (way == QLatin1String("focus call")) {
             s.comp.focusView(s.newView);
         } else if (way == QLatin1String("back and forth")) {
             s.comp.focusView(s.newView);
