@@ -419,11 +419,12 @@ private:
     void handleViewMoveResizeUpdated(ViewId id, bool isResize, std::uint32_t edges, double pointerX, double pointerY,
                                      std::int32_t dxTotal, std::int32_t dyTotal);
     void handleViewMoveResizeFinished(ViewId id, bool isResize, bool cancelled);
-    /// What a window has at the start of its move.
+    /// What a window has at the start of its move, and what the move kept from it.
     struct MoveStart
     {
         ViewId holder; ///< See tileHolderFor()
         QRect zone;
+        bool missedTile = false; ///< The layout changed while the user held the window, and it leaves the window out
     };
     /// The engine gives all tiles of the screen of @p id again.
     void layOutAgain(ViewId id);
@@ -624,7 +625,7 @@ private:
     /// Views that are maximized. A view that leaves the set takes the tile that the layout has for it now.
     QSet<std::uint64_t> m_maximizedViews;
     bool m_applyingEngineFloat = false;
-    bool m_moveEndCancelled = false;
+    std::optional<bool> m_moveEndCancelled; ///< What the compositor says about the move that ends now
     MoveStart m_moveStart;
     ViewId m_openingView; ///< The view whose map is in progress, so that its free size keeps its center.
     std::uint64_t m_inFlightResizeTxId = 0;

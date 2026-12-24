@@ -1174,6 +1174,18 @@ void PlacementController::connectRuntimeSignals()
         return;
     }
 
+    // An engine sends no tile for a window that the user moves, and nothing at all when it has no other tile. So the
+    // change of the layout tells that the window can need another place.
+    const auto watchLayoutOf = [this](PhosphorEngine::PlacementEngineBase* engine) {
+        if (engine) {
+            QObject::connect(engine, &PhosphorEngine::PlacementEngineBase::placementChanged, this, [this] {
+                m_moveStart.missedTile = true;
+            });
+        }
+    };
+    watchLayoutOf(m_runtime->autotileEngine());
+    watchLayoutOf(m_runtime->scrollEngine());
+
     if (auto* tiling = m_runtime->tilingService()) {
         QObject::connect(tiling, &PhosphorEngineRuntime::TilingService::windowsTileRequested, this,
                          [this](const PhosphorProtocol::TileRequestList& requests) {
@@ -3306,7 +3318,11 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
     const int cursorY = m_compositor ? static_cast<int>(std::lround(m_compositor->input().pointerY())) : 0;
     const int modifiers = activeQtModifiers();
     const int mouseButtons = activeQtMouseButtons();
-    const bool effectiveCancelled = cancelled || m_moveEndCancelled;
+    // The tracker compares the frames, so a drag that ends where it began is a cancelled move for it. The compositor
+    // knows whether the user moved the window. A window that keeps its maximized or fullscreen area did not move.
+    const bool inState = m_compositor && (m_compositor->isViewMaximized(vid) || m_compositor->isViewFullscreen(vid));
+    const bool effectiveCancelled =
+        window.isValid() && m_moveEndCancelled ? *m_moveEndCancelled || (cancelled && inState) : cancelled;
 
     m_transport->callAsync(
         this, QString(PhosphorProtocol::Service::Interface::WindowDrag), QStringLiteral("endDrag"),
@@ -4073,6 +4089,7 @@ bool PlacementController::handleViewMoveResizeStarted(ViewId id, bool isResize, 
         m_moveStart = {.holder = tileHolderFor(id), .zone = zone.isEmpty() ? QRect{} : zone.constFirst().toRect()};
     }
     m_host.notifyWindowMoveResizeStarted(id, isResize, hostEdges);
+    m_moveStart.missedTile = false;
 
     if (!isResize || !m_compositor || !m_runtime || !m_runtime->windowTracker()) {
         return false;
@@ -4286,7 +4303,9 @@ void PlacementController::takePlaceAfterCancel(ViewId id, const MoveStart& start
         return;
     }
     if (isViewManagedByPlacement(id)) {
-        layOutAgain(id);
+        if (start.missedTile) {
+            layOutAgain(id);
+        }
         return;
     }
     // The user can have made the window smaller in its zone, and a click on the title bar is a cancelled move. So only
@@ -4335,7 +4354,8 @@ void PlacementController::layOutAgain(ViewId id)
 
 void PlacementController::handleViewMoveResizeFinished(ViewId id, bool isResize, bool cancelled)
 {
-    const QScopedValueRollback<bool> moveCancelGuard(m_moveEndCancelled, !isResize && cancelled);
+    const QScopedValueRollback<std::optional<bool>> moveEndGuard(
+        m_moveEndCancelled, isResize ? std::optional<bool>{} : std::optional<bool>{cancelled});
     m_host.notifyWindowMoveResizeEnded(id, isResize);
 
     // The next tab of a group shows only after the resized one has unmapped, see handleViewUnmapped().

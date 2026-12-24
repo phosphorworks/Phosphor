@@ -15933,6 +15933,71 @@ private Q_SLOTS:
         QVERIFY(!f.comp.views().hot(view)->floating);
         QCOMPARE(f.comp.views().hot(view)->geometry, before);
     }
+
+    /// A drag takes a window out of its zone, also when it ends at the point where it began.
+    void testDragThatComesBackLeavesTheZone_data()
+    {
+        QTest::addColumn<bool>("comesBack");
+        QTest::newRow("a drag") << false;
+        QTest::newRow("a drag that comes back") << true;
+    }
+    void testDragThatComesBackLeavesTheZone()
+    {
+        QFETCH(bool, comesBack);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-dragback")));
+        const RectI frame{8, 8, 388, 784};
+        const ViewId view = f.openSnapped(frame);
+        QVERIFY(view.isValid());
+        auto* const tracker = f.placement->runtime()->windowTracker();
+        const QString id = f.placement->canonicalIdForView(view);
+        QVERIFY(!tracker->getZoneForWindow(id).isEmpty());
+        f.comp.injectPointerMotionAbsolute(1, 100, 20);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        f.comp.injectPointerMotionAbsolute(2, 400, 220);
+        if (comesBack) {
+            f.comp.injectPointerMotionAbsolute(3, 100, 20);
+            QCOMPARE(f.comp.viewFrameGeometry(view), frame);
+        }
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        QVERIFY(f.settle());
+        QVERIFY(tracker->getZoneForWindow(id).isEmpty());
+    }
+
+    /// A click on the title bar of a tile sends no window a size, also when a client rounds its size down.
+    void testClickOnATileSendsNothing_data()
+    {
+        QTest::addColumn<bool>("scrolling");
+        QTest::newRow("tiling") << false;
+        QTest::newRow("scrolling") << true;
+    }
+    void testClickOnATileSendsNothing()
+    {
+        QFETCH(bool, scrolling);
+        ModeFixture f;
+        f.step = 7;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tileclick")));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(),
+                                              scrolling ? WorkspaceLayoutMode::Scroll : WorkspaceLayoutMode::Autotile,
+                                              scrolling ? "" : "p6-test-split"));
+        QVERIFY(f.settle());
+        std::array<ViewId, 2> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.tileclick", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        QVERIFY(f.settle());
+        const RectI before = f.comp.views().hot(views[1])->geometry;
+        const std::uint64_t layouts = f.comp.layoutTransactions().startedCount();
+        const RectI frame = f.comp.viewFrameGeometry(views[1]);
+        f.comp.injectPointerMotionAbsolute(1, frame.x + 40, frame.y + 5);
+        QVERIFY(f.comp.beginInteractiveMove(views[1]));
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.layoutTransactions().startedCount(), layouts);
+        QVERIFY(f.comp.isViewTiled(views[1]));
+        QCOMPARE(f.comp.views().hot(views[1])->geometry, before);
+    }
 };
 
 int main(int argc, char** argv)
