@@ -1383,7 +1383,9 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
         stage.friendlyParams = std::move(friendly);
         stage.params = translateParams(stage.effect, stage.friendlyParams);
         ++m_paramTranslationCount;
-        if (outChain.fromBuiltinSsd && eff.id == QLatin1StringView("border")) {
+        // A theme can also bring the pack `border`. It has a size of its own.
+        const bool isStyleBorder = pendingBuiltinSsdBorderWidth + builtinBorderOverWindow > 0;
+        if (isStyleBorder && eff.id == QLatin1StringView("border")) {
             stage.styleBorder.widthSlot = scalarParamSlot(eff, QLatin1StringView("borderWidth"));
             stage.styleBorder.radiusSlot = scalarParamSlot(eff, QLatin1StringView("cornerRadius"));
             stage.styleBorder.outside = pendingBuiltinSsdBorderWidth;
@@ -1496,13 +1498,19 @@ SurfaceDecorationController::buildChainCacheKey(const Compositor& compositor, Vi
         return static_cast<std::int32_t>(std::lround((px - std::floor(px)) * 1000.0)) % 1000;
     };
 
+    // Left of the output or above it, a half rounds to the other side, so the picture is for that place only.
+    const bool isWholeScale = std::abs(effScale - std::round(effScale)) < 1e-6;
+    const auto needsPlace = [prefixUsesBackdrop, isWholeScale](std::int32_t px) {
+        return prefixUsesBackdrop || (px < 0 && !isWholeScale);
+    };
+
     ChainCacheKey key;
     key.phaseX = vh ? phaseOf(std::int64_t{vh->geometry.x} - outputLogical.x) : 0;
     key.phaseY = vh ? phaseOf(std::int64_t{vh->geometry.y} - outputLogical.y) : 0;
     key.canvasPxW = canvasPx.width;
     key.canvasPxH = canvasPx.height;
-    key.canvasPosX = prefixUsesBackdrop ? canvasPx.x : 0;
-    key.canvasPosY = prefixUsesBackdrop ? canvasPx.y : 0;
+    key.canvasPosX = needsPlace(canvasPx.x) ? canvasPx.x : 0;
+    key.canvasPosY = needsPlace(canvasPx.y) ? canvasPx.y : 0;
     key.frameOffsetX = framePx.x - canvasPx.x;
     key.frameOffsetY = framePx.y - canvasPx.y;
     key.framePxW = framePx.width;
@@ -1718,6 +1726,63 @@ std::int32_t SurfaceDecorationController::bandOutsidePx(std::int32_t widthLogica
 {
     return widthLogical > 0 ? std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(widthLogical * scale)))
                             : 0;
+}
+
+bool SurfaceDecorationController::isOpaqueBorderStage(const ResolvedStage& stage)
+{
+    if (stage.effect.id != QLatin1StringView("border")) {
+        return false;
+    }
+    const auto colorAlpha = [&stage](const QString& key) -> double {
+        const QVariant v = stage.friendlyParams.value(key);
+        if (!v.isValid()) {
+            return 1.0;
+        }
+        const QColor c = v.canConvert<QColor>() ? v.value<QColor>() : QColor(v.toString());
+        return c.isValid() ? c.alphaF() : 1.0;
+    };
+    return colorAlpha(QStringLiteral("activeColor")) >= 0.995 && colorAlpha(QStringLiteral("inactiveColor")) >= 0.995;
+}
+
+std::int32_t SurfaceDecorationController::windowBelowBandPx(const ResolvedChain& chain, double scale)
+{
+    if (!chain.fromBuiltinSsd || chain.builtinBorderCoversWindow) {
+        return 0;
+    }
+    for (const ResolvedStage& stage : chain.stages) {
+        if (stage.styleBorder.widthSlot >= 0 && isOpaqueBorderStage(stage)) {
+            // Not farther than a thin band, or the window shows at its outer edge.
+            return std::min(stage.styleBorder.widthPx(scale) + 1, 3 + stage.styleBorder.radiusPx(scale) / 20);
+        }
+    }
+    return 0;
+}
+
+void SurfaceDecorationController::putCornersBelowBand(QuadDrawItem& item, const ResolvedChain& chain,
+                                                      const RectI& framePx, std::int32_t belowBandPx, double scale)
+{
+    if (belowBandPx <= 0) {
+        return;
+    }
+    const std::int32_t bandPx = bandOutsidePx(chain.builtinSsdBorderWidth, scale);
+    const std::int32_t left = framePx.x + bandPx;
+    const std::int32_t right = framePx.x + framePx.width - bandPx;
+    // The shader draws no larger radius than half of a small window.
+    const std::int32_t largestPx = std::max(0, std::min(framePx.width, framePx.height) / 2 - bandPx);
+    // The blur can be a part of the window, and it has the corners of the window as a box.
+    const bool hasBox = item.op == DrawOpKind::BlurBackdrop && item.cutoutPixels.width > 0;
+    const RectI& rect = hasBox ? item.cutoutPixels : item.dstPixels;
+    std::array<std::uint16_t, 4>& radiiPx = hasBox ? item.cutoutCornerRadiiPx : item.cornerRadiiPx;
+    // Only a corner of the window. A button of the title bar has round corners too.
+    const bool isAtLeft = rect.x == left;
+    const bool isAtRight = rect.right64() == right;
+    const std::array<bool, 4> meetsBand{isAtLeft, isAtRight, isAtRight, isAtLeft};
+    for (std::size_t c = 0; c < 4; ++c) {
+        if (meetsBand[c]) {
+            const std::int32_t drawnPx = std::min(static_cast<std::int32_t>(radiiPx[c]), largestPx);
+            radiiPx[c] = static_cast<std::uint16_t>(std::max(drawnPx - belowBandPx, 0));
+        }
+    }
 }
 
 SurfaceDecorationController::ChainPixels
@@ -2154,22 +2219,6 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
     const float outW = static_cast<float>(std::max<std::int32_t>(1, outputPlan.pixelWidth));
     const float outH = static_cast<float>(std::max<std::int32_t>(1, outputPlan.pixelHeight));
 
-    const auto isOpaqueBorderStage = [](const ResolvedStage& st) -> bool {
-        if (st.effect.id != QLatin1StringView("border")) {
-            return false;
-        }
-        const auto colorAlpha = [&](const QString& key) -> double {
-            const QVariant v = st.friendlyParams.value(key);
-            if (!v.isValid()) {
-                return 1.0;
-            }
-            const QColor c = v.canConvert<QColor>() ? v.value<QColor>() : QColor(v.toString());
-            return c.isValid() ? c.alphaF() : 1.0;
-        };
-        return colorAlpha(QStringLiteral("activeColor")) >= 0.995
-            && colorAlpha(QStringLiteral("inactiveColor")) >= 0.995;
-    };
-
     const auto isUnderlayHaloStage = [](const ResolvedStage& st) -> bool {
         return (st.effect.id == QLatin1StringView("shadow") || st.effect.id == QLatin1StringView("glow"))
             && !st.effect.isMultipass && !st.effect.bufferFeedback && !st.effect.needsBackdrop;
@@ -2408,35 +2457,10 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                     applyMinOuterCornerRadii = minOuterRadiiPx[0] > 0;
                 }
             }
-            // The window and a band beside it end on the same curve in a corner, and both have a soft edge there. The
-            // wallpaper would show through the two edges, so the window goes a little below an opaque band.
-            std::int32_t belowBandPx = 0;
-            const std::int32_t bandPx = bandOutsidePx(grp.chain->builtinSsdBorderWidth, effScale);
-            const RectI windowPx{grp.framePx.x + bandPx, grp.framePx.y + bandPx, grp.framePx.width - 2 * bandPx,
-                                 grp.framePx.height - 2 * bandPx};
-            if (grp.chain->fromBuiltinSsd && !grp.chain->builtinBorderCoversWindow) {
-                for (const ResolvedStage& stage : grp.chain->stages) {
-                    if (stage.styleBorder.widthSlot >= 0 && isOpaqueBorderStage(stage)) {
-                        // Not farther than a thin band, or the window shows at its outer edge.
-                        belowBandPx = std::min(stage.styleBorder.widthPx(effScale) + 1,
-                                               3 + stage.styleBorder.radiusPx(effScale) / 20);
-                    }
-                }
-            }
+            const std::int32_t belowBandPx = windowBelowBandPx(*grp.chain, effScale);
             for (const std::size_t rawIdx : grp.drawIndices) {
                 QuadDrawItem rawCopy = outputPlan.draws[rawIdx];
-                if (belowBandPx > 0) {
-                    // Only a corner of the window. A button of the title bar has round corners too.
-                    const bool isAtLeft = rawCopy.dstPixels.x == windowPx.x;
-                    const bool isAtRight = rawCopy.dstPixels.right64() == windowPx.right64();
-                    const std::array<bool, 4> meetsBand{isAtLeft, isAtRight, isAtRight, isAtLeft};
-                    for (std::size_t c = 0; c < 4; ++c) {
-                        if (meetsBand[c]) {
-                            rawCopy.cornerRadiiPx[c] = static_cast<std::uint16_t>(
-                                std::max(static_cast<std::int32_t>(rawCopy.cornerRadiiPx[c]) - belowBandPx, 0));
-                        }
-                    }
-                }
+                putCornersBelowBand(rawCopy, *grp.chain, grp.framePx, belowBandPx, effScale);
                 if (extraOpacity < 0.999f) {
                     rawCopy.opacity *= extraOpacity;
                     rawCopy.opaque = false;
@@ -2510,28 +2534,21 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             for (std::uint16_t& radius : cutRadiiPx) {
                 radius = static_cast<std::uint16_t>(std::max(0, static_cast<std::int32_t>(radius) - insetPx));
             }
-            // The region of the client can round to another pixel than the frame.
-            const std::int32_t slackPx = insetPx + 1;
+            const RectI windowPx{grp.framePx.x + insetPx, grp.framePx.y + insetPx, grp.framePx.width - 2 * insetPx,
+                                 grp.framePx.height - 2 * insetPx};
             for (const std::size_t rawIdx : grp.drawIndices) {
                 if (outputPlan.draws[rawIdx].op != DrawOpKind::BlurBackdrop) {
                     continue;
                 }
                 QuadDrawItem blur = outputPlan.draws[rawIdx];
                 blur.opacity *= chainOpacity;
-                // Only a corner of the frame is cut. The region of the client can end before the lower ones. The upper
-                // ones stay at the top of the frame, also when a title bar or a part without blur is above the region.
-                const std::int32_t reachPx = std::min(grp.framePx.y + insetPx - blur.dstPixels.y, 0);
-                const bool isAtBottom = blur.dstPixels.bottom64() >= grp.framePx.bottom64() - slackPx;
-                const bool isAtLeft = blur.dstPixels.x <= grp.framePx.x + slackPx;
-                const bool isAtRight = blur.dstPixels.right64() >= grp.framePx.right64() - slackPx;
-                const std::array<bool, 4> reaches{isAtLeft, isAtRight, isAtBottom && isAtRight, isAtBottom && isAtLeft};
-                for (std::size_t c = 0; c < 4; ++c) {
-                    if (reaches[c]) {
-                        blur.cornerRadiiPx[c] = std::max(blur.cornerRadiiPx[c], cutRadiiPx[c]);
+                // The region of the client can be a part of the window, so the blur has the corners of the window as a
+                // box.
+                if (cutRadiiPx != std::array<std::uint16_t, 4>{0, 0, 0, 0}) {
+                    for (std::size_t c = 0; c < 4; ++c) {
+                        blur.cutoutCornerRadiiPx[c] = std::max(blur.cutoutCornerRadiiPx[c], cutRadiiPx[c]);
                     }
-                }
-                if (blur.cornerRadiiPx[0] > 0 || blur.cornerRadiiPx[1] > 0) {
-                    blur.cornerReachPx = reachPx;
+                    blur.cutoutPixels = windowPx;
                 }
                 rebuiltDraws.push_back(blur);
             }
@@ -2594,6 +2611,11 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             basePass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
             appendViewSubtreeCaptureDraws(compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, outLogical, grp.canvasPx,
                                           effScale, basePass.draws);
+            const std::int32_t belowBandPx = windowBelowBandPx(*grp.chain, effScale);
+            for (QuadDrawItem& item : basePass.draws) {
+                putCornersBelowBand(item, *grp.chain, grp.framePx.translated(-grp.canvasPx.x, -grp.canvasPx.y),
+                                    belowBandPx, effScale);
+            }
             prevStageTargetId = baseTargetId;
         }
 
@@ -2939,6 +2961,10 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
     basePass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
     appendViewSubtreeCaptureDraws(compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, outLogical, outCanvasPx, scale,
                                   basePass.draws);
+    const std::int32_t belowBandPx = windowBelowBandPx(chain, scale);
+    for (QuadDrawItem& item : basePass.draws) {
+        putCornersBelowBand(item, chain, outFramePx.translated(-outCanvasPx.x, -outCanvasPx.y), belowBandPx, scale);
+    }
 
     const double timeSec = viewTimeSeconds(viewId);
     std::uint32_t prevTargetId = baseTargetId;

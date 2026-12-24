@@ -167,6 +167,7 @@ public:
     /// Round the corners of the node. Nodes that are parts of one box, one above the other, take the corners of the
     /// whole box: @p reach is how far the box goes on below the node, or above it for a negative value.
     bool setCornerRadii(NodeId id, const std::array<std::uint16_t, 4>& radii, std::int32_t reach = 0);
+    /// Take a round box out of the node. The blur of a blur node does the opposite: it stays inside the box.
     bool setCutout(NodeId id, const RectI& localCutout, const std::array<std::uint16_t, 4>& cutoutRadii);
     bool setShadowSoftness(NodeId id, float softnessPx);
     bool setShadowParams(NodeId id, float softnessPx, float offsetX, float offsetY);

@@ -2182,6 +2182,8 @@ public:
     /// Returns true when it sent a configure with the new size of an unmapped maximized view.
     bool setViewServerDecorations(ViewId viewId, bool enabled);
     void syncViewDecorations(ViewId viewId);
+    /// Keeps the blur of the view inside the round corners of its content. The client can blur a part of it only.
+    void clipViewBlur(const ViewHot& view);
     /// Sends a configure to each mapped toplevel whose tiled states differ from its last configure. Placement calls
     /// it when it tiles or untiles views, and each frame calls it.
     void syncAllViewTiledStates();

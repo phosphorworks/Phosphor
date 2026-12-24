@@ -14570,6 +14570,32 @@ void Compositor::syncViewTiledStates(ViewId viewId)
     }
 }
 
+void Compositor::clipViewBlur(const ViewHot& view)
+{
+    const NodeHot* const blur = m_scene.hot(view.blurNode);
+    const SurfaceHot* const surface = m_surfaces.hot(view.surface);
+    const NodeHot* const content = surface ? m_scene.hot(surface->contentNode) : nullptr;
+    if (!blur || !content) {
+        return;
+    }
+    const std::array<std::uint16_t, 4> radii = content->cornerRadii;
+    RectI box;
+    if (radii != std::array<std::uint16_t, 4>{0, 0, 0, 0}) {
+        // The corners belong to the content and the title bar above it.
+        const std::int32_t above = std::min(content->cornerReach, 0);
+        std::int32_t width = content->localGeometry.width;
+        std::int32_t height = content->localGeometry.height;
+        if (view.croppedLateClient) {
+            // The content is larger than the frame, and the round corners are at the crop.
+            width = std::min(width, view.geometry.width);
+            height = std::min(height, view.geometry.height);
+        }
+        box = RectI{content->localGeometry.x - blur->localGeometry.x,
+                    content->localGeometry.y + above - blur->localGeometry.y, width, height - above};
+    }
+    m_scene.setCutout(view.blurNode, box, radii);
+}
+
 void Compositor::syncViewDecorations(ViewId viewId)
 {
     ViewHot* const vh = m_views.hot(viewId);
@@ -14611,7 +14637,7 @@ void Compositor::syncViewDecorations(ViewId viewId)
             }
         }
         if (vh->blurNode.isValid()) {
-            m_scene.setCornerRadii(vh->blurNode, {0, 0, 0, 0});
+            m_scene.setCutout(vh->blurNode, RectI{}, {0, 0, 0, 0});
         }
         vh->ssdBounds = RectI{};
         vh->ssdDamageKey = SsdDamageKey{};
@@ -14687,13 +14713,7 @@ void Compositor::syncViewDecorations(ViewId viewId)
                 !frameIsSurface ? std::array<std::uint16_t, 4>{0, 0, 0, 0} : contentCornerRadii(radii, tbH);
             const std::int32_t contentReach = frameIsSurface ? -tbH : 0;
             m_scene.setCornerRadii(sh->contentNode, contentRadii, contentReach);
-            if (const NodeHot* const blur = m_scene.hot(vh->blurNode)) {
-                const RectI region = blur->localGeometry;
-                const NodeHot* const content = m_scene.hot(sh->contentNode);
-                const RectI area = content ? content->localGeometry : RectI{0, 0, w, h};
-                m_scene.setCornerRadii(vh->blurNode, regionCornerRadii(contentRadii, region, area.width, area.height),
-                                       contentReach - region.y);
-            }
+            clipViewBlur(*vh);
         }
     }
 

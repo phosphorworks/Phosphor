@@ -440,6 +440,11 @@ private Q_SLOTS:
     void cornersShrinkWithTheWindow();
     void borderTouchesTheWindowAtEachScale_data();
     void borderTouchesTheWindowAtEachScale();
+    void cachedWindowFollowsThePixelsOfItsPlace();
+    void blurOfAPartFollowsTheCurveOfTheWindow_data();
+    void blurOfAPartFollowsTheCurveOfTheWindow();
+    void blurGoesBelowAnOpaqueBorder();
+    void borderPackOfAThemeKeepsItsSize();
     void borderHasTheSizeOfARule_data();
     void borderHasTheSizeOfARule();
     void sizeOfARuleKeepsThePlaceOfTheBorder();
@@ -1183,11 +1188,13 @@ void TestPhase14ShaderLifting::borderTouchesTheWindowAtEachScale_data()
     QTest::addColumn<double>("scale");
     QTest::addColumn<int>("ruleWidth");
     QTest::addColumn<bool>("translucent");
+    QTest::addColumn<bool>("chain");
     for (const double scale : {1.0, 1.25, 1.5}) {
         const int percent = static_cast<int>(scale * 100.0);
-        QTest::addRow("style at %d", percent) << scale << 0 << false;
-        QTest::addRow("rule at %d", percent) << scale << 5 << false;
-        QTest::addRow("translucent rule at %d", percent) << scale << 5 << true;
+        QTest::addRow("style at %d", percent) << scale << 0 << false << false;
+        QTest::addRow("style in a chain at %d", percent) << scale << 0 << false << true;
+        QTest::addRow("rule at %d", percent) << scale << 5 << false << false;
+        QTest::addRow("translucent rule at %d", percent) << scale << 5 << true << false;
     }
 }
 
@@ -1197,6 +1204,7 @@ void TestPhase14ShaderLifting::borderTouchesTheWindowAtEachScale()
     QFETCH(double, scale);
     QFETCH(int, ruleWidth);
     QFETCH(bool, translucent);
+    QFETCH(bool, chain);
     LiftRig rig;
     if (!rig.initGpu()) {
         QSKIP("Vulkan unavailable");
@@ -1231,8 +1239,15 @@ void TestPhase14ShaderLifting::borderTouchesTheWindowAtEachScale()
     });
     const ViewId vid = rig.comp.views().ids().front();
     rig.comp.setViewServerDecorations(vid, true);
+    SurfaceDecorationController::ViewRuleOverrides rule;
+    if (chain) {
+        rule.opacityTintVisible = true;
+        rule.tintColor = QStringLiteral("#ff000060");
+        rule.tintStrength = 0.01;
+        QVERIFY(rig.waitForSurfacePack(QStringLiteral("opacity-tint")));
+        rig.surfaceCtrl.setViewRuleOverrides(vid, rule);
+    }
     if (ruleWidth > 0) {
-        SurfaceDecorationController::ViewRuleOverrides rule;
         rule.borderWidth = ruleWidth;
         const QString color = translucent ? QStringLiteral("#80ff0000") : QStringLiteral("#ffff0000");
         rule.borderColorActive = color;
@@ -1271,6 +1286,7 @@ void TestPhase14ShaderLifting::borderTouchesTheWindowAtEachScale()
                     .arg(focused)
                     .arg(step);
             };
+            const int tintPx = chain ? 3 : 0; // The tint of 1% lies over the band too.
             // From outside to inside: the wallpaper, the band, and the window.
             const auto edge = [&](const QPoint& first, const QPoint& in) {
                 const QColor before = img.pixelColor(first - in);
@@ -1279,8 +1295,9 @@ void TestPhase14ShaderLifting::borderTouchesTheWindowAtEachScale()
                 }
                 for (int i = 0; i < outsidePx + overPx; ++i) {
                     const QColor band = img.pixelColor(first + i * in);
-                    const bool ok = translucent ? std::abs(band.red() - 128) <= 2 && std::abs(band.green() - 127) <= 2
-                                                : band == QColor(255, 0, 0);
+                    const bool ok = translucent
+                        ? std::abs(band.red() - 128) <= 2 && std::abs(band.green() - 127) <= 2
+                        : band.red() >= 255 - tintPx && band.green() == 0 && band.blue() <= tintPx;
                     if (!ok) {
                         return name(first + i * in);
                     }
@@ -1288,6 +1305,8 @@ void TestPhase14ShaderLifting::borderTouchesTheWindowAtEachScale()
                 const QPoint window = first + (outsidePx + overPx) * in;
                 return img.pixelColor(window) == QColor(0, 0, 0x60) ? QString() : name(window);
             };
+            QCOMPARE(rig.surfaceCtrl.lastLiftTierForView(vid),
+                     chain || translucent ? ShaderLiftTier::OffscreenChain : ShaderLiftTier::MainPass);
             QCOMPARE(edge({left - outsidePx, midY}, {1, 0}), QString());
             QCOMPARE(edge({right + outsidePx - 1, midY}, {-1, 0}), QString());
             QCOMPARE(edge({midX, bottom + outsidePx - 1}, {0, -1}), QString());
@@ -1295,20 +1314,329 @@ void TestPhase14ShaderLifting::borderTouchesTheWindowAtEachScale()
                 continue;
             }
             // In the bottom corners, the wallpaper ends at the band and does not come back. The story draws its border
-            // over the body of the window. Two soft edges on each other can leave 3% here.
+            // over the body of the window. Two soft edges on each other can leave 3% here. In a chain, the pack also
+            // fades the window below the soft edge of its band, and that leaves a quarter.
+            const int allowed = chain ? 66 : 8;
             for (int y = bottom - 24; y < bottom + outsidePx; ++y) {
                 for (const bool fromLeft : {true, false}) {
                     int last = 255;
                     for (int i = 0; i < 24; ++i) {
                         const QPoint at(fromLeft ? left - outsidePx + i : right + outsidePx - 1 - i, y);
                         const int green = img.pixelColor(at).green();
-                        QVERIFY2(green <= last + 8, qPrintable(name(at)));
-                        last = green;
+                        QVERIFY2(green <= last + allowed, qPrintable(name(at)));
+                        last = std::min(last, green);
                     }
                 }
             }
         }
     }
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+/// At a fractional scale, the title bar can have another height in pixels after a move. The cached picture of the
+/// window is then not the right one.
+void TestPhase14ShaderLifting::cachedWindowFollowsThePixelsOfItsPlace()
+{
+    LiftRig rig;
+    if (!rig.initGpu()) {
+        QSKIP("Vulkan unavailable");
+    }
+    QVERIFY(rig.initCompositorAndRenderer(640, 480));
+    QVERIFY(rig.comp.setOutputScale(rig.outId, 1.25));
+    QVERIFY(rig.waitForSurfacePack(QStringLiteral("border")));
+    QVERIFY(rig.waitForSurfacePack(QStringLiteral("opacity-tint")));
+    EffectsConfig fx = rig.comp.effectsConfig();
+    fx.animationsEnabled = false;
+    rig.comp.setEffectsConfig(fx);
+    DecorationStyle style = rig.comp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 30;
+    // This width is a whole number of pixels, so only the place inside a pixel changes with a move.
+    style.borderWidth = 4;
+    style.shadowEnabled = false;
+    rig.comp.setDecorationStyle(style);
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 142, 0xFFF0F0F0u, "Phase"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewServerDecorations(vid, true);
+    rig.comp.focusView(vid);
+    SurfaceDecorationController::ViewRuleOverrides tint;
+    tint.opacityTintVisible = true;
+    tint.tintColor = QStringLiteral("#ff402040");
+    tint.tintStrength = 0.01;
+    rig.surfaceCtrl.setViewRuleOverrides(vid, tint);
+
+    // The frame is 215 px high at each place. The title bar has 38 px at the first place and 37 px at the second one.
+    // The last two have the same place in a pixel, but a half above the output rounds to the other side.
+    std::uint32_t timeMs = 0;
+    for (const int y : {90, 92, 18, -6}) {
+        rig.comp.setViewGeometry(vid, RectI{100, y, 220, 142});
+        const std::uint64_t hits = rig.surfaceCtrl.staticCompositeCacheHits();
+        for (int frame = 0; frame < 2; ++frame) {
+            timeMs += 16;
+            QCOMPARE(rig.renderer.renderFrame(rig.comp, timeMs, /*forceRenderAll=*/true), std::uint32_t{1});
+            // Each move here gives other pixels, so only the second frame takes the picture of an earlier one.
+            QCOMPARE(rig.surfaceCtrl.staticCompositeCacheHits() > hits, frame > 0);
+        }
+        QCOMPARE(rig.surfaceCtrl.lastLiftTierForView(vid), ShaderLiftTier::OffscreenChain);
+        QImage img;
+        QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, img));
+        // The content ends the window at the bottom. The title bar above it is dark.
+        const int top = static_cast<int>(std::lround(y * 1.25));
+        if (top > 0) {
+            QVERIFY2(img.pixelColor(262, top).green() > 200, qPrintable(QStringLiteral("content at %1").arg(y)));
+            QVERIFY2(img.pixelColor(262, top - 1).green() < 100, qPrintable(QStringLiteral("title bar at %1").arg(y)));
+        }
+        const int bottom = static_cast<int>(std::lround((y + 142) * 1.25));
+        QVERIFY(img.pixelColor(262, bottom - 1).green() > 200);
+        QVERIFY(img.pixelColor(262, bottom).green() < 200);
+    }
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void TestPhase14ShaderLifting::blurOfAPartFollowsTheCurveOfTheWindow_data()
+{
+    QTest::addColumn<QString>("kind");
+    QTest::newRow("style") << QStringLiteral("style");
+    QTest::newRow("tint") << QStringLiteral("tint");
+    QTest::newRow("border of a rule") << QStringLiteral("border");
+}
+
+/// The client can blur a part of its window only. The blur has the round corners of the window and no others.
+void TestPhase14ShaderLifting::blurOfAPartFollowsTheCurveOfTheWindow()
+{
+    QFETCH(QString, kind);
+    LiftRig rig;
+    if (!rig.initGpu()) {
+        QSKIP("Vulkan unavailable");
+    }
+    QVERIFY(rig.initCompositorAndRenderer(640, 480));
+    QVERIFY(rig.waitForSurfacePack(QStringLiteral("border")));
+    QVERIFY(rig.waitForSurfacePack(QStringLiteral("opacity-tint")));
+    rig.comp.setBackgroundColor({1.0f, 1.0f, 1.0f, 1.0f});
+    EffectsConfig fx = rig.comp.effectsConfig();
+    fx.animationsEnabled = false;
+    rig.comp.setEffectsConfig(fx);
+    DecorationStyle style = rig.comp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 32;
+    style.cornerRadii = {20, 20, 20, 20};
+    style.borderWidth = 0;
+    style.inactiveBorderWidth = 0;
+    style.shadowEnabled = false;
+    rig.comp.setDecorationStyle(style);
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 140, 0x80402040u, "Part"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewServerDecorations(vid, kind != QLatin1String("border"));
+    rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 140});
+    rig.comp.focusView(vid);
+    SurfaceDecorationController::ViewRuleOverrides rule;
+    if (kind == QLatin1String("tint")) {
+        rule.opacityTintVisible = true;
+        rule.tintColor = QStringLiteral("#ff402040");
+        rule.tintStrength = 0.01;
+    } else if (kind == QLatin1String("border")) {
+        // The outer radius is 20 px.
+        rule.borderVisible = true;
+        rule.borderWidth = 2;
+        rule.borderRadius = 18;
+        rule.borderColorActive = QStringLiteral("#80ff0000");
+        rule.borderColorInactive = QStringLiteral("#80ff0000");
+    }
+    rig.surfaceCtrl.setViewRuleOverrides(vid, rule);
+    const ViewHot* const vh = rig.comp.views().hot(vid);
+    Scene& scene = rig.comp.scene();
+    const NodeId blur = scene.createNode(NodeKind::Blur, vh->viewRootNode, "view-blur");
+    rig.comp.views().hot(vid)->blurNode = blur;
+    scene.setView(blur, vid);
+    scene.setSurface(blur, vh->surface);
+    // The blur is dark, and all else behind the window is white. The scene permits no lower brightness.
+    BlurParams params;
+    params.strength = 1.0f;
+    params.radiusPx = 4;
+    params.brightness = 0.2f;
+    scene.setBlurParams(blur, params);
+    scene.placeBefore(blur, rig.comp.surfaces().hot(vh->surface)->containerNode);
+
+    std::uint32_t timeMs = 0;
+    const auto draw = [&](const RectI& part, QImage& out) {
+        scene.setGeometry(blur, part);
+        rig.comp.syncViewDecorations(vid);
+        for (int frame = 0; frame < 2; ++frame) {
+            timeMs += 16;
+            (void)rig.renderer.renderFrame(rig.comp, timeMs, /*forceRenderAll=*/true);
+        }
+        return (rig.surfaceCtrl.lastLiftTierForView(vid) != ShaderLiftTier::OffscreenChain)
+            == (kind == QLatin1String("style"))
+            && rig.renderer.captureOutput(rig.comp, rig.outId, out);
+    };
+    const auto at = [](const QImage& img, int x, int y) {
+        return img.pixelColor(200 + x, 160 + y);
+    };
+    QImage img;
+    // The corner of this part is inside the curve, so the part stays square.
+    QVERIFY(draw(RectI{8, 40, 204, 92}, img));
+    for (const int x : {8, 211}) {
+        QVERIFY2(at(img, x, 131).green() < 65, qPrintable(at(img, x, 131).name()));
+        QVERIFY2(at(img, x, 41).green() < 65, qPrintable(at(img, x, 41).name()));
+    }
+    QVERIFY2(at(img, 100, 133).green() > 100, qPrintable(at(img, 100, 133).name()));
+    // A narrow part takes the whole curve of the window.
+    QVERIFY(draw(RectI{5, 40, 10, 100}, img));
+    QVERIFY2(at(img, 5, 139).green() > 250, qPrintable(at(img, 5, 139).name()));
+    QVERIFY2(at(img, 5, 137).green() > 250, qPrintable(at(img, 5, 137).name()));
+    QVERIFY2(at(img, 12, 125).green() < 65, qPrintable(at(img, 12, 125).name()));
+    // An edge of the window with a wide part.
+    QVERIFY(draw(RectI{0, 40, 30, 100}, img));
+    QVERIFY2(at(img, 2, 137).green() > 250, qPrintable(at(img, 2, 137).name()));
+    QVERIFY2(at(img, 25, 135).green() < 65, qPrintable(at(img, 25, 135).name()));
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+/// The window goes a little below an opaque border, and its blur must go as far. If not, the sharp wallpaper shows at
+/// the inner edge of the border.
+void TestPhase14ShaderLifting::blurGoesBelowAnOpaqueBorder()
+{
+    LiftRig rig;
+    if (!rig.initGpu()) {
+        QSKIP("Vulkan unavailable");
+    }
+    QVERIFY(rig.initCompositorAndRenderer(640, 480));
+    rig.comp.setBackgroundColor({1.0f, 1.0f, 1.0f, 1.0f});
+    EffectsConfig fx = rig.comp.effectsConfig();
+    fx.animationsEnabled = false;
+    rig.comp.setEffectsConfig(fx);
+    DecorationStyle style = rig.comp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 32;
+    style.cornerRadii = {20, 20, 20, 20};
+    style.borderWidth = 3;
+    style.inactiveBorderWidth = 3;
+    style.activeBorderColor = {1.0f, 0.0f, 0.0f, 1.0f};
+    style.inactiveBorderColor = {1.0f, 0.0f, 0.0f, 1.0f};
+    style.shadowEnabled = false;
+    rig.comp.setDecorationStyle(style);
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 140, 0x80402040u, "Blur"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewServerDecorations(vid, true);
+    rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 140});
+    rig.comp.focusView(vid);
+    const ViewHot* const vh = rig.comp.views().hot(vid);
+    Scene& scene = rig.comp.scene();
+    const NodeId blur = scene.createNode(NodeKind::Blur, vh->viewRootNode, "view-blur");
+    rig.comp.views().hot(vid)->blurNode = blur;
+    scene.setView(blur, vid);
+    scene.setSurface(blur, vh->surface);
+    BlurParams params;
+    params.strength = 1.0f;
+    params.radiusPx = 4;
+    params.brightness = 0.2f;
+    scene.setBlurParams(blur, params);
+    scene.placeBefore(blur, rig.comp.surfaces().hot(vh->surface)->containerNode);
+    scene.setGeometry(blur, RectI{0, 0, 220, 140});
+    rig.comp.syncViewDecorations(vid);
+    for (std::uint32_t frame = 1; frame <= 2; ++frame) {
+        (void)rig.renderer.renderFrame(rig.comp, frame * 16, /*forceRenderAll=*/true);
+    }
+    QCOMPARE(rig.surfaceCtrl.lastLiftTierForView(vid), ShaderLiftTier::MainPass);
+    QImage img;
+    QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, img));
+    const QColor inside = img.pixelColor(300, 280);
+    QVERIFY2(inside.green() > 40 && inside.green() < 65, qPrintable(inside.name()));
+    // The red part of a pixel tells how much of it the border covers. The rest must be the blurred window.
+    for (int y = 281; y < 299; ++y) {
+        bool isBorder = false;
+        for (int x = 260; x > 190 && !isBorder; --x) {
+            const QColor color = img.pixelColor(x, y);
+            const double border = (color.red() - inside.red()) / (255.0 - inside.red());
+            isBorder = border > 0.97;
+            QVERIFY2(color.green() <= inside.green() * (1.0 - border) + 6.0,
+                     qPrintable(QStringLiteral("%1 at %2,%3").arg(color.name()).arg(x).arg(y)));
+        }
+        QVERIFY(isBorder);
+    }
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+/// A theme can bring the pack `border`. The size of the border then comes from the pack, not from the style.
+void TestPhase14ShaderLifting::borderPackOfAThemeKeepsItsSize()
+{
+    LiftRig rig;
+    if (!rig.initGpu()) {
+        QSKIP("Vulkan unavailable");
+    }
+    QVERIFY(rig.initCompositorAndRenderer(640, 480));
+    QVERIFY(rig.waitForSurfacePack(QStringLiteral("border")));
+    EffectsConfig fx = rig.comp.effectsConfig();
+    fx.animationsEnabled = false;
+    rig.comp.setEffectsConfig(fx);
+    QTemporaryDir theme;
+    QVERIFY(theme.isValid());
+    QFile manifest(theme.filePath(QStringLiteral("manifest.json")));
+    QVERIFY(manifest.open(QIODevice::WriteOnly));
+    manifest.write(R"json({"id":"plain","name":"Plain","surfaceShaderPack":"border"})json");
+    manifest.close();
+    DecorationStyle style = rig.comp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 32;
+    style.shadowEnabled = false;
+    style.decorationTheme = theme.path().toStdString();
+    rig.comp.setDecorationStyle(style);
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 140, 0xFF000060u, "Theme"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewServerDecorations(vid, true);
+    rig.comp.setViewGeometry(vid, RectI{100, 90, 220, 140});
+    rig.comp.focusView(vid);
+    for (std::uint32_t frame = 1; frame <= 2; ++frame) {
+        QCOMPARE(rig.renderer.renderFrame(rig.comp, frame * 16, /*forceRenderAll=*/true), std::uint32_t{1});
+    }
+    QImage img;
+    QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, img));
+    // The pack has a default width of 2 px, inside the window.
+    const QColor content(0, 0, 0x60);
+    const auto distance = [&](int x) {
+        const QColor at = img.pixelColor(x, 170);
+        return std::abs(at.red() - content.red()) + std::abs(at.green() - content.green())
+            + std::abs(at.blue() - content.blue());
+    };
+    QVERIFY(distance(100) > 60);
+    QVERIFY2(distance(101) * 2 > distance(100), qPrintable(img.pixelColor(101, 170).name()));
+    QCOMPARE(img.pixelColor(104, 170), content);
     QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
 }
 
@@ -1854,8 +2182,9 @@ void TestPhase14ShaderLifting::blurStaysBelowAWideBorder()
     QVERIFY(capture(large, cutImg));
     QVERIFY2(cutImg.pixelColor(418, 161).green() <= 2, qPrintable(cutImg.pixelColor(418, 161).name()));
 
-    // The pack that belongs to a theme is in the chain of the style. It has a radius of its own.
-    style.cornerRadii = {0, 0, 0, 0};
+    // The pack that belongs to a theme is in the chain of the style. It has a radius of its own. The bottom corners are
+    // square when one pack in the chain has them square, so the style has a very small radius there.
+    style.cornerRadii = {0, 0, 1, 1};
     style.activeBorderColor = {0.0f, 0.0f, 0.0f, 1.0f};
     QTemporaryDir theme;
     QVERIFY(theme.isValid());
@@ -1868,7 +2197,7 @@ void TestPhase14ShaderLifting::blurStaysBelowAWideBorder()
     QVERIFY(rig.waitForSurfacePack(QStringLiteral("border-gradient")));
     QVERIFY(capture({}, cutImg));
     QVERIFY2(cutImg.pixelColor(419, 299).green() <= 2, qPrintable(cutImg.pixelColor(419, 299).name()));
-    QVERIFY(cutImg.pixelColor(412, 230).green() > 45);
+    QVERIFY2(cutImg.pixelColor(415, 230).green() > 45, qPrintable(cutImg.pixelColor(415, 230).name()));
     style.decorationTheme = noTheme;
     rig.comp.setDecorationStyle(style);
     rig.comp.setViewServerDecorations(vid, false);

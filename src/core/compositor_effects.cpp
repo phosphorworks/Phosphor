@@ -4013,13 +4013,7 @@ void Compositor::syncSurfaceBackgroundBlur(SurfaceId surfaceId)
     bp.optimizedStaticBackdrop = !vh->floating;
     m_scene.setSurface(vh->blurNode, surfaceId);
     m_scene.setGeometry(vh->blurNode, blurLocal);
-    if (const NodeHot* const contentHot = m_scene.hot(sh->contentNode)) {
-        // The region of the client can be a part of the content.
-        m_scene.setCornerRadii(vh->blurNode,
-                               regionCornerRadii(contentHot->cornerRadii, blurLocal, contentHot->localGeometry.width,
-                                                 contentHot->localGeometry.height),
-                               contentHot->cornerReach - blurLocal.y);
-    }
+    clipViewBlur(*vh);
     m_scene.setBlurParams(vh->blurNode, bp);
     m_scene.setEnabled(vh->blurNode, true);
     syncBuiltInViewTransformers(vid);

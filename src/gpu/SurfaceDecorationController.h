@@ -414,6 +414,13 @@ private:
     void releaseAllChainCaches(bool deferDestroy);
     /// The width of the part of the band outside the window. A band of the style is at least one pixel wide.
     [[nodiscard]] static std::int32_t bandOutsidePx(std::int32_t widthLogical, double scale) noexcept;
+    [[nodiscard]] static bool isOpaqueBorderStage(const ResolvedStage& stage);
+    /// How far the window goes below an opaque band of the style in a corner. The window and the band end on the same
+    /// curve there, and both have a soft edge, so the wallpaper would show through the two edges.
+    [[nodiscard]] static std::int32_t windowBelowBandPx(const ResolvedChain& chain, double scale);
+    /// Makes the corners of the window draw @p item smaller by @p belowBandPx. @p framePx includes the band.
+    static void putCornersBelowBand(QuadDrawItem& item, const ResolvedChain& chain, const RectI& framePx,
+                                    std::int32_t belowBandPx, double scale);
     [[nodiscard]] static ChainPixels chainPixels(const ResolvedChain& chain, const RectI& baseFrameLogical,
                                                  const RectI& canvasLogical, const RectI& outputLogical,
                                                  double scale) noexcept;
