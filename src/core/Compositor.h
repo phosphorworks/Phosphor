@@ -736,6 +736,7 @@ struct ViewHot
     OutputId fullscreenHomeOutput;
     WorkspaceId workspace;
     TabGroupId tabGroup;
+    bool hasZoneFrame = false; ///< The border of a tile, for a zone. See Compositor::setViewZoneFrame().
     TabSize tabWidth;
     TabSize tabHeight;
     RectI geometry;
@@ -2135,10 +2136,16 @@ public:
     [[nodiscard]] bool hitTestIntegratedTabStrip(double globalX, double globalY, TabGroupId& outGroup, ViewId& outView,
                                                  int& outTabIndex, bool& outOnCloseButton, bool forHover = false) const;
 
-    /// True when @p viewId participates in tiling/scrolling chrome (10 px radius, 2 px active ring, zero shadow).
+    /// True when @p viewId has the chrome of a tile, a column or a zone (10 px radius, 2 px active ring, zero shadow).
     [[nodiscard]] bool isViewTiled(ViewId viewId) const noexcept;
     /// True when the view has a place in a tiling or scrolling layout, also while it is maximized or fullscreen.
     [[nodiscard]] bool hasTiledPlace(ViewId viewId) const noexcept;
+    /// True when the place of the view has the border of a tile: hasTiledPlace(), or a zone.
+    [[nodiscard]] bool hasTileFrame(ViewId viewId) const noexcept;
+    /// Gives the view the frame of a zone, or takes it away. The outer frame stays, and the content makes room for the
+    /// border. With @p fits false the content and the tiled states wait for the geometry that the caller
+    /// sends next.
+    void setViewZoneFrame(ViewId viewId, bool hasZone, bool fits = true);
 
     /// True when @p viewId renders its tab group as an integrated SSD titlebar tab strip.
     [[nodiscard]] bool hasIntegratedSsdTabStrip(ViewId viewId) const noexcept;
@@ -3238,7 +3245,7 @@ private:
     [[nodiscard]] RectI tabFrameOf(ViewId viewId, const RectI& own) const noexcept;
     /// Puts the content of a tab into its frames after its insets changed. A maximized tab fills its area again, and a
     /// fullscreen one gets only the new place that it returns to. An open layout keeps its other targets.
-    void fitTabToFrame(ViewId viewId, const TabFrames& frames);
+    void fitTabToFrame(ViewId viewId, const TabFrames& frames, bool skipAnimation = false);
     /// The group gives the tab @p viewId this frame.
     void keepTabFrameSize(ViewId viewId, const RectI& frame) noexcept;
     /// The compositor is about to give the tab @p viewId the content @p requested. A size that does not belong to the

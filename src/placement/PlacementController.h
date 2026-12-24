@@ -240,6 +240,11 @@ public:
     /// The layout mode that places the windows of @p workspace. A workspace with no mode of its own answers with
     /// the mode of its output, and Default means that nothing places its windows.
     [[nodiscard]] WorkspaceLayoutMode runningLayoutMode(WorkspaceId workspace) const;
+    /// The mode that places the windows of @p workspace on @p output.
+    [[nodiscard]] WorkspaceLayoutMode runningLayoutMode(WorkspaceId workspace, OutputId output) const;
+    /// Return true when @p id, or the first tab of its group, has a zone and snapping runs there. The engine keeps the
+    /// zone of a window that floats and while snapping is off, but then the zone does not place the window.
+    [[nodiscard]] bool isPlacedByZone(ViewId id) const;
     /// Whether the user has placement settings for the place of @p workspace in the row, for example a layout. The
     /// mode that the workspace itself has does not count.
     [[nodiscard]] bool hasWorkspaceSettings(WorkspaceId workspace) const;
@@ -361,6 +366,11 @@ private:
     static void cbViewGeometryChanged(void* userData, ViewId id, const RectI& geometry);
     static void cbViewFocusChanged(void* userData, ViewId id);
     static void cbViewMetadataChanged(void* userData, ViewId id);
+    /// Gives @p id the frame of a zone, or takes it away, before the engine sends it to @p nextFrame. Then the client
+    /// gets one size for both changes. @p nextFrame is empty when the window keeps its place.
+    void updateZoneFrame(ViewId id, const RectI& nextFrame);
+    /// Compares each window with the zones of the engine when the events of now are done.
+    void queueZoneFrames();
     static void cbViewStateChanged(void* userData, ViewId id);
     static void cbViewSizeHintsChanged(void* userData, ViewId id);
     static bool cbIsViewManagedByPlacement(void* userData, ViewId id);
@@ -588,6 +598,7 @@ private:
     QVector<PhosphorEngine::WindowFrameProposal> m_pendingInteractiveResizeFrames;
     QHash<QString, QRect> m_lastProposedResizeFrames;
     QSet<std::uint64_t> m_liveViews;
+    bool m_zoneFramesQueued = false;
     QHash<std::uint64_t, QString> m_viewLastScreen;
     /// The effective minimum size (hints plus decoration insets) each live view had when the
     /// engines last heard of it, so reportMinSizeIfChanged sends only a real change.

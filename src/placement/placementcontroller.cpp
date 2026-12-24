@@ -775,6 +775,10 @@ PlacementController::PlacementController(Compositor* compositor, PlacementContro
     , m_verdictEvaluator(m_ruleSet)
     , m_decorationExclusionEvaluator(m_decorationExclusionRules)
 {
+    QObject::connect(this, &PlacementController::workspaceLayoutModeChanged, this,
+                     &PlacementController::queueZoneFrames);
+    QObject::connect(this, &PlacementController::runningLayoutModesChanged, this,
+                     &PlacementController::queueZoneFrames);
 }
 
 PlacementController::~PlacementController()
@@ -1037,6 +1041,7 @@ bool PlacementController::start()
     // The tiled states follow the answers of placement, which the observer gives from here. The configures of the
     // layouts above carry them, and this sends them to the other views.
     syncTiledStates();
+    queueZoneFrames();
     return true;
 }
 
@@ -1076,6 +1081,7 @@ void PlacementController::stop()
                 (void)m_compositor->setViewKeepPlacement(vid, false);
                 (void)m_compositor->setViewAnimationsExcluded(vid, false);
                 (void)m_compositor->setViewDecorationsExcluded(vid, false);
+                m_compositor->setViewZoneFrame(vid, false);
             }
         }
         for (auto it = m_preRuleLayers.cbegin(); it != m_preRuleLayers.cend(); ++it) {
@@ -1433,10 +1439,10 @@ void PlacementController::connectRuntimeSignals()
                 const RectI area = output ? output->workArea() : live;
                 const bool isLiveSize = (width == live.width || width == std::min(live.width, area.width))
                     && (height == live.height || height == std::min(live.height, area.height));
+                const RectI place = !zoneId.isEmpty() || !isLiveSize ? frame : RectI{};
+                updateZoneFrame(vid, place);
                 const LayoutTransactionTarget target{vid, m_compositor->frameToContentGeometry(vid, frame),
-                                                     /*resizing=*/false,
-                                                     !zoneId.isEmpty() || !isLiveSize ? frame : RectI{},
-                                                     outputIdForScreenId(screenId)};
+                                                     /*resizing=*/false, place, outputIdForScreenId(screenId)};
                 recordEngineMoveTargets({target});
                 (void)m_compositor->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
             });
@@ -1639,6 +1645,8 @@ void PlacementController::connectRuntimeSignals()
         });
         QObject::connect(settings, &PhosphorEngineRuntime::Settings::disabledDesktopsChanged, this,
                          &PlacementController::runningLayoutModesChanged);
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::disabledMonitorsChanged, this,
+                         &PlacementController::runningLayoutModesChanged);
         QObject::connect(settings, &PhosphorEngineRuntime::Settings::snappingEnabledChanged, this, [this]() {
             if (m_runtime && m_runtime->settings() && !m_runtime->settings()->snappingEnabled()
                 && m_gestureMode == PhosphorEngine::TouchpadGestures::PlacementMode::Snap) {
@@ -1672,6 +1680,8 @@ void PlacementController::connectRuntimeSignals()
     if (auto* rules = m_runtime->ruleService()) {
         QObject::connect(rules, &PhosphorEngineRuntime::RuleService::rulesChanged, this, [this](bool /*persisted*/) {
             reloadWindowRules();
+            // A rule can turn an engine off on a screen.
+            Q_EMIT runningLayoutModesChanged();
         });
     }
 
@@ -1684,10 +1694,14 @@ void PlacementController::connectRuntimeSignals()
     if (auto* wt = m_runtime->windowTracker()) {
         QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::windowZoneChanged, this,
                          [this](const QString& windowId, const QString& /*zoneId*/) {
+                             queueZoneFrames();
                              if (const ViewId vid = resolveViewByWindowId(windowId); vid.isValid()) {
                                  evaluateWindowRules(vid, /*isInitialOpen=*/false);
                              }
                          });
+        // A window on every workspace can have a zone on one of them only. The engine reports that change here.
+        QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::windowStateChanged, this,
+                         &PlacementController::queueZoneFrames);
     }
 
     if (auto* drag = m_runtime->dragResolver()) {
@@ -2620,6 +2634,65 @@ bool PlacementController::isViewManagedByPlacement(ViewId id) const
     return isManagedScreen(PhosphorScreens::ScreenIdentity::idForName(idText(m_outputNameTexts[vh->output], oc->name)));
 }
 
+bool PlacementController::isPlacedByZone(ViewId id) const
+{
+    const ViewHot* const vh = m_compositor ? m_compositor->views().hot(id) : nullptr;
+    auto* const windows = m_running && m_runtime ? m_runtime->windowTracker() : nullptr;
+    if (!vh || vh->floating || !windows) {
+        return false;
+    }
+    // The first tab of a group has the zone of the group.
+    const QString owner = canonicalIdForView(tileHolderFor(id));
+    if (owner.isEmpty() || windows->getZoneForWindow(owner).isEmpty()) {
+        return false;
+    }
+    // The window can still be on its way to the output of its zone.
+    const OutputId zoneOutput = outputIdForScreenId(windows->service()->screenForWindow(owner));
+    const OutputId output = zoneOutput.isValid() ? zoneOutput : vh->output;
+    const WorkspaceId active = m_compositor->activeWorkspaceForOutput(output);
+    const WorkspaceId workspace = m_compositor->isViewOnWorkspace(id, active) ? active : vh->workspace;
+    return runningLayoutMode(workspace, output) == WorkspaceLayoutMode::Snap;
+}
+
+void PlacementController::updateZoneFrame(ViewId id, const RectI& nextFrame)
+{
+    const ViewId shown = m_compositor->shownTabFor(id);
+    const ViewHot* const vh = m_compositor->views().hot(shown);
+    if (!vh) {
+        return;
+    }
+    // A window that the user holds takes no geometry, and a state without a new frame keeps its place.
+    const bool isInState = m_compositor->isViewMaximized(shown) || m_compositor->isViewFullscreen(shown);
+    const bool takesFrame = !vh->interactiveMoving && !vh->interactiveResizing && (!nextFrame.isEmpty() || !isInState);
+    m_compositor->setViewZoneFrame(shown, isPlacedByZone(shown), /*fits=*/!takesFrame);
+    queueZoneFrames();
+}
+
+void PlacementController::queueZoneFrames()
+{
+    if (m_zoneFramesQueued || !m_running) {
+        return;
+    }
+    // The engine reports a zone before it sends the geometry. The geometry goes first, so the client gets one size.
+    m_zoneFramesQueued = true;
+    QMetaObject::invokeMethod(
+        this,
+        [this]() {
+            m_zoneFramesQueued = false;
+            const QSet<std::uint64_t> live = m_liveViews;
+            for (const std::uint64_t raw : live) {
+                const ViewId id{raw};
+                if (m_running && m_compositor && m_compositor->views().alive(id)
+                    && m_compositor->shownTabFor(id) == id) {
+                    m_compositor->setViewZoneFrame(id, isPlacedByZone(id));
+                }
+            }
+            // A geometry that changed nothing sent no configure.
+            syncTiledStates();
+        },
+        Qt::QueuedConnection);
+}
+
 bool PlacementController::scrollAxisVerticalForScreen(const QString& screenId) const
 {
     if (!m_runtime || !m_runtime->scrollingService() || screenId.isEmpty()) {
@@ -2758,6 +2831,7 @@ void PlacementController::applyWindowGeometries(const PhosphorProtocol::WindowGe
             }
         }
         const RectI frame{entry.x, entry.y, entry.width, entry.height};
+        updateZoneFrame(vid, frame);
         targets.push_back(LayoutTransactionTarget{
             .view = vid,
             .targetGeometry = m_compositor->frameToContentGeometry(vid, frame),
@@ -2799,6 +2873,7 @@ void PlacementController::restoreFreeSize(ViewId id, int width, int height)
             next.x = static_cast<std::int32_t>(std::lround(px - hold * width));
         }
     }
+    updateZoneFrame(vid, next);
     RectI content = m_compositor->frameToContentGeometry(vid, next);
     if (opening) {
         if (const OutputHot* const oh = m_compositor->outputs().hot(vh->output)) {
@@ -2906,6 +2981,10 @@ void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& p
         }
     }
     if (m_screenChangeHandler) {
+        if (holder != id && m_compositor->shownTabFor(id) == id) {
+            // The first tab has the zone of the group, and the group leaves it.
+            m_screenChangeHandler->reportCrossing(PhosphorHost::toWindowId(holder), prevScreen, currentScreen);
+        }
         m_screenChangeHandler->reportCrossing(PhosphorHost::toWindowId(id), prevScreen, currentScreen);
     }
 }
@@ -3240,6 +3319,7 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
                                                 QVariantList{outcomeWindowId, outcome.zoneId, screenId});
                     }
                     const RectI frame{outcome.x, outcome.y, outcome.width, outcome.height};
+                    updateZoneFrame(targetVid, frame);
                     const LayoutTransactionTarget target{
                         targetVid, m_compositor->frameToContentGeometry(targetVid, frame),
                         /*resizing=*/false, /*placeFrame=*/frame, outputIdForScreenId(outcome.targetScreenId)};
@@ -3844,6 +3924,7 @@ void PlacementController::handleViewMetadataChanged(ViewId id)
 
 void PlacementController::handleViewStateChanged(ViewId id)
 {
+    queueZoneFrames();
     if (m_liveViews.contains(id.raw)) {
         publishViewMetadata(id);
         if (const auto holder = m_tileHolders.constFind(id.raw); holder != m_tileHolders.cend()) {
@@ -4254,6 +4335,7 @@ void PlacementController::handleWorkspaceChanged(WorkspaceId activeWorkspace)
     }
     m_host.notifyCurrentDesktopChanged(activeWorkspace);
     reevaluateAllWindowRules();
+    queueZoneFrames();
     Q_EMIT workspaceChanged(activeWorkspace);
 }
 
@@ -4553,6 +4635,7 @@ void PlacementController::handleTabGroupsChanged()
             restorePlaces(screens);
         }
     }
+    queueZoneFrames();
     Q_EMIT tabGroupsChanged();
 }
 
@@ -4572,10 +4655,18 @@ WorkspaceLayoutMode PlacementController::runningLayoutMode(WorkspaceId workspace
     if (!wh) {
         return WorkspaceLayoutMode::Default;
     }
+    return runningLayoutMode(workspace, wh->output.isValid() ? wh->output : m_compositor->primaryOutput());
+}
+
+WorkspaceLayoutMode PlacementController::runningLayoutMode(WorkspaceId workspace, OutputId output) const
+{
+    const WorkspaceHot* const wh = m_compositor ? m_compositor->workspaces().hot(workspace) : nullptr;
+    if (!wh) {
+        return WorkspaceLayoutMode::Default;
+    }
     auto* const layoutManager = m_running && m_runtime ? m_runtime->layoutManager() : nullptr;
     const auto* const settings = layoutManager ? m_runtime->settings() : nullptr;
     const std::uint32_t position = m_compositor->workspacePosition(workspace);
-    const OutputId output = wh->output.isValid() ? wh->output : m_compositor->primaryOutput();
     const QString screenId = screenIdForOutput(output);
     if (!settings || position == 0 || screenId.isEmpty()) {
         return wh->layoutMode;

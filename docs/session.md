@@ -271,6 +271,7 @@ Phosphor answers `SERVER_SIDE` to `xdg-decoration-unstable-v1` by default. Clien
 The built-in `phosphor` chrome preset matches the Phosphor Window Chrome specification:
 
 - Title bars default to 36 px in comfortable density and 30 px in compact density.
+- A tiled window is one with a place in a layout: a tile, a column or a zone.
 - Window corners default to 14 px when floating, 10 px when tiled, and 0 px when maximized or fullscreen.
 - Outer borders default to a 1 px hairline on floating and unfocused windows, and a 2 px accent focus ring on active
   tiled panes.
