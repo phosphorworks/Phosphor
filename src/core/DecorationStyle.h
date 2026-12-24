@@ -260,8 +260,8 @@ struct WindowBehaviorConfig
 
 /// Visual style for compositor-native scrolling tab indicators (TabIndicator.qml spec).
 enum class TabIndicatorStyle : std::uint8_t {
-    Bar = 0, ///< 4 px rounded capsule segments along the column edge
-    Chips = 1, ///< 28 px pills carrying elided window titles
+    Bar = 0, ///< Thin segments along the column edge
+    Chips = 1, ///< Chips with elided window titles
 };
 
 /// Edge placement for compositor-native scrolling tab indicators.

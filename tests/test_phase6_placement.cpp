@@ -13397,6 +13397,50 @@ private Q_SLOTS:
         QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
     }
 
+    /// The engine cannot write its rules, so a workspace cannot go off. The caller learns of it, and a later try works.
+    void testOffThatTheEngineCannotSave()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-offunsaved")));
+        const ViewId vid = f.openSnapped(RectI{0, 0, 600, 800});
+        QVERIFY(vid.isValid());
+        WorkspacesIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
+        auto* const settings = f.placement->runtime()->settings();
+        const auto isOff = [&] {
+            return !settings->disabledDesktops(PhosphorZones::AssignmentEntry::Snapping).isEmpty();
+        };
+        const auto writeRules = [&](const QByteArray& text) {
+            QFile file(settings->rulesFilePath());
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(text) == text.size();
+        };
+        const auto readRules = [&] {
+            QFile file(settings->rulesFilePath());
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        const QByteArray broken = QByteArrayLiteral("{ broken");
+        const QByteArray before = readRules();
+        QVERIFY(!before.isEmpty());
+        QVERIFY(writeRules(broken));
+        QVERIFY(!ipc.setLayoutMode({}, QStringLiteral("off")));
+        QVERIFY(f.settle());
+        QVERIFY(!isOff());
+        QVERIFY(f.comp.isViewTiled(vid));
+        // The same call again, after the engine has read the repaired file.
+        QVERIFY(writeRules(before));
+        QTRY_VERIFY(ipc.setLayoutMode({}, QStringLiteral("off")));
+        QVERIFY(f.settle());
+        QVERIFY(isOff());
+        QVERIFY(!f.comp.isViewTiled(vid));
+        // The end of Off that the engine cannot save is not lost either.
+        const QByteArray off = readRules();
+        QVERIFY(writeRules(broken));
+        QVERIFY(!ipc.setLayoutMode({}, QStringLiteral("default")));
+        QVERIFY(isOff());
+        QVERIFY(writeRules(off));
+        QTRY_VERIFY(ipc.setLayoutMode({}, QStringLiteral("default")));
+        QVERIFY(!isOff());
+    }
+
     /// The first workspace of a window is off. The window has a zone on another one, to which it is pinned.
     void testZoneOnAPinnedWorkspaceGivesTheTileFrame()
     {

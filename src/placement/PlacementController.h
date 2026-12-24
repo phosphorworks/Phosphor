@@ -268,7 +268,10 @@ public:
     /// "snapping", "tiling" and "scrolling" for each engine that the settings turn on, then "off".
     [[nodiscard]] QStringList availableLayoutModes() const;
     /// Gives @p workspace the mode that the user picks, also when it has that mode and the settings turned it off.
-    void chooseWorkspaceLayoutMode(WorkspaceId workspace, WorkspaceLayoutMode mode);
+    /// False when the engine cannot save it, and then the placement of the workspace stays as it was.
+    bool chooseWorkspaceLayoutMode(WorkspaceId workspace, WorkspaceLayoutMode mode);
+    /// False after the engine refused to save the last mode of @p workspace, for example with a broken rules file.
+    [[nodiscard]] bool isWorkspaceLayoutModeSaved(WorkspaceId workspace) const;
     /// The id that the engine has for the screen of @p id.
     [[nodiscard]] QString screenIdForOutput(OutputId id) const;
     /// Runs one action of the overview on the workspace that @p output shows: "snap-all", "retile", "promote",
@@ -466,7 +469,8 @@ private:
     void handleTabGroupsChanged();
     void handlePortalsChanged();
     void handleScratchpadsChanged();
-    void setWorkspacePlacementDisabled(const QStringList& screenIds, int desktop, bool disabled);
+    /// False when the engine cannot save one of its lists. That list stays as it was.
+    [[nodiscard]] bool setWorkspacePlacementDisabled(const QStringList& screenIds, int desktop, bool disabled);
     /// @p chosen is true when the user picks the mode, and then the placement of the workspace is on again.
     void applyWorkspaceLayoutMode(WorkspaceId workspace, bool chosen = false);
     bool handlePointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers);
@@ -594,6 +598,7 @@ private:
     std::unique_ptr<SwitcherView> m_switcherView;
     /// Workspaces whose placement this controller turned off (WorkspaceLayoutMode::Off).
     std::unordered_set<std::uint64_t> m_offWorkspaces;
+    std::unordered_set<std::uint64_t> m_unsavedModeWorkspaces; ///< See isWorkspaceLayoutModeSaved()
     PhosphorAnimation::QtQuickClockManager m_clockManager;
     /// The engine keeps a pointer to it, so it lives longer.
     std::unique_ptr<ShellCheatsheet> m_shellCheatsheet;
