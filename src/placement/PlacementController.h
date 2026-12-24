@@ -371,6 +371,7 @@ private:
     void updateZoneFrame(ViewId id, const RectI& nextFrame);
     /// Compares each window with the zones of the engine when the events of now are done.
     void queueZoneFrames();
+    void syncZoneFrames();
     static void cbViewStateChanged(void* userData, ViewId id);
     static void cbViewSizeHintsChanged(void* userData, ViewId id);
     static bool cbIsViewManagedByPlacement(void* userData, ViewId id);

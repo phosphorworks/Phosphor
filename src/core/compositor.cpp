@@ -4940,6 +4940,10 @@ void Compositor::releaseUnmappedView(ViewId viewId)
     // The group reads its new place from the open layout, so the view leaves the layout after the group.
     clearViewEffects(viewId);
     m_layoutTransactions.onViewDestroyed(*this, viewId);
+    if (ViewHot* const vh = m_views.hot(viewId)) {
+        // A new map is a new window for the engine, and it has no zone yet.
+        vh->hasZoneFrame = false;
+    }
     // During a session lock, another view can be the active one already, and then no focus change follows.
     if (m_sessionLocked && m_activatedView == viewId) {
         sendViewActivation(viewId, false);

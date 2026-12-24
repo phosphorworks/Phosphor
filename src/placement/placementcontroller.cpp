@@ -2673,24 +2673,32 @@ void PlacementController::queueZoneFrames()
     if (m_zoneFramesQueued || !m_running) {
         return;
     }
-    // The engine reports a zone before it sends the geometry. The geometry goes first, so the client gets one size.
+    // The engine reports a zone before it sends the geometry, and that goes first, so the client gets one size. The
+    // engine also queues its message about the screens that begin to tile. The second call comes after that message.
     m_zoneFramesQueued = true;
     QMetaObject::invokeMethod(
         this,
         [this]() {
-            m_zoneFramesQueued = false;
-            const QSet<std::uint64_t> live = m_liveViews;
-            for (const std::uint64_t raw : live) {
-                const ViewId id{raw};
-                if (m_running && m_compositor && m_compositor->views().alive(id)
-                    && m_compositor->shownTabFor(id) == id) {
-                    m_compositor->setViewZoneFrame(id, isPlacedByZone(id));
-                }
-            }
-            // A geometry that changed nothing sent no configure.
-            syncTiledStates();
+            QMetaObject::invokeMethod(this, &PlacementController::syncZoneFrames, Qt::QueuedConnection);
         },
         Qt::QueuedConnection);
+}
+
+void PlacementController::syncZoneFrames()
+{
+    m_zoneFramesQueued = false;
+    const QSet<std::uint64_t> live = m_liveViews;
+    for (const std::uint64_t raw : live) {
+        const ViewId id{raw};
+        // The border of a layout hides a change here. The screens that tile change when the layout ends, and then the
+        // window is fitted.
+        if (m_running && m_compositor && m_compositor->views().alive(id) && m_compositor->shownTabFor(id) == id
+            && !m_compositor->hasTiledPlace(id)) {
+            m_compositor->setViewZoneFrame(id, isPlacedByZone(id));
+        }
+    }
+    // A geometry that changed nothing sent no configure.
+    syncTiledStates();
 }
 
 bool PlacementController::scrollAxisVerticalForScreen(const QString& screenId) const
@@ -2987,6 +2995,7 @@ void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& p
         }
         m_screenChangeHandler->reportCrossing(PhosphorHost::toWindowId(id), prevScreen, currentScreen);
     }
+    queueZoneFrames();
 }
 
 void PlacementController::syncLiveViewScreens()
