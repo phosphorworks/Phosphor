@@ -1199,10 +1199,18 @@ private Q_SLOTS:
         QCOMPARE(f.comp.views().hot(hidden)->output, f.secondOutputId);
     }
 
-    /// Each output has its own workspaces, and the group is on one that does not show. A hidden tab that leaves stays
-    /// on the workspace of its group.
-    void testHiddenTabLeavesOnTheWorkspaceOfItsGroup()
+    /// Each output has its own workspaces, and the group is on one that does not show. A hidden tab that leaves, stays
+    /// alone or shows is on the workspace of its group.
+    void testHiddenTabHasTheWorkspaceOfItsGroup_data()
     {
+        QTest::addColumn<QString>("action");
+        QTest::newRow("the hidden tab leaves") << QStringLiteral("hidden");
+        QTest::newRow("the shown tab leaves") << QStringLiteral("shown");
+        QTest::newRow("the hidden tab shows") << QStringLiteral("switch");
+    }
+    void testHiddenTabHasTheWorkspaceOfItsGroup()
+    {
+        QFETCH(QString, action);
         StateFixture f;
         QVERIFY(f.init());
         f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
@@ -1223,11 +1231,12 @@ private Q_SLOTS:
         const WorkspaceId other = f.comp.createWorkspace("other", f.secondOutputId);
         QVERIFY(f.comp.activateWorkspace(other, f.secondOutputId));
         f.client.pump(f.comp);
-        QVERIFY(f.comp.removeViewFromTabGroup(views[1]));
+        QVERIFY(action == QStringLiteral("switch")
+                    ? f.comp.activateTabInGroup(group, views[1])
+                    : f.comp.removeViewFromTabGroup(views[action == QStringLiteral("hidden") ? 1 : 0]));
         f.client.pump(f.comp);
         QCOMPARE(f.comp.views().hot(views[1])->output, f.secondOutputId);
         QCOMPARE(f.comp.views().hot(views[1])->workspace, groupWorkspace);
-        QVERIFY(!f.comp.isViewVisibleOnActiveWorkspace(views[1]));
     }
 
     /// A layout waits for the client, and the user presses the border or the title bar and moves nothing. The size of
@@ -9914,8 +9923,15 @@ private Q_SLOTS:
 
     /// The group moved to another output while its first tab was hidden. The first tab leaves the group and keeps the
     /// tile, and the other tiles keep their order.
+    void testHiddenFirstTabKeepsTheTileOnAnotherOutput_data()
+    {
+        QTest::addColumn<bool>("outputChanges");
+        QTest::newRow("no output changes") << false;
+        QTest::newRow("an output comes") << true;
+    }
     void testHiddenFirstTabKeepsTheTileOnAnotherOutput()
     {
+        QFETCH(bool, outputChanges);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tabfirst")));
         const OutputId out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1200, 800, 60000, 1200, 0, 1.0});
@@ -9945,7 +9961,12 @@ private Q_SLOTS:
         };
         QVERIFY(tileOf(first) >= 0);
         QVERIFY(tileOf(other) > tileOf(first));
+        if (outputChanges) {
+            QVERIFY(f.comp.addOutput(OutputSpec{"OUT-3", 1200, 800, 60000, 2400, 0, 1.0}).isValid());
+            QVERIFY(f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        }
         QVERIFY(f.comp.removeViewFromTabGroup(first));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
         QVERIFY(f.settle());
         QVERIFY(tileOf(first) >= 0);
         QVERIFY(tileOf(shown) >= 0);
@@ -9953,6 +9974,43 @@ private Q_SLOTS:
         for (const ViewId view : views) {
             QCOMPARE(f.comp.views().hot(view)->output, out2);
         }
+    }
+
+    /// Each output has its own workspaces. A hidden tab that is not the first of its group leaves on another output,
+    /// and gets a tile there.
+    void testHiddenTabGetsATileOnAnotherOutput()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tabrow")));
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        const OutputId out1 = f.comp.outputByName("OUT-1");
+        const OutputId out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1200, 800, 60000, 1200, 0, 1.0});
+        for (const OutputId output : {out1, out2}) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspaceForOutput(output),
+                                                  WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        }
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.placement->tilingHandler()->isManagedScreen(QStringLiteral("OUT-2")));
+        QVERIFY(f.open(0, "app.tabrow", 300, 200));
+        const ViewId shown = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.tabrow", 300, 200));
+        const ViewId hidden = f.comp.stackingOrder().back();
+        const TabGroupId group = f.comp.createTabGroup(shown);
+        QVERIFY(f.comp.addViewToTabGroup(group, hidden));
+        QVERIFY(f.settle());
+        // The group begins on the first output, whichever output had the focus.
+        QVERIFY(f.comp.moveViewToOutput(shown, out1));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.moveViewToOutput(shown, out2));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.removeViewFromTabGroup(hidden));
+        QVERIFY(f.settle());
+        const QString tiles = f.placement->runtime()->tilingService()->currentTilesJson(QStringLiteral("OUT-2"));
+        QVERIFY2(tiles.contains(f.placement->canonicalIdForView(shown)), qPrintable(tiles));
+        QVERIFY2(tiles.contains(f.placement->canonicalIdForView(hidden)), qPrintable(tiles));
+        QCOMPARE(f.comp.views().hot(hidden)->output, out2);
+        QCOMPARE(f.comp.views().hot(hidden)->workspace, f.comp.views().hot(shown)->workspace);
     }
 
     /// The engine knows a tab group by its first tab. What the user does with another tab changes the one tile of

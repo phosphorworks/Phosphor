@@ -3047,8 +3047,10 @@ private:
     [[nodiscard]] RectI maximizedGeometryFor(ViewId viewId) const noexcept;
     [[nodiscard]] RectI fullscreenGeometryFor(ViewId viewId) const noexcept;
     /// Gives the tab that shows now the place of its group. A maximized or fullscreen tab has the area of its state
-    /// on the output of the group. Without a place of the group, the tab keeps its own.
-    void placeShownTab(ViewId viewId, RectI groupGeometry, OutputId groupOutput, bool skipAnimation);
+    /// on the output of the group. Without a place of the group, the tab keeps its own. The tab also takes the
+    /// workspace of the group.
+    void placeShownTab(ViewId viewId, RectI groupGeometry, OutputId groupOutput, WorkspaceId groupWorkspace,
+                       bool skipAnimation);
     /// Places a toplevel that asked for maximized or fullscreen before its initial commit, and returns the
     /// geometry of its initial configure: that of the state, or empty (0x0) to let the client choose.
     [[nodiscard]] RectI placeToplevelForInitialState(XdgToplevelId toplevelId);

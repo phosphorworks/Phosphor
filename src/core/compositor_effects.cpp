@@ -2494,13 +2494,20 @@ RectI Compositor::requestedGeometry(ViewId viewId) const noexcept
     return vh->geometry;
 }
 
-void Compositor::placeShownTab(ViewId viewId, RectI groupGeometry, OutputId groupOutput, bool skipAnimation)
+void Compositor::placeShownTab(ViewId viewId, RectI groupGeometry, OutputId groupOutput, WorkspaceId groupWorkspace,
+                               bool skipAnimation)
 {
     ViewHot* const vh = m_views.hot(viewId);
     if (!vh) {
         return;
     }
-    // The tab did not move with its group while it was hidden.
+    // The tab did not move with its group while it was hidden. It takes the workspace first, or the new output gives it
+    // the one that shows.
+    const bool workspaceChanged =
+        m_workspaces.alive(groupWorkspace) && !vh->hasPinnedWorkspaces && vh->workspace != groupWorkspace;
+    if (workspaceChanged) {
+        vh->workspace = groupWorkspace;
+    }
     const OutputId output = m_outputs.alive(groupOutput) ? groupOutput : vh->output;
     RectI target = moveStateToOutput(viewId, vh->output, output);
     if (target.isEmpty()) {
@@ -2519,6 +2526,9 @@ void Compositor::placeShownTab(ViewId viewId, RectI groupGeometry, OutputId grou
     }
     if (!target.isEmpty() && vh->geometry != target) {
         (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true, skipAnimation);
+    }
+    if (workspaceChanged && m_placementObserver.onViewStateChanged && m_views.alive(viewId)) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
     // The place can change while the area of a state stays.
     if (const ViewHot* const shown = m_views.hot(viewId); shown && shown->mapped && shown->toplevel.isValid()) {
@@ -2638,15 +2648,12 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
     const WorkspaceId groupWorkspace = shownVh ? shownVh->workspace : WorkspaceId{};
     const bool wasHidden = gh->activeView != viewId;
     const auto placeHiddenTab = [this, viewId, groupGeom, groupOutput, groupWorkspace, wasHidden] {
-        ViewHot* const left = m_views.hot(viewId);
+        const ViewHot* const left = m_views.hot(viewId);
         if (!wasHidden || !left || !left->mapped) {
             return;
         }
-        // The tab did not move with its group while it was hidden, so it takes the place and the workspace of now.
-        if (m_workspaces.alive(groupWorkspace) && !left->hasPinnedWorkspaces) {
-            left->workspace = groupWorkspace;
-        }
-        placeShownTab(viewId, groupGeom, groupOutput, /*skipAnimation=*/true);
+        // The tab did not move with its group while it was hidden, so it takes the place of now.
+        placeShownTab(viewId, groupGeom, groupOutput, groupWorkspace, /*skipAnimation=*/true);
     };
     gc->views.erase(std::remove(gc->views.begin(), gc->views.end(), viewId), gc->views.end());
     gh->tabCount = static_cast<std::uint32_t>(gc->views.size());
@@ -2679,7 +2686,7 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
         }
         m_tabGroups.erase(gid);
         for (const ViewId rem : remaining) {
-            placeShownTab(rem, groupGeom, groupOutput, /*skipAnimation=*/false);
+            placeShownTab(rem, groupGeom, groupOutput, groupWorkspace, /*skipAnimation=*/false);
             syncViewVisibility(rem);
         }
         placeHiddenTab();
@@ -2696,7 +2703,7 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
         const ViewId newActive = gh->activeView;
         const std::vector<ViewId> members = gc->views;
         if (activeChanged && newActive.isValid()) {
-            placeShownTab(newActive, groupGeom, groupOutput, /*skipAnimation=*/false);
+            placeShownTab(newActive, groupGeom, groupOutput, groupWorkspace, /*skipAnimation=*/false);
         }
         if (m_hoveredTabView == viewId) {
             m_hoveredTabView = ViewId{};
@@ -2765,6 +2772,7 @@ bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
     const RectI groupGeom = ownTabGroupGeometry(*gh);
     const ViewHot* const shownVh = m_views.hot(prevActive);
     const OutputId groupOutput = shownVh ? shownVh->output : OutputId{};
+    const WorkspaceId groupWorkspace = shownVh ? shownVh->workspace : WorkspaceId{};
     if (const ViewHot* const nextVh = m_views.hot(viewId)) {
         gh->geometry = groupGeom.isEmpty() ? nextVh->geometry : groupGeom;
     }
@@ -2773,7 +2781,7 @@ bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
     gh->activeView = viewId;
     ++gh->indicatorCacheRevision;
 
-    placeShownTab(viewId, groupGeom, groupOutput, /*skipAnimation=*/true);
+    placeShownTab(viewId, groupGeom, groupOutput, groupWorkspace, /*skipAnimation=*/true);
     for (const ViewId member : members) {
         if (m_hoveredTabView == member) {
             m_hoveredTabView = ViewId{};

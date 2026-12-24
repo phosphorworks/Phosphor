@@ -501,6 +501,9 @@ private:
     void applyEngineFloatingState(ViewId vid, bool isFloating);
     /// The view that holds the tile of @p id in the engines: the first tab of its group, or @p id itself.
     [[nodiscard]] ViewId tileHolderFor(ViewId id) const;
+    /// True for a tab that left its group just now and needs no move of a tile to @p screen: the tile of the group is
+    /// there already, or the tab gets its own when the change of the group arrives.
+    [[nodiscard]] bool leftGroupWithTileOn(ViewId id, const QString& screen) const;
     /// Opens @p id in the engine that places its screen, when it is a window that an engine can place.
     void openInEngine(ViewId id);
     /// Holds the tile of a fullscreen window in the engine, or gives the tile back to the window.
