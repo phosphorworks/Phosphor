@@ -9081,11 +9081,14 @@ private Q_SLOTS:
         QVERIFY(client.connect(comp.display().socketName(), comp));
         TestToplevel first;
         TestToplevel second;
+        TestToplevel third;
         QVERIFY(first.create(client, comp, "org.example.first", "First", 640, 480));
         const ViewId firstTab = comp.stackingOrder().back();
         QVERIFY(second.create(client, comp, "org.example.second", "Second", 640, 480));
         const ViewId secondTab = comp.stackingOrder().back();
-        QVERIFY(firstTab != secondTab);
+        QVERIFY(third.create(client, comp, "org.example.third", "Third", 640, 480));
+        const ViewId thirdTab = comp.stackingOrder().back();
+        QVERIFY(firstTab != secondTab && secondTab != thirdTab);
         const auto skipsTaskbar = [&](ViewId view) {
             QCoreApplication::processEvents();
             const QString id = QString::fromStdString(comp.views().cold(view)->stableId);
@@ -9101,27 +9104,52 @@ private Q_SLOTS:
             return ids;
         };
         const QString secondId = placement.canonicalIdForView(secondTab);
+        const QString thirdId = placement.canonicalIdForView(thirdTab);
+        // "Snap all" and the snap assist take the windows that this accepts.
+        const auto canGoToAZone = [&](const QString& windowId) {
+            QCoreApplication::processEvents();
+            return placement.runtime()->windowTracker()->isWindowEligibleForPlacement(windowId,
+                                                                                      QStringLiteral("OUT-1"));
+        };
         PhosphorZones::AssignmentEntry snapping;
         snapping.mode = PhosphorZones::AssignmentEntry::Snapping;
         placement.runtime()->layoutManager()->setAssignmentEntryDirect(QStringLiteral("OUT-1"), 0, QString(), snapping);
-        for (const ViewId view : {firstTab, secondTab}) {
+        for (const ViewId view : {firstTab, secondTab, thirdTab}) {
             placement.runtime()->windowTracker()->setWindowFloating(placement.canonicalIdForView(view), floating);
         }
         QVERIFY(!skipsTaskbar(secondTab));
         QVERIFY(rows().contains(secondId));
+        QVERIFY(canGoToAZone(secondId));
 
         const TabGroupId group = comp.createTabGroup(firstTab);
         QVERIFY(comp.addViewToTabGroup(group, secondTab));
+        QVERIFY(comp.addViewToTabGroup(group, thirdTab));
         client.pump(comp);
         QVERIFY(!skipsTaskbar(firstTab));
         QVERIFY(skipsTaskbar(secondTab));
+        QVERIFY(skipsTaskbar(thirdTab));
         QVERIFY(!rows().contains(secondId));
+        QVERIFY(!rows().contains(thirdId));
+        QVERIFY(canGoToAZone(placement.canonicalIdForView(firstTab)));
+        QVERIFY(!canGoToAZone(secondId));
 
-        QVERIFY(comp.removeViewFromTabGroup(secondTab));
+        // The first tab leaves, and the engine takes the second one for the group.
+        QVERIFY(comp.removeViewFromTabGroup(firstTab));
         client.pump(comp);
         QVERIFY(!skipsTaskbar(firstTab));
         QVERIFY(!skipsTaskbar(secondTab));
+        QVERIFY(skipsTaskbar(thirdTab));
         QVERIFY(rows().contains(secondId));
+        QVERIFY(!rows().contains(thirdId));
+        QVERIFY(canGoToAZone(secondId));
+        QVERIFY(!canGoToAZone(thirdId));
+
+        // Only one tab stays, and it is a window again.
+        QVERIFY(comp.removeViewFromTabGroup(secondTab));
+        client.pump(comp);
+        QVERIFY(!skipsTaskbar(thirdTab));
+        QVERIFY(rows().contains(thirdId));
+        QVERIFY(canGoToAZone(thirdId));
     }
 
     void testWindowCorrelationIconsAndInactiveDesktopGeometry()
