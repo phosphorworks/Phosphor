@@ -15102,6 +15102,10 @@ void Compositor::updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI
     if (!vh || geometry.width <= 0 || geometry.height <= 0) {
         return;
     }
+    if (!vh->mapped && (isViewMaximized(viewId) || isViewFullscreen(viewId))) {
+        // The state gives the area at the map, and setPlaceOfUnmappedState() takes what the client asks for.
+        return;
+    }
     const RectI oldGeom = vh->geometry;
     takeXwaylandTabSize(viewId, geometry);
     vh->geometry = geometry;
@@ -15144,17 +15148,22 @@ RectI Compositor::placeOfState(ViewId viewId) const noexcept
 void Compositor::setPlaceOfUnmappedState(ViewId viewId, const RectI& place, bool stateEnds)
 {
     ViewHot* const vh = m_views.hot(viewId);
-    const OutputId output = outputForFrame(place);
-    const OutputHot* const oh = m_outputs.hot(output);
-    if (!vh || vh->mapped || !oh || (!isViewMaximized(viewId) && !isViewFullscreen(viewId))) {
+    if (!vh || vh->mapped || (!isViewMaximized(viewId) && !isViewFullscreen(viewId))) {
         return;
     }
-    (void)moveStateToOutput(viewId, vh->output, output);
-    (void)assignViewOutput(viewId, output);
-    // While the state stays, some clients ask for its area again. That is no place to go back to.
-    const RectI area = oh->workArea();
-    if (stateEnds || place.width < area.width || place.height < area.height) {
-        storePlace(viewId, place);
+    const OutputId output = outputForFrame(place);
+    if (output.isValid() && output != vh->output) {
+        (void)moveStateToOutput(viewId, vh->output, output);
+        (void)assignViewOutput(viewId, output);
+    }
+    if (output.isValid()) {
+        // The client chose this output, so the view does not go back to the one from before fullscreen.
+        vh->fullscreenHomeOutput = {};
+    }
+    if (stateEnds) {
+        // Outside of the outputs, only the size counts.
+        const RectI old = placeOfState(viewId);
+        storePlace(viewId, output.isValid() ? place : RectI{old.x, old.y, place.width, place.height});
     }
 }
 
@@ -15196,11 +15205,12 @@ void Compositor::setXwaylandViewMapped(ViewId viewId, bool mapped)
 
     if (mapped && !wasMapped) {
         prepareViewStableIdForMap(viewId);
-        // An X11 window keeps its state while it is not mapped. Its area can change in that time.
+        // An X11 window keeps its state while it is not mapped. Its area can change in that time, and the client can
+        // give its window another size.
         if (const RectI area = isViewFullscreen(viewId) ? fullscreenGeometryFor(viewId)
                 : isViewMaximized(viewId)               ? maximizedGeometryFor(viewId)
                                                         : RectI{};
-            !area.isEmpty() && vh->geometry != area) {
+            !area.isEmpty()) {
             (void)setViewGeometry(viewId, area, /*interactive=*/false, /*forceConfigure=*/true, /*skipAnimation=*/true);
         }
         offerFocusToNewView(viewId);

@@ -935,7 +935,13 @@ void XwaylandWm::onMapRequest(const xcb_map_request_event_t& ev)
     const RectI asked = x11ToLogical(rec->x11Geometry);
     const RectI logicalGeom = inState ? asked : clampRectToSizeHints(asked, rec->logicalSizeHints);
     sendConfigureWindow(*rec, logicalToX11(logicalGeom), /*sendSyntheticNotify=*/false);
-    writeWmState(rec->window, kWmStateNormal);
+    const ViewHot* const vh = m_compositor && rec->view.isValid() ? m_compositor->views().hot(rec->view) : nullptr;
+    if (vh && (rec->minimized || vh->minimized)) {
+        // A client that maps its window wants to see it, unless it asks for an icon (ICCCM 4.1.4). It can have written
+        // its states without the hidden one.
+        setMinimized(*rec, rec->startsIconic);
+    }
+    writeWmState(rec->window, vh && rec->minimized ? kWmStateIconic : kWmStateNormal);
     writeNetWmState(*rec);
     xcb_map_window(m_conn, rec->window);
     flush();
@@ -1033,10 +1039,12 @@ void XwaylandWm::onConfigureRequest(const xcb_configure_request_event_t& ev)
                 value = next;
             }
         };
-        take(XCB_CONFIG_WINDOW_X, rec->askedGeometry.x, clampedLogical.x);
-        take(XCB_CONFIG_WINDOW_Y, rec->askedGeometry.y, clampedLogical.y);
-        take(XCB_CONFIG_WINDOW_WIDTH, rec->askedGeometry.width, clampedLogical.width);
-        take(XCB_CONFIG_WINDOW_HEIGHT, rec->askedGeometry.height, clampedLogical.height);
+        // The limits apply to the whole place later. The other parts of this geometry can be those of a state.
+        const RectI logical = x11ToLogical(target);
+        take(XCB_CONFIG_WINDOW_X, rec->askedGeometry.x, logical.x);
+        take(XCB_CONFIG_WINDOW_Y, rec->askedGeometry.y, logical.y);
+        take(XCB_CONFIG_WINDOW_WIDTH, rec->askedGeometry.width, logical.width);
+        take(XCB_CONFIG_WINDOW_HEIGHT, rec->askedGeometry.height, logical.height);
     }
     if (m_compositor && rec->view.isValid()) {
         m_compositor->updateXwaylandViewGeometryFromClient(rec->view, clampedLogical);
@@ -1162,6 +1170,11 @@ void XwaylandWm::onClientMessage(const xcb_client_message_event_t& ev)
         return;
     }
 
+    if ((ev.type == m_atoms.netWmState || ev.type == m_atoms.wmChangeState) && !isViewMapped(*rec)) {
+        // The client can have written other states since its window went away.
+        readNetWmStateProperty(*rec);
+    }
+
     if (ev.type == m_atoms.netWmState) {
         const std::uint32_t action = ev.data.data32[0];
         const xcb_atom_t prop1 = ev.data.data32[1];
@@ -1229,10 +1242,13 @@ void XwaylandWm::onClientMessage(const xcb_client_message_event_t& ev)
 
         const bool nowMax = nextMaxH && nextMaxV;
         if (rec->view.isValid()) {
-            if (wasMax != nowMax) {
+            // A view that is not mapped takes its new state at the map, together with the place that the client asked
+            // for. See applyRequestsWhileUnmapped().
+            const bool viewMapped = isViewMapped(*rec);
+            if (viewMapped && wasMax != nowMax) {
                 (void)m_compositor->setViewMaximized(rec->view, nowMax);
             }
-            if (wasFs != nextFs) {
+            if (viewMapped && wasFs != nextFs) {
                 (void)m_compositor->setViewFullscreen(rec->view, nextFs);
             }
             if (wasMin != nextMin) {
@@ -1247,6 +1263,12 @@ void XwaylandWm::onClientMessage(const xcb_client_message_event_t& ev)
             if (wasSticky != nextSticky) {
                 (void)m_compositor->setViewSticky(rec->view, nextSticky);
             }
+            if (!viewMapped) {
+                // The calls above can write the old states of the view to the record.
+                rec->maximizedHorz = nextMaxH;
+                rec->maximizedVert = nextMaxV;
+                rec->fullscreen = nextFs;
+            }
         }
         writeNetWmState(*rec);
         return;
@@ -1259,8 +1281,7 @@ void XwaylandWm::onClientMessage(const xcb_client_message_event_t& ev)
     }
 
     if (ev.type == m_atoms.wmChangeState && ev.data.data32[0] == kWmStateIconic && rec->view.isValid()) {
-        rec->minimized = true;
-        (void)m_compositor->setViewMinimized(rec->view, true);
+        setMinimized(*rec, true);
         writeWmState(rec->window, kWmStateIconic);
         writeNetWmState(*rec);
         return;
@@ -1433,6 +1454,8 @@ void XwaylandWm::readWmHintsProperty(X11WindowRecord& rec)
             rec.inputHint = (hints.input != 0);
         }
         rec.demandsAttention = ((hints.flags & XCB_ICCCM_WM_HINT_X_URGENCY) != 0);
+        rec.startsIconic =
+            (hints.flags & XCB_ICCCM_WM_HINT_STATE) != 0 && hints.initial_state == XCB_ICCCM_WM_STATE_ICONIC;
     }
 }
 
@@ -1765,17 +1788,37 @@ bool XwaylandWm::isViewMapped(const X11WindowRecord& rec) const
     return vh && vh->mapped;
 }
 
-void XwaylandWm::applyRequestsWhileUnmapped(X11WindowRecord& rec)
+void XwaylandWm::setMinimized(X11WindowRecord& rec, bool minimized)
 {
-    const std::uint16_t asked = std::exchange(rec.askedMask, std::uint16_t{0});
-    if (!m_compositor->isViewMaximized(rec.view) && !m_compositor->isViewFullscreen(rec.view)) {
-        return;
-    }
-    // The end of a state writes the states of the view to the record, but the record has what the client asks for now.
     const bool maximizedHorz = rec.maximizedHorz;
     const bool maximizedVert = rec.maximizedVert;
     const bool fullscreen = rec.fullscreen;
-    if (RectI place = m_compositor->placeOfState(rec.view); asked != 0) {
+    rec.minimized = minimized;
+    (void)m_compositor->setViewMinimized(rec.view, minimized);
+    if (!isViewMapped(rec)) {
+        // The call above can write the old states of the view to the record.
+        rec.maximizedHorz = maximizedHorz;
+        rec.maximizedVert = maximizedVert;
+        rec.fullscreen = fullscreen;
+    }
+}
+
+void XwaylandWm::applyRequestsWhileUnmapped(X11WindowRecord& rec)
+{
+    const std::uint16_t asked = std::exchange(rec.askedMask, std::uint16_t{0});
+    const bool inState = m_compositor->isViewMaximized(rec.view) || m_compositor->isViewFullscreen(rec.view);
+    // Each change of a state writes the states of the view to the record, but the record has what the client asks for.
+    const bool maximizedHorz = rec.maximizedHorz;
+    const bool maximizedVert = rec.maximizedVert;
+    const bool maximized = maximizedHorz && maximizedVert;
+    const bool fullscreen = rec.fullscreen;
+    const bool stateEnds = !fullscreen && !maximized;
+    if (!inState && stateEnds) {
+        return;
+    }
+    // A size without a position does not choose an output.
+    if (stateEnds ? asked != 0 : inState && (asked & (XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y)) != 0) {
+        RectI place = m_compositor->placeOfState(rec.view);
         const auto take = [asked](std::uint16_t bit, std::int32_t& value, std::int32_t next) {
             value = (asked & bit) ? next : value;
         };
@@ -1783,20 +1826,35 @@ void XwaylandWm::applyRequestsWhileUnmapped(X11WindowRecord& rec)
         take(XCB_CONFIG_WINDOW_Y, place.y, rec.askedGeometry.y);
         take(XCB_CONFIG_WINDOW_WIDTH, place.width, rec.askedGeometry.width);
         take(XCB_CONFIG_WINDOW_HEIGHT, place.height, rec.askedGeometry.height);
-        const bool stateEnds = !fullscreen && (!maximizedHorz || !maximizedVert);
-        m_compositor->setPlaceOfUnmappedState(rec.view, place, stateEnds);
+        m_compositor->setPlaceOfUnmappedState(
+            rec.view, stateEnds ? clampRectToSizeHints(place, rec.logicalSizeHints) : place, stateEnds);
     }
 
     if (!fullscreen) {
         (void)m_compositor->setViewFullscreen(rec.view, false);
     }
-    if (!maximizedHorz || !maximizedVert) {
+    if (!maximized) {
         (void)m_compositor->setViewMaximized(rec.view, false);
+    }
+    // A new state also begins before the map, so placement never sees the window without one.
+    if (maximized) {
+        (void)m_compositor->setViewMaximized(rec.view, true);
+    }
+    if (fullscreen) {
+        (void)m_compositor->setViewFullscreen(rec.view, true);
     }
     rec.maximizedHorz = maximizedHorz;
     rec.maximizedVert = maximizedVert;
     rec.fullscreen = fullscreen;
     writeNetWmState(rec);
+    if (const ViewHot* const vh = m_compositor->views().hot(rec.view); vh && stateEnds) {
+        // The place can be the same as the old area, and then the compositor sent nothing. The client can have another
+        // size since its request.
+        if (const RectI geometry = logicalToX11(vh->geometry); geometry != rec.x11Geometry) {
+            sendConfigureWindow(rec, geometry, /*sendSyntheticNotify=*/true);
+            flush();
+        }
+    }
 }
 
 void XwaylandWm::syncMappedState(X11WindowRecord& rec)
