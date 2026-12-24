@@ -16778,13 +16778,27 @@ RectI Compositor::settleGrabGeometry(const InteractiveGrabState& grab, bool canc
     const bool maximized = isViewMaximized(grab.view);
     const bool startedInState = grab.startedMaximized || grab.startedFullscreen;
     const bool resizes = grab.kind == InteractiveGrabKind::Resize;
+    // The layout of a resize is the resize itself.
+    const LayoutTransactionEntry* const waiting =
+        cancelled && !resizes ? m_layoutTransactions.entryFor(grab.view) : nullptr;
+    if (waiting && vh->isXwayland) {
+        // An X11 window gets no other configure when the layout completes, so it must not get the old size here.
+        const RectI target = waiting->targetGeometry;
+        storePlace(grab.view, grab.startPlace);
+        if (const OutputId output = outputForFrame(target); output.isValid() && output != vh->output) {
+            (void)moveStateToOutput(grab.view, vh->output, output);
+        }
+        storePlace(grab.view, takeWaitingPlace(grab.view));
+        return target;
+    }
+    if (waiting && !fullscreen && !maximized) {
+        // The layout gives the place and the size when the client answers. Another size here would be a second
+        // configure, and the client would answer that one.
+        return RectI{grab.startGeometry.x, grab.startGeometry.y, vh->geometry.width, vh->geometry.height};
+    }
     if (!fullscreen && !maximized) {
         // The start geometry is the area of a state that ended during the grab, or the place before a layout that
-        // ended since. A layout that still waits for the client gives its place itself. An X11 window gets no other
-        // configure then, so it must not get the old size here.
-        if (cancelled && vh->isXwayland && m_layoutTransactions.entryFor(grab.view)) {
-            return takeWaitingPlace(grab.view);
-        }
+        // ended since.
         const bool layoutEnded = grab.gotLayout || (grab.startedInLayout && !m_layoutTransactions.entryFor(grab.view));
         const bool takesPlace = !grab.startPlace.isEmpty() && (startedInState || grab.restarted || layoutEnded);
         return !cancelled && resizes ? grab.lastRequestedGeometry

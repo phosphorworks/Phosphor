@@ -419,10 +419,18 @@ private:
     void handleViewMoveResizeUpdated(ViewId id, bool isResize, std::uint32_t edges, double pointerX, double pointerY,
                                      std::int32_t dxTotal, std::int32_t dyTotal);
     void handleViewMoveResizeFinished(ViewId id, bool isResize, bool cancelled);
+    /// What a window has at the start of its move.
+    struct MoveStart
+    {
+        ViewId holder; ///< See tileHolderFor()
+        QRect zone;
+    };
     /// The engine gives all tiles of the screen of @p id again.
     void layOutAgain(ViewId id);
     /// The user cancelled the move of @p id. No layout had it during the move, so its tile or zone can be another one.
-    void takePlaceAfterCancel(ViewId id);
+    void takePlaceAfterCancel(ViewId id, const MoveStart& start);
+    /// The zone that the engine gives @p id now, or that of its tab group.
+    [[nodiscard]] PhosphorProtocol::WindowGeometryList zoneGeometryFor(ViewId id) const;
     void handleLayoutTransactionCompleted(std::uint64_t txId, bool timedOut);
     void handleFrameFinished(std::uint64_t frameSequence);
     [[nodiscard]] bool canDispatchInteractiveResizeTx(bool allowSupersedeOtherTx) const noexcept;
@@ -617,6 +625,7 @@ private:
     QSet<std::uint64_t> m_maximizedViews;
     bool m_applyingEngineFloat = false;
     bool m_moveEndCancelled = false;
+    MoveStart m_moveStart;
     ViewId m_openingView; ///< The view whose map is in progress, so that its free size keeps its center.
     std::uint64_t m_inFlightResizeTxId = 0;
     std::uint64_t m_lastResizeTxFrame = 0;

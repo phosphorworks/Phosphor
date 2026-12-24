@@ -3311,13 +3311,13 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
     m_transport->callAsync(
         this, QString(PhosphorProtocol::Service::Interface::WindowDrag), QStringLiteral("endDrag"),
         QVariantList{dragId, cursorX, cursorY, modifiers, mouseButtons, effectiveCancelled},
-        [this, fallbackVid = vid, fallbackDragId = dragId,
-         effectiveCancelled](const PhosphorCompositor::TransportReply& reply) {
+        [this, fallbackVid = vid, fallbackDragId = dragId, effectiveCancelled,
+         start = m_moveStart](const PhosphorCompositor::TransportReply& reply) {
             if (!reply.ok || !m_compositor || reply.count() < 1) {
                 return;
             }
             if (effectiveCancelled) {
-                takePlaceAfterCancel(fallbackVid);
+                takePlaceAfterCancel(fallbackVid, start);
             }
             const QVariant raw = reply.unwrappedAt(0);
             if (!raw.canConvert<PhosphorProtocol::DragOutcome>()) {
@@ -4068,6 +4068,10 @@ bool PlacementController::handleViewMoveResizeStarted(ViewId id, bool isResize, 
     }
     m_gestureMissedTile = false;
     m_unmappedWithMissedTile = {};
+    if (!isResize) {
+        const PhosphorProtocol::WindowGeometryList zone = zoneGeometryFor(id);
+        m_moveStart = {.holder = tileHolderFor(id), .zone = zone.isEmpty() ? QRect{} : zone.constFirst().toRect()};
+    }
     m_host.notifyWindowMoveResizeStarted(id, isResize, hostEdges);
 
     if (!isResize || !m_compositor || !m_runtime || !m_runtime->windowTracker()) {
@@ -4276,7 +4280,7 @@ void PlacementController::restoreLayoutBeforeResize(const QVector<PreResizeView>
     }
 }
 
-void PlacementController::takePlaceAfterCancel(ViewId id)
+void PlacementController::takePlaceAfterCancel(ViewId id, const MoveStart& start)
 {
     if (!m_compositor->views().alive(id)) {
         return;
@@ -4285,16 +4289,29 @@ void PlacementController::takePlaceAfterCancel(ViewId id)
         layOutAgain(id);
         return;
     }
-    if (!isPlacedByZone(id)) {
+    // The user can have made the window smaller in its zone, and a click on the title bar is a cancelled move. So only
+    // a zone that changed during the move applies. A window that the user dropped on another one has the place of that
+    // group.
+    if (tileHolderFor(id) != start.holder) {
         return;
     }
-    const ViewId holder = tileHolderFor(id);
-    for (const auto& entry : m_runtime->windowTracker()->getUpdatedWindowGeometries()) {
-        if (resolveViewByWindowId(entry.windowId) == holder) {
-            applyWindowGeometries({entry}, /*reapplyOnly=*/true);
-            return;
+    const PhosphorProtocol::WindowGeometryList zone = zoneGeometryFor(id);
+    if (!zone.isEmpty() && zone.constFirst().toRect() != start.zone) {
+        applyWindowGeometries(zone, /*reapplyOnly=*/true);
+    }
+}
+
+PhosphorProtocol::WindowGeometryList PlacementController::zoneGeometryFor(ViewId id) const
+{
+    if (isPlacedByZone(id)) {
+        const ViewId holder = tileHolderFor(id);
+        for (const auto& entry : m_runtime->windowTracker()->getUpdatedWindowGeometries()) {
+            if (resolveViewByWindowId(entry.windowId) == holder) {
+                return {entry};
+            }
         }
     }
+    return {};
 }
 
 void PlacementController::layOutAgain(ViewId id)

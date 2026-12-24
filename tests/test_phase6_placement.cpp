@@ -1781,6 +1781,119 @@ private Q_SLOTS:
         QCOMPARE(last, place);
     }
 
+    /// The last configure of an X11 window after a cancelled move is the target of the layout, with the limits of the
+    /// client, and in a state too.
+    void testCancelledMoveOfAnX11WindowTakesTheTarget_data()
+    {
+        QTest::addColumn<bool>("maximized");
+        QTest::newRow("a tab with a maximum size") << false;
+        QTest::newRow("a maximized window that goes to another output") << true;
+    }
+    void testCancelledMoveOfAnX11WindowTakesTheTarget()
+    {
+        QFETCH(bool, maximized);
+        X11TabFixture f;
+        ViewSizeHints hints;
+        if (!maximized) {
+            hints.maxWidth = 500;
+            hints.maxHeight = 400;
+        }
+        QVERIFY(f.open(300, hints));
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(f.a, true));
+        } else {
+            QVERIFY(f.join());
+            QVERIFY(f.comp.activateTabInGroup(f.group, f.a));
+        }
+        static RectI last;
+        last = {};
+        XwaylandHooks hooks;
+        hooks.onViewConfigure = [](void*, ViewId, const RectI& geometry, bool) {
+            last = geometry;
+        };
+        hooks.onBeginTransactionConfigure = [](void*, ViewId, const RectI& geometry, bool, std::uint64_t* serial) {
+            last = geometry;
+            *serial = 7;
+            return true;
+        };
+        f.comp.setXwaylandHooks(hooks);
+        const auto noHooks = qScopeGuard([&f] {
+            f.comp.setXwaylandHooks(XwaylandHooks{});
+        });
+        f.comp.injectPointerMotionAbsolute(1, 250, 145);
+        QVERIFY(f.comp.beginInteractiveMove(f.a));
+        f.comp.injectPointerMotionAbsolute(2, 270, 160);
+        const RectI place = maximized ? RectI{1300, 100, 600, 400} : RectI{100, 50, 900, 700};
+        const OutputId target = f.comp.outputForFrame(place);
+        const RectI geometry = maximized ? f.comp.outputs().hot(target)->workArea() : place;
+        const LayoutTransactionTarget layout{.view = f.a, .targetGeometry = geometry, .placeFrame = place};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&layout, 1)) != 0);
+        const LayoutTransactionEntry* const entry = f.comp.layoutTransactions().entryFor(f.a);
+        QVERIFY(entry != nullptr);
+        const RectI wanted = entry->targetGeometry;
+        QCOMPARE(last, wanted);
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        QCOMPARE(last, wanted);
+        QVERIFY(f.comp.layoutTransactions().tryComplete(f.comp, std::numeric_limits<std::uint64_t>::max()));
+        QCOMPARE(f.comp.views().hot(f.a)->geometry, wanted);
+        QCOMPARE(last, wanted);
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(f.a, false));
+            QCOMPARE(f.comp.views().hot(f.a)->geometry, place);
+        }
+    }
+
+    /// Each step of a resize is a layout of the window alone. A cancelled resize gives an X11 window its old size.
+    void testCancelledResizeOfAnX11WindowTakesTheOldSize()
+    {
+        X11TabFixture f;
+        QVERIFY(f.open(300, ViewSizeHints{}));
+        XwaylandHooks hooks;
+        hooks.onBeginTransactionConfigure = [](void*, ViewId, const RectI&, bool, std::uint64_t* serial) {
+            *serial = 7;
+            return true;
+        };
+        f.comp.setXwaylandHooks(hooks);
+        const auto noHooks = qScopeGuard([&f] {
+            f.comp.setXwaylandHooks(XwaylandHooks{});
+        });
+        const RectI before = f.comp.views().hot(f.a)->geometry;
+        f.comp.injectPointerMotionAbsolute(1, 599, 200);
+        QVERIFY(f.comp.beginInteractiveResize(f.a, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT));
+        f.comp.injectPointerMotionAbsolute(2, 699, 200);
+        QVERIFY(f.comp.layoutTransactions().entryFor(f.a) != nullptr);
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        QCOMPARE(f.comp.views().hot(f.a)->geometry, before);
+    }
+
+    /// The client still draws an old size when a layout opens during a move. The cancel sends nothing after the
+    /// configure of the layout, so the client answers with the size of the layout.
+    void testCancelledMoveOfALateWindowTakesTheSizeOfTheLayout()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.latecancel", "Cancel", 400, 300));
+        const ViewId view = f.onlyViewId();
+        f.comp.setViewServerDecorations(view, false);
+        QVERIFY(f.comp.setViewGeometry(view, RectI{200, 100, 600, 400}));
+        f.client.pump(f.comp);
+        QVERIFY(window.commitSize(f.client, f.comp, 400, 300, 0));
+        f.comp.injectPointerMotionAbsolute(1, 300, 200);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        f.comp.injectPointerMotionAbsolute(2, 330, 220);
+        const RectI place{500, 120, 800, 500};
+        const LayoutTransactionTarget target{.view = view, .targetGeometry = place};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        f.client.pump(f.comp);
+        QCOMPARE(window.lastConfigureWidth, place.width);
+        QCOMPARE(window.lastConfigureHeight, place.height);
+        QVERIFY(window.commitSize(f.client, f.comp, place.width, place.height, window.lastConfigureSerial));
+        QVERIFY(!f.comp.layoutTransactions().hasActiveTransaction());
+        QCOMPARE(f.comp.views().hot(view)->geometry, place);
+    }
+
     /// The gap at the edge of the screen changes while a window of a zone is maximized. The window keeps its area, and
     /// it goes back to its zone of now.
     void testMaximizedWindowOfAZoneKeepsItsArea()
@@ -1803,6 +1916,34 @@ private Q_SLOTS:
                                                     QStringLiteral("OUT-1"));
         QCOMPARE(now.x(), 24);
         QCOMPARE(f.comp.viewFrameGeometry(view), (RectI{now.x(), now.y(), now.width(), now.height()}));
+    }
+
+    /// The user makes a window narrower than its zone. A click on the title bar and a cancelled move keep that size.
+    void testCancelledMoveKeepsTheSizeInAZone_data()
+    {
+        QTest::addColumn<bool>("moves");
+        QTest::newRow("a click") << false;
+        QTest::newRow("a cancelled move") << true;
+    }
+    void testCancelledMoveKeepsTheSizeInAZone()
+    {
+        QFETCH(bool, moves);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneclick")));
+        const ViewId view = f.openSnapped(RectI{8, 8, 388, 784});
+        QVERIFY(view.isValid());
+        const RectI smaller{8, 8, 300, 784};
+        QVERIFY(f.comp.setViewGeometry(view, f.comp.frameToContentGeometry(view, smaller)));
+        QVERIFY(f.settle());
+        f.comp.injectPointerMotionAbsolute(1, 100, 20);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        if (moves) {
+            f.comp.injectPointerMotionAbsolute(2, 130, 60);
+        }
+        QVERIFY(f.settle());
+        f.comp.endInteractiveGrab(/*cancelled=*/moves);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(view), smaller);
     }
 
     /// The gap at the edge of the screen changes while the user moves a window of a zone. A cancelled move gives it its
