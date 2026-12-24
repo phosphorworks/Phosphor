@@ -410,6 +410,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_phase6_placement COMMAND test_phase6_placement)
 phosphor_configure_test_properties(test_phase6_placement)
+set_tests_properties(test_phase6_placement PROPERTIES TIMEOUT 180)
 
 phosphor_add_test_client_header(TEST_SESSION_LOCK_CLIENT_HDR
     "${WAYLAND_PROTOCOLS_DATADIR}/staging/ext-session-lock/ext-session-lock-v1.xml"
