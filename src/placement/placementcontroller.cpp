@@ -2967,6 +2967,7 @@ void PlacementController::publishViewMetadata(ViewId id)
         // The engine has one window for a tab group. The other tabs are not windows of the workspace.
         if (m_tileHolders.contains(id.raw)) {
             extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::SkipTaskbar), true);
+            extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::SkipSwitcher), true);
         }
         const std::vector<WorkspaceId> viewWs = m_compositor->viewWorkspaces(id);
         if (!vh->sticky && wsPos > 0 && viewWs.size() >= 2) {
