@@ -12120,6 +12120,117 @@ private Q_SLOTS:
         QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
     }
 
+    /// A window gets its free place back and unmaps before it draws that size. It keeps the free place.
+    void testWindowUnmapsBeforeItLeavesItsZone()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneleaveunmap")));
+        const ViewId vid = f.openSnapped(RectI{8, 8, 388, 784});
+        QVERIFY(vid.isValid());
+        auto* const tracker = f.placement->runtime()->windowTracker();
+        const QString id = f.placement->canonicalIdForView(vid);
+        const RectI free{500, 100, 302, 240};
+        tracker->snapEngine()->uncommitSnap(id);
+        Q_EMIT tracker->applyGeometryRequested(id, free.x, free.y, free.width, free.height, QString(),
+                                               QStringLiteral("OUT-1"), false, 0);
+        QVERIFY(f.comp.layoutTransactions().entryFor(vid) != nullptr);
+        QVERIFY(!f.comp.views().hot(vid)->hasZoneFrame);
+        wl_surface_attach(f.windows[0].surface, nullptr, 0, 0);
+        wl_surface_commit(f.windows[0].surface);
+        f.client.pump(f.comp);
+        QVERIFY(!f.comp.views().hot(vid)->mapped);
+        QCOMPARE(f.comp.viewFrameGeometry(vid), free);
+    }
+
+    /// The first tab of a group in a zone unmaps while a resize of another window waits for it. It keeps the whole
+    /// frame that the resize gave it, with the room of the chips.
+    void testTabUnmapsDuringAResizeOfItsZone()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonetabresize")));
+        f.comp.setTabIndicatorConfig(ChipFixture::chips());
+        const ViewId first = f.openSnapped(RectI{8, 8, 388, 784});
+        QVERIFY(first.isValid());
+        f.comp.setViewServerDecorations(first, false);
+        QVERIFY(f.open(1, "app.second", 300, 200));
+        const ViewId second = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(second, false);
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(f.comp.addViewToTabGroup(group, second));
+        QVERIFY(f.comp.activateTabInGroup(group, first));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(first)->hasZoneFrame);
+        RectI frame = f.comp.ownFrame(first);
+        RectI content = f.comp.views().hot(first)->geometry;
+        QVERIFY(content.y - frame.y > 30);
+        frame.width -= 50;
+        content.width -= 50;
+        const LayoutTransactionTarget smaller{.view = first, .targetGeometry = content, .resizing = true};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&smaller, 1)) != 0);
+        QVERIFY(f.comp.layoutTransactions().entryFor(first) != nullptr);
+        wl_surface_attach(f.windows[0].surface, nullptr, 0, 0);
+        wl_surface_commit(f.windows[0].surface);
+        f.client.pump(f.comp);
+        QVERIFY(!f.comp.views().hot(first)->mapped);
+        QCOMPARE(f.comp.ownFrame(first), frame);
+    }
+
+    /// The first tab of a group is an X11 window without a title bar, and it unmaps. The client gets the room of the
+    /// chips back, for its next map.
+    void testUnmappedX11TabGetsTheRoomOfTheChips_data()
+    {
+        QTest::addColumn<bool>("inZone");
+        QTest::newRow("free") << false;
+        QTest::newRow("in a zone") << true;
+    }
+    void testUnmappedX11TabGetsTheRoomOfTheChips()
+    {
+        QFETCH(bool, inZone);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonex11tab")));
+        f.comp.setTabIndicatorConfig(ChipFixture::chips());
+        const QString zone = f.assignColumns();
+        QVERIFY(!zone.isEmpty());
+        std::array<ViewId, 2> tabs;
+        for (ViewId& tab : tabs) {
+            tab = f.comp.createXwaylandView(SurfaceId{}, RectI{100, 100, 300, 300}, "Tab", "org.test.tab",
+                                            ViewSizeHints{});
+            f.comp.setViewServerDecorations(tab, false);
+            f.comp.setXwaylandViewMapped(tab, true);
+        }
+        QVERIFY(f.settle());
+        if (inZone) {
+            f.placement->runtime()->windowTracker()->snapEngine()->commitSnap(f.placement->canonicalIdForView(tabs[0]),
+                                                                              zone, QStringLiteral("OUT-1"));
+        }
+        const TabGroupId group = f.comp.createTabGroup(tabs[0]);
+        QVERIFY(f.comp.addViewToTabGroup(group, tabs[1]));
+        QVERIFY(f.comp.activateTabInGroup(group, tabs[0]));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(tabs[0])->hasZoneFrame, inZone);
+        const RectI frame = f.comp.ownFrame(tabs[0]);
+        QVERIFY(f.comp.views().hot(tabs[0])->geometry.height < frame.height - 30);
+        struct Asked
+        {
+            ViewId view;
+            RectI geometry;
+        } asked{.view = tabs[0], .geometry = {}};
+        XwaylandHooks hooks;
+        hooks.userData = &asked;
+        hooks.onViewConfigure = [](void* userData, ViewId view, const RectI& geometry, bool) {
+            if (auto* const last = static_cast<Asked*>(userData); last->view == view) {
+                last->geometry = geometry;
+            }
+        };
+        f.comp.setXwaylandHooks(hooks);
+        const auto unhook = qScopeGuard([&f]() {
+            f.comp.setXwaylandHooks(XwaylandHooks{});
+        });
+        f.comp.setXwaylandViewMapped(tabs[0], false);
+        QCOMPARE(f.comp.ownFrame(tabs[0]), frame);
+        QCOMPARE(asked.geometry, f.comp.views().hot(tabs[0])->geometry);
+    }
+
     /// A free window leaves fullscreen on a hidden workspace while a tiled one shows. It keeps its size.
     void testHiddenWindowThatLeavesFullscreenKeepsItsSize()
     {

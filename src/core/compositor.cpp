@@ -4937,17 +4937,21 @@ void Compositor::releaseUnmappedView(ViewId viewId)
             }
         }
     }
+    // While a layout is open, only its place fits the border of now, and the strip of a tab goes with the group.
+    const ViewHot* const shown = m_views.hot(viewId);
+    const bool hasNewPlace = shown && (shown->hasZoneFrame || m_layoutTransactions.entryFor(viewId));
+    const TabFrames frames = tabFrames(viewId);
+    const RectI asked = shown ? shown->pendingGeometry : RectI{};
     // The group reads its new place from the open layout, so the view leaves the layout after the group.
     clearViewEffects(viewId);
-    // While a layout is open, only its place fits the border of now.
-    const TabFrames frames = tabFrames(viewId);
     m_layoutTransactions.onViewDestroyed(*this, viewId);
-    if (ViewHot* const vh = m_views.hot(viewId); vh && vh->hasZoneFrame) {
-        // A new map is a new window for the engine, and it has no zone yet. The frame of the place stays the same.
-        const RectI before = vh->geometry;
-        vh->hasZoneFrame = false;
-        fitTabToFrame(viewId, frames);
-        if (vh->isXwayland && vh->geometry != before && m_xwaylandHooks.onViewConfigure) {
+    if (ViewHot* const vh = m_views.hot(viewId)) {
+        if (hasNewPlace || vh->hasZoneFrame) {
+            // A new map is a new window for the engine, and it has no zone yet. The frame of the place stays the same.
+            vh->hasZoneFrame = false;
+            fitTabToFrame(viewId, frames);
+        }
+        if (vh->isXwayland && vh->geometry != asked && m_xwaylandHooks.onViewConfigure) {
             m_xwaylandHooks.onViewConfigure(m_xwaylandHooks.userData, viewId, vh->geometry, /*interactive=*/false);
         }
     }
