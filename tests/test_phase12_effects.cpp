@@ -1765,6 +1765,31 @@ void Phase12EffectsTest::extBackgroundEffectProtocolAndXrgbBlur()
     QVERIFY2(blurredLeft.red() > 10,
              qPrintable(QStringLiteral("Expected XRGB8888 blur bleed across x=128, got r=%1").arg(blurredLeft.red())));
 
+    // A region that starts below the top of the content has the corners of the whole frame, title bar included.
+    DecorationStyle style = comp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 32;
+    comp.setDecorationStyle(style);
+    comp.setViewServerDecorations(vid, true);
+    wl_region* lowerReg = wl_compositor_create_region(client.compositor);
+    wl_region_add(lowerReg, 0, 40, 80, 80);
+    ext_background_effect_surface_v1_set_blur_region(bgSurf, lowerReg);
+    wl_region_destroy(lowerReg);
+    wl_surface_commit(win.surface);
+    pumpWayland(client.display, comp, 6);
+    for (const bool synced : {false, true}) {
+        if (synced) {
+            style.cornerRadii = {20, 20, 20, 20};
+            comp.setDecorationStyle(style);
+        }
+        blurNodeHot = comp.scene().hot(vh->blurNode);
+        QVERIFY(blurNodeHot);
+        QCOMPARE(blurNodeHot->localGeometry.y, 40);
+        QCOMPARE(comp.scene().hot(sh->contentNode)->cornerReach, -32);
+        QCOMPARE(blurNodeHot->cornerReach, -72);
+    }
+    comp.setViewServerDecorations(vid, false);
+
     // Committing an out-of-bounds blur region must disable blur rather than falling back to full surface.
     wl_region* oobReg = wl_compositor_create_region(client.compositor);
     wl_region_add(oobReg, 500, 500, 40, 40);

@@ -14136,10 +14136,11 @@ RectI Compositor::viewRectInsideBorder(ViewId viewId) const noexcept
     }
     const WindowBorder border =
         m_decorationStyle.resolvedBorder(vh->borderRule, isViewTiled(viewId), /*active=*/true, isViewMaximized(viewId));
-    const std::int32_t cover = border.width - border.outside;
-    if (cover <= 0) {
+    if (border.width <= border.outside) {
         return {};
     }
+    // The inner edge of the border is soft for one more pixel.
+    const std::int32_t cover = border.width - border.outside + 1;
     const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
     const std::int32_t bodyH = vh->shaded ? 0 : vh->geometry.height;
     return RectI{vh->geometry.x + cover, vh->geometry.y - tbH + cover,
@@ -14686,8 +14687,8 @@ void Compositor::syncViewDecorations(ViewId viewId)
                 !frameIsSurface ? std::array<std::uint16_t, 4>{0, 0, 0, 0} : contentCornerRadii(radii, tbH);
             const std::int32_t contentReach = frameIsSurface ? -tbH : 0;
             m_scene.setCornerRadii(sh->contentNode, contentRadii, contentReach);
-            if (vh->blurNode.isValid()) {
-                m_scene.setCornerRadii(vh->blurNode, contentRadii, contentReach);
+            if (const NodeHot* const blur = m_scene.hot(vh->blurNode)) {
+                m_scene.setCornerRadii(vh->blurNode, contentRadii, contentReach - blur->localGeometry.y);
             }
         }
     }
