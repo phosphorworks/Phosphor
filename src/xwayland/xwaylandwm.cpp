@@ -946,9 +946,9 @@ void XwaylandWm::onMapRequest(const xcb_map_request_event_t& ev)
     } else if (!vh) {
         rec->minimized = rec->startsIconic;
     }
+    rec->isMapPending = true;
     writeWmState(rec->window, rec->minimized ? kWmStateIconic : kWmStateNormal);
     writeNetWmState(*rec);
-    rec->isMapPending = true;
     xcb_map_window(m_conn, rec->window);
     flush();
 }
@@ -1117,6 +1117,10 @@ void XwaylandWm::onPropertyNotify(const xcb_property_notify_event_t& ev)
         readTransientForProperty(*rec);
     } else if (ev.atom == m_atoms.netWmPid) {
         readPidProperty(*rec);
+    } else if (ev.atom == m_atoms.netWmState && !rec->overrideRedirect && !rec->mapped && !rec->isMapPending) {
+        // The client writes the states for its next map. They replace those of its messages before.
+        rec->hasUnwrittenStates = false;
+        readNetWmStateProperty(*rec);
     }
 
     if (metaChanged && m_compositor && rec->view.isValid()) {
@@ -1183,7 +1187,7 @@ void XwaylandWm::onClientMessage(const xcb_client_message_event_t& ev)
     if ((ev.type == m_atoms.netWmState || ev.type == m_atoms.wmChangeState || ev.type == m_atoms.netActiveWindow)
         && !isViewMapped(*rec)) {
         // The client can have written other states since its window went away.
-        readNetWmStateProperty(*rec);
+        refreshNetWmStates(*rec);
     }
 
     if (ev.type == m_atoms.netWmState) {
@@ -1388,7 +1392,7 @@ void XwaylandWm::readAllWindowProperties(X11WindowRecord& rec)
     readWmHintsProperty(rec);
     readProtocolsProperty(rec);
     readSyncCounterProperty(rec);
-    readNetWmStateProperty(rec);
+    refreshNetWmStates(rec);
     readMotifHintsProperty(rec);
     readTransientForProperty(rec);
     readPidProperty(rec);
@@ -1560,6 +1564,16 @@ void XwaylandWm::readSyncCounterProperty(X11WindowRecord& rec)
     std::free(r);
 }
 
+void XwaylandWm::refreshNetWmStates(X11WindowRecord& rec)
+{
+    if (rec.hasUnwrittenStates) {
+        // The property is older than the record. A later write of the client has its own event.
+        (void)takeOwnLayer(rec);
+    } else {
+        readNetWmStateProperty(rec);
+    }
+}
+
 void XwaylandWm::readNetWmStateProperty(X11WindowRecord& rec)
 {
     if (!m_conn) {
@@ -1662,9 +1676,13 @@ void XwaylandWm::readPidProperty(X11WindowRecord& rec)
     std::free(r);
 }
 
-void XwaylandWm::writeNetWmState(const X11WindowRecord& rec)
+void XwaylandWm::writeNetWmState(X11WindowRecord& rec)
 {
     if (!m_conn) {
+        return;
+    }
+    rec.hasUnwrittenStates = !rec.overrideRedirect && !rec.mapped && !rec.isMapPending;
+    if (rec.hasUnwrittenStates) {
         return;
     }
     std::vector<xcb_atom_t> states;
