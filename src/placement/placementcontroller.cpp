@@ -2882,16 +2882,12 @@ void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& p
     const ViewHot* const vh = m_compositor->views().hot(id);
     const ViewCold* const vc = m_compositor->views().cold(id);
     // A hidden first tab stays behind until it shows, so the tab that crosses moves the tile of the group.
-    // A first tab that leaves its group while it is hidden follows a tile that moved before.
     const ViewId holder = tileHolderFor(id);
-    const bool heldTile = std::find(m_tileHolders.cbegin(), m_tileHolders.cend(), id.raw) != m_tileHolders.cend();
-    const QString engineScreen = m_tilingHandler && (holder != id || heldTile)
+    const QString engineScreen = m_tilingHandler && holder != id
         ? m_tilingHandler->notifiedScreenForWindow(engineWindowIdForView(id))
         : QString();
     const QString tileScreen = engineScreen.isEmpty() ? prevScreen : engineScreen;
-    // A tab that left its group has no tile yet. It gets one when the change of the group arrives.
-    const bool waitsForTile = holder == id && m_tileHolders.contains(id.raw);
-    const bool movesTile = tileScreen != currentScreen && !waitsForTile;
+    const bool movesTile = tileScreen != currentScreen && !leftGroupWithTileOn(id, currentScreen);
     if (vh && vc && !vh->floating && m_tilingHandler && movesTile) {
         const bool isEffectiveDialog = m_compositor->isEffectiveDialog(vh->toplevel);
         if (!isEffectiveDialog) {
@@ -3777,7 +3773,8 @@ void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geom
         const QString pendingEngine = m_pendingEngineScreen.take(id.raw);
         if (pendingEngine == currentScreen) {
             // Engine-initiated layout transaction already accounts for the destination screen.
-        } else if (m_screenChangeHandler && m_screenChangeHandler->isScreenChangeInProgress()) {
+        } else if (m_screenChangeHandler && m_screenChangeHandler->isScreenChangeInProgress()
+                   && !leftGroupWithTileOn(id, currentScreen)) {
             m_screenChangeHandler->deferCrossing(PhosphorHost::toWindowId(id), prevScreen);
         } else if (!m_dragTracker || m_dragTracker->draggedWindow() != PhosphorHost::toWindowId(id)) {
             handleWindowScreenCrossing(id, prevScreen, currentScreen);
@@ -4285,6 +4282,20 @@ ViewId PlacementController::tileHolderFor(ViewId id) const
     const ViewHot* const vh = m_compositor ? m_compositor->views().hot(id) : nullptr;
     const TabGroupCold* const group = vh ? m_compositor->tabGroups().cold(vh->tabGroup) : nullptr;
     return group && !group->views.empty() ? group->views.front() : id;
+}
+
+bool PlacementController::leftGroupWithTileOn(ViewId id, const QString& screen) const
+{
+    const ViewHot* const vh = m_compositor ? m_compositor->views().hot(id) : nullptr;
+    if (!vh || vh->tabGroup.isValid()) {
+        return false;
+    }
+    // The holders are those of before until the change of the group arrives.
+    if (m_tileHolders.contains(id.raw)) {
+        return true;
+    }
+    const bool heldTile = std::find(m_tileHolders.cbegin(), m_tileHolders.cend(), id.raw) != m_tileHolders.cend();
+    return heldTile && m_tilingHandler && m_tilingHandler->notifiedScreenForWindow(canonicalIdForView(id)) == screen;
 }
 
 QString PlacementController::engineWindowIdForView(ViewId id) const
