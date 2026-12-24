@@ -115,6 +115,7 @@ struct X11WindowRecord
     xcb_window_t transientFor = XCB_WINDOW_NONE;
     bool overrideRedirect = false;
     bool mapped = false;
+    bool startsIconic = false; ///< WM_HINTS asks for an icon at the map of a withdrawn window
     bool inputHint = true;
     bool supportsDeleteWindow = false;
     bool supportsTakeFocus = false;
@@ -284,6 +285,9 @@ private:
     /// A client can move its maximized or fullscreen window and remove the state while the window is not mapped. The
     /// view follows before it maps.
     void applyRequestsWhileUnmapped(X11WindowRecord& rec);
+    /// Minimizes or restores the view of @p rec. A view that is not mapped keeps the other states that its client asks
+    /// for until the map.
+    void setMinimized(X11WindowRecord& rec, bool minimized);
     [[nodiscard]] bool isViewMapped(const X11WindowRecord& rec) const;
     void handleOverrideRedirectChange(X11WindowRecord& rec, bool newOverrideRedirect);
     [[nodiscard]] X11WindowRecord* ensureWindowRecord(xcb_window_t win, bool overrideRedirect, bool queryGeometry);

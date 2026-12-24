@@ -13289,9 +13289,9 @@ private Q_SLOTS:
         QCOMPARE(f.comp.placeOfState(f.a), place);
         f.comp.setPlaceOfUnmappedState(f.a, area, stateEnds);
         QCOMPARE(f.comp.placeOfState(f.a), stateEnds ? area : place);
-        // A place outside of the screens is none.
-        f.comp.setPlaceOfUnmappedState(f.a, RectI{0, 9000, 300, 300}, stateEnds);
-        QCOMPARE(f.comp.placeOfState(f.a), stateEnds ? area : place);
+        // Outside of the screens, only the size counts.
+        f.comp.setPlaceOfUnmappedState(f.a, RectI{0, 9000, 350, 250}, stateEnds);
+        QCOMPARE(f.comp.placeOfState(f.a), stateEnds ? (RectI{area.x, area.y, 350, 250}) : place);
         f.comp.setXwaylandViewMapped(f.a, true);
         QCOMPARE(f.comp.views().hot(f.a)->geometry, area);
     }
