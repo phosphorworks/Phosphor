@@ -1074,14 +1074,18 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         item.opacity = e.opacity;
         item.opaque = visInfo[i].fullyOpaque;
         item.analyticShadow = compositor.effectsConfig().analyticShadows;
+        // The corners shrink with the box in an animation. A corner stays round when the two scales differ.
+        const double reachScale = oh->fractionalScale * (activeTr2d ? activeTr2d->curScaleY : 1.0f);
+        const double radiusScale =
+            oh->fractionalScale * (activeTr2d ? std::min(activeTr2d->curScaleX, activeTr2d->curScaleY) : 1.0f);
         std::array<std::uint16_t, 4> scaledRadii{0, 0, 0, 0};
         for (std::size_t c = 0; c < 4; ++c) {
             scaledRadii[c] = static_cast<std::uint16_t>(
-                std::clamp<long>(std::lround(static_cast<double>(e.cornerRadii[c]) * oh->fractionalScale), 0, 65535));
+                std::clamp<long>(std::lround(static_cast<double>(e.cornerRadii[c]) * radiusScale), 0, 65535));
         }
         // Keep corner radii in the same unrotated logical-oriented pixel space as dstPixels/cutoutPixels.
         item.cornerRadiiPx = scaledRadii;
-        item.cornerReachPx = static_cast<std::int32_t>(std::lround(e.cornerReach * oh->fractionalScale));
+        item.cornerReachPx = static_cast<std::int32_t>(std::lround(e.cornerReach * reachScale));
 
         if (!cutoutLogical.isEmpty()) {
             // Use the exact same unclamped std::lround edge formula as dstPx so partially or wholly
@@ -1098,7 +1102,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 std::array<std::uint16_t, 4> scaledCutRadii{0, 0, 0, 0};
                 for (std::size_t c = 0; c < 4; ++c) {
                     scaledCutRadii[c] = static_cast<std::uint16_t>(std::clamp<long>(
-                        std::lround(static_cast<double>(e.cutoutCornerRadii[c]) * oh->fractionalScale), 0, 65535));
+                        std::lround(static_cast<double>(e.cutoutCornerRadii[c]) * radiusScale), 0, 65535));
                 }
                 item.cutoutCornerRadiiPx = scaledCutRadii;
             }

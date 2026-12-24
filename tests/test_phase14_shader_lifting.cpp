@@ -431,6 +431,8 @@ private Q_SLOTS:
     void borderOfAnUnfocusedWindowLiesOnItsSurface_data();
     void borderOfAnUnfocusedWindowLiesOnItsSurface();
     void borderFillsItsPixelsOnAStraightEdge();
+    void blurStaysBelowAWideBorder();
+    void cornersShrinkWithTheWindow();
     void borderHasTheSizeOfARule_data();
     void borderHasTheSizeOfARule();
     void sizeOfARuleKeepsThePlaceOfTheBorder();
@@ -1404,6 +1406,139 @@ void TestPhase14ShaderLifting::windowBehindShowsThroughAWideBorder()
         QVERIFY2(isColor(overGround, QColor(128, 0, 0)), qPrintable(overGround.name()));
     }
     QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void TestPhase14ShaderLifting::blurStaysBelowAWideBorder()
+{
+    LiftRig rig;
+    if (!rig.initGpu()) {
+        QSKIP("Vulkan unavailable");
+    }
+    QVERIFY(rig.initCompositorAndRenderer(640, 480));
+    QVERIFY(rig.waitForSurfacePack(QStringLiteral("border")));
+    EffectsConfig fx = rig.comp.effectsConfig();
+    fx.animationsEnabled = false;
+    rig.comp.setEffectsConfig(fx);
+    DecorationStyle style = rig.comp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 32;
+    style.shadowEnabled = false;
+    rig.comp.setDecorationStyle(style);
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 140, 0x80402040u, "Blur"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewServerDecorations(vid, true);
+    rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 140});
+    rig.comp.focusView(vid);
+    // This is the node that a blur region of the client makes.
+    const ViewHot* const vh = rig.comp.views().hot(vid);
+    Scene& scene = rig.comp.scene();
+    const NodeId blur = scene.createNode(NodeKind::Blur, vh->viewRootNode, "view-blur");
+    scene.setView(blur, vid);
+    scene.setSurface(blur, vh->surface);
+    scene.setGeometry(blur, RectI{0, 0, 220, 140});
+    BlurParams params;
+    params.strength = 1.0f;
+    params.radiusPx = 8;
+    scene.setBlurParams(blur, params);
+    scene.placeBefore(blur, rig.comp.surfaces().hot(vh->surface)->containerNode);
+
+    std::uint32_t timeMs = 0;
+    for (const int width : {-1, 10}) {
+        if (width > 0) {
+            SurfaceDecorationController::ViewRuleOverrides rule;
+            rule.borderWidth = width;
+            rule.borderColorActive = QStringLiteral("#80ff0000");
+            rig.surfaceCtrl.setViewRuleOverrides(vid, rule);
+        }
+        // The later frames read the composite of an earlier one.
+        for (int frame = 0; frame < 4; ++frame) {
+            timeMs += 16;
+            const std::uint64_t blurs = rig.renderer.stats().liveBlurDraws;
+            QCOMPARE(rig.renderer.renderFrame(rig.comp, timeMs, /*forceRenderAll=*/true), std::uint32_t{1});
+            QCOMPARE(rig.surfaceCtrl.lastLiftTierForView(vid),
+                     width > 0 ? ShaderLiftTier::OffscreenChain : ShaderLiftTier::MainPass);
+            QVERIFY(rig.renderer.stats().liveBlurDraws > blurs);
+        }
+    }
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void TestPhase14ShaderLifting::cornersShrinkWithTheWindow()
+{
+    LiftRig rig;
+    if (!rig.initGpu()) {
+        QSKIP("Vulkan unavailable");
+    }
+    QVERIFY(rig.initCompositorAndRenderer(640, 480));
+    EffectsConfig fx = rig.comp.effectsConfig();
+    fx.animationsEnabled = true;
+    fx.windowAnimMs = 240;
+    rig.comp.setEffectsConfig(fx);
+    std::uint64_t simNs = 10'000'000'000ULL;
+    const auto advance = [&](std::uint64_t ms) {
+        simNs += ms * 1'000'000ULL;
+        rig.comp.setClockOverrideNs(simNs);
+        rig.comp.advanceEffects(simNs);
+    };
+    rig.comp.setClockOverrideNs(simNs);
+    DecorationStyle style = rig.comp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 32;
+    style.cornerRadii = {20, 20, 20, 20};
+    rig.comp.setDecorationStyle(style);
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 140, 0xFFC828C8u, "Corners"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewServerDecorations(vid, true);
+    rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 140});
+    QVERIFY(rig.comp.setViewIconGeometry(vid, RectI{300, 460, 40, 20}));
+    advance(1000);
+    QVERIFY(rig.comp.setViewMinimized(vid, true));
+    advance(1000);
+    QVERIFY(rig.comp.setViewMinimized(vid, false));
+    advance(60);
+    const Transform2DState* const tr = rig.comp.activeTransform2DForView(vid);
+    QVERIFY(tr);
+    QVERIFY(tr->curScaleY < 0.9f);
+
+    rig.comp.frameArena().reset();
+    FramePlan plan(rig.comp.frameArena().resource());
+    auto& outPass = plan.outputPasses.emplace_back(rig.comp.frameArena().resource());
+    OutputDamageRing::DamageList whole;
+    whole.add(RectI{0, 0, 640, 480});
+    buildOutputFramePlan(rig.comp, rig.outId, whole, SoftwareCursorState{}, DebugRenderMode::None,
+                         rig.comp.backgroundColor(), rig.comp.frameArena(), outPass);
+    const auto drawOf = [&](NodeId node) -> const QuadDrawItem* {
+        for (const QuadDrawItem& item : outPass.draws) {
+            if (item.node == node) {
+                return &item;
+            }
+        }
+        return nullptr;
+    };
+    const auto radius = static_cast<int>(std::lround(20.0 * std::min(tr->curScaleX, tr->curScaleY)));
+    const QuadDrawItem* const content =
+        drawOf(rig.comp.surfaces().hot(rig.comp.views().hot(vid)->surface)->contentNode);
+    QVERIFY(content);
+    QCOMPARE(content->cornerReachPx, static_cast<int>(std::lround(-32.0 * tr->curScaleY)));
+    QCOMPARE(int(content->cornerRadiiPx[2]), radius);
 }
 
 void TestPhase14ShaderLifting::sizeOfARuleFollowsTheChainOfTheView()

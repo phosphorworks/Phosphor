@@ -4014,7 +4014,8 @@ void Compositor::syncSurfaceBackgroundBlur(SurfaceId surfaceId)
     m_scene.setSurface(vh->blurNode, surfaceId);
     m_scene.setGeometry(vh->blurNode, blurLocal);
     if (const NodeHot* const contentHot = m_scene.hot(sh->contentNode)) {
-        m_scene.setCornerRadii(vh->blurNode, contentHot->cornerRadii, contentHot->cornerReach);
+        // The region of the client can start below the top of the content.
+        m_scene.setCornerRadii(vh->blurNode, contentHot->cornerRadii, contentHot->cornerReach - blurLocal.y);
     }
     m_scene.setBlurParams(vh->blurNode, bp);
     m_scene.setEnabled(vh->blurNode, true);
