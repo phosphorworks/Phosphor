@@ -212,6 +212,7 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
             scaledRadii[c] = static_cast<std::uint16_t>(
                 std::clamp<long>(std::lround(static_cast<double>(nh->cornerRadii[c]) * effScale), 0, 65535));
         }
+        const auto reachPx = static_cast<std::int32_t>(std::lround(nh->cornerReach * effScale));
 
         if (nh->kind == NodeKind::Surface && nh->surface.isValid()) {
             if (const SurfaceHot* const sh = compositor.surfaces().hot(nh->surface); sh && sh->committed.mapped) {
@@ -219,6 +220,7 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
                 item.node = nodeId;
                 item.dstPixels = dstPx;
                 item.cornerRadiiPx = scaledRadii;
+                item.cornerReachPx = reachPx;
                 item.opacity = accumOpacity * sh->committed.alphaMultiplier;
                 item.hasColorDescription = sh->committed.hasColorDescription;
                 item.colorDescription = sh->committed.colorDescription;
@@ -286,6 +288,7 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
             item.externalTextureId = nh->externalTextureId;
             item.dstPixels = dstPx;
             item.cornerRadiiPx = scaledRadii;
+            item.cornerReachPx = reachPx;
             item.opacity = accumOpacity;
             item.opaque = false;
             outDraws.push_back(item);
@@ -295,6 +298,7 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
             item.node = nodeId;
             item.dstPixels = dstPx;
             item.cornerRadiiPx = scaledRadii;
+            item.cornerReachPx = reachPx;
             item.colorRgba = nh->colorRgba;
             item.opacity = accumOpacity;
             item.opaque = (nh->colorRgba[3] >= 0.999f && accumOpacity >= 0.999f

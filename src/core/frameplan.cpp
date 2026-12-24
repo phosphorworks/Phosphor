@@ -1081,6 +1081,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         }
         // Keep corner radii in the same unrotated logical-oriented pixel space as dstPixels/cutoutPixels.
         item.cornerRadiiPx = scaledRadii;
+        item.cornerReachPx = static_cast<std::int32_t>(std::lround(e.cornerReach * oh->fractionalScale));
 
         if (!cutoutLogical.isEmpty()) {
             // Use the exact same unclamped std::lround edge formula as dstPx so partially or wholly

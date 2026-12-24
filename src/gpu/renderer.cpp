@@ -807,6 +807,7 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
             item.cornerRadiiPx[c] = static_cast<std::uint16_t>(
                 std::clamp<long>(std::lround(static_cast<double>(e.cornerRadii[c]) * effScale), 0, 65535));
         }
+        item.cornerReachPx = static_cast<std::int32_t>(std::lround(e.cornerReach * effScale));
         if (!e.cutoutGlobalGeometry.isEmpty()) {
             const RectI cutoutGlobal = e.cutoutGlobalGeometry.translated(rootParentOffsetX, rootParentOffsetY);
             const double csx = static_cast<double>(cutoutGlobal.x - canvasRect.x) * effScale;
@@ -2274,7 +2275,6 @@ void Renderer::fillBlurCompositeParams(const QuadDrawItem& item, std::int32_t rt
     outParams.shadowParams[0] = item.blur.saturation;
     outParams.shadowParams[1] = item.blur.ignoreAlphaThreshold;
     outParams.shadowParams[2] = m_device->rhi()->isYUpInFramebuffer() ? 1.0f : 0.0f;
-    outParams.shadowParams[3] = 0.0f;
 }
 
 void Renderer::fillWobblyParams(const QuadDrawItem& item, const WobblyMeshPixels& mesh, std::int32_t rtWidth,
@@ -2340,7 +2340,7 @@ void Renderer::fillQuad3DParams(const QuadDrawItem& item, const Quad3DData& data
     }
     outParams.flags[0] = item.bufferTransform;
     outParams.flags[1] = static_cast<std::int32_t>(static_cast<std::uint8_t>(effectiveFlags));
-    outParams.flags[2] = 0;
+    outParams.flags[2] = item.cornerReachPx;
     outParams.flags[3] = 0;
 }
 
@@ -2530,7 +2530,7 @@ void Renderer::fillQuadParams(const QuadDrawItem& item, std::int32_t rtWidth, st
     outParams.shadowParams[0] = item.shadowSoftnessPx;
     outParams.shadowParams[1] = item.shadowOffsetPx[0];
     outParams.shadowParams[2] = item.shadowOffsetPx[1];
-    outParams.shadowParams[3] = 0.0f;
+    outParams.shadowParams[3] = static_cast<float>(item.cornerReachPx);
 }
 
 void Renderer::fillColorParams(const QuadDrawItem& item, const OutputFramePlan& outPlan, std::int32_t rtWidth,
@@ -6192,6 +6192,7 @@ PooledRenderTarget* Renderer::renderViewOffscreenToTarget(Compositor& compositor
         item.opacity = e.opacity;
         item.opaque = hasNodeFlag(e.flags, NodeFlags::Opaque);
         item.cornerRadiiPx = e.cornerRadii;
+        item.cornerReachPx = e.cornerReach;
         if (e.kind == NodeKind::Rect) {
             item.op = DrawOpKind::SolidRect;
             item.colorRgba = e.colorRgba;

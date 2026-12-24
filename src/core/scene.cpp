@@ -510,14 +510,15 @@ bool Scene::setClipChildrenRect(NodeId id, const RectI& localClip)
     return true;
 }
 
-bool Scene::setCornerRadii(NodeId id, const std::array<std::uint16_t, 4>& radii)
+bool Scene::setCornerRadii(NodeId id, const std::array<std::uint16_t, 4>& radii, std::int32_t reach)
 {
     NodeHot* const h = m_nodes.hot(id);
     if (!h) {
         return false;
     }
-    if (h->cornerRadii != radii) {
+    if (h->cornerRadii != radii || h->cornerReach != reach) {
         h->cornerRadii = radii;
+        h->cornerReach = reach;
         m_dirty = true;
     }
     return true;
@@ -641,6 +642,7 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
                 entry.shadowOffset = h->shadowOffset;
                 entry.blur = h->blur;
                 entry.cornerRadii = h->cornerRadii;
+                entry.cornerReach = h->cornerReach;
                 entry.flags = h->flags;
                 entry.kind = h->kind;
                 out.push_back(entry);

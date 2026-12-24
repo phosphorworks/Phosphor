@@ -80,6 +80,7 @@ struct NodeHot
     BlurParams blur{};
     std::int32_t zOrder = 0;
     std::array<std::uint16_t, 4> cornerRadii{0, 0, 0, 0};
+    std::int32_t cornerReach = 0; ///< See Scene::setCornerRadii()
     std::array<std::uint16_t, 4> cutoutCornerRadii{0, 0, 0, 0};
     NodeFlags flags = NodeFlags::Enabled;
     NodeKind kind = NodeKind::Surface;
@@ -108,6 +109,7 @@ struct DrawListEntry
     std::array<float, 2> shadowOffset{0.0f, 0.0f};
     BlurParams blur{};
     std::array<std::uint16_t, 4> cornerRadii{0, 0, 0, 0};
+    std::int32_t cornerReach = 0; ///< See Scene::setCornerRadii()
     std::array<std::uint16_t, 4> cutoutCornerRadii{0, 0, 0, 0};
     NodeFlags flags = NodeFlags::None;
     NodeKind kind = NodeKind::Surface;
@@ -162,7 +164,9 @@ public:
         return h.childClipLocalGeometry.isEmpty() ? RectI{gx, gy, h.localGeometry.width, h.localGeometry.height}
                                                   : h.childClipLocalGeometry.translated(gx, gy);
     }
-    bool setCornerRadii(NodeId id, const std::array<std::uint16_t, 4>& radii);
+    /// Round the corners of the node. Nodes that are parts of one box, one above the other, take the corners of the
+    /// whole box: @p reach is how far the box goes on below the node, or above it for a negative value.
+    bool setCornerRadii(NodeId id, const std::array<std::uint16_t, 4>& radii, std::int32_t reach = 0);
     bool setCutout(NodeId id, const RectI& localCutout, const std::array<std::uint16_t, 4>& cutoutRadii);
     bool setShadowSoftness(NodeId id, float softnessPx);
     bool setShadowParams(NodeId id, float softnessPx, float offsetX, float offsetY);

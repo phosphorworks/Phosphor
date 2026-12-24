@@ -167,8 +167,10 @@ void main()
 {
     float mask = outputSizePx.w;
     if (any(greaterThan(cornerRadiiPx, vec4(0.0)))) {
-        vec2 halfSize = dstRectPx.zw * 0.5;
-        float d = roundedBoxSdf(vLocalPx - halfSize, halfSize, cornerRadiiPx);
+        // The corners can belong to a box that is taller than this quad: below it by w > 0, above it by w < 0.
+        float reach = shadowParams.w;
+        vec2 halfSize = vec2(dstRectPx.z, dstRectPx.w + abs(reach)) * 0.5;
+        float d = roundedBoxSdf(vLocalPx - vec2(0.0, min(reach, 0.0)) - halfSize, halfSize, cornerRadiiPx);
         mask *= 1.0 - smoothstep(-0.5, 0.5, d);
     }
     if (mask <= 0.0) {

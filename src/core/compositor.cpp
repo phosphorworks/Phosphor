@@ -14127,6 +14127,26 @@ bool Compositor::setViewBorderRule(ViewId viewId, const WindowBorderRule& rule)
     return true;
 }
 
+RectI Compositor::viewRectInsideBorder(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->borderRule.width <= 0 || !m_decorationStyle.enabled || !vh->serverDecorations || vh->noBorder
+        || isViewFullscreen(viewId)) {
+        return {};
+    }
+    const WindowBorder border =
+        m_decorationStyle.resolvedBorder(vh->borderRule, isViewTiled(viewId), /*active=*/true, isViewMaximized(viewId));
+    const std::int32_t cover = border.width - border.outside;
+    if (cover <= 0) {
+        return {};
+    }
+    const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
+    const std::int32_t bodyH = vh->shaded ? 0 : vh->geometry.height;
+    return RectI{vh->geometry.x + cover, vh->geometry.y - tbH + cover,
+                 std::max<std::int32_t>(1, vh->geometry.width - 2 * cover),
+                 std::max<std::int32_t>(1, bodyH + tbH - 2 * cover)};
+}
+
 void Compositor::setTabIndicatorConfig(const TabIndicatorConfig& config)
 {
     TabIndicatorConfig next = config;
@@ -14662,12 +14682,12 @@ void Compositor::syncViewDecorations(ViewId viewId)
             const bool frameIsSurface = wg.isEmpty()
                 || (wg.x == 0 && wg.y == 0 && wg.width == sh->committed.surfaceWidth
                     && wg.height == sh->committed.surfaceHeight);
-            const std::array<std::uint16_t, 4> contentRadii = !frameIsSurface ? std::array<std::uint16_t, 4>{0, 0, 0, 0}
-                : (tbH > 0) ? std::array<std::uint16_t, 4>{0, 0, radii[2], radii[3]}
-                            : radii;
-            m_scene.setCornerRadii(sh->contentNode, contentRadii);
+            const std::array<std::uint16_t, 4> contentRadii =
+                !frameIsSurface ? std::array<std::uint16_t, 4>{0, 0, 0, 0} : contentCornerRadii(radii, tbH);
+            const std::int32_t contentReach = frameIsSurface ? -tbH : 0;
+            m_scene.setCornerRadii(sh->contentNode, contentRadii, contentReach);
             if (vh->blurNode.isValid()) {
-                m_scene.setCornerRadii(vh->blurNode, contentRadii);
+                m_scene.setCornerRadii(vh->blurNode, contentRadii, contentReach);
             }
         }
     }
@@ -14697,8 +14717,7 @@ void Compositor::syncViewDecorations(ViewId viewId)
     // Title bar and right-aligned window control buttons (WindowFrame.qml: 28 px buttons, 2 px gap, 8 px margin).
     if (tbH > 0) {
         const RectI tbLocal{0, -tbH, w, tbH};
-        const std::array<std::uint16_t, 4> tbRadii =
-            vh->shaded ? radii : std::array<std::uint16_t, 4>{radii[0], radii[1], 0, 0};
+        const std::array<std::uint16_t, 4> tbRadii = titleBarCornerRadii(radii, bodyH);
         const bool hasCachedChrome = (vh->titlebarTextureId != 0);
 
         const auto tbColor =
@@ -14706,14 +14725,14 @@ void Compositor::syncViewDecorations(ViewId viewId)
         m_scene.setGeometry(vh->ssdTitleBarNode, tbLocal);
         m_scene.setColor(vh->ssdTitleBarNode, tbColor);
         m_scene.setOpaque(vh->ssdTitleBarNode, tbColor[3] >= 0.999f);
-        m_scene.setCornerRadii(vh->ssdTitleBarNode, tbRadii);
+        m_scene.setCornerRadii(vh->ssdTitleBarNode, tbRadii, bodyH);
         m_scene.setCutout(vh->ssdTitleBarNode, RectI{}, {0, 0, 0, 0});
         m_scene.setShadowSoftness(vh->ssdTitleBarNode, 0.0f);
         m_scene.setEnabled(vh->ssdTitleBarNode, !hasCachedChrome);
 
         m_scene.setGeometry(vh->ssdTitleBarTexNode, tbLocal);
         m_scene.setExternalTextureId(vh->ssdTitleBarTexNode, vh->titlebarTextureId);
-        m_scene.setCornerRadii(vh->ssdTitleBarTexNode, tbRadii);
+        m_scene.setCornerRadii(vh->ssdTitleBarTexNode, tbRadii, bodyH);
         m_scene.setOpaque(vh->ssdTitleBarTexNode, false);
         m_scene.setOpacity(vh->ssdTitleBarTexNode, 1.0f);
         m_scene.setEnabled(vh->ssdTitleBarTexNode, hasCachedChrome);
@@ -20158,6 +20177,7 @@ void Compositor::syncViewInactiveDim(ViewId viewId)
         m_scene.setView(vh->ssdDimOverlayNode, viewId);
     }
     std::array<std::uint16_t, 4> dimRadii{0, 0, 0, 0};
+    std::int32_t dimReach = 0;
     const bool maximized = isViewMaximized(viewId);
     const bool showSsd = vh->serverDecorations && m_decorationStyle.enabled && !vh->noBorder && !maximized;
     if (showSsd) {
@@ -20165,11 +20185,12 @@ void Compositor::syncViewInactiveDim(ViewId viewId)
         const auto radii =
             m_decorationStyle.resolvedBorder(vh->borderRule, isViewTiled(viewId), /*active=*/false, maximized)
                 .frameRadii;
-        dimRadii = (tbH > 0) ? std::array<std::uint16_t, 4>{0, 0, radii[2], radii[3]} : radii;
+        dimRadii = contentCornerRadii(radii, tbH);
+        dimReach = -tbH;
     }
     m_scene.raiseToTop(vh->ssdDimOverlayNode);
     m_scene.setGeometry(vh->ssdDimOverlayNode, RectI{0, 0, vh->geometry.width, vh->geometry.height});
-    m_scene.setCornerRadii(vh->ssdDimOverlayNode, dimRadii);
+    m_scene.setCornerRadii(vh->ssdDimOverlayNode, dimRadii, dimReach);
     m_scene.setColor(vh->ssdDimOverlayNode, {0.0f, 0.0f, 0.0f, alpha});
     m_scene.setOpaque(vh->ssdDimOverlayNode, false);
     m_scene.setEnabled(vh->ssdDimOverlayNode, true);

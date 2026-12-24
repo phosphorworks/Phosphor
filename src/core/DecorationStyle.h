@@ -589,6 +589,23 @@ struct WindowBorder
     [[nodiscard]] bool operator==(const WindowBorder&) const noexcept = default;
 };
 
+/// The corners of a frame with @p radii that the title bar shows, with @p bodyHeight of the window below it. The bottom
+/// corners reach the title bar only in a window that is lower than the radius.
+[[nodiscard]] constexpr std::array<std::uint16_t, 4> titleBarCornerRadii(const std::array<std::uint16_t, 4>& radii,
+                                                                         std::int32_t bodyHeight) noexcept
+{
+    return {radii[0], radii[1], radii[2] > bodyHeight ? radii[2] : std::uint16_t{0},
+            radii[3] > bodyHeight ? radii[3] : std::uint16_t{0}};
+}
+
+/// The corners of a frame with @p radii that the content shows, below a title bar of @p titleBarHeight.
+[[nodiscard]] constexpr std::array<std::uint16_t, 4> contentCornerRadii(const std::array<std::uint16_t, 4>& radii,
+                                                                        std::int32_t titleBarHeight) noexcept
+{
+    return {radii[0] > titleBarHeight ? radii[0] : std::uint16_t{0},
+            radii[1] > titleBarHeight ? radii[1] : std::uint16_t{0}, radii[2], radii[3]};
+}
+
 /// @p top over @p bottom, as straight RGBA.
 [[nodiscard]] constexpr std::array<float, 4> colorOver(const std::array<float, 4>& top,
                                                        const std::array<float, 4>& bottom) noexcept
@@ -787,14 +804,17 @@ struct DecorationStyle
         if (maximized) {
             return border;
         }
-        if (rule.radius >= 0) {
-            border.radii.fill(static_cast<std::uint16_t>(rule.radius));
-            border.frameRadii = border.radii;
-        }
         if (rule.width >= 0) {
             const std::int32_t room = std::clamp<std::int32_t>(resolvedBorderWidth(tiled, true, maximized), 0, 20);
             border.width = std::clamp<std::int32_t>(rule.width, 0, 20);
             border.outside = std::min(border.width, room);
+        }
+        if (rule.radius >= 0) {
+            // The shadow has the radius of the outer edge of the band, and its pack rounds by 64 px at most.
+            border.radii.fill(static_cast<std::uint16_t>(std::clamp<std::int32_t>(rule.radius, 0, 64 - border.width)));
+            border.frameRadii = border.radii;
+        }
+        if (rule.width >= 0) {
             for (std::uint16_t& radius : border.frameRadii) {
                 if (radius > 0) {
                     radius = static_cast<std::uint16_t>(radius + border.width - border.outside);
