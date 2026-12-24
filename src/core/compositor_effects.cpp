@@ -2533,10 +2533,11 @@ void Compositor::placeShownTab(ViewId viewId, RectI groupGeometry, OutputId grou
     }
     if (!isViewMaximized(viewId) && !isViewFullscreen(viewId)) {
         target = limitTabContent(viewId, target);
-        acceptTabContent(viewId, target, /*settled=*/false);
     }
     if (!target.isEmpty() && vh->geometry != target) {
         (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true, skipAnimation);
+    } else {
+        settleXwaylandTab(viewId, target);
     }
     if (workspaceChanged && m_placementObserver.onViewStateChanged && m_views.alive(viewId)) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
@@ -2857,20 +2858,26 @@ ExclusiveInsets Compositor::tabStrip(const ViewHot& vh) const noexcept
     return strip;
 }
 
+RectI Compositor::askedTabContent(const ViewHot& vh) const noexcept
+{
+    if (vh.tabWidth.place <= 0 || vh.tabHeight.place <= 0) {
+        return {};
+    }
+    const ExclusiveInsets strip = tabStrip(vh);
+    return RectI{0, 0, std::max(1, vh.tabWidth.place - strip.left), std::max(1, vh.tabHeight.place - strip.top)};
+}
+
 Compositor::TabSides Compositor::belongsToTabPlace(ViewId viewId, const RectI& own) const noexcept
 {
     const ViewHot* const vh = m_views.hot(viewId);
-    if (!vh || own.isEmpty()) {
+    const RectI asked = vh ? askedTabContent(*vh) : RectI{};
+    if (asked.isEmpty() || own.isEmpty()) {
         return {};
     }
-    const ExclusiveInsets strip = tabStrip(*vh);
-    const ViewSizeHints hints = effectiveViewSizeHints(viewId);
-    const auto belongs = [](const TabSize& tab, std::int32_t size, std::int32_t stripSize, std::int32_t minimum) {
-        const std::int32_t asked = std::max(1, tab.place - stripSize);
-        return tab.place > 0 && (size == asked || size == std::max(asked, minimum) || size == tab.content);
-    };
-    return TabSides{.width = belongs(vh->tabWidth, own.width, strip.left, hints.minWidth),
-                    .height = belongs(vh->tabHeight, own.height, strip.top, hints.minHeight)};
+    const RectI limited = clampRectToSizeHints(asked, effectiveViewSizeHints(viewId));
+    return TabSides{
+        .width = own.width == asked.width || own.width == limited.width || own.width == vh->tabWidth.content,
+        .height = own.height == asked.height || own.height == limited.height || own.height == vh->tabHeight.content};
 }
 
 RectI Compositor::tabFrameOf(ViewId viewId, const RectI& own) const noexcept
@@ -2885,10 +2892,10 @@ RectI Compositor::tabFrameOf(ViewId viewId, const RectI& own) const noexcept
     const ExclusiveInsets strip = tabStrip(*vh);
     const TabSides belongs = belongsToTabPlace(viewId, own);
     if (belongs.width) {
-        frame.width += std::max(1, vh->tabWidth.place - strip.left) - own.width;
+        frame.width += vh->tabWidth.place - strip.left - own.width;
     }
     if (belongs.height) {
-        frame.height += std::max(1, vh->tabHeight.place - strip.top) - own.height;
+        frame.height += vh->tabHeight.place - strip.top - own.height;
     }
     return frame;
 }
@@ -2927,22 +2934,25 @@ void Compositor::keepTabFrameSize(ViewId viewId, const RectI& frame) noexcept
         return;
     }
     const bool keeps = vh->tabGroup.isValid() && !frame.isEmpty();
-    const RectI asked = placeGeometry(viewId, frame);
+    // The strip stays in the size. The frame can be smaller than the strip, and it must not grow with each group.
+    const ExclusiveInsets insets = decorationInsetsFor(*vh, hasTiledPlace(viewId), /*maximized=*/false);
     const ExclusiveInsets strip = tabStrip(*vh);
+    const std::int32_t width = std::max(1, frame.width - insets.left - insets.right + strip.left);
+    const std::int32_t height = std::max(1, frame.height - insets.top - insets.bottom + strip.top);
     const auto keep = [keeps](TabSize& tab, TabSize& start, bool isGrabbed, std::int32_t size) {
         const std::int32_t next = keeps ? size : 0;
         if (tab.place == next) {
             return;
         }
-        tab = TabSize{.place = next, .before = tab.before};
+        tab = TabSize{.place = next, .before = keeps ? tab.before : 0};
         if (isGrabbed && keeps) {
             // The start of the grab has the place of another group. Without a group it is still that of the window.
             start = TabSize{};
         }
     };
     const bool isGrabbed = m_interactiveGrab.view == viewId;
-    keep(vh->tabWidth, m_interactiveGrab.startTabWidth, isGrabbed, asked.width + strip.left);
-    keep(vh->tabHeight, m_interactiveGrab.startTabHeight, isGrabbed, asked.height + strip.top);
+    keep(vh->tabWidth, m_interactiveGrab.startTabWidth, isGrabbed, width);
+    keep(vh->tabHeight, m_interactiveGrab.startTabHeight, isGrabbed, height);
 }
 
 void Compositor::requestTabSize(ViewId viewId, const RectI& requested) noexcept
@@ -2974,29 +2984,23 @@ void Compositor::requestTabSize(ViewId viewId, const RectI& requested) noexcept
     };
     request(vh->tabWidth, belongs.width, strip.left, vh->geometry.width, requested.width);
     request(vh->tabHeight, belongs.height, strip.top, vh->geometry.height, requested.height);
+    settleXwaylandTab(viewId, requested);
 }
 
-void Compositor::acceptTabContent(ViewId viewId, const RectI& content, bool settled) noexcept
+void Compositor::settleXwaylandTab(ViewId viewId, const RectI& content) noexcept
 {
     ViewHot* const vh = m_views.hot(viewId);
-    if (!vh || content.isEmpty() || isViewMaximized(viewId) || isViewFullscreen(viewId)) {
+    if (!vh || !vh->isXwayland || content.isEmpty() || isViewMaximized(viewId) || isViewFullscreen(viewId)) {
         return;
     }
-    const TabSides belongs = belongsToTabPlace(viewId, content);
-    const auto accept = [settled](TabSize& tab, bool belongsToPlace, std::int32_t size) {
-        if (tab.place == 0) {
-            return;
-        }
-        if (!belongsToPlace || settled) {
-            if (tab.content > 0 && tab.content != size) {
-                tab.before = tab.content;
-            }
+    const auto settle = [](TabSize& tab, std::int32_t size) {
+        if (tab.place > 0) {
             tab.content = size;
+            tab.settled = true;
         }
-        tab.settled = tab.settled || settled;
     };
-    accept(vh->tabWidth, belongs.width, content.width);
-    accept(vh->tabHeight, belongs.height, content.height);
+    settle(vh->tabWidth, content.width);
+    settle(vh->tabHeight, content.height);
 }
 
 RectI Compositor::limitTabContent(ViewId viewId, const RectI& place) const noexcept
@@ -3015,13 +3019,14 @@ void Compositor::takeXwaylandTabSize(ViewId viewId, const RectI& size) noexcept
         return;
     }
     const ExclusiveInsets strip = tabStrip(*vh);
-    const auto take = [](TabSize& tab, std::int32_t next, std::int32_t stripSize) {
+    const TabSides belongs = belongsToTabPlace(viewId, size);
+    const auto take = [](TabSize& tab, bool belongsToPlace, std::int32_t next, std::int32_t stripSize) {
         if (tab.place == 0 || (tab.settled && next == tab.content)) {
             return;
         }
         // An X11 client first gets the new size, and can then ask for the size of before. That is a refusal, and not a
         // size that it chose.
-        if (tab.settled && next != tab.before) {
+        if (tab.settled && !belongsToPlace && next != tab.before) {
             tab.place = next + stripSize;
         }
         if (tab.settled) {
@@ -3030,8 +3035,8 @@ void Compositor::takeXwaylandTabSize(ViewId viewId, const RectI& size) noexcept
         tab.content = next;
         tab.settled = true;
     };
-    take(vh->tabWidth, size.width, strip.left);
-    take(vh->tabHeight, size.height, strip.top);
+    take(vh->tabWidth, belongs.width, size.width, strip.left);
+    take(vh->tabHeight, belongs.height, size.height, strip.top);
 }
 
 void Compositor::takeTabSize(ViewId viewId, bool acknowledged, bool drew) noexcept
@@ -3046,15 +3051,15 @@ void Compositor::takeTabSize(ViewId viewId, bool acknowledged, bool drew) noexce
         return;
     }
     const ExclusiveInsets strip = tabStrip(*vh);
-    const ViewSizeHints hints = effectiveViewSizeHints(viewId);
+    const RectI asked = askedTabContent(*vh);
+    const RectI limited = clampRectToSizeHints(asked, effectiveViewSizeHints(viewId));
     const auto take = [acknowledged, drew](TabSize& tab, std::int32_t size, std::int32_t stripSize,
-                                           std::int32_t minimum) {
-        const std::int32_t askedSize = std::max(1, tab.place - stripSize);
+                                           std::int32_t askedSize, std::int32_t limitedSize) {
         if (tab.place == 0 || (tab.settled && size == tab.content)) {
             return;
         }
         if (!tab.settled) {
-            if (size == std::max(askedSize, minimum)) {
+            if (size == askedSize || size == limitedSize) {
                 tab.content = size;
                 tab.settled = true;
                 return;
@@ -3073,8 +3078,8 @@ void Compositor::takeTabSize(ViewId viewId, bool acknowledged, bool drew) noexce
         // The client chose this size itself.
         tab = TabSize{.place = size + stripSize, .content = size, .settled = true};
     };
-    take(vh->tabWidth, vh->geometry.width, strip.left, hints.minWidth);
-    take(vh->tabHeight, vh->geometry.height, strip.top, hints.minHeight);
+    take(vh->tabWidth, vh->geometry.width, strip.left, asked.width, limited.width);
+    take(vh->tabHeight, vh->geometry.height, strip.top, asked.height, limited.height);
 }
 
 void Compositor::fitTabToFrame(ViewId viewId, const TabFrames& frames)
@@ -3119,8 +3124,9 @@ void Compositor::fitTabToFrame(ViewId viewId, const TabFrames& frames)
         if (inState) {
             storePlace(viewId, place);
         } else if (const RectI target = limitTabContent(viewId, place); !target.isEmpty() && vh->geometry != target) {
-            acceptTabContent(viewId, target, /*settled=*/false);
             (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true);
+        } else {
+            settleXwaylandTab(viewId, target);
         }
         if (isViewMaximized(viewId)) {
             (void)clampMappedViewToOutputUsableArea(viewId);

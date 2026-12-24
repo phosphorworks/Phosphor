@@ -33,6 +33,7 @@
 #include <xcb/xcbext.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -702,6 +703,7 @@ private Q_SLOTS:
     void netWmSyncRequestAndSizeHintsInLayoutTransaction();
     void normalHintsChangeAfterMapNotifiesPlacement();
     void layoutRetargetAndCancelOfSyncWindows();
+    void tabGroupOfRealX11Windows();
     void configureEchoesAndScaleModeAtAnOutputChange();
     void clipboardAndPrimaryBridgeWithIncrBothDirections();
     void xdndV5DragAndDropBridgeBothDirections();
@@ -1895,6 +1897,136 @@ void TestPhase10Xwayland::netWmSyncRequestAndSizeHintsInLayoutTransaction()
 
     xcb_sync_destroy_counter(xconn, counter);
     xcb_destroy_window(xconn, win);
+    xcb_flush(xconn);
+}
+
+/// Two real X11 windows share a tab group with chips. A minimum height stays in the X server too, and a client that
+/// asks for its old size again gets its place back when the group ends.
+void TestPhase10Xwayland::tabGroupOfRealX11Windows()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    Compositor comp;
+    OutputSpec spec;
+    spec.name = "HEADLESS-1";
+    spec.width = 1280;
+    spec.height = 720;
+    spec.scale = 1.0;
+    OutputSpec second = spec;
+    second.name = "HEADLESS-2";
+    second.x = 1280;
+    second.hasExplicitPosition = true;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec, second}), "phosphor-p10-tabs"));
+    TabIndicatorConfig chips;
+    chips.style = TabIndicatorStyle::Chips;
+    chips.edge = TabIndicatorEdge::Top;
+    comp.setTabIndicatorConfig(chips);
+
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.scaleMode = XwaylandScaleMode::AppScale;
+    opts.displayNumberStart = 110;
+    QVERIFY(xwMgr.start(comp, opts));
+    auto cleanup = qScopeGuard([&]() {
+        xwMgr.stop();
+        comp.shutdown();
+    });
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xwMgr.isReady();
+        },
+        5000));
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+    xcb_connection_t* xconn = connectXcbWhilePumping(comp, nullptr, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    QVERIFY(screen != nullptr);
+
+    std::array<xcb_window_t, 2> windows{};
+    std::array<ViewId, 2> views;
+    for (std::size_t i = 0; i < windows.size(); ++i) {
+        windows[i] = xcb_generate_id(xconn);
+        const std::uint32_t vals[2] = {screen->white_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+        xcb_create_window(xconn, XCB_COPY_FROM_PARENT, windows[i], screen->root, 0, 0, 400, 400, 0,
+                          XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK,
+                          vals);
+        if (i == 0) {
+            xcb_size_hints_t hints{};
+            xcb_icccm_size_hints_set_min_size(&hints, 200, 400);
+            xcb_icccm_set_wm_normal_hints(xconn, windows[i], &hints);
+        }
+        QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, windows[i], 400, 400, 0xFF228844u));
+        QVERIFY(pumpUntil(
+            comp, nullptr,
+            [&]() {
+                for (const ViewId id : comp.views().ids()) {
+                    if (comp.views().hot(id)->mapped && (i == 0 || id != views[0])) {
+                        views[i] = id;
+                        return true;
+                    }
+                }
+                return false;
+            },
+            4000));
+        comp.setViewServerDecorations(views[i], false);
+        QVERIFY(comp.setViewGeometry(views[i], RectI{200, 100, 400, 400}));
+    }
+    // The compositor and the X server agree on the height.
+    const auto hasHeight = [&](std::size_t i, int height) {
+        return pumpUntil(
+            comp, nullptr,
+            [&]() {
+                auto* const reply = pollXcbReply<xcb_get_geometry_reply_t>(
+                    comp, nullptr, xconn, xcb_get_geometry(xconn, windows[i]).sequence);
+                const int drawn = reply ? reply->height : 0;
+                std::free(reply);
+                return drawn == height && comp.views().hot(views[i])->geometry.height == height;
+            },
+            3000);
+    };
+    QVERIFY(hasHeight(0, 400));
+    QVERIFY(hasHeight(1, 400));
+
+    const TabGroupId group = comp.createTabGroup(views[0]);
+    QVERIFY(comp.addViewToTabGroup(group, views[1]));
+    QVERIFY(hasHeight(0, 400));
+    QVERIFY(hasHeight(1, 365));
+    QVERIFY(comp.setViewMaximized(views[0], true));
+    QVERIFY(comp.activateTabInGroup(group, views[1]));
+    QVERIFY(comp.activateTabInGroup(group, views[0]));
+    QVERIFY(comp.setViewMaximized(views[0], false));
+    QVERIFY(hasHeight(0, 400));
+
+    // The output of the group goes away and comes back.
+    const OutputId away = comp.outputs().ids()[1];
+    QVERIFY(comp.moveViewToOutput(views[0], away));
+    QVERIFY(hasHeight(0, 400));
+    QVERIFY(comp.removeOutput(away));
+    QVERIFY(hasHeight(0, 400));
+    const OutputId back = comp.addOutput(second);
+    QCOMPARE(comp.views().hot(views[0])->output, back);
+    QVERIFY(hasHeight(0, 400));
+    QCOMPARE(comp.ownFrame(views[0]).height, 400);
+
+    // The second client does not want the size of the group.
+    const std::uint32_t oldHeight = 400;
+    xcb_configure_window(xconn, windows[1], XCB_CONFIG_WINDOW_HEIGHT, &oldHeight);
+    xcb_flush(xconn);
+    QVERIFY(hasHeight(1, 400));
+
+    QVERIFY(comp.removeViewFromTabGroup(views[1]));
+    QVERIFY(hasHeight(0, 400));
+    QVERIFY(hasHeight(1, 400));
+    for (const xcb_window_t window : windows) {
+        xcb_destroy_window(xconn, window);
+    }
     xcb_flush(xconn);
 }
 

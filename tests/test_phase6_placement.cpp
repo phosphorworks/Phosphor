@@ -1115,6 +1115,42 @@ struct ChipFixture : StateFixture
     }
 };
 
+/// Two X11 windows without a title bar, which can share a tab group with chips. The window manager of Xwayland does not
+/// run, so a test gives the answers of the client itself.
+struct X11TabFixture : StateFixture
+{
+    ViewId a;
+    ViewId b;
+    TabGroupId group;
+
+    bool open(int height, const ViewSizeHints& hints)
+    {
+        if (!init()) {
+            return false;
+        }
+        comp.setTabIndicatorConfig(ChipFixture::chips());
+        const RectI place{200, 100, 400, height};
+        a = comp.createXwaylandView(SurfaceId{}, place, "First", "org.test.a", hints);
+        b = comp.createXwaylandView(SurfaceId{}, place, "Second", "org.test.b", ViewSizeHints{});
+        bool placed = true;
+        for (const ViewId view : {a, b}) {
+            comp.setViewServerDecorations(view, false);
+            comp.setXwaylandViewMapped(view, true);
+            placed = comp.setViewGeometry(view, place) && placed;
+        }
+        return placed;
+    }
+    bool join()
+    {
+        group = comp.createTabGroup(a);
+        return comp.addViewToTabGroup(group, b);
+    }
+    int height() const
+    {
+        return comp.views().hot(a)->geometry.height;
+    }
+};
+
 /// One output with the runtime on it, and up to three clients windows that answer each configure.
 struct ModeFixture
 {
@@ -10515,8 +10551,8 @@ private Q_SLOTS:
         QCOMPARE(f.comp.viewFrameGeometry(f.a).height, frame.height + 30);
     }
 
-    /// The group ends during a resize that the user cancels, or its indicator moves to another edge. The window has its
-    /// size from before the resize, also when its client drew another size than the one asked for.
+    /// The group ends during a resize that the user cancels. The window has its size from before the resize, also when
+    /// its client drew another size than the one asked for.
     void testCancelledResizeAfterTheGroupEnds_data()
     {
         QTest::addColumn<int>("minimum");
@@ -10670,6 +10706,192 @@ private Q_SLOTS:
         QVERIFY(f.comp.removeViewFromTabGroup(b));
         QCOMPARE(height(a), 400);
         QCOMPARE(height(b), 300);
+    }
+
+    /// An X11 tab with a minimum leaves a state. It has its minimum and never less, and its
+    /// place stays.
+    void testX11TabReturnsWithItsMinimum_data()
+    {
+        QTest::addColumn<QString>("from");
+        QTest::addColumn<bool>("endsInState");
+        QTest::newRow("maximized") << QStringLiteral("maximized") << false;
+        QTest::newRow("fullscreen") << QStringLiteral("fullscreen") << false;
+        QTest::newRow("maximized, the group ends in the state") << QStringLiteral("maximized") << true;
+    }
+    void testX11TabReturnsWithItsMinimum()
+    {
+        QFETCH(QString, from);
+        QFETCH(bool, endsInState);
+        X11TabFixture f;
+        ViewSizeHints hints;
+        hints.minHeight = 400;
+        QVERIFY(f.open(400, hints));
+        QVERIFY(f.join());
+        QCOMPARE(f.height(), 400);
+        const auto setState = [&](bool on) {
+            return from == QStringLiteral("fullscreen") ? f.comp.setViewFullscreen(f.a, on)
+                                                        : f.comp.setViewMaximized(f.a, on);
+        };
+        QVERIFY(setState(true));
+        // The place in the group is smaller than the minimum.
+        QVERIFY(f.comp.activateTabInGroup(f.group, f.b));
+        QVERIFY(f.comp.activateTabInGroup(f.group, f.a));
+        if (endsInState) {
+            QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+        }
+        QVERIFY(setState(false));
+        QCOMPARE(f.height(), 400);
+        QCOMPARE(f.comp.ownFrame(f.a).height, 400);
+    }
+
+    /// An X11 window with a minimum gets or loses its tab during a grab, and the user cancels. It has its minimum, and
+    /// what the indicator takes counts once.
+    void testX11TabKeepsItsMinimumInAGrab_data()
+    {
+        QTest::addColumn<bool>("resize");
+        QTest::addColumn<bool>("starts");
+        QTest::newRow("move, the group starts") << false << true;
+        QTest::newRow("move, the group ends") << false << false;
+        QTest::newRow("resize, the group starts") << true << true;
+        QTest::newRow("resize, the group ends") << true << false;
+    }
+    void testX11TabKeepsItsMinimumInAGrab()
+    {
+        QFETCH(bool, resize);
+        QFETCH(bool, starts);
+        X11TabFixture f;
+        ViewSizeHints hints;
+        hints.minHeight = 400;
+        QVERIFY(f.open(400, hints));
+        if (!starts) {
+            QVERIFY(f.join());
+            // The layout gives the group a frame that is smaller than the minimum.
+            const LayoutTransactionTarget small{.view = f.a,
+                                                .targetGeometry = {200, 135, 400, 265},
+                                                .placeFrame = {200, 100, 400, 300}};
+            QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&small, 1)) != 0);
+            QCOMPARE(f.height(), 400);
+        }
+        f.comp.injectPointerMotionAbsolute(1, 590, 390);
+        QVERIFY(resize ? f.comp.beginInteractiveResize(f.a, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT)
+                       : f.comp.beginInteractiveMove(f.a));
+        f.comp.injectPointerMotionAbsolute(2, 610, 390);
+        QVERIFY(starts ? f.join() : f.comp.removeViewFromTabGroup(f.b));
+        QCOMPARE(f.height(), 400);
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        QCOMPARE(f.height(), 400);
+        QCOMPARE(f.comp.views().hot(f.a)->geometry.width, 400);
+    }
+
+    /// An X11 client with steps for its size takes the size of each group, or asks for its old size again. Its window
+    /// has the same size after each group.
+    void testX11TabWithStepsKeepsItsSize_data()
+    {
+        QTest::addColumn<bool>("refuses");
+        QTest::newRow("takes the size") << false;
+        QTest::newRow("asks for the old size") << true;
+    }
+    void testX11TabWithStepsKeepsItsSize()
+    {
+        QFETCH(bool, refuses);
+        X11TabFixture f;
+        ViewSizeHints hints;
+        hints.minHeight = 20;
+        hints.baseHeight = 20;
+        hints.heightInc = 20;
+        QVERIFY(f.open(300, hints));
+        for (int round = 0; round < 3; ++round) {
+            QVERIFY(f.join());
+            QCOMPARE(f.height(), 260);
+            RectI answer = f.comp.views().hot(f.a)->geometry;
+            f.comp.updateXwaylandViewGeometryFromClient(f.a, answer);
+            if (refuses) {
+                answer.height = 300;
+                f.comp.updateXwaylandViewGeometryFromClient(f.a, answer);
+            }
+            QCOMPARE(f.comp.ownFrame(f.a).height, 300);
+            QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+            QCOMPARE(f.height(), 300);
+        }
+    }
+
+    /// A window that is lower than the strip of the indicator does not grow with each group.
+    void testWindowLowerThanItsIndicatorStays()
+    {
+        X11TabFixture f;
+        QVERIFY(f.open(20, ViewSizeHints{}));
+        for (int round = 0; round < 3; ++round) {
+            QVERIFY(f.join());
+            QCOMPARE(f.height(), 1);
+            QCOMPARE(f.comp.ownFrame(f.a).height, 20);
+            QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+            QCOMPARE(f.height(), 20);
+        }
+    }
+
+    /// An X11 tab does not answer a layout in time. The first size that its client chooses after that is its own.
+    void testX11TabChoosesASizeAfterALateLayout()
+    {
+        X11TabFixture f;
+        QVERIFY(f.open(300, ViewSizeHints{}));
+        QVERIFY(f.join());
+        XwaylandHooks hooks;
+        hooks.onBeginTransactionConfigure = [](void*, ViewId, const RectI&, bool, std::uint64_t* serial) {
+            *serial = 7;
+            return true;
+        };
+        f.comp.setXwaylandHooks(hooks);
+        const auto noHooks = qScopeGuard([&f] {
+            f.comp.setXwaylandHooks(XwaylandHooks{});
+        });
+        const LayoutTransactionTarget target{.view = f.a,
+                                             .targetGeometry = {200, 135, 400, 465},
+                                             .placeFrame = {200, 100, 400, 500}};
+        LayoutTransactionManager& layouts = f.comp.layoutTransactions();
+        QVERIFY(layouts.beginTransaction(f.comp, std::span<const LayoutTransactionTarget>(&target, 1), 1000, 1000)
+                != 0);
+        QVERIFY(layouts.entryFor(f.a) != nullptr);
+        QVERIFY(layouts.tryComplete(f.comp, 5000));
+        QCOMPARE(f.height(), 465);
+        f.comp.updateXwaylandViewGeometryFromClient(f.a, RectI{200, 135, 400, 600});
+        QCOMPARE(f.comp.ownFrame(f.a).height, 635);
+    }
+
+    /// The client draws one more frame of its old size, and the user moves the window. The size that the compositor
+    /// asked for stays, also when the user cancels the move.
+    void testMoveKeepsTheRequest_data()
+    {
+        QTest::addColumn<bool>("moves");
+        QTest::addColumn<bool>("cancelled");
+        QTest::newRow("a press that the user cancels") << false << true;
+        QTest::newRow("a move that the user cancels") << true << true;
+        QTest::newRow("a move") << true << false;
+    }
+    void testMoveKeepsTheRequest()
+    {
+        QFETCH(bool, moves);
+        QFETCH(bool, cancelled);
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.move", "Move", 400, 300));
+        const ViewId view = f.onlyViewId();
+        QVERIFY(f.comp.setViewGeometry(view, RectI{200, 100, 600, 400}));
+        f.client.pump(f.comp);
+        QVERIFY(window.commitSize(f.client, f.comp, 400, 300, 0));
+        f.comp.injectPointerMotionAbsolute(1, 300, 200);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        if (moves) {
+            f.comp.injectPointerMotionAbsolute(2, 330, 220);
+        }
+        const RectI place = moves ? RectI{230, 120, 600, 400} : RectI{200, 100, 600, 400};
+        QCOMPARE(f.comp.ownFrame(view), f.comp.placeFrame(view, place));
+        f.comp.endInteractiveGrab(cancelled);
+        f.client.pump(f.comp);
+        QCOMPARE(window.lastConfigureWidth, 600);
+        QCOMPARE(window.lastConfigureHeight, 400);
+        const RectI end = cancelled ? RectI{200, 100, 600, 400} : place;
+        QCOMPARE(f.comp.ownFrame(view), f.comp.placeFrame(view, end));
     }
 
     /// The client draws one more frame of its old size, and the user presses the border and moves nothing. The size
