@@ -1692,6 +1692,45 @@ void TestPhase14ShaderLifting::blurStaysBelowAWideBorder()
     // The blur is still inside: the middle of the right edge gets light.
     QVERIFY(cutImg.pixelColor(412, 230).green() > 45);
 
+    // At a fractional scale, the frame and the blur round to different pixels: 102 * 1.25 is 127.5.
+    QVERIFY(rig.comp.setOutputScale(rig.outId, 1.25));
+    rig.comp.setViewGeometry(vid, RectI{102, 102, 220, 140});
+    scene.setGeometry(white, RectI{0, 0, 101, 384});
+    QVERIFY(capture(cut, cutImg));
+    QVERIFY2(cutImg.pixelColor(129, 129).green() <= 2, qPrintable(cutImg.pixelColor(129, 129).name()));
+    // Just inside the border, 8 px from the white. At the scale of 1 the distance is 7 px.
+    QVERIFY2(cutImg.pixelColor(134, 215).green() > 45, qPrintable(cutImg.pixelColor(134, 215).name()));
+    QVERIFY(rig.comp.setOutputScale(rig.outId, 1.0));
+
+    // The outer radius of 64 px is larger than the title bar, so the pack also cuts the top of the content.
+    rig.comp.setViewServerDecorations(vid, true);
+    rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 140});
+    scene.setGeometry(white, RectI{420, 0, 220, 480});
+    SurfaceDecorationController::ViewRuleOverrides large;
+    large.hasChainOverride = true;
+    large.chainOverride = {QStringLiteral("border")};
+    large.chainParams.insert(QStringLiteral("border"),
+                             QVariantMap{{QStringLiteral("borderWidth"), 4},
+                                         {QStringLiteral("cornerRadius"), 60},
+                                         {QStringLiteral("activeColor"), QStringLiteral("#80ff0000")},
+                                         {QStringLiteral("inactiveColor"), QStringLiteral("#80ff0000")}});
+    QVERIFY(capture(large, cutImg));
+    QVERIFY2(cutImg.pixelColor(418, 161).green() <= 2, qPrintable(cutImg.pixelColor(418, 161).name()));
+
+    // The pack that belongs to a theme is in the chain of the style. It has a radius of its own.
+    style.cornerRadii = {0, 0, 0, 0};
+    style.activeBorderColor = {0.0f, 0.0f, 0.0f, 1.0f};
+    style.themeSurfaceShaderPack = "border-gradient";
+    rig.comp.setDecorationStyle(style);
+    QVERIFY(rig.waitForSurfacePack(QStringLiteral("border-gradient")));
+    QVERIFY(capture({}, cutImg));
+    QVERIFY2(cutImg.pixelColor(419, 299).green() <= 2, qPrintable(cutImg.pixelColor(419, 299).name()));
+    QVERIFY(cutImg.pixelColor(412, 230).green() > 45);
+    style.themeSurfaceShaderPack.clear();
+    rig.comp.setDecorationStyle(style);
+    rig.comp.setViewServerDecorations(vid, false);
+    rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 140});
+
     // A pack that fades the window away takes the blur with it.
     SurfaceDecorationController::ViewRuleOverrides gone;
     gone.hasChainOverride = true;
