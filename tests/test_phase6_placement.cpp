@@ -15103,6 +15103,119 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QVERIFY2(widthOf() > 1000, qPrintable(QString::number(widthOf())));
     }
+
+    /// Placement hears that a click on the title bar moved nothing. A drag counts, also when it ends where it began.
+    void testEndOfAMoveTellsAClickFromADrag_data()
+    {
+        QTest::addColumn<QList<QPointF>>("motions");
+        QTest::addColumn<bool>("isClick");
+        QTest::addColumn<bool>("atTheEdge");
+        QTest::newRow("no motion") << QList<QPointF>{} << true << false;
+        QTest::newRow("the edge holds the window") << QList<QPointF>{{155.0, 19.0}} << true << true;
+        QTest::newRow("the edge holds the window in a drag") << QList<QPointF>{{150.0, 0.0}} << false << true;
+        QTest::newRow("a drag away from the edge") << QList<QPointF>{{155.0, 19.0}, {250.0, 115.0}} << false << true;
+        QTest::newRow("less than a pixel") << QList<QPointF>{{150.3, 15.0}} << true << false;
+        QTest::newRow("a drag") << QList<QPointF>{{250.0, 115.0}} << false << false;
+        QTest::newRow("a drag that comes back") << QList<QPointF>{{250.0, 115.0}, {150.0, 15.0}} << false << false;
+    }
+    void testEndOfAMoveTellsAClickFromADrag()
+    {
+        QFETCH(QList<QPointF>, motions);
+        QFETCH(bool, isClick);
+        QFETCH(bool, atTheEdge);
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.clickdrag", "Click", 400, 300));
+        const ViewId view = f.onlyViewId();
+        // The edge of the screen is near enough to pull the window.
+        const RectI place = atTheEdge ? RectI{f.usable.x, f.usable.y, 400, 300} : RectI{6, 6, 400, 300};
+        f.comp.setViewServerDecorations(view, false);
+        QVERIFY(f.comp.setViewGeometry(view, place));
+        f.client.pump(f.comp);
+        std::vector<bool> ends;
+        PlacementObserver observer;
+        observer.userData = &ends;
+        observer.onViewMoveResizeFinished = [](void* userData, ViewId, bool, bool cancelled) {
+            static_cast<std::vector<bool>*>(userData)->push_back(cancelled);
+        };
+        f.comp.setPlacementObserver(observer);
+        const auto noObserver = qScopeGuard([&f] {
+            f.comp.setPlacementObserver(PlacementObserver{});
+        });
+        f.comp.injectPointerMotionAbsolute(1, 150.0, 15.0);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        std::uint32_t time = 2;
+        for (const QPointF& at : motions) {
+            f.comp.injectPointerMotionAbsolute(time++, at.x(), at.y());
+        }
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        QCOMPARE(ends, std::vector<bool>{isClick});
+        if (isClick) {
+            QCOMPARE(f.comp.views().hot(view)->geometry, place);
+        }
+    }
+
+    /// The user tears a tab off with one motion and lets it go. That is a drag and no click.
+    void testTabTornOffWithOneMotionIsADrag()
+    {
+        ChipFixture f;
+        QVERIFY(f.open(RectI{200, 100, 400, 300}));
+        std::vector<bool> ends;
+        PlacementObserver observer;
+        observer.userData = &ends;
+        observer.onViewMoveResizeFinished = [](void* userData, ViewId, bool, bool cancelled) {
+            static_cast<std::vector<bool>*>(userData)->push_back(cancelled);
+        };
+        f.comp.setPlacementObserver(observer);
+        const auto noObserver = qScopeGuard([&f] {
+            f.comp.setPlacementObserver(PlacementObserver{});
+        });
+        const QPointF at = f.chip(1);
+        f.press(at, BTN_LEFT);
+        f.comp.injectPointerMotionAbsolute(3, at.x() + 100, at.y() + 200);
+        f.comp.injectPointerButton(4, BTN_LEFT, false);
+        QVERIFY(!f.comp.views().hot(f.b)->tabGroup.isValid());
+        QCOMPARE(ends, std::vector<bool>{false});
+    }
+
+    /// A terminal rounds its size down, so it is smaller than its zone. A click on its title bar keeps the zone, also
+    /// when the mouse moves by less than a pixel.
+    void testClickOnATerminalKeepsItsZone_data()
+    {
+        QTest::addColumn<double>("motion");
+        QTest::newRow("no motion") << 0.0;
+        QTest::newRow("less than a pixel") << 0.3;
+    }
+    void testClickOnATerminalKeepsItsZone()
+    {
+        QFETCH(double, motion);
+        ModeFixture f;
+        f.step = 7;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-termclick")));
+        const QString zone = f.assignColumns();
+        QVERIFY(f.open(0, "app.termclick", 301, 203));
+        const ViewId view = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(view, true);
+        auto* const tracker = f.placement->runtime()->windowTracker();
+        const QString id = f.placement->canonicalIdForView(view);
+        tracker->snapEngine()->commitSnap(id, zone, QStringLiteral("OUT-1"));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewGeometry(view, f.comp.frameToContentGeometry(view, RectI{8, 8, 388, 784})));
+        QVERIFY(f.settle());
+        const RectI before = f.comp.views().hot(view)->geometry;
+        QVERIFY(before != f.comp.views().hot(view)->pendingGeometry);
+        f.comp.injectPointerMotionAbsolute(1, 100, 20);
+        QVERIFY(f.comp.beginInteractiveMove(view));
+        if (motion > 0.0) {
+            f.comp.injectPointerMotionAbsolute(2, 100 + motion, 20);
+        }
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        QVERIFY(f.settle());
+        QCOMPARE(tracker->getZoneForWindow(id), zone);
+        QVERIFY(!f.comp.views().hot(view)->floating);
+        QCOMPARE(f.comp.views().hot(view)->geometry, before);
+    }
 };
 
 int main(int argc, char** argv)
