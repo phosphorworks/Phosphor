@@ -180,6 +180,7 @@ void XwaylandWm::shutdown()
         xcb_flush(m_conn);
         xcb_disconnect(m_conn);
         m_conn = nullptr;
+        m_unreadEvents.clear();
     }
     m_screen = nullptr;
     Compositor* const comp = m_compositor;
@@ -749,7 +750,7 @@ void XwaylandWm::dispatchEvents()
                 return;
             }
             while (dispatched < kMaxEventsPerDispatch) {
-                xcb_generic_event_t* const ev = xcb_poll_for_event(m_conn);
+                xcb_generic_event_t* const ev = nextEvent(&xcb_poll_for_event);
                 if (!ev) {
                     break;
                 }
@@ -776,7 +777,7 @@ void XwaylandWm::dispatchEvents()
             // xcb_flush() polls POLLIN|POLLOUT and can read incoming X11 events off the socket
             // into libxcb's internal queue, leaving the fd unreadable to epoll. Drain any newly
             // queued event before returning to the event loop.
-            xcb_generic_event_t* const queued = xcb_poll_for_queued_event(m_conn);
+            xcb_generic_event_t* const queued = nextEvent(&xcb_poll_for_queued_event);
             if (!queued) {
                 return;
             }
@@ -804,6 +805,32 @@ void XwaylandWm::dispatchEvents()
     if (reschedule) {
         scheduleDispatch();
     }
+}
+
+xcb_generic_event_t* XwaylandWm::nextEvent(xcb_generic_event_t* (*poll)(xcb_connection_t*))
+{
+    if (m_unreadEvents.empty()) {
+        return poll(m_conn);
+    }
+    xcb_generic_event_t* const event = m_unreadEvents.front().release();
+    m_unreadEvents.pop_front();
+    return event;
+}
+
+bool XwaylandWm::hasUnreadUnmap(xcb_window_t window)
+{
+    while (xcb_generic_event_t* const event = xcb_poll_for_event(m_conn)) {
+        m_unreadEvents.emplace_back(event);
+    }
+    if (m_unreadEvents.empty()) {
+        return false;
+    }
+    // The socket can be empty now, so nothing else wakes the event loop for these events.
+    scheduleDispatch();
+    return std::any_of(m_unreadEvents.cbegin(), m_unreadEvents.cend(), [window](const auto& event) {
+        return (event->response_type & ~0x80u) == XCB_UNMAP_NOTIFY
+            && reinterpret_cast<const xcb_unmap_notify_event_t*>(event.get())->window == window;
+    });
 }
 
 void XwaylandWm::handleEvent(xcb_generic_event_t* event)
@@ -1692,6 +1719,12 @@ void XwaylandWm::writeNetWmState(X11WindowRecord& rec)
     }
     rec.hasUnwrittenStates = !rec.mapped && !rec.isMapPending;
     if (rec.hasUnwrittenStates) {
+        return;
+    }
+    // The client can have unmapped its window and written the states for the next map, and the events of that still
+    // wait. A write now would replace those states.
+    if (hasUnreadUnmap(rec.window)) {
+        rec.hasUnwrittenStates = true;
         return;
     }
     std::vector<xcb_atom_t> states;
