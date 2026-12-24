@@ -1215,7 +1215,9 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
                 bp.insert(QStringLiteral("borderWidth"), effBw);
                 bp.insert(QStringLiteral("cornerRadius"), cornerRad);
                 bp.insert(QStringLiteral("roundBottomCorners"), roundBottom);
-                bp.insert(QStringLiteral("edgeSoftness"), 0.7);
+                // Half a pixel to each side. A straight edge on a pixel boundary then fills its pixels, and a round
+                // corner stays smooth.
+                bp.insert(QStringLiteral("edgeSoftness"), 0.5);
                 bp.insert(QStringLiteral("activeColor"), activeHex);
                 bp.insert(QStringLiteral("inactiveColor"), inactiveHex);
                 bp.insert(QStringLiteral("useThemeNeutral"), false);

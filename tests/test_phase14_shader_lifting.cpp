@@ -430,6 +430,7 @@ private Q_SLOTS:
     void builtInSsdBorderAndShadowUnificationThroughTier1();
     void borderOfAnUnfocusedWindowLiesOnItsSurface_data();
     void borderOfAnUnfocusedWindowLiesOnItsSurface();
+    void borderFillsItsPixelsOnAStraightEdge();
     void builtInSsdBorderSurvivesFullDamageInPieces();
     void defaultOpenCloseAnimationPackAndReducedMotionPlainFade();
 };
@@ -1093,6 +1094,73 @@ void TestPhase14ShaderLifting::borderOfAnUnfocusedWindowLiesOnItsSurface()
                  qPrintable(QStringLiteral("%1 on %2, expected %3")
                                 .arg(seen.name(), white ? QStringLiteral("white") : QStringLiteral("black"),
                                      expected.name())));
+    }
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void TestPhase14ShaderLifting::borderFillsItsPixelsOnAStraightEdge()
+{
+    LiftRig rig;
+    if (!rig.initGpu()) {
+        QSKIP("Vulkan unavailable");
+    }
+    QVERIFY(rig.initCompositorAndRenderer(640, 480));
+    QVERIFY(rig.waitForSurfacePack(QStringLiteral("border")));
+    EffectsConfig fx = rig.comp.effectsConfig();
+    fx.animationsEnabled = false;
+    rig.comp.setEffectsConfig(fx);
+    DecorationStyle style = rig.comp.decorationStyle();
+    style.enabled = true;
+    style.borderWidth = 2;
+    style.activeBorderColor = {1.0f, 0.0f, 0.0f, 1.0f};
+    style.inactiveBorderWidth = 1;
+    style.shadowEnabled = false;
+    rig.comp.setDecorationStyle(style);
+
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 140, 0xFF182430u, "Edge"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 140});
+    rig.comp.setViewServerDecorations(vid, true);
+
+    std::uint32_t frame = 0;
+    for (const bool focused : {false, true}) {
+        rig.comp.focusView(focused ? vid : ViewId{});
+        const QColor line = focused ? QColor(255, 0, 0) : QColor(27, 36, 55);
+        const int width = focused ? 2 : 1;
+        for (const bool white : {false, true}) {
+            const float ground = white ? 1.0f : 0.0f;
+            rig.comp.setBackgroundColor({ground, ground, ground, 1.0f});
+            frame += 16;
+            QCOMPARE(rig.renderer.renderFrame(rig.comp, frame, /*forceRenderAll=*/true), std::uint32_t{1});
+            QImage img;
+            QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, img));
+            const auto check = [&](int x, const QColor& expected) {
+                const QColor seen = img.pixelColor(x, 230);
+                QVERIFY2(std::abs(seen.red() - expected.red()) <= 1 && std::abs(seen.green() - expected.green()) <= 1
+                             && std::abs(seen.blue() - expected.blue()) <= 1,
+                         qPrintable(QStringLiteral("%1 at %2, expected %3, focused %4, white %5")
+                                        .arg(seen.name())
+                                        .arg(x)
+                                        .arg(expected.name())
+                                        .arg(focused)
+                                        .arg(white)));
+            };
+            // The wallpaper, each pixel of the border, and the window.
+            check(199 - width, white ? QColor(255, 255, 255) : QColor(0, 0, 0));
+            for (int x = 200 - width; x < 200; ++x) {
+                check(x, line);
+            }
+            check(200, QColor(0x18, 0x24, 0x30));
+        }
     }
     QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
 }
