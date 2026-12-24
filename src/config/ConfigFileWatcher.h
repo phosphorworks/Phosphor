@@ -5,7 +5,8 @@
 
 #include <config/ConfigFileFingerprint.h>
 
-#include <QFileSystemWatcher>
+#include <PhosphorFsLoader/WatchedFileSet.h>
+
 #include <QObject>
 #include <QString>
 #include <QTimer>
@@ -39,7 +40,7 @@ struct ConfigFileWatcherHooks
 /**
  * @brief Reloads the config file after it changes.
  *
- * It watches the file and its directory, or the nearest existing ancestor while the directory is missing. It reloads
+ * It watches the file, its symlink chain, and its ancestor directories through `WatchedFileSet`. It reloads
  * ReloadDelay after the last change, and only when the fingerprint of the file differs from the loaded one. It never
  * reloads while the session is locked. After the unlock, it compares the fingerprints again.
  *
@@ -64,17 +65,13 @@ public:
     void stop();
 
 private:
-    void ensureWatchPaths();
-    void onPathChanged();
     void onReloadDelayElapsed();
     void scheduleReloadIfChanged();
     [[nodiscard]] bool isReloadNeeded() const;
 
     QString m_path;
-    QString m_dir;
-    QString m_ancestorDir;
     ConfigFileWatcherHooks m_hooks;
-    QFileSystemWatcher m_watcher;
+    PhosphorFsLoader::WatchedFileSet m_watcher;
     QTimer m_delay;
     bool m_stopped = false;
 };

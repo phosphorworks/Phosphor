@@ -10,10 +10,12 @@
 #include <QDir>
 #include <QFile>
 #include <QIODevice>
+#include <QSaveFile>
 #include <QString>
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -97,6 +99,7 @@ private Q_SLOTS:
 
     void reloadsOnceForSeveralChanges();
     void reloadsWhenTheDirectoryAppears();
+    void reloadsWhenSymlinkTargetIsReplacedOrRetargeted();
     void changeWhileLockedReloadsOnceAfterUnlock();
     void lockDuringTheDelayPostponesTheReload();
     void failedLockStillReloads();
@@ -117,11 +120,15 @@ void TestConfigFileWatcher::init()
 {
     m_f = std::make_unique<Fixture>();
     QVERIFY(m_f->dir.isValid());
-    if (qstrcmp(QTest::currentTestFunction(), "reloadsWhenTheDirectoryAppears") != 0) {
+    const char* const name = QTest::currentTestFunction();
+    if (qstrcmp(name, "reloadsWhenSymlinkTargetIsReplacedOrRetargeted") == 0) {
+        return;
+    }
+    if (qstrcmp(name, "reloadsWhenTheDirectoryAppears") != 0) {
         QVERIFY(m_f->change());
     }
     m_f->load();
-    if (qstrcmp(QTest::currentTestFunction(), "writeBeforeTheWatcherStartsReloadsOnce") == 0) {
+    if (qstrcmp(name, "writeBeforeTheWatcherStartsReloadsOnce") == 0) {
         QVERIFY(m_f->change());
     }
     m_f->startWatcher();
@@ -150,6 +157,55 @@ void TestConfigFileWatcher::reloadsWhenTheDirectoryAppears()
     // The watch moved from the ancestor to the file.
     QVERIFY(m_f->change());
     QTRY_COMPARE(m_f->reloads, 2);
+}
+
+void TestConfigFileWatcher::reloadsWhenSymlinkTargetIsReplacedOrRetargeted()
+{
+    const QString configDir = m_f->dir.filePath(QStringLiteral("phosphor"));
+    const QString targetsDir = m_f->dir.filePath(QStringLiteral("targets"));
+    QVERIFY(QDir().mkpath(configDir));
+    QVERIFY(QDir().mkpath(targetsDir));
+
+    const QString targetA = targetsDir + QStringLiteral("/a.json");
+    const QString targetB = targetsDir + QStringLiteral("/b.json");
+    const auto writeAtomic = [](const QString& filePath, const QByteArray& content) {
+        QSaveFile file(filePath);
+        return file.open(QIODevice::WriteOnly) && file.write(content) == content.size() && file.commit();
+    };
+    const auto appendByte = [](const QString& filePath) {
+        QFile file(filePath);
+        return file.open(QIODevice::WriteOnly | QIODevice::Append) && file.write(" ") == 1;
+    };
+
+    QVERIFY(writeAtomic(targetA, "v1"));
+    QVERIFY(writeAtomic(targetB, "v3-target-b"));
+    QVERIFY(QFile::link(targetA, m_f->path));
+    m_f->load();
+    m_f->startWatcher();
+
+    // Atomic replacement of the symlink target in another directory replaces the inode and re-arms the watch.
+    QVERIFY(writeAtomic(targetA, "v2-replaced"));
+    QTRY_COMPARE(m_f->reloads, 1);
+    QTest::qWait(kSettleMs);
+    QCOMPARE(m_f->reloads, 1);
+
+    QVERIFY(appendByte(targetA));
+    QTRY_COMPARE(m_f->reloads, 2);
+    QTest::qWait(kSettleMs);
+    QCOMPARE(m_f->reloads, 2);
+
+    // Atomic symlink retargeting follows the new target and watches subsequent edits there.
+    const QString tmpLink = m_f->path + QStringLiteral(".tmp");
+    QVERIFY(QFile::link(targetB, tmpLink));
+    QCOMPARE(std::rename(QFile::encodeName(tmpLink).constData(), QFile::encodeName(m_f->path).constData()), 0);
+    QTRY_COMPARE(m_f->reloads, 3);
+    QTest::qWait(kSettleMs);
+    QCOMPARE(m_f->reloads, 3);
+
+    QVERIFY(appendByte(targetB));
+    QTRY_COMPARE(m_f->reloads, 4);
+    QTest::qWait(kSettleMs);
+    QCOMPARE(m_f->reloads, 4);
 }
 
 void TestConfigFileWatcher::changeWhileLockedReloadsOnceAfterUnlock()
