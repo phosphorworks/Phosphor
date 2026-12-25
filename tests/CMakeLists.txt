@@ -602,6 +602,9 @@ target_link_libraries(test_phase8_drm
     PRIVATE
         phosphor_core
         phosphor_drm_backend
+        phosphor_ipc_targets
+        phosphor_session
+        PhosphorIpc::PhosphorIpc
         PkgConfig::WAYLAND_SERVER
         PkgConfig::WAYLAND_CLIENT
         PkgConfig::LIBDRM

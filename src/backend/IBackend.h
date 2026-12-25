@@ -142,6 +142,13 @@ struct OutputModeInfo
     [[nodiscard]] constexpr bool operator==(const OutputModeInfo&) const noexcept = default;
 };
 
+/// Whether two refresh rates mean the same mode: 60 Hz also means 59.94 Hz, and 240 Hz also means 239.76 Hz.
+[[nodiscard]] constexpr bool isNearRefresh(std::int32_t aMilliHz, std::int32_t bMilliHz) noexcept
+{
+    const std::int64_t difference = std::int64_t{aMilliHz} - bMilliHz;
+    return difference <= 500 && difference >= -500;
+}
+
 /// Specification for one output (parsed from `--output WxH@scale[+x,y]`).
 struct OutputSpec
 {
@@ -441,6 +448,15 @@ public:
     [[nodiscard]] virtual bool hasPendingPageFlip(OutputId /*outputId*/) const noexcept
     {
         return false;
+    }
+
+    /// The mode that @p outputId shows for a request of this size and refresh rate, or nothing when it has no mode of
+    /// this size. The refresh rate can differ from the request: see isNearRefresh(). A backend with no hardware modes
+    /// shows each mode.
+    [[nodiscard]] virtual std::optional<OutputModeInfo>
+    findOutputMode(OutputId /*outputId*/, std::int32_t width, std::int32_t height, std::int32_t refreshMilliHz) const
+    {
+        return OutputModeInfo{width, height, refreshMilliHz, false};
     }
 
     /// Atomically validate (commit == false) or commit (commit == true) a

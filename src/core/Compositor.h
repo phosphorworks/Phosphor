@@ -70,6 +70,7 @@
 #include <wayland/XwaylandShell.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -1255,6 +1256,9 @@ public:
     [[nodiscard]] bool isIdleVfrAllowed() const noexcept;
     bool setOutputColorManagement(OutputId id, float hdrMinLuminanceNits, float hdrMaxLuminanceNits,
                                   bool nightLightEnabled);
+    /// The refresh rate that the output has when it gets a mode of this size and refresh rate.
+    [[nodiscard]] std::int32_t outputRefreshFor(OutputId id, std::int32_t width, std::int32_t height,
+                                                std::int32_t refreshMilliHz) const;
     bool addCustomOutputMode(OutputId id, std::int32_t width, std::int32_t height, std::int32_t refreshMilliHz);
     void setGlobalHdr(bool enabled);
     [[nodiscard]] bool globalHdrEnabled() const noexcept
@@ -1525,7 +1529,9 @@ public:
     }
 
     // ── Outputs ──────────────────────────────────────────────────────────
-    [[nodiscard]] OutputId addOutput(const OutputSpec& spec);
+    /// @p bindBackend lets the backend connect its hardware to the new ID. It runs before the placement observer hears
+    /// of the output, because the host then applies the configuration of the output, which can change its mode.
+    [[nodiscard]] OutputId addOutput(const OutputSpec& spec, const std::function<void(OutputId)>& bindBackend = {});
     bool resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight, double fractionalScale);
     bool setOutputMode(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight, std::int32_t refreshMilliHz);
     bool setOutputModes(OutputId id, std::vector<OutputModeInfo> modes);

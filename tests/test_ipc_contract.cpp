@@ -37,6 +37,7 @@
 #include <QMetaMethod>
 #include <QRegularExpression>
 #include <QSet>
+#include <QSize>
 #include <QtPlugin>
 
 #include <optional>
@@ -533,6 +534,47 @@ private Q_SLOTS:
                 QCOMPARE(reply.result, QJsonValue(true));
             }
         }
+    }
+
+    void aModeThatTheHardwareRefusesChangesNothing()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/false));
+        auto* const backend = dynamic_cast<LockTest::PresentingMockBackend*>(f.s.comp.backend());
+        QVERIFY(backend);
+        const OutputId oid = f.s.comp.outputs().ids().front();
+        const auto setMode = [&f](int width, int height) {
+            return f.call(QStringLiteral("outputs"), QStringLiteral("setMode"),
+                          {QStringLiteral("OUT-1"), width, height, 60000});
+        };
+        const auto size = [&f, oid]() {
+            const OutputHot& hot = *f.s.comp.outputs().hot(oid);
+            return QSize(hot.pixelWidth, hot.pixelHeight);
+        };
+        const QSize before = size();
+        backend->configurations.clear();
+        backend->acceptsConfigurations = false;
+        QCOMPARE(setMode(1234, 777).errorCode, QStringLiteral("NOT_SUPPORTED"));
+        QCOMPARE(size(), before);
+        QCOMPARE(backend->configurations.size(), 1U);
+
+        backend->acceptsConfigurations = true;
+        QCOMPARE(setMode(1920, 1080).result, QJsonValue(true));
+        QCOMPARE(size(), QSize(1920, 1080));
+        QCOMPARE(backend->configurations.size(), 2U);
+        const OutputConfigProposal& sent = backend->configurations.back().front();
+        QVERIFY(sent.output == oid && sent.enabled && sent.hasMode);
+        QCOMPARE(QSize(sent.width, sent.height), QSize(1920, 1080));
+        QCOMPARE(sent.refreshMilliHz, 60000);
+        // The mode that is already set does not go to the hardware.
+        QCOMPARE(setMode(1920, 1080).result, QJsonValue(true));
+        QCOMPARE(backend->configurations.size(), 2U);
+
+        // An output that is off keeps its mode.
+        QVERIFY(f.s.comp.setOutputEnabled(oid, false));
+        QCOMPARE(setMode(1234, 777).errorCode, QStringLiteral("NOT_SUPPORTED"));
+        QCOMPARE(size(), QSize(1920, 1080));
+        QCOMPARE(backend->configurations.size(), 2U);
     }
 
     void aWorkspaceThatCannotGoToTheOutputIsAnError()
