@@ -1219,6 +1219,15 @@ struct ModeFixture
         return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
     }
 
+    /// The engine hears of a window that no client has.
+    void reportWindow(const QString& stableId)
+    {
+        auto* const tracker = placement->runtime()->windowTracker();
+        const QString app = QStringLiteral("app.gone");
+        tracker->setWindowMetadata(stableId, app, app, QString(), QString(), 0, 1, QString(), 0, {});
+        tracker->setFrameGeometry(stableId, 10, 20, 300, 200);
+    }
+
     void floatWindow(ViewId vid)
     {
         placement->runtime()->windowTracker()->setWindowFloating(placement->canonicalIdForView(vid), true);
@@ -13054,6 +13063,12 @@ private Q_SLOTS:
         const QString oldId = records.at(0).toObject().value(QLatin1String("windowId")).toString();
         QVERIFY2(!oldId.isEmpty(), session.constData());
         session.replace(oldId.section(QLatin1Char('|'), -1).toUtf8(), "phosphor-view-1");
+        QJsonObject root = QJsonDocument::fromJson(session).object();
+        QJsonObject tracking = root.value(QLatin1String("WindowTracking")).toObject();
+        tracking.insert(QStringLiteral("ManagedFrames"),
+                        QJsonObject{{QStringLiteral("phosphor-view-1"), QJsonArray{0, 0, 300, 200}}});
+        root.insert(QStringLiteral("WindowTracking"), tracking);
+        session = QJsonDocument(root).toJson();
 
         ModeFixture f;
         f.session = session;
@@ -13069,6 +13084,74 @@ private Q_SLOTS:
         const QByteArray next = f.endSession();
         QVERIFY2(!next.contains("phosphor-view-1\""), next.constData());
         QCOMPARE(ModeFixture::recordsOf(next, QStringLiteral("app.first")).size(), 1);
+    }
+
+    /// The engine forgets a window that closed without a notice when the first window opens. A window that opens
+    /// again in the session gets its place back, and it does not take another one.
+    void testTheFirstWindowEndsTheEntriesOfClosedOnes()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-sessionprune")));
+        f.chooseTiling(1, /*forTheSession=*/false);
+        auto* const tracker = f.placement->runtime()->windowTracker();
+        const QString gone = QStringLiteral("phosphor-view-gone");
+        f.reportWindow(gone);
+        QVERIFY(tracker->frameGeometry(gone).isValid());
+
+        QVERIFY(f.open(0, "app.first", 300, 200));
+        const ViewId first = f.comp.stackingOrder().back();
+        QVERIFY2(!tracker->frameGeometry(gone).isValid(), "the entry of a closed window stays");
+        f.floatWindow(first);
+        QVERIFY(f.settle());
+        const RectI place{420, 160, 640, 420};
+        QVERIFY(f.moveWindowTo(first, place));
+
+        QVERIFY(f.open(1, "app.second", 300, 200));
+        f.windows[0].destroy();
+        QVERIFY(f.settle());
+        QVERIFY(f.open(2, "app.first", 300, 200));
+        const ViewId again = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.views().hot(again)->floating);
+        QCOMPARE(f.comp.viewFrameGeometry(again), place);
+
+        // The next session: the engine forgets the closed window before it places the first one.
+        ModeFixture next;
+        next.session = f.endSession();
+        QVERIFY(next.init(QStringLiteral("phosphor-test-p6-sessionprune")));
+        next.chooseTiling(1, /*forTheSession=*/false);
+        auto* const nextTracker = next.placement->runtime()->windowTracker();
+        next.reportWindow(gone);
+        QList<bool> goneWhenPlaced;
+        connect(nextTracker, &PhosphorEngineRuntime::WindowTracker::applyGeometryRequested, nextTracker,
+                [&goneWhenPlaced, nextTracker, gone]() {
+                    goneWhenPlaced.append(!nextTracker->frameGeometry(gone).isValid());
+                });
+        QVERIFY(next.open(0, "app.first", 300, 200));
+        QVERIFY(!goneWhenPlaced.isEmpty());
+        QVERIFY2(!goneWhenPlaced.contains(false), "the engine placed the window before it forgot the closed one");
+    }
+
+    /// Placement starts again with an open window, so the engine knows the open windows at once.
+    void testAStartWithOpenWindowsEndsTheEntriesOfClosedOnes()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-startprune")));
+        QVERIFY(f.open(0, "app.first", 300, 200));
+        f.placement->stop();
+        QFile file(f.sessionPath);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
+        file.close();
+        QJsonObject tracking = root.value(QLatin1String("WindowTracking")).toObject();
+        tracking.insert(QStringLiteral("ManagedFrames"),
+                        QJsonObject{{QStringLiteral("phosphor-view-1"), QJsonArray{0, 0, 300, 200}}});
+        root.insert(QStringLiteral("WindowTracking"), tracking);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QVERIFY(file.write(QJsonDocument(root).toJson()) > 0);
+        file.close();
+        QVERIFY(f.placement->start());
+        const QByteArray next = f.endSession();
+        QVERIFY2(!next.contains("phosphor-view-1\""), next.constData());
     }
 
     /// A second window of an application that a rule floats gets the size of the first one, and nothing less.
@@ -13634,6 +13717,12 @@ private Q_SLOTS:
         QVERIFY(settings->disabledDesktops(Mode::Snapping).isEmpty());
         (void)ipc.reload();
         QCOMPARE(settings->disabledDesktops(Mode::Snapping).size(), 1);
+        QVERIFY(writer.setDisabledDesktops(Mode::Snapping, {}));
+        QTest::qWait(500);
+        QCOMPARE(settings->disabledDesktops(Mode::Snapping).size(), 1);
+        PlacementIpcTarget placementIpc(&f.comp, f.placement.get());
+        QVERIFY(placementIpc.reload());
+        QVERIFY(settings->disabledDesktops(Mode::Snapping).isEmpty());
 
         // A new start of the engine keeps the switch.
         f.placement->stop();

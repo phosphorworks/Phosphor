@@ -1050,6 +1050,7 @@ void PlacementController::stop()
         return;
     }
     m_running = false;
+    m_forgotClosedWindows = false;
     m_layoutModes.clear();
     m_tileHolders.clear();
     m_pendingGestureConfig.reset();
@@ -1457,8 +1458,8 @@ void PlacementController::connectRuntimeSignals()
                 if (!vid.isValid()) {
                     return;
                 }
-                // The engine says that a window floats after it gives the geometry. The content has to fit the border
-                // of a free window, or the frame loses the difference of the two borders.
+                // When a window opens, the engine says that it floats after it gives the geometry. The content has to
+                // fit the border of a free window, or the frame loses the difference of the two borders.
                 const auto takeFloat = [this, vid, &windowId]() {
                     if (isViewManagedByPlacement(vid) && m_runtime->windowTracker()->isWindowFloating(windowId)) {
                         applyEngineFloatingState(vid, /*isFloating=*/true);
@@ -1811,6 +1812,7 @@ void PlacementController::syncInitialOutputsAndViews()
         }
     }
     m_lastFocusedView = m_compositor->activeView();
+    forgetClosedWindows();
 }
 
 void PlacementController::initEffectsRuntime()
@@ -3980,6 +3982,7 @@ void PlacementController::handleViewMapped(ViewId id)
         m_maximizedViews.insert(id.raw);
     }
     publishViewMetadata(id);
+    forgetClosedWindows();
     evaluateWindowRules(id, /*isInitialOpen=*/true);
     if (m_compositor && m_runtime && m_runtime->tilingService()) {
         const ViewHot* const vh = m_compositor->views().hot(id);
@@ -4002,6 +4005,25 @@ void PlacementController::handleViewMapped(ViewId id)
     }
     m_host.notifyWindowAdded(id);
     Q_EMIT viewOpened(id);
+}
+
+void PlacementController::forgetClosedWindows()
+{
+    if (m_forgotClosedWindows || !m_runtime || !m_runtime->windowTracker()) {
+        return;
+    }
+    // Before the engines place the window, because the engine can release a place on another screen than the frame.
+    QStringList open;
+    for (const std::uint64_t raw : std::as_const(m_liveViews)) {
+        if (const QString windowId = canonicalIdForView(ViewId{raw}); !windowId.isEmpty()) {
+            open.append(windowId);
+        }
+    }
+    if (open.isEmpty()) {
+        return;
+    }
+    m_forgotClosedWindows = true;
+    m_runtime->windowTracker()->pruneStaleWindows(open);
 }
 
 void PlacementController::handleViewUnmapped(ViewId id)
