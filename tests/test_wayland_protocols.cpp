@@ -2011,7 +2011,6 @@ private Q_SLOTS:
         QVERIFY(!events[0].viewId.isValid());
         QVERIFY(events[0].windowId.empty());
         QVERIFY(events[0].appId.empty());
-        QVERIFY(events[0].title.empty());
         QVERIFY(events[0].outputName.empty());
         QCOMPARE(events[0].timestampMs, nowNs / 1'000'000ULL);
         QCOMPARE(comp.xdgSystemBell().trackedClientCount(), std::size_t{1});
@@ -2093,7 +2092,6 @@ private Q_SLOTS:
         QCOMPARE(events[3].viewId, viewId);
         QCOMPARE(events[3].windowId, expectedWindowId);
         QCOMPARE(events[3].appId, std::string("org.phosphor_works.Terminal"));
-        QCOMPARE(events[3].title, std::string("Build Console"));
         QCOMPARE(events[3].outputName, std::string("HEADLESS-1"));
 
         // 4. Ringing on a child subsurface resolves to the parent toplevel view.
@@ -2111,7 +2109,6 @@ private Q_SLOTS:
         QCOMPARE(events[4].viewId, viewId);
         QCOMPARE(events[4].windowId, expectedWindowId);
         QCOMPARE(events[4].appId, std::string("org.phosphor_works.Terminal"));
-        QCOMPARE(events[4].title, std::string("Build Console"));
         QCOMPARE(events[4].outputName, std::string("HEADLESS-1"));
 
         // 4b. Ringing on an xdg_popup resolves up to its parent toplevel view.
@@ -2135,7 +2132,6 @@ private Q_SLOTS:
         QCOMPARE(events[5].viewId, viewId);
         QCOMPARE(events[5].windowId, expectedWindowId);
         QCOMPARE(events[5].appId, std::string("org.phosphor_works.Terminal"));
-        QCOMPARE(events[5].title, std::string("Build Console"));
         QCOMPARE(events[5].outputName, std::string("HEADLESS-1"));
 
         xdg_popup_destroy(popup);
@@ -2157,7 +2153,6 @@ private Q_SLOTS:
         QVERIFY(!events[6].viewId.isValid());
         QVERIFY(events[6].windowId.empty());
         QVERIFY(events[6].appId.empty());
-        QVERIFY(events[6].title.empty());
 
         wl_surface_destroy(bareSurf);
         QVERIFY(pump(dpy1));

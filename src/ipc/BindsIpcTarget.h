@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <PhosphorIpc/IpcCallContext.h>
+#include <ipc/IpcTargetContext.h>
 
 #include <QObject>
 #include <QPointer>
@@ -31,7 +31,7 @@ class XwaylandManager;
  * Exposes binds.list, binds.reload, binds.submap, and binds.setSubmap, and
  * broadcasts binds.reloaded and binds.submapChanged events.
  */
-class BindsIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
+class BindsIpcTarget final : public QObject, protected IpcTargetContext
 {
     Q_OBJECT
 
@@ -56,7 +56,6 @@ Q_SIGNALS:
 
 private:
     static void handleSubmapChanged(void* userData, std::string_view submap);
-    Compositor* m_compositor = nullptr;
     PhosphorConfigManager* m_config = nullptr;
     XwaylandManager* m_xwayland = nullptr;
     SessionManager* m_session = nullptr;

@@ -5,6 +5,7 @@
 
 #include <core/Compositor.h>
 
+#include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QByteArray>
@@ -77,7 +78,7 @@ namespace {
 
 ShortcutsIpcTarget::ShortcutsIpcTarget(Compositor* compositor, PhosphorIpc::IpcRouter* router, QObject* parent)
     : QObject(parent)
-    , m_compositor(compositor)
+    , IpcTargetContext(compositor)
     , m_router(router)
 {
     if (m_compositor) {
@@ -200,8 +201,7 @@ void ShortcutsIpcTarget::handleShortcutsChanged(void* userData, std::string_view
 
 bool ShortcutsIpcTarget::createSession(const QString& sessionId, const QString& appId)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     const QByteArray sidUtf8 = sessionId.toUtf8();
@@ -210,20 +210,20 @@ bool ShortcutsIpcTarget::createSession(const QString& sessionId, const QString& 
     const std::string_view appView(appUtf8.constData(), static_cast<std::size_t>(appUtf8.size()));
 
     if (!isValidGlobalShortcutSessionId(sidView)) {
-        sendErrorReply(QStringLiteral("Invalid shortcut session ID"));
+        failArgument(QLatin1StringView("sessionId"), QStringLiteral("Invalid shortcut session ID"));
         return false;
     }
     if (!isValidGlobalShortcutAppId(appView)) {
-        sendErrorReply(QStringLiteral("Invalid application ID"));
+        failArgument(QLatin1StringView("appId"), QStringLiteral("Invalid application ID"));
         return false;
     }
     auto& registry = m_compositor->globalShortcuts();
     if (registry.hasSession(sidView)) {
-        sendErrorReply(QStringLiteral("Shortcut session already exists"));
+        failArgument(QLatin1StringView("sessionId"), QStringLiteral("Shortcut session already exists"));
         return false;
     }
     if (registry.sessionCount() >= GlobalShortcutLimits::kMaxSessions) {
-        sendErrorReply(QStringLiteral("Maximum number of shortcut sessions reached"));
+        fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Maximum number of shortcut sessions reached"));
         return false;
     }
     if (!registry.createSession(sidView, appView)) {
@@ -241,25 +241,24 @@ bool ShortcutsIpcTarget::createSession(const QString& sessionId, const QString& 
 
 bool ShortcutsIpcTarget::closeSession(const QString& sessionId)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     const QByteArray sidUtf8 = sessionId.toUtf8();
     const std::string_view sidView(sidUtf8.constData(), static_cast<std::size_t>(sidUtf8.size()));
     if (!isValidGlobalShortcutSessionId(sidView)) {
-        sendErrorReply(QStringLiteral("Invalid shortcut session ID"));
+        failArgument(QLatin1StringView("sessionId"), QStringLiteral("Invalid shortcut session ID"));
         return false;
     }
     auto& registry = m_compositor->globalShortcuts();
     if (!registry.hasSession(sidView)) {
-        sendErrorReply(QStringLiteral("Unknown shortcut session"));
+        fail(IpcErrorCode::NoShortcutSession, QStringLiteral("Unknown shortcut session"));
         return false;
     }
     untrackSession(sessionId);
     const std::uint64_t nowMs = m_compositor->currentMonotonicNs() / 1'000'000ULL;
     if (!registry.closeSession(sidView, nowMs)) {
-        sendErrorReply(QStringLiteral("Unknown shortcut session"));
+        fail(IpcErrorCode::NoShortcutSession, QStringLiteral("Unknown shortcut session"));
         return false;
     }
     return true;
@@ -267,22 +266,21 @@ bool ShortcutsIpcTarget::closeSession(const QString& sessionId)
 
 QVariantList ShortcutsIpcTarget::bind(const QString& sessionId, const QVariantList& shortcuts)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return {};
     }
     const QByteArray sidUtf8 = sessionId.toUtf8();
     const std::string_view sidView(sidUtf8.constData(), static_cast<std::size_t>(sidUtf8.size()));
     if (!isValidGlobalShortcutSessionId(sidView)) {
-        sendErrorReply(QStringLiteral("Invalid shortcut session ID"));
+        failArgument(QLatin1StringView("sessionId"), QStringLiteral("Invalid shortcut session ID"));
         return {};
     }
     if (!m_compositor->globalShortcuts().hasSession(sidView)) {
-        sendErrorReply(QStringLiteral("Unknown shortcut session"));
+        fail(IpcErrorCode::NoShortcutSession, QStringLiteral("Unknown shortcut session"));
         return {};
     }
     if (static_cast<std::size_t>(shortcuts.size()) > GlobalShortcutLimits::kMaxShortcutsPerSession) {
-        sendErrorReply(QStringLiteral("Shortcut count exceeds session limit"));
+        failArgument(QLatin1StringView("shortcuts"), QStringLiteral("Shortcut count exceeds session limit"));
         return {};
     }
 
@@ -293,24 +291,25 @@ QVariantList ShortcutsIpcTarget::bind(const QString& sessionId, const QVariantLi
 
     for (const QVariant& item : shortcuts) {
         if (item.metaType().id() != QMetaType::QVariantMap) {
-            sendErrorReply(QStringLiteral("Each shortcut entry must be an object"));
+            failArgument(QLatin1StringView("shortcuts"), QStringLiteral("Each shortcut entry must be an object"));
             return {};
         }
         const QVariantMap map = item.toMap();
         const QVariant idVar = map.value(QStringLiteral("id"));
         if (idVar.metaType().id() != QMetaType::QString) {
-            sendErrorReply(QStringLiteral("Each shortcut entry must include a string 'id'"));
+            failArgument(QLatin1StringView("shortcuts"),
+                         QStringLiteral("Each shortcut entry must include a string 'id'"));
             return {};
         }
         const QString idStr = idVar.toString();
         const QByteArray idUtf8 = idStr.toUtf8();
         const std::string_view idView(idUtf8.constData(), static_cast<std::size_t>(idUtf8.size()));
         if (!isValidGlobalShortcutId(idView)) {
-            sendErrorReply(QStringLiteral("Invalid shortcut ID"));
+            failArgument(QLatin1StringView("shortcuts"), QStringLiteral("Invalid shortcut ID"));
             return {};
         }
         if (seenIds.contains(idStr)) {
-            sendErrorReply(QStringLiteral("Duplicate shortcut ID in bind request"));
+            failArgument(QLatin1StringView("shortcuts"), QStringLiteral("Duplicate shortcut ID in bind request"));
             return {};
         }
         seenIds.insert(idStr);
@@ -318,14 +317,14 @@ QVariantList ShortcutsIpcTarget::bind(const QString& sessionId, const QVariantLi
         QString descStr;
         QString err;
         if (!readOptionalStringField(map, QStringLiteral("description"), descStr, err)) {
-            sendErrorReply(err);
+            failArgument(QLatin1StringView("shortcuts"), err);
             return {};
         }
         QString prefStr;
         const QString prefKey = map.contains(QStringLiteral("preferredTrigger")) ? QStringLiteral("preferredTrigger")
                                                                                  : QStringLiteral("preferred_trigger");
         if (!readOptionalStringField(map, prefKey, prefStr, err)) {
-            sendErrorReply(err);
+            failArgument(QLatin1StringView("shortcuts"), err);
             return {};
         }
 
@@ -333,12 +332,12 @@ QVariantList ShortcutsIpcTarget::bind(const QString& sessionId, const QVariantLi
         const QByteArray prefUtf8 = prefStr.toUtf8();
         if (!isValidGlobalShortcutDescription(
                 std::string_view(descUtf8.constData(), static_cast<std::size_t>(descUtf8.size())))) {
-            sendErrorReply(QStringLiteral("Invalid shortcut description"));
+            failArgument(QLatin1StringView("shortcuts"), QStringLiteral("Invalid shortcut description"));
             return {};
         }
         if (!isValidGlobalShortcutTriggerText(
                 std::string_view(prefUtf8.constData(), static_cast<std::size_t>(prefUtf8.size())))) {
-            sendErrorReply(QStringLiteral("Invalid preferredTrigger value"));
+            failArgument(QLatin1StringView("shortcuts"), QStringLiteral("Invalid preferredTrigger value"));
             return {};
         }
 
@@ -360,19 +359,18 @@ QVariantList ShortcutsIpcTarget::bind(const QString& sessionId, const QVariantLi
 
 QVariantList ShortcutsIpcTarget::list(const QString& sessionId)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return {};
     }
     const QByteArray sidUtf8 = sessionId.toUtf8();
     const std::string_view sidView(sidUtf8.constData(), static_cast<std::size_t>(sidUtf8.size()));
     if (!isValidGlobalShortcutSessionId(sidView)) {
-        sendErrorReply(QStringLiteral("Invalid shortcut session ID"));
+        failArgument(QLatin1StringView("sessionId"), QStringLiteral("Invalid shortcut session ID"));
         return {};
     }
     std::vector<GlobalShortcutEntry> entries;
     if (!m_compositor->globalShortcuts().listShortcuts(sidView, entries)) {
-        sendErrorReply(QStringLiteral("Unknown shortcut session"));
+        fail(IpcErrorCode::NoShortcutSession, QStringLiteral("Unknown shortcut session"));
         return {};
     }
     return describeShortcuts(entries);
@@ -380,8 +378,7 @@ QVariantList ShortcutsIpcTarget::list(const QString& sessionId)
 
 QVariantList ShortcutsIpcTarget::sessions()
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return {};
     }
     const std::vector<GlobalShortcutSessionInfo> infos = m_compositor->globalShortcuts().sessions();

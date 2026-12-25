@@ -821,6 +821,10 @@ target_compile_definitions(phosphor_version INTERFACE PHOSPHOR_VERSION_STRING="$
 
 # IPC target bridges (accessibility, outputs, windows, workspaces, placement, plugins, session, config, binds, effects, and --test-mode test target).
 add_library(phosphor_ipc_targets STATIC
+    src/ipc/IpcFunctionTables.h
+    src/ipc/ipcfunctiontables.cpp
+    src/ipc/IpcTargetContext.h
+    src/ipc/ipctargetcontext.cpp
     src/ipc/AccessibilityIpcTarget.h
     src/ipc/accessibilityipctarget.cpp
     src/ipc/InputIpcTarget.h

@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <PhosphorIpc/IpcCallContext.h>
+#include <ipc/IpcTargetContext.h>
 
 #include <QObject>
 #include <QString>
@@ -20,7 +20,7 @@ class PlacementController;
  * Exposes status and direct placement actions backed by the in-process
  * EngineRuntime and atomic Compositor layout transactions.
  */
-class PlacementIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
+class PlacementIpcTarget final : public QObject, protected IpcTargetContext
 {
     Q_OBJECT
 
@@ -36,8 +36,7 @@ public:
     Q_INVOKABLE bool resizeStep(const QString& windowId, const QString& edges, int dx, int dy);
 
 private:
-    Compositor* m_compositor = nullptr;
-    PlacementController* m_placement = nullptr;
+    [[nodiscard]] bool requireRuntime();
 };
 
 } // namespace Phosphor

@@ -987,7 +987,7 @@ void TestPhase14Workspaces::rowNavigationSlideConfigAndIpc()
     WindowsIpcTarget winIpc(&comp, nullptr, nullptr);
     QVERIFY(!wsIpc.setMode(QStringLiteral("invalid-mode")));
     QVERIFY(!wsIpc.rename(QStringLiteral("no such workspace"), QStringLiteral("x")));
-    QVERIFY(!wsIpc.activateDirection(QStringLiteral("diagonal")));
+    QVERIFY(!wsIpc.activateDirection(QStringLiteral("diagonal")).value(QStringLiteral("changed")).toBool());
 
     const QVariantMap createdOnDp2 = wsIpc.createOnOutput(QStringLiteral("DP2-Ipc"), QStringLiteral("DP-2"));
     QCOMPARE(createdOnDp2.value(QStringLiteral("output")).toString(), QStringLiteral("DP-2"));
@@ -1021,9 +1021,9 @@ void TestPhase14Workspaces::rowNavigationSlideConfigAndIpc()
     QVERIFY(sawWs3Count);
 
     QVERIFY(wsIpc.activate(QStringLiteral("1")));
-    QVERIFY(!wsIpc.activateDirection(QStringLiteral("down")));
+    QVERIFY(!wsIpc.activateDirection(QStringLiteral("down")).value(QStringLiteral("changed")).toBool());
     QVERIFY(wsIpc.activate(QStringLiteral("2")));
-    QVERIFY(wsIpc.activateDirection(QStringLiteral("right")));
+    QVERIFY(wsIpc.activateDirection(QStringLiteral("right")).value(QStringLiteral("changed")).toBool());
     QCOMPARE(comp.activeWorkspace(), ws3);
     // Focusing a window pinned to the active workspace keeps ws3 active.
     QVERIFY(winIpc.focus(winIdStr));
@@ -3189,29 +3189,29 @@ void TestPhase14Workspaces::directionalFocusNavigation()
     comp.focusView(vTL);
     QCOMPARE(comp.activeView(), vTL);
 
-    // Boundary left/up from TopLeft returns false (handoff trigger for Afterglow).
-    QVERIFY(!winIpc.focusDirection(QStringLiteral("left")));
-    QVERIFY(!winIpc.focusDirection(QStringLiteral("up")));
+    // Boundary left/up from TopLeft changes nothing (Afterglow then keeps the focus).
+    QVERIFY(!winIpc.focusDirection(QStringLiteral("left")).value(QStringLiteral("changed")).toBool());
+    QVERIFY(!winIpc.focusDirection(QStringLiteral("up")).value(QStringLiteral("changed")).toBool());
     QCOMPARE(comp.activeView(), vTL);
 
     // Move right -> TopRight, down -> BottomRight, left -> BottomLeft, up -> TopLeft.
-    QVERIFY(winIpc.focusDirection(QStringLiteral("right")));
+    QVERIFY(winIpc.focusDirection(QStringLiteral("right")).value(QStringLiteral("changed")).toBool());
     QCOMPARE(comp.activeView(), vTR);
-    QVERIFY(!winIpc.focusDirection(QStringLiteral("right")));
+    QVERIFY(!winIpc.focusDirection(QStringLiteral("right")).value(QStringLiteral("changed")).toBool());
 
-    QVERIFY(winIpc.focusDirection(QStringLiteral("down")));
+    QVERIFY(winIpc.focusDirection(QStringLiteral("down")).value(QStringLiteral("changed")).toBool());
     QCOMPARE(comp.activeView(), vBR);
-    QVERIFY(!winIpc.focusDirection(QStringLiteral("down")));
+    QVERIFY(!winIpc.focusDirection(QStringLiteral("down")).value(QStringLiteral("changed")).toBool());
 
-    QVERIFY(winIpc.focusDirection(QStringLiteral("left")));
+    QVERIFY(winIpc.focusDirection(QStringLiteral("left")).value(QStringLiteral("changed")).toBool());
     QCOMPARE(comp.activeView(), vBL);
 
-    QVERIFY(winIpc.focusDirection(QStringLiteral("up")));
+    QVERIFY(winIpc.focusDirection(QStringLiteral("up")).value(QStringLiteral("changed")).toBool());
     QCOMPARE(comp.activeView(), vTL);
 
     // Minimized neighbors and inactive tabs in a tab group are skipped.
     QVERIFY(comp.setViewMinimized(vTR, true));
-    QVERIFY(winIpc.focusDirection(QStringLiteral("right")));
+    QVERIFY(winIpc.focusDirection(QStringLiteral("right")).value(QStringLiteral("changed")).toBool());
     QCOMPARE(comp.activeView(), vBR);
     QVERIFY(comp.setViewMinimized(vTR, false));
 
@@ -3220,7 +3220,7 @@ void TestPhase14Workspaces::directionalFocusNavigation()
     QVERIFY(gid.isValid());
     QVERIFY(comp.addViewToTabGroup(gid, vInactiveTab));
     comp.focusView(vTL);
-    QVERIFY(winIpc.focusDirection(QStringLiteral("right")));
+    QVERIFY(winIpc.focusDirection(QStringLiteral("right")).value(QStringLiteral("changed")).toBool());
     QCOMPARE(comp.activeView(), vTR);
 
     // Session lock returns false and does not change focus.
@@ -3237,7 +3237,7 @@ void TestPhase14Workspaces::directionalFocusNavigation()
     QVERIFY(!comp.views().hot(comp.activeView())->minimized);
 
     // Unknown direction rejected.
-    QVERIFY(!winIpc.focusDirection(QStringLiteral("diagonal")));
+    QVERIFY(!winIpc.focusDirection(QStringLiteral("diagonal")).value(QStringLiteral("changed")).toBool());
 
     // Bind actions work cleanly.
     QVERIFY(isValidCompositorAction("focus-left"));

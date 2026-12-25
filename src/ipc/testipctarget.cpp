@@ -2,14 +2,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <ipc/TestIpcTarget.h>
+#include <ipc/WindowsIpcTarget.h>
 
 #include <core/Compositor.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
 
+#include <PhosphorIpc/IpcProtocol.h>
+
 #include <QCryptographicHash>
 #include <QDir>
 #include <QImage>
+#include <QJsonObject>
 #include <QVariantList>
 
 #include <optional>
@@ -20,7 +24,7 @@ namespace Phosphor {
 TestIpcTarget::TestIpcTarget(Compositor* compositor, GpuDevice* device, Renderer* renderer,
                              std::function<std::uint32_t()> clockMsFn, QObject* parent)
     : QObject(parent)
-    , m_compositor(compositor)
+    , IpcTargetContext(compositor)
     , m_device(device)
     , m_renderer(renderer)
     , m_clockMsFn(std::move(clockMsFn))
@@ -95,22 +99,23 @@ OutputId TestIpcTarget::findOutput(const QString& outputName, QString* resolvedN
 QVariantMap TestIpcTarget::recordStart(const QString& outputName, const QString& path)
 {
     if (!m_compositor || !m_renderer) {
-        sendErrorReply(QStringLiteral("Compositor or renderer is not available"));
+        fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Compositor or renderer is not available"));
         return {};
     }
     if (!QDir::isAbsolutePath(path)) {
-        sendErrorReply(QStringLiteral("The recording path must be absolute: %1").arg(path));
+        failArgument(QLatin1StringView("path"), QStringLiteral("The recording path must be absolute: %1").arg(path));
         return {};
     }
     QString resolvedName;
     const OutputId targetId = findOutput(outputName, &resolvedName);
     if (!targetId.isValid()) {
-        sendErrorReply(QStringLiteral("Output not found: %1").arg(outputName));
+        fail(PhosphorIpc::ErrorCode::NoOutput, QStringLiteral("Output not found: %1").arg(outputName));
         return {};
     }
     const Renderer::RecordingInfo info = m_renderer->startRecording(*m_compositor, targetId, path);
     if (!info.ok) {
-        sendErrorReply(QStringLiteral("Cannot record %1: %2").arg(resolvedName, info.error));
+        fail(PhosphorIpc::ErrorCode::NotSupported,
+             QStringLiteral("Cannot record %1: %2").arg(resolvedName, info.error));
         return {};
     }
     QVariantMap out;
@@ -128,14 +133,15 @@ QVariantMap TestIpcTarget::recordStart(const QString& outputName, const QString&
 QVariantMap TestIpcTarget::recordStop(const QString& outputName)
 {
     if (!m_compositor || !m_renderer) {
-        sendErrorReply(QStringLiteral("Compositor or renderer is not available"));
+        fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Compositor or renderer is not available"));
         return {};
     }
     const std::optional<Renderer::StoppedRecording> stopped =
         m_renderer->stopRecording(*m_compositor, outputName.toStdString());
     if (!stopped) {
-        sendErrorReply(outputName.isEmpty() ? QStringLiteral("No single recording to stop")
-                                            : QStringLiteral("No recording on output: %1").arg(outputName));
+        fail(IpcErrorCode::NoRecording,
+             outputName.isEmpty() ? QStringLiteral("No single recording to stop")
+                                  : QStringLiteral("No recording on output: %1").arg(outputName));
         return {};
     }
     const OutputRecorder::Stats& stats = stopped->stats;
@@ -152,20 +158,24 @@ QVariantMap TestIpcTarget::recordStop(const QString& outputName)
                    ? static_cast<double>(stats.readbackNsTotal) / 1e6 / static_cast<double>(stats.readbacks)
                    : 0.0);
     out.insert(QStringLiteral("error"), stats.error);
+    if (!stats.error.isEmpty()) {
+        // The totals stay useful: a recording that stopped early has frames.
+        fail(PhosphorIpc::ErrorCode::WriteFailed, stats.error, QJsonObject::fromVariantMap(out));
+    }
     return out;
 }
 
 QVariantMap TestIpcTarget::capture(const QString& outputName, const QString& pngPath)
 {
     if (!m_compositor || !m_renderer) {
-        sendErrorReply(QStringLiteral("Compositor or renderer is not available"));
+        fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Compositor or renderer is not available"));
         return {};
     }
 
     QString resolvedName;
     const OutputId targetId = findOutput(outputName, &resolvedName);
     if (!targetId.isValid()) {
-        sendErrorReply(QStringLiteral("Output not found: %1").arg(outputName));
+        fail(PhosphorIpc::ErrorCode::NoOutput, QStringLiteral("Output not found: %1").arg(outputName));
         return {};
     }
 
@@ -177,7 +187,7 @@ QVariantMap TestIpcTarget::capture(const QString& outputName, const QString& png
 
     if (!pngPath.isEmpty()) {
         if (!captured.save(pngPath, "PNG")) {
-            sendErrorReply(QStringLiteral("Failed to write PNG to %1").arg(pngPath));
+            fail(PhosphorIpc::ErrorCode::WriteFailed, QStringLiteral("Failed to write PNG to %1").arg(pngPath));
             return {};
         }
     }
@@ -200,8 +210,8 @@ QVariantMap TestIpcTarget::capture(const QString& outputName, const QString& png
 
 QVariantMap TestIpcTarget::dump()
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is not available"));
+    const bool reduced = isReduced();
+    if (!requireCompositor()) {
         return {};
     }
 
@@ -232,10 +242,10 @@ QVariantMap TestIpcTarget::dump()
         QVariantMap item;
         item.insert(QStringLiteral("id"), static_cast<qulonglong>(vid.raw));
         item.insert(QStringLiteral("surfaceId"), static_cast<qulonglong>(vh->surface.raw));
-        item.insert(QStringLiteral("title"), QString::fromStdString(vc->title));
         item.insert(QStringLiteral("appId"), QString::fromStdString(vc->appId));
-        item.insert(QStringLiteral("windowTag"), QString::fromStdString(vc->windowTag));
-        item.insert(QStringLiteral("windowDescription"), QString::fromStdString(vc->windowDescription));
+        if (!reduced) {
+            addPrivateViewFields(item, *vc);
+        }
         item.insert(QStringLiteral("mapped"), vh->mapped);
         item.insert(QStringLiteral("x"), vh->geometry.x);
         item.insert(QStringLiteral("y"), vh->geometry.y);
@@ -309,13 +319,12 @@ QVariantMap TestIpcTarget::dump()
 
 QVariantMap TestIpcTarget::setDebugMode(const QString& mode)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is not available"));
+    if (!requireCompositor()) {
         return {};
     }
     DebugRenderMode parsed = DebugRenderMode::None;
     if (!parseDebugModeString(mode, parsed)) {
-        sendErrorReply(QStringLiteral("Unknown debug mode: %1").arg(mode));
+        failArgument(QLatin1StringView("mode"), QStringLiteral("Unknown debug mode: %1").arg(mode));
         return {};
     }
     m_compositor->setDebugRenderMode(parsed);
@@ -329,7 +338,7 @@ QVariantMap TestIpcTarget::setDebugMode(const QString& mode)
 QVariantMap TestIpcTarget::renderNow()
 {
     if (!m_compositor || !m_renderer) {
-        sendErrorReply(QStringLiteral("Compositor or renderer is not available"));
+        fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Compositor or renderer is not available"));
         return {};
     }
     m_compositor->display().dispatchPending(0);

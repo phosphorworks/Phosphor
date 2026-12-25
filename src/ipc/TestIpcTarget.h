@@ -3,10 +3,10 @@
 
 #pragma once
 
+#include <ipc/IpcTargetContext.h>
+
 #include <core/FramePlan.h>
 #include <core/Handle.h>
-
-#include <PhosphorIpc/IpcCallContext.h>
 
 #include <QObject>
 #include <QString>
@@ -34,7 +34,7 @@ class Renderer;
  *     the output's refresh rate, for video capture (see OutputRecorder)
  *   - test.recordStop(outputName): end the stream and return its totals. An empty name stops the only recording
  */
-class TestIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
+class TestIpcTarget final : public QObject, protected IpcTargetContext
 {
     Q_OBJECT
 
@@ -59,7 +59,6 @@ private:
     /// The enabled output named @p outputName, or the first enabled output when the name is empty.
     [[nodiscard]] OutputId findOutput(const QString& outputName, QString* resolvedName) const;
 
-    Compositor* m_compositor = nullptr;
     GpuDevice* m_device = nullptr;
     Renderer* m_renderer = nullptr;
     std::function<std::uint32_t()> m_clockMsFn;

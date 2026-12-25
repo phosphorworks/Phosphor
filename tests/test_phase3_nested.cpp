@@ -948,7 +948,8 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
                   {QStringLiteral("--socket"), scriptEnv.value(QStringLiteral("PHOSPHOR_SOCKET")),
                    QStringLiteral("call"), QStringLiteral("test.recordStop")});
         ctl.waitForFinished(10000);
-        return ctl.exitStatus() == QProcess::NormalExit && ctl.exitCode() == 0;
+        // A recording that ended with an error fails the call too.
+        return !ctl.readAllStandardError().contains("No single recording");
     };
 
     // A descriptor that the caller passes on, such as the lock of a run-slot slot, must not reach a child that can
@@ -1266,9 +1267,9 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
                   {QStringLiteral("--socket"), scriptEnv.value(QStringLiteral("PHOSPHOR_SOCKET")),
                    QStringLiteral("call"), QStringLiteral("test.recordStop")});
         QVERIFY(ctl.waitForFinished(10000));
-        const QJsonObject stopped = QJsonDocument::fromJson(ctl.readAllStandardOutput()).object();
-        QVERIFY2(!stopped.value(QStringLiteral("error")).toString().isEmpty(),
-                 QJsonDocument(stopped).toJson().constData());
+        const QByteArray stopError = ctl.readAllStandardError();
+        QVERIFY(ctl.exitCode() != 0);
+        QVERIFY2(!stopError.isEmpty() && !stopError.contains("No single recording"), stopError.constData());
         QVERIFY(!recordingLeft());
     }
 }

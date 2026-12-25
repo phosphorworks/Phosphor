@@ -13,6 +13,7 @@
 #include <gpu/Renderer.h>
 #include <ipc/AccessibilityIpcTarget.h>
 #include <ipc/InputIpcTarget.h>
+#include <ipc/IpcFunctionTables.h>
 #include <ipc/BindsIpcTarget.h>
 #include <ipc/ConfigIpcTarget.h>
 #include <ipc/EffectsIpcTarget.h>
@@ -844,6 +845,8 @@ int main(int argc, char* argv[])
         testIpcTarget = std::make_unique<Phosphor::TestIpcTarget>(&compositor, &gpuDevice, &renderer, monotonicNowMs);
         (void)ipcRouter.registerTarget(QStringLiteral("test"), testIpcTarget.get());
     }
+    Phosphor::setIpcFunctionTables(ipcRouter);
+    ipcRouter.setAccessCheck(Phosphor::lockedSessionCheck(compositor));
     if (!ipcSocketPath.isEmpty()) {
         if (!ipcRouter.start(ipcSocketPath)) {
             QTextStream(stderr) << "Warning: failed to bind IPC socket at " << ipcSocketPath << "\n";

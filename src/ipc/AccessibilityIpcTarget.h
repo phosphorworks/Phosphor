@@ -3,9 +3,9 @@
 
 #pragma once
 
-#include <core/AccessibilityState.h>
+#include <ipc/IpcTargetContext.h>
 
-#include <PhosphorIpc/IpcCallContext.h>
+#include <core/AccessibilityState.h>
 
 #include <QObject>
 #include <QString>
@@ -25,7 +25,7 @@ class Compositor;
  * Exposes live controls for output magnification, pointer tracking mode,
  * color inversion, and grayscale filtering, and reports input-method status.
  */
-class AccessibilityIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
+class AccessibilityIpcTarget final : public QObject, protected IpcTargetContext
 {
     Q_OBJECT
 
@@ -52,7 +52,6 @@ Q_SIGNALS:
 private:
     static void handleAccessibilityChanged(void* userData, const AccessibilityState& state);
 
-    Compositor* m_compositor = nullptr;
     PhosphorIpc::IpcRouter* m_router = nullptr;
 };
 

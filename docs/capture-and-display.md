@@ -96,7 +96,7 @@ period of the output, also while the screen does not change. So a player reads i
 | Call | Arguments | Answer |
 | --- | --- | --- |
 | `test.recordStart` | `outputName` (empty: the first enabled output), `path` (absolute) | `ok`, `output`, `path`, `width`, `height`, `pixelFormat` (`rgba`), `refreshMilliHz`, `frameRate` |
-| `test.recordStop` | `outputName` (empty: the only recording) | `ok` (`false` when the stream ended with an error), `output`, `framesPresented`, `framesWritten`, `framesDropped`, `bytesWritten`, `readbacks`, `readbackMsAverage`, `error` |
+| `test.recordStop` | `outputName` (empty: the only recording) | `ok`, `output`, `framesPresented`, `framesWritten`, `framesDropped`, `bytesWritten`, `readbacks`, `readbackMsAverage`, `error` (empty). When the stream ended with an error, the call fails with `WRITE_FAILED`. The detail then has these fields, and `error` has the reason |
 
 - Phosphor copies each frame into a texture of its own before it presents the frame, and reads the copy back at the
   start of the next frame. So the read-back does not wait for a host compositor or the display to release the
@@ -113,7 +113,7 @@ period of the output, also while the screen does not change. So a player reads i
   newest frame.
 - The stream ends with an error when it cannot open or write the path, when a frame cannot be copied or read back,
   when the output changes its mode or turns HDR on or off, when the output goes away, or when the GPU device is lost.
-  `test.recordStop` then returns the totals and the error. The output can record again.
+  `test.recordStop` then fails with that error, and its detail has the totals. The output can record again.
 
 `scripts/nested/record.sh` records with `ffmpeg` (H.264), or keeps the raw stream for a path that ends in `.rgba`. The
 H.264 path also needs `setsid` and `setpriv` from util-linux. The script stops the recording when it exits, also after

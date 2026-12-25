@@ -2010,3 +2010,41 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_session_lock_takeover COMMAND test_session_lock_takeover)
 phosphor_configure_test_properties(test_session_lock_takeover)
+
+# Every function of every IPC target: its errors, and what it does while the session is locked.
+add_executable(test_ipc_contract
+    test_ipc_contract.cpp
+    "${TEST_SESSION_LOCK_CLIENT_HDR}"
+    "${TEST_TEXT_INPUT_V3_CLIENT_HDR}"
+    "${TEST_WLR_FOREIGN_TOPLEVEL_CLIENT_HDR}"
+    "${TEST_WLR_LAYER_SHELL_CLIENT_HDR}"
+    "${TEST_XDG_ACTIVATION_CLIENT_HDR}"
+)
+add_dependencies(test_ipc_contract phosphor_wayland_backend)
+target_include_directories(test_ipc_contract
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_ipc_contract
+    PRIVATE
+        phosphor_core
+        phosphor_ipc_targets
+        phosphor_placement
+        phosphor_qpa
+        phosphor_scripting
+        phosphor_session
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        PhosphorIpc::PhosphorIpc
+        Qt6::Core
+        Qt6::Gui
+        Qt6::Test
+)
+target_compile_definitions(test_ipc_contract PRIVATE PHOSPHOR_IPC_SOURCE_DIR="${PROJECT_SOURCE_DIR}/src/ipc")
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_ipc_contract PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_ipc_contract COMMAND test_ipc_contract)
+phosphor_configure_test_properties(test_ipc_contract)

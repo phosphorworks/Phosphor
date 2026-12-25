@@ -11,12 +11,13 @@
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QJsonArray>
+#include <QJsonObject>
 
 namespace Phosphor {
 
 InputIpcTarget::InputIpcTarget(Compositor* compositor, PhosphorIpc::IpcRouter* router, QObject* parent)
     : QObject(parent)
-    , m_compositor(compositor)
+    , IpcTargetContext(compositor)
     , m_router(router)
 {
 }
@@ -24,8 +25,7 @@ InputIpcTarget::InputIpcTarget(Compositor* compositor, PhosphorIpc::IpcRouter* r
 QVariantList InputIpcTarget::devices()
 {
     QVariantList out;
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return out;
     }
     const IBackend* const backend = m_compositor->backend();
@@ -65,8 +65,7 @@ QStringList InputIpcTarget::cursorThemes()
 QVariantMap InputIpcTarget::status()
 {
     QVariantMap out;
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return out;
     }
     const InputManager& inp = m_compositor->input();
@@ -94,13 +93,12 @@ QVariantMap InputIpcTarget::status()
 
 bool InputIpcTarget::setLayoutGroup(int group)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     const std::uint32_t count = m_compositor->input().keymap().layoutCount();
     if (group < 0 || static_cast<std::uint32_t>(group) >= count) {
-        sendErrorReply(QStringLiteral("Layout group index is out of range"));
+        failArgument(QLatin1StringView("group"), QStringLiteral("Layout group index is out of range"));
         return false;
     }
     if (m_compositor->input().keymap().setActiveGroup(static_cast<std::uint32_t>(group))) {
@@ -110,8 +108,14 @@ bool InputIpcTarget::setLayoutGroup(int group)
             m_compositor->seat().sendModifiers(mods);
         }
         m_compositor->display().flushClients();
+        const QVariantMap layout{
+            {QStringLiteral("index"), group},
+            {QStringLiteral("name"), QString::fromStdString(m_compositor->input().keymap().layoutName(mods.group))},
+        };
+        Q_EMIT layoutChanged(layout);
         if (m_router) {
-            m_router->broadcastEvent(QStringLiteral("input"), QStringLiteral("layoutChanged"), QJsonArray{group});
+            m_router->broadcastEvent(QStringLiteral("input"), QStringLiteral("layoutChanged"),
+                                     QJsonArray{QJsonObject::fromVariantMap(layout)});
         }
     }
     return true;

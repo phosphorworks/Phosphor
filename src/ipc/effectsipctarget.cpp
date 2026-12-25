@@ -10,6 +10,7 @@
 #include <gpu/SurfaceDecorationController.h>
 #include <placement/PlacementController.h>
 
+#include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QJsonArray>
@@ -20,7 +21,7 @@ namespace Phosphor {
 
 EffectsIpcTarget::EffectsIpcTarget(Compositor* compositor, PhosphorIpc::IpcRouter* router, QObject* parent)
     : QObject(parent)
-    , m_compositor(compositor)
+    , IpcTargetContext(compositor)
     , m_router(router)
 {
     if (m_compositor) {
@@ -72,8 +73,7 @@ void EffectsIpcTarget::handleTabGroupsChanged(void* userData)
 QVariantMap EffectsIpcTarget::status()
 {
     QVariantMap out;
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return out;
     }
     const EffectsConfig& cfg = m_compositor->effectsConfig();
@@ -166,24 +166,15 @@ QVariantMap EffectsIpcTarget::packs()
     return out;
 }
 
-QVariantMap EffectsIpcTarget::windowEffects(const QString& stableId)
+QVariantMap EffectsIpcTarget::windowEffects(const QString& windowId)
 {
     QVariantMap out;
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return out;
     }
-    ViewId vid;
-    if (m_placement) {
-        vid = m_placement->resolveViewByWindowId(stableId);
-    } else {
-        const QByteArray utf8 = stableId.toUtf8();
-        vid =
-            m_compositor->viewIdFromStableId(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
-    }
+    const ViewId vid = requireView(windowId);
     const ViewHot* const vh = vid.isValid() ? m_compositor->views().hot(vid) : nullptr;
     if (!vh) {
-        sendErrorReply(QStringLiteral("Unknown window id"));
         return out;
     }
     out.insert(QStringLiteral("opacity"), static_cast<double>(vh->opacity));
@@ -206,7 +197,7 @@ QVariantMap EffectsIpcTarget::windowEffects(const QString& stableId)
 bool EffectsIpcTarget::reloadRules()
 {
     if (!m_placement) {
-        sendErrorReply(QStringLiteral("Placement controller is unavailable"));
+        fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Placement controller is unavailable"));
         return false;
     }
     m_placement->reloadWindowRules();
@@ -216,9 +207,13 @@ bool EffectsIpcTarget::reloadRules()
 
 bool EffectsIpcTarget::setOverview(bool active)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    const bool reduced = isReduced();
+    if (!requireCompositor()) {
         return false;
+    }
+    if (reduced && active) {
+        return fail(PhosphorIpc::ErrorCode::SessionLocked,
+                    QStringLiteral("The session is locked. The overview can only close then"));
     }
     m_compositor->setWorkspaceOverview(active);
     return true;
@@ -226,8 +221,7 @@ bool EffectsIpcTarget::setOverview(bool active)
 
 bool EffectsIpcTarget::toggleOverview()
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     m_compositor->setWorkspaceOverview(!m_compositor->isWorkspaceOverview());
@@ -237,8 +231,7 @@ bool EffectsIpcTarget::toggleOverview()
 QVariantMap EffectsIpcTarget::overviewState()
 {
     QVariantMap out;
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return out;
     }
     const WorkspaceStreamState& ws = m_compositor->workspaceStream();
@@ -289,8 +282,7 @@ QVariantMap EffectsIpcTarget::overviewState()
 
 bool EffectsIpcTarget::setWobbly(bool enabled)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     EffectsConfig cfg = m_compositor->effectsConfig();
@@ -301,13 +293,12 @@ bool EffectsIpcTarget::setWobbly(bool enabled)
 
 bool EffectsIpcTarget::setAnimations(bool enabled)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     if (enabled && m_compositor->animationsForcedOff()) {
-        sendErrorReply(
-            QStringLiteral("Test mode keeps animations off. Start Phosphor with --animations to allow them"));
+        fail(PhosphorIpc::ErrorCode::NotSupported,
+             QStringLiteral("Test mode keeps animations off. Start Phosphor with --animations to allow them"));
         return false;
     }
     // The placement settings own the switch, so a change made here also shows on the settings page.
@@ -322,106 +313,96 @@ bool EffectsIpcTarget::setAnimations(bool enabled)
 
 bool EffectsIpcTarget::setBlur(bool enabled, int radiusPx, double strength)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
+    }
+    // -1 is the default of both and keeps the value.
+    constexpr int kKeepRadius = -1;
+    constexpr double kKeepStrength = -1.0;
+    if (radiusPx != kKeepRadius && (radiusPx < 0 || radiusPx > 64)) {
+        return failArgument(QLatin1StringView("radiusPx"),
+                            QStringLiteral("The blur radius must be from 0 to 64 px, or -1 to keep it"));
+    }
+    if (strength != kKeepStrength && !(strength >= 0.0 && strength <= 1.0)) {
+        return failArgument(QLatin1StringView("strength"),
+                            QStringLiteral("The blur strength must be from 0.0 to 1.0, or -1 to keep it"));
     }
     EffectsConfig cfg = m_compositor->effectsConfig();
     cfg.blurEnabled = enabled;
-    if (radiusPx >= 0) {
-        cfg.blurRadiusPx = static_cast<std::uint16_t>(std::clamp(radiusPx, 0, 64));
+    if (radiusPx != kKeepRadius) {
+        cfg.blurRadiusPx = static_cast<std::uint16_t>(radiusPx);
     }
-    if (strength >= 0.0) {
-        cfg.blurStrength = static_cast<float>(std::clamp(strength, 0.0, 1.0));
+    if (strength != kKeepStrength) {
+        cfg.blurStrength = static_cast<float>(strength);
     }
     m_compositor->setEffectsConfig(cfg);
     return true;
 }
 
-bool EffectsIpcTarget::shadeWindow(const QString& stableId, bool shaded)
+bool EffectsIpcTarget::shadeWindow(const QString& windowId, bool shaded)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
-        return false;
-    }
-    const QByteArray utf8 = stableId.toUtf8();
-    const ViewId vid =
-        m_compositor->viewIdFromStableId(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+    const ViewId vid = requireView(windowId);
     if (!vid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown window id"));
         return false;
     }
     if (!m_compositor->setViewShaded(vid, shaded)) {
-        sendErrorReply(QStringLiteral("Window cannot be shaded in its current state"));
-        return false;
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("Window cannot be shaded in its current state"));
     }
     return true;
 }
 
-QString EffectsIpcTarget::groupWindows(const QString& firstStableId, const QString& secondStableId)
+QString EffectsIpcTarget::groupWindows(const QString& firstWindowId, const QString& secondWindowId)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    const ViewId first = requireView(firstWindowId);
+    if (!first.isValid()) {
         return {};
     }
-    const QByteArray u1 = firstStableId.toUtf8();
-    const QByteArray u2 = secondStableId.toUtf8();
-    const ViewId v1 =
-        m_compositor->viewIdFromStableId(std::string_view(u1.constData(), static_cast<std::size_t>(u1.size())));
-    const ViewId v2 =
-        m_compositor->viewIdFromStableId(std::string_view(u2.constData(), static_cast<std::size_t>(u2.size())));
-    const ViewHot* const vh1 = v1.isValid() ? m_compositor->views().hot(v1) : nullptr;
-    const ViewHot* const vh2 = v2.isValid() ? m_compositor->views().hot(v2) : nullptr;
-    if (!vh1 || !vh1->mapped || !vh2 || !vh2->mapped || v1 == v2) {
-        sendErrorReply(QStringLiteral("Grouping requires two distinct mapped window ids"));
+    const ViewId second = requireView(secondWindowId);
+    if (!second.isValid()) {
         return {};
     }
-    const TabGroupId gid = m_compositor->createTabGroup(v1);
-    if (!gid.isValid() || !m_compositor->addViewToTabGroup(gid, v2)) {
-        sendErrorReply(QStringLiteral("Failed to add window to tab group"));
+    if (first == second || !m_compositor->views().hot(first)->mapped || !m_compositor->views().hot(second)->mapped) {
+        fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Grouping requires two distinct mapped window ids"));
+        return {};
+    }
+    const TabGroupId gid = m_compositor->createTabGroup(first);
+    if (!gid.isValid() || !m_compositor->addViewToTabGroup(gid, second)) {
+        fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Failed to add window to tab group"));
         return {};
     }
     return QStringLiteral("tab-group-%1").arg(gid.index());
 }
 
-bool EffectsIpcTarget::ungroupWindow(const QString& stableId)
+bool EffectsIpcTarget::ungroupWindow(const QString& windowId)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
-        return false;
-    }
-    const QByteArray utf8 = stableId.toUtf8();
-    const ViewId vid =
-        m_compositor->viewIdFromStableId(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+    const ViewId vid = requireView(windowId);
     if (!vid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown window id"));
         return false;
     }
-    return m_compositor->removeViewFromTabGroup(vid);
+    if (!m_compositor->removeViewFromTabGroup(vid)) {
+        return fail(IpcErrorCode::NoTabGroup, QStringLiteral("Window is not in a tab group: %1").arg(windowId));
+    }
+    return true;
 }
 
-bool EffectsIpcTarget::activateTab(const QString& stableId)
+bool EffectsIpcTarget::activateTab(const QString& windowId)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    const ViewId vid = requireView(windowId);
+    if (!vid.isValid()) {
         return false;
     }
-    const QByteArray utf8 = stableId.toUtf8();
-    const ViewId vid =
-        m_compositor->viewIdFromStableId(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
-    const ViewHot* const vh = vid.isValid() ? m_compositor->views().hot(vid) : nullptr;
-    if (!vh || !vh->tabGroup.isValid()) {
-        sendErrorReply(QStringLiteral("Window is not in a tab group"));
-        return false;
+    const TabGroupId gid = m_compositor->views().hot(vid)->tabGroup;
+    if (!gid.isValid() || !m_compositor->activateTabInGroup(gid, vid)) {
+        return fail(IpcErrorCode::NoTabGroup, QStringLiteral("Window is not in a tab group: %1").arg(windowId));
     }
-    return m_compositor->activateTabInGroup(vh->tabGroup, vid);
+    return true;
 }
 
 QVariantList EffectsIpcTarget::listTabGroups()
 {
     QVariantList groups;
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return groups;
     }
     for (const TabGroupId gid : m_compositor->tabGroups().ids()) {

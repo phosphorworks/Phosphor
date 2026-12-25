@@ -5,6 +5,7 @@
 
 #include <scripting/PluginHost.h>
 
+#include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QJsonArray>
@@ -34,7 +35,8 @@ void PluginsIpcTarget::broadcastChanged()
 QVariantMap PluginsIpcTarget::status()
 {
     if (!m_host) {
-        sendErrorReply(QStringLiteral("Plugin host is unavailable"));
+        sendErrorReply(QString::fromLatin1(PhosphorIpc::ErrorCode::Unavailable),
+                       QStringLiteral("Plugin host is unavailable"));
         return {};
     }
     return m_host->statusVariantMap();
@@ -43,7 +45,8 @@ QVariantMap PluginsIpcTarget::status()
 QVariantList PluginsIpcTarget::list()
 {
     if (!m_host) {
-        sendErrorReply(QStringLiteral("Plugin host is unavailable"));
+        sendErrorReply(QString::fromLatin1(PhosphorIpc::ErrorCode::Unavailable),
+                       QStringLiteral("Plugin host is unavailable"));
         return {};
     }
     return m_host->listVariantList();
@@ -52,7 +55,8 @@ QVariantList PluginsIpcTarget::list()
 QVariantMap PluginsIpcTarget::reload()
 {
     if (!m_host) {
-        sendErrorReply(QStringLiteral("Plugin host is unavailable"));
+        sendErrorReply(QString::fromLatin1(PhosphorIpc::ErrorCode::Unavailable),
+                       QStringLiteral("Plugin host is unavailable"));
         return {};
     }
     m_host->reloadAll();
@@ -62,7 +66,8 @@ QVariantMap PluginsIpcTarget::reload()
 bool PluginsIpcTarget::enable(const QString& pluginId)
 {
     if (!m_host) {
-        sendErrorReply(QStringLiteral("Plugin host is unavailable"));
+        sendErrorReply(QString::fromLatin1(PhosphorIpc::ErrorCode::Unavailable),
+                       QStringLiteral("Plugin host is unavailable"));
         return false;
     }
     QString err;
@@ -76,7 +81,8 @@ bool PluginsIpcTarget::enable(const QString& pluginId)
 bool PluginsIpcTarget::disable(const QString& pluginId)
 {
     if (!m_host) {
-        sendErrorReply(QStringLiteral("Plugin host is unavailable"));
+        sendErrorReply(QString::fromLatin1(PhosphorIpc::ErrorCode::Unavailable),
+                       QStringLiteral("Plugin host is unavailable"));
         return false;
     }
     QString err;
@@ -90,7 +96,8 @@ bool PluginsIpcTarget::disable(const QString& pluginId)
 QVariantMap PluginsIpcTarget::invoke(const QString& pluginId, const QString& actionName, const QVariantMap& args)
 {
     if (!m_host) {
-        sendErrorReply(QStringLiteral("Plugin host is unavailable"));
+        sendErrorReply(QString::fromLatin1(PhosphorIpc::ErrorCode::Unavailable),
+                       QStringLiteral("Plugin host is unavailable"));
         return {};
     }
     const PluginInvokeResult res = m_host->invokeAction(pluginId, actionName, args);

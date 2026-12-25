@@ -3,9 +3,9 @@
 
 #pragma once
 
-#include <config/ProjectSessionStore.h>
+#include <ipc/IpcTargetContext.h>
 
-#include <PhosphorIpc/IpcCallContext.h>
+#include <config/ProjectSessionStore.h>
 
 #include <QObject>
 #include <QString>
@@ -30,7 +30,7 @@ struct SystemBellEvent;
  * listProjectSessions, deleteProjectSession), and broadcasts session events
  * including system bell notifications (workspace#188).
  */
-class SessionIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
+class SessionIpcTarget final : public QObject, protected IpcTargetContext
 {
     Q_OBJECT
 
@@ -58,7 +58,6 @@ Q_SIGNALS:
 private:
     static void handleSystemBell(void* userData, const SystemBellEvent& event);
 
-    Compositor* m_compositor = nullptr;
     SessionManager* m_session = nullptr;
     PhosphorIpc::IpcRouter* m_router = nullptr;
     ProjectSessionStore m_projectSessions;

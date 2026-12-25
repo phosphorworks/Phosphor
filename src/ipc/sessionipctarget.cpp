@@ -6,6 +6,7 @@
 #include <core/Compositor.h>
 #include <session/SessionManager.h>
 
+#include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QCoreApplication>
@@ -18,7 +19,7 @@ namespace Phosphor {
 SessionIpcTarget::SessionIpcTarget(Compositor* compositor, SessionManager* session, PhosphorIpc::IpcRouter* router,
                                    QObject* parent)
     : QObject(parent)
-    , m_compositor(compositor)
+    , IpcTargetContext(compositor)
     , m_session(session)
     , m_router(router)
 {
@@ -54,14 +55,12 @@ void SessionIpcTarget::handleSystemBell(void* userData, const SystemBellEvent& e
     }
     const QString windowId = QString::fromUtf8(event.windowId.data(), static_cast<qsizetype>(event.windowId.size()));
     const QString appId = QString::fromUtf8(event.appId.data(), static_cast<qsizetype>(event.appId.size()));
-    const QString title = QString::fromUtf8(event.title.data(), static_cast<qsizetype>(event.title.size()));
     const QString output = QString::fromUtf8(event.outputName.data(), static_cast<qsizetype>(event.outputName.size()));
     const qint64 timestampMs = static_cast<qint64>(event.timestampMs);
 
     const QVariantMap payload{
         {QStringLiteral("windowId"), windowId},
         {QStringLiteral("appId"), appId},
-        {QStringLiteral("title"), title},
         {QStringLiteral("output"), output},
         {QStringLiteral("timestampMs"), timestampMs},
     };
@@ -71,7 +70,6 @@ void SessionIpcTarget::handleSystemBell(void* userData, const SystemBellEvent& e
         const QJsonObject obj{
             {QStringLiteral("windowId"), windowId},
             {QStringLiteral("appId"), appId},
-            {QStringLiteral("title"), title},
             {QStringLiteral("output"), output},
             {QStringLiteral("timestampMs"), timestampMs},
         };
@@ -96,7 +94,7 @@ bool SessionIpcTarget::quit()
 bool SessionIpcTarget::lock()
 {
     if (!m_session) {
-        sendErrorReply(QStringLiteral("Session manager is unavailable"));
+        fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Session manager is unavailable"));
         return false;
     }
     if (!m_session->requestLock()) {
@@ -122,8 +120,7 @@ QVariantMap SessionIpcTarget::status()
 
 QVariantMap SessionIpcTarget::saveProjectSession(const QString& name)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return {};
     }
     QString error;
@@ -145,8 +142,7 @@ QVariantMap SessionIpcTarget::saveProjectSession(const QString& name)
 
 QVariantMap SessionIpcTarget::restoreProjectSession(const QString& name)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return {};
     }
     const ProjectSessionRestoreResult res = m_projectSessions.restoreSession(*m_compositor, name);
