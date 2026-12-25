@@ -1231,6 +1231,14 @@ struct ModeFixture
             && comp.viewFrameGeometry(vid) == frame;
     }
 
+    /// The records of @p appId in a session file.
+    static QJsonArray recordsOf(const QByteArray& file, const QString& appId)
+    {
+        const QJsonObject tracking =
+            QJsonDocument::fromJson(file).object().value(QLatin1String("WindowTracking")).toObject();
+        return tracking.value(QLatin1String("WindowPlacements")).toObject().value(appId).toArray();
+    }
+
     /// Each client commits the size of its last configure, until no layout waits.
     bool settle()
     {
@@ -13003,6 +13011,64 @@ private Q_SLOTS:
         QVERIFY(!f.comp.views().hot(vid)->mapped);
         QVERIFY(!f.comp.views().hot(vid)->hasZoneFrame);
         QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+    }
+
+    /// Two sessions never use one window ID twice. The engine and the saved projects find a window by it.
+    void testWindowIdsOfTwoSessionsDiffer()
+    {
+        std::set<std::string> ids;
+        for (int start = 0; start < 2; ++start) {
+            ModeFixture f;
+            QVERIFY(f.init(QStringLiteral("phosphor-test-p6-sessionids")));
+            QVERIFY(f.open(0, "app.first", 300, 200));
+            const ViewCold* const vc = f.comp.views().cold(f.comp.stackingOrder().back());
+            QVERIFY(vc != nullptr);
+            QVERIFY2(vc->stableId.starts_with("phosphor-view-"), vc->stableId.c_str());
+            QVERIFY2(ids.insert(vc->stableId).second, vc->stableId.c_str());
+            // The foreign toplevel protocols allow 32 bytes for an identifier.
+            QVERIFY(vc->stableId.size() <= 32);
+            QCOMPARE(f.comp.viewIdFromStableId(vc->stableId), f.comp.stackingOrder().back());
+        }
+    }
+
+    /// The first window of a session is of another application than the first one of the last session. It does not
+    /// take the place of that window. The application itself gets its place back.
+    void testAnOldPlaceGoesToItsApplication()
+    {
+        const RectI place{420, 160, 640, 420};
+        QByteArray session;
+        {
+            ModeFixture f;
+            QVERIFY(f.init(QStringLiteral("phosphor-test-p6-sessionapps")));
+            f.chooseTiling(1, /*forTheSession=*/false);
+            QVERIFY(f.open(0, "app.first", 300, 200));
+            const ViewId vid = f.comp.stackingOrder().back();
+            f.floatWindow(vid);
+            QVERIFY(f.settle());
+            QVERIFY(f.moveWindowTo(vid, place));
+            session = f.endSession();
+        }
+        // The file of a version whose IDs start again in each session.
+        QJsonArray records = ModeFixture::recordsOf(session, QStringLiteral("app.first"));
+        QCOMPARE(records.size(), 1);
+        const QString oldId = records.at(0).toObject().value(QLatin1String("windowId")).toString();
+        QVERIFY2(!oldId.isEmpty(), session.constData());
+        session.replace(oldId.section(QLatin1Char('|'), -1).toUtf8(), "phosphor-view-1");
+
+        ModeFixture f;
+        f.session = session;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-sessionapps")));
+        f.chooseTiling(1, /*forTheSession=*/false);
+        QVERIFY(f.open(0, "app.second", 300, 200));
+        const ViewId second = f.comp.stackingOrder().back();
+        QVERIFY2(!f.comp.views().hot(second)->floating, "the window took the place of another application");
+        QVERIFY(f.open(1, "app.first", 300, 200));
+        const ViewId first = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.views().hot(first)->floating);
+        QCOMPARE(f.comp.viewFrameGeometry(first), place);
+        const QByteArray next = f.endSession();
+        QVERIFY2(!next.contains("phosphor-view-1\""), next.constData());
+        QCOMPARE(ModeFixture::recordsOf(next, QStringLiteral("app.first")).size(), 1);
     }
 
     /// A second window of an application that a rule floats gets the size of the first one, and nothing less.
