@@ -214,6 +214,8 @@ public:
     /// Apply any matching per-output configuration entry from `outputs` to @p outputId.
     /// Returns true if a matching entry was found and applied.
     bool applyOutputConfig(Compositor& compositor, OutputId outputId) const;
+    /// Replace the values of @p stored that an entry of the configuration has for this output.
+    void applyToStoredOutput(Compositor& compositor, OutputId outputId, StoredOutputEntry& stored) const;
 
     /// The fingerprint of the config file from just before the last reload() read it. The file differs from it when
     /// somebody wrote the file during or after that load.
@@ -252,6 +254,10 @@ public:
     [[nodiscard]] static QVariantMap configSchema();
 
 private:
+    /// The entry of the active display profile, or else of the outputs, that fits this output.
+    [[nodiscard]] const OutputConfigEntry* outputEntryFor(const Compositor& compositor, OutputId outputId) const;
+    /// Make each output with an entry that mirrors @p source follow it. The source can come back after the mirror.
+    void linkMirrorsOf(Compositor& compositor, OutputId source) const;
     bool applyOutputConfigInternal(Compositor& compositor, OutputId outputId, bool applyMirror) const;
 
     QString m_configPath;

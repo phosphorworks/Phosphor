@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <core/OutputConfigStore.h>
+#include <core/SessionStore.h>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -11,12 +13,15 @@
 #include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <locale>
 #include <sstream>
+#include <thread>
 
 namespace Phosphor {
 namespace {
@@ -328,63 +333,80 @@ private:
     std::size_t m_pos = 0;
 };
 
+/// Read one value of an entry. A value of another type or out of range counts as no value.
+template<typename T>
+bool parseField(JsonCursor& cur, T& out, bool (JsonCursor::*parse)(T&))
+{
+    const JsonCursor start = cur;
+    T value{};
+    if ((cur.*parse)(value)) {
+        out = std::move(value);
+        return true;
+    }
+    cur = start;
+    return cur.skipValue();
+}
+
+bool parseEntryField(JsonCursor& cur, std::string_view key, StoredOutputEntry& entry)
+{
+    if (key == "name") {
+        return parseField(cur, entry.name, &JsonCursor::parseString);
+    }
+    if (key == "enabled") {
+        return parseField(cur, entry.enabled, &JsonCursor::parseBool);
+    }
+    if (key == "width") {
+        return parseField(cur, entry.width, &JsonCursor::parseInt32);
+    }
+    if (key == "height") {
+        return parseField(cur, entry.height, &JsonCursor::parseInt32);
+    }
+    if (key == "refreshMilliHz") {
+        return parseField(cur, entry.refreshMilliHz, &JsonCursor::parseInt32);
+    }
+    if (key == "mirrorOf") {
+        return parseField(cur, entry.mirrorOf, &JsonCursor::parseString);
+    }
+    if (key == "x") {
+        return parseField(cur, entry.x, &JsonCursor::parseInt32);
+    }
+    if (key == "y") {
+        return parseField(cur, entry.y, &JsonCursor::parseInt32);
+    }
+    if (key == "scale") {
+        return parseField(cur, entry.scale, &JsonCursor::parseDouble);
+    }
+    if (key == "transform") {
+        return parseField(cur, entry.transform, &JsonCursor::parseInt32);
+    }
+    if (key == "adaptiveSync") {
+        return parseField(cur, entry.adaptiveSync, &JsonCursor::parseBool);
+    }
+    return cur.skipValue();
+}
+
+/// Read one entry. One bad value must not cost the rest of the entry, or the other sets of monitors.
 bool parseEntry(JsonCursor& cur, StoredOutputEntry& entry)
 {
+    entry.width = 0;
+    entry.height = 0;
+    entry.refreshMilliHz = 0;
+    entry.scale = 0.0;
+    entry.transform = -1;
+    constexpr std::int32_t kNoPosition = std::numeric_limits<std::int32_t>::min();
+    entry.x = kNoPosition;
+    entry.y = kNoPosition;
     if (!cur.consume('{')) {
         return false;
     }
     if (cur.consume('}')) {
-        return !entry.name.empty();
+        return true;
     }
     while (true) {
         std::string key;
-        if (!cur.parseString(key) || !cur.consume(':')) {
+        if (!cur.parseString(key) || !cur.consume(':') || !parseEntryField(cur, key, entry)) {
             return false;
         }
-        if (key == "name") {
-            if (!cur.parseString(entry.name)) {
-                return false;
-            }
-        } else if (key == "enabled") {
-            if (!cur.parseBool(entry.enabled)) {
-                return false;
-            }
-        } else if (key == "width") {
-            if (!cur.parseInt32(entry.width)) {
-                return false;
-            }
-        } else if (key == "height") {
-            if (!cur.parseInt32(entry.height)) {
-                return false;
-            }
-        } else if (key == "refreshMilliHz") {
-            if (!cur.parseInt32(entry.refreshMilliHz)) {
-                return false;
-            }
-        } else if (key == "x") {
-            if (!cur.parseInt32(entry.x)) {
-                return false;
-            }
-        } else if (key == "y") {
-            if (!cur.parseInt32(entry.y)) {
-                return false;
-            }
-        } else if (key == "scale") {
-            if (!cur.parseDouble(entry.scale)) {
-                return false;
-            }
-        } else if (key == "transform") {
-            if (!cur.parseInt32(entry.transform)) {
-                return false;
-            }
-        } else if (key == "adaptiveSync") {
-            if (!cur.parseBool(entry.adaptiveSync)) {
-                return false;
-            }
-        } else if (!cur.skipValue()) {
-            return false;
-        }
-
         if (cur.consume(',')) {
             continue;
         }
@@ -393,9 +415,96 @@ bool parseEntry(JsonCursor& cur, StoredOutputEntry& entry)
         }
         break;
     }
-    return !entry.name.empty() && entry.width > 0 && entry.height > 0 && entry.refreshMilliHz > 0
-        && std::isfinite(entry.scale) && entry.scale > 0.0 && entry.transform >= 0 && entry.transform <= 7;
+    if (entry.width <= 0 || entry.height <= 0 || entry.refreshMilliHz <= 0) {
+        entry.width = 0;
+        entry.height = 0;
+        entry.refreshMilliHz = 0;
+    }
+    if (!std::isfinite(entry.scale) || entry.scale <= 0.0) {
+        entry.scale = 0.0;
+    }
+    if (entry.transform < 0 || entry.transform > 7) {
+        entry.transform = -1;
+    }
+    if (entry.x == kNoPosition || entry.y == kNoPosition) {
+        entry.hasPosition = false;
+        entry.x = 0;
+        entry.y = 0;
+    }
+    return true;
 }
+
+bool parseEntries(JsonCursor& cur, std::vector<StoredOutputEntry>& entries)
+{
+    if (!cur.consume('[')) {
+        return false;
+    }
+    if (cur.consume(']')) {
+        return true;
+    }
+    while (true) {
+        StoredOutputEntry entry;
+        if (!parseEntry(cur, entry)) {
+            return false;
+        }
+        if (!entry.name.empty() && !std::ranges::contains(entries, entry.name, &StoredOutputEntry::name)) {
+            entries.push_back(std::move(entry));
+        }
+        if (cur.consume(',')) {
+            continue;
+        }
+        return cur.consume(']');
+    }
+}
+
+bool parseMonitorSet(JsonCursor& cur, StoredOutputProfile& profile)
+{
+    if (!cur.consume('{')) {
+        return false;
+    }
+    if (cur.consume('}')) {
+        return true;
+    }
+    while (true) {
+        std::string key;
+        if (!cur.parseString(key) || !cur.consume(':')) {
+            return false;
+        }
+        if (key == "outputs" ? !parseEntries(cur, profile.outputs) : !cur.skipValue()) {
+            return false;
+        }
+        if (cur.consume(',')) {
+            continue;
+        }
+        return cur.consume('}');
+    }
+}
+
+/// Holds the lock file of @p path. The file itself cannot have the lock, because a write replaces it. A process that
+/// stopped with the lock must not stop this one for long, so after a second the write goes on without it.
+class FileLock
+{
+public:
+    explicit FileLock(const std::filesystem::path& path)
+        : m_fd(::open((path.string() + ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR))
+    {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (m_fd >= 0 && ::flock(m_fd, LOCK_EX | LOCK_NB) != 0 && std::chrono::steady_clock::now() < end) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    ~FileLock()
+    {
+        if (m_fd >= 0) {
+            ::close(m_fd);
+        }
+    }
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
+
+private:
+    int m_fd = -1;
+};
 
 } // namespace
 
@@ -426,15 +535,13 @@ std::string OutputConfigStore::makeMonitorSetKey(const std::vector<OutputIdentit
     return key;
 }
 
-std::filesystem::path OutputConfigStore::defaultConfigPath()
+std::filesystem::path OutputConfigStore::defaultStatePath()
 {
-    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg != '\0') {
-        return std::filesystem::path(xdg) / "phosphor" / "outputs.json";
+    std::filesystem::path path = SessionStore::defaultStatePath();
+    if (!path.empty()) {
+        path.replace_filename("outputs.json");
     }
-    if (const char* home = std::getenv("HOME"); home && *home != '\0') {
-        return std::filesystem::path(home) / ".config" / "phosphor" / "outputs.json";
-    }
-    return {};
+    return path;
 }
 
 void OutputConfigStore::setPath(std::filesystem::path path)
@@ -496,33 +603,20 @@ bool OutputConfigStore::load()
         if (!cur.parseString(topKey) || !cur.consume(':')) {
             return false;
         }
-        if (topKey == "profiles") {
+        if (topKey == "monitorSets") {
             if (!cur.consume('{')) {
                 return false;
             }
             if (!cur.consume('}')) {
                 while (true) {
                     std::string profileKey;
-                    if (!cur.parseString(profileKey) || !cur.consume(':') || !cur.consume('[')) {
+                    if (!cur.parseString(profileKey) || !cur.consume(':')) {
                         return false;
                     }
                     StoredOutputProfile prof;
                     prof.monitorSetKey = profileKey;
-                    if (!cur.consume(']')) {
-                        while (true) {
-                            StoredOutputEntry entry;
-                            if (!parseEntry(cur, entry)) {
-                                return false;
-                            }
-                            prof.outputs.push_back(std::move(entry));
-                            if (cur.consume(',')) {
-                                continue;
-                            }
-                            if (!cur.consume(']')) {
-                                return false;
-                            }
-                            break;
-                        }
+                    if (!parseMonitorSet(cur, prof)) {
+                        return false;
                     }
                     parsed.insert_or_assign(profileKey, std::move(prof));
                     if (cur.consume(',')) {
@@ -579,27 +673,34 @@ bool OutputConfigStore::save() const
     std::ostringstream os;
     os.imbue(std::locale::classic());
     os << std::setprecision(12);
-    os << "{\n  \"version\": 1,\n  \"profiles\": {\n";
+    os << "{\n  \"version\": 1,\n  \"monitorSets\": {\n";
     for (std::size_t pi = 0; pi < keys.size(); ++pi) {
         const StoredOutputProfile& prof = m_profiles.at(keys[pi]);
         os << "    ";
         writeJsonString(os, prof.monitorSetKey);
-        os << ": [\n";
+        os << ": {\"outputs\": [\n";
         for (std::size_t ei = 0; ei < prof.outputs.size(); ++ei) {
             const StoredOutputEntry& e = prof.outputs[ei];
-            const double safeScale = (std::isfinite(e.scale) && e.scale > 0.0) ? e.scale : 1.0;
+            const double safeScale = std::isfinite(e.scale) ? e.scale : 0.0;
             os << "      {\"name\": ";
             writeJsonString(os, e.name);
             os << ", \"enabled\": " << (e.enabled ? "true" : "false") << ", \"width\": " << e.width
-               << ", \"height\": " << e.height << ", \"refreshMilliHz\": " << e.refreshMilliHz << ", \"x\": " << e.x
-               << ", \"y\": " << e.y << ", \"scale\": " << safeScale << ", \"transform\": " << e.transform
+               << ", \"height\": " << e.height << ", \"refreshMilliHz\": " << e.refreshMilliHz;
+            if (e.hasPosition) {
+                os << ", \"x\": " << e.x << ", \"y\": " << e.y;
+            }
+            if (!e.mirrorOf.empty()) {
+                os << ", \"mirrorOf\": ";
+                writeJsonString(os, e.mirrorOf);
+            }
+            os << ", \"scale\": " << safeScale << ", \"transform\": " << e.transform
                << ", \"adaptiveSync\": " << (e.adaptiveSync ? "true" : "false") << "}";
             if (ei + 1 < prof.outputs.size()) {
                 os << ",";
             }
             os << "\n";
         }
-        os << "    ]";
+        os << "    ]}";
         if (pi + 1 < keys.size()) {
             os << ",";
         }
@@ -649,6 +750,24 @@ bool OutputConfigStore::save() const
         ::unlink(tmpl.c_str());
         return false;
     }
+    return true;
+}
+
+bool OutputConfigStore::saveProfile(StoredOutputProfile profile)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(m_path.parent_path(), ec); // For the lock. save() reports a failure.
+    const FileLock lock(m_path);
+    OutputConfigStore next;
+    next.setPath(m_path);
+    if (!next.load()) {
+        next.m_profiles = m_profiles; // The file is damaged, and the write replaces it.
+    }
+    next.setProfile(std::move(profile));
+    if (!next.save()) {
+        return false;
+    }
+    m_profiles = std::move(next.m_profiles);
     return true;
 }
 

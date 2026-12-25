@@ -706,6 +706,22 @@ void WlrOutputManagementGlobal::executeConfig(ConfigBinding& cfg, bool commit)
         }
     }
 
+    // A tool can turn an output on and name no mode. It gets the mode that the user gave it before.
+    std::vector<OutputId> headsWithStoredMode;
+    for (auto& [oid, st] : cfg.configuredHeads) {
+        const OutputHot* const hot = m_compositor->outputs().hot(oid);
+        if (!hot || hot->enabled || !st.enabled || st.hasMode) {
+            continue;
+        }
+        if (const std::optional<OutputModeInfo> mode = m_compositor->storedOutputMode(oid)) {
+            st.hasMode = true;
+            st.width = mode->width;
+            st.height = mode->height;
+            st.refreshMilliHz = mode->refreshMilliHz;
+            headsWithStoredMode.push_back(oid);
+        }
+    }
+
     // Atomic validation phase across all heads before mutating any output.
     std::vector<OutputConfigProposal> proposals;
     proposals.reserve(cfg.configuredHeads.size());
@@ -749,7 +765,16 @@ void WlrOutputManagementGlobal::executeConfig(ConfigBinding& cfg, bool commit)
     }
 
     if (IBackend* const backend = m_compositor->backend()) {
-        if (!backend->applyOutputConfiguration(proposals, commit)) {
+        bool isAccepted = backend->applyOutputConfiguration(proposals, commit);
+        if (!isAccepted && !headsWithStoredMode.empty()) {
+            // The tool did not ask for the stored modes, so they must not make its request fail.
+            for (const OutputId oid : headsWithStoredMode) {
+                cfg.configuredHeads.at(oid).hasMode = false;
+                std::ranges::find(proposals, oid, &OutputConfigProposal::output)->hasMode = false;
+            }
+            isAccepted = backend->applyOutputConfiguration(proposals, commit);
+        }
+        if (!isAccepted) {
             zwlr_output_configuration_v1_send_failed(cfg.resource);
             return;
         }
@@ -759,6 +784,34 @@ void WlrOutputManagementGlobal::executeConfig(ConfigBinding& cfg, bool commit)
         zwlr_output_configuration_v1_send_succeeded(cfg.resource);
         return;
     }
+
+    std::vector<OutputId> turnedOff;
+    struct Mirror
+    {
+        OutputId output;
+        OutputId source;
+        bool isFollowing = false;
+        std::int32_t x = 0; ///< The position before the request
+        std::int32_t y = 0;
+        std::size_t depth = 0; ///< The number of outputs between it and the end of its chain of sources
+    };
+    std::vector<Mirror> mirrors;
+    for (const auto& [oid, st] : cfg.configuredHeads) {
+        const OutputHot& hot = *m_compositor->outputs().hot(oid);
+        if (hot.enabled && !st.enabled) {
+            turnedOff.push_back(oid);
+        }
+        if (hot.mirrorOf.isValid()) {
+            Mirror mirror{oid, hot.mirrorOf, m_compositor->followsMirrorSource(oid), hot.logicalGeometry.x,
+                          hot.logicalGeometry.y};
+            for (const OutputHot* source = m_compositor->outputs().hot(hot.mirrorOf); source;
+                 source = m_compositor->outputs().hot(source->mirrorOf)) {
+                ++mirror.depth;
+            }
+            mirrors.push_back(mirror);
+        }
+    }
+    std::ranges::sort(mirrors, {}, &Mirror::depth);
 
     m_inApply = true;
     {
@@ -786,10 +839,30 @@ void WlrOutputManagementGlobal::executeConfig(ConfigBinding& cfg, bool commit)
                 }
             }
         }
+        // The heads have no order, so a source can have moved its mirror after the mirror got its own position.
+        for (const Mirror& mirror : mirrors) {
+            const ConfigHeadState& st = cfg.configuredHeads.at(mirror.output);
+            const bool hasRequest = st.enabled && st.hasPosition;
+            const std::int32_t x = hasRequest ? st.x : mirror.x;
+            const std::int32_t y = hasRequest ? st.y : mirror.y;
+            // Tools send the position of each head, also of one that the user did not move.
+            const bool isMoved = x != mirror.x || y != mirror.y;
+            const auto& source = m_compositor->outputs().hot(mirror.source)->logicalGeometry;
+            const bool isOnSource = x == source.x && y == source.y;
+            (void)m_compositor->setOutputMirror(mirror.output, OutputId{});
+            if (isOnSource || (mirror.isFollowing && !isMoved)) {
+                (void)m_compositor->setOutputMirror(mirror.output, mirror.source);
+            } else {
+                (void)m_compositor->setOutputPosition(mirror.output, x, y);
+            }
+        }
+        // The commit gave the backend the flag of the request, but a VRR mode of the host decides over it.
+        m_compositor->syncOutputsAdaptiveSync();
     }
     m_inApply = false;
 
-    m_compositor->saveCurrentOutputConfigProfile();
+    // The change is active also when the file cannot be written, so the tool gets no failure. The observer reports it.
+    (void)m_compositor->saveCurrentOutputConfigProfile(turnedOff);
     zwlr_output_configuration_v1_send_succeeded(cfg.resource);
     notifyOutputsChanged();
 }

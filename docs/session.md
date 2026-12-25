@@ -96,6 +96,31 @@ fullscreen, minimized, and tiled flags. When a saved output is absent at restore
 primary or first enabled output. It then clamps the restored geometry to that output's usable area. Updates debounce
 over a 500 ms timer and flush immediately on session removal, session destruction, or compositor shutdown.
 
+## Monitor changes at run time
+
+A display tool can change the monitors with `wlr-output-management` (for example `wlr-randr` or `wdisplays`). Phosphor
+keeps such a change in `$XDG_STATE_HOME/phosphor-works/phosphor/outputs.json`, beside `sessions.json`. It never writes
+the change to `config.json`. A Phosphor that runs in a window or headless keeps no change. In `--test-mode`, Phosphor
+keeps changes only when `XDG_STATE_HOME` is explicitly set.
+
+- Each set of connected monitors has its own mode, position, scale, transform, on or off state and adaptive sync. The
+  connector name, make, model and serial number identify a monitor.
+- The values apply at the start, when a monitor comes or goes, and after a reload of the configuration.
+- A value in an `outputs` entry of `config.json`, or in the active entry of `displayProfiles`, wins. The kept values
+  fill what the entry does not set. They win over `display.newOutputFallback`, but its `vrr` and `hdr` values stay.
+- A monitor with `mirrorOf` follows the monitor that it mirrors, and its kept position has no effect. Phosphor also keeps
+  which monitor another one mirrors.
+- A monitor that does not have its kept mode uses its preferred mode. When the hardware refuses the configuration of a
+  set, the monitors stay as they are. Phosphor logs a warning in both cases.
+- When the kept values turn all monitors off, Phosphor turns on each monitor that `config.json` does not turn off. It
+  does the same when the last monitor that is on goes away. When the hardware then refuses the kept modes, the monitors
+  use their preferred modes. When it refuses those too, Phosphor tries each monitor alone, and then the other modes.
+- A monitor that a display tool turns on without a mode gets its kept mode.
+- The functions of the `outputs` IPC target change a monitor for the session only. But the next change of a display tool
+  keeps the whole present state of the set. A monitor that was off before that change keeps its kept mode.
+- The kept state includes the values that come from an `outputs` entry. They stay when you remove the entry. Use a
+  display tool to change them.
+
 ## Configuration
 
 Phosphor reads JSON configuration from `--config <path>` or `$XDG_CONFIG_HOME/phosphor/config.json`. When the file is
