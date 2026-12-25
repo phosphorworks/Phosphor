@@ -82,6 +82,16 @@ QVariantMap PlacementIpcTarget::status()
     return out;
 }
 
+bool PlacementIpcTarget::reload()
+{
+    if (!m_placement || !m_placement->isRunning() || !m_placement->runtime()) {
+        sendErrorReply(QStringLiteral("Placement runtime is not running"));
+        return false;
+    }
+    m_placement->runtime()->reloadChangedFiles();
+    return true;
+}
+
 bool PlacementIpcTarget::retile(const QString& screenId)
 {
     if (!m_placement || !m_placement->isRunning() || !m_placement->runtime()) {

@@ -16,6 +16,10 @@ namespace PhosphorConfig {
 class JsonBackend;
 }
 
+namespace PhosphorControl {
+class ApplicationController;
+}
+
 namespace Phosphor::ControlModule {
 
 class PhosphorIpcBridge;
@@ -57,6 +61,9 @@ public:
     bool replaceRootDirect(const QJsonObject& root, const QString& sectionLabel, QString& errorOut);
 
     void scheduleReload(bool bindsOnly = false);
+    /// Also tell the placement engine to read its files after each save of @p application. Its pages are in the same
+    /// application and write files of their own, which Phosphor does not watch while `configWatchReload` is false.
+    void reloadAfterSavesOf(PhosphorControl::ApplicationController* application);
     [[nodiscard]] bool hasPendingReload() const noexcept;
     void flushPendingReloadsBlocking();
 
@@ -69,6 +76,7 @@ private:
     QPointer<PhosphorIpcBridge> m_ipc;
     bool m_configReloadPending = false;
     bool m_bindsReloadPending = false;
+    bool m_placementReloadPending = false;
 };
 
 } // namespace Phosphor::ControlModule

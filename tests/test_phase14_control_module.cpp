@@ -34,6 +34,7 @@
 #include <scripting/PluginHost.h>
 #include <session/SessionManager.h>
 
+#include <PhosphorControl/ApplicationController.h>
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QDir>
@@ -51,6 +52,21 @@
 
 using namespace Phosphor;
 using namespace Phosphor::ControlModule;
+
+/// Counts the calls of placement.reload.
+class PlacementReloads final : public QObject
+{
+    Q_OBJECT
+
+public:
+    Q_INVOKABLE bool reload()
+    {
+        ++count;
+        return true;
+    }
+
+    int count = 0;
+};
 
 class TestPhase14ControlModule final : public QObject
 {
@@ -1355,6 +1371,26 @@ private Q_SLOTS:
             QCOMPARE(inputStatus.value(QStringLiteral("cursorSize")).toInt(), 40);
             QVERIFY(router.invoke(QStringLiteral("input"), QStringLiteral("devices"), {}).isValid());
             QVERIFY(router.invoke(QStringLiteral("input"), QStringLiteral("cursorThemes"), {}).isValid());
+        }
+
+        // The pages of the placement engine write files of their own. A save tells the engine to read them, and it does
+        // not reload Phosphor, which would run the commands of startup.execOnReload.
+        {
+            PlacementReloads placement;
+            QVERIFY(router.registerTarget(QStringLiteral("placement"), &placement));
+            PhosphorControl::ApplicationController app;
+            store.reloadAfterSavesOf(&app);
+            QTRY_VERIFY_WITH_TIMEOUT(!store.hasPendingReload(), 2000);
+            QSignalSpy reloads(&configTarget, &ConfigIpcTarget::reloaded);
+            Q_EMIT app.applyAllComplete(true, {});
+            QVERIFY(store.hasPendingReload());
+            QTRY_VERIFY_WITH_TIMEOUT(!store.hasPendingReload(), 2000);
+            QCOMPARE(placement.count, 1);
+            Q_EMIT app.applyAllComplete(false, {QStringLiteral("One page failed")});
+            QTRY_VERIFY_WITH_TIMEOUT(!store.hasPendingReload(), 2000);
+            QCOMPARE(placement.count, 2);
+            QCOMPARE(reloads.count(), 0);
+            router.unregisterTarget(QStringLiteral("placement"), &placement);
         }
 
         // CompatibilityPageController live validation via config.validate IPC.

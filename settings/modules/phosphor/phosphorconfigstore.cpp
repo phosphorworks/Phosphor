@@ -7,6 +7,7 @@
 #include "phosphormodulelogging.h"
 
 #include <PhosphorConfig/JsonBackend.h>
+#include <PhosphorControl/ApplicationController.h>
 
 #include <QCoreApplication>
 #include <QDir>
@@ -219,17 +220,42 @@ void PhosphorConfigStore::scheduleReload(bool bindsOnly)
     });
 }
 
+void PhosphorConfigStore::reloadAfterSavesOf(PhosphorControl::ApplicationController* application)
+{
+    if (!application) {
+        return;
+    }
+    // Also when one page could not save, because the other ones did.
+    connect(application, &PhosphorControl::ApplicationController::applyAllComplete, this, [this] {
+        if (!m_ipc || !m_ipc->isConnected()) {
+            return;
+        }
+        m_placementReloadPending = true;
+        const QPointer<PhosphorConfigStore> guard(this);
+        m_ipc->call(QStringLiteral("placement"), QStringLiteral("reload"), {}, [guard](const PhosphorIpc::IpcReply& r) {
+            if (guard) {
+                guard->m_placementReloadPending = false;
+            }
+            if (r.isError()) {
+                qCWarning(lcPhosphorControlModule) << "placement.reload failed:" << r.errorCode << r.errorMessage;
+            }
+        });
+    });
+}
+
 bool PhosphorConfigStore::hasPendingReload() const noexcept
 {
-    return m_configReloadPending || m_bindsReloadPending;
+    return m_configReloadPending || m_bindsReloadPending || m_placementReloadPending;
 }
 
 void PhosphorConfigStore::flushPendingReloadsBlocking()
 {
     const bool needConfig = m_configReloadPending;
     const bool needBinds = m_bindsReloadPending && !needConfig;
+    const bool needPlacement = m_placementReloadPending && !needConfig;
     m_configReloadPending = false;
     m_bindsReloadPending = false;
+    m_placementReloadPending = false;
     if (!m_ipc || !m_ipc->isConnected()) {
         return;
     }
@@ -237,6 +263,9 @@ void PhosphorConfigStore::flushPendingReloadsBlocking()
         (void)m_ipc->callBlocking(QStringLiteral("config"), QStringLiteral("reload"));
     } else if (needBinds) {
         (void)m_ipc->callBlocking(QStringLiteral("binds"), QStringLiteral("reload"));
+    }
+    if (needPlacement) {
+        (void)m_ipc->callBlocking(QStringLiteral("placement"), QStringLiteral("reload"));
     }
 }
 

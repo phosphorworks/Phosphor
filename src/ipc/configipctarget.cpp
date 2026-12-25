@@ -98,12 +98,10 @@ QVariantMap ConfigIpcTarget::reload()
     if (ok && m_session) {
         m_session->runReloadCommands();
     }
-    // The placement engine keeps its settings (tiling, snapping, gaps) in a file of its own.
+    // The placement engine keeps its settings (tiling, snapping, gaps), rules and layouts in files of its own.
     // Unsaved edits (a setter within the save delay) stay.
     if (m_placement && m_placement->runtime()) {
-        if (PhosphorEngineRuntime::Settings* const settings = m_placement->runtime()->settings()) {
-            settings->reloadPreservingLocalEdits();
-        }
+        m_placement->runtime()->reloadChangedFiles();
     }
     emitReloaded(ok);
     if (m_onReloaded) {

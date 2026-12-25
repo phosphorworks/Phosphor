@@ -29,6 +29,8 @@ public:
     ~PlacementIpcTarget() override = default;
 
     Q_INVOKABLE QVariantMap status();
+    /// Reads the changed files of the placement engine, also while the reload after a change is off.
+    Q_INVOKABLE bool reload();
     Q_INVOKABLE bool retile(const QString& screenId = {});
     Q_INVOKABLE bool toggleFloat(const QString& windowId);
     Q_INVOKABLE bool resizeStep(const QString& windowId, const QString& edges, int dx, int dy);

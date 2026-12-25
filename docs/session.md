@@ -220,14 +220,20 @@ and `placement`.
 | `session` | `quit`, `lock`, `status` | `lockedChanged`, `systemBell` |
 | `config` | `list`, `reload` | `reloaded` |
 | `binds` | `list`, `reload` | `reloaded` |
+| `placement` | `status`, `reload` | |
 
 Call `config.reload` or `binds.reload` to reload the JSON file live. Both targets broadcast their `reloaded` event after
-reapplying the active configuration. `config.reload` also reloads the placement engine settings file. An engine setting
-that changed in the last 500 ms and is not saved yet keeps its new value.
+reapplying the active configuration. `config.reload` also reads the files of the placement engine again: its settings,
+rules, layouts, templates and tiling scripts. `placement.reload` reads only those. An engine setting that changed in the
+last 500 ms and is not saved yet keeps its new value.
 
-Phosphor watches the JSON file and reloads it after a change, unless `configWatchReload` is `false`. It does not do this
-while the session is locked. After the unlock, it compares the file with the loaded version and reloads it when the two
-differ. When `config.reload` runs in a locked session, the `startup.execOnReload` commands run once after the unlock.
+Phosphor watches the JSON file and those files. It reloads a file after a change, unless `configWatchReload` is
+`false`. It does not do this while the session is locked, and reads the changed files after the unlock. A save in the
+settings app applies also when `configWatchReload` is `false`. Some actions of the placement pages write at once and
+not with a save: the restore of the defaults, the import of settings, and the import or removal of a tiling script.
+After these actions, run `phosphorctl call placement.reload` when `configWatchReload` is `false`.
+
+When `config.reload` runs in a locked session, the `startup.execOnReload` commands run once after the unlock.
 
 The `version` field of `session.status` is the version of the running compositor. After an update, it can differ from
 `phosphorctl --version` until the next login.

@@ -5,6 +5,8 @@
 #include <core/Compositor.h>
 #include <core/FramePlan.h>
 #include <core/LayoutTransaction.h>
+#include <config/PhosphorConfig.h>
+#include <ipc/ConfigIpcTarget.h>
 #include <ipc/PlacementIpcTarget.h>
 #include <ipc/WindowsIpcTarget.h>
 #include <ipc/WorkspacesIpcTarget.h>
@@ -13440,6 +13442,35 @@ private Q_SLOTS:
         QVERIFY(writeRules(off));
         QTRY_VERIFY(ipc.setLayoutMode({}, QStringLiteral("default")));
         QVERIFY(!isOff());
+    }
+
+    /// While the reload of the engine files is off, config.reload reads the rules of the engine too.
+    void testConfigReloadReadsTheRulesOfTheEngine()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-readrules")));
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        auto* const settings = f.placement->runtime()->settings();
+        PhosphorConfigManager config(f.env.dir.filePath(QStringLiteral("own-config.json")));
+        ConfigIpcTarget ipc(&config, &f.comp, nullptr, nullptr, nullptr);
+        ipc.setPlacementController(f.placement.get());
+        f.placement->setEngineFileReloadEnabled(false);
+
+        // Another program turns snapping off on the second workspace.
+        PhosphorEngineRuntime::Settings writer;
+        QCOMPARE(writer.rulesFilePath(), settings->rulesFilePath());
+        QVERIFY(writer.setDisabledDesktops(Mode::Snapping, {QStringLiteral("OUT-1/2")}));
+        QTest::qWait(500);
+        QVERIFY(settings->disabledDesktops(Mode::Snapping).isEmpty());
+        (void)ipc.reload();
+        QCOMPARE(settings->disabledDesktops(Mode::Snapping).size(), 1);
+
+        // A new start of the engine keeps the switch.
+        f.placement->stop();
+        QVERIFY(f.placement->start());
+        QVERIFY(!f.placement->runtime()->isFileReloadEnabled());
+        f.placement->setEngineFileReloadEnabled(true);
+        QVERIFY(f.placement->runtime()->isFileReloadEnabled());
     }
 
     void testModeThatTheEngineCannotSave_data()
