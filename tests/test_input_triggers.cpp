@@ -1193,13 +1193,14 @@ void TestInputTriggers::defaultSessionKeybindsAndConfigOverride()
              (QStringList{QStringLiteral("lambentctl"), QStringLiteral("call"), QStringLiteral("lock.lock")}));
 
     const QVariantMap ccBind = findBindById(listed, QStringLiteral("default-control-center"));
-    QCOMPARE(
-        ccBind.value(QStringLiteral("command")).toStringList(),
-        (QStringList{QStringLiteral("lambentctl"), QStringLiteral("call"), QStringLiteral("control-center.toggle")}));
+    QCOMPARE(ccBind.value(QStringLiteral("command")).toStringList(),
+             (QStringList{QStringLiteral("lambentctl"), QStringLiteral("call"), QStringLiteral("panels.toggle"),
+                          QStringLiteral("quick-settings")}));
 
     const QVariantMap powerBind = findBindById(listed, QStringLiteral("default-power"));
     QCOMPARE(powerBind.value(QStringLiteral("command")).toStringList(),
-             (QStringList{QStringLiteral("lambentctl"), QStringLiteral("call"), QStringLiteral("power.toggle")}));
+             (QStringList{QStringLiteral("lambentctl"), QStringLiteral("call"), QStringLiteral("panels.toggle"),
+                          QStringLiteral("power")}));
 
     const QVariantMap cheatBind = findBindById(listed, QStringLiteral("default-cheatsheet"));
     QCOMPARE(cheatBind.value(QStringLiteral("command")).toStringList(),
