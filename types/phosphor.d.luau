@@ -35,6 +35,7 @@ export type WorkspaceSnapshot = {
 	active: boolean,
 	layoutMode: string,
 	layoutScriptId: string,
+	parts: { { id: string, layoutMode: string } },
 }
 
 export type OutputSnapshot = {

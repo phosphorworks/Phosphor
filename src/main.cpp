@@ -749,6 +749,9 @@ int main(int argc, char* argv[])
     }
 
     Phosphor::PluginHost pluginHost(&compositor);
+    pluginHost.setPartsProvider([&placementController](Phosphor::WorkspaceId workspace) {
+        return placementController.describeParts(workspace);
+    });
     pluginHost.applyConfig(configManager.data().plugins);
     compositor.setPluginActionInvoker(
         [&pluginHost](std::string_view pluginId, std::string_view actionName, std::string_view arg) -> bool {

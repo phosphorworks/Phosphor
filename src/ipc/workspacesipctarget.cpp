@@ -114,6 +114,7 @@ QVariantMap WorkspacesIpcTarget::describeWorkspace(WorkspaceId id) const
         {QStringLiteral("pinned"), wh->pinned},
         {QStringLiteral("active"), wh->active},
         {QStringLiteral("layoutMode"), toQString(workspaceLayoutModeName(runningLayoutMode(id)))},
+        {QStringLiteral("parts"), m_placement ? m_placement->describeParts(id) : QVariantList{}},
         {QStringLiteral("layoutScriptId"), toQString(wc->layoutScriptId)},
         {QStringLiteral("windowCount"), windowCount},
     };
@@ -426,6 +427,7 @@ QVariantMap WorkspacesIpcTarget::layoutMode(const QString& workspace)
         {QStringLiteral("workspace"), static_cast<int>(wh->number)},
         {QStringLiteral("uuid"), toQString(wc->uuid)},
         {QStringLiteral("mode"), toQString(workspaceLayoutModeName(runningLayoutMode(wid)))},
+        {QStringLiteral("parts"), m_placement ? m_placement->describeParts(wid) : QVariantList{}},
         {QStringLiteral("assignedMode"), toQString(workspaceLayoutModeName(wh->layoutMode))},
         {QStringLiteral("scriptId"), toQString(wc->layoutScriptId)},
     };

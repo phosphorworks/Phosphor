@@ -59,6 +59,8 @@ The tiles of the overview are one row. A row that is too long for the output scr
 
 The controls below the row work on the workspace that the output shows. They set the placement mode (`Off`, `Snap`, `Tile`, or `Scroll`) and run the actions of that mode. Mode `Off` leaves the windows where they are.
 
+A split output has parts, and each part acts like an output of its own. The controls and the keys then use the part that you work in. This is the part of the active window, or the part below the pointer when no window is active there. `Off` turns off only that part, also after a restart. The key action `layout-mode-next` turns it on again. Another mode applies to the workspace and turns on the part in use, and the other parts that are off stay off. After `Off` on an output without parts, the whole workspace is off, and another mode turns on all parts. The overview takes the part of the window that had the focus last on the selected workspace. A split with other parts turns on all parts. Another size or name of a part does not. When the split changes while Phosphor does not run, a part that is off stays off if the new split has a part with the same number.
+
 Press `F2` to rename the selected workspace. `Return` stores the name, and `Escape` keeps the old one.
 
 Inside overview, Phosphor intercepts navigation keys (`Escape`, arrow keys, `Tab`, `Shift+Tab`, `Return`, `Space`, and unmodified `1` to `9`). Phosphor keeps `TOP` and `OVERLAY` layer surfaces visible and pointer-reachable above the zoomed tiles. `BACKGROUND` and `BOTTOM` layer surfaces render behind the tiles with a dim scrim.

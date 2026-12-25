@@ -44,6 +44,13 @@ QString modeText(WorkspaceLayoutMode mode)
     return QStringLiteral("off");
 }
 
+/// The mode of @p part, or of the whole output when it has no parts.
+QString runningMode(const PlacementController& placement, WorkspaceId workspace, const QString& part)
+{
+    return modeText(part.isEmpty() ? placement.runningLayoutMode(workspace)
+                                   : placement.runningLayoutMode(workspace, part));
+}
+
 QVariantMap rectMap(const RectI& rect, const RectI& output)
 {
     return {{QStringLiteral("x"), rect.x - output.x},
@@ -102,9 +109,9 @@ void OverviewModel::pickMode(const QString& mode)
     if (stored == WorkspaceLayoutMode::Luau && next == WorkspaceLayoutMode::Autotile) {
         next = stored;
     }
-    m_placement->chooseWorkspaceLayoutMode(m_state.selected, next);
+    m_placement->chooseLayoutModeOn(m_state.selected, m_output, m_state.part, next);
     // The control shows its own choice after a press. It returns to the mode that runs when the choice does not.
-    if (modeText(m_placement->runningLayoutMode(m_state.selected)) != mode) {
+    if (runningMode(*m_placement, m_state.selected, m_state.part) != mode) {
         Q_EMIT modeChanged();
     }
 }
@@ -276,7 +283,22 @@ OverviewModel::State OverviewView::stateFor(OutputId output, const OverviewSecti
     if (std::find(workspaces.begin(), workspaces.end(), stream.overviewSelectedWorkspace) != workspaces.end()) {
         state.selected = stream.overviewSelectedWorkspace;
     }
-    state.mode = modeText(m_placement->runningLayoutMode(state.selected));
+    // The user presses the controls with the pointer, so its place there does not name a part.
+    const OverviewModel* const shown = model(output);
+    const QStringList parts = m_placement->partsOf(output);
+    const ViewId last = m_compositor->lastFocusedView(state.selected, output);
+    if (const QString held = last.isValid() ? m_placement->engineScreenForView(last) : QString();
+        parts.contains(held)) {
+        state.part = held;
+    } else if (shown && parts.contains(shown->part())
+               && controlsGeometry(output).contains(
+                   static_cast<std::int32_t>(std::floor(m_compositor->input().pointerX())),
+                   static_cast<std::int32_t>(std::floor(m_compositor->input().pointerY())))) {
+        state.part = shown->part();
+    } else {
+        state.part = m_placement->partInUse(state.selected, output);
+    }
+    state.mode = runningMode(*m_placement, state.selected, state.part);
     state.modes = m_placement->availableLayoutModes();
 
     const auto addChip = [&state, &bounds](const RectI& rect, const std::string& text, const char* icon, bool active) {

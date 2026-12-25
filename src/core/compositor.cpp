@@ -7459,6 +7459,15 @@ bool Compositor::canTakeFocus(ViewId viewId) const
     return true;
 }
 
+ViewId Compositor::lastFocusedView(WorkspaceId workspace, OutputId output) const
+{
+    const auto it = std::ranges::find_if(m_focusHistory, [&](ViewId id) {
+        const ViewHot* const vh = m_views.hot(id);
+        return vh && vh->mapped && !vh->minimized && vh->output == output && (vh->workspace == workspace || vh->sticky);
+    });
+    return it == m_focusHistory.end() ? ViewId{} : *it;
+}
+
 bool Compositor::focusLastView()
 {
     if (m_sessionLocked) {
@@ -10096,8 +10105,11 @@ void Compositor::executeBindAction(std::string_view action)
     } else if (eq(verb, "overview")) {
         setWorkspaceOverview(!isWorkspaceOverview());
     } else if (eq(verb, "layout-mode-next")) {
-        const WorkspaceId activeWs = activeWorkspaceForOutput(defaultWorkspaceOutput());
-        if (activeWs.isValid()) {
+        const OutputId output = layoutModeOutput();
+        const WorkspaceId activeWs = activeWorkspaceForOutput(output);
+        if (activeWs.isValid()
+            && !(m_placementObserver.onLayoutModeKey
+                 && m_placementObserver.onLayoutModeKey(m_placementObserver.userData, activeWs, output, nullptr, {}))) {
             (void)cycleWorkspaceLayoutMode(activeWs);
         }
     } else if (eq(verb, "layout-mode") && !arg.empty()) {
@@ -10107,8 +10119,12 @@ void Compositor::executeBindAction(std::string_view action)
             (sp2 == std::string_view::npos) ? std::string_view{} : trim(arg.substr(sp2 + 1));
         WorkspaceLayoutMode parsedMode = WorkspaceLayoutMode::Default;
         if (parseWorkspaceLayoutMode(modeTok, parsedMode)) {
-            const WorkspaceId activeWs = activeWorkspaceForOutput(defaultWorkspaceOutput());
-            if (activeWs.isValid()) {
+            const OutputId output = layoutModeOutput();
+            const WorkspaceId activeWs = activeWorkspaceForOutput(output);
+            if (activeWs.isValid()
+                && !(m_placementObserver.onLayoutModeKey
+                     && m_placementObserver.onLayoutModeKey(m_placementObserver.userData, activeWs, output, &parsedMode,
+                                                            scriptTok))) {
                 (void)setWorkspaceLayoutMode(activeWs, parsedMode, scriptTok);
             }
         }
@@ -10222,6 +10238,21 @@ OutputId Compositor::defaultWorkspaceOutput() const noexcept
         }
     }
     return m_outputs.empty() ? OutputId{} : m_outputs.ids().front();
+}
+
+OutputId Compositor::layoutModeOutput() const noexcept
+{
+    if (!m_input.activeView().isValid()) {
+        const auto x = static_cast<std::int32_t>(std::floor(m_input.pointerX()));
+        const auto y = static_cast<std::int32_t>(std::floor(m_input.pointerY()));
+        for (const OutputId oid : m_outputs.ids()) {
+            if (const OutputHot* const oh = m_outputs.hot(oid);
+                oh && oh->enabled && oh->logicalGeometry.contains(x, y)) {
+                return oid;
+            }
+        }
+    }
+    return defaultWorkspaceOutput();
 }
 
 void Compositor::damageSingleOutput(OutputId outputId) noexcept

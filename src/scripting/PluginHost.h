@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -88,6 +89,9 @@ public:
 
     PluginHost(const PluginHost&) = delete;
     PluginHost& operator=(const PluginHost&) = delete;
+
+    /// Sets what describes the parts of the split outputs of a workspace for the plugins.
+    void setPartsProvider(std::function<QVariantList(WorkspaceId)> provider);
 
     [[nodiscard]] static QString defaultPluginDirectory();
 
@@ -177,6 +181,7 @@ private:
     void notifyChanged();
 
     Compositor* m_compositor = nullptr;
+    std::function<QVariantList(WorkspaceId)> m_parts;
     PluginsConfig m_config{};
     std::shared_ptr<PhosphorScripting::LuauWatchdog> m_watchdog;
     QByteArray m_preludeSource;

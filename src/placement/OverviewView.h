@@ -54,6 +54,7 @@ public:
         qreal trackStart = 0.0;
         qreal trackEnd = 1.0;
         QString mode;
+        QString part; ///< The part of a split output that the mode is for
         QStringList modes;
         QString renamedText;
         WorkspaceId selected;
@@ -91,6 +92,10 @@ public:
     [[nodiscard]] QString mode() const
     {
         return m_state.mode;
+    }
+    [[nodiscard]] const QString& part() const
+    {
+        return m_state.part;
     }
     [[nodiscard]] QStringList modes() const
     {
