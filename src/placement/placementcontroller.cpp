@@ -12,6 +12,7 @@
 
 #include <PhosphorAnimation/PhosphorCurve.h>
 #include <PhosphorCompositor/DecorationDefaults.h>
+#include <PhosphorCompositor/RunningWindowsDecisions.h>
 #include <PhosphorEngineRules/ActionParams.h>
 #include <PhosphorEngineRules/ActionSlots.h>
 #include <PhosphorEngineRules/ActionTypes.h>
@@ -87,6 +88,8 @@
 #include <limits>
 #include <linux/input-event-codes.h>
 #include <mutex>
+#include <ranges>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -983,6 +986,13 @@ bool PlacementController::start()
         });
     m_runtime->compositorConnected(QStringLiteral("phosphor"));
 
+    m_ipcHost = std::make_unique<PhosphorPlacementIpc::PlacementIpcHost>(
+        m_runtime.get(),
+        PhosphorPlacementIpc::HostOptions{.mode = PhosphorPlacementIpc::HostOptions::Mode::InProcessCompositor,
+                                          .hostName = QStringLiteral("phosphor"),
+                                          .hostVersion = QStringLiteral(PHOSPHOR_VERSION_STRING)});
+    m_ipcHost->setSessionLocked(m_compositor->isSessionLocked());
+
     if (m_options.registerOnSessionBus) {
         PhosphorPlacementDBus::HostOptions dbusOpts;
         dbusOpts.mode = PhosphorPlacementDBus::HostMode::InProcessCompositor;
@@ -1034,6 +1044,7 @@ bool PlacementController::start()
         .onFrameFinished = &PlacementController::cbFrameFinished,
         .onWorkspaceChanged = &PlacementController::cbWorkspaceChanged,
         .onWorkspacesUpdated = &PlacementController::cbWorkspacesUpdated,
+        .onSessionLockedChanged = &PlacementController::cbSessionLockedChanged,
         .onWindowSwitchChanged = &PlacementController::cbWindowSwitchChanged,
         .workspaceHasSettings = &PlacementController::cbWorkspaceHasSettings,
         .onWorkspaceLayoutModeChanged = &PlacementController::cbWorkspaceLayoutModeChanged,
@@ -1194,6 +1205,7 @@ void PlacementController::stop()
         m_dragTracker.reset();
     }
     m_host.setCanonicalIdResolver({});
+    m_ipcHost.reset();
     if (m_dbusHost) {
         if (m_dbusRegistered) {
             QDBusConnection bus = QDBusConnection::sessionBus();
@@ -1230,6 +1242,40 @@ void PlacementController::stop()
     m_desktopBackend = nullptr;
 }
 
+void PlacementController::provideRunningWindows()
+{
+    if (!m_compositor || !m_runtime) {
+        return;
+    }
+    namespace Decisions = PhosphorCompositor::RunningWindowsDecisions;
+    Decisions::RowFilter filter;
+    Decisions::PayloadBudget budget(PhosphorProtocol::Service::MaxRunningWindowsPayloadBytes);
+    QJsonArray rows;
+    // The answer goes to the whole session bus, and the titles are private behind the lock screen.
+    const std::span<const ViewId> views = m_compositor->isSessionLocked()
+        ? std::span<const ViewId>()
+        : std::span<const ViewId>(m_compositor->stackingOrder());
+    for (const ViewId vid : views | std::views::reverse) {
+        const ViewHot* const hot = m_compositor->views().hot(vid);
+        const ViewCold* const cold = m_compositor->views().cold(vid);
+        if (!hot || !cold || !hot->mapped) {
+            continue;
+        }
+        const QString appId = QString::fromStdString(cold->appId);
+        const Decisions::Row row = Decisions::makeRow(appId, QString::fromStdString(cold->title), appId);
+        if (!filter.admits(row)) {
+            continue;
+        }
+        const QJsonObject json = Decisions::toJson(row);
+        if (budget.take(QJsonDocument(json).toJson(QJsonDocument::Compact).size())) {
+            filter.record(row);
+            rows.append(json);
+        }
+    }
+    m_runtime->settingsService()->provideRunningWindows(
+        QString::fromUtf8(QJsonDocument(rows).toJson(QJsonDocument::Compact)));
+}
+
 void PlacementController::connectRuntimeSignals()
 {
     if (!m_runtime) {
@@ -1259,6 +1305,10 @@ void PlacementController::connectRuntimeSignals()
         QObject::connect(settings, &PhosphorEngineRuntime::ISettings::settingsChanged, this, [this] {
             m_moveStart.missedTile = true;
         });
+    }
+    if (auto* const service = m_runtime->settingsService()) {
+        QObject::connect(service, &PhosphorEngineRuntime::SettingsService::runningWindowsRequested, this,
+                         &PlacementController::provideRunningWindows);
     }
 
     if (auto* tiling = m_runtime->tilingService()) {
@@ -1381,15 +1431,22 @@ void PlacementController::connectRuntimeSignals()
                              }
                          });
 
-        QObject::connect(tiling, &PhosphorEngineRuntime::TilingService::focusWindowRequested, this,
-                         [this](const QString& windowId) {
-                             if (m_tilingHandler) {
-                                 const ViewId vid = resolveViewByWindowId(windowId);
-                                 const ViewId shown = m_compositor ? m_compositor->shownTabFor(vid) : vid;
-                                 (void)m_tilingHandler->handleFocusWindowRequested(
-                                     shown == vid ? windowId : canonicalIdForView(shown));
-                             }
-                         });
+        QObject::connect(
+            tiling, &PhosphorEngineRuntime::TilingService::focusWindowRequested, this, [this](const QString& windowId) {
+                if (!m_tilingHandler || !m_compositor) {
+                    return;
+                }
+                const ViewId vid = resolveViewByWindowId(windowId);
+                const ViewId shown = m_compositor->shownTabFor(vid);
+                const bool focused =
+                    m_tilingHandler->handleFocusWindowRequested(shown == vid ? windowId : canonicalIdForView(shown))
+                        .isValid();
+                // The handler takes only a window that shows. A step past the last tile names one on the
+                // next workspace.
+                if (!focused && shown.isValid() && !m_compositor->isSessionLocked()) {
+                    (void)m_compositor->showAndFocusView(shown);
+                }
+            });
 
         QObject::connect(tiling, &PhosphorEngineRuntime::TilingService::windowFloatingChanged, this,
                          [this](const QString& windowId, bool isFloating, const QString& /*screenId*/) {
@@ -1572,7 +1629,14 @@ void PlacementController::connectRuntimeSignals()
                          [this](const QString& windowId) {
                              const ViewId named = resolveViewByWindowId(windowId);
                              const ViewId vid = m_compositor ? m_compositor->shownTabFor(named) : named;
-                             if (m_compositor && vid.isValid() && m_compositor->isViewVisibleOnActiveWorkspace(vid)) {
+                             if (!m_compositor || !vid.isValid()) {
+                                 return;
+                             }
+                             // The user can choose a window that is minimized or on another workspace. Nothing changes
+                             // the workspace or shows a window behind the lock screen.
+                             if (!m_compositor->isSessionLocked()) {
+                                 (void)m_compositor->showAndFocusView(vid);
+                             } else if (m_compositor->isViewVisibleOnActiveWorkspace(vid)) {
                                  m_compositor->raiseView(vid);
                                  m_compositor->focusView(vid);
                              }
@@ -3829,6 +3893,13 @@ void PlacementController::cbWindowSwitchChanged(void* userData)
 {
     if (SwitcherView* const view = static_cast<PlacementController*>(userData)->m_switcherView.get()) {
         view->sync();
+    }
+}
+
+void PlacementController::cbSessionLockedChanged(void* userData, bool locked)
+{
+    if (auto* const self = static_cast<PlacementController*>(userData); self->m_ipcHost) {
+        self->m_ipcHost->setSessionLocked(locked);
     }
 }
 

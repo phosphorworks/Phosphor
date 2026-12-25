@@ -23,7 +23,7 @@ Pass `--session` to enable full desktop session integration. The native `drm` ba
 
 When session integration is active, Phosphor performs these steps at startup:
 
-1. Export `WAYLAND_DISPLAY`, `PHOSPHOR_SOCKET`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, and `QT_QPA_PLATFORMTHEME` to D-Bus and `systemd --user`.
+1. Export `WAYLAND_DISPLAY`, `PHOSPHOR_SOCKET`, `PHOSPHOR_PLACEMENT_SOCKET`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, and `QT_QPA_PLATFORMTHEME` to D-Bus and `systemd --user`.
 2. Start `phosphor-session.target` after the environment export finishes.
 3. Re-export `DISPLAY` and `XAUTHORITY` after rootless XWayland binds its socket.
 4. Register `org.freedesktop.ScreenSaver` (`Inhibit` and `UnInhibit`) on the session D-Bus and forward active inhibits to `ExtIdleGlobal`.
@@ -80,7 +80,8 @@ false lock screen that reads the password. Such a program has the rights of the 
 use the security context protocol cannot see the lock protocol.
 
 On shutdown, Phosphor stops `phosphor-session.target` and unsets `WAYLAND_DISPLAY`, `DISPLAY`, `XAUTHORITY`,
-`PHOSPHOR_SOCKET`, and any Phosphor-defaulted `QT_QPA_PLATFORMTHEME` from the `systemd --user` environment.
+`PHOSPHOR_SOCKET`, `PHOSPHOR_PLACEMENT_SOCKET`, and any Phosphor-defaulted `QT_QPA_PLATFORMTHEME` from the
+`systemd --user` environment.
 
 ## Window session persistence
 
@@ -223,15 +224,14 @@ zone. It suppresses triggers during session lock, grabs, fullscreen views, or sh
 
 ## IPC targets
 
-Phosphor registers these session, configuration and placement targets on `IpcRouter` alongside `outputs`, `windows` and
+Phosphor registers these session and configuration targets on `IpcRouter` alongside `outputs`, `windows` and
 `workspaces`.
 
 | Target | Verbs | Events |
 | --- | --- | --- |
 | `session` | `quit`, `lock`, `status` | `lockedChanged`, `systemBell` |
-| `config` | `list`, `reload` | `reloaded` |
+| `config` | `list`, `reload`, `reloadEngine` | `reloaded` |
 | `binds` | `list`, `reload`, `submap`, `setSubmap` | `reloaded`, `submapChanged` |
-| `placement` | `status`, `reload` | |
 
 Each function that fails sends an error with a code and a reason. `phosphorctl` then exits with an error status.
 `INVALID_ARG` names the argument in its detail. A function that gets the value that is already set succeeds.
@@ -239,15 +239,35 @@ Each function that fails sends an error with a code and a reason. `phosphorctl` 
 `config.reload` and `binds.reload` of a file with an error send `INVALID_CONFIG` with the diagnostics.
 `binds.setSubmap` takes a submap that a bind has. An empty name goes back to no submap.
 
+### Placement
+
+The targets `placement`, `screens`, `desktops`, `strip`, `layouts`, `assignments`, `rules`, `settings` and `overlay` are
+those of the placement engine. Each program that runs this engine has the same ones, for example:
+
+```bash
+phosphorctl call placement.windows
+phosphorctl call layouts.list
+phosphorctl call placement.toggleFloating --arg windowId=active
+```
+
+They are also on a socket of their own, `$XDG_RUNTIME_DIR/phosphor-placement-<WAYLAND_DISPLAY>.sock`. A client that
+works with each host of the engine connects to it. `PHOSPHOR_PLACEMENT_SOCKET` names another path. Phosphor sets it for
+the programs that it starts. When another process has the socket, Phosphor logs an error and runs without it. This also
+occurs when you start Phosphor in a terminal of another Phosphor session, unless you unset the variable first.
+
 ### Calls while the session is locked
 
 The schema of each target (`phosphorctl schema TARGET`) gives the lock class of each function.
 
 | Class | What the function does | Functions |
 | --- | --- | --- |
-| `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `session.lock`, `session.status`, `outputs.list`, `effects.status`, `effects.packs`, `effects.overviewState`, `plugins.status`, `plugins.list`, `placement.status` |
+| `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `session.lock`, `session.status`, `outputs.list`, `effects.status`, `effects.packs`, `effects.overviewState`, `plugins.status`, `plugins.list` |
 | `reduced` | An answer leaves out the private fields, if it has any. An action does only the allowed part | `windows.list`, `windows.get`, `windows.listGroups`, `windows.listPortals`, `windows.listScratchpads`, `workspaces.list`, `workspaces.settings`, `workspaces.listTags`, `workspaces.liveSnapshot`, `binds.setSubmap` (only the empty name), `effects.setOverview` (only `false`) |
 | `refused` | Nothing. The error is `SESSION_LOCKED` | All others |
+
+The table does not have the targets of the placement engine. Their queries work while the session is locked, except
+`rules.list`, `rules.get` and `settings.runningWindows`. Their actions are refused, except `overlay.hide`. An answer has
+no title of a window and no setting with a path.
 
 While the session is locked, the answers and events of `windows` and `workspaces` have no `title`, `windowTag` or
 `windowDescription`. After the unlock, `windows.windowMetadataChanged` comes for each mapped window.
@@ -256,7 +276,7 @@ session is locked, and `test.dump` then leaves out the same fields.
 
 Call `config.reload` or `binds.reload` to reload the JSON file live. Both targets broadcast their `reloaded` event after
 reapplying the active configuration. `config.reload` also reads the files of the placement engine again: its settings,
-rules, layouts, templates and tiling scripts. `placement.reload` reads only those. An engine setting that changed in the
+rules, layouts, templates and tiling scripts. `config.reloadEngine` reads only those. An engine setting that changed in the
 last 500 ms and is not saved yet keeps its new value.
 
 Phosphor watches the JSON file and those files. It reloads a file after a change, unless `configWatchReload` is

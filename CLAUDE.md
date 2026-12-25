@@ -43,7 +43,7 @@ Plans live in workspace issues:
 | `src/input/` | Qt-boundary `PhosphorShortcutBackend` implementing `PhosphorShortcuts::IBackend` over `InputManager` |
 | `src/qpa/` | Static `phosphor` Qt QPA platform plugin (`QVulkanInstance`, dynamic `QScreen` sync, offscreen windows) |
 | `src/gpu/` | `GpuDevice` (`VkDevice` wrapped into `QRhi::Vulkan`), `DeferredDestroyQueue`, `ClientDmabufPool`, `RenderTargetPool`, `HeadlessSwapchain`, `DmabufSwapchain`, `AsyncShaderBaker`, `UserTextureCache`, `CustomShaderRenderer`, `MotionRuntime`, `AnimationPackController`, `SsdChromeCache`, `SurfaceDecorationController`, `PointerTrailController`, the `--test-mode` frame recorder `OutputRecorder`, `Renderer`, and GLSL 450 shaders (`shaders/`) |
-| `src/ipc/` | IPC targets on `IpcRouter`: `accessibility`, `outputs`, `windows`, `workspaces`, `placement`, `plugins`, `session` (including `session.systemBell` bell events), `config`, `binds`, `effects`, and `--test-mode` `test` (capture, dump, recording) |
+| `src/ipc/` | IPC targets on `IpcRouter`: `accessibility`, `outputs`, `windows`, `workspaces`, `plugins`, `session` (including `session.systemBell` bell events), `config`, `binds`, `effects`, and `--test-mode` `test` (capture, dump, recording) |
 | `src/ctl/` | `phosphorctl` command-line client built on `PhosphorIpc::PhosphorIpcCli` |
 | `src/main.cpp` | CLI entry point wiring `--backend=headless|wayland|drm`, `--drm-card`, `--config`, `--session`, `--decoration-mode`, `--vulkan-validation`, focus/XKB/bind options, the frame clock, `QGuiApplication` (`phosphor` QPA), `GpuDevice`, `Renderer`, `SessionManager`, `IpcRouter`, and `wl_event_loop` |
 | `data/session/` | Installed desktop session files (`phosphor.desktop`, `phosphor-session.target`, `phosphor-portals.conf`) |

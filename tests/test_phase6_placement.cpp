@@ -7,7 +7,6 @@
 #include <core/LayoutTransaction.h>
 #include <config/PhosphorConfig.h>
 #include <ipc/ConfigIpcTarget.h>
-#include <ipc/PlacementIpcTarget.h>
 #include <ipc/WindowsIpcTarget.h>
 #include <ipc/WorkspacesIpcTarget.h>
 #include <placement/PhosphorHost.h>
@@ -3576,12 +3575,24 @@ private Q_SLOTS:
         QTRY_VERIFY(scrollEngine->isActiveOnScreen(QStringLiteral("OUT-1")));
         QVERIFY(scrollService->scrollingScreens().contains(QStringLiteral("OUT-1")));
 
-        // Verify PlacementIpcTarget::status reports scrolling state accurately.
-        PlacementIpcTarget placementTarget(&comp, &placement);
-        const QVariantMap ipcStatus = placementTarget.status();
+        // The status over IPC has the state of the scrolling screens.
+        PhosphorIpc::IpcRouter statusRouter;
+        QVERIFY(placement.ipcHost()->registerOn(statusRouter));
+        const QVariantMap ipcStatus = statusRouter.invoke(QStringLiteral("placement"), QStringLiteral("status"), {})
+                                          .toJsonObject()
+                                          .toVariantMap();
         QVERIFY(ipcStatus.value(QStringLiteral("running")).toBool());
         QVERIFY(ipcStatus.value(QStringLiteral("scrollingEnabled")).toBool());
         QVERIFY(ipcStatus.value(QStringLiteral("scrollingScreens")).toStringList().contains(QStringLiteral("OUT-1")));
+        /// The state that the answer gives, or nothing for an error.
+        const auto toggleFloating = [&](ViewId view) -> std::optional<bool> {
+            const QJsonValue floating = statusRouter
+                                            .invoke(QStringLiteral("placement"), QStringLiteral("toggleFloating"),
+                                                    {QString::fromStdString(comp.views().cold(view)->stableId)})
+                                            .toJsonObject()
+                                            .value(QStringLiteral("floating"));
+            return floating.isBool() ? std::optional(floating.toBool()) : std::nullopt;
+        };
 
         TestClient client;
         QVERIFY(client.connect(comp.display().socketName(), comp));
@@ -3877,7 +3888,7 @@ private Q_SLOTS:
         QVERIFY(comp.setViewFullscreen(viewB, true));
         QVERIFY(settleClients());
         QVERIFY(scrollEngine->isFullscreenHeld(canonB));
-        QVERIFY(placementTarget.toggleFloat(QString::fromStdString(comp.views().cold(viewB)->stableId)));
+        QCOMPARE(toggleFloating(viewB), true);
         QVERIFY(settleClients());
         QVERIFY(comp.views().hot(viewB)->floating);
         QVERIFY(scrollEngine->isWindowFloatingInScroll(canonB));
@@ -3888,7 +3899,7 @@ private Q_SLOTS:
         QCOMPARE(parseStrip().value(QLatin1String("columns")).toArray().size(), 2);
 
         // 9. Unfloat restores slot. Closing windows cleans strip and tilingService cache.
-        QVERIFY(placementTarget.toggleFloat(QString::fromStdString(comp.views().cold(viewB)->stableId)));
+        QCOMPARE(toggleFloating(viewB), false);
         QVERIFY(settleClients());
         QVERIFY(!comp.views().hot(viewB)->floating);
         QVERIFY(!scrollEngine->isWindowFloatingInScroll(canonB));
@@ -3984,12 +3995,11 @@ private Q_SLOTS:
         PhosphorIpc::IpcRouter router;
         WindowsIpcTarget windowsTarget(&comp, &placement, &router);
         WorkspacesIpcTarget workspacesTarget(&comp, &placement, &router);
-        PlacementIpcTarget placementTarget(&comp, &placement);
+        QVERIFY(placement.ipcHost()->registerOn(router));
         QVERIFY(router.registerTarget(QStringLiteral("windows"), &windowsTarget));
         QVERIFY(router.registerTarget(QStringLiteral("workspaces"), &workspacesTarget));
-        QVERIFY(router.registerTarget(QStringLiteral("placement"), &placementTarget));
-        auto unregisterTargets = qScopeGuard([&router]() {
-            router.unregisterTarget(QStringLiteral("placement"));
+        auto unregisterTargets = qScopeGuard([&router, &placement]() {
+            placement.ipcHost()->unregister();
             router.unregisterTarget(QStringLiteral("workspaces"));
             router.unregisterTarget(QStringLiteral("windows"));
         });
@@ -4046,7 +4056,8 @@ private Q_SLOTS:
                 .toBool());
 
         // Placement IPC status check.
-        const QVariantMap status = router.invoke(QStringLiteral("placement"), QStringLiteral("status"), {}).toMap();
+        const QVariantMap status =
+            router.invoke(QStringLiteral("placement"), QStringLiteral("status"), {}).toJsonObject().toVariantMap();
         QVERIFY(status.value(QStringLiteral("running")).toBool());
         QVERIFY(status.value(QStringLiteral("inProcess")).toBool());
 
@@ -13802,8 +13813,10 @@ private Q_SLOTS:
         QVERIFY(writer.setDisabledDesktops(Mode::Snapping, {}));
         QTest::qWait(500);
         QCOMPARE(settings->disabledDesktops(Mode::Snapping).size(), 1);
-        PlacementIpcTarget placementIpc(&f.comp, f.placement.get());
-        QVERIFY(placementIpc.reload());
+        // This one reads only the files of the engine.
+        QSignalSpy reloaded(&ipc, &ConfigIpcTarget::reloaded);
+        QVERIFY(ipc.reloadEngine());
+        QCOMPARE(reloaded.count(), 0);
         QVERIFY(settings->disabledDesktops(Mode::Snapping).isEmpty());
 
         // A new start of the engine keeps the switch.
@@ -14878,6 +14891,89 @@ private Q_SLOTS:
         QCOMPARE(f.comp.views().hot(vid)->geometry.width, before + 40);
         f.comp.injectPointerButton(130, BTN_LEFT, false);
         QVERIFY(f.settle());
+    }
+
+    /// The shortcut for the focus does not show a minimized window again. A call that names the window does.
+    void testFocusOfAZoneKeepsAMinimizedWindow()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-minfocus")));
+        auto* const rt = f.placement->runtime();
+        const QString layoutId =
+            rt->layoutService()->createLayout(QStringLiteral("MinFocusTwoCol"), QStringLiteral("columns"));
+        rt->layoutService()->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), 0, layoutId, QString());
+        rt->layoutService()->applyAssignmentChanges();
+        const QJsonArray zones = QJsonDocument::fromJson(rt->layoutService()->getLayout(layoutId).toUtf8())
+                                     .object()
+                                     .value(QStringLiteral("zones"))
+                                     .toArray();
+        QVERIFY(zones.size() >= 2);
+        auto* const wt = rt->windowTracker();
+        std::array<ViewId, 2> views;
+        std::array<QString, 2> ids;
+        for (std::size_t i = 0; i < 2; ++i) {
+            QVERIFY(f.open(i, i == 0 ? "app.minfocus.a" : "app.minfocus.b", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            ids[i] = f.placement->canonicalIdForView(views[i]);
+            const QString zone = zones.at(static_cast<qsizetype>(i)).toObject().value(QStringLiteral("id")).toString();
+            wt->snapEngine()->commitSnap(ids[i], zone, QStringLiteral("OUT-1"));
+            QVERIFY(f.settle());
+        }
+        const auto focusRight = [&]() {
+            f.comp.focusView(views[0]);
+            wt->snapEngine()->focusInDirection(QStringLiteral("right"), {ids[0], QStringLiteral("OUT-1")});
+            return f.settle();
+        };
+        QVERIFY(focusRight());
+        QCOMPARE(f.comp.activeView(), views[1]);
+
+        QVERIFY(f.comp.setViewMinimized(views[1], true));
+        QVERIFY(f.settle());
+        QVERIFY(focusRight());
+        QVERIFY(f.comp.views().hot(views[1])->minimized);
+        QCOMPARE(f.comp.activeView(), views[0]);
+
+        wt->activateWindow(ids[1]);
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.views().hot(views[1])->minimized);
+        QCOMPARE(f.comp.activeView(), views[1]);
+    }
+
+    /// A step of the focus past the last tile shows the workspace beside it, but not behind the lock screen.
+    void testFocusPastTheLastTileShowsTheNextWorkspace()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tilefocus")));
+        f.chooseTiling(1, false);
+        const WorkspaceId first = f.comp.activeWorkspace();
+        QVERIFY(f.open(0, "app.tilefocus.a", 300, 200));
+        const ViewId source = f.comp.stackingOrder().back();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        QVERIFY(f.comp.activateWorkspace(second));
+        f.chooseTiling(2, false);
+        QVERIFY(f.settle());
+        QVERIFY(f.open(1, "app.tilefocus.b", 300, 200));
+        const ViewId target = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.isViewTiled(source));
+        QVERIFY(f.comp.isViewTiled(target));
+        const auto focusRight = [&]() {
+            f.comp.focusView(source);
+            f.placement->runtime()->autotileEngine()->focusInDirection(
+                QStringLiteral("right"), {f.placement->canonicalIdForView(source), QStringLiteral("OUT-1")});
+            return f.settle();
+        };
+
+        QVERIFY(f.comp.activateWorkspace(first));
+        QVERIFY(f.settle());
+        f.comp.setSessionLocked(true);
+        QVERIFY(focusRight());
+        QCOMPARE(f.comp.activeWorkspace(), first);
+        f.comp.setSessionLocked(false);
+        QVERIFY(f.settle());
+
+        QVERIFY(focusRight());
+        QCOMPARE(f.comp.activeWorkspace(), second);
+        QCOMPARE(f.comp.activeView(), target);
     }
 
     /// A tab that had a zone gives it up when it joins a group. The group follows the zone and the frame of its

@@ -18,7 +18,6 @@
 #include <ipc/ConfigIpcTarget.h>
 #include <ipc/EffectsIpcTarget.h>
 #include <ipc/OutputsIpcTarget.h>
-#include <ipc/PlacementIpcTarget.h>
 #include <ipc/PluginsIpcTarget.h>
 #include <ipc/SessionIpcTarget.h>
 #include <ipc/ShortcutsIpcTarget.h>
@@ -33,6 +32,7 @@
 #include <xwayland/XwaylandManager.h>
 
 #include <PhosphorIpc/IpcRouter.h>
+#include <PhosphorPlacementIpc/Names.h>
 
 #include <QCommandLineOption>
 #include <QCommandLineParser>
@@ -128,6 +128,7 @@ struct CommandRunnerContext
 {
     QString waylandDisplay;
     QString ipcSocketPath;
+    QString placementSocketPath;
     QString x11Display;
     QString xauthorityPath;
     Phosphor::XwaylandManager* xwaylandManager = nullptr;
@@ -208,6 +209,11 @@ void handleUserCommandBind(void* userData, const std::vector<std::string>& comma
             if (!ctx->ipcSocketPath.isEmpty()) {
                 env.insert(QStringLiteral("PHOSPHOR_SOCKET"), ctx->ipcSocketPath);
             }
+            if (!ctx->placementSocketPath.isEmpty()) {
+                env.insert(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET"), ctx->placementSocketPath);
+            } else {
+                env.remove(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET"));
+            }
             proc.setProcessEnvironment(env);
         }
     }
@@ -220,9 +226,12 @@ void handleUserCommandBind(void* userData, const std::vector<std::string>& comma
     (void)proc.startDetached();
 }
 
-QString resolveIpcSocketPath(const QString& waylandDisplayName)
+/// The socket of @p name for the display of this compositor. WAYLAND_DISPLAY names the display that Phosphor itself
+/// runs in, if any, so IpcRouter::displaySocketPathForApp() gives another path here.
+QString resolveSocketPath(const QString& name, const QString& waylandDisplayName)
 {
-    const QString envSocket = qEnvironmentVariable("PHOSPHOR_SOCKET");
+    const QString envSocket =
+        qEnvironmentVariable(PhosphorIpc::IpcRouter::socketEnvironmentVariable(name).toLatin1().constData());
     if (!envSocket.isEmpty()) {
         return envSocket;
     }
@@ -231,7 +240,8 @@ QString resolveIpcSocketPath(const QString& waylandDisplayName)
         return {};
     }
     const QString safeDisplay = PhosphorIpc::IpcRouter::displayName(waylandDisplayName, runtimeDir);
-    return QDir::cleanPath(runtimeDir) + QStringLiteral("/phosphor-") + safeDisplay + QStringLiteral(".sock");
+    return QDir::cleanPath(runtimeDir) + QLatin1Char('/') + name + QLatin1Char('-') + safeDisplay
+        + QStringLiteral(".sock");
 }
 
 } // namespace
@@ -651,7 +661,7 @@ int main(int argc, char* argv[])
     renderer.attachCompositor(compositor);
 
     const QString waylandDisplayName = QString::fromUtf8(compositor.display().socketName().c_str());
-    const QString ipcSocketPath = resolveIpcSocketPath(waylandDisplayName);
+    const QString ipcSocketPath = resolveSocketPath(QStringLiteral("phosphor"), waylandDisplayName);
 
     const bool fullSession = parser.isSet(sessionOption) || (backendName == QLatin1String("drm") && !testMode);
     Phosphor::SessionManagerOptions sessionOpts;
@@ -766,6 +776,8 @@ int main(int argc, char* argv[])
         });
 
     PhosphorIpc::IpcRouter ipcRouter;
+    // Only the targets of the placement engine, for clients that do not know which program places the windows.
+    PhosphorIpc::IpcRouter placementRouter;
     Phosphor::OutputsIpcTarget outputsIpcTarget(&compositor, &placementController, &ipcRouter);
     auto configureOutput = [&configManager, &compositor](Phosphor::OutputId oid) {
         (void)configManager.applyOutputConfig(compositor, oid);
@@ -790,7 +802,6 @@ int main(int argc, char* argv[])
     });
     Phosphor::WindowsIpcTarget windowsIpcTarget(&compositor, &placementController, &ipcRouter);
     Phosphor::WorkspacesIpcTarget workspacesIpcTarget(&compositor, &placementController, &ipcRouter);
-    Phosphor::PlacementIpcTarget placementIpcTarget(&compositor, &placementController);
     Phosphor::SessionIpcTarget sessionIpcTarget(&compositor, &sessionManager, &ipcRouter);
     Phosphor::ConfigIpcTarget configIpcTarget(&configManager, &compositor, startXwayland ? &xwaylandManager : nullptr,
                                               &sessionManager, &ipcRouter);
@@ -851,7 +862,6 @@ int main(int argc, char* argv[])
     (void)ipcRouter.registerTarget(QStringLiteral("outputs"), &outputsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("windows"), &windowsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("workspaces"), &workspacesIpcTarget);
-    (void)ipcRouter.registerTarget(QStringLiteral("placement"), &placementIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("plugins"), &pluginsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("session"), &sessionIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("config"), &configIpcTarget);
@@ -867,10 +877,26 @@ int main(int argc, char* argv[])
         (void)ipcRouter.registerTarget(QStringLiteral("test"), testIpcTarget.get());
     }
     Phosphor::setIpcFunctionTables(ipcRouter);
-    ipcRouter.setAccessCheck(Phosphor::lockedSessionCheck(compositor));
+    for (PhosphorIpc::IpcRouter* const router : {&ipcRouter, &placementRouter}) {
+        router->setAccessCheck(Phosphor::lockedSessionCheck(compositor, placementController));
+        if (auto* const host = placementController.ipcHost(); host && !host->registerOn(*router)) {
+            QTextStream(stderr) << "Error: an IPC target of the placement engine has the name of another target\n";
+        }
+    }
     if (!ipcSocketPath.isEmpty()) {
         if (!ipcRouter.start(ipcSocketPath)) {
             QTextStream(stderr) << "Warning: failed to bind IPC socket at " << ipcSocketPath << "\n";
+        }
+    }
+    // A client that connects expects an engine, so without one there is no socket.
+    if (const QString path = resolveSocketPath(QString(PhosphorPlacementIpc::SocketRole), waylandDisplayName);
+        placementController.ipcHost() && !path.isEmpty()) {
+        if (placementRouter.start(path)) {
+            sessionManager.setPlacementSocketPath(path);
+            cmdRunnerCtx.placementSocketPath = path;
+        } else {
+            QTextStream(stderr) << "Error: failed to bind the placement socket at " << path
+                                << ". Another process can have it\n";
         }
     }
 
@@ -1035,7 +1061,11 @@ int main(int argc, char* argv[])
     if (backendNotifier) {
         backendNotifier->setEnabled(false);
     }
+    placementRouter.stop();
     ipcRouter.stop();
+    if (auto* const host = placementController.ipcHost()) {
+        host->unregister();
+    }
     if (testIpcTarget) {
         ipcRouter.unregisterTarget(QStringLiteral("test"), testIpcTarget.get());
         testIpcTarget.reset();
@@ -1048,7 +1078,6 @@ int main(int argc, char* argv[])
     ipcRouter.unregisterTarget(QStringLiteral("config"), &configIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("session"), &sessionIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("plugins"), &pluginsIpcTarget);
-    ipcRouter.unregisterTarget(QStringLiteral("placement"), &placementIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("workspaces"), &workspacesIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("windows"), &windowsIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("outputs"), &outputsIpcTarget);

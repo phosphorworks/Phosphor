@@ -1977,6 +1977,7 @@ void TestPhase2Gpu::ipcTestModeAndPhosphorctl()
     env.insert(QStringLiteral("XDG_RUNTIME_DIR"), m_runtimeDir->path());
     env.remove(QStringLiteral("WAYLAND_DISPLAY"));
     env.remove(QStringLiteral("PHOSPHOR_SOCKET"));
+    env.remove(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET"));
     env.remove(QStringLiteral("PHOSPHOR_VULKAN_VALIDATION"));
 
     auto runCtl = [&](const QStringList& args, QByteArray& outStdout) -> int {

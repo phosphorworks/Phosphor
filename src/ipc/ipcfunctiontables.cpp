@@ -4,6 +4,7 @@
 #include <ipc/IpcFunctionTables.h>
 
 #include <core/Compositor.h>
+#include <placement/PlacementController.h>
 
 #include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
@@ -64,6 +65,7 @@ void setIpcFunctionTables(PhosphorIpc::IpcRouter& router)
              {
                  {"list", Refused},
                  {"reload", Refused},
+                 {"reloadEngine", Refused},
                  {"validate", Refused},
                  {"schema", Refused},
                  {"diagnostics", Refused},
@@ -113,14 +115,6 @@ void setIpcFunctionTables(PhosphorIpc::IpcRouter& router)
                  {"setOutputVfr", Refused},
                  {"setColorManagement", Refused},
                  {"addCustomMode", Refused},
-             });
-    setTable(router, QStringLiteral("placement"),
-             {
-                 {"status", Allowed},
-                 {"reload", Refused},
-                 {"retile", Refused},
-                 {"toggleFloat", Refused},
-                 {"resizeStep", Refused},
              });
     setTable(router, QStringLiteral("plugins"),
              {
@@ -228,10 +222,13 @@ void setIpcFunctionTables(PhosphorIpc::IpcRouter& router)
              });
 }
 
-PhosphorIpc::IpcAccessCheck lockedSessionCheck(const Compositor& compositor)
+PhosphorIpc::IpcAccessCheck lockedSessionCheck(const Compositor& compositor, const PlacementController& placement)
 {
-    return [&compositor](const PhosphorIpc::IpcCallInfo& call) -> PhosphorIpc::IpcAccess {
+    return [&compositor, &placement](const PhosphorIpc::IpcCallInfo& call) -> PhosphorIpc::IpcAccess {
         using Kind = PhosphorIpc::IpcAccess::Kind;
+        if (const auto* const host = placement.ipcHost(); host && host->hasTarget(call.target)) {
+            return host->checkAccess(call);
+        }
         if (!compositor.isSessionLocked()) {
             return {.kind = Kind::Allow};
         }

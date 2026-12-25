@@ -116,6 +116,15 @@ QVariantMap ConfigIpcTarget::reload()
     return result;
 }
 
+bool ConfigIpcTarget::reloadEngine()
+{
+    if (!m_placement || !m_placement->runtime()) {
+        return fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("The placement engine does not run"));
+    }
+    m_placement->runtime()->reloadChangedFiles();
+    return true;
+}
+
 QVariantMap ConfigIpcTarget::validate(const QString& path)
 {
     if (!m_config) {

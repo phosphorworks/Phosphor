@@ -579,6 +579,7 @@ bool SessionManager::isValidUserEnvironmentName(const QString& name) noexcept
     static constexpr QLatin1String kReservedKeys[] = {
         QLatin1String("WAYLAND_DISPLAY"),
         QLatin1String("PHOSPHOR_SOCKET"),
+        QLatin1String("PHOSPHOR_PLACEMENT_SOCKET"),
         QLatin1String("XDG_SESSION_TYPE"),
         QLatin1String("DISPLAY"),
         QLatin1String("XAUTHORITY"),
@@ -713,6 +714,11 @@ bool SessionManager::isSessionLocked() const noexcept
     return m_compositor && m_compositor->isSessionLocked();
 }
 
+void SessionManager::setPlacementSocketPath(const QString& path)
+{
+    m_options.placementSocketPath = path;
+}
+
 QProcessEnvironment SessionManager::childProcessEnvironment() const
 {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
@@ -724,6 +730,12 @@ QProcessEnvironment SessionManager::childProcessEnvironment() const
     }
     if (!m_options.ipcSocketPath.isEmpty()) {
         env.insert(QStringLiteral("PHOSPHOR_SOCKET"), m_options.ipcSocketPath);
+    }
+    if (!m_options.placementSocketPath.isEmpty()) {
+        env.insert(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET"), m_options.placementSocketPath);
+    } else {
+        // The inherited socket belongs to the session that Phosphor runs in.
+        env.remove(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET"));
     }
     if (!m_options.currentDesktop.isEmpty()) {
         env.insert(QStringLiteral("XDG_CURRENT_DESKTOP"), m_options.currentDesktop);
@@ -1525,6 +1537,9 @@ void SessionManager::exportActivationEnvironment(bool startTarget)
     if (!m_options.ipcSocketPath.isEmpty()) {
         vars.append(QStringLiteral("PHOSPHOR_SOCKET"));
     }
+    if (!m_options.placementSocketPath.isEmpty()) {
+        vars.append(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET"));
+    }
     if (!m_options.x11Display.isEmpty()) {
         vars.append(QStringLiteral("DISPLAY"));
         if (!m_options.xauthorityPath.isEmpty()) {
@@ -1556,6 +1571,10 @@ void SessionManager::exportActivationEnvironment(bool startTarget)
         if (!vars.contains(key)) {
             cleared.append(key);
         }
+    }
+    // The socket of a session that crashed, or of the process that holds it, is not the one of this session.
+    if (startTarget && m_options.placementSocketPath.isEmpty()) {
+        cleared.append(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET"));
     }
     unsetActivationVariables(cleared);
     m_exportedFontVariables.clear();
@@ -1601,6 +1620,7 @@ void SessionManager::unsetActivationEnvironment(const QStringList& more)
         QStringLiteral("DISPLAY"),
         QStringLiteral("XAUTHORITY"),
         QStringLiteral("PHOSPHOR_SOCKET"),
+        QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET"),
         QStringLiteral("XCURSOR_THEME"),
         QStringLiteral("XCURSOR_SIZE"),
         QStringLiteral("PHOSPHOR_FIXED_FONT"),

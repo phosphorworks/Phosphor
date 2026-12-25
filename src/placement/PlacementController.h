@@ -22,6 +22,7 @@
 #include <PhosphorEngineRuntime/EnginePlacementTransport.h>
 #include <PhosphorEngineRuntime/EngineRuntime.h>
 #include <PhosphorPlacementDBus/PlacementDBusHost.h>
+#include <PhosphorPlacementIpc/PlacementIpcHost.h>
 #include <PhosphorRules/RuleEvaluator.h>
 #include <PhosphorRules/RuleSet.h>
 
@@ -109,7 +110,7 @@ class ShellCheatsheet;
  *
  * Owns PhosphorHost (IHost), EngineRuntime (with native screen, workspace, and
  * shortcut backends), EnginePlacementTransport (zero-D-Bus-hop compositor
- * transport), PlacementDragTracker, and optional PlacementDBusHost.
+ * transport), PlacementDragTracker, PlacementIpcHost, and optional PlacementDBusHost.
  *
  * Routes multi-window layout batches and live interactive resize proposals
  * (workspace#39) into Compositor::beginLayoutTransaction() so every affected
@@ -194,6 +195,13 @@ public:
     [[nodiscard]] PhosphorPlacementDBus::PlacementDBusHost* dbusHost() const noexcept
     {
         return m_dbusHost.get();
+    }
+
+    /// The IPC targets of the placement engine, while it runs. The program puts them on its routers. They follow the
+    /// lock state of the compositor.
+    [[nodiscard]] PhosphorPlacementIpc::PlacementIpcHost* ipcHost() const noexcept
+    {
+        return m_ipcHost.get();
     }
 
     [[nodiscard]] InProcessOverlayManager* overlayManager() const noexcept
@@ -423,6 +431,7 @@ private:
     static void cbFrameFinished(void* userData, std::uint64_t frameSequence);
     static void cbWorkspaceChanged(void* userData, WorkspaceId activeWorkspace);
     static void cbWorkspacesUpdated(void* userData);
+    static void cbSessionLockedChanged(void* userData, bool locked);
     static void cbWindowSwitchChanged(void* userData);
     static bool cbWorkspaceHasSettings(void* userData, WorkspaceId id);
     static bool cbWorkspaceLayoutModeChanged(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
@@ -474,6 +483,8 @@ private:
     };
     /// The layout of @p screenId can have another tile for the window that the user holds.
     void noteLayoutChange(const QString& screenId);
+    /// Gives the engine the windows for a rule picker, the topmost one of each class.
+    void provideRunningWindows();
     /// The engine gives all tiles of the screen of @p id again.
     void layOutAgain(ViewId id);
     /// The user cancelled the move of @p id. No layout had it during the move, so its tile or zone can be another one.
@@ -674,6 +685,7 @@ private:
     std::unique_ptr<PhosphorCompositor::PlacementScreenChangeHandler> m_screenChangeHandler;
     std::unique_ptr<PhosphorCompositor::PlacementTilingHandler> m_tilingHandler;
     std::unique_ptr<PhosphorPlacementDBus::PlacementDBusHost> m_dbusHost;
+    std::unique_ptr<PhosphorPlacementIpc::PlacementIpcHost> m_ipcHost;
     std::unique_ptr<MotionRuntime> m_motionRuntime;
     std::unique_ptr<AnimationPackController> m_animationController;
     std::unique_ptr<SurfaceDecorationController> m_surfaceController;

@@ -42,24 +42,24 @@ set(PHOSPHOR_COMPOSITOR_DEPS phosphor-libs phosphor-engine-libs phosphor-compone
 
 # The phosphor-libs commit (LGPL-2.1-or-later, phosphorworks/phosphor-libs)
 # Phosphor builds against. A commit, not a release, so VERSION is the hash.
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_VERSION "41c61cf841a5e720fe342bfa679542477a0992ce")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_URL "${PHOSPHOR_FORGE}/phosphor-libs/archive/41c61cf841a5e720fe342bfa679542477a0992ce.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_FILE "phosphor-libs-41c61cf841a5e720fe342bfa679542477a0992ce.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_SHA256 "1fbd22adb87fd321544430a54ffaa01447ab7585025388a5e978c78ea199d63c")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_VERSION "50d0c114061c3cfb9f8c121e365b39af73c00621")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_URL "${PHOSPHOR_FORGE}/phosphor-libs/archive/50d0c114061c3cfb9f8c121e365b39af73c00621.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_FILE "phosphor-libs-50d0c114061c3cfb9f8c121e365b39af73c00621.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_SHA256 "06441b316f8b7357c8711ab3fe57ad232d0da0b0b7197bf1883b3edab29aacdf")
 
 # The phosphor-engine-libs commit (LGPL-2.1-or-later, phosphorworks/phosphor-engine-libs)
 # whose placement engines and EngineRuntime Phosphor embeds in-process.
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_VERSION "7f0af6df39cd0dbb80494de4bb828b7b6259606b")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_URL "${PHOSPHOR_FORGE}/phosphor-engine-libs/archive/7f0af6df39cd0dbb80494de4bb828b7b6259606b.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_FILE "phosphor-engine-libs-7f0af6df39cd0dbb80494de4bb828b7b6259606b.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_SHA256 "d2981c4c07b37016e1a391b9702ad9fd863e536251aa639c75cb3e253362fd58")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_VERSION "81eaffef440171b39e2fd60e41e0bf5cc198a178")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_URL "${PHOSPHOR_FORGE}/phosphor-engine-libs/archive/81eaffef440171b39e2fd60e41e0bf5cc198a178.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_FILE "phosphor-engine-libs-81eaffef440171b39e2fd60e41e0bf5cc198a178.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_SHA256 "48796c6114a64abab08b6e556165970646d54752ffc62ab03302d5b9df271fc3")
 
 # The phosphor-components commit (LGPL-2.1-or-later, phosphorworks/phosphor-components)
 # whose Phosphor.Components QML module the in-process overlays render with.
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_VERSION "2c73bf29314ce7e9854ffca486765edc698e6c00")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_URL "${PHOSPHOR_FORGE}/phosphor-components/archive/2c73bf29314ce7e9854ffca486765edc698e6c00.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_FILE "phosphor-components-2c73bf29314ce7e9854ffca486765edc698e6c00.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_SHA256 "e699801793096646c7bb1933749f85c45c0a96162ab1c9e3897a4bb9e281b685")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_VERSION "1773a30f0b381d992804b07bf4786ede8bfcb33a")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_URL "${PHOSPHOR_FORGE}/phosphor-components/archive/1773a30f0b381d992804b07bf4786ede8bfcb33a.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_FILE "phosphor-components-1773a30f0b381d992804b07bf4786ede8bfcb33a.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_SHA256 "5e14158c1dc8de347ac5d5a041543ba3767b63b99ab164e5cbb24d2dbfbd6f39")
 
 # The shader packs commit (LGPL-2.1-or-later with GPL-3.0-or-later and BSD-3-Clause
 # files, phosphorworks/phosphor-shader-packs): animation, surface, pointer, overlay
@@ -292,7 +292,8 @@ endmacro()
 macro(phosphor_compositor_add_phosphor_engine_libs)
     if(TARGET PhosphorEngineRuntime::PhosphorEngineRuntime
        AND TARGET PhosphorEngineRules::PhosphorEngineRules
-       AND TARGET PhosphorPlacementDBus::PhosphorPlacementDBus)
+       AND TARGET PhosphorPlacementDBus::PhosphorPlacementDBus
+       AND TARGET PhosphorPlacementIpcHost::PhosphorPlacementIpcHost)
         # Already added by the workspace superbuild or an outer project.
     else()
         if(NOT TARGET PhosphorIpc::PhosphorIpc)
@@ -309,8 +310,9 @@ macro(phosphor_compositor_add_phosphor_engine_libs)
         endif()
         if(NOT TARGET PhosphorEngineRuntime::PhosphorEngineRuntime
            OR NOT TARGET PhosphorEngineRules::PhosphorEngineRules
-           OR NOT TARGET PhosphorPlacementDBus::PhosphorPlacementDBus)
-            message(FATAL_ERROR "phosphor-engine-libs did not define PhosphorEngineRuntime/Rules/PlacementDBus targets")
+           OR NOT TARGET PhosphorPlacementDBus::PhosphorPlacementDBus
+           OR NOT TARGET PhosphorPlacementIpcHost::PhosphorPlacementIpcHost)
+            message(FATAL_ERROR "phosphor-engine-libs did not define PhosphorEngineRuntime/Rules/PlacementDBus/PlacementIpcHost targets")
         endif()
     endif()
 endmacro()

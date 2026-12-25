@@ -58,19 +58,25 @@
 using namespace Phosphor;
 using namespace Phosphor::ControlModule;
 
-/// Counts the calls of placement.reload.
-class PlacementReloads final : public QObject
+/// Counts the calls of config.reloadEngine and of config.reload.
+class EngineReloads final : public QObject
 {
     Q_OBJECT
 
 public:
-    Q_INVOKABLE bool reload()
+    Q_INVOKABLE bool reloadEngine()
     {
         ++count;
         return true;
     }
+    Q_INVOKABLE bool reload()
+    {
+        ++fullReloads;
+        return true;
+    }
 
     int count = 0;
+    int fullReloads = 0;
 };
 
 /// A page that tells of its files during a save, as the page of the rules does.
@@ -132,7 +138,7 @@ private Q_SLOTS:
             QList<qint64> ids;
             for (const QByteArray& line : received.split('\n')) {
                 const QJsonObject request = QJsonDocument::fromJson(line).object();
-                if (request.value(QLatin1String(PhosphorIpc::Field::Fn)).toString() == QLatin1String("reload")
+                if (request.value(QLatin1String(PhosphorIpc::Field::Fn)).toString() == QLatin1String("reloadEngine")
                     && request.value(QLatin1String(PhosphorIpc::Field::Target)).toString() == target) {
                     ids.append(request.value(QLatin1String(PhosphorIpc::Field::Id)).toInteger());
                 }
@@ -153,11 +159,12 @@ private Q_SLOTS:
         app.notifyFilesWritten();
         // Its answer comes after the first one, and shows that the first one is here.
         bool isMarkerHere = false;
-        ipc.call(QStringLiteral("marker"), QStringLiteral("reload"), {}, [&isMarkerHere](const PhosphorIpc::IpcReply&) {
-            isMarkerHere = true;
-        });
+        ipc.call(QStringLiteral("marker"), QStringLiteral("reloadEngine"), {},
+                 [&isMarkerHere](const PhosphorIpc::IpcReply&) {
+                     isMarkerHere = true;
+                 });
         QTRY_COMPARE(idsOfCalls(QStringLiteral("marker")).size(), 1);
-        const QList<qint64> reloads = idsOfCalls(QStringLiteral("placement"));
+        const QList<qint64> reloads = idsOfCalls(QStringLiteral("config"));
         QCOMPARE(reloads.size(), 2);
 
         answer(reloads.at(0));
@@ -912,6 +919,8 @@ private Q_SLOTS:
         QVERIFY(mgr.reload());
         QCOMPARE(mgr.data().workspaces, (WorkspaceConfig{.dynamic = true, .count = 4}));
 
+        QVERIFY(StartupPageController::isValidEnvVarName(QStringLiteral("MY_FLAG")));
+        QVERIFY(!StartupPageController::isValidEnvVarName(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET")));
         StartupPageController startup(QStringLiteral("phosphor:startup"), &store);
         QVERIFY(!startup.isDirty());
         QVERIFY(startup.addExecOnce(QStringLiteral("lambent --panel")));
@@ -1472,12 +1481,12 @@ private Q_SLOTS:
         // The pages of the placement engine write files of their own. A save tells the engine to read them, and it does
         // not reload Phosphor, which would run the commands of startup.execOnReload.
         {
-            PlacementReloads placement;
-            QVERIFY(router.registerTarget(QStringLiteral("placement"), &placement));
+            EngineReloads placement;
+            router.unregisterTarget(QStringLiteral("config"), &configTarget);
+            QVERIFY(router.registerTarget(QStringLiteral("config"), &placement));
             PhosphorControl::ApplicationController app;
             store.reloadAfterWritesOf(&app);
             QTRY_VERIFY_WITH_TIMEOUT(!store.hasPendingReload(), 2000);
-            QSignalSpy reloads(&configTarget, &ConfigIpcTarget::reloaded);
             Q_EMIT app.applyAllComplete(true, {});
             QVERIFY(store.hasPendingReload());
             QTRY_VERIFY_WITH_TIMEOUT(!store.hasPendingReload(), 2000);
@@ -1495,8 +1504,9 @@ private Q_SLOTS:
             app.applyAllAsync();
             QTRY_VERIFY_WITH_TIMEOUT(!app.isApplying() && !store.hasPendingReload(), 2000);
             QCOMPARE(placement.count, 4);
-            QCOMPARE(reloads.count(), 0);
-            router.unregisterTarget(QStringLiteral("placement"), &placement);
+            QCOMPARE(placement.fullReloads, 0);
+            router.unregisterTarget(QStringLiteral("config"), &placement);
+            QVERIFY(router.registerTarget(QStringLiteral("config"), &configTarget));
         }
 
         // CompatibilityPageController live validation via config.validate IPC.

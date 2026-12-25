@@ -14,7 +14,6 @@
 #include <ipc/InputIpcTarget.h>
 #include <ipc/IpcFunctionTables.h>
 #include <ipc/OutputsIpcTarget.h>
-#include <ipc/PlacementIpcTarget.h>
 #include <ipc/PluginsIpcTarget.h>
 #include <ipc/SessionIpcTarget.h>
 #include <ipc/ShortcutsIpcTarget.h>
@@ -24,9 +23,17 @@
 #include <placement/PlacementController.h>
 #include <scripting/PluginHost.h>
 
+#include <PhosphorEngineRuntime/EngineRuntime.h>
+#include <PhosphorEngineRuntime/Settings.h>
+#include <PhosphorEngineRuntime/SettingsService.h>
+#include <PhosphorEngineRuntime/WindowTracker.h>
+
+#include <PhosphorIdentity/VirtualScreenId.h>
 #include <PhosphorIpc/IpcClient.h>
 #include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
+#include <PhosphorPlacementIpc/Names.h>
+#include <PhosphorScreens/VirtualScreen.h>
 
 #include <QDir>
 #include <QFile>
@@ -37,9 +44,11 @@
 #include <QMetaMethod>
 #include <QRegularExpression>
 #include <QSet>
+#include <QSignalSpy>
 #include <QSize>
 #include <QtPlugin>
 
+#include <algorithm>
 #include <optional>
 
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
@@ -84,7 +93,8 @@ private:
     std::vector<std::pair<const char*, std::optional<QByteArray>>> m_old;
 };
 
-/// A session with one window and every target of the compositor on a socket.
+/// A session with one window, every target on the socket of the compositor, and those of the placement engine also on
+/// a second one, as in the program.
 struct Fixture
 {
     QTemporaryDir dir;
@@ -94,15 +104,19 @@ struct Fixture
     std::unique_ptr<PlacementController> placement;
     std::unique_ptr<PluginHost> plugins;
     PhosphorIpc::IpcRouter router;
+    PhosphorIpc::IpcRouter placementRouter;
+    /// The targets of the compositor, without those of the placement engine
     QMap<QString, QObject*> targets;
     std::vector<std::unique_ptr<QObject>> owned;
     PhosphorIpc::IpcClient client;
+    PhosphorIpc::IpcClient placementClient;
     struct Event
     {
         QString name;
         QJsonArray args;
     };
     QList<Event> events;
+    QList<Event> placementEvents;
 
     Fixture() = default;
     Fixture(const Fixture&) = delete;
@@ -111,7 +125,9 @@ struct Fixture
     ~Fixture()
     {
         client.close();
+        placementClient.close();
         router.stop();
+        placementRouter.stop();
         owned.clear();
         plugins.reset();
         if (placement) {
@@ -166,7 +182,6 @@ struct Fixture
         add<OutputsIpcTarget>("outputs", comp, pc, &router);
         add<WindowsIpcTarget>("windows", comp, pc, &router);
         add<WorkspacesIpcTarget>("workspaces", comp, pc, &router);
-        add<PlacementIpcTarget>("placement", comp, pc);
         add<PluginsIpcTarget>("plugins", plugins.get(), &router);
         add<SessionIpcTarget>("session", comp, nullptr, &router);
         add<ConfigIpcTarget>("config", config.get(), comp, nullptr, nullptr, &router);
@@ -180,19 +195,32 @@ struct Fixture
             return 0U;
         });
         setIpcFunctionTables(router);
-        router.setAccessCheck(lockedSessionCheck(s.comp));
-        const QString path = dir.filePath(QStringLiteral("ipc.sock"));
-        QObject::connect(&client, &PhosphorIpc::IpcClient::eventReceived, &client,
-                         [this](qint64, const QString& target, const QString& name, const QJsonArray& args) {
-                             events.append({target + QLatin1Char('.') + name, args});
+        return open(router, client, events, QStringLiteral("ipc.sock"))
+            && open(placementRouter, placementClient, placementEvents, QStringLiteral("placement.sock"));
+    }
+
+    bool open(PhosphorIpc::IpcRouter& on, PhosphorIpc::IpcClient& from, QList<Event>& received, const QString& name)
+    {
+        on.setAccessCheck(lockedSessionCheck(s.comp, *placement));
+        QObject::connect(&from, &PhosphorIpc::IpcClient::eventReceived, &from,
+                         [&received](qint64, const QString& target, const QString& event, const QJsonArray& args) {
+                             received.append({target + QLatin1Char('.') + event, args});
                          });
-        return router.start(path) && client.connectToServer(path) && QTest::qWaitFor([this]() {
-                   return client.state() == PhosphorIpc::IpcClient::State::Connected;
+        const QString path = dir.filePath(name);
+        return placement->ipcHost()->registerOn(on) && on.start(path) && from.connectToServer(path)
+            && QTest::qWaitFor([&from]() {
+                   return from.state() == PhosphorIpc::IpcClient::State::Connected;
                });
     }
 
     /// One call over the socket. An answer that does not come gives the code "NO_ANSWER".
     PhosphorIpc::IpcReply call(const QString& target, const QString& function, const QJsonArray& args = {})
+    {
+        return callOn(client, target, function, args);
+    }
+
+    static PhosphorIpc::IpcReply callOn(PhosphorIpc::IpcClient& client, const QString& target, const QString& function,
+                                        const QJsonArray& args = {})
     {
         std::optional<PhosphorIpc::IpcReply> answer;
         client.call(target, function, args, [&answer](const PhosphorIpc::IpcReply& reply) {
@@ -210,6 +238,11 @@ struct Fixture
     }
 
     bool subscribe(const QString& target, const QString& name)
+    {
+        return subscribeOn(client, target, name);
+    }
+
+    static bool subscribeOn(PhosphorIpc::IpcClient& client, const QString& target, const QString& name)
     {
         bool done = false;
         client.subscribe(target, name, [&done](const PhosphorIpc::IpcReply& reply) {
@@ -277,11 +310,10 @@ private Q_SLOTS:
     {
         const QSet<QString> allowedTargets{QStringLiteral("accessibility"), QStringLiteral("input"),
                                            QStringLiteral("shortcuts"), QStringLiteral("test")};
-        const QSet<QString> allowed{QStringLiteral("binds.submap"),          QStringLiteral("session.lock"),
-                                    QStringLiteral("session.status"),        QStringLiteral("outputs.list"),
-                                    QStringLiteral("effects.status"),        QStringLiteral("effects.packs"),
-                                    QStringLiteral("effects.overviewState"), QStringLiteral("plugins.status"),
-                                    QStringLiteral("plugins.list"),          QStringLiteral("placement.status")};
+        const QSet<QString> allowed{
+            QStringLiteral("binds.submap"),          QStringLiteral("session.lock"),   QStringLiteral("session.status"),
+            QStringLiteral("outputs.list"),          QStringLiteral("effects.status"), QStringLiteral("effects.packs"),
+            QStringLiteral("effects.overviewState"), QStringLiteral("plugins.status"), QStringLiteral("plugins.list")};
         // With an empty name and with false, the last two do their allowed part.
         const QSet<QString> reduced{QStringLiteral("windows.list"),
                                     QStringLiteral("windows.get"),
@@ -363,9 +395,10 @@ private Q_SLOTS:
         const QString win = QStringLiteral("active");
         const QString ws = QStringLiteral("1");
 
-        for (const char* const function : {"windows.get", "windows.focus", "windows.close", "windows.createGroup",
-                                           "windows.removeFromGroup", "windows.togglePortal", "effects.windowEffects",
-                                           "effects.ungroupWindow", "effects.activateTab", "placement.toggleFloat"}) {
+        for (const char* const function :
+             {"windows.get", "windows.focus", "windows.close", "windows.createGroup", "windows.removeFromGroup",
+              "windows.togglePortal", "effects.windowEffects", "effects.ungroupWindow", "effects.activateTab",
+              "placement.toggleFloating"}) {
             row(function, {none}, "NO_WINDOW");
         }
         for (const char* const function : {"windows.setFloating", "windows.setFullscreen", "windows.setMaximized",
@@ -447,9 +480,12 @@ private Q_SLOTS:
         row("outputs.addCustomMode", {out, 1, 600, 60000}, "INVALID_ARG", "width");
 
         row("placement.retile", {none}, "NO_SCREEN");
-        row("placement.resizeStep", {win, QStringLiteral("middle"), 10, 0}, "INVALID_ARG", "edges");
-        row("placement.resizeStep", {win, QStringLiteral("left,middle"), 10, 0}, "INVALID_ARG", "edges");
-        row("placement.resizeStep", {none, QStringLiteral("left"), 10, 0}, "NO_WINDOW");
+        row("placement.resizeStep", {win, QJsonArray{QStringLiteral("middle")}, 10, 0}, "INVALID_ARG", "edges");
+        row("placement.resizeStep", {win, QJsonArray{QStringLiteral("left"), QStringLiteral("middle")}, 10, 0},
+            "INVALID_ARG", "edges");
+        row("placement.resizeStep", {none, QJsonArray{QStringLiteral("left")}, 10, 0}, "NO_WINDOW");
+
+        row("config.reloadEngine", {}, "UNAVAILABLE");
 
         row("effects.setBlur", {true, 65, 0.5}, "INVALID_ARG", "radiusPx");
         row("effects.setBlur", {true, -2, 0.5}, "INVALID_ARG", "radiusPx");
@@ -524,7 +560,6 @@ private Q_SLOTS:
             {"binds", "setSubmap", {QStringLiteral("resize")}},
             {"binds", "setSubmap", {QString()}},
             {"effects", "setBlur", {true, -1, -1.0}},
-            {"placement", "retile", {QString()}},
         };
         for (const auto& [target, function, args] : calls) {
             for (int i = 0; i < 2; ++i) {
@@ -737,6 +772,307 @@ private Q_SLOTS:
         QTRY_COMPARE(titled(), 2);
         QCOMPARE(snapshotWindows().first().toObject().value(QStringLiteral("title")).toString(),
                  QStringLiteral("Second letter"));
+    }
+
+    void thePlacementTargetsAreOnBothSockets()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const QStringList shared{QStringLiteral("assignments"), QStringLiteral("desktops"),  QStringLiteral("layouts"),
+                                 QStringLiteral("overlay"),     QStringLiteral("placement"), QStringLiteral("rules"),
+                                 QStringLiteral("screens"),     QStringLiteral("settings"),  QStringLiteral("strip")};
+        // The socket for each client has no target that is only for this compositor.
+        QStringList onRole = f.placementRouter.listTargets();
+        onRole.sort();
+        QCOMPARE(onRole, shared);
+        QStringList both = shared + f.targets.keys();
+        both.sort();
+        QStringList onOwn = f.router.listTargets();
+        onOwn.sort();
+        QCOMPARE(onOwn, both);
+
+        const QString placement = QStringLiteral("placement");
+        for (PhosphorIpc::IpcClient* const client : {&f.client, &f.placementClient}) {
+            const QJsonObject status = Fixture::callOn(*client, placement, QStringLiteral("status")).result.toObject();
+            QVERIFY(status.value(QStringLiteral("running")).toBool());
+            QVERIFY(status.value(QStringLiteral("inProcess")).toBool());
+            QVERIFY(!status.value(QStringLiteral("locked")).toBool(true));
+            const QJsonObject host = status.value(QStringLiteral("host")).toObject();
+            QCOMPARE(host.value(QStringLiteral("name")).toString(), QStringLiteral("phosphor"));
+            QCOMPARE(host.value(QStringLiteral("version")).toString(), QStringLiteral(PHOSPHOR_VERSION_STRING));
+            QCOMPARE(Fixture::callOn(*client, placement, QStringLiteral("windows")).result.toArray().size(), 1);
+        }
+
+        // A change through one socket tells the clients of both.
+        const QString changed = QStringLiteral("changed");
+        QVERIFY(f.subscribe(QStringLiteral("assignments"), changed));
+        QVERIFY(Fixture::subscribeOn(f.placementClient, QStringLiteral("assignments"), changed));
+        const QJsonObject change{{QStringLiteral("screen"), QStringLiteral("OUT-1")},
+                                 {QStringLiteral("mode"), QStringLiteral("tiling")}};
+        const auto applied = Fixture::callOn(f.placementClient, QStringLiteral("assignments"), QStringLiteral("apply"),
+                                             QJsonArray{QJsonValue(QJsonArray{change})});
+        QVERIFY2(!applied.isError(), qPrintable(applied.errorMessage));
+        QTRY_VERIFY(!f.events.isEmpty() && !f.placementEvents.isEmpty());
+        QCOMPARE(f.events.first().name, QStringLiteral("assignments.changed"));
+        QCOMPARE(f.placementEvents.first().name, QStringLiteral("assignments.changed"));
+        QCOMPARE(f.call(QStringLiteral("assignments"), QStringLiteral("resolve"), {QStringLiteral("OUT-1")})
+                     .result.toObject()
+                     .value(QStringLiteral("mode"))
+                     .toString(),
+                 QStringLiteral("tiling"));
+    }
+
+    /// The compositor is in the same process, so its answers do not wait for another program.
+    void theCompositorAnswersThePlacementTargets()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        Compositor& comp = f.s.comp;
+        f.s.oldWindow->setTitle("First title");
+        f.s.pump();
+        const QJsonArray windows =
+            f.call(QStringLiteral("settings"), QStringLiteral("runningWindows")).result.toArray();
+        QCOMPARE(windows.size(), 1);
+        QCOMPARE(windows.first().toObject().value(QStringLiteral("title")).toString(), QStringLiteral("First title"));
+        QCOMPARE(windows.first().toObject().value(QStringLiteral("appId")).toString(),
+                 QString::fromStdString(comp.views().cold(f.s.oldView)->appId));
+
+        // A window on another workspace, and one that is minimized
+        const WorkspaceId first = comp.activeWorkspace();
+        QVERIFY(!f.call(QStringLiteral("workspaces"), QStringLiteral("create"), {QStringLiteral("more")}).isError());
+        QVERIFY(!f.call(QStringLiteral("workspaces"), QStringLiteral("activate"), {QStringLiteral("2")}).isError());
+        QVERIFY(comp.activeWorkspace() != first);
+        const QString id = f.call(QStringLiteral("placement"), QStringLiteral("windows"))
+                               .result.toArray()
+                               .first()
+                               .toObject()
+                               .value(QStringLiteral("windowId"))
+                               .toString();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(!f.call(QStringLiteral("placement"), QStringLiteral("activate"), {id}).isError());
+        QTRY_COMPARE(comp.activeView(), f.s.oldView);
+        QCOMPARE(comp.activeWorkspace(), first);
+        QVERIFY(comp.setViewMinimized(f.s.oldView, true));
+        QVERIFY(!f.call(QStringLiteral("placement"), QStringLiteral("activate"), {id}).isError());
+        QTRY_VERIFY(!comp.views().hot(f.s.oldView)->minimized);
+        QCOMPARE(comp.activeView(), f.s.oldView);
+
+        // The top window comes first. A minimized window and one of another workspace are in the list.
+        QVERIFY(f.s.openNew());
+        f.s.newWindow->setTitle("Second title");
+        f.s.pump();
+        const auto runningTitles = [&f]() {
+            QStringList all;
+            const QJsonArray rows =
+                f.call(QStringLiteral("settings"), QStringLiteral("runningWindows")).result.toArray();
+            for (const QJsonValue& row : rows) {
+                all.append(row.toObject().value(QStringLiteral("title")).toString());
+            }
+            return all;
+        };
+        const QStringList both{QStringLiteral("Second title"), QStringLiteral("First title")};
+        QCOMPARE(runningTitles(), both);
+        QVERIFY(comp.setViewMinimized(f.s.oldView, true));
+        QCOMPARE(runningTitles().size(), 2);
+        QVERIFY(!f.call(QStringLiteral("workspaces"), QStringLiteral("activate"), {QStringLiteral("2")}).isError());
+        QCOMPARE(runningTitles().size(), 2);
+        // Two windows of one application have one row, the row of the top window.
+        Window third(f.s.newClient, "new");
+        third.setTitle("Third title");
+        QVERIFY(f.s.map(f.s.newClient, third).isValid());
+        QVERIFY(runningTitles().contains(QStringLiteral("Third title")));
+        QCOMPARE(runningTitles().size(), 2);
+    }
+
+    /// "Off" of a workspace and of one part of a split output is the mode "off" of the placement engine too.
+    void offIsAModeOfTheAssignmentStates()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const QString assignments = QStringLiteral("assignments");
+        const QString off(PhosphorPlacementIpc::Mode::Off);
+        QVERIFY(f.subscribe(assignments, QStringLiteral("changed")));
+        const auto modes = [&]() {
+            QMap<QString, QString> all;
+            for (const QJsonValue& row : f.call(assignments, QStringLiteral("states")).result.toArray()) {
+                const QJsonObject state = row.toObject();
+                all.insert(state.value(QStringLiteral("screen")).toString(),
+                           state.value(QStringLiteral("mode")).toString());
+            }
+            return all;
+        };
+        const auto setMode = [&](const QString& mode) {
+            return f.call(QStringLiteral("workspaces"), QStringLiteral("setLayoutMode"), {QStringLiteral("1"), mode});
+        };
+        const QMap<QString, QString> before = modes();
+        QCOMPARE(before.size(), 1);
+        QVERIFY(before.first() != off);
+        const QString output = before.firstKey();
+
+        f.events.clear();
+        QVERIFY(!setMode(off).isError());
+        QTRY_COMPARE(modes().value(output), off);
+        QTRY_VERIFY(std::ranges::contains(f.events, QStringLiteral("assignments.changed"), &Fixture::Event::name));
+        QVERIFY(!setMode(QStringLiteral("default")).isError());
+        QTRY_COMPARE(modes(), before);
+
+        const QStringList parts{PhosphorIdentity::VirtualScreenId::make(output, 0),
+                                PhosphorIdentity::VirtualScreenId::make(output, 1)};
+        PhosphorScreens::VirtualScreenConfig split{output, {}};
+        for (int i = 0; i < 2; ++i) {
+            split.screens.append({parts.at(i), output, QString::number(i), QRectF(i / 2.0, 0, 0.5, 1), i});
+        }
+        QVERIFY(f.placement->runtime()->settings()->setVirtualScreenConfig(output, split));
+        QTRY_COMPARE(modes().keys(), parts);
+        QVERIFY(f.placement->chooseLayoutModeOn(f.s.comp.activeWorkspace(), f.s.comp.primaryOutput(), parts.at(1),
+                                                WorkspaceLayoutMode::Off));
+        QTRY_COMPARE(modes().value(parts.at(1)), off);
+        QVERIFY(modes().value(parts.at(0)) != off);
+    }
+
+    /// The session bus has no check of its own, so the compositor gives no titles and shows no window behind the lock
+    /// screen.
+    void theLockHoldsForRequestsFromTheEngine()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        Compositor& comp = f.s.comp;
+        f.s.oldWindow->setTitle("Letter to my doctor");
+        QVERIFY(f.s.openNew());
+        f.s.pump();
+        auto* const service = f.placement->runtime()->settingsService();
+        QSignalSpy available(service, &PhosphorEngineRuntime::SettingsService::runningWindowsAvailable);
+        const auto running = [&]() {
+            available.clear();
+            service->requestRunningWindows();
+            return available.isEmpty() ? QStringLiteral("no answer") : available.first().first().toString();
+        };
+        QVERIFY(running().contains(QStringLiteral("Letter to my doctor")));
+
+        QVERIFY(comp.setViewMinimized(f.s.oldView, true));
+        const QString id = f.placement->canonicalIdForView(f.s.oldView);
+        QVERIFY(!id.isEmpty());
+        LockScreen lock;
+        QVERIFY(lock.lock(comp));
+        QCOMPARE(running(), QStringLiteral("[]"));
+        auto* const tracker = f.placement->runtime()->windowTracker();
+        tracker->activateWindow(id);
+        QVERIFY(comp.views().hot(f.s.oldView)->minimized);
+
+        lock.unlock(comp);
+        QVERIFY(running().contains(QStringLiteral("Letter to my doctor")));
+        tracker->activateWindow(id);
+        QVERIFY(!comp.views().hot(f.s.oldView)->minimized);
+        QCOMPARE(comp.activeView(), f.s.oldView);
+    }
+
+    void thePlacementTargetsFollowTheLock_data()
+    {
+        noTitleGoesOutWhileLocked_data();
+    }
+
+    void thePlacementTargetsFollowTheLock()
+    {
+        QFETCH(const bool, confirmsLock);
+        const QString placement = QStringLiteral("placement");
+        const QString title = QStringLiteral("title");
+        Fixture f;
+        QVERIFY(f.init(confirmsLock));
+        f.s.oldWindow->setTitle("Letter to my doctor");
+        f.s.pump();
+        for (const char* const event : {"statusChanged", "windowsChanged"}) {
+            QVERIFY(f.subscribe(placement, QString::fromLatin1(event)));
+            QVERIFY(Fixture::subscribeOn(f.placementClient, placement, QString::fromLatin1(event)));
+        }
+        const auto titles = [&](PhosphorIpc::IpcClient& client) {
+            QStringList all;
+            const QJsonArray windows = Fixture::callOn(client, placement, QStringLiteral("windows")).result.toArray();
+            for (const QJsonValue& window : windows) {
+                all.append(window.toObject().value(title).toString());
+            }
+            return all;
+        };
+        const auto titlesOfEvents = [&](const QList<Fixture::Event>& events) {
+            QStringList all;
+            for (const auto& event : events) {
+                if (event.name == QLatin1String("placement.windowsChanged")) {
+                    for (const QJsonValue& window :
+                         event.args.first().toObject().value(QStringLiteral("changed")).toArray()) {
+                        all.append(window.toObject().value(title).toString());
+                    }
+                }
+            }
+            return all;
+        };
+        const auto lastLockState = [](const QList<Fixture::Event>& events) -> std::optional<bool> {
+            std::optional<bool> locked;
+            for (const auto& event : events) {
+                if (event.name == QLatin1String("placement.statusChanged")) {
+                    locked = event.args.first().toObject().value(QStringLiteral("locked")).toBool();
+                }
+            }
+            return locked;
+        };
+        for (PhosphorIpc::IpcClient* const client : {&f.client, &f.placementClient}) {
+            QCOMPARE(titles(*client), QStringList{QStringLiteral("Letter to my doctor")});
+        }
+
+        QTest::qWait(100);
+        f.events.clear();
+        f.placementEvents.clear();
+        // The title changes right before the lock, and its event comes after it.
+        f.s.oldWindow->setTitle("Second letter");
+        f.s.pump();
+        LockScreen lock;
+        QVERIFY(lock.lock(f.s.comp));
+        QCOMPARE(lock.confirmed, confirmsLock);
+        QVERIFY(f.s.openNew());
+        QTRY_VERIFY(!titlesOfEvents(f.events).isEmpty() && !titlesOfEvents(f.placementEvents).isEmpty());
+        QTRY_VERIFY(lastLockState(f.events) == true && lastLockState(f.placementEvents) == true);
+        for (const auto* const events : {&f.events, &f.placementEvents}) {
+            for (const QString& sent : titlesOfEvents(*events)) {
+                QCOMPARE(sent, QString());
+            }
+        }
+        for (PhosphorIpc::IpcClient* const client : {&f.client, &f.placementClient}) {
+            QCOMPARE(titles(*client), (QStringList{QString(), QString()}));
+            QVERIFY(!Fixture::callOn(*client, placement, QStringLiteral("status")).isError());
+            QCOMPARE(Fixture::callOn(*client, QStringLiteral("rules"), QStringLiteral("list")).errorCode,
+                     QStringLiteral("SESSION_LOCKED"));
+            QCOMPARE(Fixture::callOn(*client, QStringLiteral("assignments"), QStringLiteral("apply"),
+                                     QJsonArray{QJsonValue(QJsonArray{})})
+                         .errorCode,
+                     QStringLiteral("SESSION_LOCKED"));
+        }
+
+        f.events.clear();
+        f.placementEvents.clear();
+        if (confirmsLock) {
+            lock.unlock(f.s.comp);
+        } else {
+            lock.giveUp(f.s.comp);
+        }
+        QVERIFY(!f.s.comp.isSessionLocked());
+        QTRY_VERIFY(lastLockState(f.events) == false && lastLockState(f.placementEvents) == false);
+        QTRY_VERIFY(titlesOfEvents(f.events).contains(QStringLiteral("Second letter")));
+        QTRY_VERIFY(titlesOfEvents(f.placementEvents).contains(QStringLiteral("Second letter")));
+        QVERIFY(!f.call(QStringLiteral("rules"), QStringLiteral("list")).isError());
+    }
+
+    /// An engine that starts behind the lock screen knows of the lock.
+    void anEngineThatStartsWhileLockedIsLocked()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        LockScreen lock;
+        QVERIFY(lock.lock(f.s.comp));
+        f.placement->stop();
+        QVERIFY(!f.placement->ipcHost());
+        QVERIFY(!f.router.listTargets().contains(QStringLiteral("placement")));
+        QVERIFY(f.placement->start());
+        QVERIFY(f.placement->ipcHost()->isSessionLocked());
+        lock.unlock(f.s.comp);
+        QVERIFY(!f.placement->ipcHost()->isSessionLocked());
     }
 
     /// A subscriber finds an event by the declared signal, so a target that sends another name has a hidden event.
