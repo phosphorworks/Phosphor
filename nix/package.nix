@@ -36,6 +36,9 @@
   vulkan-headers,
   vulkan-loader,
   dbus,
+  bashInteractive,
+  fish,
+  zsh,
   ffmpeg-headless,
   util-linux,
   mesa,
@@ -158,6 +161,10 @@ stdenv.mkDerivation {
   ];
 
   nativeCheckInputs = [
+    # The shells for the completion test. The bash of stdenv has no readline.
+    bashInteractive
+    fish
+    zsh
     dbus
     # scripts/nested/record.sh encodes H.264 with it in test_phase3_nested.
     ffmpeg-headless
