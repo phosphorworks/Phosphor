@@ -21,9 +21,9 @@ class TestPhase14ControlModuleSave final : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
-    /// The pages of the placement engine write files of their own. A save in the settings app tells the engine to read
-    /// them, because Phosphor does not watch them while `configWatchReload` is false.
-    void aSaveReloadsThePlacementFiles()
+    /// The pages of the placement engine write files of their own. A save and an action that writes at once tell the
+    /// engine to read them, because Phosphor does not watch them while `configWatchReload` is false.
+    void aWriteReloadsThePlacementFiles()
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
@@ -70,7 +70,10 @@ private Q_SLOTS:
         QTRY_VERIFY(received.contains("lockedChanged"));
         QVERIFY(!received.contains("\"placement\""));
         Q_EMIT app.applyAllComplete(true, {});
-        QTRY_VERIFY(received.contains("\"placement\""));
+        QTRY_COMPARE(received.count("\"placement\""), 1);
+        // An import and other actions of the pages write at once and not with a save.
+        app.notifyFilesWritten();
+        QTRY_COMPARE(received.count("\"placement\""), 2);
     }
 };
 

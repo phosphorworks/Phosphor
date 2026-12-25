@@ -1329,6 +1329,7 @@ target_link_libraries(test_phase14_control_module
         phosphor_session
         phosphor_ipc_targets
         PhosphorIpc::PhosphorIpc
+        Qt6::Network
         Qt6::Test
 )
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

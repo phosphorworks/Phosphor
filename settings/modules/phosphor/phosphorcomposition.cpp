@@ -147,7 +147,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
 
     m_ipc = new PhosphorIpcBridge(QString(), this);
     m_store = new PhosphorConfigStore(json, m_ipc, this);
-    m_store->reloadAfterSavesOf(m_app);
+    m_store->reloadAfterWritesOf(m_app);
     m_connectionNotice = new PhosphorControl::Notice(this);
 
     m_outputs = new OutputsPageController(context.pageId(outputsPageId()), m_store, m_ipc, this);

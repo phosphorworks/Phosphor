@@ -35,6 +35,8 @@
 #include <session/SessionManager.h>
 
 #include <PhosphorControl/ApplicationController.h>
+#include <PhosphorControl/StagingDomain.h>
+#include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QDir>
@@ -42,6 +44,9 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QList>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
@@ -68,11 +73,102 @@ public:
     int count = 0;
 };
 
+/// A page that tells of its files during a save, as the page of the rules does.
+class PageThatWritesInASave final : public PhosphorControl::StagingDomain
+{
+    Q_OBJECT
+
+public:
+    explicit PageThatWritesInASave(PhosphorControl::ApplicationController* application)
+        : m_application(application)
+    {
+    }
+
+    [[nodiscard]] bool isDirty() const override
+    {
+        return m_dirty;
+    }
+
+    void apply() override
+    {
+        m_dirty = false;
+        m_application->notifyFilesWritten();
+        Q_EMIT dirtyChanged();
+        Q_EMIT applyResult(true, {});
+    }
+
+    void discard() override
+    {
+    }
+
+private:
+    PhosphorControl::ApplicationController* m_application;
+    bool m_dirty = true;
+};
+
 class TestPhase14ControlModule final : public QObject
 {
     Q_OBJECT
 
 private Q_SLOTS:
+    /// The app sends a reload again when it closes before the answer. With two reloads at the same time, the answer to
+    /// the first one says nothing of the second one.
+    void aReloadWaitsForItsOwnAnswer()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString socketPath = dir.filePath(QStringLiteral("phosphor.sock"));
+        QLocalServer server;
+        QVERIFY2(server.listen(socketPath), qPrintable(server.errorString()));
+        QLocalSocket* peer = nullptr;
+        QByteArray received;
+        connect(&server, &QLocalServer::newConnection, &server, [&server, &peer, &received] {
+            peer = server.nextPendingConnection();
+            connect(peer, &QLocalSocket::readyRead, peer, [&peer, &received] {
+                received += peer->readAll();
+            });
+        });
+        const auto idsOfCalls = [&received](const QString& target) {
+            QList<qint64> ids;
+            for (const QByteArray& line : received.split('\n')) {
+                const QJsonObject request = QJsonDocument::fromJson(line).object();
+                if (request.value(QLatin1String(PhosphorIpc::Field::Fn)).toString() == QLatin1String("reload")
+                    && request.value(QLatin1String(PhosphorIpc::Field::Target)).toString() == target) {
+                    ids.append(request.value(QLatin1String(PhosphorIpc::Field::Id)).toInteger());
+                }
+            }
+            return ids;
+        };
+        const auto answer = [&peer](qint64 id) {
+            peer->write(PhosphorIpc::writeLine(PhosphorIpc::buildReply(id, true)));
+        };
+
+        PhosphorIpcBridge ipc(socketPath);
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")), &ipc);
+        PhosphorControl::ApplicationController app;
+        store.reloadAfterWritesOf(&app);
+        ipc.start();
+        QTRY_VERIFY(ipc.isConnected());
+        Q_EMIT app.applyAllComplete(true, {});
+        app.notifyFilesWritten();
+        // Its answer comes after the first one, and shows that the first one is here.
+        bool isMarkerHere = false;
+        ipc.call(QStringLiteral("marker"), QStringLiteral("reload"), {}, [&isMarkerHere](const PhosphorIpc::IpcReply&) {
+            isMarkerHere = true;
+        });
+        QTRY_COMPARE(idsOfCalls(QStringLiteral("marker")).size(), 1);
+        const QList<qint64> reloads = idsOfCalls(QStringLiteral("placement"));
+        QCOMPARE(reloads.size(), 2);
+
+        answer(reloads.at(0));
+        answer(idsOfCalls(QStringLiteral("marker")).constFirst());
+        QTRY_VERIFY(isMarkerHere);
+        QVERIFY(store.hasPendingReload());
+        answer(reloads.at(1));
+        QTRY_VERIFY(!store.hasPendingReload());
+        ipc.stop();
+    }
+
     void testConfigStorePreservesUnrelatedSections()
     {
         QTemporaryDir dir;
@@ -1379,7 +1475,7 @@ private Q_SLOTS:
             PlacementReloads placement;
             QVERIFY(router.registerTarget(QStringLiteral("placement"), &placement));
             PhosphorControl::ApplicationController app;
-            store.reloadAfterSavesOf(&app);
+            store.reloadAfterWritesOf(&app);
             QTRY_VERIFY_WITH_TIMEOUT(!store.hasPendingReload(), 2000);
             QSignalSpy reloads(&configTarget, &ConfigIpcTarget::reloaded);
             Q_EMIT app.applyAllComplete(true, {});
@@ -1389,6 +1485,16 @@ private Q_SLOTS:
             Q_EMIT app.applyAllComplete(false, {QStringLiteral("One page failed")});
             QTRY_VERIFY_WITH_TIMEOUT(!store.hasPendingReload(), 2000);
             QCOMPARE(placement.count, 2);
+            // An action that writes at once.
+            app.notifyFilesWritten();
+            QTRY_VERIFY_WITH_TIMEOUT(!store.hasPendingReload(), 2000);
+            QCOMPARE(placement.count, 3);
+            // One reload for a save, also when a page tells of its files.
+            PageThatWritesInASave page(&app);
+            QVERIFY(app.registerDomain(&page));
+            app.applyAllAsync();
+            QTRY_VERIFY_WITH_TIMEOUT(!app.isApplying() && !store.hasPendingReload(), 2000);
+            QCOMPARE(placement.count, 4);
             QCOMPARE(reloads.count(), 0);
             router.unregisterTarget(QStringLiteral("placement"), &placement);
         }
