@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <PhosphorIpc/IpcCallContext.h>
+#include <ipc/IpcTargetContext.h>
 
 #include <QObject>
 #include <QStringList>
@@ -25,7 +25,7 @@ class Compositor;
  * themes (`input.cursorThemes`), runtime keyboard/pointer/cursor status
  * (`input.status`), and live XKB layout switching (`input.setLayoutGroup`).
  */
-class InputIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
+class InputIpcTarget final : public QObject, protected IpcTargetContext
 {
     Q_OBJECT
 
@@ -39,8 +39,11 @@ public:
     Q_INVOKABLE QVariantMap status();
     Q_INVOKABLE bool setLayoutGroup(int group);
 
+Q_SIGNALS:
+    /// The `index` and the `name` of the keyboard layout that setLayoutGroup() set.
+    void layoutChanged(const QVariantMap& layout);
+
 private:
-    Compositor* m_compositor = nullptr;
     PhosphorIpc::IpcRouter* m_router = nullptr;
 };
 

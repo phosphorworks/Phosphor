@@ -896,7 +896,6 @@ struct SystemBellEvent
     ViewId viewId;
     std::string windowId;
     std::string appId;
-    std::string title;
     std::string outputName;
     std::uint64_t timestampMs = 0;
 };
@@ -906,6 +905,15 @@ struct SystemBellObserver
 {
     void* userData = nullptr;
     void (*onSystemBell)(void* userData, const SystemBellEvent& event) = nullptr;
+};
+
+/// Plain function-pointer observer for the end of a session lock (no QObject in core).
+struct SessionUnlockObserver
+{
+    void* userData = nullptr;
+    /// The session is not locked any more. Also for a lock that ended before the outputs showed it, which
+    /// SessionObserver does not tell.
+    void (*onUnlocked)(void* userData) = nullptr;
 };
 
 /// Plain function-pointer observer for placement, workspace, and IPC boundaries (no QObject in core).
@@ -1134,6 +1142,11 @@ public:
     void setSessionObserver(const SessionObserver& observer) noexcept
     {
         m_sessionObserver = observer;
+    }
+
+    void setSessionUnlockObserver(const SessionUnlockObserver& observer) noexcept
+    {
+        m_sessionUnlockObserver = observer;
     }
 
     void setSystemBellObserver(const SystemBellObserver& observer) noexcept
@@ -3488,6 +3501,7 @@ private:
     CompositorObserver m_observer{};
     SessionObserver m_sessionObserver{};
     SystemBellObserver m_systemBellObserver{};
+    SessionUnlockObserver m_sessionUnlockObserver{};
     EffectsObserver m_effectsObserver{};
     [[nodiscard]] float activePointerScrollFactor() const noexcept;
     std::uint64_t startMotionTrack(OutputId outputId, MotionEventKind kind, std::uint32_t durationMs,

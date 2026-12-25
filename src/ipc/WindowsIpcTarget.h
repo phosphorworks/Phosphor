@@ -3,9 +3,9 @@
 
 #pragma once
 
-#include <core/Handle.h>
+#include <ipc/IpcTargetContext.h>
 
-#include <PhosphorIpc/IpcCallContext.h>
+#include <core/Handle.h>
 
 #include <QObject>
 #include <QString>
@@ -21,27 +21,34 @@ namespace Phosphor {
 
 class Compositor;
 class PlacementController;
+struct ViewCold;
+
+/// The fields of a window that nobody gets while the session is locked: the title, the tag and the description.
+void addPrivateViewFields(QVariantMap& view, const ViewCold& cold);
 
 /**
  * @brief IPC target registered under "windows" (workspace#6 Phase 6).
  *
  * Exposes window inspection and control verbs (list, focus, close,
  * moveToWorkspace, moveToOutput, setFloating, setFullscreen, setMaximized) and
- * broadcasts window lifecycle events via IpcRouter::broadcastEvent().
+ * broadcasts window lifecycle events via IpcRouter::broadcastEvent(). While the
+ * session is locked, the answers and the events have no private field of a
+ * window. After the unlock, windowMetadataChanged comes for each window.
  */
-class WindowsIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
+class WindowsIpcTarget final : public QObject, protected IpcTargetContext
 {
     Q_OBJECT
 
 public:
     WindowsIpcTarget(Compositor* compositor, PlacementController* placement, PhosphorIpc::IpcRouter* router,
                      QObject* parent = nullptr);
-    ~WindowsIpcTarget() override = default;
+    ~WindowsIpcTarget() override;
 
     Q_INVOKABLE QVariantList list();
     Q_INVOKABLE QVariantMap get(const QString& windowId);
     Q_INVOKABLE bool focus(const QString& windowId);
-    Q_INVOKABLE bool focusDirection(const QString& direction);
+    /// The answer has `changed`, which is false when no window is in that direction.
+    Q_INVOKABLE QVariantMap focusDirection(const QString& direction);
     Q_INVOKABLE bool close(const QString& windowId);
     Q_INVOKABLE bool moveToWorkspace(const QString& windowId, const QString& workspace);
     Q_INVOKABLE bool moveToOutput(const QString& windowId, const QString& outputName);
@@ -84,15 +91,11 @@ Q_SIGNALS:
     void scratchpadsChanged(const QVariantList& scratchpads);
 
 private:
-    [[nodiscard]] ViewId resolveView(const QString& windowId) const noexcept;
-    [[nodiscard]] TabGroupId resolveGroup(const QString& groupOrWindowId) const noexcept;
-    [[nodiscard]] WorkspaceId resolveWorkspace(const QString& workspace) const noexcept;
-    [[nodiscard]] OutputId resolveOutput(const QString& outputName) const noexcept;
-    [[nodiscard]] QVariantMap describeView(ViewId id) const;
+    [[nodiscard]] TabGroupId resolveGroup(const QString& groupOrWindowId) const;
+    [[nodiscard]] QVariantMap describeView(ViewId id, bool withPrivateFields) const;
+    static void handleUnlocked(void* userData);
     void broadcastViewEvent(const QString& signalName, ViewId id);
 
-    Compositor* m_compositor = nullptr;
-    PlacementController* m_placement = nullptr;
     PhosphorIpc::IpcRouter* m_router = nullptr;
 };
 

@@ -25,6 +25,7 @@
 #include <QJsonObject>
 #include <QProcess>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUrl>
@@ -134,6 +135,12 @@ public:
     [[nodiscard]] QString waylandSocketPath() const
     {
         return QDir(m_runtime.path()).filePath(m_waylandSocket);
+    }
+
+    /// The socket of the IPC router, after start().
+    [[nodiscard]] QString ipcSocketPath() const
+    {
+        return m_ipcSocket;
     }
 
     [[nodiscard]] QString configHome() const
@@ -731,6 +738,23 @@ void TestTestMode::configChangeWhileLockedAppliesAfterUnlock()
     QVERIFY(writeConfig(32));
     QVERIFY2(phosphor.start({QStringLiteral("--null-rhi")}), phosphor.readStderr().constData());
     QCOMPARE(titleBarHeight(), 32);
+    // An event tells of a reload also while the session is locked, when config.list does not work.
+    QProcess events;
+    events.setProcessEnvironment(phosphor.env());
+    events.start(QStringLiteral(PHOSPHORCTL_BINARY_PATH),
+                 {QStringLiteral("--socket"), phosphor.ipcSocketPath(), QStringLiteral("subscribe"),
+                  QStringLiteral("config.reloaded")});
+    QVERIFY(events.waitForStarted(5000));
+    const auto stopEvents = qScopeGuard([&events]() {
+        events.kill();
+        events.waitForFinished(2000);
+    });
+    // The subscription is there when a reload gives an event.
+    const auto reloadGivesAnEvent = [&]() {
+        (void)phosphor.call(QStringLiteral("config.reload"));
+        return events.waitForReadyRead(200);
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(reloadGivesAnEvent(), 10000);
     // While unlocked, the watcher applies a change.
     QVERIFY(writeConfig(40));
     QTRY_COMPARE_WITH_TIMEOUT(titleBarHeight(), 40, 10000);
@@ -738,14 +762,22 @@ void TestTestMode::configChangeWhileLockedAppliesAfterUnlock()
     LockClient locker(phosphor.waylandSocketPath());
     QVERIFY(locker.lock());
     QVERIFY(isLocked());
+    // Nobody reads the configuration while the session is locked.
+    const CallResult refused = phosphor.call(QStringLiteral("config.list"));
+    QVERIFY(refused.exitCode != 0);
+    QVERIFY2(refused.stderrText.contains("The session is locked"), refused.stderrText.constData());
+    QTest::qWait(200);
+    (void)events.readAllStandardOutput();
     QVERIFY(writeConfig(44));
     // Longer than the 150 ms that the watcher waits after a change.
     QTest::qWait(600);
-    QCOMPARE(titleBarHeight(), 40);
+    const QByteArray whileLocked = events.readAllStandardOutput();
+    QVERIFY2(whileLocked.isEmpty(), whileLocked.constData());
 
     QVERIFY(locker.unlock());
     QVERIFY(!isLocked());
     QTRY_COMPARE_WITH_TIMEOUT(titleBarHeight(), 44, 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(events.bytesAvailable() > 0, 5000);
 }
 
 void TestTestMode::programsReportTheProjectVersion()
@@ -1117,11 +1149,12 @@ void TestTestMode::recordingEndsOnErrorsAndModeChanges()
                 .object.value(QStringLiteral("ok"))
                 .toBool());
     QTest::qWait(300);
-    const QJsonObject failed =
-        phosphor.call(QStringLiteral("test.recordStop"), {QStringLiteral("outputName=HEADLESS-1")}).object;
-    QCOMPARE(failed.value(QStringLiteral("ok")).toBool(true), false);
-    QVERIFY2(failed.value(QStringLiteral("error")).toString().contains(QLatin1String("cannot open")),
-             QJsonDocument(failed).toJson().constData());
+    const CallResult failed =
+        phosphor.call(QStringLiteral("test.recordStop"), {QStringLiteral("outputName=HEADLESS-1")});
+    QVERIFY(failed.exitCode != 0);
+    QVERIFY2(failed.stderrText.contains("cannot open"), failed.stderrText.constData());
+    QVERIFY2(failed.stderrText.contains("WRITE_FAILED") && failed.stderrText.contains("framesWritten"),
+             failed.stderrText.constData());
 
     // A failed stream stops at once, so the output can record again before recordStop collects the totals.
     QVERIFY(phosphor
@@ -1146,10 +1179,11 @@ void TestTestMode::recordingEndsOnErrorsAndModeChanges()
                  .exitCode,
              0);
     QTest::qWait(300);
-    const QJsonObject ended = phosphor.call(QStringLiteral("test.recordStop")).object;
-    QCOMPARE(ended.value(QStringLiteral("ok")).toBool(true), false);
-    QVERIFY2(ended.value(QStringLiteral("error")).toString().contains(QLatin1String("changed its mode")),
-             QJsonDocument(ended).toJson().constData());
+    const CallResult ended = phosphor.call(QStringLiteral("test.recordStop"));
+    QVERIFY(ended.exitCode != 0);
+    QVERIFY2(ended.stderrText.contains("changed its mode"), ended.stderrText.constData());
+    QVERIFY2(ended.stderrText.contains("WRITE_FAILED") && ended.stderrText.contains("framesWritten"),
+             ended.stderrText.constData());
     const qint64 size = QFileInfo(path).size();
     QVERIFY(size > 0);
     QCOMPARE(size % (160 * 120 * 4), 0);

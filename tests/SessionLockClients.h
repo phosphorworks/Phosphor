@@ -428,6 +428,11 @@ public:
         close();
     }
 
+    void setTitle(const char* title)
+    {
+        xdg_toplevel_set_title(m_toplevel, title);
+    }
+
     void show(std::int32_t width = 300, std::int32_t height = 200)
     {
         if (m_buffer) {

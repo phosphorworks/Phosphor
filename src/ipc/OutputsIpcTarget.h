@@ -3,9 +3,9 @@
 
 #pragma once
 
-#include <core/Handle.h>
+#include <ipc/IpcTargetContext.h>
 
-#include <PhosphorIpc/IpcCallContext.h>
+#include <core/Handle.h>
 
 #include <QObject>
 #include <QString>
@@ -28,7 +28,7 @@ class PlacementController;
  * enablement, VRR mode, tearing, HDR, and SDR brightness control, and
  * broadcasts outputAdded / outputRemoved / outputChanged.
  */
-class OutputsIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
+class OutputsIpcTarget final : public QObject, protected IpcTargetContext
 {
     Q_OBJECT
 
@@ -62,15 +62,12 @@ Q_SIGNALS:
     void outputRemoved(const QString& outputId);
 
 private:
-    [[nodiscard]] OutputId resolveOutput(const QString& name) const;
     [[nodiscard]] QVariantMap describeOutput(OutputId id) const;
     void emitOutputChanged(OutputId id);
     void broadcastAllOutputsChanged();
     static void handleDisplayPolicyChanged(void* userData);
     [[nodiscard]] static bool parseTransform(const QString& transform, std::int32_t& outTransform);
 
-    Compositor* m_compositor = nullptr;
-    PlacementController* m_placement = nullptr;
     PhosphorIpc::IpcRouter* m_router = nullptr;
 };
 

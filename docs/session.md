@@ -212,15 +212,36 @@ zone. It suppresses triggers during session lock, grabs, fullscreen views, or sh
 
 ## IPC targets
 
-Phosphor registers three session and configuration targets on `IpcRouter` alongside `outputs`, `windows`, `workspaces`,
-and `placement`.
+Phosphor registers these session, configuration and placement targets on `IpcRouter` alongside `outputs`, `windows` and
+`workspaces`.
 
 | Target | Verbs | Events |
 | --- | --- | --- |
 | `session` | `quit`, `lock`, `status` | `lockedChanged`, `systemBell` |
 | `config` | `list`, `reload` | `reloaded` |
-| `binds` | `list`, `reload` | `reloaded` |
+| `binds` | `list`, `reload`, `submap`, `setSubmap` | `reloaded`, `submapChanged` |
 | `placement` | `status`, `reload` | |
+
+Each function that fails sends an error with a code and a reason. `phosphorctl` then exits with an error status.
+`INVALID_ARG` names the argument in its detail. A function that gets the value that is already set succeeds.
+`windows.focusDirection` and `workspaces.activateDirection` answer `{"changed": false}` at the end of the row.
+`config.reload` and `binds.reload` of a file with an error send `INVALID_CONFIG` with the diagnostics.
+`binds.setSubmap` takes a submap that a bind has. An empty name goes back to no submap.
+
+### Calls while the session is locked
+
+The schema of each target (`phosphorctl schema TARGET`) gives the lock class of each function.
+
+| Class | What the function does | Functions |
+| --- | --- | --- |
+| `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `session.lock`, `session.status`, `outputs.list`, `effects.status`, `effects.packs`, `effects.overviewState`, `plugins.status`, `plugins.list`, `placement.status` |
+| `reduced` | An answer leaves out the private fields, if it has any. An action does only the allowed part | `windows.list`, `windows.get`, `windows.listGroups`, `windows.listPortals`, `windows.listScratchpads`, `workspaces.list`, `workspaces.settings`, `workspaces.listTags`, `workspaces.liveSnapshot`, `binds.setSubmap` (only the empty name), `effects.setOverview` (only `false`) |
+| `refused` | Nothing. The error is `SESSION_LOCKED` | All others |
+
+While the session is locked, the answers and events of `windows` and `workspaces` have no `title`, `windowTag` or
+`windowDescription`. After the unlock, `windows.windowMetadataChanged` comes for each mapped window.
+`session.systemBell` never has the title of the window. With `--test-mode`, the `test` target works also while the
+session is locked, and `test.dump` then leaves out the same fields.
 
 Call `config.reload` or `binds.reload` to reload the JSON file live. Both targets broadcast their `reloaded` event after
 reapplying the active configuration. `config.reload` also reads the files of the placement engine again: its settings,
@@ -233,7 +254,8 @@ settings app applies also when `configWatchReload` is `false`. Some actions of t
 not with a save: the restore of the defaults, the import of settings, and the import or removal of a tiling script.
 After these actions, run `phosphorctl call placement.reload` when `configWatchReload` is `false`.
 
-When `config.reload` runs in a locked session, the `startup.execOnReload` commands run once after the unlock.
+When a `reload-config` bind with `allowWhenLocked` runs in a locked session, the `startup.execOnReload` commands run once
+after the unlock.
 
 The `version` field of `session.status` is the version of the running compositor. After an update, it can differ from
 `phosphorctl --version` until the next login.

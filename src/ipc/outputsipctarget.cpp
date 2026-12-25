@@ -7,6 +7,7 @@
 #include <core/Compositor.h>
 #include <placement/PlacementController.h>
 
+#include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QJsonArray>
@@ -52,8 +53,7 @@ namespace {
 OutputsIpcTarget::OutputsIpcTarget(Compositor* compositor, PlacementController* placement,
                                    PhosphorIpc::IpcRouter* router, QObject* parent)
     : QObject(parent)
-    , m_compositor(compositor)
-    , m_placement(placement)
+    , IpcTargetContext(compositor, placement)
     , m_router(router)
 {
     if (m_compositor) {
@@ -122,28 +122,6 @@ void OutputsIpcTarget::handleDisplayPolicyChanged(void* userData)
     if (auto* self = static_cast<OutputsIpcTarget*>(userData)) {
         self->broadcastAllOutputsChanged();
     }
-}
-
-OutputId OutputsIpcTarget::resolveOutput(const QString& name) const
-{
-    if (!m_compositor || name.isEmpty()) {
-        return {};
-    }
-    const QByteArray utf8 = name.toUtf8();
-    const OutputId byName =
-        m_compositor->outputByName(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
-    if (byName.isValid()) {
-        return byName;
-    }
-    bool ok = false;
-    const quint64 raw = name.toULongLong(&ok);
-    if (ok && raw != 0) {
-        const OutputId oid{raw};
-        if (m_compositor->outputs().alive(oid)) {
-            return oid;
-        }
-    }
-    return {};
 }
 
 QVariantMap OutputsIpcTarget::describeOutput(OutputId id) const
@@ -238,12 +216,6 @@ QVariantMap OutputsIpcTarget::describeOutput(OutputId id) const
 bool OutputsIpcTarget::parseTransform(const QString& transform, std::int32_t& outTransform)
 {
     const QString lowered = transform.trimmed().toLower();
-    bool ok = false;
-    const int num = lowered.toInt(&ok);
-    if (ok && num >= 0 && num <= 7) {
-        outTransform = num;
-        return true;
-    }
     if (lowered == QLatin1String("normal")) {
         outTransform = 0;
         return true;
@@ -293,62 +265,79 @@ QVariantList OutputsIpcTarget::list()
 
 bool OutputsIpcTarget::setMode(const QString& name, int width, int height, int refreshMilliHz)
 {
-    const OutputId oid = resolveOutput(name);
-    if (!m_compositor || !oid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+    const OutputId oid = requireOutput(name);
+    if (!oid.isValid()) {
         return false;
     }
-    if (width <= 0 || height <= 0 || width > 16384 || height > 16384 || refreshMilliHz <= 0) {
-        sendErrorReply(QStringLiteral("Mode width and height must be in 1..16384 and refreshMilliHz must be positive"));
-        return false;
+    const bool badWidth = width <= 0 || width > 16384;
+    if (badWidth || height <= 0 || height > 16384 || refreshMilliHz <= 0) {
+        const bool badHeight = height <= 0 || height > 16384;
+        return failArgument(
+            QLatin1StringView(badWidth ? "width" : (badHeight ? "height" : "refreshMilliHz")),
+            QStringLiteral("Mode width and height must be in 1..16384 and refreshMilliHz must be positive"));
     }
-    return m_compositor->setOutputMode(oid, width, height, refreshMilliHz);
+    if (!m_compositor->setOutputMode(oid, width, height, refreshMilliHz)) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Output %1 cannot use this mode").arg(name));
+    }
+    return true;
 }
 
 bool OutputsIpcTarget::setScale(const QString& name, double scale)
 {
-    const OutputId oid = resolveOutput(name);
-    if (!m_compositor || !oid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+    const OutputId oid = requireOutput(name);
+    if (!oid.isValid()) {
         return false;
     }
     if (!std::isfinite(scale) || scale < 0.1 || scale > 16.0) {
-        sendErrorReply(QStringLiteral("Output scale must be finite and between 0.1 and 16.0"));
+        failArgument(QLatin1StringView("scale"),
+                     QStringLiteral("Output scale must be finite and between 0.1 and 16.0"));
         return false;
     }
-    return m_compositor->setOutputScale(oid, scale);
+    if (!m_compositor->setOutputScale(oid, scale)) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("Cannot change the scale of output %1").arg(name));
+    }
+    return true;
 }
 
 bool OutputsIpcTarget::setTransform(const QString& name, const QString& transform)
 {
-    const OutputId oid = resolveOutput(name);
-    if (!m_compositor || !oid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+    const OutputId oid = requireOutput(name);
+    if (!oid.isValid()) {
         return false;
     }
     std::int32_t parsed = 0;
     if (!parseTransform(transform, parsed)) {
-        sendErrorReply(QStringLiteral("Invalid output transform: %1").arg(transform));
+        failArgument(QLatin1StringView("transform"),
+                     QStringLiteral("Invalid output transform: %1. Use normal, 90, 180, 270, flipped, flipped-90, "
+                                    "flipped-180 or flipped-270")
+                         .arg(transform));
         return false;
     }
-    return m_compositor->setOutputTransform(oid, parsed);
+    if (!m_compositor->setOutputTransform(oid, parsed)) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("Cannot change the transform of output %1").arg(name));
+    }
+    return true;
 }
 
 bool OutputsIpcTarget::setPosition(const QString& name, int x, int y)
 {
-    const OutputId oid = resolveOutput(name);
-    if (!m_compositor || !oid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+    const OutputId oid = requireOutput(name);
+    if (!oid.isValid()) {
         return false;
     }
-    return m_compositor->setOutputPosition(oid, x, y);
+    if (!m_compositor->setOutputPosition(oid, x, y)) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("Cannot change the position of output %1").arg(name));
+    }
+    return true;
 }
 
 bool OutputsIpcTarget::setEnabled(const QString& name, bool enabled)
 {
-    const OutputId oid = resolveOutput(name);
-    if (!m_compositor || !oid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+    const OutputId oid = requireOutput(name);
+    if (!oid.isValid()) {
         return false;
     }
     // The hardware goes first. An output that is off only here still shows its last frame.
@@ -358,23 +347,27 @@ bool OutputsIpcTarget::setEnabled(const QString& name, bool enabled)
         proposal.output = oid;
         proposal.enabled = enabled;
         if (!backend->applyOutputConfiguration({proposal}, /*commit=*/true)) {
-            sendErrorReply(QStringLiteral("Failed to turn output %1 on or off").arg(name));
+            fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Failed to turn output %1 on or off").arg(name));
             return false;
         }
     }
-    return m_compositor->setOutputEnabled(oid, enabled);
+    if (!m_compositor->setOutputEnabled(oid, enabled)) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("Cannot change the enabled state of output %1").arg(name));
+    }
+    return true;
 }
 
 bool OutputsIpcTarget::setVrrMode(const QString& mode)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     const QByteArray utf8 = mode.toUtf8();
     VrrMode parsed = VrrMode::Off;
     if (!parseVrrMode(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())), parsed)) {
-        sendErrorReply(QStringLiteral("VRR mode must be off, fullscreen, on, or on-demand: %1").arg(mode));
+        failArgument(QLatin1StringView("mode"),
+                     QStringLiteral("VRR mode must be off, fullscreen, on, or on-demand: %1").arg(mode));
         return false;
     }
     m_compositor->setVrrMode(parsed);
@@ -383,8 +376,7 @@ bool OutputsIpcTarget::setVrrMode(const QString& mode)
 
 bool OutputsIpcTarget::setAllowTearing(bool allow)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     m_compositor->setAllowTearing(allow);
@@ -393,19 +385,18 @@ bool OutputsIpcTarget::setAllowTearing(bool allow)
 
 bool OutputsIpcTarget::setHdr(const QString& name, bool enabled)
 {
-    const OutputId oid = resolveOutput(name);
-    if (!m_compositor || !oid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+    const OutputId oid = requireOutput(name);
+    if (!oid.isValid()) {
         return false;
     }
     const OutputHot* const oh = m_compositor->outputs().hot(oid);
     if (enabled && (!oh || !oh->hdrCapable)) {
-        sendErrorReply(QStringLiteral("Output %1 is not HDR capable").arg(name));
+        fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Output %1 is not HDR capable").arg(name));
         return false;
     }
     const bool prevHdrEnabled = oh ? oh->hdrEnabled : false;
     if (!m_compositor->setOutputHdr(oid, enabled)) {
-        sendErrorReply(QStringLiteral("Failed to update HDR state on output %1").arg(name));
+        fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Failed to update HDR state on output %1").arg(name));
         return false;
     }
     if (!m_placement) {
@@ -419,20 +410,21 @@ bool OutputsIpcTarget::setHdr(const QString& name, bool enabled)
 
 bool OutputsIpcTarget::setSdrBrightness(const QString& name, double nits)
 {
-    const OutputId oid = resolveOutput(name);
-    if (!m_compositor || !oid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+    const OutputId oid = requireOutput(name);
+    if (!oid.isValid()) {
         return false;
     }
     if (!std::isfinite(nits) || nits < static_cast<double>(kMinSdrBrightnessNits)
         || nits > static_cast<double>(kMaxSdrBrightnessNits)) {
-        sendErrorReply(QStringLiteral("SDR brightness must be finite and between 80 and 600 nits"));
+        failArgument(QLatin1StringView("nits"),
+                     QStringLiteral("SDR brightness must be finite and between 80 and 600 nits"));
         return false;
     }
     const OutputHot* const before = m_compositor->outputs().hot(oid);
     const float prevNits = before ? before->sdrBrightnessNits : kDefaultSdrBrightnessNits;
     if (!m_compositor->setOutputSdrBrightness(oid, static_cast<float>(nits))) {
-        sendErrorReply(QStringLiteral("Failed to update SDR brightness on output %1").arg(name));
+        fail(PhosphorIpc::ErrorCode::NotSupported,
+             QStringLiteral("Failed to update SDR brightness on output %1").arg(name));
         return false;
     }
     if (!m_placement) {
@@ -446,13 +438,12 @@ bool OutputsIpcTarget::setSdrBrightness(const QString& name, double nits)
 
 bool OutputsIpcTarget::setPrimary(const QString& name)
 {
-    const OutputId oid = resolveOutput(name);
-    if (!m_compositor || !oid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+    const OutputId oid = requireOutput(name);
+    if (!oid.isValid()) {
         return false;
     }
     if (!m_compositor->setOutputPrimary(oid)) {
-        sendErrorReply(QStringLiteral("Failed to mark output %1 as primary").arg(name));
+        fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Failed to mark output %1 as primary").arg(name));
         return false;
     }
     return true;
@@ -460,23 +451,23 @@ bool OutputsIpcTarget::setPrimary(const QString& name)
 
 bool OutputsIpcTarget::setMirror(const QString& name, const QString& sourceName)
 {
-    const OutputId oid = resolveOutput(name);
-    if (!m_compositor || !oid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+    const OutputId oid = requireOutput(name);
+    if (!oid.isValid()) {
         return false;
     }
     OutputId srcId;
     if (!sourceName.trimmed().isEmpty()) {
         srcId = resolveOutput(sourceName.trimmed());
         if (!srcId.isValid()) {
-            sendErrorReply(QStringLiteral("Unknown mirror source output: %1").arg(sourceName));
+            fail(PhosphorIpc::ErrorCode::NoOutput, QStringLiteral("Unknown mirror source output: %1").arg(sourceName));
             return false;
         }
     }
     const OutputHot* const before = m_compositor->outputs().hot(oid);
     const OutputId prevMirror = before ? before->mirrorOf : OutputId{};
     if (!m_compositor->setOutputMirror(oid, srcId)) {
-        sendErrorReply(QStringLiteral("Cannot mirror output %1 to %2").arg(name, sourceName));
+        fail(PhosphorIpc::ErrorCode::NotSupported,
+             QStringLiteral("Cannot mirror output %1 to %2").arg(name, sourceName));
         return false;
     }
     if (!m_placement) {
@@ -490,9 +481,8 @@ bool OutputsIpcTarget::setMirror(const QString& name, const QString& sourceName)
 
 bool OutputsIpcTarget::setOutputVrr(const QString& name, const QString& mode)
 {
-    const OutputId oid = resolveOutput(name);
-    if (!m_compositor || !oid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+    const OutputId oid = requireOutput(name);
+    if (!oid.isValid()) {
         return false;
     }
     const QString trimmed = mode.trimmed().toLower();
@@ -501,14 +491,16 @@ bool OutputsIpcTarget::setOutputVrr(const QString& name, const QString& mode)
         const QByteArray utf8 = trimmed.toUtf8();
         VrrMode v = VrrMode::Off;
         if (!parseVrrMode(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())), v)) {
-            sendErrorReply(
+            failArgument(
+                QLatin1StringView("mode"),
                 QStringLiteral("Per-output VRR mode must be inherit, off, fullscreen, on, or on-demand: %1").arg(mode));
             return false;
         }
         parsed = v;
     }
     if (!m_compositor->setOutputVrrMode(oid, parsed)) {
-        sendErrorReply(QStringLiteral("Failed to update per-output VRR mode for %1").arg(name));
+        fail(PhosphorIpc::ErrorCode::NotSupported,
+             QStringLiteral("Failed to update per-output VRR mode for %1").arg(name));
         return false;
     }
     return true;
@@ -516,9 +508,8 @@ bool OutputsIpcTarget::setOutputVrr(const QString& name, const QString& mode)
 
 bool OutputsIpcTarget::setOutputDirectScanout(const QString& name, const QString& mode)
 {
-    const OutputId oid = resolveOutput(name);
-    if (!m_compositor || !oid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+    const OutputId oid = requireOutput(name);
+    if (!oid.isValid()) {
         return false;
     }
     const QString trimmed = mode.trimmed().toLower();
@@ -529,13 +520,15 @@ bool OutputsIpcTarget::setOutputDirectScanout(const QString& name, const QString
                || trimmed == QLatin1String("disabled")) {
         parsed = false;
     } else if (!trimmed.isEmpty() && trimmed != QLatin1String("inherit") && trimmed != QLatin1String("default")) {
-        sendErrorReply(QStringLiteral("Per-output direct scanout must be inherit, on, or off: %1").arg(mode));
+        failArgument(QLatin1StringView("mode"),
+                     QStringLiteral("Per-output direct scanout must be inherit, on, or off: %1").arg(mode));
         return false;
     }
     const OutputHot* const before = m_compositor->outputs().hot(oid);
     const std::optional<bool> prevDs = before ? before->directScanoutOverride : std::nullopt;
     if (!m_compositor->setOutputDirectScanout(oid, parsed)) {
-        sendErrorReply(QStringLiteral("Failed to update per-output direct scanout for %1").arg(name));
+        fail(PhosphorIpc::ErrorCode::NotSupported,
+             QStringLiteral("Failed to update per-output direct scanout for %1").arg(name));
         return false;
     }
     if (!m_placement) {
@@ -549,13 +542,8 @@ bool OutputsIpcTarget::setOutputDirectScanout(const QString& name, const QString
 
 bool OutputsIpcTarget::setOutputVfr(const QString& name, const QString& mode)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is not initialized"));
-        return false;
-    }
-    const OutputId oid = resolveOutput(name);
+    const OutputId oid = requireOutput(name);
     if (!oid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
         return false;
     }
     const QString trimmed = mode.trimmed().toLower();
@@ -566,13 +554,14 @@ bool OutputsIpcTarget::setOutputVfr(const QString& name, const QString& mode)
                || trimmed == QLatin1String("disabled")) {
         parsed = false;
     } else if (!trimmed.isEmpty() && trimmed != QLatin1String("inherit") && trimmed != QLatin1String("default")) {
-        sendErrorReply(QStringLiteral("Per-output VFR must be inherit, on, or off: %1").arg(mode));
+        failArgument(QLatin1StringView("mode"),
+                     QStringLiteral("Per-output VFR must be inherit, on, or off: %1").arg(mode));
         return false;
     }
     const OutputHot* const before = m_compositor->outputs().hot(oid);
     const std::optional<bool> prevVfr = before ? before->vfrIdleOverride : std::nullopt;
     if (!m_compositor->setOutputVfrOverride(oid, parsed)) {
-        sendErrorReply(QStringLiteral("Failed to update per-output VFR for %1").arg(name));
+        fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Failed to update per-output VFR for %1").arg(name));
         return false;
     }
     if (!m_placement) {
@@ -587,15 +576,18 @@ bool OutputsIpcTarget::setOutputVfr(const QString& name, const QString& mode)
 bool OutputsIpcTarget::setColorManagement(const QString& name, double hdrMinLuminance, double hdrMaxLuminance,
                                           bool nightLight)
 {
-    const OutputId oid = resolveOutput(name);
-    if (!m_compositor || !oid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+    const OutputId oid = requireOutput(name);
+    if (!oid.isValid()) {
         return false;
     }
     if (!std::isfinite(hdrMinLuminance) || !std::isfinite(hdrMaxLuminance) || hdrMinLuminance < 0.0
         || hdrMinLuminance > 100.0 || hdrMaxLuminance < 0.0 || hdrMaxLuminance > 10000.0
         || (hdrMaxLuminance > 0.0 && hdrMinLuminance > hdrMaxLuminance)) {
-        sendErrorReply(QStringLiteral("HDR luminance range must be finite, within bounds, and min <= max"));
+        failArgument(
+            QLatin1StringView(std::isfinite(hdrMinLuminance) && hdrMinLuminance >= 0.0 && hdrMinLuminance <= 100.0
+                                  ? "hdrMaxLuminance"
+                                  : "hdrMinLuminance"),
+            QStringLiteral("HDR luminance range must be finite, within bounds, and min <= max"));
         return false;
     }
     const OutputHot* const beforeHot = m_compositor->outputs().hot(oid);
@@ -605,7 +597,8 @@ bool OutputsIpcTarget::setColorManagement(const QString& name, double hdrMinLumi
 
     if (!m_compositor->setOutputColorManagement(oid, static_cast<float>(hdrMinLuminance),
                                                 static_cast<float>(hdrMaxLuminance), nightLight)) {
-        sendErrorReply(QStringLiteral("Failed to update color management on output %1").arg(name));
+        fail(PhosphorIpc::ErrorCode::NotSupported,
+             QStringLiteral("Failed to update color management on output %1").arg(name));
         return false;
     }
     if (!m_placement) {
@@ -622,20 +615,22 @@ bool OutputsIpcTarget::setColorManagement(const QString& name, double hdrMinLumi
 
 bool OutputsIpcTarget::addCustomMode(const QString& name, int width, int height, int refreshMilliHz)
 {
-    const OutputId oid = resolveOutput(name);
-    if (!m_compositor || !oid.isValid()) {
-        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+    const OutputId oid = requireOutput(name);
+    if (!oid.isValid()) {
         return false;
     }
     if (width < 320 || height < 200 || width > 16384 || height > 16384 || refreshMilliHz < 1000
         || refreshMilliHz > 1000000) {
-        sendErrorReply(QStringLiteral("Custom mode must be 320..16384 x 200..16384 at 1..1000 Hz"));
+        failArgument(QLatin1StringView(width < 320 || width > 16384         ? "width"
+                                           : height < 200 || height > 16384 ? "height"
+                                                                            : "refreshMilliHz"),
+                     QStringLiteral("Custom mode must be 320..16384 x 200..16384 at 1..1000 Hz"));
         return false;
     }
     const OutputCold* const beforeCold = m_compositor->outputs().cold(oid);
     const std::size_t prevModeCount = beforeCold ? beforeCold->modes.size() : 0;
     if (!m_compositor->addCustomOutputMode(oid, width, height, refreshMilliHz)) {
-        sendErrorReply(QStringLiteral("Failed to add custom mode to output %1").arg(name));
+        fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Failed to add custom mode to output %1").arg(name));
         return false;
     }
     if (!m_placement) {

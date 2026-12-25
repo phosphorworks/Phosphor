@@ -326,6 +326,7 @@ void Compositor::shutdown()
     m_displayPolicyObserver = DisplayPolicyObserver{};
     m_accessibilityObserver = AccessibilityObserver{};
     m_systemBellObserver = SystemBellObserver{};
+    m_sessionUnlockObserver = SessionUnlockObserver{};
     m_scriptingObserver = ScriptingObserver{};
     m_bindActionHooks = BindActionHooks{};
     m_vrrMode = VrrMode::Off;
@@ -17425,7 +17426,6 @@ void Compositor::handleSystemBell(SurfaceId surfaceId)
             if (const ViewCold* const vc = m_views.cold(viewId)) {
                 event.windowId = vc->stableId.empty() ? std::to_string(viewId.raw) : vc->stableId;
                 event.appId = vc->appId;
-                event.title = vc->title;
             }
             if (const ViewHot* const vh = m_views.hot(viewId)) {
                 if (const OutputCold* const oc = m_outputs.cold(vh->output)) {
@@ -17989,6 +17989,10 @@ void Compositor::setSessionLocked(bool locked)
         if (m_sessionObserver.onSessionLockedChanged) {
             m_sessionObserver.onSessionLockedChanged(m_sessionObserver.userData, false);
         }
+    }
+    // An observer above can lock the session again.
+    if (!m_sessionLocked && !locked && m_sessionUnlockObserver.onUnlocked) {
+        m_sessionUnlockObserver.onUnlocked(m_sessionUnlockObserver.userData);
     }
 }
 

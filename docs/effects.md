@@ -106,12 +106,19 @@ Drive effects at runtime through `phosphorctl` on the `effects` target:
 | `phosphorctl call effects.overviewState` | Return active overview status, zoom progress, and selected or hovered targets. |
 | `phosphorctl call effects.setWobbly --arg enabled=true` | Enable or disable wobbly window physics. |
 | `phosphorctl call effects.setAnimations --arg enabled=true` | Enable or disable view and workspace animations. The call writes the animation switch of the placement settings, which owns it. Test mode without a config file and without `--animations` refuses `enabled=true`. |
-| `phosphorctl call effects.setBlur --arg enabled=true --arg radiusPx=12 --arg strength=1.0` | Configure blur enable state, radius in pixels, and strength. |
-| `phosphorctl call effects.shadeWindow --arg stableId=ID --arg shaded=true` | Shade or unshade a window by stable ID. |
-| `phosphorctl call effects.groupWindows --arg firstStableId=ID1 --arg secondStableId=ID2` | Place two mapped windows into a tab group. |
-| `phosphorctl call effects.ungroupWindow --arg stableId=ID` | Remove a window from its tab group. |
-| `phosphorctl call effects.activateTab --arg stableId=ID` | Switch a tab group to the named window. |
+| `phosphorctl call effects.setBlur --arg enabled=true --arg radiusPx=12 --arg strength=1.0` | Configure blur enable state, radius (0 to 64 px), and strength (0.0 to 1.0). `-1` keeps the radius or the strength. Another value out of the range is an error. |
+| `phosphorctl call effects.shadeWindow --arg windowId=ID --arg shaded=true` | Shade or unshade a window. |
+| `phosphorctl call effects.groupWindows --arg firstWindowId=ID1 --arg secondWindowId=ID2` | Place two mapped windows into a tab group. |
+| `phosphorctl call effects.ungroupWindow --arg windowId=ID` | Remove a window from its tab group. |
+| `phosphorctl call effects.activateTab --arg windowId=ID` | Switch a tab group to the named window. |
 | `phosphorctl call effects.listTabGroups` | List active tab groups and their member window IDs. |
+
+Each window argument takes the same forms as in the `windows` target:
+
+- The stable ID, or the foreign toplevel ID.
+- `appId|ID` with one of these two.
+- The raw ID.
+- `active` for the active window.
 
 Phosphor broadcasts `effects.overviewChanged(bool)` and `effects.tabGroupsChanged()` events over IPC when overview or tab groups change.
 

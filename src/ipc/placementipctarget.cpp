@@ -12,16 +12,20 @@
 #include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
+#include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorScreens/Manager.h>
 
 #include <QPoint>
 #include <QStringList>
 
+#include <optional>
+
 namespace Phosphor {
 
 namespace {
 
-[[nodiscard]] PhosphorEngine::ResizeEdges parseResizeEdges(const QString& spec)
+/// Nothing when @p spec names no edge, or anything that is no edge.
+[[nodiscard]] std::optional<PhosphorEngine::ResizeEdges> parseResizeEdges(const QString& spec)
 {
     PhosphorEngine::ResizeEdges edges;
     const QStringList tokens = spec.toLower().split(QLatin1Char(','), Qt::SkipEmptyParts);
@@ -35,18 +39,25 @@ namespace {
             edges |= PhosphorEngine::ResizeEdge::Top;
         } else if (tok == QLatin1String("bottom")) {
             edges |= PhosphorEngine::ResizeEdge::Bottom;
+        } else {
+            return std::nullopt;
         }
     }
-    return edges;
+    return edges == PhosphorEngine::ResizeEdges{} ? std::nullopt : std::optional(edges);
 }
 
 } // namespace
 
 PlacementIpcTarget::PlacementIpcTarget(Compositor* compositor, PlacementController* placement, QObject* parent)
     : QObject(parent)
-    , m_compositor(compositor)
-    , m_placement(placement)
+    , IpcTargetContext(compositor, placement)
 {
+}
+
+bool PlacementIpcTarget::requireRuntime()
+{
+    return (m_placement && m_placement->isRunning() && m_placement->runtime())
+        || fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Placement runtime is not running"));
 }
 
 QVariantMap PlacementIpcTarget::status()
@@ -84,8 +95,7 @@ QVariantMap PlacementIpcTarget::status()
 
 bool PlacementIpcTarget::reload()
 {
-    if (!m_placement || !m_placement->isRunning() || !m_placement->runtime()) {
-        sendErrorReply(QStringLiteral("Placement runtime is not running"));
+    if (!requireRuntime()) {
         return false;
     }
     m_placement->runtime()->reloadChangedFiles();
@@ -94,31 +104,30 @@ bool PlacementIpcTarget::reload()
 
 bool PlacementIpcTarget::retile(const QString& screenId)
 {
-    if (!m_placement || !m_placement->isRunning() || !m_placement->runtime()) {
-        sendErrorReply(QStringLiteral("Placement runtime is not running"));
+    if (!requireRuntime()) {
         return false;
     }
-    if (auto* ts = m_placement->runtime()->tilingService()) {
-        ts->retile(screenId);
-        return true;
+    PhosphorEngineRuntime::EngineRuntime* const runtime = m_placement->runtime();
+    if (auto* const screens = runtime->screenManager();
+        !screenId.isEmpty() && screens && !screens->effectiveScreenIds().contains(screenId)) {
+        return fail(PhosphorIpc::ErrorCode::NoScreen, QStringLiteral("Unknown screen: %1").arg(screenId));
     }
-    return false;
+    auto* const tiling = runtime->tilingService();
+    if (!tiling) {
+        return fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Tiling is not available"));
+    }
+    tiling->retile(screenId);
+    return true;
 }
 
 bool PlacementIpcTarget::toggleFloat(const QString& windowId)
 {
-    if (!m_compositor || !m_placement) {
-        sendErrorReply(QStringLiteral("Placement runtime is not running"));
+    const ViewId vid = requireView(windowId);
+    if (!vid.isValid()) {
         return false;
     }
-    const ViewId vid = m_placement->resolveViewByWindowId(windowId);
-    const ViewHot* const vh = m_compositor->views().hot(vid);
-    if (!vh) {
-        sendErrorReply(QStringLiteral("Unknown window: %1").arg(windowId));
-        return false;
-    }
-    const bool nextFloating = !vh->floating;
-    if (m_placement->isRunning() && m_placement->runtime() && m_placement->runtime()->windowTracker()) {
+    const bool nextFloating = !m_compositor->views().hot(vid)->floating;
+    if (m_placement && m_placement->isRunning() && m_placement->runtime() && m_placement->runtime()->windowTracker()) {
         const QString canonicalId = m_placement->engineWindowIdForView(vid);
         if (!canonicalId.isEmpty()) {
             m_placement->runtime()->windowTracker()->setWindowFloating(canonicalId, nextFloating);
@@ -126,36 +135,41 @@ bool PlacementIpcTarget::toggleFloat(const QString& windowId)
             return true;
         }
     }
-    return m_compositor->setViewFloating(vid, nextFloating);
+    if (!m_compositor->setViewFloating(vid, nextFloating)) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("Cannot change the floating state of window: %1").arg(windowId));
+    }
+    return true;
 }
 
 bool PlacementIpcTarget::resizeStep(const QString& windowId, const QString& edges, int dx, int dy)
 {
-    if (!m_placement || !m_placement->isRunning() || !m_placement->runtime()
-        || !m_placement->runtime()->windowTracker()) {
-        sendErrorReply(QStringLiteral("Placement runtime is not running"));
+    if (!requireRuntime()) {
         return false;
     }
-    const PhosphorEngine::ResizeEdges parsed = parseResizeEdges(edges);
-    if (parsed == PhosphorEngine::ResizeEdges{}) {
-        sendErrorReply(QStringLiteral("edges must contain one or more of left,right,top,bottom"));
+    auto* const tracker = m_placement->runtime()->windowTracker();
+    if (!tracker) {
+        return fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Placement runtime is not running"));
+    }
+    const std::optional<PhosphorEngine::ResizeEdges> parsed = parseResizeEdges(edges);
+    if (!parsed) {
+        return failArgument(QLatin1StringView("edges"),
+                            QStringLiteral("edges must contain one or more of left,right,top,bottom: %1").arg(edges));
+    }
+    const ViewId vid = requireView(windowId);
+    if (!vid.isValid()) {
         return false;
     }
-    QString targetId = windowId;
-    if (m_compositor) {
-        const ViewId vid = m_placement->resolveViewByWindowId(windowId);
-        if (const QString canonicalId = m_placement->engineWindowIdForView(vid); !canonicalId.isEmpty()) {
-            targetId = canonicalId;
-        }
-    }
-    auto* wt = m_placement->runtime()->windowTracker();
-    if (wt->resizeWindowInteractiveStep(targetId, parsed, QPoint(dx, dy))) {
+    const QString canonicalId = m_placement->engineWindowIdForView(vid);
+    const QPoint step(dx, dy);
+    if (!canonicalId.isEmpty() && tracker->resizeWindowInteractiveStep(canonicalId, *parsed, step)) {
         return true;
     }
-    if (targetId != windowId) {
-        return wt->resizeWindowInteractiveStep(windowId, parsed, QPoint(dx, dy));
+    if (canonicalId != windowId && tracker->resizeWindowInteractiveStep(windowId, *parsed, step)) {
+        return true;
     }
-    return false;
+    return fail(PhosphorIpc::ErrorCode::NotSupported,
+                QStringLiteral("The layout cannot resize this window: %1").arg(windowId));
 }
 
 } // namespace Phosphor

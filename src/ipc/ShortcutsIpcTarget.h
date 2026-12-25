@@ -3,9 +3,9 @@
 
 #pragma once
 
-#include <core/GlobalShortcuts.h>
+#include <ipc/IpcTargetContext.h>
 
-#include <PhosphorIpc/IpcCallContext.h>
+#include <core/GlobalShortcuts.h>
 
 #include <QHash>
 #include <QObject>
@@ -35,7 +35,7 @@ class Compositor;
  * `list`, `sessions`) and broadcasting `activated`, `deactivated`, and
  * `shortcutsChanged` events.
  */
-class ShortcutsIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
+class ShortcutsIpcTarget final : public QObject, protected IpcTargetContext
 {
     Q_OBJECT
 
@@ -65,7 +65,6 @@ private:
     static void handleShortcutsChanged(void* userData, std::string_view sessionId,
                                        const std::vector<GlobalShortcutEntry>& shortcuts);
 
-    Compositor* m_compositor = nullptr;
     QPointer<PhosphorIpc::IpcRouter> m_router;
     QHash<QString, quint64> m_sessionOwnerConnection;
     QHash<quint64, QSet<QString>> m_sessionsByConnection;

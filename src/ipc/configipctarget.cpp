@@ -12,6 +12,7 @@
 
 #include <PhosphorEngineRuntime/EngineRuntime.h>
 #include <PhosphorEngineRuntime/Settings.h>
+#include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QJsonArray>
@@ -22,8 +23,8 @@ namespace Phosphor {
 ConfigIpcTarget::ConfigIpcTarget(PhosphorConfigManager* config, Compositor* compositor, XwaylandManager* xwayland,
                                  SessionManager* session, PhosphorIpc::IpcRouter* router, QObject* parent)
     : QObject(parent)
+    , IpcTargetContext(compositor)
     , m_config(config)
-    , m_compositor(compositor)
     , m_xwayland(xwayland)
     , m_session(session)
     , m_router(router)
@@ -64,7 +65,7 @@ QVariantMap ConfigIpcTarget::stateMap() const
 QVariantMap ConfigIpcTarget::list()
 {
     if (!m_config) {
-        sendErrorReply(QStringLiteral("Configuration manager is unavailable"));
+        fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Configuration manager is unavailable"));
         return {};
     }
     return stateMap();
@@ -87,7 +88,7 @@ void ConfigIpcTarget::emitReloaded(bool ok)
 QVariantMap ConfigIpcTarget::reload()
 {
     if (!m_config || !m_compositor) {
-        sendErrorReply(QStringLiteral("Configuration manager is unavailable"));
+        fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Configuration manager is unavailable"));
         return {};
     }
     const bool ok = m_config->reload();
@@ -109,13 +110,16 @@ QVariantMap ConfigIpcTarget::reload()
     }
     QVariantMap result = stateMap();
     result.insert(QStringLiteral("ok"), ok);
+    if (!ok) {
+        fail(IpcErrorCode::InvalidConfig, m_config->lastError(), QJsonObject::fromVariantMap(diagnostics()));
+    }
     return result;
 }
 
 QVariantMap ConfigIpcTarget::validate(const QString& path)
 {
     if (!m_config) {
-        sendErrorReply(QStringLiteral("Configuration manager is unavailable"));
+        fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Configuration manager is unavailable"));
         return {};
     }
     return m_config->validateFile(path);

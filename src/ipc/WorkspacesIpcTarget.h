@@ -3,9 +3,9 @@
 
 #pragma once
 
-#include <core/Handle.h>
+#include <ipc/IpcTargetContext.h>
 
-#include <PhosphorIpc/IpcCallContext.h>
+#include <core/Handle.h>
 
 #include <QObject>
 #include <QString>
@@ -30,7 +30,7 @@ enum class WorkspaceLayoutMode : std::uint8_t;
  * steps along the row, and sticky or multi-workspace pinning. Broadcasts
  * workspaceChanged and workspacesUpdated events.
  */
-class WorkspacesIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
+class WorkspacesIpcTarget final : public QObject, protected IpcTargetContext
 {
     Q_OBJECT
 
@@ -49,7 +49,8 @@ public:
     Q_INVOKABLE bool setPinned(const QString& workspace, bool pinned);
     Q_INVOKABLE bool activate(const QString& workspace);
     Q_INVOKABLE bool activateOnOutput(const QString& workspace, const QString& output);
-    Q_INVOKABLE bool activateDirection(const QString& direction, const QString& output = {}, bool wrap = false);
+    /// The answer has `changed`, which is false at the end of the row.
+    Q_INVOKABLE QVariantMap activateDirection(const QString& direction, const QString& output = {}, bool wrap = false);
     /// Without a name and with dynamic workspaces, this gives the empty workspace at the end of the row.
     Q_INVOKABLE QVariantMap create(const QString& name = {});
     Q_INVOKABLE QVariantMap createOnOutput(const QString& name, const QString& output);
@@ -79,16 +80,13 @@ Q_SIGNALS:
     void workspacesUpdated(const QVariantList& workspaces);
 
 private:
-    [[nodiscard]] WorkspaceId resolveWorkspace(const QString& workspace) const noexcept;
-    [[nodiscard]] OutputId resolveOutput(const QString& output) const noexcept;
-    [[nodiscard]] ViewId resolveView(const QString& windowId) const noexcept;
+    /// Every workspace, also for an event, which must not ask isReduced().
+    [[nodiscard]] QVariantList describeAll() const;
     [[nodiscard]] QVariantMap describeWorkspace(WorkspaceId id) const;
     /// The mode that places the windows of the workspace, also when the workspace has no mode of its own.
     [[nodiscard]] WorkspaceLayoutMode runningLayoutMode(WorkspaceId id) const;
 
     bool m_broadcastQueued = false;
-    Compositor* m_compositor = nullptr;
-    PlacementController* m_placement = nullptr;
     PhosphorIpc::IpcRouter* m_router = nullptr;
 };
 

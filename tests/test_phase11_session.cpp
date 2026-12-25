@@ -2452,6 +2452,7 @@ private Q_SLOTS:
         QCOMPARE(submapSpy.count(), 1);
         QCOMPARE(bindsTarget.submap(), QStringLiteral("resize"));
         QVERIFY(!bindsTarget.setSubmap(QStringLiteral("bad space")));
+        QVERIFY(!bindsTarget.setSubmap(QStringLiteral("no-bind-has-it")));
         QVERIFY(!bindsTarget.setSubmap(QString::fromUtf8("résumé")));
         QCOMPARE(bindsTarget.submap(), QStringLiteral("resize"));
         QVERIFY(bindsTarget.setSubmap(QStringLiteral("reset")));
@@ -4708,7 +4709,7 @@ private Q_SLOTS:
         const QJsonObject payload0 = args0.at(0).toObject();
         QCOMPARE(payload0.value(QStringLiteral("windowId")).toString(), QString());
         QCOMPARE(payload0.value(QStringLiteral("appId")).toString(), QString());
-        QCOMPARE(payload0.value(QStringLiteral("title")).toString(), QString());
+        QVERIFY(!payload0.contains(QStringLiteral("title")));
         QCOMPARE(payload0.value(QStringLiteral("output")).toString(), QString());
         QCOMPARE(payload0.value(QStringLiteral("timestampMs")).toInteger(), static_cast<qint64>(nowNs / 1'000'000ULL));
 
@@ -4748,7 +4749,8 @@ private Q_SLOTS:
         const QJsonObject payload1 = args1.at(0).toObject();
         QCOMPARE(payload1.value(QStringLiteral("windowId")).toString(), expectedWindowId);
         QCOMPARE(payload1.value(QStringLiteral("appId")).toString(), QStringLiteral("org.phosphor_works.Editor"));
-        QCOMPARE(payload1.value(QStringLiteral("title")).toString(), QStringLiteral("README.md"));
+        // The lock screen shows the bell too, so the event has no title.
+        QVERIFY(!payload1.contains(QStringLiteral("title")));
         QCOMPARE(payload1.value(QStringLiteral("output")).toString(), QStringLiteral("HEADLESS-1"));
         QCOMPARE(payload1.value(QStringLiteral("timestampMs")).toInteger(), static_cast<qint64>(nowNs / 1'000'000ULL));
 

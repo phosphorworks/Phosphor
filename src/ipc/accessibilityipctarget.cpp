@@ -15,7 +15,7 @@ namespace Phosphor {
 
 AccessibilityIpcTarget::AccessibilityIpcTarget(Compositor* compositor, PhosphorIpc::IpcRouter* router, QObject* parent)
     : QObject(parent)
-    , m_compositor(compositor)
+    , IpcTargetContext(compositor)
     , m_router(router)
 {
     if (m_compositor) {
@@ -48,8 +48,7 @@ void AccessibilityIpcTarget::handleAccessibilityChanged(void* userData, const Ac
 QVariantMap AccessibilityIpcTarget::status()
 {
     QVariantMap out;
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return out;
     }
     const AccessibilityState& st = m_compositor->accessibilityState();
@@ -71,13 +70,12 @@ QVariantMap AccessibilityIpcTarget::status()
 
 bool AccessibilityIpcTarget::setZoom(double factor)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     if (!std::isfinite(factor) || factor < static_cast<double>(kMinZoomFactor)
         || factor > static_cast<double>(kMaxZoomFactor)) {
-        sendErrorReply(QStringLiteral("Zoom factor must be between 1.0 and 16.0"));
+        failArgument(QLatin1StringView("factor"), QStringLiteral("Zoom factor must be between 1.0 and 16.0"));
         return false;
     }
     m_compositor->setZoomFactor(static_cast<float>(factor));
@@ -86,8 +84,7 @@ bool AccessibilityIpcTarget::setZoom(double factor)
 
 bool AccessibilityIpcTarget::zoomIn()
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     m_compositor->zoomIn();
@@ -96,8 +93,7 @@ bool AccessibilityIpcTarget::zoomIn()
 
 bool AccessibilityIpcTarget::zoomOut()
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     m_compositor->zoomOut();
@@ -106,8 +102,7 @@ bool AccessibilityIpcTarget::zoomOut()
 
 bool AccessibilityIpcTarget::resetZoom()
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     m_compositor->resetZoom();
@@ -116,12 +111,11 @@ bool AccessibilityIpcTarget::resetZoom()
 
 bool AccessibilityIpcTarget::setZoomStep(double step)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     if (!std::isfinite(step) || step < kMinZoomStepDouble || step > static_cast<double>(kMaxZoomStep)) {
-        sendErrorReply(QStringLiteral("Zoom step must be between 0.05 and 4.0"));
+        failArgument(QLatin1StringView("step"), QStringLiteral("Zoom step must be between 0.05 and 4.0"));
         return false;
     }
     m_compositor->setZoomStep(static_cast<float>(step));
@@ -130,13 +124,13 @@ bool AccessibilityIpcTarget::setZoomStep(double step)
 
 bool AccessibilityIpcTarget::setZoomTracking(const QString& mode)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     const auto parsed = parseZoomTrackingMode(mode.trimmed().toStdString());
     if (!parsed) {
-        sendErrorReply(QStringLiteral("Zoom tracking mode must be centered, proportional, or push"));
+        failArgument(QLatin1StringView("mode"),
+                     QStringLiteral("Zoom tracking mode must be centered, proportional, or push"));
         return false;
     }
     m_compositor->setZoomTrackingMode(*parsed);
@@ -145,13 +139,14 @@ bool AccessibilityIpcTarget::setZoomTracking(const QString& mode)
 
 bool AccessibilityIpcTarget::setZoomCenter(double centerX, double centerY)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     if (!std::isfinite(centerX) || !std::isfinite(centerY) || centerX < 0.0 || centerX > 1.0 || centerY < 0.0
         || centerY > 1.0) {
-        sendErrorReply(QStringLiteral("Zoom center coordinates must be between 0.0 and 1.0"));
+        failArgument(
+            QLatin1StringView(std::isfinite(centerX) && centerX >= 0.0 && centerX <= 1.0 ? "centerY" : "centerX"),
+            QStringLiteral("Zoom center coordinates must be between 0.0 and 1.0"));
         return false;
     }
     m_compositor->setZoomCenter(static_cast<float>(centerX), static_cast<float>(centerY));
@@ -160,8 +155,7 @@ bool AccessibilityIpcTarget::setZoomCenter(double centerX, double centerY)
 
 bool AccessibilityIpcTarget::setFollowPointer(bool follow)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     m_compositor->setZoomFollowPointer(follow);
@@ -170,8 +164,7 @@ bool AccessibilityIpcTarget::setFollowPointer(bool follow)
 
 bool AccessibilityIpcTarget::setInvertColors(bool enabled)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     m_compositor->setInvertColors(enabled);
@@ -180,8 +173,7 @@ bool AccessibilityIpcTarget::setInvertColors(bool enabled)
 
 bool AccessibilityIpcTarget::setGrayscale(bool enabled)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     m_compositor->setGrayscale(enabled);
@@ -190,8 +182,7 @@ bool AccessibilityIpcTarget::setGrayscale(bool enabled)
 
 bool AccessibilityIpcTarget::setReducedMotion(bool enabled)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return false;
     }
     m_compositor->setReducedMotion(enabled);

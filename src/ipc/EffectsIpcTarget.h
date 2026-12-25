@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <PhosphorIpc/IpcCallContext.h>
+#include <ipc/IpcTargetContext.h>
 
 #include <QObject>
 #include <QPointer>
@@ -27,7 +27,7 @@ class PlacementController;
  * animations, window shading, tab groups, shader-pack inspection, and per-window
  * rule/effects status, and broadcasts overviewChanged and tabGroupsChanged events.
  */
-class EffectsIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
+class EffectsIpcTarget final : public QObject, protected IpcTargetContext
 {
     Q_OBJECT
 
@@ -40,7 +40,7 @@ public:
 
     Q_INVOKABLE QVariantMap status();
     Q_INVOKABLE QVariantMap packs();
-    Q_INVOKABLE QVariantMap windowEffects(const QString& stableId);
+    Q_INVOKABLE QVariantMap windowEffects(const QString& windowId);
     Q_INVOKABLE bool reloadRules();
     Q_INVOKABLE bool setOverview(bool active);
     Q_INVOKABLE bool toggleOverview();
@@ -48,10 +48,10 @@ public:
     Q_INVOKABLE bool setWobbly(bool enabled);
     Q_INVOKABLE bool setAnimations(bool enabled);
     Q_INVOKABLE bool setBlur(bool enabled, int radiusPx = -1, double strength = -1.0);
-    Q_INVOKABLE bool shadeWindow(const QString& stableId, bool shaded);
-    Q_INVOKABLE QString groupWindows(const QString& firstStableId, const QString& secondStableId);
-    Q_INVOKABLE bool ungroupWindow(const QString& stableId);
-    Q_INVOKABLE bool activateTab(const QString& stableId);
+    Q_INVOKABLE bool shadeWindow(const QString& windowId, bool shaded);
+    Q_INVOKABLE QString groupWindows(const QString& firstWindowId, const QString& secondWindowId);
+    Q_INVOKABLE bool ungroupWindow(const QString& windowId);
+    Q_INVOKABLE bool activateTab(const QString& windowId);
     Q_INVOKABLE QVariantList listTabGroups();
 
 Q_SIGNALS:
@@ -62,9 +62,7 @@ private:
     static void handleOverviewChanged(void* userData, bool active);
     static void handleTabGroupsChanged(void* userData);
 
-    Compositor* m_compositor = nullptr;
     PhosphorIpc::IpcRouter* m_router = nullptr;
-    QPointer<PlacementController> m_placement;
 };
 
 } // namespace Phosphor

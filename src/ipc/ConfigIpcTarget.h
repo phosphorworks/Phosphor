@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <PhosphorIpc/IpcCallContext.h>
+#include <ipc/IpcTargetContext.h>
 
 #include <QObject>
 #include <QPointer>
@@ -31,7 +31,7 @@ class XwaylandManager;
  * config.diagnostics, and broadcasts config.reloaded events. config.reload also
  * reloads the settings file of the placement engine (engineConfigPath).
  */
-class ConfigIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
+class ConfigIpcTarget final : public QObject, protected IpcTargetContext
 {
     Q_OBJECT
 
@@ -63,12 +63,10 @@ private:
     [[nodiscard]] QVariantMap stateMap() const;
 
     PhosphorConfigManager* m_config = nullptr;
-    Compositor* m_compositor = nullptr;
     XwaylandManager* m_xwayland = nullptr;
     SessionManager* m_session = nullptr;
     PhosphorIpc::IpcRouter* m_router = nullptr;
     QPointer<PluginHost> m_pluginHost;
-    PlacementController* m_placement = nullptr;
     std::function<void()> m_onReloaded;
 };
 

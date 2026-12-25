@@ -9,12 +9,17 @@
 #include <session/SessionManager.h>
 #include <xwayland/XwaylandManager.h>
 
+#include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QStringList>
 
 #include <xkbcommon/xkbcommon.h>
+
+#include <algorithm>
+#include <string_view>
 
 namespace Phosphor {
 
@@ -122,7 +127,7 @@ namespace {
 BindsIpcTarget::BindsIpcTarget(Compositor* compositor, PhosphorConfigManager* config, XwaylandManager* xwayland,
                                SessionManager* session, PhosphorIpc::IpcRouter* router, QObject* parent)
     : QObject(parent)
-    , m_compositor(compositor)
+    , IpcTargetContext(compositor)
     , m_config(config)
     , m_xwayland(xwayland)
     , m_session(session)
@@ -155,8 +160,7 @@ void BindsIpcTarget::handleSubmapChanged(void* userData, std::string_view submap
 
 QString BindsIpcTarget::submap()
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    if (!requireCompositor()) {
         return {};
     }
     return QString::fromStdString(m_compositor->input().activeSubmap());
@@ -164,18 +168,32 @@ QString BindsIpcTarget::submap()
 
 bool BindsIpcTarget::setSubmap(const QString& name)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    const bool reduced = isReduced();
+    if (!requireCompositor()) {
         return false;
     }
     const QString trimmed = name.trimmed();
+    const bool isReset = trimmed.isEmpty() || trimmed.compare(QLatin1String("reset"), Qt::CaseInsensitive) == 0
+        || trimmed.compare(QLatin1String("default"), Qt::CaseInsensitive) == 0;
+    if (isReset) {
+        m_compositor->input().setActiveSubmap({});
+        return true;
+    }
+    if (reduced) {
+        return fail(PhosphorIpc::ErrorCode::SessionLocked,
+                    QStringLiteral("The session is locked. Only the empty submap works then"));
+    }
     const QByteArray utf8 = trimmed.toUtf8();
     const std::string_view sv(utf8.constData(), static_cast<std::size_t>(utf8.size()));
-    const bool isResetAlias = trimmed.compare(QLatin1String("reset"), Qt::CaseInsensitive) == 0
-        || trimmed.compare(QLatin1String("default"), Qt::CaseInsensitive) == 0;
-    if (!isResetAlias && !isValidSubmapName(sv)) {
-        sendErrorReply(QStringLiteral("Submap name must be 1 to 64 printable ASCII characters without spaces"));
-        return false;
+    if (!isValidSubmapName(sv)) {
+        return failArgument(QLatin1StringView("name"),
+                            QStringLiteral("Submap name must be 1 to 64 printable ASCII characters without spaces"));
+    }
+    const auto& binds = m_compositor->input().binds();
+    if (std::none_of(binds.begin(), binds.end(), [sv](const Keybind& bind) {
+            return bind.submap == sv;
+        })) {
+        return fail(IpcErrorCode::NoSubmap, QStringLiteral("No bind has the submap: %1").arg(trimmed));
     }
     m_compositor->input().setActiveSubmap(std::string(sv));
     return true;
@@ -218,7 +236,7 @@ void BindsIpcTarget::emitReloaded()
 QVariantMap BindsIpcTarget::reload()
 {
     if (!m_compositor || !m_config) {
-        sendErrorReply(QStringLiteral("Binds reload is unavailable"));
+        fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Binds reload is unavailable"));
         return {};
     }
     const bool ok = m_config->reload();
@@ -229,6 +247,11 @@ QVariantMap BindsIpcTarget::reload()
     emitReloaded();
     if (m_onReloaded) {
         m_onReloaded(ok);
+    }
+    if (!ok) {
+        fail(IpcErrorCode::InvalidConfig, m_config->lastError(),
+             QJsonObject{{QStringLiteral("configPath"), m_config->configPath()},
+                         {QStringLiteral("usingDefaults"), m_config->usingDefaults()}});
     }
     const QVariantList current = list();
     QVariantMap result;
