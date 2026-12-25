@@ -678,7 +678,21 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
                          QStringLiteral("--arg"), QStringLiteral("path=") + recordPath},
                         startOut),
                  0);
-        pumpHost(1000);
+        // Count the frames that reach the host, and not the frames of one second, because a busy machine is slow. A
+        // recording that waits for the host needs a second for each frame, so it does not reach the count in time.
+        const auto framesOnHost = [&]() -> std::uint64_t {
+            const ViewHot* const view =
+                hostComp.stackingOrder().empty() ? nullptr : hostComp.views().hot(hostComp.stackingOrder().front());
+            const SurfaceHot* const surface = view ? hostComp.surfaces().hot(view->surface) : nullptr;
+            return surface ? surface->committed.contentSerial : 0;
+        };
+        const std::uint64_t framesAtStart = framesOnHost();
+        QVERIFY(framesAtStart > 0);
+        QElapsedTimer recordClock;
+        recordClock.start();
+        while (framesOnHost() < framesAtStart + 25 && recordClock.elapsed() < 15000) {
+            pumpHost(20);
+        }
         QByteArray stopOut;
         QCOMPARE(runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"),
                          QStringLiteral("test.recordStop")},
