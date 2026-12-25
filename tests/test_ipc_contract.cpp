@@ -463,14 +463,7 @@ private Q_SLOTS:
     {
         Fixture f;
         QVERIFY(f.init());
-        // The placement engine brings its own tables.
-        QStringList missing;
-        for (const QString& name : f.router.withoutDescription()) {
-            if (f.targets.contains(name.section(QLatin1Char('.'), 0, 0))) {
-                missing.append(name);
-            }
-        }
-        QCOMPARE(missing, QStringList());
+        QCOMPARE(f.router.withoutDescription(), QStringList());
         // A row whose signal is gone, or has another name now, tells nothing. The query of an event is a function.
         for (auto it = f.targets.cbegin(); it != f.targets.cend(); ++it) {
             QSet<QString> declared;
@@ -707,14 +700,16 @@ private Q_SLOTS:
     }
 
     /// docs/phosphorctl.md and the man page come from this file. After a change of a function, build this test, run it
-    /// with PHOSPHOR_WRITE_SCHEMAS=1 and build the target phosphorctl_page. The file has the targets of the compositor,
-    /// without the one that only --test-mode has.
+    /// with PHOSPHOR_WRITE_SCHEMAS=1 and build the target phosphorctl_page. The file has the targets of the compositor
+    /// and of the placement engine, without the one that only --test-mode has.
     void theSchemaFileHasEachTarget()
     {
         Fixture f;
         QVERIFY(f.init());
         QList<QJsonObject> schemas;
-        for (const QString& target : f.targets.keys()) {
+        QStringList targets = f.router.listTargets();
+        targets.sort();
+        for (const QString& target : std::as_const(targets)) {
             if (target != QLatin1String("test")) {
                 schemas.append(f.router.schemaFor(target));
             }

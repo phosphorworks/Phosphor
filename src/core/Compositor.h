@@ -989,10 +989,12 @@ struct PlacementObserver
     /// False when placement cannot save a mode that the user chose. The workspace then keeps its old mode.
     bool (*onWorkspaceLayoutModeChanged)(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
                                          std::string_view scriptId, bool chosen) = nullptr;
-    /// A key chooses a layout mode on @p output, or the next one when @p mode is null. False when the key acts on the
-    /// whole output, and the compositor then changes the mode of the workspace.
+    /// A key chooses a layout mode on @p output, or the next one when @p mode is null. False when placement does not
+    /// run, and the compositor then changes the mode of the workspace.
     bool (*onLayoutModeKey)(void* userData, WorkspaceId workspace, OutputId output, const WorkspaceLayoutMode* mode,
                             std::string_view scriptId) = nullptr;
+    /// False when the settings turn @p mode off. The next mode of a workspace passes over it.
+    bool (*isLayoutModeEnabled)(void* userData, WorkspaceLayoutMode mode) = nullptr;
     /// False while a stored mode of @p workspace is not saved. The user can choose the same mode to save it.
     bool (*isWorkspaceLayoutModeSaved)(void* userData, WorkspaceId workspace) = nullptr;
     void (*onTabGroupsChanged)(void* userData) = nullptr;
@@ -2071,7 +2073,12 @@ public:
                                 bool chosen = true, bool* refused = nullptr);
     [[nodiscard]] WorkspaceLayoutMode workspaceLayoutMode(WorkspaceId id) const noexcept;
     [[nodiscard]] std::string_view workspaceLayoutScriptId(WorkspaceId id) const noexcept;
+    /// The next mode of @p id in the order scroll, snap, autotile. It passes over a mode that the settings turn off,
+    /// also when that leads back to the mode that the workspace has.
+    [[nodiscard]] WorkspaceLayoutMode nextWorkspaceLayoutMode(WorkspaceId id) const;
     bool cycleWorkspaceLayoutMode(WorkspaceId id);
+    /// The mode after @p mode in the order scroll, snap, autotile. A mode that is not in the order starts it.
+    [[nodiscard]] static WorkspaceLayoutMode layoutModeAfter(WorkspaceLayoutMode mode) noexcept;
 
     static constexpr std::size_t kMaxKnownTags = 64;
     static constexpr std::size_t kMaxTagsPerView = 16;

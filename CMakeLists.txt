@@ -680,6 +680,8 @@ add_library(phosphor_placement STATIC
     src/placement/CompositorWorkspaceHost.h
     src/placement/ShellCheatsheet.h
     src/placement/shellcheatsheet.cpp
+    src/placement/ShellMessage.h
+    src/placement/shellmessage.cpp
     src/placement/ThemeDecorations.h
     src/placement/themedecorations.cpp
     src/placement/PhosphorHost.h

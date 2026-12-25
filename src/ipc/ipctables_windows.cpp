@@ -376,7 +376,10 @@ namespace {
         "characters.");
     return {
         function(
-            "setLayoutMode", Refused, "Sets how a workspace places its windows.",
+            "setLayoutMode", Refused,
+            "Sets how a workspace places its windows. The settings or a rule can stop the mode on a screen, and "
+            "autotile needs an algorithm. workspaces.layoutMode gives the mode that runs on the main screen of the "
+            "workspace and on each part.",
             {workspaceOrActive(false),
              choice("mode",
                     "autotile tiles the windows, scroll puts them into columns, snap uses zones, luau runs a script, "

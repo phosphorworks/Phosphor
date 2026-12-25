@@ -6,6 +6,7 @@
 #include <placement/PlacementController.h>
 #include <placement/CompositorWorkspaceHost.h>
 #include <placement/ShellCheatsheet.h>
+#include <placement/ShellMessage.h>
 #include <placement/SwitcherView.h>
 
 #include <input/PhosphorShortcutBackend.h>
@@ -64,6 +65,7 @@
 
 #include "xdg-shell-server-protocol.h"
 
+#include <QCoreApplication>
 #include <QDBusConnection>
 #include <QDir>
 #include <QGuiApplication>
@@ -916,6 +918,8 @@ bool PlacementController::start()
     m_shellCheatsheet =
         std::make_unique<ShellCheatsheet>(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent")));
     m_runtime->setShellCheatsheet(m_shellCheatsheet.get());
+    m_shellMessage =
+        std::make_unique<ShellMessage>(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent")));
     m_runtime->start();
 
     m_host.setCanonicalIdResolver([this](ViewId vid) {
@@ -1053,6 +1057,10 @@ bool PlacementController::start()
             [](void* self, WorkspaceId workspace, OutputId output, const WorkspaceLayoutMode* mode,
                std::string_view scriptId) {
                 return static_cast<PlacementController*>(self)->handleLayoutModeKey(workspace, output, mode, scriptId);
+            },
+        .isLayoutModeEnabled =
+            [](void* self, WorkspaceLayoutMode mode) {
+                return static_cast<PlacementController*>(self)->isLayoutModeEnabled(mode);
             },
         .isWorkspaceLayoutModeSaved = &PlacementController::cbIsWorkspaceLayoutModeSaved,
         .onTabGroupsChanged = &PlacementController::cbTabGroupsChanged,
@@ -1231,6 +1239,7 @@ void PlacementController::stop()
         m_runtime->setShellCheatsheet(nullptr);
         m_runtime.reset();
         m_shellCheatsheet.reset();
+        m_shellMessage.reset();
         m_workspaceHost.reset();
     }
     PhosphorAnimation::QtQuickClockManager::setDefaultManager(nullptr);
@@ -3914,6 +3923,35 @@ void PlacementController::cbWorkspacesUpdated(void* userData)
     static_cast<PlacementController*>(userData)->handleWorkspacesUpdated();
 }
 
+static std::optional<PhosphorZones::AssignmentEntry::Mode> engineModeOf(WorkspaceLayoutMode mode)
+{
+    switch (mode) {
+    case WorkspaceLayoutMode::Scroll:
+        return PhosphorZones::AssignmentEntry::Scrolling;
+    case WorkspaceLayoutMode::Snap:
+        return PhosphorZones::AssignmentEntry::Snapping;
+    case WorkspaceLayoutMode::Autotile:
+    case WorkspaceLayoutMode::Luau:
+        return PhosphorZones::AssignmentEntry::Autotile;
+    case WorkspaceLayoutMode::Default:
+    case WorkspaceLayoutMode::Off:
+        break;
+    }
+    return std::nullopt;
+}
+
+/// The desktops of the switches for this session that apply to @p desktop, the one in effect first. Desktop 0 is all.
+static QList<int> sessionSwitchesFor(const PhosphorZones::LayoutRegistry& layouts, const QString& screenId, int desktop)
+{
+    QList<int> desktops;
+    for (const int candidate : {desktop, 0}) {
+        if (layouts.hasSessionAssignment(screenId, candidate, QString{})) {
+            desktops.append(candidate);
+        }
+    }
+    return desktops;
+}
+
 bool PlacementController::cbWorkspaceLayoutModeChanged(void* userData, WorkspaceId workspace,
                                                        WorkspaceLayoutMode /*mode*/, std::string_view /*scriptId*/,
                                                        bool chosen)
@@ -3923,17 +3961,75 @@ bool PlacementController::cbWorkspaceLayoutModeChanged(void* userData, Workspace
 
 bool PlacementController::cbIsWorkspaceLayoutModeSaved(void* userData, WorkspaceId workspace)
 {
-    const auto* const self = static_cast<PlacementController*>(userData);
+    auto* const self = static_cast<PlacementController*>(userData);
+    auto* const layouts = self->m_running && self->m_runtime ? self->m_runtime->layoutManager() : nullptr;
+    if (!layouts) {
+        return true;
+    }
+    // The user can have repaired the file, and the checks below read its entries.
+    layouts->rereadRulesAfterFailure();
     if (self->m_unsavedModeWorkspaces.contains(workspace.raw)) {
         return false;
     }
-    // The choice of the mode that the workspace has turns its parts on. "Off" of the workspace names the parts too.
-    return self->m_offWorkspaces.contains(workspace.raw)
-        || std::ranges::none_of(self->outputsOfWorkspace(workspace), [&](OutputId output) {
-               return std::ranges::any_of(self->partsOf(output), [&](const QString& part) {
-                   return !self->m_partsKeptOff.contains(part) && self->isPartOff(workspace, part);
+    using Mode = PhosphorZones::AssignmentEntry::Mode;
+    const auto* const settings = self->m_runtime->settings();
+    const int desktop = static_cast<int>(self->m_compositor->workspacePosition(workspace));
+    const auto outputs = self->outputsOfWorkspace(workspace);
+    if (self->m_compositor->workspaceLayoutMode(workspace) == WorkspaceLayoutMode::Off) {
+        // "Off" of the workspace names the outputs and the parts. Something else can have turned one of them on since.
+        return std::ranges::all_of(outputs, [&](OutputId output) {
+            const QString screenId = self->screenIdForOutput(output);
+            return screenId.isEmpty()
+                || std::ranges::all_of(QStringList{screenId} + self->partsOf(output), [&](const QString& place) {
+                       return std::ranges::all_of(std::array{Mode::Snapping, Mode::Autotile, Mode::Scrolling},
+                                                  [&](Mode mode) {
+                                                      return settings->isDesktopDisabled(mode, place, desktop);
+                                                  });
+                   });
+        });
+    }
+    if (self->m_offWorkspaces.contains(workspace.raw)) {
+        // The choice that ended "off" had no output, so the first one with an output ends it.
+        return outputs.empty();
+    }
+    if (desktop == 0) {
+        return true;
+    }
+    const auto engineMode = engineModeOf(self->m_compositor->workspaceLayoutMode(workspace));
+    // An output that was disabled at the choice did not get the mode, and something else can have changed it since.
+    const QString algorithm = self->requestedAlgorithm(workspace);
+    const auto lacksMode = [&](const QString& screenId) {
+        if (screenId.isEmpty()) {
+            return false;
+        }
+        // A switch that is only for this session hides the saved mode. A rule that is off has no effect.
+        const QList<int> switches = sessionSwitchesFor(*layouts, screenId, desktop);
+        const bool isSwitched = !switches.isEmpty();
+        const bool isSaved = layouts->hasEnabledAssignment(screenId, desktop, QString{});
+        if (!engineMode) {
+            return isSwitched || isSaved;
+        }
+        if (!isSaved || !layouts->exactContextDeclaresEngineMode(screenId, desktop, QString{})) {
+            return true;
+        }
+        const auto isOther = [&](const PhosphorZones::AssignmentEntry& entry) {
+            return entry.mode != *engineMode || (!algorithm.isEmpty() && entry.tilingAlgorithm != algorithm);
+        };
+        return isOther(layouts->exactContextEntry(screenId, desktop, QString{}))
+            || (isSwitched && isOther(layouts->sessionAssignments().value({screenId, switches.first(), QString{}})));
+    };
+    // The choice of the mode that the workspace has turns the placement on where the settings turned it off since.
+    const auto isOffForMode = [&](const QString& place) {
+        return engineMode && settings->isDesktopDisabled(*engineMode, place, desktop);
+    };
+    return std::ranges::none_of(outputs, [&](OutputId output) {
+        const QString screenId = self->screenIdForOutput(output);
+        return lacksMode(screenId) || isOffForMode(screenId)
+            || std::ranges::any_of(self->partsOf(output), [&](const QString& part) {
+                   return !self->m_partsKeptOff.contains(part)
+                       && (isOffForMode(part) || self->isPartOff(workspace, part));
                });
-           });
+    });
 }
 
 void PlacementController::cbTabGroupsChanged(void* userData)
@@ -4952,16 +5048,36 @@ QStringList PlacementController::outputEntriesOf(const QStringList& partEntries)
 
 bool PlacementController::removeOffEntries(const QStringList& entries)
 {
-    using Mode = PhosphorZones::AssignmentEntry::Mode;
-    auto* const settings = m_runtime->settings();
-    return entries.isEmpty()
-        || std::ranges::all_of(std::array{Mode::Autotile, Mode::Scrolling, Mode::Snapping}, [&](Mode mode) {
-               QStringList kept = settings->disabledDesktops(mode);
-               kept.removeIf([&](const QString& entry) {
-                   return entries.contains(entry);
-               });
-               return settings->setDisabledDesktops(mode, kept);
-           });
+    if (entries.isEmpty()) {
+        return true;
+    }
+    if (auto* const layouts = m_runtime->layoutManager()) {
+        // The user can have repaired the file, and the store refuses each save until it is read again.
+        layouts->rereadRulesAfterFailure();
+    }
+    return m_runtime->settings()->removeDisabledDesktops(entries);
+}
+
+QStringList PlacementController::offEntriesOf(const QStringList& screens, int desktop) const
+{
+    const QString suffix = QLatin1Char('/') + QString::number(desktop);
+    QStringList screenIds = screens;
+    // "Off" of the whole workspace names the output and its parts. When a part comes on, the output is not off.
+    const QStringList off = offEntries();
+    for (const QString& screenId : screens) {
+        const QString output = PhosphorIdentity::VirtualScreenId::extractPhysicalId(screenId);
+        if (!screenIds.contains(output) && off.contains(output + suffix)) {
+            screenIds.append(output);
+        }
+    }
+    QStringList entries;
+    for (const QString& screenId : std::as_const(screenIds)) {
+        // The settings also take the name of the connector for a screen.
+        for (const QString& name : PhosphorScreens::ScreenIdentity::variantsFor(screenId)) {
+            entries.append(name + suffix);
+        }
+    }
+    return entries;
 }
 
 void PlacementController::forgetOffOfRemovedWorkspaces()
@@ -4983,6 +5099,10 @@ void PlacementController::forgetOffOfRemovedWorkspaces()
     // After a restart, a workspace that is off can come later. A spare workspace that goes away keeps its "off" for it.
     if (rowSize >= oldRowSize || !(wasOneOff || wasOneUsed)) {
         return;
+    }
+    if (auto* const layouts = m_runtime->layoutManager()) {
+        // The user can have repaired the file, and the list below starts from its entries.
+        layouts->rereadRulesAfterFailure();
     }
     // The engine keeps the settings of a number that no workspace has now, and the next workspace would get them.
     QStringList stale = offEntries();
@@ -5457,38 +5577,27 @@ bool PlacementController::setWorkspacePlacementDisabled(const QStringList& scree
     if (!settings || !layoutManager) {
         return false;
     }
-    QStringList screenIds = screens;
     if (!disabled) {
-        // "Off" of the whole workspace names the output and its parts. When a part comes on, the output is not off.
-        const QStringList off = offEntries();
-        for (const QString& screenId : screens) {
-            const QString output = PhosphorIdentity::VirtualScreenId::extractPhysicalId(screenId);
-            if (!screenIds.contains(output) && off.contains(output + QLatin1Char('/') + QString::number(desktop))) {
-                screenIds.append(output);
-            }
-        }
+        return removeOffEntries(offEntriesOf(screens, desktop));
     }
+    const QString suffix = QLatin1Char('/') + QString::number(desktop);
     bool written = false;
     // The engine has one list for each mode, and it moves the entries when a workspace gets a different number. The
     // list of the mode that the workspace has comes last, because it turns the placement on or off. Snapping comes
     // before it, because a workspace whose tiling is off can still snap.
     std::array modes{Mode::Snapping, Mode::Autotile, Mode::Scrolling};
-    const Mode current = layoutManager->modeForScreen(screenIds.value(0), desktop, QString{});
+    const Mode current = layoutManager->modeForScreen(screens.value(0), desktop, QString{});
     std::ranges::stable_sort(modes, {}, [current](Mode mode) {
         return mode == current ? 2 : mode == Mode::Snapping ? 1 : 0;
     });
     for (const Mode mode : modes) {
         QStringList entries = settings->disabledDesktops(mode);
         const QStringList before = entries;
-        for (const QString& screenId : screenIds) {
-            const QString suffix = QLatin1Char('/') + QString::number(desktop);
-            // The settings also take the name of the connector for a screen.
+        for (const QString& screenId : screens) {
             for (const QString& name : PhosphorScreens::ScreenIdentity::variantsFor(screenId)) {
                 entries.removeAll(name + suffix);
             }
-            if (disabled) {
-                entries.append(screenId + suffix);
-            }
+            entries.append(screenId + suffix);
         }
         if (entries != before) {
             if (!settings->setDisabledDesktops(mode, entries)) {
@@ -5628,6 +5737,18 @@ std::vector<OutputId> PlacementController::outputsOfWorkspace(WorkspaceId worksp
     return outputs;
 }
 
+QString PlacementController::requestedAlgorithm(WorkspaceId workspace) const
+{
+    const WorkspaceCold* const wc = m_compositor->workspaces().cold(workspace);
+    if (!wc || wc->layoutScriptId.empty()
+        || m_compositor->workspaceLayoutMode(workspace) != WorkspaceLayoutMode::Autotile) {
+        return {};
+    }
+    const QString candidate = utf8ToQString(wc->layoutScriptId);
+    auto* const tiling = m_runtime->autotileService();
+    return tiling && tiling->availableAlgorithms().contains(candidate) ? candidate : QString();
+}
+
 void PlacementController::noteUnsavedMode(WorkspaceId workspace, const QStringList& screenIds)
 {
     m_unsavedModeWorkspaces[workspace.raw].append(screenIds);
@@ -5651,6 +5772,10 @@ bool PlacementController::setPartOff(WorkspaceId workspace, const QString& part,
         qCWarning(lcPhosphorPlacement) << "The engine cannot save the layout mode of workspace" << desktop << "on"
                                        << part;
         return false;
+    }
+    // The lists are right for this part again, so a later choice for another part leaves it alone.
+    if (const auto unsaved = m_unsavedModeWorkspaces.find(workspace.raw); unsaved != m_unsavedModeWorkspaces.end()) {
+        unsaved->second.removeAll(part);
     }
     if (off) {
         m_usedWorkspaces.insert(workspace.raw);
@@ -5685,45 +5810,253 @@ void PlacementController::layOutAfterOff(WorkspaceId workspace, const QStringLis
     layOutHiddenZones(workspace, hidden, static_cast<int>(m_compositor->workspacePosition(workspace)));
 }
 
-bool PlacementController::chooseKeepingPartsOff(WorkspaceId workspace, const QString& part,
-                                                const std::function<bool()>& choose)
+bool PlacementController::chooseOnPlace(WorkspaceId workspace, const QString& place,
+                                        const std::function<bool()>& choose)
 {
     // A workspace can show on each output, so the mode can apply to the parts of the other outputs too.
     QStringList kept;
     for (const OutputId oid : m_compositor->outputs().ids()) {
         kept.append(partsOf(oid));
     }
+    // A part can also be off because the engine did not save the end of "off". This choice repairs it.
+    const auto unsaved = m_unsavedModeWorkspaces.find(workspace.raw);
+    const QStringList repaired = unsaved == m_unsavedModeWorkspaces.end() ? QStringList{} : unsaved->second;
     kept.removeIf([&](const QString& other) {
-        return other == part || !isPartOff(workspace, other);
+        return other == place || repaired.contains(other) || !isPartOff(workspace, other);
     });
     const QScopedValueRollback<QStringList> guard(m_partsKeptOff, kept);
+    const QScopedValueRollback<QString> chosen(m_chosenPlace, place);
     return choose();
+}
+
+static WorkspaceLayoutMode workspaceModeOf(PhosphorZones::AssignmentEntry::Mode mode)
+{
+    switch (mode) {
+    case PhosphorZones::AssignmentEntry::Snapping:
+        return WorkspaceLayoutMode::Snap;
+    case PhosphorZones::AssignmentEntry::Autotile:
+        return WorkspaceLayoutMode::Autotile;
+    case PhosphorZones::AssignmentEntry::Scrolling:
+        return WorkspaceLayoutMode::Scroll;
+    }
+    return WorkspaceLayoutMode::Default;
+}
+
+bool PlacementController::isLayoutModeEnabled(WorkspaceLayoutMode mode) const
+{
+    const auto* const settings = m_running && m_runtime ? m_runtime->settings() : nullptr;
+    const auto engineMode = engineModeOf(mode);
+    if (!settings || !engineMode) {
+        return true;
+    }
+    switch (*engineMode) {
+    case PhosphorZones::AssignmentEntry::Snapping:
+        return settings->snappingEnabled();
+    case PhosphorZones::AssignmentEntry::Autotile:
+        return settings->autotileEnabled();
+    case PhosphorZones::AssignmentEntry::Scrolling:
+        return settings->scrollingEnabled();
+    }
+    return true;
+}
+
+std::optional<PlacementController::LayoutModeFault>
+PlacementController::layoutModeFault(WorkspaceId workspace, const QString& screenId, WorkspaceLayoutMode mode) const
+{
+    const auto engineMode = engineModeOf(mode);
+    const auto* const layouts = m_runtime->layoutManager();
+    const auto* const service = m_runtime->layoutService();
+    const int desktop = static_cast<int>(m_compositor->workspacePosition(workspace));
+    if (!engineMode || !layouts || !service || desktop < 1 || screenId.isEmpty()) {
+        return std::nullopt;
+    }
+    if (!isLayoutModeEnabled(mode)) {
+        return LayoutModeFault::ModeOff;
+    }
+    if (const auto fault = service->widerOffEntry(*engineMode, screenId, {})) {
+        return fault;
+    }
+    const QString output = PhosphorIdentity::VirtualScreenId::extractPhysicalId(screenId);
+    // The mode of a workspace is an assignment of the output. A part with a mode of its own does not use it.
+    PhosphorZones::LayoutRegistry::AssignmentUpdate update{
+        .screenId = output,
+        .virtualDesktop = desktop,
+        .activity = {},
+        .entry = layouts->assignmentWriteSeed(output, desktop, QString{})};
+    update.entry.mode = *engineMode;
+    return layouts->modeAfterSaving(update, screenId, {}) == *engineMode ? std::nullopt
+                                                                         : std::optional(LayoutModeFault::ModeRule);
+}
+
+void PlacementController::showLayoutModeFault(LayoutModeFault fault, WorkspaceLayoutMode mode, OutputId output)
+{
+    const auto translated = [](const char* text) {
+        return QCoreApplication::translate("LayoutModeKey", text);
+    };
+    const auto withName = [&](const QString& text) {
+        switch (engineModeOf(mode).value_or(PhosphorZones::AssignmentEntry::Snapping)) {
+        case PhosphorZones::AssignmentEntry::Snapping:
+            return text.arg(translated(QT_TRANSLATE_NOOP("LayoutModeKey", "Snapping")));
+        case PhosphorZones::AssignmentEntry::Autotile:
+            return text.arg(translated(QT_TRANSLATE_NOOP("LayoutModeKey", "Tiling")));
+        case PhosphorZones::AssignmentEntry::Scrolling:
+            return text.arg(translated(QT_TRANSLATE_NOOP("LayoutModeKey", "Scrolling")));
+        }
+        return text;
+    };
+    QString text;
+    switch (fault) {
+    case LayoutModeFault::ModeOff:
+        text = withName(translated(QT_TRANSLATE_NOOP("LayoutModeKey", "%1 is off in the settings")));
+        break;
+    case LayoutModeFault::ScreenOff:
+    case LayoutModeFault::ActivityOff: // There are no activities here.
+        text = withName(translated(QT_TRANSLATE_NOOP("LayoutModeKey", "%1 is off for this screen")));
+        break;
+    case LayoutModeFault::ModeRule:
+        text = translated(QT_TRANSLATE_NOOP("LayoutModeKey", "A rule sets the mode"));
+        break;
+    case LayoutModeFault::NotSaved:
+    case LayoutModeFault::WrongValue:
+        text = translated(QT_TRANSLATE_NOOP("LayoutModeKey", "Could not save the mode"));
+        break;
+    }
+    showLayoutModeText(text, output);
+}
+
+void PlacementController::showLayoutModeText(const QString& text, OutputId output)
+{
+    const OutputCold* const cold = m_compositor->outputs().cold(output);
+    if (m_shellMessage) {
+        m_shellMessage->show(QStringLiteral("info"), text, cold ? utf8ToQString(cold->name) : QString());
+    }
+}
+
+bool PlacementController::lacksAlgorithm(WorkspaceId workspace, const QString& screenId) const
+{
+    const auto* const layouts = m_runtime->layoutManager();
+    const auto* const settings = m_runtime->settings();
+    const std::uint32_t position = m_compositor->workspacePosition(workspace);
+    return layouts && settings && position > 0
+        && layouts->modeForScreen(screenId, static_cast<int>(position), {}) == PhosphorZones::AssignmentEntry::Autotile
+        && !tilesContext(*layouts, *settings, screenId, position);
+}
+
+PlacementController::NextLayoutMode PlacementController::nextLayoutModeOn(WorkspaceId workspace,
+                                                                          const QString& place) const
+{
+    const WorkspaceLayoutMode stored = m_compositor->workspaceLayoutMode(workspace);
+    const WorkspaceLayoutMode first = Compositor::layoutModeAfter(stored);
+    const auto firstFault = layoutModeFault(workspace, place, first);
+    NextLayoutMode next{first, firstFault};
+    while (next.fault == LayoutModeFault::ModeOff || next.fault == LayoutModeFault::ScreenOff) {
+        next.mode = Compositor::layoutModeAfter(next.mode);
+        if (next.mode == first) {
+            return {first, firstFault};
+        }
+        next.fault = layoutModeFault(workspace, place, next.mode);
+    }
+    // A workspace that is off comes back with the mode that a rule sets.
+    if (stored == WorkspaceLayoutMode::Off && next.fault == LayoutModeFault::ModeRule) {
+        const int number = static_cast<int>(m_compositor->workspacePosition(workspace));
+        const WorkspaceLayoutMode ruled = workspaceModeOf(m_runtime->layoutManager()->modeForScreen(place, number, {}));
+        if (!layoutModeFault(workspace, place, ruled)) {
+            return {ruled, std::nullopt};
+        }
+    }
+    // No other mode is on. The key then tells why, and it writes nothing when the place has its mode.
+    const auto engineMode = engineModeOf(next.mode);
+    const int desktop = static_cast<int>(m_compositor->workspacePosition(workspace));
+    if (!next.fault && firstFault && engineMode
+        && (stored == WorkspaceLayoutMode::Default || engineMode == engineModeOf(stored))
+        && !m_unsavedModeWorkspaces.contains(workspace.raw)
+        && !m_runtime->settings()->isDesktopDisabled(*engineMode, place, desktop)
+        && m_runtime->layoutManager()->modeForScreen(place, desktop, {}) == *engineMode) {
+        return {first, firstFault};
+    }
+    return next;
 }
 
 bool PlacementController::handleLayoutModeKey(WorkspaceId workspace, OutputId output, const WorkspaceLayoutMode* mode,
                                               std::string_view scriptId)
 {
-    if (!m_running || !m_compositor || m_compositor->workspaceLayoutMode(workspace) == WorkspaceLayoutMode::Off) {
+    if (!m_running || !m_compositor || !m_runtime) {
         return false;
     }
+    if (auto* const layouts = m_runtime->layoutManager()) {
+        // The user can have repaired the file, and the checks below read its entries.
+        layouts->rereadRulesAfterFailure();
+    }
+    const WorkspaceLayoutMode stored = m_compositor->workspaceLayoutMode(workspace);
+    const bool isWhollyOff = stored == WorkspaceLayoutMode::Off;
     const QString part = partInUse(workspace, output);
-    const bool isOff = !part.isEmpty() && isPartOff(workspace, part);
-    if (mode && *mode == WorkspaceLayoutMode::Off) {
-        if (part.isEmpty()) {
-            return false; // The whole workspace goes off.
+    const bool isOff = !isWhollyOff && !part.isEmpty() && isPartOff(workspace, part);
+    const QString place = part.isEmpty() ? screenIdForOutput(output) : part;
+    NextLayoutMode chosen{mode ? *mode : stored, std::nullopt};
+    bool endsOffOfPart = false;
+    std::optional<LayoutModeFault> partFault;
+    if (mode) {
+        chosen.fault = layoutModeFault(workspace, place, *mode);
+    } else {
+        // A part that is off comes back with the mode that it has, which can be another one than that of its workspace.
+        if (isOff) {
+            const int desktop = static_cast<int>(m_compositor->workspacePosition(workspace));
+            chosen.mode = workspaceModeOf(m_runtime->layoutManager()->modeForScreen(part, desktop, {}));
+            partFault = layoutModeFault(workspace, part, chosen.mode);
+            endsOffOfPart = !partFault;
         }
-        (void)(isOff || setPartOff(workspace, part, true));
+        if (!endsOffOfPart) {
+            const NextLayoutMode next = nextLayoutModeOn(workspace, place);
+            // The own mode of the part stops each other one. The reason is then why the part does not get its own.
+            chosen =
+                partFault && next.fault == LayoutModeFault::ModeRule ? NextLayoutMode{chosen.mode, partFault} : next;
+        }
+    }
+    // The next mode can be the one that the workspace has. It then keeps the script of the user.
+    const bool keepsMode = !mode && !isWhollyOff && engineModeOf(chosen.mode) == engineModeOf(stored);
+    const WorkspaceLayoutMode target = keepsMode ? stored : chosen.mode;
+    if (chosen.fault) {
+        showLayoutModeFault(*chosen.fault, target, output);
         return true;
     }
-    if (!mode && isOff) {
-        // The part gets the mode of its workspace again, and the other parts keep theirs.
-        (void)setPartOff(workspace, part, false);
-        return true;
+
+    bool isWrongScript = false;
+    const auto choose = [&] {
+        if (keepsMode) {
+            return applyWorkspaceLayoutMode(workspace, /*chosen=*/true);
+        }
+        // The settings can have turned the placement off since the user chose this mode.
+        if (stored == target && m_compositor->workspaceLayoutScriptId(workspace) == scriptId) {
+            return applyWorkspaceLayoutMode(workspace, /*chosen=*/true);
+        }
+        bool isRefused = false;
+        const bool isTaken =
+            m_compositor->setWorkspaceLayoutMode(workspace, target, scriptId, /*chosen=*/true, &isRefused);
+        isWrongScript = !isTaken && !isRefused;
+        return isTaken;
+    };
+    bool isSaved = false;
+    if (target == WorkspaceLayoutMode::Off && !isWhollyOff && !part.isEmpty()) {
+        isSaved = setPartOff(workspace, part, true);
+    } else if (endsOffOfPart) {
+        isSaved = setPartOff(workspace, part, false);
+    } else if (isWhollyOff) {
+        isSaved = choose();
+    } else {
+        isSaved = chooseOnPlace(workspace, place, choose);
     }
-    (void)chooseKeepingPartsOff(workspace, part, [&] {
-        return mode ? m_compositor->setWorkspaceLayoutMode(workspace, *mode, scriptId)
-                    : m_compositor->cycleWorkspaceLayoutMode(workspace);
-    });
+    if (isWrongScript) {
+        // The line of the key is wrong, and nothing tried to save it.
+        qCWarning(lcPhosphorPlacement) << "A key gives a layout mode a script that it cannot have:"
+                                       << QUtf8StringView(scriptId.data(), qsizetype(scriptId.size()));
+    } else if (!isSaved) {
+        showLayoutModeFault(LayoutModeFault::NotSaved, target, output);
+    } else if (engineModeOf(target) == PhosphorZones::AssignmentEntry::Autotile && lacksAlgorithm(workspace, place)) {
+        // The mode is saved, but it starts only when the user gives the desktop an algorithm.
+        showLayoutModeText(
+            QCoreApplication::translate("LayoutModeKey", QT_TRANSLATE_NOOP("LayoutModeKey", "No layout for this mode")),
+            output);
+    }
     return true;
 }
 
@@ -5731,14 +6064,24 @@ bool PlacementController::chooseLayoutModeOn(WorkspaceId workspace, OutputId out
                                              WorkspaceLayoutMode mode)
 {
     const bool isPart = m_running && partsOf(output).contains(part);
+    const QString place = isPart ? part : screenIdForOutput(output);
+    if (m_running && m_runtime->layoutManager()) {
+        // The user can have repaired the file, and the check reads its entries.
+        m_runtime->layoutManager()->rereadRulesAfterFailure();
+        if (const auto fault = layoutModeFault(workspace, place, mode)) {
+            qCInfo(lcPhosphorPlacement) << "The mode of" << place << "stays, because of"
+                                        << PhosphorEngineRuntime::LayoutService::modeChoiceFaultName(*fault);
+            return false;
+        }
+    }
     if (!m_running || m_compositor->workspaceLayoutMode(workspace) == WorkspaceLayoutMode::Off
         || (mode == WorkspaceLayoutMode::Off && !isPart)) {
         return chooseWorkspaceLayoutMode(workspace, mode);
     }
     if (mode == WorkspaceLayoutMode::Off) {
-        return isPartOff(workspace, part) || setPartOff(workspace, part, true);
+        return setPartOff(workspace, part, true);
     }
-    return chooseKeepingPartsOff(workspace, isPart ? part : QString(), [&] {
+    return chooseOnPlace(workspace, place, [&] {
         return chooseWorkspaceLayoutMode(workspace, mode);
     });
 }
@@ -5766,6 +6109,10 @@ void PlacementController::handleSplitChanged(const QString& screenId)
             m_compositor->workspaceAtPosition(entry.mid(entry.lastIndexOf(QLatin1Char('/')) + 1).toUInt());
         return workspace.isValid() && m_compositor->workspaceLayoutMode(workspace) == WorkspaceLayoutMode::Off;
     };
+    if (auto* const layouts = m_runtime->layoutManager()) {
+        // The user can have repaired the file, and the list below starts from its entries.
+        layouts->rereadRulesAfterFailure();
+    }
     QStringList stale = offEntries();
     stale.removeIf([&](const QString& entry) {
         const QString part = entry.left(entry.lastIndexOf(QLatin1Char('/')));
@@ -5881,20 +6228,24 @@ bool PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace, bool c
         }
         return !chosen;
     };
-    if (chosen) {
+    // A mode that the user chooses, or the end of Off, turns the placement on again. A start or a new output applies
+    // the stored mode, and then the choice of the settings stays.
+    const bool wasOff = m_offWorkspaces.contains(workspace.raw);
+    if (chosen || wasOff) {
         // The user can have repaired the file, and the lists below start from its entries.
         layoutManager->rereadRulesAfterFailure();
     }
     const bool off = wh->layoutMode == WorkspaceLayoutMode::Off;
-    // A mode that the user chooses, or the end of Off, turns the placement on again. A start or a new output applies
-    // the stored mode, and then the choice of the settings stays.
-    const bool wasOff = m_offWorkspaces.contains(workspace.raw);
     // The lists have no fallback from a part to its output, so "off" names each part.
     QStringList switched = targetScreens + targetParts;
     QStringList offParts;
     if (chosen && !off && !wasOff) {
+        // A choice for all parts also turns on one that is off for this mode only.
+        const auto chosenMode = m_chosenPlace.isEmpty() ? engineModeOf(wh->layoutMode) : std::nullopt;
         std::ranges::copy_if(targetParts, std::back_inserter(offParts), [&](const QString& part) {
-            return !m_partsKeptOff.contains(part) && isPartOff(workspace, part);
+            return !m_partsKeptOff.contains(part)
+                && (isPartOff(workspace, part)
+                    || (chosenMode && m_runtime->settings()->isDesktopDisabled(*chosenMode, part, desktopNum)));
         });
         // An earlier change can be saved only in some of the lists, and this choice puts them right.
         if (const auto unsaved = m_unsavedModeWorkspaces.find(workspace.raw);
@@ -5904,7 +6255,23 @@ bool PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace, bool c
             });
         }
         // The mode of the settings leaves what they turn off on whole outputs.
-        switched = (wh->layoutMode == WorkspaceLayoutMode::Default ? QStringList{} : targetScreens) + offParts;
+        QStringList outputs = wh->layoutMode == WorkspaceLayoutMode::Default ? QStringList{} : targetScreens;
+        if (!m_chosenPlace.isEmpty()) {
+            // The other outputs get the mode too, but what the user turned off there stays off.
+            const QString chosenOutput = PhosphorIdentity::VirtualScreenId::extractPhysicalId(m_chosenPlace);
+            outputs.removeIf([&](const QString& screenId) {
+                return screenId != chosenOutput;
+            });
+            using Mode = PhosphorZones::AssignmentEntry::Mode;
+            // The part can also be off for some modes only.
+            if (!outputs.isEmpty() && m_chosenPlace != chosenOutput && !offParts.contains(m_chosenPlace)
+                && std::ranges::any_of(std::array{Mode::Snapping, Mode::Autotile, Mode::Scrolling}, [&](Mode mode) {
+                       return m_runtime->settings()->isDesktopDisabled(mode, m_chosenPlace, desktopNum);
+                   })) {
+                offParts.append(m_chosenPlace);
+            }
+        }
+        switched = outputs + offParts;
     }
     if (off) {
         m_offWorkspaces.insert(workspace.raw);
@@ -5929,29 +6296,59 @@ bool PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace, bool c
         }
         return refused();
     }
-    QSet<QString> changedScreens;
-    // All or nothing: a refused save changes no assignment.
-    QList<PhosphorZones::LayoutRegistry::AssignmentUpdate> updates;
-    if (wh->layoutMode == WorkspaceLayoutMode::Default) {
-        for (const QString& screenId : targetScreens) {
-            if (layoutManager->hasExplicitAssignment(screenId, desktopNum, QString{})) {
-                updates.append({.screenId = screenId,
-                                .virtualDesktop = desktopNum,
-                                .activity = {},
-                                .entry = layoutManager->exactContextEntry(screenId, desktopNum, QString{})});
-                changedScreens.insert(screenId);
+    const bool endsOff = wasOff || !offParts.isEmpty() || (chosen && wh->layoutMode != WorkspaceLayoutMode::Default);
+    QStringList cleared = switched;
+    if (wasOff) {
+        // "Off" can have named a monitor that is away now.
+        const QString suffix = QLatin1Char('/') + QString::number(desktopNum);
+        for (const QString& entry : offEntries()) {
+            const QString screenId = entry.chopped(suffix.size());
+            if (entry.endsWith(suffix) && !outputIdForScreenId(screenId).isValid()) {
+                cleared.append(screenId);
             }
         }
-        // clearAssignment() does not tell whether it was saved. A save of the same entries tells it first.
-        if (!layoutManager->saveAssignmentEntries(updates)) {
+    }
+    QSet<QString> changedScreens;
+    QList<PhosphorZones::LayoutRegistry::AssignmentUpdate> updates;
+    // All or nothing: the assignments and the end of "off" are one write, so a refused one changes nothing.
+    const auto save = [&] {
+        if (!endsOff) {
+            return layoutManager->saveAssignmentEntries(updates);
+        }
+        layoutManager->rereadRulesAfterFailure();
+        return m_runtime->settings()->removeDisabledDesktops(
+            offEntriesOf(cleared, desktopNum), [&](const QList<PhosphorRules::Rule>& rules) {
+                return layoutManager->saveAssignmentEntries(updates, rules);
+            });
+    };
+    if (wh->layoutMode == WorkspaceLayoutMode::Default) {
+        QList<PhosphorZones::LayoutRegistry::AssignmentUpdate> sessionUpdates;
+        for (const QString& screenId : targetScreens) {
+            const auto clearedAt = [&](int desktop) {
+                return PhosphorZones::LayoutRegistry::AssignmentUpdate{.screenId = screenId,
+                                                                       .virtualDesktop = desktop,
+                                                                       .activity = {},
+                                                                       .entry = {},
+                                                                       .isCleared = true};
+            };
+            // A rule that is off has no effect, so it stays. A saved clear would remove it.
+            if (layoutManager->hasEnabledAssignment(screenId, desktopNum, QString{})) {
+                updates.append(clearedAt(desktopNum));
+                changedScreens.insert(screenId);
+            } else if (chosen) {
+                for (const int desktop : sessionSwitchesFor(*layoutManager, screenId, desktopNum)) {
+                    sessionUpdates.append(clearedAt(desktop));
+                    changedScreens.insert(screenId);
+                }
+            }
+        }
+        if (!save()) {
             return refused();
         }
-        for (const QString& screenId : std::as_const(changedScreens)) {
-            layoutManager->clearAssignment(screenId, desktopNum, QString{});
-        }
+        layoutManager->setSessionAssignmentEntries(sessionUpdates);
     } else {
         PhosphorZones::AssignmentEntry::Mode targetMode = PhosphorZones::AssignmentEntry::Snapping;
-        QString requestedAlgorithm;
+        const QString algorithm = requestedAlgorithm(workspace);
         switch (wh->layoutMode) {
         case WorkspaceLayoutMode::Scroll:
             targetMode = PhosphorZones::AssignmentEntry::Scrolling;
@@ -5961,12 +6358,9 @@ bool PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace, bool c
             break;
         case WorkspaceLayoutMode::Autotile:
             targetMode = PhosphorZones::AssignmentEntry::Autotile;
-            if (!wc->layoutScriptId.empty()) {
-                const QString candidate = utf8ToQString(wc->layoutScriptId);
-                if (auto* const ats = m_runtime->autotileService();
-                    ats && ats->availableAlgorithms().contains(candidate)) {
-                    requestedAlgorithm = candidate;
-                }
+            if (algorithm.isEmpty() && !wc->layoutScriptId.empty()) {
+                qCWarning(lcPhosphorPlacement) << "Workspace" << desktopNum << "asks for the unknown algorithm"
+                                               << utf8ToQString(wc->layoutScriptId);
             }
             break;
         case WorkspaceLayoutMode::Luau:
@@ -5977,23 +6371,27 @@ bool PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace, bool c
             break;
         }
         for (const QString& screenId : targetScreens) {
+            const bool isRuleOn = layoutManager->hasEnabledAssignment(screenId, desktopNum, QString{});
+            const bool isSwitched = !sessionSwitchesFor(*layoutManager, screenId, desktopNum).isEmpty();
             PhosphorZones::AssignmentEntry entry = layoutManager->assignmentWriteSeed(screenId, desktopNum, QString{});
             entry.mode = targetMode;
-            if (!requestedAlgorithm.isEmpty()) {
-                entry.tilingAlgorithm = requestedAlgorithm;
+            if (!algorithm.isEmpty()) {
+                entry.tilingAlgorithm = algorithm;
             }
             const bool alreadySame = layoutManager->hasExplicitAssignment(screenId, desktopNum, QString{})
                 && layoutManager->exactContextDeclaresEngineMode(screenId, desktopNum, QString{})
                 && (layoutManager->exactContextEntry(screenId, desktopNum, QString{}) == entry);
-            // The save also ends a switch of the mode that was only for this session.
+            // The save also ends a switch of the mode that was only for this session, and it turns the rule on.
             if (!alreadySame
-                || (chosen && layoutManager->modeForScreen(screenId, desktopNum, QString{}) != targetMode)) {
+                || (chosen
+                    && (!isRuleOn || isSwitched
+                        || layoutManager->modeForScreen(screenId, desktopNum, QString{}) != targetMode))) {
                 changedScreens.insert(screenId);
             }
             updates.append({.screenId = screenId, .virtualDesktop = desktopNum, .activity = {}, .entry = entry});
         }
         if (chosen) {
-            if (!layoutManager->saveAssignmentEntries(updates)) {
+            if (!save()) {
                 return refused();
             }
         } else {
@@ -6006,29 +6404,16 @@ bool PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace, bool c
                 layoutManager->setAssignmentEntryDirect(update.screenId, desktopNum, QString{}, update.entry);
             }
             // setAssignmentEntryDirect() does not tell whether it was saved.
-            if (!layoutManager->saveAssignmentEntries(updates)) {
+            if (!save()) {
+                if (endsOff) {
+                    noteUnsavedMode(workspace, cleared);
+                    return refused();
+                }
                 (void)refused();
             }
         }
     }
-    // The placement goes on last. Until then the workspace is off, also when a save is refused.
-    if (wasOff || !offParts.isEmpty() || (chosen && wh->layoutMode != WorkspaceLayoutMode::Default)) {
-        QStringList cleared = switched;
-        if (wasOff) {
-            // "Off" can have named a monitor that is away now.
-            const QString suffix = QLatin1Char('/') + QString::number(desktopNum);
-            for (const QString& entry : offEntries()) {
-                const QString screenId = entry.chopped(suffix.size());
-                if (entry.endsWith(suffix) && !outputIdForScreenId(screenId).isValid()) {
-                    cleared.append(screenId);
-                }
-            }
-        }
-        if (!setWorkspacePlacementDisabled(cleared, desktopNum, false)) {
-            // The engine has the new mode and a part of the lists. The user can choose the old mode again to undo that.
-            noteUnsavedMode(workspace, cleared);
-            return refused();
-        }
+    if (endsOff) {
         m_offWorkspaces.erase(workspace.raw);
         // The assignment can be the same as before "off" or saved by a refused choice, so it does not tell about them.
         layOutAfterOff(workspace, wasOff ? switched : offParts, changedScreens);

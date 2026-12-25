@@ -31,7 +31,7 @@
             "title": "Other targets",
             "content": [
                 {
-                    "text": "The targets `placement`, `screens`, `desktops`, `strip`, `layouts`, `assignments`, `rules`, `settings` and `overlay` are those of the placement engine. With `--test-mode`, Phosphor also has the target `test`. This page does not list the functions of these targets. `phosphorctl schema TARGET` prints them."
+                    "text": "The targets `placement`, `screens`, `desktops`, `strip`, `layouts`, `assignments`, `rules`, `settings` and `overlay` are those of the placement engine. The socket `phosphor-placement` has them too. With `--test-mode`, Phosphor also has the target `test`. This page does not list its functions. `phosphorctl schema test` prints them."
                 }
             ]
         },

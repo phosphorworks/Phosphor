@@ -168,9 +168,10 @@ another one while no window is active. Read the snapshot again when another wind
 moves to another output.
 
 `workspaces.list` and `workspaces.layoutMode` give `parts` too. It has the `id` and the `layoutMode` of each part of a
-split output, and it is empty when no output is split. `workspaces.setLayoutMode` sets the mode on all outputs that
-the workspace uses, and on all of their parts. It also turns on the parts that the user turned off with a key or in the
-overview.
+split output, and it is empty when no output is split. `workspaces.setLayoutMode` sets the mode on all outputs that the
+workspace uses, and on all of their parts. It also turns on the parts that the user turned off with a key or in the
+overview. A mode other than `default` and `off` also turns on an output or a part where the settings turn that mode off
+for this workspace.
 
 The `layoutMode` of a part is `off` when all placement modes are disabled there. The `mode` of `workspaces.layoutMode`
 and the `layoutMode` of `workspaces.list` say what runs on the workspace, and they give `default` when no mode runs.
@@ -258,12 +259,13 @@ zone. It suppresses triggers during session lock, grabs, fullscreen views, or sh
 
 ## IPC targets
 
-The page [phosphorctl.md](phosphorctl.md) and `man phosphorctl` list each function and event of the compositor, with the
-arguments and the errors. It leaves out the targets of the placement engine and `test`, the target of `--test-mode`.
+The page [phosphorctl.md](phosphorctl.md) and `man phosphorctl` list each function and event of the compositor and the
+placement engine, with the arguments and the errors. It leaves out only `test`, the target of `--test-mode`.
 In bash, zsh and fish 4 or later, the Tab key completes the functions, arguments and values of
 the running Phosphor. The CMake option `PHOSPHOR_ZSH_COMPLETION_DIR` sets the folder of the zsh script.
 
-The tables in `src/ipc/ipctables_*.cpp` describe the functions and events, and `test_ipc_contract` compares them with
+The tables in `src/ipc/ipctables_*.cpp` describe the functions and events of the compositor. The library
+`phosphor-placement-ipc` describes those of the placement engine. `test_ipc_contract` compares both with
 `docs/phosphorctl.schemas.json`. The build makes the man page from that file and `src/ctl/phosphorctl.program.json`.
 After a change of a function, write the file and then the page:
 

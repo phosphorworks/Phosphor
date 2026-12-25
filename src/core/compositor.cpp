@@ -12102,6 +12102,9 @@ bool Compositor::setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode
     if (refused) {
         *refused = false;
     }
+    // Placement can change the row of the workspaces here, so look the workspace up after it.
+    const bool isSaved = !chosen || !m_placementObserver.isWorkspaceLayoutModeSaved
+        || m_placementObserver.isWorkspaceLayoutModeSaved(m_placementObserver.userData, id);
     WorkspaceHot* const wh = m_workspaces.hot(id);
     WorkspaceCold* const wc = m_workspaces.cold(id);
     if (!wh || !wc) {
@@ -12123,8 +12126,6 @@ bool Compositor::setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode
         }
         cleanedScript.assign(scriptId.data(), scriptId.size());
     }
-    const bool isSaved = !chosen || !m_placementObserver.isWorkspaceLayoutModeSaved
-        || m_placementObserver.isWorkspaceLayoutModeSaved(m_placementObserver.userData, id);
     if (isSaved && wh->layoutMode == mode && wc->layoutScriptId == cleanedScript) {
         return true;
     }
@@ -12188,28 +12189,47 @@ std::string_view Compositor::workspaceLayoutScriptId(WorkspaceId id) const noexc
     return wc ? std::string_view(wc->layoutScriptId) : std::string_view{};
 }
 
-bool Compositor::cycleWorkspaceLayoutMode(WorkspaceId id)
+WorkspaceLayoutMode Compositor::layoutModeAfter(WorkspaceLayoutMode mode) noexcept
 {
-    const WorkspaceHot* const wh = m_workspaces.hot(id);
-    if (!wh) {
-        return false;
-    }
-    WorkspaceLayoutMode next = WorkspaceLayoutMode::Scroll;
-    switch (wh->layoutMode) {
-    case WorkspaceLayoutMode::Default:
-        next = WorkspaceLayoutMode::Scroll;
-        break;
+    switch (mode) {
     case WorkspaceLayoutMode::Scroll:
-        next = WorkspaceLayoutMode::Snap;
-        break;
+        return WorkspaceLayoutMode::Snap;
     case WorkspaceLayoutMode::Snap:
-        next = WorkspaceLayoutMode::Autotile;
-        break;
+        return WorkspaceLayoutMode::Autotile;
+    case WorkspaceLayoutMode::Default:
     case WorkspaceLayoutMode::Autotile:
     case WorkspaceLayoutMode::Luau:
     case WorkspaceLayoutMode::Off:
-        next = WorkspaceLayoutMode::Scroll;
         break;
+    }
+    return WorkspaceLayoutMode::Scroll;
+}
+
+WorkspaceLayoutMode Compositor::nextWorkspaceLayoutMode(WorkspaceId id) const
+{
+    const WorkspaceLayoutMode first = layoutModeAfter(workspaceLayoutMode(id));
+    WorkspaceLayoutMode next = first;
+    do {
+        if (!m_placementObserver.isLayoutModeEnabled
+            || m_placementObserver.isLayoutModeEnabled(m_placementObserver.userData, next)) {
+            return next;
+        }
+        next = layoutModeAfter(next);
+    } while (next != first);
+    return first;
+}
+
+bool Compositor::cycleWorkspaceLayoutMode(WorkspaceId id)
+{
+    if (!m_workspaces.hot(id)) {
+        return false;
+    }
+    const WorkspaceLayoutMode stored = workspaceLayoutMode(id);
+    const WorkspaceLayoutMode next = nextWorkspaceLayoutMode(id);
+    if (next == stored || (next == WorkspaceLayoutMode::Autotile && stored == WorkspaceLayoutMode::Luau)) {
+        // No other mode is on, so the workspace keeps its mode and the script of the user.
+        const std::string script(workspaceLayoutScriptId(id));
+        return setWorkspaceLayoutMode(id, stored, script);
     }
     return setWorkspaceLayoutMode(id, next, {});
 }
