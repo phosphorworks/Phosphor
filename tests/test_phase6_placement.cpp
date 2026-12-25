@@ -13190,6 +13190,88 @@ private Q_SLOTS:
         }
     }
 
+    /// An application has two windows. The user makes one float and does not move it. After each restart, one floats
+    /// and one is a tile. The windows of one application look the same to the engine, so it can be the other one.
+    void testAFloatThatNeverMovedStaysOverRestarts_data()
+    {
+        QTest::addColumn<bool>("scrolling");
+        QTest::addColumn<int>("floated");
+        QTest::addColumn<bool>("tiledAgain");
+        QTest::addColumn<int>("floating");
+        for (const bool scrolling : {false, true}) {
+            const char* const mode = scrolling ? "scrolling" : "tiling";
+            QTest::addRow("%s, the first window floats", mode) << scrolling << 0 << false << 1;
+            QTest::addRow("%s, the second window floats", mode) << scrolling << 1 << false << 1;
+            QTest::addRow("%s, tiled again before the end", mode) << scrolling << 0 << true << 0;
+            QTest::addRow("%s, the second one tiled again", mode) << scrolling << 1 << true << 0;
+        }
+    }
+    void testAFloatThatNeverMovedStaysOverRestarts()
+    {
+        QFETCH(const bool, scrolling);
+        QFETCH(const int, floated);
+        QFETCH(const bool, tiledAgain);
+        QFETCH(const int, floating);
+        QByteArray session;
+        for (int start = 0; start < 3; ++start) {
+            ModeFixture f;
+            f.session = session;
+            QVERIFY(f.init(QStringLiteral("phosphor-test-p6-sessionunmoved")));
+            if (scrolling) {
+                auto* const layouts = f.placement->runtime()->layoutService();
+                layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), 2, QString(), QString());
+                layouts->applyAssignmentChanges();
+            } else {
+                f.chooseTiling(1, /*forTheSession=*/false);
+            }
+            std::array<ViewId, 2> views;
+            for (std::size_t i = 0; i < views.size(); ++i) {
+                QVERIFY(f.open(i, "app.twice", 300, 200));
+                views[i] = f.comp.stackingOrder().back();
+            }
+            if (start == 0) {
+                const ViewId chosen = views[static_cast<std::size_t>(floated)];
+                f.floatWindow(chosen);
+                QVERIFY(f.settle());
+                QVERIFY(f.comp.views().hot(chosen)->floating);
+                if (tiledAgain) {
+                    f.placement->runtime()->windowTracker()->saveStateNow();
+                    f.placement->runtime()->windowTracker()->setWindowFloating(f.placement->canonicalIdForView(chosen),
+                                                                               false);
+                    QVERIFY(f.settle());
+                }
+            }
+            int count = 0;
+            for (const ViewId view : views) {
+                const bool isFloating = f.comp.views().hot(view)->floating;
+                QCOMPARE(f.comp.isViewTiled(view), !isFloating);
+                count += isFloating ? 1 : 0;
+            }
+            QCOMPARE(count, floating);
+            session = f.endSession();
+        }
+    }
+
+    /// The application has one window, which floats and never moves.
+    void testTheOnlyWindowFloatsAgainWithoutAPosition()
+    {
+        QByteArray session;
+        for (int start = 0; start < 3; ++start) {
+            ModeFixture f;
+            f.session = session;
+            QVERIFY(f.init(QStringLiteral("phosphor-test-p6-sessiononly")));
+            f.chooseTiling(1, /*forTheSession=*/false);
+            QVERIFY(f.open(0, "app.only", 300, 200));
+            const ViewId vid = f.comp.stackingOrder().back();
+            if (start == 0) {
+                f.floatWindow(vid);
+                QVERIFY(f.settle());
+            }
+            QVERIFY(f.comp.views().hot(vid)->floating);
+            session = f.endSession();
+        }
+    }
+
     void testFloatingFrameStaysOverRestarts_data()
     {
         QTest::addColumn<bool>("hasTitleBar");
