@@ -11,6 +11,7 @@
 #include <core/FramePlan.h>
 #include <core/Handle.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -231,10 +232,18 @@ public:
         return m_outputs;
     }
 
-    [[nodiscard]] KmsOutput* findOutputByConnector(std::uint32_t connectorId) noexcept;
-    [[nodiscard]] const KmsOutput* findOutputByConnector(std::uint32_t connectorId) const noexcept;
-    [[nodiscard]] KmsOutput* findOutputById(OutputId outputId) noexcept;
-    [[nodiscard]] const KmsOutput* findOutputById(OutputId outputId) const noexcept;
+    [[nodiscard]] auto* findOutputByConnector(this auto& self, std::uint32_t connectorId) noexcept
+    {
+        const auto it = std::ranges::find(self.m_outputs, connectorId, &KmsOutput::connectorId);
+        return it == self.m_outputs.end() ? nullptr : &*it;
+    }
+
+    [[nodiscard]] auto* findOutputById(this auto& self, OutputId outputId) noexcept
+    {
+        const auto it = std::ranges::find(self.m_outputs, outputId, &KmsOutput::outputId);
+        return it == self.m_outputs.end() ? nullptr : &*it;
+    }
+
     [[nodiscard]] KmsOutput* findOutputByCrtc(std::uint32_t crtcId) noexcept;
     [[nodiscard]] const KmsConnectorInfo* findConnector(std::uint32_t connectorId) const noexcept;
     [[nodiscard]] const KmsCrtcInfo* findCrtc(std::uint32_t crtcId) const noexcept;

@@ -37,11 +37,19 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 using namespace Phosphor;
+
+// A lookup in a const device gives no write access to the output.
+static_assert(std::is_same_v<decltype(std::declval<KmsDevice&>().findOutputById({})), KmsOutput*>);
+static_assert(std::is_same_v<decltype(std::declval<const KmsDevice&>().findOutputById({})), const KmsOutput*>);
+static_assert(std::is_same_v<decltype(std::declval<KmsDevice&>().findOutputByConnector(0)), KmsOutput*>);
+static_assert(std::is_same_v<decltype(std::declval<const KmsDevice&>().findOutputByConnector(0)), const KmsOutput*>);
 
 namespace {
 
