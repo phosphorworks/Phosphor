@@ -267,6 +267,24 @@ std::optional<std::uint64_t> valueInCall(const RecordedAtomicCall& call, std::ui
     return std::nullopt;
 }
 
+/// What the kernel keeps between two requests. A value of 0 means none.
+struct KernelKmsState
+{
+    struct Crtc
+    {
+        std::uint64_t active = 0;
+        std::uint64_t mode = 0;
+    };
+    struct Plane
+    {
+        std::uint64_t crtc = 0;
+        std::uint64_t fb = 0;
+    };
+    std::unordered_map<std::uint32_t, std::uint64_t> crtcOfConnector;
+    std::unordered_map<std::uint32_t, Crtc> crtcs;
+    std::unordered_map<std::uint32_t, Plane> planes;
+};
+
 struct MockKmsState
 {
     std::vector<KmsConnectorInfo> connectors;
@@ -294,8 +312,18 @@ struct MockKmsState
     /// A CRTC that another session left on, for a connector that we use with another CRTC. The kernel rejects each
     /// request that leaves this CRTC on with no connector.
     std::uint32_t foreignCrtc = 0;
+    /// Reject what drm_atomic_check_only() and drm_atomic_helper_check_modeset() of the kernel reject, and what drivers
+    /// reject with it: two connectors on one CRTC, and a plane on a CRTC with no mode.
+    bool checkAsKernel = true;
+    KernelKmsState kernel;
     /// Reject each request that turns more than one CRTC off.
     bool rejectSeveralCrtcsOff = false;
+    /// Reject each request that takes this connector from its CRTC, but not the one that turns all CRTCs off.
+    std::uint32_t stuckConnector = 0;
+    /// Reject each request that turns this CRTC off.
+    std::uint32_t stuckCrtc = 0;
+    /// KmsPageFlipEvent::owner of the last flip.
+    std::uint64_t lastFlipOwner = 0;
     bool rejectCursorPlane = false;
     bool failCommit = false;
     int failBlobAfterCount = -1;
@@ -332,6 +360,18 @@ public:
         return true;
     }
 
+    std::uint32_t connectorCrtc(int /*drmFd*/, const KmsConnectorInfo& connector) override
+    {
+        const auto it = m_state->kernel.crtcOfConnector.find(connector.connectorId);
+        return it == m_state->kernel.crtcOfConnector.end() ? 0 : static_cast<std::uint32_t>(it->second);
+    }
+
+    std::uint32_t planeCrtc(int /*drmFd*/, std::uint32_t planeId) override
+    {
+        const auto it = m_state->kernel.planes.find(planeId);
+        return it == m_state->kernel.planes.end() ? 0 : static_cast<std::uint32_t>(it->second.crtc);
+    }
+
     bool createPropertyBlob(int /*drmFd*/, const void* /*data*/, std::size_t /*length*/,
                             std::uint32_t& outBlobId) override
     {
@@ -352,7 +392,7 @@ public:
     }
 
     int atomicCommit(int /*drmFd*/, std::span<const AtomicPropUpdate> updates, std::uint32_t flags,
-                     void* /*userData*/) override
+                     void* userData) override
     {
         RecordedAtomicCall rec;
         rec.updates.assign(updates.begin(), updates.end());
@@ -371,6 +411,20 @@ public:
                 > 1) {
             return -EINVAL;
         }
+        const auto crtcsOff = std::ranges::count_if(updates, [](const AtomicPropUpdate& u) {
+            return u.propId == 2001 && u.value == 0;
+        });
+        if (m_state->stuckConnector != 0 && crtcsOff != std::ssize(m_state->crtcs)
+            && std::ranges::any_of(updates, [this](const AtomicPropUpdate& u) {
+                   return u.objectId == m_state->stuckConnector && u.propId == 1001 && u.value == 0;
+               })) {
+            return -EINVAL;
+        }
+        if (m_state->stuckCrtc != 0 && std::ranges::any_of(updates, [this](const AtomicPropUpdate& u) {
+                return u.objectId == m_state->stuckCrtc && u.propId == 2001 && u.value == 0;
+            })) {
+            return -EINVAL;
+        }
         if (m_state->foreignCrtc != 0) {
             const bool turnsOff = std::any_of(updates.begin(), updates.end(), [this](const AtomicPropUpdate& u) {
                 return u.objectId == m_state->foreignCrtc && u.propId == 2001 && u.value == 0;
@@ -381,6 +435,10 @@ public:
             if (!isTest) {
                 m_state->foreignCrtc = 0;
             }
+        }
+        KernelKmsState kernel = m_state->kernel;
+        if (!applyAsKernel(kernel, updates, flags) && m_state->checkAsKernel) {
+            return -EINVAL;
         }
         if (m_state->rejectActiveWithoutFb) {
             const bool goesOn = std::any_of(updates.begin(), updates.end(), [this](const AtomicPropUpdate& u) {
@@ -414,6 +472,10 @@ public:
             return -EIO;
         }
         if (!isTest) {
+            m_state->kernel = std::move(kernel);
+            if ((flags & DRM_MODE_PAGE_FLIP_EVENT) != 0) {
+                m_state->lastFlipOwner = reinterpret_cast<std::uintptr_t>(userData);
+            }
             std::uint32_t wbFbId = 0;
             std::uint64_t wbFencePtr = 0;
             for (const AtomicPropUpdate& u : updates) {
@@ -524,6 +586,100 @@ public:
     }
 
 private:
+    /// Put @p updates into @p next, the state of before. Returns whether the kernel takes the request.
+    [[nodiscard]] bool applyAsKernel(KernelKmsState& next, std::span<const AtomicPropUpdate> updates,
+                                     std::uint32_t flags) const
+    {
+        const KernelKmsState before = next;
+        std::unordered_set<std::uint64_t> touchedCrtcs;
+        for (const AtomicPropUpdate& u : updates) {
+            switch (u.propId) {
+            case 1001:
+                // A connector that a dock took away is gone, unless a CRTC still has it.
+                if (next.crtcOfConnector[u.objectId] == 0
+                    && !std::ranges::contains(m_state->connectors, u.objectId, &KmsConnectorInfo::connectorId)) {
+                    return false;
+                }
+                touchedCrtcs.insert(next.crtcOfConnector[u.objectId]);
+                touchedCrtcs.insert(u.value);
+                next.crtcOfConnector[u.objectId] = u.value;
+                break;
+            case 2001:
+                touchedCrtcs.insert(u.objectId);
+                next.crtcs[u.objectId].active = u.value;
+                break;
+            case 2002:
+                touchedCrtcs.insert(u.objectId);
+                next.crtcs[u.objectId].mode = u.value;
+                break;
+            case 3002:
+                next.planes[u.objectId].fb = u.value;
+                break;
+            case 3003:
+                next.planes[u.objectId].crtc = u.value;
+                break;
+            default:
+                break;
+            }
+        }
+        const auto valueOf = [](const auto& map, std::uint64_t id) {
+            const auto it = map.find(static_cast<std::uint32_t>(id));
+            return it == map.end() ? typename std::remove_cvref_t<decltype(map)>::mapped_type{} : it->second;
+        };
+        const auto pipeBit = [this](std::uint64_t crtcId) {
+            const auto it = std::ranges::find(m_state->crtcs, crtcId, &KmsCrtcInfo::crtcId);
+            return it == m_state->crtcs.end() ? 0u : std::uint32_t{1} << it->pipeIndex;
+        };
+
+        std::unordered_set<std::uint64_t> crtcsWithConnector;
+        for (const auto& [connectorId, crtcId] : next.crtcOfConnector) {
+            const auto connector = std::ranges::find(m_state->connectors, connectorId, &KmsConnectorInfo::connectorId);
+            if (crtcId == 0 || (connector != m_state->connectors.end() && connector->isWriteback)) {
+                continue;
+            }
+            // No encoder of the connector can use the CRTC, or two connectors that cannot be clones share it.
+            if ((connector != m_state->connectors.end() && (connector->possibleCrtcsMask & pipeBit(crtcId)) == 0)
+                || !crtcsWithConnector.insert(crtcId).second) {
+                return false;
+            }
+        }
+        bool modeset = false;
+        for (const std::uint64_t crtcId : touchedCrtcs) {
+            if (crtcId == 0) {
+                continue;
+            }
+            const KernelKmsState::Crtc crtc = valueOf(next.crtcs, crtcId);
+            const KernelKmsState::Crtc old = valueOf(before.crtcs, crtcId);
+            // "enabled/connectors mismatch" and "active without enabled": a CRTC is enabled when it has a mode.
+            if ((crtc.mode != 0) != crtcsWithConnector.contains(crtcId) || (crtc.active != 0 && crtc.mode == 0)) {
+                return false;
+            }
+            // "requesting event but off"
+            if ((flags & DRM_MODE_PAGE_FLIP_EVENT) != 0 && crtc.active == 0 && old.active == 0) {
+                return false;
+            }
+            modeset = modeset || crtc.active != old.active || crtc.mode != old.mode;
+        }
+        for (const auto& [connectorId, crtcId] : next.crtcOfConnector) {
+            modeset = modeset || valueOf(before.crtcOfConnector, connectorId) != crtcId;
+        }
+        if (modeset && (flags & DRM_MODE_ATOMIC_ALLOW_MODESET) == 0) {
+            return false;
+        }
+        return std::ranges::all_of(next.planes, [&](const auto& entry) {
+            const auto& [planeId, plane] = entry;
+            if (plane.crtc == 0 && plane.fb == 0) {
+                return true;
+            }
+            const std::uint64_t oldCrtc = valueOf(before.planes, planeId).crtc;
+            const auto info = std::ranges::find(m_state->planes, planeId, &KmsPlaneInfo::planeId);
+            // A plane has both or none, does not go directly from one CRTC to another, and needs an enabled CRTC.
+            return plane.crtc != 0 && plane.fb != 0 && (oldCrtc == 0 || oldCrtc == plane.crtc)
+                && (info == m_state->planes.end() || (info->possibleCrtcsMask & pipeBit(plane.crtc)) != 0)
+                && valueOf(next.crtcs, plane.crtc).mode != 0;
+        });
+    }
+
     std::shared_ptr<MockKmsState> m_state;
 };
 
@@ -635,6 +791,172 @@ private:
 
 } // namespace
 
+namespace Phase8Drm {
+
+/// A compositor on the mock of the kernel, with a host that applies the configuration file as the program does.
+struct HotplugRig
+{
+    std::shared_ptr<MockKmsState> kms = std::make_shared<MockKmsState>();
+    std::shared_ptr<MockSeatState> seat = std::make_shared<MockSeatState>();
+    QTemporaryDir dir;
+    std::unique_ptr<PhosphorConfigManager> config;
+    Compositor comp;
+    DrmBackend* drm = nullptr;
+    std::vector<OutputId> framesDue;
+    std::vector<std::pair<std::string, StoredOutputProblem>> problems;
+    int calls = 0;
+
+    ~HotplugRig()
+    {
+        if (drm) {
+            comp.shutdown();
+        }
+    }
+
+    /// DP-1 is on CRTC 20. The connectors, CRTCs and planes can change before this.
+    [[nodiscard]] bool start(const QByteArray& outputs)
+    {
+        if (kms->connectors.empty()) {
+            kms->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b11)};
+        }
+        if (kms->crtcs.empty()) {
+            kms->crtcs = {makeCrtc(20, 0), makeCrtc(21, 1)};
+            kms->planes = {makePlane(30, 1u << 0, KmsPlaneType::Primary),
+                           makePlane(31, 1u << 1, KmsPlaneType::Primary)};
+        }
+        kms->rejectActiveWithoutFb = true;
+        QFile file(dir.filePath(QStringLiteral("config.json")));
+        if (!file.open(QIODevice::WriteOnly)) {
+            return false;
+        }
+        file.write(R"({"outputs": [)" + outputs + "]}");
+        file.close();
+        config = std::make_unique<PhosphorConfigManager>(file.fileName());
+        DrmBackendOptions opts;
+        opts.enableUdev = false;
+        opts.enableLibinput = false;
+        opts.seatOps = std::make_unique<MockSeatOps>(seat);
+        opts.kmsOps = std::make_unique<MockKmsOps>(kms);
+        if (!config->reload() || !comp.init(std::make_unique<DrmBackend>(std::move(opts)))) {
+            return false;
+        }
+        drm = static_cast<DrmBackend*>(comp.backend());
+        comp.setPlacementObserver(PlacementObserver{
+            .userData = this,
+            .onOutputAdded =
+                [](void* d, OutputId id, const OutputHot&, const OutputCold&) {
+                    static_cast<HotplugRig*>(d)->configure(id);
+                },
+        });
+        comp.setOutputConfigurationObserver(OutputConfigurationObserver{
+            .userData = this,
+            .onConfigurationDue =
+                [](void* d, OutputId id) {
+                    static_cast<HotplugRig*>(d)->configure(id);
+                },
+            .onStoredProblem =
+                [](void* d, std::string_view name, StoredOutputProblem problem) {
+                    static_cast<HotplugRig*>(d)->problems.emplace_back(name, problem);
+                },
+        });
+        drm->setFrameReadyCallback(
+            [](void* d, OutputId id) {
+                static_cast<HotplugRig*>(d)->framesDue.push_back(id);
+            },
+            this);
+        return true;
+    }
+
+    void configure(OutputId id)
+    {
+        ++calls;
+        (void)config->applyOutputConfig(comp, id);
+    }
+
+    [[nodiscard]] OutputId output(const char* name) const
+    {
+        return comp.outputByName(name);
+    }
+
+    [[nodiscard]] const KmsOutput* onConnector(std::uint32_t connectorId) const
+    {
+        return drm->kms().findOutputByConnector(connectorId);
+    }
+
+    /// Show a frame of the size that the output has.
+    [[nodiscard]] bool present(OutputId id, std::uint64_t key)
+    {
+        const OutputHot* const hot = comp.outputs().hot(id);
+        if (!hot) {
+            return false;
+        }
+        DmabufExportInfo frame;
+        frame.bufferKey = key;
+        frame.width = hot->pixelWidth;
+        frame.height = hot->pixelHeight;
+        frame.drmFormat = DRM_FORMAT_XRGB8888;
+        frame.modifier = DRM_FORMAT_MOD_LINEAR;
+        frame.planeCount = 1;
+        frame.planes[0] = DmabufPlane{static_cast<int>(key), 0, static_cast<std::uint32_t>(hot->pixelWidth) * 4};
+        return drm->presentDmabufFrame(id, frame, -1, {});
+    }
+
+    [[nodiscard]] bool completeFlip(std::uint32_t crtcId, std::uint64_t owner)
+    {
+        KmsPageFlipEvent event{crtcId, 100'000'000ULL, 1};
+        event.owner = owner;
+        kms->pendingFlips.push_back(event);
+        return drm->dispatchPageFlips();
+    }
+
+    /// Whether the kernel shows a picture of @p connectorId on @p crtcId.
+    [[nodiscard]] bool isLit(std::uint32_t connectorId, std::uint32_t crtcId) const
+    {
+        const KernelKmsState& kernel = kms->kernel;
+        const auto route = kernel.crtcOfConnector.find(connectorId);
+        const auto crtc = kernel.crtcs.find(crtcId);
+        return route != kernel.crtcOfConnector.end() && route->second == crtcId && crtc != kernel.crtcs.end()
+            && crtc->second.active != 0 && std::ranges::any_of(kernel.planes, [crtcId](const auto& entry) {
+                   return entry.second.crtc == crtcId;
+               });
+    }
+
+    /// Whether compositor and hardware have this configuration.
+    [[nodiscard]] bool isConfigured(const char* name, std::int32_t width, double scale) const
+    {
+        const OutputId id = output(name);
+        const OutputHot* const hot = comp.outputs().hot(id);
+        const KmsOutput* const out = drm->kms().findOutputById(id);
+        return hot && out && hot->pixelWidth == width && std::abs(hot->fractionalScale - scale) < 1e-3
+            && out->currentMode.width == width;
+    }
+
+    /// Store a configuration for DP-1 and HDMI-A-1 together.
+    void store(std::vector<StoredOutputEntry> entries)
+    {
+        StoredOutputProfile profile;
+        profile.monitorSetKey = OutputConfigStore::makeMonitorSetKey(
+            {OutputIdentity{"DP-1", "DEL", "U2723QE", "SN-10"}, OutputIdentity{"HDMI-A-1", "DEL", "U2723QE", "SN-11"}});
+        profile.outputs = std::move(entries);
+        comp.outputConfigStore().setProfile(std::move(profile));
+    }
+
+    [[nodiscard]] static StoredOutputEntry storedEntry(const char* name, std::int32_t width, std::int32_t height,
+                                                       double scale)
+    {
+        StoredOutputEntry entry;
+        entry.name = name;
+        entry.width = width;
+        entry.height = height;
+        entry.scale = scale;
+        return entry;
+    }
+};
+
+} // namespace Phase8Drm
+
+using Phase8Drm::HotplugRig;
+
 class Phase8DrmTest : public QObject
 {
     Q_OBJECT
@@ -652,6 +974,38 @@ private Q_SLOTS:
     void testWritebackConnectorExcludedAndCapturesScanout();
     void testOnlyModesOfTheMonitor();
     void testAHotpluggedOutputGetsItsConfiguration();
+    void testTheConfigurationOfAHotplugThatCannotApplyAtOnce_data();
+    void testTheConfigurationOfAHotplugThatCannotApplyAtOnce();
+    void testAnOutputThatMovesWithAFlipInFlight();
+    void testAnOutputThatMovesWhileItIsPoweredDown();
+    void testAHotplugWhenTheHardwareRefusesToTurnOff_data();
+    void testAHotplugWhenTheHardwareRefusesToTurnOff();
+    void testADockThatEnumeratesAgain();
+    void testAnOutputThatWentButStaysOn_data();
+    void testAnOutputThatWentButStaysOn();
+    void testAConnectorThatGoesAfterItsOutputChanged_data();
+    void testAConnectorThatGoesAfterItsOutputChanged();
+    void testADockThatGoesWhenOneCrtcStaysOn();
+    void testAnOutputThatStaysOnKeepsItsFrame();
+    void testAnOutputThatCannotMove_data();
+    void testAnOutputThatCannotMove();
+    void testAResumeWithARefusedMove();
+    void testAnOutputThatGoesOffAndStays();
+    void testAFlipThatIsPendingWhenTheCardGoesOff();
+    void testThePlanesOfACrtcThatStaysOn();
+    void testAResumeBeforeTheHotplug();
+    void testAResumeWhenTheHardwareRefusesToTurnOff();
+    void testAConnectorThatTheKernelForgotDuringAnotherSession();
+    void testAMonitorThatGetsItsModesLater();
+    void testAChoiceOfTheUserAfterARefusal_data();
+    void testAChoiceOfTheUserAfterARefusal();
+    void testAnEdidThatCannotBeRead();
+    void testPlanesThatServeSeveralCrtcs();
+    void testAnotherMonitorOnTheSameConnector_data();
+    void testAnotherMonitorOnTheSameConnector();
+    void testTheConfiguredModeAfterABadLink();
+    void testTheConfigurationOfAnOutputThatStaysOff();
+    void testASizeThatTheMonitorDoesNotHave();
     void testKmsDpmsPowerOffWakeAndDeferredPageFlip();
     void testResumeWithTheRoutingOfAnotherSession_data();
     void testResumeWithTheRoutingOfAnotherSession();
@@ -1040,6 +1394,9 @@ void Phase8DrmTest::testHardwareCursorTestOnlyFallbackAndShmRelease()
     // Flushing standalone cursor commit on an active scanout FB clears cursorCommitPending cleanly.
     kmsOut->currentFbId = 500;
     kmsOut->fullModesetRequired = false;
+    kmsState->kernel.crtcOfConnector[10] = 20;
+    kmsState->kernel.crtcs[20] = {.active = 1, .mode = 1};
+    kmsState->kernel.planes[30] = {.crtc = 20, .fb = 500};
     comp.backend()->flushHardwareCursor(oid);
     QVERIFY(!kmsOut->cursorCommitPending);
     QVERIFY(drm->hasPendingPageFlip(oid));
@@ -1438,7 +1795,7 @@ void Phase8DrmTest::testMultiOutputAtomicConfigPowerAndGammaProtocols()
     QCOMPARE(c.wlOutputs.size(), std::size_t{2});
 
     // 1. Disable HDMI-A-1 then re-enable it via zwlr_output_manager_v1 and verify it is NOT wedged off.
-    auto applyEnableMask = [&](bool enable0, bool enable1) {
+    auto applyEnableMask = [&](bool enable0, bool enable1, std::int32_t refresh0 = 0) {
         zwlr_output_configuration_v1* cfg = zwlr_output_manager_v1_create_configuration(c.outMgr, c.serial);
         static const zwlr_output_configuration_v1_listener kCfgL = {
             .succeeded =
@@ -1457,6 +1814,9 @@ void Phase8DrmTest::testMultiOutputAtomicConfigPowerAndGammaProtocols()
             const bool en = (h->name == "DP-1") ? enable0 : enable1;
             if (en) {
                 cfgHeads.push_back(zwlr_output_configuration_v1_enable_head(cfg, h->head));
+                if (refresh0 != 0 && h->name == "DP-1") {
+                    zwlr_output_configuration_head_v1_set_custom_mode(cfgHeads.back(), 1920, 1080, refresh0);
+                }
             } else {
                 zwlr_output_configuration_v1_disable_head(cfg, h->head);
             }
@@ -1479,6 +1839,24 @@ void Phase8DrmTest::testMultiOutputAtomicConfigPowerAndGammaProtocols()
     applyEnableMask(true, true);
     QCOMPARE(c.cfgSucceeded, 2);
     QVERIFY(comp.backend()->canPresentOutput(out1));
+
+    // The monitor has 60 Hz only. The compositor keeps the rate that the hardware uses, not the one of the request.
+    // The choice of the client also ends the configuration of the host that the hardware refused before.
+    int hostConfigurations = 0;
+    comp.setOutputConfigurationObserver(OutputConfigurationObserver{
+        .userData = &hostConfigurations,
+        .onConfigurationDue =
+            [](void* d, OutputId) {
+                ++*static_cast<int*>(d);
+            },
+    });
+    comp.setOutputConfigurationDue(out1, true);
+    applyEnableMask(true, true, 144000);
+    comp.applyDueOutputConfigurations();
+    QCOMPARE(hostConfigurations, 0);
+    comp.setOutputConfigurationObserver(OutputConfigurationObserver{});
+    QCOMPARE(c.cfgSucceeded, 3);
+    QCOMPARE(comp.outputs().hot(out0)->refreshMilliHz, 60000);
 
     // 2. zwlr_output_power_v1 sends failed event when KMS rejects the power-mode commit.
     powerObj = zwlr_output_power_manager_v1_get_output_power(c.powerMgr, c.wlOutputs[0]);
@@ -1936,8 +2314,11 @@ void Phase8DrmTest::testVtSwitchKeyReleaseAndLinkStatusBadHotplug()
     QVERIFY(comp.outputByName("HDMI-A-1").isValid());
 
     // 4. Hotplug removing HDMI-A-1 disables its CRTC in KMS and unpublishes it from Compositor.
+    buf.bufferKey = 11;
+    QVERIFY(drm->presentDmabufFrame(comp.outputByName("HDMI-A-1"), buf, -1, dmg));
+    QCOMPARE(kmsState->kernel.crtcs[21].active, 1u);
     kmsState->atomicCalls.clear();
-    kmsState->connectors.pop_back();
+    kmsState->connectors.back().connected = false;
     xwaylandReports = 0;
     QVERIFY(drm->handleHotplug());
     QCOMPARE(xwaylandReports, 1);
@@ -1955,6 +2336,8 @@ void Phase8DrmTest::testVtSwitchKeyReleaseAndLinkStatusBadHotplug()
         }
     }
     QVERIFY(disabledRemovedCrtc);
+    QCOMPARE(kmsState->kernel.crtcs[21].active, 0u);
+    kmsState->connectors.pop_back();
 
     // 5. A dock that enumerates again: one hotplug removes an output and adds one in its place.
     kmsState->connectors.push_back(makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 1u << 1));
@@ -2250,6 +2633,906 @@ void Phase8DrmTest::testAHotpluggedOutputGetsItsConfiguration()
     QVERIFY(comp.applyStoredOutputConfigForCurrentSet());
     QCOMPARE(comp.outputs().hot(id)->pixelWidth, 1920);
     QCOMPARE(comp.outputs().hot(id)->refreshMilliHz, 60000);
+}
+
+void Phase8DrmTest::testTheConfigurationOfAHotplugThatCannotApplyAtOnce_data()
+{
+    QTest::addColumn<bool>("otherTerminal");
+    QTest::addColumn<bool>("stored");
+    QTest::addColumn<bool>("moves");
+    QTest::newRow("an output moves to another CRTC") << false << false << true;
+    QTest::newRow("another terminal is active") << true << false << false;
+    QTest::newRow("another terminal is active, an output moves") << true << false << true;
+    QTest::newRow("another terminal is active, stored configuration") << true << true << false;
+}
+
+void Phase8DrmTest::testTheConfigurationOfAHotplugThatCannotApplyAtOnce()
+{
+    QFETCH(const bool, otherTerminal);
+    QFETCH(const bool, stored);
+    QFETCH(const bool, moves);
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    QVERIFY(rig.start(stored ? "" : R"({"name": "HDMI-A-1", "width": 1280, "height": 720, "scale": 1.25})"));
+    const OutputId dp = rig.output("DP-1");
+    QVERIFY(rig.present(dp, 400));
+    QVERIFY(rig.completeFlip(20, 0));
+    QVERIFY(rig.isLit(10, 20));
+    if (stored) {
+        rig.store({HotplugRig::storedEntry("HDMI-A-1", 1280, 720, 1.25)});
+    }
+    if (otherTerminal) {
+        rig.seat->triggerDisable();
+        // The mode is good, but the hardware cannot take it now.
+        OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+        QVERIFY(!outputs.setMode(QStringLiteral("DP-1"), 1280, 720, 60000));
+        QVERIFY(!outputs.setEnabled(QStringLiteral("DP-1"), false));
+        QVERIFY(rig.isConfigured("DP-1", 1920, 1.0));
+    }
+    rig.framesDue.clear();
+    // HDMI-A-1 can use only one CRTC. When DP-1 uses it, DP-1 must move to the other one.
+    rig.kms->connectors.push_back(makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, moves ? 0b01 : 0b10));
+    QTest::failOnWarning(QRegularExpression(QStringLiteral("Backend rejected")));
+    QVERIFY(rig.drm->handleHotplug());
+    if (otherTerminal) {
+        QVERIFY(!rig.isConfigured("HDMI-A-1", 1280, 1.25));
+        // One choice does not drop the configuration that waits.
+        OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+        QVERIFY(outputs.setPrimary(QStringLiteral("HDMI-A-1")));
+        rig.seat->triggerEnable();
+    }
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.25));
+    QCOMPARE(rig.calls, otherTerminal && !stored ? 2 : 1);
+    QVERIFY(rig.problems.empty());
+
+    // Both outputs show their next frame, each on a CRTC of its own.
+    QVERIFY(rig.onConnector(10)->enabled && rig.onConnector(10)->powerOn);
+    QVERIFY(std::ranges::contains(rig.framesDue, dp));
+    QVERIFY(rig.present(dp, 401));
+    QVERIFY(rig.present(rig.output("HDMI-A-1"), 402));
+    QVERIFY(rig.isLit(10, moves ? 21 : 20));
+    QVERIFY(rig.isLit(11, moves ? 20 : 21));
+
+    // A later resume does not apply the configuration again, because the user can have changed it.
+    const int calls = rig.calls;
+    QVERIFY(rig.comp.setOutputScale(rig.output("HDMI-A-1"), 1.5));
+    rig.seat->triggerDisable();
+    rig.seat->triggerEnable();
+    QCOMPARE(rig.calls, calls);
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.5));
+}
+
+/// The event of a flip can arrive after another output has the CRTC.
+void Phase8DrmTest::testAnOutputThatMovesWithAFlipInFlight()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    QVERIFY(rig.start(""));
+    const OutputId dp = rig.output("DP-1");
+    QVERIFY(rig.present(dp, 400));
+    QVERIFY(rig.drm->hasPendingPageFlip(dp));
+    const std::uint64_t oldFlip = rig.kms->lastFlipOwner;
+    rig.kms->connectors.push_back(makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b01));
+    QVERIFY(rig.drm->handleHotplug());
+    const OutputId hdmi = rig.output("HDMI-A-1");
+    QVERIFY(rig.present(hdmi, 401));
+    const std::uint64_t newFlip = rig.kms->lastFlipOwner;
+    QVERIFY(rig.present(dp, 402));
+
+    QVERIFY(rig.completeFlip(20, oldFlip));
+    QVERIFY(rig.drm->hasPendingPageFlip(hdmi));
+    QVERIFY(rig.drm->hasPendingPageFlip(dp));
+    QVERIFY(rig.completeFlip(20, newFlip));
+    QVERIFY(!rig.drm->hasPendingPageFlip(hdmi));
+    QVERIFY(rig.drm->hasPendingPageFlip(dp));
+}
+
+void Phase8DrmTest::testAnOutputThatMovesWhileItIsPoweredDown()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    QVERIFY(rig.start(""));
+    const OutputId dp = rig.output("DP-1");
+    QVERIFY(rig.present(dp, 400));
+    QVERIFY(rig.completeFlip(20, 0));
+    QVERIFY(rig.comp.setOutputPowerMode(dp, false));
+    rig.kms->connectors.push_back(makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b01));
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.present(rig.output("HDMI-A-1"), 401));
+    QVERIFY(rig.isLit(11, 20));
+    QVERIFY(!rig.onConnector(10)->powerOn);
+    QVERIFY(!rig.comp.outputs().hot(dp)->powerOn);
+
+    QVERIFY(rig.comp.setOutputPowerMode(dp, true));
+    QVERIFY(rig.present(dp, 402));
+    QVERIFY(rig.isLit(10, 21));
+}
+
+void Phase8DrmTest::testAHotplugWhenTheHardwareRefusesToTurnOff_data()
+{
+    QTest::addColumn<bool>("severalAtOnce");
+    QTest::newRow("several CRTCs in one request") << true;
+    QTest::newRow("the output that moves") << false;
+}
+
+void Phase8DrmTest::testAHotplugWhenTheHardwareRefusesToTurnOff()
+{
+    QFETCH(const bool, severalAtOnce);
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    rig.kms->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b11),
+                           makeConnector(12, DRM_MODE_CONNECTOR_DisplayPort, 2, true, 0b100),
+                           makeConnector(15, DRM_MODE_CONNECTOR_DisplayPort, 3, severalAtOnce, 0b111)};
+    rig.kms->crtcs = {makeCrtc(20, 0), makeCrtc(21, 1), makeCrtc(22, 2)};
+    rig.kms->planes = {makePlane(30, 1u << 0, KmsPlaneType::Primary), makePlane(31, 1u << 1, KmsPlaneType::Primary),
+                       makePlane(32, 1u << 2, KmsPlaneType::Primary)};
+    QVERIFY(rig.start(R"({"name": "HDMI-A-1", "width": 1280, "height": 720, "scale": 1.25})"));
+    const OutputId first = rig.output("DP-1");
+    const OutputId second = rig.output("DP-2");
+    const std::uint32_t secondCrtc = rig.onConnector(12)->crtcId;
+    QVERIFY(rig.present(first, 400) && rig.completeFlip(20, 0));
+    QVERIFY(rig.present(second, 401) && rig.completeFlip(secondCrtc, 0));
+    if (severalAtOnce) {
+        QVERIFY(rig.present(rig.output("DP-3"), 405) && rig.completeFlip(21, 0));
+    }
+    rig.framesDue.clear();
+
+    if (severalAtOnce) {
+        // Both monitors of a dock go, and one comes on a CRTC that they used.
+        rig.kms->rejectSeveralCrtcsOff = true;
+        rig.kms->connectors[0].connected = false;
+        rig.kms->connectors[1].connected = false;
+    } else {
+        rig.kms->stuckConnector = 10;
+        rig.kms->connectors.pop_back(); // A connector with no monitor, which a dock took away.
+    }
+    rig.kms->connectors.push_back(makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b01));
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.25));
+    QVERIFY(rig.present(rig.output("HDMI-A-1"), 402));
+    QVERIFY(rig.isLit(11, 20));
+    if (severalAtOnce) {
+        // DP-3 stays, so it keeps its frame.
+        QVERIFY(rig.isLit(15, 21));
+        QVERIFY(!std::ranges::contains(rig.framesDue, rig.output("DP-3")));
+    } else {
+        // Each output shows a new frame, also DP-2, which stays on its CRTC.
+        QCOMPARE(rig.onConnector(12)->crtcId, secondCrtc);
+        QVERIFY(std::ranges::contains(rig.framesDue, first));
+        QVERIFY(std::ranges::contains(rig.framesDue, second));
+        QVERIFY(rig.present(first, 403));
+        QVERIFY(rig.present(second, 404));
+        QVERIFY(rig.isLit(10, rig.onConnector(10)->crtcId));
+        QVERIFY(rig.isLit(12, rig.onConnector(12)->crtcId));
+    }
+}
+
+/// A dock gives its monitors new connectors. The kernel forgets an old connector that shows nothing at once.
+void Phase8DrmTest::testADockThatEnumeratesAgain()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    // DP-1 is lit and stays. DP-2 has no frame yet, and DP-3 is lit.
+    rig.kms->crtcs = {makeCrtc(20, 0), makeCrtc(21, 1), makeCrtc(22, 2)};
+    rig.kms->planes = {makePlane(30, 1u << 0, KmsPlaneType::Primary), makePlane(31, 1u << 1, KmsPlaneType::Primary),
+                       makePlane(32, 1u << 2, KmsPlaneType::Primary)};
+    const KmsConnectorInfo dp1 = makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b001);
+    rig.kms->connectors = {dp1, makeConnector(11, DRM_MODE_CONNECTOR_DisplayPort, 2, true, 0b010),
+                           makeConnector(12, DRM_MODE_CONNECTOR_DisplayPort, 3, true, 0b100)};
+    QVERIFY(rig.start(""));
+    QVERIFY(rig.present(rig.output("DP-1"), 400) && rig.completeFlip(20, 0));
+    QVERIFY(rig.present(rig.output("DP-3"), 401) && rig.completeFlip(22, 0));
+    rig.framesDue.clear();
+    rig.kms->connectors = {dp1, makeConnector(13, DRM_MODE_CONNECTOR_DisplayPort, 4, true, 0b010),
+                           makeConnector(14, DRM_MODE_CONNECTOR_DisplayPort, 5, true, 0b100)};
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.isLit(10, 20));
+    QVERIFY(!std::ranges::contains(rig.framesDue, rig.output("DP-1")));
+    QVERIFY(rig.present(rig.output("DP-4"), 402));
+    QVERIFY(rig.present(rig.output("DP-5"), 403));
+    QVERIFY(rig.isLit(13, 21));
+    QVERIFY(rig.isLit(14, 22));
+}
+
+/// The CRTC of a monitor that is gone can stay on. The next monitor that needs it must still get it.
+void Phase8DrmTest::testAnOutputThatWentButStaysOn_data()
+{
+    QTest::addColumn<QString>("reason");
+    QTest::addColumn<QString>("connector");
+    for (const char* const reason :
+         {"refused alone", "refused", "another terminal", "another terminal, one CRTC at a time"}) {
+        for (const char* const connector : {"stays", "goes", "goes later"}) {
+            QTest::addRow("%s, the connector %s", reason, connector)
+                << QString::fromLatin1(reason) << QString::fromLatin1(connector);
+        }
+    }
+}
+
+void Phase8DrmTest::testAnOutputThatWentButStaysOn()
+{
+    QFETCH(const QString, reason);
+    QFETCH(const QString, connector);
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    QVERIFY(rig.start(R"({"name": "HDMI-A-1", "width": 1280, "height": 720, "scale": 1.25})"));
+    QVERIFY(rig.present(rig.output("DP-1"), 400) && rig.completeFlip(20, 0));
+    if (reason == QLatin1String("refused alone")) {
+        rig.kms->stuckConnector = 10;
+    } else if (reason == QLatin1String("refused")) {
+        rig.kms->failCommit = true;
+    } else {
+        rig.kms->rejectSeveralCrtcsOff = reason.endsWith(QLatin1String("at a time"));
+        rig.seat->triggerDisable();
+    }
+    if (connector == QLatin1String("goes")) {
+        rig.kms->connectors.clear();
+    } else {
+        rig.kms->connectors[0].connected = false;
+    }
+    QVERIFY(rig.drm->handleHotplug());
+    if (connector == QLatin1String("goes later")) {
+        rig.kms->connectors.clear();
+        QVERIFY(rig.drm->handleHotplug());
+    }
+    QCOMPARE(rig.isLit(10, 20), reason != QLatin1String("refused alone"));
+    rig.kms->failCommit = false;
+    if (reason.startsWith(QLatin1String("another terminal"))) {
+        rig.seat->triggerEnable();
+        QVERIFY(!rig.isLit(10, 20));
+    }
+    rig.kms->connectors.push_back(makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b01));
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.25));
+    QVERIFY(rig.present(rig.output("HDMI-A-1"), 401));
+    QVERIFY(rig.isLit(11, 20));
+}
+
+/// An output moves or gets another monitor while its old CRTC stays on. Then a dock takes its connector away.
+void Phase8DrmTest::testAConnectorThatGoesAfterItsOutputChanged_data()
+{
+    QTest::addColumn<bool>("moves");
+    QTest::addColumn<bool>("otherTerminal");
+    QTest::newRow("moves, another terminal") << true << true;
+    QTest::newRow("moves, refused") << true << false;
+    QTest::newRow("another monitor, another terminal") << false << true;
+    QTest::newRow("another monitor, refused") << false << false;
+}
+
+void Phase8DrmTest::testAConnectorThatGoesAfterItsOutputChanged()
+{
+    QFETCH(const bool, moves);
+    QFETCH(const bool, otherTerminal);
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    QVERIFY(rig.start(""));
+    QVERIFY(rig.present(rig.output("DP-1"), 400) && rig.completeFlip(20, 0));
+    if (otherTerminal) {
+        rig.seat->triggerDisable();
+    } else {
+        rig.kms->failCommit = true;
+    }
+    const KmsConnectorInfo hdmi = makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b01);
+    if (moves) {
+        rig.kms->connectors.push_back(hdmi);
+    } else {
+        rig.kms->connectors[0].serial = "another monitor";
+    }
+    QVERIFY(rig.drm->handleHotplug());
+    // A refused move does not happen.
+    QCOMPARE(rig.onConnector(10)->crtcId, moves && otherTerminal ? 21u : 20u);
+    QVERIFY(rig.isLit(10, 20));
+    rig.kms->failCommit = false;
+    rig.kms->connectors = {hdmi};
+    QVERIFY(rig.drm->handleHotplug());
+    if (otherTerminal) {
+        rig.seat->triggerEnable();
+    }
+    QVERIFY(rig.present(rig.output("HDMI-A-1"), 401));
+    QVERIFY(rig.isLit(11, 20));
+}
+
+/// A dock takes two monitors away during another session, which used the CRTC of only one of them.
+void Phase8DrmTest::testADockThatGoesWhenOneCrtcStaysOn()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    rig.kms->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b01),
+                           makeConnector(12, DRM_MODE_CONNECTOR_DisplayPort, 2, true, 0b10)};
+    QVERIFY(rig.start(""));
+    QVERIFY(rig.present(rig.output("DP-1"), 400) && rig.completeFlip(20, 0));
+    QVERIFY(rig.present(rig.output("DP-2"), 401) && rig.completeFlip(21, 0));
+    rig.seat->triggerDisable();
+    rig.kms->connectors = {makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b01)};
+    QVERIFY(rig.drm->handleHotplug());
+    rig.kms->kernel.crtcOfConnector.erase(12);
+    rig.kms->kernel.crtcs.erase(21);
+    std::erase_if(rig.kms->kernel.planes, [](const auto& entry) {
+        return entry.second.crtc == 21;
+    });
+    rig.seat->triggerEnable();
+    QVERIFY(rig.present(rig.output("HDMI-A-1"), 402));
+    QVERIFY(rig.isLit(11, 20));
+}
+
+/// The hardware turns off the CRTC of the monitor that went, but not the one of the monitor that stays.
+void Phase8DrmTest::testAnOutputThatStaysOnKeepsItsFrame()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    rig.kms->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b01),
+                           makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b10)};
+    QVERIFY(rig.start(""));
+    const OutputId dp = rig.output("DP-1");
+    QVERIFY(rig.present(dp, 400) && rig.completeFlip(20, 0));
+    QVERIFY(rig.present(rig.output("HDMI-A-1"), 401) && rig.completeFlip(21, 0));
+    rig.kms->failCommit = true;
+    rig.kms->connectors[1].connected = false;
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.isLit(11, 21));
+    rig.kms->failCommit = false;
+    rig.kms->stuckCrtc = 20;
+    rig.framesDue.clear();
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(!rig.isLit(11, 21));
+    QVERIFY(rig.isLit(10, 20));
+    QVERIFY(rig.drm->isDmabufBufferBusy(dp, 400));
+    QVERIFY(!std::ranges::contains(rig.framesDue, dp));
+
+    // DP-1 moves during another session, but at the resume its old CRTC still shows its frame.
+    rig.seat->triggerDisable();
+    rig.kms->connectors[0].possibleCrtcsMask = 0b11;
+    rig.kms->connectors.push_back(makeConnector(12, DRM_MODE_CONNECTOR_HDMIA, 2, true, 0b01));
+    QVERIFY(rig.drm->handleHotplug());
+    QCOMPARE(rig.onConnector(10)->crtcId, 21u);
+    rig.seat->triggerEnable();
+    QVERIFY(rig.isLit(10, 20));
+    QVERIFY(rig.drm->isDmabufBufferBusy(dp, 400));
+    // So DP-1 is on that CRTC again, and it shows new frames.
+    QCOMPARE(rig.onConnector(10)->crtcId, 20u);
+    QVERIFY(rig.present(dp, 402));
+}
+
+/// The CRTC of an output that must move does not go off, and a flip of the output is pending. The output stays, and the
+/// new monitor waits.
+void Phase8DrmTest::testAnOutputThatCannotMove_data()
+{
+    QTest::addColumn<bool>("resume");
+    QTest::newRow("the CRTC goes off at a hotplug") << false;
+    QTest::newRow("the CRTC goes off at a resume") << true;
+}
+
+void Phase8DrmTest::testAnOutputThatCannotMove()
+{
+    QFETCH(const bool, resume);
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    QVERIFY(rig.start(R"({"name": "HDMI-A-1", "width": 1280, "height": 720, "scale": 1.25})"));
+    const OutputId dp = rig.output("DP-1");
+    QVERIFY(rig.present(dp, 400) && rig.completeFlip(20, 0));
+    QVERIFY(rig.present(dp, 401));
+    const std::uint64_t owner = rig.kms->lastFlipOwner;
+    rig.kms->stuckCrtc = 20;
+    rig.framesDue.clear();
+    rig.kms->connectors.push_back(makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b01));
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(!rig.output("HDMI-A-1").isValid());
+    QVERIFY(rig.isLit(10, 20));
+    QVERIFY(rig.drm->isDmabufBufferBusy(dp, 400));
+    QVERIFY(rig.drm->isDmabufBufferBusy(dp, 401));
+    QVERIFY(!std::ranges::contains(rig.framesDue, dp));
+    QVERIFY(rig.completeFlip(20, owner));
+    QVERIFY(!rig.drm->isDmabufBufferBusy(dp, 400));
+    QVERIFY(rig.drm->isDmabufBufferBusy(dp, 401));
+    QVERIFY(rig.present(dp, 402));
+    QVERIFY(rig.completeFlip(20, rig.kms->lastFlipOwner));
+
+    if (resume) {
+        rig.seat->triggerDisable();
+        rig.kms->stuckCrtc = 0;
+        rig.seat->triggerEnable();
+    } else {
+        rig.kms->stuckCrtc = 0;
+        QVERIFY(rig.drm->handleHotplug());
+    }
+    QVERIFY(!rig.drm->isDmabufBufferBusy(dp, 402));
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.25));
+    QVERIFY(std::ranges::contains(rig.framesDue, dp));
+    QVERIFY(rig.present(rig.output("HDMI-A-1"), 403));
+    QVERIFY(rig.present(dp, 404));
+    QVERIFY(rig.isLit(11, 20));
+    QVERIFY(rig.isLit(10, 21));
+}
+
+/// DP-1 moves to another CRTC and plane during another session, but its old CRTC does not go off at the resume. DP-1
+/// goes back to the CRTC and the plane that the kernel has.
+void Phase8DrmTest::testAResumeWithARefusedMove()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    rig.kms->crtcs = {makeCrtc(20, 0), makeCrtc(21, 1)};
+    rig.kms->planes = {makePlane(30, 0b11, KmsPlaneType::Primary), makePlane(31, 0b11, KmsPlaneType::Primary)};
+    QVERIFY(rig.start(""));
+    const OutputId dp = rig.output("DP-1");
+    QVERIFY(rig.present(dp, 400) && rig.completeFlip(20, 0));
+    rig.seat->triggerDisable();
+    rig.kms->stuckCrtc = 20;
+    rig.kms->connectors.insert(rig.kms->connectors.begin(), makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b01));
+    QVERIFY(rig.drm->handleHotplug());
+    QCOMPARE(rig.onConnector(10)->crtcId, 21u);
+    QCOMPARE(rig.onConnector(10)->primaryPlaneId, 31u);
+    rig.seat->triggerEnable();
+    QCOMPARE(rig.onConnector(10)->crtcId, 20u);
+    QCOMPARE(rig.onConnector(10)->primaryPlaneId, 30u);
+    QVERIFY(rig.present(dp, 401));
+    QVERIFY(rig.isLit(10, 20));
+    QCOMPARE(rig.kms->kernel.planes[31].crtc, 0u);
+}
+
+/// DP-1 goes off to move, but the CRTC that it needs stays on. The event of its old flip does not count for its next
+/// one.
+void Phase8DrmTest::testAnOutputThatGoesOffAndStays()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    rig.kms->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b11),
+                           makeConnector(12, DRM_MODE_CONNECTOR_DisplayPort, 2, true, 0b10)};
+    QVERIFY(rig.start(""));
+    const OutputId dp = rig.output("DP-1");
+    QVERIFY(rig.present(dp, 400) && rig.completeFlip(20, 0));
+    QVERIFY(rig.present(rig.output("DP-2"), 500) && rig.completeFlip(21, 0));
+    QVERIFY(rig.present(dp, 401));
+    const std::uint64_t oldOwner = rig.kms->lastFlipOwner;
+    rig.kms->stuckCrtc = 21;
+    rig.framesDue.clear();
+    rig.kms->connectors[1].connected = false;
+    rig.kms->connectors.push_back(makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b01));
+    QVERIFY(rig.drm->handleHotplug());
+    QCOMPARE(rig.onConnector(10)->crtcId, 20u);
+    QVERIFY(std::ranges::contains(rig.framesDue, dp));
+    QVERIFY(rig.present(dp, 402));
+    QVERIFY(rig.isLit(10, 20));
+    QVERIFY(rig.completeFlip(20, oldOwner));
+    QVERIFY(rig.drm->hasPendingPageFlip(dp));
+    QVERIFY(rig.completeFlip(20, rig.kms->lastFlipOwner));
+    QVERIFY(!rig.drm->hasPendingPageFlip(dp));
+}
+
+/// DP-1 stays, but goes off with the whole card while its flip is pending. The event of that flip still counts.
+void Phase8DrmTest::testAFlipThatIsPendingWhenTheCardGoesOff()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    rig.kms->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b01),
+                           makeConnector(12, DRM_MODE_CONNECTOR_DisplayPort, 2, true, 0b10)};
+    QVERIFY(rig.start(""));
+    const OutputId dp = rig.output("DP-1");
+    QVERIFY(rig.present(dp, 400) && rig.completeFlip(20, 0));
+    QVERIFY(rig.present(rig.output("DP-2"), 500) && rig.completeFlip(21, 0));
+    QVERIFY(rig.present(dp, 401));
+    const std::uint64_t owner = rig.kms->lastFlipOwner;
+    rig.kms->stuckCrtc = 21;
+    rig.kms->connectors[1].connected = false;
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(!rig.isLit(10, 20));
+    QVERIFY(rig.drm->hasPendingPageFlip(dp));
+    QVERIFY(rig.completeFlip(20, owner));
+    QVERIFY(!rig.drm->hasPendingPageFlip(dp));
+    QVERIFY(rig.present(dp, 402));
+    QVERIFY(rig.isLit(10, 20));
+}
+
+/// A CRTC does not go off. Its planes can serve the other CRTC too, but no new monitor gets them.
+void Phase8DrmTest::testThePlanesOfACrtcThatStaysOn()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    const KmsConnectorInfo hdmi = makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b10);
+    {
+        // The monitor of the CRTC went. Its primary plane is still on.
+        HotplugRig rig;
+        rig.kms->crtcs = {makeCrtc(20, 0), makeCrtc(21, 1)};
+        rig.kms->planes = {makePlane(30, 0b11, KmsPlaneType::Primary), makePlane(31, 0b11, KmsPlaneType::Primary)};
+        QVERIFY(rig.start(""));
+        QVERIFY(rig.present(rig.output("DP-1"), 400) && rig.completeFlip(20, 0));
+        rig.kms->stuckCrtc = 20;
+        rig.kms->connectors[0].connected = false;
+        QVERIFY(rig.drm->handleHotplug());
+        rig.kms->connectors.push_back(hdmi);
+        QVERIFY(rig.drm->handleHotplug());
+        QVERIFY(rig.present(rig.output("HDMI-A-1"), 401));
+        QVERIFY(rig.isLit(11, 21));
+    }
+    {
+        // The new monitor can use only the cursor plane of DP-1.
+        HotplugRig rig;
+        rig.kms->crtcs = {makeCrtc(20, 0), makeCrtc(21, 1)};
+        rig.kms->planes = {makePlane(30, 0b01, KmsPlaneType::Primary), makePlane(31, 0b10, KmsPlaneType::Primary),
+                           makePlane(40, 0b11, KmsPlaneType::Cursor), makePlane(41, 0b01, KmsPlaneType::Cursor)};
+        QVERIFY(rig.start(""));
+        QVERIFY(rig.present(rig.output("DP-1"), 400) && rig.completeFlip(20, 0));
+        QCOMPARE(rig.onConnector(10)->cursorPlaneId, 40u);
+        rig.kms->stuckCrtc = 20;
+        rig.framesDue.clear();
+        rig.kms->connectors.push_back(hdmi);
+        QVERIFY(rig.drm->handleHotplug());
+        QCOMPARE(rig.onConnector(10)->cursorPlaneId, 40u);
+        QVERIFY(!std::ranges::contains(rig.framesDue, rig.output("DP-1")));
+        QCOMPARE(rig.onConnector(11)->cursorPlaneId, 0u);
+        QVERIFY(rig.present(rig.output("HDMI-A-1"), 401));
+        QVERIFY(rig.isLit(11, 21));
+        QVERIFY(rig.isLit(10, 20));
+    }
+}
+
+/// The session comes back before the hotplug of a connector that the kernel forgot, and the other session showed
+/// HDMI-A-1 on another CRTC.
+void Phase8DrmTest::testAResumeBeforeTheHotplug()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    const KmsConnectorInfo hdmi = makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b11);
+    rig.kms->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b01), hdmi};
+    QVERIFY(rig.start(""));
+    QVERIFY(rig.present(rig.output("DP-1"), 400) && rig.completeFlip(20, 0));
+    QVERIFY(rig.present(rig.output("HDMI-A-1"), 401) && rig.completeFlip(21, 0));
+    rig.seat->triggerDisable();
+    rig.kms->kernel = {};
+    rig.kms->kernel.crtcOfConnector[11] = 20;
+    rig.kms->kernel.crtcs[20] = {.active = 1, .mode = 1};
+    rig.kms->connectors = {hdmi};
+    rig.seat->triggerEnable();
+    QVERIFY(rig.present(rig.output("HDMI-A-1"), 402));
+    QVERIFY(rig.isLit(11, 21));
+}
+
+/// The other session leaves DP-1 on another CRTC, and the hardware refuses the first request after the resume.
+void Phase8DrmTest::testAResumeWhenTheHardwareRefusesToTurnOff()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    QVERIFY(rig.start(""));
+    QVERIFY(rig.present(rig.output("DP-1"), 400) && rig.completeFlip(20, 0));
+    rig.seat->triggerDisable();
+    rig.kms->kernel = {};
+    rig.kms->kernel.crtcOfConnector[10] = 21;
+    rig.kms->kernel.crtcs[21] = {.active = 1, .mode = 1};
+    rig.kms->failCommit = true;
+    rig.seat->triggerEnable();
+    rig.kms->failCommit = false;
+    rig.kms->connectors.push_back(makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b10));
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.present(rig.output("HDMI-A-1"), 401));
+    QVERIFY(rig.isLit(11, 21));
+    QVERIFY(rig.present(rig.output("DP-1"), 402));
+    QVERIFY(rig.isLit(10, 20));
+}
+
+/// The other session can take a monitor off its CRTC before a dock takes the connector away.
+void Phase8DrmTest::testAConnectorThatTheKernelForgotDuringAnotherSession()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    QVERIFY(rig.start(""));
+    QVERIFY(rig.present(rig.output("DP-1"), 400) && rig.completeFlip(20, 0));
+    rig.seat->triggerDisable();
+    // Now the other session shows HDMI-A-1 on CRTC 20.
+    rig.kms->kernel = {};
+    rig.kms->kernel.crtcOfConnector[11] = 20;
+    rig.kms->kernel.crtcs[20] = {.active = 1, .mode = 1};
+    rig.kms->connectors = {makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b10)};
+    QVERIFY(rig.drm->handleHotplug());
+    rig.seat->triggerEnable();
+    QVERIFY(rig.present(rig.output("HDMI-A-1"), 401));
+    QVERIFY(rig.isLit(11, 21));
+}
+
+/// A monitor can be there before its list of modes.
+void Phase8DrmTest::testAMonitorThatGetsItsModesLater()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    QVERIFY(rig.start(""));
+    KmsConnectorInfo hdmi = makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b10);
+    const std::vector<KmsMode> modes = std::exchange(hdmi.modes, {});
+    rig.kms->connectors.push_back(hdmi);
+    QVERIFY(rig.drm->handleHotplug());
+    rig.kms->connectors[1].modes = modes;
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1920, 1.0));
+    QVERIFY(rig.present(rig.output("HDMI-A-1"), 400));
+    QVERIFY(rig.isLit(11, 21));
+}
+
+void Phase8DrmTest::testAChoiceOfTheUserAfterARefusal_data()
+{
+    QTest::addColumn<bool>("stored");
+    QTest::addColumn<QString>("choice");
+    for (const char* const choice : {"off and on", "the same mode", "scale", "reload"}) {
+        QTest::addRow("entry, %s", choice) << false << QString::fromLatin1(choice);
+        QTest::addRow("stored configuration, %s", choice) << true << QString::fromLatin1(choice);
+    }
+    QTest::newRow("entry, stored configuration") << false << QStringLiteral("stored");
+}
+
+void Phase8DrmTest::testAChoiceOfTheUserAfterARefusal()
+{
+    QFETCH(const bool, stored);
+    QFETCH(const QString, choice);
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    rig.kms->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b11),
+                           makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b11)};
+    QVERIFY(rig.start(stored ? "" : R"({"name": "HDMI-A-1", "width": 1280, "height": 720, "scale": 1.25})"));
+    if (stored) {
+        rig.store({HotplugRig::storedEntry("HDMI-A-1", 1280, 720, 1.25)});
+    }
+    const OutputId id = rig.output("HDMI-A-1");
+    rig.kms->failCommit = true;
+    if (stored) {
+        QVERIFY(!rig.comp.applyStoredOutputConfigForCurrentSet());
+    } else {
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("Backend rejected.*HDMI-A-1")));
+        rig.configure(id);
+    }
+    rig.kms->failCommit = false;
+
+    const QString name = QStringLiteral("HDMI-A-1");
+    OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+    std::int32_t width = 1920;
+    double scale = 1.0;
+    if (choice == QLatin1String("off and on")) {
+        QVERIFY(outputs.setEnabled(name, false));
+        QVERIFY(outputs.setEnabled(name, true));
+    } else if (choice == QLatin1String("the same mode")) {
+        QVERIFY(outputs.setMode(name, 1920, 1080, 60000));
+    } else if (choice == QLatin1String("scale")) {
+        QVERIFY(outputs.setScale(name, scale = 1.5));
+    } else if (choice == QLatin1String("stored")) {
+        rig.store({HotplugRig::storedEntry("HDMI-A-1", 1920, 1080, scale = 1.75)});
+        QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+    } else {
+        rig.config->applyTo(rig.comp, nullptr, nullptr);
+        if (!stored) {
+            // The entry works now, and the user changes the scale without a call that forgets it.
+            width = 1280;
+            QVERIFY(rig.comp.setOutputScale(id, scale = 1.5));
+        }
+    }
+    rig.seat->triggerDisable();
+    rig.seat->triggerEnable();
+    QVERIFY(rig.isConfigured("HDMI-A-1", width, scale));
+}
+
+void Phase8DrmTest::testAnEdidThatCannotBeRead()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    QVERIFY(rig.start(""));
+    const OutputId id = rig.output("DP-1");
+    KmsConnectorInfo& dp = rig.kms->connectors[0];
+    const KmsConnectorInfo good = dp;
+    dp.make.clear();
+    dp.model.clear();
+    dp.serial.clear();
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.comp.outputs().alive(id));
+    dp = good;
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.comp.outputs().alive(id));
+    // Another identity after that is another monitor.
+    dp.serial = "OTHER";
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(!rig.comp.outputs().alive(id));
+}
+
+/// On some hardware a primary plane can go to each CRTC. The kernel refuses to move one that is on.
+void Phase8DrmTest::testPlanesThatServeSeveralCrtcs()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    {
+        HotplugRig rig;
+        rig.kms->crtcs = {makeCrtc(20, 0), makeCrtc(21, 1)};
+        rig.kms->planes = {makePlane(30, 0b11, KmsPlaneType::Primary), makePlane(31, 0b11, KmsPlaneType::Primary),
+                           makePlane(40, 0b11, KmsPlaneType::Cursor), makePlane(41, 0b11, KmsPlaneType::Cursor)};
+        QVERIFY(rig.start(R"({"name": "HDMI-A-1", "width": 1280, "height": 720, "scale": 1.25})"));
+        const OutputId dp = rig.output("DP-1");
+        QVERIFY(rig.present(dp, 400) && rig.completeFlip(20, 0));
+        rig.framesDue.clear();
+        // The new connector comes first in the list of the kernel.
+        rig.kms->connectors.insert(rig.kms->connectors.begin(),
+                                   makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b11));
+        QVERIFY(rig.drm->handleHotplug());
+        QCOMPARE(rig.onConnector(10)->primaryPlaneId, 30u);
+        QCOMPARE(rig.onConnector(10)->cursorPlaneId, 40u);
+        QCOMPARE(rig.onConnector(11)->primaryPlaneId, 31u);
+        QCOMPARE(rig.onConnector(11)->cursorPlaneId, 41u);
+        // DP-1 goes on without a break.
+        QVERIFY(rig.isLit(10, 20));
+        QVERIFY(!std::ranges::contains(rig.framesDue, dp));
+        QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.25));
+        QVERIFY(rig.present(rig.output("HDMI-A-1"), 401));
+        QVERIFY(rig.isLit(11, 21));
+    }
+    {
+        // CRTC 21 can use only the plane that DP-1 has, so DP-1 takes the other one.
+        HotplugRig rig;
+        rig.kms->crtcs = {makeCrtc(20, 0), makeCrtc(21, 1)};
+        rig.kms->planes = {makePlane(30, 0b11, KmsPlaneType::Primary), makePlane(31, 0b01, KmsPlaneType::Primary)};
+        QVERIFY(rig.start(R"({"name": "HDMI-A-1", "width": 1280, "height": 720, "scale": 1.25})"));
+        const OutputId dp = rig.output("DP-1");
+        QVERIFY(rig.present(dp, 400) && rig.completeFlip(20, 0));
+        QCOMPARE(rig.onConnector(10)->primaryPlaneId, 30u);
+        rig.kms->connectors.push_back(makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b11));
+        QVERIFY(rig.drm->handleHotplug());
+        QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.25));
+        QCOMPARE(rig.onConnector(10)->primaryPlaneId, 31u);
+        QVERIFY(rig.present(rig.output("HDMI-A-1"), 401));
+        QVERIFY(rig.present(dp, 402));
+        QVERIFY(rig.isLit(10, 20));
+        QVERIFY(rig.isLit(11, 21));
+    }
+}
+
+void Phase8DrmTest::testAnotherMonitorOnTheSameConnector_data()
+{
+    QTest::addColumn<bool>("otherTerminal");
+    QTest::addColumn<bool>("stored");
+    QTest::newRow("entry") << false << false;
+    QTest::newRow("stored configuration") << false << true;
+    QTest::newRow("entry, another terminal is active") << true << false;
+    QTest::newRow("stored configuration, another terminal is active") << true << true;
+}
+
+void Phase8DrmTest::testAnotherMonitorOnTheSameConnector()
+{
+    QFETCH(const bool, otherTerminal);
+    QFETCH(const bool, stored);
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    rig.kms->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b11),
+                           makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b11)};
+    // The first monitor on HDMI-A-1 is not the one that has a configuration.
+    rig.kms->connectors[1].serial = "OLD";
+    QVERIFY(rig.start(stored ? "" : R"({"serial": "SN-11", "width": 1280, "height": 720, "scale": 1.25})"));
+    if (stored) {
+        rig.store({HotplugRig::storedEntry("HDMI-A-1", 1280, 720, 1.25)});
+    }
+    QVERIFY(rig.present(rig.output("HDMI-A-1"), 400));
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1920, 1.0));
+    if (otherTerminal) {
+        rig.seat->triggerDisable();
+    }
+    rig.kms->connectors[1].serial = "SN-11";
+    QVERIFY(rig.drm->handleHotplug());
+    if (otherTerminal) {
+        rig.seat->triggerEnable();
+    }
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.25));
+    const OutputId id = rig.output("HDMI-A-1");
+    QCOMPARE(rig.comp.outputs().cold(id)->serial, std::string("SN-11"));
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.0));
+    QVERIFY(std::ranges::contains(rig.framesDue, id));
+    QVERIFY(rig.present(id, 401));
+    QVERIFY(rig.isLit(11, rig.onConnector(11)->crtcId));
+}
+
+void Phase8DrmTest::testTheConfiguredModeAfterABadLink()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    QVERIFY(rig.start(R"({"name": "HDMI-A-1", "width": 1280, "height": 720, "scale": 1.25})"));
+    rig.kms->connectors.push_back(makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b10));
+    QVERIFY(rig.drm->handleHotplug());
+    const OutputId id = rig.output("HDMI-A-1");
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.25));
+    QVERIFY(rig.present(id, 400) && rig.completeFlip(21, 0));
+    rig.framesDue.clear();
+
+    // The mode is still there, so it stays. The output needs a modeset that resets the link.
+    KmsConnectorInfo& hdmi = rig.kms->connectors[1];
+    const std::vector<KmsMode> allModes = hdmi.modes;
+    hdmi.linkStatus = DRM_MODE_LINK_STATUS_BAD;
+    QVERIFY(rig.comp.setOutputScale(id, 1.5));
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.5));
+    QVERIFY(rig.onConnector(11)->clearLinkStatus && rig.onConnector(11)->fullModesetRequired);
+    QVERIFY(std::ranges::contains(rig.framesDue, id));
+    QVERIFY(rig.present(id, 401));
+
+    // The link can carry only one other mode, so the output uses that until the configured one is there again.
+    hdmi.modes = {kmsModeFromRaw(makeRawMode(1024, 768, 65000, 1344, 806, true))};
+    QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("HDMI-A-1.*has no mode with the size")));
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1024, 1.25));
+    hdmi.linkStatus = DRM_MODE_LINK_STATUS_GOOD;
+    hdmi.modes = allModes;
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.25));
+}
+
+void Phase8DrmTest::testTheConfigurationOfAnOutputThatStaysOff()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    QVERIFY(rig.start(R"({"name": "DP-1", "width": 1280, "height": 720, "scale": 1.25})"));
+    const QString name = QStringLiteral("DP-1");
+    const OutputId id = rig.output("DP-1");
+    OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+    QVERIFY(outputs.setEnabled(name, false));
+    rig.configure(id);
+    QVERIFY(!rig.comp.outputs().hot(id)->enabled);
+    // The compositor and the hardware agree about the mode, before and after the output goes on.
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.25));
+    QVERIFY(outputs.setEnabled(name, true));
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.25));
+    QVERIFY(outputs.setMode(name, 1280, 720, 60000));
+    QVERIFY(rig.isConfigured("DP-1", 1280, 1.25));
+}
+
+void Phase8DrmTest::testASizeThatTheMonitorDoesNotHave()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    QVERIFY(rig.start(R"({"name": "HDMI-A-1", "width": 1234, "height": 777, "scale": 1.25, "transform": "90"})"));
+    QVERIFY(rig.comp.outputs().alive(rig.output("DP-1")));
+    rig.kms->connectors.push_back(makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b10));
+    QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("HDMI-A-1.*has no mode with the size")));
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1920, 1.25));
+    QCOMPARE(rig.comp.outputs().hot(rig.output("HDMI-A-1"))->transform, 1);
+
+    // The stored configuration applies to each monitor of the set.
+    rig.store({HotplugRig::storedEntry("HDMI-A-1", 1234, 777, 1.75), HotplugRig::storedEntry("DP-1", 1280, 720, 1.5)});
+    QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1920, 1.75));
+    QVERIFY(rig.isConfigured("DP-1", 1280, 1.5));
+    QCOMPARE(rig.problems.size(), std::size_t{1});
+    QCOMPARE(rig.problems[0].first, std::string("HDMI-A-1"));
+    QCOMPARE(rig.problems[0].second, StoredOutputProblem::ModeMissing);
+
+    // A refusal of the hardware does not stay silent, and the configuration applies when the session comes back.
+    rig.problems.clear();
+    rig.store({HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0)});
+    rig.kms->failCommit = true;
+    QVERIFY(!rig.comp.applyStoredOutputConfigForCurrentSet());
+    QCOMPARE(rig.problems.size(), std::size_t{1});
+    QCOMPARE(rig.problems[0].second, StoredOutputProblem::Refused);
+    QVERIFY(rig.isConfigured("DP-1", 1280, 1.5));
+    rig.kms->failCommit = false;
+    rig.seat->triggerDisable();
+    rig.seat->triggerEnable();
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.0));
+
+    // The output goes to its preferred mode, not to the one that it has now.
+    OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+    QVERIFY(outputs.setMode(QStringLiteral("DP-1"), 1280, 720, 60000));
+    rig.store({HotplugRig::storedEntry("DP-1", 1234, 777, 1.0)});
+    QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.0));
 }
 
 void Phase8DrmTest::testKmsDpmsPowerOffWakeAndDeferredPageFlip()
@@ -2868,7 +4151,7 @@ void Phase8DrmTest::testKmsDpmsVtSwitchHotplugAndHeadlessFallback()
         comp.shutdown();
     });
     auto* drm = static_cast<DrmBackend*>(comp.backend());
-    const OutputId dp1 = comp.outputByName("DP-1");
+    OutputId dp1 = comp.outputByName("DP-1");
     const OutputId hdmi1 = comp.outputByName("HDMI-A-1");
     QVERIFY(dp1.isValid() && hdmi1.isValid());
 
@@ -2934,6 +4217,7 @@ void Phase8DrmTest::testKmsDpmsVtSwitchHotplugAndHeadlessFallback()
         zwlr_output_power_manager_v1* mgr = nullptr;
         wl_output* dpWlOutput = nullptr;
         std::vector<std::uint32_t> modes;
+        bool failed = false;
     } pc;
     wl_registry* const reg = wl_display_get_registry(cDisp);
     zwlr_output_power_v1* dpPower = nullptr;
@@ -2976,7 +4260,10 @@ void Phase8DrmTest::testKmsDpmsVtSwitchHotplugAndHeadlessFallback()
             [](void* d, zwlr_output_power_v1*, std::uint32_t mode) {
                 static_cast<PowerClient*>(d)->modes.push_back(mode);
             },
-        .failed = [](void*, zwlr_output_power_v1*) { },
+        .failed =
+            [](void* d, zwlr_output_power_v1*) {
+                static_cast<PowerClient*>(d)->failed = true;
+            },
     };
     zwlr_output_power_v1_add_listener(dpPower, &kPowL, &pc);
     pumpWayland(comp, cDisp);
@@ -2991,13 +4278,18 @@ void Phase8DrmTest::testKmsDpmsVtSwitchHotplugAndHeadlessFallback()
     QVERIFY(drm->handleHotplug());
     pumpWayland(comp, cDisp);
 
+    // Another monitor is another output, which is on. The power object of the old one ends.
+    QVERIFY(!comp.outputs().alive(dp1));
+    QVERIFY(pc.failed);
+    dp1 = comp.outputByName("DP-1");
+    QVERIFY(dp1.isValid());
+    QCOMPARE(comp.outputs().cold(dp1)->serial, std::string("SN-REPLACEMENT-99"));
     QVERIFY(comp.outputs().hot(dp1)->powerOn);
     QVERIFY(drm->kms().findOutputById(dp1)->powerOn);
     QVERIFY(drm->kms().findOutputById(dp1)->fullModesetRequired);
     QVERIFY(drm->canPresentOutput(dp1));
     QCOMPARE(comp.outputs().hot(dp1)->pixelWidth, 2560);
     QCOMPARE(comp.outputs().hot(dp1)->pixelHeight, 1440);
-    QCOMPARE(pc.modes.back(), static_cast<std::uint32_t>(ZWLR_OUTPUT_POWER_V1_MODE_ON));
     QCOMPARE(wokenOutputs.size(), std::size_t{1});
     QCOMPARE(wokenOutputs.front(), dp1);
 

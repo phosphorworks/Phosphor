@@ -14,7 +14,9 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace Phosphor {
 namespace {
@@ -24,6 +26,18 @@ constexpr std::uint32_t kFixed16Shift = 16;
 [[nodiscard]] std::uint64_t toFixed16(std::int32_t px) noexcept
 {
     return static_cast<std::uint64_t>(std::max<std::int32_t>(0, px)) << kFixed16Shift;
+}
+
+/// What the kernel gives back with the event of a flip of @p out.
+[[nodiscard]] void* flipUserData(const KmsOutput& out) noexcept
+{
+    return reinterpret_cast<void*>(static_cast<std::uintptr_t>(out.flipOwner));
+}
+
+/// Whether two lists of the modes of a connector are the same, for the modes that a configuration can name.
+[[nodiscard]] bool hasSameModes(const KmsConnectorInfo& a, const KmsConnectorInfo& b)
+{
+    return std::ranges::equal(a.modes, b.modes, {}, &KmsMode::toOutputModeInfo, &KmsMode::toOutputModeInfo);
 }
 
 } // namespace
@@ -66,6 +80,9 @@ bool KmsDevice::init(int drmFd)
 
     const std::vector<KmsAssignment> assignments = matchConnectorsToCrtcs(m_connectors, m_crtcs, m_planes);
     m_outputs.clear();
+    m_allPipesOffDue = false;
+    m_goneConnectors.clear();
+    m_assignmentDue = false;
     m_outputs.reserve(assignments.size());
 
     for (const KmsAssignment& asgn : assignments) {
@@ -75,6 +92,7 @@ bool KmsDevice::init(int drmFd)
         }
         KmsOutput out;
         out.connectorId = asgn.connectorId;
+        out.flipOwner = ++m_lastFlipOwner;
         out.crtcId = asgn.crtcId;
         out.pipeIndex = asgn.pipeIndex;
         out.primaryPlaneId = asgn.primaryPlaneId;
@@ -117,6 +135,9 @@ void KmsDevice::shutdown()
     m_scanoutConfigCache.clear();
     m_scanoutTestOnlyCalls = 0;
     m_outputs.clear();
+    m_allPipesOffDue = false;
+    m_goneConnectors.clear();
+    m_assignmentDue = false;
     m_connectors.clear();
     m_crtcs.clear();
     m_planes.clear();
@@ -209,10 +230,10 @@ void KmsDevice::destroyOutputResources(KmsOutput& out)
     }
 }
 
-KmsOutput* KmsDevice::findOutputByCrtc(std::uint32_t crtcId) noexcept
+KmsOutput* KmsDevice::findOutputByFlip(const KmsPageFlipEvent& event) noexcept
 {
     for (KmsOutput& o : m_outputs) {
-        if (o.crtcId == crtcId) {
+        if (o.crtcId == event.crtcId && (event.owner == 0 || event.owner == o.flipOwner)) {
             return &o;
         }
     }
@@ -589,7 +610,7 @@ void KmsDevice::clearOverlayPlanes(OutputId outputId)
 }
 
 bool KmsDevice::tryAsyncAtomicFlip(KmsOutput& out, std::uint32_t fbId, int atomicInFence,
-                                   const std::vector<drm_mode_rect>& damageClips, void* flipUserData)
+                                   const std::vector<drm_mode_rect>& damageClips)
 {
     if (!m_initialized || !m_ops || m_drmFd < 0 || !m_supportsAtomicAsyncPageFlip || !m_sessionActive || fbId == 0
         || out.currentFbId == 0 || out.fullModesetRequired || out.hasPendingGammaOnResume || out.cursorCommitPending
@@ -639,7 +660,7 @@ bool KmsDevice::tryAsyncAtomicFlip(KmsOutput& out, std::uint32_t fbId, int atomi
     }
 
     const std::uint32_t commitFlags = DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC;
-    const int rc = m_ops->atomicCommit(m_drmFd, updates, commitFlags, flipUserData);
+    const int rc = m_ops->atomicCommit(m_drmFd, updates, commitFlags, flipUserData(out));
     destroyCompositorBlob(damageBlobId);
     if (rc != 0) {
         return false;
@@ -1666,8 +1687,7 @@ bool KmsDevice::isBufferBusy(OutputId outputId, std::uint64_t bufferKey) const n
 }
 
 bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
-                                   const OutputDamageRing::DamageList& damagePx, void* flipUserData,
-                                   bool allowAsyncFlip)
+                                   const OutputDamageRing::DamageList& damagePx, bool allowAsyncFlip)
 {
     auto closeFence = [&]() {
         if (renderDoneSyncFd >= 0) {
@@ -1737,7 +1757,7 @@ bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& bu
     // Fast path: asynchronous tearing page flip when requested and safe under workspace#32 section 8.
     const bool asyncSafe = allowAsyncFlip && !out->currentHasCustomRect && buffer.drmFormat == out->currentScanoutFormat
         && buffer.width == out->currentMode.width && buffer.height == out->currentMode.height;
-    if (asyncSafe && tryAsyncAtomicFlip(*out, fbId, atomicInFence, damageClips, flipUserData)) {
+    if (asyncSafe && tryAsyncAtomicFlip(*out, fbId, atomicInFence, damageClips)) {
         closeFence();
         out->pendingFbKey = buffer.bufferKey;
         out->pendingHasCustomRect = false;
@@ -1828,7 +1848,7 @@ bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& bu
     applyCurrentCursorToStaged(*out, st);
     st.damageClips = std::move(damageClips);
 
-    const bool ok = testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData);
+    const bool ok = testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData(*out));
     closeFence();
     if (overlayInFence >= 0) {
         ::close(overlayInFence);
@@ -2030,8 +2050,7 @@ bool KmsDevice::testDirectScanout(OutputId outputId, const DirectScanoutBuffer& 
 }
 
 bool KmsDevice::presentDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer, int acquireSyncFd,
-                                     const OutputDamageRing::DamageList& damagePx, void* flipUserData,
-                                     bool allowAsyncFlip)
+                                     const OutputDamageRing::DamageList& damagePx, bool allowAsyncFlip)
 {
     auto closeFence = [&]() {
         if (acquireSyncFd >= 0) {
@@ -2094,8 +2113,7 @@ bool KmsDevice::presentDirectScanout(OutputId outputId, const DirectScanoutBuffe
         && out->currentSrcX16 == buffer.srcX16 && out->currentSrcY16 == buffer.srcY16
         && out->currentSrcW16 == buffer.srcW16 && out->currentSrcH16 == buffer.srcH16
         && buffer.dmabuf.drmFormat == out->currentScanoutFormat;
-    if (allowAsyncFlip && samePrimaryGeometry
-        && tryAsyncAtomicFlip(*out, fbId, atomicInFence, damageClips, flipUserData)) {
+    if (allowAsyncFlip && samePrimaryGeometry && tryAsyncAtomicFlip(*out, fbId, atomicInFence, damageClips)) {
         closeFence();
         out->pendingFbKey = buffer.dmabuf.bufferKey;
         out->pendingHasCustomRect = true;
@@ -2193,7 +2211,7 @@ bool KmsDevice::presentDirectScanout(OutputId outputId, const DirectScanoutBuffe
         buffer.colorRange,
     };
 
-    const bool ok = testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData);
+    const bool ok = testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData(*out));
     closeFence();
     if (!ok) {
         m_scanoutConfigCache.erase(cacheKey);
@@ -2239,7 +2257,7 @@ bool KmsDevice::ensureShmFallbackBuffers(KmsOutput& out, std::uint32_t width, st
 
 bool KmsDevice::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremul, std::int32_t width,
                                 std::int32_t height, std::int32_t strideBytes,
-                                const OutputDamageRing::DamageList& damagePx, void* flipUserData)
+                                const OutputDamageRing::DamageList& damagePx)
 {
     if (!m_initialized || !m_sessionActive || !rgbaPremul || width <= 0 || height <= 0
         || static_cast<std::int64_t>(strideBytes) < static_cast<std::int64_t>(width) * 4) {
@@ -2330,7 +2348,7 @@ bool KmsDevice::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremu
         }
     }
 
-    if (!testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData)) {
+    if (!testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData(*out))) {
         return false;
     }
     if (out->overlayStaged) {
@@ -2658,7 +2676,7 @@ bool KmsDevice::updateHardwareCursor(OutputId outputId, const RectI& outputLogic
     return true;
 }
 
-void KmsDevice::flushPendingCursor(OutputId outputId, void* flipUserData)
+void KmsDevice::flushPendingCursor(OutputId outputId)
 {
     KmsOutput* const out = findOutputById(outputId);
     if (!out || !out->cursorCommitPending || !m_initialized || !m_sessionActive || out->cursorPlaneId == 0
@@ -2684,7 +2702,7 @@ void KmsDevice::flushPendingCursor(OutputId outputId, void* flipUserData)
     applyCurrentPrimaryRectToStaged(*out, st);
     applyCurrentCursorToStaged(*out, st);
 
-    if (testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData)) {
+    if (testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData(*out))) {
         out->cursorCommitPending = false;
         out->pendingWasAsyncFlip = false;
         out->pendingFbKey = 0;
@@ -2710,7 +2728,7 @@ bool KmsDevice::drainPageFlips(std::vector<KmsPageFlipEvent>& outFlips)
     std::vector<DeferredPowerOff> deferredPowerOffs;
     for (std::size_t i = 0; i < outFlips.size(); ++i) {
         KmsPageFlipEvent& ev = outFlips[i];
-        if (KmsOutput* const out = findOutputByCrtc(ev.crtcId)) {
+        if (KmsOutput* const out = findOutputByFlip(ev)) {
             if (out->pendingFlipKind == KmsPendingFlipKind::DirectScanout) {
                 ev.wasDirectScanout = true;
                 out->currentFbKey = out->pendingFbKey;
@@ -2772,6 +2790,61 @@ bool KmsDevice::drainPageFlips(std::vector<KmsPageFlipEvent>& outFlips)
     return true;
 }
 
+std::vector<KmsAssignment> KmsDevice::matchAroundLitCrtcs(std::vector<KmsConnectorInfo> connectors,
+                                                          const std::vector<KmsCrtcInfo>& crtcs,
+                                                          std::vector<KmsPlaneInfo> planes) const
+{
+    const auto maskOf = [&crtcs](std::uint32_t crtcId) {
+        const auto it = std::ranges::find(crtcs, crtcId, &KmsCrtcInfo::crtcId);
+        return it == crtcs.end() || it->pipeIndex >= 32 ? 0u : std::uint32_t{1} << it->pipeIndex;
+    };
+    std::uint32_t litMask = 0;
+    std::unordered_map<std::uint32_t, std::uint32_t> crtcOfConnector;
+    for (const std::vector<KmsConnectorInfo>* const list : {&std::as_const(connectors), &m_goneConnectors}) {
+        for (const KmsConnectorInfo& conn : *list) {
+            const std::uint32_t crtcId = m_ops->connectorCrtc(m_drmFd, conn);
+            if (const std::uint32_t mask = maskOf(crtcId); mask != 0) {
+                litMask |= mask;
+                crtcOfConnector.emplace(conn.connectorId, crtcId);
+            }
+        }
+    }
+    for (KmsConnectorInfo& conn : connectors) {
+        if (const auto it = crtcOfConnector.find(conn.connectorId); it != crtcOfConnector.end()) {
+            conn.currentCrtcId = it->second;
+            conn.possibleCrtcsMask = maskOf(it->second);
+        } else {
+            conn.possibleCrtcsMask &= ~litMask;
+        }
+    }
+    for (KmsPlaneInfo& plane : planes) {
+        const std::uint32_t planeCrtcId = m_ops->planeCrtc(m_drmFd, plane.planeId);
+        std::uint32_t mask = maskOf(planeCrtcId);
+        for (KmsConnectorInfo& conn : connectors) {
+            // The record of an output that moved during another session names other planes.
+            const auto it = crtcOfConnector.find(conn.connectorId);
+            if (it != crtcOfConnector.end() && it->second == planeCrtcId) {
+                if (plane.type == KmsPlaneType::Primary) {
+                    conn.currentPrimaryPlaneId = plane.planeId;
+                } else if (plane.type == KmsPlaneType::Cursor) {
+                    conn.currentCursorPlaneId = plane.planeId;
+                }
+            }
+        }
+        for (const KmsOutput& out : m_outputs) {
+            const auto it = crtcOfConnector.find(out.connectorId);
+            if (it != crtcOfConnector.end() && it->second == out.crtcId
+                && (plane.planeId == out.primaryPlaneId || plane.planeId == out.cursorPlaneId)) {
+                mask = maskOf(out.crtcId); // The cursor plane can be off now.
+            }
+        }
+        if (mask != 0) {
+            plane.possibleCrtcsMask = mask;
+        }
+    }
+    return matchConnectorsToCrtcs(connectors, crtcs, planes);
+}
+
 bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
 {
     outResult = KmsHotplugResult{};
@@ -2790,61 +2863,116 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
     for (KmsConnectorInfo& nc : newConnectors) {
         if (const KmsOutput* const oldOut = findOutputByConnector(nc.connectorId)) {
             nc.currentCrtcId = oldOut->crtcId;
+            nc.currentPrimaryPlaneId = oldOut->primaryPlaneId;
+            nc.currentCursorPlaneId = oldOut->cursorPlaneId;
+            // One failed read of the EDID gives no identity. That is not another monitor.
+            const KmsConnectorInfo* const before = findConnector(nc.connectorId);
+            if (before && nc.make.empty() && nc.model.empty() && nc.serial.empty()) {
+                nc.make = before->make;
+                nc.model = before->model;
+                nc.serial = before->serial;
+            }
         }
         if (nc.connected && nc.hasLinkStatus && nc.linkStatus == DRM_MODE_LINK_STATUS_BAD) {
             outResult.badLinkConnectors.push_back(nc.connectorId);
         }
     }
 
-    const std::vector<KmsAssignment> newAssignments = matchConnectorsToCrtcs(newConnectors, newCrtcs, newPlanes);
-    std::unordered_set<std::uint32_t> matchedConnIds;
-    for (const KmsAssignment& a : newAssignments) {
-        matchedConnIds.insert(a.connectorId);
-    }
+    std::vector<KmsAssignment> newAssignments = matchConnectorsToCrtcs(newConnectors, newCrtcs, newPlanes);
+    // The records of the outputs that stay, by what happens to them.
+    std::unordered_set<std::uint32_t> keptConnIds;
+    std::unordered_set<std::uint32_t> movedConnIds;
+    std::unordered_set<std::uint32_t> newModesConnIds;
+    const auto compareWithOutputs = [&] {
+        keptConnIds.clear();
+        movedConnIds.clear();
+        newModesConnIds.clear();
+        for (const KmsAssignment& asgn : newAssignments) {
+            const KmsOutput* const out = findOutputByConnector(asgn.connectorId);
+            const KmsConnectorInfo* const before = findConnector(asgn.connectorId);
+            const auto now = std::ranges::find(newConnectors, asgn.connectorId, &KmsConnectorInfo::connectorId);
+            if (!out || !before || now == newConnectors.end()) {
+                continue;
+            }
+            if (before->make != now->make || before->model != now->model || before->serial != now->serial) {
+                // Another monitor on the same connector is another output. The old one goes, and the new one comes.
+                continue;
+            }
+            keptConnIds.insert(asgn.connectorId);
+            if (asgn.crtcId != out->crtcId || asgn.primaryPlaneId != out->primaryPlaneId
+                || (out->cursorPlaneId != 0 && asgn.cursorPlaneId != out->cursorPlaneId)) {
+                movedConnIds.insert(asgn.connectorId);
+            }
+            if (!hasSameModes(*before, *now)) {
+                newModesConnIds.insert(asgn.connectorId);
+            }
+        }
+    };
+    compareWithOutputs();
 
-    // Disable disconnected outputs atomically in KMS before dropping their KmsOutput records.
-    std::vector<KmsStagedOutputState> disableRemoved;
+    // An output that goes, or that moves to another CRTC or plane, first goes off where it is now. Drivers refuse
+    // two connectors on one CRTC, and a plane that goes from one CRTC to another while it is on. The moved output goes
+    // on again with its next frame.
+    const auto isOnCrtc = [this](const KmsOutput& out) {
+        const KmsConnectorInfo* const conn = findConnector(out.connectorId);
+        return conn && m_ops->connectorCrtc(m_drmFd, *conn) != 0;
+    };
+    std::vector<KmsStagedOutputState> leaving;
+    std::unordered_map<std::uint32_t, bool> powerOfMoved;
     for (const KmsOutput& out : m_outputs) {
-        if (matchedConnIds.find(out.connectorId) == matchedConnIds.end()) {
-            KmsStagedOutputState dis;
-            dis.connectorId = out.connectorId;
-            dis.crtcId = out.crtcId;
-            dis.primaryPlaneId = out.primaryPlaneId;
-            dis.cursorPlaneId = out.cursorPlaneId;
-            dis.enabled = false;
-            dis.powerOn = false;
-            dis.fullModesetRequired = true;
-            disableRemoved.push_back(dis);
+        if (!isOnCrtc(out)) {
+            continue; // It is off. The kernel can also have forgotten a connector that a dock took away.
+        }
+        const bool stays = keptConnIds.contains(out.connectorId);
+        if (stays && (!out.enabled || !movedConnIds.contains(out.connectorId))) {
+            continue;
+        }
+        KmsStagedOutputState off = buildPowerOffStagedState(out, /*detachConnector=*/true);
+        off.enabled = stays;
+        leaving.push_back(off);
+        if (stays) {
+            powerOfMoved.emplace(out.connectorId, out.powerOn);
         }
     }
-    if (!disableRemoved.empty() && m_sessionActive) {
-        (void)testOrCommitStaged(disableRemoved, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
+    const auto turnOff = [this](const std::vector<KmsStagedOutputState>& states) {
+        return testOrCommitStaged(states, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
+    };
+    if (!m_sessionActive) {
+        m_allPipesOffDue = m_allPipesOffDue || !leaving.empty();
+    } else if (!leaving.empty() && !turnOff(leaving)) {
+        for (const KmsStagedOutputState& off : leaving) {
+            if (!turnOff({off})) {
+                m_allPipesOffDue = true;
+            }
+        }
+    }
+    updateGoneConnectors(newConnectors);
+    // Nothing can use a CRTC while its old routing stays, so each output starts again.
+    std::vector<std::uint32_t> offCrtcs;
+    if (m_sessionActive && m_allPipesOffDue) {
+        offCrtcs = turnAllPipesOff(newConnectors);
+    }
+    // What did not go off stays where it is, with its frames and its pending flip. No other output shares its CRTC or
+    // planes, so a monitor can stay without a CRTC until the next hotplug or resume.
+    m_assignmentDue = m_sessionActive && m_allPipesOffDue;
+    if (m_assignmentDue) {
+        newAssignments = matchAroundLitCrtcs(newConnectors, newCrtcs, newPlanes);
+        compareWithOutputs();
+    }
+    for (const auto& [connectorId, poweredOn] : powerOfMoved) {
+        if (KmsOutput* const out = findOutputByConnector(connectorId)) {
+            out->powerOn = poweredOn;
+        }
     }
 
-    // Remove disconnected connectors and clean up their KMS resources.
+    // Remove the connectors that go and clean up their KMS resources.
     for (auto it = m_outputs.begin(); it != m_outputs.end();) {
-        if (matchedConnIds.find(it->connectorId) == matchedConnIds.end()) {
+        if (!keptConnIds.contains(it->connectorId)) {
             outResult.removedConnectors.push_back(it->connectorId);
             destroyOutputResources(*it);
             it = m_outputs.erase(it);
         } else {
             ++it;
-        }
-    }
-
-    // Snapshot connected monitor identities before replacing m_connectors so
-    // replacing a monitor on the same connector resets stale DPMS power state.
-    struct OldConnectorIdentity
-    {
-        std::string make;
-        std::string model;
-        std::string serial;
-    };
-    std::unordered_map<std::uint32_t, OldConnectorIdentity> oldIdentities;
-    oldIdentities.reserve(m_connectors.size());
-    for (const KmsConnectorInfo& c : m_connectors) {
-        if (c.connected) {
-            oldIdentities.emplace(c.connectorId, OldConnectorIdentity{c.make, c.model, c.serial});
         }
     }
 
@@ -2859,21 +2987,12 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
         }
         const bool isBadLink = conn->hasLinkStatus && conn->linkStatus == DRM_MODE_LINK_STATUS_BAD;
         if (KmsOutput* const existing = findOutputByConnector(asgn.connectorId)) {
-            bool monitorReplaced = false;
-            if (const auto idIt = oldIdentities.find(asgn.connectorId); idIt != oldIdentities.end()) {
-                const OldConnectorIdentity& prev = idIt->second;
-                const bool hadId = !prev.make.empty() || !prev.model.empty() || !prev.serial.empty();
-                const bool hasId = !conn->make.empty() || !conn->model.empty() || !conn->serial.empty();
-                if ((hadId || hasId)
-                    && (prev.make != conn->make || prev.model != conn->model || prev.serial != conn->serial)) {
-                    monitorReplaced = true;
-                }
-            }
-            if (existing->crtcId != asgn.crtcId || existing->primaryPlaneId != asgn.primaryPlaneId) {
+            if (movedConnIds.contains(asgn.connectorId)) {
                 if (existing->crtcId != asgn.crtcId) {
                     destroyCompositorBlob(existing->activeModeBlobId);
                     existing->activeModeBlobId = 0;
                 }
+                existing->flipOwner = ++m_lastFlipOwner;
                 existing->crtcId = asgn.crtcId;
                 existing->pipeIndex = asgn.pipeIndex;
                 existing->primaryPlaneId = asgn.primaryPlaneId;
@@ -2897,7 +3016,7 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
                 existing->stagedOverlayFbId = 0;
                 existing->stagedOverlayFbKey = 0;
                 existing->pendingFlipKind = KmsPendingFlipKind::None;
-                if (existing->pendingPowerOff && !monitorReplaced) {
+                if (existing->pendingPowerOff) {
                     existing->pendingPowerOff = false;
                     if (m_sessionActive && !existing->powerOn) {
                         const KmsStagedOutputState powerOffSt =
@@ -2971,44 +3090,40 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
                     }
                 }
                 existing->overlayPlaneIds = asgn.overlayPlaneIds;
+                if (existing->cursorPlaneId == 0) {
+                    existing->cursorPlaneId = asgn.cursorPlaneId; // Another output gave it free.
+                }
+                if (std::ranges::contains(offCrtcs, existing->crtcId)) {
+                    if (!existing->flipPending) {
+                        existing->flipOwner = ++m_lastFlipOwner; // The event of an older flip can still come.
+                    }
+                    outResult.reassignedConnectors.push_back(asgn.connectorId);
+                }
             }
-            bool modeChanged = false;
-            if (monitorReplaced) {
-                const bool wasPoweredOff = !existing->powerOn || existing->pendingPowerOff;
-                existing->powerOn = true;
-                existing->pendingPowerOff = false;
+            // The kernel drops the modes that a bad link cannot carry, so a mode that is still there can stay.
+            const KmsMode* const same = findMatchingMode(
+                *conn, existing->currentMode.width, existing->currentMode.height, existing->currentMode.refreshMilliHz);
+            const bool keepsMode = same && isNearRefresh(same->refreshMilliHz, existing->currentMode.refreshMilliHz);
+            const KmsMode* const newMode = keepsMode ? nullptr : selectPreferredMode(*conn);
+            if (newMode) {
+                existing->currentMode = *newMode;
                 existing->fullModesetRequired = true;
-                if (const KmsMode* const pref = selectPreferredMode(*conn)) {
-                    existing->currentMode = *pref;
-                }
-                if (wasPoweredOff) {
-                    outResult.powerResetConnectors.push_back(asgn.connectorId);
-                }
-                modeChanged = true;
             }
             if (isBadLink) {
-                // Reload modes and force full modeset with link-status reset to GOOD.
-                if (const KmsMode* const pref = selectPreferredMode(*conn)) {
-                    existing->currentMode = *pref;
-                }
                 existing->clearLinkStatus = true;
                 existing->fullModesetRequired = true;
-                modeChanged = true;
-            } else if (!modeChanged && existing->currentMode.width > 0
-                       && !findMatchingMode(*conn, existing->currentMode.width, existing->currentMode.height,
-                                            existing->currentMode.refreshMilliHz)) {
-                if (const KmsMode* const pref = selectPreferredMode(*conn)) {
-                    existing->currentMode = *pref;
-                    existing->fullModesetRequired = true;
-                    modeChanged = true;
-                }
             }
-            if (modeChanged) {
+            const bool hasNewModes = newModesConnIds.contains(asgn.connectorId);
+            if (newMode || isBadLink || hasNewModes) {
                 outResult.modeChangedConnectors.push_back(asgn.connectorId);
+            }
+            if (hasNewModes) {
+                outResult.newModesConnectors.push_back(asgn.connectorId);
             }
         } else {
             KmsOutput added;
             added.connectorId = asgn.connectorId;
+            added.flipOwner = ++m_lastFlipOwner;
             added.crtcId = asgn.crtcId;
             added.pipeIndex = asgn.pipeIndex;
             added.primaryPlaneId = asgn.primaryPlaneId;
@@ -3061,29 +3176,74 @@ void KmsDevice::onSessionPaused()
     releaseRetiredFramebuffers();
 }
 
-bool KmsDevice::turnAllPipesOff()
+void KmsDevice::updateGoneConnectors(const std::vector<KmsConnectorInfo>& present)
 {
-    std::vector<AtomicPropUpdate> updates;
-    const auto clearProp = [&updates](std::uint32_t objectId, std::uint32_t propId) {
-        if (objectId != 0 && propId != 0) {
-            updates.push_back(AtomicPropUpdate{objectId, propId, 0});
+    m_goneConnectors.insert(m_goneConnectors.end(), m_connectors.begin(), m_connectors.end());
+    std::erase_if(m_goneConnectors, [&](const KmsConnectorInfo& conn) {
+        return std::ranges::contains(present, conn.connectorId, &KmsConnectorInfo::connectorId)
+            || m_ops->connectorCrtc(m_drmFd, conn) == 0;
+    });
+    m_allPipesOffDue = m_allPipesOffDue || !m_goneConnectors.empty();
+}
+
+std::vector<std::uint32_t> KmsDevice::turnAllPipesOff(const std::vector<KmsConnectorInfo>& present)
+{
+    struct Pipe
+    {
+        std::uint32_t crtcId = 0;
+        std::vector<AtomicPropUpdate> updates;
+    };
+    std::vector<Pipe> pipes;
+    for (const KmsCrtcInfo& crtc : m_crtcs) {
+        pipes.push_back(Pipe{crtc.crtcId,
+                             {AtomicPropUpdate{crtc.crtcId, crtc.props.active, 0},
+                              AtomicPropUpdate{crtc.crtcId, crtc.props.modeId, 0}}});
+    }
+    const auto clearOnPipe = [&pipes](std::uint32_t crtcId, std::uint32_t objectId, std::uint32_t propId) {
+        if (const auto pipe = std::ranges::find(pipes, crtcId, &Pipe::crtcId); pipe != pipes.end()) {
+            pipe->updates.push_back(AtomicPropUpdate{objectId, propId, 0});
         }
     };
-    for (const KmsConnectorInfo& conn : m_connectors) {
-        clearProp(conn.connectorId, conn.props.crtcId);
-    }
-    for (const KmsCrtcInfo& crtc : m_crtcs) {
-        clearProp(crtc.crtcId, crtc.props.active);
-        clearProp(crtc.crtcId, crtc.props.modeId);
-    }
     for (const KmsPlaneInfo& plane : m_planes) {
-        clearProp(plane.planeId, plane.props.fbId);
-        clearProp(plane.planeId, plane.props.crtcId);
+        const std::uint32_t crtcId = m_ops->planeCrtc(m_drmFd, plane.planeId);
+        clearOnPipe(crtcId, plane.planeId, plane.props.fbId);
+        clearOnPipe(crtcId, plane.planeId, plane.props.crtcId);
     }
-    if (m_ops->atomicCommit(m_drmFd, updates, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) != 0) {
-        return false;
+    // The request must name each connector that a CRTC has, and none that the kernel does not know any more.
+    std::unordered_map<std::uint32_t, std::uint32_t> crtcOfConnector;
+    for (const std::vector<KmsConnectorInfo>* const connectors : {&present, &std::as_const(m_goneConnectors)}) {
+        for (const KmsConnectorInfo& conn : *connectors) {
+            const std::uint32_t crtcId = m_ops->connectorCrtc(m_drmFd, conn);
+            clearOnPipe(crtcId, conn.connectorId, conn.props.crtcId);
+            if (crtcId != 0) {
+                crtcOfConnector.emplace(conn.connectorId, crtcId);
+            }
+        }
+    }
+    const auto turnOff = [this](std::vector<AtomicPropUpdate> updates) {
+        std::erase_if(updates, [](const AtomicPropUpdate& update) {
+            return update.propId == 0;
+        });
+        return m_ops->atomicCommit(m_drmFd, updates, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) == 0;
+    };
+    std::vector<AtomicPropUpdate> all;
+    for (const Pipe& pipe : pipes) {
+        all.insert(all.end(), pipe.updates.begin(), pipe.updates.end());
+    }
+    // Some hardware refuses several CRTCs in one request.
+    const bool allOff = turnOff(std::move(all));
+    std::vector<std::uint32_t> offCrtcs;
+    for (const Pipe& pipe : pipes) {
+        if (allOff || turnOff(pipe.updates)) {
+            offCrtcs.push_back(pipe.crtcId);
+        }
     }
     for (KmsOutput& out : m_outputs) {
+        // An output that moved can still be on its old CRTC.
+        const auto route = crtcOfConnector.find(out.connectorId);
+        if (route != crtcOfConnector.end() && !std::ranges::contains(offCrtcs, route->second)) {
+            continue; // Its picture and its buffers are still on the screen.
+        }
         out.currentFbId = 0;
         out.currentFbKey = 0;
         out.currentHasCustomRect = false;
@@ -3092,10 +3252,13 @@ bool KmsDevice::turnAllPipesOff()
         out.hwCursorVisible = false;
         out.cursorCommitPending = false;
         out.cursorFbId = 0;
+        destroyCompositorBlob(out.activeModeBlobId);
+        out.activeModeBlobId = 0;
     }
+    m_allPipesOffDue = offCrtcs.size() != pipes.size();
     m_scanoutConfigCache.clear();
     releaseRetiredFramebuffers();
-    return true;
+    return offCrtcs;
 }
 
 void KmsDevice::onSessionResumed()
@@ -3118,6 +3281,7 @@ void KmsDevice::onSessionResumed()
     }
     // Each output gets its own modeset with its next frame, so each one must work on its own. It does not when the
     // other session used a CRTC of ours for another connector, or a CRTC that we do not use.
+    // When a monitor went away or moved in the meantime, the caller runs a hotplug after this (isHotplugDue()).
     bool routingWorks = powerOffStates.empty()
         || testOrCommitStaged(powerOffStates, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
     for (std::size_t i = 0; routingWorks && i < m_outputs.size(); ++i) {
@@ -3128,7 +3292,7 @@ void KmsDevice::onSessionResumed()
             routingWorks = applyOutputConfiguration({prop}, /*commit=*/false);
         }
     }
-    if (!routingWorks && !turnAllPipesOff()) {
+    if (!routingWorks && turnAllPipesOff(m_connectors).empty()) {
         for (const KmsStagedOutputState& st : powerOffStates) {
             (void)testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
         }

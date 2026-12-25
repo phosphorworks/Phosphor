@@ -459,6 +459,12 @@ public:
         return OutputModeInfo{width, height, refreshMilliHz, false};
     }
 
+    /// Whether the hardware takes a configuration now. It does not while another virtual terminal is active.
+    [[nodiscard]] virtual bool canConfigureOutputs() const noexcept
+    {
+        return true;
+    }
+
     /// Atomically validate (commit == false) or commit (commit == true) a
     /// multi-output configuration across connectors.
     [[nodiscard]] virtual bool applyOutputConfiguration(const std::vector<OutputConfigProposal>& /*proposals*/,

@@ -121,6 +121,9 @@ struct KmsConnectorInfo
     bool isWriteback = false;
     std::uint32_t currentEncoderId = 0;
     std::uint32_t currentCrtcId = 0;
+    /// The planes that an output of ours uses for this connector on currentCrtcId.
+    std::uint32_t currentPrimaryPlaneId = 0;
+    std::uint32_t currentCursorPlaneId = 0;
     std::uint32_t possibleCrtcsMask = 0;
     std::int32_t physicalWidthMm = 0;
     std::int32_t physicalHeightMm = 0;

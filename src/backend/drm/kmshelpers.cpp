@@ -36,6 +36,7 @@ bool kuhnAugment(std::size_t connIdx, const std::vector<std::vector<std::size_t>
                  std::vector<int>& crtcToConn)
 {
     // A free CRTC goes first, so that a new connector takes one from a connector that is in use only when it must.
+    // The planes of a CRTC match in the same way.
     for (const std::size_t crtcIdx : adj[connIdx]) {
         if (!visitedCrtc[crtcIdx] && crtcToConn[crtcIdx] < 0) {
             visitedCrtc[crtcIdx] = true;
@@ -467,41 +468,61 @@ std::vector<KmsAssignment> matchConnectorsToCrtcs(const std::vector<KmsConnector
         }
     }
 
-    // Assign primary and optional cursor planes to each matched CRTC without sharing a plane.
+    // Assign primary and optional cursor planes to each matched CRTC without sharing a plane. A plane can serve several
+    // CRTCs. An output that keeps its CRTC keeps its planes, because the kernel refuses to move a plane that is on.
+    const auto assignPlanes = [&](KmsPlaneType type, std::uint32_t KmsConnectorInfo::* currentPlane) {
+        std::vector<std::vector<std::size_t>> usable(activeConnIndices.size());
+        std::vector<int> planeToConn(planes.size(), -1);
+        std::vector<bool> hasPlane(activeConnIndices.size(), false);
+        for (std::size_t a = 0; a < activeConnIndices.size(); ++a) {
+            if (connToCrtc[a] < 0) {
+                continue;
+            }
+            const KmsConnectorInfo& conn = connectors[activeConnIndices[a]];
+            const KmsCrtcInfo& crtc = crtcs[static_cast<std::size_t>(connToCrtc[a])];
+            for (std::size_t p = 0; p < planes.size(); ++p) {
+                if (planes[p].type != type
+                    || (planes[p].possibleCrtcsMask & (std::uint32_t{1} << crtc.pipeIndex)) == 0) {
+                    continue;
+                }
+                usable[a].push_back(p);
+                if (crtc.crtcId == conn.currentCrtcId && planes[p].planeId == conn.*currentPlane
+                    && planeToConn[p] < 0) {
+                    planeToConn[p] = static_cast<int>(a);
+                    hasPlane[a] = true;
+                }
+            }
+        }
+        for (std::size_t a = 0; a < activeConnIndices.size(); ++a) {
+            if (!hasPlane[a]) {
+                std::vector<bool> visited(planes.size(), false);
+                (void)kuhnAugment(a, usable, visited, planeToConn);
+            }
+        }
+        return planeToConn;
+    };
+    const std::vector<int> primaryToConn =
+        assignPlanes(KmsPlaneType::Primary, &KmsConnectorInfo::currentPrimaryPlaneId);
+    const std::vector<int> cursorToConn = assignPlanes(KmsPlaneType::Cursor, &KmsConnectorInfo::currentCursorPlaneId);
+    const auto planeOf = [&planes](const std::vector<int>& planeToConn, std::size_t a) {
+        const auto it = std::ranges::find(planeToConn, static_cast<int>(a));
+        return it == planeToConn.end() ? 0u : planes[static_cast<std::size_t>(it - planeToConn.begin())].planeId;
+    };
+
     std::vector<bool> planeUsed(planes.size(), false);
     std::vector<KmsAssignment> assignments;
     assignments.reserve(activeConnIndices.size());
-
     for (std::size_t a = 0; a < activeConnIndices.size(); ++a) {
         if (connToCrtc[a] < 0) {
             continue;
         }
         const KmsConnectorInfo& conn = connectors[activeConnIndices[a]];
         const KmsCrtcInfo& crtc = crtcs[static_cast<std::size_t>(connToCrtc[a])];
-        const std::uint32_t pipeBit = std::uint32_t{1} << crtc.pipeIndex;
-
-        std::uint32_t primaryPlaneId = 0;
-        for (std::size_t p = 0; p < planes.size(); ++p) {
-            if (!planeUsed[p] && planes[p].type == KmsPlaneType::Primary
-                && (planes[p].possibleCrtcsMask & pipeBit) != 0) {
-                primaryPlaneId = planes[p].planeId;
-                planeUsed[p] = true;
-                break;
-            }
-        }
+        const std::uint32_t primaryPlaneId = planeOf(primaryToConn, a);
         if (primaryPlaneId == 0) {
             continue;
         }
-
-        std::uint32_t cursorPlaneId = 0;
-        for (std::size_t p = 0; p < planes.size(); ++p) {
-            if (!planeUsed[p] && planes[p].type == KmsPlaneType::Cursor
-                && (planes[p].possibleCrtcsMask & pipeBit) != 0) {
-                cursorPlaneId = planes[p].planeId;
-                planeUsed[p] = true;
-                break;
-            }
-        }
+        const std::uint32_t cursorPlaneId = planeOf(cursorToConn, a);
 
         assignments.push_back(KmsAssignment{
             conn.connectorId,

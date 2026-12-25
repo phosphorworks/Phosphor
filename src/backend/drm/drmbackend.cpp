@@ -622,7 +622,7 @@ bool DrmBackend::dispatchPageFlipsForKms(KmsDevice& kms)
     const bool monotonicHwClock = kms.hasMonotonicTimestamps();
     for (const KmsPageFlipEvent& ev : flips) {
         ++m_pageFlipsCompleted;
-        if (const KmsOutput* const out = kms.findOutputByCrtc(ev.crtcId); out && out->outputId.isValid()) {
+        if (const KmsOutput* const out = kms.findOutputByFlip(ev); out && out->outputId.isValid()) {
             const OutputId outputId = out->outputId;
             // A configuration can turn the hardware off before the flip completes. Then no power-off is pending here.
             if (ev.poweredOff || !out->powerOn) {
@@ -719,6 +719,9 @@ bool DrmBackend::handleHotplugForKms(KmsDevice& kms, std::string_view cardLabel,
             m_compositor->invalidateOutputBuffers(outputId);
             if (!poweredOn) {
                 m_compositor->onHardwareOutputPoweredOff(outputId);
+            } else if (out->enabled && m_frameReadyCallback) {
+                // An output that moved to another CRTC is off until its next frame.
+                m_frameReadyCallback(m_frameReadyUserData, outputId);
             }
         }
     }
@@ -756,7 +759,14 @@ bool DrmBackend::handleHotplugForKms(KmsDevice& kms, std::string_view cardLabel,
         }
     }
 
-    if (!diff.addedConnectors.empty() || !diff.removedConnectors.empty()) {
+    // The configured mode can be there again, or be gone.
+    for (const std::uint32_t connectorId : diff.newModesConnectors) {
+        if (const KmsOutput* const out = kms.findOutputByConnector(connectorId); out && out->outputId.isValid()) {
+            m_compositor->requestOutputConfiguration(out->outputId);
+        }
+    }
+
+    if (!diff.addedConnectors.empty() || !diff.removedConnectors.empty() || !diff.newModesConnectors.empty()) {
         outTopologyChanged = true;
     }
     return true;
@@ -827,7 +837,7 @@ bool DrmBackend::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& b
                                     const OutputDamageRing::DamageList& damagePx, bool allowAsyncFlip)
 {
     if (KmsDevice* const kms = kmsForOutput(outputId)) {
-        return kms->presentDmabufFrame(outputId, buffer, renderDoneSyncFd, damagePx, this, allowAsyncFlip);
+        return kms->presentDmabufFrame(outputId, buffer, renderDoneSyncFd, damagePx, allowAsyncFlip);
     }
     if (renderDoneSyncFd >= 0) {
         ::close(renderDoneSyncFd);
@@ -840,7 +850,7 @@ bool DrmBackend::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPrem
                                  const OutputDamageRing::DamageList& damagePx)
 {
     KmsDevice* const kms = kmsForOutput(outputId);
-    return kms && kms->presentShmFrame(outputId, rgbaPremul, width, height, strideBytes, damagePx, this);
+    return kms && kms->presentShmFrame(outputId, rgbaPremul, width, height, strideBytes, damagePx);
 }
 
 void DrmBackend::setQuitCallback(void (*fn)(void*), void* userData)
@@ -863,6 +873,11 @@ std::optional<OutputModeInfo> DrmBackend::findOutputMode(OutputId outputId, std:
     const KmsConnectorInfo* const connector = out ? kms->findConnector(out->connectorId) : nullptr;
     const KmsMode* const mode = connector ? findMatchingMode(*connector, width, height, refreshMilliHz) : nullptr;
     return mode ? std::optional(mode->toOutputModeInfo()) : std::nullopt;
+}
+
+bool DrmBackend::canConfigureOutputs() const noexcept
+{
+    return m_kms.isSessionActive();
 }
 
 bool DrmBackend::applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals, bool commit)
@@ -1008,7 +1023,7 @@ bool DrmBackend::updateHardwareCursor(OutputId outputId, const SoftwareCursorSta
 void DrmBackend::flushHardwareCursor(OutputId outputId)
 {
     if (KmsDevice* const kms = kmsForOutput(outputId)) {
-        kms->flushPendingCursor(outputId, this);
+        kms->flushPendingCursor(outputId);
     }
 }
 
@@ -1051,7 +1066,7 @@ bool DrmBackend::presentDirectScanout(OutputId outputId, const DirectScanoutBuff
         }
         return false;
     }
-    return kms->presentDirectScanout(outputId, buffer, acquireSyncFd, damagePx, this, allowAsyncFlip);
+    return kms->presentDirectScanout(outputId, buffer, acquireSyncFd, damagePx, allowAsyncFlip);
 }
 
 bool DrmBackend::supportsVrr(OutputId outputId) const noexcept
@@ -1202,6 +1217,14 @@ void DrmBackend::onSeatEnabled(void* userData)
         }
     }
     (void)self->m_libinput.resume();
+    if (self->m_kms.isHotplugDue() || std::ranges::any_of(self->m_secondaryCards, [](const SecondaryGpuCard& card) {
+            return card.kms && card.kms->isHotplugDue();
+        })) {
+        (void)self->handleHotplug();
+    }
+    if (self->m_compositor) {
+        self->m_compositor->applyDueOutputConfigurations();
+    }
     if (self->m_compositor) {
         std::vector<OutputId> activeOutputs;
         std::vector<OutputId> sleepingOutputs;

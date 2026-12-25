@@ -759,6 +759,17 @@ public:
         return true;
     }
 
+    // This mock does not keep the routing.
+    std::uint32_t connectorCrtc(int /*drmFd*/, const KmsConnectorInfo& /*connector*/) override
+    {
+        return 0;
+    }
+
+    std::uint32_t planeCrtc(int /*drmFd*/, std::uint32_t /*planeId*/) override
+    {
+        return 0;
+    }
+
     bool createPropertyBlob(int, const void* data, std::size_t length, std::uint32_t& outBlobId) override
     {
         outBlobId = nextBlobId++;

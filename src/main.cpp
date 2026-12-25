@@ -36,6 +36,7 @@
 
 #include <QCommandLineOption>
 #include <QCommandLineParser>
+#include <QDebug>
 #include <QDir>
 #include <QGuiApplication>
 #include <QProcess>
@@ -763,10 +764,27 @@ int main(int argc, char* argv[])
 
     PhosphorIpc::IpcRouter ipcRouter;
     Phosphor::OutputsIpcTarget outputsIpcTarget(&compositor, &placementController, &ipcRouter);
+    auto configureOutput = [&configManager, &compositor](Phosphor::OutputId oid) {
+        (void)configManager.applyOutputConfig(compositor, oid);
+    };
     QObject::connect(&placementController, &Phosphor::PlacementController::outputAdded, &placementController,
-                     [&configManager, &compositor](Phosphor::OutputId oid) {
-                         (void)configManager.applyOutputConfig(compositor, oid);
-                     });
+                     configureOutput);
+    compositor.setOutputConfigurationObserver(Phosphor::OutputConfigurationObserver{
+        .userData = &configureOutput,
+        .onConfigurationDue =
+            [](void* data, Phosphor::OutputId oid) {
+                (*static_cast<decltype(configureOutput)*>(data))(oid);
+            },
+        .onStoredProblem =
+            [](void*, std::string_view name, Phosphor::StoredOutputProblem problem) {
+                if (problem == Phosphor::StoredOutputProblem::ModeMissing) {
+                    qWarning() << "Output" << QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size()))
+                               << "does not have its stored mode. It uses its preferred mode";
+                } else {
+                    qWarning() << "The hardware refused the stored configuration of the monitors";
+                }
+            },
+    });
     Phosphor::WindowsIpcTarget windowsIpcTarget(&compositor, &placementController, &ipcRouter);
     Phosphor::WorkspacesIpcTarget workspacesIpcTarget(&compositor, &placementController, &ipcRouter);
     Phosphor::PlacementIpcTarget placementIpcTarget(&compositor, &placementController);
@@ -1032,6 +1050,7 @@ int main(int argc, char* argv[])
     ipcRouter.unregisterTarget(QStringLiteral("windows"), &windowsIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("outputs"), &outputsIpcTarget);
     compositor.setBindActionHooks(Phosphor::BindActionHooks{});
+    compositor.setOutputConfigurationObserver(Phosphor::OutputConfigurationObserver{});
     compositor.setPluginActionInvoker({});
     pluginHost.unloadAll();
     sessionManager.stop();
