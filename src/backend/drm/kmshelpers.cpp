@@ -35,13 +35,20 @@ namespace {
 bool kuhnAugment(std::size_t connIdx, const std::vector<std::vector<std::size_t>>& adj, std::vector<bool>& visitedCrtc,
                  std::vector<int>& crtcToConn)
 {
+    // A free CRTC goes first, so that a new connector takes one from a connector that is in use only when it must.
+    for (const std::size_t crtcIdx : adj[connIdx]) {
+        if (!visitedCrtc[crtcIdx] && crtcToConn[crtcIdx] < 0) {
+            visitedCrtc[crtcIdx] = true;
+            crtcToConn[crtcIdx] = static_cast<int>(connIdx);
+            return true;
+        }
+    }
     for (const std::size_t crtcIdx : adj[connIdx]) {
         if (visitedCrtc[crtcIdx]) {
             continue;
         }
         visitedCrtc[crtcIdx] = true;
-        if (crtcToConn[crtcIdx] < 0
-            || kuhnAugment(static_cast<std::size_t>(crtcToConn[crtcIdx]), adj, visitedCrtc, crtcToConn)) {
+        if (kuhnAugment(static_cast<std::size_t>(crtcToConn[crtcIdx]), adj, visitedCrtc, crtcToConn)) {
             crtcToConn[crtcIdx] = static_cast<int>(connIdx);
             return true;
         }

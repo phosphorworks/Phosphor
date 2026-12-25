@@ -701,13 +701,12 @@ bool DrmBackend::handleHotplugForKms(KmsDevice& kms, std::string_view cardLabel,
             continue;
         }
         const OutputSpec spec = buildOutputSpec(*conn, *out, nextOutputX(), cardLabel);
-        const OutputId oid = m_compositor->addOutput(spec);
-        if (oid.isValid()) {
-            kms.bindOutputId(addedConnId, oid);
-            m_compositor->syncBackendOutputHdr(oid);
-            if (m_frameReadyCallback) {
-                m_frameReadyCallback(m_frameReadyUserData, oid);
-            }
+        const OutputId oid = m_compositor->addOutput(spec, [this, &kms, addedConnId](OutputId id) {
+            kms.bindOutputId(addedConnId, id);
+            m_compositor->syncBackendOutputHdr(id);
+        });
+        if (oid.isValid() && m_frameReadyCallback) {
+            m_frameReadyCallback(m_frameReadyUserData, oid);
         }
     }
 
@@ -854,6 +853,16 @@ void DrmBackend::setFrameReadyCallback(void (*fn)(void*, OutputId), void* userDa
 {
     m_frameReadyCallback = fn;
     m_frameReadyUserData = userData;
+}
+
+std::optional<OutputModeInfo> DrmBackend::findOutputMode(OutputId outputId, std::int32_t width, std::int32_t height,
+                                                         std::int32_t refreshMilliHz) const
+{
+    const KmsDevice* const kms = kmsForOutput(outputId);
+    const KmsOutput* const out = kms ? kms->findOutputById(outputId) : nullptr;
+    const KmsConnectorInfo* const connector = out ? kms->findConnector(out->connectorId) : nullptr;
+    const KmsMode* const mode = connector ? findMatchingMode(*connector, width, height, refreshMilliHz) : nullptr;
+    return mode ? std::optional(mode->toOutputModeInfo()) : std::nullopt;
 }
 
 bool DrmBackend::applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals, bool commit)

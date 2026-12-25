@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <sys/types.h>
 #include <vector>
@@ -110,6 +111,9 @@ public:
     void setQuitCallback(void (*fn)(void*), void* userData) override;
     void setFrameReadyCallback(void (*fn)(void*, OutputId), void* userData) override;
 
+    [[nodiscard]] std::optional<OutputModeInfo> findOutputMode(OutputId outputId, std::int32_t width,
+                                                               std::int32_t height,
+                                                               std::int32_t refreshMilliHz) const override;
     [[nodiscard]] bool applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals,
                                                 bool commit) override;
     [[nodiscard]] bool supportsHardwareOutputPower(OutputId outputId) const noexcept override;

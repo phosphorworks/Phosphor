@@ -767,7 +767,9 @@ void WlrOutputManagementGlobal::executeConfig(ConfigBinding& cfg, bool commit)
             (void)m_compositor->setOutputEnabled(oid, st.enabled);
             if (st.enabled) {
                 if (st.hasMode) {
-                    (void)m_compositor->setOutputMode(oid, st.width, st.height, st.refreshMilliHz);
+                    (void)m_compositor->setOutputMode(
+                        oid, st.width, st.height,
+                        m_compositor->outputRefreshFor(oid, st.width, st.height, st.refreshMilliHz));
                 }
                 if (st.hasTransform) {
                     (void)m_compositor->setOutputTransform(oid, st.transform);

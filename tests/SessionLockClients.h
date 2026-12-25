@@ -75,6 +75,15 @@ public:
         m_inner.stop(compositor);
     }
 
+    bool applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals, bool /*commit*/) override
+    {
+        configurations.push_back(proposals);
+        return acceptsConfigurations;
+    }
+
+    std::vector<std::vector<OutputConfigProposal>> configurations;
+    bool acceptsConfigurations = true;
+
 private:
     HeadlessBackend m_inner;
 };

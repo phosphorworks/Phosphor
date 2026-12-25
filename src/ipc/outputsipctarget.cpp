@@ -14,6 +14,7 @@
 #include <QJsonObject>
 
 #include <cmath>
+#include <optional>
 
 namespace Phosphor {
 
@@ -276,8 +277,35 @@ bool OutputsIpcTarget::setMode(const QString& name, int width, int height, int r
             QLatin1StringView(badWidth ? "width" : (badHeight ? "height" : "refreshMilliHz")),
             QStringLiteral("Mode width and height must be in 1..16384 and refreshMilliHz must be positive"));
     }
-    if (!m_compositor->setOutputMode(oid, width, height, refreshMilliHz)) {
+    const auto cannotUse = [this, &name]() {
         return fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Output %1 cannot use this mode").arg(name));
+    };
+    IBackend* const backend = m_compositor->backend();
+    if (backend) {
+        // The compositor keeps the refresh rate that the output has, not the one of the request.
+        const std::optional<OutputModeInfo> mode = backend->findOutputMode(oid, width, height, refreshMilliHz);
+        if (!mode || !isNearRefresh(mode->refreshMilliHz, refreshMilliHz)) {
+            return cannotUse();
+        }
+        refreshMilliHz = mode->refreshMilliHz;
+    }
+    const OutputHot& hot = *m_compositor->outputs().hot(oid);
+    if (hot.pixelWidth == width && hot.pixelHeight == height && hot.refreshMilliHz == refreshMilliHz) {
+        return true;
+    }
+    if (!hot.enabled) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("Output %1 is off, so its mode cannot change").arg(name));
+    }
+    OutputConfigProposal proposal;
+    proposal.output = oid;
+    proposal.hasMode = true;
+    proposal.width = width;
+    proposal.height = height;
+    proposal.refreshMilliHz = refreshMilliHz;
+    if ((backend && !backend->applyOutputConfiguration({proposal}, /*commit=*/true))
+        || !m_compositor->setOutputMode(oid, width, height, refreshMilliHz)) {
+        return cannotUse();
     }
     return true;
 }
@@ -630,7 +658,7 @@ bool OutputsIpcTarget::addCustomMode(const QString& name, int width, int height,
     const OutputCold* const beforeCold = m_compositor->outputs().cold(oid);
     const std::size_t prevModeCount = beforeCold ? beforeCold->modes.size() : 0;
     if (!m_compositor->addCustomOutputMode(oid, width, height, refreshMilliHz)) {
-        fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Failed to add custom mode to output %1").arg(name));
+        fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Output %1 cannot use this mode").arg(name));
         return false;
     }
     if (!m_placement) {

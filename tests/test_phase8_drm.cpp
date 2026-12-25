@@ -6,7 +6,9 @@
 #include <backend/drm/KmsDevice.h>
 #include <backend/drm/KmsHelpers.h>
 #include <backend/drm/LibinputManager.h>
+#include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
+#include <ipc/OutputsIpcTarget.h>
 
 #include "ext-session-lock-v1-client-protocol.h"
 #ifdef PHOSPHOR_HAVE_FIFO_V1
@@ -18,6 +20,8 @@
 #include "wlr-output-power-management-unstable-v1-client-protocol.h"
 
 #include <QDir>
+#include <QFile>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
@@ -34,6 +38,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -645,6 +650,8 @@ private Q_SLOTS:
     void testVtSwitchKeyReleaseAndLinkStatusBadHotplug();
     void testSessionHotkeys();
     void testWritebackConnectorExcludedAndCapturesScanout();
+    void testOnlyModesOfTheMonitor();
+    void testAHotpluggedOutputGetsItsConfiguration();
     void testKmsDpmsPowerOffWakeAndDeferredPageFlip();
     void testResumeWithTheRoutingOfAnotherSession_data();
     void testResumeWithTheRoutingOfAnotherSession();
@@ -2100,6 +2107,149 @@ void Phase8DrmTest::testWritebackConnectorExcludedAndCapturesScanout()
     }
     QVERIFY(sawAttach);
     QVERIFY(sawDetach);
+}
+
+void Phase8DrmTest::testOnlyModesOfTheMonitor()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    auto kmsState = std::make_shared<MockKmsState>();
+    kmsState->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 1u << 0)};
+    kmsState->crtcs = {makeCrtc(20, 0)};
+    kmsState->planes = {makePlane(30, 1u << 0, KmsPlaneType::Primary)};
+    DrmBackendOptions opts;
+    opts.enableUdev = false;
+    opts.enableLibinput = false;
+    opts.seatOps = std::make_unique<MockSeatOps>(std::make_shared<MockSeatState>());
+    opts.kmsOps = std::make_unique<MockKmsOps>(kmsState);
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<DrmBackend>(std::move(opts))));
+    const auto compGuard = qScopeGuard([&comp]() {
+        comp.shutdown();
+    });
+    const OutputId id = comp.outputByName("DP-1");
+    QVERIFY(id.isValid());
+    const QString name = QStringLiteral("DP-1");
+    OutputsIpcTarget outputs(&comp, nullptr, nullptr);
+    const auto mode = [&comp, id]() {
+        const OutputHot& hot = *comp.outputs().hot(id);
+        return OutputModeInfo{hot.pixelWidth, hot.pixelHeight, hot.refreshMilliHz, false};
+    };
+    const OutputModeInfo before = mode();
+    QCOMPARE(before.width, 1920);
+    const std::size_t modes = comp.outputs().cold(id)->modes.size();
+
+    // The monitor has 1920x1080 and 1280x720 at 60 Hz only.
+    kmsState->atomicCalls.clear();
+    QVERIFY(!outputs.setMode(name, 1920, 1080, 144000));
+    QVERIFY(!outputs.setMode(name, 1234, 777, 60000));
+    QVERIFY(!outputs.addCustomMode(name, 1920, 1080, 144000));
+    QVERIFY(!outputs.addCustomMode(name, 1600, 900, 60000));
+    QVERIFY(mode() == before);
+    QCOMPARE(comp.outputs().cold(id)->modes.size(), modes);
+    QVERIFY(kmsState->atomicCalls.empty());
+
+    // A rate near the one of the monitor gives the one of the monitor.
+    QVERIFY(outputs.setMode(name, 1280, 720, 59940));
+    QVERIFY((mode() == OutputModeInfo{1280, 720, 60000, false}));
+    QVERIFY(!kmsState->atomicCalls.empty());
+}
+
+/// The host applies the configuration of a new output inside the hotplug, so the hardware must know the output by then.
+void Phase8DrmTest::testAHotpluggedOutputGetsItsConfiguration()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    auto kmsState = std::make_shared<MockKmsState>();
+    // Each connector can use each CRTC, as on most hardware.
+    kmsState->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b11)};
+    kmsState->crtcs = {makeCrtc(20, 0), makeCrtc(21, 1)};
+    kmsState->planes = {makePlane(30, 1u << 0, KmsPlaneType::Primary), makePlane(31, 1u << 1, KmsPlaneType::Primary)};
+    DrmBackendOptions opts;
+    opts.enableUdev = false;
+    opts.enableLibinput = false;
+    opts.seatOps = std::make_unique<MockSeatOps>(std::make_shared<MockSeatState>());
+    opts.kmsOps = std::make_unique<MockKmsOps>(kmsState);
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<DrmBackend>(std::move(opts))));
+    const auto compGuard = qScopeGuard([&comp]() {
+        comp.shutdown();
+    });
+    auto* const drm = static_cast<DrmBackend*>(comp.backend());
+
+    QTemporaryDir dir;
+    QFile file(dir.filePath(QStringLiteral("config.json")));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    // The monitor has 60 Hz only.
+    file.write(R"({"outputs": [{"name": "HDMI-A-1", "width": 1280, "height": 720, "refreshMilliHz": 144000,
+                                "scale": 1.25, "hdr": false, "customModes": [{"width": 1920, "height": 1080,
+                                "refreshMilliHz": 59940}]}]})");
+    file.close();
+    struct Host
+    {
+        Compositor* comp;
+        PhosphorConfigManager config;
+        bool applied = false;
+    } host{&comp, PhosphorConfigManager(file.fileName())};
+    QVERIFY(host.config.reload());
+    comp.setPlacementObserver(PlacementObserver{
+        .userData = &host,
+        .onOutputAdded =
+            [](void* d, OutputId id, const OutputHot&, const OutputCold&) {
+                auto* const self = static_cast<Host*>(d);
+                self->applied = self->config.applyOutputConfig(*self->comp, id);
+            },
+    });
+    const auto observerGuard = qScopeGuard([&comp]() {
+        comp.setPlacementObserver(PlacementObserver{});
+    });
+
+    KmsConnectorInfo hdmi = makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b11);
+    hdmi.hdrCapable = true;
+    hdmi.hdrSupportsPq = true;
+    hdmi.props.hdrOutputMetadata = 1005;
+    kmsState->connectors.push_back(hdmi);
+    // The entry turns HDR off for this output only.
+    comp.setGlobalHdr(true);
+    const std::uint32_t firstCrtc = drm->kms().findOutputByConnector(10)->crtcId;
+    QTest::failOnWarning(QRegularExpression(QStringLiteral("cannot use the custom mode|Backend rejected")));
+    QVERIFY(drm->handleHotplug());
+    QVERIFY(host.applied);
+    const OutputId id = comp.outputByName("HDMI-A-1");
+    QVERIFY(id.isValid());
+    const OutputHot& hot = *comp.outputs().hot(id);
+    QCOMPARE(hot.pixelWidth, 1280);
+    QCOMPARE(hot.pixelHeight, 720);
+    QCOMPARE(hot.refreshMilliHz, 60000);
+    QVERIFY(std::abs(hot.fractionalScale - 1.25) < 1e-3);
+    const KmsOutput* const kmsOutput = drm->kms().findOutputById(id);
+    QCOMPARE(kmsOutput->currentMode.width, 1280);
+    // The new output takes the free CRTC. The first one keeps the CRTC that shows its picture.
+    QCOMPARE(drm->kms().findOutputByConnector(10)->crtcId, firstCrtc);
+    QVERIFY(kmsOutput->crtcId != firstCrtc);
+    QVERIFY(hot.hdrCapable);
+    QVERIFY(!hot.hdrEnabled);
+    QVERIFY(!kmsOutput->desiredHdrEnabled);
+
+    // The stored configuration of the set of monitors also takes the rate of the hardware.
+    std::vector<OutputIdentity> identities;
+    for (const OutputId oid : comp.outputs().ids()) {
+        const OutputCold& cold = *comp.outputs().cold(oid);
+        identities.push_back(OutputIdentity{cold.name, cold.make, cold.model, cold.serial});
+    }
+    StoredOutputEntry entry;
+    entry.name = "HDMI-A-1";
+    entry.enabled = true;
+    entry.width = 1920;
+    entry.height = 1080;
+    entry.refreshMilliHz = 144000;
+    StoredOutputProfile profile;
+    profile.monitorSetKey = OutputConfigStore::makeMonitorSetKey(identities);
+    profile.outputs = {entry};
+    comp.outputConfigStore().setProfile(std::move(profile));
+    QVERIFY(comp.applyStoredOutputConfigForCurrentSet());
+    QCOMPARE(comp.outputs().hot(id)->pixelWidth, 1920);
+    QCOMPARE(comp.outputs().hot(id)->refreshMilliHz, 60000);
 }
 
 void Phase8DrmTest::testKmsDpmsPowerOffWakeAndDeferredPageFlip()

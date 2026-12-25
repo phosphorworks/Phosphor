@@ -572,7 +572,7 @@ void Compositor::shutdown()
     m_shuttingDown = false;
 }
 
-OutputId Compositor::addOutput(const OutputSpec& spec)
+OutputId Compositor::addOutput(const OutputSpec& spec, const std::function<void(OutputId)>& bindBackend)
 {
     // A host that answers the new output with its configuration (the outputAdded handler of
     // main.cpp) applies it inside this scope, so XWayland hears of the output once, configured.
@@ -674,17 +674,14 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
     if (createdOrChangedWs && m_placementObserver.onWorkspacesUpdated) {
         m_placementObserver.onWorkspacesUpdated(m_placementObserver.userData);
     }
-    if (m_observer.onOutputAdded || m_placementObserver.onOutputAdded) {
-        if (const OutputHot* const oh = m_outputs.hot(id)) {
-            if (const OutputCold* const oc = m_outputs.cold(id)) {
-                if (m_observer.onOutputAdded) {
-                    m_observer.onOutputAdded(m_observer.userData, id, *oh, *oc);
-                }
-                if (m_placementObserver.onOutputAdded) {
-                    m_placementObserver.onOutputAdded(m_placementObserver.userData, id, *oh, *oc);
-                }
-            }
-        }
+    if (m_observer.onOutputAdded) {
+        m_observer.onOutputAdded(m_observer.userData, id, *m_outputs.hot(id), *m_outputs.cold(id));
+    }
+    if (bindBackend) {
+        bindBackend(id);
+    }
+    if (m_placementObserver.onOutputAdded) {
+        m_placementObserver.onOutputAdded(m_placementObserver.userData, id, *m_outputs.hot(id), *m_outputs.cold(id));
     }
     notifyXwaylandOutputsChanged();
     if (m_scriptingObserver.onOutputAdded && !m_shuttingDown) {
@@ -1321,7 +1318,7 @@ bool Compositor::applyStoredOutputConfigForCurrentSet()
         }
         (void)setOutputEnabled(oid, e.enabled);
         if (e.enabled) {
-            (void)setOutputMode(oid, e.width, e.height, e.refreshMilliHz);
+            (void)setOutputMode(oid, e.width, e.height, outputRefreshFor(oid, e.width, e.height, e.refreshMilliHz));
             (void)setOutputTransform(oid, e.transform);
             (void)setOutputScale(oid, e.scale);
             (void)setOutputPosition(oid, e.x, e.y);
@@ -20101,12 +20098,28 @@ bool Compositor::setOutputColorManagement(OutputId id, float hdrMinLuminanceNits
     return true;
 }
 
+std::int32_t Compositor::outputRefreshFor(OutputId id, std::int32_t width, std::int32_t height,
+                                          std::int32_t refreshMilliHz) const
+{
+    const std::optional<OutputModeInfo> mode =
+        m_backend ? m_backend->findOutputMode(id, width, height, refreshMilliHz) : std::nullopt;
+    return mode ? mode->refreshMilliHz : refreshMilliHz;
+}
+
 bool Compositor::addCustomOutputMode(OutputId id, std::int32_t width, std::int32_t height, std::int32_t refreshMilliHz)
 {
     OutputCold* const oc = m_outputs.cold(id);
     if (!oc || width < 320 || height < 200 || width > 16384 || height > 16384 || refreshMilliHz < 1000
         || refreshMilliHz > 1000000) {
         return false;
+    }
+    if (m_backend) {
+        // A mode in the list that the hardware cannot show only gives an error when somebody selects it.
+        const std::optional<OutputModeInfo> mode = m_backend->findOutputMode(id, width, height, refreshMilliHz);
+        if (!mode || !isNearRefresh(mode->refreshMilliHz, refreshMilliHz)) {
+            return false;
+        }
+        refreshMilliHz = mode->refreshMilliHz;
     }
     for (const OutputModeInfo& m : oc->modes) {
         if (m.width == width && m.height == height && m.refreshMilliHz == refreshMilliHz) {

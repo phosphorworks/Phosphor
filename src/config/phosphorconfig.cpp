@@ -2384,12 +2384,18 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
     }
 
     for (const OutputModeInfo& cm : entry->customModes) {
-        (void)compositor.addCustomOutputMode(outputId, cm.width, cm.height, cm.refreshMilliHz);
+        if (!compositor.addCustomOutputMode(outputId, cm.width, cm.height, cm.refreshMilliHz)) {
+            qCWarning(lcPhosphorConfig) << "Output" << QString::fromStdString(oc->name) << "cannot use the custom mode"
+                                        << cm.width << "x" << cm.height << "at" << cm.refreshMilliHz << "mHz";
+        }
     }
 
     const bool nextEnabled = entry->enabled.value_or(oh->enabled);
     const std::int32_t fallbackRefresh = (oh->refreshMilliHz > 0) ? oh->refreshMilliHz : 60000;
-    const std::int32_t nextRefresh = entry->refreshMilliHz.value_or(fallbackRefresh);
+    const std::int32_t wantedRefresh = entry->refreshMilliHz.value_or(fallbackRefresh);
+    const std::int32_t nextRefresh = (entry->width.has_value() && entry->height.has_value())
+        ? compositor.outputRefreshFor(outputId, *entry->width, *entry->height, wantedRefresh)
+        : wantedRefresh;
     const bool enableChanged = entry->enabled.has_value() && (*entry->enabled != oh->enabled);
     const bool modeChanged = nextEnabled && entry->width.has_value() && entry->height.has_value()
         && (*entry->width != oh->pixelWidth || *entry->height != oh->pixelHeight || nextRefresh != oh->refreshMilliHz);
