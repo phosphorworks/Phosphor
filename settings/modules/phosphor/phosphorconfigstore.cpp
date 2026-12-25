@@ -220,42 +220,51 @@ void PhosphorConfigStore::scheduleReload(bool bindsOnly)
     });
 }
 
-void PhosphorConfigStore::reloadAfterSavesOf(PhosphorControl::ApplicationController* application)
+void PhosphorConfigStore::reloadAfterWritesOf(PhosphorControl::ApplicationController* application)
 {
     if (!application) {
         return;
     }
-    // Also when one page could not save, because the other ones did.
-    connect(application, &PhosphorControl::ApplicationController::applyAllComplete, this, [this] {
+    const auto reload = [this] {
         if (!m_ipc || !m_ipc->isConnected()) {
             return;
         }
-        m_placementReloadPending = true;
+        ++m_placementReloadsPending;
         const QPointer<PhosphorConfigStore> guard(this);
         m_ipc->call(QStringLiteral("placement"), QStringLiteral("reload"), {}, [guard](const PhosphorIpc::IpcReply& r) {
-            if (guard) {
-                guard->m_placementReloadPending = false;
+            // The blocking flush sets the count to 0 before the answers are here.
+            if (guard && guard->m_placementReloadsPending > 0) {
+                --guard->m_placementReloadsPending;
             }
             if (r.isError()) {
                 qCWarning(lcPhosphorControlModule) << "placement.reload failed:" << r.errorCode << r.errorMessage;
             }
         });
+    };
+    // Also when one page could not save, because the other ones did.
+    connect(application, &PhosphorControl::ApplicationController::applyAllComplete, this, reload);
+    // Some actions write at once and not with a save, for example an import. A page can also tell of its files during a
+    // save, and the end of the save reloads them then.
+    connect(application, &PhosphorControl::ApplicationController::filesWritten, this, [application, reload] {
+        if (!application->isApplying()) {
+            reload();
+        }
     });
 }
 
 bool PhosphorConfigStore::hasPendingReload() const noexcept
 {
-    return m_configReloadPending || m_bindsReloadPending || m_placementReloadPending;
+    return m_configReloadPending || m_bindsReloadPending || m_placementReloadsPending > 0;
 }
 
 void PhosphorConfigStore::flushPendingReloadsBlocking()
 {
     const bool needConfig = m_configReloadPending;
     const bool needBinds = m_bindsReloadPending && !needConfig;
-    const bool needPlacement = m_placementReloadPending && !needConfig;
+    const bool needPlacement = m_placementReloadsPending > 0 && !needConfig;
     m_configReloadPending = false;
     m_bindsReloadPending = false;
-    m_placementReloadPending = false;
+    m_placementReloadsPending = 0;
     if (!m_ipc || !m_ipc->isConnected()) {
         return;
     }

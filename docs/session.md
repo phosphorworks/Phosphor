@@ -250,9 +250,8 @@ last 500 ms and is not saved yet keeps its new value.
 
 Phosphor watches the JSON file and those files. It reloads a file after a change, unless `configWatchReload` is
 `false`. It does not do this while the session is locked, and reads the changed files after the unlock. A save in the
-settings app applies also when `configWatchReload` is `false`. Some actions of the placement pages write at once and
-not with a save: the restore of the defaults, the import of settings, and the import or removal of a tiling script.
-After these actions, run `phosphorctl call placement.reload` when `configWatchReload` is `false`.
+settings app applies also when `configWatchReload` is `false`. So does an action that writes at once, for example the
+restore of the defaults.
 
 When a `reload-config` bind with `allowWhenLocked` runs in a locked session, the `startup.execOnReload` commands run once
 after the unlock.
