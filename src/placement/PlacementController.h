@@ -434,6 +434,9 @@ private:
     void handleOutputWorkAreaChanged(OutputId id, const OutputHot& hot, const OutputCold& cold);
     void handleViewMapped(ViewId id);
     void handleViewUnmapped(ViewId id);
+    /// The engine forgets the windows of the last session when it knows the first open window. It refuses an empty
+    /// list.
+    void forgetClosedWindows();
     void handleViewDestroyed(ViewId id);
     void handleViewGeometryChanged(ViewId id, const RectI& geometry);
     void handleViewFocusChanged(ViewId id);
@@ -680,6 +683,7 @@ private:
     /// Views that are maximized. A view that leaves the set takes the tile that the layout has for it now.
     QSet<std::uint64_t> m_maximizedViews;
     bool m_applyingEngineFloat = false;
+    bool m_forgotClosedWindows = false;
     std::optional<bool> m_moveEndCancelled; ///< What the compositor says about the move that ends now
     MoveStart m_moveStart;
     ViewId m_openingView; ///< The view whose map is in progress, so that its free size keeps its center.
