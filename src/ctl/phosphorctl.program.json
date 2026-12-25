@@ -1,0 +1,90 @@
+{
+    "name": "phosphorctl",
+    "title": "phosphorctl reference",
+    "summary": "control a running Phosphor compositor",
+    "introduction": "This page lists the commands of `phosphorctl` and each function and event of the compositor. It is for the writers of scripts and of key binds.",
+    "project": "Phosphor",
+    "copyright": "2026 Phosphor Works Team",
+    "license": "GPL-3.0-or-later",
+    "description": [
+        "`phosphorctl` controls a running Phosphor compositor through its IPC socket. A key bind can run it, and so can a script.",
+        "Phosphor has the functions in groups, which are the targets. `phosphorctl list` prints them, and `phosphorctl help TARGET` describes one.",
+        "Most functions fail with `SESSION_LOCKED` while the session is locked. The text of a function tells when it still works. No function unlocks the session.",
+        "Most changes last until Phosphor ends. The configuration file has the values for each start."
+    ],
+    "environment": [
+        {
+            "name": "PHOSPHOR_SOCKET",
+            "description": "The path of the socket of the compositor. Phosphor sets it for the programs that it starts."
+        },
+        {
+            "name": "XDG_RUNTIME_DIR",
+            "description": "The directory of the socket when `PHOSPHOR_SOCKET` is not set."
+        },
+        {
+            "name": "WAYLAND_DISPLAY",
+            "description": "The name of the Wayland socket. It is a part of the name `phosphor-$WAYLAND_DISPLAY.sock`."
+        }
+    ],
+    "sections": [
+        {
+            "title": "Other targets",
+            "content": [
+                {
+                    "text": "The targets `placement`, `screens`, `desktops`, `strip`, `layouts`, `assignments`, `rules`, `settings` and `overlay` are those of the placement engine. With `--test-mode`, Phosphor also has the target `test`. This page does not list the functions of these targets. `phosphorctl schema TARGET` prints them."
+                }
+            ]
+        },
+        {
+            "title": "Examples",
+            "content": [
+                {
+                    "text": "Give the focus to the window on the right:"
+                },
+                {
+                    "code": [
+                        "phosphorctl windows focusDirection right"
+                    ]
+                },
+                {
+                    "text": "Set the mode of an output:"
+                },
+                {
+                    "code": [
+                        "phosphorctl outputs setMode DP-1 2560 1440 --arg refreshMilliHz=144000"
+                    ]
+                },
+                {
+                    "text": "Print the title of the active window:"
+                },
+                {
+                    "code": [
+                        "phosphorctl windows get active --field title"
+                    ]
+                },
+                {
+                    "text": "Lock the session:"
+                },
+                {
+                    "code": [
+                        "phosphorctl session lock"
+                    ]
+                },
+                {
+                    "text": "Print each change of the workspaces, and the current state first:"
+                },
+                {
+                    "code": [
+                        "phosphorctl subscribe workspaces.workspacesUpdated --initial"
+                    ]
+                }
+            ]
+        }
+    ],
+    "seeAlso": [
+        {
+            "title": "Session, configuration, and window decorations",
+            "link": "session.md"
+        }
+    ]
+}

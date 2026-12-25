@@ -88,7 +88,7 @@ Build requirements:
 
 ## Documentation
 
-See [docs/README.md](docs/README.md), [docs/capture-and-display.md](docs/capture-and-display.md), [docs/effects.md](docs/effects.md), [docs/hdr-and-color.md](docs/hdr-and-color.md), [docs/input-methods-and-accessibility.md](docs/input-methods-and-accessibility.md), [docs/scripting.md](docs/scripting.md), [docs/session.md](docs/session.md), and [docs/xwayland.md](docs/xwayland.md).
+See [docs/README.md](docs/README.md), [docs/capture-and-display.md](docs/capture-and-display.md), [docs/effects.md](docs/effects.md), [docs/hdr-and-color.md](docs/hdr-and-color.md), [docs/input-methods-and-accessibility.md](docs/input-methods-and-accessibility.md), [docs/phosphorctl.md](docs/phosphorctl.md), [docs/scripting.md](docs/scripting.md), [docs/session.md](docs/session.md), and [docs/xwayland.md](docs/xwayland.md).
 
 ## Contributing
 

@@ -64,7 +64,7 @@ phosphorctl call outputs.setHdr --arg name=DP-1 --arg enabled=true
 phosphorctl call outputs.setSdrBrightness --arg name=DP-1 --arg nits=240
 ```
 
-Each entry in `outputs.list` exposes `hdrCapable`, `hdrEnabled`, `hdrMaxLuminanceNits`, and `sdrBrightnessNits`.
+[phosphorctl.md](phosphorctl.md) lists each function and event of the target with its arguments and errors.
 
 ## Limits
 

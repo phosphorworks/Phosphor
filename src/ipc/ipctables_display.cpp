@@ -1,0 +1,425 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <ipc/IpcTableRows.h>
+
+namespace Phosphor::IpcTables {
+
+namespace {
+
+[[nodiscard]] Table accessibilityTable()
+{
+    const auto setter = [](const char* name, const char* description, const QList<IpcArgumentInfo>& arguments = {},
+                           const QList<IpcErrorInfo>& errors = {}) {
+        return function(name, Allowed, description, arguments, result("True."), errors, Temporary);
+    };
+    return {
+        QStringLiteral("accessibility"),
+        {
+            function("status", Allowed, "Gives the magnifier, the color filters and the input method.", {},
+                     result("The state.",
+                            {field("zoom", "number", "The factor of the magnifier. 1: it is off."),
+                             field("zoomStep", "number", "The change of the factor for one step."),
+                             field("zoomTracking", "string", "centered, proportional or push."),
+                             field("followPointer", "boolean", "The magnifier follows the pointer."),
+                             field("centerX", "number", "The center of the magnifier, from 0 (left) to 1 (right)."),
+                             field("centerY", "number", "The center of the magnifier, from 0 (top) to 1 (bottom)."),
+                             field("invertColors", "boolean"), field("grayscale", "boolean"),
+                             field("reducedMotion", "boolean"),
+                             field("activePostPass", "boolean", "The magnifier or a color filter changes the picture."),
+                             field("inputMethodBound", "boolean", "An input method runs."),
+                             field("inputMethodActive", "boolean", "The input method has a text field."),
+                             field("inputPopupCount", "integer", "The number of windows of the input method.")})),
+            setter("setZoom", "Sets the factor of the magnifier.",
+                   {number("factor", "The factor. 1 turns the magnifier off.", 1, 16)}, {invalidArgument()}),
+            setter("zoomIn", "Makes the picture larger by one step."),
+            setter("zoomOut", "Makes the picture smaller by one step."),
+            setter("resetZoom", "Turns the magnifier off."),
+            setter("setZoomStep", "Sets the change of the factor for one step.",
+                   {number("step", "The change.", 0.05, 4)}, {invalidArgument()}),
+            setter("setZoomTracking", "Sets how the magnifier follows the pointer.",
+                   {choice("mode",
+                           "centered keeps the pointer in the center. proportional moves with the place of the pointer "
+                           "on the output. push moves when the pointer reaches the edge.",
+                           {"centered", "proportional", "push"})},
+                   {invalidArgument()}),
+            setter("setZoomCenter", "Sets the center of the magnifier.",
+                   {number("centerX", "From left to right.", 0, 1), number("centerY", "From top to bottom.", 0, 1)},
+                   {invalidArgument()}),
+            setter("setFollowPointer", "Sets if the magnifier follows the pointer.",
+                   {argument("follow", "True: it follows the pointer.")}),
+            setter("setInvertColors", "Turns the inverted colors on or off.",
+                   {argument("enabled", "True turns them on.")}),
+            setter("setGrayscale", "Turns the picture with no colors on or off.",
+                   {argument("enabled", "True turns it on.")}),
+            setter("setReducedMotion", "Sets if the animations are short or absent.",
+                   {argument("enabled", "True: Phosphor shows less motion.")}),
+        },
+        {
+            event("changed", "The magnifier, a color filter or the reduced motion changed.", {}, "status"),
+        },
+    };
+}
+
+[[nodiscard]] Table effectsTable()
+{
+    const auto window = [] {
+        return argument("windowId", "The ID of a window, or active for the window with the focus.");
+    };
+    const IpcErrorInfo noGroup = error(IpcErrorCode::NoTabGroup, "The window is not in a tab group.");
+    return {
+        QStringLiteral("effects"),
+        {
+            function(
+                "status", Allowed, "Gives the settings and the state of the effects.", {},
+                result("The state. The fields with a number of packs, curves or rules need the placement engine.",
+                       {field("animationsEnabled", "boolean"),
+                        field("reducedMotion", "boolean", "Phosphor shows less motion."),
+                        field("blurEnabled", "boolean", "The background of a transparent window is blurred."),
+                        field("blurRadiusPx", "integer", "", "px"),
+                        field("blurStrength", "number", "From 0 to 1."),
+                        field("blurNoise", "number"),
+                        field("blurBrightness", "number"),
+                        field("blurContrast", "number"),
+                        field("blurSaturation", "number"),
+                        field("analyticShadows", "boolean", "Phosphor draws the shadows of the windows."),
+                        field("wobblyEnabled", "boolean", "A window wobbles when it moves."),
+                        field("wobblyStiffness", "number"),
+                        field("wobblyDrag", "number"),
+                        field("layoutTransitionMs", "integer", "The time of a change of the layout.", "ms"),
+                        field("workspaceSwitchMs", "integer", "The time of a change of the workspace.", "ms"),
+                        field("windowAnimMs", "integer", "The time in which a window opens or closes.", "ms"),
+                        field("overviewActive", "boolean", "The overview is open."),
+                        field("overviewProgress", "number", "From 0 (closed) to 1 (open)."),
+                        field("overviewAnimating", "boolean", "The overview opens or closes now."),
+                        field("selectedWorkspace", "string", "The UUID of the workspace that is selected or active."),
+                        field("selectedWorkspaceNumber", "integer", "The number of this workspace."),
+                        field("activeEffects", "boolean", "An effect draws now."),
+                        field("tabGroupCount", "integer", "The number of tab groups."),
+                        field("activePointerTrail", "boolean", "A trail of the pointer shows now."),
+                        field("ruleCount", "integer", "The number of window rules."),
+                        field("curveCount", "integer", "The number of motion curves."),
+                        field("animationPackCount", "integer", "The number of packs for animations."),
+                        field("surfacePackCount", "integer", "The number of packs for windows."),
+                        field("pausedSurfaceViews", "integer", "The number of windows whose pack does not move now."),
+                        field("pointerPackCount", "integer", "The number of packs for the pointer.")})),
+            function("packs", Allowed, "Gives the IDs of the shader packs and the motion curves.", {},
+                     result("The IDs.",
+                            {field("animation", "array", "The packs for animations."),
+                             field("surface", "array", "The packs for windows."),
+                             field("pointer", "array", "The packs for the pointer."),
+                             field("curves", "array", "The motion curves.")})),
+            function("windowEffects", Refused, "Gives what the rules and effects do with a window.", {window()},
+                     result("The state of the window. surfacePath and viewTimePaused need the placement engine.",
+                            {field("opacity", "number", "From 0 to 1."),
+                             field("scrollFactor", "number", "The factor of the scroll speed."),
+                             field("keepPlacement", "boolean", "The placement engine leaves the window alone."),
+                             field("animationsExcluded", "boolean", "The window has no animations."),
+                             field("decorationsExcluded", "boolean", "The window has no decorations."),
+                             field("keepAbove", "boolean"), field("keepBelow", "boolean"), field("noBorder", "boolean"),
+                             field("ruleShielded", "boolean", "No rule can change the window, as for the lock screen."),
+                             field("surfacePath", "string", "The place of the window in the tree of the packs."),
+                             field("viewTimePaused", "boolean", "The pack of the window does not move now.")}),
+                     {noWindow()}),
+            function("reloadRules", Refused,
+                     "Applies the window rules and the effect settings of the placement engine again. It reads no "
+                     "file: config.reloadEngine does.",
+                     {}, result("True."),
+                     {error(PhosphorIpc::ErrorCode::Unavailable, "The placement engine is not available.")}),
+            // Only to close it.
+            function("setOverview", Reduced,
+                     "Opens or closes the overview. While the session is locked, it can only close.",
+                     {argument("active", "True opens it.")}, result("True.")),
+            function("toggleOverview", Refused, "Opens the overview, or closes it.", {},
+                     result("True: the overview is open now.")),
+            function(
+                "overviewState", Allowed, "Gives the state of the overview.", {},
+                result(
+                    "The state.",
+                    {field("active", "boolean", "The overview is open."),
+                     field("overviewActive", "boolean", "The same as active."),
+                     field("progress", "number", "From 0 (closed) to 1 (open)."),
+                     field("overviewProgress", "number", "The same as progress."),
+                     field("animating", "boolean", "The overview opens or closes now."),
+                     field("selectedWorkspace", "string", "The UUID of the workspace that is selected or active."),
+                     field("selectedWorkspaceName", "string", "The name of this workspace."),
+                     field("selectedWorkspaceNumber", "integer", "The number of this workspace."),
+                     field("hoveredWorkspace", "string", "The UUID of the workspace below the pointer, or empty."),
+                     field("hoveredWindowId", "string", "The stableId of the window below the pointer, or empty.")})),
+            function("setWobbly", Refused, "Sets if a window wobbles when it moves.",
+                     {argument("enabled", "True: it wobbles.")}, result("True."), {}, Temporary),
+            function("setAnimations", Refused, "Turns the animations on or off.",
+                     {argument("enabled", "True turns them on.")}, result("True."),
+                     {notSupported("The test mode keeps the animations off.")}, Saved),
+            function("setBlur", Refused, "Sets the blur behind transparent windows.",
+                     {argument("enabled", "True turns it on."),
+                      number("radiusPx", "The radius from 0 to 64. -1 keeps the present one.", -1, 64, "px", -1),
+                      number("strength", "The strength from 0 to 1. -1 keeps the present one.", -1, 1, "", -1)},
+                     result("True."), {invalidArgument()}, Temporary),
+            function("shadeWindow", Refused, "Rolls a window up to its title bar, or down again.",
+                     {window(), argument("shaded", "True rolls it up.")}, result("True."),
+                     {noWindow(), notSupported("The window cannot roll up now.")}),
+            function("groupWindows", Refused, "Puts two windows into one tab group.",
+                     {argument("firstWindowId", "The ID of the window whose group takes the other one, or active."),
+                      argument("secondWindowId", "The ID of the other window, or active.")},
+                     result("The ID of the group, as effects.listTabGroups gives it."),
+                     {noWindow(), notSupported("The two IDs are one window, or a window cannot be in a group.")}),
+            function("ungroupWindow", Refused, "Takes a window out of its tab group.", {window()}, result("True."),
+                     {noWindow(), noGroup}),
+            function("activateTab", Refused, "Shows the tab of a window.", {window()}, result("True."),
+                     {noWindow(), noGroup}),
+            function("listTabGroups", Refused, "Gives each tab group. windows.listGroups gives more.", {},
+                     result("The groups.",
+                            {field("id", "string"),
+                             field("activeWindowId", "string", "The stableId of the window that shows."),
+                             field("windows", "array", "The stableId of each window.")})),
+        },
+        {
+            event("overviewChanged", "The overview opened or closed.",
+                  {argument("active", "True: the overview is open.")}, "overviewState"),
+            event("tabGroupsChanged", "A tab group changed.", {}, "listTabGroups"),
+        },
+    };
+}
+
+[[nodiscard]] Table inputTable()
+{
+    return {
+        QStringLiteral("input"),
+        {
+            function(
+                "devices", Allowed, "Gives each input device.", {},
+                result("The devices.",
+                       {field("sysname", "string", "The name of the device in the kernel, such as event3."),
+                        field("name", "string"), field("type", "string"), field("vendorId", "integer"),
+                        field("productId", "integer"), field("hasPointer", "boolean"), field("hasKeyboard", "boolean"),
+                        field("hasTouch", "boolean"), field("hasTablet", "boolean"), field("hasGesture", "boolean")})),
+            function("cursorThemes", Allowed, "Gives the names of the installed cursor themes.", {},
+                     result("The names.")),
+            function("status", Allowed, "Gives the state of the keyboard, the pointer and the cursor.", {},
+                     result("The state.",
+                            {field("layoutIndex", "integer", "The active keyboard layout, from 0."),
+                             field("layoutCount", "integer", "The number of keyboard layouts."),
+                             field("layoutName", "string", "The name of the active keyboard layout."),
+                             field("pointerX", "number", "The place of the pointer.", "px"),
+                             field("pointerY", "number", "The place of the pointer.", "px"),
+                             field("cursorTheme", "string"), field("cursorSize", "integer", "", "px"),
+                             field("cursorHiddenByTyping", "boolean"), field("cursorHiddenByInactivity", "boolean"),
+                             field("cursorHardwarePolicy", "string", "auto or software."),
+                             field("middleClickPaste", "boolean", "The middle button pastes the selection."),
+                             field("focusStealingPrevention", "string", "none, low, medium, high or extreme.")})),
+            function("setLayoutGroup", Allowed, "Changes to a keyboard layout.",
+                     {number("group", "The layout, from 0 to layoutCount - 1 of input.status.", 0, {})},
+                     result("True."), {invalidArgument("There is no such layout.")}, Temporary),
+        },
+        {
+            event("layoutChanged", "input.setLayoutGroup changed the keyboard layout.",
+                  {argument("layout", "index and name of the layout.")}, "status"),
+        },
+    };
+}
+
+[[nodiscard]] QList<IpcResultField> outputFields()
+{
+    return {field("id", "string", "The ID of the output until it goes away."),
+            field("name", "string", "The connector, such as DP-1."),
+            field("description", "string"),
+            field("make", "string"),
+            field("model", "string"),
+            field("serial", "string"),
+            field("x", "integer", "The place in the layout of all outputs.", "px"),
+            field("y", "integer", "The place in the layout of all outputs.", "px"),
+            field("width", "integer", "The size after the scale.", "px"),
+            field("height", "integer", "The size after the scale.", "px"),
+            field("pixelWidth", "integer", "The size of the mode.", "px"),
+            field("pixelHeight", "integer", "The size of the mode.", "px"),
+            field("refreshMilliHz", "integer", "The refresh rate.", "mHz"),
+            field("modes", "array", "Each mode with width, height, refreshMilliHz and preferred."),
+            field("scale", "number"),
+            field("wlScale", "integer", "The scale for apps that take only whole numbers."),
+            field("transform", "string", "The rotation, as outputs.setTransform takes it."),
+            field("enabled", "boolean", "The output is on."),
+            field("primary", "boolean"),
+            field("mirrorOf", "string", "The name of the output that this one shows. Empty: it is no mirror."),
+            field("vrrCapable", "boolean", "The output can change its refresh rate (VRR)."),
+            field("adaptiveSync", "boolean", "The output changes its refresh rate now."),
+            field("vrrMode", "string", "The VRR mode of all outputs."),
+            field("vrrOverride", "string", "The VRR mode of this output, or inherit."),
+            field("directScanoutOverride", "string", "on, off or inherit."),
+            field("vfrOverride", "string", "on, off or inherit."),
+            field("allowTearing", "boolean", "A fullscreen app can show a frame before the output is ready."),
+            field("asyncPageFlip", "boolean", "The hardware can show such a frame."),
+            field("hdrCapable", "boolean"),
+            field("hdrEnabled", "boolean"),
+            field("hdrMinLuminanceNits", "number", "The darkest value.", "nits"),
+            field("hdrMaxLuminanceNits", "number", "The brightest value.", "nits"),
+            field("sdrBrightnessNits", "number", "The brightness of normal content in HDR.", "nits"),
+            field("nightLight", "boolean", "The night light can change the colors of this output."),
+            field("usableArea", "object", "x, y, width and height of the area without panels, relative to the output."),
+            field("exclusiveInsets", "object", "top, bottom, left and right: the space of the panels.")};
+}
+
+[[nodiscard]] Table outputsTable()
+{
+    const auto output = [] {
+        return argument("name", "The name of an output, such as DP-1, or its ID.");
+    };
+    // The configuration file has the values that last. A new start of Phosphor, or a reload of the file, applies them.
+    const auto setter = [&output](const char* name, const char* description, const QList<IpcArgumentInfo>& arguments,
+                                  const QList<IpcErrorInfo>& errors) {
+        return function(name, Refused, description, QList<IpcArgumentInfo>{output()} + arguments, result("True."),
+                        QList<IpcErrorInfo>{noOutput()} + errors, Temporary);
+    };
+    const auto terminal = [] {
+        return error(PhosphorIpc::ErrorCode::Unavailable,
+                     "Another virtual terminal is active, so the outputs cannot change.");
+    };
+    const auto override = [](const char* description) {
+        return choice("mode", description, {"inherit", "on", "off"});
+    };
+    return {
+        QStringLiteral("outputs"),
+        {
+            function("list", Allowed, "Gives each output.", {}, result("The outputs.", outputFields())),
+            setter("setMode", "Sets the size and the refresh rate of an output.",
+                   {number("width", "The width.", 1, 16384, "px"), number("height", "The height.", 1, 16384, "px"),
+                    number("refreshMilliHz", "The refresh rate.", 1, {}, "mHz", 60000)},
+                   {invalidArgument(), notSupported("The output is off, or cannot use this mode."), terminal()}),
+            setter("setScale", "Sets the scale of an output.", {number("scale", "The scale.", 0.1, 16)},
+                   {invalidArgument(), notSupported("The scale cannot change.")}),
+            setter("setTransform", "Turns or mirrors the picture of an output.",
+                   {choice("transform", "The rotation in degrees. flipped also mirrors the picture.",
+                           {"normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270"})},
+                   {invalidArgument(), notSupported("The rotation cannot change.")}),
+            setter("setPosition", "Moves an output in the layout of all outputs.",
+                   {number("x", "The left edge.", {}, {}, "px"), number("y", "The top edge.", {}, {}, "px")},
+                   {notSupported("The position cannot change.")}),
+            setter("setEnabled", "Turns an output on or off.", {argument("enabled", "True turns it on.")},
+                   {notSupported("The hardware refused the change."), terminal()}),
+            function(
+                "setVrrMode", Refused,
+                "Sets when the outputs change their refresh rate (VRR). An output with a mode of its own keeps it. "
+                "When a display tool turns adaptive sync on for an output, it stays on in each mode.",
+                {choice("mode",
+                        "off is never, on is always, fullscreen and on-demand only while a fullscreen window shows.",
+                        {"off", "fullscreen", "on", "on-demand"})},
+                result("True."), {invalidArgument()}, Temporary),
+            function("setAllowTearing", Refused,
+                     "Sets if a fullscreen app can show a frame before the output is ready.",
+                     {argument("allow", "True: it can.")}, result("True."), {}, Temporary),
+            setter("setHdr", "Turns HDR on or off.", {argument("enabled", "True turns it on.")},
+                   {notSupported("The output has no HDR, or the change failed.")}),
+            setter("setSdrBrightness", "Sets the brightness of normal content in HDR.",
+                   {number("nits", "The brightness.", 80, 600, "nits")},
+                   {invalidArgument(), notSupported("The change failed.")}),
+            setter("setPrimary", "Makes an output the primary one.", {},
+                   {notSupported("The output cannot be the primary one.")}),
+            setter("setMirror", "Shows the picture of another output on an output.",
+                   {argument("sourceName", "The name of the other output. An empty name ends the mirror.")},
+                   {notSupported("The other output cannot be the source.")}),
+            setter("setOutputVrr", "Sets when one output changes its refresh rate (VRR).",
+                   {choice("mode", "As outputs.setVrrMode. inherit takes the mode of all outputs.",
+                           {"inherit", "off", "fullscreen", "on", "on-demand"})},
+                   {invalidArgument(), notSupported("The change failed.")}),
+            setter("setOutputDirectScanout", "Sets if a fullscreen window can go to one output directly.",
+                   {override("inherit takes the value of the configuration.")},
+                   {invalidArgument(), notSupported("The change failed.")}),
+            setter("setOutputVfr",
+                   "Sets if one output lets Phosphor draw nothing while nothing changes. Phosphor stops only when each "
+                   "output lets it.",
+                   {override("inherit takes the value of the configuration.")},
+                   {invalidArgument(), notSupported("The change failed.")}),
+            setter("setColorManagement", "Sets the HDR range and the night light of an output.",
+                   {number("hdrMinLuminance", "The darkest value.", 0, 100, "nits"),
+                    number("hdrMaxLuminance", "The brightest value, not below the darkest one. 0: no value.", 0, 10000,
+                           "nits"),
+                    argument("nightLight", "True: the night light can change the colors.")},
+                   {invalidArgument(), notSupported("The change failed.")}),
+            setter("addCustomMode", "Adds a mode to an output. outputs.setMode can then use it.",
+                   {number("width", "The width.", 320, 16384, "px"), number("height", "The height.", 200, 16384, "px"),
+                    number("refreshMilliHz", "The refresh rate.", 1000, 1000000, "mHz")},
+                   {invalidArgument(), notSupported("The output cannot use this mode.")}),
+        },
+        {
+            event("outputAdded", "An output came.", {argument("output", "The output, as outputs.list gives it.")},
+                  "list"),
+            event("outputChanged", "An output changed.", {argument("output", "The output, as outputs.list gives it.")},
+                  "list"),
+            event("outputRemoved", "An output went away.", {argument("outputId", "The ID that the output had.")},
+                  "list"),
+        },
+    };
+}
+
+// Only with --test-mode, so docs/phosphorctl.md does not have it. A test also takes pictures of the lock screen.
+[[nodiscard]] Table testTable()
+{
+    const auto output = [](const char* description) {
+        return argument("outputName", description, QString());
+    };
+    const IpcErrorInfo noRenderer = error(PhosphorIpc::ErrorCode::Unavailable, "There is no renderer.");
+    return {
+        QStringLiteral("test"),
+        {
+            function("capture", Allowed, "Takes a picture of an output.",
+                     {output("The name of the output. An empty name is the first one that is on."),
+                      argument("pngPath", "The PNG file to write. An empty path writes none.", QString())},
+                     result("The picture.",
+                            {field("ok", "boolean"), field("output", "string"), field("width", "integer", "", "px"),
+                             field("height", "integer", "", "px"), field("path", "string"),
+                             field("sha256", "string", "The hash of the pixels.")}),
+                     {noRenderer, noOutput(), error(PhosphorIpc::ErrorCode::WriteFailed, "The file was not written."),
+                      error(PhosphorIpc::ErrorCode::CallFailed, "The picture could not be read.")}),
+            function("dump", Reduced, "Gives the state of the compositor and the renderer.", {},
+                     result("The state. While the session is locked, no window has its title, tag or description.",
+                            {field("socket", "string", "The name of the Wayland socket."), field("debugMode", "string"),
+                             field("outputs", "array"), field("views", "array", "The windows."),
+                             field("surfaces", "array"), field("stats", "object", "The counters of the renderer."),
+                             field("gpuMemory", "object"), field("vulkan", "boolean", "The renderer uses Vulkan."),
+                             field("validation", "boolean", "The validation layers are active."),
+                             field("validationRequested", "boolean", "The start asked for the validation layers."),
+                             field("validationErrors", "integer", "The number of their errors.")})),
+            function(
+                "setDebugMode", Allowed, "Shows the damage or the transparent areas.",
+                {argument(
+                    "mode",
+                    "none, or a list with commas of damage=rerender, damage=highlight and highlight-transparent.")},
+                result("The mode.", {field("ok", "boolean"), field("debugMode", "string")}), {invalidArgument()},
+                Temporary),
+            function("renderNow", Allowed, "Draws a frame of each output at once.", {},
+                     result("What was drawn.",
+                            {field("ok", "boolean"), field("renderedOutputs", "integer", "The number of outputs.")}),
+                     {noRenderer}),
+            function("recordStart", Allowed, "Writes each frame of an output to a file as raw RGBA.",
+                     {argument("outputName", "The name of the output. An empty name is the first one that is on."),
+                      argument("path", "The absolute path of a file or a FIFO.")},
+                     result("The format of the frames.",
+                            {field("ok", "boolean"), field("output", "string"), field("path", "string"),
+                             field("width", "integer", "", "px"), field("height", "integer", "", "px"),
+                             field("pixelFormat", "string"), field("refreshMilliHz", "integer", "", "mHz"),
+                             field("frameRate", "number", "", "Hz")}),
+                     {noRenderer, noOutput(), invalidArgument("The path is not absolute."),
+                      notSupported("The output cannot be recorded.")}),
+            function(
+                "recordStop", Allowed, "Ends a recording.",
+                {output("The name of the output. An empty name is the only recording.")},
+                result("The totals.",
+                       {field("ok", "boolean"), field("output", "string"), field("framesPresented", "integer"),
+                        field("framesWritten", "integer"), field("framesDropped", "integer"),
+                        field("bytesWritten", "integer", "", "bytes"), field("readbacks", "integer"),
+                        field("readbackMsAverage", "number", "", "ms"), field("error", "string")}),
+                {noRenderer, error(IpcErrorCode::NoRecording, "There is no such recording."),
+                 error(PhosphorIpc::ErrorCode::WriteFailed, "The recording ended early. The detail has the totals.")}),
+        },
+        {},
+    };
+}
+
+} // namespace
+
+QList<Table> displayTables()
+{
+    return {accessibilityTable(), effectsTable(), inputTable(), outputsTable(), testTable()};
+}
+
+} // namespace Phosphor::IpcTables
