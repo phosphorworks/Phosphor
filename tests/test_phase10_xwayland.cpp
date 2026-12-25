@@ -11,11 +11,13 @@
 #include "xdg-shell-client-protocol.h"
 #include "xwayland-shell-v1-client-protocol.h"
 
+#include <QDeadlineTimer>
 #include <QFile>
 #include <QScopeGuard>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QThread>
 
 #include <cerrno>
 #include <csignal>
@@ -2612,9 +2614,13 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
         };
     }
     if (beforeMapNotify) {
-        // The server keeps the map of the window manager back until the end of the grab.
-        atMap.write = [&] {
-            xcb_grab_server(xconn);
+        // The window manager reads a limited number of events in one round. These come before the one of the map, so it
+        // does not know of the map when the rounds of this pump end. A grab of the server does not hold it back.
+        const xcb_atom_t filler = internXAtom(comp, nullptr, xconn, "PHOSPHOR_TEST_FILLER");
+        atMap.write = [&, filler] {
+            for (int i = 0; i < 2048; ++i) {
+                xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, filler, XCB_ATOM_CARDINAL, 32, 0, nullptr);
+            }
             std::free(xcb_get_input_focus_reply(xconn, xcb_get_input_focus(xconn), nullptr));
         };
     }
@@ -2647,7 +2653,6 @@ void TestPhase10Xwayland::stateOfRealX11WindowThatMapsAgain()
         QVERIFY(pumpUntil(comp, nullptr, [&]() {
             return !atMap.write;
         }));
-        xcb_ungrab_server(xconn);
         // The window manager reads no event in this time.
         bool isViewable = false;
         for (int i = 0; i < 300 && !isViewable; ++i) {
@@ -3437,10 +3442,27 @@ void TestPhase10Xwayland::statesOfAnX11WindowFollowTheUserAndTheClient()
     const auto mapAgain = [&] {
         return mapAndDrawX11Window(comp, nullptr, xconn, window1, 400, 300, 0xFF884422u) && isMapped(true);
     };
+    int titles = 0;
+    // The window manager reads the title after its earlier writes went out.
+    const auto windowManagerReads = [&] {
+        const std::string title = "title " + std::to_string(++titles);
+        xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window1, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8,
+                            static_cast<std::uint32_t>(title.size()), title.data());
+        xcb_flush(xconn);
+        const auto isRead = [&] {
+            return comp.views().cold(view)->title == title;
+        };
+        return pumpUntil(comp, nullptr, isRead, 4000);
+    };
     const auto unmap = [&] {
+        // A write of the window manager on its way could replace the states that the client writes after the unmap. The
+        // end of the surface can come before the UnmapNotify, and then the window manager writes once more.
+        if (!windowManagerReads()) {
+            return false;
+        }
         xcb_unmap_window(xconn, window1);
         xcb_flush(xconn);
-        return isMapped(false);
+        return isMapped(false) && windowManagerReads();
     };
     xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window1, netWmState, XCB_ATOM_ATOM, 32, 1, &atom);
     QVERIFY(mapAgain());
@@ -3569,8 +3591,10 @@ void TestPhase10Xwayland::statesOfAnX11WindowFollowTheUserAndTheClient()
         if (!asksAfterMap) {
             ask();
         }
-        bool viewable = false;
-        for (int i = 0; i < 100 && !viewable; ++i) {
+        bool viewable = isViewable();
+        // The X server can need some time under load.
+        for (const QDeadlineTimer deadline(4000); !viewable && !deadline.hasExpired();) {
+            QThread::msleep(1);
             viewable = isViewable();
         }
         QVERIFY(viewable);
