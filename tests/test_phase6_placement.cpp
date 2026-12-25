@@ -1167,6 +1167,8 @@ struct ModeFixture
     TestClient client;
     std::array<TestToplevel, 5> windows;
     std::int32_t step = 1; ///< Each client rounds its size down to this step, as a terminal does
+    QByteArray session; ///< The session file of an earlier session, for init()
+    QString sessionPath;
 
     ~ModeFixture()
     {
@@ -1184,6 +1186,14 @@ struct ModeFixture
         PlacementControllerOptions opts;
         opts.registerOnSessionBus = false;
         opts.appDirectoryName = appDirectoryName;
+        const QString directory = env.dir.path() + QStringLiteral("/config/phosphor-works/") + appDirectoryName;
+        sessionPath = directory + QStringLiteral("/session.json");
+        if (!session.isEmpty()) {
+            QFile file(sessionPath);
+            if (!QDir().mkpath(directory) || !file.open(QIODevice::WriteOnly) || file.write(session) < 0) {
+                return false;
+            }
+        }
         placement = std::make_unique<PlacementController>(&comp, opts);
         if (!placement->start()) {
             return false;
@@ -1198,6 +1208,27 @@ struct ModeFixture
         placement->runtime()->settings()->setAutotileEnabled(true);
         placement->runtime()->settings()->setScrollingEnabled(true);
         return client.connect(comp.display().socketName(), comp);
+    }
+
+    /// Stops placement and gives the session file that it wrote.
+    QByteArray endSession()
+    {
+        placement->stop();
+        placement.reset();
+        QFile file(sessionPath);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    }
+
+    void floatWindow(ViewId vid)
+    {
+        placement->runtime()->windowTracker()->setWindowFloating(placement->canonicalIdForView(vid), true);
+    }
+
+    bool moveWindowTo(ViewId vid, const RectI& frame)
+    {
+        const LayoutTransactionTarget target{.view = vid, .targetGeometry = comp.frameToContentGeometry(vid, frame)};
+        return comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0 && settle()
+            && comp.viewFrameGeometry(vid) == frame;
     }
 
     /// Each client commits the size of its last configure, until no layout waits.
@@ -12972,6 +13003,79 @@ private Q_SLOTS:
         QVERIFY(!f.comp.views().hot(vid)->mapped);
         QVERIFY(!f.comp.views().hot(vid)->hasZoneFrame);
         QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+    }
+
+    /// A second window of an application that a rule floats gets the size of the first one, and nothing less.
+    void testAWindowThatARuleFloatsGetsTheWholeSize()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-rulefloatsize")));
+        f.chooseTiling(1, /*forTheSession=*/true);
+        PhosphorRules::Rule rule;
+        rule.id = QUuid::createUuid();
+        rule.name = QStringLiteral("float");
+        rule.match = PhosphorRules::MatchExpression::makeLeaf(
+            PhosphorRules::Field::AppId, PhosphorRules::Operator::Equals, QVariant(QStringLiteral("app.free")));
+        rule.actions = {PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::Float), {}}};
+        PhosphorRules::RuleSet rules;
+        (void)rules.setRules({rule});
+        QVERIFY(f.placement->runtime()->ruleService()->setAllRules(
+            QString::fromUtf8(QJsonDocument(rules.toJson()).toJson(QJsonDocument::Compact))));
+        QVERIFY(f.settle());
+        const RectI place{420, 160, 640, 420};
+        for (std::size_t i = 0; i < 2; ++i) {
+            TestToplevel& w = f.windows[i];
+            QVERIFY(w.createUnmapped(f.client, f.comp, "app.free", "app.free"));
+            const ViewId vid = f.comp.stackingOrder().back();
+            f.comp.setViewServerDecorations(vid, true);
+            QVERIFY(w.commitSize(f.client, f.comp, 500, 300, w.lastConfigureSerial));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.views().hot(vid)->floating);
+            if (i == 0) {
+                QVERIFY(f.moveWindowTo(vid, place));
+                // The engine takes the size of an open window from its record, which a save brings up to date.
+                f.placement->runtime()->windowTracker()->saveStateNow();
+            }
+            const RectI frame = f.comp.viewFrameGeometry(vid);
+            QCOMPARE(QSize(frame.width, frame.height), QSize(place.width, place.height));
+        }
+    }
+
+    void testFloatingFrameStaysOverRestarts_data()
+    {
+        QTest::addColumn<bool>("hasTitleBar");
+        QTest::newRow("with a title bar") << true;
+        QTest::newRow("without a title bar") << false;
+    }
+
+    /// A floating window has the same frame after each restart.
+    void testFloatingFrameStaysOverRestarts()
+    {
+        QFETCH(const bool, hasTitleBar);
+        QByteArray session;
+        RectI frame;
+        for (int start = 0; start < 4; ++start) {
+            ModeFixture f;
+            f.session = session;
+            QVERIFY(f.init(QStringLiteral("phosphor-test-p6-sessionframe")));
+            f.chooseTiling(1, /*forTheSession=*/false);
+            TestToplevel& w = f.windows[0];
+            QVERIFY(w.createUnmapped(f.client, f.comp, "app.free", "app.free"));
+            const ViewId vid = f.comp.stackingOrder().back();
+            f.comp.setViewServerDecorations(vid, hasTitleBar);
+            QVERIFY(w.commitSize(f.client, f.comp, 500, 300, w.lastConfigureSerial));
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.views().hot(vid)->geometry.y - f.comp.viewFrameGeometry(vid).y > 10, hasTitleBar);
+            if (start == 0) {
+                f.floatWindow(vid);
+                QVERIFY(f.settle());
+                frame = RectI{420, 160, 640, 420};
+                QVERIFY(f.moveWindowTo(vid, frame));
+            }
+            QVERIFY(f.comp.views().hot(vid)->floating);
+            QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+            session = f.endSession();
+        }
     }
 
     /// A window gets its free place back and unmaps before it draws that size. It keeps the free place.

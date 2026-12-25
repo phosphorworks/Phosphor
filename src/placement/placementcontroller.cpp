@@ -1457,7 +1457,15 @@ void PlacementController::connectRuntimeSignals()
                 if (!vid.isValid()) {
                     return;
                 }
+                // The engine says that a window floats after it gives the geometry. The content has to fit the border
+                // of a free window, or the frame loses the difference of the two borders.
+                const auto takeFloat = [this, vid, &windowId]() {
+                    if (isViewManagedByPlacement(vid) && m_runtime->windowTracker()->isWindowFloating(windowId)) {
+                        applyEngineFloatingState(vid, /*isFloating=*/true);
+                    }
+                };
                 if (sizeOnly) {
+                    takeFloat();
                     // The engine sends 0,0 here. Only the size has a meaning.
                     restoreFreeSize(vid, width, height);
                     return;
@@ -1471,6 +1479,9 @@ void PlacementController::connectRuntimeSignals()
                 const bool isLiveSize = (width == live.width || width == std::min(live.width, area.width))
                     && (height == live.height || height == std::min(live.height, area.height));
                 const RectI place = !zoneId.isEmpty() || !isLiveSize ? frame : RectI{};
+                if (zoneId.isEmpty()) {
+                    takeFloat();
+                }
                 updateZoneFrame(vid, place);
                 const LayoutTransactionTarget target{vid, m_compositor->frameToContentGeometry(vid, frame),
                                                      /*resizing=*/false, place, outputIdForScreenId(screenId)};
