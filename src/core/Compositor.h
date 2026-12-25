@@ -923,6 +923,9 @@ enum class StoredOutputProblem : std::uint8_t {
     ModeMissing,
     /// The hardware refused the configuration of the whole set. The outputs stay as they are.
     Refused,
+    /// The changes of a display tool are in use, but neither the store nor the file has them. They end when the stored
+    /// configuration applies again.
+    NotSaved,
 };
 
 /// Plain function-pointer observer for the configuration of outputs (no QObject in core).
@@ -932,6 +935,8 @@ struct OutputConfigurationObserver
     /// Apply the configuration of the host to this output again. The hardware could not take it before, or the modes
     /// of the monitor changed.
     void (*onConfigurationDue)(void* userData, OutputId id) = nullptr;
+    /// Replace the values of the stored @p entry that the host configures for this output, because they win.
+    void (*onStoredEntry)(void* userData, OutputId id, StoredOutputEntry& entry) = nullptr;
     void (*onStoredProblem)(void* userData, std::string_view outputName, StoredOutputProblem problem) = nullptr;
 };
 
@@ -1187,11 +1192,6 @@ public:
     void setOutputConfigurationDue(OutputId id, bool due);
     /// The user gave @p id another configuration, so no refused one of before may replace it.
     void forgetDueOutputConfiguration(OutputId id);
-    /// The host has another configuration for the set of monitors, so no refused stored one may replace it.
-    void forgetDueStoredConfiguration() noexcept
-    {
-        m_storedOutputConfigDue = false;
-    }
     /// Apply each configuration that the hardware refused since the last call. The backend calls this when its session
     /// becomes active.
     void applyDueOutputConfigurations();
@@ -1311,12 +1311,17 @@ public:
     /// Sets the position of the pointer, and tells when activeOutput() changes with it.
     void putPointerAt(double globalX, double globalY);
     bool setOutputMirror(OutputId id, OutputId sourceOutput);
+    /// Whether @p id mirrors an output and is at its position. A call of setOutputPosition() can move a mirror away and
+    /// keep the link.
+    [[nodiscard]] bool followsMirrorSource(OutputId id) const noexcept;
     bool setOutputVrrMode(OutputId id, std::optional<VrrMode> mode);
     bool setOutputDirectScanout(OutputId id, std::optional<bool> enabled);
     bool setOutputVfrOverride(OutputId id, std::optional<bool> enabled);
     [[nodiscard]] bool isIdleVfrAllowed() const noexcept;
     bool setOutputColorManagement(OutputId id, float hdrMinLuminanceNits, float hdrMaxLuminanceNits,
                                   bool nightLightEnabled);
+    /// The preferred mode of the monitor, or the mode that the output has when no mode is preferred.
+    [[nodiscard]] OutputModeInfo preferredOutputMode(OutputId id) const;
     /// The mode that a configuration of this size and rate gives an output: the one that the output shows for it, or
     /// the preferred mode when the monitor does not have the size.
     [[nodiscard]] OutputModeInfo outputModeFor(OutputId id, std::int32_t width, std::int32_t height,
@@ -1627,8 +1632,18 @@ public:
     bool setOutputGammaLut(OutputId id, std::vector<std::uint16_t> red, std::vector<std::uint16_t> green,
                            std::vector<std::uint16_t> blue);
     bool clearOutputGammaLut(OutputId id);
-    void setOutputConfigPath(std::filesystem::path path);
-    void saveCurrentOutputConfigProfile();
+    /// The file that keeps the changes of display tools. Returns false when the file is there and cannot be read.
+    bool setOutputConfigPath(std::filesystem::path path);
+    /// Keep the present configuration for the present set of monitors. When the file cannot be written, the store
+    /// keeps what it had, and the result is false. An output that is off keeps its stored mode, but not one of
+    /// @p turnedOff, because the change turned these off and their mode was in use.
+    bool saveCurrentOutputConfigProfile(std::span<const OutputId> turnedOff = {});
+    /// What the store has for @p id in the present set of monitors, under the configuration of the host.
+    [[nodiscard]] std::optional<StoredOutputEntry> storedOutputEntry(OutputId id) const;
+    /// The mode to use when a tool turns @p id on and names no mode, or none when the store has no mode for it.
+    [[nodiscard]] std::optional<OutputModeInfo> storedOutputMode(OutputId id) const;
+    /// Apply what the store has for the present set of monitors, under the configuration of the host. At least one
+    /// output stays on, unless the host turns all off. A set that is not stored keeps the values that its outputs have.
     bool applyStoredOutputConfigForCurrentSet();
     [[nodiscard]] OutputConfigStore& outputConfigStore() noexcept
     {
@@ -3495,6 +3510,18 @@ private:
     WlrOutputPowerGlobal m_wlrOutputPower;
     WlrGammaControlGlobal m_wlrGammaControl;
     XwaylandShellGlobal m_xwaylandShell;
+    [[nodiscard]] std::string currentMonitorSetKey() const;
+    [[nodiscard]] std::optional<StoredOutputEntry> currentOutputEntry(OutputId id) const;
+    /// Let the host replace its values in @p entries, and keep one output on.
+    void applyHostToStoredEntries(std::vector<StoredOutputEntry>& entries) const;
+    /// End a stored mirror link in each circle of links, so that the links of the host can apply.
+    void openMirrorCircles(std::vector<StoredOutputEntry>& entries) const;
+    /// Ask the hardware for @p entries. The outputs that have their values already are left out.
+    [[nodiscard]] bool commitStoredEntries(std::span<const StoredOutputEntry> entries);
+    /// Turn on as many outputs of @p entries as the hardware takes, when all are off and it refused @p entries. The
+    /// entries get the modes that are in use. Returns false when no output is on.
+    [[nodiscard]] bool turnOnWithOtherModes(std::vector<StoredOutputEntry>& entries);
+
     OutputConfigStore m_outputConfigStore;
     InputManager m_input;
     GlobalShortcutRegistry m_globalShortcuts;

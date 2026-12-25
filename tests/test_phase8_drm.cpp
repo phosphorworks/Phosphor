@@ -38,10 +38,15 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -309,6 +314,10 @@ struct MockKmsState
     /// Reject a CRTC that goes on with no primary FB, as real drivers do.
     bool rejectActiveWithoutFb = false;
     bool failDumbBuffer = false;
+    /// Refuse each mode of this width, as a monitor behind a weak link does.
+    int refusedModeWidth = 0;
+    /// Refuse each request after which more than this number of CRTCs is on, as the bandwidth of a card does.
+    std::ptrdiff_t maxActiveCrtcs = std::numeric_limits<std::ptrdiff_t>::max();
     /// A CRTC that another session left on, for a connector that we use with another CRTC. The kernel rejects each
     /// request that leaves this CRTC on with no connector.
     std::uint32_t foreignCrtc = 0;
@@ -372,9 +381,12 @@ public:
         return it == m_state->kernel.planes.end() ? 0 : static_cast<std::uint32_t>(it->second.crtc);
     }
 
-    bool createPropertyBlob(int /*drmFd*/, const void* /*data*/, std::size_t /*length*/,
-                            std::uint32_t& outBlobId) override
+    bool createPropertyBlob(int /*drmFd*/, const void* data, std::size_t length, std::uint32_t& outBlobId) override
     {
+        if (m_state->refusedModeWidth != 0 && length == sizeof(drm_mode_modeinfo)
+            && static_cast<const drm_mode_modeinfo*>(data)->hdisplay == m_state->refusedModeWidth) {
+            return false;
+        }
         if (m_state->failBlobAfterCount >= 0 && m_state->blobsCreatedCount >= m_state->failBlobAfterCount) {
             return false;
         }
@@ -438,6 +450,13 @@ public:
         }
         KernelKmsState kernel = m_state->kernel;
         if (!applyAsKernel(kernel, updates, flags) && m_state->checkAsKernel) {
+            return -EINVAL;
+        }
+        if (std::ranges::count_if(kernel.crtcs,
+                                  [](const auto& entry) {
+                                      return entry.second.active != 0;
+                                  })
+            > m_state->maxActiveCrtcs) {
             return -EINVAL;
         }
         if (m_state->rejectActiveWithoutFb) {
@@ -800,6 +819,7 @@ struct HotplugRig
     std::shared_ptr<MockSeatState> seat = std::make_shared<MockSeatState>();
     QTemporaryDir dir;
     std::unique_ptr<PhosphorConfigManager> config;
+    std::filesystem::path statePath; ///< The file of the stored configurations, for start()
     Compositor comp;
     DrmBackend* drm = nullptr;
     std::vector<OutputId> framesDue;
@@ -814,7 +834,7 @@ struct HotplugRig
     }
 
     /// DP-1 is on CRTC 20. The connectors, CRTCs and planes can change before this.
-    [[nodiscard]] bool start(const QByteArray& outputs)
+    [[nodiscard]] bool start(const QByteArray& outputs, const QByteArray& display = "{}")
     {
         if (kms->connectors.empty()) {
             kms->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b11)};
@@ -829,7 +849,7 @@ struct HotplugRig
         if (!file.open(QIODevice::WriteOnly)) {
             return false;
         }
-        file.write(R"({"outputs": [)" + outputs + "]}");
+        file.write(R"({"outputs": [)" + outputs + R"(], "display": )" + display + "}");
         file.close();
         config = std::make_unique<PhosphorConfigManager>(file.fileName());
         DrmBackendOptions opts;
@@ -837,7 +857,24 @@ struct HotplugRig
         opts.enableLibinput = false;
         opts.seatOps = std::make_unique<MockSeatOps>(seat);
         opts.kmsOps = std::make_unique<MockKmsOps>(kms);
-        if (!config->reload() || !comp.init(std::make_unique<DrmBackend>(std::move(opts)))) {
+        comp.setOutputConfigurationObserver(OutputConfigurationObserver{
+            .userData = this,
+            .onConfigurationDue =
+                [](void* d, OutputId id) {
+                    static_cast<HotplugRig*>(d)->configure(id);
+                },
+            .onStoredEntry =
+                [](void* d, OutputId id, StoredOutputEntry& entry) {
+                    auto* const self = static_cast<HotplugRig*>(d);
+                    self->config->applyToStoredOutput(self->comp, id, entry);
+                },
+            .onStoredProblem =
+                [](void* d, std::string_view name, StoredOutputProblem problem) {
+                    static_cast<HotplugRig*>(d)->problems.emplace_back(name, problem);
+                },
+        });
+        if (!config->reload() || (!statePath.empty() && !comp.setOutputConfigPath(statePath))
+            || !comp.init(std::make_unique<DrmBackend>(std::move(opts)))) {
             return false;
         }
         drm = static_cast<DrmBackend*>(comp.backend());
@@ -846,17 +883,6 @@ struct HotplugRig
             .onOutputAdded =
                 [](void* d, OutputId id, const OutputHot&, const OutputCold&) {
                     static_cast<HotplugRig*>(d)->configure(id);
-                },
-        });
-        comp.setOutputConfigurationObserver(OutputConfigurationObserver{
-            .userData = this,
-            .onConfigurationDue =
-                [](void* d, OutputId id) {
-                    static_cast<HotplugRig*>(d)->configure(id);
-                },
-            .onStoredProblem =
-                [](void* d, std::string_view name, StoredOutputProblem problem) {
-                    static_cast<HotplugRig*>(d)->problems.emplace_back(name, problem);
                 },
         });
         drm->setFrameReadyCallback(
@@ -1006,6 +1032,19 @@ private Q_SLOTS:
     void testTheConfiguredModeAfterABadLink();
     void testTheConfigurationOfAnOutputThatStaysOff();
     void testASizeThatTheMonitorDoesNotHave();
+    void testAMonitorChangeComesBackAfterARestart();
+    void testEachSetOfMonitorsHasItsOwnValues();
+    void testAnEntryOfTheUserWinsOverAStoredValue();
+    void testOneMonitorStaysOn();
+    void testAMirrorFollowsItsSource();
+    void testAMirrorLinkComesBack();
+    void testAChainOfMirrorsInARequest();
+    void testTheVrrModeWinsOverAStoredValue();
+    void testAReloadKeepsTheStoredScale();
+    void testTheOtherModesWhenAllMonitorsAreOff();
+    void testAStoredFileWithBadValues();
+    void testTwoProcessesKeepTheirSets();
+    void testAChangeThatCannotBeSaved();
     void testKmsDpmsPowerOffWakeAndDeferredPageFlip();
     void testResumeWithTheRoutingOfAnotherSession_data();
     void testResumeWithTheRoutingOfAnotherSession();
@@ -1795,7 +1834,9 @@ void Phase8DrmTest::testMultiOutputAtomicConfigPowerAndGammaProtocols()
     QCOMPARE(c.wlOutputs.size(), std::size_t{2});
 
     // 1. Disable HDMI-A-1 then re-enable it via zwlr_output_manager_v1 and verify it is NOT wedged off.
+    std::unordered_map<std::string, std::pair<std::int32_t, std::int32_t>> positions;
     auto applyEnableMask = [&](bool enable0, bool enable1, std::int32_t refresh0 = 0) {
+        pumpWayland(comp, cDisp); // A change since the last request gives a new serial.
         zwlr_output_configuration_v1* cfg = zwlr_output_manager_v1_create_configuration(c.outMgr, c.serial);
         static const zwlr_output_configuration_v1_listener kCfgL = {
             .succeeded =
@@ -1816,6 +1857,10 @@ void Phase8DrmTest::testMultiOutputAtomicConfigPowerAndGammaProtocols()
                 cfgHeads.push_back(zwlr_output_configuration_v1_enable_head(cfg, h->head));
                 if (refresh0 != 0 && h->name == "DP-1") {
                     zwlr_output_configuration_head_v1_set_custom_mode(cfgHeads.back(), 1920, 1080, refresh0);
+                }
+                if (const auto position = positions.find(h->name); position != positions.end()) {
+                    zwlr_output_configuration_head_v1_set_position(cfgHeads.back(), position->second.first,
+                                                                   position->second.second);
                 }
             } else {
                 zwlr_output_configuration_v1_disable_head(cfg, h->head);
@@ -1839,6 +1884,86 @@ void Phase8DrmTest::testMultiOutputAtomicConfigPowerAndGammaProtocols()
     applyEnableMask(true, true);
     QCOMPARE(c.cfgSucceeded, 2);
     QVERIFY(comp.backend()->canPresentOutput(out1));
+
+    // A request keeps the state in the file. An output that goes on without a mode gets the one that the user gave it.
+    QTemporaryDir stateDir;
+    const std::filesystem::path statePath = stateDir.filePath(QStringLiteral("outputs.json")).toStdString();
+    QVERIFY(comp.setOutputConfigPath(statePath));
+    const auto turnOnWithStoredWidth = [&](std::int32_t width, std::int32_t height) {
+        applyEnableMask(true, false);
+        OutputConfigStore file;
+        file.setPath(statePath);
+        const std::string key = "DP-1|DEL|U2723QE|SN-10,HDMI-A-1|DEL|U2723QE|SN-11";
+        if (!file.load() || !file.findProfile(key)) {
+            return false;
+        }
+        StoredOutputProfile profile = *file.findProfile(key);
+        const auto hdmi = std::ranges::find(profile.outputs, "HDMI-A-1", &StoredOutputEntry::name);
+        if (hdmi == profile.outputs.end() || hdmi->enabled) {
+            return false;
+        }
+        hdmi->width = width;
+        hdmi->height = height;
+        comp.outputConfigStore().setProfile(std::move(profile));
+        applyEnableMask(true, true);
+        return comp.outputs().hot(out1)->enabled && comp.backend()->canPresentOutput(out1);
+    };
+    // The mode that was in use replaces the stored one when the request turns the output off.
+    StoredOutputProfile offProfile;
+    offProfile.monitorSetKey = "DP-1|DEL|U2723QE|SN-10,HDMI-A-1|DEL|U2723QE|SN-11";
+    offProfile.outputs = {HotplugRig::storedEntry("HDMI-A-1", 1280, 720, 1.0)};
+    offProfile.outputs[0].enabled = false;
+    comp.outputConfigStore().setProfile(offProfile);
+    applyEnableMask(true, false);
+    const auto& savedOutputs = comp.outputConfigStore().findProfile(offProfile.monitorSetKey)->outputs;
+    const auto savedHdmi = std::ranges::find(savedOutputs, "HDMI-A-1", &StoredOutputEntry::name);
+    QVERIFY(savedHdmi != savedOutputs.end());
+    QVERIFY(!savedHdmi->enabled);
+    QCOMPARE(savedHdmi->width, 1920);
+    applyEnableMask(true, true);
+    // The tool did not ask for the stored mode, so a refusal of that mode does not make its request fail.
+    kmsState->refusedModeWidth = 1280;
+    QVERIFY(turnOnWithStoredWidth(1280, 720));
+    QCOMPARE(comp.outputs().hot(out1)->pixelWidth, 1920);
+    kmsState->refusedModeWidth = 0;
+    QVERIFY(turnOnWithStoredWidth(1280, 720));
+    QCOMPARE(comp.outputs().hot(out1)->pixelWidth, 1280);
+    QVERIFY(turnOnWithStoredWidth(1920, 1080));
+    QCOMPARE(comp.outputs().hot(out1)->pixelWidth, 1920);
+
+    // A mirror that the request moves gets its own position. One that it does not move follows its source.
+    const std::int32_t sourceX = comp.outputs().hot(out0)->logicalGeometry.x;
+    QVERIFY(comp.setOutputMirror(out1, out0));
+    positions = {{"DP-1", {sourceX + 300, 0}}, {"HDMI-A-1", {sourceX, 0}}};
+    applyEnableMask(true, true);
+    QCOMPARE(comp.outputs().hot(out0)->logicalGeometry.x, sourceX + 300);
+    QCOMPARE(comp.outputs().hot(out1)->logicalGeometry.x, sourceX + 300);
+    QCOMPARE(comp.outputs().hot(out1)->mirrorOf, out0);
+    positions = {{"DP-1", {sourceX, 0}}, {"HDMI-A-1", {sourceX + 2220, 0}}};
+    applyEnableMask(true, true);
+    QCOMPARE(comp.outputs().hot(out0)->logicalGeometry.x, sourceX);
+    QCOMPARE(comp.outputs().hot(out1)->logicalGeometry.x, sourceX + 2220);
+    QVERIFY(!comp.outputs().hot(out1)->mirrorOf.isValid());
+    // Both move together, and the mirror stays one.
+    QVERIFY(comp.setOutputMirror(out1, out0));
+    positions = {{"DP-1", {sourceX + 300, 0}}, {"HDMI-A-1", {sourceX + 300, 0}}};
+    applyEnableMask(true, true);
+    QCOMPARE(comp.outputs().hot(out1)->logicalGeometry.x, sourceX + 300);
+    QCOMPARE(comp.outputs().hot(out1)->mirrorOf, out0);
+    // A linked output that is away from its source keeps the position of the request when the source moves.
+    QVERIFY(comp.setOutputPosition(out1, sourceX + 700, 0));
+    positions = {{"DP-1", {sourceX, 0}}, {"HDMI-A-1", {sourceX + 700, 0}}};
+    applyEnableMask(true, true);
+    QCOMPARE(comp.outputs().hot(out0)->logicalGeometry.x, sourceX);
+    QCOMPARE(comp.outputs().hot(out1)->logicalGeometry.x, sourceX + 700);
+    positions = {{"DP-1", {sourceX, 0}}, {"HDMI-A-1", {sourceX + 2220, 0}}};
+    applyEnableMask(true, true);
+    positions.clear();
+    QCOMPARE(c.cfgFailed, 0);
+    QCOMPARE(c.cfgSucceeded, 15);
+    c.cfgSucceeded = 2;
+    comp.outputConfigStore().clear();
+    QVERIFY(comp.setOutputConfigPath({}));
 
     // The monitor has 60 Hz only. The compositor keeps the rate that the hardware uses, not the one of the request.
     // The choice of the client also ends the configuration of the host that the hardware refused before.
@@ -3306,11 +3431,18 @@ void Phase8DrmTest::testAChoiceOfTheUserAfterARefusal()
     } else if (choice == QLatin1String("scale")) {
         QVERIFY(outputs.setScale(name, scale = 1.5));
     } else if (choice == QLatin1String("stored")) {
-        rig.store({HotplugRig::storedEntry("HDMI-A-1", 1920, 1080, scale = 1.75)});
+        // The entry wins over the stored values, and the hardware takes it now.
+        rig.store({HotplugRig::storedEntry("HDMI-A-1", 1920, 1080, 1.75)});
         QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+        width = 1280;
+        scale = 1.25;
     } else {
         rig.config->applyTo(rig.comp, nullptr, nullptr);
-        if (!stored) {
+        if (stored) {
+            // A reload applies the stored configuration again, and the hardware takes it now.
+            width = 1280;
+            scale = 1.25;
+        } else {
             // The entry works now, and the user changes the scale without a call that forgets it.
             width = 1280;
             QVERIFY(rig.comp.setOutputScale(id, scale = 1.5));
@@ -3505,27 +3637,27 @@ void Phase8DrmTest::testASizeThatTheMonitorDoesNotHave()
     QVERIFY(rig.isConfigured("HDMI-A-1", 1920, 1.25));
     QCOMPARE(rig.comp.outputs().hot(rig.output("HDMI-A-1"))->transform, 1);
 
-    // The stored configuration applies to each monitor of the set.
-    rig.store({HotplugRig::storedEntry("HDMI-A-1", 1234, 777, 1.75), HotplugRig::storedEntry("DP-1", 1280, 720, 1.5)});
+    // A stored size that the monitor does not have gives a report. The entry of HDMI-A-1 wins and has its own warning.
+    rig.store({HotplugRig::storedEntry("HDMI-A-1", 1234, 777, 1.75), HotplugRig::storedEntry("DP-1", 1234, 777, 1.5)});
     QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
-    QVERIFY(rig.isConfigured("HDMI-A-1", 1920, 1.75));
-    QVERIFY(rig.isConfigured("DP-1", 1280, 1.5));
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1920, 1.25));
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.5));
     QCOMPARE(rig.problems.size(), std::size_t{1});
-    QCOMPARE(rig.problems[0].first, std::string("HDMI-A-1"));
+    QCOMPARE(rig.problems[0].first, std::string("DP-1"));
     QCOMPARE(rig.problems[0].second, StoredOutputProblem::ModeMissing);
 
     // A refusal of the hardware does not stay silent, and the configuration applies when the session comes back.
     rig.problems.clear();
-    rig.store({HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0)});
+    rig.store({HotplugRig::storedEntry("DP-1", 1280, 720, 1.0)});
     rig.kms->failCommit = true;
     QVERIFY(!rig.comp.applyStoredOutputConfigForCurrentSet());
     QCOMPARE(rig.problems.size(), std::size_t{1});
     QCOMPARE(rig.problems[0].second, StoredOutputProblem::Refused);
-    QVERIFY(rig.isConfigured("DP-1", 1280, 1.5));
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.5));
     rig.kms->failCommit = false;
     rig.seat->triggerDisable();
     rig.seat->triggerEnable();
-    QVERIFY(rig.isConfigured("DP-1", 1920, 1.0));
+    QVERIFY(rig.isConfigured("DP-1", 1280, 1.0));
 
     // The output goes to its preferred mode, not to the one that it has now.
     OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
@@ -3533,6 +3665,828 @@ void Phase8DrmTest::testASizeThatTheMonitorDoesNotHave()
     rig.store({HotplugRig::storedEntry("DP-1", 1234, 777, 1.0)});
     QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
     QVERIFY(rig.isConfigured("DP-1", 1920, 1.0));
+}
+
+/// Two monitors, with the stored configurations in @p path.
+static void useTwoMonitors(HotplugRig& rig, const std::filesystem::path& path = {})
+{
+    rig.statePath = path;
+    rig.kms->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b11),
+                           makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b11)};
+}
+
+static std::filesystem::path stateFileIn(const QTemporaryDir& dir)
+{
+    return dir.filePath(QStringLiteral("state/outputs.json")).toStdString();
+}
+
+void Phase8DrmTest::testAMonitorChangeComesBackAfterARestart()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    QTemporaryDir state;
+    {
+        HotplugRig rig;
+        useTwoMonitors(rig, stateFileIn(state));
+        QVERIFY(rig.start(""));
+        OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+        QVERIFY(outputs.setMode(QStringLiteral("DP-1"), 1280, 720, 60000));
+        QVERIFY(outputs.setScale(QStringLiteral("DP-1"), 1.5));
+        QVERIFY(outputs.setTransform(QStringLiteral("DP-1"), QStringLiteral("90")));
+        QVERIFY(outputs.setPosition(QStringLiteral("DP-1"), 100, 50));
+        QVERIFY(outputs.setMode(QStringLiteral("HDMI-A-1"), 1280, 720, 60000));
+        QVERIFY(outputs.setScale(QStringLiteral("HDMI-A-1"), 1.25));
+        QVERIFY(outputs.setPosition(QStringLiteral("HDMI-A-1"), 700, 20));
+        QVERIFY(outputs.setEnabled(QStringLiteral("HDMI-A-1"), false));
+        QVERIFY(rig.comp.saveCurrentOutputConfigProfile());
+    }
+    HotplugRig rig;
+    useTwoMonitors(rig, stateFileIn(state));
+    // The rule for new outputs is not for a monitor with stored values.
+    QVERIFY(rig.start("", R"({"newOutputFallback": {"placement": "right", "scale": 1.75}})"));
+    const auto isAsStored = [&rig]() {
+        const OutputHot& dp = *rig.comp.outputs().hot(rig.output("DP-1"));
+        return rig.isConfigured("DP-1", 1280, 1.5) && dp.transform == 1 && dp.logicalGeometry.x == 100
+            && dp.logicalGeometry.y == 50 && !rig.comp.outputs().hot(rig.output("HDMI-A-1"))->enabled
+            && !rig.onConnector(11)->enabled;
+    };
+    // The start of the backend applies them, before the first frame.
+    QVERIFY(isAsStored());
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    QVERIFY(isAsStored());
+
+    // A second pass over values that are in use asks nothing of the hardware.
+    const std::size_t requests = rig.kms->atomicCalls.size();
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    QVERIFY(isAsStored());
+    QCOMPARE(rig.kms->atomicCalls.size(), requests);
+    QVERIFY(rig.problems.empty());
+
+    // The monitor that is off keeps its values through a change of the other one.
+    const OutputHot& hdmi = *rig.comp.outputs().hot(rig.output("HDMI-A-1"));
+    QCOMPARE(hdmi.fractionalScale, 1.25);
+    QCOMPARE(hdmi.logicalGeometry.x, 700);
+    QVERIFY(rig.comp.setOutputScale(rig.output("DP-1"), 2.0));
+    QVERIFY(rig.comp.saveCurrentOutputConfigProfile());
+    OutputConfigStore store;
+    store.setPath(stateFileIn(state));
+    QVERIFY(store.load());
+    const StoredOutputProfile* const profile = store.findProfile("DP-1|DEL|U2723QE|SN-10,HDMI-A-1|DEL|U2723QE|SN-11");
+    QVERIFY(profile);
+    const auto kept = std::ranges::find(profile->outputs, "HDMI-A-1", &StoredOutputEntry::name);
+    QVERIFY(kept != profile->outputs.end());
+    QVERIFY(!kept->enabled);
+    QCOMPARE(kept->width, 1280);
+    QCOMPARE(kept->scale, 1.25);
+    QCOMPARE(kept->x, 700);
+}
+
+void Phase8DrmTest::testEachSetOfMonitorsHasItsOwnValues()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    QTemporaryDir state;
+    HotplugRig rig;
+    useTwoMonitors(rig, stateFileIn(state));
+    const KmsConnectorInfo hdmi = rig.kms->connectors[1];
+    QVERIFY(rig.start(""));
+    QVERIFY(rig.comp.setOutputScale(rig.output("DP-1"), 1.5));
+    QVERIFY(rig.comp.setOutputScale(rig.output("HDMI-A-1"), 1.25));
+    QVERIFY(rig.comp.saveCurrentOutputConfigProfile());
+
+    // A new set keeps the values that its monitor has, until the user changes them.
+    rig.kms->connectors.pop_back();
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(!rig.output("HDMI-A-1").isValid());
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.5));
+    QVERIFY(rig.comp.setOutputScale(rig.output("DP-1"), 2.0));
+    QVERIFY(rig.comp.saveCurrentOutputConfigProfile());
+
+    rig.kms->connectors.push_back(hdmi);
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.5));
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1920, 1.25));
+    rig.kms->connectors.pop_back();
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.isConfigured("DP-1", 1920, 2.0));
+}
+
+void Phase8DrmTest::testAnEntryOfTheUserWinsOverAStoredValue()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    QTemporaryDir state;
+    {
+        HotplugRig rig;
+        useTwoMonitors(rig, stateFileIn(state));
+        QVERIFY(rig.start(""));
+        rig.store(
+            {HotplugRig::storedEntry("DP-1", 1280, 720, 1.5), HotplugRig::storedEntry("HDMI-A-1", 1280, 720, 1.5)});
+        QVERIFY(rig.comp.outputConfigStore().save());
+    }
+    HotplugRig rig;
+    useTwoMonitors(rig, stateFileIn(state));
+    const KmsConnectorInfo hdmi = rig.kms->connectors[1];
+    // DP-1 sets only the scale, and HDMI-A-1 only the mode.
+    QVERIFY(rig.start(R"({"name": "DP-1", "scale": 1.25}, {"name": "HDMI-A-1", "width": 1920, "height": 1080})"));
+    QVERIFY(rig.isConfigured("DP-1", 1280, 1.25));
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1920, 1.5));
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    QVERIFY(rig.isConfigured("DP-1", 1280, 1.25));
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1920, 1.5));
+
+    rig.kms->connectors.pop_back();
+    QVERIFY(rig.drm->handleHotplug());
+    rig.kms->connectors.push_back(hdmi);
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.isConfigured("DP-1", 1280, 1.25));
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1920, 1.5));
+    QVERIFY(rig.problems.empty());
+
+    // The user turns a monitor off in the file. A change of the other one keeps the mode that a tool gave it.
+    HotplugRig off;
+    useTwoMonitors(off);
+    QVERIFY(off.start(R"({"name": "HDMI-A-1", "enabled": false})"));
+    off.store({HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0), HotplugRig::storedEntry("HDMI-A-1", 1280, 720, 1.0)});
+    off.config->applyTo(off.comp, nullptr, nullptr);
+    QVERIFY(!off.comp.outputs().hot(off.output("HDMI-A-1"))->enabled);
+    QTemporaryDir offState;
+    off.comp.outputConfigStore().setPath(stateFileIn(offState));
+    QVERIFY(off.comp.saveCurrentOutputConfigProfile());
+    const StoredOutputProfile* const kept =
+        off.comp.outputConfigStore().findProfile("DP-1|DEL|U2723QE|SN-10,HDMI-A-1|DEL|U2723QE|SN-11");
+    QVERIFY(kept);
+    const auto keptHdmi = std::ranges::find(kept->outputs, "HDMI-A-1", &StoredOutputEntry::name);
+    QVERIFY(keptHdmi != kept->outputs.end());
+    QCOMPARE(keptHdmi->width, 1280);
+
+    // An entry with a size only leaves the refresh rate to the user. The VRR mode, position and transform win.
+    HotplugRig other;
+    useTwoMonitors(other);
+    other.kms->connectors[0].modes.push_back(kmsModeFromRaw(makeRawMode(1920, 1080, 297000, 2200, 1125, false)));
+    QVERIFY(other.start(
+        R"({"name": "DP-1", "width": 1920, "height": 1080, "x": 5, "y": 6, "transform": "180", "vrr": "off"})"));
+    StoredOutputEntry entry = HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0);
+    entry.refreshMilliHz = 120000;
+    entry.x = 500;
+    entry.transform = 1;
+    entry.adaptiveSync = true;
+    other.store({entry});
+    QVERIFY(other.comp.applyStoredOutputConfigForCurrentSet());
+    const OutputHot& dp = *other.comp.outputs().hot(other.output("DP-1"));
+    QCOMPARE(dp.refreshMilliHz, 120000);
+    QCOMPARE(dp.logicalGeometry.x, 5);
+    QCOMPARE(dp.logicalGeometry.y, 6);
+    QCOMPARE(dp.transform, 2);
+    QVERIFY(!dp.adaptiveSync);
+}
+
+void Phase8DrmTest::testOneMonitorStaysOn()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    const auto off = [](const char* name) {
+        StoredOutputEntry entry = HotplugRig::storedEntry(name, 1920, 1080, 1.0);
+        entry.enabled = false;
+        return entry;
+    };
+    {
+        // The stored set has no monitor that is on.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        QVERIFY(rig.start(""));
+        rig.store({off("DP-1"), off("HDMI-A-1")});
+        QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+        QVERIFY(rig.onConnector(10)->enabled);
+        QVERIFY(rig.onConnector(11)->enabled);
+    }
+    {
+        // The user turns one off in the file, and a tool turned the other one off.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        QVERIFY(rig.start(R"({"name": "DP-1", "enabled": false})"));
+        rig.store({off("DP-1"), off("HDMI-A-1")});
+        QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+        QVERIFY(!rig.onConnector(10)->enabled);
+        QVERIFY(rig.onConnector(11)->enabled);
+    }
+    // The monitor that is on goes away, and the set of the rest is new.
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    QVERIFY(rig.start(""));
+    OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+    QVERIFY(outputs.setEnabled(QStringLiteral("DP-1"), false));
+    rig.kms->connectors.pop_back();
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.onConnector(10)->enabled);
+    QVERIFY(rig.comp.outputs().hot(rig.output("DP-1"))->enabled);
+
+    // The primary monitor goes while the other one is off.
+    HotplugRig primary;
+    useTwoMonitors(primary);
+    QVERIFY(primary.start(""));
+    QCOMPARE(primary.comp.primaryOutput(), primary.output("DP-1"));
+    OutputsIpcTarget primaryOutputs(&primary.comp, nullptr, nullptr);
+    QVERIFY(primaryOutputs.setEnabled(QStringLiteral("HDMI-A-1"), false));
+    primary.kms->connectors.erase(primary.kms->connectors.begin());
+    QVERIFY(primary.drm->handleHotplug());
+    QVERIFY(primary.onConnector(11)->enabled);
+    QCOMPARE(primary.comp.primaryOutput(), primary.output("HDMI-A-1"));
+
+    // The same, but the monitor does not take its mode any more.
+    HotplugRig weak;
+    useTwoMonitors(weak);
+    QVERIFY(weak.start(""));
+    OutputsIpcTarget weakOutputs(&weak.comp, nullptr, nullptr);
+    QVERIFY(weakOutputs.setMode(QStringLiteral("DP-1"), 1280, 720, 60000));
+    QVERIFY(weakOutputs.setEnabled(QStringLiteral("DP-1"), false));
+    weak.kms->refusedModeWidth = 1280;
+    weak.kms->connectors.pop_back();
+    QVERIFY(weak.drm->handleHotplug());
+    QVERIFY(weak.onConnector(10)->enabled);
+    QVERIFY(weak.isConfigured("DP-1", 1920, 1.0));
+    QCOMPARE(weak.problems.size(), std::size_t{1});
+    QCOMPARE(weak.problems[0].second, StoredOutputProblem::Refused);
+}
+
+void Phase8DrmTest::testAMirrorFollowsItsSource()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    const auto storePositions = [](HotplugRig& rig) {
+        StoredOutputEntry dp = HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0);
+        dp.x = 300;
+        StoredOutputEntry hdmi = HotplugRig::storedEntry("HDMI-A-1", 1920, 1080, 1.0);
+        hdmi.x = 2220;
+        // The source comes last, so the mirror cannot take its position in one pass.
+        rig.store({hdmi, dp});
+    };
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    QVERIFY(rig.start(R"({"name": "HDMI-A-1", "mirrorOf": "DP-1"})"));
+    storePositions(rig);
+    const auto x = [](const HotplugRig& of, const char* name) {
+        return of.comp.outputs().hot(of.output(name))->logicalGeometry.x;
+    };
+    for (int pass = 0; pass < 2; ++pass) {
+        rig.config->applyTo(rig.comp, nullptr, nullptr);
+        QCOMPARE(x(rig, "DP-1"), 300);
+        QCOMPARE(x(rig, "HDMI-A-1"), 300);
+        QCOMPARE(rig.comp.outputs().hot(rig.output("HDMI-A-1"))->mirrorOf, rig.output("DP-1"));
+    }
+    // The source goes and comes back.
+    const KmsConnectorInfo dp = rig.kms->connectors[0];
+    rig.kms->connectors.erase(rig.kms->connectors.begin());
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(!rig.comp.outputs().hot(rig.output("HDMI-A-1"))->mirrorOf.isValid());
+    rig.kms->connectors.push_back(dp);
+    QVERIFY(rig.drm->handleHotplug());
+    QCOMPARE(rig.comp.outputs().hot(rig.output("HDMI-A-1"))->mirrorOf, rig.output("DP-1"));
+    QCOMPARE(x(rig, "DP-1"), 300);
+    QCOMPARE(x(rig, "HDMI-A-1"), 300);
+
+    // The stored set brings back the link that a tool ended.
+    QVERIFY(rig.comp.setOutputMirror(rig.output("HDMI-A-1"), OutputId{}));
+    QVERIFY(rig.comp.setOutputPosition(rig.output("HDMI-A-1"), 900, 0));
+    QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+    QCOMPARE(rig.comp.outputs().hot(rig.output("HDMI-A-1"))->mirrorOf, rig.output("DP-1"));
+    QCOMPARE(x(rig, "HDMI-A-1"), 300);
+
+    // The stored position wins over the rule for new outputs, also when the source moves after it.
+    HotplugRig ruled;
+    useTwoMonitors(ruled);
+    QVERIFY(ruled.start("", R"({"newOutputFallback": {"placement": "mirror-primary"}})"));
+    storePositions(ruled);
+    ruled.config->applyTo(ruled.comp, nullptr, nullptr);
+    QCOMPARE(x(ruled, "DP-1"), 300);
+    QCOMPARE(x(ruled, "HDMI-A-1"), 2220);
+    QVERIFY(!ruled.comp.outputs().hot(ruled.output("HDMI-A-1"))->mirrorOf.isValid());
+}
+
+void Phase8DrmTest::testAMirrorLinkComesBack()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    const auto hdmiMirrorsDp = [](const HotplugRig& rig) {
+        const OutputId dp = rig.output("DP-1");
+        const OutputId hdmi = rig.output("HDMI-A-1");
+        return rig.comp.outputs().hot(hdmi)->mirrorOf == dp && rig.comp.followsMirrorSource(hdmi)
+            && !rig.comp.outputs().hot(dp)->mirrorOf.isValid();
+    };
+    {
+        // The rule for new outputs links the other way round when the source comes back.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        QVERIFY(rig.start("", R"({"newOutputFallback": {"placement": "mirror-primary"}})"));
+        QVERIFY(rig.comp.setOutputPrimary(rig.output("DP-1")));
+        rig.config->applyTo(rig.comp, nullptr, nullptr);
+        QVERIFY(rig.comp.setOutputMirror(rig.output("DP-1"), OutputId{}));
+        QVERIFY(rig.comp.setOutputMirror(rig.output("HDMI-A-1"), rig.output("DP-1")));
+        QTemporaryDir state;
+        rig.comp.outputConfigStore().setPath(stateFileIn(state));
+        QVERIFY(rig.comp.saveCurrentOutputConfigProfile());
+        const KmsConnectorInfo dp = rig.kms->connectors[0];
+        rig.kms->connectors.erase(rig.kms->connectors.begin());
+        QVERIFY(rig.drm->handleHotplug());
+        rig.kms->connectors.push_back(dp);
+        QVERIFY(rig.drm->handleHotplug());
+        QVERIFY(hdmiMirrorsDp(rig));
+    }
+    // A link that no entry has comes back after a restart. A position of the user ends it.
+    QTemporaryDir state;
+    {
+        HotplugRig rig;
+        useTwoMonitors(rig, stateFileIn(state));
+        QVERIFY(rig.start(""));
+        QVERIFY(rig.comp.setOutputMirror(rig.output("HDMI-A-1"), rig.output("DP-1")));
+        QVERIFY(rig.comp.saveCurrentOutputConfigProfile());
+    }
+    {
+        HotplugRig rig;
+        useTwoMonitors(rig, stateFileIn(state));
+        QVERIFY(rig.start(""));
+        QVERIFY(hdmiMirrorsDp(rig));
+    }
+    // A mirror that is off keeps its link through a restart and another change.
+    {
+        HotplugRig rig;
+        useTwoMonitors(rig, stateFileIn(state));
+        QVERIFY(rig.start(""));
+        QVERIFY(rig.comp.setOutputEnabled(rig.output("HDMI-A-1"), false));
+        QVERIFY(rig.comp.saveCurrentOutputConfigProfile());
+    }
+    {
+        HotplugRig rig;
+        useTwoMonitors(rig, stateFileIn(state));
+        QVERIFY(rig.start(""));
+        QVERIFY(!rig.comp.outputs().hot(rig.output("HDMI-A-1"))->enabled);
+        QVERIFY(hdmiMirrorsDp(rig));
+        QVERIFY(rig.comp.setOutputEnabled(rig.output("HDMI-A-1"), true));
+        QVERIFY(rig.comp.saveCurrentOutputConfigProfile());
+    }
+    // The user makes the source a mirror of its mirror. The entry wins over the stored link, whichever comes first.
+    for (const auto& [mirror, source] : {std::pair{"DP-1", "HDMI-A-1"}, std::pair{"HDMI-A-1", "DP-1"}}) {
+        const QByteArray entry = QByteArrayLiteral("{\"name\": \"") + mirror + "\", \"mirrorOf\": \"" + source + "\"}";
+        const auto isOnlyLink = [mirror, source](const HotplugRig& rig) {
+            return rig.comp.outputs().hot(rig.output(mirror))->mirrorOf == rig.output(source)
+                && !rig.comp.outputs().hot(rig.output(source))->mirrorOf.isValid();
+        };
+        QTemporaryDir reversed;
+        {
+            HotplugRig rig;
+            useTwoMonitors(rig, stateFileIn(reversed));
+            QVERIFY(rig.start(""));
+            QVERIFY(rig.comp.setOutputMirror(rig.output(source), rig.output(mirror)));
+            QVERIFY(rig.comp.saveCurrentOutputConfigProfile());
+            QFile file(rig.dir.filePath(QStringLiteral("config.json")));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write(R"({"outputs": [)" + entry + "]}");
+            file.close();
+            QVERIFY(rig.config->reload());
+            rig.config->applyTo(rig.comp, nullptr, nullptr);
+            QVERIFY(isOnlyLink(rig));
+        }
+        HotplugRig rig;
+        useTwoMonitors(rig, stateFileIn(reversed));
+        QVERIFY(rig.start(entry));
+        QVERIFY(isOnlyLink(rig));
+        rig.config->applyTo(rig.comp, nullptr, nullptr);
+        QVERIFY(isOnlyLink(rig));
+    }
+    HotplugRig rig;
+    useTwoMonitors(rig, stateFileIn(state));
+    QVERIFY(rig.start(R"({"name": "HDMI-A-1", "x": 2500, "y": 0})"));
+    QVERIFY(!rig.comp.outputs().hot(rig.output("HDMI-A-1"))->mirrorOf.isValid());
+    QCOMPARE(rig.comp.outputs().hot(rig.output("HDMI-A-1"))->logicalGeometry.x, 2500);
+}
+
+void Phase8DrmTest::testAChainOfMirrorsInARequest()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    rig.kms->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b111),
+                           makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b111),
+                           makeConnector(12, DRM_MODE_CONNECTOR_DisplayPort, 2, true, 0b111)};
+    const QByteArray vrrEntry = R"({"name": "DP-1", "vrr": "on"})";
+    rig.kms->crtcs = {makeCrtc(20, 0), makeCrtc(21, 1), makeCrtc(22, 2)};
+    rig.kms->planes = {makePlane(30, 1u << 0, KmsPlaneType::Primary), makePlane(31, 1u << 1, KmsPlaneType::Primary),
+                       makePlane(32, 1u << 2, KmsPlaneType::Primary)};
+    QVERIFY(rig.start(vrrEntry));
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    QVERIFY(rig.onConnector(10)->desiredAdaptiveSync);
+
+    struct Client
+    {
+        zwlr_output_manager_v1* manager = nullptr;
+        std::vector<std::pair<zwlr_output_head_v1*, std::string>> heads;
+        std::uint32_t serial = 0;
+        int succeeded = 0;
+    } client;
+    wl_display* const display = wl_display_connect(rig.comp.display().socketName().c_str());
+    QVERIFY(display);
+    wl_registry* const registry = wl_display_get_registry(display);
+    const auto guard = qScopeGuard([&]() {
+        for (const auto& [head, name] : client.heads) {
+            zwlr_output_head_v1_release(head);
+        }
+        if (client.manager) {
+            zwlr_output_manager_v1_destroy(client.manager);
+        }
+        wl_registry_destroy(registry);
+        wl_display_disconnect(display);
+    });
+    static const zwlr_output_head_v1_listener headListener = {
+        .name =
+            [](void* data, zwlr_output_head_v1* head, const char* name) {
+                std::ranges::find(static_cast<Client*>(data)->heads, head,
+                                  &std::pair<zwlr_output_head_v1*, std::string>::first)
+                    ->second = name;
+            },
+        .description = [](void*, zwlr_output_head_v1*, const char*) { },
+        .physical_size = [](void*, zwlr_output_head_v1*, std::int32_t, std::int32_t) { },
+        .mode =
+            [](void*, zwlr_output_head_v1*, zwlr_output_mode_v1* mode) {
+                zwlr_output_mode_v1_release(mode);
+            },
+        .enabled = [](void*, zwlr_output_head_v1*, std::int32_t) { },
+        .current_mode = [](void*, zwlr_output_head_v1*, zwlr_output_mode_v1*) { },
+        .position = [](void*, zwlr_output_head_v1*, std::int32_t, std::int32_t) { },
+        .transform = [](void*, zwlr_output_head_v1*, std::int32_t) { },
+        .scale = [](void*, zwlr_output_head_v1*, wl_fixed_t) { },
+        .finished = [](void*, zwlr_output_head_v1*) { },
+        .make = [](void*, zwlr_output_head_v1*, const char*) { },
+        .model = [](void*, zwlr_output_head_v1*, const char*) { },
+        .serial_number = [](void*, zwlr_output_head_v1*, const char*) { },
+        .adaptive_sync = [](void*, zwlr_output_head_v1*, std::uint32_t) { },
+    };
+    static const zwlr_output_manager_v1_listener managerListener = {
+        .head =
+            [](void* data, zwlr_output_manager_v1*, zwlr_output_head_v1* head) {
+                static_cast<Client*>(data)->heads.emplace_back(head, std::string{});
+                zwlr_output_head_v1_add_listener(head, &headListener, data);
+            },
+        .done =
+            [](void* data, zwlr_output_manager_v1*, std::uint32_t serial) {
+                static_cast<Client*>(data)->serial = serial;
+            },
+        .finished = [](void*, zwlr_output_manager_v1*) { },
+    };
+    static const wl_registry_listener registryListener = {
+        .global =
+            [](void* data, wl_registry* from, std::uint32_t name, const char* interface, std::uint32_t version) {
+                if (std::strcmp(interface, zwlr_output_manager_v1_interface.name) == 0) {
+                    auto* const self = static_cast<Client*>(data);
+                    self->manager = static_cast<zwlr_output_manager_v1*>(wl_registry_bind(
+                        from, name, &zwlr_output_manager_v1_interface, std::min<std::uint32_t>(version, 4)));
+                    zwlr_output_manager_v1_add_listener(self->manager, &managerListener, data);
+                }
+            },
+        .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+    };
+    wl_registry_add_listener(registry, &registryListener, &client);
+    pumpWayland(rig.comp, display);
+    QVERIFY(client.manager);
+    QCOMPARE(client.heads.size(), std::size_t{3});
+
+    static const zwlr_output_configuration_v1_listener configurationListener = {
+        .succeeded =
+            [](void* data, zwlr_output_configuration_v1*) {
+                ++static_cast<Client*>(data)->succeeded;
+            },
+        .failed = [](void*, zwlr_output_configuration_v1*) { },
+        .cancelled = [](void*, zwlr_output_configuration_v1*) { },
+    };
+    const auto request = [&](const std::map<std::string, std::int32_t>& x) {
+        pumpWayland(rig.comp, display);
+        const int before = client.succeeded;
+        zwlr_output_configuration_v1* const configuration =
+            zwlr_output_manager_v1_create_configuration(client.manager, client.serial);
+        zwlr_output_configuration_v1_add_listener(configuration, &configurationListener, &client);
+        for (const auto& [head, name] : client.heads) {
+            zwlr_output_configuration_head_v1* const part =
+                zwlr_output_configuration_v1_enable_head(configuration, head);
+            zwlr_output_configuration_head_v1_set_position(part, x.at(name), 0);
+            zwlr_output_configuration_head_v1_set_adaptive_sync(part, ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_DISABLED);
+            zwlr_output_configuration_head_v1_destroy(part);
+        }
+        zwlr_output_configuration_v1_apply(configuration);
+        pumpWayland(rig.comp, display);
+        zwlr_output_configuration_v1_destroy(configuration);
+        pumpWayland(rig.comp, display);
+        return client.succeeded == before + 1;
+    };
+    // DP-2 mirrors HDMI-A-1, which mirrors DP-1.
+    const OutputId a = rig.output("DP-1");
+    const OutputId b = rig.output("HDMI-A-1");
+    const OutputId c = rig.output("DP-2");
+    const auto x = [&rig](OutputId id) {
+        return rig.comp.outputs().hot(id)->logicalGeometry.x;
+    };
+    const auto source = [&rig](OutputId id) {
+        return rig.comp.outputs().hot(id)->mirrorOf;
+    };
+    QVERIFY(rig.comp.setOutputPosition(a, 0, 0));
+    QVERIFY(rig.comp.setOutputMirror(b, a));
+    QVERIFY(rig.comp.setOutputMirror(c, b));
+
+    // The first output moves, and the tool sends the old positions of the other ones.
+    QVERIFY(request({{"DP-1", 300}, {"HDMI-A-1", 0}, {"DP-2", 0}}));
+    QCOMPARE(x(a), 300);
+    QCOMPARE(x(b), 300);
+    QCOMPARE(x(c), 300);
+    QCOMPARE(source(b), a);
+    QCOMPARE(source(c), b);
+    // All move together.
+    QVERIFY(request({{"DP-1", 500}, {"HDMI-A-1", 500}, {"DP-2", 500}}));
+    QCOMPARE(x(c), 500);
+    QCOMPARE(source(b), a);
+    QCOMPARE(source(c), b);
+    // The one in the middle moves away, and its mirror goes with it.
+    QVERIFY(request({{"DP-1", 500}, {"HDMI-A-1", 2420}, {"DP-2", 500}}));
+    QCOMPARE(x(a), 500);
+    QCOMPARE(x(b), 2420);
+    QCOMPARE(x(c), 2420);
+    QVERIFY(!source(b).isValid());
+    QCOMPARE(source(c), b);
+    // The first one and the one in the middle move apart, and the last one moves with its source. This does not depend
+    // on the order of the heads in the request.
+    for (int order = 0; order < 2; ++order) {
+        QVERIFY(rig.comp.setOutputPosition(a, 500, 0));
+        QVERIFY(rig.comp.setOutputMirror(b, a));
+        QCOMPARE(x(c), 500);
+        QCOMPARE(source(c), b);
+        QVERIFY(request({{"DP-1", 700}, {"HDMI-A-1", 2620}, {"DP-2", 2620}}));
+        QCOMPARE(x(a), 700);
+        QCOMPARE(x(b), 2620);
+        QCOMPARE(x(c), 2620);
+        QVERIFY(!source(b).isValid());
+        QCOMPARE(source(c), b);
+        std::ranges::reverse(client.heads);
+    }
+    // The VRR mode of the user wins over the flag of the request.
+    QVERIFY(rig.onConnector(10)->desiredAdaptiveSync);
+    QVERIFY(!rig.onConnector(11)->desiredAdaptiveSync);
+}
+
+void Phase8DrmTest::testTheVrrModeWinsOverAStoredValue()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    QVERIFY(rig.start(R"({"name": "HDMI-A-1", "vrr": "on"})"));
+    rig.store({HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0), HotplugRig::storedEntry("HDMI-A-1", 1280, 720, 1.0)});
+    const KmsConnectorInfo hdmi = rig.kms->connectors[1];
+    rig.kms->connectors.pop_back();
+    QVERIFY(rig.drm->handleHotplug());
+    rig.kms->connectors.push_back(hdmi);
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.0));
+    QVERIFY(rig.onConnector(11)->desiredAdaptiveSync);
+    QVERIFY(!rig.onConnector(10)->desiredAdaptiveSync);
+}
+
+void Phase8DrmTest::testAReloadKeepsTheStoredScale()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    QVERIFY(rig.start("", R"({"newOutputFallback": {"scale": 2.0, "transform": 1}})"));
+    rig.store({HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0), HotplugRig::storedEntry("HDMI-A-1", 1920, 1080, 1.0)});
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.0));
+
+    // The windows of an output move at each change of its size, so a reload makes none.
+    std::vector<double> seen;
+    rig.comp.setObserver(CompositorObserver{
+        .userData = &seen,
+        .onOutputUpdated =
+            [](void* data, OutputId, const OutputHot& hot, const OutputCold&) {
+                static_cast<std::vector<double>*>(data)->push_back(hot.fractionalScale + hot.transform);
+            },
+    });
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    rig.comp.setObserver(CompositorObserver{});
+    QVERIFY(std::ranges::all_of(seen, [](double value) {
+        return value == 1.0;
+    }));
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.0));
+    QCOMPARE(rig.comp.outputs().hot(rig.output("DP-1"))->transform, 0);
+}
+
+void Phase8DrmTest::testTheOtherModesWhenAllMonitorsAreOff()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    const auto startAllOff = [](HotplugRig& rig) {
+        useTwoMonitors(rig);
+        if (!rig.start("")) {
+            return false;
+        }
+        for (const char* name : {"DP-1", "HDMI-A-1"}) {
+            const OutputId id = rig.output(name);
+            OutputConfigProposal off;
+            off.output = id;
+            off.enabled = false;
+            if (!rig.drm->applyOutputConfiguration({off}, /*commit=*/true)) {
+                return false;
+            }
+            (void)rig.comp.setOutputEnabled(id, false);
+        }
+        return true;
+    };
+    const auto countOn = [](const HotplugRig& rig) {
+        return int(rig.onConnector(10)->enabled) + int(rig.onConnector(11)->enabled);
+    };
+    {
+        // The hardware takes one of the monitors, but not both.
+        HotplugRig rig;
+        QVERIFY(startAllOff(rig));
+        QCOMPARE(countOn(rig), 0);
+        rig.kms->maxActiveCrtcs = 1;
+        QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+        QCOMPARE(countOn(rig), 1);
+        for (const char* name : {"DP-1", "HDMI-A-1"}) {
+            const OutputId id = rig.output(name);
+            QCOMPARE(rig.comp.outputs().hot(id)->enabled, rig.drm->kms().findOutputById(id)->enabled);
+        }
+    }
+    {
+        // The stored set has no entry to turn on.
+        HotplugRig rig;
+        QVERIFY(startAllOff(rig));
+        rig.store({});
+        QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+        QCOMPARE(countOn(rig), 2);
+    }
+    {
+        // A monitor that the stored set misses keeps its values.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        QVERIFY(rig.start(""));
+        QVERIFY(rig.comp.setOutputScale(rig.output("DP-1"), 1.5));
+        QVERIFY(rig.comp.setOutputPosition(rig.output("DP-1"), 40, 0));
+        rig.store({HotplugRig::storedEntry("HDMI-A-1", 1280, 720, 1.0)});
+        QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+        QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.0));
+        QVERIFY(rig.isConfigured("DP-1", 1920, 1.5));
+        QCOMPARE(rig.comp.outputs().hot(rig.output("DP-1"))->logicalGeometry.x, 40);
+    }
+    // No monitor takes its preferred mode.
+    HotplugRig rig;
+    QVERIFY(startAllOff(rig));
+    rig.kms->refusedModeWidth = 1920;
+    QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+    QCOMPARE(countOn(rig), 1);
+    QVERIFY(rig.isConfigured("DP-1", 1280, 1.0) || rig.isConfigured("HDMI-A-1", 1280, 1.0));
+}
+
+void Phase8DrmTest::testTwoProcessesKeepTheirSets()
+{
+    QTemporaryDir state;
+    const auto profile = [](const char* key, double scale) {
+        return StoredOutputProfile{.monitorSetKey = key,
+                                   .outputs = {HotplugRig::storedEntry("DP-1", 1920, 1080, scale)}};
+    };
+    OutputConfigStore first;
+    OutputConfigStore second;
+    for (OutputConfigStore* const store : {&first, &second}) {
+        store->setPath(stateFileIn(state));
+        QVERIFY(store->load());
+    }
+    QVERIFY(first.saveProfile(profile("A", 1.5)));
+    QVERIFY(second.saveProfile(profile("B", 2.0)));
+    QVERIFY(first.saveProfile(profile("C", 1.25)));
+    OutputConfigStore result;
+    result.setPath(stateFileIn(state));
+    QVERIFY(result.load());
+    QCOMPARE(result.profileCount(), std::size_t{3});
+    QVERIFY(result.findProfile("A") && result.findProfile("B"));
+    QCOMPARE(result.findProfile("B")->outputs[0].scale, 2.0);
+
+    // Both write at the same time.
+    const auto saveTen = [&profile](OutputConfigStore& store, char name) {
+        for (char i = '0'; i <= '9'; ++i) {
+            const char key[] = {name, i, '\0'};
+            (void)store.saveProfile(profile(key, 1.0));
+            // The lock has no queue, so give the other one time to take it.
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        }
+    };
+    {
+        const std::jthread one([&] {
+            saveTen(first, 'X');
+        });
+        const std::jthread two([&] {
+            saveTen(second, 'Y');
+        });
+    }
+    QVERIFY(result.load());
+    QCOMPARE(result.profileCount(), std::size_t{23});
+}
+
+void Phase8DrmTest::testAStoredFileWithBadValues()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    QTemporaryDir state;
+    const std::filesystem::path path = state.filePath(QStringLiteral("outputs.json")).toStdString();
+    const auto write = [&path](const QByteArray& json) {
+        QFile file(QString::fromStdString(path.string()));
+        return file.open(QIODevice::WriteOnly) && file.write(json) == json.size();
+    };
+    const QByteArray key = "DP-1|DEL|U2723QE|SN-10,HDMI-A-1|DEL|U2723QE|SN-11";
+    QVERIFY(
+        write(R"({"version": 1, "later": [1, {"a": 2}], "monitorSets": {")" + key + R"(": {"later": "x", "outputs": [
+        {"name": "DP-1", "width": -5, "height": 720, "refreshMilliHz": 60000, "scale": 1e9, "transform": 9, "x": 40},
+        {"name": "HDMI-A-1", "width": 1280, "height": 720, "refreshMilliHz": 60000, "scale": 1.5, "adaptiveSync": 7,
+         "x": 700, "y": 20},
+        {"width": 1280}]}, "DP-9": {"outputs": [{"name": "DP-9", "width": 99999999999, "scale": null}]}}})"));
+    {
+        HotplugRig rig;
+        useTwoMonitors(rig, path);
+        QVERIFY(rig.start(""));
+        QVERIFY(rig.isConfigured("DP-1", 1920, 1.0));
+        QCOMPARE(rig.comp.outputs().hot(rig.output("DP-1"))->transform, 0);
+        // A position with one value is none.
+        QCOMPARE(rig.comp.outputs().hot(rig.output("DP-1"))->logicalGeometry.x, 0);
+        QCOMPARE(rig.comp.outputs().hot(rig.output("HDMI-A-1"))->logicalGeometry.x, 700);
+        QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.5));
+        QCOMPARE(rig.problems.size(), std::size_t{1});
+        QCOMPARE(rig.problems[0].second, StoredOutputProblem::ModeMissing);
+    }
+    // The second entry of a name does not count, so it does not turn the last monitor off.
+    QVERIFY(write(R"({"monitorSets": {")" + key + R"(": {"outputs": [{"name": "DP-1", "enabled": true},
+        {"name": "DP-1", "enabled": false}, {"name": "HDMI-A-1", "enabled": false}]}}})"));
+    {
+        HotplugRig rig;
+        useTwoMonitors(rig, path);
+        QVERIFY(rig.start(""));
+        QVERIFY(rig.comp.outputs().hot(rig.output("DP-1"))->enabled);
+        QVERIFY(!rig.comp.outputs().hot(rig.output("HDMI-A-1"))->enabled);
+    }
+    // The file ends too early. The monitors take their defaults, and the next change makes a good file.
+    QVERIFY(write(R"({"version": 1, "monitorSets": {"DP-1": {"outputs": [{"name")"));
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    QVERIFY(!rig.comp.setOutputConfigPath(path));
+    QVERIFY(rig.start(""));
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.0));
+    QVERIFY(rig.comp.saveCurrentOutputConfigProfile());
+    OutputConfigStore store;
+    store.setPath(path);
+    QVERIFY(store.load());
+    QCOMPARE(store.profileCount(), std::size_t{1});
+    QVERIFY(store.findProfile(key.toStdString()));
+}
+
+void Phase8DrmTest::testAChangeThatCannotBeSaved()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    QVERIFY(rig.start(""));
+    // A file stands where the directory must be.
+    QFile file(rig.dir.filePath(QStringLiteral("blocked")));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    rig.comp.outputConfigStore().setPath((file.fileName() + QStringLiteral("/outputs.json")).toStdString());
+    QVERIFY(!rig.comp.saveCurrentOutputConfigProfile());
+    QCOMPARE(rig.comp.outputConfigStore().profileCount(), std::size_t{0});
+    QCOMPARE(rig.problems.size(), std::size_t{1});
+    QCOMPARE(rig.problems[0].second, StoredOutputProblem::NotSaved);
+
+    rig.store({HotplugRig::storedEntry("DP-1", 1280, 720, 1.5)});
+    QVERIFY(!rig.comp.saveCurrentOutputConfigProfile());
+    QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+    QVERIFY(rig.isConfigured("DP-1", 1280, 1.5));
+
+    // A good file stays as it is.
+    if (geteuid() == 0) {
+        return; // Root can write to a directory that is read-only.
+    }
+    QTemporaryDir state;
+    const QString path = state.filePath(QStringLiteral("outputs.json"));
+    rig.comp.outputConfigStore().setPath(path.toStdString());
+    QVERIFY(rig.comp.saveCurrentOutputConfigProfile());
+    const auto content = [&path]() {
+        QFile saved(path);
+        return saved.open(QIODevice::ReadOnly) ? saved.readAll() : QByteArray();
+    };
+    const QByteArray before = content();
+    QVERIFY(!before.isEmpty());
+    QVERIFY(QFile::setPermissions(state.path(), QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+    const auto restore = qScopeGuard([&state]() {
+        (void)QFile::setPermissions(state.path(),
+                                    QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    });
+    QVERIFY(rig.comp.setOutputScale(rig.output("DP-1"), 2.0));
+    QVERIFY(!rig.comp.saveCurrentOutputConfigProfile());
+    QCOMPARE(content(), before);
+    QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+    QVERIFY(rig.isConfigured("DP-1", 1280, 1.5));
 }
 
 void Phase8DrmTest::testKmsDpmsPowerOffWakeAndDeferredPageFlip()

@@ -961,6 +961,9 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
     notifyOutputStateChanged(id);
     notifyXwaylandOutputsChanged();
     if (enabled) {
+        if (!primaryOutput().isValid()) {
+            (void)setOutputPrimary(id); // The primary output went while no other one was on.
+        }
         const OutputChangeScope changes(*this);
         m_appearedOutputs.push_back(id);
     }
@@ -1222,10 +1225,10 @@ bool Compositor::clearOutputGammaLut(OutputId id)
     return true;
 }
 
-void Compositor::setOutputConfigPath(std::filesystem::path path)
+bool Compositor::setOutputConfigPath(std::filesystem::path path)
 {
     m_outputConfigStore.setPath(std::move(path));
-    (void)m_outputConfigStore.load();
+    return m_outputConfigStore.load();
 }
 
 bool Compositor::setSessionStorePath(std::filesystem::path path)
@@ -1233,36 +1236,73 @@ bool Compositor::setSessionStorePath(std::filesystem::path path)
     return m_xdgSessionManagement.setStorePath(std::move(path));
 }
 
-void Compositor::saveCurrentOutputConfigProfile()
+std::string Compositor::currentMonitorSetKey() const
+{
+    std::vector<OutputIdentity> ids;
+    for (const OutputId oid : m_outputs.ids()) {
+        if (const OutputCold* const oc = m_outputs.cold(oid)) {
+            ids.push_back(OutputIdentity{oc->name, oc->make, oc->model, oc->serial});
+        }
+    }
+    return OutputConfigStore::makeMonitorSetKey(ids);
+}
+
+std::optional<StoredOutputEntry> Compositor::currentOutputEntry(OutputId id) const
+{
+    const OutputHot* const oh = m_outputs.hot(id);
+    const OutputCold* const oc = m_outputs.cold(id);
+    if (!oh || !oc) {
+        return std::nullopt;
+    }
+    const bool isFollowing = followsMirrorSource(id);
+    return StoredOutputEntry{
+        .name = oc->name,
+        .enabled = oh->enabled,
+        .width = oh->pixelWidth,
+        .height = oh->pixelHeight,
+        .refreshMilliHz = oh->refreshMilliHz,
+        .hasPosition = !isFollowing,
+        .mirrorOf = isFollowing ? m_outputs.cold(oh->mirrorOf)->name : std::string{},
+        .x = oh->logicalGeometry.x,
+        .y = oh->logicalGeometry.y,
+        .scale = oh->fractionalScale,
+        .transform = oh->transform,
+        .adaptiveSync = oh->adaptiveSync,
+    };
+}
+
+bool Compositor::saveCurrentOutputConfigProfile(std::span<const OutputId> turnedOff)
 {
     if (m_outputConfigStore.path().empty() || m_outputs.empty()) {
-        return;
+        return true;
     }
-    std::vector<OutputIdentity> ids;
     StoredOutputProfile profile;
+    profile.monitorSetKey = currentMonitorSetKey();
+    const StoredOutputProfile* const before = m_outputConfigStore.findProfile(profile.monitorSetKey);
     for (const OutputId oid : m_outputs.ids()) {
-        const OutputHot* const oh = m_outputs.hot(oid);
-        const OutputCold* const oc = m_outputs.cold(oid);
-        if (!oh || !oc) {
+        std::optional<StoredOutputEntry> entry = currentOutputEntry(oid);
+        if (!entry) {
             continue;
         }
-        ids.push_back(OutputIdentity{oc->name, oc->make, oc->model, oc->serial});
-        StoredOutputEntry entry;
-        entry.name = oc->name;
-        entry.enabled = oh->enabled;
-        entry.width = oh->pixelWidth;
-        entry.height = oh->pixelHeight;
-        entry.refreshMilliHz = oh->refreshMilliHz;
-        entry.x = oh->logicalGeometry.x;
-        entry.y = oh->logicalGeometry.y;
-        entry.scale = oh->fractionalScale;
-        entry.transform = oh->transform;
-        entry.adaptiveSync = oh->adaptiveSync;
-        profile.outputs.push_back(std::move(entry));
+        if (before && !entry->enabled && !std::ranges::contains(turnedOff, oid)) {
+            // An output that is off cannot take its stored mode, so the one that it has is no choice of the user.
+            const auto stored = std::ranges::find(before->outputs, entry->name, &StoredOutputEntry::name);
+            if (stored != before->outputs.end() && stored->width > 0 && stored->height > 0) {
+                entry->width = stored->width;
+                entry->height = stored->height;
+                entry->refreshMilliHz = stored->refreshMilliHz;
+            }
+        }
+        profile.outputs.push_back(std::move(*entry));
     }
-    profile.monitorSetKey = OutputConfigStore::makeMonitorSetKey(ids);
-    m_outputConfigStore.setProfile(std::move(profile));
-    (void)m_outputConfigStore.save();
+    if (m_outputConfigStore.saveProfile(std::move(profile))) {
+        return true;
+    }
+    if (m_outputConfigurationObserver.onStoredProblem) {
+        m_outputConfigurationObserver.onStoredProblem(m_outputConfigurationObserver.userData, {},
+                                                      StoredOutputProblem::NotSaved);
+    }
+    return false;
 }
 
 void Compositor::setOutputConfigurationDue(OutputId id, bool due)
@@ -1276,7 +1316,7 @@ void Compositor::setOutputConfigurationDue(OutputId id, bool due)
 void Compositor::forgetDueOutputConfiguration(OutputId id)
 {
     setOutputConfigurationDue(id, false);
-    forgetDueStoredConfiguration();
+    m_storedOutputConfigDue = false;
 }
 
 void Compositor::applyDueOutputConfigurations()
@@ -1294,34 +1334,198 @@ void Compositor::applyDueOutputConfigurations()
     }
 }
 
+void Compositor::applyHostToStoredEntries(std::vector<StoredOutputEntry>& entries) const
+{
+    const auto applyHost = [this, &entries]() {
+        for (StoredOutputEntry& entry : entries) {
+            if (const OutputId oid = outputByName(entry.name);
+                oid.isValid() && m_outputConfigurationObserver.onStoredEntry) {
+                m_outputConfigurationObserver.onStoredEntry(m_outputConfigurationObserver.userData, oid, entry);
+            }
+        }
+    };
+    applyHost();
+    const auto staysOn = [this, &entries](OutputId id) {
+        const auto entry = std::ranges::find(entries, m_outputs.cold(id)->name, &StoredOutputEntry::name);
+        return entry != entries.end() ? entry->enabled : m_outputs.hot(id)->enabled;
+    };
+    if (std::ranges::none_of(m_outputs.ids(), staysOn)) {
+        // With every output off, the user has no picture to turn one on again.
+        for (StoredOutputEntry& entry : entries) {
+            entry.enabled = true;
+        }
+        applyHost();
+    }
+    openMirrorCircles(entries);
+}
+
+void Compositor::openMirrorCircles(std::vector<StoredOutputEntry>& entries) const
+{
+    for (const StoredOutputEntry& start : entries) {
+        StoredOutputEntry* storedLink = nullptr;
+        auto entry = std::ranges::find(entries, start.name, &StoredOutputEntry::name);
+        for (std::size_t steps = 0; steps < entries.size() && entry != entries.end() && !entry->mirrorOf.empty();
+             ++steps) {
+            if (!storedLink && !entry->isMirrorOfHost) {
+                storedLink = &*entry;
+            }
+            entry = std::ranges::find(entries, entry->mirrorOf, &StoredOutputEntry::name);
+            if (entry == entries.end() || entry->name != start.name) {
+                continue;
+            }
+            if (const OutputHot* const hot = storedLink ? m_outputs.hot(outputByName(storedLink->name)) : nullptr) {
+                storedLink->mirrorOf.clear();
+                storedLink->hasPosition = true;
+                storedLink->x = hot->logicalGeometry.x;
+                storedLink->y = hot->logicalGeometry.y;
+            }
+            break;
+        }
+    }
+}
+
+std::optional<StoredOutputEntry> Compositor::storedOutputEntry(OutputId id) const
+{
+    const OutputCold* const oc = m_outputs.cold(id);
+    const StoredOutputProfile* const profile = m_outputConfigStore.findProfile(currentMonitorSetKey());
+    if (!oc || !profile) {
+        return std::nullopt;
+    }
+    const auto stored = std::ranges::find(profile->outputs, oc->name, &StoredOutputEntry::name);
+    if (stored == profile->outputs.end()) {
+        return std::nullopt;
+    }
+    StoredOutputEntry entry = *stored;
+    if (m_outputConfigurationObserver.onStoredEntry) {
+        m_outputConfigurationObserver.onStoredEntry(m_outputConfigurationObserver.userData, id, entry);
+    }
+    return entry;
+}
+
+std::optional<OutputModeInfo> Compositor::storedOutputMode(OutputId id) const
+{
+    const std::optional<StoredOutputEntry> entry = storedOutputEntry(id);
+    if (!entry || entry->width <= 0 || entry->height <= 0) {
+        return std::nullopt;
+    }
+    return outputModeFor(id, entry->width, entry->height, entry->refreshMilliHz);
+}
+
+bool Compositor::commitStoredEntries(std::span<const StoredOutputEntry> entries)
+{
+    if (!m_backend) {
+        return true;
+    }
+    std::vector<OutputConfigProposal> proposals;
+    proposals.reserve(entries.size());
+    for (const StoredOutputEntry& e : entries) {
+        const OutputId oid = outputByName(e.name);
+        if (!oid.isValid()) {
+            continue;
+        }
+        const OutputHot& hot = *m_outputs.hot(oid);
+        if (hot.enabled == e.enabled
+            && (!e.enabled
+                || (hot.pixelWidth == e.width && hot.pixelHeight == e.height && hot.refreshMilliHz == e.refreshMilliHz
+                    && hot.adaptiveSync == e.adaptiveSync))) {
+            continue; // The hardware has it already.
+        }
+        OutputConfigProposal prop;
+        prop.output = oid;
+        prop.enabled = e.enabled;
+        if (e.enabled) {
+            prop.hasMode = (e.width > 0 && e.height > 0);
+            prop.width = e.width;
+            prop.height = e.height;
+            prop.refreshMilliHz = e.refreshMilliHz;
+            prop.hasPosition = e.hasPosition;
+            prop.x = e.x;
+            prop.y = e.y;
+            prop.hasTransform = e.transform >= 0;
+            prop.transform = e.transform;
+            prop.hasScale = e.scale > 0.0;
+            prop.scale = e.scale;
+            prop.hasAdaptiveSync = true;
+            prop.adaptiveSync = e.adaptiveSync;
+        }
+        proposals.push_back(prop);
+    }
+    return proposals.empty() || m_backend->applyOutputConfiguration(proposals, /*commit=*/true);
+}
+
+bool Compositor::turnOnWithOtherModes(std::vector<StoredOutputEntry>& entries)
+{
+    const auto useMode = [](StoredOutputEntry& entry, const OutputModeInfo& mode) {
+        entry.width = mode.width;
+        entry.height = mode.height;
+        entry.refreshMilliHz = mode.refreshMilliHz;
+        entry.adaptiveSync = false;
+    };
+    // The mode that each monitor asks for is the most probable one to work.
+    std::vector<StoredOutputEntry*> wanted;
+    for (StoredOutputEntry& entry : entries) {
+        if (const OutputId oid = outputByName(entry.name); oid.isValid() && entry.enabled) {
+            useMode(entry, preferredOutputMode(oid));
+            wanted.push_back(&entry);
+        }
+    }
+    if (commitStoredEntries(entries)) {
+        return true;
+    }
+    // One monitor that does not work, or too many for the hardware, must not keep all of them off.
+    bool isOneOn = false;
+    for (StoredOutputEntry* const entry : wanted) {
+        entry->enabled = commitStoredEntries({entry, 1});
+        isOneOn |= entry->enabled;
+    }
+    for (StoredOutputEntry* const entry : wanted) {
+        if (isOneOn) {
+            break;
+        }
+        const std::vector<OutputModeInfo> modes = m_outputs.cold(outputByName(entry->name))->modes;
+        entry->enabled = true;
+        isOneOn = std::ranges::any_of(modes, [&](const OutputModeInfo& mode) {
+            useMode(*entry, mode);
+            return commitStoredEntries({entry, 1});
+        });
+        entry->enabled = isOneOn;
+    }
+    return isOneOn;
+}
+
 bool Compositor::applyStoredOutputConfigForCurrentSet()
 {
     if (m_outputs.empty()) {
         return false;
     }
-    std::vector<OutputIdentity> ids;
+    m_storedOutputConfigDue = false;
+    std::vector<StoredOutputEntry> entries;
+    const StoredOutputProfile* const profile = m_outputConfigStore.findProfile(currentMonitorSetKey());
+    if (profile) {
+        entries = profile->outputs;
+    }
+    // A new set has no entry, and a damaged one can miss some.
     for (const OutputId oid : m_outputs.ids()) {
-        if (const OutputCold* const oc = m_outputs.cold(oid)) {
-            ids.push_back(OutputIdentity{oc->name, oc->make, oc->model, oc->serial});
+        std::optional<StoredOutputEntry> entry = currentOutputEntry(oid);
+        if (entry && !std::ranges::contains(entries, entry->name, &StoredOutputEntry::name)) {
+            entries.push_back(std::move(*entry));
         }
     }
-    const std::string key = OutputConfigStore::makeMonitorSetKey(ids);
-    const StoredOutputProfile* const prof = m_outputConfigStore.findProfile(key);
-    m_storedOutputConfigDue = false;
-    if (!prof) {
+    // In a new set, the monitor that was on can be the one that went.
+    if (!profile && std::ranges::any_of(entries, &StoredOutputEntry::enabled)) {
         return false;
     }
+    applyHostToStoredEntries(entries);
     const auto report = [this](std::string_view name, StoredOutputProblem problem) {
         if (m_outputConfigurationObserver.onStoredProblem) {
             m_outputConfigurationObserver.onStoredProblem(m_outputConfigurationObserver.userData, name, problem);
         }
     };
     // One monitor that does not have its stored size must not keep the others from their configuration.
-    std::vector<StoredOutputEntry> entries = prof->outputs;
     std::vector<std::string> outputsWithoutMode;
     for (StoredOutputEntry& e : entries) {
         const OutputId oid = outputByName(e.name);
-        if (!oid.isValid() || !e.enabled || e.width <= 0 || e.height <= 0) {
+        if (!oid.isValid() || !e.enabled) {
             continue;
         }
         const OutputModeInfo mode = outputModeFor(oid, e.width, e.height, e.refreshMilliHz);
@@ -1332,39 +1536,19 @@ bool Compositor::applyStoredOutputConfigForCurrentSet()
         e.height = mode.height;
         e.refreshMilliHz = mode.refreshMilliHz;
     }
-    if (m_backend) {
-        std::vector<OutputConfigProposal> proposals;
-        proposals.reserve(entries.size());
-        for (const StoredOutputEntry& e : entries) {
-            const OutputId oid = outputByName(e.name);
-            if (!oid.isValid()) {
-                continue;
-            }
-            OutputConfigProposal prop;
-            prop.output = oid;
-            prop.enabled = e.enabled;
-            if (e.enabled) {
-                prop.hasMode = (e.width > 0 && e.height > 0);
-                prop.width = e.width;
-                prop.height = e.height;
-                prop.refreshMilliHz = e.refreshMilliHz;
-                prop.hasPosition = true;
-                prop.x = e.x;
-                prop.y = e.y;
-                prop.hasTransform = true;
-                prop.transform = e.transform;
-                prop.hasScale = true;
-                prop.scale = e.scale;
-                prop.hasAdaptiveSync = true;
-                prop.adaptiveSync = e.adaptiveSync;
-            }
-            proposals.push_back(prop);
+    if (!commitStoredEntries(entries)) {
+        m_storedOutputConfigDue = true;
+        if (!m_backend->canConfigureOutputs()) {
+            return false;
         }
-        if (!proposals.empty() && !m_backend->applyOutputConfiguration(proposals, /*commit=*/true)) {
-            m_storedOutputConfigDue = true;
-            if (m_backend->canConfigureOutputs()) {
-                report({}, StoredOutputProblem::Refused);
-            }
+        report({}, StoredOutputProblem::Refused);
+        const bool isOneOn = std::ranges::any_of(m_outputs.ids(), [this](OutputId id) {
+            return m_outputs.hot(id)->enabled;
+        });
+        if (isOneOn) {
+            return false;
+        }
+        if (!turnOnWithOtherModes(entries)) {
             return false;
         }
     }
@@ -1372,21 +1556,46 @@ bool Compositor::applyStoredOutputConfigForCurrentSet()
         report(name, StoredOutputProblem::ModeMissing);
     }
     const OutputChangeScope changes(*this);
+    // The rule for new outputs can have made other links, also the reverse of a stored one. All of them end first, so
+    // that no output moves with a source that it does not have, and no stored link closes a circle.
+    for (const StoredOutputEntry& e : entries) {
+        const OutputHot* const hot = m_outputs.hot(outputByName(e.name));
+        const OutputCold* const source = hot ? m_outputs.cold(hot->mirrorOf) : nullptr;
+        if (source && source->name != e.mirrorOf && (e.hasPosition || !e.mirrorOf.empty())) {
+            (void)setOutputMirror(outputByName(e.name), OutputId{});
+        }
+    }
     for (const StoredOutputEntry& e : entries) {
         const OutputId oid = outputByName(e.name);
         if (!oid.isValid()) {
             continue;
         }
-        setOutputConfigurationDue(oid, false); // The stored configuration wins over the one of the host.
         (void)setOutputEnabled(oid, e.enabled);
         if (e.enabled) {
             (void)setOutputMode(oid, e.width, e.height, e.refreshMilliHz);
-            (void)setOutputTransform(oid, e.transform);
-            (void)setOutputScale(oid, e.scale);
+        }
+        // An output that is off gets the rest too, so that it has its values when a tool turns it on.
+        (void)setOutputTransform(oid, e.transform);
+        (void)setOutputScale(oid, e.scale);
+        if (e.hasPosition) {
             (void)setOutputPosition(oid, e.x, e.y);
-            (void)setOutputAdaptiveSync(oid, e.adaptiveSync);
+        }
+        (void)setOutputAdaptiveSync(oid, e.adaptiveSync);
+    }
+    for (const StoredOutputEntry& e : entries) {
+        const OutputId oid = outputByName(e.name);
+        const OutputHot* const hot = m_outputs.hot(oid);
+        if (!hot) {
+            continue;
+        }
+        if (const OutputId source = outputByName(e.mirrorOf);
+            source.isValid() && (hot->mirrorOf != source || !followsMirrorSource(oid))) {
+            (void)setOutputMirror(oid, OutputId{});
+            (void)setOutputMirror(oid, source);
         }
     }
+    // The commit gave the backend the stored flag, but a VRR mode of the host decides over it.
+    syncOutputsAdaptiveSync();
     return true;
 }
 
@@ -20085,6 +20294,14 @@ bool Compositor::setOutputMirror(OutputId id, OutputId sourceOutput)
     return true;
 }
 
+bool Compositor::followsMirrorSource(OutputId id) const noexcept
+{
+    const OutputHot* const hot = m_outputs.hot(id);
+    const OutputHot* const source = hot ? m_outputs.hot(hot->mirrorOf) : nullptr;
+    return source && source->logicalGeometry.x == hot->logicalGeometry.x
+        && source->logicalGeometry.y == hot->logicalGeometry.y;
+}
+
 bool Compositor::setOutputVrrMode(OutputId id, std::optional<VrrMode> mode)
 {
     OutputHot* const oh = m_outputs.hot(id);
@@ -20228,15 +20445,8 @@ bool Compositor::setOutputColorManagement(OutputId id, float hdrMinLuminanceNits
     return true;
 }
 
-OutputModeInfo Compositor::outputModeFor(OutputId id, std::int32_t width, std::int32_t height,
-                                         std::int32_t refreshMilliHz) const
+OutputModeInfo Compositor::preferredOutputMode(OutputId id) const
 {
-    if (!m_backend) {
-        return OutputModeInfo{width, height, refreshMilliHz, false};
-    }
-    if (const std::optional<OutputModeInfo> mode = m_backend->findOutputMode(id, width, height, refreshMilliHz)) {
-        return *mode;
-    }
     if (const OutputCold* const oc = m_outputs.cold(id)) {
         if (const auto preferred = std::ranges::find_if(oc->modes, &OutputModeInfo::preferred);
             preferred != oc->modes.end()) {
@@ -20244,8 +20454,21 @@ OutputModeInfo Compositor::outputModeFor(OutputId id, std::int32_t width, std::i
         }
     }
     const OutputHot* const oh = m_outputs.hot(id);
-    return oh ? OutputModeInfo{oh->pixelWidth, oh->pixelHeight, oh->refreshMilliHz, false}
-              : OutputModeInfo{width, height, refreshMilliHz, false};
+    return oh ? OutputModeInfo{oh->pixelWidth, oh->pixelHeight, oh->refreshMilliHz, false} : OutputModeInfo{};
+}
+
+OutputModeInfo Compositor::outputModeFor(OutputId id, std::int32_t width, std::int32_t height,
+                                         std::int32_t refreshMilliHz) const
+{
+    if (!m_backend || !m_outputs.alive(id)) {
+        return OutputModeInfo{width, height, refreshMilliHz, false};
+    }
+    if (width > 0 && height > 0) {
+        if (const auto mode = m_backend->findOutputMode(id, width, height, refreshMilliHz)) {
+            return *mode;
+        }
+    }
+    return preferredOutputMode(id);
 }
 
 std::int32_t Compositor::outputRefreshFor(OutputId id, std::int32_t width, std::int32_t height,

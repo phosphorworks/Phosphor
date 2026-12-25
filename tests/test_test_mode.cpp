@@ -5,6 +5,7 @@
 // config.reload of the placement engine's settings file, the read of a config file that changed while the session was
 // locked, and the raw frame recording of test.recordStart. The process cases start the phosphor binary.
 
+#include <core/OutputConfigStore.h>
 #include <gpu/OutputRecorder.h>
 #include <session/TestSessionBus.h>
 
@@ -77,6 +78,7 @@ struct CallResult
 {
     int exitCode = -1;
     QJsonObject object;
+    QJsonArray array;
     QByteArray stderrText;
 };
 
@@ -97,7 +99,7 @@ public:
         m_env.insert(QStringLiteral("XDG_CONFIG_HOME"), configHome());
         m_env.insert(QStringLiteral("XDG_CACHE_HOME"), m_home.path() + QStringLiteral("/.cache"));
         m_env.insert(QStringLiteral("XDG_DATA_HOME"), m_home.path() + QStringLiteral("/.local/share"));
-        m_env.insert(QStringLiteral("XDG_STATE_HOME"), m_home.path() + QStringLiteral("/.local/state"));
+        m_env.insert(QStringLiteral("XDG_STATE_HOME"), stateHome());
         for (const char* name :
              {"WAYLAND_DISPLAY", "DISPLAY", "PHOSPHOR_SOCKET", "PHOSPHOR_PLACEMENT_SOCKET",
               "PHOSPHOR_VULKAN_VALIDATION", "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME", "QSG_RHI_BACKEND",
@@ -183,6 +185,11 @@ public:
         return m_home.path() + QStringLiteral("/.config");
     }
 
+    [[nodiscard]] QString stateHome() const
+    {
+        return m_home.path() + QStringLiteral("/.local/state");
+    }
+
     /// Give phosphor the private bus of the test and confirm it as private.
     void usePrivateBus(const QString& address)
     {
@@ -241,6 +248,11 @@ public:
         return m_proc.exitStatus() == QProcess::NormalExit ? m_proc.exitCode() : -1;
     }
 
+    [[nodiscard]] QJsonArray listOutputs()
+    {
+        return call(QStringLiteral("outputs.list")).array;
+    }
+
     /// Call target.fn over phosphorctl and parse the JSON answer.
     CallResult call(const QString& function, const QStringList& args = {})
     {
@@ -263,7 +275,9 @@ public:
             return result;
         }
         result.exitCode = ctl.exitStatus() == QProcess::NormalExit ? ctl.exitCode() : -1;
-        result.object = QJsonDocument::fromJson(ctl.readAllStandardOutput()).object();
+        const QJsonDocument answer = QJsonDocument::fromJson(ctl.readAllStandardOutput());
+        result.object = answer.object();
+        result.array = answer.array();
         result.stderrText = ctl.readAllStandardError();
         return result;
     }
@@ -491,6 +505,7 @@ private Q_SLOTS:
     void configReloadKeepsUnsavedEngineEdits();
     void configChangeWhileLockedAppliesAfterUnlock();
     void engineFilesFollowTheRulesOfTheConfigFile();
+    void storedMonitorValuesApplyAtTheStart();
     void programsReportTheProjectVersion();
     void recorderRepeatsFramesOnTheGrid();
     void recorderKeepsTheDurationOffTheGrid();
@@ -882,6 +897,42 @@ void TestTestMode::configChangeWhileLockedAppliesAfterUnlock()
     QVERIFY(!isLocked());
     QTRY_COMPARE_WITH_TIMEOUT(titleBarHeight(), 44, 10000);
     QTRY_VERIFY_WITH_TIMEOUT(events.bytesAvailable() > 0, 5000);
+}
+
+void TestTestMode::storedMonitorValuesApplyAtTheStart()
+{
+    PhosphorProcess phosphor;
+    QVERIFY(phosphor.isValid());
+    QVERIFY(phosphor.start({}));
+    const QJsonObject output = phosphor.listOutputs().at(0).toObject();
+    QVERIFY(!output.isEmpty());
+    phosphor.stop();
+    const auto text = [&output](QLatin1StringView field) {
+        return output.value(field).toString().toStdString();
+    };
+    const QString path = phosphor.stateHome() + QStringLiteral("/phosphor-works/phosphor/outputs.json");
+    Phosphor::StoredOutputProfile profile;
+    profile.monitorSetKey = Phosphor::OutputConfigStore::makeMonitorSetKey({Phosphor::OutputIdentity{
+        .name = text(QLatin1StringView("name")),
+        .make = text(QLatin1StringView("make")),
+        .model = text(QLatin1StringView("model")),
+        .serial = text(QLatin1StringView("serial")),
+    }});
+    profile.outputs = {{.name = text(QLatin1StringView("name")),
+                        .width = 320,
+                        .height = 240,
+                        .refreshMilliHz = 60000,
+                        .mirrorOf = {},
+                        .scale = 2.0}};
+    Phosphor::OutputConfigStore store;
+    store.setPath(path.toStdString());
+    store.setProfile(profile);
+    QVERIFY(store.save());
+
+    QVERIFY(phosphor.start({}));
+    const QJsonObject stored = phosphor.listOutputs().at(0).toObject();
+    QCOMPARE(stored.value(QLatin1String("pixelWidth")).toInt(), 320);
+    QCOMPARE(stored.value(QLatin1String("scale")).toDouble(), 2.0);
 }
 
 void TestTestMode::programsReportTheProjectVersion()

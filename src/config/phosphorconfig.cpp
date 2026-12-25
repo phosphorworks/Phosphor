@@ -2271,9 +2271,89 @@ bool PhosphorConfigManager::reload()
     return true;
 }
 
+const OutputConfigEntry* PhosphorConfigManager::outputEntryFor(const Compositor& compositor, OutputId outputId) const
+{
+    const OutputCold* const oc = compositor.outputs().cold(outputId);
+    if (!oc) {
+        return nullptr;
+    }
+    const std::vector<OutputConfigEntry>* entries = &m_data.outputs;
+    if (!m_data.activeDisplayProfile.isEmpty()) {
+        for (const DisplayProfileConfig& prof : m_data.displayProfiles) {
+            if (prof.name == m_data.activeDisplayProfile) {
+                entries = &prof.outputs;
+                break;
+            }
+        }
+    }
+    return findMatchingOutputEntry(*entries, QString::fromStdString(oc->name), QString::fromStdString(oc->make),
+                                   QString::fromStdString(oc->model), QString::fromStdString(oc->serial));
+}
+
+void PhosphorConfigManager::applyToStoredOutput(Compositor& compositor, OutputId outputId,
+                                                StoredOutputEntry& stored) const
+{
+    const OutputHot* const hot = compositor.outputs().hot(outputId);
+    const OutputConfigEntry* const entry = outputEntryFor(compositor, outputId);
+    if (!hot || !entry) {
+        return;
+    }
+    stored.enabled = entry->enabled.value_or(stored.enabled);
+    if (entry->width && entry->height) {
+        // The configured mode can be one of the custom modes. applyOutputConfig() reports the ones that do not fit.
+        for (const OutputModeInfo& mode : entry->customModes) {
+            (void)compositor.addCustomOutputMode(outputId, mode.width, mode.height, mode.refreshMilliHz);
+        }
+        // An entry with a size only leaves the refresh rate to the user.
+        const bool hasStoredRate =
+            stored.width == *entry->width && stored.height == *entry->height && stored.refreshMilliHz > 0;
+        const std::int32_t presentRate = hot->refreshMilliHz > 0 ? hot->refreshMilliHz : 60000;
+        const OutputModeInfo mode = compositor.outputModeFor(
+            outputId, *entry->width, *entry->height,
+            entry->refreshMilliHz.value_or(hasStoredRate ? stored.refreshMilliHz : presentRate));
+        stored.width = mode.width;
+        stored.height = mode.height;
+        stored.refreshMilliHz = mode.refreshMilliHz;
+    }
+    if (entry->x && entry->y) {
+        stored.hasPosition = true;
+        stored.x = *entry->x;
+        stored.y = *entry->y;
+        stored.mirrorOf.clear();
+    }
+    if (const OutputId source = compositor.outputByName(entry->mirrorOf.toStdString());
+        source.isValid() && source != outputId) {
+        stored.hasPosition = false; // The output follows the one that it mirrors.
+        stored.mirrorOf = entry->mirrorOf.toStdString();
+        stored.isMirrorOfHost = true;
+    }
+    stored.scale = entry->scale.value_or(stored.scale);
+    stored.transform = entry->transform.value_or(stored.transform);
+    if (entry->vrr) {
+        stored.adaptiveSync = false; // The VRR mode of the entry decides.
+    }
+}
+
 bool PhosphorConfigManager::applyOutputConfig(Compositor& compositor, OutputId outputId) const
 {
-    return applyOutputConfigInternal(compositor, outputId, /*applyMirror=*/true);
+    const bool applied = applyOutputConfigInternal(compositor, outputId, /*applyMirror=*/true);
+    linkMirrorsOf(compositor, outputId);
+    return applied;
+}
+
+void PhosphorConfigManager::linkMirrorsOf(Compositor& compositor, OutputId source) const
+{
+    const OutputCold* const cold = compositor.outputs().cold(source);
+    if (!cold) {
+        return;
+    }
+    const QString sourceName = QString::fromStdString(cold->name);
+    for (const OutputId id : compositor.outputs().ids()) {
+        const OutputConfigEntry* const entry = outputEntryFor(compositor, id);
+        if (id != source && entry && entry->enabled.value_or(true) && entry->mirrorOf == sourceName) {
+            (void)compositor.setOutputMirror(id, source);
+        }
+    }
 }
 
 bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, OutputId outputId, bool applyMirror) const
@@ -2288,30 +2368,25 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
     if (!oh || !oc) {
         return false;
     }
-    const std::vector<OutputConfigEntry>* sourceEntries = &m_data.outputs;
-    if (!m_data.activeDisplayProfile.isEmpty()) {
-        for (const DisplayProfileConfig& prof : m_data.displayProfiles) {
-            if (prof.name == m_data.activeDisplayProfile) {
-                sourceEntries = &prof.outputs;
-                break;
-            }
-        }
-    }
-    const OutputConfigEntry* const entry =
-        findMatchingOutputEntry(*sourceEntries, QString::fromStdString(oc->name), QString::fromStdString(oc->make),
-                                QString::fromStdString(oc->model), QString::fromStdString(oc->serial));
+    const OutputConfigEntry* const entry = outputEntryFor(compositor, outputId);
     if (!entry) {
+        compositor.setOutputConfigurationDue(outputId, false); // The entry that was refused is gone.
         // Apply new-output fallback rule if configured (placement only once per output so reloads never leapfrog).
         const NewOutputFallbackConfig& fb = m_data.newOutputFallback;
         if (!fb.configured) {
             return false;
         }
         bool appliedFallback = false;
-        if (fb.scale.has_value()) {
+        // An output that has its stored values keeps them through a reload. A step over the value of the rule would
+        // move the windows that do not fit for that moment.
+        const std::optional<StoredOutputEntry> stored = compositor.storedOutputEntry(outputId);
+        const bool hasStoredScale = stored && std::abs(stored->scale - oh->fractionalScale) < 1e-4;
+        const bool hasStoredTransform = stored && stored->transform == oh->transform;
+        if (fb.scale.has_value() && !hasStoredScale) {
             (void)compositor.setOutputScale(outputId, *fb.scale);
             appliedFallback = true;
         }
-        if (fb.transform.has_value()) {
+        if (fb.transform.has_value() && !hasStoredTransform) {
             (void)compositor.setOutputTransform(outputId, *fb.transform);
             appliedFallback = true;
         }
@@ -2516,18 +2591,8 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     // Ordered multi-pass output application:
     // 1. Classify matched vs unmatched outputs and clear mirrors on matched outputs first (prevents stale cycles when
     //    swapping mirror direction A->B to B->A).
-    const std::vector<OutputConfigEntry>* sourceEntries = &m_data.outputs;
-    if (!m_data.activeDisplayProfile.isEmpty()) {
-        for (const DisplayProfileConfig& prof : m_data.displayProfiles) {
-            if (prof.name == m_data.activeDisplayProfile) {
-                sourceEntries = &prof.outputs;
-                break;
-            }
-        }
-    }
     {
         // Every output of the configuration and the XWayland scale mode apply as one change.
-        compositor.forgetDueStoredConfiguration();
         const OutputChangeScope outputChanges(compositor);
         if (xwayland) {
             xwayland->setScaleMode(m_data.xwaylandScaleMode);
@@ -2535,13 +2600,7 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
         std::vector<std::pair<OutputId, const OutputConfigEntry*>> matchedOutputs;
         std::vector<OutputId> unmatchedOutputs;
         for (const OutputId oid : compositor.outputs().ids()) {
-            const OutputCold* const oc = compositor.outputs().cold(oid);
-            if (!oc) {
-                continue;
-            }
-            const OutputConfigEntry* const entry = findMatchingOutputEntry(
-                *sourceEntries, QString::fromStdString(oc->name), QString::fromStdString(oc->make),
-                QString::fromStdString(oc->model), QString::fromStdString(oc->serial));
+            const OutputConfigEntry* const entry = outputEntryFor(compositor, oid);
             if (entry) {
                 matchedOutputs.emplace_back(oid, entry);
                 (void)compositor.setOutputMirror(oid, OutputId{});
@@ -2569,6 +2628,8 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
         for (const OutputId oid : unmatchedOutputs) {
             (void)applyOutputConfig(compositor, oid);
         }
+        // 5. The changes of display tools fill what no entry sets. They win over the rule for new outputs.
+        (void)compositor.applyStoredOutputConfigForCurrentSet();
     }
     AccessibilityState nextAccessibility = m_data.accessibility;
     nextAccessibility.centerX = compositor.accessibilityState().centerX;

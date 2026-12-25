@@ -63,6 +63,53 @@ int onTerminationSignal(int /*signalNumber*/, void* /*data*/)
     return 0;
 }
 
+/// Applies the configuration file to the outputs. It lives longer than the compositor.
+struct OutputConfigurationContext
+{
+    const Phosphor::PhosphorConfigManager* config = nullptr;
+    Phosphor::Compositor* compositor = nullptr;
+
+    void apply(Phosphor::OutputId id) const
+    {
+        (void)config->applyOutputConfig(*compositor, id);
+    }
+
+    [[nodiscard]] Phosphor::OutputConfigurationObserver observer()
+    {
+        return {
+            .userData = this,
+            .onConfigurationDue =
+                [](void* data, Phosphor::OutputId id) {
+                    static_cast<const OutputConfigurationContext*>(data)->apply(id);
+                },
+            .onStoredEntry =
+                [](void* data, Phosphor::OutputId id, Phosphor::StoredOutputEntry& entry) {
+                    const auto* const self = static_cast<const OutputConfigurationContext*>(data);
+                    self->config->applyToStoredOutput(*self->compositor, id, entry);
+                },
+            .onStoredProblem = &warnAboutStoredOutput,
+        };
+    }
+
+private:
+    static void warnAboutStoredOutput(void*, std::string_view name, Phosphor::StoredOutputProblem problem)
+    {
+        switch (problem) {
+        case Phosphor::StoredOutputProblem::ModeMissing:
+            qWarning() << "Output" << QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size()))
+                       << "does not have its stored mode. It uses its preferred mode";
+            break;
+        case Phosphor::StoredOutputProblem::Refused:
+            qWarning() << "The hardware refused the stored configuration of the monitors";
+            break;
+        case Phosphor::StoredOutputProblem::NotSaved:
+            qWarning() << "Cannot write the change of the monitors to a file. It ends at the next start, change of the "
+                          "connected monitors or reload of the configuration";
+            break;
+        }
+    }
+};
+
 struct ObserverContext
 {
     Phosphor::Renderer* renderer = nullptr;
@@ -605,7 +652,9 @@ int main(int argc, char* argv[])
     }
 
     ObserverContext observerCtx{&renderer};
+    OutputConfigurationContext outputConfiguration{&configManager};
     Phosphor::Compositor compositor;
+    outputConfiguration.compositor = &compositor;
     compositor.setObserver(Phosphor::CompositorObserver{
         &observerCtx,
         &handleOutputAdded,
@@ -619,7 +668,17 @@ int main(int argc, char* argv[])
     compositor.setRenderCompatibilityConfig(configManager.data().render);
     if (!testMode || !qEnvironmentVariableIsEmpty("XDG_STATE_HOME")) {
         (void)compositor.setSessionStorePath(Phosphor::SessionStore::defaultStatePath());
+        // A nested window takes its size from its host, and it must not change what the real session keeps.
+        const std::filesystem::path path = backendName == QLatin1String("drm") || testMode
+            ? Phosphor::OutputConfigStore::defaultStatePath()
+            : std::filesystem::path{};
+        if (!compositor.setOutputConfigPath(path)) {
+            qWarning() << "Cannot read the stored configurations of the monitors in"
+                       << QString::fromStdString(path.string()) << "- the next change of a monitor replaces the file";
+        }
     }
+    // Before init(), because the backend applies the stored configuration when it starts.
+    compositor.setOutputConfigurationObserver(outputConfiguration.observer());
 
     if (!compositor.init(std::move(backend), preferredSocket)) {
         QTextStream(stderr) << "Failed to initialize Phosphor compositor (backend=" << backendName << ")\n";
@@ -779,27 +838,10 @@ int main(int argc, char* argv[])
     // Only the targets of the placement engine, for clients that do not know which program places the windows.
     PhosphorIpc::IpcRouter placementRouter;
     Phosphor::OutputsIpcTarget outputsIpcTarget(&compositor, &placementController, &ipcRouter);
-    auto configureOutput = [&configManager, &compositor](Phosphor::OutputId oid) {
-        (void)configManager.applyOutputConfig(compositor, oid);
-    };
     QObject::connect(&placementController, &Phosphor::PlacementController::outputAdded, &placementController,
-                     configureOutput);
-    compositor.setOutputConfigurationObserver(Phosphor::OutputConfigurationObserver{
-        .userData = &configureOutput,
-        .onConfigurationDue =
-            [](void* data, Phosphor::OutputId oid) {
-                (*static_cast<decltype(configureOutput)*>(data))(oid);
-            },
-        .onStoredProblem =
-            [](void*, std::string_view name, Phosphor::StoredOutputProblem problem) {
-                if (problem == Phosphor::StoredOutputProblem::ModeMissing) {
-                    qWarning() << "Output" << QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size()))
-                               << "does not have its stored mode. It uses its preferred mode";
-                } else {
-                    qWarning() << "The hardware refused the stored configuration of the monitors";
-                }
-            },
-    });
+                     [&outputConfiguration](Phosphor::OutputId oid) {
+                         outputConfiguration.apply(oid);
+                     });
     Phosphor::WindowsIpcTarget windowsIpcTarget(&compositor, &placementController, &ipcRouter);
     Phosphor::WorkspacesIpcTarget workspacesIpcTarget(&compositor, &placementController, &ipcRouter);
     Phosphor::SessionIpcTarget sessionIpcTarget(&compositor, &sessionManager, &ipcRouter);
