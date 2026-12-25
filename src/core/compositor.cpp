@@ -496,7 +496,7 @@ void Compositor::shutdown()
     m_workspaceConfig = WorkspaceConfig{};
     m_activeWorkspace = {};
     m_nextWorkspaceSerial = 1;
-    m_workspaceSessionSeed = 0;
+    m_sessionSeed = 0;
     m_nextStableViewId = 1;
     m_outputs.clear();
     m_outputDamageRings = {};
@@ -4891,7 +4891,7 @@ XdgToplevelId Compositor::createXdgToplevel(XdgSurfaceId xdgSurface, wl_resource
     viewHot.workspace = activeWorkspaceForOutput(viewHot.output);
     ViewCold viewCold;
     viewHot.openSerial = m_nextStableViewId;
-    viewCold.stableId = "phosphor-view-" + std::to_string(m_nextStableViewId++);
+    viewCold.stableId = nextStableViewId(/*isXwayland=*/false);
     const ViewId viewId = m_views.emplace(viewHot, std::move(viewCold));
     m_scene.setView(viewRoot, viewId);
     m_scene.setView(sh->contentNode, viewId);
@@ -10773,17 +10773,31 @@ void Compositor::updateWorkspaceOccupancy() noexcept
     }
 }
 
+std::uint64_t Compositor::sessionSeed()
+{
+    while (m_sessionSeed == 0) {
+        std::random_device device;
+        m_sessionSeed = (static_cast<std::uint64_t>(device()) << 32) | device();
+    }
+    return m_sessionSeed;
+}
+
+std::string Compositor::nextStableViewId(bool isXwayland)
+{
+    // ext-foreign-toplevel-list-v1 allows 32 bytes, and no identifier that an earlier window had.
+    char buffer[48];
+    std::snprintf(buffer, sizeof(buffer), "%s-%08x-%llu", isXwayland ? "x11" : "phosphor-view",
+                  static_cast<unsigned>(sessionSeed() >> 32), static_cast<unsigned long long>(m_nextStableViewId++));
+    return buffer;
+}
+
 std::string Compositor::nextWorkspaceUuid()
 {
-    while (m_workspaceSessionSeed == 0) {
-        std::random_device device;
-        m_workspaceSessionSeed = (static_cast<std::uint64_t>(device()) << 32) | device();
-    }
+    const std::uint64_t seed = sessionSeed();
     char buffer[40];
-    std::snprintf(buffer, sizeof(buffer), "%08x-%04x-4%03x-8000-%012u",
-                  static_cast<unsigned>(m_workspaceSessionSeed >> 32),
-                  static_cast<unsigned>((m_workspaceSessionSeed >> 16) & 0xFFFFu),
-                  static_cast<unsigned>(m_workspaceSessionSeed & 0xFFFu), m_nextWorkspaceSerial++);
+    std::snprintf(buffer, sizeof(buffer), "%08x-%04x-4%03x-8000-%012u", static_cast<unsigned>(seed >> 32),
+                  static_cast<unsigned>((seed >> 16) & 0xFFFFu), static_cast<unsigned>(seed & 0xFFFu),
+                  m_nextWorkspaceSerial++);
     return buffer;
 }
 
@@ -11594,7 +11608,7 @@ void Compositor::prepareViewStableIdForMap(ViewId viewId)
         return;
     }
     if (vc->mapGeneration > 0 || vc->stableId.empty()) {
-        vc->stableId = (vh->isXwayland ? "x11-" : "phosphor-view-") + std::to_string(m_nextStableViewId++);
+        vc->stableId = nextStableViewId(vh->isXwayland);
     }
     ++vc->mapGeneration;
 }
@@ -15084,7 +15098,7 @@ ViewId Compositor::createXwaylandView(SurfaceId surfaceId, const RectI& geometry
 
     ViewCold vc;
     vh.openSerial = m_nextStableViewId;
-    vc.stableId = "x11-" + std::to_string(m_nextStableViewId++);
+    vc.stableId = nextStableViewId(/*isXwayland=*/true);
     vc.title = std::string(title);
     vc.appId = std::string(appId);
 

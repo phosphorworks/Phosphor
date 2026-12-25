@@ -3668,11 +3668,13 @@ private:
     bool m_workspaceSettlingPaused = false;
     WorkspaceId m_activeWorkspace;
     std::uint32_t m_nextWorkspaceSerial = 1; ///< Makes the uuid of each workspace
-    /// Makes the uuids of this session different from those of the last one, so that nothing that was saved with an
-    /// old uuid goes to another workspace.
-    std::uint64_t m_workspaceSessionSeed = 0;
+    /// Makes the uuids of the workspaces and the stable IDs of the windows different from those of other sessions, so
+    /// that nothing that was saved with an old one goes to another workspace or window.
+    std::uint64_t m_sessionSeed = 0;
+    [[nodiscard]] std::uint64_t sessionSeed();
     [[nodiscard]] std::string nextWorkspaceUuid();
     std::uint64_t m_nextStableViewId = 1;
+    [[nodiscard]] std::string nextStableViewId(bool isXwayland);
     std::vector<std::string> m_tagRegistry;
     std::uint64_t m_globalActiveTagMask = 0;
     std::uint64_t m_privateTagMask = 0;

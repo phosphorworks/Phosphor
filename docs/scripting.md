@@ -62,6 +62,8 @@ A plugin defines any subset of these optional module functions:
 
 `context.compositor` holds an immutable snapshot with `locked`, `overviewActive`, `zoomFactor`, `invertColors`, `grayscale`, `activeWorkspace`, `activeWindowId`, `workspaces`, `outputs`, `windows`, `activeTags`, `knownTags`, `tabGroups`, `portals`, `scratchpads`, and `activeProject`.
 
+The ID of a window (for example `activeWindowId`, `windowId` or the `id` of an entry in `windows`) is valid while the window is open. Each session makes new IDs, so do not save an ID for a later session. Match the application ID or the title of the window instead.
+
 To prevent infinite recursion, `PluginHost` suppresses re-entrant compositor hook dispatch while a hook is already executing.
 
 ## Actions
