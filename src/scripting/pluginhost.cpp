@@ -304,6 +304,11 @@ PluginHost::~PluginHost()
     unloadAll();
 }
 
+void PluginHost::setPartsProvider(std::function<QVariantList(WorkspaceId)> provider)
+{
+    m_parts = std::move(provider);
+}
+
 QString PluginHost::defaultPluginDirectory()
 {
     const QString configBase = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
@@ -1823,6 +1828,7 @@ QVariantMap PluginHost::buildWorkspaceSnapshot(WorkspaceId id) const
     m.insert(QStringLiteral("active"), wh->active);
     const std::string_view modeSv = workspaceLayoutModeName(wh->layoutMode);
     m.insert(QStringLiteral("layoutMode"), QString::fromUtf8(modeSv.data(), static_cast<qsizetype>(modeSv.size())));
+    m.insert(QStringLiteral("parts"), m_parts ? m_parts(id) : QVariantList{});
     m.insert(QStringLiteral("layoutScriptId"), QString::fromStdString(wc->layoutScriptId));
     return m;
 }

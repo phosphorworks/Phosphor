@@ -40,6 +40,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace Phosphor {
 
@@ -276,6 +277,21 @@ public:
     /// Gives @p workspace the mode that the user picks, also when it has that mode and the settings turned it off.
     /// False when the engine cannot save it, and then the workspace keeps its old mode.
     bool chooseWorkspaceLayoutMode(WorkspaceId workspace, WorkspaceLayoutMode mode);
+
+    /// The engine screens of the parts of @p output, or none when the user did not split it.
+    [[nodiscard]] QStringList partsOf(OutputId output) const;
+    /// The name that the engines use for the screen of the window @p id, which is a part when its output is split.
+    [[nodiscard]] QString engineScreenForView(ViewId id) const;
+    /// The part of @p output that the user works in: the one of the active window, else the one below the pointer.
+    /// Empty when the output has no parts.
+    [[nodiscard]] QString partInUse(WorkspaceId workspace, OutputId output) const;
+    /// Whether the user turned off the placement of @p workspace on this one part of an output.
+    [[nodiscard]] bool isPartOff(WorkspaceId workspace, const QString& part) const;
+    /// chooseWorkspaceLayoutMode() for @p part of @p output, or for the whole output when @p part is empty. "Off" acts
+    /// only on the part, and another mode does not turn on the other parts.
+    bool chooseLayoutModeOn(WorkspaceId workspace, OutputId output, const QString& part, WorkspaceLayoutMode mode);
+    /// The parts of the split outputs of @p workspace, each with its `id` and the `layoutMode` that runs there.
+    [[nodiscard]] QVariantList describeParts(WorkspaceId workspace) const;
     /// The id that the engine has for the screen of @p id.
     [[nodiscard]] QString screenIdForOutput(OutputId id) const;
     /// Runs one action of the overview on the workspace that @p output shows: "snap-all", "retile", "promote",
@@ -482,8 +498,33 @@ private:
     void layOutHiddenZones(WorkspaceId workspace, const QStringList& screenIds, int desktop);
     /// False when the engine cannot save one of its lists. That list and the ones after it stay as they were.
     /// @p isPartial is true then when a list before it was saved.
-    [[nodiscard]] bool setWorkspacePlacementDisabled(const QStringList& screenIds, int desktop, bool disabled,
+    [[nodiscard]] bool setWorkspacePlacementDisabled(const QStringList& screens, int desktop, bool disabled,
                                                      bool* isPartial = nullptr);
+    /// Turns the placement of @p workspace on one part of an output on or off. The lists of the engine keep it.
+    bool setPartOff(WorkspaceId workspace, const QString& part, bool off);
+    /// The next choice of a mode for @p workspace is not a repeat, and it turns @p screenIds on in all lists.
+    void noteUnsavedMode(WorkspaceId workspace, const QStringList& screenIds);
+    /// The outputs that show @p workspace or can show it.
+    [[nodiscard]] std::vector<OutputId> outputsOfWorkspace(WorkspaceId workspace) const;
+    /// Lays out the windows that can have moved while @p screenIds were off. The caller applies the assignments of
+    /// @p shown, which the function adds to.
+    void layOutAfterOff(WorkspaceId workspace, const QStringList& screenIds, QSet<QString>& shown);
+    bool handleLayoutModeKey(WorkspaceId workspace, OutputId output, const WorkspaceLayoutMode* mode,
+                             std::string_view scriptId);
+    /// Runs @p choose, a choice of a mode for the whole workspace, so that the parts that are off stay so, except
+    /// @p part.
+    bool chooseKeepingPartsOff(WorkspaceId workspace, const QString& part, const std::function<bool()>& choose);
+    /// The entries that all lists of disabled workspaces have, which is what "off" writes: "<screen>/<number>".
+    [[nodiscard]] QStringList offEntries() const;
+    /// The entries of the outputs of @p partEntries that "off" of the whole workspace wrote with them.
+    [[nodiscard]] QStringList outputEntriesOf(const QStringList& partEntries) const;
+    /// Removes @p entries from all lists of disabled workspaces. Returns false when a save is refused.
+    bool removeOffEntries(const QStringList& entries);
+    /// The row can be shorter now, so no "off" of a used workspace that went away stays for the next one.
+    void forgetOffOfRemovedWorkspaces();
+    void noteShownWorkspaces(); ///< See m_usedWorkspaces
+    /// The parts of an output are different ones now, so no "off" of an old part stays.
+    void handleSplitChanged(const QString& screenId);
     /// @p chosen is true when the user picks the mode, and then the placement of the workspace is on again.
     /// False when the engine cannot save a mode that the user picked.
     bool applyWorkspaceLayoutMode(WorkspaceId workspace, bool chosen = false);
@@ -523,8 +564,6 @@ private:
     /// The name that the engines use on @p screenId for the window or its tab group. On a split screen, that is one of
     /// its parts.
     [[nodiscard]] QString engineScreenFor(ViewId id, const QString& screenId) const;
-    /// engineScreenFor() on the output of the window.
-    [[nodiscard]] QString engineScreenForView(ViewId id) const;
     /// The QString form of a UTF-8 id of the core, converted once and again only when the bytes change.
     struct IdText
     {
@@ -611,8 +650,16 @@ private:
     std::unique_ptr<SwitcherView> m_switcherView;
     /// Workspaces whose placement this controller turned off (WorkspaceLayoutMode::Off).
     std::unordered_set<std::uint64_t> m_offWorkspaces;
+    /// The parts that stay off during a choice of the user (chooseKeepingPartsOff()).
+    QStringList m_partsKeptOff;
+    std::size_t m_rowSize = 0; ///< The number of workspaces at the last change of the row
+    /// Workspaces that showed, or got a part that is off, since the start. A spare one that comes and goes is not here.
+    std::unordered_set<std::uint64_t> m_usedWorkspaces;
+    /// The parts of each split output, for the changes of the split.
+    QHash<QString, QStringList> m_parts;
     /// Workspaces whose mode the engine did not save, or not completely. Only a saved choice of the user ends the mark.
-    std::unordered_set<std::uint64_t> m_unsavedModeWorkspaces;
+    /// Each has the outputs and parts of which an entry of "off" can be in some of the lists.
+    std::unordered_map<std::uint64_t, QStringList> m_unsavedModeWorkspaces;
     bool m_engineFileReload{true}; ///< See setEngineFileReloadEnabled()
     PhosphorAnimation::QtQuickClockManager m_clockManager;
     /// The engine keeps a pointer to it, so it lives longer.

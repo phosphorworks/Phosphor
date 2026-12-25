@@ -14091,6 +14091,517 @@ private Q_SLOTS:
         QCOMPARE(settings->disabledDesktops(kMode).size(), 1);
     }
 
+    /// "Off" with a key acts on the part of a split monitor that the user works in.
+    void testOffOnOnePartOfTheMonitor()
+    {
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-offpart"), 0.5));
+        f.placement->runtime()->settings()->setDefaultAutotileAlgorithm(QStringLiteral("p6-test-split"));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        WorkspacesIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
+        const ViewId inLeft = f.openAt(0, RectI{100, 100, 200, 200});
+        const ViewId inRight = f.openAt(1, RectI{800, 100, 200, 200});
+        QVERIFY(inLeft.isValid() && inRight.isValid());
+        QVERIFY(ipc.setLayoutMode({}, QStringLiteral("autotile")));
+        QVERIFY(f.settle());
+        QCOMPARE(f.heldPart(inLeft), f.left);
+        QCOMPARE(f.heldPart(inRight), f.right);
+        QTRY_VERIFY(f.settle() && f.comp.viewFrameGeometry(inLeft).height > 400
+                    && f.comp.viewFrameGeometry(inRight).height > 400);
+        const RectI leftTile = f.comp.viewFrameGeometry(inLeft);
+        const RectI rightTile = f.comp.viewFrameGeometry(inRight);
+        const auto modes = [&] {
+            QStringList list;
+            for (const QVariant& part : ipc.layoutMode({}).value(QStringLiteral("parts")).toList()) {
+                list.append(part.toMap().value(QStringLiteral("layoutMode")).toString());
+            }
+            return list;
+        };
+        const QString on = QStringLiteral("autotile");
+        const QString off = QStringLiteral("off");
+        QCOMPARE(modes(), (QStringList{on, on}));
+
+        // The active window names the part, and not the pointer.
+        f.comp.focusView(inRight);
+        f.comp.injectPointerMotionAbsolute(1, 100, 100);
+        f.comp.executeBindAction("layout-mode off");
+        QVERIFY(f.settle());
+        QCOMPARE(modes(), (QStringList{on, off}));
+        QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Autotile);
+        const RectI moved{820, 300, 250, 220};
+        QVERIFY(f.comp.setViewGeometry(inRight, moved));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(inRight)->geometry, moved);
+        QCOMPARE(f.comp.viewFrameGeometry(inLeft), leftTile);
+        // Another mode in the left part keeps the right one off.
+        f.comp.focusView(inLeft);
+        f.comp.executeBindAction("layout-mode scroll");
+        QVERIFY(f.settle());
+        QCOMPARE(modes(), (QStringList{QStringLiteral("scroll"), off}));
+        QCOMPARE(f.comp.views().hot(inRight)->geometry, moved);
+        f.comp.executeBindAction("layout-mode autotile");
+        QVERIFY(f.settle());
+        QCOMPARE(modes(), (QStringList{on, off}));
+
+        // The next mode in a part that is off turns it on, with the mode of the workspace.
+        f.comp.focusView(inRight);
+        f.comp.executeBindAction("layout-mode-next");
+        QVERIFY(f.settle());
+        QCOMPARE(modes(), (QStringList{on, on}));
+        QTRY_VERIFY(f.settle() && f.comp.viewFrameGeometry(inRight) == rightTile);
+
+        // Without an active window, the pointer names the part.
+        f.comp.focusView({});
+        f.comp.executeBindAction("layout-mode off");
+        QCOMPARE(modes(), (QStringList{off, on}));
+        // A call names the whole workspace, also with the mode that it has.
+        QVERIFY(ipc.setLayoutMode({}, on));
+        QCOMPARE(modes(), (QStringList{on, on}));
+        QVERIFY(ipc.setLayoutMode({}, off));
+        QCOMPARE(modes(), (QStringList{off, off}));
+        QVERIFY(ipc.setLayoutMode({}, on));
+        QCOMPARE(modes(), (QStringList{on, on}));
+        for (const auto mode : {PhosphorZones::AssignmentEntry::Snapping, PhosphorZones::AssignmentEntry::Autotile,
+                                PhosphorZones::AssignmentEntry::Scrolling}) {
+            QCOMPARE(f.placement->runtime()->settings()->disabledDesktops(mode), QStringList());
+        }
+    }
+
+    /// "Off" of a part lasts over a restart, and ends when the parts are different ones.
+    void testOffOnOnePartLastsAsLongAsTheSplit_data()
+    {
+        QTest::addColumn<int>("parts");
+        QTest::newRow("no split") << 0;
+        QTest::newRow("three parts") << 3;
+    }
+    void testOffOnOnePartLastsAsLongAsTheSplit()
+    {
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        QFETCH(const int, parts);
+        const QString output = QStringLiteral("OUT-1");
+        const QString name = QStringLiteral("phosphor-test-p6-offsplit");
+        const auto splitOf = [&](int count) {
+            PhosphorScreens::VirtualScreenConfig config{output, {}};
+            for (int i = 0; i < count; ++i) {
+                config.screens.append({PhosphorIdentity::VirtualScreenId::make(output, i), output,
+                                       QStringLiteral("Part %1").arg(i), QRectF(double(i) / count, 0, 1.0 / count, 1),
+                                       i});
+            }
+            return config;
+        };
+        ModeFixture f;
+        QVERIFY(f.init(name));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const QString right = PhosphorIdentity::VirtualScreenId::make(output, 1);
+        const QString own = right + QStringLiteral("/7");
+        {
+            auto* const settings = f.placement->runtime()->settings();
+            QVERIFY(settings->setVirtualScreenConfig(output, splitOf(2)));
+            settings->save();
+            QVERIFY(f.settle());
+            QVERIFY(settings->setDisabledDesktops(Mode::Snapping, {own}));
+            QVERIFY(
+                f.placement->chooseLayoutModeOn(workspace, f.comp.primaryOutput(), right, WorkspaceLayoutMode::Off));
+            QVERIFY(f.placement->isPartOff(workspace, right));
+        }
+        f.placement->stop();
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.appDirectoryName = name;
+        f.placement = std::make_unique<PlacementController>(&f.comp, opts);
+        QVERIFY(f.placement->start());
+        QVERIFY(f.settle());
+        auto* const settings = f.placement->runtime()->settings();
+        QCOMPARE(f.placement->partsOf(f.comp.primaryOutput()).size(), 2);
+        QVERIFY(f.placement->isPartOff(workspace, right));
+        QVERIFY(!f.placement->isPartOff(workspace, PhosphorIdentity::VirtualScreenId::make(output, 0)));
+
+        // A border at another place keeps the parts.
+        PhosphorScreens::VirtualScreenConfig moved = splitOf(2);
+        moved.screens[0].region = QRectF(0, 0, 0.3, 1);
+        moved.screens[1].region = QRectF(0.3, 0, 0.7, 1);
+        QVERIFY(settings->setVirtualScreenConfig(output, moved));
+        QVERIFY(f.settle());
+        QVERIFY(f.placement->isPartOff(workspace, right));
+
+        QVERIFY(settings->setVirtualScreenConfig(output, splitOf(parts)));
+        QVERIFY(f.settle());
+        QCOMPARE(f.placement->partsOf(f.comp.primaryOutput()).size(), parts);
+        QVERIFY(!f.placement->isPartOff(workspace, right));
+        // The entry of the user is not a part that is off, so it stays.
+        QCOMPARE(settings->disabledDesktops(Mode::Snapping), QStringList{own});
+        QCOMPARE(settings->disabledDesktops(Mode::Autotile), QStringList());
+        QCOMPARE(settings->disabledDesktops(Mode::Scrolling), QStringList());
+    }
+
+    /// The file breaks after the engine saved the first list for a part. The next choice removes that entry.
+    void testRefusedOffOfAPartIsCleanedUp()
+    {
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-offpartrefused"), 0.5));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        auto* const settings = f.placement->runtime()->settings();
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        const QStringList own{f.left + QStringLiteral("/1")};
+        QVERIFY(settings->setDisabledDesktops(PhosphorZones::AssignmentEntry::Snapping, own));
+        QFile file(settings->rulesFilePath());
+        const auto write = [&](const QByteArray& text) {
+            const bool written =
+                file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(text) == text.size();
+            file.close();
+            return written;
+        };
+        QByteArray saved;
+        const auto once = connect(settings, &PhosphorEngineRuntime::Settings::disabledDesktopsChanged, settings, [&] {
+            if (saved.isEmpty() && file.open(QIODevice::ReadOnly)) {
+                saved = file.readAll();
+                file.close();
+                (void)write(QByteArrayLiteral("{ broken"));
+            }
+        });
+        const auto choose = [&](WorkspaceLayoutMode mode) {
+            return f.placement->chooseLayoutModeOn(workspace, f.comp.primaryOutput(), f.right, mode);
+        };
+        QVERIFY(!choose(WorkspaceLayoutMode::Off));
+        QVERIFY(disconnect(once));
+        QVERIFY(!saved.isEmpty());
+        QVERIFY(!f.placement->isPartOff(workspace, f.right));
+        QCOMPARE(settings->disabledDesktops(PhosphorZones::AssignmentEntry::Autotile).size(), 1);
+        QVERIFY(write(saved));
+        QVERIFY(choose(WorkspaceLayoutMode::Scroll));
+        QVERIFY(settings->disabledDesktops(PhosphorZones::AssignmentEntry::Autotile).isEmpty());
+        QCOMPARE(settings->disabledDesktops(PhosphorZones::AssignmentEntry::Snapping), own);
+    }
+
+    /// The file breaks after the engine removed the entry of a part from the first list. The next choice of the same
+    /// mode removes it from the others, also when the workspace has another number then.
+    void testRefusedEndOfOffOfAPartIsCleanedUp()
+    {
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-offendrefused"), 0.5));
+        auto* const settings = f.placement->runtime()->settings();
+        const WorkspaceId removed = f.comp.createWorkspace("removed");
+        const WorkspaceId workspace = f.comp.createWorkspace("stays");
+        QVERIFY(removed.isValid() && workspace.isValid() && f.settle());
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.placement->chooseLayoutModeOn(workspace, f.comp.primaryOutput(), f.right, WorkspaceLayoutMode::Off));
+        QFile file(settings->rulesFilePath());
+        const auto write = [&](const QByteArray& text) {
+            const bool written =
+                file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(text) == text.size();
+            file.close();
+            return written;
+        };
+        QByteArray saved;
+        const auto once = connect(settings, &PhosphorEngineRuntime::Settings::disabledDesktopsChanged, settings, [&] {
+            if (saved.isEmpty() && file.open(QIODevice::ReadOnly)) {
+                saved = file.readAll();
+                file.close();
+                (void)write(QByteArrayLiteral("{ broken"));
+            }
+        });
+        QVERIFY(!f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        QVERIFY(disconnect(once));
+        QVERIFY(!saved.isEmpty());
+        QVERIFY(!f.placement->isPartOff(workspace, f.right));
+        QVERIFY(!settings->disabledDesktops(Mode::Scrolling).isEmpty());
+        QVERIFY(write(saved));
+        f.placement->runtime()->layoutManager()->rereadRulesAfterFailure();
+        const auto number = f.comp.workspacePosition(workspace);
+        QVERIFY(f.comp.removeWorkspace(removed));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.workspacePosition(workspace), number - 1);
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        for (const Mode mode : {Mode::Snapping, Mode::Autotile, Mode::Scrolling}) {
+            QCOMPARE(settings->disabledDesktops(mode), QStringList());
+        }
+    }
+
+    /// The workspace shows on each monitor. A mode key on another monitor keeps a part that is off, and without an
+    /// active window the monitor below the pointer takes the key.
+    void testModeKeyOnAnotherMonitorKeepsThePartOff()
+    {
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-offtwo"), 0.5));
+        const OutputId second = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(second.isValid() && f.settle());
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        QVERIFY(f.placement->chooseLayoutModeOn(workspace, f.comp.primaryOutput(), f.right, WorkspaceLayoutMode::Off));
+        QVERIFY(f.placement->isPartOff(workspace, f.right));
+        f.comp.focusView({});
+        f.comp.injectPointerMotionAbsolute(1, 1500, 100);
+        for (const std::string_view key : {"layout-mode scroll", "layout-mode-next", "layout-mode default"}) {
+            f.comp.executeBindAction(key);
+            QVERIFY(f.settle());
+            QVERIFY2(f.placement->isPartOff(workspace, f.right), key.data());
+            QVERIFY(!f.placement->isPartOff(workspace, f.left));
+        }
+        QVERIFY(f.placement->chooseLayoutModeOn(workspace, second, {}, WorkspaceLayoutMode::Snap));
+        QVERIFY(f.placement->isPartOff(workspace, f.right));
+        // The monitor has no parts, so "off" there is for the whole workspace.
+        f.comp.executeBindAction("layout-mode off");
+        QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Off);
+    }
+
+    /// The last workspace goes away with its "off". The next workspace with that number does not get it.
+    void testOffGoesWithTheLastWorkspace_data()
+    {
+        QTest::addColumn<bool>("isWhole");
+        QTest::newRow("one part") << false;
+        QTest::newRow("whole workspace") << true;
+    }
+    void testOffGoesWithTheLastWorkspace()
+    {
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        QFETCH(const bool, isWhole);
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-offlast"), 0.5));
+        auto* const settings = f.placement->runtime()->settings();
+        const WorkspaceId last = f.comp.createWorkspace("last");
+        QVERIFY(last.isValid() && f.settle());
+        QCOMPARE(f.comp.orderedWorkspaces().back(), last);
+        const QString number = QString::number(f.comp.workspacePosition(last));
+        // The user turned off only snapping here, so this entry stays.
+        const QString own = f.left + QLatin1Char('/') + number;
+        const QString ownLater = QStringLiteral("OUT-1/") + QString::number(f.comp.workspacePosition(last) + 4);
+        if (isWhole) {
+            for (const Mode mode : {Mode::Snapping, Mode::Autotile, Mode::Scrolling}) {
+                QVERIFY(settings->setDisabledDesktops(mode, {ownLater}));
+            }
+            QVERIFY(f.placement->chooseWorkspaceLayoutMode(last, WorkspaceLayoutMode::Off));
+        } else {
+            QVERIFY(settings->setDisabledDesktops(Mode::Snapping, {own}));
+            QVERIFY(f.placement->chooseLayoutModeOn(last, f.comp.primaryOutput(), f.right, WorkspaceLayoutMode::Off));
+        }
+        QVERIFY(f.placement->isPartOff(last, f.right));
+        QVERIFY(f.comp.removeWorkspace(last));
+        QVERIFY(f.settle());
+        QCOMPARE(settings->disabledDesktops(Mode::Snapping), QStringList{isWhole ? ownLater : own});
+        QCOMPARE(settings->disabledDesktops(Mode::Autotile), isWhole ? QStringList{ownLater} : QStringList());
+        QCOMPARE(settings->disabledDesktops(Mode::Scrolling), isWhole ? QStringList{ownLater} : QStringList());
+    }
+
+    /// After a restart, the workspaces that have a part that is off can come later. A spare workspace that comes and
+    /// goes does not end their "off", but a workspace that showed ends it.
+    void testOffWaitsForItsWorkspace()
+    {
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-offlater"), 0.5));
+        auto* const settings = f.placement->runtime()->settings();
+        const WorkspaceId first = f.comp.activeWorkspace();
+        const std::size_t size = f.comp.orderedWorkspaces().size();
+        const QString next = f.right + QLatin1Char('/') + QString::number(size + 1);
+        const QString nextWhole = QStringLiteral("OUT-1/") + QString::number(size + 1);
+        const QString later = f.right + QLatin1Char('/') + QString::number(size + 2);
+        for (const Mode mode : {Mode::Snapping, Mode::Autotile, Mode::Scrolling}) {
+            QVERIFY(settings->setDisabledDesktops(mode, {nextWhole, next, later}));
+        }
+        const WorkspaceId spare = f.comp.createWorkspace("spare");
+        QVERIFY(spare.isValid() && f.settle());
+        QVERIFY(f.placement->isPartOff(spare, f.right));
+        QVERIFY(f.comp.removeWorkspace(spare));
+        QVERIFY(f.settle());
+        QCOMPARE(settings->disabledDesktops(Mode::Snapping), (QStringList{nextWhole, next, later}));
+
+        const WorkspaceId used = f.comp.createWorkspace("used");
+        QVERIFY(used.isValid() && f.settle());
+        QVERIFY(f.comp.activateWorkspace(used));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateWorkspace(first));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.removeWorkspace(used));
+        QVERIFY(f.settle());
+        QCOMPARE(settings->disabledDesktops(Mode::Snapping), QStringList{later});
+    }
+
+    /// "Off" of the whole workspace names the monitor and its parts. After a restart the parts come on one by one, or
+    /// another split turns them on, and no entry of the monitor stays.
+    void testWholeOffEndsAfterARestart_data()
+    {
+        QTest::addColumn<QString>("end");
+        for (const char* const end : {"each part", "default mode", "no split", "three parts"}) {
+            QTest::newRow(end) << QString::fromLatin1(end);
+        }
+    }
+    void testWholeOffEndsAfterARestart()
+    {
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        QFETCH(const QString, end);
+        const QString name = QStringLiteral("phosphor-test-p6-offwholerestart");
+        const QString output = QStringLiteral("OUT-1");
+        const auto splitOf = [&](int count) {
+            PhosphorScreens::VirtualScreenConfig config{output, {}};
+            for (int i = 0; i < count; ++i) {
+                config.screens.append({PhosphorIdentity::VirtualScreenId::make(output, i), output, QString::number(i),
+                                       QRectF(double(i) / count, 0, 1.0 / count, 1), i});
+            }
+            return config;
+        };
+        ModeFixture f;
+        QVERIFY(f.init(name));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        QVERIFY(f.placement->runtime()->settings()->setVirtualScreenConfig(output, splitOf(2)));
+        f.placement->runtime()->settings()->save();
+        QVERIFY(f.settle());
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Off));
+        f.placement->stop();
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Default)); // No session keeps "off".
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.appDirectoryName = name;
+        f.placement = std::make_unique<PlacementController>(&f.comp, opts);
+        QVERIFY(f.placement->start());
+        QVERIFY(f.settle());
+        auto* const settings = f.placement->runtime()->settings();
+        const QStringList parts = f.placement->partsOf(f.comp.primaryOutput());
+        QCOMPARE(parts.size(), 2);
+        QCOMPARE(settings->disabledDesktops(Mode::Snapping).size(), 3);
+        if (end == QStringLiteral("each part")) {
+            for (const QString& part : parts) {
+                QVERIFY(f.placement->isPartOff(workspace, part));
+                QVERIFY(f.placement->chooseLayoutModeOn(workspace, f.comp.primaryOutput(), part,
+                                                        WorkspaceLayoutMode::Default));
+                QVERIFY(!f.placement->isPartOff(workspace, part));
+            }
+        } else if (end == QStringLiteral("default mode")) {
+            QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Default));
+        } else {
+            QVERIFY(settings->setVirtualScreenConfig(output, splitOf(end == QStringLiteral("no split") ? 0 : 3)));
+        }
+        QVERIFY(f.settle());
+        for (const Mode mode : {Mode::Snapping, Mode::Autotile, Mode::Scrolling}) {
+            QCOMPARE(settings->disabledDesktops(mode), QStringList());
+        }
+    }
+
+    /// The end of "off" of the whole workspace is for the parts of a monitor that is away too.
+    void testEndOfOffWhileTheSplitMonitorIsAway()
+    {
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-offaway"), 0.5));
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        QVERIFY(f.settle());
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Off));
+        QVERIFY(f.placement->isPartOff(workspace, f.right));
+        QVERIFY(f.comp.removeOutput(f.comp.primaryOutput()));
+        QVERIFY(f.settle());
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Autotile));
+        QVERIFY(!f.placement->isPartOff(workspace, f.left));
+        QVERIFY(!f.placement->isPartOff(workspace, f.right));
+    }
+
+    /// The mode of the settings on a part that is off leaves what the user turned off on another monitor.
+    void testDefaultModeOnAPartKeepsTheChoiceOfTheSettings()
+    {
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-offdefault"), 0.5));
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        QVERIFY(f.settle());
+        auto* const settings = f.placement->runtime()->settings();
+        const QStringList own{QStringLiteral("OUT-2/1")};
+        QVERIFY(settings->setDisabledDesktops(Mode::Snapping, own));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const auto choose = [&](WorkspaceLayoutMode mode) {
+            return f.placement->chooseLayoutModeOn(workspace, f.comp.primaryOutput(), f.right, mode);
+        };
+        QVERIFY(choose(WorkspaceLayoutMode::Off));
+        QVERIFY(choose(WorkspaceLayoutMode::Default));
+        QVERIFY(!f.placement->isPartOff(workspace, f.right));
+        QCOMPARE(settings->disabledDesktops(Mode::Snapping), own);
+    }
+
+    /// The engine cannot save the end of "off" when the split changes. The next choice of a mode repairs it.
+    void testRefusedSplitChangeIsRepairedByTheNextChoice_data()
+    {
+        QTest::addColumn<int>("parts");
+        QTest::newRow("no split") << 0;
+        QTest::newRow("three parts") << 3;
+    }
+    void testRefusedSplitChangeIsRepairedByTheNextChoice()
+    {
+        QFETCH(const int, parts);
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-offsplitrefused"), 0.5));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        auto* const settings = f.placement->runtime()->settings();
+        QVERIFY(f.placement->chooseLayoutModeOn(workspace, f.comp.primaryOutput(), f.right, WorkspaceLayoutMode::Off));
+        QFile file(settings->rulesFilePath());
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray saved = file.readAll();
+        file.close();
+        const auto write = [&](const QByteArray& text) {
+            const bool written =
+                file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(text) == text.size();
+            file.close();
+            return written;
+        };
+        const auto once = connect(settings, &PhosphorEngineRuntime::Settings::disabledDesktopsChanged, settings, [&] {
+            (void)write(QByteArrayLiteral("{ broken"));
+        });
+        const QString output = QStringLiteral("OUT-1");
+        PhosphorScreens::VirtualScreenConfig changed{output, {}};
+        for (int i = 0; i < parts; ++i) {
+            changed.screens.append({PhosphorIdentity::VirtualScreenId::make(output, i), output, QString::number(i),
+                                    QRectF(double(i) / parts, 0, 1.0 / parts, 1), i});
+        }
+        QVERIFY(f.placement->runtime()->screenManager()->setVirtualScreenConfig(output, changed));
+        QVERIFY(disconnect(once));
+        QVERIFY(f.settle());
+        QVERIFY(!settings->disabledDesktops(PhosphorZones::AssignmentEntry::Snapping).isEmpty());
+        QVERIFY(write(saved));
+        // The mode is for another part, and it repairs the lists of all of them.
+        QVERIFY(
+            f.placement->chooseLayoutModeOn(workspace, f.comp.primaryOutput(), f.left, WorkspaceLayoutMode::Autotile));
+        for (const auto mode : {PhosphorZones::AssignmentEntry::Snapping, PhosphorZones::AssignmentEntry::Autotile,
+                                PhosphorZones::AssignmentEntry::Scrolling}) {
+            QCOMPARE(settings->disabledDesktops(mode), QStringList());
+        }
+    }
+
+    /// The workspace is off, so a change of the split moves no window.
+    void testSplitChangeWhileOffMovesNoWindow_data()
+    {
+        QTest::addColumn<QString>("before");
+        for (const char* const mode : {"snap", "autotile", "scroll"}) {
+            QTest::newRow(mode) << QString::fromLatin1(mode);
+        }
+    }
+    void testSplitChangeWhileOffMovesNoWindow()
+    {
+        QFETCH(const QString, before);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-offwhole")));
+        WorkspacesIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
+        const ViewId view = f.openSnapped(RectI{8, 8, 588, 784});
+        QVERIFY(view.isValid());
+        QVERIFY(ipc.setLayoutMode({}, before));
+        QVERIFY(f.settle());
+        QVERIFY(ipc.setLayoutMode({}, QStringLiteral("off")));
+        QVERIFY(f.settle());
+        const RectI moved{420, 260, 300, 200};
+        QVERIFY(f.comp.setViewGeometry(view, moved));
+        QVERIFY(f.settle());
+        const QString output = QStringLiteral("OUT-1");
+        for (const int count : {2, 3, 0}) {
+            PhosphorScreens::VirtualScreenConfig config{output, {}};
+            for (int i = 0; i < count; ++i) {
+                config.screens.append({PhosphorIdentity::VirtualScreenId::make(output, i), output, QString::number(i),
+                                       QRectF(double(i) / count, 0, 1.0 / count, 1), i});
+            }
+            QVERIFY(f.placement->runtime()->screenManager()->setVirtualScreenConfig(output, config));
+            QTest::qWait(600); // The engine lays out once more after its timer.
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.views().hot(view)->geometry, moved);
+            for (const QString& part : f.placement->partsOf(f.comp.primaryOutput())) {
+                QVERIFY(f.placement->isPartOff(f.comp.activeWorkspace(), part));
+            }
+        }
+    }
+
     void testEndOfOffLaysOutTheWindows_data()
     {
         QTest::addColumn<QString>("before");

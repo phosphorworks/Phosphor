@@ -136,6 +136,17 @@ workspace that has placement settings of its own, for example a layout, stays wh
 empty string when the user gave none. The `ext-workspace-v1` protocol cannot show that a workspace has no name, so it
 gets the number as its name there.
 
+`workspaces.list` and `workspaces.layoutMode` give `parts` too. It has the `id` and the `layoutMode` of each part of a
+split output, and it is empty when no output is split. `workspaces.setLayoutMode` sets the mode on all outputs that
+the workspace uses, and on all of their parts. It also turns on the parts that the user turned off with a key or in the
+overview.
+
+The `layoutMode` of a part is `off` when all placement modes are disabled there. The `mode` of `workspaces.layoutMode`
+and the `layoutMode` of `workspaces.list` say what runs on the workspace, and they give `default` when no mode runs.
+`assignedMode` gives `off` for a workspace that is off. After a restart it gives `default` for such a workspace, and
+the parts still give `off`. The assignment states of the placement service give `off` also when only the mode that the
+workspace uses and snapping are disabled.
+
 | Verb | Description |
 | --- | --- |
 | `workspaces.settings` | The settings that apply now: `mode`, `dynamic`, `count`, `wrap` and `names`. |

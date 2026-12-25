@@ -979,6 +979,10 @@ struct PlacementObserver
     /// False when placement cannot save a mode that the user chose. The workspace then keeps its old mode.
     bool (*onWorkspaceLayoutModeChanged)(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
                                          std::string_view scriptId, bool chosen) = nullptr;
+    /// A key chooses a layout mode on @p output, or the next one when @p mode is null. False when the key acts on the
+    /// whole output, and the compositor then changes the mode of the workspace.
+    bool (*onLayoutModeKey)(void* userData, WorkspaceId workspace, OutputId output, const WorkspaceLayoutMode* mode,
+                            std::string_view scriptId) = nullptr;
     /// False while a stored mode of @p workspace is not saved. The user can choose the same mode to save it.
     bool (*isWorkspaceLayoutModeSaved)(void* userData, WorkspaceId workspace) = nullptr;
     void (*onTabGroupsChanged)(void* userData) = nullptr;
@@ -1870,6 +1874,8 @@ public:
     bool focusViewInDirection(WorkspaceDirection direction);
     /// Focus the window that had the focus before the active one. False when no other window can take it.
     bool focusLastView();
+    /// The window of @p workspace on @p output that had the focus last, or an invalid id.
+    [[nodiscard]] ViewId lastFocusedView(WorkspaceId workspace, OutputId output) const;
     /// Selects the next (@p step 1) or the previous (-1) window in the order of the last use, and starts the switch
     /// when none runs. The list has the windows of the workspaces that the outputs show, as the focus history does,
     /// and the minimized ones. With @p sameApp it has only the windows of the app that has the focus. Without a held
@@ -3708,6 +3714,8 @@ private:
     bool reconcileViewWorkspacesForOutput(ViewId viewId, OutputId outputId);
     bool m_suppressWorkspaceReconcile = false;
     [[nodiscard]] OutputId defaultWorkspaceOutput() const noexcept;
+    /// The output of the keys for the layout mode: that of the active window, else the one below the pointer.
+    [[nodiscard]] OutputId layoutModeOutput() const noexcept;
     /// Create, rename and order the workspaces of the config. @p before has the names of the last config.
     void applyConfiguredWorkspaceNames(const std::vector<std::string>& before);
     void trimFixedWorkspaces();

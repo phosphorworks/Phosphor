@@ -2110,6 +2110,29 @@ private Q_SLOTS:
         QCOMPARE(controller.runningLayoutMode(first), WorkspaceLayoutMode::Autotile);
         QCOMPARE(model->mode(), QStringLiteral("tiling"));
 
+        // On a split output, "Off" acts on one part, and the control shows the mode of that part.
+        const QString screen = controller.screenIdForOutput(comp.primaryOutput());
+        PhosphorScreens::VirtualScreenConfig split{screen, {}};
+        for (int i = 0; i < 2; ++i) {
+            split.screens.append({PhosphorIdentity::VirtualScreenId::make(screen, i), screen, QString::number(i),
+                                  QRectF(i * 0.5, 0, 0.5, 1), i});
+        }
+        auto* const screens = controller.runtime()->screenManager();
+        QVERIFY(screens->setVirtualScreenConfig(screen, split));
+        frames(2);
+        const QString part = controller.partInUse(first, comp.primaryOutput());
+        QVERIFY(!part.isEmpty());
+        QVERIFY(QStringList({split.screens[0].id, split.screens[1].id}).contains(model->part()));
+        QCOMPARE(model->part(), part);
+        QVERIFY(pressText(QStringLiteral("Off")));
+        QCOMPARE(comp.workspaceLayoutMode(first), WorkspaceLayoutMode::Autotile);
+        for (const auto& def : std::as_const(split.screens)) {
+            QCOMPARE(controller.isPartOff(first, def.id), def.id == part);
+        }
+        QVERIFY(screens->setVirtualScreenConfig(screen, PhosphorScreens::VirtualScreenConfig{screen, {}}));
+        frames(2);
+        QCOMPARE(model->mode(), QStringLiteral("tiling"));
+
         // F2 gives the selected workspace a name.
         const auto type = [&](std::uint32_t code) {
             comp.injectKey(now, code, true);

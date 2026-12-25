@@ -943,6 +943,10 @@ void Phase13dScriptingTest::ws106HooksAndDeclarativeActions()
     const WorkspaceId ws1 = comp->activeWorkspace();
 
     PluginHost host(comp.get());
+    host.setPartsProvider([](WorkspaceId) {
+        return QVariantList{QVariantMap{{QStringLiteral("id"), QStringLiteral("OUT-1/vs:0")},
+                                        {QStringLiteral("layoutMode"), QStringLiteral("off")}}};
+    });
     PluginsConfig cfg;
     cfg.enabled = true;
     host.applyConfig(cfg);
@@ -1016,6 +1020,7 @@ function plugin.onAction(name, args, ctx)
             lastScratchpad = seen.lastScratchpad,
             wsLayoutMode = ctx.compositor.workspaces[1].layoutMode,
             wsLayoutScriptId = ctx.compositor.workspaces[1].layoutScriptId,
+            wsParts = ctx.compositor.workspaces[1].parts,
             activeTagsCount = #ctx.compositor.activeTags,
             tabGroupsCount = #ctx.compositor.tabGroups,
             portalsCount = #ctx.compositor.portals,
@@ -1195,6 +1200,9 @@ return plugin
     QCOMPARE(stats.value(QStringLiteral("lastScratchpad")).toString(), QStringLiteral("drop"));
     QCOMPARE(stats.value(QStringLiteral("wsLayoutMode")).toString(), QStringLiteral("luau"));
     QCOMPARE(stats.value(QStringLiteral("wsLayoutScriptId")).toString(), QStringLiteral("custom/grid.luau"));
+    const QVariantList parts = stats.value(QStringLiteral("wsParts")).toList();
+    QCOMPARE(parts.size(), 1);
+    QCOMPARE(parts.first().toMap().value(QStringLiteral("layoutMode")).toString(), QStringLiteral("off"));
     QCOMPARE(stats.value(QStringLiteral("activeTagsCount")).toInt(), 2);
     QCOMPARE(stats.value(QStringLiteral("tabGroupsCount")).toInt(), 1);
     QCOMPARE(stats.value(QStringLiteral("portalsCount")).toInt(), 1);
