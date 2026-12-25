@@ -2024,8 +2024,8 @@ add_executable(test_ipc_contract
     "${TEST_WLR_LAYER_SHELL_CLIENT_HDR}"
     "${TEST_XDG_ACTIVATION_CLIENT_HDR}"
 )
-# It runs the program phosphorctl.
-add_dependencies(test_ipc_contract phosphor_wayland_backend phosphorctl)
+# It runs the program phosphorctl, and loads its completion scripts in their shells.
+add_dependencies(test_ipc_contract phosphor_wayland_backend phosphorctl phosphorctl_completions)
 target_include_directories(test_ipc_contract
     PRIVATE
         "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
@@ -2050,6 +2050,7 @@ target_compile_definitions(test_ipc_contract PRIVATE
     PHOSPHOR_IPC_SOURCE_DIR="${PROJECT_SOURCE_DIR}/src/ipc"
     PHOSPHOR_SCHEMAS_FILE="${PROJECT_SOURCE_DIR}/docs/phosphorctl.schemas.json"
     PHOSPHORCTL_PROGRAM="$<TARGET_FILE:phosphorctl>"
+    PHOSPHORCTL_COMPLETIONS_DIR="${PROJECT_BINARY_DIR}"
 )
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(test_ipc_contract PRIVATE

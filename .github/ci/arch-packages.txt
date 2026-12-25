@@ -44,6 +44,9 @@ libpipewire
 dbus
 # scripts/nested/record.sh encodes H.264 with it in test_phase3_nested.
 ffmpeg
+# test_ipc_contract loads the completion scripts of phosphorctl in these shells.
+zsh
+fish
 # Wayland protocol inspection tool for test_wayland_protocols.
 wayland-utils
 # Font family for QML overlay tests.

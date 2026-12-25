@@ -50,11 +50,18 @@
 #include <QSet>
 #include <QSignalSpy>
 #include <QSize>
+#include <QStandardPaths>
 #include <QtPlugin>
 
 #include <algorithm>
 #include <cmath>
 #include <optional>
+
+#include <csignal>
+#include <fcntl.h>
+#include <pty.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 
@@ -334,6 +341,99 @@ public:
 private:
     QProcess m_process;
 };
+
+/// An interactive shell on a pseudo terminal. It finds phosphorctl in $PATH.
+class Terminal
+{
+public:
+    Terminal() = default;
+    Q_DISABLE_COPY_MOVE(Terminal)
+    ~Terminal()
+    {
+        if (m_pid > 0) {
+            ::kill(m_pid, SIGKILL);
+            ::waitpid(m_pid, nullptr, 0);
+        }
+        if (m_fd >= 0) {
+            ::close(m_fd);
+        }
+    }
+
+    bool start(const QStringList& command, const QProcessEnvironment& environment)
+    {
+        // This process has threads, so the child only calls exec.
+        std::vector<QByteArray> words;
+        for (const QString& word : command) {
+            words.push_back(QFile::encodeName(word));
+        }
+        std::vector<QByteArray> variables;
+        for (const QString& variable : environment.toStringList()) {
+            variables.push_back(QFile::encodeName(variable));
+        }
+        const auto pointers = [](std::vector<QByteArray>& texts) {
+            std::vector<char*> all;
+            for (QByteArray& text : texts) {
+                all.push_back(text.data());
+            }
+            all.push_back(nullptr);
+            return all;
+        };
+        const std::vector<char*> argv = pointers(words);
+        const std::vector<char*> envp = pointers(variables);
+        winsize size{};
+        size.ws_row = 50;
+        size.ws_col = 200;
+        m_pid = ::forkpty(&m_fd, nullptr, nullptr, &size);
+        if (m_pid == 0) {
+            ::execvpe(argv.front(), argv.data(), envp.data());
+            ::_exit(127);
+        }
+        return m_pid > 0 && ::fcntl(m_fd, F_SETFL, O_NONBLOCK) == 0;
+    }
+
+    /// Types the text, and waits until the shell shows @p expected after it.
+    bool type(const QByteArray& text, const QByteArray& expected)
+    {
+        seen.clear();
+        if (::write(m_fd, text.constData(), static_cast<std::size_t>(text.size())) != text.size()) {
+            return false;
+        }
+        return QTest::qWaitFor(
+            [this, &expected]() {
+                char buffer[4096];
+                for (ssize_t n = 0; (n = ::read(m_fd, buffer, sizeof buffer)) > 0;) {
+                    seen.append(buffer, n);
+                }
+                return seen.contains(expected);
+            },
+            15000);
+    }
+
+    QByteArray seen;
+
+private:
+    pid_t m_pid = -1;
+    int m_fd = -1;
+};
+
+/// The environment of a shell that finds phosphorctl and the compositor of the fixture.
+inline QProcessEnvironment shellEnvironment(const Fixture& fixture)
+{
+    const QString bin = fixture.dir.filePath(QStringLiteral("bin"));
+    QDir().mkpath(bin);
+    QFile::link(QStringLiteral(PHOSPHORCTL_PROGRAM), bin + QStringLiteral("/phosphorctl"));
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("PATH"), bin + QLatin1Char(':') + environment.value(QStringLiteral("PATH")));
+    environment.insert(QStringLiteral("PHOSPHOR_SOCKET"), fixture.dir.filePath(QStringLiteral("ipc.sock")));
+    // No shell reads or writes the files of the user.
+    for (const QString& name : {QStringLiteral("HOME"), QStringLiteral("ZDOTDIR"), QStringLiteral("XDG_CONFIG_HOME"),
+                                QStringLiteral("XDG_DATA_HOME"), QStringLiteral("XDG_CACHE_HOME")}) {
+        environment.insert(name, fixture.dir.path());
+    }
+    environment.insert(QStringLiteral("TERM"), QStringLiteral("dumb"));
+    environment.remove(QStringLiteral("INPUTRC"));
+    return environment;
+}
 
 } // namespace Phosphor::IpcContractTest
 
@@ -662,6 +762,102 @@ private Q_SLOTS:
         QVERIFY(!f.call(QStringLiteral("effects"), QStringLiteral("setOverview"), {true}).isError());
         QCOMPARE(subscribe.wait(), 0);
         QCOMPARE(subscribe.output.trimmed().count('\n'), 1);
+    }
+
+    /// Presses Tab in the shell, with the script that the build installs. The compositor then gets the call, so the
+    /// whole line is right.
+    void theShellCompletesALine_data()
+    {
+        QTest::addColumn<QStringList>("command");
+        QTest::addColumn<QByteArray>("setup");
+        const QByteArray scripts = QByteArrayLiteral(PHOSPHORCTL_COMPLETIONS_DIR "/phosphorctl.");
+        QTest::newRow("bash") << QStringList{QStringLiteral("bash"), QStringLiteral("--norc"),
+                                             QStringLiteral("--noprofile"), QStringLiteral("-i")}
+                              << QByteArray("PS1=; bind 'set enable-bracketed-paste off'; source '" + scripts
+                                            + "bash'");
+        // In a folder of $fpath, as a package installs it.
+        QTest::newRow("zsh") << QStringList{QStringLiteral("zsh"), QStringLiteral("-f"), QStringLiteral("-i")}
+                             << QByteArray("PROMPT=; unset zle_bracketed_paste; mkdir ~/site; cp '" + scripts
+                                           + "zsh' ~/site/_phosphorctl; fpath=(~/site $fpath); "
+                                             "autoload -U compinit; compinit -u -D");
+    }
+    void theShellCompletesALine()
+    {
+        QFETCH(QStringList, command);
+        QFETCH(QByteArray, setup);
+        if (QStandardPaths::findExecutable(command.first()).isEmpty()) {
+            QSKIP("The shell is not installed");
+        }
+        Fixture f;
+        QVERIFY(f.init());
+        if (command.first() == QLatin1StringView("bash")) {
+            // A bash that is built only for scripts has no readline, and Tab is a plain character there.
+            QProcess bash;
+            bash.setProcessEnvironment(IpcContractTest::shellEnvironment(f));
+            bash.start(
+                command.first(),
+                {QStringLiteral("--norc"), QStringLiteral("--noprofile"), QStringLiteral("-c"),
+                 QStringLiteral("for name in bind complete; do "
+                                "[[ $(type -t $name) == builtin ]] || { echo missing; exit; }; done; echo ready")});
+            QVERIFY(bash.waitForFinished());
+            const QByteArray answer = bash.readAllStandardOutput().trimmed();
+            if (answer == "missing") {
+                QSKIP("This bash has no line editing: it is built without readline");
+            }
+            QCOMPARE(answer, QByteArray("ready"));
+        }
+        IpcContractTest::Terminal shell;
+        QVERIFY(shell.start(command, IpcContractTest::shellEnvironment(f)));
+        // The echo of the line does not have the whole word.
+        QVERIFY2(shell.type(setup + "; printf 'REA%s\\n' DY\n", "READY"), shell.seen.constData());
+        QVERIFY2(shell.type("phosphorctl acc\t", "essibility"), shell.seen.constData());
+        QVERIFY2(shell.type("setZoomT\t", "racking"), shell.seen.constData());
+        QVERIFY2(shell.type("pu\t", "sh"), shell.seen.constData());
+        QVERIFY2(shell.type("\n", "true"), shell.seen.constData());
+        QCOMPARE(f.call(QStringLiteral("accessibility"), QStringLiteral("status"))
+                     .result.toObject()
+                     .value(QStringLiteral("zoomTracking"))
+                     .toString(),
+                 QStringLiteral("push"));
+    }
+
+    /// fish completes a line without a terminal.
+    void fishCompletesALine()
+    {
+        if (QStandardPaths::findExecutable(QStringLiteral("fish")).isEmpty()) {
+            QSKIP("fish is not installed");
+        }
+        Fixture f;
+        QVERIFY(f.init());
+        // Each fish makes files in its home, so also the first one gets the one of the test.
+        const auto fish = [&f](const QString& script, const QString& line) {
+            QProcess process;
+            QProcessEnvironment environment = IpcContractTest::shellEnvironment(f);
+            environment.insert(QStringLiteral("COMPLETED_LINE"), line);
+            process.setProcessEnvironment(environment);
+            QSignalSpy finished(&process, &QProcess::finished);
+            process.start(QStringLiteral("fish"), {QStringLiteral("--no-config"), QStringLiteral("-c"), script});
+            if (!process.waitForStarted() || !finished.wait(20000)) {
+                return QByteArray("fish did not end");
+            }
+            return QByteArray(process.readAllStandardError() + process.readAllStandardOutput());
+        };
+        // The script needs "commandline -x" of fish 4.
+        const QByteArray version = fish(QStringLiteral("echo $version"), QString());
+        QVERIFY2(version.contains('.'), version.constData());
+        if (version.split('.').first().toInt() < 4) {
+            QSKIP("fish is older than version 4");
+        }
+        const auto complete = [&fish](const QString& line) {
+            return fish(QStringLiteral("source '" PHOSPHORCTL_COMPLETIONS_DIR
+                                       "/phosphorctl.fish'; complete -C \"$COMPLETED_LINE\""),
+                        line);
+        };
+        QCOMPARE(complete(QStringLiteral("phosphorctl acc")).split('\t').first(), QByteArray("accessibility"));
+        QCOMPARE(complete(QStringLiteral("phosphorctl accessibility setZoomT")),
+                 QByteArray("setZoomTracking\tSets how the magnifier follows the pointer.\n"));
+        QCOMPARE(complete(QStringLiteral("phosphorctl accessibility setZoomTracking pu")).split('\t').first(),
+                 QByteArray("push"));
     }
 
     void theProgramTellsTheFailureWithItsExitCode_data()
