@@ -137,6 +137,11 @@ workspace that has placement settings of its own, for example a layout, stays wh
 empty string when the user gave none. The `ext-workspace-v1` protocol cannot show that a workspace has no name, so it
 gets the number as its name there.
 
+`activeOutput` of `workspaces.liveSnapshot` is the output of the active window, or the one below the pointer when no
+window is active. The event `workspaces.activeOutputChanged` gives the name of the output when the pointer goes to
+another one while no window is active. Read the snapshot again when another window is active, or when the active window
+moves to another output.
+
 `workspaces.list` and `workspaces.layoutMode` give `parts` too. It has the `id` and the `layoutMode` of each part of a
 split output, and it is empty when no output is split. `workspaces.setLayoutMode` sets the mode on all outputs that
 the workspace uses, and on all of their parts. It also turns on the parts that the user turned off with a key or in the

@@ -7259,7 +7259,7 @@ void Compositor::warpPointerToView(ViewId viewId)
             double cx = static_cast<double>(vh->geometry.x) + static_cast<double>(vh->geometry.width) * 0.5;
             double cy = static_cast<double>(vh->geometry.y) + static_cast<double>(vh->geometry.height) * 0.5;
             clampPointerToOutputs(cx, cy);
-            m_input.setPointerPosition(cx, cy);
+            putPointerAt(cx, cy);
             syncSoftwareCursorPosition();
             m_inPointerFocusUpdate = true;
             double lx = 0.0;
@@ -8155,7 +8155,7 @@ bool Compositor::warpPointerForClient(wl_client* client, wl_resource* surfaceRes
         }
     }
 
-    m_input.setPointerPosition(globalX, globalY);
+    putPointerAt(globalX, globalY);
     syncSoftwareCursorPosition();
     updateAccessibilityZoomForPointer(globalX, globalY);
     syncBackendHardwareCursor();
@@ -8670,7 +8670,7 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
     if (!m_wlSeat.clampConfinedPointer(globalX, globalY)) {
         clampPointerToOutputs(globalX, globalY);
     }
-    m_input.setPointerPosition(globalX, globalY);
+    putPointerAt(globalX, globalY);
     const std::uint64_t motionNowNs = currentMonotonicNs();
     recordPointerActivityForCursor(motionNowNs, dx, dy);
     syncSoftwareCursorPosition();
@@ -8752,7 +8752,7 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
     if (!m_wlSeat.clampConfinedPointer(nextX, nextY)) {
         clampPointerToOutputs(nextX, nextY);
     }
-    m_input.setPointerPosition(nextX, nextY);
+    putPointerAt(nextX, nextY);
     const std::uint64_t motionNowNs = currentMonotonicNs();
     recordPointerActivityForCursor(motionNowNs, dx, dy);
     syncSoftwareCursorPosition();
@@ -10240,19 +10240,35 @@ OutputId Compositor::defaultWorkspaceOutput() const noexcept
     return m_outputs.empty() ? OutputId{} : m_outputs.ids().front();
 }
 
+OutputId Compositor::pointerOutput() const noexcept
+{
+    const auto x = static_cast<std::int32_t>(std::floor(m_input.pointerX()));
+    const auto y = static_cast<std::int32_t>(std::floor(m_input.pointerY()));
+    for (const OutputId oid : m_outputs.ids()) {
+        if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->enabled && oh->logicalGeometry.contains(x, y)) {
+            return oid;
+        }
+    }
+    return {};
+}
+
 OutputId Compositor::layoutModeOutput() const noexcept
 {
     if (!m_input.activeView().isValid()) {
-        const auto x = static_cast<std::int32_t>(std::floor(m_input.pointerX()));
-        const auto y = static_cast<std::int32_t>(std::floor(m_input.pointerY()));
-        for (const OutputId oid : m_outputs.ids()) {
-            if (const OutputHot* const oh = m_outputs.hot(oid);
-                oh && oh->enabled && oh->logicalGeometry.contains(x, y)) {
-                return oid;
-            }
+        if (const OutputId below = pointerOutput(); below.isValid()) {
+            return below;
         }
     }
     return defaultWorkspaceOutput();
+}
+
+void Compositor::putPointerAt(double globalX, double globalY)
+{
+    const OutputId before = activeOutput();
+    m_input.setPointerPosition(globalX, globalY);
+    if (activeOutput() != before && m_placementObserver.onActiveOutputChanged) {
+        m_placementObserver.onActiveOutputChanged(m_placementObserver.userData);
+    }
 }
 
 void Compositor::damageSingleOutput(OutputId outputId) noexcept
@@ -19670,7 +19686,7 @@ void Compositor::injectTabletToolProximity(std::uint32_t toolId, std::uint32_t t
         return;
     }
     clampPointerToOutputs(gx, gy);
-    m_input.setPointerPosition(gx, gy);
+    putPointerAt(gx, gy);
     syncSoftwareCursorPosition();
 
     double localX = 0.0;
@@ -19720,7 +19736,7 @@ void Compositor::injectTabletToolAxis(std::uint32_t toolId, std::uint32_t tablet
             return;
         }
         clampPointerToOutputs(gx, gy);
-        m_input.setPointerPosition(gx, gy);
+        putPointerAt(gx, gy);
         syncSoftwareCursorPosition();
 
         double localX = 0.0;

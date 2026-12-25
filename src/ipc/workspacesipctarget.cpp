@@ -51,6 +51,14 @@ WorkspacesIpcTarget::WorkspacesIpcTarget(Compositor* compositor, PlacementContro
             }
         };
         QObject::connect(m_placement, &PlacementController::workspacesUpdated, this, broadcastAll);
+        QObject::connect(m_placement, &PlacementController::activeOutputChanged, this, [this]() {
+            const QString output = activeOutputName();
+            Q_EMIT activeOutputChanged(output);
+            if (m_router) {
+                m_router->broadcastEvent(QStringLiteral("workspaces"), QStringLiteral("activeOutputChanged"),
+                                         QJsonArray{output});
+            }
+        });
         // One change of the mode can give several signals, and a reader needs the last state only.
         const auto broadcastSoon = [this, broadcastAll]() {
             if (std::exchange(m_broadcastQueued, true)) {
@@ -72,6 +80,12 @@ WorkspacesIpcTarget::WorkspacesIpcTarget(Compositor* compositor, PlacementContro
 WorkspaceLayoutMode WorkspacesIpcTarget::runningLayoutMode(WorkspaceId id) const
 {
     return m_placement ? m_placement->runningLayoutMode(id) : m_compositor->workspaceLayoutMode(id);
+}
+
+QString WorkspacesIpcTarget::activeOutputName() const
+{
+    const OutputCold* const cold = m_compositor->outputs().cold(m_compositor->activeOutput());
+    return cold ? toQString(cold->name) : QString();
 }
 
 QVariantMap WorkspacesIpcTarget::describeWorkspace(WorkspaceId id) const
@@ -747,6 +761,7 @@ QVariantMap WorkspacesIpcTarget::liveSnapshot()
 
     return QVariantMap{
         {QStringLiteral("activeWorkspace"), activeWsNum},
+        {QStringLiteral("activeOutput"), activeOutputName()},
         {QStringLiteral("activeProject"), toQString(m_compositor->activeProjectName())},
         {QStringLiteral("workspaces"), list()},
         {QStringLiteral("tags"), listTags()},

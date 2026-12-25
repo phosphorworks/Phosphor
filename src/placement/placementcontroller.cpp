@@ -1033,6 +1033,7 @@ bool PlacementController::start()
         .onViewDestroyed = &PlacementController::cbViewDestroyed,
         .onViewGeometryChanged = &PlacementController::cbViewGeometryChanged,
         .onViewFocusChanged = &PlacementController::cbViewFocusChanged,
+        .onActiveOutputChanged = &PlacementController::cbActiveOutputChanged,
         .onViewMetadataChanged = &PlacementController::cbViewMetadataChanged,
         .onViewStateChanged = &PlacementController::cbViewStateChanged,
         .onViewSizeHintsChanged = &PlacementController::cbViewSizeHintsChanged,
@@ -3828,6 +3829,11 @@ void PlacementController::cbViewGeometryChanged(void* userData, ViewId id, const
 void PlacementController::cbViewFocusChanged(void* userData, ViewId id)
 {
     static_cast<PlacementController*>(userData)->handleViewFocusChanged(id);
+}
+
+void PlacementController::cbActiveOutputChanged(void* userData)
+{
+    Q_EMIT static_cast<PlacementController*>(userData)->activeOutputChanged();
 }
 
 void PlacementController::cbViewMetadataChanged(void* userData, ViewId id)

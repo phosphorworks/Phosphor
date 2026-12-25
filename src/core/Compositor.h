@@ -951,6 +951,8 @@ struct PlacementObserver
     void (*onViewDestroyed)(void* userData, ViewId id) = nullptr;
     void (*onViewGeometryChanged)(void* userData, ViewId id, const RectI& geometry) = nullptr;
     void (*onViewFocusChanged)(void* userData, ViewId id) = nullptr;
+    /// The pointer went to another output while no view is active, so activeOutput() changed.
+    void (*onActiveOutputChanged)(void* userData) = nullptr;
     void (*onViewMetadataChanged)(void* userData, ViewId id) = nullptr;
     void (*onViewStateChanged)(void* userData, ViewId id) = nullptr;
     /// Fired when the minimum a view tiles at can change: the client changes its size hints (an
@@ -1301,6 +1303,13 @@ public:
     bool setOutputSdrBrightness(OutputId id, float nits);
     bool setOutputPrimary(OutputId id);
     [[nodiscard]] OutputId primaryOutput() const noexcept;
+    /// The output that the user works on: that of the active window, else the one below the pointer.
+    [[nodiscard]] OutputId activeOutput() const noexcept
+    {
+        return layoutModeOutput();
+    }
+    /// Sets the position of the pointer, and tells when activeOutput() changes with it.
+    void putPointerAt(double globalX, double globalY);
     bool setOutputMirror(OutputId id, OutputId sourceOutput);
     bool setOutputVrrMode(OutputId id, std::optional<VrrMode> mode);
     bool setOutputDirectScanout(OutputId id, std::optional<bool> enabled);
@@ -3719,6 +3728,8 @@ private:
     [[nodiscard]] OutputId defaultWorkspaceOutput() const noexcept;
     /// The output of the keys for the layout mode: that of the active window, else the one below the pointer.
     [[nodiscard]] OutputId layoutModeOutput() const noexcept;
+    /// The enabled output below the pointer, or an invalid one.
+    [[nodiscard]] OutputId pointerOutput() const noexcept;
     /// Create, rename and order the workspaces of the config. @p before has the names of the last config.
     void applyConfiguredWorkspaceNames(const std::vector<std::string>& before);
     void trimFixedWorkspaces();
