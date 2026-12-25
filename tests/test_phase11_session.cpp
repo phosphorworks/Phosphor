@@ -1863,7 +1863,17 @@ private Q_SLOTS:
             return fds[1];
         };
 
+        const auto restoreSocket = qScopeGuard([old = qgetenv("PHOSPHOR_PLACEMENT_SOCKET")]() {
+            old.isNull() ? qunsetenv("PHOSPHOR_PLACEMENT_SOCKET") : qputenv("PHOSPHOR_PLACEMENT_SOCKET", old);
+        });
+        qputenv("PHOSPHOR_PLACEMENT_SOCKET", "/run/outer/placement.sock");
         SessionManager mgr(&comp, std::move(opts));
+        // The programs of this session never reach the placement engine of the outer one.
+        const QString placementVariable = QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET");
+        QVERIFY(!mgr.childProcessEnvironment().contains(placementVariable));
+        const QString placementSocket = m_env->runtimePath(QStringLiteral("p11-placement.sock"));
+        mgr.setPlacementSocketPath(placementSocket);
+        QCOMPARE(mgr.childProcessEnvironment().value(placementVariable), placementSocket);
         QSignalSpy lockedSpy(&mgr, &SessionManager::lockedChanged);
         QSignalSpy inhibitCountSpy(&mgr, &SessionManager::screenSaverInhibitCountChanged);
         QVERIFY(mgr.start());
@@ -1872,12 +1882,14 @@ private Q_SLOTS:
         QVERIFY(spawnedCommands.size() >= 5);
         QVERIFY(spawnedCommands[0].contains(QStringLiteral("unset-environment")));
         QVERIFY(spawnedCommands[0].contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
+        QVERIFY(!spawnedCommands[0].contains(placementVariable));
         spawnedCommands.erase(spawnedCommands.begin());
 
         // Verify ordered env export: dbus-update-activation-environment -> import-environment -> start target.
         QCOMPARE(spawnedCommands[0].first(), QStringLiteral("dbus-update-activation-environment"));
         QCOMPARE(spawnedCommands[1].first(), QStringLiteral("systemctl"));
         QVERIFY(spawnedCommands[1].contains(QStringLiteral("import-environment")));
+        QVERIFY(spawnedCommands[0].contains(placementVariable) && spawnedCommands[1].contains(placementVariable));
         QCOMPARE(spawnedCommands[2].first(), QStringLiteral("systemctl"));
         QVERIFY(spawnedCommands[2].contains(QStringLiteral("start")));
         QVERIFY(spawnedCommands[2].contains(QStringLiteral("phosphor-session.target")));
@@ -1963,6 +1975,7 @@ private Q_SLOTS:
         QCOMPARE(spawnedCommands.size(), std::size_t{2});
         QCOMPARE(spawnedCommands[0].contains(QStringLiteral("stop")), true);
         QVERIFY(spawnedCommands[1].contains(QStringLiteral("unset-environment")));
+        QVERIFY(spawnedCommands[1].contains(placementVariable));
     }
 
     /// The real load path with a write at two chosen moments: after the first load and before the watcher starts, and
@@ -2562,6 +2575,7 @@ private Q_SLOTS:
         QVERIFY(!env2c.contains(QStringLiteral("LD_PRELOAD")));
         QVERIFY(!SessionManager::isValidUserEnvironmentName(QStringLiteral("LD_PRELOAD")));
         QVERIFY(!SessionManager::isValidUserEnvironmentName(QStringLiteral("DISPLAY")));
+        QVERIFY(!SessionManager::isValidUserEnvironmentName(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET")));
         QVERIFY(!SessionManager::isValidUserEnvironmentName(QStringLiteral("BASH_ENV")));
 
         startupMgr.runStartupCommands();
@@ -3225,6 +3239,11 @@ private Q_SLOTS:
         named.fixedWidthFont = "Fira Code";
         comp.setAppearanceConfig(named);
         QVERIFY(mgr.start());
+        // Without a placement socket, the one of a session that crashed goes away before the export.
+        QVERIFY(helperCalls.size() >= 2);
+        QVERIFY(helperCalls.first().contains(QStringLiteral("unset-environment")));
+        QVERIFY(helperCalls.first().contains(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET")));
+        QVERIFY(!helperCalls.at(1).contains(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET")));
 
         AppearanceConfig cleared = named;
         cleared.fixedWidthFont.clear();

@@ -661,7 +661,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 # In-process placement bridge: PhosphorHost (IHost) + PlacementController (EngineRuntime +
-# EnginePlacementTransport + PlacementDragTracker + PlacementDBusHost + InProcessOverlayHost).
+# EnginePlacementTransport + PlacementDragTracker + PlacementIpcHost + PlacementDBusHost + InProcessOverlayHost).
 add_library(phosphor_placement STATIC
     src/placement/InProcessOverlayHost.h
     src/placement/inprocessoverlayhost.cpp
@@ -706,6 +706,7 @@ target_link_libraries(phosphor_placement
         PhosphorEngineRuntime::PhosphorEngineRuntime
         PhosphorIdentity::PhosphorIdentity
         PhosphorPlacementDBus::PhosphorPlacementDBus
+        PhosphorPlacementIpcHost::PhosphorPlacementIpcHost
         PhosphorProtocol::PhosphorProtocol
         PhosphorScreens::PhosphorScreens
         PhosphorWorkspaces::PhosphorWorkspaces
@@ -725,6 +726,8 @@ target_link_libraries(phosphor_placement
         Qt6::Gui
         Qt6::Qml
         Qt6::Quick
+    PRIVATE
+        phosphor_version
 )
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -819,7 +822,7 @@ endif()
 add_library(phosphor_version INTERFACE)
 target_compile_definitions(phosphor_version INTERFACE PHOSPHOR_VERSION_STRING="${PROJECT_VERSION}")
 
-# IPC target bridges (accessibility, outputs, windows, workspaces, placement, plugins, session, config, binds, effects, and --test-mode test target).
+# IPC target bridges (accessibility, outputs, windows, workspaces, plugins, session, config, binds, effects, and --test-mode test target).
 add_library(phosphor_ipc_targets STATIC
     src/ipc/IpcFunctionTables.h
     src/ipc/ipcfunctiontables.cpp
@@ -849,8 +852,6 @@ add_library(phosphor_ipc_targets STATIC
     src/ipc/windowsipctarget.cpp
     src/ipc/WorkspacesIpcTarget.h
     src/ipc/workspacesipctarget.cpp
-    src/ipc/PlacementIpcTarget.h
-    src/ipc/placementipctarget.cpp
 )
 
 target_link_libraries(phosphor_ipc_targets

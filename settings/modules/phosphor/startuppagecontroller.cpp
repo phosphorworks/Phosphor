@@ -444,6 +444,7 @@ bool StartupPageController::isValidEnvVarName(const QString& name) noexcept
     static constexpr QLatin1String kReservedKeys[] = {
         QLatin1String("WAYLAND_DISPLAY"),
         QLatin1String("PHOSPHOR_SOCKET"),
+        QLatin1String("PHOSPHOR_PLACEMENT_SOCKET"),
         QLatin1String("XDG_SESSION_TYPE"),
         QLatin1String("DISPLAY"),
         QLatin1String("XAUTHORITY"),

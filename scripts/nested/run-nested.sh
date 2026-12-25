@@ -107,7 +107,7 @@ launch_inner() {
     export XDG_CACHE_HOME="${SESSION_DIR}/cache"
     export XDG_DATA_HOME="${SESSION_DIR}/data"
     export XDG_STATE_HOME="${SESSION_DIR}/state"
-    unset DISPLAY PHOSPHOR_SOCKET QT_QPA_PLATFORM
+    unset DISPLAY PHOSPHOR_SOCKET PHOSPHOR_PLACEMENT_SOCKET QT_QPA_PLATFORM
     if [[ "${BACKEND}" == "wayland" ]]; then
         export WAYLAND_DISPLAY="${HOST_WAYLAND_DISPLAY}"
     else
@@ -162,6 +162,8 @@ launch_inner() {
         printf 'export XDG_STATE_HOME=%q\n' "${SESSION_DIR}/state"
         printf 'export WAYLAND_DISPLAY=%q\n' "${NESTED_WAYLAND_DISPLAY}"
         printf 'export PHOSPHOR_SOCKET=%q\n' "${NESTED_PHOSPHOR_SOCKET}"
+        # The instance has its own one, which clients find by WAYLAND_DISPLAY.
+        printf 'unset PHOSPHOR_PLACEMENT_SOCKET\n'
         if [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
             printf 'export DBUS_SESSION_BUS_ADDRESS=%q\n' "${DBUS_SESSION_BUS_ADDRESS}"
         else

@@ -18009,6 +18009,10 @@ void Compositor::setSessionLocked(bool locked)
         saveKeyboardLayoutOf(m_input.activeView());
     }
     m_sessionLocked = locked;
+    // Before the other events of the lock, so that none of them has private text.
+    if (locked && m_placementObserver.onSessionLockedChanged) {
+        m_placementObserver.onSessionLockedChanged(m_placementObserver.userData, true);
+    }
     m_lockedFlipMask = 0;
     m_lockedFrameDiscards.fill(0);
     m_lockedFrameFailures.fill({});
@@ -18079,6 +18083,9 @@ void Compositor::setSessionLocked(bool locked)
         const bool mayMoveFocus = !active.isValid();
         syncTopLayerFullscreenVisibility(mayMoveFocus);
         updatePointerAfterGrabOrUnlock(0, mayMoveFocus);
+        if (m_placementObserver.onSessionLockedChanged) {
+            m_placementObserver.onSessionLockedChanged(m_placementObserver.userData, false);
+        }
     }
     m_wlDataDevice.onSessionLockChanged(locked);
     m_extImageCopyCapture.onSessionLockChanged(locked);

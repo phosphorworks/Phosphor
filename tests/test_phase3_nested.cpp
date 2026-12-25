@@ -560,6 +560,7 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
     env.insert(QStringLiteral("XDG_RUNTIME_DIR"), m_runtimeDir->path());
     env.insert(QStringLiteral("WAYLAND_DISPLAY"), hostWaylandSock);
     env.remove(QStringLiteral("PHOSPHOR_SOCKET"));
+    env.remove(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET"));
     env.remove(QStringLiteral("QT_QPA_PLATFORM"));
     nestedProc.setProcessEnvironment(env);
     nestedProc.start(QStringLiteral(PHOSPHOR_BINARY_PATH),
@@ -863,6 +864,7 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
     env.insert(QStringLiteral("XDG_RUNTIME_DIR"), m_runtimeDir->path());
     env.remove(QStringLiteral("WAYLAND_DISPLAY"));
     env.remove(QStringLiteral("PHOSPHOR_SOCKET"));
+    env.remove(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET"));
     env.remove(QStringLiteral("QT_QPA_PLATFORM"));
     compositorProc.setProcessEnvironment(env);
     compositorProc.start(QStringLiteral(PHOSPHOR_BINARY_PATH),
@@ -1593,6 +1595,7 @@ void TestPhase3Nested::headlessFrameClockRunsAtTheOutputRefreshRate()
     env.insert(QStringLiteral("XDG_RUNTIME_DIR"), m_runtimeDir->path());
     env.remove(QStringLiteral("WAYLAND_DISPLAY"));
     env.remove(QStringLiteral("PHOSPHOR_SOCKET"));
+    env.remove(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET"));
     env.remove(QStringLiteral("QT_QPA_PLATFORM"));
     compositorProc.setProcessEnvironment(env);
     compositorProc.start(QStringLiteral(PHOSPHOR_BINARY_PATH),

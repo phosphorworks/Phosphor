@@ -68,12 +68,12 @@ private Q_SLOTS:
         QString error;
         QVERIFY2(host.loadModule(host.moduleIds().constFirst(), &error), qPrintable(error));
         QTRY_VERIFY(received.contains("lockedChanged"));
-        QVERIFY(!received.contains("\"placement\""));
+        QVERIFY(!received.contains("\"reloadEngine\""));
         Q_EMIT app.applyAllComplete(true, {});
-        QTRY_COMPARE(received.count("\"placement\""), 1);
+        QTRY_COMPARE(received.count("\"reloadEngine\""), 1);
         // An import and other actions of the pages write at once and not with a save.
         app.notifyFilesWritten();
-        QTRY_COMPARE(received.count("\"placement\""), 2);
+        QTRY_COMPARE(received.count("\"reloadEngine\""), 2);
     }
 };
 

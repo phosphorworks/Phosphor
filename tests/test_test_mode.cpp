@@ -41,6 +41,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <optional>
 #include <poll.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -97,9 +98,10 @@ public:
         m_env.insert(QStringLiteral("XDG_CACHE_HOME"), m_home.path() + QStringLiteral("/.cache"));
         m_env.insert(QStringLiteral("XDG_DATA_HOME"), m_home.path() + QStringLiteral("/.local/share"));
         m_env.insert(QStringLiteral("XDG_STATE_HOME"), m_home.path() + QStringLiteral("/.local/state"));
-        for (const char* name : {"WAYLAND_DISPLAY", "DISPLAY", "PHOSPHOR_SOCKET", "PHOSPHOR_VULKAN_VALIDATION",
-                                 "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME", "QSG_RHI_BACKEND", "XDG_SESSION_ID",
-                                 "DBUS_SESSION_BUS_ADDRESS", kPrivateSessionBusEnv}) {
+        for (const char* name :
+             {"WAYLAND_DISPLAY", "DISPLAY", "PHOSPHOR_SOCKET", "PHOSPHOR_PLACEMENT_SOCKET",
+              "PHOSPHOR_VULKAN_VALIDATION", "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME", "QSG_RHI_BACKEND",
+              "XDG_SESSION_ID", "DBUS_SESSION_BUS_ADDRESS", kPrivateSessionBusEnv}) {
             m_env.remove(QString::fromLatin1(name));
         }
         m_proc.setChildProcessModifier([]() {
@@ -129,6 +131,39 @@ public:
     [[nodiscard]] QString runtimeDir() const
     {
         return m_runtime.path();
+    }
+
+    /// The socket that each client of the placement engine finds by the name of the display, after start().
+    [[nodiscard]] QString placementSocketPath() const
+    {
+        return QDir(m_runtime.path()).filePath(QStringLiteral("phosphor-placement-%1.sock").arg(m_waylandSocket));
+    }
+
+    /// Phosphor starts a program that tells its value of PHOSPHOR_PLACEMENT_SOCKET. Empty when it has none.
+    std::optional<QString> placementSocketOfAProgram()
+    {
+        const QString path = m_home.path() + QStringLiteral("/placement-socket");
+        if (call(QStringLiteral("session.lock")).exitCode != 0 || !QTest::qWaitFor([&path] {
+                return QFileInfo::exists(path);
+            })) {
+            return std::nullopt;
+        }
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? std::optional(QString::fromUtf8(file.readAll())) : std::nullopt;
+    }
+
+    /// The lock command of placementSocketOfAProgram(), before start()
+    bool writeTellingLockCommand()
+    {
+        const QString path = m_home.path() + QStringLiteral("/placement-socket");
+        const QString script = QStringLiteral("printf %s \"$PHOSPHOR_PLACEMENT_SOCKET\" > '%1.new' && mv '%1.new' '%1'")
+                                   .replace(QStringLiteral("%1"), path);
+        const QJsonObject config{{QStringLiteral("session"),
+                                  QJsonObject{{QStringLiteral("lockCommand"),
+                                               QJsonArray{QStringLiteral("sh"), QStringLiteral("-c"), script}}}}};
+        const QString dir = configHome() + QStringLiteral("/phosphor");
+        QFile file(dir + QStringLiteral("/config.json"));
+        return QDir().mkpath(dir) && file.open(QIODevice::WriteOnly) && file.write(QJsonDocument(config).toJson()) > 0;
     }
 
     /// The path of the Wayland socket, after start().
@@ -209,7 +244,12 @@ public:
     /// Call target.fn over phosphorctl and parse the JSON answer.
     CallResult call(const QString& function, const QStringList& args = {})
     {
-        QStringList ctlArgs{QStringLiteral("--socket"), m_ipcSocket, QStringLiteral("call"), function};
+        return callOn(m_ipcSocket, function, args);
+    }
+
+    CallResult callOn(const QString& socket, const QString& function, const QStringList& args = {})
+    {
+        QStringList ctlArgs{QStringLiteral("--socket"), socket, QStringLiteral("call"), function};
         for (const QString& arg : args) {
             ctlArgs << QStringLiteral("--arg") << arg;
         }
@@ -445,6 +485,8 @@ private Q_SLOTS:
     void switchesWithoutTestModeWarn();
     void sessionBusPublishesPlacementOnlyWhenAsked();
     void animationsStayOnWithTheSwitch();
+    void thePlacementSocketIsForItsDisplay();
+    void anotherHolderKeepsThePlacementSocket();
     void configReloadReloadsTheEngineSettings();
     void configReloadKeepsUnsavedEngineEdits();
     void configChangeWhileLockedAppliesAfterUnlock();
@@ -623,6 +665,62 @@ void TestTestMode::animationsStayOnWithTheSwitch()
     }
 }
 
+void TestTestMode::thePlacementSocketIsForItsDisplay()
+{
+    PhosphorProcess phosphor;
+    QVERIFY(phosphor.isValid());
+    // The display that Phosphor runs in has another placement engine.
+    phosphor.env().insert(QStringLiteral("WAYLAND_DISPLAY"), QStringLiteral("wayland-outer"));
+    QVERIFY(phosphor.writeTellingLockCommand());
+    QVERIFY2(phosphor.start({}), phosphor.readStderr().constData());
+    const QString socket = phosphor.placementSocketPath();
+    QVERIFY(QFileInfo::exists(socket));
+    QVERIFY(!QFileInfo::exists(phosphor.runtimeDir() + QStringLiteral("/phosphor-placement-wayland-outer.sock")));
+    QVERIFY(
+        phosphor.callOn(socket, QStringLiteral("placement.status")).object.value(QStringLiteral("running")).toBool());
+    // The targets of the compositor are only on its own socket.
+    QVERIFY(phosphor.callOn(socket, QStringLiteral("session.status")).exitCode != 0);
+    QCOMPARE(phosphor.call(QStringLiteral("session.status")).exitCode, 0);
+    QCOMPARE(phosphor.placementSocketOfAProgram(), socket);
+    phosphor.stop();
+    QVERIFY(!QFileInfo::exists(socket));
+}
+
+void TestTestMode::anotherHolderKeepsThePlacementSocket()
+{
+    PhosphorProcess first;
+    QVERIFY(first.isValid());
+    first.env().insert(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET"), first.runtimeDir() + QStringLiteral("/role.sock"));
+    QVERIFY2(first.start({}), first.readStderr().constData());
+    const QString socket = first.env().value(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET"));
+    QVERIFY(QFileInfo::exists(socket));
+    QVERIFY(!QFileInfo::exists(first.placementSocketPath()));
+
+    PhosphorProcess second;
+    QVERIFY(second.isValid());
+    second.env().insert(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET"), socket);
+    QVERIFY(second.writeTellingLockCommand());
+    // Two outputs tell it apart from the first one.
+    // Each read takes the messages out of the program, so QVERIFY2 would leave none for the check below.
+    QVERIFY(second.start({QStringLiteral("--output"), QStringLiteral("160x120+160,0")}));
+    // It says so, and works without it.
+    QVERIFY(second.call(QStringLiteral("placement.status")).object.value(QStringLiteral("running")).toBool());
+    QByteArray messages;
+    QTRY_VERIFY((messages += second.readStderr()).contains("placement socket"));
+    const auto screensOn = [&first](const QString& path) {
+        return first.callOn(path, QStringLiteral("placement.status"))
+            .object.value(QStringLiteral("screens"))
+            .toArray()
+            .size();
+    };
+    QCOMPARE(screensOn(second.ipcSocketPath()), 2);
+    QCOMPARE(screensOn(socket), 1);
+    // Its programs do not get the socket of the other one.
+    QCOMPARE(second.placementSocketOfAProgram(), QString());
+    second.stop();
+    QCOMPARE(screensOn(socket), 1);
+}
+
 void TestTestMode::configReloadReloadsTheEngineSettings()
 {
     PhosphorProcess phosphor;
@@ -690,10 +788,16 @@ void TestTestMode::engineFilesFollowTheRulesOfTheConfigFile()
     QVERIFY2(phosphor.start({QStringLiteral("--null-rhi")}), phosphor.readStderr().constData());
     QVERIFY(!tiles());
 
-    // Without the watch, only config.reload reads the engine files.
+    // Without the watch, only a reload reads the engine files.
     QVERIFY(writeTiling(true));
     QVERIFY(staysOff());
     QCOMPARE(phosphor.call(QStringLiteral("config.reload")).exitCode, 0);
+    QVERIFY(tiles());
+    QVERIFY(writeTiling(false));
+    QCOMPARE(phosphor.call(QStringLiteral("config.reloadEngine")).exitCode, 0);
+    QVERIFY(!tiles());
+    QVERIFY(writeTiling(true));
+    QCOMPARE(phosphor.call(QStringLiteral("config.reloadEngine")).exitCode, 0);
     QVERIFY(tiles());
 
     // The switch itself applies with a reload, and then the watch works.

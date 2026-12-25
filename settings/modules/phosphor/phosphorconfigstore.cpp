@@ -231,15 +231,17 @@ void PhosphorConfigStore::reloadAfterWritesOf(PhosphorControl::ApplicationContro
         }
         ++m_placementReloadsPending;
         const QPointer<PhosphorConfigStore> guard(this);
-        m_ipc->call(QStringLiteral("placement"), QStringLiteral("reload"), {}, [guard](const PhosphorIpc::IpcReply& r) {
-            // The blocking flush sets the count to 0 before the answers are here.
-            if (guard && guard->m_placementReloadsPending > 0) {
-                --guard->m_placementReloadsPending;
-            }
-            if (r.isError()) {
-                qCWarning(lcPhosphorControlModule) << "placement.reload failed:" << r.errorCode << r.errorMessage;
-            }
-        });
+        m_ipc->call(QStringLiteral("config"), QStringLiteral("reloadEngine"), {},
+                    [guard](const PhosphorIpc::IpcReply& r) {
+                        // The blocking flush sets the count to 0 before the answers are here.
+                        if (guard && guard->m_placementReloadsPending > 0) {
+                            --guard->m_placementReloadsPending;
+                        }
+                        if (r.isError()) {
+                            qCWarning(lcPhosphorControlModule)
+                                << "config.reloadEngine failed:" << r.errorCode << r.errorMessage;
+                        }
+                    });
     };
     // Also when one page could not save, because the other ones did.
     connect(application, &PhosphorControl::ApplicationController::applyAllComplete, this, reload);
@@ -274,7 +276,7 @@ void PhosphorConfigStore::flushPendingReloadsBlocking()
         (void)m_ipc->callBlocking(QStringLiteral("binds"), QStringLiteral("reload"));
     }
     if (needPlacement) {
-        (void)m_ipc->callBlocking(QStringLiteral("placement"), QStringLiteral("reload"));
+        (void)m_ipc->callBlocking(QStringLiteral("config"), QStringLiteral("reloadEngine"));
     }
 }
 

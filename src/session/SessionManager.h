@@ -45,6 +45,8 @@ struct SessionManagerOptions
 {
     QString waylandDisplay;
     QString ipcSocketPath;
+    /// The role socket of the placement engine. Empty when another process holds it.
+    QString placementSocketPath;
     QString x11Display;
     QString xauthorityPath;
     QStringList lockCommand{QStringLiteral("lambentctl"), QStringLiteral("call"), QStringLiteral("lock.lock")};
@@ -224,7 +226,11 @@ public:
     /// Request clean compositor shutdown.
     bool requestQuit();
 
-    /// Build the child process environment with WAYLAND_DISPLAY, PHOSPHOR_SOCKET,
+    /// Set the role socket of the placement engine (SessionManagerOptions::placementSocketPath). Call it before
+    /// start().
+    void setPlacementSocketPath(const QString& path);
+
+    /// Build the child process environment with WAYLAND_DISPLAY, PHOSPHOR_SOCKET, PHOSPHOR_PLACEMENT_SOCKET,
     /// XDG_CURRENT_DESKTOP, XDG_SESSION_TYPE, default QT_QPA_PLATFORMTHEME=xdgdesktopportal
     /// (preserving any user-supplied value), and optional DISPLAY/XAUTHORITY.
     [[nodiscard]] QProcessEnvironment childProcessEnvironment() const;

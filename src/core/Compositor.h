@@ -971,6 +971,9 @@ struct PlacementObserver
     void (*onFrameFinished)(void* userData, std::uint64_t frameSequence) = nullptr;
     void (*onWorkspaceChanged)(void* userData, WorkspaceId activeWorkspace) = nullptr;
     void (*onWorkspacesUpdated)(void* userData) = nullptr;
+    /// The session is locked, or not locked any more. The lock comes before all other events of it, and before the lock
+    /// screen shows. The unlock comes after the windows show again.
+    void (*onSessionLockedChanged)(void* userData, bool locked) = nullptr;
     /// The switch of the windows (windowSwitch()) starts, ends or selects a different window.
     void (*onWindowSwitchChanged)(void* userData) = nullptr;
     /// Whether the user has placement settings for the place of @p id in the row. An empty workspace with such

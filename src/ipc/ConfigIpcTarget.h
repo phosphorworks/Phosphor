@@ -27,9 +27,9 @@ class XwaylandManager;
 /**
  * @brief IPC target registered under "config" (workspace#6 Phase 11).
  *
- * Exposes config.list, config.reload, config.validate, config.schema, and
+ * Exposes config.list, config.reload, config.reloadEngine, config.validate, config.schema, and
  * config.diagnostics, and broadcasts config.reloaded events. config.reload also
- * reloads the settings file of the placement engine (engineConfigPath).
+ * reloads the files of the placement engine, and config.reloadEngine reloads only those.
  */
 class ConfigIpcTarget final : public QObject, protected IpcTargetContext
 {
@@ -46,6 +46,8 @@ public:
 
     Q_INVOKABLE QVariantMap list();
     Q_INVOKABLE QVariantMap reload();
+    /// Reads the changed files of the placement engine: its settings, rules, layouts, templates and tiling scripts.
+    Q_INVOKABLE bool reloadEngine();
     Q_INVOKABLE QVariantMap validate(const QString& path = {});
     Q_INVOKABLE QVariantMap schema();
     Q_INVOKABLE QVariantMap diagnostics();
