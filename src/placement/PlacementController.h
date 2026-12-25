@@ -386,6 +386,8 @@ Q_SIGNALS:
     void viewOpened(Phosphor::ViewId id);
     void viewClosed(Phosphor::ViewId id);
     void viewFocused(Phosphor::ViewId id);
+    /// The pointer went to another output while no view is active.
+    void activeOutputChanged();
     void viewGeometryChanged(Phosphor::ViewId id);
     void viewMetadataChanged(Phosphor::ViewId id);
     void viewStateChanged(Phosphor::ViewId id);
@@ -412,6 +414,7 @@ private:
     static void cbViewDestroyed(void* userData, ViewId id);
     static void cbViewGeometryChanged(void* userData, ViewId id, const RectI& geometry);
     static void cbViewFocusChanged(void* userData, ViewId id);
+    static void cbActiveOutputChanged(void* userData);
     static void cbViewMetadataChanged(void* userData, ViewId id);
     /// Gives @p id the frame of a zone, or takes it away, before the engine sends it to @p nextFrame. Then the client
     /// gets one size for both changes. @p nextFrame is empty when the window keeps its place.

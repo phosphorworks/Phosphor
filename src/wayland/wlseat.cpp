@@ -969,7 +969,7 @@ void WlSeatGlobal::deactivateConstraint(ConstraintBinding& c, bool sendEvent, bo
             const double maxY = static_cast<double>(surfRect.bottom() - 1);
             const double gx = std::clamp(minX + (c.cursorHintX / scale), minX, std::max(minX, maxX));
             const double gy = std::clamp(minY + (c.cursorHintY / scale), minY, std::max(minY, maxY));
-            m_compositor->input().setPointerPosition(gx, gy);
+            m_compositor->putPointerAt(gx, gy);
             m_compositor->syncSoftwareCursorPosition();
             if (sendHintMotion && m_compositor->input().pointerFocus() == c.surface) {
                 sendPointerWarp(gx - minX, gy - minY);
@@ -1068,7 +1068,7 @@ void WlSeatGlobal::onSurfaceCommitted(SurfaceId surfaceId)
                     double warpedX = curX;
                     double warpedY = curY;
                     if (clampConfinedPointer(warpedX, warpedY)) {
-                        m_compositor->input().setPointerPosition(warpedX, warpedY);
+                        m_compositor->putPointerAt(warpedX, warpedY);
                         m_compositor->syncSoftwareCursorPosition();
                         const RectI surfRect = surfaceGlobalRect(surfaceId);
                         sendPointerWarp(warpedX - static_cast<double>(surfRect.x),

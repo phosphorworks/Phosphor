@@ -28,7 +28,7 @@ enum class WorkspaceLayoutMode : std::uint8_t;
  *
  * Exposes workspace listing, per-output creation and activation, removal,
  * steps along the row, and sticky or multi-workspace pinning. Broadcasts
- * workspaceChanged and workspacesUpdated events.
+ * workspaceChanged, workspacesUpdated and activeOutputChanged events.
  */
 class WorkspacesIpcTarget final : public QObject, protected IpcTargetContext
 {
@@ -71,18 +71,23 @@ public:
     Q_INVOKABLE QStringList privateTags();
     Q_INVOKABLE bool setPrivacyRedactionMode(const QString& mode);
     Q_INVOKABLE QString privacyRedactionMode();
-    /// The state that a shell shows: the workspaces, tags, windows, tab groups, portals and scratchpads, and
-    /// `fullscreenOutputs`, the names of the outputs that show a fullscreen window now.
+    /// The state that a shell shows: the workspaces, tags, windows, tab groups, portals and scratchpads,
+    /// `fullscreenOutputs`, the names of the outputs that show a fullscreen window now, and `activeOutput`, the
+    /// output of the active window, or the one below the pointer.
     Q_INVOKABLE QVariantMap liveSnapshot();
 
 Q_SIGNALS:
     void workspaceChanged(const QVariantMap& workspace);
     void workspacesUpdated(const QVariantList& workspaces);
+    /// The pointer went to @p output while no window is active. This does not tell that another window is active, or
+    /// that the active window moved to another output.
+    void activeOutputChanged(const QString& output);
 
 private:
     /// Every workspace, also for an event, which must not ask isReduced().
     [[nodiscard]] QVariantList describeAll() const;
     [[nodiscard]] QVariantMap describeWorkspace(WorkspaceId id) const;
+    [[nodiscard]] QString activeOutputName() const;
     /// The mode that places the windows of the workspace, also when the workspace has no mode of its own.
     [[nodiscard]] WorkspaceLayoutMode runningLayoutMode(WorkspaceId id) const;
 

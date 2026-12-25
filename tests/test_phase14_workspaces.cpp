@@ -233,6 +233,7 @@ private Q_SLOTS:
     void smartDropdownScratchpads();
     void directionalFocusNavigation();
     void liveSnapshotIpc();
+    void liveSnapshotTellsTheActiveOutput();
     void liveSnapshotListsTheOutputsThatShowAFullscreenWindow();
     void scrollingOffscreenColumnsNotClampedOnDecorationOrWorkAreaChange();
 };
@@ -3644,6 +3645,83 @@ void TestPhase14Workspaces::liveSnapshotListsTheOutputsThatShowAFullscreenWindow
     QVERIFY(other.isValid());
     QVERIFY(comp.setViewFullscreen(other, true, /*forceConfigure=*/true));
     QCOMPARE(fullscreenOutputs(), QStringList{QStringLiteral("DP-2")});
+}
+
+// The output of the active window, and without one the output below the pointer.
+void TestPhase14Workspaces::liveSnapshotTellsTheActiveOutput()
+{
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{
+        OutputSpec{"DP-1", 1920, 1080, 60000, 0, 0, 1.0},
+        OutputSpec{"DP-2", 1920, 1080, 60000, 1920, 0, 1.0},
+    };
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    PlacementControllerOptions pOpts;
+    pOpts.registerOnSessionBus = false;
+    pOpts.enableInProcessOverlays = false;
+    pOpts.enableEffectsRuntime = false;
+    pOpts.discoverSystemEffectPacks = false;
+    PlacementController placement(&comp, pOpts);
+    QVERIFY(placement.start());
+    const auto stopPlacement = qScopeGuard([&placement]() {
+        placement.stop();
+    });
+    WorkspacesIpcTarget wsIpc(&comp, &placement, nullptr);
+    QSignalSpy changed(&wsIpc, &WorkspacesIpcTarget::activeOutputChanged);
+    const auto activeOutput = [&wsIpc] {
+        return wsIpc.liveSnapshot().value(QStringLiteral("activeOutput")).toString();
+    };
+
+    comp.injectPointerMotionAbsolute(5, 100.0, 100.0);
+    changed.clear();
+    comp.injectPointerMotionRelative(10, 1900.0, 0.0);
+    QCOMPARE(activeOutput(), QStringLiteral("DP-2"));
+    QCOMPARE(changed.count(), 1);
+    changed.clear();
+    comp.injectPointerMotionAbsolute(20, 100.0, 100.0);
+    QCOMPARE(activeOutput(), QStringLiteral("DP-1"));
+    QCOMPARE(changed.count(), 1);
+    QCOMPARE(changed.first().first().toString(), QStringLiteral("DP-1"));
+    // A motion on the same output is no change.
+    comp.injectPointerMotionAbsolute(30, 200.0, 100.0);
+    QCOMPARE(changed.count(), 1);
+    // The outputs change their places below a pointer that stays, and then it jumps.
+    const OutputId dp1 = comp.outputs().ids().front();
+    QVERIFY(comp.setOutputPosition(dp1, 3840, 0));
+    QVERIFY(comp.setOutputPosition(comp.outputs().ids().back(), 0, 0));
+    QCOMPARE(activeOutput(), QStringLiteral("DP-2"));
+    changed.clear();
+    comp.injectPointerMotionAbsolute(35, 4000.0, 100.0);
+    QCOMPARE(activeOutput(), QStringLiteral("DP-1"));
+    QCOMPARE(changed.count(), 1);
+    QVERIFY(comp.setOutputPosition(dp1, 0, 0));
+    QVERIFY(comp.setOutputPosition(comp.outputs().ids().back(), 1920, 0));
+    comp.injectPointerMotionAbsolute(38, 200.0, 100.0);
+
+    const OutputId dp2 = comp.outputs().ids().back();
+    const ViewId view = createMappedTestView(comp, dp2, comp.activeWorkspace(), RectI{1960, 40, 700, 500}, "Editor");
+    QVERIFY(view.isValid());
+    comp.focusView(view);
+    QCOMPARE(comp.activeView(), view);
+    QCOMPARE(activeOutput(), QStringLiteral("DP-2"));
+
+    // The active window counts, wherever the pointer goes.
+    changed.clear();
+    comp.injectPointerMotionAbsolute(40, 2000.0, 700.0);
+    comp.injectPointerMotionAbsolute(50, 200.0, 100.0);
+    QCOMPARE(comp.activeView(), view);
+    QCOMPARE(changed.count(), 0);
+    comp.focusView(ViewId{});
+    QCOMPARE(activeOutput(), QStringLiteral("DP-1"));
+    comp.injectPointerMotionAbsolute(60, 2000.0, 900.0);
+    QCOMPARE(activeOutput(), QStringLiteral("DP-2"));
+    QCOMPARE(changed.count(), 1);
 }
 
 void TestPhase14Workspaces::liveSnapshotIpc()
