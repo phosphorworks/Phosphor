@@ -83,7 +83,7 @@ phosphorctl call outputs.setVrrMode --arg mode=fullscreen
 phosphorctl call outputs.setAllowTearing --arg allow=true
 ```
 
-Each entry returned by `outputs.list` includes `vrrCapable`, `adaptiveSync`, `vrrMode`, `allowTearing`, and `asyncPageFlip`.
+[phosphorctl.md](phosphorctl.md) lists each function and event of the target with its arguments and errors.
 
 ## Test recording
 

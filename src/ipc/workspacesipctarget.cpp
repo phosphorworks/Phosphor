@@ -303,7 +303,10 @@ bool WorkspacesIpcTarget::remove(const QString& workspace)
         return false;
     }
     if (!m_compositor->removeWorkspace(wid)) {
-        fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Cannot remove the last remaining workspace"));
+        fail(PhosphorIpc::ErrorCode::NotSupported,
+             QStringLiteral("Cannot remove workspace: %1. It is the last one, the last one of its output, or the "
+                            "configuration names it")
+                 .arg(workspace));
         return false;
     }
     return true;

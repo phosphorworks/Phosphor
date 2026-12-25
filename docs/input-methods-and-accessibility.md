@@ -72,19 +72,12 @@ Use `phosphorctl` with the `accessibility` target to inspect or update accessibi
 ```sh
 phosphorctl call accessibility.status
 phosphorctl call accessibility.setZoom --arg factor=2.0
-phosphorctl call accessibility.zoomIn
-phosphorctl call accessibility.zoomOut
-phosphorctl call accessibility.resetZoom
-phosphorctl call accessibility.setZoomStep --arg step=0.5
 phosphorctl call accessibility.setZoomTracking --arg mode=push
-phosphorctl call accessibility.setFollowPointer --arg follow=false
-phosphorctl call accessibility.setZoomCenter --arg centerX=0.25 --arg centerY=0.25
 phosphorctl call accessibility.setInvertColors --arg enabled=true
-phosphorctl call accessibility.setGrayscale --arg enabled=true
 phosphorctl call accessibility.setReducedMotion --arg enabled=true
 ```
 
-Phosphor broadcasts an `accessibility.changed` IPC event whenever accessibility state changes.
+[phosphorctl.md](phosphorctl.md) lists each function and event of the target with its arguments and errors.
 
 ## Limits
 

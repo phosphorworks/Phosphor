@@ -1,0 +1,340 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <ipc/IpcTableRows.h>
+
+namespace Phosphor::IpcTables {
+
+namespace {
+
+[[nodiscard]] QList<IpcResultField> bindFields()
+{
+    return {field("id", "string", "The name of the bind in the configuration."),
+            field("kind", "string", "action, command, or shortcut for one of an app."),
+            field("trigger", "string", "key, mouse, wheel, switch or modifier-tap."),
+            field("mods", "array", "The modifiers: Super, Ctrl, Alt and Shift."),
+            field("modsMask", "integer", "The modifiers as bits."),
+            field("keysym", "integer", "The number of the key symbol."),
+            field("key", "string", "The key, button, wheel direction or switch."),
+            field("combo", "string", "The modifiers and the key, such as Super+Q."),
+            field("action", "string", "The action of Phosphor."),
+            field("command", "array", "The program and its arguments."),
+            field("submap", "string", "The submap that the bind needs. Empty: the bind works without a submap."),
+            field("allowWhenLocked", "boolean", "The bind also works while the session is locked."),
+            field("repeat", "boolean", "The bind repeats while the key is down."),
+            field("onRelease", "boolean", "The bind runs when the key goes up."),
+            field("inhibitBypass", "boolean", "The bind works when an app takes all shortcuts.")};
+}
+
+[[nodiscard]] IpcErrorInfo invalidConfig()
+{
+    return error(IpcErrorCode::InvalidConfig, "The file has an error. The detail has the diagnostics.");
+}
+
+[[nodiscard]] Table bindsTable()
+{
+    return {
+        QStringLiteral("binds"),
+        {
+            function("list", Refused, "Gives each bind.", {}, result("The binds.", bindFields())),
+            function("reload", Refused,
+                     "Reads the configuration file again and gives the binds. config.reload also runs the reload "
+                     "commands and reads the files of the placement engine.",
+                     {},
+                     result("The state after the change.",
+                            {field("ok", "boolean", "The file has no error."),
+                             field("usingDefaults", "boolean", "The default values apply."),
+                             field("lastError", "string", "The error of the file."),
+                             field("count", "integer", "The number of binds."),
+                             field("binds", "array", "The binds, as binds.list gives them.")}),
+                     {invalidConfig()}),
+            function("submap", Allowed, "Gives the active submap.", {},
+                     result("The name of the submap. Empty: no submap is active.")),
+            // Only back to no submap.
+            function("setSubmap", Reduced,
+                     "Changes to a submap of the binds. While the session is locked, only the empty name works.",
+                     {argument("name", "The submap. An empty name, reset and default go back to no submap.")},
+                     result("True."),
+                     {error(IpcErrorCode::NoSubmap, "No bind has this submap."),
+                      invalidArgument("The name is not 1 to 64 printable ASCII characters without a space.")},
+                     Temporary),
+        },
+        {
+            event("reloaded", "The binds changed with the configuration.",
+                  {argument("binds", "The binds, as binds.list gives them.")}, "list"),
+            event("submapChanged", "Another submap is active, or none.",
+                  {argument("submap", "The name of the submap. Empty: no submap is active.")}, "submap"),
+        },
+    };
+}
+
+[[nodiscard]] QList<IpcResultField> configFields()
+{
+    return {field("configPath", "string", "The configuration file."),
+            field("engineConfigPath", "string",
+                  "The settings file of the placement engine. The field is absent when no engine runs."),
+            field("usingDefaults", "boolean", "The default values apply."),
+            field("lastError", "string", "The error of the file. Empty: the file has no error.")};
+}
+
+[[nodiscard]] Table configTable()
+{
+    const QList<IpcResultField> reloaded =
+        configFields() + QList<IpcResultField>{field("ok", "boolean", "The file has no error.")};
+    return {
+        QStringLiteral("config"),
+        {
+            function("list", Refused, "Gives the configuration that applies now.", {},
+                     result("Each section of the configuration, and these fields.", configFields())),
+            function("reload", Refused,
+                     "Reads the configuration file and the changed files of the placement engine again, and runs the "
+                     "reload commands.",
+                     {}, result("The configuration, as config.list gives it, and ok.", reloaded), {invalidConfig()}),
+            function("reloadEngine", Refused,
+                     "Reads only the changed files of the placement engine: settings, rules, layouts and scripts.", {},
+                     result("True."),
+                     {error(PhosphorIpc::ErrorCode::Unavailable, "The placement engine does not run.")}),
+            function("validate", Refused, "Examines a configuration file. Nothing changes.",
+                     {argument("path", "The file. An empty path is the file of the session.", QString())},
+                     result("The findings.",
+                            {field("valid", "boolean", "The file has no error."),
+                             field("path", "string", "The file that Phosphor examined."),
+                             field("errors", "array", "The errors, each with path, severity and message."),
+                             field("warnings", "array", "The warnings, in the same form.")})),
+            function("schema", Refused, "Gives the JSON Schema of the configuration file.", {},
+                     result("The JSON Schema.")),
+            function("diagnostics", Refused, "Gives the state of the configuration file and of the renderer.", {},
+                     result("The state.",
+                            configFields()
+                                + QList<IpcResultField>{field("configWatchReload", "boolean",
+                                                              "A change of the file applies at once."),
+                                                        field("primaryGpu", "string",
+                                                              "The GPU of the configuration. Empty: Phosphor chooses."),
+                                                        field("directScanout", "boolean",
+                                                              "A fullscreen window can go to the output directly."),
+                                                        field("explicitSync", "boolean",
+                                                              "Phosphor offers explicit synchronization to apps."),
+                                                        field("vfrIdle", "boolean",
+                                                              "An output with no change gets no new frame.")})),
+        },
+        {
+            event("reloaded", "Phosphor read the configuration file again.",
+                  {argument("state", "The configuration, as config.list gives it, and ok.")}, "list"),
+        },
+    };
+}
+
+[[nodiscard]] QList<IpcResultField> pluginFields()
+{
+    return {field("id", "string"),
+            field("name", "string"),
+            field("version", "string"),
+            field("description", "string"),
+            field("author", "string"),
+            field("path", "string", "The file of the plugin."),
+            field("hooks", "array", "The hooks that the plugin has."),
+            field("enabled", "boolean", "The plugin runs."),
+            field("autoDisabled", "boolean",
+                  "Phosphor stopped the plugin after too many timeouts, or because it used too much memory."),
+            field("callCount", "integer", "The number of calls."),
+            field("errorCount", "integer", "The number of errors."),
+            field("timeoutCount", "integer", "The number of timeouts."),
+            field("rejectedActionCount", "integer", "The number of actions that Phosphor refused."),
+            field("lastError", "string"),
+            field("memoryUsedBytes", "integer", "The memory of the plugin.", "bytes"),
+            field("peakMemoryBytes", "integer", "The most memory that the plugin used.", "bytes")};
+}
+
+[[nodiscard]] QList<IpcResultField> pluginStatusFields()
+{
+    return {field("enabled", "boolean", "The configuration lets plugins run."),
+            field("timeoutMs", "integer", "The time that one call can take.", "ms"),
+            field("memoryCapMiB", "integer", "The memory that one plugin can use.", "MiB"),
+            field("pluginCount", "integer", "The number of plugins."),
+            field("enabledCount", "integer", "The number of plugins that run."),
+            field("paths", "array", "The folders of the plugins."),
+            field("plugins", "array", "The plugins, as plugins.list gives them.")};
+}
+
+[[nodiscard]] Table pluginsTable()
+{
+    const auto plugin = [] {
+        return argument("pluginId", "The ID of a plugin.");
+    };
+    return {
+        QStringLiteral("plugins"),
+        {
+            function("status", Allowed, "Gives the state of all plugins and their limits.", {},
+                     result("The state.", pluginStatusFields())),
+            function("list", Allowed, "Gives each plugin.", {}, result("The plugins.", pluginFields())),
+            function("reload", Refused, "Reads all plugins again.", {},
+                     result("The state after the change.", pluginStatusFields())),
+            function("enable", Refused, "Starts a plugin.", {plugin()}, result("True."),
+                     {error(PhosphorIpc::ErrorCode::CallFailed,
+                            "There is no such plugin, the configuration turns plugins off, or the start failed.")},
+                     Temporary),
+            function("disable", Refused, "Stops a plugin.", {plugin()}, result("True."),
+                     {error(PhosphorIpc::ErrorCode::CallFailed, "There is no such plugin.")}, Temporary),
+            function(
+                "invoke", Refused, "Runs an action of a plugin.",
+                {plugin(), argument("actionName", "The name of the action."),
+                 argument("args", "The values that the action gets.", QJsonObject())},
+                result(
+                    "What the action did.",
+                    {field("ok", "boolean", "The action had no error."),
+                     field("appliedActions", "integer", "The number of changes that Phosphor made for it."),
+                     field("rejectedActions", "integer", "The number of changes that Phosphor refused."),
+                     field("error", "string"),
+                     {.name = QStringLiteral("result"),
+                      .description = QStringLiteral(
+                          "The value that the action returned. The field is absent when the action returned none.")}}),
+                {error(PhosphorIpc::ErrorCode::CallFailed,
+                       "There is no such plugin or action, the plugin or all plugins are off, or the action had an "
+                       "error.")}),
+        },
+        {
+            event("changed",
+                  "A plugin came, went, started, stopped or was read again. It also comes when Phosphor stops a plugin "
+                  "after an error.",
+                  {argument("status", "The state, as plugins.status gives it.")}, "status"),
+        },
+    };
+}
+
+[[nodiscard]] Table sessionTable()
+{
+    const auto project = [] {
+        return argument("name", "The name of a project session.");
+    };
+    const QList<IpcResultField> saved{field("ok", "boolean"),
+                                      field("name", "string"),
+                                      field("path", "string", "The file."),
+                                      field("workspaceCount", "integer", "The number of workspaces."),
+                                      field("windowCount", "integer", "The number of windows."),
+                                      field("groupCount", "integer", "The number of tab groups."),
+                                      field("outputCount", "integer", "The number of outputs.")};
+    const QList<IpcResultField> restored{
+        field("ok", "boolean"),
+        field("error", "string"),
+        field("name", "string"),
+        field("restoredWorkspaces", "integer", "The number of workspaces that came back."),
+        field("matchedWindows", "integer", "The number of open windows that got their place back."),
+        field("restoredGroups", "integer", "The number of tab groups that came back."),
+        field("restoredActiveTags", "integer", "The number of active tags that came back."),
+        field("transactionId", "integer", "The ID of the change of the layout.")};
+    return {
+        QStringLiteral("session"),
+        {
+            function("quit", Refused, "Ends Phosphor. All apps of the session close.", {}, result("True.")),
+            function("lock", Allowed, "Locks the session. When the lock screen ended with an error, it starts again.",
+                     {}, result("True."),
+                     {error(PhosphorIpc::ErrorCode::CallFailed, "The lock command did not start.")}),
+            function(
+                "status", Allowed, "Gives the state of the session.", {},
+                result("The state.",
+                       {field("running", "boolean"), field("locked", "boolean", "The session is locked."),
+                        field("waylandDisplay", "string", "The name of the Wayland socket."),
+                        field("ipcSocketPath", "string", "The path of the socket of phosphorctl."),
+                        field("x11Display", "string", "The X11 display. Empty: XWayland does not run."),
+                        field("currentDesktop", "string", "The value of XDG_CURRENT_DESKTOP."),
+                        field("lockCommand", "array", "The lock screen and its arguments."),
+                        field("lockBeforeSleep", "boolean", "The session locks before the computer sleeps."),
+                        field("idleLockTimeoutSec", "integer", "The idle time before the lock. 0: never.", "s"),
+                        field("idleDpmsTimeoutSec", "integer", "The idle time before the outputs turn off. 0: never.",
+                              "s"),
+                        field("sleepInhibitorHeld", "boolean", "Phosphor can delay sleep to lock the session first."),
+                        field("waitingForSleepLock", "boolean", "The computer waits for the lock to sleep."),
+                        field("screenSaverInhibitCount", "integer",
+                              "The number of apps that stop the idle time through D-Bus."),
+                        field("screenSaverThrottleCount", "integer",
+                              "The number of requests to slow down the lock screen."),
+                        field("idleInhibited", "boolean", "Something stops the idle time."),
+                        field("version", "string", "The version of the running Phosphor.")})),
+            function(
+                "saveProjectSession", Refused, "Saves the workspaces, windows and tab groups under a name.",
+                {project()}, result("What was saved.", saved),
+                {error(PhosphorIpc::ErrorCode::CallFailed, "The name is not possible, or the file was not saved.")}),
+            function("restoreProjectSession", Refused,
+                     "Puts the open windows back into the places of a project session. It starts no app.", {project()},
+                     result("What came back.", restored),
+                     {error(PhosphorIpc::ErrorCode::CallFailed,
+                            "There is no such project session, or its file has an error.")}),
+            function("listProjectSessions", Refused, "Gives the names of the project sessions.", {},
+                     result("The names.")),
+            function("deleteProjectSession", Refused, "Deletes a project session. The windows stay.", {project()},
+                     result("True."),
+                     {error(PhosphorIpc::ErrorCode::CallFailed,
+                            "There is no such project session, or its file cannot be deleted.")}),
+        },
+        {
+            event("lockedChanged", "The session locked or unlocked.",
+                  {argument("locked", "True: the session is locked.")}, "status"),
+            event("projectSessionSaved", "A project session was saved.",
+                  {argument("summary", "The result of session.saveProjectSession.")}),
+            event("projectSessionRestored", "The windows went into the places of a project session.",
+                  {argument("result", "The result of session.restoreProjectSession.")}),
+            event("systemBell", "An app rang the bell.",
+                  {argument("event", "windowId (the stableId of the window), appId, output and timestampMs.")}),
+        },
+    };
+}
+
+[[nodiscard]] QList<IpcResultField> shortcutFields()
+{
+    return {field("id", "string"), field("description", "string"),
+            field("triggerDescription", "string", "The keys that start the shortcut. Empty: it has none."),
+            field("preferredTrigger", "string", "The keys that the app asked for."),
+            field("bound", "boolean", "The shortcut has keys.")};
+}
+
+// The shortcuts portal of the shell keeps its sessions over a lock.
+[[nodiscard]] Table shortcutsTable()
+{
+    const auto session = [] {
+        return argument("sessionId", "The ID of the shortcut session.");
+    };
+    const IpcErrorInfo noSession = error(IpcErrorCode::NoShortcutSession, "There is no such shortcut session.");
+    return {
+        QStringLiteral("shortcuts"),
+        {
+            function("createSession", Allowed,
+                     "Opens a shortcut session for an app. It closes with the connection that made it.",
+                     {session(), argument("appId", "The ID of the app.", QString())}, result("True."),
+                     {invalidArgument("An ID is not possible, or the session is there already."),
+                      error(PhosphorIpc::ErrorCode::Unavailable, "There are 64 sessions already.")}),
+            function("closeSession", Allowed, "Closes a shortcut session and removes its shortcuts.", {session()},
+                     result("True."), {noSession, invalidArgument("The ID is not possible.")}),
+            function("bind", Allowed, "Sets the shortcuts of a session.",
+                     {session(),
+                      argument("shortcuts",
+                               "At most 128 objects, each with id, and also description and preferredTrigger.")},
+                     result("The shortcuts.", shortcutFields()),
+                     {noSession, invalidArgument("An entry is not possible, or two have the same ID.")}),
+            function("list", Allowed, "Gives the shortcuts of a session.", {session()},
+                     result("The shortcuts.", shortcutFields()),
+                     {noSession, invalidArgument("The ID is not possible.")}),
+            function("sessions", Allowed, "Gives each shortcut session.", {},
+                     result("The sessions.",
+                            {field("sessionId", "string"), field("appId", "string"),
+                             field("shortcutCount", "integer", "The number of shortcuts."),
+                             field("boundCount", "integer", "The number of shortcuts with keys.")})),
+        },
+        {
+            event("activated", "The user pressed the keys of a shortcut.",
+                  {argument("event", "sessionId, shortcutId and timestamp.")}),
+            event("deactivated", "The user released the keys of a shortcut.",
+                  {argument("event", "sessionId, shortcutId and timestamp.")}),
+            event("shortcutsChanged", "The shortcuts of a session changed.",
+                  {argument("event", "sessionId, and shortcuts as shortcuts.list gives them.")}),
+        },
+    };
+}
+
+} // namespace
+
+QList<Table> sessionTables()
+{
+    return {bindsTable(), configTable(), pluginsTable(), sessionTable(), shortcutsTable()};
+}
+
+} // namespace Phosphor::IpcTables

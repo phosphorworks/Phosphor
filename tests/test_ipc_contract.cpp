@@ -22,6 +22,7 @@
 #include <ipc/WorkspacesIpcTarget.h>
 #include <placement/PlacementController.h>
 #include <scripting/PluginHost.h>
+#include <session/SessionManager.h>
 
 #include <PhosphorEngineRuntime/EngineRuntime.h>
 #include <PhosphorEngineRuntime/Settings.h>
@@ -32,6 +33,7 @@
 #include <PhosphorIpc/IpcClient.h>
 #include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
+#include <PhosphorIpc/IpcSchemaFile.h>
 #include <PhosphorPlacementIpc/Names.h>
 #include <PhosphorScreens/VirtualScreen.h>
 
@@ -42,6 +44,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMetaMethod>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QSet>
 #include <QSignalSpy>
@@ -49,6 +53,7 @@
 #include <QtPlugin>
 
 #include <algorithm>
+#include <cmath>
 #include <optional>
 
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
@@ -258,6 +263,11 @@ struct Fixture
         return QString::fromStdString(s.comp.views().cold(s.oldView)->stableId);
     }
 
+    [[nodiscard]] QString outputName() const
+    {
+        return QString::fromStdString(s.comp.outputs().cold(s.comp.outputs().ids().front())->name);
+    }
+
     /// The invokable functions of a target, each with an argument of its type for each parameter.
     [[nodiscard]] QMap<QString, QJsonArray> functionsOf(const QString& target) const
     {
@@ -282,8 +292,52 @@ struct Fixture
     }
 };
 
+/// phosphorctl as a child process. The event loop runs while the test waits, because the compositor is in this process.
+class Ctl
+{
+public:
+    Ctl(const Fixture& fixture, const QStringList& arguments)
+    {
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert(QStringLiteral("PHOSPHOR_SOCKET"), fixture.dir.filePath(QStringLiteral("ipc.sock")));
+        m_process.setProcessEnvironment(environment);
+        QObject::connect(&m_process, &QProcess::readyReadStandardOutput, &m_process, [this]() {
+            output += m_process.readAllStandardOutput();
+        });
+        QObject::connect(&m_process, &QProcess::readyReadStandardError, &m_process, [this]() {
+            errors += m_process.readAllStandardError();
+        });
+        m_process.start(QStringLiteral(PHOSPHORCTL_PROGRAM), arguments);
+        m_process.closeWriteChannel();
+    }
+
+    /// The exit code, or -1 for a program that did not start or did not end by itself.
+    int wait()
+    {
+        const bool ended = QTest::qWaitFor(
+            [this]() {
+                return m_process.state() == QProcess::NotRunning;
+            },
+            10000);
+        if (!ended) {
+            m_process.kill();
+            m_process.waitForFinished();
+            return -1;
+        }
+        const bool started = m_process.error() != QProcess::FailedToStart;
+        return started && m_process.exitStatus() == QProcess::NormalExit ? m_process.exitCode() : -1;
+    }
+
+    QByteArray output;
+    QByteArray errors;
+
+private:
+    QProcess m_process;
+};
+
 } // namespace Phosphor::IpcContractTest
 
+using Ctl = IpcContractTest::Ctl;
 using Fixture = IpcContractTest::Fixture;
 
 class TestIpcContract : public QObject
@@ -303,6 +357,343 @@ private Q_SLOTS:
                 QVERIFY2(functions.contains(row.name), qPrintable(it.key() + QLatin1Char('.') + row.name));
             }
         }
+    }
+
+    void everyFunctionAndEventHasADescription()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        // The placement engine brings its own tables.
+        QStringList missing;
+        for (const QString& name : f.router.withoutDescription()) {
+            if (f.targets.contains(name.section(QLatin1Char('.'), 0, 0))) {
+                missing.append(name);
+            }
+        }
+        QCOMPARE(missing, QStringList());
+        // A row whose signal is gone, or has another name now, tells nothing. The query of an event is a function.
+        for (auto it = f.targets.cbegin(); it != f.targets.cend(); ++it) {
+            QSet<QString> declared;
+            const QMetaObject* const meta = it.value()->metaObject();
+            for (int i = QObject::staticMetaObject.methodCount(); i < meta->methodCount(); ++i) {
+                if (meta->method(i).methodType() == QMetaMethod::Signal) {
+                    declared.insert(QString::fromLatin1(meta->method(i).name()));
+                }
+            }
+            const auto functions = f.functionsOf(it.key());
+            for (const PhosphorIpc::IpcEventInfo& row : f.router.eventInfo(it.key())) {
+                QVERIFY2(declared.contains(row.name), qPrintable(it.key() + QLatin1Char('.') + row.name));
+                QVERIFY2(row.query.isEmpty() || functions.contains(row.query), qPrintable(row.query));
+            }
+        }
+    }
+
+    /// The values that a table allows are the ones that the function takes. A number outside the range is an error.
+    void eachDescribedValueWorks()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        int values = 0;
+        int ranges = 0;
+        for (auto it = f.targets.cbegin(); it != f.targets.cend(); ++it) {
+            const auto functions = f.functionsOf(it.key());
+            for (const PhosphorIpc::IpcFunctionInfo& row : f.router.functionInfo(it.key())) {
+                QJsonArray args = functions.value(row.name);
+                QVERIFY2(args.size() == row.arguments.size(), qPrintable(it.key() + QLatin1Char('.') + row.name));
+                for (qsizetype i = 0; i < args.size(); ++i) {
+                    const PhosphorIpc::IpcArgumentInfo& argument = row.arguments.at(i);
+                    if (argument.name == QLatin1String("windowId")) {
+                        args[i] = f.stableId();
+                    } else if (it.key() == QLatin1String("outputs") && argument.name == QLatin1String("name")) {
+                        args[i] = f.outputName();
+                    } else if (argument.name == QLatin1String("name")) {
+                        args[i] = QStringLiteral("notes");
+                    } else if (argument.name == QLatin1String("hdrMaxLuminance")) {
+                        // The minimum cannot be above it.
+                        args[i] = *argument.maximum;
+                    } else if (argument.minimum) {
+                        args[i] = *argument.minimum;
+                    }
+                }
+                const auto callWith = [&](qsizetype index, const QJsonValue& value) {
+                    QJsonArray changed = args;
+                    changed[index] = value;
+                    return f.call(it.key(), row.name, changed);
+                };
+                const auto label = [&](qsizetype index, const QJsonValue& value, const PhosphorIpc::IpcReply& reply) {
+                    return QStringLiteral("%1.%2 %3=%4: %5 %6")
+                        .arg(it.key(), row.name, row.arguments.at(index).name, value.toVariant().toString(),
+                             reply.errorCode, reply.errorMessage);
+                };
+                for (qsizetype i = 0; i < args.size(); ++i) {
+                    const PhosphorIpc::IpcArgumentInfo& argument = row.arguments.at(i);
+                    for (const QJsonValue& value : argument.allowedValues) {
+                        const PhosphorIpc::IpcReply reply = callWith(i, value);
+                        // The hardware or the state can refuse a value that is possible.
+                        QVERIFY2(!reply.isError() || reply.errorCode == QLatin1String("NOT_SUPPORTED"),
+                                 qPrintable(label(i, value, reply)));
+                        ++values;
+                    }
+                    for (const auto& [bound, step] :
+                         {std::pair{argument.minimum, -1.0}, std::pair{argument.maximum, 1.0}}) {
+                        if (bound) {
+                            const PhosphorIpc::IpcReply last = callWith(i, *bound);
+                            QVERIFY2(last.errorCode != QLatin1String("INVALID_ARG"),
+                                     qPrintable(label(i, *bound, last)));
+                            const PhosphorIpc::IpcReply reply = callWith(i, *bound + step);
+                            QVERIFY2(reply.errorCode == QLatin1String("INVALID_ARG")
+                                         && reply.errorDetail.value(QStringLiteral("argument")).toString()
+                                             == argument.name,
+                                     qPrintable(label(i, *bound + step, reply)));
+                            ++ranges;
+                        }
+                    }
+                }
+            }
+        }
+        QVERIFY(values > 40);
+        QVERIFY(ranges > 30);
+    }
+
+    /// The fields that a table describes are those of the answer.
+    void eachAnswerHasTheDescribedFields()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const QString win = f.stableId();
+        const auto objectOf = [](const QJsonValue& result) {
+            return result.isArray() ? result.toArray().first().toObject() : result.toObject();
+        };
+        const auto typeFits = [](const QString& type, const QJsonValue& value) {
+            switch (value.type()) {
+            case QJsonValue::Bool:
+                return type == QLatin1String("boolean");
+            case QJsonValue::Double:
+                return type == QLatin1String("number")
+                    || (type == QLatin1String("integer") && value.toDouble() == std::floor(value.toDouble()));
+            case QJsonValue::String:
+                return type == QLatin1String("string");
+            case QJsonValue::Array:
+                return type == QLatin1String("array");
+            case QJsonValue::Object:
+                return type == QLatin1String("object");
+            default:
+                return false;
+            }
+        };
+        struct Row
+        {
+            const char* function;
+            QJsonArray args = {};
+            /// Fields that only a part has that the fixture leaves out.
+            QSet<QString> absent = {};
+            /// The answer has more members, which the text tells about.
+            bool hasMore = false;
+        };
+        const QString pad = QStringLiteral("notes");
+        const QString sid = QStringLiteral("session1");
+        const QJsonObject shortcut{{QStringLiteral("id"), QStringLiteral("one")}};
+        // In this order: a call makes what a later one lists.
+        const std::vector<Row> rows{
+            {"accessibility.status"},
+            {"binds.list"},
+            {"binds.reload"},
+            {"config.list", {}, {QStringLiteral("engineConfigPath")}, true},
+            {"config.reload", {}, {QStringLiteral("engineConfigPath")}, true},
+            {"config.validate", {QString()}},
+            {"config.diagnostics", {}, {QStringLiteral("engineConfigPath")}},
+            {"effects.status",
+             {},
+             {QStringLiteral("ruleCount"), QStringLiteral("curveCount"), QStringLiteral("animationPackCount"),
+              QStringLiteral("surfacePackCount"), QStringLiteral("pausedSurfaceViews"),
+              QStringLiteral("pointerPackCount")}},
+            {"effects.packs"},
+            {"effects.windowEffects", {win}, {QStringLiteral("surfacePath"), QStringLiteral("viewTimePaused")}},
+            {"effects.overviewState"},
+            {"input.status"},
+            {"outputs.list"},
+            {"plugins.status"},
+            {"plugins.reload"},
+            {"shortcuts.bind", {sid, QJsonArray{shortcut}}},
+            {"shortcuts.list", {sid}},
+            {"shortcuts.sessions"},
+            {"windows.list"},
+            {"windows.get", {win}},
+            {"windows.focusDirection", {QStringLiteral("left")}},
+            {"windows.listGroups"},
+            {"effects.listTabGroups"},
+            {"windows.createPortal", {win, 0, 0, 0, 0}},
+            {"windows.listPortals"},
+            {"windows.listScratchpads"},
+            {"workspaces.list"},
+            {"workspaces.settings"},
+            {"workspaces.activateDirection", {QStringLiteral("left"), QString(), false}},
+            {"workspaces.create", {QStringLiteral("mail")}},
+            {"workspaces.createOnOutput", {QStringLiteral("news"), f.outputName()}},
+            {"workspaces.layoutMode", {QString()}},
+            {"workspaces.listTags", {QString()}},
+            {"workspaces.liveSnapshot"},
+            {"session.saveProjectSession", {pad}},
+            {"session.restoreProjectSession", {pad}, {QStringLiteral("error")}},
+            {"test.dump"},
+            {"test.setDebugMode", {QStringLiteral("none")}},
+        };
+        QVERIFY(!f.call(QStringLiteral("shortcuts"), QStringLiteral("createSession"), {sid, QString()}).isError());
+        QVERIFY(!f.call(QStringLiteral("windows"), QStringLiteral("createGroup"), {win}).isError());
+        QVERIFY(!f.call(QStringLiteral("windows"), QStringLiteral("bindScratchpad"),
+                        {pad, win, QStringLiteral("global"), QString()})
+                     .isError());
+        QStringList wrong;
+        // Without a renderer, a plugin or an input device, these give an error or an empty list. For session.status,
+        // see the end of the test.
+        QSet<QString> checked{QStringLiteral("test.capture"),     QStringLiteral("test.renderNow"),
+                              QStringLiteral("test.recordStart"), QStringLiteral("test.recordStop"),
+                              QStringLiteral("plugins.list"),     QStringLiteral("plugins.invoke"),
+                              QStringLiteral("input.devices"),    QStringLiteral("session.status")};
+        for (const Row& row : rows) {
+            const QString name = QString::fromLatin1(row.function);
+            const QString target = name.section(QLatin1Char('.'), 0, 0);
+            const PhosphorIpc::IpcReply reply = f.call(target, name.section(QLatin1Char('.'), 1), row.args);
+            const auto functions = f.router.functionInfo(target);
+            const auto info =
+                std::ranges::find(functions, name.section(QLatin1Char('.'), 1), &PhosphorIpc::IpcFunctionInfo::name);
+            QVERIFY2(info != functions.cend(), row.function);
+            QSet<QString> described;
+            for (const PhosphorIpc::IpcResultField& field : info->result.fields) {
+                described.insert(field.name);
+            }
+            const QJsonObject answer = objectOf(reply.result);
+            const QStringList keys = answer.keys();
+            const QSet<QString> found(keys.cbegin(), keys.cend());
+            for (const PhosphorIpc::IpcResultField& field : info->result.fields) {
+                if (found.contains(field.name) && !typeFits(field.type, answer.value(field.name))) {
+                    wrong.append(QStringLiteral("%1: %2 is no %3").arg(name, field.name, field.type));
+                }
+            }
+            checked.insert(name);
+            const QSet<QString> missing = described - found - row.absent;
+            const QSet<QString> unknown = row.hasMore ? QSet<QString>{} : found - described;
+            if (reply.isError() || found.isEmpty() || !missing.isEmpty() || !unknown.isEmpty()) {
+                wrong.append(QStringLiteral("%1: %2, not in the answer: %3, not in the table: %4")
+                                 .arg(name, reply.errorCode, QStringList(missing.values()).join(QLatin1Char(' ')),
+                                      QStringList(unknown.values()).join(QLatin1Char(' '))));
+            }
+        }
+        for (auto it = f.targets.cbegin(); it != f.targets.cend(); ++it) {
+            for (const PhosphorIpc::IpcFunctionInfo& info : f.router.functionInfo(it.key())) {
+                const QString name = it.key() + QLatin1Char('.') + info.name;
+                if (!info.result.fields.isEmpty() && !checked.contains(name)) {
+                    wrong.append(name + QStringLiteral(" has no row in this test"));
+                }
+            }
+        }
+        QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(QLatin1Char('\n'))));
+
+        // The fixture has no session manager, so this one does not start.
+        SessionManager manager(&f.s.comp);
+        SessionIpcTarget session(&f.s.comp, &manager, nullptr);
+        QStringList found = session.status().keys();
+        QStringList described;
+        for (const PhosphorIpc::IpcFunctionInfo& info : f.router.functionInfo(QStringLiteral("session"))) {
+            if (info.name == QLatin1String("status")) {
+                for (const PhosphorIpc::IpcResultField& field : info.result.fields) {
+                    described.append(field.name);
+                }
+            }
+        }
+        found.sort();
+        described.sort();
+        QCOMPARE(described, found);
+    }
+
+    /// docs/phosphorctl.md and the man page come from this file. After a change of a function, build this test, run it
+    /// with PHOSPHOR_WRITE_SCHEMAS=1 and build the target phosphorctl_page. The file has the targets of the compositor,
+    /// without the one that only --test-mode has.
+    void theSchemaFileHasEachTarget()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        QList<QJsonObject> schemas;
+        for (const QString& target : f.targets.keys()) {
+            if (target != QLatin1String("test")) {
+                schemas.append(f.router.schemaFor(target));
+            }
+        }
+        const QString path = QStringLiteral(PHOSPHOR_SCHEMAS_FILE);
+        if (qEnvironmentVariableIsSet("PHOSPHOR_WRITE_SCHEMAS")) {
+            const auto written = PhosphorIpc::IpcSchemaFile::write(path, schemas);
+            QVERIFY2(written, qPrintable(written.error_or(QString())));
+        }
+        const auto same = PhosphorIpc::IpcSchemaFile::check(path, schemas);
+        QVERIFY2(same, qPrintable(same.error_or(QString())));
+    }
+
+    void theProgramTalksToTheSocket()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+
+        Ctl list(f, {QStringLiteral("list"), QStringLiteral("--all")});
+        QCOMPARE(list.wait(), 0);
+        for (auto it = f.targets.cbegin(); it != f.targets.cend(); ++it) {
+            for (const QString& name : f.functionsOf(it.key()).keys()) {
+                const QString line = it.key() + QLatin1Char('.') + name;
+                QVERIFY2(list.output.contains(line.toUtf8()), qPrintable(line));
+            }
+        }
+
+        Ctl help(f, {QStringLiteral("help"), QStringLiteral("outputs.setTransform")});
+        QCOMPARE(help.wait(), 0);
+        for (const char* text : {"Turns or mirrors the picture", "flipped-270", "NO_OUTPUT"}) {
+            QVERIFY2(help.output.contains(text), help.output.constData());
+        }
+
+        Ctl call(f,
+                 {QStringLiteral("call"), QStringLiteral("windows.get"), QStringLiteral("active"),
+                  QStringLiteral("--field"), QStringLiteral("stableId")});
+        QCOMPARE(call.wait(), 0);
+        QCOMPARE(QString::fromUtf8(call.output).trimmed(), f.stableId());
+
+        // --initial prints the answer of the query, and the call below makes the event.
+        Ctl subscribe(f,
+                      {QStringLiteral("subscribe"), QStringLiteral("effects.overviewChanged"),
+                       QStringLiteral("--initial"), QStringLiteral("--count"), QStringLiteral("1")});
+        QTRY_VERIFY(subscribe.output.contains("\"overviewActive\":false"));
+        QVERIFY(!f.call(QStringLiteral("effects"), QStringLiteral("setOverview"), {true}).isError());
+        QCOMPARE(subscribe.wait(), 0);
+        QCOMPARE(subscribe.output.trimmed().count('\n'), 1);
+    }
+
+    void theProgramTellsTheFailureWithItsExitCode_data()
+    {
+        QTest::addColumn<QStringList>("arguments");
+        QTest::addColumn<int>("exitCode");
+        QTest::addColumn<QByteArray>("message");
+        QTest::newRow("an error of the function")
+            << QStringList{QStringLiteral("call"), QStringLiteral("windows.get"), QStringLiteral("none")} << 1
+            << QByteArrayLiteral("NO_WINDOW");
+        QTest::newRow("a wrong command") << QStringList{QStringLiteral("call")} << 2 << QByteArrayLiteral("call");
+        QTest::newRow("no compositor") << QStringList{QStringLiteral("--socket"),
+                                                      QStringLiteral("/nonexistent/phosphor.sock"),
+                                                      QStringLiteral("list")}
+                                       << 3 << QByteArrayLiteral("/nonexistent/phosphor.sock");
+        QTest::newRow("no event in the time")
+            << QStringList{QStringLiteral("subscribe"), QStringLiteral("plugins.changed"), QStringLiteral("--count"),
+                           QStringLiteral("1"),         QStringLiteral("--timeout"),       QStringLiteral("2")}
+            << 4 << QByteArrayLiteral("event");
+    }
+    void theProgramTellsTheFailureWithItsExitCode()
+    {
+        QFETCH(QStringList, arguments);
+        QFETCH(int, exitCode);
+        QFETCH(QByteArray, message);
+        Fixture f;
+        QVERIFY(f.init());
+        Ctl ctl(f, arguments);
+        QCOMPARE(ctl.wait(), exitCode);
+        QCOMPARE(ctl.output, QByteArray());
+        QVERIFY(!ctl.errors.isEmpty());
+        QVERIFY2(ctl.errors.contains(message), ctl.errors.constData());
     }
 
     /// The lists are those of the decision, not of the code, so a class that changes by accident fails here.
@@ -383,6 +774,17 @@ private Q_SLOTS:
                 f.call(name.section(QLatin1Char('.'), 0, 0), name.section(QLatin1Char('.'), 1), args);
             ++rows;
             const QString badArgument = reply.errorDetail.value(QStringLiteral("argument")).toString();
+            // The fixture leaves out parts of the program, so UNAVAILABLE needs no row in the table.
+            const QString target = name.section(QLatin1Char('.'), 0, 0);
+            if (f.targets.contains(target) && reply.errorCode != QLatin1String("UNAVAILABLE")) {
+                const auto functions = f.router.functionInfo(target);
+                const auto info = std::ranges::find(functions, name.section(QLatin1Char('.'), 1),
+                                                    &PhosphorIpc::IpcFunctionInfo::name);
+                if (info == functions.cend()
+                    || !std::ranges::contains(info->errors, reply.errorCode, &PhosphorIpc::IpcErrorInfo::code)) {
+                    wrong.append(QStringLiteral("%1 has no row for %2").arg(name, reply.errorCode));
+                }
+            }
             if (reply.errorCode != QLatin1String(code) || reply.errorMessage.isEmpty()
                 || badArgument != QLatin1String(argument)) {
                 wrong.append(QStringLiteral("%1 %2: %3 '%4' (%5)")

@@ -258,14 +258,20 @@ zone. It suppresses triggers during session lock, grabs, fullscreen views, or sh
 
 ## IPC targets
 
-Phosphor registers these session and configuration targets on `IpcRouter` alongside `outputs`, `windows` and
-`workspaces`.
+The page [phosphorctl.md](phosphorctl.md) and `man phosphorctl` list each function and event of the compositor, with the
+arguments and the errors. It leaves out the targets of the placement engine and `test`, the target of `--test-mode`.
+In bash, zsh and fish 4 or later, the Tab key completes the functions, arguments and values of
+the running Phosphor. The CMake option `PHOSPHOR_ZSH_COMPLETION_DIR` sets the folder of the zsh script.
 
-| Target | Verbs | Events |
-| --- | --- | --- |
-| `session` | `quit`, `lock`, `status` | `lockedChanged`, `systemBell` |
-| `config` | `list`, `reload`, `reloadEngine` | `reloaded` |
-| `binds` | `list`, `reload`, `submap`, `setSubmap` | `reloaded`, `submapChanged` |
+The tables in `src/ipc/ipctables_*.cpp` describe the functions and events, and `test_ipc_contract` compares them with
+`docs/phosphorctl.schemas.json`. The build makes the man page from that file and `src/ctl/phosphorctl.program.json`.
+After a change of a function, write the file and then the page:
+
+```bash
+cmake --build build --target test_ipc_contract
+PHOSPHOR_WRITE_SCHEMAS=1 ctest --test-dir build -R test_ipc_contract
+cmake --build build --target phosphorctl_page
+```
 
 Each function that fails sends an error with a code and a reason. `phosphorctl` then exits with an error status.
 `INVALID_ARG` names the argument in its detail. A function that gets the value that is already set succeeds.

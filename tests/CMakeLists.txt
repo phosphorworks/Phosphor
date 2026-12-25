@@ -2024,7 +2024,8 @@ add_executable(test_ipc_contract
     "${TEST_WLR_LAYER_SHELL_CLIENT_HDR}"
     "${TEST_XDG_ACTIVATION_CLIENT_HDR}"
 )
-add_dependencies(test_ipc_contract phosphor_wayland_backend)
+# It runs the program phosphorctl.
+add_dependencies(test_ipc_contract phosphor_wayland_backend phosphorctl)
 target_include_directories(test_ipc_contract
     PRIVATE
         "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
@@ -2045,7 +2046,11 @@ target_link_libraries(test_ipc_contract
         Qt6::Gui
         Qt6::Test
 )
-target_compile_definitions(test_ipc_contract PRIVATE PHOSPHOR_IPC_SOURCE_DIR="${PROJECT_SOURCE_DIR}/src/ipc")
+target_compile_definitions(test_ipc_contract PRIVATE
+    PHOSPHOR_IPC_SOURCE_DIR="${PROJECT_SOURCE_DIR}/src/ipc"
+    PHOSPHOR_SCHEMAS_FILE="${PROJECT_SOURCE_DIR}/docs/phosphorctl.schemas.json"
+    PHOSPHORCTL_PROGRAM="$<TARGET_FILE:phosphorctl>"
+)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(test_ipc_contract PRIVATE
         -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
@@ -2053,3 +2058,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_ipc_contract COMMAND test_ipc_contract)
 phosphor_configure_test_properties(test_ipc_contract)
+
+# The page has all that the schemas and the text about the program have.
+add_test(NAME test_phosphorctl_page
+    COMMAND PhosphorIpc::phosphor-ipc-reference markdown
+        "${PROJECT_SOURCE_DIR}/src/ctl/phosphorctl.program.json" "${PROJECT_SOURCE_DIR}/docs/phosphorctl.schemas.json"
+        --check "${PROJECT_SOURCE_DIR}/docs/phosphorctl.md"
+)
+phosphor_apply_command_test_isolation(test_phosphorctl_page)

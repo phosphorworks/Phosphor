@@ -826,6 +826,10 @@ target_compile_definitions(phosphor_version INTERFACE PHOSPHOR_VERSION_STRING="$
 add_library(phosphor_ipc_targets STATIC
     src/ipc/IpcFunctionTables.h
     src/ipc/ipcfunctiontables.cpp
+    src/ipc/IpcTableRows.h
+    src/ipc/ipctables_display.cpp
+    src/ipc/ipctables_session.cpp
+    src/ipc/ipctables_windows.cpp
     src/ipc/IpcTargetContext.h
     src/ipc/ipctargetcontext.cpp
     src/ipc/AccessibilityIpcTarget.h
@@ -925,6 +929,49 @@ endif()
 add_subdirectory(settings/modules/phosphor)
 
 include(GNUInstallDirs)
+
+# The completion scripts. At each Tab, a script asks phosphorctl for the words, and phosphorctl asks the compositor that
+# runs. So the scripts name no function.
+set(PHOSPHOR_ZSH_COMPLETION_DIR "" CACHE STRING
+    "The folder for the zsh completion script. Empty: zsh/site-functions in the data folder")
+set(_phosphor_zsh_completion_dir "${PHOSPHOR_ZSH_COMPLETION_DIR}")
+if(_phosphor_zsh_completion_dir STREQUAL "")
+    set(_phosphor_zsh_completion_dir "${CMAKE_INSTALL_DATADIR}/zsh/site-functions")
+endif()
+foreach(_phosphorctl_shell bash zsh fish)
+    add_custom_command(OUTPUT phosphorctl.${_phosphorctl_shell}
+        COMMAND phosphorctl completion ${_phosphorctl_shell} > phosphorctl.${_phosphorctl_shell}
+        DEPENDS phosphorctl
+        VERBATIM)
+endforeach()
+add_custom_target(phosphorctl_completions ALL DEPENDS phosphorctl.bash phosphorctl.zsh phosphorctl.fish)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/phosphorctl.bash"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/bash-completion/completions" RENAME phosphorctl)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/phosphorctl.zsh"
+    DESTINATION "${_phosphor_zsh_completion_dir}" RENAME _phosphorctl)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/phosphorctl.fish"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/fish/vendor_completions.d")
+
+# The man page and docs/phosphorctl.md, from two files: the text about the program, and the schemas of the targets.
+# test_ipc_contract compares the schemas with the real targets, and writes them with PHOSPHOR_WRITE_SCHEMAS=1.
+set(_phosphorctl_program "${PROJECT_SOURCE_DIR}/src/ctl/phosphorctl.program.json")
+set(_phosphorctl_schemas "${PROJECT_SOURCE_DIR}/docs/phosphorctl.schemas.json")
+set(_phosphorctl_page "${PROJECT_SOURCE_DIR}/docs/phosphorctl.md")
+
+add_custom_command(OUTPUT phosphorctl.1
+    COMMAND PhosphorIpc::phosphor-ipc-reference man "${_phosphorctl_program}" "${_phosphorctl_schemas}"
+        --output phosphorctl.1
+    DEPENDS PhosphorIpc::phosphor-ipc-reference "${_phosphorctl_program}" "${_phosphorctl_schemas}"
+    VERBATIM)
+add_custom_target(phosphorctl_man ALL DEPENDS phosphorctl.1)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/phosphorctl.1" DESTINATION "${CMAKE_INSTALL_MANDIR}/man1")
+
+# `cmake --build build --target phosphorctl_page` writes the page. The test fails when the page does not match the two
+# files.
+add_custom_target(phosphorctl_page
+    COMMAND PhosphorIpc::phosphor-ipc-reference markdown "${_phosphorctl_program}" "${_phosphorctl_schemas}"
+        --output "${_phosphorctl_page}"
+    VERBATIM)
 if(DEFINED KDE_INSTALL_FULL_ICONDIR AND NOT "${KDE_INSTALL_FULL_ICONDIR}" STREQUAL "")
     set(_phosphor_install_icon_dir "${KDE_INSTALL_FULL_ICONDIR}")
 else()

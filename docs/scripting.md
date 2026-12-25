@@ -142,7 +142,7 @@ phosphorctl call plugins.disable --arg pluginId=example.window-logger
 phosphorctl call plugins.invoke --arg pluginId=example.window-logger --arg actionName=toggle-zoom
 ```
 
-Phosphor broadcasts a `plugins.changed` IPC event when plugins load, unload, reload, toggle, or auto-disable.
+[phosphorctl.md](phosphorctl.md) lists each function and event of the target with its arguments and errors.
 
 ## Limits
 

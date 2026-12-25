@@ -19,6 +19,12 @@ path = [
 SPDX-FileCopyrightText = "2026 Phosphor Works Team"
 SPDX-License-Identifier = "GPL-3.0-or-later"
 
+# The two sources of the reference page and the man page of phosphorctl.
+[[annotations]]
+path = ["docs/phosphorctl.schemas.json", "src/ctl/phosphorctl.program.json"]
+SPDX-FileCopyrightText = "2026 Phosphor Works Team"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
 # Upstream Wayland protocols, unchanged from their projects.
 [[annotations]]
 path = "protocols/input-method-unstable-v2.xml"
