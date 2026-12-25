@@ -264,6 +264,24 @@ QVariantList OutputsIpcTarget::list()
     return result;
 }
 
+bool OutputsIpcTarget::keepChoice(OutputId id)
+{
+    // While another virtual terminal is active, the output waits for its whole configuration. One choice is no reason
+    // to drop the rest of it.
+    if (const IBackend* const backend = m_compositor->backend(); !backend || backend->canConfigureOutputs()) {
+        m_compositor->forgetDueOutputConfiguration(id);
+    }
+    return true;
+}
+
+bool OutputsIpcTarget::requireConfigurableOutputs()
+{
+    const IBackend* const backend = m_compositor->backend();
+    return !backend || backend->canConfigureOutputs()
+        || fail(PhosphorIpc::ErrorCode::Unavailable,
+                QStringLiteral("Another virtual terminal is active, so the outputs cannot change now"));
+}
+
 bool OutputsIpcTarget::setMode(const QString& name, int width, int height, int refreshMilliHz)
 {
     const OutputId oid = requireOutput(name);
@@ -291,11 +309,14 @@ bool OutputsIpcTarget::setMode(const QString& name, int width, int height, int r
     }
     const OutputHot& hot = *m_compositor->outputs().hot(oid);
     if (hot.pixelWidth == width && hot.pixelHeight == height && hot.refreshMilliHz == refreshMilliHz) {
-        return true;
+        return keepChoice(oid);
     }
     if (!hot.enabled) {
         return fail(PhosphorIpc::ErrorCode::NotSupported,
                     QStringLiteral("Output %1 is off, so its mode cannot change").arg(name));
+    }
+    if (!requireConfigurableOutputs()) {
+        return false;
     }
     OutputConfigProposal proposal;
     proposal.output = oid;
@@ -307,7 +328,7 @@ bool OutputsIpcTarget::setMode(const QString& name, int width, int height, int r
         || !m_compositor->setOutputMode(oid, width, height, refreshMilliHz)) {
         return cannotUse();
     }
-    return true;
+    return keepChoice(oid);
 }
 
 bool OutputsIpcTarget::setScale(const QString& name, double scale)
@@ -325,7 +346,7 @@ bool OutputsIpcTarget::setScale(const QString& name, double scale)
         return fail(PhosphorIpc::ErrorCode::NotSupported,
                     QStringLiteral("Cannot change the scale of output %1").arg(name));
     }
-    return true;
+    return keepChoice(oid);
 }
 
 bool OutputsIpcTarget::setTransform(const QString& name, const QString& transform)
@@ -346,7 +367,7 @@ bool OutputsIpcTarget::setTransform(const QString& name, const QString& transfor
         return fail(PhosphorIpc::ErrorCode::NotSupported,
                     QStringLiteral("Cannot change the transform of output %1").arg(name));
     }
-    return true;
+    return keepChoice(oid);
 }
 
 bool OutputsIpcTarget::setPosition(const QString& name, int x, int y)
@@ -359,7 +380,7 @@ bool OutputsIpcTarget::setPosition(const QString& name, int x, int y)
         return fail(PhosphorIpc::ErrorCode::NotSupported,
                     QStringLiteral("Cannot change the position of output %1").arg(name));
     }
-    return true;
+    return keepChoice(oid);
 }
 
 bool OutputsIpcTarget::setEnabled(const QString& name, bool enabled)
@@ -371,6 +392,9 @@ bool OutputsIpcTarget::setEnabled(const QString& name, bool enabled)
     // The hardware goes first. An output that is off only here still shows its last frame.
     if (IBackend* const backend = m_compositor->backend();
         backend && m_compositor->outputs().hot(oid)->enabled != enabled) {
+        if (!requireConfigurableOutputs()) {
+            return false;
+        }
         OutputConfigProposal proposal;
         proposal.output = oid;
         proposal.enabled = enabled;
@@ -383,7 +407,7 @@ bool OutputsIpcTarget::setEnabled(const QString& name, bool enabled)
         return fail(PhosphorIpc::ErrorCode::NotSupported,
                     QStringLiteral("Cannot change the enabled state of output %1").arg(name));
     }
-    return true;
+    return keepChoice(oid);
 }
 
 bool OutputsIpcTarget::setVrrMode(const QString& mode)
@@ -433,7 +457,7 @@ bool OutputsIpcTarget::setHdr(const QString& name, bool enabled)
             emitOutputChanged(oid);
         }
     }
-    return true;
+    return keepChoice(oid);
 }
 
 bool OutputsIpcTarget::setSdrBrightness(const QString& name, double nits)
@@ -461,7 +485,7 @@ bool OutputsIpcTarget::setSdrBrightness(const QString& name, double nits)
             emitOutputChanged(oid);
         }
     }
-    return true;
+    return keepChoice(oid);
 }
 
 bool OutputsIpcTarget::setPrimary(const QString& name)
@@ -474,7 +498,7 @@ bool OutputsIpcTarget::setPrimary(const QString& name)
         fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Failed to mark output %1 as primary").arg(name));
         return false;
     }
-    return true;
+    return keepChoice(oid);
 }
 
 bool OutputsIpcTarget::setMirror(const QString& name, const QString& sourceName)
@@ -504,7 +528,7 @@ bool OutputsIpcTarget::setMirror(const QString& name, const QString& sourceName)
             emitOutputChanged(oid);
         }
     }
-    return true;
+    return keepChoice(oid);
 }
 
 bool OutputsIpcTarget::setOutputVrr(const QString& name, const QString& mode)
@@ -531,7 +555,7 @@ bool OutputsIpcTarget::setOutputVrr(const QString& name, const QString& mode)
              QStringLiteral("Failed to update per-output VRR mode for %1").arg(name));
         return false;
     }
-    return true;
+    return keepChoice(oid);
 }
 
 bool OutputsIpcTarget::setOutputDirectScanout(const QString& name, const QString& mode)
@@ -565,7 +589,7 @@ bool OutputsIpcTarget::setOutputDirectScanout(const QString& name, const QString
             emitOutputChanged(oid);
         }
     }
-    return true;
+    return keepChoice(oid);
 }
 
 bool OutputsIpcTarget::setOutputVfr(const QString& name, const QString& mode)
@@ -598,7 +622,7 @@ bool OutputsIpcTarget::setOutputVfr(const QString& name, const QString& mode)
             emitOutputChanged(oid);
         }
     }
-    return true;
+    return keepChoice(oid);
 }
 
 bool OutputsIpcTarget::setColorManagement(const QString& name, double hdrMinLuminance, double hdrMaxLuminance,
@@ -638,7 +662,7 @@ bool OutputsIpcTarget::setColorManagement(const QString& name, double hdrMinLumi
             emitOutputChanged(oid);
         }
     }
-    return true;
+    return keepChoice(oid);
 }
 
 bool OutputsIpcTarget::addCustomMode(const QString& name, int width, int height, int refreshMilliHz)

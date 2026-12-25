@@ -558,6 +558,18 @@ private Q_SLOTS:
         QCOMPARE(size(), before);
         QCOMPARE(backend->configurations.size(), 1U);
 
+        // Another virtual terminal is active, so the mode is not the reason.
+        backend->sessionActive = false;
+        const auto unavailable = setMode(1920, 1080);
+        QCOMPARE(unavailable.errorCode, QStringLiteral("UNAVAILABLE"));
+        QVERIFY(unavailable.errorMessage.contains(QStringLiteral("virtual terminal")));
+        const auto staysOn =
+            f.call(QStringLiteral("outputs"), QStringLiteral("setEnabled"), {QStringLiteral("OUT-1"), false});
+        QCOMPARE(staysOn.errorCode, QStringLiteral("UNAVAILABLE"));
+        QCOMPARE(size(), before);
+        QCOMPARE(backend->configurations.size(), 1U);
+        backend->sessionActive = true;
+
         backend->acceptsConfigurations = true;
         QCOMPARE(setMode(1920, 1080).result, QJsonValue(true));
         QCOMPARE(size(), QSize(1920, 1080));

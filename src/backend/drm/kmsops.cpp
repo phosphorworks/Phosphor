@@ -374,6 +374,31 @@ public:
         return true;
     }
 
+    std::uint32_t connectorCrtc(int drmFd, const KmsConnectorInfo& connector) override
+    {
+        drmModeObjectProperties* const props =
+            drmModeObjectGetProperties(drmFd, connector.connectorId, DRM_MODE_OBJECT_CONNECTOR);
+        if (!props) {
+            return 0;
+        }
+        std::uint32_t crtcId = 0;
+        for (std::uint32_t p = 0; p < props->count_props; ++p) {
+            if (props->props[p] == connector.props.crtcId) {
+                crtcId = static_cast<std::uint32_t>(props->prop_values[p]);
+            }
+        }
+        drmModeFreeObjectProperties(props);
+        return crtcId;
+    }
+
+    std::uint32_t planeCrtc(int drmFd, std::uint32_t planeId) override
+    {
+        drmModePlane* const plane = drmModeGetPlane(drmFd, planeId);
+        const std::uint32_t crtcId = plane ? plane->crtc_id : 0;
+        drmModeFreePlane(plane);
+        return crtcId;
+    }
+
     bool createPropertyBlob(int drmFd, const void* data, std::size_t length, std::uint32_t& outBlobId) override
     {
         outBlobId = 0;
@@ -549,13 +574,15 @@ public:
         drmEventContext ctx{};
         ctx.version = 3;
         ctx.page_flip_handler2 = [](int /*fd*/, unsigned int sequence, unsigned int tvSec, unsigned int tvUsec,
-                                    unsigned int crtcId, void* /*userData*/) {
+                                    unsigned int crtcId, void* userData) {
             if (!s_activeFlipList) {
                 return;
             }
             const std::uint64_t timeNs =
                 static_cast<std::uint64_t>(tvSec) * 1'000'000'000ULL + static_cast<std::uint64_t>(tvUsec) * 1'000ULL;
-            s_activeFlipList->push_back(KmsPageFlipEvent{crtcId, timeNs, sequence});
+            KmsPageFlipEvent event{crtcId, timeNs, sequence};
+            event.owner = reinterpret_cast<std::uintptr_t>(userData);
+            s_activeFlipList->push_back(event);
         };
 
         constexpr int kMaxEventsPerDrain = 256;

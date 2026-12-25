@@ -62,6 +62,11 @@ Q_SIGNALS:
     void outputRemoved(const QString& outputId);
 
 private:
+    /// The caller chose something for @p id, so no configuration that the hardware refused before may replace it.
+    /// Returns true.
+    bool keepChoice(OutputId id);
+    /// Fails while the hardware takes no configuration.
+    [[nodiscard]] bool requireConfigurableOutputs();
     [[nodiscard]] QVariantMap describeOutput(OutputId id) const;
     void emitOutputChanged(OutputId id);
     void broadcastAllOutputsChanged();

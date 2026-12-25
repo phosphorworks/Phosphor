@@ -917,6 +917,24 @@ struct SessionUnlockObserver
     void (*onUnlocked)(void* userData) = nullptr;
 };
 
+/// Why the stored configuration of the set of monitors does not apply as it is.
+enum class StoredOutputProblem : std::uint8_t {
+    /// The monitor does not have the stored size. The output takes its preferred mode and the rest of the entry.
+    ModeMissing,
+    /// The hardware refused the configuration of the whole set. The outputs stay as they are.
+    Refused,
+};
+
+/// Plain function-pointer observer for the configuration of outputs (no QObject in core).
+struct OutputConfigurationObserver
+{
+    void* userData = nullptr;
+    /// Apply the configuration of the host to this output again. The hardware could not take it before, or the modes
+    /// of the monitor changed.
+    void (*onConfigurationDue)(void* userData, OutputId id) = nullptr;
+    void (*onStoredProblem)(void* userData, std::string_view outputName, StoredOutputProblem problem) = nullptr;
+};
+
 /// Plain function-pointer observer for placement, workspace, and IPC boundaries (no QObject in core).
 struct PlacementObserver
 {
@@ -1150,6 +1168,33 @@ public:
         m_sessionUnlockObserver = observer;
     }
 
+    void setOutputConfigurationObserver(const OutputConfigurationObserver& observer) noexcept
+    {
+        m_outputConfigurationObserver = observer;
+    }
+
+    /// Whether the hardware refused the last configuration of @p id by the host. Then onConfigurationDue comes when the
+    /// session becomes active again.
+    void setOutputConfigurationDue(OutputId id, bool due);
+    /// The user gave @p id another configuration, so no refused one of before may replace it.
+    void forgetDueOutputConfiguration(OutputId id);
+    /// The host has another configuration for the set of monitors, so no refused stored one may replace it.
+    void forgetDueStoredConfiguration() noexcept
+    {
+        m_storedOutputConfigDue = false;
+    }
+    /// Apply each configuration that the hardware refused since the last call. The backend calls this when its session
+    /// becomes active.
+    void applyDueOutputConfigurations();
+
+    /// Ask the host for the configuration of an output that is there already.
+    void requestOutputConfiguration(OutputId id)
+    {
+        if (m_outputConfigurationObserver.onConfigurationDue) {
+            m_outputConfigurationObserver.onConfigurationDue(m_outputConfigurationObserver.userData, id);
+        }
+    }
+
     void setSystemBellObserver(const SystemBellObserver& observer) noexcept
     {
         m_systemBellObserver = observer;
@@ -1256,6 +1301,10 @@ public:
     [[nodiscard]] bool isIdleVfrAllowed() const noexcept;
     bool setOutputColorManagement(OutputId id, float hdrMinLuminanceNits, float hdrMaxLuminanceNits,
                                   bool nightLightEnabled);
+    /// The mode that a configuration of this size and rate gives an output: the one that the output shows for it, or
+    /// the preferred mode when the monitor does not have the size.
+    [[nodiscard]] OutputModeInfo outputModeFor(OutputId id, std::int32_t width, std::int32_t height,
+                                               std::int32_t refreshMilliHz) const;
     /// The refresh rate that the output has when it gets a mode of this size and refresh rate.
     [[nodiscard]] std::int32_t outputRefreshFor(OutputId id, std::int32_t width, std::int32_t height,
                                                 std::int32_t refreshMilliHz) const;
@@ -3508,6 +3557,9 @@ private:
     SessionObserver m_sessionObserver{};
     SystemBellObserver m_systemBellObserver{};
     SessionUnlockObserver m_sessionUnlockObserver{};
+    OutputConfigurationObserver m_outputConfigurationObserver{};
+    std::vector<OutputId> m_dueOutputConfigurations;
+    bool m_storedOutputConfigDue = false;
     EffectsObserver m_effectsObserver{};
     [[nodiscard]] float activePointerScrollFactor() const noexcept;
     std::uint64_t startMotionTrack(OutputId outputId, MotionEventKind kind, std::uint32_t durationMs,

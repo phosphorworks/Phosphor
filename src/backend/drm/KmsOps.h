@@ -25,6 +25,8 @@ struct KmsPageFlipEvent
     bool wasAsyncFlip = false;
     bool poweredOff = false;
     bool powerOffFailed = false;
+    /// KmsOutput::flipOwner of the output that asked for the flip, or 0 when it is not known.
+    std::uint64_t owner = 0;
 };
 
 /// Abstract kernel KMS/DRM operations seam.
@@ -54,6 +56,13 @@ public:
     [[nodiscard]] virtual bool probeResources(int drmFd, std::vector<KmsConnectorInfo>& outConnectors,
                                               std::vector<KmsCrtcInfo>& outCrtcs,
                                               std::vector<KmsPlaneInfo>& outPlanes) = 0;
+
+    /// The CRTC that the kernel has for @p connector now, or 0 when it has none or does not know the connector any
+    /// more. The kernel can keep a connector that a dock took away while a CRTC has it.
+    [[nodiscard]] virtual std::uint32_t connectorCrtc(int drmFd, const KmsConnectorInfo& connector) = 0;
+
+    /// The CRTC that the kernel has for a plane now, or 0 when it has none.
+    [[nodiscard]] virtual std::uint32_t planeCrtc(int drmFd, std::uint32_t planeId) = 0;
 
     /// Create a DRM property blob (MODE_ID, GAMMA_LUT, FB_DAMAGE_CLIPS).
     [[nodiscard]] virtual bool createPropertyBlob(int drmFd, const void* data, std::size_t length,

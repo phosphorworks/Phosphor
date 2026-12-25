@@ -764,6 +764,7 @@ void WlrOutputManagementGlobal::executeConfig(ConfigBinding& cfg, bool commit)
     {
         const OutputChangeScope changes(*m_compositor);
         for (const auto& [oid, st] : cfg.configuredHeads) {
+            m_compositor->forgetDueOutputConfiguration(oid);
             (void)m_compositor->setOutputEnabled(oid, st.enabled);
             if (st.enabled) {
                 if (st.hasMode) {

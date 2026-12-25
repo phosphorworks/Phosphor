@@ -75,6 +75,11 @@ public:
         m_inner.stop(compositor);
     }
 
+    [[nodiscard]] bool canConfigureOutputs() const noexcept override
+    {
+        return sessionActive;
+    }
+
     bool applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals, bool /*commit*/) override
     {
         configurations.push_back(proposals);
@@ -83,6 +88,8 @@ public:
 
     std::vector<std::vector<OutputConfigProposal>> configurations;
     bool acceptsConfigurations = true;
+    /// False while another virtual terminal is active.
+    bool sessionActive = true;
 
 private:
     HeadlessBackend m_inner;

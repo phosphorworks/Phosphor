@@ -30,6 +30,8 @@ struct KmsHotplugResult
     std::vector<std::uint32_t> removedConnectors;
     std::vector<std::uint32_t> badLinkConnectors;
     std::vector<std::uint32_t> modeChangedConnectors;
+    /// Connectors whose list of modes changed. The configured mode can be there now, or be gone.
+    std::vector<std::uint32_t> newModesConnectors;
     std::vector<std::uint32_t> reassignedConnectors;
     std::vector<std::uint32_t> powerResetConnectors;
 };
@@ -53,6 +55,8 @@ struct KmsOutput
     std::uint32_t cursorPlaneId = 0;
     std::vector<std::uint32_t> overlayPlaneIds;
     OutputId outputId;
+    /// Names this output on its CRTC in each flip. The event of a flip can come after the CRTC has another output.
+    std::uint64_t flipOwner = 0;
 
     bool enabled = true;
     bool powerOn = true;
@@ -244,7 +248,8 @@ public:
         return it == self.m_outputs.end() ? nullptr : &*it;
     }
 
-    [[nodiscard]] KmsOutput* findOutputByCrtc(std::uint32_t crtcId) noexcept;
+    /// The output that @p event belongs to, or nothing when that output left the CRTC since.
+    [[nodiscard]] KmsOutput* findOutputByFlip(const KmsPageFlipEvent& event) noexcept;
     [[nodiscard]] const KmsConnectorInfo* findConnector(std::uint32_t connectorId) const noexcept;
     [[nodiscard]] const KmsCrtcInfo* findCrtc(std::uint32_t crtcId) const noexcept;
     [[nodiscard]] const KmsPlaneInfo* findPlane(std::uint32_t planeId) const noexcept;
@@ -300,8 +305,7 @@ public:
     /// Submit an atomic page flip for @p outputId using @p buffer, optional
     /// @p renderDoneSyncFd (taken and closed by this method), and framebuffer-coordinate damage.
     [[nodiscard]] bool presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
-                                          const OutputDamageRing::DamageList& damagePx, void* flipUserData = nullptr,
-                                          bool allowAsyncFlip = false);
+                                          const OutputDamageRing::DamageList& damagePx, bool allowAsyncFlip = false);
 
     /// Validate whether @p buffer can scan out directly on @p outputId's primary plane.
     /// Uses DRM_MODE_ATOMIC_TEST_ONLY and caches results by configuration key.
@@ -310,8 +314,7 @@ public:
     /// Submit an atomic zero-copy direct-scanout page flip on @p outputId using
     /// custom primary-plane SRC_* and CRTC_* properties. Takes ownership of @p acquireSyncFd.
     [[nodiscard]] bool presentDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer, int acquireSyncFd,
-                                            const OutputDamageRing::DamageList& damagePx, void* flipUserData = nullptr,
-                                            bool allowAsyncFlip = false);
+                                            const OutputDamageRing::DamageList& damagePx, bool allowAsyncFlip = false);
 
     /// Clear cached direct-scanout TEST_ONLY configurations (called on modeset or hotplug).
     void clearScanoutConfigCache() noexcept
@@ -332,7 +335,7 @@ public:
     /// Fallback presentation for CPU-readback RGBA8888 frames (for example on vkms without Vulkan export).
     [[nodiscard]] bool presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremul, std::int32_t width,
                                        std::int32_t height, std::int32_t strideBytes,
-                                       const OutputDamageRing::DamageList& damagePx, void* flipUserData = nullptr);
+                                       const OutputDamageRing::DamageList& damagePx);
 
     /// Whether a DRM writeback connector is compatible with @p outputId's CRTC.
     [[nodiscard]] bool hasWritebackConnector(OutputId outputId) const noexcept;
@@ -352,7 +355,7 @@ public:
 
     /// Commit any pending hardware cursor plane update on @p outputId when no
     /// primary flip ran for that output this frame.
-    void flushPendingCursor(OutputId outputId, void* flipUserData = nullptr);
+    void flushPendingCursor(OutputId outputId);
 
     /// Drain pending DRM page-flip events and update scanout state.
     [[nodiscard]] bool drainPageFlips(std::vector<KmsPageFlipEvent>& outFlips);
@@ -367,6 +370,13 @@ public:
     /// Resume after VT switch active: mark all outputs for full modeset, and turn off the ones that must be off.
     /// Another session can leave a routing that no request for one output can replace. Then all pipes go off first.
     void onSessionResumed();
+
+    /// Whether a CRTC did not go off, so that a monitor can wait for one or be on another one than its output. After a
+    /// resume, a hotplug corrects this.
+    [[nodiscard]] bool isHotplugDue() const noexcept
+    {
+        return m_allPipesOffDue || m_assignmentDue;
+    }
 
     [[nodiscard]] bool isSessionActive() const noexcept
     {
@@ -426,13 +436,23 @@ private:
     /// The size of a framebuffer of @p out, or zero when it is not known.
     [[nodiscard]] std::pair<std::int32_t, std::int32_t> framebufferSize(const KmsOutput& out,
                                                                         std::uint32_t fbId) const noexcept;
+    /// Match the connectors when some CRTCs did not go off. Such a CRTC and its planes serve only the connector that
+    /// the kernel has on it.
+    [[nodiscard]] std::vector<KmsAssignment> matchAroundLitCrtcs(std::vector<KmsConnectorInfo> connectors,
+                                                                 const std::vector<KmsCrtcInfo>& crtcs,
+                                                                 std::vector<KmsPlaneInfo> planes) const;
+    /// Update m_goneConnectors for a card that now lists the connectors @p present.
+    void updateGoneConnectors(const std::vector<KmsConnectorInfo>& present);
     /// Turn off each connector, CRTC and plane of the card, also those that no output of ours uses.
-    [[nodiscard]] bool turnAllPipesOff();
+    /// @p present are the connectors that the kernel lists now.
+    /// Returns the CRTCs that are off now. Their outputs need a new frame. m_allPipesOffDue stays set when a CRTC is
+    /// still on.
+    [[nodiscard]] std::vector<std::uint32_t> turnAllPipesOff(const std::vector<KmsConnectorInfo>& present);
     [[nodiscard]] bool ensureCursorBuffers(KmsOutput& out);
     [[nodiscard]] bool ensureShmFallbackBuffers(KmsOutput& out, std::uint32_t width, std::uint32_t height);
 
     [[nodiscard]] bool tryAsyncAtomicFlip(KmsOutput& out, std::uint32_t fbId, int atomicInFence,
-                                          const std::vector<drm_mode_rect>& damageClips, void* flipUserData);
+                                          const std::vector<drm_mode_rect>& damageClips);
 
     std::unique_ptr<IKmsOps> m_ops;
     int m_drmFd = -1;
@@ -444,11 +464,18 @@ private:
     bool m_sessionActive = true;
     bool m_initialized = false;
     std::uint64_t m_asyncPageFlipsSubmitted = 0;
+    std::uint64_t m_lastFlipOwner = 0;
 
     std::vector<KmsConnectorInfo> m_connectors;
     std::vector<KmsCrtcInfo> m_crtcs;
     std::vector<KmsPlaneInfo> m_planes;
     std::vector<KmsOutput> m_outputs;
+    /// An output went away or moved, but its old CRTC can still be on. The next hotplug or resume turns all pipes off.
+    bool m_allPipesOffDue = false;
+    /// The last hotplug matched around CRTCs that did not go off, so a monitor can wait for one.
+    bool m_assignmentDue = false;
+    /// The connectors that the kernel does not list any more, but that a CRTC still has.
+    std::vector<KmsConnectorInfo> m_goneConnectors;
 
     struct ScanoutConfigKey
     {

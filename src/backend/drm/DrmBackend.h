@@ -114,6 +114,7 @@ public:
     [[nodiscard]] std::optional<OutputModeInfo> findOutputMode(OutputId outputId, std::int32_t width,
                                                                std::int32_t height,
                                                                std::int32_t refreshMilliHz) const override;
+    [[nodiscard]] bool canConfigureOutputs() const noexcept override;
     [[nodiscard]] bool applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals,
                                                 bool commit) override;
     [[nodiscard]] bool supportsHardwareOutputPower(OutputId outputId) const noexcept override;

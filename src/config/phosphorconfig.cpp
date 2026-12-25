@@ -2393,12 +2393,15 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
     const bool nextEnabled = entry->enabled.value_or(oh->enabled);
     const std::int32_t fallbackRefresh = (oh->refreshMilliHz > 0) ? oh->refreshMilliHz : 60000;
     const std::int32_t wantedRefresh = entry->refreshMilliHz.value_or(fallbackRefresh);
-    const std::int32_t nextRefresh = (entry->width.has_value() && entry->height.has_value())
-        ? compositor.outputRefreshFor(outputId, *entry->width, *entry->height, wantedRefresh)
-        : wantedRefresh;
+    // An output that stays off keeps its mode, which must be the one that the hardware has.
+    std::optional<OutputModeInfo> nextMode;
+    if (nextEnabled && entry->width.has_value() && entry->height.has_value()) {
+        nextMode = compositor.outputModeFor(outputId, *entry->width, *entry->height, wantedRefresh);
+    }
     const bool enableChanged = entry->enabled.has_value() && (*entry->enabled != oh->enabled);
-    const bool modeChanged = nextEnabled && entry->width.has_value() && entry->height.has_value()
-        && (*entry->width != oh->pixelWidth || *entry->height != oh->pixelHeight || nextRefresh != oh->refreshMilliHz);
+    const bool modeChanged = nextMode
+        && (nextMode->width != oh->pixelWidth || nextMode->height != oh->pixelHeight
+            || nextMode->refreshMilliHz != oh->refreshMilliHz);
 
     // Commit KMS modeset / enablement through the active backend only when hardware mode or enablement actually
     // changes.
@@ -2407,11 +2410,11 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
         prop.output = outputId;
         prop.enabled = nextEnabled;
         if (nextEnabled) {
-            if (entry->width.has_value() && entry->height.has_value()) {
+            if (nextMode) {
                 prop.hasMode = true;
-                prop.width = *entry->width;
-                prop.height = *entry->height;
-                prop.refreshMilliHz = nextRefresh;
+                prop.width = nextMode->width;
+                prop.height = nextMode->height;
+                prop.refreshMilliHz = nextMode->refreshMilliHz;
             }
             if (entry->x.has_value() && entry->y.has_value()) {
                 prop.hasPosition = true;
@@ -2429,10 +2432,20 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
         }
         const std::vector<OutputConfigProposal> proposals{prop};
         if (!compositor.backend()->applyOutputConfiguration(proposals, /*commit=*/true)) {
-            qCWarning(lcPhosphorConfig) << "Backend rejected persisted output configuration for"
-                                        << QString::fromStdString(oc->name);
+            compositor.setOutputConfigurationDue(outputId, true);
+            if (compositor.backend()->canConfigureOutputs()) {
+                qCWarning(lcPhosphorConfig)
+                    << "Backend rejected persisted output configuration for" << QString::fromStdString(oc->name);
+            }
             return false;
         }
+    }
+
+    compositor.setOutputConfigurationDue(outputId, false);
+    if (nextMode && (nextMode->width != *entry->width || nextMode->height != *entry->height)) {
+        qCWarning(lcPhosphorConfig) << "Output" << QString::fromStdString(oc->name) << "has no mode with the size"
+                                    << *entry->width << "x" << *entry->height << "of its configuration. It uses"
+                                    << nextMode->width << "x" << nextMode->height;
     }
 
     if (entry->enabled.has_value()) {
@@ -2441,8 +2454,8 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
             return true;
         }
     }
-    if (entry->width.has_value() && entry->height.has_value()) {
-        (void)compositor.setOutputMode(outputId, *entry->width, *entry->height, nextRefresh);
+    if (nextMode) {
+        (void)compositor.setOutputMode(outputId, nextMode->width, nextMode->height, nextMode->refreshMilliHz);
     }
     if (entry->scale.has_value()) {
         (void)compositor.setOutputScale(outputId, *entry->scale);
@@ -2518,6 +2531,7 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     }
     {
         // Every output of the configuration and the XWayland scale mode apply as one change.
+        compositor.forgetDueStoredConfiguration();
         const OutputChangeScope outputChanges(compositor);
         if (xwayland) {
             xwayland->setScaleMode(m_data.xwaylandScaleMode);
