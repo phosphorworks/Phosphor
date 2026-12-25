@@ -21,6 +21,11 @@ Rectangle {
     // One window has space for a title that is longer than its picture.
     readonly property real _least: 360
 
+    // The switcher has no keyboard focus, so a screen reader does not follow the selection by itself.
+    function _announce() {
+        if (windows.current >= 0)
+            Accessible.announce(cells.itemAt(windows.current)?.Accessible.name ?? windows.currentTitle, Accessible.Assertive);
+    }
     // Moves the row so that the selected window shows.
     function _reveal() {
         const middle = (windows.current + 0.5) * _cell + windows.current * strip.spacing - view.width / 2;
@@ -40,6 +45,9 @@ Rectangle {
     Connections {
         function onCurrentChanged() {
             root._reveal();
+        }
+        function onCurrentWindowChanged() {
+            root._announce();
         }
 
         target: root.windows
@@ -71,6 +79,7 @@ Rectangle {
             // The switcher opens at the selected window, and only later moves are springs.
             Component.onCompleted: {
                 root._reveal();
+                root._announce();
                 ready = true;
             }
 
@@ -86,6 +95,8 @@ Rectangle {
                 spacing: Metrics.gap
 
                 Repeater {
+                    id: cells
+
                     model: root.windows
 
                     // The selected window has the tint of the current row and the accent edge.
@@ -94,6 +105,7 @@ Rectangle {
 
                         required property int index
                         required property string title
+                        required property string appId
                         required property string picture
                         required property string icon
                         required property bool minimized
@@ -109,7 +121,7 @@ Rectangle {
                         scale: press.pressed ? Metrics.pressScale : 1
 
                         Accessible.role: Accessible.ListItem
-                        Accessible.name: title + (minimized ? qsTr(", minimized") : "") + (urgent ? qsTr(", needs you") : "")
+                        Accessible.name: (title || appId) + (minimized ? qsTr(", minimized") : "") + (urgent ? qsTr(", needs you") : "")
                         Accessible.selected: isCurrent
                         Accessible.onPressAction: root.windows.pick(index)
 

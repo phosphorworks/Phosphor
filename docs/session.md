@@ -347,7 +347,8 @@ test does not depend on animation timing or on how long it runs, and does not to
   page of the settings app writes both keys, so applying that page in a test session turns the timers on again.
 - By default, test mode does not publish the placement D-Bus API (`org.phosphor_works.Placement`). A desktop daemon
   can already own that name on the user's session bus. Pass `--session-bus` to publish the API on a private session
-  bus, such as the bus of a nested test session. Shells such as Lambent read placement state only over this API.
+  bus, such as the bus of a nested test session. Shells such as Lambent read placement state only over this API. The
+  same option lets a screen reader on that bus read Phosphor.
 
 With `--session-bus`, Phosphor checks `DBUS_SESSION_BUS_ADDRESS` before it connects to any bus. It exits when it
 refuses the address:

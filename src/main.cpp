@@ -36,6 +36,7 @@
 
 #include <QCommandLineOption>
 #include <QCommandLineParser>
+#include <QDBusConnection>
 #include <QDebug>
 #include <QDir>
 #include <QGuiApplication>
@@ -323,6 +324,8 @@ int main(int argc, char* argv[])
         switch (Phosphor::classifyTestSessionBus(busAddress, Phosphor::userSessionBusPaths(),
                                                  qEnvironmentVariable(Phosphor::kPrivateSessionBusEnv))) {
         case Phosphor::TestSessionBusVerdict::Private:
+            // It can name the accessibility bus of the user's session, and Qt goes there first.
+            qunsetenv("AT_SPI_BUS_ADDRESS");
             break;
         case Phosphor::TestSessionBusVerdict::Unset:
             QTextStream(stderr) << "--test-mode --session-bus needs a private session bus, but "
@@ -384,7 +387,7 @@ int main(int argc, char* argv[])
                        "session bus. Phosphor refuses it when DBUS_SESSION_BUS_ADDRESS is unset or names the "
                        "user's own bus ($XDG_RUNTIME_DIR/bus or /run/user/UID/bus). An abstract, tcp or "
                        "/tmp/dbus-* address also needs PHOSPHOR_PRIVATE_SESSION_BUS set to the same address. "
-                       "Normal sessions always publish the API."));
+                       "A screen reader on that bus can then read Phosphor too. Normal sessions always do both."));
     QCommandLineOption animationsOption(
         QStringLiteral("animations"),
         QStringLiteral("With --test-mode and no config file, keep window animations on."));
@@ -816,6 +819,10 @@ int main(int argc, char* argv[])
     if (!placementController.start()) {
         QTextStream(stderr) << "Warning: failed to start in-process placement runtime\n";
     }
+    auto* const platform = Phosphor::PhosphorPlatformIntegration::instance();
+    if (platform && placementOpts.registerOnSessionBus) {
+        platform->startAccessibility(QDBusConnection::sessionBus());
+    }
 
     Phosphor::PluginHost pluginHost(&compositor);
     pluginHost.setPartsProvider([&placementController](Phosphor::WorkspaceId workspace) {
@@ -1129,6 +1136,9 @@ int main(int argc, char* argv[])
     pluginHost.unloadAll();
     sessionManager.stop();
     cmdRunnerCtx.sessionManager = nullptr;
+    if (platform) {
+        platform->stopAccessibility();
+    }
     placementController.stop();
     if (sigIntSource) {
         wl_event_source_remove(sigIntSource);
