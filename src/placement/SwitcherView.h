@@ -28,6 +28,7 @@ class SwitcherModel final : public QAbstractListModel
 public:
     enum Role {
         TitleRole = Qt::UserRole + 1,
+        AppIdRole,
         PictureRole,
         IconRole,
         MinimizedRole,
@@ -38,6 +39,7 @@ public:
     {
         ViewId view;
         QString title;
+        QString appId; ///< The name for a screen reader when the window has no title
         QString picture;
         QString icon;
         bool minimized = false;
@@ -48,7 +50,7 @@ public:
         /// Whether the switcher shows the two in the same way.
         [[nodiscard]] bool showsLike(const Window& other) const
         {
-            return title == other.title && picture == other.picture && icon == other.icon
+            return title == other.title && appId == other.appId && picture == other.picture && icon == other.icon
                 && minimized == other.minimized && urgent == other.urgent;
         }
     };
@@ -79,6 +81,8 @@ public:
 Q_SIGNALS:
     void currentChanged();
     void currentTitleChanged();
+    /// A different window is the selected one, also when it took the place of a window that closed.
+    void currentWindowChanged();
     void picked(int index);
 
 private:

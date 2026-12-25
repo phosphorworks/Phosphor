@@ -3,7 +3,7 @@
 
 # Input methods and accessibility
 
-This page describes Wayland input method protocols, output magnification, color filters, configuration keys, and `accessibility` IPC commands in Phosphor. It is for users and developers who configure input methods or accessibility features.
+This page describes Wayland input method protocols, output magnification, color filters, screen readers, configuration keys, and `accessibility` IPC commands in Phosphor. It is for users and developers who configure input methods or accessibility features.
 
 ## Input method protocols
 
@@ -44,6 +44,16 @@ While zoom or a color filter is active:
 | `centered` | Keeps the magnified viewport centered on the pointer, clamped at output edges. |
 | `proportional` | Maps the pointer position across the full output linearly to the viewport scroll range. |
 | `push` | Keeps the viewport still inside an inner margin and pans only when the pointer pushes the margin edge. |
+
+## Screen readers
+
+A screen reader reads the parts that Phosphor draws itself, such as the window switcher and the overview. The window switcher also announces each window that you select. The screen reader uses AT-SPI, as it does for applications. The windows of applications speak to the screen reader directly, and Phosphor takes no part in that.
+
+Phosphor watches `org.a11y.Bus` on the session bus. When a program sets `ScreenReaderEnabled` or `IsEnabled` in `org.a11y.Status`, Phosphor connects to the accessibility bus. Until then, Phosphor starts no accessibility program, sends no accessibility event and has no second bus connection. The connection ends when both values are off again.
+
+Phosphor asks the registry of the accessibility bus without a wait, so a registry that starts slowly does not stop the screen. When the registry does not answer or ends, Phosphor tries again. Some later answers have a wait, because Qt has no option for this. See [Limits](#limits).
+
+With `--test-mode`, Phosphor does this only with `--session-bus`.
 
 ## Configuration
 
@@ -88,6 +98,8 @@ phosphorctl call accessibility.setReducedMotion --arg enabled=true
 | Zoom factor (`zoom`) | `1.0x` to `16.0x` | Config values clamp to range. IPC rejects values outside range. |
 | Zoom step (`zoomStep`) | `0.05x` to `4.0x` | Config values clamp to range. IPC rejects values outside range. |
 | Normalized zoom center (`centerX`, `centerY`) | `0.0` to `1.0` | Internal helpers clamp values to range. IPC rejects values outside range. |
+| Tries to start the screen reader connection | 5 after the first | Phosphor stops until a program changes the accessibility status, or until the accessibility bus starts again. |
+| Wait for the accessibility bus (at each connection) and for its registry (when the bridge of Qt starts, and when a program adds or removes a listener) | 25 seconds for each call | A bus or a registry that hangs at that moment stops the screen until the limit. Then the session continues. |
 | Push tracking margin | 15% per viewport edge | Viewport pans when the pointer enters the outer 15% band of the magnified view. |
 
 ## See also

@@ -28,6 +28,7 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QColor>
+#include <QAccessible>
 #include <QCoreApplication>
 #include <QDir>
 #include <QGuiApplication>
@@ -1895,16 +1896,33 @@ private Q_SLOTS:
         QVERIFY2(comp.views().hot(second)->minimized, "the press picked the first window");
         QCOMPARE(comp.activeView(), first);
 
-        // The switcher gets smaller when a window closes. A press beside it ends the switch.
+        // The switcher gets smaller when a window closes. A press beside it ends the switch. A screen reader hears each
+        // window that becomes the selected one, also when it takes the place of a window that closed. The windows have
+        // no title, so it hears their application ids, and the switcher shows no text.
+        static QStringList spoken;
+        spoken.clear();
+        const auto oldHandler = QAccessible::installUpdateHandler([](QAccessibleEvent* event) {
+            if (event->type() == QAccessible::Announcement) {
+                spoken.append(static_cast<QAccessibleAnnouncementEvent*>(event)->message());
+            }
+        });
+        const auto endHandler = qScopeGuard([oldHandler] {
+            QAccessible::installUpdateHandler(oldHandler);
+        });
         hold();
         QTRY_VERIFY(view->model());
         frames(2);
+        QCOMPARE(spoken.size(), 1);
+        QCOMPARE(spoken.back(), QStringLiteral("second, minimized"));
+        QCOMPARE(view->model()->currentTitle(), QString());
         const int width = view->geometry().width;
         const double edge = view->geometry().x + 4.0;
         comp.injectPointerMotionAbsolute(now, edge, view->geometry().y + 60.0);
         comp.views().hot(second)->mapped = false;
         frames(1);
         QCOMPARE(view->model()->rowCount(), 1);
+        QCOMPARE(spoken.size(), 2);
+        QCOMPARE(spoken.back(), QStringLiteral("first"));
         QTRY_VERIFY(view->geometry().width < width);
         QVERIFY(edge < view->geometry().x);
         click();
@@ -1932,6 +1950,18 @@ private Q_SLOTS:
         frames(3);
         QCOMPARE(view->model()->currentTitle(), QStringLiteral("one two three"));
         QCOMPARE(view->geometry().height, height);
+
+        // A screen reader hears the title of a window that has one.
+        comp.endWindowSwitch(false);
+        release();
+        hold();
+        QTRY_VERIFY(view->model());
+        frames(2);
+        const SwitcherModel::Window& titled =
+            view->model()->windows()[static_cast<std::size_t>(view->model()->current())];
+        QCOMPARE(titled.view, selected);
+        QCOMPARE(spoken.back(),
+                 QStringLiteral("one two three") + (titled.minimized ? QStringLiteral(", minimized") : QString()));
 
         // The springs of the switcher follow the reduced motion of the compositor.
         comp.endWindowSwitch(false);
@@ -1965,6 +1995,7 @@ private Q_SLOTS:
         model.setWindows({window(1, "a"), window(2, "b"), window(3, "c")}, 2);
         const QSignalSpy current(&model, &SwitcherModel::currentChanged);
         const QSignalSpy title(&model, &SwitcherModel::currentTitleChanged);
+        const QSignalSpy selected(&model, &SwitcherModel::currentWindowChanged);
         const QSignalSpy reset(&model, &QAbstractItemModel::modelReset);
         const QSignalSpy removed(&model, &QAbstractItemModel::rowsRemoved);
 
@@ -1978,6 +2009,14 @@ private Q_SLOTS:
         QCOMPARE(current.count(), 1);
         QCOMPARE(title.count(), 1);
         QCOMPARE(model.currentTitle(), QStringLiteral("new"));
+        QCOMPARE(selected.count(), 0);
+
+        // The next window takes the place of the selected one, with the same title.
+        model.setWindows({window(1, "a"), window(3, "new"), window(4, "new")}, 1);
+        model.setWindows({window(1, "a"), window(4, "new")}, 1);
+        QCOMPARE(current.count(), 1);
+        QCOMPARE(title.count(), 1);
+        QCOMPARE(selected.count(), 1);
 
         model.setWindows({}, -1);
         QCOMPARE(model.rowCount(), 0);

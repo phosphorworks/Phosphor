@@ -5,6 +5,7 @@
 
 #include <backend/IBackend.h>
 #include <core/Handle.h>
+#include <qpa/AccessibilityBridge.h>
 
 #include <QtGui/private/qbasicvulkanplatforminstance_p.h>
 #include <QtGui/qpa/qplatformbackingstore.h>
@@ -15,6 +16,7 @@
 #include <QtGui/qpa/qplatformservices.h>
 #include <QtGui/qpa/qplatformwindow.h>
 
+#include <chrono>
 #include <memory>
 #include <unordered_map>
 
@@ -168,6 +170,13 @@ public:
     QPlatformVulkanInstance* createPlatformVulkanInstance(QVulkanInstance* instance) const override;
     QStringList themeNames() const override;
     QPlatformTheme* createPlatformTheme(const QString& name) const override;
+    QPlatformAccessibility* accessibility() const override;
+
+    /// Let a screen reader on @p sessionBus read the QML surfaces. Without this call, Phosphor opens no bus for it.
+    void startAccessibility(const QDBusConnection& sessionBus,
+                            std::chrono::milliseconds retryDelay = AccessibilityBridge::kRetryDelay);
+    /// End the connection to the screen reader while the application still exists.
+    void stopAccessibility();
 
     /// Synchronize Qt's QScreen list with compositor outputs.
     void syncOutputAdded(OutputId id, const OutputHot& hot, const OutputCold& cold);
@@ -181,6 +190,7 @@ private:
     std::unique_ptr<QPlatformFontDatabase> m_fontDatabase;
     std::unique_ptr<QPlatformNativeInterface> m_nativeInterface;
     std::unique_ptr<QPlatformServices> m_services;
+    std::unique_ptr<AccessibilityBridge> m_accessibility;
     std::unordered_map<OutputId, PhosphorScreen*> m_screens;
     PhosphorScreen* m_placeholderScreen = nullptr;
 };

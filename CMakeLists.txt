@@ -524,6 +524,8 @@ endif()
 add_library(phosphor_qpa STATIC
     src/qpa/PhosphorPlatformIntegration.h
     src/qpa/phosphorplatformintegration.cpp
+    src/qpa/AccessibilityBridge.h
+    src/qpa/accessibilitybridge.cpp
 )
 
 target_compile_definitions(phosphor_qpa PRIVATE QT_STATICPLUGIN)
@@ -532,6 +534,7 @@ target_link_libraries(phosphor_qpa
     PUBLIC
         phosphor_core
         Qt6::Core
+        Qt6::DBus
         Qt6::Gui
         Qt6::GuiPrivate
         Vulkan::Headers

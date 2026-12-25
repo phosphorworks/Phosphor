@@ -86,6 +86,8 @@ QVariant SwitcherModel::data(const QModelIndex& index, int role) const
     switch (role) {
     case TitleRole:
         return window.title;
+    case AppIdRole:
+        return window.appId;
     case PictureRole:
         return window.picture;
     case IconRole:
@@ -101,11 +103,8 @@ QVariant SwitcherModel::data(const QModelIndex& index, int role) const
 
 QHash<int, QByteArray> SwitcherModel::roleNames() const
 {
-    return {{TitleRole, "title"},
-            {PictureRole, "picture"},
-            {IconRole, "icon"},
-            {MinimizedRole, "minimized"},
-            {UrgentRole, "urgent"}};
+    return {{TitleRole, "title"}, {AppIdRole, "appId"},         {PictureRole, "picture"},
+            {IconRole, "icon"},   {MinimizedRole, "minimized"}, {UrgentRole, "urgent"}};
 }
 
 QString SwitcherModel::currentTitle() const
@@ -117,6 +116,11 @@ void SwitcherModel::setWindows(std::vector<Window> windows, int current)
 {
     const QString oldTitle = currentTitle();
     const int oldCurrent = m_current;
+    const auto currentView = [this] {
+        return m_current >= 0 && m_current < rowCount() ? m_windows[static_cast<std::size_t>(m_current)].view
+                                                        : ViewId{};
+    };
+    const ViewId oldView = currentView();
     // A window that closes takes only its row away, so a press on a different window goes on.
     for (int row = rowCount() - 1; row >= 0; --row) {
         const ViewId view = m_windows[static_cast<std::size_t>(row)].view;
@@ -152,6 +156,9 @@ void SwitcherModel::setWindows(std::vector<Window> windows, int current)
     }
     if (currentTitle() != oldTitle) {
         Q_EMIT currentTitleChanged();
+    }
+    if (currentView() != oldView) {
+        Q_EMIT currentWindowChanged();
     }
 }
 
@@ -287,6 +294,7 @@ void SwitcherView::updateWindows(const WindowSwitch& run)
         window.view = view;
         // A client can put line breaks in the title, and the switcher has one line for it.
         window.title = QString::fromStdString(cold->title).simplified();
+        window.appId = QString::fromStdString(cold->appId);
         window.minimized = hot->minimized;
         window.urgent = hot->urgent;
         window.icon =

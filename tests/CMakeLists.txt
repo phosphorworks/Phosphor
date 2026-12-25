@@ -18,7 +18,7 @@ function(phosphor_configure_test_properties target)
     set_property(TEST ${target} APPEND PROPERTY ENVIRONMENT "XDG_RUNTIME_DIR=${test_runtime_dir}")
     set_tests_properties(${target} PROPERTIES
         TIMEOUT 60
-        ENVIRONMENT_MODIFICATION "WAYLAND_DISPLAY=unset:;DBUS_SESSION_BUS_ADDRESS=unset:;QT_QPA_PLATFORM=unset:;DISPLAY=unset:;PHOSPHOR_SOCKET=unset:;PHOSPHOR_PLACEMENT_SOCKET=unset:;LAMBENT_SOCKET=unset:;PHOSPHOR_VULKAN_VALIDATION=unset:;PHOSPHOR_VKMS_DEVICE=unset:;XDG_VTNR=unset:;SEATD_SOCK=unset:;LIBSEAT_BACKEND=unset:;XKB_DEFAULT_RULES=unset:;XKB_DEFAULT_MODEL=unset:;XKB_DEFAULT_LAYOUT=unset:;XKB_DEFAULT_VARIANT=unset:;XKB_DEFAULT_OPTIONS=unset:;XCURSOR_THEME=unset:;XCURSOR_SIZE=unset:;XCURSOR_PATH=unset:"
+        ENVIRONMENT_MODIFICATION "WAYLAND_DISPLAY=unset:;DBUS_SESSION_BUS_ADDRESS=unset:;AT_SPI_BUS_ADDRESS=unset:;QT_LINUX_ACCESSIBILITY_ALWAYS_ON=unset:;QT_QPA_PLATFORM=unset:;DISPLAY=unset:;PHOSPHOR_SOCKET=unset:;PHOSPHOR_PLACEMENT_SOCKET=unset:;LAMBENT_SOCKET=unset:;PHOSPHOR_VULKAN_VALIDATION=unset:;PHOSPHOR_VKMS_DEVICE=unset:;XDG_VTNR=unset:;SEATD_SOCK=unset:;LIBSEAT_BACKEND=unset:;XKB_DEFAULT_RULES=unset:;XKB_DEFAULT_MODEL=unset:;XKB_DEFAULT_LAYOUT=unset:;XKB_DEFAULT_VARIANT=unset:;XKB_DEFAULT_OPTIONS=unset:;XCURSOR_THEME=unset:;XCURSOR_SIZE=unset:;XCURSOR_PATH=unset:"
     )
 endfunction()
 
@@ -1879,6 +1879,72 @@ if(test_session_locked_hint_private_bus)
     set_property(TEST test_session_locked_hint APPEND PROPERTY ENVIRONMENT "PHOSPHOR_TEST_PRIVATE_BUS=1")
 endif()
 set_property(TEST test_session_locked_hint APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
+
+# The bridge to a screen reader, with a fake accessibility bus on a private bus.
+add_executable(test_accessibility_bridge
+    test_accessibility_bridge.cpp
+)
+target_link_libraries(test_accessibility_bridge
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        Qt6::Core
+        Qt6::DBus
+        Qt6::Gui
+        Qt6::Qml
+        Qt6::Quick
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_accessibility_bridge PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+set(test_accessibility_bridge_private_bus OFF)
+if(PHOSPHOR_DBUS_RUN_SESSION AND EXISTS "${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf")
+    # The same private bus, with two services that it can start. The accessibility bus only leaves a file, which shows
+    # that Phosphor does not start the real one. The registry never answers, so a program that waits for it stops. Both
+    # end with an error, because the bus keeps the calls for a service that ends without one.
+    set(test_accessibility_bridge_dir "${CMAKE_BINARY_DIR}/test-xdg/test_accessibility_bridge/bus")
+    file(MAKE_DIRECTORY "${test_accessibility_bridge_dir}/services")
+    file(READ "${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf" test_accessibility_bridge_conf)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf")
+    string(REPLACE "<type>session</type>"
+        "<type>session</type><servicedir>${test_accessibility_bridge_dir}/services</servicedir>"
+        test_accessibility_bridge_conf "${test_accessibility_bridge_conf}")
+    if(NOT test_accessibility_bridge_conf MATCHES "/services</servicedir>")
+        message(FATAL_ERROR "test-session-bus.conf has no <type>session</type>, so test_accessibility_bridge gets no "
+                            "service directory")
+    endif()
+    file(WRITE "${test_accessibility_bridge_dir}/session.conf" "${test_accessibility_bridge_conf}")
+    file(WRITE "${test_accessibility_bridge_dir}/services/org.a11y.Bus.service"
+        "[D-BUS Service]\nName=org.a11y.Bus\nExec=/bin/sh -c \"touch '${test_accessibility_bridge_dir}/started'; exit 1\"\n")
+    file(WRITE "${test_accessibility_bridge_dir}/services/org.a11y.atspi.Registry.service"
+        "[D-BUS Service]\nName=org.a11y.atspi.Registry\nExec=/bin/sh -c \"sleep 8; exit 1\"\n")
+    add_test(NAME test_accessibility_bridge
+        COMMAND "${PHOSPHOR_DBUS_RUN_SESSION}"
+                "--config-file=${test_accessibility_bridge_dir}/session.conf"
+                "--"
+                "$<TARGET_FILE:test_accessibility_bridge>"
+    )
+    set(test_accessibility_bridge_private_bus ON)
+else()
+    message(WARNING "test_accessibility_bridge cannot start a private bus, because dbus-run-session or "
+                    "test-session-bus.conf is missing")
+    add_test(NAME test_accessibility_bridge COMMAND test_accessibility_bridge)
+endif()
+phosphor_configure_test_properties(test_accessibility_bridge)
+if(test_accessibility_bridge_private_bus)
+    set_property(TEST test_accessibility_bridge APPEND PROPERTY ENVIRONMENT
+        "PHOSPHOR_TEST_PRIVATE_BUS=1"
+        "PHOSPHOR_TEST_BUS_STARTED=${test_accessibility_bridge_dir}/started")
+endif()
+set_property(TEST test_accessibility_bridge APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QT_QPA_PLATFORMTHEME=unset:"
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"

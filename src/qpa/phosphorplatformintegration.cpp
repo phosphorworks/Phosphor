@@ -279,6 +279,25 @@ QPlatformTheme* PhosphorPlatformIntegration::createPlatformTheme(const QString& 
     return new PhosphorPlatformTheme;
 }
 
+QPlatformAccessibility* PhosphorPlatformIntegration::accessibility() const
+{
+    if (m_accessibility && m_accessibility->platformAccessibility()) {
+        return m_accessibility->platformAccessibility();
+    }
+    return QPlatformIntegration::accessibility();
+}
+
+void PhosphorPlatformIntegration::startAccessibility(const QDBusConnection& sessionBus,
+                                                     std::chrono::milliseconds retryDelay)
+{
+    m_accessibility = std::make_unique<AccessibilityBridge>(sessionBus, retryDelay);
+}
+
+void PhosphorPlatformIntegration::stopAccessibility()
+{
+    m_accessibility.reset();
+}
+
 void PhosphorPlatformIntegration::removePlaceholderIfPresent()
 {
     if (m_placeholderScreen) {

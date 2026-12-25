@@ -54,7 +54,7 @@ structure-of-arrays tables, index-array scene trees, and per-frame arena allocat
 - Input methods and accessibility (`accessibility` IPC target): `zwp_text_input_manager_v3` v1 and privileged
   `zwp_input_method_manager_v2` v1 with overlay-layer input popups and non-looping keyboard grabs. Supports GPU output
   magnification (`1.0x` to `16.0x`), pointer tracking (`centered`, `proportional`, `push`), color inversion, and
-  grayscale filtering on SDR and HDR outputs.
+  grayscale filtering on SDR and HDR outputs. Screen readers get the QML surfaces of Phosphor over AT-SPI.
 - Luau scripting plugins (`plugins` IPC target): isolated per-plugin `PhosphorScripting::LuauEngine` virtual machines
   with a shared `ThreadCpu` watchdog, configurable memory caps, frozen `phosphor` action prelude, strict host-side
   action validation, and auto-disable on repeated timeouts or memory exhaustion.
