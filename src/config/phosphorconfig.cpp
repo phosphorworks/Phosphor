@@ -198,6 +198,18 @@ namespace {
     return QStringLiteral("click");
 }
 
+/// The command that calls @p function of Lambent, or runs @p otherwise when that call did not go out: there is no
+/// Lambent, or one from before the function. After any other error or a timeout the change can be made already, so a
+/// second command could make it twice. An old lambentctl has no exit code of its own for a missing connection.
+std::vector<std::string> lambentOr(const std::string& function, const std::string& otherwise)
+{
+    return {"sh", "-c",
+            "e=$(lambentctl call " + function
+                + " 2>&1 >/dev/null); c=$?; case \"$c:$e\" in 0:*) ;; "
+                  "3:*|126:*|127:*|*\"call: connect to \"*|1:*\"call: NO_SUCH_TARGET\"*|1:*\"call: NO_SUCH_FN\"*) exec "
+                + otherwise + ";; *) printf '%s\\n' \"$e\" >&2; exit \"$c\";; esac"};
+}
+
 } // namespace
 
 PhosphorConfigManager::PhosphorConfigManager(QString configPath)
@@ -266,40 +278,24 @@ std::vector<ConfigBindEntry> PhosphorConfigManager::defaultSessionBinds()
                {"sh", "-c",
                 "if command -v xdg-terminal-exec >/dev/null; then exec xdg-terminal-exec; else exec afterglow; fi"});
 
-    // Media and brightness keys -> PipeWire/backlight update + Lambent OSD.
+    // Media and brightness keys. Lambent changes the value and shows it.
     addDefault("default-volume-up", "XF86AudioRaiseVolume", {},
-               {"sh", "-c",
-                "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ && v=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ | awk "
-                "'{print int($2*100+0.5)}') && lambentctl call osd.show --arg kind=volume --arg value=\"$v\""},
+               lambentOr("audio.changeVolume --arg delta=5", "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+"),
                BindFlagAllowWhenLocked | BindFlagRepeat);
     addDefault("default-volume-down", "XF86AudioLowerVolume", {},
-               {"sh", "-c",
-                "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && v=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ | awk "
-                "'{print int($2*100+0.5)}') && lambentctl call osd.show --arg kind=volume --arg value=\"$v\""},
+               lambentOr("audio.changeVolume --arg delta=-5", "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"),
                BindFlagAllowWhenLocked | BindFlagRepeat);
     addDefault("default-volume-mute", "XF86AudioMute", {},
-               {"sh", "-c",
-                "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && v=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ | awk "
-                "'/MUTED/{print 0; next}{print int($2*100+0.5)}') && lambentctl call osd.show --arg kind=volume --arg "
-                "value=\"$v\""},
-               BindFlagAllowWhenLocked);
+               lambentOr("audio.toggleMuted", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"), BindFlagAllowWhenLocked);
     addDefault("default-mic-mute", "XF86AudioMicMute", {},
-               {"sh", "-c",
-                "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && v=$(wpctl get-volume @DEFAULT_AUDIO_SOURCE@ | awk "
-                "'/MUTED/{print 0; next}{print 1}') && lambentctl call osd.show --arg kind=mic --arg value=\"$v\""},
+               lambentOr("audio.toggleInputMuted", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"),
                BindFlagAllowWhenLocked);
-    addDefault(
-        "default-brightness-up", "XF86MonBrightnessUp", {},
-        {"sh", "-c",
-         "brightnessctl set +5% -q && v=$(brightnessctl -m | awk -F, '{gsub(/%/,\"\",$4); print $4}') && lambentctl "
-         "call osd.show --arg kind=brightness --arg value=\"$v\""},
-        BindFlagAllowWhenLocked | BindFlagRepeat);
-    addDefault(
-        "default-brightness-down", "XF86MonBrightnessDown", {},
-        {"sh", "-c",
-         "brightnessctl set 5%- -q && v=$(brightnessctl -m | awk -F, '{gsub(/%/,\"\",$4); print $4}') && lambentctl "
-         "call osd.show --arg kind=brightness --arg value=\"$v\""},
-        BindFlagAllowWhenLocked | BindFlagRepeat);
+    addDefault("default-brightness-up", "XF86MonBrightnessUp", {},
+               lambentOr("brightness.change --arg delta=5", "brightnessctl set +5% -q"),
+               BindFlagAllowWhenLocked | BindFlagRepeat);
+    addDefault("default-brightness-down", "XF86MonBrightnessDown", {},
+               lambentOr("brightness.change --arg delta=-5", "brightnessctl set 5%- -q"),
+               BindFlagAllowWhenLocked | BindFlagRepeat);
 
     return defaults;
 }

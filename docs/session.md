@@ -200,8 +200,12 @@ When `config.json` omits `binds`, Phosphor installs these default session keybin
 | `Alt+F4` | Close the window |
 | `Super+Page_Up`, `Super+Page_Down` | Maximize or minimize the window |
 | `Super+Return` | Open a terminal with `xdg-terminal-exec`, or with `afterglow` when that program is not there |
-| `XF86AudioRaiseVolume`, `XF86AudioLowerVolume`, `XF86AudioMute`, `XF86AudioMicMute` | Adjust PipeWire audio with `wpctl` and call `lambentctl call osd.show` |
-| `XF86MonBrightnessUp`, `XF86MonBrightnessDown` | Adjust display backlight with `brightnessctl` and call `lambentctl call osd.show` |
+| `XF86AudioRaiseVolume`, `XF86AudioLowerVolume`, `XF86AudioMute`, `XF86AudioMicMute` | Change the volume by 5 percent, or turn the sound or the microphone off and on, with `lambentctl call audio.changeVolume`, `audio.toggleMuted` or `audio.toggleInputMuted`. Without Lambent, use `wpctl` |
+| `XF86MonBrightnessUp`, `XF86MonBrightnessDown` | Change the brightness by 5 percent with `lambentctl call brightness.change`. Without Lambent, use `brightnessctl` |
+
+Lambent also shows the new volume or brightness on the screen. The keys use `wpctl` or `brightnessctl` only when the call
+did not reach a function of Lambent. After another error or a timeout they do nothing more, because the change can be
+made already.
 
 The placement engine adds its own keys, which the placement settings change. Its key for the shortcuts opens the
 cheatsheet of Lambent, and the sheet of the engine only when Lambent does not run.
