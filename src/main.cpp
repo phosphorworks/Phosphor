@@ -787,13 +787,14 @@ int main(int argc, char* argv[])
     configWatcherHooks.enabled = [&configManager]() {
         return configManager.data().configWatchReload;
     };
-    configWatcherHooks.lock = [&compositor]() {
+    const auto watchLock = [&compositor]() {
         if (!compositor.isSessionLocked()) {
             return Phosphor::ConfigWatchLock::Unlocked;
         }
         return compositor.sessionLock().hasPendingLockedOutputs() ? Phosphor::ConfigWatchLock::Locking
                                                                   : Phosphor::ConfigWatchLock::Locked;
     };
+    configWatcherHooks.lock = watchLock;
     configWatcherHooks.loaded = [&configManager]() {
         return configManager.loadedFingerprint();
     };
@@ -804,12 +805,24 @@ int main(int argc, char* argv[])
     QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, &configWatcher,
                      &Phosphor::ConfigFileWatcher::onSessionLockedChanged);
 
-    configIpcTarget.setOnReloadedCallback([&bindsIpcTarget, &configWatcher]() {
+    // The files of the placement engine follow the same rules. A lock that fails ends without a call of
+    // lockedChanged(), so the engine stops reading them when the lock is complete.
+    const auto updateEngineFileReload = [&configManager, &placementController, watchLock]() {
+        placementController.setEngineFileReloadEnabled(configManager.data().configWatchReload
+                                                       && watchLock() != Phosphor::ConfigWatchLock::Locked);
+    };
+    QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, &placementController,
+                     updateEngineFileReload);
+    updateEngineFileReload();
+
+    configIpcTarget.setOnReloadedCallback([&bindsIpcTarget, &configWatcher, updateEngineFileReload]() {
         configWatcher.onLoaded();
+        updateEngineFileReload();
         bindsIpcTarget.emitReloaded();
     });
-    bindsIpcTarget.setOnReloadedCallback([&configIpcTarget, &configWatcher](bool ok) {
+    bindsIpcTarget.setOnReloadedCallback([&configIpcTarget, &configWatcher, updateEngineFileReload](bool ok) {
         configWatcher.onLoaded();
+        updateEngineFileReload();
         configIpcTarget.emitReloaded(ok);
     });
 

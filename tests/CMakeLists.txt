@@ -1283,6 +1283,38 @@ set_property(TEST test_phase14_control_module_testhost APPEND PROPERTY ENVIRONME
     "XDG_SESSION_ID=unset:"
 )
 
+add_executable(test_phase14_control_module_save
+    test_phase14_control_module_save.cpp
+)
+add_dependencies(test_phase14_control_module_save phosphor_control_module)
+target_link_libraries(test_phase14_control_module_save
+    PRIVATE
+        PhosphorControl::PhosphorControl
+        Qt6::Network
+        Qt6::Test
+)
+target_compile_definitions(test_phase14_control_module_save
+    PRIVATE
+        PHOSPHOR_CONTROL_MODULE_PATH="$<TARGET_FILE:phosphor_control_module>"
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase14_control_module_save PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase14_control_module_save COMMAND test_phase14_control_module_save)
+phosphor_configure_test_properties(test_phase14_control_module_save)
+set_property(TEST test_phase14_control_module_save APPEND PROPERTY ENVIRONMENT
+    "PHOSPHOR_CONTROL_SOCKET="
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase14_control_module_save/config"
+)
+set_property(TEST test_phase14_control_module_save APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORM=set:offscreen"
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
+
 add_executable(test_phase14_control_module
     test_phase14_control_module.cpp
 )

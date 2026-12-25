@@ -146,6 +146,10 @@ public:
         return &m_host;
     }
 
+    /// Whether the engine reads its files again when another program changes them: its settings, rules, layouts and
+    /// templates. When this goes on again, the engine reads what changed meanwhile. It is on by default.
+    void setEngineFileReloadEnabled(bool enabled);
+
     [[nodiscard]] PhosphorEngineRuntime::EngineRuntime* runtime() const noexcept
     {
         return m_runtime.get();
@@ -606,6 +610,7 @@ private:
     std::unordered_set<std::uint64_t> m_offWorkspaces;
     /// Workspaces whose mode the engine did not save, or not completely. Only a saved choice of the user ends the mark.
     std::unordered_set<std::uint64_t> m_unsavedModeWorkspaces;
+    bool m_engineFileReload{true}; ///< See setEngineFileReloadEnabled()
     PhosphorAnimation::QtQuickClockManager m_clockManager;
     /// The engine keeps a pointer to it, so it lives longer.
     std::unique_ptr<ShellCheatsheet> m_shellCheatsheet;

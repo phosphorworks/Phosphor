@@ -441,6 +441,7 @@ private Q_SLOTS:
     void configReloadReloadsTheEngineSettings();
     void configReloadKeepsUnsavedEngineEdits();
     void configChangeWhileLockedAppliesAfterUnlock();
+    void engineFilesFollowTheRulesOfTheConfigFile();
     void programsReportTheProjectVersion();
     void recorderRepeatsFramesOnTheGrid();
     void recorderKeepsTheDurationOffTheGrid();
@@ -646,6 +647,61 @@ void TestTestMode::configReloadReloadsTheEngineSettings()
     QCOMPARE(
         phosphor.call(QStringLiteral("effects.status")).object.value(QStringLiteral("animationsEnabled")).toBool(true),
         false);
+}
+
+void TestTestMode::engineFilesFollowTheRulesOfTheConfigFile()
+{
+    PhosphorProcess phosphor;
+    QVERIFY(phosphor.isValid());
+    const QString configDir = phosphor.configHome() + QStringLiteral("/phosphor");
+    const QString engineDir = phosphor.configHome() + QStringLiteral("/phosphor-works/phosphor");
+    QVERIFY(QDir().mkpath(configDir));
+    QVERIFY(QDir().mkpath(engineDir));
+    const auto write = [](const QString& path, const QByteArray& json) {
+        QSaveFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(json) == json.size() && file.commit();
+    };
+    const auto writeWatch = [&](bool on) {
+        return write(configDir + QStringLiteral("/config.json"),
+                     on ? "{\"configWatchReload\":true}" : "{\"configWatchReload\":false}");
+    };
+    const auto writeTiling = [&](bool on) {
+        return write(engineDir + QStringLiteral("/config.json"),
+                     on ? "{\"Snapping\":{\"Enabled\":false},\"Tiling\":{\"Enabled\":true}}"
+                        : "{\"Snapping\":{\"Enabled\":false},\"Tiling\":{\"Enabled\":false}}");
+    };
+    const auto tiles = [&phosphor]() {
+        return phosphor.call(QStringLiteral("placement.status")).object.value(QStringLiteral("tilingEnabled")).toBool();
+    };
+    // The change stays away for longer than the delay of a reload.
+    const auto staysOff = [&tiles]() {
+        QTest::qWait(1000);
+        return !tiles();
+    };
+    QVERIFY(writeWatch(false));
+    QVERIFY(writeTiling(false));
+    QVERIFY2(phosphor.start({QStringLiteral("--null-rhi")}), phosphor.readStderr().constData());
+    QVERIFY(!tiles());
+
+    // Without the watch, only config.reload reads the engine files.
+    QVERIFY(writeTiling(true));
+    QVERIFY(staysOff());
+    QCOMPARE(phosphor.call(QStringLiteral("config.reload")).exitCode, 0);
+    QVERIFY(tiles());
+
+    // The switch itself applies with a reload, and then the watch works.
+    QVERIFY(writeWatch(true));
+    QCOMPARE(phosphor.call(QStringLiteral("config.reload")).exitCode, 0);
+    QVERIFY(writeTiling(false));
+    QTRY_VERIFY_WITH_TIMEOUT(!tiles(), 10000);
+
+    // A locked session keeps its windows, and the unlock applies the change.
+    LockClient client(phosphor.waylandSocketPath());
+    QVERIFY(client.lock());
+    QVERIFY(writeTiling(true));
+    QVERIFY(staysOff());
+    QVERIFY(client.unlock());
+    QTRY_VERIFY_WITH_TIMEOUT(tiles(), 10000);
 }
 
 void TestTestMode::configChangeWhileLockedAppliesAfterUnlock()

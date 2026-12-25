@@ -866,6 +866,7 @@ bool PlacementController::start()
     PhosphorAnimation::QtQuickClockManager::setDefaultManager(&m_clockManager);
 
     m_runtime = std::make_unique<PhosphorEngineRuntime::EngineRuntime>(std::move(platform), this);
+    m_runtime->setFileReloadEnabled(m_engineFileReload);
     m_workspaceHost = std::make_unique<CompositorWorkspaceHost>(m_compositor);
     m_runtime->setWorkspaceHost(m_workspaceHost.get());
     if (!m_runtime->init()) {
@@ -5125,6 +5126,14 @@ QStringList PlacementController::availableLayoutModes() const
     }
     modes.append(QStringLiteral("off"));
     return modes;
+}
+
+void PlacementController::setEngineFileReloadEnabled(bool enabled)
+{
+    m_engineFileReload = enabled;
+    if (m_runtime) {
+        m_runtime->setFileReloadEnabled(enabled);
+    }
 }
 
 void PlacementController::layOutHiddenZones(WorkspaceId workspace, const QStringList& screenIds, int desktop)
