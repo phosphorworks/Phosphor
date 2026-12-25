@@ -125,28 +125,16 @@ public:
         return slot.denseIndex;
     }
 
-    [[nodiscard]] HotT* hot(IdType id) noexcept
+    [[nodiscard]] auto* hot(this auto& self, IdType id) noexcept
     {
-        const std::uint32_t d = denseIndexOf(id);
-        return d == InvalidDense ? nullptr : &m_hot[d];
+        const std::uint32_t d = self.denseIndexOf(id);
+        return d == InvalidDense ? nullptr : &self.m_hot[d];
     }
 
-    [[nodiscard]] const HotT* hot(IdType id) const noexcept
+    [[nodiscard]] auto* cold(this auto& self, IdType id) noexcept
     {
-        const std::uint32_t d = denseIndexOf(id);
-        return d == InvalidDense ? nullptr : &m_hot[d];
-    }
-
-    [[nodiscard]] ColdT* cold(IdType id) noexcept
-    {
-        const std::uint32_t d = denseIndexOf(id);
-        return d == InvalidDense ? nullptr : &m_cold[d];
-    }
-
-    [[nodiscard]] const ColdT* cold(IdType id) const noexcept
-    {
-        const std::uint32_t d = denseIndexOf(id);
-        return d == InvalidDense ? nullptr : &m_cold[d];
+        const std::uint32_t d = self.denseIndexOf(id);
+        return d == InvalidDense ? nullptr : &self.m_cold[d];
     }
 
     [[nodiscard]] std::size_t size() const noexcept

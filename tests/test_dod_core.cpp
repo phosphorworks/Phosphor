@@ -19,6 +19,8 @@
 #include <limits>
 #include <memory_resource>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 using namespace Phosphor;
@@ -319,6 +321,11 @@ private Q_SLOTS:
         };
 
         SlotMap<SurfaceId, Hot, Cold> map;
+        // A lookup in a const map gives no write access to the entry.
+        static_assert(std::is_same_v<decltype(map.hot({})), Hot*>);
+        static_assert(std::is_same_v<decltype(map.cold({})), Cold*>);
+        static_assert(std::is_same_v<decltype(std::as_const(map).hot({})), const Hot*>);
+        static_assert(std::is_same_v<decltype(std::as_const(map).cold({})), const Cold*>);
         const SurfaceId a = map.emplace(Hot{10}, Cold{"a"});
         const SurfaceId b = map.emplace(Hot{20}, Cold{"b"});
         const SurfaceId c = map.emplace(Hot{30}, Cold{"c"});

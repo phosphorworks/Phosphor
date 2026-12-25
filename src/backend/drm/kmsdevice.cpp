@@ -209,46 +209,6 @@ void KmsDevice::destroyOutputResources(KmsOutput& out)
     }
 }
 
-KmsOutput* KmsDevice::findOutputByConnector(std::uint32_t connectorId) noexcept
-{
-    for (KmsOutput& o : m_outputs) {
-        if (o.connectorId == connectorId) {
-            return &o;
-        }
-    }
-    return nullptr;
-}
-
-const KmsOutput* KmsDevice::findOutputByConnector(std::uint32_t connectorId) const noexcept
-{
-    for (const KmsOutput& o : m_outputs) {
-        if (o.connectorId == connectorId) {
-            return &o;
-        }
-    }
-    return nullptr;
-}
-
-KmsOutput* KmsDevice::findOutputById(OutputId outputId) noexcept
-{
-    for (KmsOutput& o : m_outputs) {
-        if (o.outputId == outputId) {
-            return &o;
-        }
-    }
-    return nullptr;
-}
-
-const KmsOutput* KmsDevice::findOutputById(OutputId outputId) const noexcept
-{
-    for (const KmsOutput& o : m_outputs) {
-        if (o.outputId == outputId) {
-            return &o;
-        }
-    }
-    return nullptr;
-}
-
 KmsOutput* KmsDevice::findOutputByCrtc(std::uint32_t crtcId) noexcept
 {
     for (KmsOutput& o : m_outputs) {
