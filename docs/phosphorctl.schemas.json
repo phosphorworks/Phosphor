@@ -306,6 +306,583 @@
         {
             "functions": [
                 {
+                    "description": "The assignments. One whose rule is off is in the list too.",
+                    "lockClass": "allowed",
+                    "name": "list",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "One entry for each assignment.",
+                        "fields": [
+                            {
+                                "description": "The ID of the screen.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The number of the desktop. Without it, each desktop.",
+                                "name": "desktop",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The ID of the activity. Without it, each activity.",
+                                "name": "activity",
+                                "type": "string"
+                            },
+                            {
+                                "description": "`snapping`, `tiling` or `scrolling`.",
+                                "name": "mode",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The ID in `layouts`, or `none`. Without it, the one of a wider assignment, or the default one.",
+                                "name": "layout",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The same for a screen that scrolls.",
+                                "name": "template",
+                                "type": "string"
+                            },
+                            {
+                                "description": "`saved`, or `session` until the host stops.",
+                                "name": "source",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "array"
+                    }
+                },
+                {
+                    "description": "The live assignment state of each effective screen on its active desktop.",
+                    "lockClass": "allowed",
+                    "name": "states",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "One ScreenStateInfo entry for each effective screen.",
+                        "fields": [
+                            {
+                                "description": "The ID of the screen.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The active desktop of the screen, or 0 without a desktop manager.",
+                                "name": "desktop",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The active activity ID, or empty without activities.",
+                                "name": "activity",
+                                "type": "string"
+                            },
+                            {
+                                "description": "`snapping`, `tiling`, `scrolling`, or `off` where the user turned the placement off.",
+                                "name": "mode",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The mode of the assignment, which runs when the placement is on.",
+                                "name": "assignedMode",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Whether layouts are available on the screen.",
+                                "name": "layoutsAvailable",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The resolved snapping layout ID, or empty.",
+                                "name": "layoutId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The display name of `layoutId`, or empty.",
+                                "name": "layoutName",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The raw cascade snapping layout ID (`none`, ID, or empty).",
+                                "name": "snappingLayoutId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Whether the saved exact context pins the snapping layout.",
+                                "name": "layoutIdExplicit",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The resolved tiling algorithm ID (`none`, ID, or empty).",
+                                "name": "algorithmId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The display name of `algorithmId`, or empty.",
+                                "name": "algorithmName",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Whether the saved exact context pins the algorithm.",
+                                "name": "algorithmIdExplicit",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The raw cascade scrolling template ID (`none`, ID, or empty).",
+                                "name": "scrollingTemplateId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The display name of `scrollingTemplateId`, or empty.",
+                                "name": "scrollingTemplateName",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Whether the saved exact context pins the template.",
+                                "name": "scrollingTemplateExplicit",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The resolved scrolling template ID in use, or empty.",
+                                "name": "activeScrollingTemplateId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The live tiled window count. Missing when no tiling engine runs on the screen.",
+                                "name": "tiledWindowCount",
+                                "type": "integer"
+                            }
+                        ],
+                        "type": "array"
+                    }
+                },
+                {
+                    "description": "What places the windows of a screen.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The desktop is less than 0."
+                        }
+                    ],
+                    "lockClass": "allowed",
+                    "name": "resolve",
+                    "params": [
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        },
+                        {
+                            "description": "The number. 0 is the one that the screen shows.",
+                            "minimum": 0,
+                            "name": "desktop",
+                            "optional": true,
+                            "type": "integer"
+                        },
+                        {
+                            "description": "The ID. Empty is the current one.",
+                            "name": "activity",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The entry in effect.",
+                        "fields": [
+                            {
+                                "description": "The ID of the screen.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The number of the desktop.",
+                                "name": "desktop",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The ID of the activity. It is missing without activities.",
+                                "name": "activity",
+                                "type": "string"
+                            },
+                            {
+                                "description": "`snapping`, `tiling` or `scrolling`.",
+                                "name": "mode",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The ID in `layouts`, or `none` when nothing places them. It is missing in the mode `scrolling`.",
+                                "name": "layout",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The same for the mode `scrolling`. It is missing in each other mode.",
+                                "name": "template",
+                                "type": "string"
+                            },
+                            {
+                                "description": "`saved`, `session`, or `default` without an assignment.",
+                                "name": "source",
+                                "type": "string"
+                            },
+                            {
+                                "description": "False where nothing places windows because the user turned the placement off for this screen, desktop or activity. A desktop where only tiling or scrolling is off snaps, and `mode` stays the assigned one. `layoutsAvailable` of `states` tells about the main switches of all modes.",
+                                "name": "enabled",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Changes assignments, all of them or none, and then moves the windows.",
+                    "errors": [
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "A change is wrong. The detail has its position in `index` and its member in `path`. No change was made."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file was not written. No change was made."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "apply",
+                    "params": [
+                        {
+                            "description": "Objects with `screen`, `desktop` and `activity`, as `list` has them, and `mode` with `layout` or `template`, or `clear` as true. Without `desktop` or `activity`, it is for each one. `none` is no layout. Without a layout, it is the one of a wider assignment for the mode, or the default one. For the session, a saved assignment is wider.",
+                            "name": "changes",
+                            "type": "array"
+                        },
+                        {
+                            "description": "Until the host stops. The saved assignments stay.",
+                            "name": "sessionOnly",
+                            "optional": true,
+                            "type": "boolean"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The state after it.",
+                        "fields": [
+                            {
+                                "description": "The one of the last event `changed`.",
+                                "name": "revision",
+                                "type": "integer"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Gives a desktop the mode that the user picks, and turns the placement on where the user turned it off for this desktop. A choice of only the mode goes past a lock of the layout.",
+                    "effect": "saved",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "There is no such desktop, activity, mode or layout."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "Nothing changed. The `reason` in the detail is `mode_off`, `screen_off`, `activity_off`, `mode_rule` or `wrong_value`."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file was not written. No change was made. The `reason` is `not_saved`."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "choose",
+                    "params": [
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The number. 0 is the one that the screen shows.",
+                            "minimum": 0,
+                            "name": "desktop",
+                            "type": "integer"
+                        },
+                        {
+                            "description": "The ID. Empty is each one, except where the current one has an assignment of its own.",
+                            "name": "activity",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The mode.",
+                            "enum": [
+                                "snapping",
+                                "tiling",
+                                "scrolling"
+                            ],
+                            "name": "mode",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The layout, the algorithm or the template for the mode. `none` is none of them. Empty keeps the one that the desktop has.",
+                            "name": "layout",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The entry in effect.",
+                        "fields": [
+                            {
+                                "description": "The ID of the screen.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The number of the desktop.",
+                                "name": "desktop",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The ID of the activity. It is missing without activities.",
+                                "name": "activity",
+                                "type": "string"
+                            },
+                            {
+                                "description": "`snapping`, `tiling` or `scrolling`.",
+                                "name": "mode",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The ID in `layouts`, or `none` when nothing places them. It is missing in the mode `scrolling`.",
+                                "name": "layout",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The same for the mode `scrolling`. It is missing in each other mode.",
+                                "name": "template",
+                                "type": "string"
+                            },
+                            {
+                                "description": "`saved`, `session`, or `default` without an assignment.",
+                                "name": "source",
+                                "type": "string"
+                            },
+                            {
+                                "description": "False where nothing places windows because the user turned the placement off for this screen, desktop or activity. A desktop where only tiling or scrolling is off snaps, and `mode` stays the assigned one. `layoutsAvailable` of `states` tells about the main switches of all modes.",
+                                "name": "enabled",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "The layouts of the number keys.",
+                    "lockClass": "allowed",
+                    "name": "slots",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "For each mode, an object from the number to the ID of the layout.",
+                        "fields": [
+                            {
+                                "description": "Layouts with zones.",
+                                "name": "snapping",
+                                "type": "object"
+                            },
+                            {
+                                "description": "Algorithms.",
+                                "name": "tiling",
+                                "type": "object"
+                            },
+                            {
+                                "description": "Templates.",
+                                "name": "scrolling",
+                                "type": "object"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Changes the layouts of the number keys, all of them or none.",
+                    "effect": "saved",
+                    "errors": [
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "A change is wrong. The detail has its position in `index` and its member in `path`. No change was made."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file was not written. No change was made."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "setSlots",
+                    "params": [
+                        {
+                            "description": "Objects with `mode`, `slot` from 1 to 9, and `layout`, or `clear` as true. A template is a `layout` too.",
+                            "name": "changes",
+                            "type": "array"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The same as from `slots`.",
+                        "fields": [
+                            {
+                                "description": "Layouts with zones.",
+                                "name": "snapping",
+                                "type": "object"
+                            },
+                            {
+                                "description": "Algorithms.",
+                                "name": "tiling",
+                                "type": "object"
+                            },
+                            {
+                                "description": "Templates.",
+                                "name": "scrolling",
+                                "type": "object"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Gives the layout of a number key, and its mode, to the desktop that the screen shows. A user setting decides whether it is saved.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "There is no such mode or number."
+                        },
+                        {
+                            "code": "EMPTY_SLOT",
+                            "description": "The number has no layout for the mode."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The mode is off, the layout is locked or gone. The detail has the `reason`."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file was not written. No change was made."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "applySlot",
+                    "params": [
+                        {
+                            "description": "The mode of the layout.",
+                            "enum": [
+                                "snapping",
+                                "tiling",
+                                "scrolling"
+                            ],
+                            "name": "mode",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The number.",
+                            "maximum": 9,
+                            "minimum": 1,
+                            "name": "slot",
+                            "type": "integer"
+                        },
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The entry in effect.",
+                        "fields": [
+                            {
+                                "description": "The ID of the screen.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The number of the desktop.",
+                                "name": "desktop",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The ID of the activity. It is missing without activities.",
+                                "name": "activity",
+                                "type": "string"
+                            },
+                            {
+                                "description": "`snapping`, `tiling` or `scrolling`.",
+                                "name": "mode",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The ID in `layouts`, or `none` when nothing places them. It is missing in the mode `scrolling`.",
+                                "name": "layout",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The same for the mode `scrolling`. It is missing in each other mode.",
+                                "name": "template",
+                                "type": "string"
+                            },
+                            {
+                                "description": "`saved`, `session`, or `default` without an assignment.",
+                                "name": "source",
+                                "type": "string"
+                            },
+                            {
+                                "description": "False where nothing places windows because the user turned the placement off for this screen, desktop or activity. A desktop where only tiling or scrolling is off snaps, and `mode` stays the assigned one. `layoutsAvailable` of `states` tells about the main switches of all modes.",
+                                "name": "enabled",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                }
+            ],
+            "signals": [
+                {
+                    "description": "The assignments of a screen changed, or another one is in effect on one of its desktops in the current activity, or the user turned the placement on or off there. `states` and `resolve` have what is in effect.",
+                    "name": "changed",
+                    "params": [
+                        {
+                            "description": "`revision` grows by one with each event. `screens` has the IDs of the screens.",
+                            "name": "change",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "list"
+                },
+                {
+                    "description": "A number key has another layout.",
+                    "name": "slotsChanged",
+                    "params": [
+                        {
+                            "description": "`revision` grows by one with each event.",
+                            "name": "change",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "slots"
+                }
+            ],
+            "target": "assignments"
+        },
+        {
+            "functions": [
+                {
                     "description": "Gives each bind.",
                     "lockClass": "refused",
                     "name": "list",
@@ -725,6 +1302,98 @@
                 }
             ],
             "target": "config"
+        },
+        {
+            "functions": [
+                {
+                    "description": "The virtual desktops, in their order.",
+                    "lockClass": "allowed",
+                    "name": "list",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "One entry for each desktop.",
+                        "fields": [
+                            {
+                                "description": "From 1.",
+                                "name": "number",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "Stays when the desktop moves. Empty without IDs.",
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name.",
+                                "name": "name",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The IDs of the screens that show it.",
+                                "name": "current",
+                                "type": "array"
+                            }
+                        ],
+                        "type": "array"
+                    }
+                },
+                {
+                    "description": "The activities.",
+                    "lockClass": "allowed",
+                    "name": "activities",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "The activities of the desktop environment.",
+                        "fields": [
+                            {
+                                "description": "Whether the desktop environment can have activities.",
+                                "name": "available",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The ID of the current activity.",
+                                "name": "current",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Objects with id, name and icon.",
+                                "name": "activities",
+                                "type": "array"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                }
+            ],
+            "signals": [
+                {
+                    "description": "The desktops changed, or a screen shows another one.",
+                    "name": "changed",
+                    "params": [
+                        {
+                            "description": "`revision` grows by one with each event.",
+                            "name": "change",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "list"
+                },
+                {
+                    "description": "An activity came or went, or another one is current. A new name or icon alone can send it later, with the next query.",
+                    "name": "activitiesChanged",
+                    "params": [
+                        {
+                            "description": "`current` is the ID of the current activity.",
+                            "name": "change",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "activities"
+                }
+            ],
+            "target": "desktops"
         },
         {
             "functions": [
@@ -1532,6 +2201,458 @@
                 }
             ],
             "target": "input"
+        },
+        {
+            "functions": [
+                {
+                    "description": "The layouts, in the order for the user.",
+                    "errors": [
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "There is no such kind."
+                        }
+                    ],
+                    "lockClass": "allowed",
+                    "name": "list",
+                    "params": [
+                        {
+                            "description": "Empty is each kind.",
+                            "enum": [
+                                "",
+                                "zones",
+                                "template",
+                                "algorithm"
+                            ],
+                            "name": "kind",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "One entry for each layout, with what a preview needs. An algorithm has more members, which tell what it supports.",
+                        "fields": [
+                            {
+                                "description": "The ID for each argument `layout` or `template`.",
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "`zones`, `template` or `algorithm`.",
+                                "name": "kind",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name.",
+                                "name": "name",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Only when it has one.",
+                                "name": "description",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The preview: x, y, width and height from 0 to 1, and `zoneNumber`.",
+                                "name": "zones",
+                                "type": "array"
+                            },
+                            {
+                                "description": "Whether the layout picker leaves it out.",
+                                "name": "hidden",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Whether new windows go to an empty zone.",
+                                "name": "autoAssign",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The class of the screens that it is for.",
+                                "name": "aspectRatio",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Whether it comes with the program.",
+                                "name": "isSystem",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "array"
+                    }
+                },
+                {
+                    "description": "One layout with everything that its file has. For an algorithm, it is the preview with the saved settings.",
+                    "errors": [
+                        {
+                            "code": "NO_LAYOUT",
+                            "description": "There is no such layout."
+                        }
+                    ],
+                    "lockClass": "allowed",
+                    "name": "get",
+                    "params": [
+                        {
+                            "description": "The ID.",
+                            "name": "id",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The members of the layout, and `kind`.",
+                        "fields": [
+                            {
+                                "description": "The ID.",
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "`zones`, `template` or `algorithm`.",
+                                "name": "kind",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name.",
+                                "name": "name",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Replaces the layout with the same ID, or makes a new one. Of an algorithm, only the gaps, `overlayDisplayMode` and the allowed screens, desktops and activities can change.",
+                    "effect": "saved",
+                    "errors": [
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The layout is wrong, or no layout has the ID. The detail has the place in `path`, for example `zones[1].name`. No change was made."
+                        },
+                        {
+                            "code": "READ_ONLY",
+                            "description": "A client cannot change this member of an algorithm. The detail has its name in `path`."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file was not written. No change was made."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "save",
+                    "params": [
+                        {
+                            "description": "All of the layout, as `get` gives it. Without an `id`, it is a new one with zones, or a template with the `kind` `template`. A member that is left out gets its default. Of a layout with zones, `description`, `showZoneNumbers`, `defaultOrder`, `minAspectRatio`, `maxAspectRatio`, `hiddenFromSelector` and `autoAssign` stay. Of an algorithm, leave out `zones`: it is a preview, and an old one is `READ_ONLY`. A zone with the ID of a zone in another layout gets a new ID.",
+                            "name": "layout",
+                            "type": "object"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The layout, as from `get`.",
+                        "fields": [
+                            {
+                                "description": "The ID.",
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "`zones`, `template` or `algorithm`.",
+                                "name": "kind",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name.",
+                                "name": "name",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Changes the switches of a layout, all of the given ones or none. `aspectRatio` of a layout of the program makes a file of the user.",
+                    "effect": "saved",
+                    "errors": [
+                        {
+                            "code": "NO_LAYOUT",
+                            "description": "There is no such layout."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "A switch is wrong. The detail has its name in `path`. No change was made."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file was not written. No change was made."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "setFlags",
+                    "params": [
+                        {
+                            "description": "The ID.",
+                            "name": "id",
+                            "type": "string"
+                        },
+                        {
+                            "description": "`hidden` and `autoAssign` as a bool, and `aspectRatio` as `any`, `standard`, `ultrawide`, `super-ultrawide` or `portrait`. An algorithm has only `hidden`, and a template has none.",
+                            "name": "flags",
+                            "type": "object"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The entry of the layout in `list`.",
+                        "fields": [
+                            {
+                                "description": "The ID.",
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Whether the layout picker leaves it out.",
+                                "name": "hidden",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Whether new windows go to an empty zone.",
+                                "name": "autoAssign",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The class of the screens that it is for.",
+                                "name": "aspectRatio",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Makes a copy, which each screen, desktop and activity can use.",
+                    "effect": "saved",
+                    "errors": [
+                        {
+                            "code": "NO_LAYOUT",
+                            "description": "There is no such layout."
+                        },
+                        {
+                            "code": "READ_ONLY",
+                            "description": "It is an algorithm."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file was not written. No change was made."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "duplicate",
+                    "params": [
+                        {
+                            "description": "The ID.",
+                            "name": "id",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The copy, as from `get`.",
+                        "fields": [
+                            {
+                                "description": "The ID.",
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "`zones`, `template` or `algorithm`.",
+                                "name": "kind",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name.",
+                                "name": "name",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Deletes the file of the user. A changed layout of the program is then as the program has it.",
+                    "effect": "saved",
+                    "errors": [
+                        {
+                            "code": "NO_LAYOUT",
+                            "description": "There is no such layout."
+                        },
+                        {
+                            "code": "READ_ONLY",
+                            "description": "The program owns it, and it has no file of the user."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file was not written. No change was made."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "remove",
+                    "params": [
+                        {
+                            "description": "The ID.",
+                            "name": "id",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "Nothing."
+                    }
+                },
+                {
+                    "description": "Makes a layout or a template from a file. It gets a new ID when the ID is in use, and a template always does. A layout is then for each screen, desktop and activity, and it is not hidden. A long name is cut. A wrong value that the format of the file allows is repaired or left out, as with each layout file.",
+                    "effect": "saved",
+                    "errors": [
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The path is not absolute."
+                        },
+                        {
+                            "code": "FILE_ERROR",
+                            "description": "The file cannot be read, or it does not have the format of a layout."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file was not written. No change was made."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "importFile",
+                    "params": [
+                        {
+                            "description": "The absolute path.",
+                            "name": "path",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The layout, as from `get`.",
+                        "fields": [
+                            {
+                                "description": "The ID.",
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "`zones`, `template` or `algorithm`.",
+                                "name": "kind",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name.",
+                                "name": "name",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Writes a layout or a template to a file, and replaces one that is there.",
+                    "errors": [
+                        {
+                            "code": "NO_LAYOUT",
+                            "description": "There is no such layout."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The path is not absolute, or it is an algorithm."
+                        },
+                        {
+                            "code": "FILE_ERROR",
+                            "description": "The file was not written."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "exportFile",
+                    "params": [
+                        {
+                            "description": "The ID.",
+                            "name": "id",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The absolute path.",
+                            "name": "path",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "Nothing."
+                    }
+                },
+                {
+                    "description": "Starts the layout editor of the host. A host with the capability `editor` has one.",
+                    "errors": [
+                        {
+                            "code": "NO_LAYOUT",
+                            "description": "There is no such layout."
+                        },
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The kind is wrong."
+                        },
+                        {
+                            "code": "NO_EDITOR",
+                            "description": "The host has no editor, or it did not start."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "edit",
+                    "params": [
+                        {
+                            "description": "The layout to open. Empty opens the editor as it is.",
+                            "name": "id",
+                            "optional": true,
+                            "type": "string"
+                        },
+                        {
+                            "description": "The screen to edit for. The editor of a template does not use it.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        },
+                        {
+                            "description": "The kind of the layout. `template` without an ID opens a new template, and the other kinds need an ID.",
+                            "enum": [
+                                "",
+                                "zones",
+                                "template",
+                                "algorithm"
+                            ],
+                            "name": "kind",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "Nothing."
+                    }
+                }
+            ],
+            "signals": [
+                {
+                    "description": "Layouts came, went or changed, or the preview in the summary of an algorithm did. A new order alone sends no event.",
+                    "name": "changed",
+                    "params": [
+                        {
+                            "description": "`revision` grows by one with each event. `changed` and `removed` have IDs.",
+                            "name": "change",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "list"
+                }
+            ],
+            "target": "layouts"
         },
         {
             "functions": [
@@ -2401,6 +3522,1243 @@
         {
             "functions": [
                 {
+                    "description": "Shows the zones of a screen until hide(). With the setting for it, each monitor shows its zones.",
+                    "effect": "temporary",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen has no zones, or the user turned snapping off."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The overlay cannot show there."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "show",
+                    "params": [
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The screen.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "screen",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Hides the zones.",
+                    "effect": "temporary",
+                    "lockClass": "allowed",
+                    "name": "hide",
+                    "params": [
+                    ]
+                },
+                {
+                    "description": "Highlights only these zones where the overlay shows them, in place of the zones of another client. It ends when the connection closes.",
+                    "effect": "temporary",
+                    "errors": [
+                        {
+                            "code": "NO_ZONE",
+                            "description": "No layout has one of the zones."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "highlight",
+                    "params": [
+                        {
+                            "description": "The IDs of the zones. An empty list ends the highlight of this client.",
+                            "items": {
+                                "type": "string"
+                            },
+                            "name": "zones",
+                            "type": "array"
+                        }
+                    ]
+                }
+            ],
+            "signals": [
+            ],
+            "target": "overlay"
+        },
+        {
+            "functions": [
+                {
+                    "description": "The state of the placement engine and of its host.",
+                    "lockClass": "allowed",
+                    "name": "status",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "The state.",
+                        "fields": [
+                            {
+                                "description": "True.",
+                                "name": "running",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The session is locked.",
+                                "name": "locked",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "`major` and `minor` of this interface.",
+                                "name": "api",
+                                "type": "object"
+                            },
+                            {
+                                "description": "`name` and `version` of the program, for a report.",
+                                "name": "host",
+                                "type": "object"
+                            },
+                            {
+                                "description": "The host is the compositor.",
+                                "name": "inProcess",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The optional parts that the host has.",
+                                "name": "capabilities",
+                                "type": "array"
+                            },
+                            {
+                                "description": "The one of the last event `windowsChanged`.",
+                                "name": "revision",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "A screen tiles or scrolls now.",
+                                "name": "tilingEnabled",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The IDs of the screens that tile or scroll.",
+                                "name": "managedScreens",
+                                "type": "array"
+                            },
+                            {
+                                "description": "The setting for scrolling is on.",
+                                "name": "scrollingEnabled",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The IDs of the screens that scroll.",
+                                "name": "scrollingScreens",
+                                "type": "array"
+                            },
+                            {
+                                "description": "The IDs of the screens, with the parts of a split monitor.",
+                                "name": "screens",
+                                "type": "array"
+                            },
+                            {
+                                "description": "The ID of the window with the focus.",
+                                "name": "focusedWindow",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "The windows that the engine places, and the free ones on a desktop with zones.",
+                    "errors": [
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The filter is wrong. The detail names the member."
+                        }
+                    ],
+                    "lockClass": "reduced",
+                    "name": "windows",
+                    "params": [
+                        {
+                            "description": "`screen` is an ID, and empty for the screen with the focus. `desktop` is a number, and 0 for the one that the screen shows. Without a member, the list has every one.",
+                            "name": "filter",
+                            "optional": true,
+                            "type": "object"
+                        }
+                    ],
+                    "returns": {
+                        "description": "One entry for each window.",
+                        "fields": [
+                            {
+                                "description": "The ID for each argument `windowId`.",
+                                "name": "windowId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The ID of the app.",
+                                "name": "appId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name of the desktop file of the app.",
+                                "name": "desktopFile",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Empty while the session is locked.",
+                                "name": "title",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The ID of its screen.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The number of its desktop, from 1. 0 is every desktop.",
+                                "name": "desktop",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "Only for a window on some of the desktops: all of their numbers.",
+                                "name": "desktops",
+                                "type": "array"
+                            },
+                            {
+                                "description": "`snapped`, `tiled`, `floating`, or `free` for a window in no zone.",
+                                "name": "state",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The IDs of its zones.",
+                                "name": "zones",
+                                "type": "array"
+                            },
+                            {
+                                "description": "x, y, width and height, as the compositor reported them last.",
+                                "name": "geometry",
+                                "type": "object"
+                            },
+                            {
+                                "description": "Whether it floats.",
+                                "name": "floating",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Whether it asks for attention.",
+                                "name": "urgent",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "array"
+                    }
+                },
+                {
+                    "description": "One window.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "windows() has no such window."
+                        }
+                    ],
+                    "lockClass": "reduced",
+                    "name": "window",
+                    "params": [
+                        {
+                            "description": "The ID, or `active` for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The window.",
+                        "fields": [
+                            {
+                                "description": "The ID for each argument `windowId`.",
+                                "name": "windowId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The ID of the app.",
+                                "name": "appId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name of the desktop file of the app.",
+                                "name": "desktopFile",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Empty while the session is locked.",
+                                "name": "title",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The ID of its screen.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The number of its desktop, from 1. 0 is every desktop.",
+                                "name": "desktop",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "Only for a window on some of the desktops: all of their numbers.",
+                                "name": "desktops",
+                                "type": "array"
+                            },
+                            {
+                                "description": "`snapped`, `tiled`, `floating`, or `free` for a window in no zone.",
+                                "name": "state",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The IDs of its zones.",
+                                "name": "zones",
+                                "type": "array"
+                            },
+                            {
+                                "description": "x, y, width and height, as the compositor reported them last.",
+                                "name": "geometry",
+                                "type": "object"
+                            },
+                            {
+                                "description": "Whether it floats.",
+                                "name": "floating",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Whether it asks for attention.",
+                                "name": "urgent",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "The zones of a screen on the desktop that it shows. New gaps or a new free area send no event.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        }
+                    ],
+                    "lockClass": "allowed",
+                    "name": "zones",
+                    "params": [
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "One entry for each zone. Empty on a screen without zones.",
+                        "fields": [
+                            {
+                                "description": "The ID of the zone.",
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "From 1.",
+                                "name": "number",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "x, y, width and height, without the gaps.",
+                                "name": "geometry",
+                                "type": "object"
+                            },
+                            {
+                                "description": "The IDs of its windows.",
+                                "name": "windows",
+                                "type": "array"
+                            }
+                        ],
+                        "type": "array"
+                    }
+                },
+                {
+                    "description": "The windows of a screen that tiles or scrolls, where the engine puts them.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        }
+                    ],
+                    "lockClass": "allowed",
+                    "name": "tiles",
+                    "params": [
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "One entry for each window. Empty on a screen with zones.",
+                        "fields": [
+                            {
+                                "description": "The ID of the window.",
+                                "name": "windowId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "x, y, width and height. All 0 for a floating window.",
+                                "name": "geometry",
+                                "type": "object"
+                            },
+                            {
+                                "description": "Whether it floats.",
+                                "name": "floating",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Whether it is one of several that fill the screen.",
+                                "name": "monocle",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Whether it goes to the edges of the screen.",
+                                "name": "maximized",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Whether it has the focus of this screen.",
+                                "name": "focused",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "array"
+                    }
+                },
+                {
+                    "description": "The actions that a key can start, in the order for the user.",
+                    "lockClass": "allowed",
+                    "name": "shortcuts",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "One entry for each action.",
+                        "fields": [
+                            {
+                                "description": "The ID of the action.",
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name of its group.",
+                                "name": "group",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Its name.",
+                                "name": "label",
+                                "type": "string"
+                            },
+                            {
+                                "description": "What it does.",
+                                "name": "description",
+                                "type": "string"
+                            },
+                            {
+                                "description": "What it does on a screen with a scrolling template.",
+                                "name": "templateDescription",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Where it works: `all`, `snapping`, `tiling`, `scrolling`, `layouts` or `managed`.",
+                                "name": "mode",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Each key sequence that starts it. Empty without one.",
+                                "name": "sequences",
+                                "type": "array"
+                            }
+                        ],
+                        "type": "array"
+                    }
+                },
+                {
+                    "description": "Asks the compositor to give a window the focus.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "activate",
+                    "params": [
+                        {
+                            "description": "The ID, or `active` for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The window.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "windowId",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Takes a window out of the layout, or puts it back.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The user turned the mode of the screen off."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "setFloating",
+                    "params": [
+                        {
+                            "description": "The ID, or `active` for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "True takes it out.",
+                            "name": "floating",
+                            "type": "boolean"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The window.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "windowId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Its new state.",
+                                "name": "floating",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Takes a window out of the layout, or puts it back.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The user turned the mode of the screen off."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "toggleFloating",
+                    "params": [
+                        {
+                            "description": "The ID, or `active` for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The window.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "windowId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Its new state.",
+                                "name": "floating",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Puts a window into a zone, in the layout for its desktop.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window."
+                        },
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen has no zones, or the user turned snapping off."
+                        },
+                        {
+                            "code": "NO_ZONE",
+                            "description": "There is no such zone."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "An argument is wrong. The detail names it."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "moveToZone",
+                    "params": [
+                        {
+                            "description": "The ID, or `active` for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The number of the zone from 1, or its ID.",
+                            "name": "zone"
+                        },
+                        {
+                            "description": "The ID of the screen. Empty is the one of the window, or the one with the ID.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The window.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "windowId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The IDs of its zones.",
+                                "name": "zones",
+                                "type": "array"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Asks the compositor to move a window. The event windowsChanged tells when it is there.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window."
+                        },
+                        {
+                            "code": "NO_DESKTOP",
+                            "description": "There is no such desktop."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "moveToDesktop",
+                    "params": [
+                        {
+                            "description": "The ID, or `active` for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The number of the desktop.",
+                            "minimum": 1,
+                            "name": "desktop",
+                            "type": "integer"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The window.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "windowId",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Lets two windows change their places. Both snap, or both tile on one screen.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "They have other modes, or the screen scrolls."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "An argument is wrong. The detail names it."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "swap",
+                    "params": [
+                        {
+                            "description": "The ID, or `active` for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The ID of the other window, or `active`.",
+                            "name": "otherWindowId",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The window.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "windowId",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Takes the window with the focus out of its place, with its own size. A floating window that was tiled goes back.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The user turned the mode of the screen off."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "restoreSize",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "The window.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "windowId",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Makes a window the first tile of its screen.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen does not tile, or the user turned tiling off."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "promote",
+                    "params": [
+                        {
+                            "description": "The ID, or `active` for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The window.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "windowId",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Gives the next window in a direction the focus. When the focus is on another screen, it goes to a window of this one.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The user turned the mode of the screen off."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "An argument is wrong. The detail names it."
+                        },
+                        {
+                            "code": "NO_TARGET",
+                            "description": "No window is there."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "focusDirection",
+                    "params": [
+                        {
+                            "description": "Where the next window is.",
+                            "enum": [
+                                "left",
+                                "right",
+                                "up",
+                                "down",
+                                "next",
+                                "previous"
+                            ],
+                            "name": "direction",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The window that gets the focus.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "windowId",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Moves the edges of a window, and what is next to them.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The user turned the mode of the screen off."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "An argument is wrong. The detail names it."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "resizeStep",
+                    "params": [
+                        {
+                            "description": "The ID, or `active` for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "One edge, or two that meet in a corner.",
+                            "items": {
+                                "enum": [
+                                    "left",
+                                    "right",
+                                    "top",
+                                    "bottom"
+                                ],
+                                "type": "string"
+                            },
+                            "name": "edges",
+                            "type": "array"
+                        },
+                        {
+                            "description": "The distance to the right.",
+                            "name": "dx",
+                            "type": "integer",
+                            "unit": "px"
+                        },
+                        {
+                            "description": "The distance to the bottom.",
+                            "name": "dy",
+                            "type": "integer",
+                            "unit": "px"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The window.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "windowId",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Puts each window that is in no zone into an empty one.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen has no zones, or the user turned snapping off."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "snapAll",
+                    "params": [
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The screen.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "screen",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Puts the windows in zones back to the size of their zones.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen has no zones, or the user turned snapping off."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "resnap",
+                    "params": [
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The screen.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "screen",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Places the windows of a screen again.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen has zones, or the user turned its mode off."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "retile",
+                    "params": [
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The screen.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "screen",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Changes the mode of a screen between `snapping` and `tiling`. A screen that scrolls changes to `tiling`. A user setting decides whether it is saved. A desktop that is off comes on, and its mode is then always saved.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file was not written. No change was made. The `reason` is `not_saved`."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "toggleTiling",
+                    "params": [
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The new mode.",
+                        "fields": [
+                            {
+                                "description": "The ID of the screen.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The mode.",
+                                "name": "mode",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Registers a picture of the windows on a monitor, which takes the windows that the user drops on it. It ends when the connection closes.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such monitor."
+                        },
+                        {
+                            "code": "ACCESS_DENIED",
+                            "description": "Another client gave the one of this monitor."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "An argument is wrong. The detail names it."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "setDropProxy",
+                    "params": [
+                        {
+                            "description": "The ID of the monitor. Empty is the one with the focus.",
+                            "name": "screen",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The place of the picture and of its cells. The keys are the ones of PhosphorProtocol::Service::DropProxyKey.",
+                            "name": "proxy",
+                            "type": "object"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The screen.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "screen",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Ends setDropProxy().",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such monitor."
+                        },
+                        {
+                            "code": "ACCESS_DENIED",
+                            "description": "Another client gave the one of this monitor."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "An argument is wrong. The detail names it."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "clearDropProxy",
+                    "params": [
+                        {
+                            "description": "The ID of the monitor. Empty is the one with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The screen.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "screen",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                }
+            ],
+            "signals": [
+                {
+                    "description": "The status changed. A change of only `focusedWindow` or `revision` sends no event.",
+                    "name": "statusChanged",
+                    "params": [
+                        {
+                            "description": "The result of status().",
+                            "name": "status",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "status"
+                },
+                {
+                    "description": "Windows came, went or changed. A change of only the geometry sends no event.",
+                    "name": "windowsChanged",
+                    "params": [
+                        {
+                            "description": "`revision` grows by one with each event. `changed` has the windows, as windows() gives them, and `removed` has IDs. A title comes only while the session is not locked.",
+                            "name": "change",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "windows"
+                },
+                {
+                    "description": "Another window has the focus.",
+                    "name": "focusChanged",
+                    "params": [
+                        {
+                            "description": "`windowId` is the window, and `screen` is its screen.",
+                            "name": "change",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "status"
+                },
+                {
+                    "description": "The answer of tiles() is another one for a screen.",
+                    "name": "tilesChanged",
+                    "params": [
+                        {
+                            "description": "`screen` is the ID of the screen.",
+                            "name": "change",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "tiles"
+                },
+                {
+                    "description": "The answer of shortcuts() is another one.",
+                    "name": "shortcutsChanged",
+                    "params": [
+                        {
+                            "description": "An empty object.",
+                            "name": "change",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "shortcuts"
+                }
+            ],
+            "target": "placement"
+        },
+        {
+            "functions": [
+                {
                     "description": "Gives the state of all plugins and their limits.",
                     "lockClass": "allowed",
                     "name": "status",
@@ -2706,6 +5064,569 @@
                 }
             ],
             "target": "plugins"
+        },
+        {
+            "functions": [
+                {
+                    "description": "The state of the rules, without their content.",
+                    "lockClass": "allowed",
+                    "name": "status",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "The state.",
+                        "fields": [
+                            {
+                                "description": "The one of the last event `changed`.",
+                                "name": "revision",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "How many there are.",
+                                "name": "count",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "False when the file does not have the last change since the start of the host.",
+                                "name": "persisted",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Whether the last new numbers of the desktops left the rules for windows as they are.",
+                                "name": "windowRulesHeldOnRenumber",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "The rules in their order. A match can hold the title of a window.",
+                    "lockClass": "refused",
+                    "name": "list",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "One entry for each rule.",
+                        "fields": [
+                            {
+                                "description": "The ID of the rule.",
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name for the user.",
+                                "name": "name",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Whether it is on.",
+                                "name": "enabled",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The highest one wins.",
+                                "name": "priority",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "What it is for.",
+                                "name": "match",
+                                "type": "object"
+                            },
+                            {
+                                "description": "What it does.",
+                                "name": "actions",
+                                "type": "array"
+                            },
+                            {
+                                "description": "True for a rule of the program, and missing for each other one. A client cannot change it.",
+                                "name": "managed",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "array"
+                    }
+                },
+                {
+                    "description": "One rule.",
+                    "errors": [
+                        {
+                            "code": "NO_RULE",
+                            "description": "There is no such rule."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "get",
+                    "params": [
+                        {
+                            "description": "The ID.",
+                            "name": "id",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The rule.",
+                        "fields": [
+                            {
+                                "description": "The ID of the rule.",
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name for the user.",
+                                "name": "name",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Whether it is on.",
+                                "name": "enabled",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The highest one wins.",
+                                "name": "priority",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "What it is for.",
+                                "name": "match",
+                                "type": "object"
+                            },
+                            {
+                                "description": "What it does.",
+                                "name": "actions",
+                                "type": "array"
+                            },
+                            {
+                                "description": "True for a rule of the program, and missing for each other one. A client cannot change it.",
+                                "name": "managed",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Replaces the rule with the same ID, or makes a new one.",
+                    "effect": "saved",
+                    "errors": [
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The rule is wrong, or no rule has the ID. The detail has the place in `path`, for example `actions[1]`. No change was made."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file was not written. No change was made."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "save",
+                    "params": [
+                        {
+                            "description": "All of the rule, as `get` gives it. Without an `id`, it is a new one. Without the others, it is on, its priority is 0 and it has no name.",
+                            "name": "rule",
+                            "type": "object"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The rule.",
+                        "fields": [
+                            {
+                                "description": "The ID of the rule.",
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name for the user.",
+                                "name": "name",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Whether it is on.",
+                                "name": "enabled",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The highest one wins.",
+                                "name": "priority",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "What it is for.",
+                                "name": "match",
+                                "type": "object"
+                            },
+                            {
+                                "description": "What it does.",
+                                "name": "actions",
+                                "type": "array"
+                            },
+                            {
+                                "description": "True for a rule of the program, and missing for each other one. A client cannot change it.",
+                                "name": "managed",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Turns a rule on or off.",
+                    "effect": "saved",
+                    "errors": [
+                        {
+                            "code": "NO_RULE",
+                            "description": "There is no such rule."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file was not written. No change was made."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "setEnabled",
+                    "params": [
+                        {
+                            "description": "The ID.",
+                            "name": "id",
+                            "type": "string"
+                        },
+                        {
+                            "description": "Whether it is on.",
+                            "name": "enabled",
+                            "type": "boolean"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The rule.",
+                        "fields": [
+                            {
+                                "description": "The ID of the rule.",
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name for the user.",
+                                "name": "name",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Whether it is on.",
+                                "name": "enabled",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The highest one wins.",
+                                "name": "priority",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "What it is for.",
+                                "name": "match",
+                                "type": "object"
+                            },
+                            {
+                                "description": "What it does.",
+                                "name": "actions",
+                                "type": "array"
+                            },
+                            {
+                                "description": "True for a rule of the program, and missing for each other one. A client cannot change it.",
+                                "name": "managed",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Deletes a rule.",
+                    "effect": "saved",
+                    "errors": [
+                        {
+                            "code": "NO_RULE",
+                            "description": "There is no such rule."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file was not written. No change was made."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "remove",
+                    "params": [
+                        {
+                            "description": "The ID.",
+                            "name": "id",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "Nothing.",
+                        "type": "object"
+                    }
+                }
+            ],
+            "signals": [
+                {
+                    "description": "Rules came, went, changed or have another order, or the status changed.",
+                    "name": "changed",
+                    "params": [
+                        {
+                            "description": "`revision` grows by one with each event. `changed` and `removed` have IDs, and both are empty for a new order or status. `persisted` is false when the file was not written.",
+                            "name": "change",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "status"
+                }
+            ],
+            "target": "rules"
+        },
+        {
+            "functions": [
+                {
+                    "description": "The monitors, with their parts.",
+                    "lockClass": "allowed",
+                    "name": "list",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "One entry for each monitor.",
+                        "fields": [
+                            {
+                                "description": "The ID for each argument `screen`.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name of the connector.",
+                                "name": "output",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name for the user.",
+                                "name": "name",
+                                "type": "string"
+                            },
+                            {
+                                "description": "x, y, width and height.",
+                                "name": "geometry",
+                                "type": "object"
+                            },
+                            {
+                                "description": "The area without the panels.",
+                                "name": "availableGeometry",
+                                "type": "object"
+                            },
+                            {
+                                "description": "Whether it is the primary screen.",
+                                "name": "primary",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Width and height in device pixels, when known or estimated.",
+                                "name": "pixelSize",
+                                "type": "object"
+                            },
+                            {
+                                "description": "Whether `pixelSize` comes from an accepted report or seed.",
+                                "name": "pixelSizeKnown",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The parts of a split monitor, each with its ID, index, name, region from 0 to 1, geometry, availableGeometry, primary, pixelSize and pixelSizeKnown.",
+                                "name": "parts",
+                                "type": "array"
+                            }
+                        ],
+                        "type": "array"
+                    }
+                },
+                {
+                    "description": "One monitor, or one part of a monitor.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen."
+                        }
+                    ],
+                    "lockClass": "allowed",
+                    "name": "get",
+                    "params": [
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The monitor, with `parts`, or the part, with `monitor`.",
+                        "fields": [
+                            {
+                                "description": "The ID for each argument `screen`.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name of the connector.",
+                                "name": "output",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name for the user.",
+                                "name": "name",
+                                "type": "string"
+                            },
+                            {
+                                "description": "x, y, width and height.",
+                                "name": "geometry",
+                                "type": "object"
+                            },
+                            {
+                                "description": "The area without the panels.",
+                                "name": "availableGeometry",
+                                "type": "object"
+                            },
+                            {
+                                "description": "Whether it is the primary screen.",
+                                "name": "primary",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Width and height in device pixels, when known or estimated.",
+                                "name": "pixelSize",
+                                "type": "object"
+                            },
+                            {
+                                "description": "Whether `pixelSize` comes from an accepted report or seed.",
+                                "name": "pixelSizeKnown",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The parts of a split monitor, each with its ID, index, name, region from 0 to 1, geometry, availableGeometry, primary, pixelSize and pixelSizeKnown.",
+                                "name": "parts",
+                                "type": "array"
+                            },
+                            {
+                                "description": "Only for a part: the ID of its monitor.",
+                                "name": "monitor",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Only for a part: its number in the ID.",
+                                "name": "index",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "Only for a part: its share of the monitor, from 0 to 1.",
+                                "name": "region",
+                                "type": "object"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Splits a monitor into parts, or removes the split.",
+                    "effect": "saved",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The parts are wrong. The detail names the entry and its member."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The settings file was not written. The old parts stay."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "setVirtual",
+                    "params": [
+                        {
+                            "description": "The ID of the monitor. Empty is the one with the focus.",
+                            "name": "screen",
+                            "type": "string"
+                        },
+                        {
+                            "description": "Two or more objects with `region` ({x, y, width, height} from 0 to 1), and optionally `name`. The position in the list is the number in the ID. An empty list removes the split.",
+                            "name": "parts",
+                            "type": "array"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The monitor.",
+                        "fields": [
+                            {
+                                "description": "The ID for each argument `screen`.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name of the connector.",
+                                "name": "output",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The name for the user.",
+                                "name": "name",
+                                "type": "string"
+                            },
+                            {
+                                "description": "x, y, width and height.",
+                                "name": "geometry",
+                                "type": "object"
+                            },
+                            {
+                                "description": "The area without the panels.",
+                                "name": "availableGeometry",
+                                "type": "object"
+                            },
+                            {
+                                "description": "Whether it is the primary screen.",
+                                "name": "primary",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Width and height in device pixels, when known or estimated.",
+                                "name": "pixelSize",
+                                "type": "object"
+                            },
+                            {
+                                "description": "Whether `pixelSize` comes from an accepted report or seed.",
+                                "name": "pixelSizeKnown",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The parts of a split monitor, each with its ID, index, name, region from 0 to 1, geometry, availableGeometry, primary, pixelSize and pixelSizeKnown.",
+                                "name": "parts",
+                                "type": "array"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                }
+            ],
+            "signals": [
+                {
+                    "description": "Monitors came, went or changed, or a split changed.",
+                    "name": "changed",
+                    "params": [
+                        {
+                            "description": "`revision` grows by one with each event. `changed` and `removed` have the IDs of monitors.",
+                            "name": "change",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "list"
+                }
+            ],
+            "target": "screens"
         },
         {
             "functions": [
@@ -3038,6 +5959,230 @@
         {
             "functions": [
                 {
+                    "description": "The values in effect.",
+                    "errors": [
+                        {
+                            "code": "NO_KEY",
+                            "description": "No setting has the name. The detail has it in `key`."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "A name is no text."
+                        }
+                    ],
+                    "lockClass": "reduced",
+                    "name": "get",
+                    "params": [
+                        {
+                            "description": "The names. An empty list gives all of them.",
+                            "name": "keys",
+                            "optional": true,
+                            "type": "array"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The value for each name. A color that follows the theme is the one of the theme. While the session is locked, a setting that can have a path is not in it.",
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "What each setting takes.",
+                    "errors": [
+                        {
+                            "code": "NO_KEY",
+                            "description": "No setting has the name. The detail has it in `key`."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "A name is no text."
+                        }
+                    ],
+                    "lockClass": "allowed",
+                    "name": "schema",
+                    "params": [
+                        {
+                            "description": "The names. An empty list gives all of them.",
+                            "name": "keys",
+                            "optional": true,
+                            "type": "array"
+                        }
+                    ],
+                    "returns": {
+                        "description": "For each name, an object with the `type`, the `default`, `min` and `max` for a range, and `values` for a list of the good ones. `readOnly` is true for one that `set` refuses, and `preview` is true for one that `preview` takes.",
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Changes the settings and writes them, all of them or none.",
+                    "effect": "saved",
+                    "errors": [
+                        {
+                            "code": "NO_KEY",
+                            "description": "No setting has the name. The detail has it in `key`."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "A setting does not take its value. The detail has its name in `path`. No change was made."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "A file was not written. No change was made."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "set",
+                    "params": [
+                        {
+                            "description": "The new value for each name. Of the two names of a color, the one with `Raw` counts.",
+                            "name": "values",
+                            "type": "object"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The value in effect for each name.",
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Uses the values and writes them to no file. It ends at `endPreview`, when the connection closes, or when `set` or a change of the file gives one of its settings another value. `preview` in the schema tells which settings it takes.",
+                    "effect": "temporary",
+                    "errors": [
+                        {
+                            "code": "NO_KEY",
+                            "description": "No setting has the name. The detail has it in `key`."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "A setting does not take its value. The detail has its name in `path`. No change was made."
+                        },
+                        {
+                            "code": "BUSY",
+                            "description": "Another client has a preview."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "preview",
+                    "params": [
+                        {
+                            "description": "The value for each name. They replace the last preview.",
+                            "name": "values",
+                            "type": "object"
+                        }
+                    ],
+                    "returns": {
+                        "description": "Nothing."
+                    }
+                },
+                {
+                    "description": "Uses the values of the file again.",
+                    "effect": "temporary",
+                    "errors": [
+                        {
+                            "code": "BUSY",
+                            "description": "Another client has a preview."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "endPreview",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "Nothing."
+                    }
+                },
+                {
+                    "description": "What the engine took from its files.",
+                    "lockClass": "allowed",
+                    "name": "status",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "The state.",
+                        "fields": [
+                            {
+                                "description": "The one of the last event `changed`.",
+                                "name": "revision",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The last event `applied` of each file.",
+                                "name": "applied",
+                                "type": "array"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "The windows that the compositor has, to choose one for a rule.",
+                    "errors": [
+                        {
+                            "code": "NO_COMPOSITOR",
+                            "description": "No compositor is there, or it does not answer."
+                        },
+                        {
+                            "code": "UNAVAILABLE",
+                            "description": "The program stops."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "runningWindows",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "One entry for each window.",
+                        "fields": [
+                            {
+                                "description": "The program.",
+                                "name": "appId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The title.",
+                                "name": "title",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The class that a rule compares.",
+                                "name": "windowClass",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "array"
+                    }
+                }
+            ],
+            "signals": [
+                {
+                    "description": "Settings have other values. After an unlock, it also names the ones that an answer left out.",
+                    "name": "changed",
+                    "params": [
+                        {
+                            "description": "`revision` grows by one with each event. `keys` has the names. `get` has the values.",
+                            "name": "change",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "get"
+                },
+                {
+                    "description": "The engine read a file of settings with another content.",
+                    "name": "applied",
+                    "params": [
+                        {
+                            "description": "`file` is its name, `revision` grows by one with each event, and `hash` is the SHA-256 of the bytes. `errors` has the `key` and the `reason` of each value that is not in effect: `refused` when the default is, `changed` when another value is, and `unreadable` with an empty key for the whole file. Of an object, only the numbers and switches that the setting keeps are compared, and nothing of `motionProfileTree`.",
+                            "name": "file",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "status"
+                }
+            ],
+            "target": "settings"
+        },
+        {
+            "functions": [
+                {
                     "description": "Opens a shortcut session for an app. It closes with the connection that made it.",
                     "errors": [
                         {
@@ -3271,6 +6416,557 @@
                 }
             ],
             "target": "shortcuts"
+        },
+        {
+            "functions": [
+                {
+                    "description": "The strip of a screen that scrolls.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen does not scroll, or the user turned scrolling off."
+                        }
+                    ],
+                    "lockClass": "allowed",
+                    "name": "get",
+                    "params": [
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The strip.",
+                        "fields": [
+                            {
+                                "description": "Every column with its tiles, and the part that shows, in pixels along the strip. The keys are the ones of PhosphorProtocol::Service::StripModelKey.",
+                                "name": "model",
+                                "type": "object"
+                            },
+                            {
+                                "description": "The tiles that show, each with `zoneNumber`, and with x, y, width and height from 0 to 1.",
+                                "name": "visible",
+                                "type": "array"
+                            },
+                            {
+                                "description": "The columns of the template: `total` and `used`.",
+                                "name": "blueprint",
+                                "type": "object"
+                            },
+                            {
+                                "description": "`columnWidths` and `windowHeights` for the shortcuts, from 0 to 1.",
+                                "name": "presets",
+                                "type": "object"
+                            },
+                            {
+                                "description": "The groups of linked columns.",
+                                "name": "groups",
+                                "type": "array"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Gives a column the focus.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen does not scroll, or the user turned scrolling off."
+                        },
+                        {
+                            "code": "NO_COLUMN",
+                            "description": "There is no such column."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "focus",
+                    "params": [
+                        {
+                            "description": "The `index` of the column in the model.",
+                            "minimum": 0,
+                            "name": "column",
+                            "type": "integer"
+                        },
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The column with the focus.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Its index. Not there when the focus went to a screen that does not scroll.",
+                                "name": "column",
+                                "type": "integer"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Gives the next column the focus. At the end of the strip, it can go to the next monitor.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen does not scroll, or the user turned scrolling off."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The number is not 1 or -1."
+                        },
+                        {
+                            "code": "NO_TARGET",
+                            "description": "Nothing more is there."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "focusStep",
+                    "params": [
+                        {
+                            "description": "1 for the next column, and -1 for the one before.",
+                            "enum": [
+                                -1,
+                                1
+                            ],
+                            "name": "delta",
+                            "type": "integer"
+                        },
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The column with the focus.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Its index. Not there when the focus went to a screen that does not scroll.",
+                                "name": "column",
+                                "type": "integer"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Moves a column to the place of another one.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen does not scroll, or the user turned scrolling off."
+                        },
+                        {
+                            "code": "NO_COLUMN",
+                            "description": "There is no such column."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "moveColumn",
+                    "params": [
+                        {
+                            "description": "The `index` of the column in the model.",
+                            "minimum": 0,
+                            "name": "from",
+                            "type": "integer"
+                        },
+                        {
+                            "description": "Its new index.",
+                            "minimum": 0,
+                            "name": "to",
+                            "type": "integer"
+                        },
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The screen.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "screen",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Moves a window into a column of its screen, as a tab.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen does not scroll, or the user turned scrolling off."
+                        },
+                        {
+                            "code": "NO_COLUMN",
+                            "description": "There is no such column."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "moveToTab",
+                    "params": [
+                        {
+                            "description": "The ID, or `active` for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The `index` of the column in the model.",
+                            "minimum": 0,
+                            "name": "column",
+                            "type": "integer"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The window.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "windowId",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Moves the view by one step of the setting, and not the focus.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen does not scroll, or the user turned scrolling off."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The number is not 1 or -1."
+                        },
+                        {
+                            "code": "NO_TARGET",
+                            "description": "Nothing more is there."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "scroll",
+                    "params": [
+                        {
+                            "description": "1 for a step to the end, and -1 for one to the start.",
+                            "enum": [
+                                -1,
+                                1
+                            ],
+                            "name": "delta",
+                            "type": "integer"
+                        },
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The screen.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "screen",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Moves the view, and not the focus.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen does not scroll, or the user turned scrolling off."
+                        },
+                        {
+                            "code": "NO_TARGET",
+                            "description": "Nothing more is there."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "scrollPixels",
+                    "params": [
+                        {
+                            "description": "The distance to the end. A negative one goes to the start.",
+                            "name": "pixels",
+                            "type": "integer",
+                            "unit": "px"
+                        },
+                        {
+                            "description": "The ID. Empty is the screen with the focus.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The screen.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "screen",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Maximizes the column of a window to the edges of the screen, or ends that, as the maximize button of a window. `maximized` tells the state.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen does not scroll, or the user turned scrolling off."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "toggleMaximizeToEdges",
+                    "params": [
+                        {
+                            "description": "The ID, or `active` for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The window.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "windowId",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Gives the column of a window the whole width of the strip with the gaps, or ends that. `maximized` does not change.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen does not scroll, or the user turned scrolling off."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "toggleMaximizeColumn",
+                    "params": [
+                        {
+                            "description": "The ID, or `active` for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The window.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "windowId",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Links the column of a window with the next one or the one before, so that they move together.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen does not scroll, or the user turned scrolling off."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The number is not 1 or -1."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "link",
+                    "params": [
+                        {
+                            "description": "The ID, or `active` for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "1 for the next column, and -1 for the one before.",
+                            "enum": [
+                                -1,
+                                1
+                            ],
+                            "name": "delta",
+                            "type": "integer"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The window.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "windowId",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Takes the column of a window out of its group.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The screen does not scroll, or the user turned scrolling off."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine did not do it. The detail has a `reason` where the engine gives one."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "unlink",
+                    "params": [
+                        {
+                            "description": "The ID, or `active` for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The window.",
+                        "fields": [
+                            {
+                                "description": "Its ID.",
+                                "name": "windowId",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                }
+            ],
+            "signals": [
+                {
+                    "description": "A strip can have changed, or the screen starts or stops to scroll. New pixel sizes alone, of a column or of the screen, can come with no event.",
+                    "name": "changed",
+                    "params": [
+                        {
+                            "description": "`screen` is the ID of the screen.",
+                            "name": "change",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "get"
+                }
+            ],
+            "target": "strip"
         },
         {
             "functions": [
@@ -5532,7 +9228,7 @@
                     }
                 },
                 {
-                    "description": "Sets how a workspace places its windows.",
+                    "description": "Sets how a workspace places its windows. The settings or a rule can stop the mode on a screen, and autotile needs an algorithm. workspaces.layoutMode gives the mode that runs on the main screen of the workspace and on each part.",
                     "effect": "saved",
                     "errors": [
                         {

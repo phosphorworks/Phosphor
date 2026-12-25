@@ -21,6 +21,7 @@
 #include <PhosphorEngine/TouchpadGestures.h>
 #include <PhosphorEngineRuntime/EnginePlacementTransport.h>
 #include <PhosphorEngineRuntime/EngineRuntime.h>
+#include <PhosphorEngineRuntime/LayoutService.h>
 #include <PhosphorPlacementDBus/PlacementDBusHost.h>
 #include <PhosphorPlacementIpc/PlacementIpcHost.h>
 #include <PhosphorRules/RuleEvaluator.h>
@@ -104,6 +105,7 @@ struct CompositeIdCache
 
 class CompositorWorkspaceHost;
 class ShellCheatsheet;
+class ShellMessage;
 
 /**
  * @brief In-process placement composition root for Phosphor (workspace#6 Phase 6).
@@ -296,7 +298,7 @@ public:
     /// Whether the user turned off the placement of @p workspace on this one part of an output.
     [[nodiscard]] bool isPartOff(WorkspaceId workspace, const QString& part) const;
     /// chooseWorkspaceLayoutMode() for @p part of @p output, or for the whole output when @p part is empty. "Off" acts
-    /// only on the part, and another mode does not turn on the other parts.
+    /// only on the part, and another mode does not turn on the other parts and outputs.
     bool chooseLayoutModeOn(WorkspaceId workspace, OutputId output, const QString& part, WorkspaceLayoutMode mode);
     /// The parts of the split outputs of @p workspace, each with its `id` and the `layoutMode` that runs there.
     [[nodiscard]] QVariantList describeParts(WorkspaceId workspace) const;
@@ -510,12 +512,15 @@ private:
     /// Put the windows of a workspace out of view back into their zones. The engine lays out only the workspace that a
     /// screen shows, and no switch of the workspace does it later.
     void layOutHiddenZones(WorkspaceId workspace, const QStringList& screenIds, int desktop);
-    /// False when the engine cannot save one of its lists. That list and the ones after it stay as they were.
-    /// @p isPartial is true then when a list before it was saved.
+    /// False when the engine cannot save its lists. The end of "off" is one write, and "off" is one for each list: the
+    /// refused one and the ones after it stay as they were. @p isPartial is true then when a list before it was saved.
     [[nodiscard]] bool setWorkspacePlacementDisabled(const QStringList& screens, int desktop, bool disabled,
                                                      bool* isPartial = nullptr);
     /// Turns the placement of @p workspace on one part of an output on or off. The lists of the engine keep it.
     bool setPartOff(WorkspaceId workspace, const QString& part, bool off);
+    /// The tiling algorithm that the mode of @p workspace names. Empty without one, or when the engine does not have
+    /// it.
+    QString requestedAlgorithm(WorkspaceId workspace) const;
     /// The next choice of a mode for @p workspace is not a repeat, and it turns @p screenIds on in all lists.
     void noteUnsavedMode(WorkspaceId workspace, const QStringList& screenIds);
     /// The outputs that show @p workspace or can show it.
@@ -523,17 +528,40 @@ private:
     /// Lays out the windows that can have moved while @p screenIds were off. The caller applies the assignments of
     /// @p shown, which the function adds to.
     void layOutAfterOff(WorkspaceId workspace, const QStringList& screenIds, QSet<QString>& shown);
+    /// The choice of a mode with a key, or of the next one when @p mode is null. When the place that the user works in
+    /// does not get the mode, nothing changes and the shell shows the reason. Tiling without an algorithm is saved, and
+    /// the shell shows that it has no layout. A script that is not possible goes only to the log. A refused "off" of a
+    /// part can stay in some lists, and the next choice repairs them. False without a running engine.
     bool handleLayoutModeKey(WorkspaceId workspace, OutputId output, const WorkspaceLayoutMode* mode,
                              std::string_view scriptId);
-    /// Runs @p choose, a choice of a mode for the whole workspace, so that the parts that are off stay so, except
-    /// @p part.
-    bool chooseKeepingPartsOff(WorkspaceId workspace, const QString& part, const std::function<bool()>& choose);
+    using LayoutModeFault = PhosphorEngineRuntime::LayoutService::ModeChoiceFault;
+    /// Why @p screenId, an output or a part of it, would not get @p mode on @p workspace. Nothing changes.
+    [[nodiscard]] std::optional<LayoutModeFault> layoutModeFault(WorkspaceId workspace, const QString& screenId,
+                                                                 WorkspaceLayoutMode mode) const;
+    [[nodiscard]] bool isLayoutModeEnabled(WorkspaceLayoutMode mode) const;
+    void showLayoutModeFault(LayoutModeFault fault, WorkspaceLayoutMode mode, OutputId output);
+    void showLayoutModeText(const QString& text, OutputId output);
+    /// The place has the tiling mode, but it has no algorithm and gets no default one, so its windows do not tile.
+    [[nodiscard]] bool lacksAlgorithm(WorkspaceId workspace, const QString& screenId) const;
+    /// The mode that the key for the next mode gives @p place, an output or a part of it, and why it does not.
+    struct NextLayoutMode
+    {
+        WorkspaceLayoutMode mode;
+        std::optional<LayoutModeFault> fault;
+    };
+    /// It passes over each mode that is off in the settings or for the screen.
+    [[nodiscard]] NextLayoutMode nextLayoutModeOn(WorkspaceId workspace, const QString& place) const;
+    /// Runs @p choose, a choice of a mode on @p place, an output or a part of it. The mode is the one of the whole
+    /// workspace, but the choice ends "off" only on that place.
+    bool chooseOnPlace(WorkspaceId workspace, const QString& place, const std::function<bool()>& choose);
     /// The entries that all lists of disabled workspaces have, which is what "off" writes: "<screen>/<number>".
     [[nodiscard]] QStringList offEntries() const;
     /// The entries of the outputs of @p partEntries that "off" of the whole workspace wrote with them.
     [[nodiscard]] QStringList outputEntriesOf(const QStringList& partEntries) const;
     /// Removes @p entries from all lists of disabled workspaces. Returns false when a save is refused.
     bool removeOffEntries(const QStringList& entries);
+    /// The entries that keep @p screens off on @p desktop.
+    [[nodiscard]] QStringList offEntriesOf(const QStringList& screens, int desktop) const;
     /// The row can be shorter now, so no "off" of a used workspace that went away stays for the next one.
     void forgetOffOfRemovedWorkspaces();
     void noteShownWorkspaces(); ///< See m_usedWorkspaces
@@ -664,8 +692,10 @@ private:
     std::unique_ptr<SwitcherView> m_switcherView;
     /// Workspaces whose placement this controller turned off (WorkspaceLayoutMode::Off).
     std::unordered_set<std::uint64_t> m_offWorkspaces;
-    /// The parts that stay off during a choice of the user (chooseKeepingPartsOff()).
+    /// The parts that stay off during a choice of the user (chooseOnPlace()).
     QStringList m_partsKeptOff;
+    /// The output or the part of a choice of the user (chooseOnPlace()). Empty for a choice for the whole workspace.
+    QString m_chosenPlace;
     std::size_t m_rowSize = 0; ///< The number of workspaces at the last change of the row
     /// Workspaces that showed, or got a part that is off, since the start. A spare one that comes and goes is not here.
     std::unordered_set<std::uint64_t> m_usedWorkspaces;
@@ -678,6 +708,7 @@ private:
     PhosphorAnimation::QtQuickClockManager m_clockManager;
     /// The engine keeps a pointer to it, so it lives longer.
     std::unique_ptr<ShellCheatsheet> m_shellCheatsheet;
+    std::unique_ptr<ShellMessage> m_shellMessage;
     std::unique_ptr<CompositorWorkspaceHost> m_workspaceHost; ///< Outlives m_runtime, which borrows it
     std::unique_ptr<PhosphorEngineRuntime::EngineRuntime> m_runtime;
     std::unique_ptr<PhosphorEngineRuntime::EnginePlacementTransport> m_transport;

@@ -44,10 +44,10 @@ QString modeText(WorkspaceLayoutMode mode)
     return QStringLiteral("off");
 }
 
-/// The mode of @p part, or of the whole output when it has no parts.
-QString runningMode(const PlacementController& placement, WorkspaceId workspace, const QString& part)
+/// The mode of @p part, or of the whole @p output when it has no parts.
+QString runningMode(const PlacementController& placement, WorkspaceId workspace, OutputId output, const QString& part)
 {
-    return modeText(part.isEmpty() ? placement.runningLayoutMode(workspace)
+    return modeText(part.isEmpty() ? placement.runningLayoutMode(workspace, output)
                                    : placement.runningLayoutMode(workspace, part));
 }
 
@@ -111,7 +111,7 @@ void OverviewModel::pickMode(const QString& mode)
     }
     m_placement->chooseLayoutModeOn(m_state.selected, m_output, m_state.part, next);
     // The control shows its own choice after a press. It returns to the mode that runs when the choice does not.
-    if (runningMode(*m_placement, m_state.selected, m_state.part) != mode) {
+    if (runningMode(*m_placement, m_state.selected, m_output, m_state.part) != mode) {
         Q_EMIT modeChanged();
     }
 }
@@ -298,7 +298,7 @@ OverviewModel::State OverviewView::stateFor(OutputId output, const OverviewSecti
     } else {
         state.part = m_placement->partInUse(state.selected, output);
     }
-    state.mode = runningMode(*m_placement, state.selected, state.part);
+    state.mode = runningMode(*m_placement, state.selected, output, state.part);
     state.modes = m_placement->availableLayoutModes();
 
     const auto addChip = [&state, &bounds](const RectI& rect, const std::string& text, const char* icon, bool active) {
