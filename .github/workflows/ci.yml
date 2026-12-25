@@ -28,11 +28,11 @@ concurrency:
 jobs:
   ci:
     name: CI
-    # The build jobs delete the older caches of main.
+    # The jobs delete their older caches.
     permissions:
       actions: write
       contents: read
-    uses: phosphorworks/workspace/.github/workflows/cpp-ci.yml@v12
+    uses: phosphorworks/workspace/.github/workflows/cpp-ci.yml@v13
     with:
       pin-file: cmake/PhosphorCompositorDependencies.cmake
       # Run in the suite CI images of the packaging repository.
