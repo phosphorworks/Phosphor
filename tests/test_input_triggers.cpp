@@ -14,12 +14,15 @@
 
 #include <QDir>
 #include <QFile>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QVariantList>
 #include <QVariantMap>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <linux/input-event-codes.h>
@@ -428,6 +431,8 @@ private Q_SLOTS:
     void touchpadSwipeAndPinchGestures();
     void hotCornersMultiOutputHysteresisAndSuppression();
     void defaultSessionKeybindsAndConfigOverride();
+    void mediaKeysChangeTheValueOnce_data();
+    void mediaKeysChangeTheValueOnce();
 };
 
 void TestInputTriggers::modifierOnlySuperTap()
@@ -1128,6 +1133,101 @@ void TestInputTriggers::hotCornersMultiOutputHysteresisAndSuppression()
     comp.setClockOverrideNs(std::nullopt);
 }
 
+void TestInputTriggers::mediaKeysChangeTheValueOnce_data()
+{
+    QTest::addColumn<QString>("id");
+    QTest::addColumn<QString>("lambent"); // the script of the fake lambentctl, or empty for none
+    QTest::addColumn<QString>("changedBy"); // the calls that change the value
+
+    struct Key
+    {
+        const char* id;
+        const char* call;
+        const char* otherwise;
+    };
+    const Key keys[] = {
+        {"default-volume-up", "audio.changeVolume --arg delta=5", "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+"},
+        {"default-volume-down", "audio.changeVolume --arg delta=-5", "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"},
+        {"default-volume-mute", "audio.toggleMuted", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"},
+        {"default-mic-mute", "audio.toggleInputMuted", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"},
+        {"default-brightness-up", "brightness.change --arg delta=5", "brightnessctl set +5% -q"},
+        {"default-brightness-down", "brightness.change --arg delta=-5", "brightnessctl set 5%- -q"},
+    };
+    struct Answer
+    {
+        const char* name;
+        const char* script;
+        bool changes; // Lambent makes the change
+        bool falls; // the other program makes it
+    };
+    const Answer answers[] = {
+        {"Lambent", "echo '{}'", true, false},
+        {"too late", "echo 'lambentctl call: timed out' >&2; exit 4", true, false},
+        {"lost after the call", "echo 'lambentctl call: the server closed the connection' >&2; exit 1", true, false},
+        {"an error", "echo 'lambentctl call: UNAVAILABLE: No sound.' >&2; exit 1", false, false},
+        {"no Lambent", "echo 'lambentctl call: connect to x failed' >&2; exit 3", false, true},
+        {"no Lambent, old program", "echo 'lambentctl call: connect to x failed' >&2; exit 1", false, true},
+        {"no Lambent, oldest program", "echo 'lambentctl call: connect to x failed' >&2; exit 2", false, true},
+        {"Lambent without the target", "echo 'lambentctl call: NO_SUCH_TARGET: audio' >&2; exit 1", false, true},
+        {"Lambent without the function", "echo 'lambentctl call: NO_SUCH_FN: audio' >&2; exit 1", false, true},
+        {"not installed", "", false, true},
+    };
+    for (const Key& key : keys) {
+        for (const Answer& answer : answers) {
+            const QString call = QStringLiteral("lambentctl call ") + QLatin1String(key.call);
+            const QString script = QLatin1String(answer.script);
+            QTest::addRow("%s, %s", key.id, answer.name)
+                << QString::fromLatin1(key.id)
+                << (answer.changes ? QStringLiteral("echo \"lambentctl $*\" >> \"$CHANGES\"; ") + script : script)
+                << (answer.changes     ? call
+                        : answer.falls ? QString::fromLatin1(key.otherwise)
+                                       : QString());
+        }
+    }
+}
+
+// The commands run with fake programs only: PATH has no other folder.
+void TestInputTriggers::mediaKeysChangeTheValueOnce()
+{
+    QFETCH(QString, id);
+    QFETCH(QString, lambent);
+    QFETCH(QString, changedBy);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto addProgram = [&dir](const QString& name, const QString& script) {
+        QFile file(dir.filePath(name));
+        return file.open(QIODevice::WriteOnly) && file.write("#!/bin/sh\n" + script.toUtf8() + '\n') > 0
+            && file.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    };
+    for (const char* name : {"wpctl", "brightnessctl"}) {
+        QVERIFY(addProgram(QString::fromLatin1(name),
+                           QStringLiteral("echo \"%1 $*\" >> \"$CHANGES\"").arg(QLatin1String(name))));
+    }
+    if (!lambent.isEmpty()) {
+        QVERIFY(addProgram(QStringLiteral("lambentctl"), lambent));
+    }
+
+    const std::vector<ConfigBindEntry> binds = PhosphorConfigManager::defaultSessionBinds();
+    const auto bind = std::ranges::find(binds, id.toStdString(), &ConfigBindEntry::id);
+    QVERIFY(bind != binds.end());
+    QCOMPARE(bind->command.size(), std::size_t{3});
+    QCOMPARE(bind->command.front(), std::string("sh"));
+
+    QProcessEnvironment environment;
+    environment.insert(QStringLiteral("PATH"), dir.path());
+    environment.insert(QStringLiteral("CHANGES"), dir.filePath(QStringLiteral("changes")));
+    QProcess key;
+    key.setProcessEnvironment(environment);
+    key.start(QStringLiteral("/bin/sh"),
+              {QString::fromStdString(bind->command[1]), QString::fromStdString(bind->command[2])});
+    QVERIFY(key.waitForFinished());
+
+    QFile changes(dir.filePath(QStringLiteral("changes")));
+    const QString made = changes.open(QIODevice::ReadOnly) ? QString::fromUtf8(changes.readAll()).trimmed() : QString();
+    QCOMPARE(made, changedBy);
+}
+
 void TestInputTriggers::defaultSessionKeybindsAndConfigOverride()
 {
     ScopedTestEnv env;
@@ -1215,7 +1315,7 @@ void TestInputTriggers::defaultSessionKeybindsAndConfigOverride()
         QCOMPARE(m.value(QStringLiteral("allowWhenLocked")).toBool(), true);
         const QStringList cmd = m.value(QStringLiteral("command")).toStringList();
         QVERIFY(cmd.size() == 3);
-        QVERIFY(cmd.at(2).contains(QStringLiteral("lambentctl call osd.show")));
+        QCOMPARE(m.value(QStringLiteral("repeat")).toBool(), !mediaId.endsWith(QLatin1String("mute")));
     }
 
     // 2. Firing default binds live: Super tap toggles overview, Super+Space calls launcher.toggle.
