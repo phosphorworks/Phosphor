@@ -2718,6 +2718,68 @@ private Q_SLOTS:
                  f.placement->runtime()->windowTracker()->isWindowFloating(f.placement->canonicalIdForView(view)));
     }
 
+    /// The overview gets the whole strip, with the columns that the screen does not show.
+    void testOverviewStripHasEachColumn()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-overviewstrip")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const OutputId output = f.comp.outputs().ids().front();
+        std::vector<OverviewStrip> strips;
+        f.placement->collectOverviewStrips(output, strips);
+        QVERIFY2(strips.empty(), "a workspace that does not scroll has no strip");
+
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        std::array<ViewId, 4> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.overviewstrip", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        f.placement->collectOverviewStrips(output, strips);
+        QCOMPARE(strips.size(), std::size_t{1});
+        QCOMPARE(strips.front().workspace, workspace);
+        QCOMPARE(strips.front().places.size(), views.size());
+        int onScreen = 0;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            const OverviewStripPlace& place = strips.front().places[i];
+            QCOMPARE(place.view, views[i]);
+            QVERIFY(i == 0 || place.x > strips.front().places[i - 1].x);
+            const RectI frame = f.comp.viewFrameGeometry(views[i]);
+            if (frame.x >= 0 && frame.right() <= 1200 && frame.y < 800) {
+                ++onScreen;
+                QCOMPARE(place.x, frame.x);
+                QCOMPARE(place.y, frame.y);
+            }
+        }
+        QVERIFY(onScreen > 0);
+        QVERIFY(onScreen < static_cast<int>(views.size()));
+    }
+
+    /// The overview shows the zones that have no window.
+    void testEmptyZonesOfASnappingWorkspace()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-emptyzones")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const OutputId output = f.comp.outputs().ids().front();
+        QVERIFY(!f.assignColumns().isEmpty());
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Snap));
+        const std::vector<EmptyZone> all = f.placement->emptyZones(workspace, output);
+        QVERIFY(all.size() > 1);
+        const RectI work = f.comp.outputs().hot(output)->workArea();
+        for (const EmptyZone& zone : all) {
+            QVERIFY(zone.number > 0);
+            QCOMPARE(zone.frame.intersected(work), zone.frame);
+        }
+        QVERIFY(f.open(0, "app.emptyzones", 300, 200));
+        QVERIFY(f.placement->runPlacementAction(QStringLiteral("snap-all"), output));
+        QVERIFY(f.settle());
+        QCOMPARE(f.placement->emptyZones(workspace, output).size(), all.size() - 1);
+
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.placement->emptyZones(workspace, output).empty());
+    }
+
     /// A client asks for a move of its window, and the window gets the focus with that. The strip scrolls to it.
     void testClickOnAColumnOutsideTheScreen()
     {
@@ -16459,7 +16521,7 @@ return plugin
         QVERIFY(f.settle());
         OverviewModel model(f.placement.get(), &f.comp, second);
         OverviewModel::State state;
-        state.selected = workspace;
+        state.selectedId = workspace;
         state.mode = QStringLiteral("snapping");
         model.setState(state);
         QSignalSpy returned(&model, &OverviewModel::modeChanged);

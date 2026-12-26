@@ -18,6 +18,7 @@
 #include <core/Input.h>
 #include <core/LayoutTransaction.h>
 #include <core/OutputConfigStore.h>
+#include <core/OverviewLayout.h>
 #include <core/RectRegion.h>
 #include <core/Scene.h>
 #include <core/SlotMap.h>
@@ -69,6 +70,7 @@
 #include <wayland/XdgToplevelTag.h>
 #include <wayland/XwaylandShell.h>
 
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -565,19 +567,117 @@ struct OverviewTagPill
     RectI rect;
 };
 
-/// The parts of the overview of one output, from top to bottom, in global logical coordinates. The compositor
-/// draws the row of cards, and the interface draws the other parts in these places. An empty rect is a part that
-/// the overview does not show now.
+/// A window of a workspace as the overview shows it, in the coordinates of the screen.
+struct OverviewWindow
+{
+    ViewId view;
+    RectI frame; ///< A window of a strip has its place on the strip, also when the screen does not show it
+    std::int32_t shiftX = 0; ///< From the place that the window has now to `frame`
+    std::int32_t shiftY = 0;
+    bool onStrip = false; ///< It moves with the strip
+};
+
+/// The place of one window on a strip. The engine puts a window that the screen does not show below all outputs, so
+/// its geometry does not tell its place.
+struct OverviewStripPlace
+{
+    ViewId view;
+    std::int32_t x = 0;
+    std::int32_t y = 0;
+
+    [[nodiscard]] bool operator==(const OverviewStripPlace&) const noexcept = default;
+};
+
+/// The strip of a workspace on an output.
+struct OverviewStrip
+{
+    OutputId output;
+    WorkspaceId workspace;
+    std::vector<OverviewStripPlace> places;
+    bool vertical = false;
+    std::int32_t originX = 0; ///< Of the work area. setOverviewStrips() writes it
+    std::int32_t originY = 0;
+
+    [[nodiscard]] bool operator==(const OverviewStrip&) const = default;
+};
+
+/// A scroll position that moves to its target.
+struct OverviewScrollAxis
+{
+    double at = 0.0;
+    double target = 0.0;
+
+    [[nodiscard]] bool isMoving() const noexcept
+    {
+        return std::abs(at - target) >= 0.5;
+    }
+};
+
+/// The scroll positions of the overview of one output, in logical pixels.
+struct OverviewScroll
+{
+    OutputId output{};
+    WorkspaceId workspace{}; ///< The workspace that `strip` is for
+    OverviewScrollAxis column{}; ///< The column of the small workspaces
+    OverviewScrollAxis strip{}; ///< From the part of the strip that the screen shows
+};
+
+/// The parts of the overview of one output in global logical coordinates. The compositor draws the windows of the
+/// large workspace, and the interface draws the other parts in these places.
 struct OverviewSections
 {
-    RectI projectChip; ///< The chip of the project session, in the same row as the tag pills
+    RectI projectChip; ///< The chip of the project session, in the same line as the tag pills
     std::vector<OverviewTagPill> pills;
-    RectI row; ///< The whole width of the row, with the height of a card
-    RectI names; ///< One line below the cards, only while a workspace has a name of the user
-    RectI track; ///< The scroll bar of a row that is wider than the output
-    float trackStart = 0.0f; ///< The part of the row in view, from 0 to 1
-    float trackEnd = 1.0f;
-    RectI controls; ///< The placement mode and the actions
+    OverviewLayout layout;
+    std::vector<WorkspaceId> workspaces;
+    std::size_t selected = 0; ///< The large one in `workspaces`, or their number when there is none
+    std::int32_t columnOffset = 0;
+    std::vector<OverviewWindow> windows; ///< Of the large workspace, from the lowest one to the highest one
+    ViewId selectedView; ///< The window of `windows` that the user used last
+    RectI content; ///< The work area with the whole strip, in the coordinates of the screen
+    std::int32_t stripX = 0; ///< How far the user moved the strip
+    std::int32_t stripY = 0;
+
+    [[nodiscard]] RectI card(std::size_t index) const noexcept
+    {
+        return layout.cardRect(index, columnOffset);
+    }
+    [[nodiscard]] bool stripIsVertical() const noexcept
+    {
+        return content.height > layout.area.height;
+    }
+    [[nodiscard]] bool stripScrolls() const noexcept
+    {
+        return content != layout.area;
+    }
+    /// The frame of @p window in the part of the strip that the overview shows.
+    [[nodiscard]] RectI shownFrame(const OverviewWindow& window) const noexcept
+    {
+        return window.onStrip ? window.frame.translated(-stripX, -stripY) : window.frame;
+    }
+};
+
+/// The large workspace at the point @p progress of the zoom, from 0 to 1, on an output at @p screen. It names no
+/// workspace.
+[[nodiscard]] WorkspaceStreamTile overviewLargeTile(const RectI& screen, const OverviewLayout& layout,
+                                                    float progress) noexcept;
+
+/// How the picture of a window moves in the overview after the compositor put it on whole pixels.
+struct OverviewMove
+{
+    std::int32_t scrollX = 0; ///< The scroll position of the strip, in logical pixels
+    std::int32_t scrollY = 0;
+    std::int32_t lowered = 0; ///< The most that the content goes down after that, in logical pixels
+};
+
+/// What is below the pointer in the overview.
+struct OverviewHit
+{
+    OutputId output;
+    WorkspaceId workspace;
+    ViewId view;
+    std::string tag;
+    bool isCard = false; ///< `workspace` is a small card, and not the large workspace
 };
 
 /// Active interactive drag-and-drop state inside workspace overview (workspace#106).
@@ -592,6 +692,7 @@ struct OverviewDragState
     WorkspaceId hoverWorkspace;
     ViewId hoverView;
     std::string hoverTag;
+    bool startsOnCard = false; ///< The press is on a small workspace
     OutputId output;
     double startX = 0.0;
     double startY = 0.0;
@@ -2299,12 +2400,13 @@ public:
     /// without @p blurredBelow the glass chips get their solid color below them. Such a pass can show any workspace.
     void appendTabIndicatorDraws(const OutputHot& oh, double scale, TabGroupId group, std::int32_t shiftX,
                                  std::int32_t shiftY, std::pmr::vector<QuadDrawItem>& outDraws,
-                                 bool blurredBelow = false) const;
+                                 bool blurredBelow = false, const OverviewMove& move = {}) const;
     /// Emit @p window with its popups and the indicator of its tabs into an offscreen pass, shifted by (@p shiftX,
-    /// @p shiftY). @p scratch keeps its memory for the next window.
+    /// @p shiftY). @p scratch keeps its memory for the next window. The scroll of @p move moves the picture of the
+    /// window by whole pixels, so that a scroll changes no size.
     void appendWindowDraws(const OutputHot& oh, double scale, const ViewHot& window, std::int32_t shiftX,
                            std::int32_t shiftY, std::pmr::vector<DrawListEntry>& scratch,
-                           std::pmr::vector<QuadDrawItem>& outDraws) const;
+                           std::pmr::vector<QuadDrawItem>& outDraws, const OverviewMove& move = {}) const;
     /// The band of the window that takes the dragged window as a tab.
     void appendTabDropTargetDraw(const OutputHot& oh, std::int32_t shiftX, std::int32_t shiftY,
                                  std::pmr::vector<QuadDrawItem>& outDraws) const;
@@ -2528,22 +2630,37 @@ public:
     }
     /// Starts to name @p workspace in the open overview. An invalid id ends it.
     void setOverviewRenamedWorkspace(WorkspaceId workspace);
-    /// The overview tiles of @p workspaces on @p outputId at the current overview progress, as the frame plan
-    /// draws them and as the pointer hits them. @p row is the row of overviewSections().
-    void computeOverviewTiles(OutputId outputId, std::span<const WorkspaceId> workspaces, const RectI& row,
+    /// The interface gives the sizes of its controls.
+    void setOverviewMeasures(const OverviewMeasures& measures);
+    /// The placement gives the strips of the workspaces that scroll.
+    void setOverviewStrips(std::vector<OverviewStrip> strips);
+    /// The windows of @p workspace from the lowest one to the highest one.
+    void overviewWindows(OutputId outputId, WorkspaceId workspace, std::vector<OverviewWindow>& out) const;
+    /// The window of @p windows that the user used last on @p workspace, or else the highest one.
+    [[nodiscard]] ViewId overviewSelectedView(OutputId outputId, WorkspaceId workspace,
+                                              std::span<const OverviewWindow> windows) const;
+    /// @p area with the whole strip of @p windows.
+    [[nodiscard]] static RectI overviewContent(const RectI& area, std::span<const OverviewWindow> windows) noexcept;
+    /// The tiles of the overview at the current progress of the zoom: the large workspace first, and then each small
+    /// one. A small one has no zoomScale, because the interface draws its picture.
+    void computeOverviewTiles(OutputId outputId, const OverviewSections& sections,
                               std::vector<WorkspaceStreamTile>& outTiles) const;
-    /// The same tiles for every workspace of @p outputId.
     void computeOverviewTiles(OutputId outputId, std::vector<WorkspaceStreamTile>& outTiles) const;
-    [[nodiscard]] bool hitTestOverviewTarget(double globalX, double globalY, OutputId& outOutput,
-                                             WorkspaceId& outWorkspace, ViewId& outView, std::string& outTag,
-                                             ViewId excludeView = {}) const;
+    [[nodiscard]] OverviewHit overviewHitAt(double globalX, double globalY, ViewId excludeView = {}) const;
+    /// Makes @p workspace the large one, and brings its card into view.
+    void selectOverviewWorkspace(WorkspaceId workspace);
+    /// Moves the strip or the column below the pointer. False when nothing there scrolls.
+    bool scrollOverviewAt(double globalX, double globalY, double dx, double dy, bool isSmooth);
     [[nodiscard]] const OverviewDragState& overviewDrag() const noexcept
     {
         return m_overviewDrag;
     }
     void cancelOverviewDrag() noexcept;
 
-    /// Workspace streams: overview wall, 3D cube, 3D overview wall, and switch slide.
+    /// Moves the zoom and the scroll positions of the overview to @p nowNs. The renderer calls it before the interface
+    /// gets its frame, so that the titles move together with the windows. advanceEffects() does not do it again.
+    void advanceOverview(std::uint64_t nowNs);
+    /// Workspace streams: overview, 3D cube, 3D overview wall, and switch slide.
     void setWorkspaceOverview(bool active);
     void beginOverviewInteractiveZoom();
     void updateOverviewInteractiveZoom(float progress);
@@ -2708,13 +2825,24 @@ public:
     void buildStaticBackdropDraws(OutputId outputId, FrameArena& arena,
                                   std::pmr::vector<QuadDrawItem>& outDraws) const noexcept;
 
-    /// Build a multi-pass FramePlan for an active workspace stream (overview grid or switch slide).
-    /// The tiles at @p progress of the zoom, from 0 to 1.
-    void computeOverviewTiles(OutputId outputId, std::span<const WorkspaceId> workspaces, const RectI& row,
-                              std::vector<WorkspaceStreamTile>& outTiles, float progress) const;
+    /// Build a multi-pass FramePlan for an active workspace stream (overview or switch slide).
     /// An accent edge around @p target in the overview.
     void appendOverviewEdge(const RectI& target, std::uint16_t radius, double scale, float opacity,
                             std::pmr::vector<QuadDrawItem>& outDraws) const;
+    /// Moves the content of @p window, in @p draws from the index @p first on, below the title and the tabs that the
+    /// overview draws over it. @p framePx is the place of the window in the picture, and its edges cut the content,
+    /// also a shadow that the client draws around its frame. A popup moves with the content and stays whole. @p scale
+    /// is the one of the pass.
+    void lowerOverviewContent(const OutputHot& oh, double scale, const OverviewWindow& window, const RectI& framePx,
+                              std::size_t first, std::pmr::vector<QuadDrawItem>& draws) const;
+    /// Gives the draws of a window at @p framePx, in @p draws from the index @p first on, the corners of its edge.
+    /// The corners of the window itself get smaller with the zoom, and those of the edge do not.
+    void roundOverviewCorners(const OutputHot& oh, const RectI& framePx, std::size_t first,
+                              std::pmr::vector<QuadDrawItem>& draws) const;
+    [[nodiscard]] bool isPopupDraw(const QuadDrawItem& item) const noexcept;
+    /// The edge of @p view at @p framePx in the pass of the large workspace, which has @p scale.
+    void appendOverviewWindowEdge(const OutputHot& oh, double scale, ViewId view, bool isSelected, const RectI& framePx,
+                                  std::pmr::vector<QuadDrawItem>& outDraws) const;
     void buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, FramePlan& outPlan) const noexcept;
 
     /// Build a multi-pass FramePlan for an active desktop.peek transition or bare-desktop hold.
@@ -3695,13 +3823,24 @@ private:
     std::uint8_t m_ssdConsumedButtonCount = 0;
     std::array<std::uint32_t, 16> m_overviewConsumedKeys{};
     std::uint8_t m_overviewConsumedKeyCount = 0;
-    void snapOverviewAnimationToTarget() noexcept;
+    void snapOverviewAnimationToTarget();
     void resetOverviewState() noexcept;
     [[nodiscard]] OutputId overviewFocusOutput() const noexcept;
     [[nodiscard]] bool isTopOrOverlayLayerKeyboardFocused() const noexcept;
     [[nodiscard]] bool isShortcutsInhibitedEffective() const noexcept;
     bool handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t keysym, std::uint32_t mods);
     void updateOverviewHoverAt(double globalX, double globalY) noexcept;
+    [[nodiscard]] OverviewScroll& overviewScrollOf(OutputId output);
+    void revealOverviewSelection(bool animate);
+    void revealOverviewSelection(OutputId output, bool animate);
+    [[nodiscard]] bool isOverviewScrolling() const noexcept;
+    void stepOverviewScrolls(std::uint64_t nowNs);
+    void stepOverview(std::uint64_t nowNs);
+    /// The large workspace of @p outputId in the overview, or an invalid id.
+    [[nodiscard]] WorkspaceId overviewShownWorkspace(OutputId outputId) const;
+    /// After a scroll, a different window can be below the pointer.
+    void refreshOverviewHover();
+    bool m_overviewStepped = false;
     bool m_sessionLockLatchedNotified = false;
     /// The outputs whose next flip of the primary plane shows a locked frame. One bit for each output.
     std::uint64_t m_lockedFlipMask = 0;
@@ -3808,6 +3947,10 @@ private:
     [[nodiscard]] RectI computeScratchpadDropdownGeometry(const ScratchpadEntry& entry,
                                                           OutputId outputId) const noexcept;
     std::unordered_map<std::string, std::int32_t> m_overviewChipWidths;
+    OverviewMeasures m_overviewMeasures;
+    std::vector<OverviewStrip> m_overviewStrips;
+    std::vector<OverviewScroll> m_overviewScrolls;
+    std::uint64_t m_overviewScrollStepNs = 0;
     OverviewDragState m_overviewDrag{};
     [[nodiscard]] std::optional<std::uint8_t> findTagBit(std::string_view normalized) const noexcept;
     [[nodiscard]] std::optional<std::uint8_t> internTagBit(std::string_view normalized);

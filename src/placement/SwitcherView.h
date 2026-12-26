@@ -136,7 +136,6 @@ private:
     SwitcherModel m_model;
     OverlayPart m_part;
     QTimer m_delay;
-    bool m_iconsReady = false;
 };
 
 } // namespace Phosphor

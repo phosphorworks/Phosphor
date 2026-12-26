@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <memory>
 #include <poll.h>
 #include <set>
@@ -217,7 +218,22 @@ private Q_SLOTS:
     void renameFieldIsOnOneOutput();
     void sessionRestoreKeepsWorkspacesApart();
     void fixedCountAndConfiguredNames();
-    void overviewIsOneRow();
+    void overviewLayoutFits();
+    void overviewShowsANewTitle();
+    void overviewContentStartsBelowTheTitle_data();
+    void overviewContentStartsBelowTheTitle();
+    void overviewContentMovesWithTheZoom();
+    void overviewCutsTheShadowOfAClient_data();
+    void overviewCutsTheShadowOfAClient();
+    void overviewEdgesShowTheState();
+    void overviewEdgeCoversOnlyABorder();
+    void overviewStripMovesByWholePixels();
+    void overviewScrollsItsParts();
+    void overviewStripKeepsItsPlaceWhenTheEngineMoves();
+    void overviewScrollsAfterAnOutputCame();
+    void overviewShowsTheWindowsOfItsOutput();
+    void overviewEndsItsScrollsBesideADisabledOutput();
+    void overviewShowsTheCardThatTheUserRenames();
     void focusHistoryStepsAndMoveToTheNextWorkspace();
     void windowSwitch();
     void windowSwitchKeys();
@@ -820,16 +836,21 @@ void TestPhase14Workspaces::stickyAndMultiWorkspacePinningVisibilityAndStreams()
     QVERIFY(comp.surfaceAt(360.0, 100.0, lx, ly, &hitView).isValid());
     QCOMPARE(hitView, pinnedView);
 
-    // Verify Overview emits 3 draws on ws1, 1 on ws2, and 2 on ws3.
+    // The overview draws each workspace that is large: 3 windows on ws1, 1 on ws2, and 2 on ws3.
     comp.setWorkspaceOverview(true);
-    {
+    for (const auto& [workspace, count] :
+         {std::pair{ws1, std::size_t{3}}, std::pair{ws2, std::size_t{1}}, std::pair{ws3, std::size_t{2}}}) {
+        comp.selectOverviewWorkspace(workspace);
+        QCOMPARE(comp.overviewSections(outId).windows.size(), count);
         FrameArena arena;
         FramePlan plan(arena.resource());
         comp.buildWorkspaceStreamPlan(outId, arena, plan);
-        QCOMPARE(plan.offscreenPasses.size(), std::size_t{3});
-        QCOMPARE(plan.offscreenPasses[0].draws.size(), std::size_t{3});
-        QCOMPARE(plan.offscreenPasses[1].draws.size(), std::size_t{1});
-        QCOMPARE(plan.offscreenPasses[2].draws.size(), std::size_t{2});
+        QCOMPARE(plan.offscreenPasses.size(), std::size_t{1});
+        const auto& draws = plan.offscreenPasses.front().draws;
+        const auto edges = std::ranges::count_if(draws, [](const QuadDrawItem& item) {
+            return item.op == DrawOpKind::SolidRect && !item.cutoutPixels.isEmpty();
+        });
+        QCOMPARE(draws.size() - static_cast<std::size_t>(edges), count);
     }
     comp.setWorkspaceOverview(false);
 
@@ -1297,8 +1318,6 @@ void TestPhase14Workspaces::renameFieldIsOnOneOutput()
     f.comp.setOverviewRenamedWorkspace(f.comp.activeWorkspace());
     const OutputId right = f.comp.outputs().ids()[1];
     QCOMPARE(f.comp.workspaceStream().overviewRenamedOutput, right);
-    QVERIFY(f.comp.overviewSections(f.comp.outputs().ids()[0]).names.isEmpty());
-    QVERIFY(!f.comp.overviewSections(right).names.isEmpty());
 
     // The field goes to the other output when the user asks for it there.
     const OutputId left = f.comp.outputs().ids()[0];
@@ -1315,7 +1334,7 @@ void TestPhase14Workspaces::renameFieldIsOnOneOutput()
     g.comp.injectPointerMotionAbsolute(1, 900, 500);
     g.comp.setOverviewRenamedWorkspace(g.comp.activeWorkspaceForOutput(second));
     QCOMPARE(g.comp.workspaceStream().overviewRenamedOutput, second);
-    QVERIFY(g.comp.overviewSections(first).names.isEmpty());
+    QVERIFY(g.comp.workspaceStream().overviewRenamedOutput != first);
     QVERIFY(g.comp.removeOutput(second));
     QVERIFY(!g.comp.overviewRenamedWorkspace().isValid());
 }
@@ -1545,27 +1564,704 @@ void TestPhase14Workspaces::fixedCountAndConfiguredNames()
     QCOMPARE(names().filter(QRegularExpression(QStringLiteral("."))), QStringList());
 }
 
-void TestPhase14Workspaces::overviewIsOneRow()
+/// The parts of the overview do not touch, they stay on the work area, and no place depends on the selection.
+void TestPhase14Workspaces::overviewLayoutFits()
 {
-    const RectI output{0, 0, 1920, 1080};
-    std::vector<WorkspaceId> ids;
-    std::vector<WorkspaceStreamTile> tiles;
-    for (std::uint64_t i = 1; i <= 24; ++i) {
-        ids.push_back(WorkspaceId{i});
-        WorkspaceStreamState::computeOverviewLayout(ids, ids.front(), output, output, tiles, ids.back());
-        QCOMPARE(tiles.size(), ids.size());
-        for (std::size_t k = 0; k < tiles.size(); ++k) {
-            QCOMPARE(tiles[k].dstRect.y, tiles[0].dstRect.y);
-            QVERIFY(k == 0 || tiles[k].dstRect.x >= tiles[k - 1].dstRect.x + tiles[k - 1].dstRect.width);
+    struct Screen
+    {
+        RectI output;
+        RectI work;
+        bool upright;
+    };
+    const std::array screens{
+        Screen{{0, 0, 1920, 1080}, {0, 0, 1920, 1080}, false},
+        Screen{{0, 0, 2560, 1440}, {0, 64, 2560, 1376}, false},
+        Screen{{1920, 0, 3440, 1440}, {1920, 0, 3440, 1440}, false},
+        Screen{{0, 0, 1280, 720}, {0, 48, 1280, 672}, false},
+        Screen{{0, 0, 1080, 1920}, {0, 0, 1080, 1920}, true},
+    };
+    for (const Screen& screen : screens) {
+        std::optional<OverviewLayout> before;
+        for (std::size_t count = 1; count <= 24; ++count) {
+            const OverviewLayout layout = computeOverviewLayout(screen.output, screen.work, count, 22);
+            QCOMPARE(layout.upright, screen.upright);
+            for (const RectI& part : {layout.large, layout.column, layout.controls, layout.slot}) {
+                QCOMPARE(part.intersected(screen.work), part);
+            }
+            QVERIFY(!layout.large.intersects(layout.column));
+            QVERIFY(!layout.large.intersects(layout.chips));
+            QVERIFY(!layout.controls.intersects(layout.large));
+            QVERIFY(!layout.controls.intersects(layout.column));
+            // The picture has the shape of the work area.
+            QVERIFY(std::abs(layout.picture.width * screen.work.height / screen.work.width - layout.picture.height)
+                    <= 1);
+            if (before) {
+                // A new workspace moves nothing but the cards of an upright output, which are in the center.
+                QCOMPARE(layout.large, before->large);
+                QCOMPARE(layout.controls, before->controls);
+                QCOMPARE(layout.card, before->card);
+            }
+            before = layout;
+
+            // Each card can come into view, and a part of its neighbor shows.
+            for (std::size_t i = 0; i < count; ++i) {
+                for (const std::int32_t from : {0, layout.maxOffset()}) {
+                    const std::int32_t offset = layout.offsetFor(i, from);
+                    const RectI card = layout.cardRect(i, offset);
+                    QCOMPARE(card.intersected(layout.column), card);
+                    QVERIFY(i == 0 || layout.cardRect(i - 1, offset).intersects(layout.column));
+                    QVERIFY(i + 1 == count || layout.cardRect(i + 1, offset).intersects(layout.column));
+                }
+            }
         }
-        // The selected one is always in view.
-        QVERIFY(output.contains(tiles.back().dstRect.x, tiles.back().dstRect.y));
-        QVERIFY(tiles.back().dstRect.x + tiles.back().dstRect.width <= output.width);
+        QVERIFY(before->maxOffset() > 0);
+        QVERIFY(!before->columnTrack.isEmpty());
+        QCOMPARE(computeOverviewLayout(screen.output, screen.work, 2, 22).maxOffset(), 0);
     }
-    // A long row scrolls back to its start.
-    WorkspaceStreamState::computeOverviewLayout(ids, ids.back(), output, output, tiles, ids.front());
-    QVERIFY(tiles.front().dstRect.x >= 0);
-    QVERIFY(tiles.back().dstRect.x > output.width);
+}
+
+/// A window with its own title bar gets a new title or icon and draws nothing. The overview shows both, so it draws.
+void TestPhase14Workspaces::overviewShowsANewTitle()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 1});
+    QVERIFY(f.ok);
+    const ViewId view = f.window(f.comp.activeWorkspace());
+    QVERIFY(f.comp.views().hot(view)->ssdBounds.isEmpty());
+    OutputFrameScheduler* const scheduler = f.comp.outputScheduler(f.comp.outputs().ids().front());
+    for (const bool isOpen : {false, true}) {
+        f.comp.setWorkspaceOverview(isOpen);
+        scheduler->damagePending = false;
+        f.comp.notifyViewMetadataChanged(view);
+        QCOMPARE(scheduler->damagePending, isOpen);
+    }
+}
+
+namespace {
+
+/// The draws of the large workspace on @p output.
+std::vector<QuadDrawItem> overviewDraws(const Compositor& comp, OutputId output)
+{
+    FrameArena arena;
+    FramePlan plan(arena.resource());
+    comp.buildWorkspaceStreamPlan(output, arena, plan);
+    if (plan.offscreenPasses.empty()) {
+        return {};
+    }
+    const auto& draws = plan.offscreenPasses.front().draws;
+    return {draws.begin(), draws.end()};
+}
+
+QuadDrawItem drawOf(const std::vector<QuadDrawItem>& draws, SurfaceId surface)
+{
+    const auto found = std::ranges::find(draws, surface, &QuadDrawItem::surface);
+    return found == draws.end() ? QuadDrawItem{} : *found;
+}
+
+/// The edges of the windows, from the lowest window to the highest one.
+std::vector<QuadDrawItem> edgesOf(const std::vector<QuadDrawItem>& draws)
+{
+    std::vector<QuadDrawItem> edges;
+    std::ranges::copy_if(draws, std::back_inserter(edges), [](const QuadDrawItem& item) {
+        return !item.surface.isValid() && !item.cutoutPixels.isEmpty();
+    });
+    return edges;
+}
+
+} // namespace
+
+void TestPhase14Workspaces::overviewContentStartsBelowTheTitle_data()
+{
+    QTest::addColumn<double>("scale");
+    for (const double scale : {1.0, 1.25, 1.5, 1.75}) {
+        QTest::addRow("scale %.2f", scale) << scale;
+    }
+}
+
+/// The overview draws the title and the tabs over a window, so its content starts below them and ends at its edge.
+void TestPhase14Workspaces::overviewContentStartsBelowTheTitle()
+{
+    QFETCH(const double, scale);
+    RowFixture f(1, WorkspaceConfig{.count = 1});
+    QVERIFY(f.ok);
+    const OutputId output = f.comp.outputs().ids().front();
+    QVERIFY(f.comp.setOutputScale(output, scale));
+    const ViewId view = f.window(f.comp.activeWorkspace());
+    const ViewId behind = f.window(f.comp.activeWorkspace());
+    QVERIFY(f.comp.setViewMinimized(behind, true));
+    f.comp.setWorkspaceOverview(true);
+    // The content has no gap to a title that ends inside a pixel.
+    const auto check = [&](int title) {
+        const std::vector<QuadDrawItem> draws = overviewDraws(f.comp, output);
+        const auto found = std::ranges::find_if(draws, [](const QuadDrawItem& item) {
+            return item.surface.isValid();
+        });
+        QVERIFY(found != draws.end());
+        const QuadDrawItem content = *found;
+        const std::vector<QuadDrawItem> edges = edgesOf(draws);
+        QVERIFY(!edges.empty());
+        const RectI edge = edges.front().dstPixels;
+        QCOMPARE(content.dstPixels.y - edge.y, static_cast<int>(std::floor((1 + title) * scale)));
+        QCOMPARE(content.dstPixels.bottom(), edge.bottom());
+        QCOMPARE(content.srcUv[3], static_cast<float>(content.dstPixels.height) / static_cast<float>(edge.height));
+    };
+    check(kOverviewTitleHeight);
+    if (QTest::currentTestFailed()) {
+        return;
+    }
+    // The corners of the window are not outside of its edge.
+    const std::vector<QuadDrawItem> draws = overviewDraws(f.comp, output);
+    const std::array<std::uint16_t, 4> corners = drawOf(draws, f.comp.views().hot(view)->surface).cornerRadiiPx;
+    const std::uint16_t radius = edgesOf(draws).front().cornerRadiiPx[2];
+    QVERIFY(radius > 0);
+    QCOMPARE(corners,
+             (std::array<std::uint16_t, 4>{0, 0, static_cast<std::uint16_t>(radius + 1),
+                                           static_cast<std::uint16_t>(radius + 1)}));
+    QVERIFY(f.comp.setViewMinimized(behind, false));
+    const TabGroupId group = f.comp.createTabGroup(view);
+    QVERIFY(group.isValid());
+    QVERIFY(f.comp.addViewToTabGroup(group, behind));
+    check(kOverviewTitleHeight + kOverviewTabsHeight);
+}
+
+/// The content goes below the title with the zoom, and nothing of it goes away in one step. A popup stays whole.
+void TestPhase14Workspaces::overviewContentMovesWithTheZoom()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 1});
+    QVERIFY(f.ok);
+    const OutputId output = f.comp.outputs().ids().front();
+    const ViewId view = f.window(f.comp.activeWorkspace());
+    const SurfaceId content = f.comp.views().hot(view)->surface;
+    const auto place = [&f](SurfaceId surface, const RectI& geometry) {
+        SurfaceHot* const hot = f.comp.surfaces().hot(surface);
+        hot->committed.mapped = true;
+        hot->committed.isSinglePixel = true;
+        hot->committed.surfaceWidth = geometry.width;
+        hot->committed.surfaceHeight = geometry.height;
+        f.comp.scene().setGeometry(hot->containerNode, geometry);
+        f.comp.scene().setGeometry(hot->contentNode, RectI{0, 0, geometry.width, geometry.height});
+        f.comp.scene().setEnabled(hot->containerNode, true);
+        f.comp.scene().setEnabled(hot->contentNode, true);
+    };
+    // The client draws a shadow of 20 pixels below its frame, and a menu that ends below the window.
+    place(content, RectI{0, 0, 400, 320});
+    const SurfaceId menu = f.comp.createSurface(nullptr);
+    const RectI menuRect{50, 250, 100, 200};
+    QVERIFY(f.comp
+                .createXdgPopup(f.comp.createXdgSurface(menu, nullptr), f.comp.surfaces().hot(content)->xdgSurface,
+                                menuRect, nullptr)
+                .isValid());
+    place(menu, menuRect);
+    // A part of the window that ends above the end of its frame.
+    const SurfaceId part = f.comp.createSurface(nullptr);
+    QVERIFY(f.comp.createSubsurface(part, content, nullptr).isValid());
+    place(part, RectI{10, 100, 60, 180});
+
+    f.comp.beginOverviewInteractiveZoom();
+    for (const float progress : {0.0f, 0.01f, 0.5f, 0.99f, 1.0f}) {
+        f.comp.updateOverviewInteractiveZoom(progress);
+        std::vector<WorkspaceStreamTile> tiles;
+        f.comp.computeOverviewTiles(output, tiles);
+        const double zoom = static_cast<double>(tiles.front().zoomScale);
+        const std::vector<QuadDrawItem> draws = overviewDraws(f.comp, output);
+        const RectI shown = drawOf(draws, content).dstPixels;
+        const RectI popup = drawOf(draws, menu).dstPixels;
+        const auto px = [zoom](double value) {
+            return static_cast<int>(std::lround(value * zoom));
+        };
+        const int by = static_cast<int>(std::lround((1 + kOverviewTitleHeight) * static_cast<double>(progress)));
+        QCOMPARE(shown.y, px(50) + by);
+        const double wholeEnd = px(50 + 320);
+        const double frameEnd = px(50 + 300);
+        QCOMPARE(shown.bottom(), static_cast<int>(std::llround(wholeEnd + (frameEnd - wholeEnd) * progress)));
+        QCOMPARE(popup, (RectI::fromEdges(px(100), px(300) + by, px(200), px(500) + by)));
+        // It goes away only where it comes to the end of the frame.
+        const RectI partShown = drawOf(draws, part).dstPixels;
+        QCOMPARE(partShown.y, px(50 + 100) + by);
+        QCOMPARE(partShown.bottom(), std::min(px(50 + 280) + by, px(50 + 300)));
+    }
+}
+
+void TestPhase14Workspaces::overviewCutsTheShadowOfAClient_data()
+{
+    QTest::addColumn<bool>("hasTitleBar");
+    QTest::newRow("no title bar") << false;
+    QTest::newRow("title bar of the compositor") << true;
+}
+
+/// The client draws a shadow around its frame. The open overview shows nothing of it, and the frame has the corners of
+/// the edge. The cut comes with the zoom, also when the title bar of the window leaves nothing to move.
+void TestPhase14Workspaces::overviewCutsTheShadowOfAClient()
+{
+    QFETCH(const bool, hasTitleBar);
+    RowFixture f(1, WorkspaceConfig{.count = 1});
+    QVERIFY(f.ok);
+    const OutputId output = f.comp.outputs().ids().front();
+    const ViewId view = f.window(f.comp.activeWorkspace());
+    const SurfaceId content = f.comp.views().hot(view)->surface;
+    if (hasTitleBar) {
+        DecorationStyle style = f.comp.decorationStyle();
+        style.enabled = true;
+        f.comp.setDecorationStyle(style);
+        f.comp.setDecorationMode(DecorationMode::ServerSide);
+        f.comp.setViewServerDecorations(view, true);
+        f.comp.applyCommits();
+        QVERIFY(f.comp.viewDecorationInsets(view).top > kOverviewTitleHeight / 2);
+    }
+    SurfaceHot* const hot = f.comp.surfaces().hot(content);
+    const RectI frame = f.comp.scene().hot(hot->containerNode)->localGeometry;
+    // The frame starts at 30, 25 in the surface.
+    hot->committed.surfaceWidth = frame.width + 60;
+    hot->committed.surfaceHeight = frame.height + 70;
+    f.comp.xdgSurfaces().hot(hot->xdgSurface)->effectiveGeometry = RectI{30, 25, frame.width, frame.height};
+    f.comp.scene().setGeometry(hot->containerNode, RectI{-30, -25, frame.width + 60, frame.height + 70});
+    f.comp.scene().setGeometry(hot->contentNode, RectI{0, 0, frame.width + 60, frame.height + 70});
+
+    f.comp.beginOverviewInteractiveZoom();
+    f.comp.updateOverviewInteractiveZoom(1.0f);
+    std::vector<QuadDrawItem> draws = overviewDraws(f.comp, output);
+    if (!hasTitleBar) {
+        const QuadDrawItem open = drawOf(draws, content);
+        const std::vector<QuadDrawItem> edges = edgesOf(draws);
+        QVERIFY(!edges.empty());
+        const RectI edge = edges.front().dstPixels;
+        QCOMPARE(open.dstPixels.x, edge.x);
+        QCOMPARE(open.dstPixels.right(), edge.right());
+        QCOMPARE(open.dstPixels.y, edge.y + 1 + kOverviewTitleHeight);
+        QCOMPARE(open.dstPixels.bottom(), edge.bottom());
+        const auto radius = static_cast<std::uint16_t>(edges.front().cornerRadiiPx[2] + 1);
+        QCOMPARE(open.cornerRadiiPx, (std::array<std::uint16_t, 4>{0, 0, radius, radius}));
+        // The picture is not stretched: the parts that go have the width of the shadow.
+        const float side = 30.0f / static_cast<float>(frame.width + 60);
+        QVERIFY(std::abs(open.srcUv[0] - side) < 0.004f);
+        QVERIFY(std::abs(open.srcUv[2] - (1.0f - side)) < 0.004f);
+        QVERIFY(std::abs(open.srcUv[1] - 25.0f / static_cast<float>(frame.height + 70)) < 0.006f);
+        // The first row below the title is a row of the frame, at each place of the window.
+        for (int y = 50; y < 90; ++y) {
+            QVERIFY(f.comp.setViewGeometry(view, RectI{50, y, 400, 300}));
+            f.comp.scene().setGeometry(hot->containerNode, RectI{-30, -25, frame.width + 60, frame.height + 70});
+            const float first = drawOf(overviewDraws(f.comp, output), content).srcUv[1];
+            QVERIFY2(first >= 25.0f / static_cast<float>(frame.height + 70), qPrintable(QString::number(y)));
+        }
+    }
+
+    // No step of the zoom cuts more than its part. That is less than 2 pixels, and both edges are at whole pixels.
+    QSize last;
+    for (int step = 0; step <= 100; ++step) {
+        f.comp.updateOverviewInteractiveZoom(static_cast<float>(step) / 100.0f);
+        draws = overviewDraws(f.comp, output);
+        const RectI shown = drawOf(draws, content).dstPixels;
+        if (step > 0) {
+            QVERIFY2(std::abs(shown.width - last.width()) <= 4, qPrintable(QString::number(step)));
+            QVERIFY2(std::abs(shown.height - last.height()) <= 4, qPrintable(QString::number(step)));
+        }
+        last = QSize(shown.width, shown.height);
+    }
+}
+
+/// The selected window and the one below the pointer have an accent edge. The others have a quiet line, also the window
+/// that the user drags.
+void TestPhase14Workspaces::overviewEdgesShowTheState()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 1});
+    QVERIFY(f.ok);
+    const OutputId output = f.comp.outputs().ids().front();
+    const ViewId quiet = f.window(f.comp.activeWorkspace());
+    const ViewId selected = f.window(f.comp.activeWorkspace());
+    QVERIFY(f.comp.setViewGeometry(selected, RectI{900, 50, 400, 300}));
+    f.comp.focusView(selected);
+    f.comp.applyCommits();
+    f.comp.setWorkspaceOverview(true);
+    const OverviewSections sections = f.comp.overviewSections(output);
+    QCOMPARE(sections.selectedView, selected);
+    QCOMPARE(sections.windows.front().view, quiet);
+
+    const DecorationStyle& style = f.comp.decorationStyle();
+    const std::array<float, 4>& accent = style.accentColor;
+    // The ground of the large card has 20 percent of the accent color.
+    const std::array<float, 4> line =
+        colorOver(style.inactiveBorderColor,
+                  colorOver({accent[0], accent[1], accent[2], 0.2f}, colorOver(style.shadeColor, style.desktopColor)));
+    const auto compare = [&](bool isAccent) {
+        const std::vector<QuadDrawItem> edges = edgesOf(overviewDraws(f.comp, output));
+        // The windows of a client that draws its own border have one ring each.
+        QCOMPARE(edges.size(), std::size_t{2});
+        const std::array<float, 4>& color = isAccent ? accent : line;
+        for (const std::size_t channel : {0U, 1U, 2U}) {
+            QCOMPARE(edges.front().colorRgba[channel], color[channel]);
+            QCOMPARE(edges.back().colorRgba[channel], accent[channel]);
+        }
+        QCOMPARE(edges.front().cutoutPixels.x - edges.front().dstPixels.x, isAccent ? 2 : 1);
+    };
+    compare(false);
+    const RectI& picture = sections.layout.picture;
+    const RectI& area = sections.layout.area;
+    const double zoom = static_cast<double>(picture.width) / area.width;
+    const double x = picture.x + (250 - area.x) * zoom;
+    const double y = picture.y + (200 - area.y) * zoom;
+    f.comp.injectPointerMotionAbsolute(1, x, y);
+    QCOMPARE(f.comp.workspaceStream().overviewHoveredView, quiet);
+    compare(true);
+    f.comp.injectPointerButton(2, BTN_LEFT, true);
+    f.comp.injectPointerMotionAbsolute(3, x + 40, y + 20);
+    QVERIFY(f.comp.overviewDrag().dragging);
+    compare(false);
+}
+
+/// The compositor covers its own border below a quiet line. A tab group has the place of its indicator at the left, and
+/// that is not a border.
+void TestPhase14Workspaces::overviewEdgeCoversOnlyABorder()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 1});
+    QVERIFY(f.ok);
+    const OutputId output = f.comp.outputs().ids().front();
+    const ViewId tab = f.window(f.comp.activeWorkspace());
+    const ViewId other = f.window(f.comp.activeWorkspace());
+    const ViewId selected = f.window(f.comp.activeWorkspace());
+    const TabGroupId group = f.comp.createTabGroup(tab);
+    QVERIFY(f.comp.addViewToTabGroup(group, other));
+    f.comp.focusView(selected);
+    f.comp.applyCommits();
+    f.comp.setWorkspaceOverview(true);
+    QCOMPARE(f.comp.overviewSections(output).selectedView, selected);
+    const ViewId shown = f.comp.tabGroups().hot(group)->activeView;
+    QVERIFY(f.comp.viewDecorationInsets(shown).left > 0);
+    QCOMPARE(edgesOf(overviewDraws(f.comp, output)).size(), std::size_t{2});
+
+    DecorationStyle style = f.comp.decorationStyle();
+    style.enabled = true;
+    style.borderWidth = 6;
+    f.comp.setDecorationStyle(style);
+    f.comp.setDecorationMode(DecorationMode::ServerSide);
+    f.comp.setViewServerDecorations(shown, true);
+    f.comp.applyCommits();
+    const std::int32_t border = f.comp.viewDecorationInsets(shown).right;
+    QVERIFY(border > 2);
+    std::vector<WorkspaceStreamTile> tiles;
+    f.comp.computeOverviewTiles(output, tiles);
+    const RectI frame = f.comp.overviewSections(output).windows.front().frame;
+    const RectI place = overviewPixels(frame, f.comp.outputs().hot(output)->logicalGeometry,
+                                       static_cast<double>(tiles.front().zoomScale));
+    std::vector<std::int32_t> widths;
+    for (const QuadDrawItem& edge : edgesOf(overviewDraws(f.comp, output))) {
+        if (edge.dstPixels == place && edge.cutoutPixels.y - place.y == edge.cutoutPixels.x - place.x) {
+            widths.push_back(edge.cutoutPixels.x - place.x);
+        }
+    }
+    const auto cover = static_cast<std::int32_t>(std::ceil(border * static_cast<double>(tiles.front().zoomScale)));
+    QVERIFY(std::ranges::contains(widths, cover));
+    QVERIFY(std::ranges::contains(widths, 1));
+}
+
+/// The strip moves by whole pixels. So a scroll changes the size of no window, and the parts of a window stay together.
+void TestPhase14Workspaces::overviewStripMovesByWholePixels()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 1});
+    QVERIFY(f.ok);
+    const OutputId output = f.comp.outputs().ids().front();
+    const WorkspaceId workspace = f.comp.activeWorkspace();
+    const ViewId near = f.window(workspace);
+    const ViewId behind = f.window(workspace);
+    const TabGroupId group = f.comp.createTabGroup(near);
+    QVERIFY(f.comp.addViewToTabGroup(group, behind));
+    const ViewId far = f.window(workspace);
+    const ViewId tab = f.comp.tabGroups().hot(group)->activeView;
+    // The far window comes into the output after a scroll of 41 pixels.
+    f.comp.setOverviewStrips(
+        {OverviewStrip{.output = output,
+                       .workspace = workspace,
+                       .places = {{.view = tab, .x = 300, .y = 8}, {.view = far, .x = 1961, .y = 8}}}});
+    f.comp.setWorkspaceOverview(true);
+    const SurfaceId farContent = f.comp.views().hot(far)->surface;
+    const SurfaceId nearContent = f.comp.views().hot(tab)->surface;
+    // The parts of the tab indicator are solid, and have no surface and no hole.
+    const auto indicatorOf = [](const std::vector<QuadDrawItem>& draws) {
+        std::vector<RectI> places;
+        for (const QuadDrawItem& item : draws) {
+            if (!item.surface.isValid() && item.cutoutPixels.isEmpty()) {
+                places.push_back(item.dstPixels);
+            }
+        }
+        return places;
+    };
+    std::vector<WorkspaceStreamTile> tiles;
+    f.comp.computeOverviewTiles(output, tiles);
+    const double zoom = static_cast<double>(tiles.front().zoomScale);
+    const std::vector<QuadDrawItem> atStart = edgesOf(overviewDraws(f.comp, output));
+    QCOMPARE(atStart.size(), std::size_t{2});
+    QVERIFY(drawOf(overviewDraws(f.comp, output), farContent).dstPixels.isEmpty());
+    const RectI nearAtStart = drawOf(overviewDraws(f.comp, output), nearContent).dstPixels;
+    QVERIFY(!nearAtStart.isEmpty());
+    const std::vector<RectI> indicatorAtStart = indicatorOf(overviewDraws(f.comp, output));
+    QCOMPARE(indicatorAtStart.size(), std::size_t{2});
+    int farShown = 0;
+
+    const RectI large = f.comp.overviewSections(output).layout.large;
+    f.comp.injectPointerMotionAbsolute(1, large.x + large.width / 2.0, large.y + large.height / 2.0);
+    std::int32_t strip = 0;
+    for (int i = 0; i < 100; ++i) {
+        f.comp.injectPointerAxis(2, WL_POINTER_AXIS_VERTICAL_SCROLL, 0.3);
+        strip = f.comp.overviewSections(output).stripX;
+        const std::int32_t by = static_cast<std::int32_t>(std::lround(strip * zoom));
+        const std::vector<QuadDrawItem> draws = overviewDraws(f.comp, output);
+        const std::vector<QuadDrawItem> edges = edgesOf(draws);
+        QCOMPARE(edges.size(), atStart.size());
+        for (std::size_t window = 0; window < edges.size(); ++window) {
+            QCOMPARE(edges[window].dstPixels, atStart[window].dstPixels.translated(-by, 0));
+        }
+        QCOMPARE(drawOf(draws, nearContent).dstPixels, nearAtStart.translated(-by, 0));
+        std::vector<RectI> indicator = indicatorAtStart;
+        for (RectI& part : indicator) {
+            part = part.translated(-by, 0);
+        }
+        QCOMPARE(indicatorOf(draws), indicator);
+        if (const RectI content = drawOf(draws, farContent).dstPixels; !content.isEmpty()) {
+            ++farShown;
+            QCOMPARE(content.x, edges.back().dstPixels.x);
+            QCOMPARE(content.width, edges.back().dstPixels.width);
+        }
+    }
+    QVERIFY(strip > 60);
+    QVERIFY(farShown > 0);
+    for (int i = 0; i < 100; ++i) {
+        f.comp.injectPointerAxis(3, WL_POINTER_AXIS_VERTICAL_SCROLL, 15.0);
+    }
+    const std::vector<QuadDrawItem> atEnd = overviewDraws(f.comp, output);
+    QCOMPARE(drawOf(atEnd, farContent).dstPixels.x, edgesOf(atEnd).back().dstPixels.x);
+}
+
+/// The wheel moves the column of the workspaces and the strip of the large one. The selection stays.
+void TestPhase14Workspaces::overviewScrollsItsParts()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 12});
+    QVERIFY(f.ok);
+    const OutputId output = f.comp.outputs().ids().front();
+    const WorkspaceId first = f.comp.activeWorkspace();
+    const ViewId near = f.window(first);
+    const ViewId far = f.window(first);
+    // The engine keeps the window of a column that does not show in a different place than the strip has for it.
+    f.comp.setOverviewStrips(
+        {OverviewStrip{.output = output,
+                       .workspace = first,
+                       .places = {{.view = near, .x = 8, .y = 8}, {.view = far, .x = 2400, .y = 8}}}});
+    f.comp.setWorkspaceOverview(true);
+    OverviewSections sections = f.comp.overviewSections(output);
+    QCOMPARE(sections.windows.size(), std::size_t{2});
+    QVERIFY(sections.stripScrolls());
+    QVERIFY(!sections.stripIsVertical());
+    QCOMPARE(sections.stripX, 0);
+    QCOMPARE(sections.columnOffset, 0);
+
+    const auto wheel = [&f](const RectI& part, double value) {
+        f.comp.injectPointerMotionAbsolute(1, part.x + part.width / 2.0, part.y + part.height / 2.0);
+        f.comp.injectPointerAxis(2, WL_POINTER_AXIS_VERTICAL_SCROLL, value);
+    };
+    wheel(sections.layout.column, 15.0);
+    sections = f.comp.overviewSections(output);
+    QVERIFY(sections.columnOffset > 0);
+    QCOMPARE(sections.stripX, 0);
+    QCOMPARE(sections.selected, std::size_t{0});
+
+    for (int i = 0; i < 100; ++i) {
+        wheel(sections.layout.large, 15.0);
+    }
+    sections = f.comp.overviewSections(output);
+    QCOMPARE(sections.stripX, sections.content.right() - sections.layout.area.right());
+    // The pointer hits the window at the place that the strip has for it.
+    const auto window = std::ranges::find(sections.windows, far, &OverviewWindow::view);
+    QVERIFY(window != sections.windows.end());
+    const RectI shown = sections.shownFrame(*window);
+    const double zoom = static_cast<double>(sections.layout.picture.width) / sections.layout.area.width;
+    const OverviewHit hit =
+        f.comp.overviewHitAt(sections.layout.picture.x + (shown.x - sections.layout.area.x + 20) * zoom,
+                             sections.layout.picture.y + (shown.y - sections.layout.area.y + 20) * zoom);
+    QCOMPARE(hit.view, far);
+
+    // A selection by the keyboard brings its card into view, and the strip of a different workspace is at its start.
+    for (int i = 0; i < 11; ++i) {
+        f.comp.injectKey(100, KEY_RIGHT, true);
+        f.comp.injectKey(101, KEY_RIGHT, false);
+    }
+    sections = f.comp.overviewSections(output);
+    QCOMPARE(sections.selected, std::size_t{11});
+    QCOMPARE(sections.columnOffset, sections.layout.maxOffset());
+    QCOMPARE(sections.stripX, 0);
+
+    // A workspace that goes leaves no space after the last card.
+    f.comp.setWorkspaceConfig(WorkspaceConfig{.count = 2});
+    f.comp.applyCommits();
+    QCOMPARE(f.comp.overviewSections(output).columnOffset, 0);
+}
+
+/// A click on a window of a strip that the user scrolled makes the engine move to it. The user sees no jump.
+void TestPhase14Workspaces::overviewStripKeepsItsPlaceWhenTheEngineMoves()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 1});
+    QVERIFY(f.ok);
+    const OutputId output = f.comp.outputs().ids().front();
+    const WorkspaceId workspace = f.comp.activeWorkspace();
+    const ViewId near = f.window(workspace);
+    const ViewId far = f.window(workspace);
+    const auto setStrip = [&](std::int32_t by, std::int32_t farBy) {
+        f.comp.setOverviewStrips(
+            {OverviewStrip{.output = output,
+                           .workspace = workspace,
+                           .places = {{.view = near, .x = 8 - by, .y = 8}, {.view = far, .x = 2400 - farBy, .y = 8}}}});
+    };
+    setStrip(0, 0);
+    f.comp.setWorkspaceOverview(true);
+    const RectI large = f.comp.overviewSections(output).layout.large;
+    f.comp.injectPointerMotionAbsolute(1, large.x + large.width / 2.0, large.y + large.height / 2.0);
+    for (int i = 0; i < 100; ++i) {
+        f.comp.injectPointerAxis(2, WL_POINTER_AXIS_VERTICAL_SCROLL, 15.0);
+    }
+    const auto shownX = [&] {
+        const OverviewSections sections = f.comp.overviewSections(output);
+        const auto window = std::ranges::find(sections.windows, far, &OverviewWindow::view);
+        return window != sections.windows.end() ? sections.shownFrame(*window).x : -1;
+    };
+    const std::int32_t scrolled = f.comp.overviewSections(output).stripX;
+    const std::int32_t before = shownX();
+    QVERIFY(scrolled > 0);
+    setStrip(scrolled, scrolled);
+    QCOMPARE(shownX(), before);
+    QCOMPARE(f.comp.overviewSections(output).stripX, 0);
+
+    // A panel that comes at the top moves the work area, and the strip does not scroll.
+    f.comp.injectPointerAxis(3, WL_POINTER_AXIS_VERTICAL_SCROLL, -15.0);
+    const std::int32_t offset = f.comp.overviewSections(output).stripX;
+    f.comp.setOverviewStrips({OverviewStrip{
+        .output = output,
+        .workspace = workspace,
+        .places = {{.view = near, .x = 8 - scrolled, .y = 38}, {.view = far, .x = 2400 - scrolled, .y = 38}}}});
+    QCOMPARE(f.comp.overviewSections(output).stripX, offset);
+    f.comp.injectPointerAxis(4, WL_POINTER_AXIS_VERTICAL_SCROLL, 15.0);
+    setStrip(scrolled, scrolled);
+    QCOMPARE(f.comp.overviewSections(output).stripX, 0);
+
+    // One window that moves is not a scroll of the engine.
+    setStrip(scrolled, scrolled - 100);
+    QCOMPARE(f.comp.overviewSections(output).stripX, 0);
+    QCOMPARE(shownX(), before + 100);
+}
+
+void TestPhase14Workspaces::overviewScrollsAfterAnOutputCame()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 2});
+    QVERIFY(f.ok);
+    f.comp.setWorkspaceOverview(true);
+    const OutputId output = f.comp.addOutput(OutputSpec{"DP-2", 1920, 1080, 60000, 1920, 0, 1.0});
+    QVERIFY(output.isValid());
+    const WorkspaceId workspace = f.comp.activeWorkspaceForOutput(output);
+    const ViewId near = f.window(workspace, 1);
+    const ViewId far = f.window(workspace, 1);
+    f.comp.setOverviewStrips(
+        {OverviewStrip{.output = output,
+                       .workspace = workspace,
+                       .places = {{.view = near, .x = 1928, .y = 8}, {.view = far, .x = 4320, .y = 8}}}});
+    f.comp.advanceOverview(16'000'000);
+    const RectI large = f.comp.overviewSections(output).layout.large;
+    f.comp.injectPointerMotionAbsolute(1, large.x + large.width / 2.0, large.y + large.height / 2.0);
+    f.comp.injectPointerAxis(2, WL_POINTER_AXIS_VERTICAL_SCROLL, 15.0);
+    QVERIFY(f.comp.overviewSections(output).stripX > 0);
+}
+
+/// The outputs share the workspaces by default.
+void TestPhase14Workspaces::overviewShowsTheWindowsOfItsOutput()
+{
+    RowFixture f(2, WorkspaceConfig{.count = 2});
+    QVERIFY(f.ok);
+    const WorkspaceId workspace = f.comp.activeWorkspace();
+    const ViewId left = f.window(workspace, 0);
+    const ViewId right = f.window(workspace, 1);
+    f.comp.setWorkspaceOverview(true);
+    const auto shown = [&f](std::size_t output) {
+        std::vector<ViewId> views;
+        for (const OverviewWindow& window : f.comp.overviewSections(f.comp.outputs().ids()[output]).windows) {
+            views.push_back(window.view);
+        }
+        return views;
+    };
+    QCOMPARE(shown(0), (std::vector<ViewId>{left}));
+    QCOMPARE(shown(1), (std::vector<ViewId>{right}));
+}
+
+/// A wheel step runs to its end and then draws nothing more, also when one output is off.
+void TestPhase14Workspaces::overviewEndsItsScrollsBesideADisabledOutput()
+{
+    RowFixture f(2, WorkspaceConfig{.count = 12});
+    QVERIFY(f.ok);
+    const OutputId output = f.comp.outputs().ids().front();
+    QVERIFY(f.comp.setOutputEnabled(f.comp.outputs().ids().back(), false));
+    EffectsConfig fx = f.comp.effectsConfig();
+    fx.animationsEnabled = true;
+    f.comp.setEffectsConfig(fx);
+    f.comp.setReducedMotion(false);
+    const OverviewLayout layout = f.comp.overviewSections(output).layout;
+    f.comp.injectPointerMotionAbsolute(1, layout.column.x + layout.column.width / 2.0,
+                                       layout.column.y + layout.column.height / 2.0);
+    // The zoom starts on this clock, so that it is over before the scroll.
+    std::uint64_t now = 1'000'000'000;
+    f.comp.setClockOverrideNs(now);
+    f.comp.setWorkspaceOverview(true);
+    const auto run = [&](int steps) {
+        for (int i = 0; i < steps; ++i) {
+            now += 16'666'667;
+            f.comp.setClockOverrideNs(now);
+            f.comp.advanceOverview(now);
+        }
+    };
+    QVERIFY(!f.comp.workspaceStream().overviewHoveredWorkspace.isValid());
+    run(120);
+    QVERIFY2(f.comp.workspaceStream().overviewHoveredWorkspace.isValid(), "a card came below the pointer");
+    f.comp.injectPointerAxis(2, WL_POINTER_AXIS_VERTICAL_SCROLL, 15.0);
+    run(1);
+    const std::int32_t first = f.comp.overviewSections(output).columnOffset;
+    QVERIFY(first > 0);
+    run(120);
+    const std::int32_t end = f.comp.overviewSections(output).columnOffset;
+    QVERIFY(end > first);
+    // The hover follows the cards.
+    const OverviewHit below = f.comp.overviewHitAt(f.comp.input().pointerX(), f.comp.input().pointerY());
+    QVERIFY(below.isCard);
+    QCOMPARE(f.comp.workspaceStream().overviewHoveredWorkspace, below.workspace);
+    OutputDamageRing* const damage = f.comp.outputDamageRing(output);
+    QVERIFY(damage);
+    damage->commitFrame(1);
+    run(10);
+    QCOMPARE(f.comp.overviewSections(output).columnOffset, end);
+    QVERIFY(!damage->hasCurrentDamage());
+
+    // The zoom also ends with a card below the pointer when the user turns the motion off.
+    f.comp.setWorkspaceOverview(false);
+    run(120);
+    f.comp.setWorkspaceOverview(true);
+    run(1);
+    QVERIFY(!f.comp.workspaceStream().overviewHoveredWorkspace.isValid());
+    f.comp.setReducedMotion(true);
+    QVERIFY(!f.comp.isOverviewAnimating());
+    QVERIFY(f.comp.workspaceStream().overviewHoveredWorkspace.isValid());
+}
+
+void TestPhase14Workspaces::overviewShowsTheCardThatTheUserRenames()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 12});
+    QVERIFY(f.ok);
+    const OutputId output = f.comp.outputs().ids().front();
+    f.comp.setWorkspaceOverview(true);
+    const std::vector<WorkspaceId> row = f.row();
+    QCOMPARE(row.size(), std::size_t{12});
+    f.comp.setOverviewRenamedWorkspace(row.back());
+    const OverviewSections sections = f.comp.overviewSections(output);
+    QCOMPARE(sections.columnOffset, sections.layout.maxOffset());
+
+    // The field stays where it is until the name is ready.
+    const RectI column = sections.layout.column;
+    f.comp.injectPointerMotionAbsolute(1, column.x + column.width / 2.0, column.y + column.height / 2.0);
+    f.comp.injectPointerAxis(2, WL_POINTER_AXIS_VERTICAL_SCROLL, -15.0);
+    QCOMPARE(f.comp.overviewSections(output).columnOffset, sections.columnOffset);
+    f.comp.setOverviewRenamedWorkspace({});
+    f.comp.injectPointerAxis(3, WL_POINTER_AXIS_VERTICAL_SCROLL, -15.0);
+    QVERIFY(f.comp.overviewSections(output).columnOffset < sections.columnOffset);
 }
 
 void TestPhase14Workspaces::mixedPerWorkspaceLayoutModesAndBinds()
@@ -2594,7 +3290,7 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
     comp.views().hot(v1)->floating = false;
     comp.clearOutputStripScrollState(dp1);
 
-    // The desktop peek and the overview show each group with its indicator, also on a workspace that does not show.
+    // The desktop peek and the overview show a group with its indicator, also when another workspace is active.
     comp.scene().setEnabled(comp.surfaces().hot(menu)->containerNode, true);
     comp.setDesktopPeek(true);
     {
@@ -2614,14 +3310,17 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
         comp.setTabIndicatorConfig(config);
         for (const WorkspaceId active : {ws1, ws2}) {
             QVERIFY(comp.activateWorkspace(active));
+            comp.selectOverviewWorkspace(ws1);
             comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
             FrameArena arena;
             FramePlan plan(arena.resource());
             comp.buildWorkspaceStreamPlan(dp1, arena, plan);
-            QCOMPARE_GE(plan.offscreenPasses.size(), std::size_t{2});
+            QCOMPARE(plan.offscreenPasses.size(), std::size_t{1});
             const bool drawn = std::ranges::any_of(plan.offscreenPasses, [&](const OffscreenPassPlan& pass) {
+                // The edge of the selected window has the same color and an opening.
                 return std::ranges::any_of(pass.draws, [&](const QuadDrawItem& item) {
-                    return item.op == DrawOpKind::SolidRect && item.colorRgba == comp.decorationStyle().accentColor;
+                    return item.op == DrawOpKind::SolidRect && item.cutoutPixels.isEmpty()
+                        && item.colorRgba == comp.decorationStyle().accentColor;
                 });
             });
             QCOMPARE(drawn, shown);
@@ -2723,7 +3422,7 @@ void TestPhase14Workspaces::interactiveOverviewDragAcrossWorkspacesTagsAndGroups
     const OutputHot* const oh = comp.outputs().hot(dp1);
     QVERIFY(oh != nullptr);
     comp.computeOverviewTiles(dp1, tiles);
-    QCOMPARE(tiles.size(), std::size_t{2});
+    QCOMPARE(tiles.size(), std::size_t{3});
 
     std::vector<OverviewTagPill> pills;
     QVERIFY(comp.computeOverviewTagPills(dp1, pills));
@@ -2739,10 +3438,10 @@ void TestPhase14Workspaces::interactiveOverviewDragAcrossWorkspacesTagsAndGroups
         return {cx, cy};
     };
 
-    // 1. Drag v1 from ws1 tile onto empty area of ws2 tile -> moves v1 to ws2 while keeping overview open.
+    // 1. Drag v1 from the large workspace onto the small card of ws2 -> moves v1 to ws2 while keeping overview open.
     const auto [v1X, v1Y] = windowCenterInTile(tiles[0], v1);
-    const double ws2EmptyX = static_cast<double>(tiles[1].dstRect.right() - 24);
-    const double ws2EmptyY = static_cast<double>(tiles[1].dstRect.bottom() - 24);
+    const double ws2EmptyX = static_cast<double>(tiles[2].dstRect.right() - 24);
+    const double ws2EmptyY = static_cast<double>(tiles[2].dstRect.bottom() - 24);
     comp.injectPointerMotionAbsolute(10, v1X, v1Y);
     comp.injectPointerButton(11, 272, true);
     comp.injectPointerMotionAbsolute(12, ws2EmptyX, ws2EmptyY);
@@ -2786,8 +3485,16 @@ void TestPhase14Workspaces::interactiveOverviewDragAcrossWorkspacesTagsAndGroups
     comp.injectPointerButton(23, 272, false);
     QCOMPARE(comp.viewTags(v2), std::vector<std::string>{"code"});
 
-    // 3. Drag v2 onto v3's thumbnail in ws2 tile -> moves v2 to ws2 and merges into a tab group with v3.
-    const auto [v3X, v3Y] = windowCenterInTile(tiles[1], v3);
+    // 3. Drag v2 to ws2, select ws2, and drag v2 onto v3 there -> merges into a tab group with v3.
+    comp.injectPointerMotionAbsolute(24, v2X, v2Y);
+    comp.injectPointerButton(25, 272, true);
+    comp.injectPointerMotionAbsolute(26, ws2EmptyX, ws2EmptyY);
+    comp.injectPointerButton(27, 272, false);
+    QCOMPARE(comp.views().hot(v2)->workspace, ws2);
+    comp.injectPointerButton(28, 272, true);
+    comp.injectPointerButton(29, 272, false);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws2);
+    const auto [v3X, v3Y] = windowCenterInTile(tiles[0], v3);
     comp.injectPointerMotionAbsolute(30, v2X, v2Y);
     comp.injectPointerButton(31, 272, true);
     comp.injectPointerMotionAbsolute(32, v3X, v3Y);
@@ -2798,10 +3505,10 @@ void TestPhase14Workspaces::interactiveOverviewDragAcrossWorkspacesTagsAndGroups
     QCOMPARE(comp.views().hot(v2)->tabGroup, comp.views().hot(v3)->tabGroup);
 
     // 4. Cancelling an active overview drag leaves overview state clean.
-    const auto [v1Ws2X, v1Ws2Y] = windowCenterInTile(tiles[1], v1);
+    const auto [v1Ws2X, v1Ws2Y] = windowCenterInTile(tiles[0], v1);
     comp.injectPointerMotionAbsolute(35, v1Ws2X, v1Ws2Y);
     comp.injectPointerButton(36, 272, true);
-    comp.injectPointerMotionAbsolute(37, v1X, v1Y);
+    comp.injectPointerMotionAbsolute(37, tiles[1].dstRect.x + 20.0, tiles[1].dstRect.y + 20.0);
     QVERIFY(comp.overviewDrag().dragging);
     comp.cancelOverviewDrag();
     QVERIFY(!comp.overviewDrag().active);
@@ -2819,6 +3526,9 @@ void TestPhase14Workspaces::interactiveOverviewDragAcrossWorkspacesTagsAndGroups
     // 6. Plain click on window thumbnail exits overview, activates ws2, and focuses v1.
     comp.setWorkspaceOverview(true);
     QVERIFY(comp.isWorkspaceOverview());
+    comp.injectPointerMotionAbsolute(47, ws2EmptyX, ws2EmptyY);
+    comp.injectPointerButton(48, 272, true);
+    comp.injectPointerButton(49, 272, false);
     comp.injectPointerMotionAbsolute(50, v1Ws2X, v1Ws2Y);
     comp.injectPointerButton(51, 272, true);
     comp.injectPointerButton(52, 272, false);

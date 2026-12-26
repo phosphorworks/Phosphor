@@ -650,7 +650,7 @@ enum class WorkspaceStreamMode : std::uint8_t {
     Overview3D = 4,
 };
 
-/// One rendered workspace tile in a workspace stream (switch slide or overview wall).
+/// One rendered workspace tile in a workspace stream (a switch slide, or the large workspace of the overview).
 struct WorkspaceStreamTile
 {
     WorkspaceId workspace;
@@ -674,7 +674,7 @@ struct WorkspaceCubeFace
     bool active = false;
 };
 
-/// Compositor workspace stream state for overview wall, 3D cube, 3D overview, and switch slides.
+/// Compositor workspace stream state for overview, 3D cube, 3D overview, and switch slides.
 struct WorkspaceStreamState
 {
     WorkspaceStreamMode mode = WorkspaceStreamMode::None;
@@ -700,7 +700,7 @@ struct WorkspaceStreamState
     WorkspaceId overviewRenamedWorkspace; ///< The workspace that the user gives a name inside overview
     OutputId overviewRenamedOutput; ///< The output that shows the name field
     ViewId overviewHoveredView; ///< Pointer-hovered window card inside an overview tile
-    float overviewProgress = 0.0f; ///< Smooth zoom progress: 0.0 = desktop, 1.0 = overview grid
+    float overviewProgress = 0.0f; ///< Smooth zoom progress: 0.0 = desktop, 1.0 = overview
     float overviewStartProgress = 0.0f; ///< Starting progress of the active overview animation leg
     float overviewTargetProgress = 0.0f; ///< Target progress (1.0 when opening, 0.0 when closing)
     std::uint64_t overviewStartTimeNs = 0; ///< Fallback leg start timestamp
@@ -739,28 +739,6 @@ struct WorkspaceStreamState
 
     /// Apply externally evaluated overview progress value in [0, 1] from MotionHooks. Returns true while animating.
     bool applyOverviewProgress(float evaluatedValue, bool stillActive) noexcept;
-
-    /// The size of one card of an overview row of @p count workspaces on @p outputBounds, in a row that has
-    /// @p room for its height. The cards share the width of the output, and they never become too small to read.
-    [[nodiscard]] static RectI overviewCardSize(std::size_t count, const RectI& outputBounds,
-                                                std::int32_t availableWidth, std::int32_t room) noexcept;
-
-    /// Compute the tiles and the zoom scale of the overview for @p workspaces, which are one row. Each tile
-    /// shows the whole of @p outputBounds, and the row is in the middle of @p layoutArea. An empty @p layoutArea,
-    /// or one outside @p outputBounds, uses @p outputBounds. A row that is too long for its smallest cards
-    /// scrolls, so that @p focusWorkspace (or the active one) is in view.
-    static void computeOverviewLayout(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
-                                      const RectI& outputBounds, const RectI& layoutArea,
-                                      std::vector<WorkspaceStreamTile>& outTiles, WorkspaceId focusWorkspace = {});
-
-    /// Puts the picture of each tile inside its card: @p workArea lies in the middle with a margin on each side, so no
-    /// window touches the edge of the card. The whole of @p outputBounds stays inside the card.
-    static void insetOverviewTiles(std::vector<WorkspaceStreamTile>& tiles, const RectI& outputBounds,
-                                   const RectI& workArea) noexcept;
-
-    /// Interpolate overview grid tiles between full-screen @p anchorWorkspace (progress = 0) and grid (progress = 1).
-    static void interpolateOverviewTiles(std::vector<WorkspaceStreamTile>& tiles, WorkspaceId anchorWorkspace,
-                                         const RectI& outputBounds, float progress) noexcept;
 
     /// Compute the slide tiles for an active SwitchSlide stream.
     void computeSwitchSlideLayout(const RectI& outputBounds, std::vector<WorkspaceStreamTile>& outTiles) const;

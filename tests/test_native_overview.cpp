@@ -642,6 +642,16 @@ void NativeOverviewTest::smoothZoomAnimationAndReducedMotion()
     QVERIFY(comp.hasActiveEffects());
     QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::Overview);
     QCOMPARE(comp.overviewProgress(), 0.0f);
+    {
+        // The zoom starts at the picture of the whole output.
+        const RectI screen = comp.outputs().hot(outId)->logicalGeometry;
+        std::vector<WorkspaceStreamTile> startTiles;
+        comp.computeOverviewTiles(outId, startTiles);
+        QCOMPARE(startTiles[0].dstRect, screen);
+        QCOMPARE(startTiles[0].insetX, 0.0f);
+        QCOMPARE(startTiles[0].insetY, 0.0f);
+        QCOMPARE(startTiles[0].zoomScale, 1.0f);
+    }
 
     // At 100ms (halfway), progress must be strictly between 0 and 1, and interpolated tiles must be mid-zoom.
     comp.setClockOverrideNs(1'100'000'000ULL);
@@ -652,23 +662,16 @@ void NativeOverviewTest::smoothZoomAnimationAndReducedMotion()
     {
         const OutputHot* const oh = comp.outputs().hot(outId);
         QVERIFY(oh != nullptr);
-        std::vector<WorkspaceStreamTile> fullTiles;
-        WorkspaceStreamState::computeOverviewLayout(comp.orderedWorkspaces(), ws1, oh->logicalGeometry,
-                                                    oh->logicalGeometry, fullTiles);
-        QCOMPARE(fullTiles.size(), std::size_t{2});
-        std::vector<WorkspaceStreamTile> midTiles = fullTiles;
-        WorkspaceStreamState::interpolateOverviewTiles(midTiles, ws1, oh->logicalGeometry, midEnter);
-        QVERIFY(midTiles[0].dstRect.width > fullTiles[0].dstRect.width);
+        // The large workspace is on its way from the whole screen to its place, and the small cards have their places.
+        const OverviewSections sections = comp.overviewSections(outId);
+        std::vector<WorkspaceStreamTile> midTiles;
+        comp.computeOverviewTiles(outId, sections, midTiles);
+        QCOMPARE(midTiles.size(), std::size_t{3});
+        QCOMPARE(midTiles[0].workspace, ws1);
+        QVERIFY(midTiles[0].dstRect.width > sections.layout.large.width);
         QVERIFY(midTiles[0].dstRect.width < oh->logicalGeometry.width);
-        // The zoom starts at the picture of the whole output.
-        std::vector<WorkspaceStreamTile> startTiles = fullTiles;
-        WorkspaceStreamState::insetOverviewTiles(startTiles, oh->logicalGeometry, oh->workArea());
-        QVERIFY(startTiles[0].insetX > 0.0f);
-        WorkspaceStreamState::interpolateOverviewTiles(startTiles, ws1, oh->logicalGeometry, 0.0f);
-        QCOMPARE(startTiles[0].dstRect, oh->logicalGeometry);
-        QCOMPARE(startTiles[0].insetX, 0.0f);
-        QCOMPARE(startTiles[0].insetY, 0.0f);
-        QCOMPARE(startTiles[0].zoomScale, 1.0f);
+        QCOMPARE(midTiles[1].dstRect, sections.card(0));
+        QCOMPARE(midTiles[2].dstRect, sections.card(1));
     }
 
     // At 200ms, enter completes cleanly at 1.0.
@@ -809,7 +812,9 @@ void NativeOverviewTest::keyboardNavigationAndClientSuppression()
     QVERIFY(comp.isWorkspaceOverview());
     QCOMPARE(comp.overviewSelectedWorkspace(), ws1);
 
-    // Left, right and tab move along the row. Up and down have no other row.
+    // Left, right and tab move along the workspaces and stop at the ends. Up and down do nothing.
+    tapKey(KEY_LEFT, t);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws1);
     tapKey(KEY_RIGHT, t);
     QCOMPARE(comp.overviewSelectedWorkspace(), ws2);
     tapKey(KEY_DOWN, t);
@@ -1060,18 +1065,23 @@ void NativeOverviewTest::windowHoverClickDismissAndCrossWorkspaceDrag()
         return {cx, cy};
     };
 
-    // The accent edges of windows in the plan of the overview.
+    // The accent edges of windows in the picture of the large workspace, at their places on the output.
     const auto windowEdges = [&] {
         FrameArena arena;
         FramePlan plan(arena.resource());
         comp.buildWorkspaceStreamPlan(outId, arena, plan);
+        std::vector<WorkspaceStreamTile> now;
+        comp.computeOverviewTiles(outId, now);
         std::vector<RectI> edges;
-        for (const OutputFramePlan& pass : plan.outputPasses) {
+        for (const OffscreenPassPlan& pass : plan.offscreenPasses) {
             for (const QuadDrawItem& draw : pass.draws) {
                 if (draw.op == DrawOpKind::SolidRect && !draw.cutoutPixels.isEmpty()
                     && std::equal(draw.colorRgba.begin(), draw.colorRgba.begin() + 3,
                                   comp.decorationStyle().accentColor.begin())) {
-                    edges.push_back(draw.dstPixels);
+                    RectI edge = draw.dstPixels;
+                    edge.x += now[0].dstRect.x + static_cast<std::int32_t>(std::lround(now[0].insetX));
+                    edge.y += now[0].dstRect.y + static_cast<std::int32_t>(std::lround(now[0].insetY));
+                    edges.push_back(edge);
                 }
             }
         }
@@ -1082,19 +1092,31 @@ void NativeOverviewTest::windowHoverClickDismissAndCrossWorkspaceDrag()
     comp.focusView(v1);
     comp.setWorkspaceOverview(true);
     comp.computeOverviewTiles(outId, tiles);
-    QCOMPARE(tiles.size(), std::size_t{2});
+    QCOMPARE(tiles.size(), std::size_t{3});
     const std::vector<RectI> focused = windowEdges();
     QCOMPARE(focused.size(), std::size_t{1});
     const auto [focusX, focusY] = viewCenterInTile(tiles[0], v1);
-    QVERIFY(std::abs(focused[0].x + focused[0].width / 2.0 - focusX) <= 1.0);
-    QVERIFY(std::abs(focused[0].y + focused[0].height / 2.0 - focusY) <= 1.0);
+    QVERIFY(std::abs(focused[0].x + focused[0].width / 2.0 - focusX) <= 1.5);
+    QVERIFY(std::abs(focused[0].y + focused[0].height / 2.0 - focusY) <= 1.5);
 
-    // Hovering a window card inside a tile updates hovered workspace and hovered view and adds the edge of that card.
+    // A window of the large workspace below the pointer has an edge too. Only a small card is a hovered workspace.
     const auto [v2X, v2Y] = viewCenterInTile(tiles[0], v2);
     comp.injectPointerMotionAbsolute(10, v2X, v2Y);
-    QCOMPARE(comp.overviewHoveredWorkspace(), ws1);
+    QVERIFY(!comp.overviewHoveredWorkspace().isValid());
     QCOMPARE(comp.overviewHoveredView(), v2);
     QCOMPARE(windowEdges().size(), std::size_t{2});
+    comp.injectPointerMotionAbsolute(11, tiles[2].dstRect.x + 12.0, tiles[2].dstRect.y + 12.0);
+    QCOMPARE(comp.overviewHoveredWorkspace(), ws2);
+    QVERIFY(!comp.overviewHoveredView().isValid());
+    QCOMPARE(windowEdges().size(), std::size_t{1});
+
+    // A press on an empty place of the large workspace does nothing.
+    comp.injectPointerMotionAbsolute(17, tiles[0].dstRect.x + 2.0, tiles[0].dstRect.y + 2.0);
+    QVERIFY(!comp.overviewHoveredWorkspace().isValid());
+    QVERIFY(!comp.overviewHoveredView().isValid());
+    comp.injectPointerButton(18, BTN_LEFT, true);
+    comp.injectPointerButton(19, BTN_LEFT, false);
+    QVERIFY(comp.isWorkspaceOverview());
 
     // 2. Clicking empty space outside all tiles dismisses overview cleanly without switching workspace.
     comp.injectPointerMotionAbsolute(20, 4.0, 4.0);
@@ -1104,11 +1126,11 @@ void NativeOverviewTest::windowHoverClickDismissAndCrossWorkspaceDrag()
     QVERIFY(!comp.isWorkspaceOverview());
     QCOMPARE(comp.activeWorkspace(), ws1);
 
-    // 3. Dragging v1 from ws1 tile onto empty area of ws2 tile moves v1 to ws2 while keeping overview open.
+    // 3. Dragging v1 from the large workspace onto the small card of ws2 moves v1 to ws2 while keeping overview open.
     comp.setWorkspaceOverview(true);
     const auto [v1X, v1Y] = viewCenterInTile(tiles[0], v1);
-    const double ws2EmptyX = static_cast<double>(tiles[1].dstRect.right() - 12);
-    const double ws2EmptyY = static_cast<double>(tiles[1].dstRect.bottom() - 12);
+    const double ws2EmptyX = static_cast<double>(tiles[2].dstRect.right() - 12);
+    const double ws2EmptyY = static_cast<double>(tiles[2].dstRect.bottom() - 12);
     comp.injectPointerMotionAbsolute(30, v1X, v1Y);
     comp.injectPointerButton(31, BTN_LEFT, true);
     comp.injectPointerMotionAbsolute(32, ws2EmptyX, ws2EmptyY);
@@ -1121,15 +1143,24 @@ void NativeOverviewTest::windowHoverClickDismissAndCrossWorkspaceDrag()
     QVERIFY(v1AfterDrag != nullptr);
     QCOMPARE(v1AfterDrag->workspace, ws2);
 
-    // 4. Left-clicking v3 in ws2 tile switches to ws2, focuses v3, and closes overview cleanly (even with animations
-    // on).
+    // 4. A press on the small card of ws2 makes it the large workspace. A press on v3 there switches to ws2, focuses
+    // v3, and closes overview cleanly (even with animations on).
     EffectsConfig fx = comp.effectsConfig();
     fx.animationsEnabled = true;
     fx.workspaceSwitchMs = 180;
     comp.setEffectsConfig(fx);
     comp.setClockOverrideNs(5'000'000'000ULL);
 
-    const auto [v3X, v3Y] = viewCenterInTile(tiles[1], v3);
+    comp.injectPointerMotionAbsolute(34, ws2EmptyX, ws2EmptyY);
+    comp.injectPointerButton(35, BTN_LEFT, true);
+    comp.injectPointerButton(36, BTN_LEFT, false);
+    QVERIFY(comp.isWorkspaceOverview());
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws2);
+    QCOMPARE(comp.activeWorkspace(), ws1);
+    comp.computeOverviewTiles(outId, tiles);
+    QCOMPARE(tiles[0].workspace, ws2);
+
+    const auto [v3X, v3Y] = viewCenterInTile(tiles[0], v3);
     comp.injectPointerMotionAbsolute(40, v3X, v3Y);
     comp.injectPointerButton(41, BTN_LEFT, true);
     comp.injectPointerButton(42, BTN_LEFT, false);
@@ -1247,14 +1278,15 @@ void NativeOverviewTest::layerShellVisibilityBackdropAndRules()
     comp.setWorkspaceOverview(true);
     QVERIFY(comp.isWorkspaceOverview());
 
-    // Confirm overviewBackdrop layer is omitted from individual workspace tile offscreen passes.
+    // The picture of the large workspace has its window and no layer surface.
     {
         FrameArena arena;
         FramePlan ovPlan(arena.resource());
         comp.buildWorkspaceStreamPlan(outId, arena, ovPlan);
-        QCOMPARE(ovPlan.offscreenPasses.size(), std::size_t{2});
-        // ws2 has no windows and its only background layer has overviewBackdrop=true -> 0 draws in ws2 tile pass.
-        QCOMPARE(ovPlan.offscreenPasses[1].draws.size(), std::size_t{0});
+        QCOMPARE(ovPlan.offscreenPasses.size(), std::size_t{1});
+        for (const QuadDrawItem& draw : ovPlan.offscreenPasses[0].draws) {
+            QVERIFY(!draw.surface.isValid() || draw.surface == comp.views().hot(v1)->surface);
+        }
     }
 
     QImage img;
@@ -1553,7 +1585,7 @@ void NativeOverviewTest::overviewTilesStayInsideWorkArea()
     // The tiles that the pointer hits lie inside the work area, so the panel covers none of them.
     std::vector<WorkspaceStreamTile> tiles;
     comp.computeOverviewTiles(outId, tiles);
-    QCOMPARE(tiles.size(), std::size_t{3});
+    QCOMPARE(tiles.size(), std::size_t{4});
     for (const WorkspaceStreamTile& tile : tiles) {
         QVERIFY2(work.intersected(tile.dstRect) == tile.dstRect,
                  qPrintable(QStringLiteral("tile %1,%2 %3x%4 is outside the work area %5,%6 %7x%8")
@@ -1565,17 +1597,15 @@ void NativeOverviewTest::overviewTilesStayInsideWorkArea()
                                 .arg(work.y)
                                 .arg(work.width)
                                 .arg(work.height)));
-        // The picture shows the whole output inside the card, and no window touches the edge of the card.
-        const auto zoom = static_cast<double>(tile.zoomScale);
-        const double left = tile.insetX + (work.x - out.x) * zoom;
-        const double top = tile.insetY + (work.y - out.y) * zoom;
-        QVERIFY(tile.insetX >= 0.0f && tile.insetX + out.width * zoom <= tile.dstRect.width + 0.01);
-        QVERIFY(tile.insetY >= 0.0f && tile.insetY + out.height * zoom <= tile.dstRect.height + 0.01);
-        const double least = std::min(
-            {left, top, tile.dstRect.width - left - work.width * zoom, tile.dstRect.height - top - work.height * zoom});
-        QVERIFY2(least >= 5.0, qPrintable(QStringLiteral("margin %1").arg(least)));
-        // The card has the shape of the output, to the nearest pixel.
-        QVERIFY(std::abs(tile.dstRect.width * out.height / out.width - tile.dstRect.height) <= 1);
+    }
+    // The large card shows the whole work area, and no window touches its edge.
+    const WorkspaceStreamTile& large = tiles.front();
+    const auto zoom = static_cast<double>(large.zoomScale);
+    const double left = large.insetX + (work.x - out.x) * zoom;
+    const double top = large.insetY + (work.y - out.y) * zoom;
+    for (const double margin :
+         {left, top, large.dstRect.width - left - work.width * zoom, large.dstRect.height - top - work.height * zoom}) {
+        QVERIFY2(std::abs(margin - kOverviewLargePadding) <= 1.0, qPrintable(QStringLiteral("margin %1").arg(margin)));
     }
 
     // The frame plan draws the tiles, and the selection frame around the active one, inside the work area.
@@ -1613,7 +1643,7 @@ void NativeOverviewTest::overviewTilesStayInsideWorkArea()
                                 .arg(workPx.width)
                                 .arg(workPx.height)));
     }
-    QCOMPARE(tileDraws, 3);
+    QCOMPARE(tileDraws, 1);
     QVERIFY2(panelDrawn, "the panel stays on the screen above the overview");
 }
 
@@ -1706,15 +1736,15 @@ void NativeOverviewTest::overviewMarginReachesNoOtherOutput()
     const WorkspaceStreamTile& tile = tiles.front();
     const double y = tile.dstRect.y + static_cast<double>(tile.insetY) + 350.0 * static_cast<double>(tile.zoomScale);
     comp.injectPointerMotionAbsolute(10, tile.dstRect.right() - 3.0, y);
-    QCOMPARE(comp.workspaceStream().overviewHoveredWorkspace, tile.workspace);
+    QCOMPARE(comp.overviewHitAt(tile.dstRect.right() - 3.0, y).workspace, tile.workspace);
     QVERIFY2(!comp.workspaceStream().overviewHoveredView.isValid(), "the margin has no window");
 
     const auto edges = [&](OutputId output) {
         FrameArena arena;
         FramePlan plan(arena.resource());
         comp.buildWorkspaceStreamPlan(output, arena, plan);
-        const auto& draws = plan.outputPasses.front().draws;
-        return std::count_if(draws.begin(), draws.end(), [](const QuadDrawItem& draw) {
+        const auto& draws = plan.offscreenPasses.front().draws;
+        return std::ranges::count_if(draws, [](const QuadDrawItem& draw) {
             return draw.op == DrawOpKind::SolidRect && !draw.cutoutPixels.isEmpty();
         });
     };
@@ -1877,7 +1907,7 @@ void NativeOverviewTest::overviewRowIsBelowTheTagPills()
 
     std::vector<WorkspaceStreamTile> tiles;
     comp.computeOverviewTiles(outId, tiles);
-    QCOMPARE(tiles.size(), std::size_t{2});
+    QCOMPARE(tiles.size(), std::size_t{3});
     for (const WorkspaceStreamTile& tile : tiles) {
         QVERIFY2(tile.dstRect.y >= pills[0].rect.bottom(),
                  qPrintable(QStringLiteral("tile top %1 is above the bottom %2 of the pill row")

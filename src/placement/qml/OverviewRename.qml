@@ -4,7 +4,7 @@
 import QtQuick
 import Phosphor.Design
 
-// The field below a card where the user gives the workspace a name. The item gets higher while the field shows an
+// The field at the bottom of a small workspace where the user gives it a name. The item gets higher while the field shows an
 // error, because the error is a box below the field.
 FocusScope {
     id: root
@@ -28,7 +28,7 @@ FocusScope {
         focus: true
         font.pixelSize: Metrics.textLabel
         placeholderText: qsTr("Name")
-        text: root.overview.renamedText
+        text: root.overview?.renamedText ?? ""
         onAccepted: if (!root.overview.finishRename(text))
             errorText = qsTr("This name is too long.")
         onTextEdited: errorText = ""

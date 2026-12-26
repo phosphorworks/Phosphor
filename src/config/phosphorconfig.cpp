@@ -4109,9 +4109,9 @@ QVariantMap PhosphorConfigManager::configSchema()
         ruleProps.insert(QStringLiteral("namespace"),
                          prop(QStringLiteral("string"),
                               QStringLiteral("Layer-shell namespace pattern supporting '*' and '?' wildcards.")));
-        ruleProps.insert(QStringLiteral("overviewBackdrop"),
-                         prop(QStringLiteral("boolean"),
-                              QStringLiteral("Render matching layer surfaces behind zoomed overview tiles.")));
+        ruleProps.insert(
+            QStringLiteral("overviewBackdrop"),
+            prop(QStringLiteral("boolean"), QStringLiteral("Render matching layer surfaces behind the overview.")));
         ruleProps.insert(QStringLiteral("hideInOverview"),
                          prop(QStringLiteral("boolean"),
                               QStringLiteral("Hide matching layer surfaces while workspace overview is active.")));

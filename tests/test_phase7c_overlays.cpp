@@ -14,6 +14,7 @@
 #include <placement/PlacementController.h>
 #include <placement/ShellCheatsheet.h>
 #include <placement/SwitcherView.h>
+#include <placement/WindowIconProvider.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
 #include <PhosphorEngineRuntime/OverlayService.h>
@@ -1298,6 +1299,14 @@ private Q_SLOTS:
         const ViewId dashed =
             comp.createXwaylandView(SurfaceId{}, RectI{0, 0, 300, 200}, "Dashed", "dashed-tool", ViewSizeHints{});
         QCOMPARE(SsdChromeCache::windowIcon(comp, dashed, 2.0).pixelColor(16, 16), QColor(Qt::red));
+
+        // QML keeps the image of a source, so a window that names its app late gets a new source.
+        const QString source = WindowIconProvider::urlOf(comp, dashed);
+        QCOMPARE(WindowIconProvider::urlOf(comp, dashed), source);
+        comp.views().cold(dashed)->appId = "a/b c";
+        QVERIFY(WindowIconProvider::urlOf(comp, dashed) != source);
+        QCOMPARE(QUrl(WindowIconProvider::urlOf(comp, dashed)).path().section(QLatin1Char('/'), 1, 1),
+                 QString::number(dashed.raw));
 
         // A lookup without a result does not run again for each frame, and finds the icon that the user installs.
         QVERIFY(

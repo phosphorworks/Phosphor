@@ -53,11 +53,20 @@ Phosphor excludes views with active non-opaque transformers from opaque occlusio
 
 ## Workspace streams
 
-Workspace overview (`effects.setOverview`) and animated workspace switches (`workspaceSwitchMs`) render each participating workspace into a pooled offscreen render target scaled by its tile zoom factor. Phosphor animates overview entry and exit smoothly and completes immediately when reduced motion or a zero duration is active.
+An animated workspace switch (`workspaceSwitchMs`) renders each participating workspace into a pooled offscreen render target. The workspace overview (`effects.setOverview`) renders the selected workspace into one such target. Phosphor animates overview entry and exit smoothly and completes immediately when reduced motion or a zero duration is active.
 
-The tiles of the overview are one row. A row that is too long for the output scrolls to the selected workspace. A card shows the name of its workspace only when the user gave one. The chips above the row show the tags. A click on a chip shows the windows of that tag, and a window that you drop on a chip gets the tag.
+The overview shows the selected workspace large, with its live windows. Each window has its icon, its title and its tabs. All workspaces are small cards in a column at the right, or in a row below the large workspace on an upright output. A small card shows the places and the icons of its windows, and the name of the workspace or its number. Nothing changes its place when you select a different workspace.
 
-The controls below the row work on the workspace that the output shows. They set the placement mode (`Off`, `Snap`, `Tile`, or `Scroll`) and run the actions of that mode. Mode `Off` leaves the windows where they are.
+- A click on a small card makes that workspace large. A click on a window of the large workspace goes to that window. A click on an empty place there does nothing, and a click beside the workspaces closes the overview.
+- A window that you drag to a small card goes to that workspace. A window that you drag to a different window makes a tab group with it.
+- When the column of the workspaces is too long, the wheel moves it while the pointer is over the column. A bar beside the column shows the part in view.
+- A workspace in mode `Scroll` can have a strip that is wider than the output. When the pointer is over the large workspace, the wheel moves the strip. A bar below the workspace shows the part in view. Phosphor does not show such a strip on a split output.
+- A zone of a snapping layout that has no window shows its number.
+- A red dot marks a window that wants attention. When that window is on a small card or in no part in view, its card or the bar has the dot.
+
+The chips at the top show the tags. A click on a chip shows the windows of that tag, and a window that you drop on a chip gets the tag.
+
+The controls at the bottom work on the selected workspace. They set the placement mode (`Off`, `Snap`, `Tile`, or `Scroll`) and run the actions of that mode. Mode `Off` leaves the windows where they are.
 
 The key `layout-mode-next` passes over a mode that is off in the placement settings or for the screen. When a key cannot give the screen a mode, nothing changes and the shell shows the reason. Examples are a mode that is off in the settings or for the screen, and a rule that sets the mode. When no shell shows it, the reason is in the log of Phosphor. Tiling also needs an algorithm. When the workspace has none and gets no default one, the key saves the mode, but the windows do not tile. The shell then shows `No layout for this mode`. A tiling algorithm that a key names and that Phosphor does not have is only in the log. A script that the mode cannot have is also only in the log.
 
@@ -65,7 +74,7 @@ A split output has parts, and each part acts like an output of its own. The cont
 
 Press `F2` to rename the selected workspace. `Return` stores the name, and `Escape` keeps the old one.
 
-Inside overview, Phosphor intercepts navigation keys (`Escape`, arrow keys, `Tab`, `Shift+Tab`, `Return`, `Space`, and unmodified `1` to `9`). Phosphor keeps `TOP` and `OVERLAY` layer surfaces visible and pointer-reachable above the zoomed tiles. `BACKGROUND` and `BOTTOM` layer surfaces render behind the tiles with a dim scrim.
+Inside overview, Phosphor intercepts navigation keys (`Escape`, arrow keys, `Tab`, `Shift+Tab`, `Return`, `Space`, and unmodified `1` to `9`). `Left`, `Right`, `Tab` and `Shift+Tab` select a workspace and stop at the first and at the last one. Phosphor keeps `TOP` and `OVERLAY` layer surfaces visible and pointer-reachable above the overview. `BACKGROUND` and `BOTTOM` layer surfaces render behind it with a dim scrim.
 
 ## Configuration
 
@@ -96,7 +105,7 @@ Set effect options under the `"effects"` object and per-namespace layer-shell ov
 }
 ```
 
-Each `layerRules` entry requires a non-empty `namespace` string (1 to 128 characters, supporting `*` and `?` wildcards). Set `overviewBackdrop` to place matching layer surfaces behind zoomed overview tiles. The overview covers the wallpaper with the desktop color of the theme, so that its text shows on each wallpaper. It does not do this when a surface with `overviewBackdrop` shows. Set `hideInOverview` to hide matching layer surfaces while overview is active.
+Each `layerRules` entry requires a non-empty `namespace` string (1 to 128 characters, supporting `*` and `?` wildcards). Set `overviewBackdrop` to place matching layer surfaces behind the overview. The overview covers the wallpaper with the desktop color of the theme, so that its text shows on each wallpaper. It does not do this when a surface with `overviewBackdrop` shows. Set `hideInOverview` to hide matching layer surfaces while overview is active.
 
 ## IPC verbs
 

@@ -44,7 +44,7 @@ class TestPhase7cOverview : public QObject
 private Q_SLOTS:
     /// The overview shows the names of the user, the chips and the controls, and they work with the pointer and
     /// the keyboard.
-    void testOverviewNamesChipsModeAndRename()
+    void testOverviewLabelsChipsModeAndRename()
     {
         ScopedTestEnv env;
         QVERIFY(env.dir.isValid());
@@ -119,9 +119,20 @@ private Q_SLOTS:
         OverviewModel* const model = view->model(output);
         QVERIFY(model != nullptr);
         QCOMPARE(model->progress(), 1.0);
-        // Only the workspace with a name of the user has one below its card.
-        QCOMPARE(model->names().size(), 1);
-        QCOMPARE(model->names().front().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("Mail"));
+        // The large workspace shows the title of its window, and each small one has its windows.
+        QCOMPARE(model->selected(), 0);
+        QCOMPARE(model->windows().size(), 1);
+        const QVariantMap window = model->windows().front().toMap();
+        QVERIFY(window.value(QStringLiteral("selected")).toBool());
+        QCOMPARE(window.value(QStringLiteral("header")).toList().size(), 1);
+        QCOMPARE(model->workspaces().size(), 2);
+        const auto workspace = [model](int index) {
+            return model->workspaces().at(index).toMap();
+        };
+        QCOMPARE(workspace(0).value(QStringLiteral("windows")).toList().size(), 1);
+        QVERIFY(workspace(0).value(QStringLiteral("name")).toString().isEmpty());
+        QCOMPARE(workspace(1).value(QStringLiteral("windows")).toList().size(), 0);
+        QCOMPARE(workspace(1).value(QStringLiteral("name")).toString(), QStringLiteral("Mail"));
         QCOMPARE(model->chips().size(), 1);
         QCOMPARE(model->chips().front().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("web"));
 
@@ -206,7 +217,7 @@ private Q_SLOTS:
         QCOMPARE(QString::fromStdString(comp.workspaces().cold(first)->name), QStringLiteral("web"));
         QVERIFY(!controller.overlayManager()->hasExclusiveKeyboardOverlay());
         QVERIFY(comp.isWorkspaceOverview());
-        QCOMPARE(model->names().size(), 2);
+        QCOMPARE(workspace(0).value(QStringLiteral("name")).toString(), QStringLiteral("web"));
 
         // A name that is too long keeps the field and the old name.
         type(KEY_F2);
@@ -288,9 +299,93 @@ private Q_SLOTS:
         QCOMPARE(QString::fromStdString(comp.workspaces().cold(first)->name), QStringLiteral("web"));
         QVERIFY(comp.isWorkspaceOverview());
 
+        // An empty zone shows only the parts that no window covers.
+        auto* const layouts = controller.runtime()->layoutService();
+        const QString columns = layouts->createLayout(QStringLiteral("TwoColumns"), QStringLiteral("columns"));
+        layouts->setAssignmentEntry(controller.screenIdForOutput(output), 1, QString(), 0, columns, QString());
+        layouts->applyAssignmentChanges();
+        QVERIFY(comp.setWorkspaceLayoutMode(first, WorkspaceLayoutMode::Snap));
+        QVERIFY(comp.setViewGeometry(comp.views().ids().front(), RectI{400, 150, 480, 360}));
+        frames(2);
+        const auto rectOf = [](const QVariant& entry) {
+            const QVariantMap map = entry.toMap();
+            return QRectF(map.value(QStringLiteral("x")).toReal(), map.value(QStringLiteral("y")).toReal(),
+                          map.value(QStringLiteral("width")).toReal(), map.value(QStringLiteral("height")).toReal());
+        };
+        const auto area = [](const QRectF& rect) {
+            return rect.width() * rect.height();
+        };
+        QCOMPARE(model->windows().size(), 1);
+        const QRectF covering = rectOf(model->windows().front());
+        QVERIFY(!model->zones().isEmpty());
+        for (const QVariant& zone : model->zones()) {
+            const QRectF place = rectOf(zone);
+            const QRectF covered = place.intersected(covering);
+            QVERIFY(!covered.isEmpty());
+            qreal shown = 0.0;
+            for (const QVariant& zonePart : zone.toMap().value(QStringLiteral("parts")).toList()) {
+                const QRectF rect = rectOf(zonePart).translated(place.topLeft());
+                QVERIFY(!rect.intersects(covering));
+                shown += area(rect);
+            }
+            QCOMPARE(shown, area(place) - area(covered));
+        }
+
         comp.setWorkspaceOverview(false);
         frames(2);
         QVERIFY(!view->model(output));
+
+        // The title of each window ends at the pixel where the compositor draws the edge, also at a fractional scale.
+        for (const double scale : {1.0, 1.25, 1.5, 1.75}) {
+            QVERIFY(comp.setOutputScale(output, scale));
+            comp.setWorkspaceOverview(true);
+            frames(3);
+            const OverviewModel* const scaled = view->model(output);
+            QVERIFY(scaled);
+            QCOMPARE(comp.workspaceStream().overviewProgress, 1.0f);
+            // Some of these places are in the middle between two pixels of the picture.
+            const RectI screen = comp.outputs().hot(output)->logicalGeometry;
+            for (int step = 0; step < 24; ++step) {
+                QVERIFY(comp.setViewGeometry(comp.views().ids().front(),
+                                             RectI{screen.width / 2 - 12 + step, 100 + step, 301 + step, 260}));
+                view->sync();
+                FrameArena arena;
+                FramePlan plan(arena.resource());
+                comp.buildWorkspaceStreamPlan(output, arena, plan);
+                QCOMPARE(plan.offscreenPasses.size(), std::size_t{1});
+                const auto& draws = plan.outputPasses.front().draws;
+                const auto picture = std::ranges::find(draws, DrawOpKind::OffscreenTexture, &QuadDrawItem::op);
+                QVERIFY(picture != draws.end());
+                // The draw has only a part of the picture, so its first pixel comes from the texture coordinates.
+                const std::array<float, 4>& uv = picture->srcUv;
+                const QPoint origin(qRound(picture->dstPixels.x - uv[0] * picture->dstPixels.width / (uv[2] - uv[0])),
+                                    qRound(picture->dstPixels.y - uv[1] * picture->dstPixels.height / (uv[3] - uv[1])));
+                QList<QRect> edges;
+                for (const QuadDrawItem& item : plan.offscreenPasses.front().draws) {
+                    const QRect place =
+                        QRect(item.dstPixels.x, item.dstPixels.y, item.dstPixels.width, item.dstPixels.height)
+                            .translated(origin);
+                    // A quiet edge has two draws at one place.
+                    if (item.op == DrawOpKind::SolidRect && !item.cutoutPixels.isEmpty()
+                        && (edges.isEmpty() || edges.back() != place)) {
+                        edges.append(place);
+                    }
+                }
+                QList<QRect> titles;
+                for (const QVariant& window : scaled->windows()) {
+                    const QRectF place = rectOf(window).translated(scaled->picture().topLeft());
+                    const QRectF pixels(place.topLeft() * scale, place.size() * scale);
+                    QCOMPARE(pixels, QRectF(pixels.toRect()));
+                    titles.append(pixels.toRect());
+                }
+                QVERIFY(!titles.isEmpty());
+                QCOMPARE(titles, edges);
+            }
+            comp.setWorkspaceOverview(false);
+            frames(2);
+        }
+        QVERIFY(comp.setOutputScale(output, 1.0));
+        frames(2);
 
         // The title bars follow the scheme while the session runs. A color that the user set stays.
         QObject* const theme = view->theme();

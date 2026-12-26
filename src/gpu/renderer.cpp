@@ -4573,7 +4573,9 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
     compositor.applyCommits();
 
     // 1b. Sync in-process QQuickRenderControl overlays and step active Phase 12 effects
-    // before visibility/damage planning.
+    // before visibility/damage planning. The overlays show parts of the overview, so its zoom and its scroll come
+    // first.
+    compositor.advanceOverview(compositor.currentMonotonicNs());
     if (m_preFrameCb) {
         m_preFrameCb(m_preFrameUserData, timestampMs);
     }
