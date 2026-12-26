@@ -88,6 +88,18 @@ QString titleOf(const Compositor& compositor, ViewId view)
     return cold ? QString::fromStdString(cold->title).simplified() : QString();
 }
 
+/// The title for a screen reader. A window with no title has its application id, or a text that tells so.
+QString spokenTitleOf(const Compositor& compositor, ViewId view)
+{
+    const QString title = titleOf(compositor, view);
+    const ViewCold* const cold = compositor.views().cold(view);
+    if (!title.isEmpty()) {
+        return title;
+    }
+    const QString appId = cold ? QString::fromStdString(cold->appId).simplified() : QString();
+    return appId.isEmpty() ? OverviewModel::tr("Window with no title") : appId;
+}
+
 bool isUrgent(const Compositor& compositor, ViewId view)
 {
     const ViewHot* const hot = compositor.views().hot(view);
@@ -152,7 +164,8 @@ void OverviewModel::setState(const State& state)
         Q_EMIT workspacesChanged();
     }
     if (old.selected != m_state.selected || old.hovered != m_state.hovered || old.target != m_state.target
-        || old.renamed != m_state.renamed || old.hasCursor != m_state.hasCursor) {
+        || old.renamed != m_state.renamed || old.hasCursor != m_state.hasCursor
+        || old.isKeyOutput != m_state.isKeyOutput) {
         Q_EMIT marksChanged();
     }
     if (old.hasControlsFocus != m_state.hasControlsFocus || old.isControlsFromEnd != m_state.isControlsFromEnd) {
@@ -163,6 +176,28 @@ void OverviewModel::setState(const State& state)
     }
     if (old.modes != m_state.modes) {
         Q_EMIT modesChanged();
+    }
+    // The name can be new after the user typed one.
+    const bool isOtherWorkspace = old.selectedId != m_state.selectedId || old.isKeyOutput != m_state.isKeyOutput
+        || (old.renamed >= 0 && m_state.renamed < 0);
+    const bool leftControls = old.hasControlsFocus && !m_state.hasControlsFocus;
+    if (m_state.isKeyOutput && (isOtherWorkspace || leftControls || old.selectedView != m_state.selectedView)) {
+        Q_EMIT selectionChanged(isOtherWorkspace);
+    }
+}
+
+void OverviewModel::openWindow(int index)
+{
+    if (index >= 0 && std::cmp_less(index, m_state.windowIds.size())) {
+        m_compositor->openFromOverview(m_state.selectedId, m_output,
+                                       m_state.windowIds[static_cast<std::size_t>(index)]);
+    }
+}
+
+void OverviewModel::selectWorkspace(int index)
+{
+    if (index >= 0 && std::cmp_less(index, m_state.workspaceIds.size())) {
+        m_compositor->selectOverviewWorkspace(m_state.workspaceIds[static_cast<std::size_t>(index)]);
     }
 }
 
@@ -452,8 +487,12 @@ OverviewModel::State OverviewView::stateFor(OutputId output, const OverviewSecti
     }
     state.hasControlsFocus = stream.overviewControlsOutput == output;
     state.isControlsFromEnd = state.hasControlsFocus && stream.overviewControlsFromEnd;
-    state.hasCursor = stream.overviewShowsCursor && !stream.overviewControlsOutput.isValid() && state.renamed < 0
-        && m_compositor->overviewCursorOutput() == output;
+    // Not while the overview closes, so that a screen reader hears nothing about it then.
+    state.isKeyOutput = stream.overviewActive && m_compositor->overviewCursorOutput() == output;
+    state.hasCursor = state.isKeyOutput && stream.overviewShowsCursor && !stream.overviewControlsOutput.isValid()
+        && state.renamed < 0;
+    state.selectedView = sections.selectedView;
+    state.workspaceIds.assign(sections.workspaces.begin(), sections.workspaces.end());
     if (state.renamed >= 0) {
         state.renamedId = stream.overviewRenamedWorkspace;
         state.renamedText = QString::fromStdString(m_compositor->workspaces().cold(state.renamedId)->name);
@@ -573,11 +612,13 @@ void OverviewView::describeWindows(OverviewModel::State& state, OutputId output,
         QVariantList tabList;
         for (const ViewId tab : tabs) {
             tabList.append(QVariantMap{{QStringLiteral("title"), titleOf(*m_compositor, tab)},
+                                       {QStringLiteral("spokenTitle"), spokenTitleOf(*m_compositor, tab)},
                                        {QStringLiteral("current"), tab == window.view},
                                        {QStringLiteral("urgent"), tab != window.view && isUrgent(*m_compositor, tab)}});
         }
         QVariantMap entry = entryOf(places[i]);
         entry.insert(QStringLiteral("title"), titleOf(*m_compositor, window.view));
+        entry.insert(QStringLiteral("spokenTitle"), spokenTitleOf(*m_compositor, window.view));
         entry.insert(QStringLiteral("icon"), WindowIconProvider::urlOf(*m_compositor, window.view));
         entry.insert(QStringLiteral("selected"), window.view == sections.selectedView);
         entry.insert(QStringLiteral("urgent"), isUrgent(*m_compositor, window.view));
@@ -585,6 +626,7 @@ void OverviewView::describeWindows(OverviewModel::State& state, OutputId output,
         entry.insert(QStringLiteral("header"), parts);
         entry.insert(QStringLiteral("tabs"), tabList);
         state.windows.append(entry);
+        state.windowIds.push_back(window.view);
     }
     for (const EmptyZone& zone : m_placement->emptyZones(state.selectedId, output)) {
         const RectI place = pictured(zone.frame);
@@ -660,12 +702,12 @@ void OverviewView::describeBars(OverviewModel::State& state, const RectI& bounds
             if (isUrgent(*m_compositor, window.view)) {
                 // The dot in the title is at the right end of the window.
                 const qreal dotEnd = vertical ? left + (kDotMargin + kDotSize) * pixel : right - kDotMargin * pixel;
-                state.stripBar.marks.append(
-                    mark(titleOf(*m_compositor, window.view), (dotEnd - kDotSize * pixel) / whole, dotEnd / whole));
+                state.stripBar.marks.append(mark(spokenTitleOf(*m_compositor, window.view),
+                                                 (dotEnd - kDotSize * pixel) / whole, dotEnd / whole));
             }
             for (const ViewId tab : tabsOf(*m_compositor, window.view)) {
                 if (tab != window.view && isUrgent(*m_compositor, tab)) {
-                    state.stripBar.marks.append(mark(titleOf(*m_compositor, tab), left / whole, right / whole));
+                    state.stripBar.marks.append(mark(spokenTitleOf(*m_compositor, tab), left / whole, right / whole));
                 }
             }
         }
@@ -685,8 +727,8 @@ void OverviewView::describeBars(OverviewModel::State& state, const RectI& bounds
             const qreal from = static_cast<qreal>(i) * layout.step
                 + (layout.upright ? layout.card.width - kCardDotMargin - kDotSize : kCardDotMargin);
             const QString name = workspace.value(QStringLiteral("name")).toString();
-            state.columnBar.marks.append(
-                mark(name.isEmpty() ? QString::number(i + 1) : name, from / whole, (from + kDotSize) / whole));
+            state.columnBar.marks.append(mark(name.isEmpty() ? OverviewModel::tr("Workspace %1").arg(i + 1) : name,
+                                              from / whole, (from + kDotSize) / whole));
         }
     }
 }

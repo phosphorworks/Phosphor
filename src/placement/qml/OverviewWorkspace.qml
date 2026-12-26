@@ -15,6 +15,8 @@ Rectangle {
     // The dragged window goes to this workspace.
     property bool isTarget: false
     property bool renamed: false
+
+    signal picked
     // For a window that is gone, until its icon goes too.
     readonly property var _noWindow: ({
             "x": 0,
@@ -29,6 +31,12 @@ Rectangle {
     border.width: isTarget ? Metrics.focusWidth : 0
     border.color: Theme.target
 
+    Accessible.role: Accessible.ListItem
+    Accessible.description: workspace.urgent ? qsTr("A window needs attention") : ""
+    Accessible.selectable: true
+    Accessible.selected: selected
+    Accessible.onPressAction: picked()
+
     Behavior on color {
         Tint {}
     }
@@ -41,6 +49,7 @@ Rectangle {
         width: parent.width - 2 * Metrics.space6
         height: parent.height - 2 * Metrics.space6 - Metrics.space4 - (root.renamed ? Metrics.controlHeight : Metrics.lineCaption)
         windows: root.workspace.windows
+        Accessible.ignored: true
 
         // LayoutPreview shows no icon in a low window, such as one of five in a stack. This icon fits there.
         Repeater {

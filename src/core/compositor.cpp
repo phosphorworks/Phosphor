@@ -10439,11 +10439,12 @@ OutputId Compositor::layoutModeOutput() const noexcept
 void Compositor::putPointerAt(double globalX, double globalY)
 {
     const OutputId before = activeOutput();
-    // The keyboard cursor can follow the pointer to another output.
-    const bool hasCursor = m_workspaceStream.overviewActive && m_workspaceStream.overviewShowsCursor;
-    const OutputId cursorOutput = hasCursor ? overviewCursorOutput() : OutputId{};
+    // The keys of the overview can follow the pointer to another output. The overview draws its cursor there, and tells
+    // a screen reader about it.
+    const bool hasOverview = m_workspaceStream.overviewActive;
+    const OutputId cursorOutput = hasOverview ? overviewCursorOutput() : OutputId{};
     m_input.setPointerPosition(globalX, globalY);
-    if (hasCursor && overviewCursorOutput() != cursorOutput) {
+    if (hasOverview && overviewCursorOutput() != cursorOutput) {
         damageAllOutputs();
     }
     if (activeOutput() != before && m_placementObserver.onActiveOutputChanged) {

@@ -15,6 +15,7 @@
 
 #include <PhosphorEngineRuntime/Settings.h>
 #include <QColor>
+#include <QAccessible>
 #include <QCoreApplication>
 #include <QGuiApplication>
 #include <QQuickItem>
@@ -42,6 +43,222 @@ class TestPhase7cOverview : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    /// The overview speaks when it opens and when a key selects something, on one output only. It is silent while it
+    /// closes.
+    void testOverviewSpeaksOnOneOutput()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true)) {
+            QSKIP("Vulkan unavailable in test environment");
+        }
+        auto shutdownGpu = qScopeGuard([&]() {
+            gpu.shutdown();
+        });
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        auto shutdownRenderer = qScopeGuard([&]() {
+            renderer.shutdown();
+        });
+
+        OutputSpec left;
+        left.name = "HEADLESS-1";
+        left.width = 1280;
+        left.height = 720;
+        OutputSpec right = left;
+        right.name = "HEADLESS-2";
+        right.x = 1280;
+        QpaSyncObserverCtx obsCtx{&renderer};
+        Compositor comp;
+        comp.setObserver(CompositorObserver{
+            &obsCtx,
+            &syncQpaOutputAdded,
+            &syncQpaOutputUpdated,
+            &syncQpaOutputRemoved,
+            &syncQpaSurfaceDestroyed,
+        });
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{left, right})));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+
+        PlacementControllerOptions opts;
+        opts.appDirectoryName = QStringLiteral("test-phosphor-p7c");
+        opts.gpuDevice = &gpu;
+        opts.renderer = &renderer;
+        PlacementController controller(&comp, opts);
+        QVERIFY(controller.start());
+        QVERIFY(controller.setAnimationsEnabled(true));
+        auto stopController = qScopeGuard([&]() {
+            controller.stop();
+        });
+
+        WorkspaceConfig perOutput = comp.workspaceConfig();
+        perOutput.mode = WorkspaceSwitchMode::PerOutput;
+        comp.setWorkspaceConfig(perOutput);
+        comp.setReducedMotion(false);
+        const OutputId first = comp.outputs().ids()[0];
+        const OutputId second = comp.outputs().ids()[1];
+        QVERIFY(comp.createWorkspace("Mail", first).isValid());
+
+        std::uint64_t clock = 1'000'000'000;
+        comp.setClockOverrideNs(clock);
+        std::uint32_t now = 1000;
+        const auto frames = [&](int count) {
+            for (int i = 0; i < count; ++i) {
+                (void)renderNextFrame(gpu, renderer, comp, now);
+                QCoreApplication::processEvents();
+                now += 16;
+                clock += 16'000'000;
+                comp.setClockOverrideNs(clock);
+            }
+        };
+        const auto tap = [&](std::uint32_t code) {
+            comp.injectKey(now, code, true);
+            comp.injectKey(now + 1, code, false);
+            frames(2);
+        };
+        comp.injectPointerMotionAbsolute(now, 600.0, 300.0);
+
+        // Two windows are the tabs of one group, and the one behind wants attention.
+        SimpleClient client;
+        QVERIFY(client.connect(comp.display().socketName()));
+        pump(comp, {&client});
+        QVERIFY(mapToplevel(comp, client, 640, 480, 0xFF334455u, "one"));
+        QVERIFY(mapToplevel(comp, client, 640, 480, 0xFF554433u, ""));
+        const std::vector<ViewId> views(comp.views().ids().begin(), comp.views().ids().end());
+        QCOMPARE(views.size(), std::size_t{2});
+        const TabGroupId group = comp.createTabGroup(views[0]);
+        QVERIFY(group.isValid());
+        QVERIFY(comp.addViewToTabGroup(group, views[1]));
+        frames(2);
+
+        static QStringList spoken;
+        spoken.clear();
+        const auto oldHandler = QAccessible::installUpdateHandler([](QAccessibleEvent* event) {
+            if (event->type() == QAccessible::Announcement) {
+                spoken.append(static_cast<QAccessibleAnnouncementEvent*>(event)->message());
+            }
+        });
+        const auto endHandler = qScopeGuard([oldHandler] {
+            QAccessible::installUpdateHandler(oldHandler);
+        });
+        OverviewView* const view = controller.overviewView();
+        // The place of the selected workspace, as the overview says it.
+        const auto placeOn = [&](OutputId output) {
+            const OverviewModel* const model = view->model(output);
+            const QString name =
+                model->workspaces().at(model->selected()).toMap().value(QStringLiteral("name")).toString();
+            const QString number = QString::number(model->selected() + 1);
+            return (name.isEmpty() ? QStringLiteral("Workspace ") + number : name) + QStringLiteral(", ") + number
+                + QStringLiteral(" of ") + QString::number(model->workspaces().size());
+        };
+
+        comp.setWorkspaceOverview(true);
+        frames(1);
+        const std::vector<OverviewWindow> shown = comp.overviewSections(first).windows;
+        QCOMPARE(shown.size(), std::size_t{1});
+        const ViewId front = shown.front().view;
+        const ViewId behind = front == views[0] ? views[1] : views[0];
+        const auto titleOf = [&](ViewId of) {
+            return of == views[0] ? QStringLiteral("one") : QStringLiteral("Window with no title");
+        };
+        QVERIFY(comp.isOverviewAnimating());
+        QCOMPARE(spoken, QStringList{placeOn(first) + QStringLiteral(", ") + titleOf(front)});
+        frames(60);
+        QVERIFY(!comp.isOverviewAnimating());
+        QCOMPARE(spoken.size(), 1);
+
+        // The names of both tabs are there one time.
+        comp.views().hot(behind)->urgent = true;
+        frames(1);
+        QStringList tabs;
+        QList<QAccessibleInterface*> open;
+        for (QWindow* const window : QGuiApplication::allWindows()) {
+            if (window->isVisible() && qobject_cast<QQuickWindow*>(window)) {
+                open.append(QAccessible::queryAccessibleInterface(window));
+            }
+        }
+        while (!open.isEmpty()) {
+            QAccessibleInterface* const entry = open.takeLast();
+            QVERIFY(entry);
+            const bool isWindow =
+                entry->role() == QAccessible::ListItem && entry->text(QAccessible::Name) == titleOf(front);
+            for (int i = 0; i < entry->childCount(); ++i) {
+                open.append(entry->child(i));
+                if (isWindow) {
+                    tabs.append(entry->child(i)->text(QAccessible::Name)
+                                + entry->child(i)->text(QAccessible::Description));
+                }
+            }
+        }
+        tabs.sort();
+        QStringList wanted{titleOf(front), titleOf(behind) + QStringLiteral("Needs attention")};
+        wanted.sort();
+        QCOMPARE(tabs, wanted);
+
+        // Tab goes to the controls, which speak for themselves. The way back tells the window again.
+        tap(KEY_TAB);
+        QCOMPARE(spoken.size(), 1);
+        comp.setOverviewControlsFocus({});
+        frames(1);
+        QCOMPARE(spoken.size(), 2);
+        QCOMPARE(spoken.back(), titleOf(front) + QStringLiteral(", needs attention"));
+
+        tap(KEY_PAGEDOWN);
+        QCOMPARE(spoken.size(), 3);
+        QCOMPARE(spoken.back(), QStringLiteral("Mail, 2 of 2, no windows"));
+        // The selection stays on its output until the next key, and Enter opens it from there.
+        comp.injectPointerMotionAbsolute(now, 1900.0, 300.0);
+        frames(2);
+        QCOMPARE(spoken.size(), 3);
+        tap(KEY_ENTER);
+        QVERIFY(!comp.isWorkspaceOverview());
+        QVERIFY(comp.isOverviewAnimating());
+        frames(60);
+        QVERIFY(!view->model(first));
+        QCOMPARE(spoken.size(), 3);
+
+        // Escape goes back to the workspace of the start without a word. The overview speaks when it opens again on its
+        // way.
+        comp.injectPointerMotionAbsolute(now, 600.0, 300.0);
+        comp.setWorkspaceOverview(true);
+        frames(60);
+        QCOMPARE(spoken.size(), 4);
+        QCOMPARE(spoken.back(), QStringLiteral("Mail, 2 of 2, no windows"));
+        tap(KEY_PAGEUP);
+        QCOMPARE(spoken.size(), 5);
+        tap(KEY_ESC);
+        QVERIFY(comp.isOverviewAnimating());
+        QCOMPARE(spoken.size(), 5);
+        comp.setWorkspaceOverview(true);
+        frames(1);
+        QCOMPARE(spoken.size(), 6);
+        QCOMPARE(spoken.back(), QStringLiteral("Mail, 2 of 2, no windows"));
+
+        // A key brings the selection to the output below the pointer, and only this output speaks.
+        frames(60);
+        comp.injectPointerMotionAbsolute(now, 1900.0, 300.0);
+        frames(1);
+        QCOMPARE(spoken.size(), 6);
+        tap(KEY_LEFT);
+        QCOMPARE(spoken.size(), 7);
+        QCOMPARE(spoken.back(), placeOn(second) + QStringLiteral(", no windows"));
+        // The new name comes when the field closes.
+        tap(KEY_F2);
+        QCOMPARE(spoken.size(), 7);
+        QVERIFY(view->model(second)->finishRename(QStringLiteral("Notes")));
+        frames(2);
+        QCOMPARE(spoken.size(), 8);
+        QVERIFY(spoken.back().startsWith(QStringLiteral("Notes, ")));
+        comp.setWorkspaceOverview(false);
+        frames(60);
+        QCOMPARE(spoken.size(), 8);
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
     /// The overview shows the names of the user, the chips and the controls, and they work with the pointer and
     /// the keyboard.
     void testOverviewLabelsChipsModeAndRename()
@@ -427,6 +644,120 @@ private Q_SLOTS:
         frames(2);
         QVERIFY(!view->model(output));
 
+        // A screen reader hears the workspace and the window that the keys select. These windows have no title, so it
+        // hears their application ids.
+        static QStringList spoken;
+        spoken.clear();
+        const auto oldHandler = QAccessible::installUpdateHandler([](QAccessibleEvent* event) {
+            if (event->type() == QAccessible::Announcement) {
+                spoken.append(static_cast<QAccessibleAnnouncementEvent*>(event)->message());
+            }
+        });
+        const auto endHandler = qScopeGuard([oldHandler] {
+            QAccessible::installUpdateHandler(oldHandler);
+        });
+        const auto idOf = [&comp](ViewId of) {
+            return QString::fromStdString(comp.views().cold(of)->appId);
+        };
+        comp.views().hot(focused)->urgent = true;
+        comp.setWorkspaceOverview(true);
+        frames(3);
+        OverviewModel* const spokenModel = view->model(output);
+        QVERIFY(spokenModel);
+        QCOMPARE(spoken, QStringList{QStringLiteral("web, 1 of 2, ") + idOf(chosen)});
+        tap(KEY_LEFT);
+        if (comp.overviewSections(output).selectedView == chosen) {
+            tap(KEY_RIGHT);
+        }
+        QCOMPARE(comp.overviewSections(output).selectedView, focused);
+        QCOMPARE(spoken.size(), 2);
+        QCOMPARE(spoken.back(), idOf(focused) + QStringLiteral(", needs attention"));
+        frames(2);
+        QCOMPARE(spoken.size(), 2);
+
+        // The entries of the overview, each as its role, its name and its description.
+        const auto entries = [] {
+            std::vector<std::pair<QString, QAccessibleInterface*>> found;
+            QList<QAccessibleInterface*> open;
+            const auto windows = QGuiApplication::allWindows();
+            for (QWindow* const window : windows) {
+                if (window->isVisible() && qobject_cast<QQuickWindow*>(window)) {
+                    open.append(QAccessible::queryAccessibleInterface(window));
+                }
+            }
+            while (!open.isEmpty()) {
+                QAccessibleInterface* const entry = open.takeLast();
+                if (!entry) {
+                    continue;
+                }
+                found.emplace_back(QStringLiteral("%1|").arg(entry->role()) + entry->text(QAccessible::Name)
+                                       + QLatin1Char('|') + entry->text(QAccessible::Description),
+                                   entry);
+                for (int i = 0; i < entry->childCount(); ++i) {
+                    open.append(entry->child(i));
+                }
+            }
+            return found;
+        };
+        const auto entryOf = [&entries](QAccessible::Role role, const QString& name, const QString& description = {}) {
+            QAccessibleInterface* result = nullptr;
+            const QString wanted = QStringLiteral("%1|").arg(role) + name + QLatin1Char('|') + description;
+            int count = 0;
+            for (const auto& [text, entry] : entries()) {
+                if (text == wanted) {
+                    result = entry;
+                    ++count;
+                }
+            }
+            return count == 1 ? result : nullptr;
+        };
+        const auto dump = qScopeGuard([&entries] {
+            if (QTest::currentTestFailed()) {
+                for (const auto& entry : entries()) {
+                    qInfo() << entry.first;
+                }
+            }
+        });
+        QVERIFY(entryOf(QAccessible::Grouping, QStringLiteral("web, 1 of 2")));
+        QVERIFY(entryOf(QAccessible::List, QStringLiteral("Windows")));
+        QVERIFY(entryOf(QAccessible::List, QStringLiteral("Workspaces")));
+        QAccessibleInterface* const chosenEntry = entryOf(QAccessible::ListItem, idOf(chosen));
+        QVERIFY(chosenEntry);
+        QVERIFY(!chosenEntry->state().selected);
+        QAccessibleInterface* const focusedEntry =
+            entryOf(QAccessible::ListItem, idOf(focused), QStringLiteral("Needs attention"));
+        QVERIFY(focusedEntry);
+        QVERIFY(focusedEntry->state().selected);
+        QVERIFY(
+            entryOf(QAccessible::ListItem, QStringLiteral("web, 1 of 2"), QStringLiteral("A window needs attention")));
+        QAccessibleInterface* const mail = entryOf(QAccessible::ListItem, QStringLiteral("Mail, 2 of 2"));
+        QVERIFY(mail);
+        QVERIFY(entryOf(QAccessible::Grouping, QStringLiteral("Overview")));
+        QVERIFY(entryOf(QAccessible::StaticText, QStringLiteral("web")));
+        // A picture, a text or a chip inside an entry is no entry of its own.
+        for (const auto& [text, entry] : entries()) {
+            const QAccessible::Role role = entry->role();
+            QVERIFY2(role != QAccessible::Graphic, qPrintable(text));
+            QVERIFY2(role != QAccessible::ListItem || entry->childCount() == 0, qPrintable(text));
+            QVERIFY2(role == QAccessible::Window || !entry->text(QAccessible::Name).isEmpty(), qPrintable(text));
+        }
+
+        // A reader can select a workspace and open a window.
+        const auto press = [&frames](QAccessibleInterface* entry) {
+            QVERIFY(entry && entry->actionInterface());
+            entry->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
+            frames(2);
+        };
+        press(mail);
+        QCOMPARE(spokenModel->selected(), 1);
+        QCOMPARE(spoken.back(), QStringLiteral("Mail, 2 of 2, no windows"));
+        press(
+            entryOf(QAccessible::ListItem, QStringLiteral("web, 1 of 2"), QStringLiteral("A window needs attention")));
+        QCOMPARE(spokenModel->selected(), 0);
+        press(entryOf(QAccessible::ListItem, idOf(focused), QStringLiteral("Needs attention")));
+        QVERIFY(!comp.isWorkspaceOverview());
+        QCOMPARE(comp.activeView(), focused);
+        QVERIFY(!view->model(output));
         // The title of each window ends at the pixel where the compositor draws the edge, also at a fractional scale.
         for (const double scale : {1.0, 1.25, 1.5, 1.75}) {
             QVERIFY(comp.setOutputScale(output, scale));
