@@ -2306,6 +2306,114 @@ private Q_SLOTS:
         QCOMPARE(f.comp.viewFrameGeometry(view), (RectI{now.x(), now.y(), now.width(), now.height()}));
     }
 
+    /// A monitor goes away and comes back while a window of its zone is maximized. The engine gives the zone again. The
+    /// window keeps its area, and the client gets no size of the zone until the window leaves the state.
+    void testMaximizedWindowComesBackWithItsMonitor()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-maxback")));
+        const OutputSpec spec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0};
+        const OutputId gone = f.comp.addOutput(spec);
+        QVERIFY(gone.isValid());
+        const auto waitForLayout = [&f](const QSignalSpy& spy) {
+            return QTest::qWaitFor([&] {
+                return !spy.isEmpty() && !f.placement->screenChangeHandler()->isScreenChangeInProgress();
+            });
+        };
+        const auto first = f.watchLastLayout();
+        const QString zone = f.assignColumns(QStringLiteral("OUT-2"));
+        QVERIFY(!zone.isEmpty());
+        QVERIFY(waitForLayout(*first));
+        QVERIFY(f.open(0, "app.maxback", 300, 200));
+        const ViewId view = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(view, true);
+        QVERIFY(f.comp.moveViewToOutput(view, gone));
+        QVERIFY(f.settle());
+        auto* const tracker = f.placement->runtime()->windowTracker();
+        const QString id = f.placement->canonicalIdForView(view);
+        tracker->snapEngine()->commitSnap(id, zone, QStringLiteral("OUT-2"));
+        const RectI place = f.zoneFrame(zone, QStringLiteral("OUT-2"));
+        QVERIFY(f.comp.setViewGeometry(view, f.comp.frameToContentGeometry(view, place)));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(view));
+        QVERIFY(f.comp.setViewMaximized(view, true));
+        QVERIFY(f.settle());
+        const RectI area = f.comp.views().hot(view)->geometry;
+        QVERIFY(f.comp.removeOutput(gone));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.settle());
+
+        int restated = 0;
+        QObject::connect(
+            tracker, &PhosphorEngineRuntime::WindowTracker::applyGeometryRequested, tracker,
+            [&](const QString&, int, int, int, int, const QString& zoneId, const QString&, bool, int purpose) {
+                restated +=
+                    zoneId == zone && purpose == static_cast<int>(PhosphorProtocol::PlacementPurpose::Restatement);
+            });
+        const auto last = f.watchLastLayout();
+        f.windows[0].configureLog.clear();
+        const OutputId back = f.comp.addOutput(spec);
+        QVERIFY(back.isValid());
+        QTRY_VERIFY(restated > 0);
+        QVERIFY(waitForLayout(*last));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(view)->output, back);
+        QVERIFY(f.comp.isViewMaximized(view));
+        QCOMPARE(f.comp.views().hot(view)->geometry, area);
+        for (const auto& configure : f.windows[0].configureLog) {
+            QCOMPARE(configure.width, area.width);
+            QCOMPARE(configure.height, area.height);
+        }
+
+        QVERIFY(f.comp.setViewMaximized(view, false));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(view), place);
+    }
+
+    void testPurposeOfAPlaceForAMaximizedWindow_data()
+    {
+        QTest::addColumn<bool>("grouped");
+        QTest::newRow("a window") << false;
+        QTest::newRow("the second tab of a group") << true;
+    }
+
+    /// The engine gives a maximized window another zone. The window takes the place of the zone when the user asked for
+    /// it, and it keeps its area when the user did not.
+    void testPurposeOfAPlaceForAMaximizedWindow()
+    {
+        QFETCH(const bool, grouped);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-purpose")));
+        const ViewId first = f.openSnapped();
+        QVERIFY(first.isValid());
+        const RectI place = f.comp.viewFrameGeometry(first);
+        ViewId view = first;
+        if (grouped) {
+            QVERIFY(f.open(1, "app.purpose.second", 300, 200));
+            view = f.comp.stackingOrder().back();
+            const TabGroupId group = f.comp.createTabGroup(first);
+            QVERIFY(f.comp.addViewToTabGroup(group, view));
+            QVERIFY(f.comp.activateTabInGroup(group, view));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(f.comp.setViewMaximized(view, true));
+        QVERIFY(f.settle());
+        const RectI area = f.comp.viewFrameGeometry(view);
+        QVERIFY(area != place);
+        auto* const tracker = f.placement->runtime()->windowTracker();
+        const QString id = f.placement->canonicalIdForView(first);
+        const auto give = [&](PhosphorProtocol::PlacementPurpose purpose) {
+            Q_EMIT tracker->applyGeometryRequested(id, place.x, place.y, place.width, place.height,
+                                                   tracker->getZoneForWindow(id), QStringLiteral("OUT-1"),
+                                                   /*sizeOnly=*/false, static_cast<int>(purpose));
+            return f.settle();
+        };
+        QVERIFY(give(PhosphorProtocol::PlacementPurpose::Restatement));
+        QCOMPARE(f.comp.viewFrameGeometry(view), area);
+        QVERIFY(give(PhosphorProtocol::PlacementPurpose::UserVerb));
+        QCOMPARE(f.comp.viewFrameGeometry(view), place);
+    }
+
     /// A layout completes during a move, and another one opens. The cancel takes the window to the place of the first
     /// one until the client answers the second.
     void testCancelledMoveWaitsAtTheLastPlace()
