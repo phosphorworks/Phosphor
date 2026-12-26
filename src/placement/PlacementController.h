@@ -740,6 +740,16 @@ private:
     void takeFloatLeftByMinimize(ViewId id);
     /// The workspace or the window changed. Reports a float that the engine refused while the window was hidden.
     void reportRefusedFloat(ViewId id);
+    void holdRefusedFloat(ViewId id);
+    /// Gives a window the zone that waits in its record for the workspace of now. No engine told of the end of its
+    /// float, so none gives it the zone.
+    void takeZoneOfRecord(ViewId id);
+    /// Whether the engine still has to hear of the float. A float in a tiling mode ends when the workspace snaps.
+    [[nodiscard]] bool isRefusedFloat(ViewId id) const;
+    /// The workspace in view if the shown tab of the group of @p id is on it, else the own workspace of that tab.
+    [[nodiscard]] WorkspaceId workspaceOfGroup(ViewId id) const;
+    /// The mode that runs on workspaceOfGroup().
+    [[nodiscard]] WorkspaceLayoutMode layoutModeOfGroup(ViewId id) const;
     /// The engine of @p screenId takes the window as a floating one. An engine that has it elsewhere lets go of it.
     void floatOnScreen(ViewId id, const QString& screenId);
     /// The user dropped a window that floated by choice. It goes on floating where it is, unless the drop placed it.
@@ -833,6 +843,9 @@ private:
     /// The first tab @p closed of a group in a zone closes. The tab @p id, which the engine knows the group by now, or
     /// which is alone now, takes the zone.
     void takeZoneOfClosedTab(ViewId id, ViewId closed);
+    /// The same for the zones that wait, because their workspace is off or tiles now. The record of the closed window
+    /// has them, and the engine reads the record when the workspace snaps again. @p vh is the shown tab of the group.
+    void takeWaitingZoneOfClosedTab(const QString& windowId, const QString& closedId, const ViewHot& vh);
     /// Gives a view back a free frame size where it stands. The engine keeps no position for it.
     void restoreFreeSize(ViewId vid, int width, int height);
     void handleWindowScreenCrossing(ViewId id, const QString& prevScreen, const QString& currentScreen);
@@ -951,7 +964,8 @@ private:
     QHash<std::uint64_t, QSize> m_reportedMinSizes;
     QHash<std::uint64_t, QString> m_pendingEngineScreen;
     QSet<std::uint64_t> m_floatingViews;
-    QSet<std::uint64_t> m_refusedFloats; ///< The engine keeps the place of these floats until their workspace shows
+    /// The engine keeps the place of these floats until their workspace shows. The mode is that of the float.
+    QHash<std::uint64_t, WorkspaceLayoutMode> m_refusedFloats;
     /// The windows that a tiling engine let go of a moment ago, until syncZoneFrames(). A float that the engines give
     /// one of them now is not of the user (ViewHot::floatsWithoutChoice).
     QSet<std::uint64_t> m_releasedTiles;

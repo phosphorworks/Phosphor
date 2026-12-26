@@ -256,6 +256,7 @@ private Q_SLOTS:
     void universalWindowGroupsDragMergeAndTearOff();
     void multiTagViewsGlobalPerOutputAndIpc();
     void atomicNamedProjectSessionsAndMonitorProfileScaling();
+    void sessionRestoreOfAMinimizedGroup();
     void zeroCopyPipPortalsClickMoveResizeAndIpc();
     void interactiveOverviewDragAcrossWorkspacesTagsAndGroups();
     void perWindowAndPerTagCapturePrivacyRedaction();
@@ -1568,6 +1569,33 @@ void TestPhase14Workspaces::sessionRestoreKeepsWorkspacesApart()
         mails += f.comp.workspaces().cold(wid)->name == "mail" ? 1 : 0;
     }
     QCOMPARE(mails, 1);
+}
+
+/// A session is restored over a minimized group. Each tab shows after the user brings the group back.
+void TestPhase14Workspaces::sessionRestoreOfAMinimizedGroup()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    ProjectSessionStore store(dir.path());
+    RowFixture f(1, WorkspaceConfig{});
+    QVERIFY(f.ok);
+    const ViewId a = f.window(f.comp.activeWorkspace());
+    const ViewId b = f.window(f.comp.activeWorkspace());
+    const TabGroupId group = f.comp.createTabGroup(a);
+    QVERIFY(f.comp.addViewToTabGroup(group, b));
+    QVERIFY(f.comp.setViewMinimized(f.comp.shownTabFor(a), true));
+    QVERIFY(store.saveSession(f.comp, QStringLiteral("minimized")));
+    QVERIFY(store.restoreSession(f.comp, QStringLiteral("minimized")).ok);
+    const TabGroupId now = f.comp.views().hot(a)->tabGroup;
+    QVERIFY(now.isValid());
+    QCOMPARE(f.comp.views().hot(b)->tabGroup, now);
+    (void)f.comp.setViewMinimized(f.comp.shownTabFor(a), false);
+    for (const ViewId tab : {a, b, a}) {
+        (void)f.comp.activateTabInGroup(now, tab);
+        QCOMPARE(f.comp.shownTabFor(a), tab);
+        QVERIFY(!f.comp.views().hot(tab)->minimized);
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(tab));
+    }
 }
 
 void TestPhase14Workspaces::dynamicWorkspacesOfEachOutput()

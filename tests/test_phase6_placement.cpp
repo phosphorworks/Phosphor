@@ -13945,6 +13945,191 @@ private Q_SLOTS:
         QCOMPARE(QSize(now.width, now.height), QSize(own.width, own.height));
     }
 
+    /// The first tab of a group closes while the group is minimized, or while its workspace is off or tiles. The other
+    /// tab is in the zone when the group shows again or when the workspace snaps again.
+    void testAGroupThatIsAwayKeepsItsZone_data()
+    {
+        QTest::addColumn<QString>("away");
+        QTest::addColumn<int>("tabs");
+        QTest::addColumn<bool>("isShown");
+        for (const char* const away :
+             {"minimized", "off", "tiling", "scrolling", "minimized, then tiling", "floating in tiling",
+              "floating in scrolling", "floating, then off, after tiling", "floating, then off, after scrolling",
+              "floating on a hidden workspace in tiling", "floating on a hidden workspace in scrolling",
+              "floating on a hidden workspace that snaps before it shows, in tiling",
+              "floating on a hidden workspace that snaps before it shows, in scrolling",
+              "floating on a hidden workspace that snaps before it shows with another layout, in tiling",
+              "floating on a hidden workspace that snaps before it shows with another layout, in scrolling"}) {
+            for (const int tabs : {2, 3}) {
+                for (const bool isShown : {false, true}) {
+                    QTest::addRow("%s, %d tabs, the tab that closes %s", away, tabs, isShown ? "shows" : "is hidden")
+                        << QString::fromLatin1(away) << tabs << isShown;
+                }
+            }
+        }
+    }
+    void testAGroupThatIsAwayKeepsItsZone()
+    {
+        QFETCH(const QString, away);
+        QFETCH(const int, tabs);
+        QFETCH(const bool, isShown);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneaway")));
+        const ViewId first = f.openSnapped(1);
+        QVERIFY(first.isValid());
+        RectI frame = f.comp.viewFrameGeometry(first);
+        const TabGroupId group = f.comp.createTabGroup(first);
+        std::vector<ViewId> others;
+        RectI own;
+        for (int i = 1; i < tabs; ++i) {
+            QVERIFY(f.open(static_cast<std::size_t>(i), "app.other", 300, 200));
+            others.push_back(f.comp.stackingOrder().back());
+            own = f.comp.viewFrameGeometry(others.back());
+            QVERIFY(f.comp.addViewToTabGroup(group, others.back()));
+        }
+        QVERIFY(f.comp.activateTabInGroup(group, isShown ? first : others.back()));
+        QVERIFY(f.settle());
+        auto* const windows = f.placement->runtime()->windowTracker();
+        const auto idOf = [&f](ViewId view) {
+            return f.placement->canonicalIdForView(view);
+        };
+        QString zone = windows->getZoneForWindow(idOf(first));
+        QVERIFY(!zone.isEmpty());
+        const WorkspaceId home = f.comp.activeWorkspace();
+        const bool isMinimized = away.startsWith(QStringLiteral("minimized"));
+        if (isMinimized) {
+            QVERIFY(f.comp.setViewMinimized(f.comp.shownTabFor(first), true));
+            QVERIFY(f.settle());
+        }
+        if (away == QStringLiteral("off")) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Off));
+        } else if (away.endsWith(QStringLiteral("tiling"))) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        } else if (away.endsWith(QStringLiteral("scrolling"))) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Scroll));
+        }
+        QVERIFY(f.settle());
+        // Each mode has its own float, so the zone in snapping stays.
+        const bool isFloating = away.startsWith(QStringLiteral("floating"));
+        if (isFloating) {
+            QVERIFY(f.comp.setViewFloating(f.comp.shownTabFor(first), true));
+            QVERIFY(f.settle());
+            // The last free size of the group is the one of each tab.
+            own = f.comp.viewFrameGeometry(f.comp.shownTabFor(first));
+        }
+        if (away.contains(QStringLiteral("then off"))) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Off));
+            QVERIFY(f.settle());
+        }
+        const bool isHidden = away.contains(QStringLiteral("hidden"));
+        if (isHidden) {
+            QVERIFY(f.comp.activateWorkspace(f.comp.createWorkspace("second")));
+            QVERIFY(f.settle());
+        }
+        f.windows[0].destroy();
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        const ViewId holder = others.front();
+        if (isMinimized) {
+            QVERIFY(f.comp.views().hot(f.comp.shownTabFor(holder))->minimized);
+            QVERIFY(!f.comp.isViewVisibleOnActiveWorkspace(f.comp.shownTabFor(holder)));
+        }
+        // The float of tiling ends when the workspace goes off.
+        QCOMPARE(f.comp.views().hot(holder)->floating, isFloating && !away.contains(QStringLiteral("off")));
+        if (away.contains(QStringLiteral("another layout"))) {
+            auto* const layouts = f.placement->runtime()->layoutService();
+            const QString layoutId = layouts->createLayout(QStringLiteral("Other"), QStringLiteral("columns"));
+            layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(),
+                                        away.endsWith(QStringLiteral("tiling")) ? 1 : 2, layoutId,
+                                        QStringLiteral("p6-test-split"));
+            layouts->applyAssignmentChanges();
+            QVERIFY(f.settle());
+            const QJsonObject layout = QJsonDocument::fromJson(layouts->getLayout(layoutId).toUtf8()).object();
+            const QJsonArray zones = layout.value(QStringLiteral("zones")).toArray();
+            const QString other = zones.at(1).toObject().value(QStringLiteral("id")).toString();
+            QVERIFY(!other.isEmpty() && other != zone);
+            zone = other;
+            frame = f.zoneFrame(zone);
+        }
+        if (away.contains(QStringLiteral("snaps before"))) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Snap));
+            QVERIFY(f.settle());
+            QVERIFY2(!f.comp.views().hot(holder)->floating, "the float ends with the mode");
+        }
+        if (isHidden) {
+            QVERIFY(f.comp.activateWorkspace(home));
+            QVERIFY(f.settle());
+        }
+        if (away != QStringLiteral("minimized")) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Snap));
+            QVERIFY(f.settle());
+        }
+        if (isMinimized) {
+            QVERIFY(f.comp.setViewMinimized(f.comp.shownTabFor(holder), false));
+            QVERIFY(f.settle());
+        }
+        const ViewId shown = f.comp.shownTabFor(holder);
+        QCOMPARE(windows->getZoneForWindow(idOf(holder)), zone);
+        QVERIFY(!f.comp.views().hot(shown)->floating);
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(shown));
+        QVERIFY(f.comp.isViewTiled(shown));
+        QCOMPARE(f.comp.viewFrameGeometry(shown), frame);
+        for (const ViewId other : others) {
+            // Only the first tab has the zone in the engine.
+            QCOMPARE(windows->getZoneForWindow(idOf(other)).isEmpty(), other != holder);
+        }
+        // The window leaves the zone with the own size that it had before.
+        windows->setWindowFloating(idOf(holder), true);
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(shown));
+        const RectI now = f.comp.viewFrameGeometry(shown);
+        QCOMPARE(QSize(now.width, now.height), QSize(own.width, own.height));
+    }
+
+    /// The user floats a group, and then its workspace tiles, or the user minimizes it. The other tab gets no zone from
+    /// the first one.
+    void testAFloatingGroupThatIsAwayTakesNoZone_data()
+    {
+        QTest::addColumn<bool>("isMinimized");
+        QTest::addColumn<int>("mode");
+        QTest::newRow("minimized") << true << int(WorkspaceLayoutMode::Snap);
+        QTest::newRow("off") << false << int(WorkspaceLayoutMode::Off);
+        QTest::newRow("tiling") << false << int(WorkspaceLayoutMode::Autotile);
+        QTest::newRow("scrolling") << false << int(WorkspaceLayoutMode::Scroll);
+    }
+    void testAFloatingGroupThatIsAwayTakesNoZone()
+    {
+        QFETCH(const bool, isMinimized);
+        QFETCH(const int, mode);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneawayfloat")));
+        const ViewId first = f.openSnapped(1);
+        QVERIFY(first.isValid());
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(f.open(1, "app.other", 300, 200));
+        const ViewId other = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.addViewToTabGroup(group, other));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewFloating(f.comp.shownTabFor(first), true));
+        QVERIFY(f.settle());
+        const WorkspaceId home = f.comp.activeWorkspace();
+        QVERIFY(isMinimized ? f.comp.setViewMinimized(f.comp.shownTabFor(first), true)
+                            : f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode(mode)));
+        QVERIFY(f.settle());
+        f.windows[0].destroy();
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        QVERIFY(isMinimized ? f.comp.setViewMinimized(other, false)
+                            : f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Snap));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(other)->floating);
+        QVERIFY(f.placement->runtime()
+                    ->windowTracker()
+                    ->getZoneForWindow(f.placement->canonicalIdForView(other))
+                    .isEmpty());
+        QVERIFY(!f.comp.isViewTiled(other));
+    }
+
     /// The user floats a group on a hidden workspace, where the engine still has its zone. The first tab closes, and
     /// the other one floats without a zone.
     void testAFloatingGroupTakesNoZoneWhenTheFirstTabCloses_data()
@@ -14014,6 +14199,366 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QVERIFY(f.comp.isViewTiled(other));
         QCOMPARE(f.comp.viewFrameGeometry(other), frame);
+    }
+
+    /// A window on every workspace has a zone on the first one. It joins a group on the second one, and its own zones
+    /// end, also in the file. A group has only the zones of its first tab.
+    void testAStickyWindowThatJoinsAGroupLeavesItsZones()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonejoinsticky")));
+        const ViewId joins = f.openSnapped(1);
+        QVERIFY(joins.isValid());
+        QVERIFY(f.comp.setViewSticky(joins, true));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateWorkspace(f.comp.createWorkspace("second")));
+        QVERIFY(f.settle());
+        QVERIFY(f.open(1, "app.other", 300, 200));
+        const ViewId first = f.comp.stackingOrder().back();
+        const QString id = f.placement->canonicalIdForView(joins);
+        const auto* const windows = f.placement->runtime()->windowTracker();
+        const auto hasZone = [&] {
+            return std::ranges::any_of(windows->snapEngine()->allSnapStates(), [&id](const auto* state) {
+                return !state->zonesForWindow(id).isEmpty();
+            });
+        };
+        const auto slotOf = [&] {
+            const auto record = windows->service()->placementStore().peekExact(id);
+            return record ? record->slotFor(PhosphorEngine::WindowPlacement::snapEngineId())
+                          : PhosphorEngine::EngineSlot{};
+        };
+        QVERIFY(hasZone());
+        QVERIFY(!slotOf().zonesByDesktop.isEmpty());
+        QVERIFY(f.comp.addViewToTabGroup(f.comp.createTabGroup(first), joins));
+        QVERIFY(f.settle());
+        QVERIFY(!hasZone());
+        QVERIFY(slotOf().zonesByDesktop.isEmpty());
+        QVERIFY(slotOf().zoneIds.isEmpty());
+        QVERIFY(slotOf().state != PhosphorEngine::WindowPlacement::stateSnapped());
+    }
+
+    /// A group on every workspace has a zone on two of them. Its first tab closes while one of them is off or tiles, or
+    /// while the group is minimized. The other tab has both zones later.
+    void testAGroupOnEachWorkspaceKeepsItsZones_data()
+    {
+        QTest::addColumn<QString>("away");
+        QTest::addColumn<bool>("isSecondAway");
+        for (const char* const away : {"minimized", "off", "tiling", "scrolling"}) {
+            QTest::addRow("%s, the first workspace", away) << QString::fromLatin1(away) << false;
+            QTest::addRow("%s, the second workspace", away) << QString::fromLatin1(away) << true;
+        }
+    }
+    void testAGroupOnEachWorkspaceKeepsItsZones()
+    {
+        QFETCH(const QString, away);
+        QFETCH(const bool, isSecondAway);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneawayeach")));
+        const ViewId first = f.openSnapped(1);
+        QVERIFY(first.isValid());
+        const WorkspaceId home = f.comp.activeWorkspace();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        auto* const windows = f.placement->runtime()->windowTracker();
+        const auto idOf = [&f](ViewId view) {
+            return f.placement->canonicalIdForView(view);
+        };
+        const QString homeZone = windows->getZoneForWindow(idOf(first));
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(f.open(1, "app.other", 300, 200));
+        const ViewId other = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.addViewToTabGroup(group, other));
+        QVERIFY(f.comp.setViewSticky(first, true) || f.comp.views().hot(first)->sticky);
+        QVERIFY(f.comp.setViewSticky(other, true) || f.comp.views().hot(other)->sticky);
+        QVERIFY(f.settle());
+        const QString secondZone = f.assignColumns(QStringLiteral("OUT-1"), 2, 0);
+        QVERIFY(f.comp.activateWorkspace(second));
+        QVERIFY(f.settle());
+        windows->snapEngine()->commitSnap(idOf(first), secondZone, QStringLiteral("OUT-1"));
+        QVERIFY(f.settle());
+        const WorkspaceId gone = isSecondAway ? second : home;
+        (void)f.comp.activateWorkspace(isSecondAway ? home : second);
+        QVERIFY(f.settle());
+        QCOMPARE(windows->getZoneForWindow(idOf(first)), isSecondAway ? homeZone : secondZone);
+        const bool isMinimized = away == QStringLiteral("minimized");
+        if (isMinimized) {
+            QVERIFY(f.comp.setViewMinimized(f.comp.shownTabFor(first), true));
+        } else if (away == QStringLiteral("off")) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(gone, WorkspaceLayoutMode::Off));
+        } else if (away == QStringLiteral("tiling")) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(gone, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        } else {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(gone, WorkspaceLayoutMode::Scroll));
+        }
+        QVERIFY(f.settle());
+        f.windows[0].destroy();
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        if (isMinimized) {
+            QVERIFY(f.comp.views().hot(other)->minimized);
+            QVERIFY(f.comp.setViewMinimized(other, false));
+        } else {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(gone, WorkspaceLayoutMode::Snap));
+        }
+        QVERIFY(f.settle());
+        for (const WorkspaceId workspace : {home, second}) {
+            (void)f.comp.activateWorkspace(workspace);
+            QVERIFY(f.settle());
+            const QString zone = workspace == home ? homeZone : secondZone;
+            QCOMPARE(windows->getZoneForWindow(idOf(other)), zone);
+            QVERIFY(!f.comp.views().hot(other)->floating);
+            QCOMPARE(f.comp.viewFrameGeometry(other), f.zoneFrame(zone));
+        }
+    }
+
+    /// The user floats a window with a zone on a hidden workspace that tiles. The workspace snaps before it shows, and
+    /// the window is in its zone, because each mode has its own float.
+    void testAFloatOfAHiddenTilingWorkspaceEndsWithTheMode_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::addColumn<bool>("isOffBetween");
+        QTest::addColumn<bool>("isOtherLayout");
+        for (const bool isOffBetween : {false, true}) {
+            for (const bool isOtherLayout : {false, true}) {
+                const QByteArray end = QByteArray(isOffBetween ? ", then off in view" : "")
+                    + (isOtherLayout ? ", with another layout" : "");
+                QTest::addRow("tiling%s", end.constData())
+                    << int(WorkspaceLayoutMode::Autotile) << isOffBetween << isOtherLayout;
+                QTest::addRow("scrolling%s", end.constData())
+                    << int(WorkspaceLayoutMode::Scroll) << isOffBetween << isOtherLayout;
+            }
+        }
+    }
+    void testAFloatOfAHiddenTilingWorkspaceEndsWithTheMode()
+    {
+        QFETCH(const int, mode);
+        QFETCH(const bool, isOffBetween);
+        QFETCH(const bool, isOtherLayout);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-floathiddenmode")));
+        const ViewId window = f.openSnapped(1);
+        QVERIFY(window.isValid());
+        auto* const windows = f.placement->runtime()->windowTracker();
+        const QString id = f.placement->canonicalIdForView(window);
+        QString zone = windows->getZoneForWindow(id);
+        const WorkspaceId home = f.comp.activeWorkspace();
+        QVERIFY(f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode(mode)));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateWorkspace(f.comp.createWorkspace("second")));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewFloating(window, true));
+        QVERIFY(f.settle());
+        if (isOtherLayout) {
+            auto* const layouts = f.placement->runtime()->layoutService();
+            const QString layoutId = layouts->createLayout(QStringLiteral("Other"), QStringLiteral("columns"));
+            layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(),
+                                        WorkspaceLayoutMode(mode) == WorkspaceLayoutMode::Autotile ? 1 : 2, layoutId,
+                                        QStringLiteral("p6-test-split"));
+            layouts->applyAssignmentChanges();
+            QVERIFY(f.settle());
+            const QJsonObject layout = QJsonDocument::fromJson(layouts->getLayout(layoutId).toUtf8()).object();
+            const QJsonArray zones = layout.value(QStringLiteral("zones")).toArray();
+            const QString other = zones.at(1).toObject().value(QStringLiteral("id")).toString();
+            QVERIFY(!other.isEmpty() && other != zone);
+            zone = other;
+        }
+        if (isOffBetween) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Off));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.activateWorkspace(home));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Snap));
+        QVERIFY(f.settle());
+        QVERIFY2(!f.comp.views().hot(window)->floating, "the float ends with the mode");
+        (void)f.comp.activateWorkspace(home);
+        QVERIFY(f.settle());
+        QCOMPARE(windows->getZoneForWindow(id), zone);
+        QVERIFY(!f.comp.views().hot(window)->floating);
+        QCOMPARE(f.comp.viewFrameGeometry(window), f.zoneFrame(zone));
+    }
+
+    /// A floating group moves to a hidden workspace that tiles. Its hidden tabs keep the workspace from before. The
+    /// first tab closes, and the group still floats when the workspace shows.
+    void testAFloatingGroupOnAnotherWorkspaceStaysAFloat()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-floatmovedgroup")));
+        QVERIFY(f.open(0, "app.first", 300, 200));
+        const ViewId first = f.comp.stackingOrder().back();
+        const TabGroupId group = f.comp.createTabGroup(first);
+        for (const std::size_t i : {1, 2}) {
+            QVERIFY(f.open(i, "app.other", 300, 200));
+            QVERIFY(f.comp.addViewToTabGroup(group, f.comp.stackingOrder().back()));
+        }
+        const ViewId shown = f.comp.tabGroups().cold(group)->views.back();
+        QVERIFY(f.comp.activateTabInGroup(group, shown));
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        QVERIFY(f.comp.setWorkspaceLayoutMode(second, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        QVERIFY(f.comp.setViewFloating(shown, true));
+        QVERIFY(f.comp.moveViewToWorkspace(shown, second));
+        QVERIFY(f.settle());
+        f.windows[0].destroy();
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        (void)f.comp.activateWorkspace(second);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.shownTabFor(shown), shown);
+        QVERIFY(f.comp.views().hot(shown)->floating);
+        QVERIFY(!f.comp.isViewTiled(shown));
+    }
+
+    /// A group on two workspaces that tile floats on the second one, which shows. The first tab closes, and the engine
+    /// knows the float of the other one.
+    void testAFloatingGroupOnTwoWorkspacesStaysAFloat()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-floatpinnedgroup")));
+        QVERIFY(f.open(0, "app.first", 300, 200));
+        const ViewId first = f.comp.stackingOrder().back();
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(f.open(1, "app.other", 300, 200));
+        const ViewId other = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.addViewToTabGroup(group, other));
+        const WorkspaceId home = f.comp.activeWorkspace();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        for (const ViewId tab : {first, other}) {
+            (void)f.comp.pinViewToWorkspace(tab, home);
+            (void)f.comp.pinViewToWorkspace(tab, second);
+        }
+        for (const WorkspaceId workspace : {home, second}) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateWorkspace(second));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(f.comp.shownTabFor(first)));
+        QVERIFY(f.comp.setViewFloating(f.comp.shownTabFor(first), true));
+        QVERIFY(f.settle());
+        f.windows[0].destroy();
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(other)->floating);
+        QVERIFY(!f.comp.isViewTiled(other));
+        QVERIFY(f.placement->runtime()->windowTracker()->isWindowFloating(f.placement->canonicalIdForView(other)));
+    }
+
+    /// A minimized window with a zone joins a group. Its zone ends and does not come back with the end of the
+    /// minimized state.
+    void testAMinimizedWindowThatJoinsAGroupLeavesItsZone_data()
+    {
+        QTest::addColumn<bool>("isGroupMinimized");
+        QTest::newRow("the group shows") << false;
+        QTest::newRow("the group is minimized") << true;
+    }
+    void testAMinimizedWindowThatJoinsAGroupLeavesItsZone()
+    {
+        QFETCH(const bool, isGroupMinimized);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-minimizedjoin")));
+        const ViewId joins = f.openSnapped(1);
+        QVERIFY(joins.isValid());
+        QVERIFY(f.open(1, "app.other", 300, 200));
+        const ViewId first = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.setViewMinimized(joins, true));
+        QVERIFY(f.settle());
+        const TabGroupId group = f.comp.createTabGroup(first);
+        if (isGroupMinimized) {
+            QVERIFY(f.comp.setViewMinimized(first, true));
+            QVERIFY(f.settle());
+        }
+        const RectI frame = f.comp.viewFrameGeometry(first);
+        QVERIFY(f.comp.addViewToTabGroup(group, joins));
+        QVERIFY(f.settle());
+        if (isGroupMinimized) {
+            QVERIFY(f.comp.setViewMinimized(f.comp.shownTabFor(first), false));
+            QVERIFY(f.settle());
+        }
+        (void)f.comp.activateTabInGroup(group, joins);
+        QVERIFY(f.settle());
+        const QString id = f.placement->canonicalIdForView(joins);
+        const auto* const windows = f.placement->runtime()->windowTracker();
+        for (const auto* const state : windows->snapEngine()->allSnapStates()) {
+            QVERIFY(state->zonesForWindow(id).isEmpty());
+            QVERIFY(state->preFloatZones(id).isEmpty());
+        }
+        const auto record = windows->service()->placementStore().peekExact(id);
+        QVERIFY(!record || record->slotFor(PhosphorEngine::WindowPlacement::snapEngineId()).zoneIds.isEmpty());
+        QCOMPARE(f.comp.shownTabFor(first), joins);
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(joins));
+        QCOMPARE(f.comp.viewFrameGeometry(joins), frame);
+    }
+
+    /// The user minimizes a group and then chooses its other tab. The first tab keeps the old state while it is hidden.
+    /// It shows when the other tab closes, and when it leaves the group.
+    void testAnOldMinimizedStateOfAHiddenTabEnds_data()
+    {
+        QTest::addColumn<bool>("closes");
+        QTest::newRow("the shown tab closes") << true;
+        QTest::newRow("the hidden tab leaves") << false;
+    }
+    void testAnOldMinimizedStateOfAHiddenTabEnds()
+    {
+        QFETCH(const bool, closes);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-minimizedold")));
+        QVERIFY(f.open(0, "app.first", 300, 200));
+        const ViewId first = f.comp.stackingOrder().back();
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(f.open(1, "app.other", 300, 200));
+        const ViewId other = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.addViewToTabGroup(group, other));
+        (void)f.comp.activateTabInGroup(group, first);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewMinimized(first, true));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateTabInGroup(group, other));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(other));
+        if (closes) {
+            f.windows[1].destroy();
+            f.client.pump(f.comp);
+        } else {
+            QVERIFY(f.comp.removeViewFromTabGroup(first));
+        }
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.views().hot(first)->minimized);
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(first));
+    }
+
+    /// The shown tab leaves a minimized group and stays open. The rest of the group stays minimized, and each tab shows
+    /// after the user brings the group back.
+    void testATabThatLeavesAMinimizedGroupLeavesItMinimized()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-minimizedleave")));
+        QVERIFY(f.open(0, "app.first", 300, 200));
+        const ViewId first = f.comp.stackingOrder().back();
+        const TabGroupId group = f.comp.createTabGroup(first);
+        std::vector<ViewId> others;
+        for (const std::size_t i : {1, 2}) {
+            QVERIFY(f.open(i, "app.other", 300, 200));
+            others.push_back(f.comp.stackingOrder().back());
+            QVERIFY(f.comp.addViewToTabGroup(group, others.back()));
+        }
+        QVERIFY(f.comp.activateTabInGroup(group, first));
+        QVERIFY(f.comp.setViewMinimized(first, true));
+        QVERIFY(f.comp.removeViewFromTabGroup(first));
+        QVERIFY(f.settle());
+        const ViewId shown = f.comp.shownTabFor(others.front());
+        QVERIFY(f.comp.views().hot(shown)->minimized);
+        QVERIFY(!f.comp.isViewVisibleOnActiveWorkspace(shown));
+        // The window that left is still minimized. It joins again, and the group shows.
+        QVERIFY(f.comp.setViewMinimized(shown, false));
+        QVERIFY(f.comp.views().hot(first)->minimized);
+        QVERIFY(f.comp.addViewToTabGroup(group, first));
+        QVERIFY(f.settle());
+        for (const ViewId tab : {first, others[1], others[0]}) {
+            (void)f.comp.activateTabInGroup(group, tab);
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.shownTabFor(first), tab);
+            QVERIFY(!f.comp.views().hot(tab)->minimized);
+            QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(tab));
+        }
     }
 
     /// The user makes a window on every workspace smaller in its zone. The first tab of a group closes, and neither
