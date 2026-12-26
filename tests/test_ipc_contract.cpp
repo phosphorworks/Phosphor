@@ -22,6 +22,7 @@
 #include <ipc/WorkspacesIpcTarget.h>
 #include <placement/PlacementController.h>
 #include <scripting/PluginHost.h>
+#include <session/IdleHolds.h>
 #include <session/SessionManager.h>
 
 #include <PhosphorEngineRuntime/EngineRuntime.h>
@@ -55,8 +56,10 @@
 #include <QtPlugin>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <optional>
+#include <utility>
 
 #include <csignal>
 #include <fcntl.h>
@@ -116,6 +119,8 @@ struct Fixture
     std::unique_ptr<PhosphorConfigManager> config;
     std::unique_ptr<PlacementController> placement;
     std::unique_ptr<PluginHost> plugins;
+    /// Only a test that needs it makes it, before init().
+    std::unique_ptr<SessionManager> session;
     PhosphorIpc::IpcRouter router;
     PhosphorIpc::IpcRouter placementRouter;
     /// The targets of the compositor, without those of the placement engine
@@ -142,6 +147,7 @@ struct Fixture
         router.stop();
         placementRouter.stop();
         owned.clear();
+        session.reset();
         plugins.reset();
         if (placement) {
             placement->stop();
@@ -195,7 +201,7 @@ struct Fixture
         add<WindowsIpcTarget>("windows", comp, pc, &router);
         add<WorkspacesIpcTarget>("workspaces", comp, pc, &router);
         add<PluginsIpcTarget>("plugins", plugins.get(), &router);
-        add<SessionIpcTarget>("session", comp, nullptr, &router);
+        add<SessionIpcTarget>("session", comp, session.get(), &router);
         add<ConfigIpcTarget>("config", config.get(), comp, nullptr, nullptr, &router);
         add<BindsIpcTarget>("binds", comp, config.get(), nullptr, nullptr, &router);
         add<EffectsIpcTarget>("effects", comp, &router);
@@ -501,6 +507,8 @@ private Q_SLOTS:
                         args[i] = f.outputName();
                     } else if (argument.name == QLatin1String("name")) {
                         args[i] = QStringLiteral("notes");
+                    } else if (argument.name == QLatin1String("reason")) {
+                        args[i] = QStringLiteral("a film");
                     } else if (argument.name == QLatin1String("hdrMaxLuminance")) {
                         // The minimum cannot be above it.
                         args[i] = *argument.maximum;
@@ -639,10 +647,12 @@ private Q_SLOTS:
         QStringList wrong;
         // Without a renderer, a plugin or an input device, these give an error or an empty list. For session.status,
         // see the end of the test.
-        QSet<QString> checked{QStringLiteral("test.capture"),     QStringLiteral("test.renderNow"),
+        QSet<QString> checked{QStringLiteral("test.capture"), QStringLiteral("test.renderNow"),
                               QStringLiteral("test.recordStart"), QStringLiteral("test.recordStop"),
-                              QStringLiteral("plugins.list"),     QStringLiteral("plugins.invoke"),
-                              QStringLiteral("input.devices"),    QStringLiteral("session.status")};
+                              QStringLiteral("plugins.list"), QStringLiteral("plugins.invoke"),
+                              QStringLiteral("input.devices"), QStringLiteral("session.status"),
+                              // They need a session manager: anIdleHoldStopsTheIdleTime() has them.
+                              QStringLiteral("session.inhibitIdle"), QStringLiteral("session.inhibitors")};
         for (const Row& row : rows) {
             const QString name = QString::fromLatin1(row.function);
             const QString target = name.section(QLatin1Char('.'), 0, 0);
@@ -905,10 +915,12 @@ private Q_SLOTS:
     {
         const QSet<QString> allowedTargets{QStringLiteral("accessibility"), QStringLiteral("input"),
                                            QStringLiteral("shortcuts"), QStringLiteral("test")};
-        const QSet<QString> allowed{
-            QStringLiteral("binds.submap"),          QStringLiteral("session.lock"),   QStringLiteral("session.status"),
-            QStringLiteral("outputs.list"),          QStringLiteral("effects.status"), QStringLiteral("effects.packs"),
-            QStringLiteral("effects.overviewState"), QStringLiteral("plugins.status"), QStringLiteral("plugins.list")};
+        const QSet<QString> allowed{QStringLiteral("binds.submap"),          QStringLiteral("session.lock"),
+                                    QStringLiteral("session.status"),        QStringLiteral("session.inhibitIdle"),
+                                    QStringLiteral("session.releaseIdle"),   QStringLiteral("outputs.list"),
+                                    QStringLiteral("effects.status"),        QStringLiteral("effects.packs"),
+                                    QStringLiteral("effects.overviewState"), QStringLiteral("plugins.status"),
+                                    QStringLiteral("plugins.list")};
         // With an empty name and with false, the last two do their allowed part.
         const QSet<QString> reduced{QStringLiteral("windows.list"),
                                     QStringLiteral("windows.get"),
@@ -919,6 +931,7 @@ private Q_SLOTS:
                                     QStringLiteral("workspaces.settings"),
                                     QStringLiteral("workspaces.listTags"),
                                     QStringLiteral("workspaces.liveSnapshot"),
+                                    QStringLiteral("session.inhibitors"),
                                     QStringLiteral("binds.setSubmap"),
                                     QStringLiteral("effects.setOverview")};
         Fixture f;
@@ -1103,12 +1116,166 @@ private Q_SLOTS:
         row("accessibility.setZoom", {-1.0}, "INVALID_ARG", "factor");
         row("accessibility.setZoomTracking", {none}, "INVALID_ARG", "mode");
         row("session.lock", {}, "UNAVAILABLE");
+        row("session.inhibitIdle", {QStringLiteral(" "), 0, false}, "INVALID_ARG", "reason");
+        row("session.inhibitIdle", {QStringLiteral("a film"), -1, false}, "INVALID_ARG", "minutes");
+        row("session.releaseIdle", {none}, "NO_IDLE_HOLD");
         row("shortcuts.closeSession", {none}, "NO_SHORTCUT_SESSION");
         row("shortcuts.closeSession", {QString()}, "INVALID_ARG", "sessionId");
         row("plugins.enable", {none}, "CALL_FAILED");
         row("test.capture", {QString(), QString()}, "UNAVAILABLE");
         QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(QLatin1Char('\n'))));
         QVERIFY(rows > 100);
+    }
+
+    void anIdleHoldStopsTheIdleTime()
+    {
+        const QString session = QStringLiteral("session");
+        const QString inhibitIdle = QStringLiteral("inhibitIdle");
+        const QString inhibitors = QStringLiteral("inhibitors");
+        const QString idleChanged = QStringLiteral("idleChanged");
+        const auto state = [](bool idle, int count) {
+            return QJsonObject{{QStringLiteral("idle"), idle},
+                               {QStringLiteral("inhibited"), count > 0},
+                               {QStringLiteral("inhibitorCount"), count}};
+        };
+        int locks = 0;
+        SessionManagerOptions options;
+        options.idleLockTimeoutSec = 2;
+        options.idleDpmsTimeoutSec = 60;
+        options.processLauncher = [&locks](const QStringList&, const QProcessEnvironment&, const QString&) {
+            ++locks;
+            return true;
+        };
+        Fixture f;
+        f.session = std::make_unique<SessionManager>(&f.s.comp, options);
+        QVERIFY(f.init());
+        QCOMPARE(f.call(session, inhibitIdle, {QStringLiteral("a film"), 0, false}).errorCode,
+                 QStringLiteral("UNAVAILABLE"));
+        // The compositor started on the clock of the system, which is ahead of the clock of the test.
+        f.s.comp.idle().notifyUserActivity(f.s.nowNs);
+        QVERIFY(f.session->start());
+        QVERIFY(f.subscribe(session, idleChanged));
+        const auto takeEvents = [&f]() {
+            // The answer to a call comes after the events of the calls before it.
+            (void)f.call(QStringLiteral("session"), QStringLiteral("status"));
+            QJsonArray states;
+            for (const auto& event : std::exchange(f.events, {})) {
+                states.append(event.args.first());
+            }
+            return states;
+        };
+        const auto wait = [&f](int seconds) {
+            f.s.nowNs += static_cast<std::uint64_t>(seconds) * 1'000'000'000ULL;
+            f.s.comp.setClockOverrideNs(f.s.nowNs);
+            f.s.comp.idle().advanceTimers(f.s.nowNs);
+        };
+
+        const auto made = f.call(session, inhibitIdle, {QStringLiteral("a film"), 0, false});
+        QVERIFY2(!made.isError(), qPrintable(made.errorMessage));
+        const QString id = made.result.toObject().value(QStringLiteral("id")).toString();
+        QVERIFY(!id.isEmpty());
+        QCOMPARE(takeEvents(), QJsonArray{state(false, 1)});
+        const QJsonObject described{{QStringLiteral("id"), id},
+                                    {QStringLiteral("app"), QStringLiteral("test_ipc_contract")},
+                                    {QStringLiteral("kind"), QStringLiteral("command")},
+                                    {QStringLiteral("reason"), QStringLiteral("a film")}};
+        QCOMPARE(f.call(session, inhibitors).result.toArray(), QJsonArray{described});
+        wait(30);
+        QCOMPARE(locks, 0);
+        QCOMPARE(takeEvents(), QJsonArray());
+
+        // The idle time starts at the release.
+        QCOMPARE(f.call(session, QStringLiteral("releaseIdle"), {id}).result, QJsonValue(true));
+        QCOMPARE(takeEvents(), QJsonArray{state(false, 0)});
+        QCOMPARE(f.call(session, QStringLiteral("releaseIdle"), {id}).errorCode, QStringLiteral("NO_IDLE_HOLD"));
+        wait(1);
+        QCOMPARE(locks, 0);
+        wait(2);
+        QCOMPARE(locks, 1);
+        QCOMPARE(takeEvents(), QJsonArray{state(true, 0)});
+        QVERIFY(f.call(session, QStringLiteral("status")).result.toObject().value(QStringLiteral("idle")).toBool());
+        f.s.comp.idle().notifyUserActivity(f.s.nowNs);
+        QCOMPARE(takeEvents(), QJsonArray{state(false, 0)});
+
+        // The ID of another kind is no hold.
+        QVERIFY(f.session->inhibitScreenSaver(QString(), QStringLiteral("player"), QStringLiteral("a song")) != 0);
+        const QJsonObject player = f.call(session, inhibitors).result.toArray().first().toObject();
+        QCOMPARE(player.value(QStringLiteral("kind")).toString(), QStringLiteral("dbus"));
+        QCOMPARE(player.value(QStringLiteral("app")).toString(), QStringLiteral("player"));
+        QCOMPARE(f.call(session, QStringLiteral("releaseIdle"), {player.value(QStringLiteral("id"))}).errorCode,
+                 QStringLiteral("NO_IDLE_HOLD"));
+        QCOMPARE(takeEvents(), QJsonArray{state(false, 1)});
+        f.session->stop();
+        QCOMPARE(takeEvents(), QJsonArray{state(false, 0)});
+    }
+
+    void anIdleHoldEndsWithItsConnection()
+    {
+        const QString session = QStringLiteral("session");
+        Fixture f;
+        f.session = std::make_unique<SessionManager>(&f.s.comp);
+        QVERIFY(f.init());
+        QVERIFY(f.session->start());
+        PhosphorIpc::IpcClient other;
+        QVERIFY(other.connectToServer(f.dir.filePath(QStringLiteral("ipc.sock"))));
+        QTRY_COMPARE(other.state(), PhosphorIpc::IpcClient::State::Connected);
+        for (const bool untilDisconnect : {true, false}) {
+            QVERIFY(!Fixture::callOn(other, session, QStringLiteral("inhibitIdle"),
+                                     {untilDisconnect ? QStringLiteral("until the end") : QStringLiteral("a talk"), 0,
+                                      untilDisconnect})
+                         .isError());
+        }
+        QVERIFY(!f.call(session, QStringLiteral("inhibitIdle"), {QStringLiteral("mine"), 0, true}).isError());
+        QCOMPARE(f.session->idleState().inhibitorCount, 3U);
+        other.close();
+        QTRY_COMPARE(f.session->idleState().inhibitorCount, 2U);
+        const auto left = f.session->idleInhibitors();
+        QCOMPARE(left.front().reason, QStringLiteral("a talk"));
+        QCOMPARE(left.back().reason, QStringLiteral("mine"));
+    }
+
+    void anIdleHoldEndsAfterItsTime()
+    {
+        IdleHolds holds;
+        QSignalSpy changed(&holds, &IdleHolds::changed);
+        const auto add = [&holds](const char* reason, int ms) {
+            return holds.add(
+                {.app = {}, .reason = QString::fromLatin1(reason), .duration = std::chrono::milliseconds(ms)});
+        };
+        QVERIFY(add("no limit", 0));
+        QVERIFY(add("long", 60000));
+        QVERIFY(add("short", 20));
+        QCOMPARE(holds.size(), std::size_t{3});
+        QTRY_COMPARE(holds.size(), std::size_t{2});
+        QCOMPARE(changed.count(), 4);
+        QCOMPARE(holds.list().back().reason, QStringLiteral("long"));
+        while (holds.size() < IdleHolds::MaxHolds) {
+            QVERIFY(add("more", 0));
+        }
+        QVERIFY(!add("too many", 0));
+        QCOMPARE(holds.size(), IdleHolds::MaxHolds);
+    }
+
+    void noReasonGoesOutWhileLocked()
+    {
+        const QString session = QStringLiteral("session");
+        const QString reason = QStringLiteral("reason");
+        Fixture f;
+        f.session = std::make_unique<SessionManager>(&f.s.comp);
+        QVERIFY(f.init());
+        QVERIFY(f.session->start());
+        LockScreen lock;
+        QVERIFY(lock.lock(f.s.comp));
+        QVERIFY(!f.call(session, QStringLiteral("inhibitIdle"), {QStringLiteral("Letter to my doctor"), 0, false})
+                     .isError());
+        const auto first = [&f, &session]() {
+            return f.call(session, QStringLiteral("inhibitors")).result.toArray().first().toObject();
+        };
+        const QJsonObject locked = first();
+        QCOMPARE(locked.value(QStringLiteral("kind")).toString(), QStringLiteral("command"));
+        QVERIFY(!locked.contains(reason));
+        lock.unlock(f.s.comp);
+        QCOMPARE(first().value(reason).toString(), QStringLiteral("Letter to my doctor"));
     }
 
     /// Each target takes each form of the ID.

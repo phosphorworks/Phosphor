@@ -4293,12 +4293,20 @@ private Q_SLOTS:
                 mgr.stop();
             });
 
+            QSignalSpy idleStateChanges(&mgr, &SessionManager::idleStateChanged);
             // Attach zwp_idle_inhibitor_v1 to the visible mapped surface.
             zwp_idle_inhibitor_v1* inhibitor =
                 zwp_idle_inhibit_manager_v1_create_inhibitor(client.idleInhibitMgr, surf);
             QVERIFY(inhibitor != nullptr);
             pumpWayland(client.display, comp, 4);
             QVERIFY(comp.idle().isInhibited());
+            QCOMPARE(mgr.idleState().inhibitorCount, 1U);
+            const std::vector<IdleInhibitor> inhibitors = mgr.idleInhibitors();
+            QCOMPARE(inhibitors.size(), std::size_t{1});
+            QCOMPARE(inhibitors.front().kind, QStringLiteral("wayland"));
+            // The window has no app ID, so this is the program of the client.
+            QCOMPARE(inhibitors.front().app, QStringLiteral("test_phase11_session"));
+            QCOMPARE(idleStateChanges.count(), 1);
 
             const std::uint64_t t0 = comp.currentMonotonicNs();
             comp.idle().notifyUserActivity(t0);
@@ -4311,6 +4319,8 @@ private Q_SLOTS:
             inhibitor = nullptr;
             pumpWayland(client.display, comp, 4);
             QVERIFY(!comp.idle().isInhibited());
+            QCOMPARE(idleStateChanges.count(), 2);
+            QVERIFY(mgr.idleInhibitors().empty());
 
             const std::uint64_t tRelease = comp.currentMonotonicNs();
             comp.idle().advanceTimers(tRelease + 2'500'000'000ULL);

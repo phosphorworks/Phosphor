@@ -306,8 +306,8 @@ The schema of each target (`phosphorctl schema TARGET`) gives the lock class of 
 
 | Class | What the function does | Functions |
 | --- | --- | --- |
-| `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `session.lock`, `session.status`, `outputs.list`, `effects.status`, `effects.packs`, `effects.overviewState`, `plugins.status`, `plugins.list` |
-| `reduced` | An answer leaves out the private fields, if it has any. An action does only the allowed part | `windows.list`, `windows.get`, `windows.listGroups`, `windows.listPortals`, `windows.listScratchpads`, `workspaces.list`, `workspaces.settings`, `workspaces.listTags`, `workspaces.liveSnapshot`, `binds.setSubmap` (only the empty name), `effects.setOverview` (only `false`) |
+| `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `session.lock`, `session.status`, `session.inhibitIdle`, `session.releaseIdle`, `outputs.list`, `effects.status`, `effects.packs`, `effects.overviewState`, `plugins.status`, `plugins.list` |
+| `reduced` | An answer leaves out the private fields, if it has any. An action does only the allowed part | `session.inhibitors`, `windows.list`, `windows.get`, `windows.listGroups`, `windows.listPortals`, `windows.listScratchpads`, `workspaces.list`, `workspaces.settings`, `workspaces.listTags`, `workspaces.liveSnapshot`, `binds.setSubmap` (only the empty name), `effects.setOverview` (only `false`) |
 | `refused` | Nothing. The error is `SESSION_LOCKED` | All others |
 
 The table does not have the targets of the placement engine. Their queries work while the session is locked, except
@@ -316,8 +316,8 @@ no title of a window and no setting with a path.
 
 While the session is locked, the answers and events of `windows` and `workspaces` have no `title`, `windowTag` or
 `windowDescription`. After the unlock, `windows.windowMetadataChanged` comes for each mapped window.
-`session.systemBell` never has the title of the window. With `--test-mode`, the `test` target works also while the
-session is locked, and `test.dump` then leaves out the same fields.
+`session.inhibitors` has no `reason`. `session.systemBell` never has the title of the window. With `--test-mode`, the
+`test` target works also while the session is locked, and `test.dump` then leaves out the same fields.
 
 Call `config.reload` or `binds.reload` to reload the JSON file live. Both targets broadcast their `reloaded` event after
 reapplying the active configuration. `config.reload` also reads the files of the placement engine again: its settings,
@@ -419,6 +419,7 @@ loads an optional SVG decoration theme pack.
 | `hotCornerBarrierPx` | 0 to 64 px | Clamped to the range on config load |
 | `idleLockTimeoutSec` / `idleDpmsTimeoutSec` | 0 to 86400 s | Clamped to the range on config load |
 | Sleep lock wait timeout | 2000 ms | Releases the logind delay inhibitor so suspend does not hang |
+| Active holds of `session.inhibitIdle` | 256 total | Rejects further calls with `UNAVAILABLE` |
 | Active ScreenSaver inhibits | 256 total, 32 per D-Bus peer | Rejects further `Inhibit` calls with `LimitsExceeded` |
 | System bell cooldown (`xdg_system_bell_v1`) | 100 ms per client, 50 ms global | Drops excess `ring` requests without protocol errors |
 | Tracked system bell clients (`xdg_system_bell_v1`) | 128 clients | Evicts the oldest tracked client entry (LRU) on overflow |
@@ -432,7 +433,9 @@ loads an optional SVG decoration theme pack.
 - If `phosphor` keeps defaults after a config edit, run `phosphorctl call config.list`. Check `lastError` for the JSON
   parse error and byte offset.
 - If a media player does not inhibit idle timers, verify `phosphor` runs with `--session`. Then run
-  `phosphorctl call session.status` and check `screenSaverInhibitCount`.
+  `phosphorctl call session.inhibitors` and look for the player.
+- If the session does not lock or the outputs do not turn off by themselves, run `phosphorctl call session.inhibitors`.
+  It shows each program that stops the idle time.
 
 ## See also
 

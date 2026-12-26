@@ -3277,10 +3277,78 @@ Result: object. The state.
 | `waitingForSleepLock` | boolean | The computer waits for the lock to sleep. |
 | `screenSaverInhibitCount` | integer | The number of apps that stop the idle time through D-Bus. |
 | `screenSaverThrottleCount` | integer | The number of requests to slow down the lock screen. |
+| `idle` | boolean | The time before the lock or before the outputs turn off ended, with no input since. |
 | `idleInhibited` | boolean | Something stops the idle time. |
+| `idleInhibitorCount` | integer | The number of entries that session.inhibitors gives. |
 | `version` | string | The version of the running Phosphor. |
 
 The function also works while the session is locked.
+
+#### session.inhibitIdle
+
+```text
+phosphorctl session inhibitIdle <reason> [minutes] [untilDisconnect]
+```
+
+Stops the idle time, so the session does not lock and the outputs do not turn off by themselves. The hold ends with session.releaseIdle, after its time, or with Phosphor.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `reason` | string | Why the session must stay awake, for session.inhibitors. Phosphor keeps the first 256 characters. |
+| `minutes` | integer in min; from 0 to 10080; default 0 | The hold ends after this time. 0: no limit. |
+| `untilDisconnect` | boolean; default false | The hold also ends when the connection that made it closes. A phosphorctl call closes its connection at once. |
+
+Result: object. The hold.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `id` | string | The ID for session.releaseIdle. |
+
+| Error | Meaning |
+| --- | --- |
+| `INVALID_ARG` | The reason is empty, or the time is not possible. |
+| `UNAVAILABLE` | There are 256 holds already. |
+
+The function also works while the session is locked.
+
+#### session.releaseIdle
+
+```text
+phosphorctl session releaseIdle <id>
+```
+
+Ends a hold of session.inhibitIdle. Other apps end their own inhibitors.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `id` | string | The ID that session.inhibitIdle gave. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NO_IDLE_HOLD` | There is no such hold, or it ended. |
+
+The function also works while the session is locked.
+
+#### session.inhibitors
+
+```text
+phosphorctl session inhibitors
+```
+
+Gives everything that stops the idle time now.
+
+Result: array. The inhibitors.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `id` | string |  |
+| `app` | string | The app or the program. Empty: Phosphor does not know it. |
+| `kind` | string | command for session.inhibitIdle, dbus for org.freedesktop.ScreenSaver, or wayland for a visible window. |
+| `reason` | string; not in a reduced answer | The reason. Empty: the app gave none. |
+
+While the session is locked, the function does less.
 
 #### session.saveProjectSession
 
@@ -3386,6 +3454,20 @@ The session locked or unlocked.
 | Argument | Value | Description |
 | --- | --- | --- |
 | `locked` | boolean | True: the session is locked. |
+
+This is an event. With `--initial`, the state comes from `session.status`.
+
+#### session.idleChanged
+
+```text
+phosphorctl subscribe session.idleChanged
+```
+
+The session became idle or active, or the number of inhibitors changed.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `state` | object | idle, inhibited and inhibitorCount. They are idle, idleInhibited and idleInhibitorCount of session.status. |
 
 This is an event. With `--initial`, the state comes from `session.status`.
 

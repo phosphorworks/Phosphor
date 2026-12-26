@@ -10,6 +10,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <sys/types.h>
+
 struct wl_client;
 struct wl_display;
 struct wl_event_source;
@@ -56,6 +58,21 @@ public:
     /// or held externally (for example via org.freedesktop.ScreenSaver).
     [[nodiscard]] bool isInhibited() const noexcept;
 
+    /// A zwp_idle_inhibitor_v1 on a mapped visible surface.
+    struct SurfaceInhibitor
+    {
+        std::uint64_t id = 0;
+        SurfaceId surface;
+        pid_t pid = 0;
+    };
+    /// The oldest first.
+    [[nodiscard]] std::vector<SurfaceInhibitor> surfaceInhibitors() const;
+    [[nodiscard]] std::uint32_t surfaceInhibitorCount() const noexcept;
+
+    /// @p onChanged comes after the number of surface inhibitors changed, or an internal watcher became idle or
+    /// active. One observer. Null removes it.
+    void setObserver(void* userData, void (*onChanged)(void*)) noexcept;
+
     /// Set count of active external idle inhibitors (such as org.freedesktop.ScreenSaver).
     void setExternalInhibitCount(std::uint32_t count);
     [[nodiscard]] std::uint32_t externalInhibitCount() const noexcept
@@ -86,6 +103,7 @@ private:
     struct InhibitorBinding
     {
         ExtIdleGlobal* owner = nullptr;
+        std::uint64_t id = 0;
         SurfaceId surface;
     };
 
@@ -120,6 +138,8 @@ private:
     void createNotification(wl_client* client, wl_resource* notifierRes, std::uint32_t id, std::uint32_t timeoutMs,
                             bool respectInhibitors);
     void rearmTimer(std::uint64_t nowNs);
+    [[nodiscard]] bool isActive(const InhibitorBinding& binding) const noexcept;
+    void notifyObserver();
 
     Compositor* m_compositor = nullptr;
     wl_global* m_notifierGlobal = nullptr;
@@ -132,6 +152,10 @@ private:
     std::uint64_t m_lastActivityNs = 0;
     std::uint64_t m_lastUninhibitedNs = 0;
     std::uint32_t m_externalInhibitCount = 0;
+    std::uint32_t m_surfaceInhibitCount = 0; ///< At the last advanceTimers().
+    std::uint64_t m_nextInhibitorId = 1;
+    void* m_observerData = nullptr;
+    void (*m_onChanged)(void*) = nullptr;
     bool m_wasInhibited = false;
     bool m_destroyed = false;
 };
