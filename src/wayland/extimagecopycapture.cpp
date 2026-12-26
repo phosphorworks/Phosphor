@@ -462,6 +462,7 @@ void ExtImageCopyCaptureGlobal::destroy()
         wl_global_destroy(m_outputSourceGlobal);
         m_outputSourceGlobal = nullptr;
     }
+    setObserver(nullptr, nullptr);
     clearBindings();
     m_dmabufDevice = 0;
     m_dmabufFormats.clear();
@@ -745,12 +746,61 @@ void ExtImageCopyCaptureGlobal::sendSessionConstraints(CaptureSession& session)
 #endif
 }
 
+bool ExtImageCopyCaptureGlobal::isCapture(const CaptureSession& session) noexcept
+{
+    return session.resource && !session.stopped && session.kind != SourceKind::Cursor;
+}
+
+std::vector<ExtImageCopyCaptureGlobal::Capture> ExtImageCopyCaptureGlobal::captures() const
+{
+    std::vector<Capture> captures;
+    for (const auto& [res, session] : m_sessions) {
+        if (!session || !isCapture(*session)) {
+            continue;
+        }
+        Capture capture;
+        capture.id = session->id;
+        capture.isWindow = session->kind == SourceKind::Toplevel;
+        if (!capture.isWindow) {
+            capture.output = session->output;
+        } else if (const ViewHot* const view = m_compositor ? m_compositor->views().hot(session->view) : nullptr) {
+            capture.output = view->output;
+            capture.view = session->view;
+        }
+        wl_client_get_credentials(wl_resource_get_client(res), &capture.pid, nullptr, nullptr);
+        captures.push_back(capture);
+    }
+    std::ranges::sort(captures, {}, &Capture::id);
+    return captures;
+}
+
+std::size_t ExtImageCopyCaptureGlobal::captureCount() const noexcept
+{
+    return static_cast<std::size_t>(std::ranges::count_if(m_sessions, [](const auto& entry) {
+        return entry.second && isCapture(*entry.second);
+    }));
+}
+
+void ExtImageCopyCaptureGlobal::setObserver(void* userData, void (*onChanged)(void*)) noexcept
+{
+    m_observerData = userData;
+    m_onChanged = onChanged;
+}
+
+void ExtImageCopyCaptureGlobal::notifyObserver()
+{
+    if (m_onChanged) {
+        m_onChanged(m_observerData);
+    }
+}
+
 void ExtImageCopyCaptureGlobal::stopSession(CaptureSession& session)
 {
 #ifdef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
     if (session.stopped) {
         return;
     }
+    const bool wasCapture = isCapture(session);
     session.stopped = true;
     if (session.activeFrameRes) {
         if (const auto fit = m_frames.find(session.activeFrameRes);
@@ -763,6 +813,9 @@ void ExtImageCopyCaptureGlobal::stopSession(CaptureSession& session)
     }
     if (session.resource) {
         ext_image_copy_capture_session_v1_send_stopped(session.resource);
+    }
+    if (wasCapture) {
+        notifyObserver();
     }
 #else
     session.stopped = true;
@@ -1845,6 +1898,7 @@ void ExtImageCopyCaptureGlobal::captureMgrCreateSession(wl_client* client, wl_re
             return;
         }
         ExtImageCopyCaptureGlobal* owner = s->owner;
+        const bool wasCapture = isCapture(*s);
         s->resource = nullptr;
         if (s->cursorSessionRes) {
             if (const auto cit = owner->m_cursorSessions.find(s->cursorSessionRes);
@@ -1855,13 +1909,18 @@ void ExtImageCopyCaptureGlobal::captureMgrCreateSession(wl_client* client, wl_re
         // Live CaptureFrames hold their own std::shared_ptr<CaptureSession> so destroying
         // the session object does not affect already-created frames.
         owner->m_sessions.erase(r);
+        if (wasCapture) {
+            owner->notifyObserver();
+        }
     });
 
     if (raw->stopped || !self->resolveSourceSize(raw->kind, raw->output, raw->view, raw->width, raw->height)) {
         raw->stopped = true;
         ext_image_copy_capture_session_v1_send_stopped(sessRes);
     } else {
+        raw->id = self->m_nextCaptureId++;
         self->sendSessionConstraints(*raw);
+        self->notifyObserver();
     }
 }
 

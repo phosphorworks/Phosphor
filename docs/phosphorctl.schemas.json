@@ -5873,6 +5873,43 @@
                     }
                 },
                 {
+                    "description": "Gives each open capture of an output or a window. The previews of the shell are captures too.",
+                    "lockClass": "reduced",
+                    "name": "captures",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "The captures.",
+                        "fields": [
+                            {
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The program that copies the image. For a call through a portal, it is the program of the portal. Empty: Phosphor does not know it.",
+                                "name": "app",
+                                "type": "string"
+                            },
+                            {
+                                "description": "output or window.",
+                                "name": "source",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The output, or the one that the window is on. Empty: there is none.",
+                                "name": "output",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The stableId of the window. Empty for an output.",
+                                "name": "windowId",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "array"
+                    }
+                },
+                {
                     "description": "Saves the workspaces, windows and tab groups under a name.",
                     "errors": [
                         {
@@ -6051,6 +6088,18 @@
                         }
                     ],
                     "query": "status"
+                },
+                {
+                    "description": "A capture started or ended.",
+                    "name": "capturesChanged",
+                    "params": [
+                        {
+                            "description": "count, the number of entries of session.captures.",
+                            "name": "state",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "captures"
                 },
                 {
                     "description": "A project session was saved.",

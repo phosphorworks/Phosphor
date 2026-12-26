@@ -280,6 +280,18 @@ namespace {
                                    "command for session.inhibitIdle, dbus for org.freedesktop.ScreenSaver, or wayland "
                                    "for a visible window."),
                              privateField("reason", "string", "The reason. Empty: the app gave none.")})),
+            function("captures", Reduced,
+                     "Gives each open capture of an output or a window. The previews of the shell are captures too.",
+                     {},
+                     result("The captures.",
+                            {field("id", "string"),
+                             field("app", "string",
+                                   "The program that copies the image. For a call through a portal, it is the program "
+                                   "of the portal. Empty: Phosphor does not know it."),
+                             field("source", "string", "output or window."),
+                             field("output", "string",
+                                   "The output, or the one that the window is on. Empty: there is none."),
+                             field("windowId", "string", "The stableId of the window. Empty for an output.")})),
             function(
                 "saveProjectSession", Refused, "Saves the workspaces, windows and tab groups under a name.",
                 {project()}, result("What was saved.", saved),
@@ -304,6 +316,8 @@ namespace {
                             "idle, inhibited and inhibitorCount. They are idle, idleInhibited and idleInhibitorCount "
                             "of session.status.")},
                   "status"),
+            event("capturesChanged", "A capture started or ended.",
+                  {argument("state", "count, the number of entries of session.captures.")}, "captures"),
             event("projectSessionSaved", "A project session was saved.",
                   {argument("summary", "The result of session.saveProjectSession.")}),
             event("projectSessionRestored", "The windows went into the places of a project session.",

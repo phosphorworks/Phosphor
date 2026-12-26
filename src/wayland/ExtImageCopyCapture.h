@@ -9,6 +9,7 @@
 
 #include <wayland-server-core.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <sys/types.h>
@@ -76,6 +77,23 @@ public:
     [[nodiscard]] bool hasPendingCaptures() const noexcept;
     void fulfillPendingFrames(std::uint64_t presentTimeNs);
 
+    /// An open session that can copy the image of an output or a window.
+    struct Capture
+    {
+        std::uint64_t id = 0;
+        bool isWindow = false;
+        OutputId output; ///< The output of the session, or the one that the window is on.
+        ViewId view; ///< Only for a window.
+        pid_t pid = 0;
+    };
+    /// The oldest first. A session that copies only the pointer is no capture.
+    [[nodiscard]] std::vector<Capture> captures() const;
+    [[nodiscard]] std::size_t captureCount() const noexcept;
+
+    /// @p onChanged comes after a capture started or ended. It must not end a session or a client, because it can
+    /// run in a loop over the sessions. One observer. Null removes it.
+    void setObserver(void* userData, void (*onChanged)(void*)) noexcept;
+
     static constexpr std::uint32_t Version = 1;
 
 private:
@@ -98,6 +116,7 @@ private:
     struct CaptureSession
     {
         ExtImageCopyCaptureGlobal* owner = nullptr;
+        std::uint64_t id = 0; ///< Not 0 for a session of captures().
         wl_resource* resource = nullptr;
         SourceKind kind = SourceKind::Output;
         /// Underlying source kind (Output or Toplevel) even when kind == SourceKind::Cursor.
@@ -163,6 +182,8 @@ private:
     bool resolveSourceSize(SourceKind kind, OutputId output, ViewId view, std::int32_t& outW,
                            std::int32_t& outH) const noexcept;
     void sendSessionConstraints(CaptureSession& session);
+    [[nodiscard]] static bool isCapture(const CaptureSession& session) noexcept;
+    void notifyObserver();
     void stopSession(CaptureSession& session);
     void stopSessionsForOutput(OutputId outputId);
     void stopCursorSession(CursorSession& cursorSession);
@@ -207,6 +228,9 @@ private:
     std::vector<std::uint8_t> m_pixelStaging;
     std::vector<std::uint8_t> m_blurScratch;
     std::vector<RectI> m_redactionRectsScratch;
+    std::uint64_t m_nextCaptureId = 1;
+    void* m_observerData = nullptr;
+    void (*m_onChanged)(void*) = nullptr;
 };
 
 } // namespace Phosphor

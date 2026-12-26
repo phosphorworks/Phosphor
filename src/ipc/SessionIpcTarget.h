@@ -27,7 +27,7 @@ struct SystemBellEvent;
  * @brief IPC target registered under "session" (workspace#6 Phase 11, workspace#106).
  *
  * Exposes session.quit, session.lock, session.status, the holds of the idle time (inhibitIdle, releaseIdle,
- * inhibitors, workspace#203), and atomic named project
+ * inhibitors, workspace#203), the captures of the screen (captures), and atomic named project
  * session management (saveProjectSession, restoreProjectSession,
  * listProjectSessions, deleteProjectSession), and broadcasts session events
  * including system bell notifications (workspace#188).
@@ -52,6 +52,7 @@ public:
     Q_INVOKABLE QVariantMap inhibitIdle(const QString& reason, int minutes = 0, bool untilDisconnect = false);
     Q_INVOKABLE bool releaseIdle(const QString& id);
     Q_INVOKABLE QVariantList inhibitors();
+    Q_INVOKABLE QVariantList captures();
     Q_INVOKABLE QVariantMap saveProjectSession(const QString& name);
     Q_INVOKABLE QVariantMap restoreProjectSession(const QString& name);
     Q_INVOKABLE QStringList listProjectSessions();
@@ -60,12 +61,14 @@ public:
 Q_SIGNALS:
     void lockedChanged(bool locked);
     void idleChanged(const QVariantMap& state);
+    void capturesChanged(const QVariantMap& state);
     void projectSessionSaved(const QVariantMap& summary);
     void projectSessionRestored(const QVariantMap& result);
     void systemBell(const QVariantMap& event);
 
 private:
     void tellIdleState();
+    static void handleCapturesChanged(void* userData);
     static void handleSystemBell(void* userData, const SystemBellEvent& event);
 
     SessionManager* m_session = nullptr;
