@@ -236,6 +236,8 @@ private Q_SLOTS:
     void overviewEdgesShowTheState();
     void overviewAsksTheOverlaysAfterAGesture();
     void overviewKeepsTheFocusOfTheChosenWindow();
+    void focusFollowsTheMouseAfterATitleBarButton();
+    void cubeKeepsTheFocus();
     void overviewEdgeCoversOnlyABorder();
     void overviewStripMovesByWholePixels();
     void overviewScrollsItsParts();
@@ -2575,6 +2577,19 @@ void TestPhase14Workspaces::overviewKeepsTheFocusOfTheChosenWindow()
     f.comp.injectPointerButton(4, BTN_LEFT, false);
     QVERIFY(!f.comp.isWorkspaceOverview());
     QCOMPARE(f.comp.activeView(), chosen);
+
+    // The overview closes while the user holds a button, and the release is no motion either.
+    for (const std::uint32_t button : {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE}) {
+        open();
+        f.comp.injectPointerButton(3, button, true);
+        f.comp.setWorkspaceOverview(false);
+        QCOMPARE(f.comp.activeView(), chosen);
+        f.comp.injectPointerButton(4, button, false);
+        QCOMPARE(f.comp.activeView(), chosen);
+        f.comp.injectPointerMotionAbsolute(5, clickX + 1.0, clickY);
+        QCOMPARE(f.comp.activeView(), other);
+        f.comp.injectPointerMotionAbsolute(5, clickX, clickY);
+    }
     f.comp.injectPointerMotionAbsolute(5, 1000.0, 600.0);
 
     EffectsConfig fx = f.comp.effectsConfig();
@@ -2630,6 +2645,92 @@ void TestPhase14Workspaces::overviewKeepsTheFocusOfTheChosenWindow()
     QVERIFY(f.comp.isOverviewAnimating());
     f.comp.advanceInputTimers(clock);
     QCOMPARE(f.comp.activeView(), chosen);
+
+    // The mouse moves while the user still holds a button from the overview. The release does not take the turn away.
+    step();
+    f.comp.setWorkspaceOverview(true);
+    step();
+    f.comp.injectPointerButton(60, BTN_RIGHT, true);
+    f.comp.setWorkspaceOverview(false);
+    step();
+    f.comp.injectPointerMotionAbsolute(70, 1001.0, 600.0);
+    f.comp.injectPointerButton(80, BTN_RIGHT, false);
+    QCOMPARE(f.comp.activeView(), chosen);
+    clock += 300'000'000;
+    f.comp.setClockOverrideNs(clock);
+    f.comp.advanceInputTimers(clock);
+    QCOMPARE(f.comp.activeView(), other);
+}
+
+/// The mouse chooses again with the first press after the overview: a button of a title bar takes a window away, and
+/// the next window below the pointer gets the focus.
+void TestPhase14Workspaces::focusFollowsTheMouseAfterATitleBarButton()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 1});
+    QVERIFY(f.ok);
+    const ViewId below = f.window(f.comp.activeWorkspace());
+    const ViewId first = f.window(f.comp.activeWorkspace());
+    const ViewId top = f.window(f.comp.activeWorkspace());
+    QVERIFY(f.comp.setViewGeometry(below, RectI{1100, 350, 400, 300}));
+    f.comp.setViewServerDecorations(top, true);
+    QVERIFY(f.comp.setViewGeometry(top, RectI{900, 500, 400, 300}));
+    f.comp.raiseView(first);
+    f.comp.raiseView(top);
+    f.comp.applyCommits();
+    double x = 0.0;
+    double y = 0.0;
+    ViewId hit;
+    for (int py = 440; py < 500 && x == 0.0; py += 2) {
+        for (int px = 900; px < 1300; px += 2) {
+            if (f.comp.hitTestDecoration(px, py, hit) == DecorationHitPart::ButtonMinimize) {
+                x = px;
+                y = py;
+                break;
+            }
+        }
+    }
+    QVERIFY(x > 0.0);
+    f.comp.injectPointerMotionAbsolute(1, x, y);
+    FocusConfig focus = f.comp.input().focusConfig();
+    focus.policy = FocusPolicy::FollowMouse;
+    focus.focusFollowsMouseDelayMs = 0;
+    f.comp.input().setFocusConfig(focus);
+    f.comp.focusView(first);
+    f.comp.setWorkspaceOverview(true);
+    f.comp.setWorkspaceOverview(false);
+    QCOMPARE(f.comp.activeView(), first);
+    f.comp.injectPointerButton(2, BTN_LEFT, true);
+    f.comp.injectPointerButton(3, BTN_LEFT, false);
+    QVERIFY(f.comp.views().hot(top)->minimized);
+    QCOMPARE(f.comp.activeView(), below);
+}
+
+/// The end of the cube and of the 3D overview is no motion of the pointer either.
+void TestPhase14Workspaces::cubeKeepsTheFocus()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 2});
+    QVERIFY(f.ok);
+    const ViewId chosen = f.window(f.comp.activeWorkspace());
+    const ViewId other = f.window(f.comp.activeWorkspace());
+    QVERIFY(f.comp.setViewGeometry(other, RectI{900, 500, 400, 300}));
+    f.comp.applyCommits();
+    f.comp.injectPointerMotionAbsolute(1, 1000.0, 600.0);
+    FocusConfig focus = f.comp.input().focusConfig();
+    focus.policy = FocusPolicy::FollowMouse;
+    focus.focusFollowsMouseDelayMs = 0;
+    f.comp.input().setFocusConfig(focus);
+    f.comp.focusView(chosen);
+    f.comp.setWorkspaceCube(true);
+    f.comp.injectPointerButton(2, BTN_RIGHT, true);
+    f.comp.setWorkspaceCube(false);
+    QCOMPARE(f.comp.activeView(), chosen);
+    f.comp.injectPointerButton(3, BTN_RIGHT, false);
+    QCOMPARE(f.comp.activeView(), chosen);
+    f.comp.setWorkspaceOverview3D(true);
+    f.comp.setWorkspaceOverview3D(false);
+    QCOMPARE(f.comp.activeView(), chosen);
+    f.comp.injectPointerMotionAbsolute(4, 1001.0, 600.0);
+    QCOMPARE(f.comp.activeView(), other);
 }
 
 /// The compositor covers its own border below a quiet line. A tab group has the place of its indicator at the left, and
