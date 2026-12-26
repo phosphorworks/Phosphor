@@ -1283,16 +1283,25 @@ void NativeOverviewTest::stillPointerMarksTheWindowThatComesBelowIt()
     frame();
     QCOMPARE(comp.overviewHoveredView(), v1);
 
-    // A gesture that closes the overview makes the workspace larger, and the mark stays until its end.
+    // A gesture that closes the overview makes the workspace larger, and the mark stays until its end. The window at
+    // the right moves away from the pointer at its first corner then.
+    const auto pointAt = [&](double x, double y) {
+        comp.injectPointerMotionAbsolute(45, shown.layout.picture.x + (x - shown.layout.area.x) * zoom,
+                                         shown.layout.picture.y + (y - shown.layout.area.y) * zoom);
+    };
+    pointAt(right.x + 6.0, right.y + 6.0);
+    QCOMPARE(comp.overviewHoveredView(), v2);
     comp.beginOverviewInteractiveZoom();
     for (const float progress : {0.8f, 0.5f, 0.2f}) {
         comp.updateOverviewInteractiveZoom(progress);
         frame();
-        QCOMPARE(comp.overviewHoveredView(), v1);
+        QVERIFY(comp.overviewHitAt(comp.input().pointerX(), comp.input().pointerY()).view != v2);
+        QCOMPARE(comp.overviewHoveredView(), v2);
     }
     comp.endOverviewInteractiveZoom(true);
     frame();
-    QCOMPARE(comp.overviewHoveredView(), v1);
+    QCOMPARE(comp.overviewHoveredView(), v2);
+    pointAt(left.x + left.width / 2.0, left.y + left.height / 2.0);
 
     // A layer surface that opens below the pointer covers the window.
     TestLayerSurface popout;
