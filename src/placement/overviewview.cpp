@@ -465,6 +465,83 @@ void OverviewModel::leaveControls()
     m_compositor->setOverviewControlsFocus({});
 }
 
+namespace {
+
+/// A state with one entry of each kind, for the items of OverviewView::prepare().
+OverviewModel::State sampleState(const QStringList& modes)
+{
+    const auto place = [](qreal width, qreal height) {
+        return QVariantMap{{QStringLiteral("x"), 0.0},
+                           {QStringLiteral("y"), 0.0},
+                           {QStringLiteral("width"), width},
+                           {QStringLiteral("height"), height}};
+    };
+    const QString text = QStringLiteral("Phosphor");
+    OverviewModel::State state;
+    state.picture = QRectF(0, 0, 640, 360);
+    state.column = QRectF(0, 0, 200, 360);
+    state.card = QSizeF(200, 130);
+    state.cardStep = 140;
+    state.selected = 0;
+    state.mode = QStringLiteral("off");
+    state.modes = modes;
+
+    QVariantMap chip = place(80, 24);
+    chip.insert(QStringLiteral("text"), text);
+    chip.insert(QStringLiteral("icon"), QStringLiteral("tag"));
+    chip.insert(QStringLiteral("active"), true);
+    state.chips.append(chip);
+
+    QVariantMap window = place(320, 200);
+    window.insert(QStringLiteral("title"), text);
+    window.insert(QStringLiteral("spokenTitle"), text);
+    window.insert(QStringLiteral("icon"), QString());
+    window.insert(QStringLiteral("selected"), true);
+    window.insert(QStringLiteral("edge"), 2.0);
+    window.insert(QStringLiteral("urgent"), false);
+    window.insert(QStringLiteral("onStrip"), false);
+    window.insert(QStringLiteral("header"), QVariantList{place(320, 63)});
+    window.insert(QStringLiteral("tabs"),
+                  QVariantList{QVariantMap{{QStringLiteral("title"), text},
+                                           {QStringLiteral("spokenTitle"), text},
+                                           {QStringLiteral("current"), true},
+                                           {QStringLiteral("urgent"), false}}});
+    state.windows.append(window);
+
+    QVariantMap zone = place(320, 200);
+    zone.insert(QStringLiteral("number"), 1);
+    zone.insert(QStringLiteral("occupied"), false);
+    zone.insert(QStringLiteral("fillable"), true);
+    zone.insert(QStringLiteral("hovered"), false);
+    zone.insert(QStringLiteral("parts"), QVariantList{place(320, 200)});
+    state.zones.append(zone);
+
+    state.cardRow = QRectF(0, 0, 200, 48);
+    state.cardWidth = 180;
+    state.cardPitch = 190;
+    state.cards.append(QVariantMap{{QStringLiteral("title"), text},
+                                   {QStringLiteral("spokenTitle"), text},
+                                   {QStringLiteral("app"), text},
+                                   {QStringLiteral("icon"), QString()},
+                                   {QStringLiteral("selected"), false},
+                                   {QStringLiteral("hovered"), false},
+                                   {QStringLiteral("urgent"), false}});
+
+    state.workspaces.append(QVariantMap{{QStringLiteral("name"), text},
+                                        {QStringLiteral("urgent"), false},
+                                        {QStringLiteral("windows"),
+                                         QVariantList{QVariantMap{{QStringLiteral("x"), 0.0},
+                                                                  {QStringLiteral("y"), 0.0},
+                                                                  {QStringLiteral("w"), 0.5},
+                                                                  {QStringLiteral("h"), 1.0},
+                                                                  {QStringLiteral("focused"), true},
+                                                                  {QStringLiteral("appIcon"), QString()}}}},
+                                        {QStringLiteral("looseIcons"), QStringList()}});
+    return state;
+}
+
+} // namespace
+
 // ── OverviewView ─────────────────────────────────────────────────────────────
 
 OverviewView::OverviewView(PlacementController* placement, Compositor* compositor, InProcessOverlayManager* overlays,
@@ -479,7 +556,7 @@ OverviewView::OverviewView(PlacementController* placement, Compositor* composito
 
 QQmlEngine& OverviewView::engine()
 {
-    prepare();
+    makeEngine();
     syncMotion();
     return *m_engine;
 }
@@ -516,7 +593,7 @@ OverviewView::~OverviewView()
     }
 }
 
-void OverviewView::prepare()
+void OverviewView::makeEngine()
 {
     if (m_engine) {
         return;
@@ -538,11 +615,25 @@ void OverviewView::prepare()
     }
 }
 
+void OverviewView::prepare()
+{
+    makeEngine();
+    // The first item of each type takes much longer than the next ones: the engine sets the type up, and Qt loads the
+    // fonts. One item of each kind does that here.
+    OverviewModel model(m_placement, m_compositor, OutputId{});
+    model.setState(sampleState(m_placement->availableLayoutModes()));
+    for (const char* const file : {"OverviewControls.qml", "OverviewLabels.qml"}) {
+        QQmlComponent component(m_engine.get(), QUrl(QLatin1String("qrc:/phosphor/overview/") + QLatin1String(file)));
+        const std::unique_ptr<QObject> items(component.createWithInitialProperties(
+            {{QStringLiteral("overview"), QVariant::fromValue<QObject*>(&model)}}));
+    }
+}
+
 void OverviewView::sync()
 {
     const bool shown =
         m_compositor->workspaceStream().mode == WorkspaceStreamMode::Overview && !m_compositor->isSessionLocked();
-    std::erase_if(m_screens, [this, shown](const std::unique_ptr<Screen>& screen) {
+    const auto closed = std::erase_if(m_screens, [this, shown](const std::unique_ptr<Screen>& screen) {
         const OutputHot* const oh = m_compositor->outputs().hot(screen->output);
         if (shown && oh && oh->enabled) {
             return false;
@@ -551,6 +642,10 @@ void OverviewView::sync()
         m_compositor->setOverviewTabs(screen->output, {});
         return true;
     });
+    if (closed > 0) {
+        // The pointer can be on a part that went away. It did not move, so it takes no focus from the chosen window.
+        m_compositor->refreshPointerOverOverlay(/*mayMoveFocus=*/false);
+    }
     const bool isActive = shown && m_compositor->isWorkspaceOverview();
     if (!std::exchange(m_wasActive, isActive) && isActive) {
         // The user opened the overview again before it closed.
@@ -564,7 +659,7 @@ void OverviewView::sync()
         m_appsWithoutFile.clear();
         return;
     }
-    prepare();
+    makeEngine();
     syncMotion();
     syncPlacement();
     for (const OutputId output : m_compositor->outputs().ids()) {
@@ -579,13 +674,43 @@ void OverviewView::sync()
             const auto [it, added] = m_chipWidths.try_emplace(text.toStdString(), width);
             if (added || it->second != width) {
                 it->second = width;
+                m_isStateOld = true;
                 m_compositor->setOverviewChipWidths(m_chipWidths);
             }
         });
         m_screens.push_back(std::move(screen));
     }
+    const auto syncScreens = [this] {
+        m_isStateOld = false;
+        for (const auto& screen : m_screens) {
+            syncScreen(*screen);
+        }
+    };
+    syncScreens();
+    if (m_isStateOld) {
+        // A chip told its width, or a menu gave the pointer back. This frame shows it already, on each output.
+        syncScreens();
+    }
+    bool hasNewScreen = false;
+    bool labelsWait = false;
     for (const auto& screen : m_screens) {
-        syncScreen(*screen);
+        if (!std::exchange(screen->hadFrame, true)) {
+            hasNewScreen = true;
+            labelsWait |= !screen->labels.window;
+        }
+    }
+    if (hasNewScreen) {
+        // The controls can come below a pointer that does not move.
+        m_compositor->refreshPointerOverOverlay(/*mayMoveFocus=*/false);
+    }
+    if (labelsWait) {
+        // A gesture can rest after its first step, and the labels must come then too.
+        QMetaObject::invokeMethod(
+            this,
+            [this] {
+                m_compositor->damageAllOutputs();
+            },
+            Qt::QueuedConnection);
     }
 }
 
@@ -1052,14 +1177,21 @@ void OverviewView::describeBars(OverviewModel::State& state, const RectI& bounds
 void OverviewView::syncScreen(Screen& screen)
 {
     const RectI bounds = m_compositor->outputs().hot(screen.output)->logicalGeometry;
-    // The controls tell their size when they come, and the layout needs it.
+    if (!screen.controls.window) {
+        // The controls tell their size when they come, and it depends on the modes.
+        screen.model->setState(stateFor(screen.output, m_compositor->overviewSections(screen.output)));
+    }
     openPart(screen, screen.controls, QStringLiteral("OverviewControls.qml"), true, false);
     const OverviewSections sections = m_compositor->overviewSections(screen.output);
     const OverviewModel::State state = stateFor(screen.output, sections);
     screen.model->setState(state);
 
-    openPart(screen, screen.labels, QStringLiteral("OverviewLabels.qml"), false, false);
-    screen.labels.place(*m_compositor, screen.output, bounds);
+    // The first frame of the zoom makes the controls, and the next one the labels, so the time for all items is not in
+    // one frame. The labels are almost transparent in the first frame. They are below the name field and the menu.
+    if (screen.hadFrame || state.progress >= 1.0 || state.renamed >= 0 || !state.menu.isEmpty()) {
+        openPart(screen, screen.labels, QStringLiteral("OverviewLabels.qml"), false, false);
+        screen.labels.place(*m_compositor, screen.output, bounds);
+    }
 
     if (screen.controls.item) {
         // The window has the size of the controls, so a press beside them closes the overview.
@@ -1099,6 +1231,7 @@ void OverviewView::syncMenu(Screen& screen, const RectI& bounds)
         if (m_compositor->workspaceStream().overviewMenuOutput == screen.output) {
             // The window went away, or it is on another workspace now.
             m_compositor->closeOverviewMenu();
+            m_isStateOld = true;
         }
         if (screen.menu.item && screen.menu.item->property("busy").toBool()) {
             // The menu fades out, and the overview has the input again.
@@ -1106,12 +1239,14 @@ void OverviewView::syncMenu(Screen& screen, const RectI& bounds)
                 screen.menu.window->setFlag(Qt::WindowTransparentForInput, true);
                 screen.menu.setKeyboard(false);
                 m_compositor->refreshPointerOverOverlay();
+                m_isStateOld = true;
             }
         } else if (screen.menu.window) {
             const bool hadInput = !screen.menu.window->flags().testFlag(Qt::WindowTransparentForInput);
             screen.menu.close();
             if (hadInput) {
                 m_compositor->refreshPointerOverOverlay();
+                m_isStateOld = true;
             }
         }
         return;

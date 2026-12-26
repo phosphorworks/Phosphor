@@ -34,7 +34,9 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 
 #include <linux/input-event-codes.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -138,6 +140,11 @@ private Q_SLOTS:
         const TabGroupId group = comp.createTabGroup(views[0]);
         QVERIFY(group.isValid());
         QVERIFY(comp.addViewToTabGroup(group, views[1]));
+        // The compositor guesses the width of a chip from the number of letters, and these are wide.
+        const std::string tag = "mmmmmmmmmm";
+        const qreal guess = 7.0 * static_cast<qreal>(tag.size()) + 32.0;
+        QVERIFY(comp.addViewTag(views[0], tag));
+        QVERIFY(comp.addViewTag(views[1], tag));
         // Where the placement is on, a window in no zone is a card.
         QVERIFY(comp.setWorkspaceLayoutMode(comp.activeWorkspaceForOutput(first), WorkspaceLayoutMode::Off));
         frames(2);
@@ -163,8 +170,40 @@ private Q_SLOTS:
                 + QStringLiteral(" of ") + QString::number(model->workspaces().size());
         };
 
+        // The windows of the overview: the controls of each output, then the labels too.
+        const auto parts = [] {
+            return std::ranges::count_if(QGuiApplication::allWindows(), [](QWindow* window) {
+                auto* const quick = qobject_cast<QQuickWindow*>(window);
+                // An on-screen message can show too, and it is no part of the overview.
+                return quick && quick->isVisible()
+                    && std::ranges::any_of(quick->contentItem()->childItems(), [](const QQuickItem* item) {
+                           return item->property("overview").isValid();
+                       });
+            });
+        };
+        // Time goes on between the key and the frame that shows it, so the zoom has begun in the first frame.
+        const auto wait = [&] {
+            clock += 9'000'000;
+            comp.setClockOverrideNs(clock);
+        };
+        QCOMPARE(parts(), 0);
         comp.setWorkspaceOverview(true);
+        wait();
+        // The time for all items is not in one frame, so the second one makes the labels.
         frames(1);
+        QVERIFY(view->model(first));
+        QVERIFY(view->model(first)->progress() > 0.0);
+        QCOMPARE(parts(), 2);
+        QCOMPARE(spoken, QStringList());
+        frames(1);
+        QCOMPARE(parts(), 4);
+        // The labels measured the chip in this frame, and it has its width at once.
+        const auto chipWidth = [&] {
+            const QVariantList chips = view->model(first)->chips();
+            return chips.isEmpty() ? 0.0 : chips.front().toMap().value(QStringLiteral("width")).toReal();
+        };
+        const qreal measured = chipWidth();
+        QVERIFY(measured > guess);
         const std::vector<OverviewWindow> shown = comp.overviewSections(first).windows;
         QCOMPARE(shown.size(), std::size_t{1});
         const ViewId front = shown.front().view;
@@ -174,6 +213,8 @@ private Q_SLOTS:
         };
         QVERIFY(comp.isOverviewAnimating());
         QCOMPARE(spoken, QStringList{placeOn(first) + QStringLiteral(", ") + titleOf(front)});
+        frames(1);
+        QCOMPARE(chipWidth(), measured);
         frames(60);
         QVERIFY(!comp.isOverviewAnimating());
         QCOMPARE(spoken.size(), 1);
@@ -281,6 +322,76 @@ private Q_SLOTS:
         comp.setWorkspaceOverview(false);
         frames(60);
         QCOMPARE(spoken.size(), 8);
+
+        // A swipe can rest after its first step. The labels come in the next frame also then.
+        QCOMPARE(parts(), 0);
+        comp.injectPointerSwipeBegin(now, 4);
+        comp.injectPointerSwipeUpdate(now, 0.0, -60.0);
+        QVERIFY(comp.isOverviewInteractiveZoom());
+        frames(1);
+        QVERIFY(view->model(first)->progress() > 0.0);
+        QCOMPARE(parts(), 2);
+        QVERIFY(renderNextFrame(gpu, renderer, comp, now) > 0);
+        QCOMPARE(parts(), 4);
+        comp.injectPointerSwipeEnd(now, true);
+        frames(60);
+        QVERIFY(!view->model(first));
+
+        // The name field is above the labels, so they come before it, also in the first frame.
+        comp.setWorkspaceOverview(true);
+        wait();
+        comp.injectKey(now, KEY_F2, true);
+        comp.injectKey(now, KEY_F2, false);
+        frames(1);
+        QVERIFY(view->model(second)->renamed() >= 0);
+        QCOMPARE(parts(), 4);
+        comp.setWorkspaceOverview(false);
+        frames(60);
+
+        // The controls went away below the pointer. With focus that follows the mouse, the window keeps the focus,
+        // because the pointer did not move.
+        QVERIFY(comp.activateWorkspace(comp.views().hot(front)->workspace));
+        comp.focusView(front);
+        const FocusConfig oldFocus = comp.input().focusConfig();
+        FocusConfig follow = oldFocus;
+        follow.policy = FocusPolicy::FollowMouse;
+        follow.focusFollowsMouseDelayMs = 0;
+        comp.input().setFocusConfig(follow);
+        comp.setWorkspaceOverview(true);
+        frames(60);
+        const RectI controls = view->controlsGeometry(first);
+        comp.injectPointerMotionAbsolute(now, controls.x + controls.width / 2, controls.y + controls.height / 2);
+        frames(1);
+        comp.setWorkspaceOverview(false);
+        frames(60);
+        QVERIFY(!view->model(first));
+        QCOMPARE(comp.activeView(), front);
+        comp.input().setFocusConfig(oldFocus);
+
+        // With reduced motion, the first frame is the last one: it has all parts, and each at its place.
+        // The controls come below the pointer, and they hear of it although it does not move.
+        struct EnterFilter : QObject
+        {
+            int entered = 0;
+            bool eventFilter(QObject* object, QEvent* event) override
+            {
+                entered += event->type() == QEvent::Enter && qobject_cast<QQuickWindow*>(object);
+                return false;
+            }
+        } enters;
+        qApp->installEventFilter(&enters);
+        comp.setReducedMotion(true);
+        comp.setWorkspaceOverview(true);
+        frames(1);
+        QCOMPARE(parts(), 4);
+        QCOMPARE(enters.entered, 1);
+        const QRectF firstPicture = view->model(first)->picture();
+        const RectI place = view->controlsGeometry(first);
+        frames(3);
+        QCOMPARE(view->model(first)->picture(), firstPicture);
+        QCOMPARE(view->controlsGeometry(first), place);
+        comp.setWorkspaceOverview(false);
+        frames(2);
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
     }
 
@@ -992,9 +1103,7 @@ private Q_SLOTS:
         QVERIFY(endLayoutChange());
         QCOMPARE(model->windows().size(), 2);
         // The title leaves place for the edge, which is wide for the selected window and below the pointer.
-        const auto quietEdge = [&](QPointF pointer) {
-            comp.injectPointerMotionAbsolute(now, pointer.x(), pointer.y());
-            frames(1);
+        const auto quietEdgeNow = [&] {
             qreal edge = 0.0;
             const QVariantList windows = model->windows();
             for (const QVariant& entry : windows) {
@@ -1008,6 +1117,11 @@ private Q_SLOTS:
             }
             return edge;
         };
+        const auto quietEdge = [&](QPointF pointer) {
+            comp.injectPointerMotionAbsolute(now, pointer.x(), pointer.y());
+            frames(1);
+            return quietEdgeNow();
+        };
         const QVariantList shownWindows = model->windows();
         const auto quietAt = std::ranges::find_if(shownWindows, [](const QVariant& entry) {
             return !entry.toMap().value(QStringLiteral("selected")).toBool();
@@ -1016,6 +1130,40 @@ private Q_SLOTS:
         const QPointF quietCenter = model->picture().topLeft() + rectOf(*quietAt).center();
         QCOMPARE(quietEdge(QPointF(3, 600)), 1.0);
         QCOMPARE(quietEdge(quietCenter), 2.0);
+        // The menu covers the windows. When it closes or starts to fade out, the same frame marks the window again, and
+        // the pointer does not have to move. It can also never have moved on the menu.
+        const auto isMenuShown = [] {
+            const auto shown = QGuiApplication::allWindows();
+            return std::ranges::any_of(shown, [](QWindow* window) {
+                const auto* const quick = qobject_cast<QQuickWindow*>(window);
+                const auto parts =
+                    quick && quick->isVisible() ? quick->contentItem()->childItems() : QList<QQuickItem*>();
+                return !parts.isEmpty() && parts.front()->property("busy").isValid();
+            });
+        };
+        for (const bool isReduced : {true, false}) {
+            QVERIFY(view->motion()->setProperty("reduced", isReduced));
+            for (const bool movesOnMenu : {true, false}) {
+                openMenu();
+                QVERIFY(!model->menu().isEmpty());
+                QVERIFY(isMenuShown());
+                if (movesOnMenu) {
+                    comp.injectPointerMotionAbsolute(now, quietCenter.x() + 1, quietCenter.y());
+                    frames(1);
+                }
+                QCOMPARE(quietEdgeNow(), 1.0);
+                type(KEY_ESC);
+                frames(1);
+                QVERIFY(model->menu().isEmpty());
+                QCOMPARE(quietEdgeNow(), 2.0);
+                for (int i = 0; i < 40 && isMenuShown(); ++i) {
+                    frames(1);
+                }
+                QVERIFY(!isMenuShown());
+                QCOMPARE(quietEdgeNow(), 2.0);
+            }
+        }
+        QVERIFY(view->motion()->setProperty("reduced", comp.isReducedMotion()));
         QCOMPARE(quietEdge(QPointF(3, 600)), 1.0);
         const ViewId focused = comp.overviewSections(output).selectedView;
         tap(KEY_LEFT);
@@ -1069,12 +1217,23 @@ private Q_SLOTS:
         QCOMPARE(comp.activeView(), chosen);
 
         // "Open" goes to the window and closes the overview.
+        QVERIFY(endLayoutChange());
+        note("layout done");
+        // The pointer is on a part that the window draws, and not on a row of the menu, which would take the selection.
+        const ViewHot* const chosenHot = comp.views().hot(chosen);
+        const RectI chosenAt = chosenHot->geometry;
+        const auto& drawn = comp.surfaces().hot(chosenHot->surface)->committed;
+        comp.injectPointerMotionAbsolute(now, chosenAt.x + std::min(chosenAt.width, drawn.surfaceWidth) - 4,
+                                         chosenAt.y + std::min(chosenAt.height, drawn.surfaceHeight) - 4);
         openMenu();
+        QVERIFY(!comp.input().pointerFocus().isValid());
         type(KEY_DOWN);
         type(KEY_ENTER);
         QVERIFY(!comp.isWorkspaceOverview());
         QCOMPARE(comp.activeView(), chosen);
         frames(2);
+        // The menu went away below the pointer, so the window has the pointer now.
+        QVERIFY(comp.input().pointerFocus().isValid());
         QVERIFY(!view->model(output));
 
         // A screen reader hears the workspace and the window that the keys select. These windows have no title, so it
@@ -1230,25 +1389,35 @@ private Q_SLOTS:
                 const QPoint origin(qRound(picture->dstPixels.x - uv[0] * picture->dstPixels.width / (uv[2] - uv[0])),
                                     qRound(picture->dstPixels.y - uv[1] * picture->dstPixels.height / (uv[3] - uv[1])));
                 QList<QRect> edges;
+                QList<int> widths;
                 for (const QuadDrawItem& item : plan.offscreenPasses.front().draws) {
                     const QRect place =
                         QRect(item.dstPixels.x, item.dstPixels.y, item.dstPixels.width, item.dstPixels.height)
                             .translated(origin);
                     // A quiet edge has two draws at one place.
-                    if (item.op == DrawOpKind::SolidRect && !item.cutoutPixels.isEmpty()
-                        && (edges.isEmpty() || edges.back() != place)) {
-                        edges.append(place);
+                    if (item.op == DrawOpKind::SolidRect && !item.cutoutPixels.isEmpty()) {
+                        if (edges.isEmpty() || edges.back() != place) {
+                            edges.append(place);
+                            widths.append(0);
+                        }
+                        // The last one is on top.
+                        widths.back() = item.cutoutPixels.x - item.dstPixels.x;
                     }
                 }
                 QList<QRect> titles;
+                QList<int> titleEdges;
                 for (const QVariant& window : scaled->windows()) {
                     const QRectF place = rectOf(window).translated(scaled->picture().topLeft());
                     const QRectF pixels(place.topLeft() * scale, place.size() * scale);
                     QCOMPARE(pixels, QRectF(pixels.toRect()));
                     titles.append(pixels.toRect());
+                    const qreal edge = window.toMap().value(QStringLiteral("edge")).toReal() * scale;
+                    QCOMPARE(edge, std::round(edge));
+                    titleEdges.append(qRound(edge));
                 }
                 QVERIFY(!titles.isEmpty());
                 QCOMPARE(titles, edges);
+                QCOMPARE(titleEdges, widths);
             }
             comp.setWorkspaceOverview(false);
             frames(2);
