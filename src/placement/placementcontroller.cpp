@@ -58,6 +58,7 @@
 #include <PhosphorScreens/ScreenIdentity.h>
 #include <PhosphorScrollEngine/ScrollEngine.h>
 #include <PhosphorSnapEngine/SnapEngine.h>
+#include <PhosphorSnapEngine/SnapState.h>
 #include <PhosphorSurface/SurfacePackLocation.h>
 #include <PhosphorWorkspaces/IVirtualDesktopBackend.h>
 #include <PhosphorZoneRendering/OverlayPackLocation.h>
@@ -5724,6 +5725,53 @@ void PlacementController::restorePlaces(const QSet<QString>& screens)
     syncTiledStates();
 }
 
+void PlacementController::takeZoneOfClosedTab(ViewId id, ViewId closed)
+{
+    const auto* const windows = m_runtime->windowTracker();
+    auto* const snap = windows ? windows->snapEngine() : nullptr;
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    // The engine keeps the first ID of a window, also when the application changes its name later.
+    const QString closedId = snap ? windows->service()->canonicalizeForLookup(canonicalIdForView(closed)) : QString();
+    const QString canonicalId = canonicalIdForView(id);
+    // The engine refuses a float on a hidden workspace, and still has the zone then.
+    if (!snap || !vh || vh->floating || closedId.isEmpty() || canonicalId.isEmpty()) {
+        return;
+    }
+    // A window on several workspaces can have a zone on each of them, and the one in view can have none.
+    struct Place
+    {
+        PhosphorEngine::PlacementStateKey key;
+        QStringList zones;
+    };
+    std::vector<Place> places;
+    for (const PhosphorSnapEngine::SnapState* const state : snap->allSnapStates()) {
+        const auto key = snap->keyForState(state);
+        const QStringList zones = state->zonesForWindow(closedId);
+        if (key && !zones.isEmpty() && !state->isFloating(closedId) && snap->holdsWindowInState(closedId, state)
+            && cachedLayoutMode(m_compositor->workspaceAtPosition(static_cast<std::uint32_t>(key->desktop)),
+                                key->screenId)
+                == WorkspaceLayoutMode::Snap) {
+            places.push_back({*key, zones});
+        }
+    }
+    for (const Place& place : places) {
+        snap->commitMultiZoneSnap(canonicalId, place.zones, place.key.screenId,
+                                  PhosphorEngine::SnapIntent::AutoReplaced, place.key.desktop);
+    }
+    // A window on every workspace also needs its own state on the one in view. Without it, the zone of a hidden
+    // workspace counts there. The pass sends a zone in view to the window again, which would end a size of the user.
+    const auto shownDesktop =
+        static_cast<int>(m_compositor->workspacePosition(m_compositor->activeWorkspaceForOutput(vh->output)));
+    if (vh->sticky && !places.empty() && !std::ranges::contains(places, shownDesktop, [](const Place& place) {
+            return place.key.desktop;
+        })) {
+        PhosphorEngine::DesktopSpan everywhere;
+        everywhere.known = true;
+        everywhere.sticky = true;
+        m_runtime->tilingService()->reconcileWindowMembership(canonicalId, everywhere);
+    }
+}
+
 void PlacementController::syncTabGroupTiles()
 {
     if (!m_running || !m_compositor || !m_runtime || !m_runtime->tilingService()) {
@@ -5759,7 +5807,11 @@ void PlacementController::syncTabGroupTiles()
         // strip has no swap of two windows, so there the tab opens as a new column.
         const ViewHot* const oldHot = m_compositor->views().hot(oldHolder);
         const ViewHot* const vh = m_compositor->views().hot(id);
-        const bool takesTile = !oldHot || !oldHot->mapped || (vh && vh->tabGroup.isValid());
+        const bool isClosed = !oldHot || !oldHot->mapped;
+        if (isClosed) {
+            takeZoneOfClosedTab(id, oldHolder);
+        }
+        const bool takesTile = isClosed || (vh && vh->tabGroup.isValid());
         const QString screenId = engineScreenForView(id);
         if (auto* const tiles = m_runtime->autotileService(); tiles && takesTile && m_tilingHandler
             && m_tilingHandler->isManagedScreen(screenId) && !m_tilingHandler->isScrollingScreen(screenId)) {

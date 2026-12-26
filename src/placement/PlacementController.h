@@ -783,6 +783,9 @@ private:
     void restorePlaces(const QSet<QString>& screens);
     /// Keeps one window per tab group in the engines, so that a group is one tile or one column.
     void syncTabGroupTiles();
+    /// The first tab @p closed of a group in a zone closes. The tab @p id, which the engine knows the group by now, or
+    /// which is alone now, takes the zone.
+    void takeZoneOfClosedTab(ViewId id, ViewId closed);
     /// Gives a view back a free frame size where it stands. The engine keeps no position for it.
     void restoreFreeSize(ViewId vid, int width, int height);
     void handleWindowScreenCrossing(ViewId id, const QString& prevScreen, const QString& currentScreen);
