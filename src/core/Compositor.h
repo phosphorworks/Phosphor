@@ -3571,6 +3571,9 @@ private:
     /// the controls of the overview come below the pointer. Also false while the session is locked.
     [[nodiscard]] bool overlaysTakePointer() const noexcept;
     void updatePointerAfterGrabOrUnlock(std::uint32_t timeMs, bool mayMoveFocus = true);
+    /// The overview, the cube or the 3D overview changed what is below the pointer. The window with the focus keeps it
+    /// until the next motion or press, also when the user releases a button that was down.
+    void updatePointerAfterOverview();
     void recordPointerActivityForCursor(std::uint64_t nowNs, double dx, double dy);
     void updateShakeToFind(std::uint64_t nowNs, double dx, double dy);
     void applyDeferredFocusTarget(ViewId target, bool clearFocus);
@@ -4027,6 +4030,7 @@ private:
     std::uint64_t m_staticBackdropRevision = 1;
     std::array<std::uint32_t, 8> m_ssdConsumedButtons{};
     std::uint8_t m_ssdConsumedButtonCount = 0;
+    bool m_focusWaitsForPointer = false; ///< See updatePointerAfterOverview()
     std::array<std::uint32_t, 16> m_overviewConsumedKeys{};
     std::uint8_t m_overviewConsumedKeyCount = 0;
     void snapOverviewAnimationToTarget();
