@@ -39,6 +39,8 @@ struct OverlayPart
               const QVariantMap& properties, const Options& options);
     /// Gives the window the global rect @p rect on @p output and shows it.
     void place(const Compositor& compositor, OutputId output, const RectI& rect);
+    /// Gives the window the keyboard before all clients, or takes it away.
+    void setKeyboard(bool exclusive);
     void close();
     /// Deletes the window now, before the engine of its item goes. Not for use in a handler of the item.
     void destroy();

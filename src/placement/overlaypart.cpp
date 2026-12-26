@@ -90,6 +90,14 @@ void OverlayPart::place(const Compositor& compositor, OutputId output, const Rec
     window->setVisible(true);
 }
 
+void OverlayPart::setKeyboard(bool exclusive)
+{
+    if (handle) {
+        handle->setKeyboardInteractivity(exclusive ? PhosphorLayer::KeyboardInteractivity::Exclusive
+                                                   : PhosphorLayer::KeyboardInteractivity::None);
+    }
+}
+
 void OverlayPart::close()
 {
     handle.reset();

@@ -700,6 +700,10 @@ struct WorkspaceStreamState
     WorkspaceId overviewRenamedWorkspace; ///< The workspace that the user gives a name inside overview
     OutputId overviewRenamedOutput; ///< The output that shows the name field
     ViewId overviewHoveredView; ///< Pointer-hovered window card inside an overview tile
+    ViewId overviewSelectedView; ///< The window that the user selected with a key, or invalid for the last focused one
+    bool overviewShowsCursor = false; ///< The last input was a key, so the selected window shows the keyboard cursor
+    OutputId overviewControlsOutput; ///< The output where Tab gave the keyboard to the controls, or invalid
+    bool overviewControlsFromEnd = false; ///< Shift+Tab came to the controls, so the last one gets the focus
     float overviewProgress = 0.0f; ///< Smooth zoom progress: 0.0 = desktop, 1.0 = overview
     float overviewStartProgress = 0.0f; ///< Starting progress of the active overview animation leg
     float overviewTargetProgress = 0.0f; ///< Target progress (1.0 when opening, 0.0 when closing)

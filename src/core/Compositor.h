@@ -2636,7 +2636,8 @@ public:
     void setOverviewStrips(std::vector<OverviewStrip> strips);
     /// The windows of @p workspace from the lowest one to the highest one.
     void overviewWindows(OutputId outputId, WorkspaceId workspace, std::vector<OverviewWindow>& out) const;
-    /// The window of @p windows that the user used last on @p workspace, or else the highest one.
+    /// The window of @p windows that the user selected with a key. Without one, the window that the user used last on
+    /// @p workspace, or else the highest one.
     [[nodiscard]] ViewId overviewSelectedView(OutputId outputId, WorkspaceId workspace,
                                               std::span<const OverviewWindow> windows) const;
     /// @p area with the whole strip of @p windows.
@@ -2647,8 +2648,18 @@ public:
                               std::vector<WorkspaceStreamTile>& outTiles) const;
     void computeOverviewTiles(OutputId outputId, std::vector<WorkspaceStreamTile>& outTiles) const;
     [[nodiscard]] OverviewHit overviewHitAt(double globalX, double globalY, ViewId excludeView = {}) const;
+    /// The window next to the selected one in the direction (@p dx, @p dy), or an invalid id at the edge.
+    [[nodiscard]] static ViewId overviewNeighbor(const OverviewSections& sections, std::int32_t dx, std::int32_t dy);
     /// Makes @p workspace the large one, and brings its card into view.
     void selectOverviewWorkspace(WorkspaceId workspace);
+    /// Goes to @p view on @p workspace and closes the overview. Without a view, it goes to the workspace.
+    void openFromOverview(WorkspaceId workspace, OutputId outputId, ViewId view = {});
+    /// Closes the overview and goes back to the workspace where the user opened it.
+    void dismissOverview();
+    /// Gives the keyboard to the controls of the overview of @p outputId, or back to the windows with an invalid id.
+    void setOverviewControlsFocus(OutputId outputId, bool fromEnd = false);
+    /// Runs the action of a key in the overview. A modal part of the interface gives the keys that it does not use.
+    bool handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t keysym, std::uint32_t mods);
     /// Moves the strip or the column below the pointer. False when nothing there scrolls.
     bool scrollOverviewAt(double globalX, double globalY, double dx, double dy, bool isSmooth);
     [[nodiscard]] const OverviewDragState& overviewDrag() const noexcept
@@ -2685,6 +2696,11 @@ public:
     {
         return m_workspaceStream.overviewSelectedWorkspace;
     }
+    /// The output below the pointer, or else the default one. The keys of the overview are for it.
+    [[nodiscard]] OutputId overviewFocusOutput() const noexcept;
+    /// The output with the selected window, which Enter opens. It is overviewFocusOutput(), but when each output has
+    /// its own workspaces, the selection stays on its output until the next key.
+    [[nodiscard]] OutputId overviewCursorOutput() const noexcept;
     [[nodiscard]] WorkspaceId overviewHoveredWorkspace() const noexcept
     {
         return m_workspaceStream.overviewHoveredWorkspace;
@@ -3825,10 +3841,8 @@ private:
     std::uint8_t m_overviewConsumedKeyCount = 0;
     void snapOverviewAnimationToTarget();
     void resetOverviewState() noexcept;
-    [[nodiscard]] OutputId overviewFocusOutput() const noexcept;
     [[nodiscard]] bool isTopOrOverlayLayerKeyboardFocused() const noexcept;
     [[nodiscard]] bool isShortcutsInhibitedEffective() const noexcept;
-    bool handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t keysym, std::uint32_t mods);
     void updateOverviewHoverAt(double globalX, double globalY) noexcept;
     [[nodiscard]] OverviewScroll& overviewScrollOf(OutputId output);
     void revealOverviewSelection(bool animate);
@@ -3841,6 +3855,7 @@ private:
     /// After a scroll, a different window can be below the pointer.
     void refreshOverviewHover();
     bool m_overviewStepped = false;
+    void clearOverviewCursor() noexcept;
     bool m_sessionLockLatchedNotified = false;
     /// The outputs whose next flip of the primary plane shows a locked frame. One bit for each output.
     std::uint64_t m_lockedFlipMask = 0;
@@ -4026,6 +4041,10 @@ private:
     void executeHotCornerAction(HotCornerAction action);
     void clearPendingCornerAndEdgeDwell() noexcept;
     void navigateOverviewSelection(WorkspaceDirection dir);
+    /// Selects the next window in a direction. Left and right go on to the next workspace at the edge.
+    void moveOverviewSelection(WorkspaceDirection dir);
+    /// Moves the strip only as far as the selected window needs.
+    void revealOverviewWindow(OutputId output);
     void replayBufferedSwipeToClient() noexcept;
     void replayBufferedPinchToClient() noexcept;
     void resetGestureAndEdgeState() noexcept;

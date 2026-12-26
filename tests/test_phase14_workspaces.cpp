@@ -233,6 +233,7 @@ private Q_SLOTS:
     void overviewScrollsAfterAnOutputCame();
     void overviewShowsTheWindowsOfItsOutput();
     void overviewEndsItsScrollsBesideADisabledOutput();
+    void overviewKeysAreForOneOutput();
     void overviewShowsTheCardThatTheUserRenames();
     void focusHistoryStepsAndMoveToTheNextWorkspace();
     void windowSwitch();
@@ -2240,6 +2241,64 @@ void TestPhase14Workspaces::overviewEndsItsScrollsBesideADisabledOutput()
     f.comp.setReducedMotion(true);
     QVERIFY(!f.comp.isOverviewAnimating());
     QVERIFY(f.comp.workspaceStream().overviewHoveredWorkspace.isValid());
+}
+
+/// The keys act on the output below the pointer, or on the one where the controls have the keyboard.
+void TestPhase14Workspaces::overviewKeysAreForOneOutput()
+{
+    RowFixture f(2, WorkspaceConfig{.count = 2});
+    QVERIFY(f.ok);
+    const OutputId left = f.comp.outputs().ids().front();
+    const OutputId right = f.comp.outputs().ids().back();
+    const WorkspaceId workspace = f.comp.activeWorkspace();
+    std::vector<OverviewStrip> strips;
+    std::array<ViewId, 2> near;
+    std::array<ViewId, 2> far;
+    for (int i = 0; i < 2; ++i) {
+        const auto at = static_cast<std::size_t>(i);
+        near[at] = f.window(workspace, i);
+        far[at] = f.window(workspace, i);
+        strips.push_back(OverviewStrip{.output = i == 0 ? left : right,
+                                       .workspace = workspace,
+                                       .places = {{.view = near[at], .x = 1920 * i + 8, .y = 8},
+                                                  {.view = far[at], .x = 1920 * i + 2400, .y = 8}}});
+    }
+    f.comp.setOverviewStrips(std::move(strips));
+    f.comp.focusView(near[1]);
+    f.comp.focusView(near[0]);
+    f.comp.setWorkspaceOverview(true);
+    const auto key = [&f](std::uint32_t code) {
+        QVERIFY(f.comp.handleOverviewKey(code, 0, 0));
+    };
+    // The empty edges of the outputs, where the pointer is above nothing.
+    f.comp.injectPointerMotionAbsolute(1, 4, 4);
+    QCOMPARE(f.comp.overviewSections(left).selectedView, near[0]);
+
+    // The controls of the left output have the keyboard, and the pointer goes to the right output.
+    key(KEY_TAB);
+    QCOMPARE(f.comp.workspaceStream().overviewControlsOutput, left);
+    f.comp.injectPointerMotionAbsolute(2, 1924, 4);
+    key(KEY_RIGHT);
+    QCOMPARE(f.comp.workspaceStream().overviewSelectedView, far[0]);
+    QVERIFY2(f.comp.overviewSections(left).stripX > 0, "the strip of the window did not move");
+    QCOMPARE(f.comp.overviewSections(right).stripX, 0);
+
+    // The keyboard cursor follows the pointer to the other output, so both need a new frame.
+    OutputDamageRing* const damage = f.comp.outputDamageRing(left);
+    QVERIFY(damage);
+    damage->commitFrame(1);
+    QVERIFY(!damage->hasCurrentDamage());
+    f.comp.injectPointerMotionAbsolute(3, 4, 4);
+    QVERIFY(damage->hasCurrentDamage());
+
+    // An output that goes off has no controls and no name field.
+    key(KEY_TAB);
+    key(KEY_F2);
+    QCOMPARE(f.comp.workspaceStream().overviewRenamedOutput, left);
+    QVERIFY(f.comp.setOutputEnabled(left, false));
+    QVERIFY(!f.comp.workspaceStream().overviewControlsOutput.isValid());
+    QVERIFY(!f.comp.workspaceStream().overviewRenamedOutput.isValid());
+    QCOMPARE(f.comp.overviewFocusOutput(), right);
 }
 
 void TestPhase14Workspaces::overviewShowsTheCardThatTheUserRenames()

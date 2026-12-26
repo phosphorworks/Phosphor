@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 // The workspace overview: the place of its parts, its scroll positions and what the pointer hits.
 
@@ -160,6 +161,9 @@ ViewId Compositor::overviewSelectedView(OutputId outputId, WorkspaceId workspace
     if (windows.empty()) {
         return {};
     }
+    if (std::ranges::contains(windows, m_workspaceStream.overviewSelectedView, &OverviewWindow::view)) {
+        return m_workspaceStream.overviewSelectedView;
+    }
     ViewId last = lastFocusedView(workspace, outputId);
     if (const ViewHot* const vh = m_views.hot(last); vh && vh->tabGroup.isValid()) {
         if (const TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup)) {
@@ -253,6 +257,12 @@ OverviewSections Compositor::overviewSections(OutputId outputId) const
     if (out.selected < out.workspaces.size()) {
         overviewWindows(outputId, out.workspaces[out.selected], out.windows);
         out.selectedView = overviewSelectedView(outputId, out.workspaces[out.selected], out.windows);
+        if (out.selectedView.isValid()
+            && (out.selectedView == m_workspaceStream.overviewSelectedView || m_workspaceStream.overviewShowsCursor)) {
+            // The window that the user selects with a key comes to the front.
+            const auto it = std::ranges::find(out.windows, out.selectedView, &OverviewWindow::view);
+            std::rotate(it, it + 1, out.windows.end());
+        }
         out.content = overviewContent(out.layout.area, out.windows);
         if (hasScroll && scroll->workspace == out.workspaces[out.selected]) {
             // The strip goes back to its place on the screen while the overview closes.
@@ -438,7 +448,155 @@ void Compositor::selectOverviewWorkspace(WorkspaceId workspace)
         return;
     }
     m_workspaceStream.overviewSelectedWorkspace = workspace;
+    m_workspaceStream.overviewSelectedView = {};
     revealOverviewSelection(/*animate=*/true);
+}
+
+void Compositor::clearOverviewCursor() noexcept
+{
+    m_workspaceStream.overviewSelectedView = {};
+    m_workspaceStream.overviewShowsCursor = false;
+    m_workspaceStream.overviewControlsOutput = {};
+    m_workspaceStream.overviewControlsFromEnd = false;
+}
+
+void Compositor::setOverviewControlsFocus(OutputId outputId, bool fromEnd)
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    const OutputId next =
+        m_workspaceStream.overviewActive && !m_sessionLocked && oh && oh->enabled ? outputId : OutputId{};
+    if (m_workspaceStream.overviewControlsOutput != next) {
+        m_workspaceStream.overviewControlsOutput = next;
+        m_workspaceStream.overviewControlsFromEnd = fromEnd;
+        damageAllOutputs();
+    }
+}
+
+void Compositor::openFromOverview(WorkspaceId workspace, OutputId outputId, ViewId view)
+{
+    // The workspace changes before the overview closes, so the zoom ends at it and no slide starts.
+    if (m_workspaces.alive(workspace)) {
+        (void)activateWorkspace(workspace, outputId);
+    }
+    if (m_views.alive(view) && isViewVisibleOnActiveWorkspace(view)) {
+        raiseView(view);
+        focusView(view);
+    }
+    setWorkspaceOverview(false);
+}
+
+void Compositor::dismissOverview()
+{
+    const WorkspaceId original = m_workspaceStream.overviewOriginalWorkspace;
+    if (const WorkspaceHot* const hot = original.isValid() ? m_workspaces.hot(original) : nullptr) {
+        const OutputId output = hot->output.isValid() ? hot->output : overviewFocusOutput();
+        if (activeWorkspaceForOutput(output) != original) {
+            (void)activateWorkspace(original);
+        }
+    }
+    setWorkspaceOverview(false);
+}
+
+ViewId Compositor::overviewNeighbor(const OverviewSections& sections, std::int32_t dx, std::int32_t dy)
+{
+    const RectI& area = sections.layout.area;
+    const auto from = std::ranges::find(sections.windows, sections.selectedView, &OverviewWindow::view);
+    if (from == sections.windows.end() || area.isEmpty()) {
+        return {};
+    }
+    // The middle of a window, in parts of the work area. Thus the distance has the same weight on both axes.
+    const auto middle = [&area](const OverviewWindow& window) {
+        return std::pair{(window.frame.x - area.x + window.frame.width / 2.0) / area.width,
+                         (window.frame.y - area.y + window.frame.height / 2.0) / area.height};
+    };
+    const auto [fromX, fromY] = middle(*from);
+    // Windows can be exactly above each other, such as two that are maximized. The order of their ids is then the order
+    // of the keys, and the keys go through all of them before they go to the next place.
+    const bool isForward = dx > 0 || dy > 0;
+    const auto isBefore = [isForward](ViewId left, ViewId right) {
+        return isForward ? left.raw < right.raw : left.raw > right.raw;
+    };
+    constexpr double kSamePlace = 0.01;
+    ViewId same;
+    ViewId best;
+    double least = std::numeric_limits<double>::infinity();
+    for (const OverviewWindow& window : sections.windows) {
+        const auto [x, y] = middle(window);
+        const double along = dx * (x - fromX) + dy * (y - fromY);
+        const double across = std::abs(dx != 0 ? y - fromY : x - fromX);
+        const double distance = along + 2.0 * across;
+        if (window.view == from->view) {
+            continue;
+        }
+        if (std::abs(along) <= kSamePlace && across <= kSamePlace) {
+            if (isBefore(from->view, window.view) && (!same.isValid() || isBefore(window.view, same))) {
+                same = window.view;
+            }
+            continue;
+        }
+        if (along <= kSamePlace || (dx != 0 && across >= 0.9)) {
+            continue;
+        }
+        const bool isTie = best.isValid() && std::abs(distance - least) <= kSamePlace;
+        if (isTie ? isBefore(window.view, best) : distance < least) {
+            best = window.view;
+            least = distance;
+        }
+    }
+    return same.isValid() ? same : best;
+}
+
+void Compositor::moveOverviewSelection(WorkspaceDirection dir)
+{
+    const std::int32_t dx = dir == WorkspaceDirection::Right ? 1 : dir == WorkspaceDirection::Left ? -1 : 0;
+    const std::int32_t dy = dir == WorkspaceDirection::Down ? 1 : dir == WorkspaceDirection::Up ? -1 : 0;
+    const OutputId output = overviewFocusOutput();
+    OverviewSections sections = overviewSections(output);
+    // While a new layout waits for a window, the key goes by the places that the windows get.
+    for (OverviewWindow& window : sections.windows) {
+        const LayoutTransactionEntry* const entry = m_layoutTransactions.entryFor(window.view);
+        if (entry && !window.onStrip) {
+            window.frame = contentToFrameGeometry(window.view, entry->targetGeometry);
+        }
+    }
+    const ViewId next = overviewNeighbor(sections, dx, dy);
+    if (!next.isValid()) {
+        navigateOverviewSelection(dir);
+        return;
+    }
+    // The selection comes to this output.
+    selectOverviewWorkspace(sections.workspaces[sections.selected]);
+    m_workspaceStream.overviewSelectedView = next;
+    setOverviewControlsFocus({});
+    revealOverviewWindow(output);
+    damageAllOutputs();
+}
+
+void Compositor::revealOverviewWindow(OutputId output)
+{
+    const OverviewSections sections = overviewSections(output);
+    const auto it = std::ranges::find(sections.windows, sections.selectedView, &OverviewWindow::view);
+    if (it == sections.windows.end() || !it->onStrip || !sections.stripScrolls()) {
+        return;
+    }
+    const RectI& area = sections.layout.area;
+    const RectI& content = sections.content;
+    const bool vertical = sections.stripIsVertical();
+    const auto start = [vertical](const RectI& rect) {
+        return static_cast<double>(vertical ? rect.y : rect.x);
+    };
+    const auto end = [vertical](const RectI& rect) {
+        return static_cast<double>(vertical ? rect.bottom() : rect.right());
+    };
+    const double margin = static_cast<double>(kStripEndGap) * area.width / std::max(1, sections.layout.picture.width);
+    OverviewScrollAxis& strip = overviewScrollOf(output).strip;
+    const double last = end(it->frame) + margin - end(area);
+    const double first = start(it->frame) - margin - start(area);
+    strip.target = std::clamp(std::min(std::max(strip.target, last), first), start(content) - start(area),
+                              end(content) - end(area));
+    if (!m_effectsConfig.animationsEnabled || m_accessibility.reducedMotion) {
+        strip.at = strip.target;
+    }
 }
 
 void Compositor::navigateOverviewSelection(WorkspaceDirection dir)
@@ -451,21 +609,15 @@ void Compositor::navigateOverviewSelection(WorkspaceDirection dir)
     if (sections.selected >= count) {
         return;
     }
-    switch (dir) {
-    case WorkspaceDirection::Right:
-        if (sections.selected + 1 < count) {
-            selectOverviewWorkspace(sections.workspaces[sections.selected + 1]);
-        }
-        break;
-    case WorkspaceDirection::Left:
-        if (sections.selected > 0) {
-            selectOverviewWorkspace(sections.workspaces[sections.selected - 1]);
-        }
-        break;
-    case WorkspaceDirection::Down:
-    case WorkspaceDirection::Up:
-        break; // The workspaces have one order.
+    // The workspaces have one order, so Up and Down keep the workspace. Each key brings the selection to this output,
+    // also when there is no next workspace.
+    std::size_t next = sections.selected;
+    if (dir == WorkspaceDirection::Right && next + 1 < count) {
+        ++next;
+    } else if (dir == WorkspaceDirection::Left && next > 0) {
+        --next;
     }
+    selectOverviewWorkspace(sections.workspaces[next]);
 }
 
 bool Compositor::scrollOverviewAt(double globalX, double globalY, double dx, double dy, bool isSmooth)

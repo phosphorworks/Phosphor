@@ -67,6 +67,19 @@ Item {
         }
     }
 
+    // The cursor of the arrow keys on a workspace with no window. It is around the card of the large workspace.
+    Item {
+        x: root.overview.picture.x - Metrics.space8
+        y: root.overview.picture.y - Metrics.space8
+        width: root.overview.picture.width + 2 * Metrics.space8
+        height: root.overview.picture.height + 2 * Metrics.space8
+
+        FocusRing {
+            around: Metrics.radiusCard
+            visible: root.overview.cursor && root.overview.windows.length === 0
+        }
+    }
+
     // The picture of the large workspace. It has the scale of the windows while the overview opens or closes.
     Item {
         x: root.overview.stageOrigin.x
@@ -127,6 +140,7 @@ Item {
 
                 window: root.overview.windows[index] ?? root._noWindow
                 offset: window.onStrip ? root.overview.stripOffset : Qt.point(0, 0)
+                cursor: root.overview.cursor
             }
         }
 

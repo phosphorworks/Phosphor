@@ -2780,6 +2780,37 @@ private Q_SLOTS:
         QVERIFY(f.placement->emptyZones(workspace, output).empty());
     }
 
+    /// Two windows change their places, and the clients did not answer yet. The arrow keys use the new places.
+    void testOverviewArrowsUseThePlacesOfTheNewLayout()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-overviewarrows")));
+        const OutputId output = f.comp.outputs().ids().front();
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Off));
+        std::array<ViewId, 2> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.overviewarrows", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        const RectI left{100, 100, 400, 300};
+        const RectI right{700, 100, 420, 320};
+        QVERIFY(f.comp.setViewGeometry(views[0], left));
+        QVERIFY(f.comp.setViewGeometry(views[1], right));
+        QVERIFY(f.settle());
+        f.comp.focusView(views[0]);
+        f.comp.setWorkspaceOverview(true);
+        QCOMPARE(f.comp.overviewSections(output).selectedView, views[0]);
+        const std::array targets{LayoutTransactionTarget{.view = views[0], .targetGeometry = right},
+                                 LayoutTransactionTarget{.view = views[1], .targetGeometry = left}};
+        QVERIFY(f.comp.beginLayoutTransaction(targets) != 0);
+        QVERIFY(f.comp.layoutTransactions().hasActiveTransaction());
+        QCOMPARE(f.comp.views().hot(views[0])->geometry, left);
+        f.comp.injectKey(1, KEY_LEFT, true);
+        f.comp.injectKey(2, KEY_LEFT, false);
+        QCOMPARE(f.comp.overviewSections(output).selectedView, views[1]);
+        QVERIFY(f.settle());
+    }
+
     /// A client asks for a move of its window, and the window gets the focus with that. The strip scrolls to it.
     void testClickOnAColumnOutsideTheScreen()
     {

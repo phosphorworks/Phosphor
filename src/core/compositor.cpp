@@ -945,6 +945,12 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
     }
     oh->enabled = enabled;
     if (!enabled) {
+        if (m_workspaceStream.overviewRenamedOutput == id) {
+            setOverviewRenamedWorkspace({});
+        }
+        if (m_workspaceStream.overviewControlsOutput == id) {
+            setOverviewControlsFocus({});
+        }
         relocatePortalsForOutputs();
     }
     if (oh->bitIndex < 64) {
@@ -1966,6 +1972,9 @@ bool Compositor::removeOutput(OutputId id)
     clearOutputStripScrollState(id);
     if (m_workspaceStream.overviewRenamedOutput == id) {
         setOverviewRenamedWorkspace({});
+    }
+    if (m_workspaceStream.overviewControlsOutput == id) {
+        setOverviewControlsFocus({});
     }
     cancelOverviewDrag();
     relocatePortalsForOutputs();
@@ -9084,14 +9093,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                         } else if (drag.sourceWorkspace.isValid() && m_workspaces.alive(drag.sourceWorkspace)) {
                             // A press on an empty place of the large workspace does nothing.
                             if (drag.draggedView.isValid()) {
-                                // Activate target workspace before closing overview so zoom-in focuses the target
-                                // without launching a redundant SwitchSlide.
-                                (void)activateWorkspace(drag.sourceWorkspace, drag.output);
-                                if (isViewVisibleOnActiveWorkspace(drag.draggedView)) {
-                                    raiseView(drag.draggedView);
-                                    focusView(drag.draggedView);
-                                }
-                                setWorkspaceOverview(false);
+                                openFromOverview(drag.sourceWorkspace, drag.output, drag.draggedView);
                             }
                         } else {
                             // A press beside the workspaces and the tag chips closes the overview.
@@ -9174,6 +9176,9 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                 }
             }
             if (m_workspaceStream.overviewActive) {
+                m_workspaceStream.overviewShowsCursor = false;
+                setOverviewControlsFocus({});
+                damageAllOutputs();
                 // Clicking the overview canvas releases ON_DEMAND layer keyboard focus so overview regains keyboard
                 // navigation (unless a visible EXCLUSIVE layer surface holds focus).
                 if (isTopOrOverlayLayerKeyboardFocused()) {
@@ -9862,35 +9867,26 @@ bool Compositor::handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t key
     constexpr std::uint32_t kEvdevLeft = 105;
     constexpr std::uint32_t kEvdevRight = 106;
     constexpr std::uint32_t kEvdevDown = 108;
+    constexpr std::uint32_t kEvdevPageUp = 104;
+    constexpr std::uint32_t kEvdevPageDown = 109;
 
     const OutputId focusOut = overviewFocusOutput();
     const std::vector<WorkspaceId> outWorkspaces = workspacesForOutput(focusOut);
 
-    // Escape dismisses overview and restores the original workspace on its owning output.
     if (keysym == XKB_KEY_Escape || evdevKeycode == kEvdevEsc) {
-        const WorkspaceId origWs = m_workspaceStream.overviewOriginalWorkspace;
-        if (const WorkspaceHot* const origWh = origWs.isValid() ? m_workspaces.hot(origWs) : nullptr) {
-            const OutputId origOut = origWh->output.isValid() ? origWh->output : focusOut;
-            if (activeWorkspaceForOutput(origOut) != origWs) {
-                (void)activateWorkspace(origWs);
-            }
-        }
-        setWorkspaceOverview(false);
+        dismissOverview();
         return true;
     }
 
-    // Return / KP_Enter / Space switches to the highlighted workspace on its owning output and closes overview.
+    // Return, KP_Enter and Space go to the selected window, or to the selected workspace when it has no window.
     if (keysym == XKB_KEY_Return || keysym == XKB_KEY_KP_Enter || keysym == XKB_KEY_space
         || (keysym == XKB_KEY_NoSymbol
             && (evdevKeycode == kEvdevEnter || evdevKeycode == kEvdevKpEnter || evdevKeycode == kEvdevSpace))) {
-        WorkspaceId targetWs = m_workspaceStream.overviewSelectedWorkspace;
-        if (!targetWs.isValid() || !m_workspaces.alive(targetWs)) {
-            targetWs = activeWorkspaceForOutput(focusOut);
-        }
-        if (targetWs.isValid() && m_workspaces.alive(targetWs)) {
-            (void)activateWorkspace(targetWs);
-        }
-        setWorkspaceOverview(false);
+        const OutputId output = overviewCursorOutput();
+        const OverviewSections sections = overviewSections(output);
+        openFromOverview(sections.selected < sections.workspaces.size() ? sections.workspaces[sections.selected]
+                                                                        : WorkspaceId{},
+                         output, sections.selectedView);
         return true;
     }
 
@@ -9924,6 +9920,10 @@ bool Compositor::handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t key
     if (outWorkspaces.empty()) {
         return true;
     }
+    // A key shows the cursor, also when the pointer selected something before.
+    if (!std::exchange(m_workspaceStream.overviewShowsCursor, true)) {
+        damageAllOutputs();
+    }
 
     const bool isShiftTab = (keysym == XKB_KEY_ISO_Left_Tab)
         || ((keysym == XKB_KEY_Tab || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevTab))
@@ -9935,14 +9935,28 @@ bool Compositor::handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t key
     const bool isDown = (keysym == XKB_KEY_Down || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevDown));
     const bool isUp = (keysym == XKB_KEY_Up || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevUp));
 
-    if (isRight || isTab) {
-        navigateOverviewSelection(WorkspaceDirection::Right);
-    } else if (isLeft || isShiftTab) {
-        navigateOverviewSelection(WorkspaceDirection::Left);
+    const bool isNext = keysym == XKB_KEY_Next || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevPageDown);
+    const bool isPrior = keysym == XKB_KEY_Prior || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevPageUp);
+
+    if (isTab || isShiftTab) {
+        // The controls are for the workspace of their output.
+        if (const OverviewSections sections = overviewSections(focusOut);
+            sections.selected < sections.workspaces.size()) {
+            selectOverviewWorkspace(sections.workspaces[sections.selected]);
+        }
+        setOverviewControlsFocus(focusOut, isShiftTab);
+    } else if (isRight) {
+        moveOverviewSelection(WorkspaceDirection::Right);
+    } else if (isLeft) {
+        moveOverviewSelection(WorkspaceDirection::Left);
     } else if (isDown) {
-        navigateOverviewSelection(WorkspaceDirection::Down);
+        moveOverviewSelection(WorkspaceDirection::Down);
     } else if (isUp) {
-        navigateOverviewSelection(WorkspaceDirection::Up);
+        moveOverviewSelection(WorkspaceDirection::Up);
+    } else if (isNext) {
+        navigateOverviewSelection(WorkspaceDirection::Right);
+    } else if (isPrior) {
+        navigateOverviewSelection(WorkspaceDirection::Left);
     }
     return true;
 }
@@ -10425,7 +10439,13 @@ OutputId Compositor::layoutModeOutput() const noexcept
 void Compositor::putPointerAt(double globalX, double globalY)
 {
     const OutputId before = activeOutput();
+    // The keyboard cursor can follow the pointer to another output.
+    const bool hasCursor = m_workspaceStream.overviewActive && m_workspaceStream.overviewShowsCursor;
+    const OutputId cursorOutput = hasCursor ? overviewCursorOutput() : OutputId{};
     m_input.setPointerPosition(globalX, globalY);
+    if (hasCursor && overviewCursorOutput() != cursorOutput) {
+        damageAllOutputs();
+    }
     if (activeOutput() != before && m_placementObserver.onActiveOutputChanged) {
         m_placementObserver.onActiveOutputChanged(m_placementObserver.userData);
     }
