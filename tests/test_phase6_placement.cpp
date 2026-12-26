@@ -13489,6 +13489,285 @@ private Q_SLOTS:
         QCOMPARE(frame.intersected(RectI{0, 0, 800, 600}), frame);
     }
 
+    /// The first tab of a group in a zone closes. The group, or the tab that is left, keeps the zone.
+    void testGroupKeepsItsZoneWhenTheFirstTabCloses_data()
+    {
+        QTest::addColumn<bool>("isHidden");
+        QTest::addColumn<int>("tabs");
+        QTest::addColumn<bool>("isShown");
+        for (const bool isHidden : {false, true}) {
+            for (const int tabs : {2, 3}) {
+                for (const bool isShown : {false, true}) {
+                    QTest::addRow("%s, %d tabs, the tab that closes %s", isHidden ? "hidden workspace" : "in view",
+                                  tabs, isShown ? "shows" : "is hidden")
+                        << isHidden << tabs << isShown;
+                }
+            }
+        }
+    }
+    void testGroupKeepsItsZoneWhenTheFirstTabCloses()
+    {
+        QFETCH(const bool, isHidden);
+        QFETCH(const int, tabs);
+        QFETCH(const bool, isShown);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneclose")));
+        const ViewId first = f.openSnapped(1);
+        QVERIFY(first.isValid());
+        const RectI frame = f.comp.viewFrameGeometry(first);
+        const TabGroupId group = f.comp.createTabGroup(first);
+        std::vector<ViewId> others;
+        RectI own;
+        for (int i = 1; i < tabs; ++i) {
+            QVERIFY(f.open(static_cast<std::size_t>(i), "app.other", 300, 200));
+            others.push_back(f.comp.stackingOrder().back());
+            own = f.comp.viewFrameGeometry(others.back());
+            QVERIFY(f.comp.addViewToTabGroup(group, others.back()));
+        }
+        QVERIFY(f.comp.activateTabInGroup(group, isShown ? first : others.back()));
+        QVERIFY(f.settle());
+        auto* const windows = f.placement->runtime()->windowTracker();
+        const QString zone = windows->getZoneForWindow(f.placement->canonicalIdForView(first));
+        QVERIFY(!zone.isEmpty());
+        const WorkspaceId home = f.comp.activeWorkspace();
+        if (isHidden) {
+            QVERIFY(f.comp.activateWorkspace(f.comp.createWorkspace("second")));
+            QVERIFY(f.settle());
+        }
+        f.windows[0].destroy();
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        if (isHidden) {
+            QVERIFY(f.comp.activateWorkspace(home));
+            QVERIFY(f.settle());
+        }
+        const ViewId holder = others.front();
+        const ViewId shown = f.comp.shownTabFor(holder);
+        QCOMPARE(windows->getZoneForWindow(f.placement->canonicalIdForView(holder)), zone);
+        QVERIFY(f.comp.isViewTiled(shown));
+        QVERIFY(f.comp.views().hot(shown)->hasZoneFrame);
+        QCOMPARE(f.comp.viewFrameGeometry(shown), frame);
+        for (const ViewId other : others) {
+            // Only the first tab has the zone in the engine.
+            QCOMPARE(windows->getZoneForWindow(f.placement->canonicalIdForView(other)).isEmpty(), other != holder);
+        }
+        // The window leaves the zone with the own size that it had before.
+        windows->setWindowFloating(f.placement->canonicalIdForView(holder), true);
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(shown));
+        // The chips of a group are a part of its frame.
+        const RectI now = f.comp.viewFrameGeometry(shown);
+        QCOMPARE(QSize(now.width, now.height), QSize(own.width, own.height));
+    }
+
+    /// The user floats a group on a hidden workspace, where the engine still has its zone. The first tab closes, and
+    /// the other one floats without a zone.
+    void testAFloatingGroupTakesNoZoneWhenTheFirstTabCloses_data()
+    {
+        QTest::addColumn<bool>("isHidden");
+        QTest::newRow("in view") << false;
+        QTest::newRow("hidden workspace") << true;
+    }
+    void testAFloatingGroupTakesNoZoneWhenTheFirstTabCloses()
+    {
+        QFETCH(const bool, isHidden);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneclosefloat")));
+        const ViewId first = f.openSnapped(1);
+        QVERIFY(first.isValid());
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(f.open(1, "app.other", 300, 200));
+        const ViewId other = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.addViewToTabGroup(group, other));
+        QVERIFY(f.settle());
+        const WorkspaceId home = f.comp.activeWorkspace();
+        if (isHidden) {
+            QVERIFY(f.comp.activateWorkspace(f.comp.createWorkspace("second")));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(f.comp.setViewFloating(f.comp.shownTabFor(first), true));
+        QVERIFY(f.settle());
+        f.windows[0].destroy();
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        if (isHidden) {
+            QVERIFY(f.comp.activateWorkspace(home));
+            QVERIFY(f.settle());
+        }
+        const QString id = f.placement->canonicalIdForView(other);
+        QVERIFY(f.comp.views().hot(other)->floating);
+        QVERIFY(f.placement->runtime()->windowTracker()->getZoneForWindow(id).isEmpty());
+        QVERIFY(!f.comp.isViewTiled(other));
+    }
+
+    /// A group on every workspace has its zone on one of them. The first tab closes while another workspace shows.
+    void testStickyGroupKeepsItsZoneWhenTheFirstTabCloses()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneclosesticky")));
+        const ViewId first = f.openSnapped(1);
+        QVERIFY(first.isValid());
+        const RectI frame = f.comp.viewFrameGeometry(first);
+        const WorkspaceId home = f.comp.activeWorkspace();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(f.open(1, "app.other", 300, 200));
+        const ViewId other = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.addViewToTabGroup(group, other));
+        for (const ViewId tab : {first, other}) {
+            QVERIFY(f.comp.setViewSticky(tab, true) || f.comp.views().hot(tab)->sticky);
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateWorkspace(second));
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(f.comp.shownTabFor(first)));
+        f.windows[0].destroy();
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(other));
+        QVERIFY(f.comp.activateWorkspace(home));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(other));
+        QCOMPARE(f.comp.viewFrameGeometry(other), frame);
+    }
+
+    /// The user makes a window on every workspace smaller in its zone. The first tab of a group closes, and neither
+    /// that group nor another window goes back to the size of the zone.
+    void testAResizedStickyWindowKeepsItsSizeWhenAFirstTabCloses_data()
+    {
+        QTest::addColumn<bool>("isGroup");
+        QTest::newRow("the group") << true;
+        QTest::newRow("another window") << false;
+    }
+    void testAResizedStickyWindowKeepsItsSizeWhenAFirstTabCloses()
+    {
+        QFETCH(const bool, isGroup);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneclosesize")));
+        const ViewId first = f.openSnapped(1);
+        QVERIFY(first.isValid());
+        const WorkspaceId home = f.comp.activeWorkspace();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(f.open(1, "app.other", 300, 200));
+        const ViewId other = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.addViewToTabGroup(group, other));
+        QVERIFY(f.settle());
+        auto* const windows = f.placement->runtime()->windowTracker();
+        const auto idOf = [&f](ViewId view) {
+            return f.placement->canonicalIdForView(view);
+        };
+        ViewId resized = other;
+        if (isGroup) {
+            QVERIFY(f.comp.setViewSticky(first, true) || f.comp.views().hot(first)->sticky);
+            QVERIFY(f.comp.setViewSticky(other, true) || f.comp.views().hot(other)->sticky);
+        } else {
+            QVERIFY(f.open(2, "app.alone", 300, 200));
+            resized = f.comp.stackingOrder().back();
+            windows->snapEngine()->commitSnap(idOf(resized), windows->getZoneForWindow(idOf(first)),
+                                              QStringLiteral("OUT-1"));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.setViewSticky(resized, true));
+        }
+        QVERIFY(f.settle());
+        for (const WorkspaceId workspace : {second, home}) {
+            QVERIFY(f.comp.activateWorkspace(workspace));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(f.comp.isViewTiled(f.comp.shownTabFor(resized)));
+        if (isGroup) {
+            QVERIFY(f.comp.activateTabInGroup(group, other));
+            QVERIFY(f.settle());
+        }
+        RectI own = f.comp.views().hot(resized)->geometry;
+        own.width -= 120;
+        QVERIFY(f.comp.setViewGeometry(resized, own));
+        QVERIFY(f.settle());
+        const RectI frame = f.comp.viewFrameGeometry(resized);
+        f.windows[0].destroy();
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        QCOMPARE(windows->getZoneForWindow(idOf(other)).isEmpty(), false);
+        QCOMPARE(f.comp.viewFrameGeometry(resized), frame);
+    }
+
+    /// The session file has the zone of a closed first tab for the tab that took it, as for a window that the user
+    /// put there.
+    void testSessionHasTheZoneOfAClosedFirstTab_data()
+    {
+        QTest::addColumn<bool>("isTab");
+        QTest::newRow("a window alone") << false;
+        QTest::newRow("the first tab closed") << true;
+    }
+    void testSessionHasTheZoneOfAClosedFirstTab()
+    {
+        QFETCH(const bool, isTab);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneclosesession")));
+        const ViewId first = f.openSnapped(1);
+        QVERIFY(first.isValid());
+        const QString zone =
+            f.placement->runtime()->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(first));
+        QVERIFY(!zone.isEmpty());
+        if (isTab) {
+            const TabGroupId group = f.comp.createTabGroup(first);
+            QVERIFY(f.open(1, "app.other", 300, 200));
+            QVERIFY(f.comp.addViewToTabGroup(group, f.comp.stackingOrder().back()));
+            QVERIFY(f.settle());
+            f.windows[0].destroy();
+            f.client.pump(f.comp);
+            QVERIFY(f.settle());
+        }
+        const QJsonArray records =
+            ModeFixture::recordsOf(f.endSession(), isTab ? QStringLiteral("app.other") : QStringLiteral("app.snapped"));
+        QCOMPARE(records.size(), 1);
+        const QByteArray record = QJsonDocument(records.at(0).toObject()).toJson(QJsonDocument::Compact);
+        QVERIFY2(record.contains(zone.toUtf8()), record.constData());
+    }
+
+    /// The first tab of a group leaves and takes the zone of the group along. The other tab stays where it is, also on
+    /// a hidden workspace.
+    void testFirstTabTakesTheZoneAlong_data()
+    {
+        QTest::addColumn<bool>("isHidden");
+        QTest::newRow("in view") << false;
+        QTest::newRow("on a hidden workspace") << true;
+    }
+    void testFirstTabTakesTheZoneAlong()
+    {
+        QFETCH(const bool, isHidden);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snapfirsttab")));
+        const ViewId first = f.openSnapped(1);
+        QVERIFY(first.isValid());
+        const RectI frame = f.comp.viewFrameGeometry(first);
+        QVERIFY(f.open(1, "app.other", 300, 200));
+        const ViewId other = f.comp.stackingOrder().back();
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(group.isValid() && f.comp.addViewToTabGroup(group, other));
+        QVERIFY(f.comp.activateTabInGroup(group, other));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(other), frame);
+        const WorkspaceId home = f.comp.activeWorkspace();
+        if (isHidden) {
+            QVERIFY(f.comp.activateWorkspace(f.comp.createWorkspace("second")));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(f.comp.removeViewFromTabGroup(first));
+        QVERIFY(f.settle());
+        if (isHidden) {
+            QVERIFY(f.comp.activateWorkspace(home));
+            QVERIFY(f.settle());
+        }
+        auto* const windows = f.placement->runtime()->windowTracker();
+        QVERIFY(!windows->getZoneForWindow(f.placement->canonicalIdForView(first)).isEmpty());
+        QVERIFY(f.comp.isViewTiled(first));
+        QCOMPARE(f.comp.viewFrameGeometry(first), frame);
+        QVERIFY(windows->getZoneForWindow(f.placement->canonicalIdForView(other)).isEmpty());
+        QVERIFY(!f.comp.isViewTiled(other));
+        QCOMPARE(f.comp.viewFrameGeometry(other), frame);
+    }
+
     /// A window on every workspace has its zone on one of them. The border changes with the workspace, and the frame
     /// does not.
     void testStickySnappedWindowKeepsItsFrame()
