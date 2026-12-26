@@ -3397,6 +3397,94 @@ private Q_SLOTS:
         }
     }
 
+    /// A taskbar can minimize a window of a workspace that is not in view. The overview shows the workspace as it is
+    /// after the switch to it.
+    void testOverviewOfAHiddenWorkspaceWithoutAMinimizedWindow_data()
+    {
+        QTest::addColumn<WorkspaceLayoutMode>("mode");
+        QTest::addColumn<bool>("isOnBoth"); // the window is on the workspace in view too
+        QTest::newRow("scrolling") << WorkspaceLayoutMode::Scroll << false;
+        QTest::newRow("snapping") << WorkspaceLayoutMode::Snap << false;
+        QTest::newRow("snapping, on two workspaces") << WorkspaceLayoutMode::Snap << true;
+    }
+    void testOverviewOfAHiddenWorkspaceWithoutAMinimizedWindow()
+    {
+        QFETCH(WorkspaceLayoutMode, mode);
+        QFETCH(bool, isOnBoth);
+        const bool snaps = mode == WorkspaceLayoutMode::Snap;
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-overviewhidden")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const OutputId output = f.comp.outputs().ids().front();
+        if (snaps) {
+            QVERIFY(!f.assignColumns().isEmpty());
+        }
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, mode));
+        const auto zones = [&] {
+            std::vector<OverviewZones> all;
+            f.placement->collectOverviewZones(output, all);
+            const auto it = std::ranges::find(all, workspace, &OverviewZones::workspace);
+            return it == all.end() ? std::vector<OverviewZone>{} : it->zones;
+        };
+        const auto occupied = [&] {
+            std::vector<bool> out;
+            std::ranges::transform(zones(), std::back_inserter(out), &OverviewZone::occupied);
+            return out;
+        };
+        const auto places = [&] {
+            std::vector<OverviewStrip> strips;
+            f.placement->collectOverviewStrips(output, strips);
+            std::vector<std::pair<std::uint64_t, int>> out;
+            if (const auto it = std::ranges::find(strips, workspace, &OverviewStrip::workspace); it != strips.end()) {
+                for (const auto& place : it->places) {
+                    out.emplace_back(place.view.raw, place.x);
+                }
+            }
+            return out;
+        };
+        std::array<ViewId, 3> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.overviewhidden", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            if (snaps) {
+                f.placement->putInZone(views[i], output, workspace, zones()[i]);
+                QVERIFY(f.settle());
+            }
+        }
+        const WorkspaceId other = f.comp.createWorkspace("Other");
+        if (isOnBoth) {
+            QVERIFY(f.comp.pinViewToWorkspace(views[1], other));
+        }
+        QVERIFY(f.comp.activateWorkspace(other));
+        QVERIFY(f.settle());
+        const std::vector<bool> usedBefore = occupied();
+        const auto placesBefore = places();
+        QCOMPARE(usedBefore, snaps ? (std::vector<bool>{true, true, true}) : std::vector<bool>{});
+        QCOMPARE(placesBefore.size(), snaps ? std::size_t{0} : views.size());
+
+        QVERIFY(f.comp.setViewMinimized(views[1], true));
+        QVERIFY(f.settle());
+        const std::vector<bool> used = occupied();
+        const auto hidden = places();
+        QCOMPARE(used, snaps ? (std::vector<bool>{true, false, true}) : std::vector<bool>{});
+        QCOMPARE(hidden.size(), snaps ? std::size_t{0} : std::size_t{2});
+
+        QVERIFY(f.comp.activateWorkspace(workspace));
+        QVERIFY(f.settle());
+        QCOMPARE(occupied(), used);
+        QCOMPARE(places(), hidden);
+
+        // The window comes back to its place.
+        QVERIFY(f.comp.activateWorkspace(other));
+        QVERIFY(f.comp.setViewMinimized(views[1], false));
+        QVERIFY(f.settle());
+        QCOMPARE(occupied(), usedBefore);
+        const auto order = [](const auto& strip) {
+            return strip | std::views::keys | std::ranges::to<std::vector>();
+        };
+        QCOMPARE(order(places()), order(placesBefore));
+    }
+
     /// Two windows change their places, and the clients did not answer yet. The arrow keys use the new places.
     void testOverviewArrowsUseThePlacesOfTheNewLayout()
     {
