@@ -1281,8 +1281,8 @@ struct ModeFixture
         return windows[index].create(client, comp, appId, appId, w, h) && settle();
     }
 
-    /// The screen gets a layout of two columns on @p desktop. Returns the id of the left zone.
-    QString assignColumns(const QString& screen = QStringLiteral("OUT-1"), int desktop = 1)
+    /// The screen gets a layout of three columns on @p desktop. Returns the id of the zone @p column, from the left.
+    QString assignColumns(const QString& screen = QStringLiteral("OUT-1"), int desktop = 1, int column = 0)
     {
         auto* const layouts = placement->runtime()->layoutService();
         const QString layoutId = layouts->createLayout(QStringLiteral("TwoColumns"), QStringLiteral("columns"));
@@ -1290,7 +1290,21 @@ struct ModeFixture
         layouts->applyAssignmentChanges();
         const QJsonObject layout = QJsonDocument::fromJson(layouts->getLayout(layoutId).toUtf8()).object();
         const QJsonArray zones = layout.value(QStringLiteral("zones")).toArray();
-        return zones.at(0).toObject().value(QStringLiteral("id")).toString();
+        return zones.at(column).toObject().value(QStringLiteral("id")).toString();
+    }
+
+    /// The frame that the engine gives a window in @p zone.
+    RectI zoneFrame(const QString& zone, const QString& screen = QStringLiteral("OUT-1")) const
+    {
+        const QRect rect = placement->runtime()->windowTracker()->zoneGeometryRect(zone, screen);
+        return {rect.x(), rect.y(), rect.width(), rect.height()};
+    }
+
+    /// The engine puts each window back in its zone about 400 ms after a start or a new output. A test calls this when
+    /// its window has a zone and is not at the place of the zone.
+    void letWindowsLeaveTheirZones()
+    {
+        placement->runtime()->settings()->setKeepWindowsInZonesOnResolutionChange(false);
     }
 
     /// The user chooses tiling for @p desktop of OUT-1. A choice for the session is in no rule.
@@ -1310,10 +1324,11 @@ struct ModeFixture
         }
     }
 
-    /// Opens a window with a title bar and a frame of @p frame, and gives it the left zone of OUT-1.
-    ViewId openSnapped(const RectI& frame)
+    /// Opens a window with a title bar in the zone @p column of OUT-1. The window has the frame of that zone, so it
+    /// stays where it is when the engine puts the windows in their zones again.
+    ViewId openSnapped(int column = 0)
     {
-        const QString zone = assignColumns();
+        const QString zone = assignColumns(QStringLiteral("OUT-1"), 1, column);
         if (zone.isEmpty() || !open(0, "app.snapped", 300, 200)) {
             return {};
         }
@@ -1321,6 +1336,7 @@ struct ModeFixture
         comp.setViewServerDecorations(vid, true);
         placement->runtime()->windowTracker()->snapEngine()->commitSnap(placement->canonicalIdForView(vid), zone,
                                                                         QStringLiteral("OUT-1"));
+        const RectI frame = zoneFrame(zone);
         const bool placed = comp.setViewGeometry(vid, comp.frameToContentGeometry(vid, frame)) && settle();
         return placed && comp.isViewTiled(vid) && comp.viewFrameGeometry(vid) == frame ? vid : ViewId{};
     }
@@ -2090,7 +2106,7 @@ private Q_SLOTS:
     {
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonemax")));
-        const ViewId view = f.openSnapped(RectI{8, 8, 588, 784});
+        const ViewId view = f.openSnapped();
         QVERIFY(view.isValid());
         QVERIFY(f.comp.setViewMaximized(view, true));
         QVERIFY(f.settle());
@@ -2177,7 +2193,7 @@ private Q_SLOTS:
     {
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneonce")));
-        const ViewId view = f.openSnapped(RectI{8, 8, 388, 784});
+        const ViewId view = f.openSnapped();
         QVERIFY(view.isValid());
         auto* const tracker = f.placement->runtime()->windowTracker();
         f.comp.injectPointerMotionAbsolute(1, 100, 20);
@@ -2206,8 +2222,9 @@ private Q_SLOTS:
     {
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-dropsize")));
-        const ViewId target = f.openSnapped(RectI{8, 8, 388, 784});
+        const ViewId target = f.openSnapped();
         QVERIFY(target.isValid());
+        f.letWindowsLeaveTheirZones();
         const RectI smaller{8, 8, 300, 600};
         QVERIFY(f.comp.setViewGeometry(target, f.comp.frameToContentGeometry(target, smaller)));
         QVERIFY(f.open(1, "app.dropsize", 300, 200));
@@ -2237,8 +2254,9 @@ private Q_SLOTS:
         QFETCH(bool, moves);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneclick")));
-        const ViewId view = f.openSnapped(RectI{8, 8, 388, 784});
+        const ViewId view = f.openSnapped();
         QVERIFY(view.isValid());
+        f.letWindowsLeaveTheirZones();
         const RectI smaller{8, 8, 300, 784};
         QVERIFY(f.comp.setViewGeometry(view, f.comp.frameToContentGeometry(view, smaller)));
         QVERIFY(f.settle());
@@ -2266,8 +2284,7 @@ private Q_SLOTS:
         QFETCH(bool, holdsAgain);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonecancel")));
-        const RectI frame{8, 8, 588, 784};
-        const ViewId view = f.openSnapped(frame);
+        const ViewId view = f.openSnapped();
         QVERIFY(view.isValid());
         f.comp.injectPointerMotionAbsolute(1, 100, 20);
         QVERIFY(f.comp.beginInteractiveMove(view));
@@ -10647,6 +10664,7 @@ private Q_SLOTS:
         QFETCH(bool, grouped);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-dragout")));
+        f.letWindowsLeaveTheirZones();
         auto* const rt = f.placement->runtime();
         const QString layoutId =
             rt->layoutService()->createLayout(QStringLiteral("DragOutTwoCol"), QStringLiteral("columns"));
@@ -12348,6 +12366,8 @@ private Q_SLOTS:
         QVERIFY(f.open(0, "app.tabgap.a", 300, 200));
         const ViewId a = f.comp.stackingOrder().back();
         if (mode == 2) {
+            // The window keeps its own frame in the zone.
+            f.letWindowsLeaveTheirZones();
             rt->windowTracker()->snapEngine()->commitSnap(f.placement->canonicalIdForView(a), zone,
                                                           QStringLiteral("OUT-1"));
         }
@@ -12407,6 +12427,7 @@ private Q_SLOTS:
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snapframe")));
         auto* const rt = f.placement->runtime();
+        f.letWindowsLeaveTheirZones();
         const QString zone = f.assignColumns();
         QVERIFY(!zone.isEmpty());
         DecorationStyle style = f.comp.decorationStyle();
@@ -12470,7 +12491,7 @@ private Q_SLOTS:
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snapstate")));
         const OutputId second = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
         QVERIFY(second.isValid());
-        const ViewId vid = f.openSnapped(RectI{0, 0, 600, 800});
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
         const OutputId first = f.comp.views().hot(vid)->output;
         const auto setState = [&](bool on) {
@@ -12502,7 +12523,7 @@ private Q_SLOTS:
     {
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snaphidden")));
-        const ViewId vid = f.openSnapped(RectI{600, 0, 600, 800});
+        const ViewId vid = f.openSnapped(2);
         QVERIFY(vid.isValid());
         const WorkspaceId ws1 = f.comp.activeWorkspace();
         const WorkspaceId ws2 = f.comp.createWorkspace("second");
@@ -12523,9 +12544,9 @@ private Q_SLOTS:
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snapsticky")));
         // The left zone of the layout. The engine gives the window this place on each return.
-        const RectI frame{8, 8, 388, 784};
-        const ViewId vid = f.openSnapped(frame);
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
+        const RectI frame = f.comp.viewFrameGeometry(vid);
         const WorkspaceId ws1 = f.comp.activeWorkspace();
         const WorkspaceId ws2 = f.comp.createWorkspace("second");
         QVERIFY(f.comp.setViewSticky(vid, true));
@@ -12554,9 +12575,9 @@ private Q_SLOTS:
         QFETCH(QString, way);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snapoff")));
-        const RectI frame{0, 0, 600, 800};
-        const ViewId vid = f.openSnapped(frame);
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
+        const RectI frame = f.comp.viewFrameGeometry(vid);
         auto* const settings = f.placement->runtime()->settings();
         const auto disableScreen = [&](bool off) {
             settings->setDisabledMonitors(PhosphorZones::AssignmentEntry::Snapping,
@@ -12595,7 +12616,7 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QVERIFY(!f.comp.isViewTiled(vid));
         QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
-        QCOMPARE(f.comp.views().hot(vid)->geometry.x, 1);
+        QCOMPARE(f.comp.views().hot(vid)->geometry.x, frame.x + 1);
         QVERIFY(setSnapping(true));
         QVERIFY(f.settle());
         QVERIFY(
@@ -12696,9 +12717,9 @@ private Q_SLOTS:
     {
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tagzone")));
-        const RectI frame{8, 8, 588, 784};
-        const ViewId vid = f.openSnapped(frame);
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
+        const RectI frame = f.comp.viewFrameGeometry(vid);
         const std::array<std::string, 1> tags{"look"};
         QVERIFY(f.comp.setViewTags(vid, tags));
         QVERIFY(f.comp.activateWorkspace(f.comp.createWorkspace("second")));
@@ -12744,7 +12765,7 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         // The controller collects the crossings for a short time after a new output.
         QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
-        const ViewId first = f.openSnapped(RectI{8, 8, 588, 784});
+        const ViewId first = f.openSnapped();
         QVERIFY(first.isValid());
         const QString zone =
             f.placement->runtime()->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(first));
@@ -12833,7 +12854,7 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QVERIFY(f.comp.views().hot(views[1])->output != out2);
 
-        const RectI frame{1208, 8, 488, 684};
+        const RectI frame = f.zoneFrame(zone, QStringLiteral("OUT-2"));
         f.placement->runtime()->windowTracker()->snapEngine()->commitSnap(f.placement->canonicalIdForView(views[0]),
                                                                           zone, QStringLiteral("OUT-2"));
         QVERIFY(f.comp.setViewGeometry(views[0], f.comp.frameToContentGeometry(views[0], frame)));
@@ -12925,7 +12946,7 @@ private Q_SLOTS:
         QFETCH(bool, byRule);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonetotile")));
-        const ViewId vid = f.openSnapped(RectI{8, 8, 388, 784});
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
         auto* const rules = f.placement->runtime()->ruleService();
         const QString snaps = rules->getAllRules();
@@ -12964,9 +12985,9 @@ private Q_SLOTS:
     {
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-hiddenzone")));
-        const RectI frame{8, 8, 388, 784};
-        const ViewId vid = f.openSnapped(frame);
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
+        const RectI frame = f.comp.viewFrameGeometry(vid);
         const WorkspaceId first = f.comp.activeWorkspace();
         const WorkspaceId second = f.comp.createWorkspace("second");
         QVERIFY(f.comp.setWorkspaceLayoutMode(second, WorkspaceLayoutMode::Autotile));
@@ -12988,9 +13009,9 @@ private Q_SLOTS:
     {
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonenone")));
-        const RectI frame{8, 8, 388, 784};
-        const ViewId vid = f.openSnapped(frame);
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
+        const RectI frame = f.comp.viewFrameGeometry(vid);
         auto* const layouts = f.placement->runtime()->layoutService();
         layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), 1, QString(), QStringLiteral("none"));
         layouts->applyAssignmentChanges();
@@ -13011,9 +13032,9 @@ private Q_SLOTS:
         QFETCH(bool, maximized);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneunmap")));
-        const RectI frame{8, 8, 388, 784};
-        const ViewId vid = f.openSnapped(frame);
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
+        const RectI frame = f.comp.viewFrameGeometry(vid);
         QVERIFY(f.comp.views().hot(vid)->hasZoneFrame);
         if (maximized) {
             QVERIFY(f.comp.setViewMaximized(vid, true));
@@ -13403,7 +13424,7 @@ private Q_SLOTS:
     {
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zoneleaveunmap")));
-        const ViewId vid = f.openSnapped(RectI{8, 8, 388, 784});
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
         auto* const tracker = f.placement->runtime()->windowTracker();
         const QString id = f.placement->canonicalIdForView(vid);
@@ -13427,7 +13448,7 @@ private Q_SLOTS:
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-zonetabresize")));
         f.comp.setTabIndicatorConfig(ChipFixture::chips());
-        const ViewId first = f.openSnapped(RectI{8, 8, 388, 784});
+        const ViewId first = f.openSnapped();
         QVERIFY(first.isValid());
         f.comp.setViewServerDecorations(first, false);
         QVERIFY(f.open(1, "app.second", 300, 200));
@@ -13784,9 +13805,9 @@ private Q_SLOTS:
         QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
         auto* const settings = f.placement->runtime()->settings();
         settings->setDisabledMonitors(PhosphorZones::AssignmentEntry::Snapping, {QStringLiteral("OUT-2")});
-        const RectI frame{8, 8, 388, 784};
-        const ViewId vid = f.openSnapped(frame);
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
+        const RectI frame = f.comp.viewFrameGeometry(vid);
         f.comp.injectPointerMotionAbsolute(1, 100, 20);
         QVERIFY(f.comp.beginInteractiveMove(vid));
         f.comp.injectPointerMotionAbsolute(2, 1600, 60);
@@ -13806,9 +13827,9 @@ private Q_SLOTS:
     {
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-hiddensnapoff")));
-        const RectI frame{8, 8, 588, 784};
-        const ViewId vid = f.openSnapped(frame);
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
+        const RectI frame = f.comp.viewFrameGeometry(vid);
         const WorkspaceId first = f.comp.activeWorkspace();
         const WorkspaceId second = f.comp.createWorkspace("second");
         QVERIFY(f.comp.activateWorkspace(second));
@@ -13829,7 +13850,7 @@ private Q_SLOTS:
     {
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-offunsaved")));
-        const ViewId vid = f.openSnapped(RectI{0, 0, 600, 800});
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
         WorkspacesIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
         auto* const settings = f.placement->runtime()->settings();
@@ -16404,7 +16425,7 @@ private Q_SLOTS:
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-offwhole")));
         WorkspacesIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
-        const ViewId view = f.openSnapped(RectI{8, 8, 588, 784});
+        const ViewId view = f.openSnapped();
         QVERIFY(view.isValid());
         QVERIFY(ipc.setLayoutMode({}, before));
         QVERIFY(f.settle());
@@ -16470,7 +16491,7 @@ private Q_SLOTS:
         const WorkspaceId workspace = f.comp.activeWorkspace();
         const QString screen = f.placement->screenIdForOutput(f.comp.primaryOutput());
         WorkspacesIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
-        const ViewId vid = f.openSnapped(RectI{8, 8, 588, 784});
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
         const QString id = f.placement->canonicalIdForView(vid);
         const WorkspaceId second = f.comp.createWorkspace("second");
@@ -16571,9 +16592,9 @@ private Q_SLOTS:
         const WorkspaceId workspace = f.comp.activeWorkspace();
         const QString number = QString::number(f.comp.workspacePosition(workspace));
         WorkspacesIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
-        const RectI zone{8, 8, 388, 784};
-        const ViewId vid = f.openSnapped(zone);
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
+        const RectI zone = f.comp.viewFrameGeometry(vid);
         QCOMPARE(f.comp.viewFrameGeometry(vid), zone);
         const WorkspaceId second = f.comp.createWorkspace("second");
         // The engine applies all zones once more 400 ms after its start. That must not hide a missing layout.
@@ -16664,9 +16685,9 @@ private Q_SLOTS:
     {
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snaphiddenfloat")));
-        const RectI frame{0, 0, 600, 800};
-        const ViewId vid = f.openSnapped(frame);
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
+        const RectI frame = f.comp.viewFrameGeometry(vid);
         QVERIFY(f.comp.activateWorkspace(f.comp.createWorkspace("second")));
         QVERIFY(f.settle());
         QVERIFY(f.comp.setViewFloating(vid, true));
@@ -16683,19 +16704,20 @@ private Q_SLOTS:
     {
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snapresize")));
-        const ViewId vid = f.openSnapped(RectI{100, 100, 500, 400});
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
-        f.comp.injectPointerMotionAbsolute(100, 600.0, 300.0);
+        const double edge = f.comp.viewFrameGeometry(vid).right();
+        f.comp.injectPointerMotionAbsolute(100, edge, 300.0);
         f.comp.injectPointerButton(101, BTN_LEFT, true);
         QVERIFY(f.comp.beginInteractiveResize(vid, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT, BTN_LEFT));
-        f.comp.injectPointerMotionAbsolute(110, 620.0, 300.0);
+        f.comp.injectPointerMotionAbsolute(110, edge + 20.0, 300.0);
         QVERIFY(f.settle());
         QVERIFY(f.comp.setViewMaximized(vid, true));
         QVERIFY(f.settle());
         QVERIFY(f.comp.setViewMaximized(vid, false));
         QVERIFY(f.settle());
         const int before = f.comp.views().hot(vid)->geometry.width;
-        f.comp.injectPointerMotionAbsolute(120, 660.0, 300.0);
+        f.comp.injectPointerMotionAbsolute(120, edge + 60.0, 300.0);
         QVERIFY(f.settle());
         QCOMPARE(f.comp.views().hot(vid)->geometry.width, before + 40);
         f.comp.injectPointerButton(130, BTN_LEFT, false);
@@ -16791,6 +16813,7 @@ private Q_SLOTS:
     {
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tabzone")));
+        f.letWindowsLeaveTheirZones();
         auto* const rt = f.placement->runtime();
         const QString layoutId =
             rt->layoutService()->createLayout(QStringLiteral("TabZoneTwoCol"), QStringLiteral("columns"));
@@ -19550,9 +19573,10 @@ private Q_SLOTS:
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-dragback")));
         // The edge of the screen is too far away to pull the window.
-        const RectI frame{100, 100, 388, 600};
-        const ViewId view = f.openSnapped(frame);
+        f.placement->runtime()->settings()->setOuterGap(100);
+        const ViewId view = f.openSnapped();
         QVERIFY(view.isValid());
+        const RectI frame = f.comp.viewFrameGeometry(view);
         auto* const tracker = f.placement->runtime()->windowTracker();
         const QString id = f.placement->canonicalIdForView(view);
         QVERIFY(!tracker->getZoneForWindow(id).isEmpty());
@@ -19883,7 +19907,7 @@ private Q_SLOTS:
         QFETCH(bool, hidden);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-snapnone")));
-        const ViewId vid = f.openSnapped(RectI{8, 8, 388, 784});
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
         const WorkspaceId first = f.comp.activeWorkspace();
         if (hidden) {
@@ -20059,10 +20083,10 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         // The controller collects the crossings for a short time after a new output.
         QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
-        const RectI frame{8, 8, 388, 784};
         std::array<ViewId, 2> tabs;
-        tabs[0] = f.openSnapped(frame);
+        tabs[0] = f.openSnapped();
         QVERIFY(tabs[0].isValid());
+        const RectI frame = f.comp.viewFrameGeometry(tabs[0]);
         const TabGroupId group = f.comp.createTabGroup(tabs[0]);
         QVERIFY(f.open(1, "app.hiddenmove", 300, 200));
         tabs[1] = f.comp.stackingOrder().back();
@@ -20152,7 +20176,7 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
         std::array<ViewId, 3> tabs;
-        tabs[0] = f.openSnapped(RectI{8, 8, 388, 784});
+        tabs[0] = f.openSnapped();
         QVERIFY(tabs[0].isValid());
         const TabGroupId group = f.comp.createTabGroup(tabs[0]);
         for (std::size_t i = 1; i < tabs.size(); ++i) {
@@ -20303,9 +20327,9 @@ private Q_SLOTS:
     {
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-hiddensnapoff")));
-        const RectI frame{8, 8, 388, 784};
-        const ViewId vid = f.openSnapped(frame);
+        const ViewId vid = f.openSnapped();
         QVERIFY(vid.isValid());
+        const RectI frame = f.comp.viewFrameGeometry(vid);
         const WorkspaceId first = f.comp.activeWorkspace();
         const WorkspaceId second = f.comp.createWorkspace("second");
         QVERIFY(f.comp.setWorkspaceLayoutMode(second, WorkspaceLayoutMode::Autotile));
