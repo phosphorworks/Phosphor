@@ -26,6 +26,7 @@
 #include <PhosphorEngineRuntime/ControlService.h>
 #include <PhosphorEngineRuntime/DecorationSurfaces.h>
 #include <PhosphorEngineRuntime/DragResolver.h>
+#include <PhosphorEngineRuntime/GeometryUtils.h>
 #include <PhosphorEngineRuntime/IIdleSource.h>
 #include <PhosphorEngineRuntime/LayoutService.h>
 #include <PhosphorEngineRuntime/OverlayControlService.h>
@@ -55,13 +56,16 @@
 #include <PhosphorScreens/IPhysicalScreenSource.h>
 #include <PhosphorScreens/Manager.h>
 #include <PhosphorScreens/ScreenIdentity.h>
+#include <PhosphorScrollEngine/ScrollEngine.h>
 #include <PhosphorSnapEngine/SnapEngine.h>
 #include <PhosphorSurface/SurfacePackLocation.h>
 #include <PhosphorWorkspaces/IVirtualDesktopBackend.h>
 #include <PhosphorZoneRendering/OverlayPackLocation.h>
 #include <PhosphorZones/AssignmentEntry.h>
+#include <PhosphorZones/Layout.h>
 #include <PhosphorZones/LayoutRegistry.h>
 #include <PhosphorZones/LayoutUtils.h>
+#include <PhosphorZones/Zone.h>
 
 #include "xdg-shell-server-protocol.h"
 
@@ -1417,7 +1421,11 @@ void PlacementController::connectRuntimeSignals()
                                      const OutputHot* const oh = m_compositor->outputs().hot(oid);
                                      const RectI workArea = oh ? oh->workArea() : RectI{};
                                      const bool vertical = scrollAxisVerticalForScreen(req.screenId);
-                                     if (req.viewImmediate || !m_compositor->effectsConfig().animationsEnabled) {
+                                     // The overview has its own scroll position. Without this, the strip would
+                                     // still move when the overview is closed.
+                                     const WorkspaceStreamMode shown = m_compositor->workspaceStream().mode;
+                                     if (req.viewImmediate || shown == WorkspaceStreamMode::Overview
+                                         || !m_compositor->effectsConfig().animationsEnabled) {
                                          m_motionRuntime->applyStripImmediateDelta(
                                              oid, static_cast<double>(req.viewDelta), vertical, workArea);
                                      } else {
@@ -6051,6 +6059,67 @@ QString PlacementController::partInUse(WorkspaceId workspace, OutputId output) c
         part = m_runtime->screenManager()->virtualScreenAt(pointer, screenId);
     }
     return parts.contains(part) ? part : parts.first();
+}
+
+void PlacementController::collectOverviewStrips(OutputId output, std::vector<OverviewStrip>& out) const
+{
+    const auto* const engine =
+        m_running && m_runtime ? qobject_cast<PhosphorScrollEngine::ScrollEngine*>(m_runtime->scrollEngine()) : nullptr;
+    if (!engine || !partsOf(output).isEmpty()) {
+        return;
+    }
+    const QString screenId = screenIdForOutput(output);
+    for (const WorkspaceId workspace : m_compositor->workspacesForOutput(output)) {
+        if (runningLayoutMode(workspace, screenId) != WorkspaceLayoutMode::Scroll) {
+            continue;
+        }
+        OverviewStrip strip{.output = output,
+                            .workspace = workspace,
+                            .places = {},
+                            .vertical = scrollAxisVerticalForScreen(screenId)};
+        const int desktop = static_cast<int>(m_compositor->workspacePosition(workspace));
+        for (const auto& tile : engine->stripTilesForDesktop(screenId, desktop)) {
+            // The engine knows a tab group as one window, and the overview draws the tab that shows.
+            const ViewId view = m_compositor->shownTabFor(resolveViewByWindowId(tile.windowId));
+            if (!tile.hidden && view.isValid()) {
+                strip.places.push_back({.view = view, .x = tile.rect.x(), .y = tile.rect.y()});
+            }
+        }
+        out.push_back(std::move(strip));
+    }
+}
+
+std::vector<EmptyZone> PlacementController::emptyZones(WorkspaceId workspace, OutputId output) const
+{
+    std::vector<EmptyZone> out;
+    auto* const layouts = m_running && m_runtime ? m_runtime->layoutManager() : nullptr;
+    const auto* const tracker = layouts && m_runtime->windowTracker() ? m_runtime->windowTracker()->service() : nullptr;
+    if (!tracker) {
+        return out;
+    }
+    const int desktop = static_cast<int>(m_compositor->workspacePosition(workspace));
+    const QStringList parts = partsOf(output);
+    for (const QString& screenId : parts.isEmpty() ? QStringList{screenIdForOutput(output)} : parts) {
+        auto* const layout = runningLayoutMode(workspace, screenId) == WorkspaceLayoutMode::Snap
+            ? layouts->layoutForScreen(screenId, desktop, QString{})
+            : nullptr;
+        if (!layout) {
+            continue;
+        }
+        const QSet<QUuid> used = tracker->buildOccupiedZoneSet(screenId, desktop);
+        for (PhosphorZones::Zone* const zone : layout->zones()) {
+            if (used.contains(zone->id())) {
+                continue;
+            }
+            const QRect rect = PhosphorEngineRuntime::GeometryUtils::getZoneGeometryForScreen(
+                m_runtime->screenManager(), zone, nullptr, screenId, layout, m_runtime->settings(), layouts);
+            if (rect.isValid()) {
+                out.push_back(
+                    {.frame = RectI{rect.x(), rect.y(), rect.width(), rect.height()}, .number = zone->zoneNumber()});
+            }
+        }
+    }
+    return out;
 }
 
 bool PlacementController::isPartOff(WorkspaceId workspace, const QString& part) const

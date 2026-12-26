@@ -164,7 +164,9 @@ add_library(phosphor_core STATIC
     src/core/DamageRing.h
     src/core/DecorationStyle.h
     src/core/Effects.h
+    src/core/OverviewLayout.h
     src/core/effects.cpp
+    src/core/overviewlayout.cpp
     src/core/FrameScheduler.h
     src/core/Scene.h
     src/core/scene.cpp
@@ -191,6 +193,7 @@ add_library(phosphor_core STATIC
     src/core/Compositor.h
     src/core/compositor.cpp
     src/core/compositor_effects.cpp
+    src/core/compositor_overview.cpp
     src/backend/DmabufTypes.h
     src/backend/IBackend.h
     src/backend/HeadlessBackend.h
@@ -678,6 +681,7 @@ add_library(phosphor_placement STATIC
     src/placement/overviewview.cpp
     src/placement/phosphor_overview.qrc
     src/placement/SwitcherView.h
+    src/placement/WindowIconProvider.h
     src/placement/switcherview.cpp
     src/placement/phosphor_switcher.qrc
     src/placement/CompositorWorkspaceHost.h
@@ -1101,6 +1105,27 @@ if(BUILD_TESTING OR PHOSPHOR_BUILD_BENCHMARKS)
     )
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(phosphor_bench_frame PRIVATE
+            -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+        )
+    endif()
+
+    add_executable(phosphor_bench_overview
+        tests/bench_overview.cpp
+    )
+    target_link_libraries(phosphor_bench_overview
+        PRIVATE
+            phosphor_core
+            phosphor_qpa
+            phosphor_gpu
+            phosphor_placement
+            PkgConfig::WAYLAND_SERVER
+            PkgConfig::WAYLAND_CLIENT
+            Qt6::Gui
+    )
+    # It makes the client header of xdg-shell.
+    add_dependencies(phosphor_bench_overview phosphor_wayland_backend)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(phosphor_bench_overview PRIVATE
             -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
         )
     endif()

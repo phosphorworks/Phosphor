@@ -1,0 +1,131 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import QtQuick
+import Phosphor.Design
+
+// The title of a window in the large workspace, and its tabs below it. The compositor draws the window and its edge.
+// A higher window can cover a part of the title, so the item shows only the parts of `window.header`. The heights 36 and
+// 26 are also kOverviewTitleHeight and kOverviewTabsHeight in core/OverviewLayout.h, where the compositor uses them.
+Item {
+    id: root
+
+    required property var window
+    property point offset // how far the user moved the strip
+    readonly property real line: window.selected ? Metrics.focusWidth : Metrics.lineWidth
+
+    x: window.x - offset.x
+    y: window.y - offset.y
+    width: window.width
+    height: window.height
+
+    Repeater {
+        model: root.window.header.length
+
+        Item {
+            id: part
+
+            required property int index
+            readonly property var place: root.window.header[index] ?? null
+
+            x: place?.x ?? 0
+            y: place?.y ?? 0
+            width: place?.width ?? 0
+            height: place?.height ?? 0
+            clip: true
+
+            Item {
+                x: root.line - part.x
+                y: root.line - part.y
+                width: root.width - 2 * root.line
+                height: 36
+
+                Rectangle {
+                    anchors.fill: parent
+                    topLeftRadius: Metrics.radiusControl - root.line
+                    topRightRadius: topLeftRadius
+                    color: Theme.surface
+                }
+
+                Image {
+                    id: icon
+
+                    x: Metrics.padCard - root.line
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Metrics.iconSmall
+                    height: Metrics.iconSmall
+                    sourceSize: Qt.size(width * Screen.devicePixelRatio, height * Screen.devicePixelRatio)
+                    source: root.window.icon
+                }
+
+                Text {
+                    anchors.left: icon.right
+                    anchors.leftMargin: Metrics.iconGap
+                    anchors.right: parent.right
+                    anchors.rightMargin: Metrics.space8 + (badge.visible ? Metrics.space12 + badge.width : 0)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.window.title
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    color: root.window.selected ? Theme.text : Theme.muted
+                    font.family: Metrics.fontUi
+                    font.pixelSize: Metrics.textLabel
+                    font.weight: Metrics.weightStrong
+                }
+
+                Badge {
+                    id: badge
+
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Metrics.space12 - root.line
+                    visible: root.window.urgent
+                }
+            }
+
+            Rectangle {
+                x: root.line - part.x
+                y: 36 + root.line - part.y
+                width: root.width - 2 * root.line
+                height: 26
+                visible: root.window.tabs.length > 0
+                color: Theme.sidebar
+
+                Row {
+                    id: tabs
+
+                    // Each tab gets the same part of the row at most, so the last one shows its dot too.
+                    readonly property int count: root.window.tabs.length
+                    readonly property real most: Math.max(0, (parent.width - 2 * x + spacing) / Math.max(1, count) - spacing)
+
+                    x: Metrics.space8
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Metrics.space6
+
+                    Repeater {
+                        model: tabs.count
+
+                        Chip {
+                            id: tab
+
+                            required property int index
+                            readonly property var entry: root.window.tabs[index] ?? null
+
+                            width: Math.min(Math.ceil(implicitWidth), tabs.most)
+                            text: entry?.title ?? ""
+                            tone: entry?.current === true ? "accent" : "neutral"
+
+                            // At the corner, as on an app in the dock.
+                            Badge {
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.margins: -Metrics.space2
+                                visible: tab.entry?.urgent === true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

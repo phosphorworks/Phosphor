@@ -8,10 +8,13 @@
 #include <core/Handle.h>
 
 #include <QObject>
+#include <QPointF>
 #include <QRectF>
+#include <QSizeF>
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
+#include <QVariantMap>
 
 #include <memory>
 #include <string>
@@ -25,18 +28,44 @@ namespace Phosphor {
 class InProcessOverlayManager;
 class PlacementController;
 
-/// What the interface of the overview shows on one output. The QML of the overview reads it.
+/// What the interface of the overview shows on one output. The QML of the overview reads it. All places are in the
+/// coordinates of the output.
 class OverviewModel final : public QObject
 {
     Q_OBJECT
-    Q_PROPERTY(qreal progress READ progress NOTIFY progressChanged)
-    /// { x, y, width, height, text, icon, active } for each chip, in the coordinates of the output.
+    Q_PROPERTY(qreal progress READ progress NOTIFY stageChanged)
+    /// The top left corner of the picture of the large workspace, and its scale while the overview opens or closes.
+    Q_PROPERTY(QPointF stageOrigin READ stageOrigin NOTIFY stageChanged)
+    Q_PROPERTY(qreal stageScale READ stageScale NOTIFY stageChanged)
+    /// How far the user moved the strip, in the pixels of the picture.
+    Q_PROPERTY(QPointF stripOffset READ stripOffset NOTIFY stageChanged)
+    Q_PROPERTY(QRectF picture READ picture NOTIFY placesChanged)
+    Q_PROPERTY(QRectF column READ column NOTIFY placesChanged)
+    Q_PROPERTY(QSizeF card READ card NOTIFY placesChanged)
+    /// From one small workspace to the next.
+    Q_PROPERTY(qreal cardStep READ cardStep NOTIFY placesChanged)
+    /// The small workspaces are a row and not a column.
+    Q_PROPERTY(bool upright READ isUpright NOTIFY placesChanged)
+    Q_PROPERTY(qreal columnOffset READ columnOffset NOTIFY placesChanged)
+    /// { place, start, end, vertical, marks }. A bar without a width does not show.
+    Q_PROPERTY(QVariantMap stripBar READ stripBar NOTIFY barsChanged)
+    Q_PROPERTY(QVariantMap columnBar READ columnBar NOTIFY barsChanged)
+    /// { x, y, width, height, text, icon, active } for each chip.
     Q_PROPERTY(QVariantList chips READ chips NOTIFY chipsChanged)
-    /// { x, y, width, height, text, current } for each card with a name.
-    Q_PROPERTY(QVariantList names READ names NOTIFY namesChanged)
-    Q_PROPERTY(QRectF track READ track NOTIFY trackChanged)
-    Q_PROPERTY(qreal trackStart READ trackStart NOTIFY trackChanged)
-    Q_PROPERTY(qreal trackEnd READ trackEnd NOTIFY trackChanged)
+    /// { x, y, width, height, title, icon, selected, urgent, onStrip, header, tabs } for each window of the large
+    /// workspace, from the lowest one to the highest one, in the pixels of its picture. `header` has the parts of the
+    /// title that no window covers.
+    Q_PROPERTY(QVariantList windows READ windows NOTIFY windowsChanged)
+    /// { x, y, width, height, number, parts } for each zone of the large workspace that has no window. `parts` has the
+    /// parts of the zone that no window covers.
+    Q_PROPERTY(QVariantList zones READ zones NOTIFY zonesChanged)
+    /// { name, urgent, windows } for each workspace. The places of the windows are from 0 to 1.
+    Q_PROPERTY(QVariantList workspaces READ workspaces NOTIFY workspacesChanged)
+    /// Indexes into `workspaces`, or -1.
+    Q_PROPERTY(int selected READ selected NOTIFY marksChanged)
+    Q_PROPERTY(int hovered READ hovered NOTIFY marksChanged)
+    Q_PROPERTY(int target READ target NOTIFY marksChanged)
+    Q_PROPERTY(int renamed READ renamed NOTIFY marksChanged)
     /// "snapping", "tiling", "scrolling" or "off", for the selected workspace.
     Q_PROPERTY(QString mode READ mode NOTIFY modeChanged)
     /// The modes that can run: the engines that the settings turn on, and "off".
@@ -44,21 +73,48 @@ class OverviewModel final : public QObject
     Q_PROPERTY(QString renamedText READ renamedText CONSTANT)
 
 public:
+    /// A bar that shows a part of something longer.
+    struct Bar
+    {
+        QRectF place;
+        qreal start = 0.0;
+        qreal end = 1.0;
+        bool vertical = false;
+        QVariantList marks{}; ///< { title, from, to } for each window out of view that wants attention
+
+        [[nodiscard]] QVariantMap toMap() const;
+        [[nodiscard]] bool operator==(const Bar&) const = default;
+    };
+
     /// The state of one frame as plain data.
     struct State
     {
         qreal progress = 0.0;
+        QPointF stageOrigin;
+        qreal stageScale = 1.0;
+        QPointF stripOffset;
+        QRectF picture;
+        QRectF column;
+        QSizeF card;
+        qreal cardStep = 0.0;
+        bool isUpright = false;
+        qreal columnOffset = 0.0;
+        Bar stripBar;
+        Bar columnBar;
         QVariantList chips;
-        QVariantList names;
-        QRectF track;
-        qreal trackStart = 0.0;
-        qreal trackEnd = 1.0;
+        QVariantList windows;
+        QVariantList zones;
+        QVariantList workspaces;
+        int selected = -1;
+        int hovered = -1;
+        int target = -1;
+        int renamed = -1;
         QString mode;
         QString part; ///< The part of a split output that the mode is for
         QStringList modes;
         QString renamedText;
-        WorkspaceId selected;
-        WorkspaceId renamed;
+        WorkspaceId selectedId;
+        WorkspaceId renamedId;
     };
 
     OverviewModel(PlacementController* placement, Compositor* compositor, OutputId output, QObject* parent = nullptr);
@@ -69,25 +125,81 @@ public:
     {
         return m_state.progress;
     }
+    [[nodiscard]] QPointF stageOrigin() const
+    {
+        return m_state.stageOrigin;
+    }
+    [[nodiscard]] qreal stageScale() const
+    {
+        return m_state.stageScale;
+    }
+    [[nodiscard]] QPointF stripOffset() const
+    {
+        return m_state.stripOffset;
+    }
+    [[nodiscard]] QRectF picture() const
+    {
+        return m_state.picture;
+    }
+    [[nodiscard]] QRectF column() const
+    {
+        return m_state.column;
+    }
+    [[nodiscard]] QSizeF card() const
+    {
+        return m_state.card;
+    }
+    [[nodiscard]] qreal cardStep() const
+    {
+        return m_state.cardStep;
+    }
+    [[nodiscard]] bool isUpright() const
+    {
+        return m_state.isUpright;
+    }
+    [[nodiscard]] qreal columnOffset() const
+    {
+        return m_state.columnOffset;
+    }
+    [[nodiscard]] QVariantMap stripBar() const
+    {
+        return m_state.stripBar.toMap();
+    }
+    [[nodiscard]] QVariantMap columnBar() const
+    {
+        return m_state.columnBar.toMap();
+    }
     [[nodiscard]] QVariantList chips() const
     {
         return m_state.chips;
     }
-    [[nodiscard]] QVariantList names() const
+    [[nodiscard]] QVariantList windows() const
     {
-        return m_state.names;
+        return m_state.windows;
     }
-    [[nodiscard]] QRectF track() const
+    [[nodiscard]] QVariantList zones() const
     {
-        return m_state.track;
+        return m_state.zones;
     }
-    [[nodiscard]] qreal trackStart() const
+    [[nodiscard]] QVariantList workspaces() const
     {
-        return m_state.trackStart;
+        return m_state.workspaces;
     }
-    [[nodiscard]] qreal trackEnd() const
+    [[nodiscard]] int selected() const
     {
-        return m_state.trackEnd;
+        return m_state.selected;
+    }
+    [[nodiscard]] int hovered() const
+    {
+        return m_state.hovered;
+    }
+    [[nodiscard]] int target() const
+    {
+        return m_state.target;
+    }
+    [[nodiscard]] int renamed() const
+    {
+        return m_state.renamed;
     }
     [[nodiscard]] QString mode() const
     {
@@ -109,15 +221,21 @@ public:
     Q_INVOKABLE void pickMode(const QString& mode);
     Q_INVOKABLE void runAction(const QString& action);
     Q_INVOKABLE void measureChip(const QString& text, qreal width);
+    /// Tells the size of the mode control and of the longest row of actions.
+    Q_INVOKABLE void measureControls(qreal modesWidth, qreal actionsWidth, qreal height);
     /// Returns false when the workspace cannot have @p name, and the field stays.
     Q_INVOKABLE bool finishRename(const QString& name);
     Q_INVOKABLE void cancelRename();
 
 Q_SIGNALS:
-    void progressChanged();
+    void stageChanged();
+    void placesChanged();
+    void barsChanged();
     void chipsChanged();
-    void namesChanged();
-    void trackChanged();
+    void windowsChanged();
+    void zonesChanged();
+    void workspacesChanged();
+    void marksChanged();
     void modeChanged();
     void modesChanged();
     void chipMeasured(const QString& text, int width);
@@ -129,10 +247,10 @@ private:
     State m_state;
 };
 
-/// The interface parts of the workspace overview: the chips, the names, the scroll bar, the placement mode and the
-/// actions. The compositor draws the cards and gives the place of each part (Compositor::overviewSections()). The
-/// view shows its windows only while the overview is on the screen, and it follows the state of the compositor
-/// once in each frame.
+/// The interface parts of the workspace overview: the chips, the titles of the windows, the small workspaces, the
+/// scroll bars, the placement mode and the actions. The compositor draws the windows of the large workspace and gives
+/// the place of each part (Compositor::overviewSections()). The view shows its windows only while the overview is on
+/// the screen, and it follows the state of the compositor once in each frame.
 class OverviewView final : public QObject
 {
     Q_OBJECT
@@ -169,7 +287,12 @@ private:
     };
 
     [[nodiscard]] OverviewModel::State stateFor(OutputId output, const OverviewSections& sections) const;
+    /// The windows of the large workspace and of the small ones.
+    void describeWindows(OverviewModel::State& state, OutputId output, const OverviewSections& sections) const;
+    void describeBars(OverviewModel::State& state, const RectI& bounds, const OverviewSections& sections) const;
     void syncScreen(Screen& screen);
+    /// Gives the compositor the places of the windows on the strips.
+    void syncStrips();
     void openPart(Screen& screen, OverlayPart& part, const QString& file, bool interactive, bool keyboard,
                   QVariantMap properties = {});
     static void closeScreen(Screen& screen);

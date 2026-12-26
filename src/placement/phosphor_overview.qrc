@@ -3,6 +3,9 @@
 <RCC>
     <qresource prefix="/phosphor/overview">
         <file alias="OverviewLabels.qml">qml/OverviewLabels.qml</file>
+        <file alias="OverviewBar.qml">qml/OverviewBar.qml</file>
+        <file alias="OverviewTitle.qml">qml/OverviewTitle.qml</file>
+        <file alias="OverviewWorkspace.qml">qml/OverviewWorkspace.qml</file>
         <file alias="OverviewControls.qml">qml/OverviewControls.qml</file>
         <file alias="OverviewRename.qml">qml/OverviewRename.qml</file>
     </qresource>

@@ -4,12 +4,33 @@
 import QtQuick
 import Phosphor.Design
 
-// The text of the overview: the chips, the names below the cards and the scroll bar of a long row.
-// The compositor draws the cards, and it gives the place of each part. This item takes no input.
+// The parts of the overview that take no input: the chips, the titles of the windows in the large workspace, its empty
+// zones, the small workspaces and the scroll bars. The compositor draws the windows of the large workspace, and it gives
+// the place of each part.
 Item {
     id: root
 
     required property QtObject overview
+    // Each list has a number as its model and not the list itself, so an item stays and moves when a value changes.
+    // These stand in for an entry that is gone, until its item goes too.
+    readonly property var _noWindow: ({
+            "x": 0,
+            "y": 0,
+            "width": 0,
+            "height": 0,
+            "title": "",
+            "icon": "",
+            "selected": false,
+            "urgent": false,
+            "onStrip": false,
+            "header": [],
+            "tabs": []
+        })
+    readonly property var _noWorkspace: ({
+            "name": "",
+            "urgent": false,
+            "windows": []
+        })
 
     opacity: overview.progress
 
@@ -20,8 +41,6 @@ Item {
             id: place
 
             required property var modelData
-            // The room for the text: the chip without its icon and its margins.
-            readonly property real room: width - (whole.implicitWidth - fullText.advanceWidth)
 
             x: modelData.x
             y: modelData.y
@@ -39,72 +58,121 @@ Item {
                 Component.onCompleted: root.overview.measureChip(text, implicitWidth)
             }
 
-            TextMetrics {
-                id: fullText
-
-                font.family: Metrics.fontUi
-                font.pixelSize: Metrics.textCaption
-                font.weight: Metrics.weightStrong
-                text: place.modelData.text
-            }
-
-            TextMetrics {
-                id: shownText
-
-                font: fullText.font
-                text: place.modelData.text
-                elide: Text.ElideRight
-                elideWidth: Math.ceil(place.room)
-            }
-
             Chip {
                 anchors.fill: parent
                 iconName: place.modelData.icon
-                text: place.width < whole.implicitWidth ? shownText.elidedText : place.modelData.text
+                text: place.modelData.text
                 tone: place.modelData.active ? "accent" : "neutral"
-                Accessible.name: place.modelData.text
             }
         }
     }
 
-    Repeater {
-        model: root.overview.names
+    // The picture of the large workspace. It has the scale of the windows while the overview opens or closes.
+    Item {
+        x: root.overview.stageOrigin.x
+        y: root.overview.stageOrigin.y
+        width: root.overview.picture.width
+        height: root.overview.picture.height
+        scale: root.overview.stageScale
+        transformOrigin: Item.TopLeft
+        clip: true
 
-        Text {
-            required property var modelData
+        // The zones are below the windows, and the compositor draws the windows below this item. So a zone shows only the
+        // parts that no window covers.
+        Repeater {
+            model: root.overview.zones
 
-            x: modelData.x
-            y: modelData.y
-            width: modelData.width
-            height: modelData.height
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
-            text: modelData.text
-            textFormat: Text.PlainText
-            elide: Text.ElideRight
-            color: modelData.current ? Theme.text : Theme.muted
-            font.family: Metrics.fontUi
-            font.pixelSize: Metrics.textLabel
-            font.weight: modelData.current ? Metrics.weightStrong : Metrics.weightBody
+            Item {
+                id: zone
+
+                required property var modelData
+
+                x: modelData.x
+                y: modelData.y
+                width: modelData.width
+                height: modelData.height
+
+                Repeater {
+                    model: zone.modelData.parts
+
+                    Item {
+                        id: zonePart
+
+                        required property var modelData
+
+                        x: modelData.x
+                        y: modelData.y
+                        width: modelData.width
+                        height: modelData.height
+                        clip: true
+
+                        ZoneFrame {
+                            x: -zonePart.x
+                            y: -zonePart.y
+                            width: zone.width
+                            height: zone.height
+                            radius: Metrics.radiusControl
+                            label: zone.modelData.number
+                        }
+                    }
+                }
+            }
+        }
+
+        Repeater {
+            model: root.overview.windows.length
+
+            OverviewTitle {
+                required property int index
+
+                window: root.overview.windows[index] ?? root._noWindow
+                offset: window.onStrip ? root.overview.stripOffset : Qt.point(0, 0)
+            }
+        }
+
+        // An empty workspace has one quiet icon in the place of its windows.
+        Icon {
+            anchors.centerIn: parent
+            visible: root.overview.windows.length === 0 && root.overview.zones.length === 0
+            name: "window"
+            size: Metrics.iconLarge
+            color: Theme.muted
         }
     }
 
-    // The part of the row that the screen shows.
-    Rectangle {
-        x: root.overview.track.x
-        y: root.overview.track.y
-        width: root.overview.track.width
-        height: root.overview.track.height
-        radius: height / 2
-        visible: width > 0
-        color: Theme.track
+    OverviewBar {
+        bar: root.overview.stripBar
+    }
 
-        Rectangle {
-            x: parent.width * root.overview.trackStart
-            width: parent.width * (root.overview.trackEnd - root.overview.trackStart)
-            height: parent.height
-            radius: parent.radius
-            color: Theme.accent
+    Item {
+        x: root.overview.column.x
+        y: root.overview.column.y
+        width: root.overview.column.width
+        height: root.overview.column.height
+        clip: root.overview.columnBar.place.width > 0
+
+        Repeater {
+            model: root.overview.workspaces.length
+
+            OverviewWorkspace {
+                required property int index
+                readonly property real at: index * root.overview.cardStep - root.overview.columnOffset
+
+                x: root.overview.upright ? at : 0
+                y: root.overview.upright ? 0 : at
+                width: root.overview.card.width
+                height: root.overview.card.height
+                workspace: root.overview.workspaces[index] ?? root._noWorkspace
+                number: index + 1
+                selected: index === root.overview.selected
+                hovered: index === root.overview.hovered
+                isTarget: index === root.overview.target
+                renamed: index === root.overview.renamed
+            }
         }
+    }
+
+    OverviewBar {
+        bar: root.overview.columnBar
     }
 }

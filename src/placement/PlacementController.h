@@ -54,6 +54,13 @@ class PhosphorVirtualDesktopBackend;
 class SwitcherView;
 class Renderer;
 
+/// A zone of a snapping layout that has no window, in global logical coordinates.
+struct EmptyZone
+{
+    RectI frame;
+    int number = 0;
+};
+
 /// Configuration for embedding EngineRuntime inside Phosphor.
 struct PlacementControllerOptions
 {
@@ -293,6 +300,11 @@ public:
     [[nodiscard]] QVariantList describeParts(WorkspaceId workspace) const;
     /// The id that the engine has for the screen of @p id.
     [[nodiscard]] QString screenIdForOutput(OutputId id) const;
+    /// The strips of the workspaces of @p output that scroll, for the overview. An output with parts has none, because
+    /// its strips end at the edge of their part.
+    void collectOverviewStrips(OutputId output, std::vector<OverviewStrip>& out) const;
+    /// The zones without a window of @p workspace, when it snaps on @p output.
+    [[nodiscard]] std::vector<EmptyZone> emptyZones(WorkspaceId workspace, OutputId output) const;
     /// Runs one action of the overview on the workspace that @p output shows: "snap-all", "retile", "promote",
     /// "expand-column" or "equalize-columns". False for an action that is not known or without a running engine.
     bool runPlacementAction(const QString& action, OutputId output);

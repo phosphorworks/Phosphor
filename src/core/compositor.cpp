@@ -6740,53 +6740,6 @@ void Compositor::clearPendingCornerAndEdgeDwell() noexcept
     m_pendingDndEdgeDeadlineNs = 0;
 }
 
-void Compositor::navigateOverviewSelection(WorkspaceDirection dir)
-{
-    if (!m_workspaceStream.overviewActive || m_sessionLocked) {
-        return;
-    }
-    const OutputId focusOut = overviewFocusOutput();
-    const std::vector<WorkspaceId> outWorkspaces = workspacesForOutput(focusOut);
-    if (outWorkspaces.empty()) {
-        return;
-    }
-    const std::size_t count = outWorkspaces.size();
-    const WorkspaceId activeWs = activeWorkspaceForOutput(focusOut);
-    const WorkspaceId curWs = m_workspaceStream.overviewSelectedWorkspace;
-    std::size_t curIdx = 0;
-    bool foundCur = false;
-    for (std::size_t i = 0; i < count; ++i) {
-        if (outWorkspaces[i] == curWs) {
-            curIdx = i;
-            foundCur = true;
-            break;
-        }
-    }
-    if (!foundCur) {
-        for (std::size_t i = 0; i < count; ++i) {
-            if (outWorkspaces[i] == activeWs) {
-                curIdx = i;
-                break;
-            }
-        }
-    }
-
-    std::size_t nextIdx = curIdx;
-    switch (dir) {
-    case WorkspaceDirection::Right:
-        nextIdx = (curIdx + 1) % count;
-        break;
-    case WorkspaceDirection::Left:
-        nextIdx = (curIdx + count - 1) % count;
-        break;
-    case WorkspaceDirection::Down:
-    case WorkspaceDirection::Up:
-        return; // The workspaces are one row.
-    }
-    m_workspaceStream.overviewSelectedWorkspace = outWorkspaces[nextIdx];
-    damageAllOutputs();
-}
-
 void Compositor::executeHotCornerAction(HotCornerAction action)
 {
     switch (action) {
@@ -8901,15 +8854,10 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
             }
         }
         if (m_overviewDrag.dragging) {
-            OutputId hoverOut;
-            WorkspaceId hoverWs;
-            ViewId hoverView;
-            std::string hoverTag;
-            (void)hitTestOverviewTarget(globalX, globalY, hoverOut, hoverWs, hoverView, hoverTag,
-                                        m_overviewDrag.draggedView);
-            m_overviewDrag.hoverWorkspace = hoverWs;
-            m_overviewDrag.hoverView = hoverView;
-            m_overviewDrag.hoverTag = std::move(hoverTag);
+            OverviewHit hit = overviewHitAt(globalX, globalY, m_overviewDrag.draggedView);
+            m_overviewDrag.hoverWorkspace = hit.workspace;
+            m_overviewDrag.hoverView = hit.view;
+            m_overviewDrag.hoverTag = std::move(hit.tag);
             damageAllOutputs();
         }
         return;
@@ -8983,15 +8931,10 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
             }
         }
         if (m_overviewDrag.dragging) {
-            OutputId hoverOut;
-            WorkspaceId hoverWs;
-            ViewId hoverView;
-            std::string hoverTag;
-            (void)hitTestOverviewTarget(nextX, nextY, hoverOut, hoverWs, hoverView, hoverTag,
-                                        m_overviewDrag.draggedView);
-            m_overviewDrag.hoverWorkspace = hoverWs;
-            m_overviewDrag.hoverView = hoverView;
-            m_overviewDrag.hoverTag = std::move(hoverTag);
+            OverviewHit hit = overviewHitAt(nextX, nextY, m_overviewDrag.draggedView);
+            m_overviewDrag.hoverWorkspace = hit.workspace;
+            m_overviewDrag.hoverView = hit.view;
+            m_overviewDrag.hoverTag = std::move(hit.tag);
             damageAllOutputs();
         }
         return;
@@ -9136,17 +9079,22 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                         if (!drag.hoverTag.empty()) {
                             setWorkspaceOverview(false);
                             (void)toggleActiveTag(drag.hoverTag, drag.output);
+                        } else if (drag.startsOnCard) {
+                            selectOverviewWorkspace(drag.sourceWorkspace);
                         } else if (drag.sourceWorkspace.isValid() && m_workspaces.alive(drag.sourceWorkspace)) {
-                            // Activate target workspace before closing overview so zoom-in focuses the target
-                            // without launching a redundant SwitchSlide.
-                            (void)activateWorkspace(drag.sourceWorkspace, drag.output);
-                            if (drag.draggedView.isValid() && isViewVisibleOnActiveWorkspace(drag.draggedView)) {
-                                raiseView(drag.draggedView);
-                                focusView(drag.draggedView);
+                            // A press on an empty place of the large workspace does nothing.
+                            if (drag.draggedView.isValid()) {
+                                // Activate target workspace before closing overview so zoom-in focuses the target
+                                // without launching a redundant SwitchSlide.
+                                (void)activateWorkspace(drag.sourceWorkspace, drag.output);
+                                if (isViewVisibleOnActiveWorkspace(drag.draggedView)) {
+                                    raiseView(drag.draggedView);
+                                    focusView(drag.draggedView);
+                                }
+                                setWorkspaceOverview(false);
                             }
-                            setWorkspaceOverview(false);
                         } else {
-                            // Clicking outside all workspace tiles and tag pills dismisses overview.
+                            // A press beside the workspaces and the tag chips closes the overview.
                             setWorkspaceOverview(false);
                         }
                     }
@@ -9242,19 +9190,16 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                     }
                 }
                 if (button == 272 /* BTN_LEFT */) {
-                    OutputId hitOut;
-                    WorkspaceId hitWs;
-                    ViewId hitView;
-                    std::string hitTag;
-                    (void)hitTestOverviewTarget(m_input.pointerX(), m_input.pointerY(), hitOut, hitWs, hitView, hitTag);
+                    OverviewHit hit = overviewHitAt(m_input.pointerX(), m_input.pointerY());
                     m_overviewDrag = OverviewDragState{};
                     m_overviewDrag.active = true;
                     m_overviewDrag.dragging = false;
-                    m_overviewDrag.draggedView = hitView;
-                    m_overviewDrag.sourceWorkspace = hitWs;
-                    m_overviewDrag.hoverWorkspace = hitWs;
-                    m_overviewDrag.hoverTag = std::move(hitTag);
-                    m_overviewDrag.output = hitOut;
+                    m_overviewDrag.draggedView = hit.view;
+                    m_overviewDrag.sourceWorkspace = hit.workspace;
+                    m_overviewDrag.hoverWorkspace = hit.workspace;
+                    m_overviewDrag.hoverTag = std::move(hit.tag);
+                    m_overviewDrag.startsOnCard = hit.isCard;
+                    m_overviewDrag.output = hit.output;
                     m_overviewDrag.startX = m_input.pointerX();
                     m_overviewDrag.startY = m_input.pointerY();
                     m_overviewDrag.currentX = m_input.pointerX();
@@ -9601,6 +9546,9 @@ void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, dou
         double layerLx = 0.0;
         double layerLy = 0.0;
         if (!topOrOverlayLayerSurfaceAt(m_input.pointerX(), m_input.pointerY(), layerLx, layerLy).isValid()) {
+            const bool isVertical = axis == WL_POINTER_AXIS_VERTICAL_SCROLL;
+            (void)scrollOverviewAt(m_input.pointerX(), m_input.pointerY(), isVertical ? 0.0 : value,
+                                   isVertical ? value : 0.0, /*isSmooth=*/false);
             return;
         }
         if (std::isfinite(value) && std::abs(value) > 1e-6) {
@@ -9754,6 +9702,9 @@ void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t so
         double layerLx = 0.0;
         double layerLy = 0.0;
         if (!topOrOverlayLayerSurfaceAt(m_input.pointerX(), m_input.pointerY(), layerLx, layerLy).isValid()) {
+            (void)scrollOverviewAt(m_input.pointerX(), m_input.pointerY(), hasHoriz && !horizStop ? horizVal : 0.0,
+                                   hasVert && !vertStop ? vertVal : 0.0,
+                                   /*isSmooth=*/source != WL_POINTER_AXIS_SOURCE_WHEEL);
             return;
         }
     }
@@ -11488,6 +11439,10 @@ bool Compositor::removeWorkspace(WorkspaceId id)
         if (anyMappedRelocated || m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
             damageAllOutputs();
         }
+    }
+    if (m_workspaceStream.overviewActive) {
+        // The column is shorter, and the selection can be another workspace.
+        revealOverviewSelection(/*animate=*/true);
     }
     if (m_placementObserver.onViewStateChanged) {
         for (const ViewId vid : relocatedViews) {
@@ -15873,6 +15828,10 @@ void Compositor::notifyViewMetadataChanged(ViewId viewId)
     }
     if (ViewHot* const vh = m_views.hot(viewId)) {
         ++vh->titlebarCacheRevision;
+        if (m_workspaceStream.overviewActive) {
+            // The overview shows the title and the icon of each window, also of one that draws its own title bar.
+            damageAllOutputs();
+        }
         if (vh->tabGroup.isValid()) {
             if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup)) {
                 ++tgh->indicatorCacheRevision;

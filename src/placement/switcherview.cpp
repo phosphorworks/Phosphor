@@ -3,14 +3,12 @@
 
 #include <placement/SwitcherView.h>
 
-#include <gpu/SsdChromeCache.h>
 #include <placement/InProcessOverlayHost.h>
 #include <placement/OverviewView.h>
+#include <placement/WindowIconProvider.h>
 
 #include <QDateTime>
-#include <QIcon>
 #include <QQmlEngine>
-#include <QQuickImageProvider>
 #include <QUrl>
 
 #include <algorithm>
@@ -26,47 +24,9 @@ namespace Phosphor {
 
 namespace {
 
-constexpr auto kIconProviderId = "phosphor-window-icon";
 constexpr int kMarginPx = 48; ///< The least space beside the switcher
 constexpr qint64 kPictureIntervalMs = 100;
 constexpr qint64 kPictureMaxAgeMs = 500; ///< For a change that the main surface of the window does not have
-
-/// Gives the icon of a window: the one that the client set, or the one of its app.
-class WindowIconProvider final : public QQuickImageProvider
-{
-public:
-    explicit WindowIconProvider(const Compositor* compositor)
-        : QQuickImageProvider(QQmlImageProviderBase::Image)
-        , m_compositor(compositor)
-    {
-    }
-
-    QImage requestImage(const QString& id, QSize* size, const QSize& requested) override
-    {
-        const ViewId view{id.toULongLong()};
-        const ViewCold* const cold = m_compositor->views().cold(view);
-        const int px = std::max(requested.width(), 16);
-        QImage image;
-        if (cold) {
-            image = SsdChromeCache::windowIcon(*m_compositor, view, px / 16.0);
-            if (image.isNull()) {
-                image =
-                    QIcon::fromTheme(QStringLiteral("application-x-executable")).pixmap(QSize(px, px), 1.0).toImage();
-            }
-        }
-        if (image.isNull()) {
-            image = QImage(px, px, QImage::Format_ARGB32_Premultiplied);
-            image.fill(Qt::transparent);
-        }
-        if (size) {
-            *size = image.size();
-        }
-        return image;
-    }
-
-private:
-    const Compositor* m_compositor;
-};
 
 } // namespace
 
@@ -226,9 +186,6 @@ void SwitcherView::show()
         return;
     }
     QQmlEngine& engine = m_overview->engine();
-    if (!std::exchange(m_iconsReady, true)) {
-        engine.addImageProvider(QString::fromLatin1(kIconProviderId), new WindowIconProvider(m_compositor));
-    }
     updateWindows(run);
     // The overlay layer is over a fullscreen window.
     (void)m_part.open(*m_compositor, *m_overlays, engine, QUrl(QStringLiteral("qrc:/phosphor/switcher/Switcher.qml")),
@@ -297,8 +254,7 @@ void SwitcherView::updateWindows(const WindowSwitch& run)
         window.appId = QString::fromStdString(cold->appId);
         window.minimized = hot->minimized;
         window.urgent = hot->urgent;
-        window.icon =
-            QLatin1String("image://") + QLatin1String(kIconProviderId) + QLatin1Char('/') + QString::number(view.raw);
+        window.icon = WindowIconProvider::urlOf(*m_compositor, view);
 
         const std::uint64_t serial = serialOf(view);
         const qint64 age = now - window.takenMs;

@@ -1494,35 +1494,44 @@ void Phase12EffectsTest::workspaceStreamsOverviewAndSlide()
     QVERIFY(comp.setViewGeometry(v2, RectI{20, 40, 360, 240}, false));
     QVERIFY(comp.moveViewToWorkspace(v2, ws2));
 
-    // 1. Overview stream renders both workspaces side-by-side at reduced offscreen zoom scale,
-    // preserving SSD chrome even on inactive workspaces.
+    // 1. The overview renders the selected workspace at reduced offscreen zoom scale, with its SSD chrome.
     comp.setWorkspaceOverview(true);
     QVERIFY(comp.isWorkspaceStreamActive());
-    {
+    const auto checkOverviewPlan = [&] {
         FramePlan ovPlan(comp.frameArena().resource());
         comp.buildWorkspaceStreamPlan(outId, comp.frameArena(), ovPlan);
-        QCOMPARE(ovPlan.offscreenPasses.size(), std::size_t{2});
+        QCOMPARE(ovPlan.offscreenPasses.size(), std::size_t{1});
         QVERIFY2(ovPlan.offscreenPasses[0].pixelWidth < 400, "Overview offscreen pass must scale resolution by zoom");
-        QVERIFY2(ovPlan.offscreenPasses[1].draws.size() >= 2,
-                 "Inactive workspace overview tile must include SSD chrome draws alongside client surface");
-    }
+        QVERIFY2(ovPlan.offscreenPasses[0].draws.size() >= 2,
+                 "The large workspace must include SSD chrome draws alongside client surface");
+    };
+    checkOverviewPlan();
 
+    const RectI picture = comp.overviewSections(outId).layout.picture;
+    const int centerX = picture.x + picture.width / 2;
+    const int centerY = picture.y + picture.height / 2;
     QImage ovImg;
     QVERIFY(renderer.captureOutput(comp, outId, ovImg));
-    // Left half tile shows ws1 (red), right half tile shows ws2 (green).
-    const QColor leftTile = ovImg.pixelColor(100, 150);
-    const QColor rightTile = ovImg.pixelColor(300, 150);
-    QVERIFY2(
-        leftTile.red() > 180 && leftTile.green() < 60,
-        qPrintable(
-            QStringLiteral("Expected red ws1 overview tile, got r=%1 g=%2").arg(leftTile.red()).arg(leftTile.green())));
-    QVERIFY2(rightTile.green() > 150 && rightTile.red() < 60,
-             qPrintable(QStringLiteral("Expected green ws2 overview tile, got r=%1 g=%2")
-                            .arg(rightTile.red())
-                            .arg(rightTile.green())));
+    const QColor large = ovImg.pixelColor(centerX, centerY);
+    QVERIFY2(large.red() > 180 && large.green() < 60,
+             qPrintable(QStringLiteral("Expected red ws1, got r=%1 g=%2").arg(large.red()).arg(large.green())));
 
-    // Clicking the right tile exits overview and activates ws2!
-    comp.injectPointerMotionAbsolute(10, 300.0, 150.0);
+    // A press on the small card of ws2 shows ws2 large, with its SSD chrome.
+    const RectI card = comp.overviewSections(outId).card(1);
+    comp.injectPointerMotionAbsolute(5, card.x + card.width / 2.0, card.y + card.height / 2.0);
+    comp.injectPointerButton(6, BTN_LEFT, true);
+    comp.injectPointerButton(7, BTN_LEFT, false);
+    QVERIFY(comp.isWorkspaceOverview());
+    checkOverviewPlan();
+    // A capture reads the last frame, so the new one comes first.
+    QCOMPARE(renderer.renderFrame(comp, 8), std::uint32_t{1});
+    QVERIFY(renderer.captureOutput(comp, outId, ovImg));
+    const QColor other = ovImg.pixelColor(centerX, centerY);
+    QVERIFY2(other.green() > 150 && other.red() < 60,
+             qPrintable(QStringLiteral("Expected green ws2, got r=%1 g=%2").arg(other.red()).arg(other.green())));
+
+    // A press on its window exits overview and activates ws2.
+    comp.injectPointerMotionAbsolute(10, centerX, centerY);
     comp.injectPointerButton(10, BTN_LEFT, true);
     comp.injectPointerButton(20, BTN_LEFT, false);
     QVERIFY(!comp.isWorkspaceOverview());
@@ -2745,7 +2754,7 @@ void Phase12EffectsTest::tabGroupReassignMultiOutputFractionalAndClamp()
         comp.buildWorkspaceStreamPlan(out1, comp.frameArena(), multiPlan);
         comp.buildWorkspaceStreamPlan(out2, comp.frameArena(), multiPlan);
         QCOMPARE(multiPlan.outputPasses.size(), std::size_t{2});
-        QCOMPARE(multiPlan.offscreenPasses.size(), std::size_t{4});
+        QCOMPARE(multiPlan.offscreenPasses.size(), std::size_t{2});
         for (std::size_t i = 0; i < multiPlan.offscreenPasses.size(); ++i) {
             for (std::size_t j = i + 1; j < multiPlan.offscreenPasses.size(); ++j) {
                 QVERIFY2(multiPlan.offscreenPasses[i].targetId != multiPlan.offscreenPasses[j].targetId,
