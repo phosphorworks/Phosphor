@@ -1392,6 +1392,18 @@ struct SplitFixture : ModeFixture
     }
 };
 
+/// Switches off each rule that names @p screen, as the user does in the settings.
+bool switchRulesOff(PhosphorEngineRuntime::EngineRuntime& runtime, const QString& screen)
+{
+    auto* const service = runtime.ruleService();
+    const QJsonDocument stored = QJsonDocument::fromJson(service->getAllRules().toUtf8());
+    const QJsonArray rules = stored.object().value(QLatin1StringView("rules")).toArray();
+    return std::ranges::all_of(rules, [&](const QJsonValue& rule) {
+        return !QJsonDocument(rule.toObject()).toJson().contains(screen.toUtf8())
+            || service->setRuleEnabled(rule.toObject().value(QLatin1StringView("id")).toString(), false);
+    });
+}
+
 /// The display of the shell, which takes a line of text.
 class ShellDisplay final : public QObject
 {
@@ -15298,7 +15310,7 @@ private Q_SLOTS:
         QCOMPARE(settings->disabledDesktops(Mode::Snapping), off);
     }
 
-    /// A choice while the output is disabled has no effect yet. The same choice after that has it.
+    /// A choice while the output is disabled has its effect when the output comes on.
     void testModeOverTheSocketAfterTheOutputWasDisabled()
     {
         using Mode = PhosphorZones::AssignmentEntry::Mode;
@@ -15315,10 +15327,9 @@ private Q_SLOTS:
             QCOMPARE(settings->disabledDesktops(Mode::Snapping).isEmpty(), isOff);
             QVERIFY(f.comp.setOutputEnabled(output, false));
             QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, mode));
+            QCOMPARE(settings->disabledDesktops(Mode::Snapping).isEmpty(), isOff);
             QVERIFY(f.comp.setOutputEnabled(output, true));
             QVERIFY(f.settle());
-            QCOMPARE(settings->disabledDesktops(Mode::Snapping).isEmpty(), isOff);
-            QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, mode));
             QCOMPARE(settings->disabledDesktops(Mode::Snapping).isEmpty(), !isOff);
         }
     }
@@ -15389,9 +15400,11 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QVERIFY(f.comp.setOutputEnabled(output, false));
         QVERIFY(choose());
+        QVERIFY(!hasMode());
         QVERIFY(f.comp.setOutputEnabled(output, true));
         QVERIFY(f.settle());
-        QVERIFY(!hasMode());
+        QVERIFY(hasMode());
+        QCOMPARE(f.placement->runtime()->settings()->disabledDesktops(Entry::Snapping), QStringList());
         QVERIFY(choose());
         QVERIFY(hasMode());
         QCOMPARE(f.placement->runtime()->settings()->disabledDesktops(Entry::Snapping), QStringList());
@@ -15414,6 +15427,7 @@ private Q_SLOTS:
         QTest::newRow("rule off, scroll") << "scroll" << "" << true << "" << "scroll" << false;
         QTest::newRow("rule off, snap") << "snap" << "" << true << "" << "snap" << false;
         QTest::newRow("rule off, default") << "scroll" << "" << true << "" << "default" << false;
+        QTest::newRow("rule off with another mode") << "scroll" << "snap" << true << "" << "scroll" << false;
         QTest::newRow("session, scroll") << "scroll" << "" << false << "snap" << "scroll" << false;
         QTest::newRow("session, default") << "default" << "" << false << "scroll" << "default" << false;
         QTest::newRow("rule off and session, default") << "scroll" << "" << true << "snap" << "default" << false;
@@ -15457,14 +15471,7 @@ private Q_SLOTS:
             QCOMPARE(layouts->exactContextEntry(screen, desktop, {}).mode, engineModeOf(saved));
         }
         if (isRuleOff) {
-            auto* const service = runtime->ruleService();
-            const QJsonDocument stored = QJsonDocument::fromJson(service->getAllRules().toUtf8());
-            const QJsonArray rules = stored.object().value(QLatin1StringView("rules")).toArray();
-            for (const QJsonValue& rule : rules) {
-                if (QJsonDocument(rule.toObject()).toJson().contains(screen.toUtf8())) {
-                    QVERIFY(service->setRuleEnabled(rule.toObject().value(QLatin1StringView("id")).toString(), false));
-                }
-            }
+            QVERIFY(switchRulesOff(*runtime, screen));
             QVERIFY(layouts->hasExplicitAssignment(screen, desktop, {}));
             QVERIFY(!layouts->hasEnabledAssignment(screen, desktop, {}));
         }
@@ -15476,6 +15483,22 @@ private Q_SLOTS:
             QVERIFY(layouts->hasSessionAssignment(screen, number, {}));
         }
         QVERIFY(f.settle());
+
+        // A new output applies the stored mode, and that is no choice.
+        const auto running = layouts->modeForScreen(screen, desktop, {});
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        QVERIFY(f.settle());
+        QCOMPARE(layouts->sessionAssignments().size(), session.isEmpty() ? 0 : 1);
+        QCOMPARE(layouts->modeForScreen(screen, desktop, {}), running);
+        if (isRuleOff) {
+            QVERIFY(!layouts->hasEnabledAssignment(screen, desktop, {}));
+        } else if (!saved.isEmpty()) {
+            QCOMPARE(layouts->exactContextEntry(screen, desktop, {}).mode, engineModeOf(saved));
+        }
+        // The new output has no choice of the user, so it gets the mode of the workspace.
+        if (modeOf(before) != WorkspaceLayoutMode::Default) {
+            QCOMPARE(layouts->modeForScreen(QStringLiteral("OUT-2"), desktop, {}), engineModeOf(before));
+        }
 
         QSignalSpy applied(runtime->layoutService(), &PhosphorEngineRuntime::LayoutService::assignmentChangesApplied);
         QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, modeOf(chosen)));
@@ -15496,6 +15519,718 @@ private Q_SLOTS:
         QSignalSpy changes(f.placement.get(), &PlacementController::workspaceLayoutModeChanged);
         QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, modeOf(chosen)));
         QCOMPARE(changes.count(), 0);
+    }
+
+    /// A restored project session gives the workspace its mode, also over a rule that is off or a switch.
+    void testRestoredModeAfterARuleOrASwitch_data()
+    {
+        using Mode = WorkspaceLayoutMode;
+        QTest::addColumn<Mode>("before");
+        QTest::addColumn<Mode>("restored");
+        QTest::addColumn<bool>("isRuleOff");
+        QTest::addColumn<int>("sessionDesktop"); ///< The desktop of the mode for this session, 0 for all, -1 for none
+        // The session can have the mode that the workspace has.
+        for (const Mode before : {Mode::Default, Mode::Scroll}) {
+            const char* const name = before == Mode::Scroll ? "same mode" : "another mode";
+            QTest::addRow("%s, rule off", name) << before << Mode::Scroll << true << -1;
+            QTest::addRow("%s, session", name) << before << Mode::Scroll << false << 1;
+            QTest::addRow("%s, session of all desktops", name) << before << Mode::Scroll << false << 0;
+            QTest::addRow("%s, rule off and session of all desktops", name) << before << Mode::Scroll << true << 0;
+        }
+        QTest::newRow("default, session") << Mode::Scroll << Mode::Default << false << 1;
+        QTest::newRow("default, rule off and session") << Mode::Scroll << Mode::Default << true << 1;
+        QTest::newRow("default, rule off and session of all desktops") << Mode::Scroll << Mode::Default << true << 0;
+    }
+    void testRestoredModeAfterARuleOrASwitch()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        QFETCH(const WorkspaceLayoutMode, before);
+        QFETCH(const WorkspaceLayoutMode, restored);
+        QFETCH(const bool, isRuleOff);
+        QFETCH(const int, sessionDesktop);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-restored")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const QString screen = QStringLiteral("OUT-1");
+        const int desktop = static_cast<int>(f.comp.workspacePosition(workspace));
+        QCOMPARE(desktop, 1);
+        auto* const runtime = f.placement->runtime();
+        auto* const layouts = runtime->layoutManager();
+        const auto assign = [&](Entry::Mode mode, int number) {
+            Entry entry = layouts->assignmentWriteSeed(screen, number, {});
+            entry.mode = mode;
+            layouts->setAssignmentEntryDirect(screen, number, {}, entry);
+        };
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, before));
+        assign(Entry::Scrolling, desktop);
+        if (isRuleOff) {
+            QVERIFY(switchRulesOff(*runtime, screen));
+            QVERIFY(!layouts->hasEnabledAssignment(screen, desktop, {}));
+        }
+        if (sessionDesktop >= 0) {
+            runtime->settings()->setSessionOnlyLayoutSwitches(true);
+            const PhosphorZones::LayoutRegistry::LayoutSwitchScope scope(layouts);
+            assign(Entry::Snapping, sessionDesktop);
+            QVERIFY(layouts->hasSessionAssignment(screen, sessionDesktop, {}));
+        }
+        QVERIFY(f.settle());
+        QCOMPARE(layouts->modeForScreen(screen, desktop, {}), Entry::Snapping);
+
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, restored, {}, /*chosen=*/false));
+        const bool isScroll = restored == WorkspaceLayoutMode::Scroll;
+        QCOMPARE(layouts->modeForScreen(screen, desktop, {}), isScroll ? Entry::Scrolling : Entry::Snapping);
+        QCOMPARE(layouts->hasEnabledAssignment(screen, desktop, {}), isScroll);
+        QCOMPARE(layouts->sessionAssignments().size(), 0);
+    }
+
+    /// The user switches off a rule with another mode than that of the workspace. A start of placement keeps it off.
+    void testStartKeepsARuleOff()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        const QString screen = QStringLiteral("OUT-1");
+        const QString name = QStringLiteral("phosphor-test-p6-startruleoff");
+        ModeFixture f;
+        QVERIFY(f.init(name));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        {
+            auto* const layouts = f.placement->runtime()->layoutManager();
+            Entry entry = layouts->assignmentWriteSeed(screen, 1, {});
+            entry.mode = Entry::Snapping;
+            layouts->setAssignmentEntryDirect(screen, 1, {}, entry);
+            QVERIFY(switchRulesOff(*f.placement->runtime(), screen));
+            QVERIFY(f.settle());
+        }
+        f.placement->stop();
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.appDirectoryName = name;
+        f.placement = std::make_unique<PlacementController>(&f.comp, opts);
+        QVERIFY(f.placement->start());
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Scroll);
+        auto* const layouts = f.placement->runtime()->layoutManager();
+        QVERIFY(layouts->hasExplicitAssignment(screen, 1, {}));
+        QVERIFY(!layouts->hasEnabledAssignment(screen, 1, {}));
+        QCOMPARE(layouts->exactContextEntry(screen, 1, {}).mode, Entry::Snapping);
+    }
+
+    /// The workspace and the saved session have no mode, so an assignment of the settings stays.
+    void testRestoredDefaultKeepsAnAssignmentOfTheSettings()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        const QString screen = QStringLiteral("OUT-1");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-restoreddefault")));
+        auto* const layouts = f.placement->runtime()->layoutManager();
+        Entry entry = layouts->assignmentWriteSeed(screen, 1, {});
+        entry.mode = Entry::Scrolling;
+        layouts->setAssignmentEntryDirect(screen, 1, {}, entry);
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Default, {},
+                                              /*chosen=*/false));
+        QVERIFY(layouts->hasEnabledAssignment(screen, 1, {}));
+        QCOMPARE(layouts->modeForScreen(screen, 1, {}), Entry::Scrolling);
+
+        // A switch that is only for this session stays too.
+        entry.mode = Entry::Autotile;
+        layouts->setSessionAssignmentEntries(
+            {{.screenId = screen, .virtualDesktop = 1, .activity = {}, .entry = entry}});
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Default, {},
+                                              /*chosen=*/false));
+        QCOMPARE(layouts->sessionAssignments().size(), 1);
+    }
+
+    /// The engine could not save the restored end of "off". A new output saves it when the file is good again. After
+    /// that, the user can switch the rule off, and the next new output keeps it off.
+    void testRestoredModeIsSavedLater()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        const QString screen = QStringLiteral("OUT-1");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-restoredunsaved")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        auto* const runtime = f.placement->runtime();
+        auto* const layouts = runtime->layoutManager();
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Off));
+        const auto assign = [&](Entry::Mode mode) {
+            Entry entry = layouts->assignmentWriteSeed(screen, 1, {});
+            entry.mode = mode;
+            layouts->setAssignmentEntryDirect(screen, 1, {}, entry);
+        };
+        assign(Entry::Snapping);
+        QVERIFY(f.settle());
+        QFile file(runtime->settings()->rulesFilePath());
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray good = file.readAll();
+        file.close();
+        const auto write = [&](const QByteArray& text) {
+            const bool written =
+                file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(text) == text.size();
+            file.close();
+            return written;
+        };
+        QVERIFY(write(QByteArrayLiteral("{ broken")));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll, {}, /*chosen=*/false));
+        QVERIFY(write(good));
+        const OutputSpec spec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0};
+        QSignalSpy applied(runtime->layoutService(), &PhosphorEngineRuntime::LayoutService::assignmentChangesApplied);
+        const OutputId second = f.comp.addOutput(spec);
+        QVERIFY(second.isValid());
+        // The windows go to the places of the mode.
+        QVERIFY(std::ranges::any_of(applied, [&](const QList<QVariant>& arguments) {
+            return arguments.at(0).toStringList().contains(screen);
+        }));
+        QVERIFY(f.settle());
+        QVERIFY(layouts->hasEnabledAssignment(screen, 1, {}));
+        QCOMPARE(layouts->modeForScreen(screen, 1, {}), Entry::Scrolling);
+
+        assign(Entry::Snapping);
+        QVERIFY(switchRulesOff(*runtime, screen));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.removeOutput(second));
+        QVERIFY(f.comp.addOutput(spec).isValid());
+        QVERIFY(f.settle());
+        QVERIFY(!layouts->hasEnabledAssignment(screen, 1, {}));
+    }
+
+    /// The user ends "off" while no output is on, and the rule of the mode is off. The next new output ends "off" for
+    /// the workspace, so it also turns the rule on.
+    void testEndOfOffWithoutAnOutputTurnsTheRuleOn()
+    {
+        const QString screen = QStringLiteral("OUT-1");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-offruleoff")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const OutputId output = f.comp.primaryOutput();
+        auto* const layouts = f.placement->runtime()->layoutManager();
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Off));
+        QVERIFY(switchRulesOff(*f.placement->runtime(), screen));
+        QVERIFY(f.settle());
+        QVERIFY(!layouts->hasEnabledAssignment(screen, 1, {}));
+        QVERIFY(f.comp.setOutputEnabled(output, false));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.comp.setOutputEnabled(output, true));
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        QVERIFY(f.settle());
+        QVERIFY(layouts->hasEnabledAssignment(screen, 1, {}));
+        QCOMPARE(f.placement->runningLayoutMode(workspace), WorkspaceLayoutMode::Scroll);
+    }
+
+    /// The settings give the second output another mode than the workspace has. Nothing that happens to another output
+    /// changes it, and an output without a choice of its own gets the mode of the workspace.
+    void testOtherOutputKeepsItsOwnMode_data()
+    {
+        QTest::addColumn<QString>("event");
+        QTest::addColumn<WorkspaceLayoutMode>("mode");
+        for (const char* const event : {"plug in", "off and on", "sleep"}) {
+            QTest::addRow("%s", event) << QString::fromLatin1(event) << WorkspaceLayoutMode::Snap;
+            QTest::addRow("%s, workspace off", event) << QString::fromLatin1(event) << WorkspaceLayoutMode::Off;
+        }
+    }
+    void testOtherOutputKeepsItsOwnMode()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        QFETCH(const QString, event);
+        QFETCH(const WorkspaceLayoutMode, mode);
+        const QString second = QStringLiteral("OUT-2");
+        const QString third = QStringLiteral("OUT-3");
+        const bool isOff = mode == WorkspaceLayoutMode::Off;
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-ownmode")));
+        const OutputId other = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(other.isValid());
+        const OutputId first = f.comp.primaryOutput();
+        auto* const layouts = f.placement->runtime()->layoutManager();
+        auto* const settings = f.placement->runtime()->settings();
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), mode));
+        if (isOff) {
+            // The settings turn the placement of the second output on again.
+            QStringList entries = settings->disabledDesktops(Entry::Scrolling);
+            QVERIFY(entries.removeAll(second + QStringLiteral("/1")) > 0);
+            QVERIFY(settings->setDisabledDesktops(Entry::Scrolling, entries));
+        }
+        Entry entry = layouts->assignmentWriteSeed(second, 1, {});
+        entry.mode = Entry::Scrolling;
+        layouts->setAssignmentEntryDirect(second, 1, {}, entry);
+        QVERIFY(f.settle());
+        const Entry own = layouts->exactContextEntry(second, 1, {});
+        const Entry ofFirst = layouts->exactContextEntry(QStringLiteral("OUT-1"), 1, {});
+        if (event == QStringLiteral("plug in")) {
+            QVERIFY(f.comp.addOutput(OutputSpec{"OUT-3", 1000, 700, 60000, 2200, 0, 1.0}).isValid());
+        } else if (event == QStringLiteral("off and on")) {
+            QVERIFY(f.comp.setOutputEnabled(first, false));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.setOutputEnabled(first, true));
+        } else {
+            for (const bool isAwake : {false, true}) {
+                QVERIFY(f.comp.setOutputPowerMode(first, isAwake));
+                QVERIFY(f.comp.setOutputPowerMode(other, isAwake));
+                QVERIFY(f.settle());
+            }
+        }
+        QVERIFY(f.settle());
+        QCOMPARE(layouts->exactContextEntry(second, 1, {}), own);
+        QCOMPARE(layouts->modeForScreen(second, 1, {}), Entry::Scrolling);
+        QVERIFY(!settings->isDesktopDisabled(Entry::Scrolling, second, 1));
+        QCOMPARE(layouts->exactContextEntry(QStringLiteral("OUT-1"), 1, {}), ofFirst);
+        if (event == QStringLiteral("plug in")) {
+            QCOMPARE(settings->isDesktopDisabled(Entry::Snapping, third, 1), isOff);
+            QCOMPARE(layouts->hasEnabledAssignment(third, 1, {}), !isOff);
+        }
+    }
+
+    /// An output comes on, and something else chose a mode for it. It keeps that choice.
+    void testOutputThatComesOnKeepsItsOwnMode_data()
+    {
+        QTest::addColumn<QString>("choice");
+        for (const char* const choice :
+             {"desktop", "all desktops", "all desktops, no layout", "rule", "rule, no layout", "switched off"}) {
+            QTest::addRow("%s", choice) << QString::fromLatin1(choice);
+        }
+    }
+    void testOutputThatComesOnKeepsItsOwnMode()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        QFETCH(const QString, choice);
+        const QString screen = QStringLiteral("OUT-2");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-ownon")));
+        auto* const runtime = f.placement->runtime();
+        auto* const layouts = runtime->layoutManager();
+        const int desktop = choice.startsWith(QStringLiteral("all desktops")) ? 0 : 1;
+        // The engine does not count this snapping as an assignment of the desktop.
+        const bool isSnapping = choice.endsWith(QStringLiteral("no layout"));
+        const Entry::Mode own = isSnapping ? Entry::Snapping : Entry::Scrolling;
+        if (choice.startsWith(QStringLiteral("rule"))) {
+            QVERIFY(runtime->ruleService()->addRule(
+                modeRule(screen, isSnapping ? QStringLiteral("snapping") : QStringLiteral("scrolling"))));
+        } else {
+            Entry entry = layouts->assignmentWriteSeed(screen, desktop, {});
+            entry.mode = own;
+            layouts->setAssignmentEntryDirect(screen, desktop, {}, entry);
+        }
+        if (choice == QStringLiteral("switched off")) {
+            QVERIFY(switchRulesOff(*runtime, screen));
+        }
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(),
+                                              isSnapping ? WorkspaceLayoutMode::Scroll : WorkspaceLayoutMode::Snap));
+        QVERIFY(f.settle());
+        const Entry before = layouts->exactContextEntry(screen, 1, {});
+        const bool wasOn = layouts->hasEnabledAssignment(screen, 1, {});
+        const OutputId output = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(output.isValid());
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setOutputEnabled(output, false));
+        QVERIFY(f.comp.setOutputEnabled(output, true));
+        QVERIFY(f.settle());
+        QCOMPARE(layouts->exactContextEntry(screen, 1, {}), before);
+        QCOMPARE(layouts->hasEnabledAssignment(screen, 1, {}), wasOn);
+        if (choice != QStringLiteral("switched off")) {
+            QCOMPARE(layouts->modeForScreen(screen, 1, {}), own);
+        }
+    }
+
+    /// The mode waits for an output, and a later output has a choice of its own. Another one has none.
+    void testWaitingModeGoesToEachOutputWithoutAChoice()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-waitall")));
+        auto* const layouts = f.placement->runtime()->layoutManager();
+        const OutputId first = f.comp.primaryOutput();
+        Entry entry = layouts->assignmentWriteSeed(QStringLiteral("OUT-2"), 1, {});
+        entry.mode = Entry::Autotile;
+        layouts->setAssignmentEntryDirect(QStringLiteral("OUT-2"), 1, {}, entry);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setOutputEnabled(first, false));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.comp.setOutputEnabled(first, true));
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-3", 1000, 700, 60000, 2200, 0, 1.0}).isValid());
+        QVERIFY(f.settle());
+        QCOMPARE(layouts->modeForScreen(QStringLiteral("OUT-1"), 1, {}), Entry::Scrolling);
+        QCOMPARE(layouts->modeForScreen(QStringLiteral("OUT-2"), 1, {}), Entry::Autotile);
+        QCOMPARE(layouts->modeForScreen(QStringLiteral("OUT-3"), 1, {}), Entry::Scrolling);
+    }
+
+    /// The settings turned the desktop off. A choice of the user turns it on, also when no output is on at that time.
+    void testWaitingChoiceTurnsTheDesktopOn_data()
+    {
+        QTest::addColumn<bool>("isChosen");
+        QTest::newRow("chosen") << true;
+        QTest::newRow("restored") << false;
+    }
+    void testWaitingChoiceTurnsTheDesktopOn()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        QFETCH(const bool, isChosen);
+        const QString screen = QStringLiteral("OUT-1");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-waiton")));
+        auto* const settings = f.placement->runtime()->settings();
+        const OutputId output = f.comp.primaryOutput();
+        QVERIFY(settings->setDisabledDesktops(Entry::Scrolling, {screen + QStringLiteral("/1")}));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setOutputEnabled(output, false));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll, {}, isChosen));
+        QVERIFY(f.comp.setOutputEnabled(output, true));
+        QVERIFY(f.settle());
+        QCOMPARE(f.placement->runtime()->layoutManager()->modeForScreen(screen, 1, {}), Entry::Scrolling);
+        QCOMPARE(settings->isDesktopDisabled(Entry::Scrolling, screen, 1), !isChosen);
+    }
+
+    /// A rule that gives a monitor only a layout is no choice of a mode.
+    void testLayoutRuleLetsTheModeThrough()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        const QString screen = QStringLiteral("OUT-2");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-layoutrule")));
+        auto* const runtime = f.placement->runtime();
+        QJsonObject rule = QJsonDocument::fromJson(modeRule(screen, QStringLiteral("snapping")).toUtf8()).object();
+        PhosphorRules::RuleAction action;
+        action.type = QString(PhosphorEngineRules::ActionType::SetSnappingLayout);
+        action.params.insert(QString(PhosphorEngineRules::ActionParam::LayoutId), QUuid::createUuid().toString());
+        rule.insert(QLatin1StringView("actions"), QJsonArray{action.toJson()});
+        QVERIFY(runtime->ruleService()->addRule(QString::fromUtf8(QJsonDocument(rule).toJson(QJsonDocument::Compact))));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        QVERIFY(f.settle());
+        QCOMPARE(runtime->layoutManager()->modeForScreen(screen, 1, {}), Entry::Scrolling);
+    }
+
+    /// The name of a monitor changes while it is away. The mode that the workspace gave it is not a choice of its own.
+    void testRenamedMonitorGetsTheNewMode()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        const QString oldName = QStringLiteral("OUT-3");
+        const QString newName = QStringLiteral("OUT-2");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-renamed")));
+        auto* const runtime = f.placement->runtime();
+        auto* const layouts = runtime->layoutManager();
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const OutputId output = f.comp.addOutput(OutputSpec{"OUT-3", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(output.isValid());
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.settle());
+        const Entry given = layouts->exactContextEntry(oldName, 1, {});
+        QCOMPARE(given.mode, Entry::Scrolling);
+        QVERIFY(f.comp.removeOutput(output));
+        QVERIFY(QMetaObject::invokeMethod(runtime->screenManager(), "screenIdentifierChanged", Q_ARG(QString, oldName),
+                                          Q_ARG(QString, newName)));
+        layouts->setAssignmentEntryDirect(newName, 1, {}, given);
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Snap));
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        QVERIFY(f.settle());
+        QCOMPARE(layouts->modeForScreen(newName, 1, {}), Entry::Snapping);
+    }
+
+    /// Each output has workspaces of its own. A workspace that moves to another output has its mode there too.
+    void testMovedWorkspaceKeepsItsMode_data()
+    {
+        QTest::addColumn<bool>("isUnplugged"); ///< Else the user moves the workspace
+        QTest::addColumn<bool>("isDisabled"); ///< The output is off at the start of the placement
+        QTest::newRow("the output goes away") << true << false;
+        QTest::newRow("the user moves it") << false << false;
+        QTest::newRow("the output that was off goes away") << true << true;
+    }
+    void testMovedWorkspaceKeepsItsMode()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        QFETCH(const bool, isUnplugged);
+        QFETCH(const bool, isDisabled);
+        const QString first = QStringLiteral("OUT-1");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-movedmode")));
+        auto* layouts = f.placement->runtime()->layoutManager();
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        const OutputId second = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(second.isValid());
+        const WorkspaceId workspace = f.comp.createWorkspace("moved", second);
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.settle());
+        int desktop = static_cast<int>(f.comp.workspacePosition(workspace));
+        QCOMPARE(layouts->modeForScreen(QStringLiteral("OUT-2"), desktop, {}), Entry::Scrolling);
+        if (isDisabled) {
+            f.placement->stop();
+            QVERIFY(f.comp.setOutputEnabled(second, false));
+            QVERIFY(f.placement->start());
+            layouts = f.placement->runtime()->layoutManager();
+        }
+        QVERIFY(layouts->modeForScreen(first, desktop, {}) != Entry::Scrolling);
+        QVERIFY(isUnplugged ? f.comp.removeOutput(second)
+                            : f.comp.assignWorkspaceToOutput(workspace, f.comp.primaryOutput()));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.workspaces().hot(workspace)->output, f.comp.primaryOutput());
+        desktop = static_cast<int>(f.comp.workspacePosition(workspace));
+        QCOMPARE(layouts->modeForScreen(first, desktop, {}), Entry::Scrolling);
+    }
+
+    /// A restored "default" ends the modes that the workspace gave, and not the choice of a monitor.
+    void testRestoredDefaultKeepsTheChoiceOfAMonitor()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        const QString second = QStringLiteral("OUT-2");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-defaultown")));
+        auto* const layouts = f.placement->runtime()->layoutManager();
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        Entry entry = layouts->assignmentWriteSeed(second, 1, {});
+        entry.mode = Entry::Autotile;
+        layouts->setAssignmentEntryDirect(second, 1, {}, entry);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Default, {}, /*chosen=*/false));
+        QVERIFY(f.settle());
+        QVERIFY(!layouts->hasExplicitAssignment(QStringLiteral("OUT-1"), 1, {}));
+        QCOMPARE(layouts->modeForScreen(second, 1, {}), Entry::Autotile);
+    }
+
+    /// The workspace is off, and the settings turned one monitor on again. That monitor goes off and comes on.
+    void testMonitorThatIsOnStaysOnWhileTheWorkspaceIsOff_data()
+    {
+        QTest::addColumn<bool>("hasMode"); ///< The settings also give the monitor a mode
+        QTest::newRow("on") << false;
+        QTest::newRow("on, with a mode") << true;
+    }
+    void testMonitorThatIsOnStaysOnWhileTheWorkspaceIsOff()
+    {
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        QFETCH(const bool, hasMode);
+        const QString screen = QStringLiteral("OUT-2");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-onwhileoff")));
+        auto* const settings = f.placement->runtime()->settings();
+        auto* const layouts = f.placement->runtime()->layoutManager();
+        const OutputId output = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(output.isValid());
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Off));
+        for (const Mode mode : {Mode::Snapping, Mode::Autotile, Mode::Scrolling}) {
+            QStringList entries = settings->disabledDesktops(mode);
+            QVERIFY(entries.removeAll(screen + QStringLiteral("/1")) > 0);
+            QVERIFY(settings->setDisabledDesktops(mode, entries));
+        }
+        if (hasMode) {
+            PhosphorZones::AssignmentEntry entry = layouts->assignmentWriteSeed(screen, 1, {});
+            entry.mode = Mode::Scrolling;
+            layouts->setAssignmentEntryDirect(screen, 1, {}, entry);
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setOutputEnabled(output, false));
+        QVERIFY(f.comp.setOutputEnabled(output, true));
+        QVERIFY(f.settle());
+        for (const Mode mode : {Mode::Snapping, Mode::Autotile, Mode::Scrolling}) {
+            QVERIFY(!settings->isDesktopDisabled(mode, screen, 1));
+            QVERIFY(settings->isDesktopDisabled(mode, QStringLiteral("OUT-1"), 1));
+        }
+    }
+
+    /// A rule gives the monitor a mode, and the workspace is off. The parts of a new split are off too.
+    void testNewPartIsOffDespiteARule()
+    {
+        const QString screen = QStringLiteral("OUT-1");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-partrule")));
+        QVERIFY(f.placement->runtime()->ruleService()->addRule(modeRule(screen, QStringLiteral("scrolling"))));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Off));
+        PhosphorScreens::VirtualScreenConfig config{screen, {}};
+        for (int i = 0; i < 2; ++i) {
+            config.screens.append({PhosphorIdentity::VirtualScreenId::make(screen, i), screen, QString::number(i),
+                                   QRectF(i / 2.0, 0, 0.5, 1), i});
+        }
+        QVERIFY(f.placement->runtime()->screenManager()->setVirtualScreenConfig(screen, config));
+        QVERIFY(f.settle());
+        const QStringList parts = f.placement->partsOf(f.comp.primaryOutput());
+        QCOMPARE(parts.size(), 2);
+        for (const QString& part : parts) {
+            QVERIFY(f.placement->isPartOff(f.comp.activeWorkspace(), part));
+        }
+    }
+
+    /// Each output has workspaces of its own. A workspace that is off moves away, gets a mode there and moves back.
+    void testMovedWorkspaceEndsOffOnItsOldOutput()
+    {
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        const QString first = QStringLiteral("OUT-1");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-movedoff")));
+        const auto* const settings = f.placement->runtime()->settings();
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        const OutputId second = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(second.isValid());
+        const WorkspaceId workspace = f.comp.createWorkspace("moved", f.comp.primaryOutput());
+        const int desktop = static_cast<int>(f.comp.workspacePosition(workspace));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Off));
+        QVERIFY(settings->isDesktopDisabled(Mode::Scrolling, first, desktop));
+        QVERIFY(f.comp.assignWorkspaceToOutput(workspace, second));
+        QVERIFY(settings->isDesktopDisabled(Mode::Scrolling, QStringLiteral("OUT-2"), desktop));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.comp.assignWorkspaceToOutput(workspace, f.comp.primaryOutput()));
+        QVERIFY(f.settle());
+        QCOMPARE(static_cast<int>(f.comp.workspacePosition(workspace)), desktop);
+        QVERIFY(!settings->isDesktopDisabled(Mode::Scrolling, first, desktop));
+        QCOMPARE(f.placement->runtime()->layoutManager()->modeForScreen(first, desktop, {}), Mode::Scrolling);
+    }
+
+    /// The user picks another layout on one monitor. That is no choice of a mode, so the next mode goes there too.
+    void testOtherLayoutLetsTheModeThrough()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        const QString screen = QStringLiteral("OUT-2");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-otherlayout")));
+        auto* const layouts = f.placement->runtime()->layoutManager();
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const OutputId output = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(output.isValid());
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Snap));
+        Entry entry = layouts->exactContextEntry(screen, 1, {});
+        entry.snappingLayout = QUuid::createUuid().toString();
+        layouts->setAssignmentEntryDirect(screen, 1, {}, entry);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setOutputEnabled(output, false));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.comp.setOutputEnabled(output, true));
+        QVERIFY(f.settle());
+        QCOMPARE(layouts->modeForScreen(screen, 1, {}), Entry::Scrolling);
+    }
+
+    /// A restored mode waits for a monitor, and the user picks the same mode. The choice turns the desktop on.
+    void testChoiceReplacesARestoredModeThatWaits()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        const QString screen = QStringLiteral("OUT-1");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-waitchoice")));
+        auto* const settings = f.placement->runtime()->settings();
+        const OutputId output = f.comp.primaryOutput();
+        QVERIFY(settings->setDisabledDesktops(Entry::Scrolling, {screen + QStringLiteral("/1")}));
+        QVERIFY(f.comp.setOutputEnabled(output, false));
+        for (const bool isChosen : {false, true}) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll, {}, isChosen));
+        }
+        QVERIFY(f.comp.setOutputEnabled(output, true));
+        QVERIFY(f.settle());
+        QVERIFY(!settings->isDesktopDisabled(Entry::Scrolling, screen, 1));
+    }
+
+    /// The user turns off that each output has workspaces of its own. A workspace has its mode on all outputs then.
+    void testModeGoesToAllOutputsWithSharedWorkspaces_data()
+    {
+        QTest::addColumn<bool>("isDefault"); ///< The workspace got the mode "default" on the other output
+        QTest::newRow("a mode") << false;
+        QTest::newRow("the mode of the settings") << true;
+    }
+    void testModeGoesToAllOutputsWithSharedWorkspaces()
+    {
+        QFETCH(const bool, isDefault);
+        using Entry = PhosphorZones::AssignmentEntry;
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-shared")));
+        auto* const layouts = f.placement->runtime()->layoutManager();
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        const OutputId second = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(second.isValid());
+        const WorkspaceId workspace = f.comp.createWorkspace("shared", f.comp.primaryOutput());
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        if (isDefault) {
+            QVERIFY(f.comp.assignWorkspaceToOutput(workspace, second));
+            QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Default));
+        }
+        QVERIFY(f.settle());
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::GlobalSync);
+        QVERIFY(f.settle());
+        const int desktop = static_cast<int>(f.comp.workspacePosition(workspace));
+        for (const QString& screen : {QStringLiteral("OUT-1"), QStringLiteral("OUT-2")}) {
+            QCOMPARE(layouts->hasEnabledAssignment(screen, desktop, {}), !isDefault);
+            QCOMPARE(layouts->modeForScreen(screen, desktop, {}) == Entry::Scrolling, !isDefault);
+        }
+    }
+
+    /// The mode comes while no output is on, and the engine still has another one. The output that comes on gets the
+    /// mode over a rule that is off and over a switch for this session.
+    void testModeWithoutAnOutputWaitsForOne_data()
+    {
+        QTest::addColumn<bool>("isChosen");
+        QTest::addColumn<bool>("isSession"); ///< A switch for this session, else a rule that is off
+        QTest::addColumn<bool>("isDefault");
+        QTest::addColumn<bool>("isSame"); ///< The workspace has the mode already
+        QTest::newRow("chosen, rule off") << true << false << false << false;
+        QTest::newRow("chosen, rule off, same mode") << true << false << false << true;
+        QTest::newRow("chosen, session") << true << true << false << false;
+        QTest::newRow("chosen, session, same mode") << true << true << false << true;
+        QTest::newRow("restored, rule off") << false << false << false << false;
+        QTest::newRow("restored, rule off, same mode") << false << false << false << true;
+        QTest::newRow("restored, session") << false << true << false << false;
+        QTest::newRow("restored, session, same mode") << false << true << false << true;
+        QTest::newRow("the mode of the settings") << true << false << true << false;
+    }
+    void testModeWithoutAnOutputWaitsForOne()
+    {
+        using Entry = PhosphorZones::AssignmentEntry;
+        QFETCH(const bool, isChosen);
+        QFETCH(const bool, isSession);
+        QFETCH(const bool, isDefault);
+        QFETCH(const bool, isSame);
+        const QString screen = QStringLiteral("OUT-1");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-modewaits")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const OutputId output = f.comp.primaryOutput();
+        auto* const layouts = f.placement->runtime()->layoutManager();
+        QVERIFY(
+            f.comp.setWorkspaceLayoutMode(workspace, isSame ? WorkspaceLayoutMode::Scroll : WorkspaceLayoutMode::Snap));
+        if (isSession) {
+            Entry entry = layouts->assignmentWriteSeed(screen, 1, {});
+            entry.mode = Entry::Autotile;
+            layouts->setSessionAssignmentEntries(
+                {{.screenId = screen, .virtualDesktop = 1, .activity = {}, .entry = entry}});
+        } else if (!isDefault) {
+            QVERIFY(switchRulesOff(*f.placement->runtime(), screen));
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setOutputEnabled(output, false));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(
+            workspace, isDefault ? WorkspaceLayoutMode::Default : WorkspaceLayoutMode::Scroll, {}, isChosen));
+        QVERIFY(f.comp.setOutputEnabled(output, true));
+        QVERIFY(f.settle());
+        if (isDefault) {
+            QVERIFY(!layouts->hasExplicitAssignment(screen, 1, {}));
+            return;
+        }
+        QVERIFY(layouts->hasEnabledAssignment(screen, 1, {}));
+        QCOMPARE(layouts->modeForScreen(screen, 1, {}), Entry::Scrolling);
+        QVERIFY(layouts->sessionAssignments().isEmpty());
+
+        // The mode does not wait any more, so the user can switch the rule off.
+        QVERIFY(switchRulesOff(*f.placement->runtime(), screen));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setOutputEnabled(output, false));
+        QVERIFY(f.comp.setOutputEnabled(output, true));
+        QVERIFY(f.settle());
+        QVERIFY(!layouts->hasEnabledAssignment(screen, 1, {}));
+    }
+
+    /// The user chooses a mode while a second output is off. That output gets the mode when it comes on.
+    void testOutputThatComesOnGetsTheMode()
+    {
+        const QString screen = QStringLiteral("OUT-2");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-outputon")));
+        const OutputId second = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(second.isValid());
+        auto* const layouts = f.placement->runtime()->layoutManager();
+        QVERIFY(f.comp.setOutputEnabled(second, false));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.settle());
+        QVERIFY(!layouts->hasEnabledAssignment(screen, 1, {}));
+        QVERIFY(f.comp.setOutputEnabled(second, true));
+        QVERIFY(f.settle());
+        QVERIFY(layouts->hasEnabledAssignment(screen, 1, {}));
+        QCOMPARE(layouts->modeForScreen(screen, 1, {}), PhosphorZones::AssignmentEntry::Scrolling);
     }
 
     /// The workspace is off, so a change of the split moves no window.
@@ -15522,7 +16257,7 @@ private Q_SLOTS:
         QVERIFY(f.comp.setViewGeometry(view, moved));
         QVERIFY(f.settle());
         const QString output = QStringLiteral("OUT-1");
-        for (const int count : {2, 3, 0}) {
+        for (const int count : {2, 3, 0, 2}) {
             PhosphorScreens::VirtualScreenConfig config{output, {}};
             for (int i = 0; i < count; ++i) {
                 config.screens.append({PhosphorIdentity::VirtualScreenId::make(output, i), output, QString::number(i),

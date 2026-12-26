@@ -568,9 +568,31 @@ private:
     void noteShownWorkspaces(); ///< See m_usedWorkspaces
     /// The parts of an output are different ones now, so no "off" of an old part stays.
     void handleSplitChanged(const QString& screenId);
-    /// @p chosen is true when the user picks the mode, and then the placement of the workspace is on again.
+    /// Why the engine gets the mode of a workspace
+    enum class ModeChange : std::uint8_t {
+        /// The workspace keeps its mode, and an output came on, also at a start. It gets the mode only when nothing
+        /// else chose one for it: the settings, a rule, also one that the user switched off, or a switch for this
+        /// session.
+        Reapplied,
+        /// The mode comes from a saved session. It turns its rule on and ends a mode for this session, but a desktop or
+        /// a part that is off stays off.
+        Restored,
+        /// The user picked the mode while no output was on. It turns the placement on as Chosen does, but the workspace
+        /// has the mode already, so nobody can refuse it.
+        ChosenBefore,
+        Chosen, ///< The user picks the mode, and then the placement of the workspace is on again.
+    };
     /// False when the engine cannot save a mode that the user picked.
-    bool applyWorkspaceLayoutMode(WorkspaceId workspace, bool chosen = false);
+    /// @p only has the screens that get the mode. It is empty for all of them, but ModeChange::Reapplied needs it.
+    bool applyWorkspaceLayoutMode(WorkspaceId workspace, ModeChange change, const QStringList& only = {});
+    /// Gives the outputs that came on since the last call the modes of the workspaces.
+    void reapplyLayoutModes();
+    /// The workspace has a mode for an output that comes on, or it gave an output one that ends there.
+    [[nodiscard]] bool hasModeToApply(WorkspaceId workspace) const;
+    /// Gives a workspace that moved to another output its mode there.
+    void applyModesOfMovedWorkspaces();
+    /// The screen still has the mode that the workspace gave it. The user can have picked another layout for it.
+    [[nodiscard]] bool isModeOfWorkspace(WorkspaceId workspace, const QString& screenId) const;
     bool handlePointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers);
     bool handlePointerSwipeUpdate(std::uint32_t timeMs, double dx, double dy);
     bool handlePointerSwipeEnd(std::uint32_t timeMs, bool cancelled);
@@ -707,6 +729,15 @@ private:
     /// Workspaces whose mode the engine did not save, or not completely. Only a saved choice of the user ends the mark.
     /// Each has the outputs and parts of which an entry of "off" can be in some of the lists.
     std::unordered_map<std::uint64_t, QStringList> m_unsavedModeWorkspaces;
+    /// The assignments that the modes of the workspaces gave to the screens. The engine does not tell who made one.
+    std::unordered_map<std::uint64_t, QHash<QString, PhosphorZones::AssignmentEntry>> m_givenModes;
+    /// Workspaces that got their mode while no output was on. The next output gives the mode to the engine.
+    std::unordered_map<std::uint64_t, ModeChange> m_waitingModes;
+    /// The outputs and parts that "off" of the workspace turned off. The settings can turn one of them on again.
+    std::unordered_map<std::uint64_t, QSet<QString>> m_givenOff;
+    /// The output of each workspace while each output has workspaces of its own
+    std::unordered_map<std::uint64_t, OutputId> m_outputOfWorkspace;
+    std::unordered_set<std::uint64_t> m_outputsWithModes; ///< The outputs that were on when the modes were applied
     bool m_engineFileReload{true}; ///< See setEngineFileReloadEnabled()
     PhosphorAnimation::QtQuickClockManager m_clockManager;
     /// The engine keeps a pointer to it, so it lives longer.
