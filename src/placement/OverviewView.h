@@ -434,7 +434,8 @@ public:
                  QObject* parent = nullptr);
     ~OverviewView() override;
 
-    /// Makes the QML engine before the first overview, so that the first frame of it is not late.
+    /// Makes the QML engine and one set of the items before the first overview, so that its first frames are not late.
+    /// The items go again at once.
     void prepare();
     /// The QML engine of the overlays of the compositor. The window switcher shares it.
     [[nodiscard]] QQmlEngine& engine();
@@ -459,8 +460,11 @@ private:
         OverlayPart controls;
         OverlayPart rename;
         OverlayPart menu;
+        bool hadFrame = false; ///< A sync() made its first parts
     };
 
+    /// Makes the engine when there is none.
+    void makeEngine();
     [[nodiscard]] OverviewModel::State stateFor(OutputId output, const OverviewSections& sections) const;
     /// The windows of the large workspace and of the small ones.
     void describeWindows(OverviewModel::State& state, OutputId output, const OverviewSections& sections) const;
@@ -491,6 +495,7 @@ private:
     mutable QSet<QString> m_appsWithoutFile;
     std::vector<std::unique_ptr<Screen>> m_screens;
     std::unordered_map<std::string, std::int32_t> m_chipWidths;
+    bool m_isStateOld = false; ///< A chip width or a mark is newer than the state of the models
 };
 
 } // namespace Phosphor

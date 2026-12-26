@@ -355,6 +355,8 @@ bool run(int workspaces, int windows, int rounds, std::uint32_t stepKey, bool so
         const bool counts = round > 0;
         frames(nullptr, false);
         comp.setWorkspaceOverview(true);
+        // Real time goes on between the key and the frame that shows it, so the zoom has begun in the first frame.
+        nextFrame();
         frames(counts ? &open : nullptr, false);
         if (scroll) {
             comp.injectPointerMotionAbsolute(now, spec.width / 2.0, spec.height / 2.0);
