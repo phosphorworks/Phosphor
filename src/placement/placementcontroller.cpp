@@ -3450,7 +3450,7 @@ void PlacementController::publishViewMetadata(ViewId id)
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsFullscreen),
                         m_compositor->isViewFullscreen(shown));
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsMaximized),
-                        m_compositor->isViewMaximized(id));
+                        m_compositor->isViewMaximized(shown));
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsModal), tl ? tl->isModal : false);
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsTransient), isTransient);
         // A hidden tab keeps an old frame. The frame of its group is that of the tab that shows.
@@ -3490,7 +3490,7 @@ void PlacementController::publishViewMetadata(ViewId id)
         wt->setWindowMetadata(stableId, appId, appId, title, QString(), 0, desktopNumber, QString(),
                               static_cast<int>(windowType), extended);
         m_reportedFrames[id.raw].fillsOutput =
-            m_compositor->isViewMaximized(id) || m_compositor->isViewFullscreen(shown);
+            m_compositor->isViewMaximized(shown) || m_compositor->isViewFullscreen(shown);
         // The state can give the window another place at once, and that place is reported before this one.
         const ViewHot* const placed = m_compositor->views().hot(shown);
         reportFrame(id, stableId, placed ? placed->geometry : RectI{}, m_compositor->viewFrameGeometry(shown));
@@ -4453,7 +4453,7 @@ void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geom
         // with the old state.
         const auto reported = m_reportedFrames.constFind(holder.raw);
         const bool isStateReported = !m_liveViews.contains(id.raw) || reported == m_reportedFrames.cend()
-            || reported->fillsOutput == (m_compositor->isViewMaximized(holder) || m_compositor->isViewFullscreen(id));
+            || reported->fillsOutput == (m_compositor->isViewMaximized(id) || m_compositor->isViewFullscreen(id));
         if (vc && m_compositor->shownTabFor(id) == id && isStateReported) {
             reportFrame(holder, utf8ToQString(vc->stableId), geometry,
                         m_compositor->contentToFrameGeometry(id, geometry));
