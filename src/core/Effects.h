@@ -699,6 +699,10 @@ struct WorkspaceStreamState
     WorkspaceId overviewHoveredWorkspace; ///< Pointer-hovered workspace tile inside overview
     WorkspaceId overviewRenamedWorkspace; ///< The workspace that the user gives a name inside overview
     OutputId overviewRenamedOutput; ///< The output that shows the name field
+    ViewId overviewMenuView; ///< The window that has its menu open in the overview, or invalid
+    OutputId overviewMenuOutput; ///< The output that shows the menu
+    std::int32_t overviewMenuX = 0; ///< The global place of the menu
+    std::int32_t overviewMenuY = 0;
     ViewId overviewHoveredView; ///< Pointer-hovered window card inside an overview tile
     OutputId overviewHoveredOutput; ///< Of the arrow and the zone
     int overviewHoveredArrow = 0; ///< -1 or 1 for an arrow of the row of cards

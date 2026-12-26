@@ -7,6 +7,7 @@
         <file alias="OverviewTitle.qml">qml/OverviewTitle.qml</file>
         <file alias="OverviewCards.qml">qml/OverviewCards.qml</file>
         <file alias="OverviewDragCard.qml">qml/OverviewDragCard.qml</file>
+        <file alias="OverviewMenu.qml">qml/OverviewMenu.qml</file>
         <file alias="OverviewWorkspace.qml">qml/OverviewWorkspace.qml</file>
         <file alias="OverviewControls.qml">qml/OverviewControls.qml</file>
         <file alias="OverviewRename.qml">qml/OverviewRename.qml</file>

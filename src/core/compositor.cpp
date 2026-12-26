@@ -948,6 +948,9 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
         if (m_workspaceStream.overviewRenamedOutput == id) {
             setOverviewRenamedWorkspace({});
         }
+        if (m_workspaceStream.overviewMenuOutput == id) {
+            closeOverviewMenu();
+        }
         if (m_workspaceStream.overviewControlsOutput == id) {
             setOverviewControlsFocus({});
         }
@@ -1972,6 +1975,9 @@ bool Compositor::removeOutput(OutputId id)
     clearOutputStripScrollState(id);
     if (m_workspaceStream.overviewRenamedOutput == id) {
         setOverviewRenamedWorkspace({});
+    }
+    if (m_workspaceStream.overviewMenuOutput == id) {
+        closeOverviewMenu();
     }
     if (m_workspaceStream.overviewControlsOutput == id) {
         setOverviewControlsFocus({});
@@ -9117,6 +9123,19 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
             return;
         }
     }
+    if (pressed && !m_sessionLocked && m_workspaceStream.overviewMenuView.isValid()) {
+        const OutputHot* const oh = m_outputs.hot(m_workspaceStream.overviewMenuOutput);
+        if (oh
+            && !oh->logicalGeometry.contains(static_cast<std::int32_t>(std::floor(m_input.pointerX())),
+                                             static_cast<std::int32_t>(std::floor(m_input.pointerY())))) {
+            // A press on another output only closes the menu, also on the controls or a bar there.
+            closeOverviewMenu();
+            if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+                m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
+            }
+            return;
+        }
+    }
     if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_interactiveGrab.kind == InteractiveGrabKind::None
         && !m_overviewDrag.active && m_overlayInputHooks.onPointerButton) {
         if (m_overlayInputHooks.onPointerButton(m_overlayInputHooks.userData, timeMs, button, pressed,
@@ -9189,7 +9208,17 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                                                                                                       : SurfaceId{});
                     }
                 }
-                if (button == 272 /* BTN_LEFT */) {
+                if (m_workspaceStream.overviewMenuView.isValid()) {
+                    // Without an interface that shows the menu, a press closes it.
+                    closeOverviewMenu();
+                } else if (button == 273 /* BTN_RIGHT */) {
+                    const OverviewHit hit = overviewHitAt(m_input.pointerX(), m_input.pointerY());
+                    if (hit.view.isValid() && !hit.isCard) {
+                        openOverviewMenu(hit.output, hit.view,
+                                         static_cast<std::int32_t>(std::floor(m_input.pointerX())),
+                                         static_cast<std::int32_t>(std::floor(m_input.pointerY())));
+                    }
+                } else if (button == 272 /* BTN_LEFT */) {
                     OverviewHit hit = overviewHitAt(m_input.pointerX(), m_input.pointerY());
                     m_overviewDrag = OverviewDragState{};
                     m_overviewDrag.active = true;
@@ -9545,6 +9574,14 @@ void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, dou
     if (m_overviewDrag.active || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
         return;
     }
+    if (m_workspaceStream.overviewMenuView.isValid() && !m_sessionLocked) {
+        // Nothing behind the open menu moves.
+        if (m_overlayInputHooks.onPointerAxis) {
+            (void)m_overlayInputHooks.onPointerAxis(m_overlayInputHooks.userData, timeMs, axis, value,
+                                                    m_input.pointerX(), m_input.pointerY());
+        }
+        return;
+    }
     if (m_workspaceStream.overviewActive || m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
         double layerLx = 0.0;
         double layerLy = 0.0;
@@ -9701,6 +9738,22 @@ void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t so
     }
     const bool inOverviewStream =
         (m_workspaceStream.overviewActive || m_workspaceStream.mode == WorkspaceStreamMode::Overview);
+    if (m_workspaceStream.overviewMenuView.isValid() && !m_sessionLocked) {
+        // Nothing behind the open menu moves.
+        const auto toMenu = [&](std::uint32_t axis, double value) {
+            if (m_overlayInputHooks.onPointerAxis) {
+                (void)m_overlayInputHooks.onPointerAxis(m_overlayInputHooks.userData, timeMs, axis, value,
+                                                        m_input.pointerX(), m_input.pointerY());
+            }
+        };
+        if (hasVert && !vertStop) {
+            toMenu(WL_POINTER_AXIS_VERTICAL_SCROLL, vertVal);
+        }
+        if (hasHoriz && !horizStop) {
+            toMenu(WL_POINTER_AXIS_HORIZONTAL_SCROLL, horizVal);
+        }
+        return;
+    }
     if (inOverviewStream) {
         double layerLx = 0.0;
         double layerLy = 0.0;
@@ -9871,6 +9924,14 @@ bool Compositor::handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t key
     const OutputId focusOut = overviewFocusOutput();
     const std::vector<WorkspaceId> outWorkspaces = workspacesForOutput(focusOut);
 
+    if (m_workspaceStream.overviewMenuView.isValid()) {
+        // The menu is open, but its window comes with the next frame and takes the keys only then.
+        if (keysym == XKB_KEY_Escape || evdevKeycode == kEvdevEsc) {
+            closeOverviewMenu();
+        }
+        return true;
+    }
+
     if (keysym == XKB_KEY_Escape || evdevKeycode == kEvdevEsc) {
         dismissOverview();
         return true;
@@ -9893,6 +9954,26 @@ bool Compositor::handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t key
     if (mods == ModNone && (keysym == XKB_KEY_F2 || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevF2))) {
         const WorkspaceId selected = m_workspaceStream.overviewSelectedWorkspace;
         setOverviewRenamedWorkspace(m_workspaces.alive(selected) ? selected : activeWorkspaceForOutput(focusOut));
+        return true;
+    }
+
+    // Menu opens the menu of the selected window.
+    constexpr std::uint32_t kEvdevCompose = 127;
+    if (mods == ModNone && (keysym == XKB_KEY_Menu || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevCompose))) {
+        const OutputId output = overviewCursorOutput();
+        const OverviewSections sections = overviewSections(output);
+        const RectI& picture = sections.layout.picture;
+        const RectI& area = sections.layout.area;
+        std::int32_t x = picture.x + picture.width / 2;
+        std::int32_t y = picture.y + picture.height / 2;
+        if (const auto window = std::ranges::find(sections.windows, sections.selectedView, &OverviewWindow::view);
+            window != sections.windows.end() && !area.isEmpty()) {
+            const RectI frame = sections.shownFrame(*window);
+            const double zoom = static_cast<double>(picture.width) / area.width;
+            x = picture.x + static_cast<std::int32_t>(std::lround((frame.x - area.x + frame.width / 2.0) * zoom));
+            y = picture.y + static_cast<std::int32_t>(std::lround((frame.y - area.y + frame.height / 3.0) * zoom));
+        }
+        openOverviewMenu(output, sections.selectedView, x, y);
         return true;
     }
 
@@ -10060,6 +10141,11 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
     bool overlayConsumed = false;
     if (!consumed && !m_sessionLocked && m_overlayInputHooks.hasExclusiveKeyboard && m_overlayInputHooks.onKey
         && m_overlayInputHooks.hasExclusiveKeyboard(m_overlayInputHooks.userData)) {
+        if (pressed && m_workspaceStream.overviewActive && !isKeyOverviewConsumed(evdevKeycode)
+            && m_overviewConsumedKeyCount < m_overviewConsumedKeys.size()) {
+            // The key can give a window the focus, and the window must not hear of it.
+            m_overviewConsumedKeys[m_overviewConsumedKeyCount++] = evdevKeycode;
+        }
         overlayConsumed = m_overlayInputHooks.onKey(m_overlayInputHooks.userData, timeMs, evdevKeycode, keysym,
                                                     modsBefore, std::string_view(utf8Buf, utf8Len), pressed);
     }

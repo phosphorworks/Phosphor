@@ -641,6 +641,82 @@ private Q_SLOTS:
         QVERIFY(comp.isWorkspaceOverview());
         QCOMPARE(workspace(0).value(QStringLiteral("name")).toString(), QStringLiteral("web"));
 
+        // The Menu key opens the menu of the selected window. Escape closes only the menu.
+        const auto openMenu = [&] {
+            type(KEY_COMPOSE);
+            frames(3);
+        };
+        const ViewId menuView = comp.overviewSections(output).selectedView;
+        QVERIFY(menuView.isValid());
+        openMenu();
+        QVERIFY(controller.overlayManager()->hasExclusiveKeyboardOverlay());
+        QVERIFY(!model->hasCursor());
+        QVariantMap menu = model->menu();
+        QCOMPARE(menu.value(QStringLiteral("title")).toString(), QStringLiteral("bg-app"));
+        QCOMPARE(menu.value(QStringLiteral("workspaces")).toStringList().first(), QStringLiteral("web"));
+        QCOMPARE(menu.value(QStringLiteral("workspace")).toInt(), 0);
+        QVERIFY(menu.value(QStringLiteral("zones")).toList().isEmpty());
+        // A new title keeps the rows, because the user can hold one of them.
+        const auto rowOf = [&](const QString& text) {
+            QPointer<QQuickItem> found;
+            for (QList<QQuickItem*> items{controller.overlayManager()->exclusiveKeyboardWindow()->contentItem()};
+                 !items.isEmpty();) {
+                QQuickItem* const item = items.takeFirst();
+                items.append(item->childItems());
+                if (item->property("text").toString() == text) {
+                    found = item;
+                }
+            }
+            return found;
+        };
+        const QPointer<QQuickItem> row = rowOf(QStringLiteral("Open"));
+        QVERIFY(row);
+        comp.views().cold(menuView)->title = "Another title";
+        frames(2);
+        QCOMPARE(model->menu().value(QStringLiteral("title")).toString(), QStringLiteral("Another title"));
+        QCOMPARE(rowOf(QStringLiteral("Open")), row);
+        comp.views().cold(menuView)->title.clear();
+        // A window that gets the focus does not hear of the key that the menu used.
+        comp.injectKey(now, KEY_ESC, true);
+        QVERIFY(comp.isKeyOverviewConsumed(KEY_ESC));
+        comp.injectKey(now, KEY_ESC, false);
+        QVERIFY(!comp.isKeyOverviewConsumed(KEY_ESC));
+        frames(2);
+        QVERIFY(model->menu().isEmpty());
+        QVERIFY(!controller.overlayManager()->hasExclusiveKeyboardOverlay());
+        QVERIFY(comp.isWorkspaceOverview());
+        // The second entry has the workspaces, and the window goes to the second one. The overview stays.
+        openMenu();
+        type(KEY_DOWN);
+        type(KEY_DOWN);
+        type(KEY_RIGHT);
+        type(KEY_DOWN);
+        type(KEY_ENTER);
+        frames(2);
+        QCOMPARE(comp.views().hot(menuView)->workspace, second);
+        QVERIFY(model->menu().isEmpty());
+        QVERIFY(comp.isWorkspaceOverview());
+        QVERIFY(comp.moveViewToWorkspace(menuView, first));
+        comp.selectOverviewWorkspace(first);
+        frames(2);
+        // A press beside the menu only closes it, and the overview has the input again at once.
+        openMenu();
+        comp.injectPointerMotionAbsolute(now, 3, 3);
+        comp.injectPointerButton(now, BTN_LEFT, true);
+        comp.injectPointerButton(now + 1, BTN_LEFT, false);
+        frames(1);
+        QVERIFY(model->menu().isEmpty());
+        QVERIFY(comp.isWorkspaceOverview());
+        QVERIFY(!controller.overlayManager()->hasExclusiveKeyboardOverlay());
+        // The menu goes away with its window.
+        openMenu();
+        QVERIFY(!model->menu().isEmpty());
+        QVERIFY(comp.setViewMinimized(menuView, true));
+        frames(2);
+        QVERIFY(!comp.workspaceStream().overviewMenuView.isValid());
+        QVERIFY(comp.setViewMinimized(menuView, false));
+        frames(2);
+
         // A name that is too long keeps the field and the old name.
         type(KEY_F2);
         frames(3);
@@ -793,6 +869,31 @@ private Q_SLOTS:
         QVERIFY(workspace(0).value(QStringLiteral("looseIcons")).toStringList().isEmpty());
         QCOMPARE(model->zones().size(), zoneCount);
         QVERIFY(model->zones().front().toMap().value(QStringLiteral("occupied")).toBool());
+        // The menu marks the zone of the window, and puts the window in another one.
+        const auto markedZones = [&] {
+            QList<bool> marked;
+            for (const QVariant& zone : model->menu().value(QStringLiteral("zones")).toList()) {
+                marked.append(zone.toMap().value(QStringLiteral("current")).toBool());
+            }
+            return marked;
+        };
+        openMenu();
+        QCOMPARE(markedZones(), (QList<bool>{true, false, false}));
+        for (const QString& text :
+             {QStringLiteral("Open"), QStringLiteral("Move to workspace"), QStringLiteral("Place in zone"),
+              model->menu().value(QStringLiteral("title")).toString()}) {
+            QVERIFY2(rowOf(text), qPrintable(text));
+        }
+        model->placeMenuWindow(1);
+        pump(comp, {&client});
+        frames(2);
+        QCOMPARE(markedZones(), (QList<bool>{false, true, false}));
+        model->placeMenuWindow(0);
+        pump(comp, {&client});
+        frames(2);
+        QCOMPARE(markedZones(), (QList<bool>{true, false, false}));
+        type(KEY_ESC);
+        frames(2);
         // The layout can still wait for the client. When that wait ended, it would take the window to its zone.
         comp.layoutTransactions().removeView(comp, loose);
         QVERIFY(comp.setViewGeometry(loose, RectI{400, 150, 480, 360}));
@@ -919,7 +1020,12 @@ private Q_SLOTS:
         note("promote");
         QCOMPARE(comp.activeView(), chosen);
 
-        comp.setWorkspaceOverview(false);
+        // "Open" goes to the window and closes the overview.
+        openMenu();
+        type(KEY_DOWN);
+        type(KEY_ENTER);
+        QVERIFY(!comp.isWorkspaceOverview());
+        QCOMPARE(comp.activeView(), chosen);
         frames(2);
         QVERIFY(!view->model(output));
 
@@ -1116,6 +1222,48 @@ private Q_SLOTS:
         theme->setProperty("scheme", QStringLiteral("dark"));
         QTRY_COMPARE(hex(comp.decorationStyle().activeTitleColor), darkCard);
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+
+        // The menu names the parts of a split output, because they can have zones with the same number.
+        split.screens[0].displayName = QStringLiteral("Screen 1");
+        split.screens[1].displayName = QStringLiteral("Desk");
+        QVERIFY(screens->setVirtualScreenConfig(screen, split));
+        for (const auto& def : std::as_const(split.screens)) {
+            layouts->setAssignmentEntry(def.id, 1, QString(), 0, columns, QString());
+        }
+        layouts->applyAssignmentChanges();
+        QVERIFY(comp.setWorkspaceLayoutMode(first, WorkspaceLayoutMode::Snap));
+        comp.setWorkspaceOverview(true);
+        frames(3);
+        type(KEY_COMPOSE);
+        frames(3);
+        QStringList partNames;
+        for (const QVariant& zone : view->model(output)->menu().value(QStringLiteral("zones")).toList()) {
+            partNames.append(zone.toMap().value(QStringLiteral("part")).toString());
+        }
+        QCOMPARE(partNames,
+                 (QStringList{QStringLiteral("left part"), QStringLiteral("left part"), QStringLiteral("left part"),
+                              QStringLiteral("Desk"), QStringLiteral("Desk"), QStringLiteral("Desk")}));
+        // The third entry has the zones, and the line between the parts takes no key.
+        for (int i = 0; i < 3; ++i) {
+            type(KEY_DOWN);
+        }
+        type(KEY_RIGHT);
+        frames(2);
+        QVERIFY(rowOf(QStringLiteral("Zone 1, left part")));
+        QVERIFY(rowOf(QStringLiteral("Zone 2, Desk")));
+        const ViewId moved = comp.workspaceStream().overviewMenuView;
+        for (int i = 0; i < 3; ++i) {
+            type(KEY_DOWN);
+        }
+        type(KEY_ENTER);
+        pump(comp, {&client});
+        frames(2);
+        const std::vector<OverviewZone> partZones = comp.overviewSections(output).zones;
+        QCOMPARE(partZones.size(), std::size_t{6});
+        QVERIFY(controller.isInZone(moved, partZones[3]));
+        QVERIFY(!controller.isInZone(moved, partZones[0]));
+        comp.setWorkspaceOverview(false);
+        frames(2);
 
         // The controller can go while the overview and its name field show.
         comp.setWorkspaceOverview(true);

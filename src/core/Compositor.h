@@ -2690,6 +2690,9 @@ public:
     }
     /// Starts to name @p workspace in the open overview. An invalid id ends it.
     void setOverviewRenamedWorkspace(WorkspaceId workspace);
+    /// Selects @p view, a window of the large workspace of @p outputId, and opens its menu at a global point.
+    void openOverviewMenu(OutputId outputId, ViewId view, std::int32_t globalX, std::int32_t globalY);
+    void closeOverviewMenu();
     /// The interface gives the sizes of its controls.
     void setOverviewMeasures(const OverviewMeasures& measures);
     /// The placement gives the strips of the workspaces that scroll.
@@ -2703,6 +2706,8 @@ public:
     void stepOverviewCards(OutputId outputId, int by);
     /// The selected window of @p sections can go to a zone.
     [[nodiscard]] bool canFillOverviewZone(const OverviewSections& sections) const noexcept;
+    /// True when @p view floats always, such as a dialog, so that no zone can have it.
+    [[nodiscard]] bool isOverviewDialog(ViewId view) const noexcept;
     /// The window that the user drags over a zone makes a tab group with the window there, because Shift is down.
     [[nodiscard]] bool overviewDragMakesTab() const noexcept;
     /// Puts @p view in the zone at the index @p zone of OverviewSections::zones. A window in that zone takes the place
@@ -4126,8 +4131,6 @@ private:
     void executeHotCornerAction(HotCornerAction action);
     void clearPendingCornerAndEdgeDwell() noexcept;
     void navigateOverviewSelection(WorkspaceDirection dir);
-    /// True when @p view floats always, such as a dialog, so that no zone can have it.
-    [[nodiscard]] bool isOverviewDialog(ViewId view) const noexcept;
     /// Finds what is below the window that the user drags in the overview.
     void updateOverviewDragHover();
     /// Shows the selected card of the row, from the start of the row.

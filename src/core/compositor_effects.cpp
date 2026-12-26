@@ -3420,12 +3420,17 @@ void Compositor::resetOverviewState() noexcept
     m_workspaceStream.overviewHoveredView = {};
     m_workspaceStream.overviewRenamedWorkspace = {};
     m_workspaceStream.overviewRenamedOutput = {};
+    m_workspaceStream.overviewMenuView = {};
+    m_workspaceStream.overviewMenuOutput = {};
     clearOverviewCursor();
 }
 
 OutputId Compositor::overviewFocusOutput() const noexcept
 {
-    // The keyboard is in the controls of this output, so the pointer does not choose one.
+    // A menu or the controls of an output have the keyboard, so the pointer does not choose one.
+    if (const OutputHot* const oh = m_outputs.hot(m_workspaceStream.overviewMenuOutput); oh && oh->enabled) {
+        return m_workspaceStream.overviewMenuOutput;
+    }
     if (const OutputHot* const oh = m_outputs.hot(m_workspaceStream.overviewControlsOutput); oh && oh->enabled) {
         return m_workspaceStream.overviewControlsOutput;
     }
@@ -3458,7 +3463,8 @@ OutputId Compositor::overviewCursorOutput() const noexcept
 
 void Compositor::updateOverviewHoverAt(double globalX, double globalY) noexcept
 {
-    if (!m_workspaceStream.overviewActive || m_sessionLocked) {
+    // The menu covers all windows.
+    if (!m_workspaceStream.overviewActive || m_sessionLocked || m_workspaceStream.overviewMenuView.isValid()) {
         return;
     }
     // The large workspace has no hover color, only its windows have an edge.
@@ -3525,6 +3531,8 @@ void Compositor::setWorkspaceOverview(bool active)
     m_workspaceStream.overviewActive = active;
     m_workspaceStream.overviewRenamedWorkspace = {};
     m_workspaceStream.overviewRenamedOutput = {};
+    m_workspaceStream.overviewMenuView = {};
+    m_workspaceStream.overviewMenuOutput = {};
     m_workspaceStream.overviewHoveredWorkspace = {};
     m_workspaceStream.overviewHoveredArrow = 0;
     m_workspaceStream.overviewHoveredZone = -1;

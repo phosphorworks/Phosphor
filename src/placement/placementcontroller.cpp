@@ -6152,6 +6152,59 @@ void PlacementController::collectOverviewZones(OutputId output, std::vector<Over
     }
 }
 
+bool PlacementController::isInZone(ViewId view, const OverviewZone& zone) const
+{
+    const auto* const windows = m_running && m_runtime ? m_runtime->windowTracker() : nullptr;
+    if (!windows || !isPlacedByZone(view)) {
+        return false;
+    }
+    // Two outputs with the same layout have the same zone ids.
+    const QString window = engineWindowIdForView(view);
+    return windows->service()->screenForWindow(window) == QString::fromStdString(zone.screen)
+        && windows->service()->zonesForWindow(window).contains(QString::fromStdString(zone.id));
+}
+
+QString PlacementController::partName(OutputId output, const QString& part) const
+{
+    const auto* const screens = m_running && m_runtime ? m_runtime->screenManager() : nullptr;
+    if (!screens) {
+        return {};
+    }
+    const auto parts = screens->virtualScreenConfig(screenIdForOutput(output)).screens;
+    const auto it = std::ranges::find(parts, part, &PhosphorScreens::VirtualScreenDef::id);
+    if (it == parts.cend()) {
+        return {};
+    }
+    // The settings store a number as the name of a part that the user gave no name.
+    if (const QString name = it->displayName.simplified();
+        !name.isEmpty() && name != QStringLiteral("Screen %1").arg(it->index + 1)) {
+        return name;
+    }
+    const auto translated = [](const char* text) {
+        return QCoreApplication::translate("OutputPart", text);
+    };
+    const bool isRow = std::ranges::all_of(parts, [](const auto& def) {
+        const auto edges = def.physicalEdges();
+        return edges.top && edges.bottom;
+    });
+    const bool isColumn = std::ranges::all_of(parts, [](const auto& def) {
+        const auto edges = def.physicalEdges();
+        return edges.left && edges.right;
+    });
+    const auto edges = it->physicalEdges();
+    if (parts.size() <= 3 && isRow != isColumn) {
+        if (isRow) {
+            return edges.left ? translated(QT_TRANSLATE_NOOP("OutputPart", "left part"))
+                : edges.right ? translated(QT_TRANSLATE_NOOP("OutputPart", "right part"))
+                              : translated(QT_TRANSLATE_NOOP("OutputPart", "middle part"));
+        }
+        return edges.top   ? translated(QT_TRANSLATE_NOOP("OutputPart", "top part"))
+            : edges.bottom ? translated(QT_TRANSLATE_NOOP("OutputPart", "bottom part"))
+                           : translated(QT_TRANSLATE_NOOP("OutputPart", "middle part"));
+    }
+    return translated(QT_TRANSLATE_NOOP("OutputPart", "part %1")).arg(it->index + 1);
+}
+
 void PlacementController::putInZone(ViewId view, OutputId output, WorkspaceId workspace, const OverviewZone& zone)
 {
     auto* const snap = m_running && m_runtime ? m_runtime->snapService() : nullptr;
@@ -6164,14 +6217,10 @@ void PlacementController::putInZone(ViewId view, OutputId output, WorkspaceId wo
     }
     const QString zoneId = QString::fromStdString(zone.id);
     const QString screenId = QString::fromStdString(zone.screen);
-    // Two outputs with the same layout have the same zone ids.
     const auto holds = [&](const QString& window, const QString& heldZone, const QString& screen) {
         return tracker->screenForWindow(window) == screen && tracker->zonesForWindow(window).contains(heldZone);
     };
-    const auto isThere = [&](ViewId id) {
-        return isPlacedByZone(id) && holds(engineWindowIdForView(id), zoneId, screenId);
-    };
-    if (isThere(view)) {
+    if (isInZone(view, zone)) {
         return;
     }
     const QStringList oldZones = isPlacedByZone(view) ? tracker->zonesForWindow(windowId) : QStringList();
@@ -6191,7 +6240,7 @@ void PlacementController::putInZone(ViewId view, OutputId output, WorkspaceId wo
     m_compositor->overviewWindows(output, workspace, windows);
     QStringList others;
     for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
-        if (isThere(it->view)) {
+        if (isInZone(it->view, zone)) {
             others.append(engineWindowIdForView(it->view));
         }
     }

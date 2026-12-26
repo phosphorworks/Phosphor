@@ -299,6 +299,9 @@ public:
     void collectOverviewStrips(OutputId output, std::vector<OverviewStrip>& out) const;
     /// The zones and the windows in no zone of the workspaces of @p output that snap, for the overview.
     void collectOverviewZones(OutputId output, std::vector<OverviewZones>& out) const;
+    [[nodiscard]] bool isInZone(ViewId view, const OverviewZone& zone) const;
+    /// The name of @p part, a part of @p output: the one that the user gave it, or else its place, such as "left part".
+    [[nodiscard]] QString partName(OutputId output, const QString& part) const;
     /// Puts @p view in @p zone of @p workspace on @p output. The windows in that zone get the place that
     /// @p view had: its zones, or no zone.
     void putInZone(ViewId view, OutputId output, WorkspaceId workspace, const OverviewZone& zone);
