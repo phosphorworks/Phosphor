@@ -448,6 +448,11 @@
                                 "type": "string"
                             },
                             {
+                                "description": "The algorithm that tiles, or empty when nothing tiles.",
+                                "name": "activeAlgorithmId",
+                                "type": "string"
+                            },
+                            {
                                 "description": "The live tiled window count. Missing when no tiling engine runs on the screen.",
                                 "name": "tiledWindowCount",
                                 "type": "integer"
@@ -591,7 +596,7 @@
                         },
                         {
                             "code": "REFUSED",
-                            "description": "Nothing changed. The `reason` in the detail is `mode_off`, `screen_off`, `activity_off`, `mode_rule` or `wrong_value`."
+                            "description": "The `reason` is in the detail. With `mode_off`, `screen_off`, `activity_off`, `mode_rule` or `wrong_value`, nothing changed. With `no_layout`, the assignment is saved with the mode tiling, but the desktop has no algorithm. It snaps until it gets one."
                         },
                         {
                             "code": "WRITE_FAILED",
@@ -854,7 +859,7 @@
             ],
             "signals": [
                 {
-                    "description": "The assignments of a screen changed, or another one is in effect on one of its desktops in the current activity, or the user turned the placement on or off there. `states` and `resolve` have what is in effect.",
+                    "description": "The assignments of a screen changed, or another one is in effect on one of its desktops in the current activity, or the user turned the placement on or off there. The event also comes when the algorithm that tiles changes. `states` and `resolve` have what is in effect.",
                     "name": "changed",
                     "params": [
                         {
@@ -4569,7 +4574,7 @@
                     }
                 },
                 {
-                    "description": "Changes the mode of a screen between `snapping` and `tiling`. A screen that scrolls changes to `tiling`. A user setting decides whether it is saved. A desktop that is off comes on, and its mode is then always saved.",
+                    "description": "Changes the mode of a screen between `snapping` and `tiling`. A screen that scrolls changes to `tiling`. A user setting decides whether it is saved. A desktop that is off comes on, and its mode is then always saved. With the `reason` `no_layout`, the assignment can have the mode `tiling`, but nothing tiles.",
                     "errors": [
                         {
                             "code": "NO_SCREEN",
