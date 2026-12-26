@@ -1267,6 +1267,7 @@ bool PluginHost::executeSingleAction(const std::shared_ptr<LoadedPlugin>& plugin
             }
             return false;
         }
+        m_compositor->noteChosenGeometry(vid);
         return m_compositor->setViewGeometry(vid, RectI{x, y, w, h}, /*interactive=*/false, /*forceConfigure=*/false);
     }
 

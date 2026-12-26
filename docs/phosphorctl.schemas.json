@@ -7709,7 +7709,7 @@
                     }
                 },
                 {
-                    "description": "Takes a window out of the layout, or puts it back.",
+                    "description": "Takes a window out of the layout with its own size, or puts it back.",
                     "errors": [
                         {
                             "code": "NO_WINDOW",

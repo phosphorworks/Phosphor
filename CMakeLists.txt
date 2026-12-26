@@ -691,6 +691,7 @@ add_library(phosphor_placement STATIC
     src/placement/phosphorhost.cpp
     src/placement/PlacementController.h
     src/placement/placementcontroller.cpp
+    src/placement/placementownframe.cpp
 )
 
 target_link_libraries(phosphor_placement

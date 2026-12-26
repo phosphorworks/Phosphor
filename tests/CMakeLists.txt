@@ -387,6 +387,7 @@ target_link_libraries(test_phase6_placement
         phosphor_core
         phosphor_qpa
         phosphor_placement
+        phosphor_scripting
         phosphor_ipc_targets
         PhosphorCompositor::PhosphorCompositor
         PhosphorEngine::PhosphorEngine

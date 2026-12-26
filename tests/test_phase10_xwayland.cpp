@@ -1862,6 +1862,7 @@ void TestPhase10Xwayland::netWmSyncRequestAndSizeHintsInLayoutTransaction()
 
     // The client's own geometry counts again after the layouts: a resize that the client asks
     // for reaches the view.
+    comp.views().hot(vid)->hasTileGeometry = true;
     const std::uint32_t resize[2] = {400, 300};
     xcb_configure_window(xconn, win, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, resize);
     xcb_flush(xconn);
@@ -1875,6 +1876,8 @@ void TestPhase10Xwayland::netWmSyncRequestAndSizeHintsInLayoutTransaction()
              qPrintable(QStringLiteral("%1x%2")
                             .arg(comp.views().hot(vid)->geometry.width)
                             .arg(comp.views().hot(vid)->geometry.height)));
+    // The size is the one of the client, no longer that of a tile that it had.
+    QVERIFY(!comp.views().hot(vid)->hasTileGeometry);
 
     // A window that unmaps during a layout leaves it, and keeps no target of it as its pending
     // geometry: the placement snapshot of its next map reads that field.

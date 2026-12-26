@@ -1119,6 +1119,7 @@ void XwaylandWm::onConfigureRequest(const xcb_configure_request_event_t& ev)
         take(XCB_CONFIG_WINDOW_HEIGHT, rec->askedGeometry.height, logical.height);
     }
     if (m_compositor && rec->view.isValid()) {
+        m_compositor->noteChosenGeometry(rec->view);
         m_compositor->updateXwaylandViewGeometryFromClient(rec->view, clampedLogical);
     }
 }
