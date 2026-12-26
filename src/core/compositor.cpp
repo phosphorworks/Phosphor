@@ -12103,7 +12103,9 @@ bool Compositor::setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode
         *refused = false;
     }
     // Placement can change the row of the workspaces here, so look the workspace up after it.
-    const bool isSaved = !chosen || !m_placementObserver.isWorkspaceLayoutModeSaved
+    // A saved session without a mode gives none back, so an assignment of the settings stays.
+    const bool isSaved = (!chosen && mode == WorkspaceLayoutMode::Default)
+        || !m_placementObserver.isWorkspaceLayoutModeSaved
         || m_placementObserver.isWorkspaceLayoutModeSaved(m_placementObserver.userData, id);
     WorkspaceHot* const wh = m_workspaces.hot(id);
     WorkspaceCold* const wc = m_workspaces.cold(id);

@@ -2066,7 +2066,8 @@ public:
     [[nodiscard]] bool isViewVisibleOnActiveWorkspace(ViewId viewId) const noexcept;
 
     // ── Per-workspace layout modes & multi-tag views (workspace#106) ─────
-    /// @p chosen is false when a stored mode comes back, which leaves a placement that the user turned off alone.
+    /// @p chosen is false when a saved session gives the mode back. A desktop or a part that the user turned off stays
+    /// off then.
     /// False for a mode that is not valid, and when placement cannot save the mode, which @p refused tells. The
     /// workspace keeps its old mode then.
     bool setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode, std::string_view scriptId = {},
