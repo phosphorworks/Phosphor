@@ -601,6 +601,7 @@ private Q_SLOTS:
     void keyboardBalanceAndPreOverviewRelease();
     void perOutputKeyboardDoesNotMigrateWorkspaces();
     void windowHoverClickDismissAndCrossWorkspaceDrag();
+    void stillPointerMarksTheWindowThatComesBelowIt();
     void layerShellVisibilityBackdropAndRules();
     void layerRulesConfigValidationAndReload();
     void ipcToggleSetStateAndEvents();
@@ -1158,6 +1159,166 @@ void NativeOverviewTest::perOutputKeyboardDoesNotMigrateWorkspaces()
         comp.setWorkspaceOverview(false);
         now += 10;
     }
+}
+
+void NativeOverviewTest::stillPointerMarksTheWindowThatComesBelowIt()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(800, 600)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-overview-still"));
+    auto cleanup = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = false;
+    comp.setEffectsConfig(fx);
+
+    OverviewTestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel w1, w2;
+    QVERIFY(w1.map(client, comp, 300, 220, 0xFFFF3333u));
+    QVERIFY(w2.map(client, comp, 300, 220, 0xFF33FF33u));
+    const ViewId v1 = comp.views().ids()[0];
+    const ViewId v2 = comp.views().ids()[1];
+    const RectI left{40, 40, 300, 220};
+    const RectI right{420, 300, 300, 220};
+    QVERIFY(comp.setViewGeometry(v1, left, false));
+    QVERIFY(comp.setViewGeometry(v2, right, false));
+    comp.focusView(v2);
+
+    comp.setWorkspaceOverview(true);
+    const auto frame = [&comp] {
+        comp.advanceOverview(comp.currentMonotonicNs());
+    };
+    frame();
+    const OverviewSections shown = comp.overviewSections(comp.outputs().ids().front());
+    const double zoom = static_cast<double>(shown.layout.picture.width) / shown.layout.area.width;
+    comp.injectPointerMotionAbsolute(10,
+                                     shown.layout.picture.x + (left.x + left.width / 2 - shown.layout.area.x) * zoom,
+                                     shown.layout.picture.y + (left.y + left.height / 2 - shown.layout.area.y) * zoom);
+    QCOMPARE(comp.overviewHoveredView(), v1);
+
+    // The windows change their places, as "Promote" does, and the pointer does not move.
+    QVERIFY(comp.setViewGeometry(v1, right, false));
+    QVERIFY(comp.setViewGeometry(v2, left, false));
+    frame();
+    QCOMPARE(comp.overviewHoveredView(), v2);
+
+    // The window leaves the pointer, and no window comes there.
+    QVERIFY(comp.setViewGeometry(v2, right, false));
+    frame();
+    QVERIFY(!comp.overviewHoveredView().isValid());
+
+    // A window comes back below the pointer.
+    QVERIFY(comp.setViewGeometry(v1, left, false));
+    frame();
+    QCOMPARE(comp.overviewHoveredView(), v1);
+
+    // A frame with no change draws nothing.
+    const OutputId output = comp.outputs().ids().front();
+    comp.outputDamageRing(output)->commitFrame(1);
+    QVERIFY(!comp.hasPendingOutputDamage());
+    frame();
+    frame();
+    QVERIFY(!comp.hasPendingOutputDamage());
+
+    // An arrow key selects the other window. The pointer lies on this one, and does not take the selection back.
+    QCOMPARE(comp.overviewSections(output).selectedView, v2);
+    const auto press = [&comp](std::uint32_t key) {
+        comp.injectKey(20, key, true);
+        comp.injectKey(21, key, false);
+    };
+    press(KEY_LEFT);
+    QCOMPARE(comp.overviewSections(output).selectedView, v1);
+    press(KEY_RIGHT);
+    QCOMPARE(comp.overviewSections(output).selectedView, v2);
+    comp.outputDamageRing(output)->commitFrame(1);
+    frame();
+    frame();
+    QCOMPARE(comp.overviewSections(output).selectedView, v2);
+    QCOMPARE(comp.overviewHoveredView(), v1);
+    QVERIFY(!comp.hasPendingOutputDamage());
+
+    // After a key, a window that leaves the pointer loses its mark, and one that opens there gets none.
+    QVERIFY(comp.setViewGeometry(v1, RectI{40, 340, 300, 220}, false));
+    frame();
+    QVERIFY(!comp.overviewHoveredView().isValid());
+    TestToplevel w3;
+    QVERIFY(w3.map(client, comp, 300, 220, 0xFF3333FFu));
+    const ViewId v3 = comp.views().ids()[2];
+    QVERIFY(comp.setViewGeometry(v3, left, false));
+    const ViewId selected = comp.overviewSections(output).selectedView;
+    frame();
+    QVERIFY(!comp.overviewHoveredView().isValid());
+    QCOMPARE(comp.overviewSections(output).selectedView, selected);
+
+    // The pointer moves again, so its window has the mark, and keeps up with the windows again.
+    comp.injectPointerMotionRelative(30, 1.0, 0.0);
+    QCOMPARE(comp.overviewHoveredView(), v3);
+    QVERIFY(comp.setViewGeometry(v3, right, false));
+    frame();
+    QVERIFY(!comp.overviewHoveredView().isValid());
+    QVERIFY(comp.setViewGeometry(v1, left, false));
+    frame();
+    QCOMPARE(comp.overviewHoveredView(), v1);
+
+    // A key that shows another workspace marks no window of it, and a press makes the pointer the last input again.
+    const WorkspaceId other = comp.createWorkspace("Other");
+    QVERIFY(comp.moveViewToWorkspace(v3, other));
+    QVERIFY(comp.setViewGeometry(v3, left, false));
+    frame();
+    press(KEY_PAGEDOWN);
+    QCOMPARE(comp.overviewSelectedWorkspace(), other);
+    frame();
+    QVERIFY(!comp.overviewHoveredView().isValid());
+    press(KEY_PAGEUP);
+    frame();
+    QVERIFY(!comp.overviewHoveredView().isValid());
+    comp.injectPointerButton(40, BTN_RIGHT, true);
+    comp.injectPointerButton(41, BTN_RIGHT, false);
+    comp.closeOverviewMenu();
+    frame();
+    QCOMPARE(comp.overviewHoveredView(), v1);
+
+    // A gesture that closes the overview makes the workspace larger, and the mark stays until its end.
+    comp.beginOverviewInteractiveZoom();
+    for (const float progress : {0.8f, 0.5f, 0.2f}) {
+        comp.updateOverviewInteractiveZoom(progress);
+        frame();
+        QCOMPARE(comp.overviewHoveredView(), v1);
+    }
+    comp.endOverviewInteractiveZoom(true);
+    frame();
+    QCOMPARE(comp.overviewHoveredView(), v1);
+
+    // A layer surface that opens below the pointer covers the window.
+    TestLayerSurface popout;
+    QVERIFY(popout.map(client, comp, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "popout",
+                       ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM
+                           | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+                       0, 0, -1, 0xFF2050FFu));
+    frame();
+    QVERIFY(!comp.overviewHoveredView().isValid());
+    popout.destroy();
+    OverviewTestClient::pump(client.dpy, comp, 12);
+    frame();
+    QCOMPARE(comp.overviewHoveredView(), v1);
+
+    // A window that the user holds still draws nothing new.
+    comp.injectPointerButton(50, BTN_LEFT, true);
+    comp.injectPointerMotionRelative(51, 30.0, 0.0);
+    QVERIFY(comp.overviewDrag().dragging);
+    frame();
+    comp.outputDamageRing(output)->commitFrame(1);
+    frame();
+    frame();
+    QVERIFY(!comp.hasPendingOutputDamage());
+    comp.injectKey(52, KEY_ESC, true);
+    comp.injectKey(53, KEY_ESC, false);
+    comp.injectPointerButton(54, BTN_LEFT, false);
 }
 
 void NativeOverviewTest::windowHoverClickDismissAndCrossWorkspaceDrag()

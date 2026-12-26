@@ -551,6 +551,14 @@ void Compositor::refreshOverviewHover()
         updateOverviewDragHover();
     }
     if (!m_overviewDrag.active && !m_pointerOverOverlay && !m_input.pointerFocus().isValid()) {
+        double layerX = 0.0;
+        double layerY = 0.0;
+        // A layer surface can open below a pointer that does not move. It covers the windows.
+        if (!m_sessionLocked
+            && topOrOverlayLayerSurfaceAt(m_input.pointerX(), m_input.pointerY(), layerX, layerY).isValid()) {
+            clearOverviewHover();
+            return;
+        }
         updateOverviewHoverAt(m_input.pointerX(), m_input.pointerY());
     }
 }
@@ -618,6 +626,7 @@ void Compositor::clearOverviewCursor() noexcept
 {
     m_workspaceStream.overviewSelectedView = {};
     m_workspaceStream.overviewShowsCursor = false;
+    m_workspaceStream.overviewKeyIsLast = false;
     m_workspaceStream.overviewControlsOutput = {};
     m_workspaceStream.overviewControlsFromEnd = false;
 }
@@ -938,6 +947,7 @@ bool Compositor::scrollOverviewAt(double globalX, double globalY, double dx, dou
     if (!m_workspaceStream.overviewActive || m_sessionLocked || !std::isfinite(dx) || !std::isfinite(dy)) {
         return false;
     }
+    m_workspaceStream.overviewKeyIsLast = false;
     const auto px = static_cast<std::int32_t>(std::floor(globalX));
     const auto py = static_cast<std::int32_t>(std::floor(globalY));
     // A mirror has the place of its source, and both show the same part.

@@ -8849,6 +8849,7 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
     putPointerAt(globalX, globalY);
     const std::uint64_t motionNowNs = currentMonotonicNs();
     recordPointerActivityForCursor(motionNowNs, dx, dy);
+    m_workspaceStream.overviewKeyIsLast = false;
     syncSoftwareCursorPosition();
     updateAccessibilityZoomForPointer(globalX, globalY);
     if (m_pointerObserver.onPointerMotion) {
@@ -8922,6 +8923,7 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
     putPointerAt(nextX, nextY);
     const std::uint64_t motionNowNs = currentMonotonicNs();
     recordPointerActivityForCursor(motionNowNs, dx, dy);
+    m_workspaceStream.overviewKeyIsLast = false;
     syncSoftwareCursorPosition();
     updateAccessibilityZoomForPointer(nextX, nextY);
     if (m_pointerObserver.onPointerMotion) {
@@ -8971,6 +8973,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
     }
     notifyUserActivity();
     if (pressed) {
+        m_workspaceStream.overviewKeyIsLast = false;
         m_input.cancelPendingModifierTap();
         // A press beside the switcher ends it, and the window under the pointer gets the press.
         if (m_windowSwitch.active) {
@@ -10010,6 +10013,7 @@ bool Compositor::handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t key
         return true;
     }
     // A key shows the cursor, also when the pointer selected something before.
+    m_workspaceStream.overviewKeyIsLast = true;
     if (!std::exchange(m_workspaceStream.overviewShowsCursor, true)) {
         damageAllOutputs();
     }
@@ -20025,6 +20029,7 @@ void Compositor::injectTabletToolProximity(std::uint32_t toolId, std::uint32_t t
     }
     clampPointerToOutputs(gx, gy);
     putPointerAt(gx, gy);
+    m_workspaceStream.overviewKeyIsLast = false;
     syncSoftwareCursorPosition();
 
     double localX = 0.0;
@@ -20075,6 +20080,7 @@ void Compositor::injectTabletToolAxis(std::uint32_t toolId, std::uint32_t tablet
         }
         clampPointerToOutputs(gx, gy);
         putPointerAt(gx, gy);
+        m_workspaceStream.overviewKeyIsLast = false;
         syncSoftwareCursorPosition();
 
         double localX = 0.0;
@@ -20122,6 +20128,7 @@ void Compositor::injectTabletToolTip(std::uint32_t toolId, bool down, std::uint3
 {
     notifyUserActivity();
     if (down) {
+        m_workspaceStream.overviewKeyIsLast = false;
         m_input.cancelPendingModifierTap();
         double lx = 0.0;
         double ly = 0.0;
