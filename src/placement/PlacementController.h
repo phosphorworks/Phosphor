@@ -805,8 +805,14 @@ private:
     QSet<std::uint64_t> m_liveViews;
     std::uint64_t m_zoneFramesRequest = 0; ///< The last call of queueZoneFrames()
     QHash<std::uint64_t, QString> m_viewLastScreen;
-    /// The content geometry of the last frame that the engine got for each view, see reportFrame().
-    QHash<std::uint64_t, RectI> m_reportedContents;
+    struct ReportedFrame
+    {
+        /// The content geometry of the last frame that the engine got, see reportFrame().
+        RectI content;
+        /// The view was maximized or full screen in its last state report.
+        bool fillsOutput = false;
+    };
+    QHash<std::uint64_t, ReportedFrame> m_reportedFrames;
     /// The effective minimum size (hints plus decoration insets) each live view had when the
     /// engines last heard of it, so reportMinSizeIfChanged sends only a real change.
     QHash<std::uint64_t, QSize> m_reportedMinSizes;

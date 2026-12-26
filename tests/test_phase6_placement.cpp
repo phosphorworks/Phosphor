@@ -13599,6 +13599,7 @@ private Q_SLOTS:
         QTest::addColumn<bool>("maximizes");
         QTest::newRow("with a title bar") << true << false;
         QTest::newRow("without a title bar") << false << false;
+        QTest::newRow("after a maximize") << true << true;
     }
 
     /// A floating window has the same frame after each restart.
