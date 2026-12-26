@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <backend/HeadlessBackend.h>
+#include <cstdio>
 #include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
 #include <gpu/GpuDevice.h>
@@ -14,6 +15,7 @@
 #include "OverlayTestClients.h"
 
 #include <PhosphorEngineRuntime/Settings.h>
+#include <QElapsedTimer>
 #include <QColor>
 #include <QAccessible>
 #include <QCoreApplication>
@@ -638,6 +640,46 @@ private Q_SLOTS:
         const ViewId chosen = comp.overviewSections(output).selectedView;
         QVERIFY(chosen.isValid() && chosen != focused);
         model->runAction(QStringLiteral("promote"));
+        QElapsedTimer sincePromote;
+        sincePromote.start();
+        // The checks of the selection below failed one time in a full run. This tells the state at each step of them.
+        QStringList steps;
+        const auto note = [&](const char* step) {
+            const OverviewSections now = comp.overviewSections(output);
+            const WorkspaceId shown =
+                now.selected < now.workspaces.size() ? now.workspaces[now.selected] : WorkspaceId{};
+            QString text = QStringLiteral("%1, %2 ms after the promote: selected %3, active %4, workspace %5 of %6")
+                               .arg(QLatin1String(step))
+                               .arg(sincePromote.elapsed())
+                               .arg(now.selectedView.raw)
+                               .arg(comp.activeView().raw)
+                               .arg(now.selected + 1)
+                               .arg(now.workspaces.size());
+            text += QStringLiteral(", mode %1, running %2, overview %3, controls %4, layout waits %5, timed out %6")
+                        .arg(static_cast<int>(comp.workspaceLayoutMode(shown)))
+                        .arg(static_cast<int>(controller.runningLayoutMode(shown)))
+                        .arg(comp.isWorkspaceOverview())
+                        .arg(comp.workspaceStream().overviewControlsOutput.isValid())
+                        .arg(comp.layoutTransactions().hasActiveTransaction())
+                        .arg(comp.layoutTransactions().timedOutCount());
+            for (const OverviewWindow& window : now.windows) {
+                text += QStringLiteral(", window %1 at %2,%3 %4x%5")
+                            .arg(window.view.raw)
+                            .arg(window.frame.x)
+                            .arg(window.frame.y)
+                            .arg(window.frame.width)
+                            .arg(window.frame.height);
+            }
+            steps.append(text);
+        };
+        const auto tellSteps = qScopeGuard([&] {
+            if (QTest::currentTestFailed()) {
+                note("at the failure");
+                std::fprintf(stderr, "focused %llu, chosen %llu\n%s\n", static_cast<unsigned long long>(focused.raw),
+                             static_cast<unsigned long long>(chosen.raw), qPrintable(steps.join(QLatin1Char('\n'))));
+            }
+        });
+        note("promote");
         QCOMPARE(comp.activeView(), chosen);
 
         comp.setWorkspaceOverview(false);
@@ -664,10 +706,13 @@ private Q_SLOTS:
         frames(3);
         OverviewModel* const spokenModel = view->model(output);
         QVERIFY(spokenModel);
+        note("overview opened again");
         QCOMPARE(spoken, QStringList{QStringLiteral("web, 1 of 2, ") + idOf(chosen)});
         tap(KEY_LEFT);
+        note("Left");
         if (comp.overviewSections(output).selectedView == chosen) {
             tap(KEY_RIGHT);
+            note("Right");
         }
         QCOMPARE(comp.overviewSections(output).selectedView, focused);
         QCOMPARE(spoken.size(), 2);
