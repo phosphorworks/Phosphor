@@ -3365,7 +3365,7 @@ void PlacementController::noteReleasedTiles(const QStringList& windowIds, const 
         }
         const auto record = windows->placementStore().peekExact(canonicalIdForView(vid));
         // The engine has no record of a float that it refused.
-        if (m_refusedFloats.contains(vid.raw) || (record && record->slotFor(engineId).isUserFloat())) {
+        if (isRefusedFloat(vid) || (record && record->slotFor(engineId).isUserFloat())) {
             m_releasedUserFloats.insert(vid.raw);
             continue;
         }
@@ -3376,6 +3376,12 @@ void PlacementController::noteReleasedTiles(const QStringList& windowIds, const 
         }
     }
     queueZoneFrames();
+}
+
+static bool isTilingMode(WorkspaceLayoutMode mode)
+{
+    return mode != WorkspaceLayoutMode::Snap && mode != WorkspaceLayoutMode::Default
+        && mode != WorkspaceLayoutMode::Off;
 }
 
 void PlacementController::markFloatWithoutChoice(ViewId vid)
@@ -3409,7 +3415,7 @@ void PlacementController::applyEngineFloatingState(ViewId vid, bool isFloating)
     if (!isFloating && m_crossingFloat.isValid() && m_compositor->shownTabFor(vid) == m_crossingFloat) {
         return;
     }
-    if (!isFloating && vh->floating && m_refusedFloats.contains(tileHolderFor(vid).raw)) {
+    if (!isFloating && vh->floating && isRefusedFloat(tileHolderFor(vid))) {
         return; // The engine does not know this float yet, so it does not end it.
     }
     const ViewHot* const shown = m_compositor->views().hot(m_compositor->shownTabFor(vid));
@@ -3456,6 +3462,58 @@ void PlacementController::applyEngineFloatingState(ViewId vid, bool isFloating)
     giveFloatItsFrame(vid);
 }
 
+WorkspaceId PlacementController::workspaceOfGroup(ViewId id) const
+{
+    const ViewId shown = m_compositor->shownTabFor(id);
+    const ViewHot* const vh = m_compositor->views().hot(shown);
+    if (!vh) {
+        return {};
+    }
+    const WorkspaceId active = m_compositor->activeWorkspaceForOutput(vh->output);
+    return m_compositor->isViewOnWorkspace(shown, active) ? active : vh->workspace;
+}
+
+WorkspaceLayoutMode PlacementController::layoutModeOfGroup(ViewId id) const
+{
+    const WorkspaceId workspace = workspaceOfGroup(id);
+    return workspace.isValid() ? cachedLayoutMode(workspace, engineScreenForView(id)) : WorkspaceLayoutMode::Default;
+}
+
+void PlacementController::holdRefusedFloat(ViewId id)
+{
+    m_refusedFloats.insert(id.raw, layoutModeOfGroup(id));
+}
+
+bool PlacementController::isRefusedFloat(ViewId id) const
+{
+    const auto refused = m_refusedFloats.constFind(id.raw);
+    return refused != m_refusedFloats.cend()
+        && (!isTilingMode(*refused) || layoutModeOfGroup(id) != WorkspaceLayoutMode::Snap);
+}
+
+void PlacementController::takeZoneOfRecord(ViewId id)
+{
+    auto* const windows = m_runtime->windowTracker();
+    const QString windowId = engineWindowIdForView(id);
+    const auto record = windows->service()->placementStore().peekExact(windowId);
+    const int desktop = static_cast<int>(m_compositor->workspacePosition(workspaceOfGroup(id)));
+    const QString screenId = engineScreenForView(id);
+    if (!windows->snapEngine() || !record || record->screenId != screenId
+        || !windows->getZoneForWindow(windowId).isEmpty()) {
+        return;
+    }
+    const PhosphorEngine::EngineSlot slot = record->slotFor(PhosphorEngine::WindowPlacement::snapEngineId());
+    QStringList zones = slot.zonesByDesktop.value(desktop);
+    if (zones.isEmpty() && record->virtualDesktop == desktop
+        && slot.state == PhosphorEngine::WindowPlacement::stateSnapped()) {
+        zones = slot.zoneIds;
+    }
+    if (!zones.isEmpty()) {
+        windows->snapEngine()->commitMultiZoneSnap(windowId, zones, screenId, PhosphorEngine::SnapIntent::AutoReplaced,
+                                                   desktop);
+    }
+}
+
 void PlacementController::reportRefusedFloat(ViewId id)
 {
     auto* const windows = m_compositor && m_runtime ? m_runtime->windowTracker() : nullptr;
@@ -3467,14 +3525,22 @@ void PlacementController::reportRefusedFloat(ViewId id)
         const ViewHot* const vh = m_compositor->views().hot(id);
         if (!vh || !vh->floating || vh->floatsWithoutChoice) {
             m_refusedFloats.remove(id.raw); // For example, it is a tab of a group with a tile now.
+        } else if (!isRefusedFloat(id)) {
+            // The workspace snaps now, and the float was one of tiling. Snapping has its own.
+            m_refusedFloats.remove(id.raw);
+            if (!windows->isWindowFloating(windowId)) {
+                applyEngineFloatingState(id, /*isFloating=*/false);
+                takeZoneOfRecord(id);
+            }
         } else if (m_compositor->isViewVisibleOnActiveWorkspace(m_compositor->shownTabFor(id))) {
             // This call can cause another change of the window.
-            m_refusedFloats.remove(id.raw);
+            const WorkspaceLayoutMode modeOfFloat = m_refusedFloats.take(id.raw);
             windows->setWindowFloating(windowId, true);
             const ViewHot* const live = m_compositor->views().hot(id);
             if (live && live->floating && (enginePlaceFor(id).isHeld || !windows->isWindowFloating(windowId))) {
-                // The engine refuses the float until it knows that the workspace of the window shows.
-                m_refusedFloats.insert(id.raw);
+                // The engine refuses the float until it knows that the workspace of the window shows. The workspace can
+                // also be off now.
+                m_refusedFloats.insert(id.raw, modeOfFloat);
             }
         }
     } else if (windows->service()->isSuspensionFloat(windowId) || enginePlaceFor(id).isTiling()) {
@@ -5256,7 +5322,7 @@ void PlacementController::handleViewStateChanged(ViewId id)
                             hasKeptZone = !nowFloating && !wt->getZoneForWindow(canonicalId).isEmpty();
                             wt->setWindowFloating(canonicalId, nowFloating);
                             if (nowFloating && enginePlaceFor(id).isHeld) {
-                                m_refusedFloats.insert(id.raw);
+                                holdRefusedFloat(id);
                             } else {
                                 m_refusedFloats.remove(id.raw);
                             }
@@ -6122,16 +6188,77 @@ void PlacementController::restorePlaces(const QSet<QString>& screens)
     syncTiledStates();
 }
 
+void PlacementController::takeWaitingZoneOfClosedTab(const QString& windowId, const QString& closedId,
+                                                     const ViewHot& vh)
+{
+    auto* const service = m_runtime->windowTracker()->service();
+    const auto record = service->placementStore().peekExact(closedId);
+    const QString snapId = PhosphorEngine::WindowPlacement::snapEngineId();
+    PhosphorEngine::EngineSlot slot = record ? record->slotFor(snapId) : PhosphorEngine::EngineSlot{};
+    if (slot.isEmpty()) {
+        return;
+    }
+    const auto waits = [&](int desktop) {
+        const WorkspaceLayoutMode mode =
+            cachedLayoutMode(m_compositor->workspaceAtPosition(static_cast<std::uint32_t>(desktop)), record->screenId);
+        // A float in a tiling mode is one of that mode only, and ends with it. On a workspace that is off, a float is
+        // still the one of snapping.
+        return mode != WorkspaceLayoutMode::Snap && (!vh.floating || isTilingMode(mode));
+    };
+    slot.zonesByDesktop.removeIf([&waits](const auto& entry) {
+        return !waits(entry.key());
+    });
+    int desktop = record->virtualDesktop;
+    if (!waits(desktop)) {
+        if (slot.zonesByDesktop.isEmpty()) {
+            return;
+        }
+        // The state of the record is that of a workspace that snaps now. The zones of the others wait.
+        const auto first = slot.zonesByDesktop.constBegin();
+        desktop = first.key();
+        slot.state = PhosphorEngine::WindowPlacement::stateSnapped();
+        slot.zoneIds = first.value();
+    }
+    PhosphorEngine::WindowPlacement place;
+    place.windowId = windowId;
+    place.appId = service->currentAppIdFor(windowId);
+    place.screenId = record->screenId;
+    place.virtualDesktop = desktop;
+    place.activity = record->activity;
+    place.engines.insert(snapId, slot);
+    if (!vh.hasTileGeometry && !vh.hasZoneFrame) {
+        // Nothing marks the frame of the group as that of a zone any more, so the free frame of the group is only here.
+        place.freeGeometryByScreen = record->freeGeometryByScreen;
+    }
+    if (service->placementStore().record(place)) {
+        service->markDirty(PhosphorPlacement::WindowTrackingService::DirtyWindowPlacements);
+    }
+}
+
 void PlacementController::takeZoneOfClosedTab(ViewId id, ViewId closed)
 {
-    const auto* const windows = m_runtime->windowTracker();
+    auto* const windows = m_runtime->windowTracker();
     auto* const snap = windows ? windows->snapEngine() : nullptr;
-    const ViewHot* const vh = m_compositor->views().hot(id);
+    // A hidden tab does not move with its group.
+    const ViewHot* const vh = m_compositor->views().hot(m_compositor->shownTabFor(id));
     // The engine keeps the first ID of a window, also when the application changes its name later.
     const QString closedId = snap ? windows->service()->canonicalizeForLookup(canonicalIdForView(closed)) : QString();
     const QString canonicalId = canonicalIdForView(id);
+    if (!snap || !vh || closedId.isEmpty() || canonicalId.isEmpty()) {
+        return;
+    }
+    takeWaitingZoneOfClosedTab(canonicalId, closedId, *vh);
     // The engine refuses a float on a hidden workspace, and still has the zone then.
-    if (!snap || !vh || vh->floating || closedId.isEmpty() || canonicalId.isEmpty()) {
+    if (vh->floating) {
+        // The tiling engine ends its float when the workspace snaps again, so it must know the one of this tab.
+        const QString screenId = engineScreenForView(id);
+        if (workspaceOfGroup(id) != m_compositor->activeWorkspaceForOutput(vh->output)) {
+            if (isTilingMode(layoutModeOfGroup(id))) {
+                holdRefusedFloat(id);
+            }
+        } else if (isManagedScreen(screenId)) {
+            floatOnScreen(id, screenId);
+        }
         return;
     }
     // A window on several workspaces can have a zone on each of them, and the one in view can have none.
@@ -6139,21 +6266,29 @@ void PlacementController::takeZoneOfClosedTab(ViewId id, ViewId closed)
     {
         PhosphorEngine::PlacementStateKey key;
         QStringList zones;
+        bool isMinimized = false;
     };
     std::vector<Place> places;
     for (const PhosphorSnapEngine::SnapState* const state : snap->allSnapStates()) {
         const auto key = snap->keyForState(state);
-        const QStringList zones = state->zonesForWindow(closedId);
-        if (key && !zones.isEmpty() && !state->isFloating(closedId) && snap->holdsWindowInState(closedId, state)
+        // The engine floats a minimized window and keeps its zone for the end of that state.
+        const bool isFloating = state->isFloating(closedId);
+        const bool isMinimized = isFloating && state->isMinimizeFloat(closedId);
+        const QStringList zones = isMinimized ? state->preFloatZones(closedId) : state->zonesForWindow(closedId);
+        if (key && !zones.isEmpty() && isFloating == isMinimized && snap->holdsWindowInState(closedId, state)
             && cachedLayoutMode(m_compositor->workspaceAtPosition(static_cast<std::uint32_t>(key->desktop)),
                                 key->screenId)
                 == WorkspaceLayoutMode::Snap) {
-            places.push_back({*key, zones});
+            places.push_back({*key, zones, isMinimized});
         }
     }
     for (const Place& place : places) {
         snap->commitMultiZoneSnap(canonicalId, place.zones, place.key.screenId,
                                   PhosphorEngine::SnapIntent::AutoReplaced, place.key.desktop);
+    }
+    // After all zones: the zone of a second workspace ends a float of the first one.
+    if (const auto minimized = std::ranges::find_if(places, &Place::isMinimized); minimized != places.end()) {
+        windows->setWindowFloatingForScreen(canonicalId, minimized->key.screenId, /*floating=*/true);
     }
     // A window on every workspace also needs its own state on the one in view. Without it, the zone of a hidden
     // workspace counts there. The pass sends a zone in view to the window again, which would end a size of the user.
@@ -6245,6 +6380,18 @@ void PlacementController::syncTabGroupTiles()
         // The group has the zone of its first tab. A zone of this tab would pull the group away later.
         if (auto* const snap = m_runtime->windowTracker() ? m_runtime->windowTracker()->snapEngine() : nullptr) {
             snap->uncommitSnap(canonicalId);
+            // A tab that is on several workspaces can have a zone on each of them, and a zone can wait in the record.
+            // The engine floats a minimized window and gives it the zone back when that state ends.
+            for (PhosphorSnapEngine::SnapState* const state : snap->allSnapStates()) {
+                (void)state->unassignWindow(canonicalId);
+                if (state->isMinimizeFloat(canonicalId)) {
+                    state->setFloating(canonicalId, false);
+                    state->clearPreFloatZone(canonicalId);
+                }
+            }
+            auto* const service = m_runtime->windowTracker()->service();
+            service->clearSuspensionFloat(canonicalId);
+            service->releaseEngineSlot(canonicalId, snap->engineId());
         }
         publishViewMetadata(id);
         m_runtime->tilingService()->windowClosed(canonicalId);
@@ -6605,7 +6752,7 @@ QStringList PlacementController::windowIdsWithoutPlaceInView() const
     // handleWorkspaceChanged() reports the refused floats in the order of this set.
     for (const std::uint64_t raw : m_liveViews) {
         const ViewId view{raw};
-        const ViewHot* const vh = m_refusedFloats.contains(raw) ? m_compositor->views().hot(view) : nullptr;
+        const ViewHot* const vh = isRefusedFloat(view) ? m_compositor->views().hot(view) : nullptr;
         if (vh && vh->floating && !vh->floatsWithoutChoice) {
             if (const QString id = engineWindowIdForView(view); !ids.contains(id)) {
                 ids.append(id);

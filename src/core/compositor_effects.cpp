@@ -2680,8 +2680,32 @@ bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
     return true;
 }
 
+void Compositor::passMinimizedState(ViewId leaving)
+{
+    const ViewHot* const vh = m_views.hot(leaving);
+    const TabGroupHot* const group = vh ? m_tabGroups.hot(vh->tabGroup) : nullptr;
+    const TabGroupCold* const tabs = group ? m_tabGroups.cold(vh->tabGroup) : nullptr;
+    if (!tabs) {
+        return;
+    }
+    if (group->activeView != leaving) {
+        const ViewHot* const shown = m_views.hot(group->activeView);
+        if (shown && !shown->minimized) {
+            (void)setViewMinimized(leaving, false);
+        }
+        return;
+    }
+    const auto next = std::ranges::find_if(tabs->views, [leaving](ViewId tab) {
+        return tab != leaving;
+    });
+    if (next != tabs->views.end()) {
+        (void)setViewMinimized(*next, vh->minimized);
+    }
+}
+
 bool Compositor::removeViewFromTabGroup(ViewId viewId)
 {
+    passMinimizedState(viewId);
     ViewHot* const vh = m_views.hot(viewId);
     if (!vh || !vh->tabGroup.isValid()) {
         return false;
@@ -2860,6 +2884,12 @@ bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
 {
     if (const ViewHot* const next = m_views.hot(viewId); next && next->tabGroup == groupId) {
         endFreeResizeBeforeTab(viewId);
+        // A tab can have the minimized state from a time when it showed, or from before it joined. The group shows now.
+        const TabGroupHot* const group = m_tabGroups.hot(groupId);
+        const ViewHot* const shown = group ? m_views.hot(group->activeView) : nullptr;
+        if (shown && !shown->minimized) {
+            (void)setViewMinimized(viewId, false);
+        }
     }
     TabGroupHot* const gh = m_tabGroups.hot(groupId);
     TabGroupCold* const gc = m_tabGroups.cold(groupId);

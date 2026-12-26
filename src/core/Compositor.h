@@ -3908,6 +3908,9 @@ private:
     WindowSwitch m_windowSwitch;
     [[nodiscard]] bool canSwitchTo(ViewId viewId) const;
     [[nodiscard]] bool isViewOfShownWorkspace(ViewId viewId) const noexcept;
+    /// The tab @p leaving leaves its group. The next tab gets the minimized state of the group while it is still
+    /// hidden, so nothing shows or moves. A hidden tab can have an old minimized state, which ends here.
+    void passMinimizedState(ViewId leaving);
     void handleWindowSwitchKey(std::uint32_t evdevKeycode, std::uint32_t mods, std::uint64_t nowNs);
     void windowSwitchChanged();
     [[nodiscard]] bool canTakeFocus(ViewId viewId) const;
