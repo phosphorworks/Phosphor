@@ -78,6 +78,8 @@ struct XwaylandAtoms
     xcb_atom_t netWmWindowTypeTooltip = XCB_ATOM_NONE;
     xcb_atom_t netWmWindowTypeNotification = XCB_ATOM_NONE;
     xcb_atom_t netWmWindowTypeDnd = XCB_ATOM_NONE;
+    xcb_atom_t netWmWindowTypeDock = XCB_ATOM_NONE;
+    xcb_atom_t netWmWindowTypeDesktop = XCB_ATOM_NONE;
     xcb_atom_t netActiveWindow = XCB_ATOM_NONE;
     xcb_atom_t netClientList = XCB_ATOM_NONE;
     xcb_atom_t netClientListStacking = XCB_ATOM_NONE;
@@ -118,6 +120,7 @@ struct X11WindowRecord
 {
     xcb_window_t window = XCB_WINDOW_NONE;
     xcb_window_t transientFor = XCB_WINDOW_NONE;
+    bool isSpecialType = false; ///< _NET_WM_WINDOW_TYPE names a dialog or another type that is not a normal window
     bool overrideRedirect = false;
     bool mapped = false;
     bool startsIconic = false; ///< WM_HINTS asks for an icon at the map of a withdrawn window
@@ -320,6 +323,9 @@ private:
     void refreshNetWmStates(X11WindowRecord& rec);
     void readMotifHintsProperty(X11WindowRecord& rec);
     void readTransientForProperty(X11WindowRecord& rec);
+    void readWindowTypeProperty(X11WindowRecord& rec);
+    /// Tells the compositor if the window belongs to another one or is no normal window.
+    void syncSecondaryView(const X11WindowRecord& rec);
     void readPidProperty(X11WindowRecord& rec);
 
     /// Write the states of @p rec to _NET_WM_STATE. From the unmap of the window to its MapNotify, the property is the

@@ -26,6 +26,7 @@
 #include <PhosphorEngineRuntime/ControlService.h>
 #include <PhosphorEngineRuntime/DecorationSurfaces.h>
 #include <PhosphorEngineRuntime/DragResolver.h>
+#include <PhosphorEngine/GeometryUtils.h>
 #include <PhosphorEngineRuntime/GeometryUtils.h>
 #include <PhosphorEngineRuntime/IIdleSource.h>
 #include <PhosphorEngineRuntime/LayoutService.h>
@@ -1030,6 +1031,7 @@ bool PlacementController::start()
         .onOutputAboutToBeRemoved = &PlacementController::cbOutputAboutToBeRemoved,
         .onOutputRemoved = &PlacementController::cbOutputRemoved,
         .onOutputWorkAreaChanged = &PlacementController::cbOutputWorkAreaChanged,
+        .onViewOpening = &PlacementController::cbViewOpening,
         .onViewMapped = &PlacementController::cbViewMapped,
         .onViewUnmapped = &PlacementController::cbViewUnmapped,
         .onViewDestroyed = &PlacementController::cbViewDestroyed,
@@ -1198,6 +1200,7 @@ void PlacementController::stop()
     m_fullscreenViews.clear();
     m_minimizedViews.clear();
     m_unmappedOwnFrames.clear();
+    m_openingPlaces.clear();
     m_recordsOfLastSession.clear();
     m_usedRecord.clear();
     m_maximizedViews.clear();
@@ -1625,6 +1628,13 @@ void PlacementController::connectRuntimeSignals()
                 if (!vid.isValid()) {
                     return;
                 }
+                if (m_askedPlace && m_askedPlace->view == vid) {
+                    m_askedPlace->frame = RectI{x, y, width, height};
+                    m_askedPlace->output = outputIdForScreenId(screenId);
+                    m_askedPlace->isZone = !zoneId.isEmpty();
+                    m_askedPlace->isSizeOnly = sizeOnly;
+                    return;
+                }
                 // When a window opens, the engine says that it floats after it gives the geometry. The content has to
                 // fit the border of a free window, or the frame loses the difference of the two borders.
                 const auto takeFloat = [this, vid, &windowId]() {
@@ -1770,7 +1780,26 @@ void PlacementController::connectRuntimeSignals()
             });
 
         QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::windowFloatingChanged, this,
-                         [this](const QString& windowId, bool isFloating, const QString& /*screenId*/) {
+                         [this, wt](const QString& windowId, bool isFloating, const QString& /*screenId*/) {
+                             if (m_askedPlace && m_askedPlace->view == resolveViewByWindowId(windowId)) {
+                                 using PhosphorEngine::WindowPlacement;
+                                 // The engine saves the float after this message. Now the window has only the record
+                                 // of the window before it.
+                                 const auto record = wt->service()->placementStore().peekExact(windowId);
+                                 m_askedPlace->isFloating = isFloating;
+                                 m_askedPlace->hasRecordOfFloat = record
+                                     && record->slotFor(WindowPlacement::snapEngineId()).state
+                                         == WindowPlacement::stateFloating();
+                                 if (isFloating && !m_askedPlace->hasRecordOfFloat) {
+                                     // Before this message, the engine gives a frame of an earlier window. A window
+                                     // that the user did not float has the size that its client chooses. The output
+                                     // of a rule comes after the message.
+                                     m_askedPlace->frame = {};
+                                     m_askedPlace->isSizeOnly = false;
+                                     m_askedPlace->hasOwnSize = true;
+                                 }
+                                 return;
+                             }
                              if (isFloating && m_tilingHandler) {
                                  m_tilingHandler->clearWindowTiledAllScreens(windowId);
                                  syncTiledStates();
@@ -3254,13 +3283,22 @@ void PlacementController::applyWindowGeometries(const PhosphorProtocol::WindowGe
             const OutputId framed = cause == FrameCause::Restate ? m_compositor->outputForFrame(frame) : vh->output;
             shownFrame = restatedFrame(shown, frame, named.isValid() ? named : framed);
         }
+        OutputId output = named;
+        if (vh && m_compositor->isViewFullscreen(shown) && vh->fullscreenHomeOutput.isValid()
+            && m_compositor->outputForFrame(frame) == vh->fullscreenHomeOutput) {
+            // The client chose another output for fullscreen, and the place is still where it was.
+            if (const OutputHot* const chosen = m_compositor->outputs().hot(vh->output)) {
+                shownFrame = chosen->logicalGeometry;
+                output = vh->output;
+            }
+        }
         updateZoneFrame(vid, frame);
         targets.push_back(LayoutTransactionTarget{
             .view = vid,
             .targetGeometry = m_compositor->frameToContentGeometry(vid, shownFrame),
             .resizing = false,
             .placeFrame = frame,
-            .output = named,
+            .output = output,
         });
     }
     if (!targets.empty()) {
@@ -4115,6 +4153,11 @@ void PlacementController::cbOutputWorkAreaChanged(void* userData, OutputId id, c
     static_cast<PlacementController*>(userData)->handleOutputWorkAreaChanged(id, hot, cold);
 }
 
+RectI PlacementController::cbViewOpening(void* userData, ViewId id)
+{
+    return static_cast<PlacementController*>(userData)->handleViewOpening(id);
+}
+
 void PlacementController::cbViewMapped(void* userData, ViewId id)
 {
     static_cast<PlacementController*>(userData)->handleViewMapped(id);
@@ -4528,6 +4571,319 @@ void PlacementController::handleOutputRemoved(OutputId id)
     Q_EMIT outputRemoved(id);
 }
 
+bool PlacementController::isLeftOutOfZones(ViewId id) const
+{
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    if (!vh) {
+        return true;
+    }
+    const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(vh->toplevel);
+    const bool hasParent =
+        tl && (m_compositor->xdgToplevels().alive(tl->parent) || m_compositor->xdgToplevels().alive(tl->foreignParent));
+    // A layer that a window rule gives does not count.
+    const auto ownLayer = m_preRuleLayers.constFind(id.raw);
+    const bool isKeptAbove = ownLayer != m_preRuleLayers.cend() ? ownLayer->keepAbove : vh->keepAbove;
+    return isKeptAbove || hasParent || vh->isSecondaryXwayland || m_compositor->isEffectiveDialog(vh->toplevel);
+}
+
+bool PlacementController::canAskForPlace(ViewId id) const
+{
+    const ViewHot* const vh = m_compositor && m_runtime ? m_compositor->views().hot(id) : nullptr;
+    const ViewCold* const vc = m_compositor ? m_compositor->views().cold(id) : nullptr;
+    if (!vh || !vc || vc->appId.empty() || !m_runtime->snapService() || !m_runtime->windowTracker()
+        || engineScreenForView(id).isEmpty()) {
+        return false;
+    }
+    return !vh->floating && !vh->minimized && !vh->hasRestoredFreePlace && !vh->tabGroup.isValid()
+        && !isLeftOutOfZones(id) && !m_compositor->isViewFullscreen(id) && !m_compositor->isRuleShieldedView(id);
+}
+
+PlacementController::OpeningPlace PlacementController::askForPlace(ViewId id)
+{
+    using PhosphorEngine::WindowPlacement;
+    auto* const windows = m_runtime->windowTracker();
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    const QString windowId = canonicalIdForView(id);
+    const QString screenId = engineScreenForView(id);
+    const OutputId outputBefore = vh->output;
+    const bool isMaximized = m_compositor->isViewMaximized(id);
+    OpeningPlace place{.view = id};
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    bool shouldSnap = false;
+    const QScopedValueRollback<OpeningPlace*> guard(m_askedPlace, &place);
+    const auto carriedTo = [&](OutputId target) {
+        const RectI own = m_compositor->viewFrameGeometry(id);
+        const OutputHot* const from = m_compositor->outputs().hot(outputBefore);
+        const OutputHot* const to = m_compositor->outputs().hot(target);
+        if (own.isEmpty() || !from || !to) {
+            return RectI{};
+        }
+        const auto toQRect = [](const RectI& rect) {
+            return QRect(rect.x, rect.y, rect.width, rect.height);
+        };
+        const QRect carried = PhosphorEngine::GeometryUtils::carryRectOntoArea(toQRect(own), toQRect(from->workArea()),
+                                                                               toQRect(to->workArea()));
+        return RectI{carried.x(), carried.y(), carried.width(), carried.height()};
+    };
+    if (const auto* const snap = windows->snapEngine(); snap && snap->isWindowExcluded(windowId, screenId)) {
+        // The engine gives the record of the app to a window before it looks at the size. So a splash that is too small
+        // for a zone would take the place of the main window. Only the rules for a workspace and an output count here.
+        (void)windows->applyOpenDesktopRouting(windowId, screenId);
+        windows->clearOpenWorkspaceRoute(windowId);
+        // The route of the engine makes a tile of each window where the other output tiles, also of this one.
+        if (const auto route = m_verdictEvaluator.resolve(buildWindowQuery(id))
+                                   .slot(QString(PhosphorEngineRules::ActionSlot::RouteScreen))) {
+            const OutputId target = outputIdForScreenId(
+                route->params.value(QString(PhosphorEngineRules::ActionParam::TargetScreenId)).toString().trimmed());
+            if (target.isValid() && target != outputBefore) {
+                place.output = target;
+                place.frame = carriedTo(target);
+                place.isOnlyOutput = isMaximized && !place.frame.isEmpty();
+            }
+        }
+        return place;
+    }
+    auto& records = windows->service()->placementStore();
+    const QList<WindowPlacement> before = records.records();
+    m_runtime->snapService()->resolveWindowRestore(windowId, screenId, vh->sticky,
+                                                   static_cast<int>(PhosphorEngine::RestoreReason::Open), x, y, width,
+                                                   height, shouldSnap);
+    if (shouldSnap && width > 0 && height > 0) {
+        place.frame = RectI{x, y, width, height};
+        place.output = m_compositor->outputForFrame(place.frame);
+        place.isZone = true;
+        place.isSizeOnly = false;
+        place.isFloating = false;
+        // The engine gives the record a new name when another window takes it.
+        const auto taken = std::ranges::find_if(before, [&](const WindowPlacement& record) {
+            return record.windowId != windowId && !records.peekExact(record.windowId);
+        });
+        if (taken != before.cend()) {
+            place.takenRecord = *taken;
+        }
+        return place;
+    }
+    // The frame of now is the one of the state. The client chooses its size when the window leaves it.
+    place.isOnlyOutput = isMaximized && place.hasOwnSize && !place.frame.isEmpty();
+    if (place.hasOwnSize && !isMaximized && !place.frame.isEmpty()) {
+        // The engine carries a window to the output of a rule with the size of an earlier window of the app.
+        if (const RectI carried = carriedTo(place.output); !carried.isEmpty()) {
+            place.frame = carried;
+        }
+    }
+    if (place.isFloating && !place.hasRecordOfFloat
+        && !m_verdictEvaluator.resolve(buildWindowQuery(id)).slot(QString(PhosphorEngineRules::ActionSlot::Float))) {
+        // The engine has only zones and floats, so a window without a zone is a float for it. Here such a window is
+        // free, and it becomes a tile when the workspace begins to tile.
+        place.isFloating = false;
+        if (auto* const snap = windows->snapEngine()) {
+            snap->releaseWindowOffScreen(windowId, QString());
+        }
+        (void)windows->relayWindowFloatingChanged(windowId, false, screenId);
+        dropRecordOfFreeWindow(windowId);
+    }
+    return place;
+}
+
+void PlacementController::dropRecordOfFreeWindow(const QString& windowId)
+{
+    using PhosphorEngine::WindowPlacement;
+    auto& records = m_runtime->windowTracker()->service()->placementStore();
+    const auto record = records.peekExact(windowId);
+    if (record && record->slotFor(WindowPlacement::snapEngineId()).state == WindowPlacement::stateFloating()) {
+        (void)records.releaseEngineSlot(windowId, WindowPlacement::snapEngineId());
+    }
+}
+
+RectI PlacementController::handleViewOpening(ViewId id)
+{
+    if (!m_running || !canAskForPlace(id) || isManagedScreen(engineScreenForView(id))) {
+        return {};
+    }
+    const ViewSizeHints hints = m_compositor->effectiveViewSizeHints(id);
+    if (hints.maxWidth > 0 && hints.minWidth == hints.maxWidth && hints.maxHeight > 0
+        && hints.minHeight == hints.maxHeight) {
+        // A window of a fixed size can be a splash that the engine leaves out for its size. The map knows the size.
+        return {};
+    }
+    const PhosphorRules::ResolvedActions rules = m_verdictEvaluator.resolve(buildWindowQuery(id));
+    if (rules.slot(QString(PhosphorEngineRules::ActionSlot::OpenFullscreen))
+        || rules.slot(QString(PhosphorEngineRules::ActionSlot::RouteScreen))) {
+        // The map asks. Then the window has its state, and the engine knows the frame that goes to the other output.
+        return {};
+    }
+    if (!m_openingPlaces.contains(id.raw)) {
+        publishViewMetadata(id);
+        forgetClosedWindows(id);
+        m_openingPlaces.insert(id.raw, askForPlace(id));
+    }
+    const OpeningPlace place = m_openingPlaces.value(id.raw);
+    if (place.frame.isEmpty() || place.isSizeOnly || (place.isZone && ownFrameOf(id).isEmpty())) {
+        // The client has to choose its size once, or the window has none of its own when it leaves the zone.
+        return {};
+    }
+    if (place.isFloating) {
+        (void)m_compositor->setViewFloating(id, true);
+    }
+    m_compositor->setViewZoneFrame(id, place.isZone, /*fits=*/false);
+    const RectI content = m_compositor->frameToContentGeometry(id, place.frame);
+    m_openingPlaces[id.raw].zoneContent = content;
+    return clampRectToSizeHints(content, m_compositor->effectiveViewSizeHints(id));
+}
+
+void PlacementController::giveBackPlace(const OpeningPlace& place)
+{
+    auto* const service = m_runtime->windowTracker()->service();
+    const QString windowId = canonicalIdForView(place.view);
+    if (auto* const snap = m_runtime->windowTracker()->snapEngine()) {
+        // The release forgets the zone that the user chose last, when it is the one of this window. The engine keeps
+        // it for each screen and desktop, and one for all of them after a start.
+        struct LastUsed
+        {
+            PhosphorSnapEngine::SnapState* state;
+            quint64 order;
+            QString zone;
+            QString screen;
+            QString appClass;
+            int desktop;
+        };
+        std::vector<LastUsed> before;
+        const auto states = snap->allSnapStates();
+        for (auto* const state : states) {
+            if (!state->lastUsedZoneId().isEmpty()) {
+                before.push_back({state, state->lastUsedSeq(), state->lastUsedZoneId(), state->lastUsedScreenId(),
+                                  state->lastUsedZoneClass(), state->lastUsedDesktop()});
+            }
+        }
+        snap->releaseWindowOffScreen(windowId, QString());
+        if (std::ranges::any_of(before, [](const LastUsed& last) {
+                return last.state->lastUsedZoneId().isEmpty();
+            })) {
+            // The engine saves the newest one, so all go back in their order.
+            std::ranges::sort(before, {}, &LastUsed::order);
+            for (const LastUsed& last : before) {
+                last.state->restoreLastUsedZone(last.zone, last.screen, last.appClass, last.desktop);
+            }
+            service->markLastUsedZoneDirty();
+        }
+    }
+    auto& records = service->placementStore();
+    (void)records.clear(windowId);
+    if (place.takenRecord) {
+        (void)records.record(*place.takenRecord);
+    }
+    service->markDirty(PhosphorPlacement::WindowTrackingService::DirtyWindowPlacements);
+}
+
+PlacementController::OpeningPlace PlacementController::refreshedPlace(OpeningPlace place)
+{
+    if (place.isZone) {
+        auto* const windows = m_runtime->windowTracker();
+        const QString windowId = canonicalIdForView(place.view);
+        const ViewHot* const vh = m_compositor->views().hot(place.view);
+        const bool isInState = m_compositor->isViewMaximized(place.view) || m_compositor->isViewFullscreen(place.view);
+        const auto* const settings = m_runtime->settings();
+        // The engine leaves out a window below a limit. A client that follows a small zone keeps it.
+        const auto isTooSmallBesideZone = [&](const RectI& content) {
+            const RectI frame = m_compositor->contentToFrameGeometry(place.view, content);
+            const RectI zone = place.zoneContent.isEmpty()
+                ? place.frame
+                : m_compositor->contentToFrameGeometry(place.view, place.zoneContent);
+            const auto isBelow = [](int drawnSize, int zoneSize, int limit) {
+                return drawnSize < limit && zoneSize >= limit;
+            };
+            return isBelow(frame.width, zone.width, settings->minimumWindowWidth())
+                || isBelow(frame.height, zone.height, settings->minimumWindowHeight());
+        };
+        const RectI drawn = vh ? m_compositor->committedFrameSize(*vh) : RectI{};
+        if (!isInState && !drawn.isEmpty() && isTooSmallBesideZone(drawn)) {
+            // The first configure came before the client told its size.
+            giveBackPlace(place);
+            const OutputHot* const output = m_compositor->outputs().hot(vh->output);
+            const RectI area = output ? output->workArea() : RectI{};
+            if (!area.isEmpty()) {
+                const RectI frame = m_compositor->contentToFrameGeometry(place.view, drawn);
+                const RectI centered{area.x + std::max(0, (area.width - frame.width) / 2),
+                                     area.y + std::max(0, (area.height - frame.height) / 2), frame.width, frame.height};
+                (void)m_compositor->placeOpeningView(place.view,
+                                                     m_compositor->frameToContentGeometry(place.view, centered));
+            }
+        } else if (isLeftOutOfZones(place.view)) {
+            // The client gave the window a parent after its first configure.
+            giveBackPlace(place);
+        }
+        const auto* const service = windows->service();
+        const QStringList zones = service->zonesForWindow(windowId);
+        const QRect rect =
+            zones.isEmpty() ? QRect() : service->resolveZoneGeometry(zones, service->screenForWindow(windowId));
+        place.frame = rect.isValid() ? RectI{rect.x(), rect.y(), rect.width(), rect.height()} : RectI{};
+    }
+    if (place.isSizeOnly || place.frame.isEmpty()) {
+        return place;
+    }
+    place.output = m_compositor->outputForFrame(place.frame);
+    if (!place.output.isValid()) {
+        place.frame = {};
+    }
+    return place;
+}
+
+void PlacementController::takeOpeningPlace(const OpeningPlace& place)
+{
+    const ViewId id = place.view;
+    if (place.isFloating) {
+        const QScopedValueRollback<ViewId> guard(m_placedFloat, id);
+        applyEngineFloatingState(id, /*isFloating=*/true);
+    }
+    ViewHot* const vh = m_compositor->views().hot(id);
+    if (!vh || place.frame.isEmpty()) {
+        // The place can be gone since the first configure.
+        updateZoneFrame(id, RectI{});
+        return;
+    }
+    if (place.isSizeOnly) {
+        restoreFreeSize(id, place.frame.width, place.frame.height);
+        return;
+    }
+    if (place.isOnlyOutput) {
+        const bool isElsewhere = place.output.isValid() && place.output != vh->output;
+        updateZoneFrame(id, RectI{});
+        if (isElsewhere) {
+            (void)m_compositor->moveViewToOutput(id, place.output);
+        }
+        return;
+    }
+    const OutputId outputNow = vh->output;
+    updateZoneFrame(id, place.frame);
+    if (m_compositor->isViewMaximized(id) || m_compositor->isViewFullscreen(id)) {
+        // The window keeps its area, and goes to its place when it leaves the state. A client can ask for fullscreen on
+        // another output than the one of its place.
+        const bool isFullscreen = m_compositor->isViewFullscreen(id);
+        const OutputId shownOn = isFullscreen ? outputNow : place.output;
+        const OutputHot* const output = m_compositor->outputs().hot(shownOn);
+        const RectI area =
+            output && isFullscreen ? output->logicalGeometry : restatedFrame(id, place.frame, place.output);
+        const LayoutTransactionTarget target{id, m_compositor->frameToContentGeometry(id, area), /*resizing=*/false,
+                                             place.frame, shownOn};
+        recordEngineMoveTargets({target});
+        (void)m_compositor->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+        return;
+    }
+    vh->hasTileGeometry = place.isZone;
+    const RectI content = clampRectToSizeHints(m_compositor->frameToContentGeometry(id, place.frame),
+                                               m_compositor->effectiveViewSizeHints(id));
+    const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(vh->toplevel);
+    if (tl && tl->lastConfiguredWidth == content.width && tl->lastConfiguredHeight == content.height
+        && vh->geometry.x == content.x && vh->geometry.y == content.y) {
+        return; // The first configure had this place, and the client can have chosen a size below it.
+    }
+    recordEngineMoveTargets({LayoutTransactionTarget{id, content, /*resizing=*/false, place.frame, place.output}});
+    (void)m_compositor->placeOpeningView(id, content);
+}
+
 void PlacementController::handleViewMapped(ViewId id)
 {
     const QScopedValueRollback<ViewId> openingGuard(m_openingView, id);
@@ -4561,6 +4917,12 @@ void PlacementController::handleViewMapped(ViewId id)
     forgetClosedWindows();
     evaluateWindowRules(id, /*isInitialOpen=*/true);
     if (m_compositor && m_runtime && m_runtime->tilingService()) {
+        const bool isAsked = m_openingPlaces.contains(id.raw);
+        if (isAsked || canAskForPlace(id)) {
+            storeOwnFrame(id);
+            takeOpeningPlace(isAsked ? refreshedPlace(m_openingPlaces.take(id.raw)) : askForPlace(id));
+        }
+        // The place can send a configure, and a client that is gone takes its view with it.
         const ViewHot* const vh = m_compositor->views().hot(id);
         const ViewCold* const vc = m_compositor->views().cold(id);
         if (vh && vc && !vh->floating && !vh->minimized && !m_compositor->isViewMaximized(id)
@@ -4576,6 +4938,13 @@ void PlacementController::handleViewMapped(ViewId id)
                     syncTiledStates();
                 } else {
                     m_runtime->tilingService()->windowOpened(canonicalId, screenId, minSz.width(), minSz.height());
+                    if (auto* const service = m_runtime->windowTracker()->service();
+                        service->zonesForWindow(canonicalId).isEmpty()) {
+                        // Where nothing tiles, the open takes any record of the app. A window that has no zone does not
+                        // need it: an X11 dialog, or one that has its place from the session of its client. So the zone
+                        // stays for the window that had it.
+                        service->placementStore().releaseOpenClaim(canonicalId);
+                    }
                 }
                 dropUsedRecord();
             }
@@ -4592,7 +4961,7 @@ void PlacementController::handleViewMapped(ViewId id)
     Q_EMIT viewOpened(id);
 }
 
-void PlacementController::forgetClosedWindows()
+void PlacementController::forgetClosedWindows(ViewId opening)
 {
     if (m_forgotClosedWindows || !m_runtime || !m_runtime->windowTracker()) {
         return;
@@ -4604,6 +4973,9 @@ void PlacementController::forgetClosedWindows()
             open.append(windowId);
         }
     }
+    if (opening.isValid()) {
+        open.append(canonicalIdForView(opening));
+    }
     if (open.isEmpty()) {
         return;
     }
@@ -4614,8 +4986,20 @@ void PlacementController::forgetClosedWindows()
 void PlacementController::handleViewUnmapped(ViewId id)
 {
     if (!m_liveViews.contains(id.raw)) {
+        const OpeningPlace place = m_openingPlaces.take(id.raw);
+        if (place.view.isValid() && m_runtime && m_runtime->windowTracker()) {
+            // The window closes before it showed. The next one gets its place.
+            const QString windowId = canonicalIdForView(id);
+            m_runtime->windowTracker()->windowClosed(windowId, engineScreenForView(id));
+            if (!place.isZone && !place.isFloating) {
+                dropRecordOfFreeWindow(windowId);
+            }
+        }
         return;
     }
+    const ViewHot* const closing = m_compositor ? m_compositor->views().hot(id) : nullptr;
+    // A float that the user did not choose ends with the window.
+    const bool isFree = closing && (closing->floating ? closing->floatsWithoutChoice : !enginePlaceFor(id).isHeld);
     keepFrameForRemap(id);
     m_liveViews.remove(id.raw);
     m_viewLastScreen.remove(id.raw);
@@ -4669,6 +5053,9 @@ void PlacementController::handleViewUnmapped(ViewId id)
             }
             if (auto* wt = m_runtime->windowTracker()) {
                 wt->windowClosed(canonicalId, screenId);
+                if (isFree) {
+                    dropRecordOfFreeWindow(canonicalId);
+                }
             }
         }
         if (!m_activeResizeSession.has_value()) {

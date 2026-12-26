@@ -230,6 +230,16 @@ that floats goes back to them. A window that the user drops outside of the layou
 snapping setting for the old size of a window can turn this off for a zone. The size of the zone is then its own. When
 the user changes the size or the place of a floating window, that is its own one from then on. It stays over a restart.
 
+In a workspace that snaps, a window goes back to the zone that the last window of its application had there. This works
+after the window closes and after a restart of the session. A window that the user floated goes back to its old place and
+floats. The window opens in its place directly, and the first size that the client gets is the one of the zone. When
+Phosphor does not know the own size of a window, the client chooses that size first.
+
+A window opens on the workspace in view, unless a window rule names another one. It stays free when its old zone or its
+old output no longer exists. A maximized window opens maximized, and goes to its zone when the user restores it. Dialogs,
+windows with a parent, fullscreen windows and windows that stay above the others open where they are. The settings for
+the return of windows, the last zone and the empty zones apply here as well, and so do the window rules.
+
 ## Input triggers and default session keybinds
 
 Phosphor supports lone modifier tap binds such as `Super`, `Super_L`, or `Super_R`. A modifier tap fires on key

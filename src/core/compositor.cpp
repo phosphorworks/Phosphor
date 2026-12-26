@@ -3379,7 +3379,12 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 ? m_xdgSessionManagement.applyPendingRestore(xdg->toplevel, sessionRestored)
                 : RectI{};
             const RectI stateInitial = xdg->toplevel.isValid() ? placeToplevelForInitialState(xdg->toplevel) : RectI{};
-            const RectI initial = !stateInitial.isEmpty() ? stateInitial : restoredGeom;
+            RectI initial = !stateInitial.isEmpty() ? stateInitial : restoredGeom;
+            if (const XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel); tl && stateInitial.isEmpty()) {
+                if (const RectI opening = openingGeometryFor(tl->view); !opening.isEmpty()) {
+                    initial = opening;
+                }
+            }
             OutputId hintOutput = m_outputs.empty() ? OutputId{} : m_outputs.ids().front();
             if (const XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel)) {
                 const ViewHot* const vh = m_views.hot(tl->view);
@@ -5244,6 +5249,7 @@ void Compositor::releaseUnmappedView(ViewId viewId)
     clearViewEffects(viewId);
     m_layoutTransactions.onViewDestroyed(*this, viewId);
     if (ViewHot* const vh = m_views.hot(viewId)) {
+        vh->hasRestoredFreePlace = false;
         if (hasNewPlace || vh->hasZoneFrame) {
             // A new map is a new window for the engine, and it has no zone yet. The frame of the place stays the same.
             vh->hasZoneFrame = false;
@@ -12024,11 +12030,55 @@ bool Compositor::isViewOfShownWorkspace(ViewId viewId) const noexcept
     return isViewOnWorkspace(viewId, activeWs);
 }
 
+RectI Compositor::openingGeometryFor(ViewId viewId)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->mapped || !m_placementObserver.onViewOpening) {
+        return {};
+    }
+    if (!vh->hasStableIdForMap) {
+        prepareViewStableIdForMap(viewId);
+        vh->hasStableIdForMap = true;
+    }
+    const RectI content = m_placementObserver.onViewOpening(m_placementObserver.userData, viewId);
+    ViewHot* const placed = m_views.hot(viewId);
+    if (content.isEmpty() || !placed) {
+        return {};
+    }
+    (void)assignViewOutput(viewId, outputForFrame(content));
+    placeUnmappedView(*placed, content, /*isStateGeometry=*/false);
+    placed->hasExplicitGeometry = true;
+    placed->fitAtInitialConfigure = false;
+    return content;
+}
+
+bool Compositor::placeOpeningView(ViewId viewId, const RectI& content)
+{
+    if (!setViewGeometry(viewId, content, /*interactive=*/false, /*forceConfigure=*/false, /*skipAnimation=*/true)) {
+        return false;
+    }
+    ViewHot* const vh = m_views.hot(viewId);
+    if (vh && vh->mapped && vh->surface.isValid() && !committedFrameFits(*vh)) {
+        vh->croppedLateClient = true;
+        // An X11 client acknowledges no configure, so the crop ends when its size fits.
+        vh->cropExpectedSerial = vh->isXwayland ? 0 : vh->geometryConfigureSerial;
+        setViewContentClipped(*vh, true);
+    }
+    return true;
+}
+
+void Compositor::setXwaylandViewSecondary(ViewId viewId, bool secondary)
+{
+    if (ViewHot* const vh = m_views.hot(viewId); vh && vh->isXwayland) {
+        vh->isSecondaryXwayland = secondary;
+    }
+}
+
 void Compositor::prepareViewStableIdForMap(ViewId viewId)
 {
-    const ViewHot* const vh = m_views.hot(viewId);
+    ViewHot* const vh = m_views.hot(viewId);
     ViewCold* const vc = m_views.cold(viewId);
-    if (!vh || !vc) {
+    if (!vh || !vc || std::exchange(vh->hasStableIdForMap, false)) {
         return;
     }
     if (vc->mapGeneration > 0 || vc->stableId.empty()) {
@@ -16191,16 +16241,24 @@ void Compositor::syncSurfaceTreeMoved(SurfaceId surfaceId)
     }
 }
 
-bool Compositor::committedFrameFits(const ViewHot& vh) const noexcept
+RectI Compositor::committedFrameSize(const ViewHot& vh) const noexcept
 {
     const SurfaceHot* const sh = vh.surface.isValid() ? m_surfaces.hot(vh.surface) : nullptr;
     if (!sh) {
-        return false;
+        return {};
     }
     const RectI wg = viewWindowGeometry(vh);
-    const std::int32_t frameW = wg.isEmpty() ? sh->committed.surfaceWidth : wg.width;
-    const std::int32_t frameH = wg.isEmpty() ? sh->committed.surfaceHeight : wg.height;
-    return frameW <= vh.geometry.width && frameH <= vh.geometry.height;
+    return wg.isEmpty() ? RectI{0, 0, sh->committed.surfaceWidth, sh->committed.surfaceHeight}
+                        : RectI{0, 0, wg.width, wg.height};
+}
+
+bool Compositor::committedFrameFits(const ViewHot& vh) const noexcept
+{
+    if (!vh.surface.isValid() || !m_surfaces.hot(vh.surface)) {
+        return false;
+    }
+    const RectI drawn = committedFrameSize(vh);
+    return drawn.width <= vh.geometry.width && drawn.height <= vh.geometry.height;
 }
 
 bool Compositor::applyXdgWindowGeometry(XdgSurfaceId xdgSurfaceId)
