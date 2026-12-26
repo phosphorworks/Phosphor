@@ -70,7 +70,7 @@ The overview shows the selected workspace large, with its live windows. Each win
 
 The chips at the top show the tags. A click on a chip shows the windows of that tag, and a window that you drop on a chip gets the tag.
 
-The controls at the bottom work on the selected workspace. They set the placement mode (`Off`, `Snap`, `Tile`, or `Scroll`) and run the actions of that mode. Mode `Off` leaves the windows where they are.
+The controls at the bottom work on the selected workspace. They set the placement mode (`Off`, `Snap`, `Tile`, or `Scroll`) and run the actions of that mode. Mode `Off` leaves the windows where they are. When the workspace cannot have a mode, a message beside the controls or above them shows the reason, and the workspace keeps its mode. The message `No layout for this mode` tells that Phosphor saved the mode, but that the windows do not tile. Another choice, another workspace or the button of the message removes it.
 
 The key `layout-mode-next` passes over a mode that is off in the placement settings or for the screen. When a key cannot give the screen a mode, nothing changes and the shell shows the reason. Examples are a mode that is off in the settings or for the screen, and a rule that sets the mode. When no shell shows it, the reason is in the log of Phosphor. Tiling also needs an algorithm. When the workspace has none and gets no default one, the key saves the mode, but the windows do not tile. The shell then shows `No layout for this mode`. A tiling algorithm that a key names and that Phosphor does not have is only in the log. A script that the mode cannot have is also only in the log.
 

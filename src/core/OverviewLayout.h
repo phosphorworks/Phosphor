@@ -40,6 +40,8 @@ struct OverviewLayout
     std::int32_t length = 0; ///< Of all small cards
     RectI columnTrack; ///< The bar of the column, or empty when all cards fit
     RectI controls; ///< The modes and the actions
+    /// The message of a refused mode is beside `controls`, and not above it. Its place is free also without a message.
+    bool messageBeside = false;
 
     /// The length of the column that the screen shows.
     [[nodiscard]] std::int32_t view() const noexcept
@@ -83,6 +85,8 @@ struct OverviewCardRow
 /// The row of @p cards cards in the place @p slot.
 [[nodiscard]] OverviewCardRow computeOverviewCardRow(const RectI& slot, std::size_t cards) noexcept;
 
+/// The width of the message of a refused mode.
+inline constexpr std::int32_t kOverviewMessageWidth = 320;
 /// The space from the edge of the large card to its picture, and from the edge of a small card.
 inline constexpr std::int32_t kOverviewLargePadding = 8;
 inline constexpr std::int32_t kOverviewCardPadding = 6;

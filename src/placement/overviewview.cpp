@@ -148,8 +148,12 @@ void OverviewModel::setState(const State& state)
     }
     if (old.picture != m_state.picture || old.column != m_state.column || old.card != m_state.card
         || old.cardStep != m_state.cardStep || old.isUpright != m_state.isUpright
-        || old.columnOffset != m_state.columnOffset) {
+        || old.columnOffset != m_state.columnOffset || old.isMessageBeside != m_state.isMessageBeside) {
         Q_EMIT placesChanged();
+    }
+    if (!m_refusal.isEmpty() && placeOf(m_state) != m_refusedAt) {
+        // The reason is about another place, or the mode changed in another way.
+        setRefusal({});
     }
     if (old.stripBar != m_state.stripBar || old.columnBar != m_state.columnBar) {
         Q_EMIT barsChanged();
@@ -316,11 +320,50 @@ void OverviewModel::pickMode(const QString& mode)
     if (stored == WorkspaceLayoutMode::Luau && next == WorkspaceLayoutMode::Autotile) {
         next = stored;
     }
-    m_placement->chooseLayoutModeOn(m_state.selectedId, m_output, m_state.part, next);
+    const auto chosen = m_placement->chooseLayoutModeOn(m_state.selectedId, m_output, m_state.part, next);
+    const QString running = runningMode(*m_placement, m_state.selectedId, m_output, m_state.part);
+    const bool isTiling = next == WorkspaceLayoutMode::Autotile || next == WorkspaceLayoutMode::Luau;
+    QString text;
+    if (!chosen) {
+        text = PlacementController::layoutModeFaultText(chosen.error(), next);
+    } else if (isTiling
+               && m_placement->lacksAlgorithm(m_state.selectedId,
+                                              m_state.part.isEmpty() ? m_placement->screenIdForOutput(m_output)
+                                                                     : m_state.part)) {
+        // The mode is saved, but no window tiles.
+        text = PlacementController::layoutModeFaultText(PlacementController::LayoutModeFault::NoLayout, next);
+    }
+    m_refusedAt = {m_state.selectedId, m_state.part, running};
+    setRefusal(text);
+    if (!text.isEmpty()) {
+        Q_EMIT refused(text);
+    }
     // The control shows its own choice after a press. It returns to the mode that runs when the choice does not.
-    if (runningMode(*m_placement, m_state.selectedId, m_output, m_state.part) != mode) {
+    if (running != mode) {
         Q_EMIT modeChanged();
     }
+}
+
+std::tuple<WorkspaceId, QString, QString> OverviewModel::placeOf(const State& state)
+{
+    return {state.selectedId, state.part, state.mode};
+}
+
+void OverviewModel::setRefusal(const QString& text)
+{
+    if (std::exchange(m_refusal, text) != text) {
+        Q_EMIT refusalChanged();
+    }
+}
+
+void OverviewModel::dismissRefusal()
+{
+    setRefusal({});
+}
+
+void OverviewModel::dismiss()
+{
+    m_compositor->dismissOverview();
 }
 
 void OverviewModel::runAction(const QString& action)
@@ -508,6 +551,13 @@ void OverviewView::sync()
         m_compositor->setOverviewTabs(screen->output, {});
         return true;
     });
+    const bool isActive = shown && m_compositor->isWorkspaceOverview();
+    if (!std::exchange(m_wasActive, isActive) && isActive) {
+        // The user opened the overview again before it closed.
+        for (const auto& screen : m_screens) {
+            screen->model->dismissRefusal();
+        }
+    }
     if (!shown) {
         m_compositor->setOverviewStrips({});
         m_compositor->setOverviewZones({});
@@ -587,6 +637,7 @@ OverviewModel::State OverviewView::stateFor(OutputId output, const OverviewSecti
     state.cardStep = layout.step;
     state.isUpright = layout.upright;
     state.columnOffset = sections.columnOffset;
+    state.isMessageBeside = sections.layout.messageBeside;
     if (sections.selected < sections.workspaces.size()) {
         state.selected = static_cast<int>(sections.selected);
         state.selectedId = sections.workspaces[sections.selected];
@@ -1014,10 +1065,11 @@ void OverviewView::syncScreen(Screen& screen)
         // The window has the size of the controls, so a press beside them closes the overview.
         const int width = std::max(1, static_cast<int>(std::ceil(screen.controls.item->implicitWidth())));
         const int height = std::max(1, static_cast<int>(std::ceil(screen.controls.item->implicitHeight())));
-        const int ringRoom = screen.controls.item->property("ringRoom").toInt();
+        // The message of a refused mode is in the same window, so the controls are not always at its corner.
+        const QPoint start = screen.controls.item->property("controlsAt").toPoint();
         const RectI& controls = sections.layout.controls;
         screen.controls.place(*m_compositor, screen.output,
-                              RectI{controls.x - ringRoom, controls.y - ringRoom, width, height});
+                              RectI{controls.x - start.x(), controls.y - start.y(), width, height});
         screen.controls.setKeyboard(state.hasControlsFocus && state.renamed < 0);
     }
     syncMenu(screen, bounds);

@@ -479,7 +479,7 @@ private Q_SLOTS:
         QCOMPARE(model->workspaces().size(), 2);
 
         // The control has four equal choices only by their text, so the test asks the items for their places.
-        const auto pressText = [&](const QString& text) {
+        const auto placeOf = [&](const QString& text) -> std::optional<QPointF> {
             QQuickItem* found = nullptr;
             const RectI controls = view->controlsGeometry(output);
             const auto windows = QGuiApplication::allWindows();
@@ -504,10 +504,17 @@ private Q_SLOTS:
                 }
             }
             if (!found) {
+                return std::nullopt;
+            }
+            return found->mapToScene(QPointF(found->width() / 2, found->height() / 2))
+                + QPointF(controls.x, controls.y);
+        };
+        const auto pressText = [&](const QString& text) {
+            const std::optional<QPointF> place = placeOf(text);
+            if (!place) {
                 return false;
             }
-            const QPointF local = found->mapToScene(QPointF(found->width() / 2, found->height() / 2));
-            comp.injectPointerMotionAbsolute(now, controls.x + local.x(), controls.y + local.y());
+            comp.injectPointerMotionAbsolute(now, place->x(), place->y());
             comp.injectPointerButton(now, BTN_LEFT, true);
             comp.injectPointerButton(now + 1, BTN_LEFT, false);
             frames(2);
@@ -521,9 +528,34 @@ private Q_SLOTS:
         QCOMPARE(comp.workspaceLayoutMode(first), WorkspaceLayoutMode::Off);
         QCOMPARE(controller.runningLayoutMode(first), WorkspaceLayoutMode::Default);
         QCOMPARE(model->mode(), QStringLiteral("off"));
+        const std::optional<QPointF> placeBefore = placeOf(QStringLiteral("Snapping"));
+        QVERIFY(placeBefore);
+        QVERIFY(model->refusal().isEmpty());
         QVERIFY(pressText(QStringLiteral("Tiling")));
         QCOMPARE(controller.runningLayoutMode(first), WorkspaceLayoutMode::Autotile);
         QCOMPARE(model->mode(), QStringLiteral("tiling"));
+
+        QVERIFY(model->refusal().isEmpty());
+
+        // A message tells why a mode does not run. It moves no control, and its button removes it.
+        const auto setScrollingOff = [&](bool off) {
+            const QStringList screens = off ? QStringList{controller.screenIdForOutput(output)} : QStringList{};
+            return controller.runtime()->settings()->setDisabledMonitors(PhosphorZones::AssignmentEntry::Scrolling,
+                                                                         screens);
+        };
+        const QString reason = QStringLiteral("Scrolling is off for this screen");
+        QVERIFY(setScrollingOff(true));
+        QVERIFY(pressText(QStringLiteral("Scrolling")));
+        QCOMPARE(model->mode(), QStringLiteral("tiling"));
+        QCOMPARE(model->refusal(), reason);
+        QCOMPARE(placeOf(QStringLiteral("Snapping")), placeBefore);
+        QVERIFY(pressText(reason));
+        QCOMPARE(model->refusal(), reason);
+        QVERIFY2(comp.isWorkspaceOverview(), "a press on the message keeps the overview open");
+        QVERIFY(pressText(QStringLiteral("Dismiss")));
+        QVERIFY(model->refusal().isEmpty());
+        QVERIFY(comp.isWorkspaceOverview());
+        QCOMPARE(placeOf(QStringLiteral("Snapping")), placeBefore);
 
         // Tab gives the keyboard to the controls. An arrow key changes the mode there, and a key that no control uses
         // is for the overview.
@@ -531,6 +563,11 @@ private Q_SLOTS:
             comp.injectKey(now, code, true);
             comp.injectKey(now + 1, code, false);
             frames(3);
+        };
+        const auto tapBack = [&] {
+            comp.injectKey(now, KEY_LEFTSHIFT, true);
+            tap(KEY_TAB);
+            comp.injectKey(now, KEY_LEFTSHIFT, false);
         };
         // The controls that show the ring of the keyboard.
         const auto ringItems = [] {
@@ -567,6 +604,22 @@ private Q_SLOTS:
         QCOMPARE(model->selected(), 1);
         tap(KEY_PAGEUP);
         QCOMPARE(model->selected(), 0);
+        // The message comes before the mode in the order of Tab. When it goes with its workspace, the mode has the
+        // focus.
+        QVERIFY(setScrollingOff(true));
+        model->pickMode(QStringLiteral("scrolling"));
+        frames(2);
+        QCOMPARE(model->refusal(), reason);
+        tapBack();
+        QVERIFY(model->hasControlsFocus());
+        tap(KEY_PAGEDOWN);
+        QCOMPARE(model->selected(), 1);
+        QVERIFY(model->refusal().isEmpty());
+        QVERIFY(model->hasControlsFocus());
+        QCOMPARE(focusRings(), 1);
+        QVERIFY(setScrollingOff(false));
+        tap(KEY_PAGEUP);
+        QCOMPARE(model->selected(), 0);
         // The mode and two actions, and then the windows again.
         tap(KEY_TAB);
         tap(KEY_TAB);
@@ -577,11 +630,6 @@ private Q_SLOTS:
         QCOMPARE(focusRings(), 0);
 
         // Shift+Tab comes to the last control. It shows its ring also when a press gave it the focus before.
-        const auto tapBack = [&] {
-            comp.injectKey(now, KEY_LEFTSHIFT, true);
-            tap(KEY_TAB);
-            comp.injectKey(now, KEY_LEFTSHIFT, false);
-        };
         tapBack();
         QVERIFY(model->hasControlsFocus());
         QCOMPARE(focusRings(), 1);
@@ -1063,6 +1111,14 @@ private Q_SLOTS:
         frames(2);
         QCOMPARE(spoken.size(), 2);
 
+        // It hears the reason when a mode does not run.
+        QVERIFY(setScrollingOff(true));
+        spokenModel->pickMode(QStringLiteral("scrolling"));
+        frames(2);
+        QCOMPARE(spoken.size(), 3);
+        QCOMPARE(spoken.back(), reason);
+        QVERIFY(setScrollingOff(false));
+
         // The entries of the overview, each as its role, its name and its description.
         const auto entries = [] {
             std::vector<std::pair<QString, QAccessibleInterface*>> found;
@@ -1106,6 +1162,7 @@ private Q_SLOTS:
                 }
             }
         });
+        QVERIFY(entryOf(QAccessible::AlertMessage, reason));
         QVERIFY(entryOf(QAccessible::Grouping, QStringLiteral("web, 1 of 2")));
         QVERIFY(entryOf(QAccessible::List, QStringLiteral("Windows")));
         QVERIFY(entryOf(QAccessible::List, QStringLiteral("Workspaces")));

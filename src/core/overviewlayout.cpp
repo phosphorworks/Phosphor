@@ -16,7 +16,6 @@ constexpr std::int32_t kGapLoose = 12;
 constexpr std::int32_t kGapSection = 24;
 constexpr std::int32_t kPageMargin = 24;
 constexpr std::int32_t kWindowCardHeight = 48; // a card of a window in no zone
-constexpr std::int32_t kMessageWidth = 320;
 constexpr std::int32_t kMessageHeight = 60; // two lines of text
 constexpr std::int32_t kTrackLength = 200;
 constexpr std::int32_t kTrackWidth = 4;
@@ -73,13 +72,14 @@ OverviewLayout computeOverviewLayout(const RectI& output, const RectI& work, std
 
     // The message of a refused mode has a place beside the controls when the screen is wide enough, else above them.
     // The place is always free, so a message moves nothing.
-    const bool oneLine = (area.width - measures.modesWidth) / 2 - kGapSection - kPageMargin
-        >= std::max(measures.actionsWidth, kMessageWidth);
+    out.messageBeside = (area.width - measures.modesWidth) / 2 - kGapSection - kPageMargin
+        >= std::max(measures.actionsWidth, kOverviewMessageWidth);
     const std::int32_t controlsWidth = measures.modesWidth + kGapSection + measures.actionsWidth;
-    out.controls = RectI{area.x + (oneLine ? (area.width - measures.modesWidth) / 2 : (area.width - controlsWidth) / 2),
-                         area.bottom() - kPageMargin - measures.controlsHeight, controlsWidth, measures.controlsHeight};
-    const std::int32_t bottom = (oneLine ? out.controls.y + (measures.controlsHeight - kMessageHeight) / 2
-                                         : out.controls.y - kGapLoose - kMessageHeight)
+    out.controls =
+        RectI{area.x + (out.messageBeside ? (area.width - measures.modesWidth) / 2 : (area.width - controlsWidth) / 2),
+              area.bottom() - kPageMargin - measures.controlsHeight, controlsWidth, measures.controlsHeight};
+    const std::int32_t bottom = (out.messageBeside ? out.controls.y + (measures.controlsHeight - kMessageHeight) / 2
+                                                   : out.controls.y - kGapLoose - kMessageHeight)
         - kGapLoose;
 
     constexpr std::int32_t slot = kGap + kWindowCardHeight;

@@ -2867,6 +2867,10 @@ private Q_SLOTS:
         QCOMPARE(zonesNow().zones.size(), zones.size());
         f.comp.setWorkspaceOverview(true);
         f.comp.selectOverviewWorkspace(workspace);
+        // The engine refuses this window, so the workspace that shows stays too.
+        QVERIFY(put(small, 1));
+        QVERIFY(std::ranges::contains(zonesNow().loose, small));
+        QCOMPARE(f.comp.activeWorkspace(), other);
         const OverviewSections before = f.comp.overviewSections(output);
         QVERIFY(put(views[0], 1));
         // The workspace comes to the screen, and the overview shows the same one at the same place.
@@ -16637,7 +16641,8 @@ return plugin
         QTest::newRow("a part with its own mode") << QStringLiteral("own mode") << 1 << 0;
         QTest::newRow("a part with its own mode for all desktops") << QStringLiteral("all desktops") << 1 << 0;
         QTest::newRow("a workspace that is not in view") << QStringLiteral("hidden") << 0 << 0;
-        QTest::newRow("a part that is off") << QStringLiteral("off") << 1 << 0;
+        // The caller tells it for the part of the choice. The part that is off gives no message.
+        QTest::newRow("a part that is off") << QStringLiteral("off") << 0 << 0;
         QTest::newRow("tiling is off in the settings") << QStringLiteral("tiling off") << 0 << 2;
     }
     void testChoiceOnASplitMonitorIsTold()
@@ -16679,6 +16684,8 @@ return plugin
         if (setup == QStringLiteral("off")) {
             QVERIFY(f.placement->chooseLayoutModeOn(workspace, f.comp.primaryOutput(), f.left, chosen));
             QVERIFY(f.placement->isPartOff(workspace, f.right));
+            QVERIFY(f.placement->lacksAlgorithm(workspace, f.left));
+            QVERIFY(!f.placement->lacksAlgorithm(workspace, f.right));
         } else {
             QVERIFY(f.placement->chooseWorkspaceLayoutMode(changed, chosen));
         }
@@ -16883,6 +16890,149 @@ return plugin
         QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Snap);
         QCOMPARE(f.placement->runtime()->layoutManager()->modeForScreen(QStringLiteral("OUT-1"), 1, {}),
                  Mode::Snapping);
+
+        // The overview shows the reason until another choice or another workspace.
+        const QString reason = QStringLiteral("Scrolling is off for this screen");
+        QSignalSpy told(&model, &OverviewModel::refusalChanged);
+        QSignalSpy spoken(&model, &OverviewModel::refused);
+        model.pickMode(QStringLiteral("scrolling"));
+        QCOMPARE(model.refusal(), reason);
+        QCOMPARE(returned.count(), 1);
+        model.pickMode(QStringLiteral("scrolling"));
+        QCOMPARE(told.count(), 1);
+        QCOMPARE(spoken.count(), 2);
+        model.pickMode(QStringLiteral("snapping"));
+        QVERIFY(model.refusal().isEmpty());
+        QCOMPARE(spoken.count(), 2);
+        model.pickMode(QStringLiteral("scrolling"));
+        QCOMPARE(model.refusal(), reason);
+        model.setState(state);
+        QCOMPARE(model.refusal(), reason);
+        state.mode = QStringLiteral("tiling");
+        model.setState(state);
+        QVERIFY2(model.refusal().isEmpty(), "the mode changed in another way");
+        state.mode = QStringLiteral("snapping");
+        model.setState(state);
+        model.pickMode(QStringLiteral("scrolling"));
+        QCOMPARE(model.refusal(), reason);
+        state.selectedId = f.comp.createWorkspace("Other");
+        model.setState(state);
+        QVERIFY(model.refusal().isEmpty());
+        QCOMPARE(told.count(), 6);
+    }
+
+    /// Tiling without an algorithm is saved, and the overview tells that no window tiles. The engine does not tell it
+    /// too. A choice of another mode shows nothing, also when another place has no algorithm.
+    void testChoiceInTheOverviewWithoutAnAlgorithm()
+    {
+        const QString noLayout = QStringLiteral("No layout for this mode");
+        {
+            ModeFixture f;
+            QVERIFY(f.init(QStringLiteral("phosphor-test-p6-viewnoalgorithm")));
+            QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+            const WorkspaceId workspace = f.comp.activeWorkspace();
+            f.placement->runtime()->settings()->setSuppressDefaultLayoutAssignment(true);
+            QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Snap));
+            QVERIFY(f.placement->runtime()->ruleService()->addRule(
+                modeRule(QStringLiteral("OUT-2"), QStringLiteral("autotile"))));
+            QVERIFY(f.settle());
+            OverviewModel model(f.placement.get(), &f.comp, f.comp.outputByName("OUT-1"));
+            OverviewModel::State state;
+            state.selectedId = workspace;
+            state.mode = QStringLiteral("snapping");
+            model.setState(state);
+            {
+                const MissingLayoutMessages messages;
+                model.pickMode(QStringLiteral("tiling"));
+                QCOMPARE(messages.count, 0);
+            }
+            QCOMPARE(model.refusal(), noLayout);
+            QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Autotile);
+            model.pickMode(QStringLiteral("snapping"));
+            QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Snap);
+            QVERIFY(model.refusal().isEmpty());
+        }
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-viewpartnoalgorithm"), 0.5));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        f.placement->runtime()->settings()->setSuppressDefaultLayoutAssignment(true);
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Autotile));
+        QVERIFY(f.settle());
+        OverviewModel model(f.placement.get(), &f.comp, f.comp.primaryOutput());
+        OverviewModel::State state;
+        state.selectedId = workspace;
+        state.part = f.left;
+        model.setState(state);
+        model.pickMode(QStringLiteral("off"));
+        QVERIFY(f.placement->isPartOff(workspace, f.left));
+        QVERIFY(model.refusal().isEmpty());
+        const MissingLayoutMessages messages;
+        model.pickMode(QStringLiteral("tiling"));
+        QVERIFY(!f.placement->isPartOff(workspace, f.left));
+        QCOMPARE(model.refusal(), noLayout);
+        QCOMPARE(messages.count, 0);
+    }
+
+    /// The place of the choice has an algorithm, and another one of the workspace has none. The overview has no message
+    /// for its own place, so the shell shows one. Where both have none, the overview tells it and the shell does not.
+    void testChoiceInTheOverviewWithoutAnAlgorithmElsewhere_data()
+    {
+        QTest::addColumn<bool>("isSplit");
+        QTest::addColumn<bool>("hasAlgorithm");
+        QTest::newRow("another output") << false << true;
+        QTest::newRow("both outputs") << false << false;
+        QTest::newRow("another part") << true << true;
+        QTest::newRow("both parts") << true << false;
+    }
+
+    void testChoiceInTheOverviewWithoutAnAlgorithmElsewhere()
+    {
+        QFETCH(const bool, isSplit);
+        QFETCH(const bool, hasAlgorithm);
+        SplitFixture f;
+        const QString name = QStringLiteral("phosphor-test-p6-viewelsewhere");
+        if (isSplit) {
+            QVERIFY(f.init(name, 0.5));
+        } else {
+            QVERIFY(f.ModeFixture::init(name));
+            QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        }
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const QString place = isSplit ? f.left : f.placement->screenIdForOutput(f.comp.primaryOutput());
+        f.placement->runtime()->settings()->setSuppressDefaultLayoutAssignment(true);
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Snap));
+        if (hasAlgorithm && isSplit) {
+            QVERIFY(f.tilePart(place));
+        } else if (hasAlgorithm) {
+            auto* const layouts = f.placement->runtime()->layoutManager();
+            PhosphorZones::AssignmentEntry entry = layouts->assignmentWriteSeed(place, 1, QString());
+            entry.mode = PhosphorZones::AssignmentEntry::Snapping;
+            entry.tilingAlgorithm = QStringLiteral("p6-test-split");
+            layouts->setAssignmentEntryDirect(place, 1, QString(), entry);
+        }
+        QVERIFY(f.settle());
+        OverviewModel model(f.placement.get(), &f.comp, f.comp.primaryOutput());
+        OverviewModel::State state;
+        state.selectedId = workspace;
+        state.part = isSplit ? f.left : QString();
+        state.mode = QStringLiteral("snapping");
+        model.setState(state);
+        const MissingLayoutMessages messages;
+        PhosphorIpc::IpcRouter shell;
+        ShellDisplay display;
+        QVERIFY(shell.registerTarget(QStringLiteral("osd"), &display));
+        QVERIFY(shell.start(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent"))));
+        model.pickMode(QStringLiteral("tiling"));
+        const QString noLayout = QStringLiteral("No layout for this mode");
+        QCOMPARE(model.refusal(), hasAlgorithm ? QString() : noLayout);
+        if (hasAlgorithm) {
+            const QString told = isSplit ? QStringLiteral("OUT-1") : QStringLiteral("OUT-2");
+            QTRY_COMPARE(display.shown, QStringList{QStringLiteral("info|No layout for this mode|") + told});
+        } else {
+            QTest::qWait(100);
+            QCOMPARE(display.shown, QStringList());
+        }
+        QCOMPARE(messages.count, 0);
     }
 
     /// A part has a rule with only an algorithm. It uses the mode of its workspace, so each choice gives it the mode.

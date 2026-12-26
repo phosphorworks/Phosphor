@@ -1651,6 +1651,11 @@ void TestPhase14Workspaces::overviewLayoutFits()
         Screen{{0, 0, 1280, 720}, {0, 48, 1280, 672}, false},
         Screen{{0, 0, 1080, 1920}, {0, 0, 1080, 1920}, true},
     };
+    // The message of a refused mode has a place beside the controls, and above them where it does not fit.
+    QVERIFY(computeOverviewLayout(screens[0].output, screens[0].work, 3, 0).messageBeside);
+    const OverviewLayout narrow = computeOverviewLayout({0, 0, 900, 1400}, {0, 0, 900, 1400}, 3, 0);
+    QVERIFY(!narrow.messageBeside);
+    QVERIFY(narrow.controls.y - narrow.column.bottom() > 60);
     for (const Screen& screen : screens) {
         std::optional<OverviewLayout> before;
         for (std::size_t count = 1; count <= 24; ++count) {
