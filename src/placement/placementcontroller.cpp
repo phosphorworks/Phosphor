@@ -1178,7 +1178,7 @@ void PlacementController::stop()
     m_viewIdTexts.clear();
     m_outputNameTexts.clear();
     m_viewLastScreen.clear();
-    m_reportedContents.clear();
+    m_reportedFrames.clear();
     m_reportedMinSizes.clear();
     m_pendingEngineScreen.clear();
     m_floatingViews.clear();
@@ -3489,6 +3489,8 @@ void PlacementController::publishViewMetadata(ViewId id)
                                                                               : PhosphorProtocol::WindowType::Normal;
         wt->setWindowMetadata(stableId, appId, appId, title, QString(), 0, desktopNumber, QString(),
                               static_cast<int>(windowType), extended);
+        m_reportedFrames[id.raw].fillsOutput =
+            m_compositor->isViewMaximized(id) || m_compositor->isViewFullscreen(shown);
         // The state can give the window another place at once, and that place is reported before this one.
         const ViewHot* const placed = m_compositor->views().hot(shown);
         reportFrame(id, stableId, placed ? placed->geometry : RectI{}, m_compositor->viewFrameGeometry(shown));
@@ -4340,7 +4342,7 @@ void PlacementController::handleViewUnmapped(ViewId id)
         return;
     }
     m_viewLastScreen.remove(id.raw);
-    m_reportedContents.remove(id.raw);
+    m_reportedFrames.remove(id.raw);
     m_skippedTiles.remove(id.raw);
     m_reportedMinSizes.remove(id.raw);
     m_tileHolders.remove(id.raw);
@@ -4421,7 +4423,7 @@ void PlacementController::handleViewDestroyed(ViewId id)
 {
     handleViewUnmapped(id);
     m_viewIdTexts.erase(id);
-    m_reportedContents.remove(id.raw);
+    m_reportedFrames.remove(id.raw);
 }
 
 void PlacementController::reportFrame(ViewId holder, const QString& stableId, const RectI& content, const RectI& frame)
@@ -4430,7 +4432,7 @@ void PlacementController::reportFrame(ViewId holder, const QString& stableId, co
     if (!wt || frame.isEmpty()) {
         return;
     }
-    RectI& reported = m_reportedContents[holder.raw];
+    RectI& reported = m_reportedFrames[holder.raw].content;
     const auto report = reported == content ? &PhosphorEngineRuntime::WindowTracker::restateFrameGeometry
                                             : &PhosphorEngineRuntime::WindowTracker::setFrameGeometry;
     reported = content;
@@ -4444,9 +4446,16 @@ void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geom
     QString currentScreen;
     if (m_compositor && m_runtime) {
         // The frame of a tab group is the frame of the tab that shows.
-        const ViewCold* const vc = m_compositor->views().cold(tileHolderFor(id));
-        if (vc && m_compositor->shownTabFor(id) == id) {
-            reportFrame(tileHolderFor(id), utf8ToQString(vc->stableId), geometry,
+        const ViewId holder = tileHolderFor(id);
+        const ViewCold* const vc = m_compositor->views().cold(holder);
+        // The engine keeps the frame of a maximized or full screen window apart from its own frame. When a view
+        // changes that state, its state report comes next and has the frame too. The engine must not get the frame
+        // with the old state.
+        const auto reported = m_reportedFrames.constFind(holder.raw);
+        const bool isStateReported = !m_liveViews.contains(id.raw) || reported == m_reportedFrames.cend()
+            || reported->fillsOutput == (m_compositor->isViewMaximized(holder) || m_compositor->isViewFullscreen(id));
+        if (vc && m_compositor->shownTabFor(id) == id && isStateReported) {
+            reportFrame(holder, utf8ToQString(vc->stableId), geometry,
                         m_compositor->contentToFrameGeometry(id, geometry));
         }
         if (m_liveViews.contains(id.raw)) {
