@@ -16423,6 +16423,33 @@ return plugin
         QVERIFY(f.placement->runtime()->isFileReloadEnabled());
     }
 
+    /// A mistake in the settings of the engine comes to the user, also one from before the start.
+    void testMistakeInASettingsFileOfTheEngine()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-mistake")));
+        const QString path = f.placement->runtime()->settings()->configFilePath();
+        const auto writeConfig = [&path](const QByteArray& json) {
+            QFile file(path);
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(json) == json.size();
+        };
+        QSignalSpy told(f.placement.get(), &PlacementController::engineFileMistake);
+        QVERIFY(writeConfig("{\n  \"a\": 1\n  \"b\": 2\n}\n"));
+        QTRY_COMPARE(told.count(), 1);
+        QCOMPARE(told.takeFirst().at(0).toString(),
+                 QStringLiteral("config.json, line 2: a comma is missing. Keeping the current settings."));
+
+        // It waits for the unlock. A new start of the engine keeps the switch.
+        f.placement->setEngineFileMessagesHeld(true);
+        f.placement->stop();
+        QVERIFY(f.placement->start());
+        QTest::qWait(1500);
+        QCOMPARE(told.count(), 0);
+        f.placement->setEngineFileMessagesHeld(false);
+        QTRY_COMPARE(told.count(), 1);
+        QVERIFY(told.first().at(0).toString().endsWith(QStringLiteral("Using the defaults.")));
+    }
+
     void testModeThatTheEngineCannotSave_data()
     {
         QTest::addColumn<QString>("from");

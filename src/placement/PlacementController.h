@@ -148,6 +148,9 @@ public:
     /// Whether the engine reads its files again when another program changes them: its settings, rules, layouts and
     /// templates. When this goes on again, the engine reads what changed meanwhile. It is on by default.
     void setEngineFileReloadEnabled(bool enabled);
+    /// Whether engineFileMistake() waits, for example while the session is locked. After that, it comes only for a
+    /// mistake that is still in the file.
+    void setEngineFileMessagesHeld(bool held);
 
     [[nodiscard]] PhosphorEngineRuntime::EngineRuntime* runtime() const noexcept
     {
@@ -410,6 +413,9 @@ Q_SIGNALS:
     /// runningLayoutMode() can have a new answer for a workspace.
     void runningLayoutModesChanged();
     void tabGroupsChanged();
+    /// A settings file of the engine has a mistake. @p message is ready to show, below
+    /// PhosphorFsLoader::settingsFileMessageTitle(). start() can also find one, so connect before it.
+    void engineFileMistake(const QString& message);
     void portalsChanged();
     void scratchpadsChanged();
     void outputAdded(Phosphor::OutputId id);
@@ -834,6 +840,7 @@ private:
     std::unordered_map<std::uint64_t, OutputId> m_outputOfWorkspace;
     std::unordered_set<std::uint64_t> m_outputsWithModes; ///< The outputs that were on when the modes were applied
     bool m_engineFileReload{true}; ///< See setEngineFileReloadEnabled()
+    bool m_engineFileMessagesHeld{false}; ///< See setEngineFileMessagesHeld()
     PhosphorAnimation::QtQuickClockManager m_clockManager;
     /// The engine keeps a pointer to it, so it lives longer.
     std::unique_ptr<ShellCheatsheet> m_shellCheatsheet;

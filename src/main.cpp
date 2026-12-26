@@ -27,10 +27,12 @@
 #include <placement/PlacementController.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 #include <scripting/PluginHost.h>
+#include <session/DesktopNotifier.h>
 #include <session/SessionManager.h>
 #include <session/TestSessionBus.h>
 #include <xwayland/XwaylandManager.h>
 
+#include <PhosphorFsLoader/SettingsFile.h>
 #include <PhosphorIpc/IpcRouter.h>
 #include <PhosphorPlacementIpc/Names.h>
 
@@ -379,15 +381,16 @@ int main(int argc, char* argv[])
         QStringLiteral("Register the test-only IPC target (test.capture, test.dump, test.recordStart, "
                        "test.recordStop). Without a config file, test mode also turns window animations off (see "
                        "--animations). Test mode turns the idle lock and idle DPMS timers off unless the config file "
-                       "sets them. By default, a screen reader cannot read Phosphor in test mode (see "
-                       "--session-bus)."));
+                       "sets them. By default, a screen reader cannot read Phosphor in test mode, and "
+                       "Phosphor shows no notifications (see --session-bus)."));
     QCommandLineOption sessionBusOption(
         QStringLiteral("session-bus"),
-        QStringLiteral("With --test-mode, let a screen reader on the session bus read Phosphor. Phosphor refuses the "
-                       "bus when DBUS_SESSION_BUS_ADDRESS is unset or names the user's own bus "
+        QStringLiteral("With --test-mode, let a screen reader on the session bus read Phosphor, and show the "
+                       "notifications of Phosphor there. Phosphor refuses the bus when DBUS_SESSION_BUS_ADDRESS is "
+                       "unset or names the user's own bus "
                        "($XDG_RUNTIME_DIR/bus or /run/user/UID/bus). An abstract, tcp or /tmp/dbus-* address also "
-                       "needs PHOSPHOR_PRIVATE_SESSION_BUS set to the same address. Normal sessions always let a "
-                       "screen reader read Phosphor."));
+                       "needs PHOSPHOR_PRIVATE_SESSION_BUS set to the same address. Normal sessions always do "
+                       "both."));
     QCommandLineOption animationsOption(
         QStringLiteral("animations"),
         QStringLiteral("With --test-mode and no config file, keep window animations on."));
@@ -815,6 +818,22 @@ int main(int argc, char* argv[])
     placementOpts.gpuDevice = &gpuDevice;
     placementOpts.renderer = &renderer;
     Phosphor::PlacementController placementController(&compositor, placementOpts);
+    std::unique_ptr<Phosphor::DesktopNotifier> notifier;
+    if (!testMode || parser.isSet(sessionBusOption)) {
+        notifier = std::make_unique<Phosphor::DesktopNotifier>(QDBusConnection::sessionBus());
+        QObject::connect(&placementController, &Phosphor::PlacementController::engineFileMistake, notifier.get(),
+                         [&notifier](const QString& message) {
+                             notifier->show(PhosphorFsLoader::settingsFileMessageTitle(), message);
+                         });
+        // The engine holds only what it did not tell yet. A message that waits for its server is here. A lock that
+        // fails ends without a call of lockedChanged(), so both hold the messages when the lock is complete.
+        QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, notifier.get(),
+                         &Phosphor::DesktopNotifier::setHeld);
+        notifier->setHeld(compositor.isSessionLocked());
+    }
+    QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, &placementController,
+                     &Phosphor::PlacementController::setEngineFileMessagesHeld);
+    placementController.setEngineFileMessagesHeld(compositor.isSessionLocked());
     if (!placementController.start()) {
         QTextStream(stderr) << "Warning: failed to start in-process placement runtime\n";
     }

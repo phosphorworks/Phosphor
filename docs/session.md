@@ -127,6 +127,14 @@ Phosphor reads JSON configuration from `--config <path>` or `$XDG_CONFIG_HOME/ph
 missing, Phosphor uses safe defaults silently. When the file cannot be opened or contains invalid JSON, Phosphor logs a
 warning and keeps the previous valid configuration (or falls back to defaults at startup).
 
+A notification tells a mistake in the settings file of the placement engine, or a rules file that the engine cannot
+read. It names the file and the reason, and for a syntax mistake also the line. For a wrong value, the engine keeps the
+value in use, or takes the default at the start, and every other change counts. When it cannot read a file, it keeps
+everything that is in use, or takes the defaults at the start. The notification comes when the engine reads the file.
+With `configWatchReload` set to `false`, that is only at the start and after a reload. The message waits until a
+notification server runs and until the session is unlocked. A mistake from the time of the lock gives a notification
+only when it is still in the file. A message that already waits for a server also comes when the file is correct again.
+
 | Section | Keys | Default |
 | --- | --- | --- |
 | `decorations` | `mode` (`server`, `client`, `auto`), `enabled`, `compact`, `titleBarHeight`, `borderWidth`, `inactiveBorderWidth`, `cornerRadius`, `cornerRadii`, `activeTitleColor`, `inactiveTitleColor`, `activeBorderColor`, `inactiveBorderColor`, `shadowEnabled`, `shadowRadius`, `shadowOffsetX`, `shadowOffsetY`, `shadowColor`, `leftButtons`, `rightButtons`, `decorationTheme`, `borderPack`, `shadowPack`, `surfacePackPaths`, `packParameters` | `server`, `phosphor` preset: 36 px title bar (30 px compact), 1 px floating / 2 px active tiled border, 14 px floating / 10 px tiled / 0 px maximized radii, floating shadows on |
@@ -353,8 +361,9 @@ test does not depend on animation timing or on how long it runs, and does not to
   `session.idleLockTimeoutSec` or `session.idleDpmsTimeoutSec`. A headless test session has no input that can wake
   it. With the normal defaults, it locks after 5 minutes and its outputs stay black after 10 minutes. The Session
   page of the settings app writes both keys, so applying that page in a test session turns the timers on again.
-- By default, a screen reader cannot read Phosphor in test mode, because the session bus can be the bus of the user.
-  To let a screen reader read Phosphor, pass `--session-bus` on a private session bus, such as that of a nested session.
+- By default, a screen reader cannot read Phosphor in test mode, and Phosphor shows no notifications. The session bus
+  can be the bus of the user. To turn both on, pass `--session-bus` on a private session bus, such as that of a nested
+  session.
 
 With `--session-bus`, Phosphor checks `DBUS_SESSION_BUS_ADDRESS` before it connects to any bus. It exits when it
 refuses the address:

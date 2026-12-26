@@ -56,6 +56,9 @@ namespace {
 
 const QString kPlacementService = QStringLiteral("org.phosphor_works.Placement");
 
+const QString kFaultyEngineFileMessage =
+    QStringLiteral("Mistake in a settings file | config.json, line 2: a comma is missing. Using the defaults.");
+
 constexpr char kNeedsPrivateBus[] =
     "This case needs the private session bus that ctest gives it. CMake finds dbus-run-session through PATH at "
     "configure time, so install dbus and configure again. Run the test through ctest.";
@@ -99,6 +102,8 @@ public:
         m_env.insert(QStringLiteral("XDG_CACHE_HOME"), m_home.path() + QStringLiteral("/.cache"));
         m_env.insert(QStringLiteral("XDG_DATA_HOME"), m_home.path() + QStringLiteral("/.local/share"));
         m_env.insert(QStringLiteral("XDG_STATE_HOME"), stateHome());
+        // Qt writes its messages to the journal when the standard error is no terminal.
+        m_env.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
         for (const char* name :
              {"WAYLAND_DISPLAY", "DISPLAY", "PHOSPHOR_SOCKET", "PHOSPHOR_PLACEMENT_SOCKET",
               "PHOSPHOR_VULKAN_VALIDATION", "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME", "QSG_RHI_BACKEND",
@@ -165,6 +170,15 @@ public:
         const QString dir = configHome() + QStringLiteral("/phosphor");
         QFile file(dir + QStringLiteral("/config.json"));
         return QDir().mkpath(dir) && file.open(QIODevice::WriteOnly) && file.write(QJsonDocument(config).toJson()) > 0;
+    }
+
+    /// A settings file of the engine that nobody can read, before start(). See kFaultyEngineFileMessage.
+    bool writeFaultyEngineFile()
+    {
+        const QString dir = configHome() + QStringLiteral("/phosphor-works/phosphor");
+        QFile file(dir + QStringLiteral("/config.json"));
+        return QDir().mkpath(dir) && file.open(QIODevice::WriteOnly)
+            && file.write("{\n  \"a\": 1\n  \"b\": 2\n}\n") > 0;
     }
 
     /// The path of the Wayland socket, after start().
@@ -243,7 +257,7 @@ public:
             stop();
             return -1;
         }
-        stderrOut = m_proc.readAllStandardError();
+        stderrOut = readStderr();
         return m_proc.exitStatus() == QProcess::NormalExit ? m_proc.exitCode() : -1;
     }
 
@@ -281,9 +295,20 @@ public:
         return result;
     }
 
+    /// All that phosphor wrote to its standard error.
     QByteArray readStderr()
     {
-        return m_proc.readAllStandardError();
+        m_stderr += m_proc.readAllStandardError();
+        return m_stderr;
+    }
+
+    bool waitForStderr(const QByteArray& text)
+    {
+        return QTest::qWaitFor(
+            [this, &text] {
+                return readStderr().contains(text);
+            },
+            10000);
     }
 
     /// Ends phosphor. A process that start() began must end with status 0, so a crash at the exit fails the test.
@@ -297,7 +322,7 @@ public:
             }
         }
         if (std::exchange(m_checkExit, false)) {
-            QVERIFY2(m_proc.exitStatus() == QProcess::NormalExit, m_proc.readAllStandardError().constData());
+            QVERIFY2(m_proc.exitStatus() == QProcess::NormalExit, readStderr().constData());
             QCOMPARE(m_proc.exitCode(), 0);
         }
     }
@@ -307,6 +332,7 @@ private:
     QTemporaryDir m_home;
     QProcessEnvironment m_env;
     QProcess m_proc;
+    QByteArray m_stderr;
     QString m_waylandSocket;
     QString m_ipcSocket;
     bool m_checkExit = false;
@@ -502,6 +528,46 @@ public:
     }
 };
 
+/// The notification server of a desktop, on a connection of its own.
+class FakeNotificationServer : public QDBusVirtualObject
+{
+public:
+    ~FakeNotificationServer() override
+    {
+        QDBusConnection::disconnectFromBus(kConnection);
+    }
+
+    [[nodiscard]] bool start()
+    {
+        QDBusConnection bus = QDBusConnection::connectToBus(QDBusConnection::SessionBus, kConnection);
+        return bus.registerVirtualObject(QStringLiteral("/org/freedesktop/Notifications"), this)
+            && bus.registerService(QStringLiteral("org.freedesktop.Notifications"));
+    }
+
+    [[nodiscard]] QString introspect(const QString&) const override
+    {
+        return {};
+    }
+
+    bool handleMessage(const QDBusMessage& message, const QDBusConnection& connection) override
+    {
+        if (message.member() == QLatin1String("GetCapabilities")) {
+            return connection.send(message.createReply(QVariant(QStringList{QStringLiteral("body")})));
+        }
+        if (message.member() != QLatin1String("Notify")) {
+            return false;
+        }
+        const QVariantList args = message.arguments();
+        shown.append(args.value(3).toString() + QLatin1String(" | ") + args.value(4).toString());
+        return connection.send(message.createReply(QVariant::fromValue(uint(shown.size()))));
+    }
+
+    QStringList shown;
+
+private:
+    const QString kConnection = QStringLiteral("notification-server");
+};
+
 bool placementServiceRegistered()
 {
     const QDBusConnection bus = QDBusConnection::sessionBus();
@@ -518,7 +584,9 @@ private Q_SLOTS:
     void classifiesSessionBusAddresses();
     void sessionBusRefusesUnsafeBuses();
     void switchesWithoutTestModeWarn();
-    void theSessionBusIsForAScreenReaderOnly();
+    void aScreenReaderNeedsTheSessionBusSwitch();
+    void notificationsNeedTheSessionBusSwitch();
+    void aNotificationWaitsForTheUnlock();
     void animationsStayOnWithTheSwitch();
     void thePlacementSocketIsForItsDisplay();
     void anotherHolderKeepsThePlacementSocket();
@@ -646,7 +714,7 @@ void TestTestMode::switchesWithoutTestModeWarn()
     QVERIFY2(err.contains("work only with --test-mode"), err.constData());
 }
 
-void TestTestMode::theSessionBusIsForAScreenReaderOnly()
+void TestTestMode::aScreenReaderNeedsTheSessionBusSwitch()
 {
     const QString address = privateTestBus();
     if (address.isEmpty()) {
@@ -692,6 +760,59 @@ void TestTestMode::theSessionBusIsForAScreenReaderOnly()
         QVERIFY(engineRuns(phosphor));
         QVERIFY(!placementServiceRegistered());
     }
+}
+
+void TestTestMode::notificationsNeedTheSessionBusSwitch()
+{
+    const QString address = privateTestBus();
+    if (address.isEmpty()) {
+        QFAIL(kNeedsPrivateBus);
+    }
+    FakeNotificationServer server;
+    QVERIFY(server.start());
+    {
+        PhosphorProcess phosphor;
+        QVERIFY(phosphor.isValid());
+        QVERIFY(phosphor.writeFaultyEngineFile());
+        phosphor.usePrivateBus(address);
+        QVERIFY2(phosphor.start({}), phosphor.readStderr().constData());
+        QVERIFY(phosphor.waitForStderr("a comma is missing"));
+        QTest::qWait(500);
+        QCOMPARE(server.shown, QStringList());
+    }
+    {
+        PhosphorProcess phosphor;
+        QVERIFY(phosphor.isValid());
+        QVERIFY(phosphor.writeFaultyEngineFile());
+        phosphor.usePrivateBus(address);
+        QVERIFY2(phosphor.start({QStringLiteral("--session-bus")}), phosphor.readStderr().constData());
+        QTRY_COMPARE_WITH_TIMEOUT(server.shown, QStringList{kFaultyEngineFileMessage}, 10000);
+    }
+}
+
+void TestTestMode::aNotificationWaitsForTheUnlock()
+{
+    const QString address = privateTestBus();
+    if (address.isEmpty()) {
+        QFAIL(kNeedsPrivateBus);
+    }
+    PhosphorProcess phosphor;
+    QVERIFY(phosphor.isValid());
+    QVERIFY(phosphor.writeFaultyEngineFile());
+    phosphor.usePrivateBus(address);
+    QVERIFY2(phosphor.start({QStringLiteral("--session-bus"), QStringLiteral("--null-rhi")}),
+             phosphor.readStderr().constData());
+    // The engine tells the mistake before the lock, and no server is there.
+    QVERIFY(phosphor.waitForStderr("a comma is missing"));
+    QTest::qWait(200);
+    LockClient locker(phosphor.waylandSocketPath());
+    QVERIFY(locker.lock());
+    FakeNotificationServer server;
+    QVERIFY(server.start());
+    QTest::qWait(1000);
+    QCOMPARE(server.shown, QStringList());
+    QVERIFY(locker.unlock());
+    QTRY_COMPARE_WITH_TIMEOUT(server.shown, QStringList{kFaultyEngineFileMessage}, 10000);
 }
 
 void TestTestMode::animationsStayOnWithTheSwitch()
@@ -757,12 +878,11 @@ void TestTestMode::anotherHolderKeepsThePlacementSocket()
     second.env().insert(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET"), socket);
     QVERIFY(second.writeTellingLockCommand());
     // Two outputs tell it apart from the first one.
-    // Each read takes the messages out of the program, so QVERIFY2 would leave none for the check below.
-    QVERIFY(second.start({QStringLiteral("--output"), QStringLiteral("160x120+160,0")}));
+    QVERIFY2(second.start({QStringLiteral("--output"), QStringLiteral("160x120+160,0")}),
+             second.readStderr().constData());
     // It says so, and works without it.
     QVERIFY(second.call(QStringLiteral("placement.status")).object.value(QStringLiteral("running")).toBool());
-    QByteArray messages;
-    QTRY_VERIFY((messages += second.readStderr()).contains("placement socket"));
+    QVERIFY(second.waitForStderr("placement socket"));
     const auto screensOn = [&first](const QString& path) {
         return first.callOn(path, QStringLiteral("placement.status"))
             .object.value(QStringLiteral("screens"))
