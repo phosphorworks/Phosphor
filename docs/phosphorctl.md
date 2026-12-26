@@ -349,6 +349,7 @@ Result: array. One ScreenStateInfo entry for each effective screen.
 | `scrollingTemplateName` | string | The display name of `scrollingTemplateId`, or empty. |
 | `scrollingTemplateExplicit` | boolean | Whether the saved exact context pins the template. |
 | `activeScrollingTemplateId` | string | The resolved scrolling template ID in use, or empty. |
+| `activeAlgorithmId` | string | The algorithm that tiles, or empty when nothing tiles. |
 | `tiledWindowCount` | integer | The live tiled window count. Missing when no tiling engine runs on the screen. |
 
 The function also works while the session is locked.
@@ -446,7 +447,7 @@ Result: object. The entry in effect.
 | --- | --- |
 | `NO_SCREEN` | There is no such screen. A split monitor has only its parts. |
 | `INVALID_ARG` | There is no such desktop, activity, mode or layout. |
-| `REFUSED` | Nothing changed. The `reason` in the detail is `mode_off`, `screen_off`, `activity_off`, `mode_rule` or `wrong_value`. |
+| `REFUSED` | The `reason` is in the detail. With `mode_off`, `screen_off`, `activity_off`, `mode_rule` or `wrong_value`, nothing changed. With `no_layout`, the assignment is saved with the mode tiling, but the desktop has no algorithm. It snaps until it gets one. |
 | `WRITE_FAILED` | The file was not written. No change was made. The `reason` is `not_saved`. |
 
 The value is saved. While the session is locked, the call fails.
@@ -539,7 +540,7 @@ While the session is locked, the call fails.
 phosphorctl subscribe assignments.changed
 ```
 
-The assignments of a screen changed, or another one is in effect on one of its desktops in the current activity, or the user turned the placement on or off there. `states` and `resolve` have what is in effect.
+The assignments of a screen changed, or another one is in effect on one of its desktops in the current activity, or the user turned the placement on or off there. The event also comes when the algorithm that tiles changes. `states` and `resolve` have what is in effect.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -2638,7 +2639,7 @@ While the session is locked, the call fails.
 phosphorctl placement toggleTiling [screen]
 ```
 
-Changes the mode of a screen between `snapping` and `tiling`. A screen that scrolls changes to `tiling`. A user setting decides whether it is saved. A desktop that is off comes on, and its mode is then always saved.
+Changes the mode of a screen between `snapping` and `tiling`. A screen that scrolls changes to `tiling`. A user setting decides whether it is saved. A desktop that is off comes on, and its mode is then always saved. With the `reason` `no_layout`, the assignment can have the mode `tiling`, but nothing tiles.
 
 | Argument | Value | Description |
 | --- | --- | --- |

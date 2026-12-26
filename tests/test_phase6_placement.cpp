@@ -1407,6 +1407,54 @@ public:
     QStringList shown;
 };
 
+/// Counts the messages of the engine for a context without a layout.
+struct MissingLayoutMessages
+{
+    MissingLayoutMessages()
+    {
+        count = 0;
+        offCount = 0;
+        previous =
+            qInstallMessageHandler([](QtMsgType type, const QMessageLogContext& context, const QString& message) {
+                if (message.startsWith(QStringLiteral("OSD: No layout assigned"))) {
+                    ++count;
+                } else if (message.startsWith(QStringLiteral("Showing disabled OSD"))) {
+                    ++offCount;
+                }
+                // Another thread can log before the assignment.
+                if (previous) {
+                    previous(type, context, message);
+                }
+            });
+    }
+    ~MissingLayoutMessages()
+    {
+        qInstallMessageHandler(previous);
+    }
+    Q_DISABLE_COPY_MOVE(MissingLayoutMessages)
+
+    static inline int count = 0;
+    static inline int offCount = 0; ///< The messages that tell where a mode is off
+    static inline QtMessageHandler previous = nullptr;
+};
+
+/// A rule of the user that gives @p screen the engine mode @p mode before each assignment.
+QString modeRule(const QString& screen, const QString& mode)
+{
+    PhosphorRules::Rule rule;
+    rule.id = QUuid::createUuid();
+    rule.name = QStringLiteral("Always this mode");
+    rule.enabled = true;
+    rule.priority = 1000000;
+    rule.match = PhosphorRules::MatchExpression::makeLeaf(PhosphorRules::Field::ScreenId,
+                                                          PhosphorRules::Operator::Equals, screen);
+    PhosphorRules::RuleAction action;
+    action.type = QString(PhosphorEngineRules::ActionType::SetEngineMode);
+    action.params.insert(QString(PhosphorEngineRules::ActionParam::Mode), mode);
+    rule.actions = {action};
+    return QString::fromUtf8(QJsonDocument(rule.toJson()).toJson(QJsonDocument::Compact));
+}
+
 class TestPhase6Placement final : public QObject
 {
     Q_OBJECT
@@ -14407,19 +14455,7 @@ private Q_SLOTS:
         } else if (reason == QStringLiteral("screen")) {
             QVERIFY(settings->setDisabledMonitors(Mode::Scrolling, {screen}));
         } else if (reason == QStringLiteral("rule")) {
-            PhosphorRules::Rule rule;
-            rule.id = QUuid::createUuid();
-            rule.name = QStringLiteral("Always snap");
-            rule.enabled = true;
-            rule.priority = 1000000;
-            rule.match = PhosphorRules::MatchExpression::makeLeaf(PhosphorRules::Field::ScreenId,
-                                                                  PhosphorRules::Operator::Equals, screen);
-            PhosphorRules::RuleAction action;
-            action.type = QString(PhosphorEngineRules::ActionType::SetEngineMode);
-            action.params.insert(QString(PhosphorEngineRules::ActionParam::Mode), QStringLiteral("snapping"));
-            rule.actions = {action};
-            QVERIFY(f.placement->runtime()->ruleService()->addRule(
-                QString::fromUtf8(QJsonDocument(rule.toJson()).toJson(QJsonDocument::Compact))));
+            QVERIFY(f.placement->runtime()->ruleService()->addRule(modeRule(screen, QStringLiteral("snapping"))));
         } else {
             QFile file(settings->rulesFilePath());
             QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
@@ -14460,33 +14496,75 @@ private Q_SLOTS:
     {
         QTest::addColumn<QByteArray>("key");
         QTest::addColumn<QString>("algorithm");
-        QTest::addColumn<bool>("isTold");
-        QTest::newRow("the key for tiling") << QByteArrayLiteral("layout-mode autotile") << QString() << true;
-        QTest::newRow("the key for the next mode") << QByteArrayLiteral("layout-mode-next") << QString() << true;
-        QTest::newRow("an algorithm") << QByteArrayLiteral("layout-mode autotile") << QStringLiteral("bsp") << false;
+        QTest::addColumn<QString>("setup");
+        QTest::addColumn<QString>("toldOn"); ///< The output that gets the text
+        QTest::addColumn<int>("engineTells"); ///< The messages of the engine for the key
+        const QByteArray tiling = QByteArrayLiteral("layout-mode autotile");
+        const QByteArray settingsMode = QByteArrayLiteral("layout-mode default");
+        const QString first = QStringLiteral("OUT-1");
+        const QString second = QStringLiteral("OUT-2");
+        const QString bsp = QStringLiteral("bsp");
+        const QString none;
+        QTest::newRow("the key for tiling") << tiling << none << none << first << 0;
+        QTest::newRow("the key for the next mode")
+            << QByteArrayLiteral("layout-mode-next") << none << none << first << 0;
+        QTest::newRow("the key for the mode of the settings") << settingsMode << none << none << first << 0;
+        QTest::newRow("tiling is off in the settings")
+            << settingsMode << none << QStringLiteral("tiling off") << none << 0;
+        QTest::newRow("tiling is off for the desktop")
+            << settingsMode << none << QStringLiteral("desktop off") << none << 0;
+        QTest::newRow("two outputs") << tiling << none << QStringLiteral("second") << first << 0;
+        QTest::newRow("an algorithm") << tiling << bsp << none << none << 0;
+        QTest::newRow("an algorithm on the output of the key only")
+            << tiling << bsp << QStringLiteral("second") << second << 0;
+        QTest::newRow("the key for snapping, and a rule tiles the other output")
+            << QByteArrayLiteral("layout-mode snap") << none << QStringLiteral("rule") << none << 1;
         QTest::newRow("no layout by choice")
-            << QByteArrayLiteral("layout-mode autotile") << QString(PhosphorZones::NoTilingAlgorithm) << false;
-        QTest::newRow("the key for off") << QByteArrayLiteral("layout-mode off") << QString() << false;
+            << tiling << QString(PhosphorZones::NoTilingAlgorithm) << none << none << 0;
+        QTest::newRow("the key for off") << QByteArrayLiteral("layout-mode off") << none << none << none << 0;
     }
     void testModeKeyForTilingWithoutAnAlgorithm()
     {
         using Mode = PhosphorZones::AssignmentEntry::Mode;
         QFETCH(const QByteArray, key);
         QFETCH(const QString, algorithm);
-        QFETCH(const bool, isTold);
+        QFETCH(const QString, setup);
+        QFETCH(const QString, toldOn);
+        QFETCH(const int, engineTells);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-keynoalgorithm")));
+        const bool hasSecondOutput = setup == QStringLiteral("second") || setup == QStringLiteral("rule");
+        if (hasSecondOutput) {
+            QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        }
         const WorkspaceId workspace = f.comp.activeWorkspace();
         const int number = static_cast<int>(f.comp.workspacePosition(workspace));
-        f.placement->runtime()->settings()->setSuppressDefaultLayoutAssignment(true);
+        auto* const layouts = f.placement->runtime()->layoutManager();
+        auto* const settings = f.placement->runtime()->settings();
+        settings->setSuppressDefaultLayoutAssignment(true);
         QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Snap));
-        if (!algorithm.isEmpty()) {
-            auto* const layouts = f.placement->runtime()->layoutManager();
+        const auto assign = [&](int desktop, Mode mode, const QString& name) {
             PhosphorZones::AssignmentEntry entry =
-                layouts->assignmentWriteSeed(QStringLiteral("OUT-1"), number, QString());
-            entry.mode = Mode::Snapping;
-            entry.tilingAlgorithm = algorithm;
-            layouts->setAssignmentEntryDirect(QStringLiteral("OUT-1"), number, QString(), entry);
+                layouts->assignmentWriteSeed(QStringLiteral("OUT-1"), desktop, QString());
+            entry.mode = mode;
+            entry.tilingAlgorithm = name;
+            layouts->setAssignmentEntryDirect(QStringLiteral("OUT-1"), desktop, QString(), entry);
+        };
+        if (!algorithm.isEmpty()) {
+            assign(number, Mode::Snapping, algorithm);
+        }
+        if (key == QByteArrayLiteral("layout-mode default")) {
+            // All desktops tile, and the workspace has a mode of its own.
+            assign(0, Mode::Autotile, {});
+        }
+        if (setup == QStringLiteral("tiling off")) {
+            settings->setAutotileEnabled(false);
+        } else if (setup == QStringLiteral("desktop off")) {
+            QVERIFY(
+                settings->setDisabledDesktops(Mode::Autotile, {QStringLiteral("OUT-1/") + QString::number(number)}));
+        } else if (setup == QStringLiteral("rule")) {
+            QVERIFY(f.placement->runtime()->ruleService()->addRule(
+                modeRule(QStringLiteral("OUT-2"), QStringLiteral("autotile"))));
         }
         QVERIFY(f.settle());
         QCOMPARE(f.placement->runningLayoutMode(workspace), WorkspaceLayoutMode::Snap);
@@ -14494,14 +14572,49 @@ private Q_SLOTS:
         ShellDisplay display;
         QVERIFY(shell.registerTarget(QStringLiteral("osd"), &display));
         QVERIFY(shell.start(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent"))));
+        const MissingLayoutMessages messages;
         f.comp.executeBindAction(std::string_view(key.constData(), static_cast<std::size_t>(key.size())));
-        if (isTold) {
-            QTRY_COMPARE(display.shown, QStringList{QStringLiteral("info|No layout for this mode|OUT-1")});
-            QCOMPARE(f.placement->runningLayoutMode(workspace), WorkspaceLayoutMode::Snap);
-        } else {
+        if (toldOn.isEmpty()) {
             QTest::qWait(100);
             QCOMPARE(display.shown, QStringList());
+            QCOMPARE(messages.count, engineTells);
+            // Where tiling is off, the engine tells that instead.
+            QCOMPARE(messages.offCount, setup.endsWith(QStringLiteral(" off")) ? 1 : 0);
+            return;
         }
+        QTRY_COMPARE(display.shown, QStringList{QStringLiteral("info|No layout for this mode|") + toldOn});
+        QCOMPARE(f.placement->runningLayoutMode(workspace, toldOn), WorkspaceLayoutMode::Snap);
+        QCOMPARE(messages.count, engineTells);
+        // Another choice shows no text, so the engine tells it.
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Snap));
+        QVERIFY(f.settle());
+        const int before = messages.count;
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Autotile));
+        QCOMPARE(messages.count - before, hasSecondOutput && algorithm.isEmpty() ? 2 : 1);
+    }
+
+    /// The key turns a part on again that tiles without an algorithm. One text tells it.
+    void testModeKeyForAPartWithoutAnAlgorithm()
+    {
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-partnoalgorithm"), 0.5));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        QVERIFY(f.openAt(0, RectI{700, 100, 200, 200}).isValid());
+        f.placement->runtime()->settings()->setSuppressDefaultLayoutAssignment(true);
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Autotile));
+        QVERIFY(f.settle());
+        f.comp.executeBindAction("layout-mode off");
+        QVERIFY(f.settle());
+        QVERIFY(f.placement->isPartOff(workspace, f.right));
+        PhosphorIpc::IpcRouter shell;
+        ShellDisplay display;
+        QVERIFY(shell.registerTarget(QStringLiteral("osd"), &display));
+        QVERIFY(shell.start(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent"))));
+        const MissingLayoutMessages messages;
+        f.comp.executeBindAction("layout-mode-next");
+        QVERIFY(!f.placement->isPartOff(workspace, f.right));
+        QTRY_COMPARE(display.shown, QStringList{QStringLiteral("info|No layout for this mode|OUT-1")});
+        QCOMPARE(messages.count, 0);
     }
 
     /// The line of a key has a script for a mode that takes none. Nothing changes, and the log names the script.

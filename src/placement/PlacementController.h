@@ -540,9 +540,10 @@ private:
                                                                  WorkspaceLayoutMode mode) const;
     [[nodiscard]] bool isLayoutModeEnabled(WorkspaceLayoutMode mode) const;
     void showLayoutModeFault(LayoutModeFault fault, WorkspaceLayoutMode mode, OutputId output);
-    void showLayoutModeText(const QString& text, OutputId output);
     /// The place has the tiling mode, but it has no algorithm and gets no default one, so its windows do not tile.
     [[nodiscard]] bool lacksAlgorithm(WorkspaceId workspace, const QString& screenId) const;
+    /// An output of @p workspace where lacksAlgorithm() is true, @p first before the others.
+    [[nodiscard]] std::optional<OutputId> outputWithoutAlgorithm(WorkspaceId workspace, OutputId first) const;
     /// The mode that the key for the next mode gives @p place, an output or a part of it, and why it does not.
     struct NextLayoutMode
     {
@@ -696,6 +697,8 @@ private:
     QStringList m_partsKeptOff;
     /// The output or the part of a choice of the user (chooseOnPlace()). Empty for a choice for the whole workspace.
     QString m_chosenPlace;
+    /// A mode key runs that can end in tiling. It tells itself where tiling has no algorithm, so the engine does not.
+    bool m_isTilingKey = false;
     std::size_t m_rowSize = 0; ///< The number of workspaces at the last change of the row
     /// Workspaces that showed, or got a part that is off, since the start. A spare one that comes and goes is not here.
     std::unordered_set<std::uint64_t> m_usedWorkspaces;
