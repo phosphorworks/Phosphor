@@ -863,7 +863,15 @@ void Compositor::advanceOverview(std::uint64_t nowNs)
 void Compositor::stepOverview(std::uint64_t nowNs)
 {
     stepOverviewScrolls(nowNs);
-    if (m_workspaceStream.mode != WorkspaceStreamMode::Overview || !m_workspaceStream.overviewAnimating) {
+    if (m_workspaceStream.mode != WorkspaceStreamMode::Overview) {
+        return;
+    }
+    if (!m_workspaceStream.overviewAnimating) {
+        // A window can open, close or change its place below a pointer that does not move. A gesture and a drag ask at
+        // their end.
+        if (!m_workspaceStream.overviewInteractive && !m_overviewDrag.active) {
+            refreshOverviewHover();
+        }
         return;
     }
     float evalProgress = m_workspaceStream.overviewProgress;
@@ -3479,6 +3487,10 @@ void Compositor::updateOverviewHoverAt(double globalX, double globalY) noexcept
     if (hovered != m_workspaceStream.overviewHoveredWorkspace || hit.view != m_workspaceStream.overviewHoveredView
         || hit.output != m_workspaceStream.overviewHoveredOutput || hit.arrow != m_workspaceStream.overviewHoveredArrow
         || zone != m_workspaceStream.overviewHoveredZone) {
+        if (m_workspaceStream.overviewKeyIsLast) {
+            clearOverviewHover();
+            return;
+        }
         m_workspaceStream.overviewHoveredOutput = hit.output;
         m_workspaceStream.overviewHoveredArrow = hit.arrow;
         m_workspaceStream.overviewHoveredZone = zone;

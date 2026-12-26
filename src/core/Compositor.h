@@ -3941,7 +3941,7 @@ private:
     void stepOverview(std::uint64_t nowNs);
     /// The large workspace of @p outputId in the overview, or an invalid id.
     [[nodiscard]] WorkspaceId overviewShownWorkspace(OutputId outputId) const;
-    /// After a scroll, a different window can be below the pointer.
+    /// After a scroll or a layout change, a different window can be below the pointer.
     void refreshOverviewHover();
     void keepOverviewOriginals();
     bool m_overviewStepped = false;

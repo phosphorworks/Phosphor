@@ -709,6 +709,9 @@ struct WorkspaceStreamState
     int overviewHoveredZone = -1; ///< A zone with no window at the pointer
     ViewId overviewSelectedView; ///< The window that the user selected with a key, or invalid for the last focused one
     bool overviewShowsCursor = false; ///< The last input was a key, so the selected window shows the keyboard cursor
+    /// The last input was a key. The user looks at the selected window, so no other window gets the mark of the
+    /// pointer.
+    bool overviewKeyIsLast = false;
     OutputId overviewControlsOutput; ///< The output where Tab gave the keyboard to the controls, or invalid
     bool overviewControlsFromEnd = false; ///< Shift+Tab came to the controls, so the last one gets the focus
     float overviewProgress = 0.0f; ///< Smooth zoom progress: 0.0 = desktop, 1.0 = overview
