@@ -7,10 +7,23 @@ using namespace Phosphor;
 using namespace Phosphor::LockTest;
 
 /// While the session is locked, the compositor records which window is active and tells no window about it. After the
-/// unlock, the active window gets the focus.
+/// unlock, the active window gets the focus. The end of the overview has the same rule for a pointer that rests.
 class TestFocusWhileLocked : public QObject
 {
     Q_OBJECT
+
+    /// The focus follows the mouse at once, and the overview opens and closes with no animation.
+    static bool followTheMouse(Session& s)
+    {
+        FocusConfig focus = s.comp.input().focusConfig();
+        focus.policy = FocusPolicy::FollowMouse;
+        focus.focusFollowsMouseDelayMs = 0;
+        s.comp.setFocusConfig(focus);
+        EffectsConfig fx = s.comp.effectsConfig();
+        fx.animationsEnabled = false;
+        s.comp.setEffectsConfig(fx);
+        return s.comp.input().focusConfig().policy == FocusPolicy::FollowMouse;
+    }
 
 private Q_SLOTS:
     /// Each way that gives a window the focus. Nothing of it can reach a client before the unlock.
@@ -544,6 +557,89 @@ private Q_SLOTS:
         QVERIFY(s.comp.layerSurfaces().hot(panelId)->hiddenByFullscreen);
         QCOMPARE(s.comp.activeView(), s.newView);
         QCOMPARE(s.comp.input().keyboardFocus(), s.surfaceOf(s.newView));
+    }
+
+    /// The overview shows a panel that a fullscreen window hides. The panel hides again after the overview, and the
+    /// window that the user chose keeps the focus until the pointer moves.
+    void testPanelHidesAfterTheOverview()
+    {
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(followTheMouse(s));
+        Panel panel(s.oldClient);
+        s.pump();
+        QVERIFY(s.comp.setViewFullscreen(s.oldView, true));
+        s.pump();
+        s.oldWindow->show(1280, 720);
+        s.pump();
+        QVERIFY(s.openNew());
+        s.comp.applyCommits();
+        const LayerSurfaceId panelId = s.comp.layerSurfaces().ids().front();
+        QVERIFY(s.comp.layerSurfaces().hot(panelId)->hiddenByFullscreen);
+        s.comp.injectPointerMotionAbsolute(1, 800.0, 200.0);
+        QCOMPARE(s.comp.activeView(), s.newView);
+
+        s.comp.setWorkspaceOverview(true);
+        s.comp.applyCommits();
+        QVERIFY(!s.comp.layerSurfaces().hot(panelId)->hiddenByFullscreen);
+        s.comp.focusView(s.oldView);
+        s.comp.setWorkspaceOverview(false);
+        QCOMPARE(s.comp.activeView(), s.oldView);
+        s.comp.applyCommits();
+        QVERIFY(s.comp.layerSurfaces().hot(panelId)->hiddenByFullscreen);
+        QCOMPARE(s.comp.activeView(), s.oldView);
+        s.comp.injectPointerMotionAbsolute(2, 801.0, 200.0);
+        QCOMPARE(s.comp.activeView(), s.newView);
+    }
+
+    void testDragEndsAfterTheOverview_data()
+    {
+        QTest::addColumn<bool>("bound");
+        QTest::newRow("button of the drag") << false;
+        QTest::newRow("button of a shortcut") << true;
+    }
+    /// A drag of data ends after the overview, with the release of the last button. The release is no motion either.
+    void testDragEndsAfterTheOverview()
+    {
+        QFETCH(const bool, bound);
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(followTheMouse(s));
+        QVERIFY(s.openNew());
+        if (bound) {
+            Keybind bind;
+            bind.id = "test-right";
+            bind.trigger = BindTriggerKind::MouseButton;
+            bind.mouseButton = BTN_RIGHT;
+            bind.action = "zoom-out"; // Does nothing, because no zoom is active
+            s.comp.input().addUserBind(std::move(bind));
+        }
+        s.comp.injectPointerMotionAbsolute(1, 200.0, 200.0);
+        QCOMPARE(s.comp.activeView(), s.oldView);
+        if (bound) {
+            s.comp.injectPointerButton(2, BTN_RIGHT, true);
+            QVERIFY(s.comp.input().isButtonSuppressed(BTN_RIGHT));
+        }
+        s.comp.injectPointerButton(3, BTN_LEFT, true);
+        s.pump();
+        wl_data_device_start_drag(s.oldClient.dataDevice, nullptr, s.oldWindow->surface, nullptr,
+                                  s.oldClient.lastButtonSerial);
+        s.pump();
+        QVERIFY(s.comp.dataDevice().isDragActive());
+        s.comp.injectPointerMotionAbsolute(4, 800.0, 200.0);
+        QCOMPARE(s.comp.activeView(), s.oldView);
+
+        s.comp.setWorkspaceOverview(true);
+        s.comp.setWorkspaceOverview(false);
+        s.comp.injectPointerButton(5, BTN_LEFT, false);
+        if (bound) {
+            QVERIFY(s.comp.dataDevice().isDragActive());
+            s.comp.injectPointerButton(6, BTN_RIGHT, false);
+        }
+        QVERIFY(!s.comp.dataDevice().isDragActive());
+        QCOMPARE(s.comp.activeView(), s.oldView);
+        s.comp.injectPointerMotionAbsolute(7, 801.0, 200.0);
+        QCOMPARE(s.comp.activeView(), s.newView);
     }
 
     /// The pointer goes to the new window with the unlock, as it does without a lock.
