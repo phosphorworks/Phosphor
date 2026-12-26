@@ -14065,6 +14065,311 @@ private Q_SLOTS:
         QCOMPARE(quick->there, slow->there);
     }
 
+    /// The user makes a window float and takes it to another output and back. It floats all the time, and the engine
+    /// of each output knows it.
+    void testAFloatStaysOnAnotherOutput_data()
+    {
+        QTest::addColumn<QString>("from");
+        QTest::addColumn<QString>("to");
+        QTest::addColumn<QString>("by");
+        const QStringList places{QStringLiteral("tiling"), QStringLiteral("scrolling"), QStringLiteral("snapping"),
+                                 QStringLiteral("nothing")};
+        const auto row = [](const QString& from, const QString& to, const char* by) {
+            QTest::addRow("%s to %s, %s", qPrintable(from), qPrintable(to), by)
+                << from << to << QString::fromLatin1(by);
+        };
+        for (const QString& to : places) {
+            for (const QString& from : places.first(3)) {
+                row(from, to, "command");
+                row(from, to, "drag");
+            }
+            row(places.first(), to, "key");
+        }
+        for (const QString& from : places.first(3)) {
+            row(from, QStringLiteral("no layout by choice"), "command");
+        }
+        row(places.first(), QStringLiteral("no layout by choice"), "drag");
+    }
+    void testAFloatStaysOnAnotherOutput()
+    {
+        QFETCH(const QString, from);
+        QFETCH(const QString, to);
+        QFETCH(const QString, by);
+        const auto isTiling = [](const QString& place) {
+            return place == QStringLiteral("tiling") || place == QStringLiteral("scrolling");
+        };
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-floatother")));
+        auto* const runtime = f.placement->runtime();
+        runtime->settings()->setSuppressDefaultLayoutAssignment(true);
+        if (by == QStringLiteral("key")) {
+            // A key moves a window to a workspace, and each output has workspaces of its own here.
+            f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        }
+        const OutputId first = f.comp.primaryOutput();
+        const OutputId second = f.comp.outputByName("OUT-2");
+        QVERIFY(second.isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        const auto desktopOf = [&](OutputId output) {
+            return static_cast<int>(f.comp.workspacePosition(f.comp.activeWorkspaceForOutput(output)));
+        };
+        const auto choose = [&](const QString& screen, OutputId output, const QString& place) {
+            if (place == QStringLiteral("snapping")) {
+                return !f.assignColumns(screen, desktopOf(output)).isEmpty();
+            }
+            if (place == QStringLiteral("no layout by choice")) {
+                runtime->layoutService()->setAssignmentEntry(screen, desktopOf(output), QString(), 1, QString(),
+                                                             QString(PhosphorZones::NoTilingAlgorithm));
+            } else if (isTiling(place)) {
+                const bool scrolls = place == QStringLiteral("scrolling");
+                runtime->layoutService()->setAssignmentEntry(screen, desktopOf(output), QString(), scrolls ? 2 : 1,
+                                                             QString(),
+                                                             scrolls ? QString() : QStringLiteral("p6-test-split"));
+            }
+            return true;
+        };
+        QVERIFY(choose(QStringLiteral("OUT-1"), first, from));
+        QVERIFY(choose(QStringLiteral("OUT-2"), second, to));
+        runtime->layoutService()->applyAssignmentChanges();
+        QVERIFY(f.settle());
+
+        const auto floatsOn = [&](ViewId vid, OutputId output) {
+            const ViewHot* const vh = f.comp.views().hot(vid);
+            const RectI frame = f.comp.viewFrameGeometry(vid);
+            // The engine keeps no float on a screen with the choice of no layout.
+            const bool knows = runtime->windowTracker()->isWindowFloating(f.placement->canonicalIdForView(vid))
+                || (output == second && to == QStringLiteral("no layout by choice"));
+            const bool isRight = vh->floating && !vh->floatsWithoutChoice && knows && !f.comp.isViewTiled(vid)
+                && vh->output == output && QSize(frame.width, frame.height) == QSize(300, 200);
+            if (!isRight) {
+                qWarning("floating %d, no choice %d, engine %d, tile %d, on its output %d, frame %d,%d %dx%d",
+                         vh->floating, vh->floatsWithoutChoice, knows, f.comp.isViewTiled(vid), vh->output == output,
+                         frame.x, frame.y, frame.width, frame.height);
+            }
+            return isRight;
+        };
+        int dropY = 100;
+        const auto moveTo = [&](ViewId vid, OutputId output) {
+            if (by == QStringLiteral("command")) {
+                return f.comp.moveViewToOutput(vid, output) && f.settle();
+            }
+            if (by == QStringLiteral("drag")) {
+                const RectI frame = f.comp.viewFrameGeometry(vid);
+                const int x = (output == second ? 1700 : 600) - static_cast<int>(frame.x + frame.width * 0.75);
+                if (!f.dragBy(vid, x, dropY - frame.y)) {
+                    return false;
+                }
+                const RectI dropped = f.comp.viewFrameGeometry(vid);
+                return dropped.x == frame.x + x && dropped.y == dropY;
+            }
+            f.comp.focusView(vid);
+            f.comp.executeBindAction("move-to-workspace " + std::to_string(desktopOf(output)));
+            return f.settle();
+        };
+        RectI before; // The frame of the first visit
+        // One window stays on the other output, and the next one comes back.
+        for (const bool returns : {false, true}) {
+            f.comp.injectPointerMotionAbsolute(1, 600, 400);
+            f.comp.activateWorkspace(f.comp.activeWorkspaceForOutput(first));
+            // A drop on the title bar of the other window makes a tab group.
+            dropY = returns ? 400 : 100;
+            // A new window opens on the output of the active one.
+            f.comp.focusView(ViewId{});
+            QVERIFY(f.open(returns ? 1 : 0, returns ? "app.floatother.back" : "app.floatother", 300, 200));
+            const ViewId vid = f.comp.stackingOrder().back();
+            QCOMPARE(f.comp.views().hot(vid)->output, first);
+            if (from == QStringLiteral("snapping")) {
+                QVERIFY(f.snapToFirstZone(vid));
+            }
+            QVERIFY(f.comp.isViewTiled(vid));
+            f.comp.focusView(vid);
+            f.comp.executeBindAction("toggle-floating");
+            QVERIFY(f.settle());
+            QVERIFY(floatsOn(vid, first));
+            QVERIFY(moveTo(vid, second));
+            QVERIFY(floatsOn(vid, second));
+            before = f.comp.viewFrameGeometry(vid);
+            if (returns) {
+                if (by != QStringLiteral("drag")) {
+                    before.y = 450;
+                    QVERIFY(f.moveWindowTo(vid, before));
+                }
+                QVERIFY(moveTo(vid, first));
+                QVERIFY(floatsOn(vid, first));
+                // The engine there remembers the place of the first visit.
+                dropY = 450;
+                const RectI now = f.comp.viewFrameGeometry(vid);
+                const int shift = now.y > 200 ? -150 : 150;
+                QVERIFY(f.moveWindowTo(vid, RectI{now.x, now.y + shift, now.width, now.height}));
+                QVERIFY(moveTo(vid, second));
+                QVERIFY(floatsOn(vid, second));
+                QVERIFY(f.comp.viewFrameGeometry(vid).y != before.y);
+                QVERIFY(moveTo(vid, first));
+                QVERIFY(floatsOn(vid, first));
+            }
+            // A second look, after all that waits in the engine.
+            QTest::qWait(20);
+            QVERIFY(f.settle());
+            QVERIFY(floatsOn(vid, returns ? first : second));
+            if (isTiling(returns ? from : to)) {
+                // The engine there has the window, so the key gives it a tile there.
+                f.comp.focusView(vid);
+                f.comp.executeBindAction("toggle-floating");
+                QVERIFY(f.settle());
+                QVERIFY(f.comp.isViewTiled(vid));
+                QVERIFY(!f.comp.views().hot(vid)->floating);
+                QCOMPARE(f.comp.views().hot(vid)->output, returns ? first : second);
+            }
+        }
+    }
+
+    /// The monitor of a window that the user floated goes away and comes back. The window floats all the time with its
+    /// own size, and it returns to its place. The first monitor tiles.
+    void testAFloatComesBackWithItsMonitor_data()
+    {
+        QTest::addColumn<QString>("mode"); ///< Of the monitor that goes away
+        for (const char* const mode : {"tiling", "scrolling", "snapping", "nothing"}) {
+            QTest::newRow(mode) << QString::fromLatin1(mode);
+        }
+    }
+    void testAFloatComesBackWithItsMonitor()
+    {
+        QFETCH(const QString, mode);
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-floatmonitor")));
+        auto* const runtime = f.placement->runtime();
+        runtime->settings()->setSuppressDefaultLayoutAssignment(true);
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.useMode(QStringLiteral("tiling")));
+        const QString name = QStringLiteral("OUT-2");
+        if (mode == QStringLiteral("snapping")) {
+            QVERIFY(!f.assignColumns(name).isEmpty());
+        } else if (mode != QStringLiteral("nothing")) {
+            const bool scrolls = mode == QStringLiteral("scrolling");
+            runtime->layoutService()->setAssignmentEntry(name, 1, QString(), scrolls ? 2 : 1, QString(),
+                                                         scrolls ? QString() : QStringLiteral("p6-test-split"));
+        }
+        runtime->layoutService()->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        QVERIFY(f.open(0, "app.floatmonitor", 300, 200));
+        const ViewId vid = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.moveViewToOutput(vid, f.comp.outputByName("OUT-2")));
+        QVERIFY(f.settle());
+        f.comp.focusView(vid);
+        f.comp.executeBindAction("toggle-floating");
+        QVERIFY(f.settle());
+        const RectI place{1400, 150, 640, 420};
+        QVERIFY(f.moveWindowTo(vid, place));
+
+        const auto floatsOn = [&](const char* output) {
+            const ViewHot* const vh = f.comp.views().hot(vid);
+            const RectI frame = f.comp.viewFrameGeometry(vid);
+            const bool knows = runtime->windowTracker()->isWindowFloating(f.placement->canonicalIdForView(vid));
+            const bool isRight = vh->floating && !vh->floatsWithoutChoice && knows && !f.comp.isViewTiled(vid)
+                && vh->output == f.comp.outputByName(output) && QSize(frame.width, frame.height) == QSize(640, 420);
+            if (!isRight) {
+                qWarning("floating %d, no choice %d, engine %d, tile %d, on its output %d, frame %d,%d %dx%d",
+                         vh->floating, vh->floatsWithoutChoice, knows, f.comp.isViewTiled(vid),
+                         vh->output == f.comp.outputByName(output), frame.x, frame.y, frame.width, frame.height);
+            }
+            return isRight;
+        };
+        QVERIFY(floatsOn("OUT-2"));
+        QVERIFY(f.comp.removeOutput(f.comp.outputByName("OUT-2")));
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.settle());
+        QVERIFY(floatsOn("OUT-1"));
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        // The engine lays out all outputs one more time after that.
+        QTest::qWait(450);
+        QVERIFY(f.settle());
+        QVERIFY(floatsOn("OUT-2"));
+        QCOMPARE(f.comp.viewFrameGeometry(vid), place);
+    }
+
+    /// The user only dragged the window out of a zone and did not ask for a float. An output that tiles gives it a
+    /// tile.
+    void testAWindowDraggedOutOfAZoneGetsATileOnAnotherOutput_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("tiling") << 1;
+        QTest::newRow("scrolling") << 2;
+    }
+    void testAWindowDraggedOutOfAZoneGetsATileOnAnotherOutput()
+    {
+        QFETCH(const int, mode);
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-dragoutother")));
+        const OutputId second = f.comp.outputByName("OUT-2");
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.useMode(QStringLiteral("snapping")));
+        auto* const layouts = f.placement->runtime()->layoutService();
+        layouts->setAssignmentEntry(QStringLiteral("OUT-2"), 1, QString(), mode, QString(),
+                                    mode == 1 ? QStringLiteral("p6-test-split") : QString());
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        QVERIFY(f.open(0, "app.dragoutother", 300, 200));
+        const ViewId vid = f.comp.stackingOrder().back();
+        QVERIFY(f.snapToFirstZone(vid));
+        QVERIFY(f.dragBy(vid, 300, 200));
+        QVERIFY(!f.comp.isViewTiled(vid));
+        QVERIFY(f.comp.moveViewToOutput(vid, second));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output, second);
+        QVERIFY(f.comp.isViewTiled(vid));
+        QVERIFY(!f.comp.views().hot(vid)->floating);
+        QVERIFY(!f.placement->runtime()->windowTracker()->isWindowFloating(f.placement->canonicalIdForView(vid)));
+    }
+
+    /// The user drags a window out of a zone, and then drops it on an output that tiles. A drop there makes a float of
+    /// the user, so the window still floats when tiling goes off and on.
+    void testADropOnAnOutputThatTilesIsAFloatOfTheUser_data()
+    {
+        testAWindowDraggedOutOfAZoneGetsATileOnAnotherOutput_data();
+    }
+    void testADropOnAnOutputThatTilesIsAFloatOfTheUser()
+    {
+        QFETCH(const int, mode);
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-dropchoice")));
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.useMode(QStringLiteral("snapping")));
+        auto* const runtime = f.placement->runtime();
+        const auto chooseOnSecond = [&](int next) {
+            runtime->layoutService()->setAssignmentEntry(QStringLiteral("OUT-2"), 1, QString(), next, QString(),
+                                                         next == 1 ? QStringLiteral("p6-test-split") : QString());
+            runtime->layoutService()->applyAssignmentChanges();
+            return f.settle();
+        };
+        QVERIFY(chooseOnSecond(mode));
+        QVERIFY(f.open(0, "app.dropchoice", 300, 200));
+        const ViewId vid = f.comp.stackingOrder().back();
+        QVERIFY(f.snapToFirstZone(vid));
+        QVERIFY(f.dragBy(vid, 300, 200));
+        QVERIFY(f.comp.views().hot(vid)->floatsWithoutChoice);
+        const RectI frame = f.comp.viewFrameGeometry(vid);
+        QVERIFY(f.dragBy(vid, 1700 - static_cast<int>(frame.x + frame.width * 0.75), 0));
+        QCOMPARE(f.comp.views().hot(vid)->output, f.comp.outputByName("OUT-2"));
+        QVERIFY(f.comp.views().hot(vid)->floating);
+        QVERIFY(!f.comp.views().hot(vid)->floatsWithoutChoice);
+        QVERIFY(runtime->windowTracker()->isWindowFloating(f.placement->canonicalIdForView(vid)));
+        QVERIFY(chooseOnSecond(0));
+        QVERIFY(chooseOnSecond(mode));
+        QVERIFY(f.comp.views().hot(vid)->floating);
+        QVERIFY(!f.comp.isViewTiled(vid));
+    }
+
     /// The user gives the window a frame by hand. It is the own frame from then on, also after two restarts.
     void testTheOwnFrameIsTheOneOfTheUser_data()
     {
@@ -18433,6 +18738,43 @@ return plugin
                                                                 QString(), QStringLiteral("OUT-1"), false, 0);
         QVERIFY(f.settle());
         QCOMPARE(f.comp.viewFrameGeometry(shown), frame);
+    }
+
+    /// A maximized float visits an output for the second time. It stays maximized, and it has its own size after that.
+    void testAMaximizedFloatStaysMaximizedOnAnotherOutput()
+    {
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-maxfloatother")));
+        QVERIFY(f.settle());
+        QVERIFY(f.useMode(QStringLiteral("tiling")));
+        const OutputId first = f.comp.primaryOutput();
+        const OutputId second = f.comp.outputByName("OUT-2");
+        QVERIFY(f.open(0, "app.maxfloatother", 300, 200));
+        const ViewId vid = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.setViewFloating(vid, true));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.moveViewToOutput(vid, second));
+        QVERIFY(f.settle());
+        RectI visit = f.comp.viewFrameGeometry(vid);
+        visit.y = 450;
+        QVERIFY(f.moveWindowTo(vid, visit));
+        QVERIFY(f.comp.moveViewToOutput(vid, first));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewMaximized(vid, true));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.moveViewToOutput(vid, second));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewMaximized(vid));
+        QCOMPARE(f.comp.views().hot(vid)->output, second);
+        QCOMPARE(f.comp.views().hot(vid)->geometry, f.comp.outputs().hot(second)->workArea());
+        QVERIFY(f.comp.setViewMaximized(vid, false));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(vid)->floating);
+        QCOMPARE(f.comp.views().hot(vid)->output, second);
+        const RectI frame = f.comp.viewFrameGeometry(vid);
+        QCOMPARE(QSize(frame.width, frame.height), QSize(300, 200));
+        QVERIFY(frame.y != visit.y);
     }
 
     /// The user floats a window of a workspace that does not show, and then puts it in the tab group of a tile that
