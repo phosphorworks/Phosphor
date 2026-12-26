@@ -528,7 +528,6 @@ private Q_SLOTS:
         const OutputId outId = outputIds.front();
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
 
@@ -1384,7 +1383,6 @@ private Q_SLOTS:
         QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{outSpec})));
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
 
@@ -1540,7 +1538,6 @@ private Q_SLOTS:
         const OutputId outId = outputIds.front();
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
 

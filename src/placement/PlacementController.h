@@ -22,7 +22,6 @@
 #include <PhosphorEngineRuntime/EnginePlacementTransport.h>
 #include <PhosphorEngineRuntime/EngineRuntime.h>
 #include <PhosphorEngineRuntime/LayoutService.h>
-#include <PhosphorPlacementDBus/PlacementDBusHost.h>
 #include <PhosphorPlacementIpc/PlacementIpcHost.h>
 #include <PhosphorRules/RuleEvaluator.h>
 #include <PhosphorRules/RuleSet.h>
@@ -58,11 +57,6 @@ class Renderer;
 /// Configuration for embedding EngineRuntime inside Phosphor.
 struct PlacementControllerOptions
 {
-    /// Register org.phosphor_works.Placement on the session D-Bus in
-    /// HostMode::InProcessCompositor. Disabled in headless unit tests so tests
-    /// never touch the user's session bus.
-    bool registerOnSessionBus = false;
-
     /// App directory name passed to PhosphorPaths::setAppDirectoryName when non-empty.
     QString appDirectoryName = QStringLiteral("phosphor");
 
@@ -112,7 +106,7 @@ class ShellMessage;
  *
  * Owns PhosphorHost (IHost), EngineRuntime (with native screen, workspace, and
  * shortcut backends), EnginePlacementTransport (zero-D-Bus-hop compositor
- * transport), PlacementDragTracker, PlacementIpcHost, and optional PlacementDBusHost.
+ * transport), PlacementDragTracker, and PlacementIpcHost.
  *
  * Routes multi-window layout batches and live interactive resize proposals
  * (workspace#39) into Compositor::beginLayoutTransaction() so every affected
@@ -192,11 +186,6 @@ public:
     [[nodiscard]] PhosphorCompositor::PlacementTilingHandler* tilingHandler() const noexcept
     {
         return m_tilingHandler.get();
-    }
-
-    [[nodiscard]] PhosphorPlacementDBus::PlacementDBusHost* dbusHost() const noexcept
-    {
-        return m_dbusHost.get();
     }
 
     /// The IPC targets of the placement engine, while it runs. The program puts them on its routers. They follow the
@@ -761,7 +750,6 @@ private:
     std::unique_ptr<PhosphorCompositor::PlacementSnapHandler> m_snapHandler;
     std::unique_ptr<PhosphorCompositor::PlacementScreenChangeHandler> m_screenChangeHandler;
     std::unique_ptr<PhosphorCompositor::PlacementTilingHandler> m_tilingHandler;
-    std::unique_ptr<PhosphorPlacementDBus::PlacementDBusHost> m_dbusHost;
     std::unique_ptr<PhosphorPlacementIpc::PlacementIpcHost> m_ipcHost;
     std::unique_ptr<MotionRuntime> m_motionRuntime;
     std::unique_ptr<AnimationPackController> m_animationController;
@@ -787,7 +775,6 @@ private:
     QHash<std::uint64_t, bool> m_preRuleNoBorder;
     ViewId m_lastFocusedView;
     bool m_applyingRuleState = false;
-    bool m_dbusRegistered = false;
     bool m_running = false;
 
     std::optional<PhosphorEngine::ResizeSessionHandle> m_activeResizeSession;

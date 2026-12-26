@@ -1698,10 +1698,10 @@ target_link_libraries(test_placement_drop_proxy
         PhosphorCompositor::PhosphorCompositor
         PhosphorEngine::PhosphorEngine
         PhosphorEngineRuntime::PhosphorEngineRuntime
-        PhosphorProtocol::PhosphorProtocol
+        PhosphorIpc::PhosphorIpc
+        PhosphorPlacementIpcHost::PhosphorPlacementIpcHost
         PkgConfig::WAYLAND_SERVER
         PkgConfig::WAYLAND_CLIENT
-        Qt6::DBus
         Qt6::Gui
         Qt6::Test
 )
@@ -1718,17 +1718,7 @@ endif()
 target_compile_definitions(test_placement_drop_proxy
     PRIVATE "PHOSPHOR_ENGINE_DATA_DIR=\"${PHOSPHOR_ENGINE_LIBS_DATA_DIR}\""
 )
-find_program(PHOSPHOR_DBUS_RUN_SESSION dbus-run-session)
-if(PHOSPHOR_DBUS_RUN_SESSION AND EXISTS "${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf")
-    add_test(NAME test_placement_drop_proxy
-        COMMAND "${PHOSPHOR_DBUS_RUN_SESSION}"
-                "--config-file=${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf"
-                "--"
-                "$<TARGET_FILE:test_placement_drop_proxy>"
-    )
-else()
-    add_test(NAME test_placement_drop_proxy COMMAND test_placement_drop_proxy)
-endif()
+add_test(NAME test_placement_drop_proxy COMMAND test_placement_drop_proxy)
 phosphor_configure_test_properties(test_placement_drop_proxy)
 set_property(TEST test_placement_drop_proxy APPEND PROPERTY ENVIRONMENT
     "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_placement_drop_proxy/config"
@@ -1773,6 +1763,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
     )
 endif()
+find_program(PHOSPHOR_DBUS_RUN_SESSION dbus-run-session)
 set(test_test_mode_private_bus OFF)
 if(PHOSPHOR_DBUS_RUN_SESSION AND EXISTS "${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf")
     add_test(NAME test_test_mode
@@ -2107,6 +2098,7 @@ target_link_libraries(test_ipc_contract
         phosphor_version
         PkgConfig::WAYLAND_SERVER
         PkgConfig::WAYLAND_CLIENT
+        PhosphorConfig::PhosphorConfig
         PhosphorIpc::PhosphorIpc
         Qt6::Core
         Qt6::Gui
@@ -2115,6 +2107,7 @@ target_link_libraries(test_ipc_contract
 target_compile_definitions(test_ipc_contract PRIVATE
     PHOSPHOR_IPC_SOURCE_DIR="${PROJECT_SOURCE_DIR}/src/ipc"
     PHOSPHOR_SCHEMAS_FILE="${PROJECT_SOURCE_DIR}/docs/phosphorctl.schemas.json"
+    PHOSPHOR_PLACEMENT_HOST_FILE="${PROJECT_SOURCE_DIR}/data/placement-hosts/phosphor.json"
     PHOSPHORCTL_PROGRAM="$<TARGET_FILE:phosphorctl>"
     PHOSPHORCTL_COMPLETIONS_DIR="${PROJECT_BINARY_DIR}"
 )

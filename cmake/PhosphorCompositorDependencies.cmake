@@ -292,7 +292,6 @@ endmacro()
 macro(phosphor_compositor_add_phosphor_engine_libs)
     if(TARGET PhosphorEngineRuntime::PhosphorEngineRuntime
        AND TARGET PhosphorEngineRules::PhosphorEngineRules
-       AND TARGET PhosphorPlacementDBus::PhosphorPlacementDBus
        AND TARGET PhosphorPlacementIpcHost::PhosphorPlacementIpcHost)
         # Already added by the workspace superbuild or an outer project.
     else()
@@ -310,9 +309,8 @@ macro(phosphor_compositor_add_phosphor_engine_libs)
         endif()
         if(NOT TARGET PhosphorEngineRuntime::PhosphorEngineRuntime
            OR NOT TARGET PhosphorEngineRules::PhosphorEngineRules
-           OR NOT TARGET PhosphorPlacementDBus::PhosphorPlacementDBus
            OR NOT TARGET PhosphorPlacementIpcHost::PhosphorPlacementIpcHost)
-            message(FATAL_ERROR "phosphor-engine-libs did not define PhosphorEngineRuntime/Rules/PlacementDBus/PlacementIpcHost targets")
+            message(FATAL_ERROR "phosphor-engine-libs did not define PhosphorEngineRuntime/Rules/PlacementIpcHost targets")
         endif()
     endif()
 endmacro()

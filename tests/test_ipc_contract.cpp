@@ -29,6 +29,7 @@
 #include <PhosphorEngineRuntime/SettingsService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
 
+#include <PhosphorConfig/HostDirectory.h>
 #include <PhosphorIdentity/VirtualScreenId.h>
 #include <PhosphorIpc/IpcClient.h>
 #include <PhosphorIpc/IpcProtocol.h>
@@ -181,7 +182,6 @@ struct Fixture
         }
         config->applyTo(s.comp, nullptr, nullptr);
         PlacementControllerOptions options;
-        options.registerOnSessionBus = false;
         options.enableInProcessOverlays = false;
         options.enableEffectsRuntime = false;
         placement = std::make_unique<PlacementController>(&s.comp, options);
@@ -721,6 +721,19 @@ private Q_SLOTS:
         }
         const auto same = PhosphorIpc::IpcSchemaFile::check(path, schemas);
         QVERIFY2(same, qPrintable(same.error_or(QString())));
+    }
+
+    /// A settings program finds the engine through this file.
+    void theHostFileNamesThePlacementSocket()
+    {
+        QFile file(QStringLiteral(PHOSPHOR_PLACEMENT_HOST_FILE));
+        QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(file.errorString()));
+        QString why;
+        const auto host = PhosphorConfig::HostDescriptor::parse(QJsonDocument::fromJson(file.readAll()).object(), &why);
+        QVERIFY2(host, qPrintable(why));
+        QCOMPARE(host->id, QStringLiteral("phosphor"));
+        QCOMPARE(host->socketRole, QString(PhosphorPlacementIpc::SocketRole));
+        QCOMPARE(host->busName, QString());
     }
 
     void theProgramTalksToTheSocket()
@@ -1523,8 +1536,8 @@ private Q_SLOTS:
         QVERIFY(modes().value(parts.at(0)) != off);
     }
 
-    /// The session bus has no check of its own, so the compositor gives no titles and shows no window behind the lock
-    /// screen.
+    /// The sockets refuse these requests in a locked session. The compositor itself also gives no titles and shows no
+    /// window behind the lock screen, for a request that came before the lock.
     void theLockHoldsForRequestsFromTheEngine()
     {
         Fixture f;

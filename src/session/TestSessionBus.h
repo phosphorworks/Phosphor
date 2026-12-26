@@ -12,7 +12,7 @@ namespace Phosphor {
 enum class TestSessionBusVerdict {
     Private, ///< A bus of its own, such as the bus of a nested test harness.
     Unset, ///< No address: the D-Bus library falls back to the user's own bus.
-    UserBus, ///< The user's own bus, where the desktop's placement daemon owns the name.
+    UserBus, ///< The user's own bus, with the programs of the desktop.
     Unconfirmed, ///< An address that a user's own bus can also have (abstract, tcp, /tmp/dbus-*), not confirmed.
 };
 

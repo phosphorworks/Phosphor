@@ -379,15 +379,15 @@ int main(int argc, char* argv[])
         QStringLiteral("Register the test-only IPC target (test.capture, test.dump, test.recordStart, "
                        "test.recordStop). Without a config file, test mode also turns window animations off (see "
                        "--animations). Test mode turns the idle lock and idle DPMS timers off unless the config file "
-                       "sets them. By default, test mode does not publish the placement D-Bus API (see "
+                       "sets them. By default, a screen reader cannot read Phosphor in test mode (see "
                        "--session-bus)."));
     QCommandLineOption sessionBusOption(
         QStringLiteral("session-bus"),
-        QStringLiteral("With --test-mode, publish the placement D-Bus API (org.phosphor_works.Placement) on the "
-                       "session bus. Phosphor refuses it when DBUS_SESSION_BUS_ADDRESS is unset or names the "
-                       "user's own bus ($XDG_RUNTIME_DIR/bus or /run/user/UID/bus). An abstract, tcp or "
-                       "/tmp/dbus-* address also needs PHOSPHOR_PRIVATE_SESSION_BUS set to the same address. "
-                       "A screen reader on that bus can then read Phosphor too. Normal sessions always do both."));
+        QStringLiteral("With --test-mode, let a screen reader on the session bus read Phosphor. Phosphor refuses the "
+                       "bus when DBUS_SESSION_BUS_ADDRESS is unset or names the user's own bus "
+                       "($XDG_RUNTIME_DIR/bus or /run/user/UID/bus). An abstract, tcp or /tmp/dbus-* address also "
+                       "needs PHOSPHOR_PRIVATE_SESSION_BUS set to the same address. Normal sessions always let a "
+                       "screen reader read Phosphor."));
     QCommandLineOption animationsOption(
         QStringLiteral("animations"),
         QStringLiteral("With --test-mode and no config file, keep window animations on."));
@@ -812,7 +812,6 @@ int main(int argc, char* argv[])
     };
 
     Phosphor::PlacementControllerOptions placementOpts;
-    placementOpts.registerOnSessionBus = !testMode || parser.isSet(sessionBusOption);
     placementOpts.gpuDevice = &gpuDevice;
     placementOpts.renderer = &renderer;
     Phosphor::PlacementController placementController(&compositor, placementOpts);
@@ -820,7 +819,7 @@ int main(int argc, char* argv[])
         QTextStream(stderr) << "Warning: failed to start in-process placement runtime\n";
     }
     auto* const platform = Phosphor::PhosphorPlatformIntegration::instance();
-    if (platform && placementOpts.registerOnSessionBus) {
+    if (platform && (!testMode || parser.isSet(sessionBusOption))) {
         platform->startAccessibility(QDBusConnection::sessionBus());
     }
 

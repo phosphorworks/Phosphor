@@ -66,7 +66,6 @@
 #include "xdg-shell-server-protocol.h"
 
 #include <QCoreApplication>
-#include <QDBusConnection>
 #include <QDir>
 #include <QGuiApplication>
 #include <QJsonArray>
@@ -1000,19 +999,6 @@ bool PlacementController::start()
                                           .hostVersion = QStringLiteral(PHOSPHOR_VERSION_STRING)});
     m_ipcHost->setSessionLocked(m_compositor->isSessionLocked());
 
-    if (m_options.registerOnSessionBus) {
-        PhosphorPlacementDBus::HostOptions dbusOpts;
-        dbusOpts.mode = PhosphorPlacementDBus::HostMode::InProcessCompositor;
-        dbusOpts.inProcessCompositorName = QStringLiteral("phosphor");
-        dbusOpts.inProcessCompositorVersion = QStringLiteral("0.1.0");
-        dbusOpts.inProcessCapabilities = {QStringLiteral("atomic-transactions"), QStringLiteral("interactive-resize")};
-        m_dbusHost = std::make_unique<PhosphorPlacementDBus::PlacementDBusHost>(m_runtime.get(), dbusOpts, this);
-        QDBusConnection bus = QDBusConnection::sessionBus();
-        if (bus.isConnected()) {
-            m_dbusRegistered = m_dbusHost->registerOnBus(bus, /*registerServiceName=*/true);
-        }
-    }
-
     if (m_overlayManager) {
         m_overviewView = std::make_unique<OverviewView>(this, m_compositor, m_overlayManager.get());
         QObject::connect(m_overlayManager.get(), &InProcessOverlayManager::frameStarting, m_overviewView.get(),
@@ -1231,15 +1217,6 @@ void PlacementController::stop()
     }
     m_host.setCanonicalIdResolver({});
     m_ipcHost.reset();
-    if (m_dbusHost) {
-        if (m_dbusRegistered) {
-            QDBusConnection bus = QDBusConnection::sessionBus();
-            m_dbusHost->unregisterFromBus(bus, /*unregisterServiceName=*/true);
-            m_dbusRegistered = false;
-        }
-        m_dbusHost->detach();
-        m_dbusHost.reset();
-    }
     m_switcherView.reset();
     m_overviewView.reset();
     m_offWorkspaces.clear();
@@ -1282,7 +1259,7 @@ void PlacementController::provideRunningWindows()
     Decisions::RowFilter filter;
     Decisions::PayloadBudget budget(PhosphorProtocol::Service::MaxRunningWindowsPayloadBytes);
     QJsonArray rows;
-    // The answer goes to the whole session bus, and the titles are private behind the lock screen.
+    // The titles are private behind the lock screen, also for a client that asked before the lock.
     const std::span<const ViewId> views = m_compositor->isSessionLocked()
         ? std::span<const ViewId>()
         : std::span<const ViewId>(m_compositor->stackingOrder());

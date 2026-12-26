@@ -1674,7 +1674,6 @@ void TestPhase14Workspaces::mixedPerWorkspaceLayoutModesAndBinds()
 
     // Verify PlacementController routes workspace layout modes via 1-based workspacePosition and emits signals.
     PlacementControllerOptions pOpts;
-    pOpts.registerOnSessionBus = false;
     pOpts.enableInProcessOverlays = false;
     pOpts.enableEffectsRuntime = false;
     pOpts.discoverSystemEffectPacks = false;
@@ -2339,7 +2338,6 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
 
     // Create a zero-copy live PiP portal mirroring v2 (on ws2) while viewing ws1.
     PlacementControllerOptions pOpts;
-    pOpts.registerOnSessionBus = false;
     pOpts.enableInProcessOverlays = false;
     pOpts.enableEffectsRuntime = false;
     pOpts.discoverSystemEffectPacks = false;
@@ -3035,7 +3033,6 @@ void TestPhase14Workspaces::smartDropdownScratchpads()
     QVERIFY(vGlobal.isValid() && vWs.isValid() && vProj.isValid() && vWsTemp.isValid() && vShielded.isValid());
 
     PlacementControllerOptions opts;
-    opts.registerOnSessionBus = false;
     opts.enableInProcessOverlays = false;
     opts.enableEffectsRuntime = false;
     opts.discoverSystemEffectPacks = false;
@@ -3663,7 +3660,6 @@ void TestPhase14Workspaces::liveSnapshotTellsTheActiveOutput()
         comp.shutdown();
     });
     PlacementControllerOptions pOpts;
-    pOpts.registerOnSessionBus = false;
     pOpts.enableInProcessOverlays = false;
     pOpts.enableEffectsRuntime = false;
     pOpts.discoverSystemEffectPacks = false;
@@ -3831,7 +3827,6 @@ void TestPhase14Workspaces::scrollingOffscreenColumnsNotClampedOnDecorationOrWor
     comp.setDecorationMode(DecorationMode::ServerSide);
 
     PlacementControllerOptions pOpts;
-    pOpts.registerOnSessionBus = false;
     pOpts.enableInProcessOverlays = false;
     pOpts.enableEffectsRuntime = false;
     pOpts.discoverSystemEffectPacks = false;
