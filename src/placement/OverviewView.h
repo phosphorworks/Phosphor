@@ -18,6 +18,7 @@
 #include <QVariantList>
 #include <QVariantMap>
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -75,6 +76,8 @@ class OverviewModel final : public QObject
     Q_PROPERTY(QVariantList cardArrows READ cardArrows NOTIFY cardRowChanged)
     /// { name, urgent, windows } for each workspace. The places of the windows are from 0 to 1.
     Q_PROPERTY(QVariantList workspaces READ workspaces NOTIFY workspacesChanged)
+    /// A small workspace has its items when it is less than this number of places from the selected one.
+    Q_PROPERTY(int columnReach READ columnReach NOTIFY columnReachChanged)
     /// Indexes into `workspaces`, or -1.
     Q_PROPERTY(int selected READ selected NOTIFY marksChanged)
     Q_PROPERTY(int hovered READ hovered NOTIFY marksChanged)
@@ -124,6 +127,9 @@ public:
         [[nodiscard]] bool operator==(const Bar&) const = default;
     };
 
+    /// The columnReach() with which all small workspaces have their items.
+    static constexpr int kWholeColumn = std::numeric_limits<int>::max();
+
     /// The state of one frame as plain data.
     struct State
     {
@@ -150,6 +156,7 @@ public:
         qreal cardOffset = 0.0;
         QVariantList cardArrows;
         QVariantList workspaces;
+        int columnReach = kWholeColumn;
         int selected = -1;
         int hovered = -1;
         int target = -1;
@@ -267,6 +274,10 @@ public:
     [[nodiscard]] QVariantList workspaces() const
     {
         return m_state.workspaces;
+    }
+    [[nodiscard]] int columnReach() const
+    {
+        return m_state.columnReach;
     }
     [[nodiscard]] int selected() const
     {
@@ -394,6 +405,7 @@ Q_SIGNALS:
     void cardsChanged();
     void cardRowChanged();
     void workspacesChanged();
+    void columnReachChanged();
     void marksChanged();
     /// The keys now work on another window or workspace, or on the windows again after the controls, the name field
     /// or the menu.
@@ -461,6 +473,7 @@ private:
         OverlayPart rename;
         OverlayPart menu;
         bool hadFrame = false; ///< A sync() made its first parts
+        int columnReach = 0; ///< OverviewModel::columnReach(), which growColumns() raises
     };
 
     /// Makes the engine when there is none.
@@ -475,6 +488,8 @@ private:
     void describeMenu(OverviewModel::State& state, OutputId output, const RectI& bounds,
                       const OverviewSections& sections) const;
     void describeBars(OverviewModel::State& state, const RectI& bounds, const OverviewSections& sections) const;
+    /// Lets more small workspaces have their items, the nearest ones first. All outputs share the limit of a frame.
+    void growColumns();
     void syncScreen(Screen& screen);
     void syncMenu(Screen& screen, const RectI& bounds);
     /// Gives the compositor the places of the windows on the strips.

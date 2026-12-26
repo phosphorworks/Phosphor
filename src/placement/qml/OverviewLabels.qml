@@ -300,23 +300,53 @@ Item {
         Repeater {
             model: root.overview.workspaces.length
 
-            OverviewWorkspace {
+            // The items of a small workspace come in one of the first frames, and then they stay.
+            Loader {
+                id: place
+
+                objectName: "smallWorkspace"
                 required property int index
                 readonly property real at: index * root.overview.cardStep - root.overview.columnOffset
+                readonly property bool isNear: Math.abs(index - root.overview.selected) < root.overview.columnReach
+                property bool isMade: false
+                property bool hasStarted: false
+                // One that comes later than the labels fades in, but not below an open name field.
+                property bool fades: false
 
                 x: root.overview.upright ? at : 0
                 y: root.overview.upright ? 0 : at
                 width: root.overview.card.width
                 height: root.overview.card.height
-                workspace: root.overview.workspaces[index] ?? root._noWorkspace
-                number: index + 1
-                selected: index === root.overview.selected
-                hovered: index === root.overview.hovered
-                isTarget: index === root.overview.target
-                dragged: root.overview.dragged
-                renamed: index === root.overview.renamed
-                onPicked: root.overview.selectWorkspace(index)
-                Accessible.name: root._nameOf(index)
+                active: isMade
+                opacity: isMade ? 1 : 0
+                onIsNearChanged: if (hasStarted && isNear && !isMade) {
+                    fades = root.overview.renamed < 0;
+                    isMade = true;
+                }
+                Component.onCompleted: {
+                    isMade = isNear;
+                    hasStarted = true;
+                }
+
+                Behavior on opacity {
+                    enabled: place.fades
+
+                    Fade {
+                        duration: Motion.fadeFast
+                    }
+                }
+
+                sourceComponent: OverviewWorkspace {
+                    workspace: root.overview.workspaces[place.index] ?? root._noWorkspace
+                    number: place.index + 1
+                    selected: place.index === root.overview.selected
+                    hovered: place.index === root.overview.hovered
+                    isTarget: place.index === root.overview.target
+                    dragged: root.overview.dragged
+                    renamed: place.index === root.overview.renamed
+                    onPicked: root.overview.selectWorkspace(place.index)
+                    Accessible.name: root._nameOf(place.index)
+                }
             }
         }
     }
