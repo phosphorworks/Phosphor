@@ -641,6 +641,9 @@ private:
     /// The id of @p id for the engines, from the caches of the frame path.
     [[nodiscard]] QString cachedCanonicalId(ViewId id) const;
     [[nodiscard]] WorkspaceLayoutMode cachedLayoutMode(WorkspaceId workspace, const QString& screenId) const;
+    /// Tells the engine the frame of a window. A tile and a float have different borders, so the same @p content can
+    /// have another frame, and the engine must not take that for a move. @p holder is the view that the engine knows.
+    void reportFrame(ViewId holder, const QString& stableId, const RectI& content, const RectI& frame);
     /// Gives the window the frame of its tile or its zone before it takes @p nextFrame.
     void takeFrameOfPlace(ViewId id, const RectI& nextFrame);
     [[nodiscard]] bool scrollAxisVerticalForScreen(const QString& screenId) const;
@@ -802,6 +805,8 @@ private:
     QSet<std::uint64_t> m_liveViews;
     std::uint64_t m_zoneFramesRequest = 0; ///< The last call of queueZoneFrames()
     QHash<std::uint64_t, QString> m_viewLastScreen;
+    /// The content geometry of the last frame that the engine got for each view, see reportFrame().
+    QHash<std::uint64_t, RectI> m_reportedContents;
     /// The effective minimum size (hints plus decoration insets) each live view had when the
     /// engines last heard of it, so reportMinSizeIfChanged sends only a real change.
     QHash<std::uint64_t, QSize> m_reportedMinSizes;

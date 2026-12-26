@@ -13596,14 +13596,16 @@ private Q_SLOTS:
     void testFloatingFrameStaysOverRestarts_data()
     {
         QTest::addColumn<bool>("hasTitleBar");
-        QTest::newRow("with a title bar") << true;
-        QTest::newRow("without a title bar") << false;
+        QTest::addColumn<bool>("maximizes");
+        QTest::newRow("with a title bar") << true << false;
+        QTest::newRow("without a title bar") << false << false;
     }
 
     /// A floating window has the same frame after each restart.
     void testFloatingFrameStaysOverRestarts()
     {
         QFETCH(const bool, hasTitleBar);
+        QFETCH(const bool, maximizes);
         QByteArray session;
         RectI frame;
         for (int start = 0; start < 4; ++start) {
@@ -13623,6 +13625,10 @@ private Q_SLOTS:
                 QVERIFY(f.settle());
                 frame = RectI{420, 160, 640, 420};
                 QVERIFY(f.moveWindowTo(vid, frame));
+                for (const bool isMaximized : {true, false}) {
+                    QVERIFY(!maximizes || f.comp.setViewMaximized(vid, isMaximized));
+                    QVERIFY(f.settle());
+                }
             }
             QVERIFY(f.comp.views().hot(vid)->floating);
             QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
@@ -16886,6 +16892,109 @@ private Q_SLOTS:
         QVERIFY(
             !f.placement->runtime()->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(vid)).isEmpty());
         QVERIFY(f.comp.isViewTiled(vid));
+    }
+
+    /// A window has a tile on one workspace and floats on another one. The border of a tile is wider than that of a
+    /// float, so its frame changes at the switch while its content does not. That is no move by the user.
+    void testAFloatGetsItsPlaceBackFromATile_data()
+    {
+        QTest::addColumn<bool>("scrolls");
+        QTest::newRow("tiles") << false;
+        QTest::newRow("scrolls") << true;
+    }
+    void testAFloatGetsItsPlaceBackFromATile()
+    {
+        QFETCH(bool, scrolls);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-floatplace")));
+        DecorationStyle style = f.comp.decorationStyle();
+        style.borderWidth = 1;
+        f.comp.setDecorationStyle(style);
+        const WorkspaceId first = f.comp.activeWorkspace();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        if (scrolls) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(first, WorkspaceLayoutMode::Scroll));
+            QVERIFY(f.comp.setWorkspaceLayoutMode(second, WorkspaceLayoutMode::Scroll));
+        } else {
+            f.chooseTiling(1, false);
+            f.chooseTiling(2, false);
+        }
+        QVERIFY(f.open(0, "app.floatplace", 300, 200));
+        const ViewId vid = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(vid, true);
+        QVERIFY(f.settle());
+        const std::array both{first, second};
+        QVERIFY(f.comp.setViewWorkspaces(vid, both));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(vid));
+        QVERIFY(f.comp.activateWorkspace(second));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewFloating(vid, true));
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(vid));
+        QVERIFY(f.comp.setViewGeometry(vid, RectI{150, 160, 300, 200}));
+        QVERIFY(f.settle());
+        const RectI own = f.comp.viewFrameGeometry(vid);
+        for (int visit = 0; visit < 2; ++visit) {
+            QVERIFY(f.comp.activateWorkspace(first));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.isViewTiled(vid));
+            QVERIFY(f.comp.viewFrameGeometry(vid) != own);
+            QVERIFY(f.comp.activateWorkspace(second));
+            QVERIFY(f.settle());
+            QVERIFY(!f.comp.isViewTiled(vid));
+            QCOMPARE(f.comp.viewFrameGeometry(vid), own);
+        }
+    }
+
+    /// The window is minimized on its tile and comes back where it floats. Its place has the size of the tile, so the
+    /// window goes there while the controller still tells the engine of the state. The place stays one of the user.
+    void testAMinimizedFloatGetsItsPlaceBackFromATile()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-minfloatplace")));
+        DecorationStyle style = f.comp.decorationStyle();
+        style.borderWidth = 1;
+        f.comp.setDecorationStyle(style);
+        const WorkspaceId first = f.comp.activeWorkspace();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        f.chooseTiling(1, false);
+        f.chooseTiling(2, false);
+        QVERIFY(f.open(0, "app.minfloatplace", 300, 200));
+        const ViewId vid = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(vid, true);
+        const std::array both{first, second};
+        QVERIFY(f.comp.setViewWorkspaces(vid, both));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateWorkspace(second));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewFloating(vid, true));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateWorkspace(first));
+        QVERIFY(f.settle());
+        const RectI tile = f.comp.views().hot(vid)->geometry;
+        QVERIFY(f.comp.activateWorkspace(second));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewGeometry(vid, RectI{tile.x + 60, tile.y + 40, tile.width, tile.height}));
+        QVERIFY(f.settle());
+        const RectI own = f.comp.viewFrameGeometry(vid);
+        QVERIFY(f.comp.activateWorkspace(first));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewMinimized(vid, true));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateWorkspace(second));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewMinimized(vid, false));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(vid), own);
+        // The next report of the window tells the same frame again.
+        xdg_toplevel_set_title(f.windows[0].toplevel, "Next");
+        QVERIFY(f.settle());
+        auto* const tracker = f.placement->runtime()->windowTracker();
+        const QString id = f.placement->canonicalIdForView(vid);
+        const QRect frame(own.x, own.y, own.width, own.height);
+        QCOMPARE(tracker->frameGeometry(id), frame);
+        QVERIFY(!tracker->isSettledManagedFrame(id, frame));
     }
 
     /// The engine keeps the zone of a window on a hidden workspace when the window begins to float.
