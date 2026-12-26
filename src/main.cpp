@@ -4,6 +4,7 @@
 #include <backend/HeadlessBackend.h>
 #include <backend/WaylandBackend.h>
 #include <backend/drm/DrmBackend.h>
+#include <config/ConfigFileNotice.h>
 #include <config/ConfigFileWatcher.h>
 #include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
@@ -905,6 +906,21 @@ int main(int argc, char* argv[])
     QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, &configWatcher,
                      &Phosphor::ConfigFileWatcher::onSessionLockedChanged);
 
+    Phosphor::ConfigFileNotice configNotice(configManager.configPath(), [&configManager](const QJsonObject& content) {
+        return configManager.check(content);
+    });
+    if (notifier) {
+        QObject::connect(&configNotice, &Phosphor::ConfigFileNotice::mistakeFound, notifier.get(),
+                         [&notifier](const QString& message) {
+                             notifier->show(PhosphorFsLoader::settingsFileMessageTitle(), message);
+                         });
+        QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, &configNotice,
+                         &Phosphor::ConfigFileNotice::setHeld);
+        configNotice.setHeld(compositor.isSessionLocked());
+        configNotice.setFollowing(configManager.data().configWatchReload);
+        configNotice.start();
+    }
+
     // The files of the placement engine follow the same rules. A lock that fails ends without a call of
     // lockedChanged(), so the engine stops reading them when the lock is complete.
     const auto updateEngineFileReload = [&configManager, &placementController, watchLock]() {
@@ -915,16 +931,25 @@ int main(int argc, char* argv[])
                      updateEngineFileReload);
     updateEngineFileReload();
 
-    configIpcTarget.setOnReloadedCallback([&bindsIpcTarget, &configWatcher, updateEngineFileReload]() {
-        configWatcher.onLoaded();
-        updateEngineFileReload();
-        bindsIpcTarget.emitReloaded();
-    });
-    bindsIpcTarget.setOnReloadedCallback([&configIpcTarget, &configWatcher, updateEngineFileReload](bool ok) {
-        configWatcher.onLoaded();
-        updateEngineFileReload();
-        configIpcTarget.emitReloaded(ok);
-    });
+    // A reload that somebody asks for also tells a mistake when Phosphor does not follow the file.
+    const auto updateConfigNotice = [&configManager, &configNotice]() {
+        configNotice.setFollowing(configManager.data().configWatchReload);
+        configNotice.checkOnce();
+    };
+    configIpcTarget.setOnReloadedCallback(
+        [&bindsIpcTarget, &configWatcher, updateConfigNotice, updateEngineFileReload]() {
+            configWatcher.onLoaded();
+            updateConfigNotice();
+            updateEngineFileReload();
+            bindsIpcTarget.emitReloaded();
+        });
+    bindsIpcTarget.setOnReloadedCallback(
+        [&configIpcTarget, &configWatcher, updateConfigNotice, updateEngineFileReload](bool ok) {
+            configWatcher.onLoaded();
+            updateConfigNotice();
+            updateEngineFileReload();
+            configIpcTarget.emitReloaded(ok);
+        });
 
     (void)ipcRouter.registerTarget(QStringLiteral("outputs"), &outputsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("windows"), &windowsIpcTarget);

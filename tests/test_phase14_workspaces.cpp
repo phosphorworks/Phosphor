@@ -978,7 +978,7 @@ void TestPhase14Workspaces::rowNavigationSlideConfigAndIpc()
     QVERIFY(comp.activateWorkspace(ws1));
     QCOMPARE(comp.workspaceStream().slideDirection, -1);
 
-    // Verify PhosphorConfig JSON parsing, clamping, applyTo, and serialization.
+    // Verify PhosphorConfig JSON parsing, applyTo, and serialization.
     QTemporaryDir cfgDir;
     QVERIFY(cfgDir.isValid());
     const QString cfgPath = cfgDir.path() + QStringLiteral("/config.json");
@@ -989,10 +989,10 @@ void TestPhase14Workspaces::rowNavigationSlideConfigAndIpc()
             "workspaces": {
                 "mode": "per-output",
                 "dynamic": false,
-                "count": 99,
+                "count": 12,
                 "wrap": true,
                 "rows": 2,
-                "names": ["Code", " Web ", "Code", "", 7]
+                "names": ["Code", " Web "]
             }
         })";
         QCOMPARE(f.write(json), json.size());
@@ -1001,12 +1001,12 @@ void TestPhase14Workspaces::rowNavigationSlideConfigAndIpc()
     QVERIFY(cfgMgr.reload());
     QCOMPARE(cfgMgr.data().workspaces.mode, WorkspaceSwitchMode::PerOutput);
     QCOMPARE(cfgMgr.data().workspaces.dynamic, false);
-    QCOMPARE(cfgMgr.data().workspaces.count, WorkspaceConfig::kMaxCount);
+    QCOMPARE(cfgMgr.data().workspaces.count, 12);
     QCOMPARE(cfgMgr.data().workspaces.wrap, true);
     QCOMPARE(cfgMgr.data().workspaces.names, (std::vector<std::string>{"Code", "Web"}));
     const QVariantMap wsCfgMap = cfgMgr.toVariantMap().value(QStringLiteral("workspaces")).toMap();
     QCOMPARE(wsCfgMap.value(QStringLiteral("mode")).toString(), QStringLiteral("per-output"));
-    QCOMPARE(wsCfgMap.value(QStringLiteral("count")).toInt(), static_cast<int>(WorkspaceConfig::kMaxCount));
+    QCOMPARE(wsCfgMap.value(QStringLiteral("count")).toInt(), 12);
     QCOMPARE(wsCfgMap.value(QStringLiteral("names")).toStringList(),
              (QStringList{QStringLiteral("Code"), QStringLiteral("Web")}));
     cfgMgr.applyTo(comp, nullptr);

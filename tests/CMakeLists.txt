@@ -43,6 +43,8 @@ phosphor_add_test(test_commit_queue test_commit_queue.cpp)
 phosphor_add_test(test_phase2_core test_phase2_core.cpp)
 phosphor_add_test(test_config_file_watcher test_config_file_watcher.cpp)
 target_link_libraries(test_config_file_watcher PRIVATE phosphor_session)
+phosphor_add_test(test_config_mistakes test_config_mistakes.cpp)
+target_link_libraries(test_config_mistakes PRIVATE phosphor_session)
 
 set(XDG_OUTPUT_CLIENT_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/xdg-output-unstable-v1-client-protocol.h")
 

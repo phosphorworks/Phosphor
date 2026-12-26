@@ -124,13 +124,22 @@ keeps changes only when `XDG_STATE_HOME` is explicitly set.
 ## Configuration
 
 Phosphor reads JSON configuration from `--config <path>` or `$XDG_CONFIG_HOME/phosphor/config.json`. When the file is
-missing, Phosphor uses safe defaults silently. When the file cannot be opened or contains invalid JSON, Phosphor logs a
-warning and keeps the previous valid configuration (or falls back to defaults at startup).
+missing, Phosphor uses the defaults.
 
-A notification tells a mistake in the settings file of the placement engine, or a rules file that the engine cannot
-read. It names the file and the reason, and for a syntax mistake also the line. For a wrong value, the engine keeps the
-value in use, or takes the default at the start, and every other change counts. When it cannot read a file, it keeps
-everything that is in use, or takes the defaults at the start. The notification comes when the engine reads the file.
+A notification tells a mistake in this file and in the settings file and the rules file of the placement engine. It
+names the file and the reason, and for a syntax mistake also the line. For a wrong value, Phosphor keeps the value in
+use, or takes the default at the start, and every other change counts. When it cannot read a file, it keeps everything
+that is in use, or takes the defaults at the start.
+
+A wrong entry of a list, for example of `binds` or `outputs`, a wrong variable of `startup.environment`, or a wrong rule
+keeps its version from before. An entry without one is left out. All other entries count. A list of plain values, for
+example `plugins.paths` or `workspaces.names`, is one value, so one wrong item counts for the whole list. Phosphor finds
+the version from before by the `id` or the shortcut of a key binding, the variable, the name of an output or a display
+profile, the `namespace` of a layer rule, the `gesture`, the `switch`, and the name and numbers of an input device. A
+save with both kinds gives two notifications.
+
+`config.validate` lists the mistakes and the unknown keys of a file. `config.schema` gives each key with its type, its
+range or its allowed words. The notification comes when Phosphor reads the file.
 With `configWatchReload` set to `false`, that is only at the start and after a reload. The message waits until a
 notification server runs and until the session is unlocked. A mistake from the time of the lock gives a notification
 only when it is still in the file. A message that already waits for a server also comes when the file is correct again.

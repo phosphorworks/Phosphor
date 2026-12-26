@@ -1130,7 +1130,8 @@ void Phase13cInputMethodZoomTest::testConfigAndAccessibilityIpc()
     QVERIFY(std::fabs(a11yMap.value(QStringLiteral("zoom")).toDouble() - 2.5) < 1e-5);
     QCOMPARE(a11yMap.value(QStringLiteral("zoomTracking")).toString(), QStringLiteral("push"));
 
-    // Regression: huge finite JSON numbers clamp in double before float cast (no float-cast-overflow UB).
+    // Regression: huge finite JSON numbers never reach the float cast (no float-cast-overflow UB). They are wrong
+    // values, so the ones from before stay.
     {
         QFile f(cfgPath);
         QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
@@ -1143,8 +1144,8 @@ void Phase13cInputMethodZoomTest::testConfigAndAccessibilityIpc()
         })");
     }
     QVERIFY(cfgMgr.reload());
-    QCOMPARE(cfgMgr.data().accessibility.zoomFactor, kMaxZoomFactor);
-    QCOMPARE(cfgMgr.data().accessibility.zoomStep, kMaxZoomStep);
+    QCOMPARE(cfgMgr.data().accessibility.zoomFactor, 2.5f);
+    QCOMPARE(cfgMgr.data().accessibility.zoomStep, 0.5f);
 
     // Regression: config applyTo() preserves runtime zoom pan centerX/centerY.
     comp.setZoomFollowPointer(false);
@@ -1153,7 +1154,7 @@ void Phase13cInputMethodZoomTest::testConfigAndAccessibilityIpc()
     QVERIFY(std::fabs(comp.accessibilityState().centerX - 0.2f) < 1e-5f);
     QVERIFY(std::fabs(comp.accessibilityState().centerY - 0.8f) < 1e-5f);
 
-    // Invalid accessibility fields are ignored cleanly while defaults apply.
+    // A wrong value keeps the one from before. A key that is gone has its default.
     {
         QFile f(cfgPath);
         QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
@@ -1161,14 +1162,15 @@ void Phase13cInputMethodZoomTest::testConfigAndAccessibilityIpc()
             "accessibility": {
                 "zoom": "huge",
                 "zoomTracking": "unknown",
-                "invertColors": 123
+                "grayscale": 123
             }
         })");
     }
     QVERIFY(cfgMgr.reload());
-    QCOMPARE(cfgMgr.data().accessibility.zoomFactor, kMinZoomFactor);
+    QCOMPARE(cfgMgr.data().accessibility.zoomFactor, 2.5f);
+    QCOMPARE(cfgMgr.data().accessibility.zoomStep, AccessibilityState{}.zoomStep);
     QCOMPARE(cfgMgr.data().accessibility.trackingMode, ZoomTrackingMode::Centered);
-    QCOMPARE(cfgMgr.data().accessibility.invertColors, false);
+    QCOMPARE(cfgMgr.data().accessibility.grayscale, false);
 
     // IPC target tests.
     PhosphorIpc::IpcRouter router;
