@@ -409,9 +409,37 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
     )
 endif()
-add_test(NAME test_phase6_placement COMMAND test_phase6_placement)
-phosphor_configure_test_properties(test_phase6_placement)
-set_tests_properties(test_phase6_placement PROPERTIES TIMEOUT 180)
+# Five entries share the test functions, because one time limit is too short for all of them on a CI machine.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS test_phase6_placement.cpp)
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/test_phase6_placement.cpp" placement_tests
+    REGEX "^    void test[A-Za-z0-9]+\\(\\)")
+list(TRANSFORM placement_tests REPLACE "^    void ([A-Za-z0-9]+).*" "\\1")
+foreach(placement_part RANGE 1 5)
+    set(placement_functions)
+    math(EXPR placement_index "${placement_part} - 1")
+    list(LENGTH placement_tests placement_count)
+    # With no function, the program runs all of them.
+    if(placement_index GREATER_EQUAL placement_count)
+        message(FATAL_ERROR "test_phase6_placement.cpp has too few test functions for its entries")
+    endif()
+    while(placement_index LESS placement_count)
+        list(GET placement_tests ${placement_index} placement_function)
+        list(APPEND placement_functions ${placement_function})
+        math(EXPR placement_index "${placement_index} + 5")
+    endwhile()
+    set(placement_entry "test_phase6_placement.${placement_part}")
+    add_test(NAME ${placement_entry} COMMAND test_phase6_placement ${placement_functions})
+    phosphor_configure_test_properties(${placement_entry})
+    set_tests_properties(${placement_entry} PROPERTIES TIMEOUT 180)
+endforeach()
+# A function that the expression above does not find would run in no entry.
+list(JOIN placement_tests "\n" placement_lines)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/test_phase6_placement.functions" "${placement_lines}\n")
+add_test(NAME test_phase6_placement.functions
+    COMMAND "${CMAKE_COMMAND}" "-DPROGRAM=$<TARGET_FILE:test_phase6_placement>"
+        "-DLIST=${CMAKE_CURRENT_BINARY_DIR}/test_phase6_placement.functions"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_test_functions.cmake")
+phosphor_configure_test_properties(test_phase6_placement.functions)
 
 phosphor_add_test_client_header(TEST_SESSION_LOCK_CLIENT_HDR
     "${WAYLAND_PROTOCOLS_DATADIR}/staging/ext-session-lock/ext-session-lock-v1.xml"
