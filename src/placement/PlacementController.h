@@ -722,6 +722,10 @@ private:
         /// The same as Restate, only for the windows that show in a zone and that nothing holds.
         Reapply,
     };
+    /// The frame to show for a window that the engine puts at @p frame while the user did nothing with it, as the
+    /// partner of a swap too. A maximized window keeps the area of @p output, and goes to @p frame when it leaves the
+    /// state.
+    [[nodiscard]] RectI restatedFrame(ViewId view, const RectI& frame, OutputId output) const;
     void applyWindowGeometries(const PhosphorProtocol::WindowGeometryList& geometries, FrameCause cause);
     void applyEngineFloatingState(ViewId vid, bool isFloating);
     /// Tells the engine of a view that floats while the engine has a place for it, or floats it only for a minimize.

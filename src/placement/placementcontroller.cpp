@@ -1617,7 +1617,7 @@ void PlacementController::connectRuntimeSignals()
         QObject::connect(
             wt, &PhosphorEngineRuntime::WindowTracker::applyGeometryRequested, this,
             [this](const QString& windowId, int x, int y, int width, int height, const QString& zoneId,
-                   const QString& screenId, bool sizeOnly, int /*purpose*/) {
+                   const QString& screenId, bool sizeOnly, int purpose) {
                 if (!m_compositor || width <= 0 || height <= 0) {
                     return;
                 }
@@ -1668,9 +1668,11 @@ void PlacementController::connectRuntimeSignals()
                                outputIdForScreenId(screenId)});
                     return;
                 }
-                const RectI content = m_compositor->frameToContentGeometry(vid, frame);
-                const LayoutTransactionTarget target{vid, content, /*resizing=*/false, place,
-                                                     outputIdForScreenId(screenId)};
+                const OutputId named = outputIdForScreenId(screenId);
+                const bool isRestated = purpose == static_cast<int>(PhosphorProtocol::PlacementPurpose::Restatement);
+                const RectI shownFrame = isRestated ? restatedFrame(shown, frame, named) : frame;
+                const RectI content = m_compositor->frameToContentGeometry(vid, shownFrame);
+                const LayoutTransactionTarget target{vid, content, /*resizing=*/false, place, named};
                 recordEngineMoveTargets({target});
                 (void)m_compositor->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
             });
@@ -3204,6 +3206,12 @@ void PlacementController::recordEngineMoveTargets(const std::vector<LayoutTransa
     }
 }
 
+RectI PlacementController::restatedFrame(ViewId view, const RectI& frame, OutputId output) const
+{
+    const OutputHot* const hot = m_compositor->isViewMaximized(view) ? m_compositor->outputs().hot(output) : nullptr;
+    return hot && !hot->workArea().isEmpty() ? hot->workArea() : frame;
+}
+
 void PlacementController::applyWindowGeometries(const PhosphorProtocol::WindowGeometryList& geometries,
                                                 FrameCause cause)
 {
@@ -3241,14 +3249,10 @@ void PlacementController::applyWindowGeometries(const PhosphorProtocol::WindowGe
                 continue;
             }
         }
-        if (cause != FrameCause::Place && vh && m_compositor->isViewMaximized(shown)) {
-            // The window keeps its area, and goes back to the zone when it leaves the state.
+        if (cause != FrameCause::Place && vh) {
             // An entry without a zone names no screen, and its frame tells the output.
             const OutputId framed = cause == FrameCause::Restate ? m_compositor->outputForFrame(frame) : vh->output;
-            const OutputHot* const output = m_compositor->outputs().hot(named.isValid() ? named : framed);
-            if (output && !output->workArea().isEmpty()) {
-                shownFrame = output->workArea();
-            }
+            shownFrame = restatedFrame(shown, frame, named.isValid() ? named : framed);
         }
         updateZoneFrame(vid, frame);
         targets.push_back(LayoutTransactionTarget{
