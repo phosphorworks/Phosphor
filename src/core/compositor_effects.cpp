@@ -876,7 +876,8 @@ void Compositor::stepOverview(std::uint64_t nowNs)
         if (!m_workspaceStream.overviewActive) {
             updatePointerAfterGrabOrUnlock(0);
         } else {
-            // The large workspace covered the column until now.
+            // The large workspace covered the column until now, and a drag that ended during the zoom asked no overlay.
+            refreshPointerOverOverlay();
             refreshOverviewHover();
         }
     }
@@ -3397,6 +3398,9 @@ void Compositor::snapOverviewAnimationToTarget()
     if (!m_workspaceStream.overviewActive && m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
         m_workspaceStream.mode = WorkspaceStreamMode::None;
         updatePointerAfterGrabOrUnlock(0);
+    } else {
+        // A drag that ended during the zoom asked no overlay.
+        refreshPointerOverOverlay();
     }
     refreshOverviewHover();
     damageAllOutputs();
@@ -3698,6 +3702,9 @@ void Compositor::endOverviewInteractiveZoom(bool commitOpen)
             m_workspaceStream.overviewHoveredView = {};
             clearOverviewCursor();
             updatePointerAfterGrabOrUnlock(0);
+        } else {
+            // No overlay was asked during the gesture.
+            refreshPointerOverOverlay();
         }
     }
     damageAllOutputs();

@@ -675,6 +675,8 @@ void Compositor::closeOverviewMenu()
 {
     if (std::exchange(m_workspaceStream.overviewMenuView, {}).isValid()) {
         m_workspaceStream.overviewMenuOutput = {};
+        // The menu can close before its window exists, and then no window gives the pointer back.
+        refreshOverviewHover();
         damageAllOutputs();
     }
 }
