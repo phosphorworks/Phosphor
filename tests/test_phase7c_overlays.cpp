@@ -305,9 +305,9 @@ private Q_SLOTS:
         win->update();
         QCoreApplication::processEvents();
         const std::uint64_t beforeAnimFrames = manager.presentedOverlayFrameCount();
-        QVERIFY(renderer.renderFrame(comp, 32, /*forceRenderAll=*/false) >= 1);
+        QVERIFY(renderNextFrame(gpu, renderer, comp, 32) >= 1);
         QVERIFY(manager.presentedOverlayFrameCount() == beforeAnimFrames + 1);
-        QVERIFY(renderer.renderFrame(comp, 48, /*forceRenderAll=*/false) >= 1);
+        QVERIFY(renderNextFrame(gpu, renderer, comp, 48) >= 1);
         QVERIFY(manager.presentedOverlayFrameCount() == beforeAnimFrames + 2);
         QCoreApplication::processEvents();
 
@@ -354,7 +354,7 @@ private Q_SLOTS:
 
         // Hiding the overlay must disable the scene node and restore background pixels.
         win->hide();
-        QVERIFY(renderer.renderFrame(comp, 96, /*forceRenderAll=*/false) >= 1);
+        QVERIFY(renderNextFrame(gpu, renderer, comp, 96) >= 1);
         QImage afterHide;
         QVERIFY(renderer.captureOutput(comp, outId, afterHide));
         const QColor clearedPx = afterHide.pixelColor(120, 60);
@@ -495,7 +495,7 @@ private Q_SLOTS:
         std::uint32_t now = 16;
         const auto frames = [&](int count) {
             for (int i = 0; i < count; ++i) {
-                (void)renderer.renderFrame(comp, now, /*forceRenderAll=*/false);
+                (void)renderNextFrame(gpu, renderer, comp, now);
                 QCoreApplication::processEvents();
                 now += 16;
             }
@@ -983,7 +983,7 @@ private Q_SLOTS:
         // the cheatsheet to KeyboardInteractivity::Exclusive.
         (void)renderer.renderFrame(comp, 32, /*forceRenderAll=*/true);
         QCoreApplication::processEvents();
-        (void)renderer.renderFrame(comp, 48, /*forceRenderAll=*/false);
+        (void)renderNextFrame(gpu, renderer, comp, 48);
         QCoreApplication::processEvents();
 
         QVERIFY(mgr->hasExclusiveKeyboardOverlay());

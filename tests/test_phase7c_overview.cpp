@@ -104,7 +104,7 @@ private Q_SLOTS:
         std::uint32_t now = 16;
         const auto frames = [&](int count) {
             for (int i = 0; i < count; ++i) {
-                (void)renderer.renderFrame(comp, now, /*forceRenderAll=*/false);
+                (void)renderNextFrame(gpu, renderer, comp, now);
                 QCoreApplication::processEvents();
                 now += 16;
             }
