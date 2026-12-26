@@ -688,6 +688,10 @@ private:
     void takeFloatLeftByMinimize(ViewId id);
     /// The workspace or the window changed. Reports a float that the engine refused while the window was hidden.
     void reportRefusedFloat(ViewId id);
+    /// The engine of @p screenId takes the window as a floating one. An engine that has it elsewhere lets go of it.
+    void floatOnScreen(ViewId id, const QString& screenId);
+    /// The user dropped a window that floated by choice. It goes on floating where it is, unless the drop placed it.
+    void keepFloatAfterDrop(ViewId id);
     /// The engine @p engineId let go of @p windowIds. A window that the user floated there keeps its float.
     void noteReleasedTiles(const QStringList& windowIds, const QString& engineId);
     /// The user did not ask for the float of the tab group of @p vid, or of @p vid alone.
@@ -869,6 +873,7 @@ private:
     /// Views that are maximized. A view that leaves the set takes the tile that the layout has for it now.
     QSet<std::uint64_t> m_maximizedViews;
     bool m_applyingEngineFloat = false;
+    ViewId m_crossingFloat; ///< A float that goes to another screen now, and that no engine ends with that
     bool m_isDropEnding = false; ///< A float now comes from the drop of a window, and no user asked for it
     ViewId m_placedFloat; ///< When this window floats, it stays where it is, or it gets a place from the caller
     QHash<std::uint64_t, QRect> m_unmappedOwnFrames; ///< The own frames of tiles that unmapped, for their next map

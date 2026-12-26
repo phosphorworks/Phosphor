@@ -1626,6 +1626,11 @@ void PlacementController::connectRuntimeSignals()
                     restoreFreeSize(vid, width, height);
                     return;
                 }
+                if (zoneId.isEmpty() && m_placedFloat.isValid() && m_placedFloat == m_compositor->shownTabFor(vid)) {
+                    takeFloat();
+                    updateZoneFrame(vid, RectI{});
+                    return; // The user put the window where it is, for example with a drop.
+                }
                 const RectI frame{x, y, width, height};
                 // Without a zone, the engine can move a window with its live size, which is the area of a
                 // maximized one. It limits that size to the area of the output.
@@ -3340,6 +3345,9 @@ void PlacementController::applyEngineFloatingState(ViewId vid, bool isFloating)
         // Modal and transient dialogs stay floating until their dialog role clears.
         return;
     }
+    if (!isFloating && m_crossingFloat.isValid() && m_compositor->shownTabFor(vid) == m_crossingFloat) {
+        return;
+    }
     if (!isFloating && vh->floating && m_refusedFloats.contains(tileHolderFor(vid).raw)) {
         return; // The engine does not know this float yet, so it does not end it.
     }
@@ -3448,6 +3456,50 @@ void PlacementController::syncTiledStates()
     }
 }
 
+void PlacementController::floatOnScreen(ViewId id, const QString& screenId)
+{
+    auto* const windows = m_runtime ? m_runtime->windowTracker() : nullptr;
+    const QString windowId = canonicalIdForView(tileHolderFor(id));
+    if (!windows || !m_tilingHandler || windowId.isEmpty() || screenId.isEmpty()) {
+        return;
+    }
+    // The old screen must let go of the window first. Then the engine of the next one takes it as a floating one.
+    for (const PhosphorEngine::IPlacementEngine* const engine : std::array<const PhosphorEngine::IPlacementEngine*, 2>{
+             m_runtime->autotileEngine(), m_runtime->scrollEngine()}) {
+        const QString held = engine ? engine->screenForTrackedWindow(windowId) : QString();
+        if (!held.isEmpty() && held != screenId) {
+            m_tilingHandler->releaseWindowTracking(windowId, held);
+        }
+    }
+    // The window has its place there already. The engine can remember an older one.
+    const QScopedValueRollback<ViewId> placed(m_placedFloat, m_compositor->shownTabFor(id));
+    windows->setWindowFloatingForScreen(windowId, screenId, /*floating=*/true);
+    syncTiledStates();
+}
+
+void PlacementController::keepFloatAfterDrop(ViewId id)
+{
+    auto* const windows = m_compositor && m_runtime ? m_runtime->windowTracker() : nullptr;
+    if (!windows || !m_compositor->views().alive(id) || enginePlaceFor(id).isHeld) {
+        return; // The drop gave it a tile or a zone, or the window closed.
+    }
+    const QString windowId = canonicalIdForView(tileHolderFor(id));
+    const QString screenId = engineScreenForView(id);
+    const auto holdsElsewhere = [&](const PhosphorEngine::IPlacementEngine* engine) {
+        const QString held = engine ? engine->screenForTrackedWindow(windowId) : QString();
+        return !held.isEmpty() && held != screenId;
+    };
+    if (!windows->isWindowFloating(windowId) || holdsElsewhere(m_runtime->autotileEngine())
+        || holdsElsewhere(m_runtime->scrollEngine())) {
+        floatOnScreen(id, screenId);
+    }
+    if (const ViewHot* const vh = m_compositor->views().hot(id); vh && !vh->floating) {
+        applyEngineFloatingState(id, /*isFloating=*/true);
+    }
+    // The engine can end the float and start it again during the drop. It is still the float of the user.
+    (void)m_compositor->setViewFloating(id, true);
+}
+
 void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& prevScreen, const QString& currentScreen)
 {
     if (!m_compositor || !id.isValid() || prevScreen.isEmpty() || currentScreen.isEmpty()
@@ -3468,6 +3520,20 @@ void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& p
     const bool movesTile = movesGroup && tileScreen != currentScreen
         && !PhosphorIdentity::VirtualScreenId::samePhysical(tileScreen, currentScreen)
         && !leftGroupWithTileOn(id, currentScreen);
+    auto* const windows = m_runtime ? m_runtime->windowTracker() : nullptr;
+    if (vh && movesTile && vh->floating && vh->floatsWithoutChoice && windows && isManagedScreen(nextScreen)) {
+        // The user did not ask for this float, so the window gets a place on a screen that tiles.
+        (void)windows->relayWindowFloatingChanged(canonicalIdForView(holder), /*floating=*/false, nextScreen);
+        applyEngineFloatingState(id, /*isFloating=*/false);
+    }
+    const bool movesFloat =
+        vh && movesTile && vh->floating && windows && !m_compositor->isEffectiveDialog(vh->toplevel);
+    // The engines end the float with their memory of the old screen, and a screen with the choice of no layout takes no
+    // float. The float itself goes on.
+    const QScopedValueRollback<ViewId> crossing(m_crossingFloat, movesFloat ? shown : m_crossingFloat);
+    if (movesFloat) {
+        floatOnScreen(id, nextScreen);
+    }
     if (vh && vc && !vh->floating && m_tilingHandler && movesTile) {
         const bool isEffectiveDialog = m_compositor->isEffectiveDialog(vh->toplevel);
         if (!isEffectiveDialog) {
@@ -3795,13 +3861,16 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
     const bool effectiveCancelled =
         window.isValid() && m_moveEndCancelled ? *m_moveEndCancelled || (cancelled && inState) : cancelled;
 
+    const ViewHot* const dragged = m_compositor ? m_compositor->views().hot(vid) : nullptr;
+    const bool isFloatOfUser = dragged && dragged->floating && !dragged->floatsWithoutChoice && !effectiveCancelled
+        && !m_compositor->isEffectiveDialog(dragged->toplevel);
     // The engine floats the window during this call, and the window stays at the pointer.
     const QScopedValueRollback<ViewId> placed(m_placedFloat, m_compositor ? m_compositor->shownTabFor(vid) : vid);
     const QScopedValueRollback<bool> drop(m_isDropEnding, true);
     m_transport->callAsync(
         this, QString(PhosphorProtocol::Service::Interface::WindowDrag), QStringLiteral("endDrag"),
         QVariantList{dragId, cursorX, cursorY, modifiers, mouseButtons, effectiveCancelled},
-        [this, fallbackVid = vid, fallbackDragId = dragId, effectiveCancelled,
+        [this, fallbackVid = vid, fallbackDragId = dragId, effectiveCancelled, isFloatOfUser,
          start = m_moveStart](const PhosphorCompositor::TransportReply& reply) {
             if (!reply.ok || !m_compositor || reply.count() < 1) {
                 return;
@@ -3872,6 +3941,14 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
             }
             if (!effectiveCancelled && outcome.action != PhosphorProtocol::DragOutcome::ApplySnap) {
                 settleDroppedView(targetVid);
+                if (isFloatOfUser) {
+                    keepFloatAfterDrop(targetVid);
+                } else if (const ViewHot* const vh = m_compositor->views().hot(targetVid); vh && vh->floating
+                           && isManagedScreen(engineScreenForView(targetVid))
+                           && m_runtime->windowTracker()->isWindowFloating(engineWindowIdForView(targetVid))) {
+                    // On a screen that tiles, a drop out of the layout is a float that the user makes.
+                    (void)m_compositor->setViewFloating(targetVid, true);
+                }
             }
         });
 }
