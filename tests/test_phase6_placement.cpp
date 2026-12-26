@@ -18740,6 +18740,177 @@ return plugin
         QCOMPARE(f.comp.viewFrameGeometry(shown), frame);
     }
 
+    /// The user holds a window, or the tab that shows, and a key floats it. It stays at the pointer, and the drop gives
+    /// it its own size. Escape gives it its own place too.
+    void testAFloatInADragStaysAtThePointer_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<bool>("isGroup");
+        QTest::addColumn<QString>("ending");
+        for (const char* const mode : {"snapping", "tiling", "scrolling"}) {
+            for (const bool isGroup : {false, true}) {
+                for (const char* const ending : {"drop", "drop at once", "escape", "click", "tile again"}) {
+                    QTest::addRow("%s, %s, %s", mode, isGroup ? "a group" : "one window", ending)
+                        << QString::fromLatin1(mode) << isGroup << QString::fromLatin1(ending);
+                }
+            }
+        }
+    }
+    void testAFloatInADragStaysAtThePointer()
+    {
+        QFETCH(const QString, mode);
+        QFETCH(const bool, isGroup);
+        QFETCH(const QString, ending);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-dragfloat")));
+        ViewId first;
+        if (mode == QStringLiteral("snapping")) {
+            first = f.openSnapped();
+        } else {
+            QVERIFY(f.useMode(mode));
+            QVERIFY(f.open(0, "app.dragged", 300, 200));
+            first = f.comp.stackingOrder().back();
+            QVERIFY(f.open(2, "app.neighbor", 300, 200));
+        }
+        QVERIFY(first.isValid());
+        int x = 0;
+        int y = 0;
+        int width = 0;
+        int height = 0;
+        QVERIFY(f.placement->runtime()->windowTracker()->getValidatedPreTileGeometryForScreen(
+            f.placement->canonicalIdForView(first), QStringLiteral("OUT-1"), x, y, width, height));
+        const std::int32_t tileWidth = f.comp.viewFrameGeometry(first).width;
+        QVERIFY(width < 310 && tileWidth > 310);
+        ViewId shown = first;
+        if (isGroup) {
+            f.comp.focusView(ViewId{});
+            QVERIFY(f.open(3, "app.shown", 300, 200));
+            shown = f.comp.stackingOrder().back();
+            QVERIFY(shown != first);
+            const TabGroupId group = f.comp.createTabGroup(first);
+            QVERIFY(group.isValid() && f.comp.addViewToTabGroup(group, shown));
+            QVERIFY(f.comp.activateTabInGroup(group, shown));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(f.comp.isViewTiled(shown));
+        const RectI place = f.comp.viewFrameGeometry(shown);
+        // The strip of the tabs takes a part of the frame.
+        const std::int32_t strip = tileWidth - place.width;
+        f.comp.injectPointerMotionAbsolute(100, place.x + 60.0, place.y + 60.0);
+        f.comp.injectPointerButton(101, BTN_LEFT, true);
+        QVERIFY(f.comp.beginInteractiveMove(shown, BTN_LEFT));
+        const bool isClick = ending == QStringLiteral("click");
+        if (!isClick) {
+            f.comp.injectPointerMotionAbsolute(110, place.x + 160.0, place.y + 140.0);
+        }
+        QVERIFY(f.settle());
+        const RectI held = f.comp.viewFrameGeometry(shown);
+        QVERIFY(f.comp.setViewFloating(shown, true));
+        const auto isAtPointer = [&] {
+            const RectI now = f.comp.viewFrameGeometry(shown);
+            return now.x == held.x && now.y == held.y;
+        };
+        if (ending != QStringLiteral("drop at once")) {
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.views().hot(shown)->interactiveMoving);
+            QVERIFY(isAtPointer());
+        }
+        const bool tilesAgain = ending == QStringLiteral("tile again");
+        if (tilesAgain) {
+            QVERIFY(f.comp.setViewFloating(shown, false));
+            QVERIFY(f.settle());
+        }
+        if (ending == QStringLiteral("escape") || tilesAgain) {
+            f.comp.injectKey(120, KEY_ESC, true);
+            f.comp.injectKey(121, KEY_ESC, false);
+            f.comp.injectPointerButton(122, BTN_LEFT, false);
+        } else {
+            f.comp.injectPointerButton(120, BTN_LEFT, false);
+        }
+        QVERIFY(f.settle());
+        QTest::qWait(20);
+        QVERIFY(f.settle());
+        if (tilesAgain) {
+            QVERIFY(f.comp.setViewFloating(shown, true));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(f.comp.views().hot(shown)->floating);
+        QVERIFY(!f.comp.isViewTiled(shown));
+        QVERIFY(isAtPointer() == (ending.startsWith(QStringLiteral("drop"))));
+        const RectI frame = f.comp.viewFrameGeometry(shown);
+        QCOMPARE(QSize(frame.width + strip, frame.height), QSize(width, height));
+    }
+
+    /// A key floats a maximized or fullscreen window in its move. After the drop and the end of the state, the window
+    /// has its own size on the output of the drop.
+    void testAFloatInADragOfAStateKeepsItsOwnSize_data()
+    {
+        QTest::addColumn<bool>("isFullscreen");
+        QTest::addColumn<bool>("goesToOther");
+        QTest::newRow("maximized") << false << false;
+        QTest::newRow("fullscreen") << true << false;
+        QTest::newRow("maximized, to another output") << false << true;
+        QTest::newRow("fullscreen, to another output") << true << true;
+    }
+    void testAFloatInADragOfAStateKeepsItsOwnSize()
+    {
+        QFETCH(const bool, isFullscreen);
+        QFETCH(const bool, goesToOther);
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-dragstate")));
+        const ViewId vid = f.openSnapped();
+        QVERIFY(vid.isValid());
+        const auto setState = [&](bool on) {
+            return (isFullscreen ? f.comp.setViewFullscreen(vid, on) : f.comp.setViewMaximized(vid, on)) && f.settle();
+        };
+        QVERIFY(setState(true));
+        f.comp.injectPointerMotionAbsolute(100, 500, 60);
+        f.comp.injectPointerButton(101, BTN_LEFT, true);
+        QVERIFY(f.comp.beginInteractiveMove(vid, BTN_LEFT));
+        f.comp.injectPointerMotionAbsolute(110, 560, 140);
+        if (goesToOther) {
+            f.comp.injectPointerMotionAbsolute(111, 1700, 140);
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewFloating(vid, true));
+        QVERIFY(f.settle());
+        f.comp.injectPointerButton(120, BTN_LEFT, false);
+        QVERIFY(f.settle());
+        const OutputId output = f.comp.outputByName(goesToOther ? "OUT-2" : "OUT-1");
+        QCOMPARE(f.comp.views().hot(vid)->output, output);
+        QVERIFY(isFullscreen ? f.comp.isViewFullscreen(vid) : f.comp.isViewMaximized(vid));
+        QVERIFY(setState(false));
+        QVERIFY(f.comp.views().hot(vid)->floating);
+        QCOMPARE(f.comp.views().hot(vid)->output, output);
+        const RectI content = f.comp.views().hot(vid)->geometry;
+        QCOMPARE(QSize(content.width, content.height), QSize(300, 200));
+    }
+
+    /// The hidden first tab has a maximum size. It does not limit the tab that shows.
+    void testAHiddenTabDoesNotLimitTheFloat()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-hiddenlimit")));
+        QVERIFY(f.open(0, "app.limited", 300, 200));
+        const ViewId first = f.comp.stackingOrder().back();
+        xdg_toplevel_set_max_size(f.windows[0].toplevel, 400, 300);
+        wl_surface_commit(f.windows[0].surface);
+        QVERIFY(f.open(1, "app.shown", 300, 200));
+        const ViewId shown = f.comp.stackingOrder().back();
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(group.isValid() && f.comp.addViewToTabGroup(group, shown));
+        QVERIFY(f.comp.activateTabInGroup(group, shown));
+        QVERIFY(f.comp.setViewFloating(shown, true));
+        QVERIFY(f.settle());
+        const RectI frame{200, 100, 640, 420};
+        Q_EMIT f.placement->runtime()->windowTracker()->applyGeometryRequested(
+            f.placement->canonicalIdForView(first), frame.x, frame.y, frame.width, frame.height, QString(),
+            QStringLiteral("OUT-1"), false, 0);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(shown), frame);
+    }
+
     /// A maximized float visits an output for the second time. It stays maximized, and it has its own size after that.
     void testAMaximizedFloatStaysMaximizedOnAnotherOutput()
     {

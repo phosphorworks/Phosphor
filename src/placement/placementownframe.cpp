@@ -212,20 +212,15 @@ void PlacementController::giveFloatItsFrame(ViewId given)
     // The user holds the window, or the caller gives it a place. A new window has its own size already.
     const bool keepsPlace =
         m_placedFloat == id || vh->interactiveMoving || vh->interactiveResizing || m_openingView == id;
+    if (vh->interactiveMoving && m_moveStart.holder == tileHolderFor(id)) {
+        m_moveStart.floated = true; // See endHeldFloat().
+    }
     RectI own = keepsPlace ? RectI{} : ownFrameOf(id);
     const OutputHot* const oh = m_compositor->outputs().hot(vh->output);
     const bool isFullscreen = m_compositor->isViewFullscreen(id);
     if (isFullscreen || m_compositor->isViewMaximized(id)) {
         if (!own.isEmpty() && oh) {
-            // The window keeps its area, and takes its own frame when it leaves the state.
-            const QSize minimum = effectiveMinSizeForView(id);
-            own.width = std::max(own.width, minimum.width());
-            own.height = std::max(own.height, minimum.height());
-            updateZoneFrame(id, own);
-            const RectI shown = isFullscreen ? own : oh->workArea();
-            const LayoutTransactionTarget target{id, m_compositor->frameToContentGeometry(id, shown),
-                                                 /*resizing=*/false, own, vh->output};
-            (void)m_compositor->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+            keepFrameForStateEnd(id, own);
         }
         return;
     }
@@ -246,14 +241,59 @@ void PlacementController::giveFloatItsFrame(ViewId given)
     moveFloat({id, placed, /*resizing=*/false, own, vh->output});
 }
 
-void PlacementController::moveFloat(LayoutTransactionTarget target)
+void PlacementController::keepFrameForStateEnd(ViewId id, RectI own)
 {
-    // The engine names a tab group by its first tab, and the tab that shows gets the frame.
-    if (const ViewId shown = m_compositor->shownTabFor(target.view); shown != target.view) {
-        target.targetGeometry = m_compositor->frameToContentGeometry(
-            shown, m_compositor->contentToFrameGeometry(target.view, target.targetGeometry));
-        target.view = shown;
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    const OutputHot* const oh = vh ? m_compositor->outputs().hot(vh->output) : nullptr;
+    if (!oh) {
+        return;
     }
+    const QSize minimum = effectiveMinSizeForView(id);
+    own.width = std::max(own.width, minimum.width());
+    own.height = std::max(own.height, minimum.height());
+    updateZoneFrame(id, own);
+    const RectI shown = m_compositor->isViewFullscreen(id) ? own : oh->workArea();
+    const LayoutTransactionTarget target{id, m_compositor->frameToContentGeometry(id, shown),
+                                         /*resizing=*/false, own, vh->output};
+    (void)m_compositor->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+}
+
+void PlacementController::endHeldFloat(ViewId id, const MoveStart& start, bool cancelled)
+{
+    const RectI& own = start.ownFrame;
+    const ViewHot* const vh = m_compositor && m_running && m_runtime ? m_compositor->views().hot(id) : nullptr;
+    if (!vh || own.isEmpty() || !m_runtime->windowTracker() || tileHolderFor(id) != start.holder) {
+        return;
+    }
+    // The engine took the frame of the held window for its own one, because a tile that moved is no tile for it. It
+    // stores no frame for a window that got its tile again, so this corrects the record itself.
+    auto* const service = m_runtime->windowTracker()->service();
+    if (auto record = service->placementStore().peekExact(canonicalIdForView(start.holder))) {
+        record->freeGeometryByScreen.insert(start.engineScreenId, QRect(own.x, own.y, own.width, own.height));
+        if (service->placementStore().record(*record)) {
+            service->markDirty(PhosphorPlacement::WindowTrackingService::DirtyWindowPlacements);
+        }
+    }
+    if (!vh->floating || vh->interactiveMoving || enginePlaceFor(id).isHeld) {
+        return;
+    }
+    if (cancelled) {
+        giveFloatItsFrame(id);
+    } else if (m_compositor->isViewMaximized(id) || m_compositor->isViewFullscreen(id)) {
+        RectI place = own;
+        if (const RectI area = workAreaForView(id); m_compositor->outputForFrame(own) != vh->output) {
+            // The user dropped the window on another output, so it goes back to a place there.
+            place.x = area.x + std::max(0, (area.width - own.width) / 2);
+            place.y = area.y + std::max(0, (area.height - own.height) / 2);
+        }
+        keepFrameForStateEnd(id, place);
+    } else {
+        restoreFreeSize(id, own.width, own.height);
+    }
+}
+
+void PlacementController::moveFloat(const LayoutTransactionTarget& target)
+{
     recordEngineMoveTargets({target});
     // The engine and the controller can both send the window to its own frame. One message to the client is enough.
     const RectI& wanted = target.targetGeometry;
