@@ -140,13 +140,16 @@ Rectangle {
         font.weight: root.selected ? Metrics.weightStrong : Metrics.weightBody
     }
 
-    OverviewDragCard {
+    Loader {
         id: dragCard
 
         anchors.centerIn: picture
-        visible: root.isTarget && title !== ""
-        title: root.dragged
-        maximumWidth: picture.width
+        active: root.isTarget && root.dragged !== ""
+        visible: active
+        sourceComponent: OverviewDragCard {
+            title: root.dragged
+            maximumWidth: picture.width
+        }
     }
 
     // The large workspace shows its windows, so its small picture has no dot.
