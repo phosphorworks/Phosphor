@@ -70,9 +70,12 @@
 #include <wayland/XdgToplevelTag.h>
 #include <wayland/XwaylandShell.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -301,10 +304,100 @@ struct XdgSurfaceHot
     RectI treeBounds;
 };
 
+/// The configures of a surface that the client did not acknowledge yet.
+class ConfigureSerials
+{
+public:
+    /// A client that answers nothing must not fill the memory. Above this, the oldest serials leave their list.
+    static constexpr std::size_t kLimit = 1024;
+
+    enum class Answer {
+        Current,
+        Late, ///< The configure is from before the last unmap, so the answer has no effect.
+        Unknown, ///< No configure had this serial, or the client answered it or a later one before.
+    };
+
+    void add(std::uint32_t serial)
+    {
+        m_current.serials.push_back(serial);
+        m_current.limit();
+    }
+
+    /// Takes @p serial and the serials before it out of the list.
+    [[nodiscard]] Answer acknowledge(std::uint32_t serial)
+    {
+        if (m_current.take(serial)) {
+            m_late = {};
+            return Answer::Current;
+        }
+        if (m_late.take(serial) || m_late.wasDropped(serial)) {
+            return Answer::Late;
+        }
+        if (m_current.wasDropped(serial)) {
+            m_late = {};
+            return Answer::Current;
+        }
+        return Answer::Unknown;
+    }
+
+    /// The surface unmaps. The client can still answer the configures that were on their way then.
+    void reset()
+    {
+        if (m_current.newestDropped) {
+            // All the late serials are older than that one.
+            m_late = {{}, m_current.newestDropped};
+        }
+        m_late.serials.insert(m_late.serials.end(), m_current.serials.begin(), m_current.serials.end());
+        m_late.limit();
+        m_current = {};
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept
+    {
+        return m_current.serials.size() + m_late.serials.size();
+    }
+
+private:
+    struct List
+    {
+        std::vector<std::uint32_t> serials;
+        /// The client does not know that a serial left the list, so an answer to it or to an older one is no error.
+        std::optional<std::uint32_t> newestDropped;
+
+        void limit()
+        {
+            if (serials.size() > kLimit) {
+                const auto kept = serials.end() - static_cast<std::ptrdiff_t>(kLimit);
+                newestDropped = *std::prev(kept);
+                serials.erase(serials.begin(), kept);
+            }
+        }
+
+        bool take(std::uint32_t serial)
+        {
+            const auto it = std::ranges::find(serials, serial);
+            if (it == serials.end()) {
+                return false;
+            }
+            serials.erase(serials.begin(), std::next(it));
+            newestDropped.reset();
+            return true;
+        }
+
+        bool wasDropped(std::uint32_t serial) const
+        {
+            return newestDropped && static_cast<std::int32_t>(serial - *newestDropped) <= 0;
+        }
+    };
+
+    List m_current;
+    List m_late;
+};
+
 struct XdgSurfaceCold
 {
     wl_resource* resource = nullptr;
-    std::vector<std::uint32_t> pendingConfigureSerials;
+    ConfigureSerials configureSerials;
 };
 
 struct XdgToplevelHot
@@ -359,7 +452,8 @@ struct XdgPopupHot
     LayerSurfaceId parentLayerSurface;
     RectI geometry;
     RectI pendingGeometry;
-    std::uint32_t pendingGeometrySerial = 0;
+    /// The configure that carries pendingGeometry. It has no value while no configure carried it yet.
+    std::optional<std::uint32_t> pendingGeometrySerial;
     bool hasPendingGeometry = false;
     bool grabbed = false;
 };
@@ -367,6 +461,7 @@ struct XdgPopupHot
 struct XdgPopupCold
 {
     wl_resource* resource = nullptr;
+    std::optional<std::uint32_t> repositionToken; ///< The next configure answers this reposition request.
 };
 
 /// Hot per-layer-surface state (zwlr_layer_surface_v1).
@@ -390,6 +485,8 @@ struct LayerSurfaceHot
     std::uint32_t lastAckedSerial = 0;
     std::uint32_t lastSentWidth = 0;
     std::uint32_t lastSentHeight = 0;
+    /// Null-buffer commits in the queue that have not been applied. The open configures are from before them.
+    std::uint32_t queuedResets = 0;
     bool initialCommitted = false;
     bool initialConfigureSent = false;
     bool configured = false;
@@ -401,7 +498,7 @@ struct LayerSurfaceCold
 {
     wl_resource* resource = nullptr;
     std::string namespaceName;
-    std::vector<std::uint32_t> pendingConfigureSerials;
+    ConfigureSerials configureSerials;
 };
 
 /// Pending configure tuple for ext_session_lock_surface_v1 so dimensions match the acked serial.

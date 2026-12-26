@@ -54,6 +54,9 @@
 #endif
 #endif
 #include "ext-session-lock-v1-client-protocol.h"
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+#include "fifo-v1-client-protocol.h"
+#endif
 #include "idle-inhibit-unstable-v1-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
@@ -287,6 +290,9 @@ struct DecoTestClient
     zwlr_layer_shell_v1* layerShell = nullptr;
     ext_session_lock_manager_v1* sessionLockMgr = nullptr;
     zwp_idle_inhibit_manager_v1* idleInhibitMgr = nullptr;
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+    wp_fifo_manager_v1* fifoMgr = nullptr;
+#endif
 
     int pointerButtonPressCount = 0;
     int pointerButtonReleaseCount = 0;
@@ -356,6 +362,12 @@ struct DecoTestClient
             self->idleInhibitMgr = static_cast<zwp_idle_inhibit_manager_v1*>(
                 wl_registry_bind(reg, name, &zwp_idle_inhibit_manager_v1_interface, 1));
         }
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+        if (std::strcmp(iface, wp_fifo_manager_v1_interface.name) == 0) {
+            self->fifoMgr =
+                static_cast<wp_fifo_manager_v1*>(wl_registry_bind(reg, name, &wp_fifo_manager_v1_interface, 1));
+        }
+#endif
     }
 
     static void onRegistryRemove(void*, wl_registry*, std::uint32_t)
@@ -377,6 +389,11 @@ struct DecoTestClient
 
     ~DecoTestClient()
     {
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+        if (fifoMgr) {
+            wp_fifo_manager_v1_destroy(fifoMgr);
+        }
+#endif
         if (pointer) {
             wl_pointer_destroy(pointer);
         }
@@ -608,6 +625,141 @@ OutputSpec makeOutputSpec(std::int32_t w, std::int32_t h, double scale = 1.0, st
 }
 
 } // namespace
+
+/// A toplevel, a popup or a layer surface that answers a configure only when the test asks for it.
+struct SilentSurface
+{
+    enum class Kind {
+        Toplevel,
+        Popup,
+        Layer,
+    };
+
+    Kind kind = Kind::Toplevel;
+    wl_surface* surface = nullptr;
+    xdg_surface* xdgSurf = nullptr;
+    xdg_toplevel* toplevel = nullptr;
+    xdg_popup* popup = nullptr;
+    xdg_positioner* positioner = nullptr;
+    zwlr_layer_surface_v1* layer = nullptr;
+    ClientShmBuf shmBuf;
+    std::uint32_t serial = 0; ///< Of the last configure
+    int configures = 0;
+    RectI popupPlace; ///< Of the last configure of a popup
+    std::uint32_t token = 0; ///< Of the last answer to a reposition
+
+    bool create(DecoTestClient& client, Compositor& comp, Kind surfaceKind, xdg_surface* parent)
+    {
+        kind = surfaceKind;
+        surface = wl_compositor_create_surface(client.compositor);
+        if (kind == Kind::Layer) {
+            layer = zwlr_layer_shell_v1_get_layer_surface(client.layerShell, surface, nullptr,
+                                                          ZWLR_LAYER_SHELL_V1_LAYER_TOP, "silent");
+            static constexpr zwlr_layer_surface_v1_listener listener{
+                [](void* data, zwlr_layer_surface_v1*, std::uint32_t next, std::uint32_t, std::uint32_t) {
+                    static_cast<SilentSurface*>(data)->note(next);
+                },
+                [](void*, zwlr_layer_surface_v1*) { },
+            };
+            zwlr_layer_surface_v1_add_listener(layer, &listener, this);
+            zwlr_layer_surface_v1_set_size(layer, 80, 60);
+        } else {
+            xdgSurf = xdg_wm_base_get_xdg_surface(client.wmBase, surface);
+            static constexpr xdg_surface_listener listener{
+                [](void* data, xdg_surface*, std::uint32_t next) {
+                    static_cast<SilentSurface*>(data)->note(next);
+                },
+            };
+            xdg_surface_add_listener(xdgSurf, &listener, this);
+            if (kind == Kind::Toplevel) {
+                toplevel = xdg_surface_get_toplevel(xdgSurf);
+            } else {
+                positioner = xdg_wm_base_create_positioner(client.wmBase);
+                xdg_positioner_set_size(positioner, 80, 60);
+                xdg_positioner_set_anchor_rect(positioner, 10, 10, 10, 10);
+                popup = xdg_surface_get_popup(xdgSurf, parent, positioner);
+                static constexpr xdg_popup_listener popupListener{
+                    [](void* data, xdg_popup*, std::int32_t x, std::int32_t y, std::int32_t w, std::int32_t h) {
+                        static_cast<SilentSurface*>(data)->popupPlace = RectI{x, y, w, h};
+                    },
+                    [](void*, xdg_popup*) { },
+                    [](void* data, xdg_popup*, std::uint32_t given) {
+                        static_cast<SilentSurface*>(data)->token = given;
+                    },
+                };
+                xdg_popup_add_listener(popup, &popupListener, this);
+            }
+        }
+        wl_surface_commit(surface);
+        pumpWayland(client.display, comp, 8);
+        return configures == 1 && shmBuf.create(client.shm, 80, 60, 0xFF101820u);
+    }
+
+    void note(std::uint32_t next)
+    {
+        serial = next;
+        ++configures;
+    }
+
+    void acknowledge(std::uint32_t given)
+    {
+        if (layer) {
+            zwlr_layer_surface_v1_ack_configure(layer, given);
+        } else {
+            xdg_surface_ack_configure(xdgSurf, given);
+        }
+    }
+
+    void commitBuffer()
+    {
+        wl_surface_attach(surface, shmBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, 80, 60);
+        wl_surface_commit(surface);
+    }
+
+    void unmap()
+    {
+        wl_surface_attach(surface, nullptr, 0, 0);
+        wl_surface_commit(surface);
+    }
+
+    /// Makes the compositor send one more configure.
+    void causeConfigure(Compositor& comp)
+    {
+        if (kind == Kind::Toplevel) {
+            const ViewId vid = comp.views().ids().back();
+            (void)comp.setViewGeometry(vid, RectI{40, 40, 200, 150});
+        } else if (kind == Kind::Popup) {
+            xdg_positioner_set_offset(positioner, 5, 5);
+            xdg_popup_reposition(popup, positioner, 1);
+        } else {
+            zwlr_layer_surface_v1_set_size(layer, 120, 60);
+            wl_surface_commit(surface);
+        }
+    }
+
+    ~SilentSurface()
+    {
+        if (popup) {
+            xdg_popup_destroy(popup);
+        }
+        if (positioner) {
+            xdg_positioner_destroy(positioner);
+        }
+        if (toplevel) {
+            xdg_toplevel_destroy(toplevel);
+        }
+        if (layer) {
+            zwlr_layer_surface_v1_destroy(layer);
+        }
+        if (xdgSurf) {
+            xdg_surface_destroy(xdgSurf);
+        }
+        if (surface) {
+            wl_surface_destroy(surface);
+        }
+    }
+};
 
 class TestPhase11Session : public QObject
 {
@@ -4792,6 +4944,422 @@ private Q_SLOTS:
         wl_surface_destroy(surf);
         QVERIFY(pump(dpy));
 #endif
+    }
+
+    /// A client unmaps its surface while a configure is on its way, and answers it after that. The answer has no
+    /// effect: the client keeps its connection, and the surface still waits for its new first configure.
+    void testLateAcknowledgeAfterUnmap_data()
+    {
+        QTest::addColumn<int>("kind");
+        QTest::addColumn<QString>("answer");
+        const std::array<std::pair<const char*, SilentSurface::Kind>, 3> kinds{{
+            {"toplevel", SilentSurface::Kind::Toplevel},
+            {"popup", SilentSurface::Kind::Popup},
+            {"layer surface", SilentSurface::Kind::Layer},
+        }};
+        for (const auto& [name, kind] : kinds) {
+            for (const char* const answer : {"after the unmap", "after the new configure", "with the new commit",
+                                             "a serial of no configure", "two times", "an earlier answer again"}) {
+                QTest::addRow("%s, %s", name, answer) << static_cast<int>(kind) << QString::fromLatin1(answer);
+            }
+        }
+    }
+    void testLateAcknowledgeAfterUnmap()
+    {
+        QFETCH(const int, kind);
+        QFETCH(const QString, answer);
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(1280, 720)})));
+        const auto guard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        DecoTestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        DecoWindow parent;
+        QVERIFY(parent.create(client, comp, 400, 300));
+
+        SilentSurface late;
+        QVERIFY(late.create(client, comp, static_cast<SilentSurface::Kind>(kind), parent.xdgSurf));
+        late.acknowledge(late.serial);
+        late.commitBuffer();
+        pumpWayland(client.display, comp, 8);
+        const auto isMapped = [&]() {
+            const std::vector<SurfaceId> ids = comp.surfaces().ids();
+            return comp.surfaces().hot(ids.back())->committed.mapped;
+        };
+        QVERIFY(isMapped());
+        const std::uint32_t first = late.serial;
+        late.causeConfigure(comp);
+        pumpWayland(client.display, comp, 8);
+        const std::uint32_t old = late.serial;
+        QVERIFY(old != first);
+
+        late.unmap();
+        if (answer == QStringLiteral("with the new commit")) {
+            // The answer and the new first commit come together.
+            late.acknowledge(old);
+        } else {
+            pumpWayland(client.display, comp, 8);
+            QVERIFY(!isMapped());
+        }
+        if (answer == QStringLiteral("a serial of no configure")
+            || answer == QStringLiteral("an earlier answer again")) {
+            late.acknowledge(answer == QStringLiteral("a serial of no configure") ? old + 1000 : first);
+            pumpWayland(client.display, comp, 8);
+            QCOMPARE(wl_display_get_error(client.display), EPROTO);
+            return;
+        }
+        if (answer == QStringLiteral("after the unmap") || answer == QStringLiteral("two times")) {
+            late.acknowledge(old);
+            pumpWayland(client.display, comp, 8);
+            QCOMPARE(wl_display_get_error(client.display), 0);
+        }
+        if (answer == QStringLiteral("two times")) {
+            late.acknowledge(old);
+            pumpWayland(client.display, comp, 8);
+            QCOMPARE(wl_display_get_error(client.display), EPROTO);
+            return;
+        }
+        const int before = late.configures;
+        wl_surface_commit(late.surface);
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(wl_display_get_error(client.display), 0);
+        QCOMPARE(late.configures, before + 1);
+        if (answer == QStringLiteral("after the new configure")) {
+            late.acknowledge(old);
+            pumpWayland(client.display, comp, 8);
+            QCOMPARE(wl_display_get_error(client.display), 0);
+        }
+        const auto kindOf = static_cast<SilentSurface::Kind>(kind);
+        const bool isConfigured = kindOf == SilentSurface::Kind::Layer
+            ? comp.layerSurfaces().hot(comp.layerSurfaces().ids().back())->configured
+            : comp.xdgSurfaces().hot(comp.xdgSurfaces().ids().back())->configured;
+        QVERIFY(!isConfigured);
+        // The answer to the new configure counts.
+        late.acknowledge(late.serial);
+        late.commitBuffer();
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(wl_display_get_error(client.display), 0);
+        QVERIFY(isMapped());
+    }
+
+    /// A surface that shows its content with only the late answer breaks the protocol, as one with no answer does.
+    void testLateAcknowledgeDoesNotMap_data()
+    {
+        QTest::addColumn<int>("kind");
+        QTest::newRow("toplevel") << static_cast<int>(SilentSurface::Kind::Toplevel);
+        QTest::newRow("popup") << static_cast<int>(SilentSurface::Kind::Popup);
+        QTest::newRow("layer surface") << static_cast<int>(SilentSurface::Kind::Layer);
+    }
+    void testLateAcknowledgeDoesNotMap()
+    {
+        QFETCH(const int, kind);
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(1280, 720)})));
+        const auto guard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        DecoTestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        DecoWindow parent;
+        QVERIFY(parent.create(client, comp, 400, 300));
+        SilentSurface late;
+        QVERIFY(late.create(client, comp, static_cast<SilentSurface::Kind>(kind), parent.xdgSurf));
+        late.acknowledge(late.serial);
+        late.commitBuffer();
+        pumpWayland(client.display, comp, 8);
+        late.causeConfigure(comp);
+        pumpWayland(client.display, comp, 8);
+        const std::uint32_t old = late.serial;
+        late.unmap();
+        wl_surface_commit(late.surface);
+        pumpWayland(client.display, comp, 8);
+        late.acknowledge(old);
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(wl_display_get_error(client.display), 0);
+        late.commitBuffer();
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(wl_display_get_error(client.display), EPROTO);
+    }
+
+    /// The unmap waits in the queue of commits. The answer comes before the compositor applies the unmap.
+    void testLateAcknowledgeWhileTheUnmapWaits_data()
+    {
+        QTest::addColumn<int>("kind");
+        QTest::addColumn<bool>("answersAgain"); ///< The client answers the new configure too.
+        for (const bool answersAgain : {false, true}) {
+            const char* const end = answersAgain ? "it maps again" : "it answers no more";
+            QTest::addRow("toplevel, %s", end) << static_cast<int>(SilentSurface::Kind::Toplevel) << answersAgain;
+            QTest::addRow("popup, %s", end) << static_cast<int>(SilentSurface::Kind::Popup) << answersAgain;
+            QTest::addRow("layer surface, %s", end) << static_cast<int>(SilentSurface::Kind::Layer) << answersAgain;
+        }
+    }
+    void testLateAcknowledgeWhileTheUnmapWaits()
+    {
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+        QFETCH(const int, kind);
+        QFETCH(const bool, answersAgain);
+        const auto kindOf = static_cast<SilentSurface::Kind>(kind);
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(1280, 720)})));
+        const auto guard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        DecoTestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        QVERIFY(client.fifoMgr);
+        DecoWindow parent;
+        QVERIFY(parent.create(client, comp, 400, 300));
+        SilentSurface late;
+        QVERIFY(late.create(client, comp, kindOf, parent.xdgSurf));
+        late.acknowledge(late.serial);
+        late.commitBuffer();
+        pumpWayland(client.display, comp, 8);
+        late.causeConfigure(comp);
+        pumpWayland(client.display, comp, 8);
+        const std::uint32_t old = late.serial;
+
+        wp_fifo_v1* const fifo = wp_fifo_manager_v1_get_fifo(client.fifoMgr, late.surface);
+        const auto fifoGuard = qScopeGuard([fifo]() {
+            wp_fifo_v1_destroy(fifo);
+        });
+        wp_fifo_v1_set_barrier(fifo);
+        late.commitBuffer();
+        wp_fifo_v1_wait_barrier(fifo);
+        late.unmap();
+        pumpWayland(client.display, comp, 8);
+        const SurfaceId sid = kindOf == SilentSurface::Kind::Layer
+            ? comp.layerSurfaces().hot(comp.layerSurfaces().ids().back())->surface
+            : comp.xdgSurfaces().hot(comp.xdgSurfaces().ids().back())->surface;
+        QCOMPARE(comp.commitQueues().pendingCount(sid), std::size_t{1});
+        QVERIFY(comp.surfaces().hot(sid)->committed.mapped);
+        late.acknowledge(old);
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(wl_display_get_error(client.display), 0);
+
+        comp.commitOutputFrame(comp.primaryOutput(), 1, 16'000'000ULL);
+        pumpWayland(client.display, comp, 8);
+        QVERIFY(!comp.surfaces().hot(sid)->committed.mapped);
+        const int before = late.configures;
+        wl_surface_commit(late.surface);
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(late.configures, before + 1);
+        if (answersAgain) {
+            late.acknowledge(late.serial);
+        }
+        late.commitBuffer();
+        pumpWayland(client.display, comp, 8);
+        // The late answer is not one for the new configure.
+        QCOMPARE(wl_display_get_error(client.display), answersAgain ? 0 : EPROTO);
+        if (answersAgain) {
+            QVERIFY(comp.surfaces().hot(sid)->committed.mapped);
+        }
+#else
+        QSKIP("fifo-v1 is not available");
+#endif
+    }
+
+    /// A popup gets a new place, and it unmaps before the client takes that place. Its next map has the new place, and
+    /// the client hears of it with the first configure.
+    void testAPopupThatMapsAgainHasItsNewPlace_data()
+    {
+        QTest::addColumn<QString>("request");
+        for (const char* const request : {"before the unmap", "after the unmap", "while the unmap waits"}) {
+            QTest::newRow(request) << QString::fromLatin1(request);
+        }
+    }
+    void testAPopupThatMapsAgainHasItsNewPlace()
+    {
+        QFETCH(const QString, request);
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(1280, 720)})));
+        const auto guard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        DecoTestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        DecoWindow parent;
+        QVERIFY(parent.create(client, comp, 400, 300));
+        SilentSurface late;
+        QVERIFY(late.create(client, comp, SilentSurface::Kind::Popup, parent.xdgSurf));
+        late.acknowledge(late.serial);
+        late.commitBuffer();
+        pumpWayland(client.display, comp, 8);
+        const RectI place = late.popupPlace;
+        const RectI moved{place.x + 5, place.y + 5, place.width, place.height};
+        if (request == QStringLiteral("while the unmap waits")) {
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+            // An answered commit and the unmap wait in the queue. The popup keeps its place until it unmaps.
+            QVERIFY(client.fifoMgr);
+            wp_fifo_v1* const fifo = wp_fifo_manager_v1_get_fifo(client.fifoMgr, late.surface);
+            const auto fifoGuard = qScopeGuard([fifo]() {
+                wp_fifo_v1_destroy(fifo);
+            });
+            xdg_popup_reposition(late.popup, late.positioner, 7);
+            pumpWayland(client.display, comp, 8);
+            wp_fifo_v1_set_barrier(fifo);
+            late.commitBuffer();
+            late.acknowledge(late.serial);
+            wp_fifo_v1_wait_barrier(fifo);
+            wp_fifo_v1_set_barrier(fifo);
+            late.commitBuffer();
+            wp_fifo_v1_wait_barrier(fifo);
+            late.unmap();
+            pumpWayland(client.display, comp, 8);
+            const int before = late.configures;
+            late.causeConfigure(comp);
+            pumpWayland(client.display, comp, 8);
+            QCOMPARE(late.configures, before);
+            const XdgPopupId popup = comp.xdgPopups().ids().back();
+            const SurfaceId sid = comp.xdgPopups().hot(popup)->surface;
+            QCOMPARE(comp.commitQueues().pendingCount(sid), std::size_t{2});
+            comp.commitOutputFrame(comp.primaryOutput(), 1, 16'000'000ULL);
+            QCOMPARE(comp.commitQueues().pendingCount(sid), std::size_t{1});
+            QCOMPARE(comp.xdgPopups().hot(popup)->geometry, place);
+            comp.commitOutputFrame(comp.primaryOutput(), 2, 32'000'000ULL);
+            pumpWayland(client.display, comp, 8);
+            QVERIFY(!comp.surfaces().hot(sid)->committed.mapped);
+#else
+            QSKIP("fifo-v1 is not available");
+#endif
+        } else if (request == QStringLiteral("after the unmap")) {
+            late.unmap();
+            pumpWayland(client.display, comp, 8);
+            const int before = late.configures;
+            late.causeConfigure(comp);
+            pumpWayland(client.display, comp, 8);
+            // The first configure comes only after the new first commit.
+            QCOMPARE(late.configures, before);
+        } else {
+            late.causeConfigure(comp);
+            pumpWayland(client.display, comp, 8);
+            QCOMPARE(late.popupPlace, moved);
+            late.unmap();
+            late.acknowledge(late.serial);
+            pumpWayland(client.display, comp, 8);
+        }
+        late.popupPlace = {};
+        wl_surface_commit(late.surface);
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(late.popupPlace, moved);
+        QCOMPARE(late.token, 1u);
+        late.acknowledge(late.serial);
+        late.commitBuffer();
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(wl_display_get_error(client.display), 0);
+        QCOMPARE(comp.xdgPopups().hot(comp.xdgPopups().ids().back())->geometry, moved);
+    }
+
+    /// A change of the states sends nothing to a window that unmapped. Its next first configure carries them.
+    void testNoStateConfigureBeforeTheFirstOne()
+    {
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(1280, 720)})));
+        const auto guard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        DecoTestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        SilentSurface late;
+        QVERIFY(late.create(client, comp, SilentSurface::Kind::Toplevel, nullptr));
+        late.acknowledge(late.serial);
+        late.commitBuffer();
+        pumpWayland(client.display, comp, 8);
+        const XdgToplevelId toplevel = comp.xdgToplevels().ids().back();
+        QVERIFY(comp.xdgShell().sendToplevelStateConfigure(toplevel) != 0);
+        late.unmap();
+        pumpWayland(client.display, comp, 8);
+        const int before = late.configures;
+        QCOMPARE(comp.xdgShell().sendToplevelStateConfigure(toplevel), 0u);
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(late.configures, before);
+    }
+
+    /// A client that did not run for a time answers all its configures in their order.
+    void testAClientAnswersManyConfigures_data()
+    {
+        testLateAcknowledgeDoesNotMap_data();
+    }
+    void testAClientAnswersManyConfigures()
+    {
+        QFETCH(const int, kind);
+        const auto kindOf = static_cast<SilentSurface::Kind>(kind);
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(1280, 720)})));
+        const auto guard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        DecoTestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        DecoWindow parent;
+        QVERIFY(parent.create(client, comp, 400, 300));
+        SilentSurface late;
+        QVERIFY(late.create(client, comp, kindOf, parent.xdgSurf));
+        late.acknowledge(late.serial);
+        late.commitBuffer();
+        pumpWayland(client.display, comp, 8);
+        std::vector<std::uint32_t> serials;
+        for (int i = 0; i < 200; ++i) {
+            const int before = late.configures;
+            if (kindOf == SilentSurface::Kind::Layer) {
+                zwlr_layer_surface_v1_set_size(late.layer, 100 + i, 60);
+                wl_surface_commit(late.surface);
+            } else if (kindOf == SilentSurface::Kind::Popup) {
+                late.causeConfigure(comp);
+            } else {
+                (void)comp.setViewGeometry(comp.views().ids().back(), RectI{40, 40, 200 + i, 150});
+            }
+            pumpWayland(client.display, comp, 2);
+            QVERIFY(late.configures > before);
+            serials.push_back(late.serial);
+        }
+        for (const std::uint32_t serial : serials) {
+            late.acknowledge(serial);
+        }
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(wl_display_get_error(client.display), 0);
+    }
+
+    /// A client that never answers does not make the list grow without end, and its late answers are no error.
+    void testTheListOfConfiguresHasALimit()
+    {
+        ConfigureSerials serials;
+        constexpr std::uint32_t kStart = 0xFFFFFF00u; // The serials pass zero.
+        constexpr std::uint32_t kCount = 5000;
+        for (std::uint32_t i = 0; i < kCount; ++i) {
+            serials.add(kStart + i);
+            QVERIFY(serials.size() <= ConfigureSerials::kLimit);
+        }
+        QCOMPARE(serials.acknowledge(kStart), ConfigureSerials::Answer::Current);
+        QCOMPARE(serials.acknowledge(kStart + kCount), ConfigureSerials::Answer::Unknown);
+        ConfigureSerials unmapped = serials;
+        unmapped.reset();
+        unmapped.add(kStart + kCount);
+        QCOMPARE(unmapped.acknowledge(kStart), ConfigureSerials::Answer::Late);
+        QCOMPARE(unmapped.acknowledge(kStart + kCount - 1), ConfigureSerials::Answer::Late);
+        QCOMPARE(unmapped.acknowledge(kStart + kCount), ConfigureSerials::Answer::Current);
+        QCOMPARE(serials.acknowledge(kStart + kCount - 2), ConfigureSerials::Answer::Current);
+        // The client answered a later one.
+        QCOMPARE(serials.acknowledge(kStart), ConfigureSerials::Answer::Unknown);
+        QCOMPARE(serials.size(), std::size_t{1});
+
+        // The same for a client that maps and unmaps and answers nothing.
+        for (std::uint32_t i = kCount; i < 2 * kCount; ++i) {
+            serials.add(kStart + i);
+            serials.reset();
+            QVERIFY(serials.size() <= ConfigureSerials::kLimit);
+        }
+        QCOMPARE(serials.acknowledge(kStart + kCount), ConfigureSerials::Answer::Late);
+        QCOMPARE(serials.acknowledge(kStart + 2 * kCount - 1), ConfigureSerials::Answer::Late);
+        QCOMPARE(serials.size(), std::size_t{0});
+
+        // An answer to a configure before the last answered one is an error, also after an unmap.
+        ConfigureSerials order;
+        order.add(1);
+        order.add(2);
+        order.reset();
+        QCOMPARE(order.acknowledge(2), ConfigureSerials::Answer::Late);
+        QCOMPARE(order.acknowledge(1), ConfigureSerials::Answer::Unknown);
     }
 
 private:

@@ -802,6 +802,9 @@ add_executable(test_phase11_session
     "${TEST_SESSION_LOCK_CLIENT_HDR}"
     "${TEST_IDLE_INHIBIT_CLIENT_HDR}"
 )
+if(TEST_FIFO_CLIENT_HDR)
+    target_sources(test_phase11_session PRIVATE "${TEST_FIFO_CLIENT_HDR}")
+endif()
 add_dependencies(test_phase11_session phosphor_wayland_backend)
 if(TARGET phosphor_test_xdg_system_bell_client_header)
     add_dependencies(test_phase11_session phosphor_test_xdg_system_bell_client_header)
