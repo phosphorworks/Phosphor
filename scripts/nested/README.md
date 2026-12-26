@@ -29,8 +29,8 @@ state through `phosphorctl`.
 5. Run `./scripts/nested/dump-windows.sh`, `./scripts/nested/capture.sh /tmp/out.png` or
    `./scripts/nested/record.sh /tmp/out.mp4 10`.
 
-`run-nested.sh` passes unknown options to Phosphor. A shell such as Lambent shows the placement state only when
-Phosphor publishes the placement D-Bus API. Test mode does not publish it by default, so add `--session-bus`:
+`run-nested.sh` passes unknown options to Phosphor. In test mode, a screen reader on the private session bus cannot
+read Phosphor by default. To let one read it, add `--session-bus`:
 
 ```sh
 ./scripts/nested/run-nested.sh --output 1920x1080 --session-bus

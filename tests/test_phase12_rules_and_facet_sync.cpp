@@ -494,7 +494,6 @@ private Q_SLOTS:
         comp.setEffectsConfig(fx);
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         opts.enableEffectsRuntime = false;
         PlacementController placement(&comp, opts);
@@ -604,7 +603,6 @@ private Q_SLOTS:
         });
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         opts.enableEffectsRuntime = true;
         opts.discoverSystemEffectPacks = false;
@@ -828,7 +826,6 @@ private Q_SLOTS:
             comp.shutdown();
         });
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
         const auto placementGuard = qScopeGuard([&placement]() {
@@ -1022,7 +1019,6 @@ private Q_SLOTS:
         });
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         opts.enableEffectsRuntime = true;
         opts.discoverSystemEffectPacks = false;
@@ -1268,7 +1264,6 @@ private Q_SLOTS:
         });
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         opts.enableEffectsRuntime = true;
         opts.discoverSystemEffectPacks = false;
@@ -1612,7 +1607,6 @@ private Q_SLOTS:
         comp.setDecorationMode(DecorationMode::ServerSide);
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         opts.enableEffectsRuntime = false;
         opts.discoverSystemEffectPacks = false;

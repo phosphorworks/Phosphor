@@ -664,7 +664,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 # In-process placement bridge: PhosphorHost (IHost) + PlacementController (EngineRuntime +
-# EnginePlacementTransport + PlacementDragTracker + PlacementIpcHost + PlacementDBusHost + InProcessOverlayHost).
+# EnginePlacementTransport + PlacementDragTracker + PlacementIpcHost + InProcessOverlayHost).
 add_library(phosphor_placement STATIC
     src/placement/InProcessOverlayHost.h
     src/placement/inprocessoverlayhost.cpp
@@ -710,7 +710,6 @@ target_link_libraries(phosphor_placement
         PhosphorEngineRules::PhosphorEngineRules
         PhosphorEngineRuntime::PhosphorEngineRuntime
         PhosphorIdentity::PhosphorIdentity
-        PhosphorPlacementDBus::PhosphorPlacementDBus
         PhosphorPlacementIpcHost::PhosphorPlacementIpcHost
         PhosphorProtocol::PhosphorProtocol
         PhosphorScreens::PhosphorScreens
@@ -727,7 +726,6 @@ target_link_libraries(phosphor_placement
         PhosphorZoneRenderingQmlplugin
         PkgConfig::XKBCOMMON
         Qt6::Core
-        Qt6::DBus
         Qt6::Gui
         Qt6::Qml
         Qt6::Quick

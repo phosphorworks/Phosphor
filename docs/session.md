@@ -348,10 +348,8 @@ test does not depend on animation timing or on how long it runs, and does not to
   `session.idleLockTimeoutSec` or `session.idleDpmsTimeoutSec`. A headless test session has no input that can wake
   it. With the normal defaults, it locks after 5 minutes and its outputs stay black after 10 minutes. The Session
   page of the settings app writes both keys, so applying that page in a test session turns the timers on again.
-- By default, test mode does not publish the placement D-Bus API (`org.phosphor_works.Placement`). A desktop daemon
-  can already own that name on the user's session bus. Pass `--session-bus` to publish the API on a private session
-  bus, such as the bus of a nested test session. Shells such as Lambent read placement state only over this API. The
-  same option lets a screen reader on that bus read Phosphor.
+- By default, a screen reader cannot read Phosphor in test mode, because the session bus can be the bus of the user.
+  To let a screen reader read Phosphor, pass `--session-bus` on a private session bus, such as that of a nested session.
 
 With `--session-bus`, Phosphor checks `DBUS_SESSION_BUS_ADDRESS` before it connects to any bus. It exits when it
 refuses the address:

@@ -13,9 +13,8 @@
 #include <QCryptographicHash>
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
-#include <QDBusInterface>
-#include <QDBusReply>
-#include <QDBusVariant>
+#include <QDBusMessage>
+#include <QDBusVirtualObject>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -481,6 +480,28 @@ std::uint64_t zeroClock()
     return 0;
 }
 
+/// The accessibility bus of a desktop without a screen reader. It counts the reads of its state.
+class FakeAccessibilityBus : public QDBusVirtualObject
+{
+public:
+    int statusCalls = 0;
+
+    [[nodiscard]] QString introspect(const QString&) const override
+    {
+        return {};
+    }
+
+    bool handleMessage(const QDBusMessage& message, const QDBusConnection& connection) override
+    {
+        if (message.member() != QLatin1String("GetAll")) {
+            return false;
+        }
+        ++statusCalls;
+        const QVariantMap status{{QStringLiteral("ScreenReaderEnabled"), false}, {QStringLiteral("IsEnabled"), false}};
+        return connection.send(message.createReply(status));
+    }
+};
+
 bool placementServiceRegistered()
 {
     const QDBusConnection bus = QDBusConnection::sessionBus();
@@ -497,7 +518,7 @@ private Q_SLOTS:
     void classifiesSessionBusAddresses();
     void sessionBusRefusesUnsafeBuses();
     void switchesWithoutTestModeWarn();
-    void sessionBusPublishesPlacementOnlyWhenAsked();
+    void theSessionBusIsForAScreenReaderOnly();
     void animationsStayOnWithTheSwitch();
     void thePlacementSocketIsForItsDisplay();
     void anotherHolderKeepsThePlacementSocket();
@@ -625,21 +646,40 @@ void TestTestMode::switchesWithoutTestModeWarn()
     QVERIFY2(err.contains("work only with --test-mode"), err.constData());
 }
 
-void TestTestMode::sessionBusPublishesPlacementOnlyWhenAsked()
+void TestTestMode::theSessionBusIsForAScreenReaderOnly()
 {
     const QString address = privateTestBus();
     if (address.isEmpty()) {
         QFAIL(kNeedsPrivateBus);
     }
-    QVERIFY(QDBusConnection::sessionBus().isConnected());
+    const QString connection = QStringLiteral("accessibility-bus");
+    FakeAccessibilityBus fake;
+    QDBusConnection bus = QDBusConnection::connectToBus(QDBusConnection::SessionBus, connection);
+    const auto disconnect = qScopeGuard([&connection] {
+        QDBusConnection::disconnectFromBus(connection);
+    });
+    QVERIFY(bus.registerVirtualObject(QStringLiteral("/org/a11y"), &fake, QDBusConnection::SubPath));
+    QVERIFY(bus.registerService(QStringLiteral("org.a11y.Bus")));
+
+    // The check of the placement service sees one that is there.
+    QVERIFY(bus.registerService(kPlacementService));
+    QVERIFY(placementServiceRegistered());
+    QVERIFY(bus.unregisterService(kPlacementService));
     QVERIFY(!placementServiceRegistered());
 
+    const auto engineRuns = [](PhosphorProcess& phosphor) {
+        return phosphor.callOn(phosphor.placementSocketPath(), QStringLiteral("placement.status"))
+            .object.value(QStringLiteral("running"))
+            .toBool();
+    };
     {
         PhosphorProcess phosphor;
         QVERIFY(phosphor.isValid());
         phosphor.usePrivateBus(address);
         QVERIFY2(phosphor.start({}), phosphor.readStderr().constData());
-        QVERIFY(phosphor.call(QStringLiteral("placement.status")).object.value(QStringLiteral("running")).toBool());
+        QVERIFY(engineRuns(phosphor));
+        QTest::qWait(300);
+        QCOMPARE(fake.statusCalls, 0);
         QVERIFY(!placementServiceRegistered());
     }
     {
@@ -647,9 +687,10 @@ void TestTestMode::sessionBusPublishesPlacementOnlyWhenAsked()
         QVERIFY(phosphor.isValid());
         phosphor.usePrivateBus(address);
         QVERIFY2(phosphor.start({QStringLiteral("--session-bus")}), phosphor.readStderr().constData());
-        QTRY_VERIFY_WITH_TIMEOUT(placementServiceRegistered(), 10000);
-        phosphor.stop();
-        QTRY_VERIFY_WITH_TIMEOUT(!placementServiceRegistered(), 10000);
+        // Phosphor asks on this bus whether a screen reader runs.
+        QTRY_VERIFY_WITH_TIMEOUT(fake.statusCalls > 0, 10000);
+        QVERIFY(engineRuns(phosphor));
+        QVERIFY(!placementServiceRegistered());
     }
 }
 
@@ -959,32 +1000,21 @@ void TestTestMode::programsReportTheProjectVersion()
 
 void TestTestMode::configReloadKeepsUnsavedEngineEdits()
 {
-    const QString address = privateTestBus();
-    if (address.isEmpty()) {
-        QFAIL(kNeedsPrivateBus);
-    }
     PhosphorProcess phosphor;
     QVERIFY(phosphor.isValid());
-    phosphor.usePrivateBus(address);
-    QVERIFY2(phosphor.start({QStringLiteral("--session-bus")}), phosphor.readStderr().constData());
-    QTRY_VERIFY_WITH_TIMEOUT(placementServiceRegistered(), 10000);
-
-    QDBusInterface settings(kPlacementService, QStringLiteral("/org/phosphor_works/Placement"),
-                            QStringLiteral("org.phosphor_works.Placement.Settings"), QDBusConnection::sessionBus());
-    QVERIFY2(settings.isValid(), qPrintable(settings.lastError().message()));
-    const auto snappingEnabled = [&settings]() {
-        const QDBusReply<QDBusVariant> reply =
-            settings.call(QStringLiteral("getSetting"), QStringLiteral("snappingEnabled"));
-        return reply.isValid() ? reply.value().variant().toBool() : true;
+    QVERIFY2(phosphor.start({QStringLiteral("--animations")}), phosphor.readStderr().constData());
+    const auto animates = [&phosphor]() -> std::optional<bool> {
+        const QJsonValue value =
+            phosphor.call(QStringLiteral("effects.status")).object.value(QStringLiteral("animationsEnabled"));
+        return value.isBool() ? std::optional(value.toBool()) : std::nullopt;
     };
-    QCOMPARE(snappingEnabled(), true);
-    const QDBusReply<bool> set = settings.call(QStringLiteral("setSetting"), QStringLiteral("snappingEnabled"),
-                                               QVariant::fromValue(QDBusVariant(false)));
-    QVERIFY2(set.isValid() && set.value(), qPrintable(set.error().message()));
+    QCOMPARE(animates(), std::optional(true));
+    const CallResult set = phosphor.call(QStringLiteral("effects.setAnimations"), {QStringLiteral("enabled=false")});
+    QVERIFY2(set.exitCode == 0, set.stderrText.constData());
 
-    // The engine saves an edit after a short delay. A reload within that delay keeps the edit.
+    // The engine saves this edit after a short delay. A reload within that delay keeps the edit.
     QCOMPARE(phosphor.call(QStringLiteral("config.reload")).exitCode, 0);
-    QCOMPARE(snappingEnabled(), false);
+    QCOMPARE(animates(), std::optional(false));
 }
 
 void TestTestMode::recorderRepeatsFramesOnTheGrid()

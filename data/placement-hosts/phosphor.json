@@ -1,7 +1,7 @@
 {
     "Id": "phosphor",
     "Name": "Phosphor",
-    "BusName": "org.phosphor_works.Placement",
+    "SocketRole": "phosphor-placement",
     "Backend": "json",
     "ConfigPath": "$XDG_CONFIG_HOME/phosphor-works/phosphor/config.json",
     "Desktops": ["Phosphor"]

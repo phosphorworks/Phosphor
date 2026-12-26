@@ -1186,7 +1186,6 @@ struct ModeFixture
             return false;
         }
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = appDirectoryName;
         const QString directory = env.dir.path() + QStringLiteral("/config/phosphor-works/") + appDirectoryName;
         sessionPath = directory + QStringLiteral("/session.json");
@@ -3649,7 +3648,6 @@ private Q_SLOTS:
         comp.setClockOverrideNs(20'000'000'000ULL);
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = QStringLiteral("phosphor-test-p6-resize");
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
@@ -3789,7 +3787,6 @@ private Q_SLOTS:
         const OutputId out1 = comp.outputs().ids().front();
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = QStringLiteral("phosphor-test-p6-scrolling");
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
@@ -4211,7 +4208,6 @@ private Q_SLOTS:
         QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = QStringLiteral("phosphor-test-p6-ipc");
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
@@ -7063,7 +7059,6 @@ private Q_SLOTS:
         QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = QStringLiteral("phosphor-test-p6-regressions");
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
@@ -7135,7 +7130,6 @@ private Q_SLOTS:
         comp.setDecorationStyle(style);
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = QStringLiteral("phosphor-test-p6-ssd-coalesce");
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
@@ -7333,7 +7327,6 @@ private Q_SLOTS:
             comp.setDecorationMode(DecorationMode::ClientSide);
 
             PlacementControllerOptions opts;
-            opts.registerOnSessionBus = false;
             opts.appDirectoryName = QStringLiteral("phosphor-test-p6-fluid-scroll");
             PlacementController placement(&comp, opts);
             QVERIFY(placement.start());
@@ -7499,7 +7492,6 @@ private Q_SLOTS:
             comp.setClockOverrideNs(1'000'000'000ULL);
 
             PlacementControllerOptions opts;
-            opts.registerOnSessionBus = false;
             opts.appDirectoryName = QStringLiteral("phosphor-test-p6-fluid-timeout");
             PlacementController placement(&comp, opts);
             QVERIFY(placement.start());
@@ -7626,7 +7618,6 @@ private Q_SLOTS:
         });
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = QStringLiteral("phosphor-test-p6-disconnect-flush");
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
@@ -7716,7 +7707,6 @@ private Q_SLOTS:
         const OutputId out2 = comp.outputs().ids().at(1);
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = QStringLiteral("phosphor-test-p6-stage3");
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
@@ -7847,7 +7837,6 @@ private Q_SLOTS:
         });
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
@@ -7944,7 +7933,6 @@ private Q_SLOTS:
         QVERIFY(out2.isValid());
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
@@ -8116,7 +8104,6 @@ private Q_SLOTS:
         QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
@@ -8181,7 +8168,6 @@ private Q_SLOTS:
         QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         opts.appDirectoryName = QStringLiteral("phosphor-test-p6-minsize");
         PlacementController placement(&comp, opts);
@@ -8405,7 +8391,6 @@ private Q_SLOTS:
         QCOMPARE(comp.outputs().hot(outputId)->logicalGeometry, (RectI{0, 0, 1200, 800}));
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         opts.appDirectoryName = QStringLiteral("phosphor-test-p6-window-geometry");
         PlacementController placement(&comp, opts);
@@ -9610,7 +9595,6 @@ private Q_SLOTS:
         QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         opts.appDirectoryName = QStringLiteral("phosphor-test-p6-scroll-minsize");
         PlacementController placement(&comp, opts);
@@ -9718,7 +9702,6 @@ private Q_SLOTS:
         QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         opts.appDirectoryName = QStringLiteral("phosphor-test-p6-rules-minsize");
         PlacementController placement(&comp, opts);
@@ -9802,7 +9785,6 @@ private Q_SLOTS:
         QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         opts.appDirectoryName = QStringLiteral("phosphor-test-p6-removal-minsize");
         PlacementController placement(&comp, opts);
@@ -9893,7 +9875,6 @@ private Q_SLOTS:
         QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         opts.appDirectoryName = QStringLiteral("phosphor-test-p6-output-return");
         PlacementController placement(&comp, opts);
@@ -9983,7 +9964,6 @@ private Q_SLOTS:
         QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         opts.appDirectoryName = QStringLiteral("phosphor-test-p6-scale-minsize");
         PlacementController placement(&comp, opts);
@@ -10080,7 +10060,6 @@ private Q_SLOTS:
         QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         opts.appDirectoryName = QStringLiteral("phosphor-test-p6-overflow-min");
         PlacementController placement(&comp, opts);
@@ -10238,7 +10217,6 @@ private Q_SLOTS:
         QVERIFY(ws2.isValid());
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
@@ -10390,7 +10368,6 @@ private Q_SLOTS:
         };
         QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p6-tabrows"));
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = QStringLiteral("phosphor-p6-tabrows-test");
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
@@ -10493,7 +10470,6 @@ private Q_SLOTS:
         QVERIFY(ws1.isValid() && ws2.isValid());
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = QStringLiteral("phosphor-p6-corr-test");
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
@@ -14464,7 +14440,6 @@ private Q_SLOTS:
         }
         f.placement->stop();
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = name;
         f.placement = std::make_unique<PlacementController>(&f.comp, opts);
         QVERIFY(f.placement->start());
@@ -15372,7 +15347,6 @@ private Q_SLOTS:
         f.placement->stop();
         QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Default)); // No session keeps "off".
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = name;
         f.placement = std::make_unique<PlacementController>(&f.comp, opts);
         QVERIFY(f.placement->start());
@@ -15928,7 +15902,6 @@ private Q_SLOTS:
         }
         f.placement->stop();
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = name;
         f.placement = std::make_unique<PlacementController>(&f.comp, opts);
         QVERIFY(f.placement->start());

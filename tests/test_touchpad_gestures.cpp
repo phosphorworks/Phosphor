@@ -575,7 +575,6 @@ void TestTouchpadGestures::placementControllerClaimingAndPassthrough()
     std::vector<RecordedAction> actions;
 
     PlacementControllerOptions opts;
-    opts.registerOnSessionBus = false;
     opts.enableInProcessOverlays = false;
     opts.enableEffectsRuntime = false;
     PlacementController controller(&comp, opts);
@@ -886,7 +885,6 @@ void TestTouchpadGestures::scrollingContinuousPanAndAutotileDispatch()
     std::vector<RecordedAction> actions;
 
     PlacementControllerOptions opts;
-    opts.registerOnSessionBus = false;
     opts.enableInProcessOverlays = false;
     opts.enableEffectsRuntime = true;
     opts.discoverSystemEffectPacks = false;

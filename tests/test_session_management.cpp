@@ -2152,7 +2152,6 @@ private Q_SLOTS:
         QVERIFY(out2.isValid());
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.enableInProcessOverlays = false;
         opts.enableEffectsRuntime = false;
         opts.discoverSystemEffectPacks = false;

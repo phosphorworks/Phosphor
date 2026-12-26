@@ -1357,7 +1357,6 @@ private Q_SLOTS:
         QGuiApplication::setPalette(light);
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = QStringLiteral("test-phosphor-p7c");
         opts.gpuDevice = &gpu;
         opts.renderer = &renderer;
@@ -1773,7 +1772,6 @@ private Q_SLOTS:
             comp.shutdown();
         });
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = QStringLiteral("test-phosphor-p7c-switcher");
         opts.gpuDevice = &gpu;
         opts.renderer = &renderer;
@@ -2062,7 +2060,6 @@ private Q_SLOTS:
         });
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = QStringLiteral("test-phosphor-p7c");
         opts.gpuDevice = &gpu;
         opts.renderer = &renderer;
@@ -2326,7 +2323,6 @@ private Q_SLOTS:
         config.applyTo(comp);
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = false;
         opts.appDirectoryName = QStringLiteral("test-phosphor-p7c");
         PlacementController controller(&comp, opts);
         QVERIFY(controller.start());

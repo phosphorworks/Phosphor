@@ -11,18 +11,14 @@
 #include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
-#include <PhosphorProtocol/ServiceConstants.h>
+#include <PhosphorIpc/IpcClient.h>
+#include <PhosphorIpc/IpcRouter.h>
+#include <PhosphorPlacementIpc/PlacementIpcHost.h>
 
 #include "xdg-shell-client-protocol.h"
 #include <wayland-client.h>
 
 #include <QCoreApplication>
-#include <QDBusConnection>
-#include <QDBusConnectionInterface>
-#include <QDBusError>
-#include <QDBusMessage>
-#include <QDBusPendingCall>
-#include <QDBusReply>
 #include <QDir>
 #include <QFile>
 #include <QGuiApplication>
@@ -39,6 +35,7 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 #include <cstring>
 #include <linux/input-event-codes.h>
 #include <memory>
+#include <optional>
 #include <poll.h>
 #include <string>
 #include <sys/mman.h>
@@ -47,7 +44,8 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 #include <vector>
 
 using namespace Phosphor;
-namespace Service = PhosphorProtocol::Service;
+using PhosphorIpc::IpcClient;
+using PhosphorIpc::IpcReply;
 
 namespace {
 
@@ -329,7 +327,7 @@ struct TestToplevel
     }
 };
 
-QString makeProxyJson(const QRect& rect, const QVector<QPair<QString, QRect>>& cells)
+QJsonObject makeProxy(const QRect& rect, const QVector<QPair<QString, QRect>>& cells)
 {
     QJsonObject root;
     root.insert(QStringLiteral("rect"), QJsonArray{rect.x(), rect.y(), rect.width(), rect.height()});
@@ -339,21 +337,64 @@ QString makeProxyJson(const QRect& rect, const QVector<QPair<QString, QRect>>& c
                                {QStringLiteral("rect"), QJsonArray{r.x(), r.y(), r.width(), r.height()}}});
     }
     root.insert(QStringLiteral("cells"), arr);
-    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    return root;
 }
 
-QDBusMessage callPlacement(QDBusConnection& conn, const QString& iface, const QString& method, const QVariantList& args)
+/// The placement socket of a controller. The program also checks the calls of a locked session.
+struct PlacementSocket
 {
-    QDBusMessage msg = QDBusMessage::createMethodCall(Service::Name, Service::ObjectPath, iface, method);
-    msg.setArguments(args);
-    QDBusPendingCall pending = conn.asyncCall(msg, 3000);
-    const bool finished = QTest::qWaitFor(
-        [&pending]() {
-            return pending.isFinished();
-        },
-        3000);
-    Q_UNUSED(finished)
-    return pending.reply();
+    PlacementController& placement;
+    QTemporaryDir dir;
+    PhosphorIpc::IpcRouter router;
+
+    explicit PlacementSocket(PlacementController& controller)
+        : placement(controller)
+    {
+    }
+
+    ~PlacementSocket()
+    {
+        if (auto* const host = placement.ipcHost()) {
+            host->unregister();
+        }
+    }
+
+    bool start()
+    {
+        return dir.isValid() && placement.ipcHost() && placement.ipcHost()->registerOn(router) && router.start(path());
+    }
+
+    [[nodiscard]] QString path() const
+    {
+        return dir.filePath(QStringLiteral("placement.sock"));
+    }
+};
+
+IpcReply callPlacement(IpcClient& client, const QString& target, const QString& function, const QJsonArray& args)
+{
+    // The callback owns the answer, because it can come after the time limit.
+    const auto answer = std::make_shared<std::optional<IpcReply>>();
+    client.call(target, function, args, [answer](const IpcReply& reply) {
+        *answer = reply;
+    });
+    if (!QTest::qWaitFor([&answer] {
+            return answer->has_value();
+        })) {
+        IpcReply none;
+        none.errorCode = QStringLiteral("NO_ANSWER");
+        return none;
+    }
+    return **answer;
+}
+
+IpcReply setDropProxy(IpcClient& client, const QString& screen, const QJsonObject& proxy)
+{
+    return callPlacement(client, QStringLiteral("placement"), QStringLiteral("setDropProxy"), {screen, proxy});
+}
+
+IpcReply clearDropProxy(IpcClient& client, const QString& screen)
+{
+    return callPlacement(client, QStringLiteral("placement"), QStringLiteral("clearDropProxy"), {screen});
 }
 
 void pumpEvents(int ms = 30)
@@ -369,16 +410,8 @@ class TestPlacementDropProxy : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
-    void dbusDropProxyOwnershipDisconnectAndValidation()
+    void dropProxyOwnershipDisconnectAndValidation()
     {
-        const QDBusConnection sessionBus = QDBusConnection::sessionBus();
-        if (!sessionBus.isConnected()) {
-            QSKIP("Isolated test D-Bus session bus is not connected");
-        }
-        if (sessionBus.interface()->isServiceRegistered(Service::Name)) {
-            QSKIP("Never replace an already-running placement service on the session bus");
-        }
-
         ScopedTestEnv env;
         QVERIFY(env.dir.isValid());
         QVERIFY(env.algorithmsStaged);
@@ -388,87 +421,43 @@ private Q_SLOTS:
         QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = true;
-        opts.appDirectoryName = QStringLiteral("phosphor-test-drop-proxy-dbus");
+        opts.appDirectoryName = QStringLiteral("phosphor-test-drop-proxy-owner");
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
         const auto stopGuard = qScopeGuard([&placement]() {
             placement.stop();
         });
-        QVERIFY(placement.dbusHost() != nullptr);
-        QTRY_VERIFY(sessionBus.interface()->isServiceRegistered(Service::Name));
+        PlacementSocket socket(placement);
+        QVERIFY(socket.start());
 
-        QDBusConnection foreignConn =
-            QDBusConnection::connectToBus(QDBusConnection::SessionBus, QStringLiteral("drop-proxy-foreign"));
-        const auto closeForeign = qScopeGuard([]() {
-            QDBusConnection::disconnectFromBus(QStringLiteral("drop-proxy-foreign"));
-        });
-        QVERIFY(foreignConn.isConnected());
-
-        const QString validProxy =
-            makeProxyJson(QRect(0, 0, 100, 40), {{QStringLiteral("cell-1"), QRect(0, 0, 50, 40)}});
-
-        const QString shellConnName = QStringLiteral("drop-proxy-shell");
+        IpcClient foreign;
+        QVERIFY(foreign.connectToServer(socket.path()));
+        const QString screen = QStringLiteral("OUT-1");
+        const QJsonObject validProxy =
+            makeProxy(QRect(0, 0, 100, 40), {{QStringLiteral("cell-1"), QRect(0, 0, 50, 40)}});
         {
-            const auto closeShell = qScopeGuard([&shellConnName]() {
-                QDBusConnection::disconnectFromBus(shellConnName);
-            });
-            QDBusConnection shellConn = QDBusConnection::connectToBus(QDBusConnection::SessionBus, shellConnName);
-            QVERIFY(shellConn.isConnected());
+            IpcClient shell;
+            QVERIFY(shell.connectToServer(socket.path()));
 
-            // Invalid payloads are rejected silently without claiming ownership.
-            const QDBusMessage badJson =
-                callPlacement(shellConn, QString(Service::Interface::WindowDrag), QStringLiteral("registerDropProxy"),
-                              {QStringLiteral("OUT-1"), QStringLiteral("{broken")});
-            QCOMPARE(badJson.type(), QDBusMessage::ReplyMessage);
-            const QDBusMessage badRect =
-                callPlacement(shellConn, QString(Service::Interface::WindowDrag), QStringLiteral("registerDropProxy"),
-                              {QStringLiteral("OUT-1"), QStringLiteral(R"({"rect":[0,0,0,0],"cells":[]})")});
-            QCOMPARE(badRect.type(), QDBusMessage::ReplyMessage);
+            // A payload that is no proxy is refused and claims nothing.
+            QCOMPARE(setDropProxy(shell, screen, makeProxy(QRect(), {})).errorCode, QStringLiteral("INVALID_ARG"));
+            QVERIFY(!setDropProxy(foreign, screen, validProxy).isError());
+            QVERIFY(!clearDropProxy(foreign, screen).isError());
 
-            // Shell peer registers a valid drop proxy for OUT-1.
-            const QDBusMessage okReg =
-                callPlacement(shellConn, QString(Service::Interface::WindowDrag), QStringLiteral("registerDropProxy"),
-                              {QStringLiteral("OUT-1"), validProxy});
-            QCOMPARE(okReg.type(), QDBusMessage::ReplyMessage);
+            QVERIFY(!setDropProxy(shell, screen, validProxy).isError());
 
-            // A foreign peer cannot overwrite or unregister the shell peer's proxy.
-            const QDBusMessage foreignReg =
-                callPlacement(foreignConn, QString(Service::Interface::WindowDrag), QStringLiteral("registerDropProxy"),
-                              {QStringLiteral("OUT-1"), validProxy});
-            QCOMPARE(foreignReg.type(), QDBusMessage::ErrorMessage);
-            QCOMPARE(foreignReg.errorName(), QDBusError::errorString(QDBusError::AccessDenied));
-
-            const QDBusMessage foreignUnreg =
-                callPlacement(foreignConn, QString(Service::Interface::WindowDrag),
-                              QStringLiteral("unregisterDropProxy"), {QStringLiteral("OUT-1")});
-            QCOMPARE(foreignUnreg.type(), QDBusMessage::ErrorMessage);
-            QCOMPARE(foreignUnreg.errorName(), QDBusError::errorString(QDBusError::AccessDenied));
+            // Another client can neither replace nor remove the proxy of the shell.
+            QCOMPARE(setDropProxy(foreign, screen, validProxy).errorCode, QStringLiteral("ACCESS_DENIED"));
+            QCOMPARE(clearDropProxy(foreign, screen).errorCode, QStringLiteral("ACCESS_DENIED"));
         }
 
-        // Disconnecting the shell peer retires its drop proxy automatically so another peer can register.
-        QTRY_VERIFY([&]() {
-            const QDBusMessage takeOver =
-                callPlacement(foreignConn, QString(Service::Interface::WindowDrag), QStringLiteral("registerDropProxy"),
-                              {QStringLiteral("OUT-1"), validProxy});
-            return takeOver.type() == QDBusMessage::ReplyMessage;
-        }());
-
-        const QDBusMessage cleanUnreg = callPlacement(foreignConn, QString(Service::Interface::WindowDrag),
-                                                      QStringLiteral("unregisterDropProxy"), {QStringLiteral("OUT-1")});
-        QCOMPARE(cleanUnreg.type(), QDBusMessage::ReplyMessage);
+        // The proxy goes with the connection of the shell, so another client can have the monitor.
+        QTRY_VERIFY(!setDropProxy(foreign, screen, validProxy).isError());
+        QVERIFY(!clearDropProxy(foreign, screen).isError());
     }
 
     void snappingTilingScrollingDropProxyAndShiftTab()
     {
-        const QDBusConnection sessionBus = QDBusConnection::sessionBus();
-        if (!sessionBus.isConnected()) {
-            QSKIP("Isolated test D-Bus session bus is not connected");
-        }
-        if (sessionBus.interface()->isServiceRegistered(Service::Name)) {
-            QSKIP("Never replace an already-running placement service on the session bus");
-        }
-
         ScopedTestEnv env;
         QVERIFY(env.dir.isValid());
         QVERIFY(env.algorithmsStaged);
@@ -494,28 +483,22 @@ private Q_SLOTS:
         comp.setClockOverrideNs(20'000'000'000ULL);
 
         PlacementControllerOptions opts;
-        opts.registerOnSessionBus = true;
         opts.appDirectoryName = QStringLiteral("phosphor-test-drop-proxy-modes");
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
         const auto stopGuard = qScopeGuard([&placement]() {
             placement.stop();
         });
-        QTRY_VERIFY(sessionBus.interface()->isServiceRegistered(Service::Name));
-
-        QDBusConnection shellConn =
-            QDBusConnection::connectToBus(QDBusConnection::SessionBus, QStringLiteral("drop-proxy-modes-shell"));
-        const auto closeShell = qScopeGuard([]() {
-            QDBusConnection::disconnectFromBus(QStringLiteral("drop-proxy-modes-shell"));
-        });
-        QVERIFY(shellConn.isConnected());
+        PlacementSocket socket(placement);
+        QVERIFY(socket.start());
+        IpcClient shell;
+        QVERIFY(shell.connectToServer(socket.path()));
 
         auto* rt = placement.runtime();
         QVERIFY(rt != nullptr);
         rt->settings()->setDragActivationTriggers({});
 
         const QString out1Id = QStringLiteral("OUT-1");
-        const QString out2Id = QStringLiteral("OUT-2");
 
         TestClient client;
         QVERIFY(client.connect(comp.display().socketName(), comp));
@@ -544,12 +527,9 @@ private Q_SLOTS:
         const QString snapCanonicalId = placement.canonicalIdForView(snapView);
         QVERIFY(!snapCanonicalId.isEmpty());
 
-        const QString snapProxyJson =
-            makeProxyJson(QRect(0, 0, 100, 40), {{zone1, QRect(0, 0, 45, 40)}, {zone2, QRect(55, 0, 45, 40)}});
-        QCOMPARE(callPlacement(shellConn, QString(Service::Interface::WindowDrag), QStringLiteral("registerDropProxy"),
-                               {out1Id, snapProxyJson})
-                     .type(),
-                 QDBusMessage::ReplyMessage);
+        const QJsonObject snapProxy =
+            makeProxy(QRect(0, 0, 100, 40), {{zone1, QRect(0, 0, 45, 40)}, {zone2, QRect(55, 0, 45, 40)}});
+        QVERIFY(!setDropProxy(shell, out1Id, snapProxy).isError());
 
         auto runDrag = [&](ViewId vid, const QString& dragId, const QPointF& targetPos, bool holdShift, bool cancel) {
             if (holdShift) {
@@ -578,10 +558,7 @@ private Q_SLOTS:
                     || comp.views().hot(snapView)->pendingGeometry.x >= 350);
 
         // Unregistering withdraws the drop proxy.
-        QCOMPARE(callPlacement(shellConn, QString(Service::Interface::WindowDrag),
-                               QStringLiteral("unregisterDropProxy"), {out1Id})
-                     .type(),
-                 QDBusMessage::ReplyMessage);
+        QVERIFY(!clearDropProxy(shell, out1Id).isError());
         snapWin.destroy();
         client.pump(comp, 8);
 
@@ -612,12 +589,9 @@ private Q_SLOTS:
         const ViewId tileFirstView = placement.resolveViewByWindowId(tileFirst);
         QVERIFY(tileFirstView.isValid());
 
-        const QString tileProxyJson =
-            makeProxyJson(QRect(0, 0, 100, 40), {{tileFirst, QRect(0, 0, 45, 40)}, {tileSecond, QRect(55, 0, 45, 40)}});
-        QCOMPARE(callPlacement(shellConn, QString(Service::Interface::WindowDrag), QStringLiteral("registerDropProxy"),
-                               {out1Id, tileProxyJson})
-                     .type(),
-                 QDBusMessage::ReplyMessage);
+        const QJsonObject tileProxy =
+            makeProxy(QRect(0, 0, 100, 40), {{tileFirst, QRect(0, 0, 45, 40)}, {tileSecond, QRect(55, 0, 45, 40)}});
+        QVERIFY(!setDropProxy(shell, out1Id, tileProxy).isError());
 
         // Canceled drag over proxy cell restores original tile order.
         runDrag(tileFirstView, tileFirst, QPointF(75.0, 20.0), false, true);
@@ -633,10 +607,7 @@ private Q_SLOTS:
         runDrag(tileSecondView, tileSecond, QPointF(1275.0, 20.0), false, true);
         QCOMPARE(tileOrder(), (QStringList{tileSecond, tileFirst}));
 
-        QCOMPARE(callPlacement(shellConn, QString(Service::Interface::WindowDrag),
-                               QStringLiteral("unregisterDropProxy"), {out1Id})
-                     .type(),
-                 QDBusMessage::ReplyMessage);
+        QVERIFY(!clearDropProxy(shell, out1Id).isError());
         tileWinB.destroy();
         tileWinA.destroy();
         client.pump(comp, 8);
@@ -681,12 +652,9 @@ private Q_SLOTS:
         QVERIFY(viewS1.isValid());
 
         // Plain drop (no Shift) of s1 onto s3's proxy cell reorders without tabbing.
-        const QString scrollProxy1 = makeProxyJson(
+        const QJsonObject scrollProxy1 = makeProxy(
             QRect(0, 0, 100, 40), {{s1, QRect(0, 0, 30, 40)}, {s2, QRect(35, 0, 30, 40)}, {s3, QRect(70, 0, 30, 40)}});
-        QCOMPARE(callPlacement(shellConn, QString(Service::Interface::WindowDrag), QStringLiteral("registerDropProxy"),
-                               {out1Id, scrollProxy1})
-                     .type(),
-                 QDBusMessage::ReplyMessage);
+        QVERIFY(!setDropProxy(shell, out1Id, scrollProxy1).isError());
 
         runDrag(viewS1, s1, QPointF(85.0, 20.0), false, false);
         const QJsonArray afterReorder = readColumns();
@@ -697,12 +665,9 @@ private Q_SLOTS:
         QCOMPARE(afterReorder.at(2).toObject().value(QStringLiteral("display")).toInt(), 0);
 
         // Shift-drop (real KEY_LEFTSHIFT held in Compositor) of s1 onto s2 creates a tabbed column.
-        const QString scrollProxy2 = makeProxyJson(
+        const QJsonObject scrollProxy2 = makeProxy(
             QRect(0, 0, 100, 40), {{s2, QRect(0, 0, 30, 40)}, {s3, QRect(35, 0, 30, 40)}, {s1, QRect(70, 0, 30, 40)}});
-        QCOMPARE(callPlacement(shellConn, QString(Service::Interface::WindowDrag), QStringLiteral("registerDropProxy"),
-                               {out1Id, scrollProxy2})
-                     .type(),
-                 QDBusMessage::ReplyMessage);
+        QVERIFY(!setDropProxy(shell, out1Id, scrollProxy2).isError());
 
         runDrag(viewS1, s1, QPointF(15.0, 20.0), true, false);
         const QJsonArray afterShiftTab = readColumns();
@@ -713,37 +678,24 @@ private Q_SLOTS:
         QVERIFY(tabbedIds.contains(s2));
         QVERIFY(tabbedIds.contains(s1));
 
-        // Direct D-Bus Scrolling.moveWindowToColumnAsTab joins s3 into column 0 and rejects invalid targets.
-        const QDBusReply<bool> tabOk(callPlacement(shellConn, QString(Service::Interface::Scrolling),
-                                                   QStringLiteral("moveWindowToColumnAsTab"), {out1Id, s3, 0}));
-        QVERIFY(tabOk.isValid());
-        QVERIFY(tabOk.value());
-        const QJsonArray afterDbusTab = readColumns();
-        QCOMPARE(afterDbusTab.size(), 1);
-        QCOMPARE(afterDbusTab.at(0).toObject().value(QStringLiteral("display")).toInt(), 1);
-        QCOMPARE(columnWindowIds(afterDbusTab.at(0).toObject()).size(), 3);
-
-        const QDBusReply<bool> sameCol(callPlacement(shellConn, QString(Service::Interface::Scrolling),
-                                                     QStringLiteral("moveWindowToColumnAsTab"), {out1Id, s3, 0}));
-        QVERIFY(sameCol.isValid());
-        QVERIFY(!sameCol.value());
-
-        const QDBusReply<bool> oobCol(callPlacement(shellConn, QString(Service::Interface::Scrolling),
-                                                    QStringLiteral("moveWindowToColumnAsTab"), {out1Id, s3, 9}));
-        QVERIFY(oobCol.isValid());
-        QVERIFY(!oobCol.value());
-
-        const QDBusReply<bool> wrongScreen(callPlacement(shellConn, QString(Service::Interface::Scrolling),
-                                                         QStringLiteral("moveWindowToColumnAsTab"), {out2Id, s3, 0}));
-        QVERIFY(wrongScreen.isValid());
-        QVERIFY(!wrongScreen.value());
+        // strip.moveToTab puts s3 into column 0. It refuses a column that s3 is in and one that is not there.
+        const auto moveToTab = [&shell](const QString& windowId, int column) {
+            return callPlacement(shell, QStringLiteral("strip"), QStringLiteral("moveToTab"), {windowId, column});
+        };
+        const IpcReply tabbed = moveToTab(s3, 0);
+        QVERIFY2(!tabbed.isError(), qPrintable(tabbed.errorMessage));
+        const QJsonArray afterMoveToTab = readColumns();
+        QCOMPARE(afterMoveToTab.size(), 1);
+        QCOMPARE(afterMoveToTab.at(0).toObject().value(QStringLiteral("display")).toInt(), 1);
+        QCOMPARE(columnWindowIds(afterMoveToTab.at(0).toObject()).size(), 3);
+        QCOMPARE(moveToTab(s3, 0).errorDetail.value(QStringLiteral("reason")).toString(),
+                 QStringLiteral("not_changed"));
+        QCOMPARE(moveToTab(s3, 9).errorCode, QStringLiteral("NO_COLUMN"));
+        QCOMPARE(readColumns(), afterMoveToTab);
 
         // Shift-drop onto own column cell refuses self-tabbing (does not duplicate or keep s1 tabbed into itself).
-        const QString scrollProxy3 = makeProxyJson(QRect(0, 0, 100, 40), {{s1, QRect(0, 0, 100, 40)}});
-        QCOMPARE(callPlacement(shellConn, QString(Service::Interface::WindowDrag), QStringLiteral("registerDropProxy"),
-                               {out1Id, scrollProxy3})
-                     .type(),
-                 QDBusMessage::ReplyMessage);
+        const QJsonObject scrollProxy3 = makeProxy(QRect(0, 0, 100, 40), {{s1, QRect(0, 0, 100, 40)}});
+        QVERIFY(!setDropProxy(shell, out1Id, scrollProxy3).isError());
         runDrag(viewS1, s1, QPointF(50.0, 20.0), true, false);
         const QJsonArray afterSelfTab = readColumns();
         QCOMPARE(afterSelfTab.size(), 1);
