@@ -52,6 +52,10 @@ Rectangle {
             color: Theme.desktop
             visible: before || modelData.to > root.bar.end + 0.001
 
+            Accessible.role: Accessible.StaticText
+            Accessible.name: qsTr("%1 needs attention").arg(modelData.title)
+            Accessible.ignored: !visible
+
             Badge {
                 id: dot
 

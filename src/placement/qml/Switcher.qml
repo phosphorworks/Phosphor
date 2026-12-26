@@ -121,7 +121,7 @@ Rectangle {
                         scale: press.pressed ? Metrics.pressScale : 1
 
                         Accessible.role: Accessible.ListItem
-                        Accessible.name: (title || appId) + (minimized ? qsTr(", minimized") : "") + (urgent ? qsTr(", needs you") : "")
+                        Accessible.name: (title || appId || qsTr("Window with no title")) + (minimized ? qsTr(", minimized") : "") + (urgent ? qsTr(", needs you") : "")
                         Accessible.selected: isCurrent
                         Accessible.onPressAction: root.windows.pick(index)
 

@@ -14,12 +14,21 @@ Item {
     property point offset // how far the user moved the strip
     // The keyboard cursor is on this window.
     property bool cursor: false
+    signal picked
+
     readonly property real line: window.selected ? Metrics.focusWidth : Metrics.lineWidth
 
     x: window.x - offset.x
     y: window.y - offset.y
     width: window.width
     height: window.height
+
+    Accessible.role: Accessible.ListItem
+    Accessible.name: window.spokenTitle
+    Accessible.description: window.urgent ? qsTr("Needs attention") : ""
+    Accessible.selectable: true
+    Accessible.selected: window.selected
+    Accessible.onPressAction: picked()
 
     // The compositor draws the window with the cursor on top, so nothing covers the frame.
     Rectangle {
@@ -31,6 +40,25 @@ Item {
         color: "transparent"
         border.width: Metrics.focusWidth
         border.color: Theme.focus
+    }
+
+    // The tabs for a screen reader. Each part of the title draws all tabs, and a window that is covered has no part.
+    Repeater {
+        model: root.window.tabs.length
+
+        Item {
+            required property int index
+            readonly property var entry: root.window.tabs[index] ?? null
+
+            x: index * width
+            y: 36 + root.line
+            width: root.width / Math.max(1, root.window.tabs.length)
+            height: 26
+
+            Accessible.role: Accessible.StaticText
+            Accessible.name: entry?.spokenTitle ?? ""
+            Accessible.description: entry?.urgent === true ? qsTr("Needs attention") : ""
+        }
     }
 
     Repeater {
@@ -127,6 +155,7 @@ Item {
 
                             width: Math.min(Math.ceil(implicitWidth), tabs.most)
                             text: entry?.title ?? ""
+                            Accessible.ignored: true
                             tone: entry?.current === true ? "accent" : "neutral"
 
                             // At the corner, as on an app in the dock.

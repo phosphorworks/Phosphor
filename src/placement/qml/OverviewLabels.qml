@@ -19,6 +19,7 @@ Item {
             "width": 0,
             "height": 0,
             "title": "",
+            "spokenTitle": "",
             "icon": "",
             "selected": false,
             "urgent": false,
@@ -32,7 +33,39 @@ Item {
             "windows": []
         })
 
+    function _nameOf(index: int): string {
+        if (index < 0)
+            return "";
+        const name = overview.workspaces[index]?.name || qsTr("Workspace %1").arg(index + 1);
+        // The name comes last, because it can have a "%1" of its own.
+        return qsTr("%3, %1 of %2").arg(index + 1).arg(overview.workspaces.length).arg(name);
+    }
+
+    // The windows have no keyboard focus here, so a screen reader does not follow the selection by itself.
+    function _announce(isOtherWorkspace: bool) {
+        const window = overview.windows.find(entry => entry.selected);
+        const parts = isOtherWorkspace && overview.selected >= 0 ? [_nameOf(overview.selected)] : [];
+        if (window)
+            parts.push(window.urgent || window.tabs.some(tab => tab.urgent) ? qsTr("%1, needs attention").arg(window.spokenTitle) : window.spokenTitle);
+        else if (overview.windows.length === 0)
+            parts.push(qsTr("no windows"));
+        if (parts.length > 0)
+            Accessible.announce(parts.join(", "), Accessible.Assertive);
+    }
+
     opacity: overview.progress
+    Accessible.role: Accessible.Grouping
+    Accessible.name: qsTr("Overview")
+    Component.onCompleted: if (overview.keyOutput)
+        _announce(true)
+
+    Connections {
+        function onSelectionChanged(isOtherWorkspace) {
+            root._announce(isOtherWorkspace);
+        }
+
+        target: root.overview
+    }
 
     Repeater {
         model: root.overview.chips
@@ -52,6 +85,7 @@ Item {
                 id: whole
 
                 visible: false
+                Accessible.ignored: true
                 iconName: place.modelData.icon
                 text: place.modelData.text
                 onImplicitWidthChanged: root.overview.measureChip(text, implicitWidth)
@@ -63,6 +97,7 @@ Item {
                 iconName: place.modelData.icon
                 text: place.modelData.text
                 tone: place.modelData.active ? "accent" : "neutral"
+                Accessible.name: place.modelData.icon === "layers" ? qsTr("Project %1").arg(place.modelData.text) : place.modelData.text
             }
         }
     }
@@ -90,6 +125,10 @@ Item {
         transformOrigin: Item.TopLeft
         clip: true
 
+        Accessible.role: Accessible.Grouping
+        Accessible.name: root._nameOf(root.overview.selected)
+        Accessible.ignored: root.overview.selected < 0
+
         // The zones are below the windows, and the compositor draws the windows below this item. So a zone shows only the
         // parts that no window covers.
         Repeater {
@@ -104,6 +143,9 @@ Item {
                 y: modelData.y
                 width: modelData.width
                 height: modelData.height
+
+                Accessible.role: Accessible.StaticText
+                Accessible.name: qsTr("Zone %1, empty").arg(modelData.number)
 
                 Repeater {
                     model: zone.modelData.parts
@@ -126,21 +168,30 @@ Item {
                             height: zone.height
                             radius: Metrics.radiusControl
                             label: zone.modelData.number
+                            Accessible.ignored: true
                         }
                     }
                 }
             }
         }
 
-        Repeater {
-            model: root.overview.windows.length
+        Item {
+            anchors.fill: parent
 
-            OverviewTitle {
-                required property int index
+            Accessible.role: Accessible.List
+            Accessible.name: qsTr("Windows")
 
-                window: root.overview.windows[index] ?? root._noWindow
-                offset: window.onStrip ? root.overview.stripOffset : Qt.point(0, 0)
-                cursor: root.overview.cursor
+            Repeater {
+                model: root.overview.windows.length
+
+                OverviewTitle {
+                    required property int index
+
+                    window: root.overview.windows[index] ?? root._noWindow
+                    offset: window.onStrip ? root.overview.stripOffset : Qt.point(0, 0)
+                    cursor: root.overview.cursor
+                    onPicked: root.overview.openWindow(index)
+                }
             }
         }
 
@@ -165,6 +216,9 @@ Item {
         height: root.overview.column.height
         clip: root.overview.columnBar.place.width > 0
 
+        Accessible.role: Accessible.List
+        Accessible.name: qsTr("Workspaces")
+
         Repeater {
             model: root.overview.workspaces.length
 
@@ -182,6 +236,8 @@ Item {
                 hovered: index === root.overview.hovered
                 isTarget: index === root.overview.target
                 renamed: index === root.overview.renamed
+                onPicked: root.overview.selectWorkspace(index)
+                Accessible.name: root._nameOf(index)
             }
         }
     }

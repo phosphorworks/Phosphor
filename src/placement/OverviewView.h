@@ -52,9 +52,10 @@ class OverviewModel final : public QObject
     Q_PROPERTY(QVariantMap columnBar READ columnBar NOTIFY barsChanged)
     /// { x, y, width, height, text, icon, active } for each chip.
     Q_PROPERTY(QVariantList chips READ chips NOTIFY chipsChanged)
-    /// { x, y, width, height, title, icon, selected, urgent, onStrip, header, tabs } for each window of the large
-    /// workspace, from the lowest one to the highest one, in the pixels of its picture. `header` has the parts of the
-    /// title that no window covers.
+    /// { x, y, width, height, title, spokenTitle, icon, selected, urgent, onStrip, header, tabs } for each window of
+    /// the large workspace, from the lowest one to the highest one, in the pixels of its picture. `header` has the
+    /// parts of the title that no window covers. `spokenTitle` is for a screen reader, and a window with no title has
+    /// one too.
     Q_PROPERTY(QVariantList windows READ windows NOTIFY windowsChanged)
     /// { x, y, width, height, number, parts } for each zone of the large workspace that has no window. `parts` has the
     /// parts of the zone that no window covers.
@@ -68,6 +69,8 @@ class OverviewModel final : public QObject
     Q_PROPERTY(int renamed READ renamed NOTIFY marksChanged)
     /// The selected window shows the keyboard cursor, or the large workspace when it has no window.
     Q_PROPERTY(bool cursor READ hasCursor NOTIFY marksChanged)
+    /// The keys of the overview are for this output.
+    Q_PROPERTY(bool keyOutput READ isKeyOutput NOTIFY marksChanged)
     /// The controls have the keyboard.
     Q_PROPERTY(bool controlsFocused READ hasControlsFocus NOTIFY controlsFocusChanged)
     /// The keyboard came to the controls from their end, with Shift+Tab.
@@ -86,7 +89,8 @@ public:
         qreal start = 0.0;
         qreal end = 1.0;
         bool vertical = false;
-        QVariantList marks{}; ///< { title, from, to } for each window out of view that wants attention
+        /// { title, from, to } for each window out of view that wants attention. The title is for a screen reader.
+        QVariantList marks{};
 
         [[nodiscard]] QVariantMap toMap() const;
         [[nodiscard]] bool operator==(const Bar&) const = default;
@@ -116,6 +120,7 @@ public:
         int target = -1;
         int renamed = -1;
         bool hasCursor = false;
+        bool isKeyOutput = false;
         bool hasControlsFocus = false;
         bool isControlsFromEnd = false;
         QString mode;
@@ -123,6 +128,9 @@ public:
         QStringList modes;
         QString renamedText;
         WorkspaceId selectedId;
+        ViewId selectedView;
+        std::vector<ViewId> windowIds; ///< Of `windows`
+        std::vector<WorkspaceId> workspaceIds; ///< Of `workspaces`
         WorkspaceId renamedId;
     };
 
@@ -214,6 +222,10 @@ public:
     {
         return m_state.hasCursor;
     }
+    [[nodiscard]] bool isKeyOutput() const
+    {
+        return m_state.isKeyOutput;
+    }
     [[nodiscard]] bool hasControlsFocus() const
     {
         return m_state.hasControlsFocus;
@@ -239,6 +251,10 @@ public:
         return m_state.renamedText;
     }
 
+    /// Goes to the window at @p index of `windows` and closes the overview.
+    Q_INVOKABLE void openWindow(int index);
+    /// Shows the workspace at @p index of `workspaces` in the large picture.
+    Q_INVOKABLE void selectWorkspace(int index);
     Q_INVOKABLE void pickMode(const QString& mode);
     Q_INVOKABLE void runAction(const QString& action);
     Q_INVOKABLE void measureChip(const QString& text, qreal width);
@@ -261,6 +277,9 @@ Q_SIGNALS:
     void zonesChanged();
     void workspacesChanged();
     void marksChanged();
+    /// The keys now work on another window or workspace, or on the windows again after the controls or the name field.
+    /// It comes after the other signals of the same state.
+    void selectionChanged(bool isOtherWorkspace);
     void controlsFocusChanged();
     void modeChanged();
     void modesChanged();

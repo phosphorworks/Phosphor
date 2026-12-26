@@ -47,7 +47,7 @@ While zoom or a color filter is active:
 
 ## Screen readers
 
-A screen reader reads the parts that Phosphor draws itself, such as the window switcher and the overview. The window switcher also announces each window that you select. The screen reader uses AT-SPI, as it does for applications. The windows of applications speak to the screen reader directly, and Phosphor takes no part in that.
+A screen reader reads the parts that Phosphor draws itself, such as the window switcher and the overview. The window switcher also announces each window that you select. The overview announces each workspace and window that you select, and says when that window needs attention. A screen reader can also select a workspace and open a window there. The screen reader uses AT-SPI, as it does for applications. The windows of applications speak to the screen reader directly, and Phosphor takes no part in that.
 
 Phosphor watches `org.a11y.Bus` on the session bus. When a program sets `ScreenReaderEnabled` or `IsEnabled` in `org.a11y.Status`, Phosphor connects to the accessibility bus. Until then, Phosphor starts no accessibility program, sends no accessibility event and has no second bus connection. The connection ends when both values are off again.
 
