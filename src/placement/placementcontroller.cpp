@@ -5806,9 +5806,12 @@ void PlacementController::handleWorkspacesUpdated()
     reportScreenDesktops();
     applyModesOfMovedWorkspaces();
     // The windows of a workspace that went away can be on one that shows.
-    const QSet<std::uint64_t> refused = m_refusedFloats;
-    for (const std::uint64_t raw : refused) {
-        reportRefusedFloat(ViewId{raw});
+    // The order is that of windowIdsWithoutPlaceInView(), because the view of a strip can depend on it.
+    const QSet<std::uint64_t> views = m_liveViews;
+    for (const std::uint64_t raw : views) {
+        if (m_refusedFloats.contains(raw)) {
+            reportRefusedFloat(ViewId{raw});
+        }
     }
     Q_EMIT workspacesUpdated();
 }
@@ -6581,17 +6584,32 @@ QString PlacementController::partInUse(WorkspaceId workspace, OutputId output) c
     return parts.contains(part) ? part : parts.first();
 }
 
-QStringList PlacementController::minimizedWindowIds() const
+QStringList PlacementController::windowIdsWithoutPlaceInView() const
 {
     QStringList ids;
     const auto* const registry = m_running && m_runtime ? m_runtime->windowRegistry() : nullptr;
-    if (!registry || m_minimizedViews.isEmpty()) {
+    if (!registry) {
         return ids;
     }
-    for (const QStringList instances = registry->instanceIds(); const QString& instance : instances) {
-        const QString id = registry->canonicalizeForLookup(instance);
-        if (registry->minimizedState(id).value_or(false)) {
-            ids.append(id);
+    if (!m_minimizedViews.isEmpty()) {
+        for (const QStringList instances = registry->instanceIds(); const QString& instance : instances) {
+            const QString id = registry->canonicalizeForLookup(instance);
+            if (registry->minimizedState(id).value_or(false)) {
+                ids.append(id);
+            }
+        }
+    }
+    if (m_refusedFloats.isEmpty()) {
+        return ids;
+    }
+    // handleWorkspaceChanged() reports the refused floats in the order of this set.
+    for (const std::uint64_t raw : m_liveViews) {
+        const ViewId view{raw};
+        const ViewHot* const vh = m_refusedFloats.contains(raw) ? m_compositor->views().hot(view) : nullptr;
+        if (vh && vh->floating && !vh->floatsWithoutChoice) {
+            if (const QString id = engineWindowIdForView(view); !ids.contains(id)) {
+                ids.append(id);
+            }
         }
     }
     return ids;
@@ -6605,7 +6623,7 @@ void PlacementController::collectOverviewStrips(OutputId output, std::vector<Ove
         return;
     }
     const QString screenId = screenIdForOutput(output);
-    const QStringList minimized = minimizedWindowIds();
+    const QStringList leftOut = windowIdsWithoutPlaceInView();
     for (const WorkspaceId workspace : m_compositor->workspacesForOutput(output)) {
         if (runningLayoutMode(workspace, screenId) != WorkspaceLayoutMode::Scroll) {
             continue;
@@ -6615,7 +6633,7 @@ void PlacementController::collectOverviewStrips(OutputId output, std::vector<Ove
                             .places = {},
                             .vertical = scrollAxisVerticalForScreen(screenId)};
         const int desktop = static_cast<int>(m_compositor->workspacePosition(workspace));
-        for (const auto& tile : engine->stripTilesForDesktop(screenId, desktop, minimized)) {
+        for (const auto& tile : engine->stripTilesForDesktop(screenId, desktop, leftOut)) {
             // The engine knows a tab group as one window, and the overview draws the tab that shows.
             const ViewId view = m_compositor->shownTabFor(resolveViewByWindowId(tile.windowId));
             if (!tile.hidden && view.isValid()) {
@@ -6635,7 +6653,7 @@ void PlacementController::collectOverviewZones(OutputId output, std::vector<Over
     }
     const QStringList parts = partsOf(output);
     const QStringList screenIds = parts.isEmpty() ? QStringList{screenIdForOutput(output)} : parts;
-    const QStringList minimized = minimizedWindowIds();
+    const QStringList leftOut = windowIdsWithoutPlaceInView();
     for (const WorkspaceId workspace : m_compositor->workspacesForOutput(output)) {
         OverviewZones snapping{.output = output, .workspace = workspace, .zones = {}, .loose = {}};
         const int desktop = static_cast<int>(m_compositor->workspacePosition(workspace));
@@ -6649,7 +6667,7 @@ void PlacementController::collectOverviewZones(OutputId output, std::vector<Over
             if (!layout) {
                 continue;
             }
-            const QSet<QUuid> used = tracker->buildOccupiedZoneSetWithout(minimized, screenId, desktop);
+            const QSet<QUuid> used = tracker->buildOccupiedZoneSetWithout(leftOut, screenId, desktop);
             for (PhosphorZones::Zone* const zone : layout->zones()) {
                 const QRect rect = PhosphorEngineRuntime::GeometryUtils::getZoneGeometryForScreen(
                     m_runtime->screenManager(), zone, nullptr, screenId, layout, m_runtime->settings(), layouts);

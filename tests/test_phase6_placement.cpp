@@ -3515,6 +3515,165 @@ private Q_SLOTS:
         QCOMPARE(order(places()), order(placesBefore));
     }
 
+    void testOverviewOfAHiddenWorkspaceIsTheSameAfterTheSwitch_data()
+    {
+        QTest::addColumn<WorkspaceLayoutMode>("mode");
+        QTest::addColumn<QString>("change"); // of the second window
+        QTest::newRow("scrolling, minimized") << WorkspaceLayoutMode::Scroll << QStringLiteral("minimized");
+        QTest::newRow("scrolling, floating") << WorkspaceLayoutMode::Scroll << QStringLiteral("floating");
+        QTest::newRow("scrolling, closed") << WorkspaceLayoutMode::Scroll << QStringLiteral("closed");
+        QTest::newRow("snapping, minimized") << WorkspaceLayoutMode::Snap << QStringLiteral("minimized");
+        QTest::newRow("snapping, floating") << WorkspaceLayoutMode::Snap << QStringLiteral("floating");
+        QTest::newRow("snapping, closed") << WorkspaceLayoutMode::Snap << QStringLiteral("closed");
+    }
+    /// A window of a workspace out of view loses its place there. The overview shows the other windows and the zones as
+    /// they are after the switch to the workspace.
+    void testOverviewOfAHiddenWorkspaceIsTheSameAfterTheSwitch()
+    {
+        QFETCH(WorkspaceLayoutMode, mode);
+        QFETCH(QString, change);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-overviewswitch")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const OutputId output = f.comp.outputs().ids().front();
+        const bool snaps = mode == WorkspaceLayoutMode::Snap;
+        if (snaps) {
+            QVERIFY(!f.assignColumns().isEmpty());
+        }
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, mode, ""));
+        std::array<ViewId, 3> views;
+        struct Picture
+        {
+            QStringList windows;
+            std::vector<bool> occupied;
+        };
+        const auto picture = [&] {
+            std::vector<OverviewStrip> strips;
+            std::vector<OverviewZones> zones;
+            f.placement->collectOverviewStrips(output, strips);
+            f.placement->collectOverviewZones(output, zones);
+            Picture out;
+            if (const auto it = std::ranges::find(zones, workspace, &OverviewZones::workspace); it != zones.end()) {
+                std::ranges::transform(it->zones, std::back_inserter(out.occupied), &OverviewZone::occupied);
+            }
+            f.comp.setOverviewStrips(std::move(strips));
+            f.comp.setOverviewZones(std::move(zones));
+            std::vector<OverviewWindow> windows;
+            f.comp.overviewWindows(output, workspace, windows);
+            for (const OverviewWindow& window : windows) {
+                if (window.view != views[1]) {
+                    out.windows.append(QStringLiteral("%1: %2,%3 %4x%5")
+                                           .arg(window.view.raw)
+                                           .arg(window.frame.x)
+                                           .arg(window.frame.y)
+                                           .arg(window.frame.width)
+                                           .arg(window.frame.height));
+                }
+            }
+            out.windows.sort();
+            return out;
+        };
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.overviewswitch", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            if (snaps) {
+                std::vector<OverviewZones> all;
+                f.placement->collectOverviewZones(output, all);
+                f.placement->putInZone(views[i], output, workspace, all.front().zones[i]);
+                QVERIFY(f.settle());
+            }
+        }
+        const WorkspaceId other = f.comp.createWorkspace("Other");
+        QVERIFY(f.comp.activateWorkspace(other));
+        QVERIFY(f.settle());
+        const Picture whole = picture();
+        QCOMPARE(whole.windows.size(), 2);
+
+        if (change == QLatin1String("closed")) {
+            f.windows[1].destroy();
+        } else if (change == QLatin1String("floating")) {
+            QVERIFY(f.comp.setViewFloating(views[1], true));
+        } else {
+            QVERIFY(f.comp.setViewMinimized(views[1], true));
+        }
+        QVERIFY(f.settle());
+        const Picture hidden = picture();
+        QVERIFY(f.comp.activateWorkspace(workspace));
+        QVERIFY(f.settle());
+        const Picture shown = picture();
+        QVERIFY(shown.windows != whole.windows || shown.occupied != whole.occupied);
+        QCOMPARE(hidden.windows, shown.windows);
+        QCOMPARE(hidden.occupied, shown.occupied);
+    }
+
+    void testOverviewOfAHiddenStripWithoutSeveralWindows_data()
+    {
+        QTest::addColumn<QString>("change");
+        QTest::addColumn<bool>("removes"); // the workspace in view, instead of a switch to the other one
+        QTest::newRow("two floats") << QStringLiteral("floats") << false;
+        QTest::newRow("two floats, the workspace in view goes away") << QStringLiteral("floats") << true;
+        QTest::newRow("a tab group") << QStringLiteral("group") << false;
+    }
+    /// The view of the strip depends on the order in which the windows leave it: the wide column takes the view along.
+    void testOverviewOfAHiddenStripWithoutSeveralWindows()
+    {
+        QFETCH(QString, change);
+        QFETCH(bool, removes);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-overviewseveral")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const OutputId output = f.comp.outputs().ids().front();
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll, ""));
+        const std::array<double, 5> widths{0.5, 0.5, 0.3, 0.9, 0.3};
+        std::array<ViewId, 5> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.overviewseveral", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            f.placement->runtime()->scrollingService()->setColumnWidthProportion(QStringLiteral("OUT-1"), widths[i]);
+            QVERIFY(f.settle());
+        }
+        if (change == QLatin1String("group")) {
+            const TabGroupId group = f.comp.createTabGroup(views[2]);
+            QVERIFY(f.comp.addViewToTabGroup(group, views[4]));
+            QVERIFY(f.comp.activateTabInGroup(group, views[4]));
+            QVERIFY(f.settle());
+        }
+        f.comp.focusView(views[0]); // The third column is then at the end of the view.
+        QVERIFY(f.settle());
+        f.comp.focusView(change == QLatin1String("group") ? views[4] : views[2]);
+        QVERIFY(f.settle());
+        const WorkspaceId other = f.comp.createWorkspace("Other");
+        QVERIFY(f.comp.activateWorkspace(other));
+        QVERIFY(f.settle());
+        const auto places = [&] {
+            std::vector<OverviewStrip> strips;
+            f.placement->collectOverviewStrips(output, strips);
+            const auto it = std::ranges::find(strips, workspace, &OverviewStrip::workspace);
+            QStringList out;
+            for (const OverviewStripPlace& place : it == strips.end() ? decltype(it->places){} : it->places) {
+                out.append(QStringLiteral("%1: %2,%3").arg(place.view.raw).arg(place.x).arg(place.y));
+            }
+            out.sort();
+            return out;
+        };
+        const QStringList whole = places();
+
+        if (change == QLatin1String("group")) {
+            QVERIFY(f.comp.setViewFloating(views[4], true));
+        } else {
+            QVERIFY(f.comp.setViewFloating(views[2], true));
+            QVERIFY(f.comp.setViewFloating(views[3], true));
+        }
+        QVERIFY(f.settle());
+        const QStringList hidden = places();
+        QCOMPARE(hidden.size(), 3);
+        QVERIFY(whole.size() > hidden.size());
+        QVERIFY(removes ? f.comp.removeWorkspace(other) : f.comp.activateWorkspace(workspace));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.activeWorkspace(), workspace);
+        QCOMPARE(hidden, places());
+    }
+
     /// Two windows change their places, and the clients did not answer yet. The arrow keys use the new places.
     void testOverviewArrowsUseThePlacesOfTheNewLayout()
     {
