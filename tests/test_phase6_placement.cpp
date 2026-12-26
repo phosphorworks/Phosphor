@@ -19541,6 +19541,62 @@ private Q_SLOTS:
                  qPrintable(QString::number(f.comp.views().hot(b)->geometry.width)));
     }
 
+    /// The engine has one window for a group. Its state is that of the tab that shows, as its frame is.
+    void testGroupHasTheMaximizeOfItsShownTab()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tabmaxstate")));
+        QVERIFY(
+            f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        QVERIFY(f.settle());
+        QVERIFY(f.open(0, "app.tabstate.a", 300, 200));
+        const ViewId first = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.tabstate.b", 300, 200));
+        const ViewId second = f.comp.stackingOrder().back();
+        f.floatWindow(first);
+        QVERIFY(f.settle());
+        const TabGroupId gid = f.comp.createTabGroup(first);
+        QVERIFY(f.comp.addViewToTabGroup(gid, second));
+        QVERIFY(f.comp.activateTabInGroup(gid, second));
+        QVERIFY(f.settle());
+        const RectI own{420, 160, 640, 420};
+        QVERIFY(f.moveWindowTo(second, own));
+        QVERIFY(f.settle());
+        auto* const runtime = f.placement->runtime();
+        const QString id = f.placement->canonicalIdForView(first);
+        const auto isMaximized = [&] {
+            const auto metadata = runtime->windowRegistry()->metadata(id.section(QLatin1Char('|'), -1));
+            return metadata && metadata->isMaximized.value_or(false);
+        };
+        const auto place = [&] {
+            runtime->windowTracker()->refreshOpenWindowPlacements();
+            const auto record = std::as_const(*runtime->windowTracker()->service()).placementStore().peekExact(id);
+            return record ? record->freeGeometryFor(QStringLiteral("OUT-1")) : QRect();
+        };
+        const QRect expected(own.x, own.y, own.width, own.height);
+        QCOMPARE(place(), expected);
+        QVERIFY(f.comp.setViewMaximized(second, true));
+        QVERIFY(f.settle());
+        QVERIFY(isMaximized());
+        QCOMPARE(place(), expected);
+        QVERIFY(f.comp.setViewMaximized(second, false));
+        QVERIFY(f.settle());
+        QVERIFY(!isMaximized());
+        QCOMPARE(place(), expected);
+        // The first tab is maximized, and the other one shows.
+        QVERIFY(f.comp.activateTabInGroup(gid, first));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewMaximized(first, true));
+        QVERIFY(f.settle());
+        QVERIFY(isMaximized());
+        QVERIFY(f.comp.activateTabInGroup(gid, second));
+        QVERIFY(f.settle());
+        QVERIFY(!isMaximized());
+        QVERIFY(f.moveWindowTo(second, RectI{300, 220, 640, 420}));
+        QVERIFY(f.settle());
+        QCOMPARE(place(), QRect(300, 220, 640, 420));
+    }
+
     /// The engine moves a maximized window to another output: it is maximized there, and its tile is there too.
     void testMaximizedWindowFollowsTheEngine_data()
     {
