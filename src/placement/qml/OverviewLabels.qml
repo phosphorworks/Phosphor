@@ -22,16 +22,39 @@ Item {
             "spokenTitle": "",
             "icon": "",
             "selected": false,
+            "edge": 1,
             "urgent": false,
             "onStrip": false,
             "header": [],
             "tabs": []
         })
+    readonly property var _noZone: ({
+            "x": 0,
+            "y": 0,
+            "width": 0,
+            "height": 0,
+            "number": 0,
+            "occupied": true,
+            "fillable": false,
+            "hovered": false,
+            "parts": []
+        })
     readonly property var _noWorkspace: ({
             "name": "",
             "urgent": false,
-            "windows": []
+            "windows": [],
+            "looseIcons": []
         })
+
+    readonly property bool _isEmpty: overview.windows.length === 0 && overview.cards.length === 0
+
+    // A press on a tab opens it, and the compositor handles the pointer.
+    function _placeTabs() {
+        const places = [];
+        for (let i = 0; i < titles.count; ++i)
+            places.push(...(titles.itemAt(i)?.tabPlaces() ?? []));
+        overview.placeTabs(places);
+    }
 
     function _nameOf(index: int): string {
         if (index < 0)
@@ -43,11 +66,11 @@ Item {
 
     // The windows have no keyboard focus here, so a screen reader does not follow the selection by itself.
     function _announce(isOtherWorkspace: bool) {
-        const window = overview.windows.find(entry => entry.selected);
+        const window = overview.windows.find(entry => entry.selected) ?? overview.cards.find(entry => entry.selected);
         const parts = isOtherWorkspace && overview.selected >= 0 ? [_nameOf(overview.selected)] : [];
         if (window)
-            parts.push(window.urgent || window.tabs.some(tab => tab.urgent) ? qsTr("%1, needs attention").arg(window.spokenTitle) : window.spokenTitle);
-        else if (overview.windows.length === 0)
+            parts.push(window.urgent || window.tabs?.some(tab => tab.urgent) ? qsTr("%1, needs attention").arg(window.spokenTitle) : window.spokenTitle);
+        else if (_isEmpty)
             parts.push(qsTr("no windows"));
         if (parts.length > 0)
             Accessible.announce(parts.join(", "), Accessible.Assertive);
@@ -62,6 +85,10 @@ Item {
     Connections {
         function onSelectionChanged(isOtherWorkspace) {
             root._announce(isOtherWorkspace);
+        }
+
+        function onWindowsChanged() {
+            Qt.callLater(root._placeTabs);
         }
 
         target: root.overview
@@ -111,7 +138,7 @@ Item {
 
         FocusRing {
             around: Metrics.radiusCard
-            visible: root.overview.cursor && root.overview.windows.length === 0
+            visible: root.overview.cursor && root._isEmpty
         }
     }
 
@@ -132,33 +159,38 @@ Item {
         // The zones are below the windows, and the compositor draws the windows below this item. So a zone shows only the
         // parts that no window covers.
         Repeater {
-            model: root.overview.zones
+            model: root.overview.zones.length
 
             Item {
                 id: zone
 
-                required property var modelData
+                required property int index
+                readonly property var entry: root.overview.zones[index] ?? root._noZone
 
-                x: modelData.x
-                y: modelData.y
-                width: modelData.width
-                height: modelData.height
+                x: entry.x
+                y: entry.y
+                width: entry.width
+                height: entry.height
 
-                Accessible.role: Accessible.StaticText
-                Accessible.name: qsTr("Zone %1, empty").arg(modelData.number)
+                Accessible.role: Accessible.Button
+                Accessible.name: qsTr("Zone %1, empty").arg(entry.number)
+                Accessible.description: qsTr("Puts the selected window here")
+                Accessible.ignored: !entry.fillable
+                Accessible.onPressAction: root.overview.fillZone(index)
 
                 Repeater {
-                    model: zone.modelData.parts
+                    model: zone.entry.parts.length
 
                     Item {
                         id: zonePart
 
-                        required property var modelData
+                        required property int index
+                        readonly property var place: zone.entry.parts[index] ?? null
 
-                        x: modelData.x
-                        y: modelData.y
-                        width: modelData.width
-                        height: modelData.height
+                        x: place?.x ?? 0
+                        y: place?.y ?? 0
+                        width: place?.width ?? 0
+                        height: place?.height ?? 0
                         clip: true
 
                         ZoneFrame {
@@ -167,8 +199,18 @@ Item {
                             width: zone.width
                             height: zone.height
                             radius: Metrics.radiusControl
-                            label: zone.modelData.number
+                            label: zone.entry.number
                             Accessible.ignored: true
+
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: parent.radius
+                                color: zone.entry.hovered ? Theme.hover : "transparent"
+
+                                Behavior on color {
+                                    Tint {}
+                                }
+                            }
                         }
                     }
                 }
@@ -182,27 +224,63 @@ Item {
             Accessible.name: qsTr("Windows")
 
             Repeater {
+                id: titles
+
                 model: root.overview.windows.length
 
                 OverviewTitle {
-                    required property int index
-
                     window: root.overview.windows[index] ?? root._noWindow
                     offset: window.onStrip ? root.overview.stripOffset : Qt.point(0, 0)
                     cursor: root.overview.cursor
                     onPicked: root.overview.openWindow(index)
+                    onTabPicked: tab => root.overview.openTab(index, tab)
+                    onTabsPlaced: Qt.callLater(root._placeTabs)
                 }
+            }
+        }
+
+        // All zones of the layout, while the user drags a window to one.
+        Repeater {
+            model: root.overview.zoneAt >= 0 ? root.overview.zones : []
+
+            ZoneFrame {
+                required property var modelData
+                required property int index
+
+                x: modelData.x
+                y: modelData.y
+                width: modelData.width
+                height: modelData.height
+                radius: Metrics.radiusControl
+                label: modelData.number
+                active: index === root.overview.zoneAt
+                Accessible.ignored: true
             }
         }
 
         // An empty workspace has one quiet icon in the place of its windows.
         Icon {
             anchors.centerIn: parent
-            visible: root.overview.windows.length === 0 && root.overview.zones.length === 0
+            visible: root._isEmpty && root.overview.zones.length === 0
             name: "window"
             size: Metrics.iconLarge
             color: Theme.muted
         }
+    }
+
+    OverviewCards {
+        overview: root.overview
+    }
+
+    // Outside the picture, whose edge would cut it.
+    OverviewDragCard {
+        readonly property var zone: root.overview.zones[root.overview.zoneAt] ?? null
+
+        visible: zone !== null && title !== ""
+        asTab: root.overview.draggedAsTab
+        title: root.overview.dragged
+        x: root.overview.picture.x + (zone?.x ?? 0) + ((zone?.width ?? 0) - width) / 2
+        y: root.overview.picture.y + (zone?.y ?? 0) + (zone?.height ?? 0) * 0.7
     }
 
     OverviewBar {
@@ -235,6 +313,7 @@ Item {
                 selected: index === root.overview.selected
                 hovered: index === root.overview.hovered
                 isTarget: index === root.overview.target
+                dragged: root.overview.dragged
                 renamed: index === root.overview.renamed
                 onPicked: root.overview.selectWorkspace(index)
                 Accessible.name: root._nameOf(index)

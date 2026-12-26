@@ -7,6 +7,8 @@
 #include <core/Compositor.h>
 #include <core/Handle.h>
 
+#include <QHash>
+#include <QSet>
 #include <QObject>
 #include <QPointF>
 #include <QRectF>
@@ -57,9 +59,19 @@ class OverviewModel final : public QObject
     /// parts of the title that no window covers. `spokenTitle` is for a screen reader, and a window with no title has
     /// one too.
     Q_PROPERTY(QVariantList windows READ windows NOTIFY windowsChanged)
-    /// { x, y, width, height, number, parts } for each zone of the large workspace that has no window. `parts` has the
-    /// parts of the zone that no window covers.
+    /// { x, y, width, height, number, occupied, fillable, hovered, parts } for each zone of the large workspace.
+    /// `parts` has the parts of a zone with no window that no window covers.
     Q_PROPERTY(QVariantList zones READ zones NOTIFY zonesChanged)
+    /// { title, spokenTitle, app, icon, selected, hovered, urgent } for each window of the large workspace in no zone.
+    Q_PROPERTY(QVariantList cards READ cards NOTIFY cardsChanged)
+    /// The part of the output that shows the cards, the width of a card, and the distance from one card to the next.
+    Q_PROPERTY(QRectF cardRow READ cardRow NOTIFY cardRowChanged)
+    Q_PROPERTY(qreal cardWidth READ cardWidth NOTIFY cardRowChanged)
+    Q_PROPERTY(qreal cardPitch READ cardPitch NOTIFY cardRowChanged)
+    Q_PROPERTY(qreal cardOffset READ cardOffset NOTIFY cardRowChanged)
+    /// { place, shown, hovered, asking } for the arrow before the cards and the one after them. `asking` has the titles
+    /// of the windows there that want attention.
+    Q_PROPERTY(QVariantList cardArrows READ cardArrows NOTIFY cardRowChanged)
     /// { name, urgent, windows } for each workspace. The places of the windows are from 0 to 1.
     Q_PROPERTY(QVariantList workspaces READ workspaces NOTIFY workspacesChanged)
     /// Indexes into `workspaces`, or -1.
@@ -67,6 +79,12 @@ class OverviewModel final : public QObject
     Q_PROPERTY(int hovered READ hovered NOTIFY marksChanged)
     Q_PROPERTY(int target READ target NOTIFY marksChanged)
     Q_PROPERTY(int renamed READ renamed NOTIFY marksChanged)
+    /// The index into `zones` below the dragged window, or -1.
+    Q_PROPERTY(int zoneAt READ zoneAt NOTIFY marksChanged)
+    /// The title of the dragged window, or empty.
+    Q_PROPERTY(QString dragged READ dragged NOTIFY marksChanged)
+    /// The dragged window becomes a tab of the window below it.
+    Q_PROPERTY(bool draggedAsTab READ isDraggedAsTab NOTIFY marksChanged)
     /// The selected window shows the keyboard cursor, or the large workspace when it has no window.
     Q_PROPERTY(bool cursor READ hasCursor NOTIFY marksChanged)
     /// The keys of the overview are for this output.
@@ -114,11 +132,20 @@ public:
         QVariantList chips;
         QVariantList windows;
         QVariantList zones;
+        QVariantList cards;
+        QRectF cardRow;
+        qreal cardWidth = 0.0;
+        qreal cardPitch = 0.0;
+        qreal cardOffset = 0.0;
+        QVariantList cardArrows;
         QVariantList workspaces;
         int selected = -1;
         int hovered = -1;
         int target = -1;
         int renamed = -1;
+        int zoneAt = -1;
+        QString dragged;
+        bool isDraggedAsTab = false;
         bool hasCursor = false;
         bool isKeyOutput = false;
         bool hasControlsFocus = false;
@@ -130,6 +157,8 @@ public:
         WorkspaceId selectedId;
         ViewId selectedView;
         std::vector<ViewId> windowIds; ///< Of `windows`
+        std::vector<std::vector<ViewId>> tabIds; ///< Of the tabs of each entry of `windows`
+        std::vector<ViewId> cardIds; ///< Of `cards`
         std::vector<WorkspaceId> workspaceIds; ///< Of `workspaces`
         WorkspaceId renamedId;
     };
@@ -198,6 +227,30 @@ public:
     {
         return m_state.zones;
     }
+    [[nodiscard]] QVariantList cards() const
+    {
+        return m_state.cards;
+    }
+    [[nodiscard]] QRectF cardRow() const
+    {
+        return m_state.cardRow;
+    }
+    [[nodiscard]] qreal cardWidth() const
+    {
+        return m_state.cardWidth;
+    }
+    [[nodiscard]] qreal cardPitch() const
+    {
+        return m_state.cardPitch;
+    }
+    [[nodiscard]] qreal cardOffset() const
+    {
+        return m_state.cardOffset;
+    }
+    [[nodiscard]] QVariantList cardArrows() const
+    {
+        return m_state.cardArrows;
+    }
     [[nodiscard]] QVariantList workspaces() const
     {
         return m_state.workspaces;
@@ -217,6 +270,18 @@ public:
     [[nodiscard]] int renamed() const
     {
         return m_state.renamed;
+    }
+    [[nodiscard]] int zoneAt() const
+    {
+        return m_state.zoneAt;
+    }
+    [[nodiscard]] QString dragged() const
+    {
+        return m_state.dragged;
+    }
+    [[nodiscard]] bool isDraggedAsTab() const
+    {
+        return m_state.isDraggedAsTab;
     }
     [[nodiscard]] bool hasCursor() const
     {
@@ -253,6 +318,17 @@ public:
 
     /// Goes to the window at @p index of `windows` and closes the overview.
     Q_INVOKABLE void openWindow(int index);
+    /// Goes to the tab at @p tab of the window at @p index of `windows` and closes the overview.
+    Q_INVOKABLE void openTab(int index, int tab);
+    /// Goes to the window at @p index of `cards` and closes the overview.
+    Q_INVOKABLE void openCard(int index);
+    /// Shows the cards before the ones in view (-1) or after them (1).
+    Q_INVOKABLE void stepCards(int by);
+    /// Puts the selected window in the zone at @p index of `zones`, when no window is in it.
+    Q_INVOKABLE void fillZone(int index);
+    /// Tells where the tabs of the windows are: { window, tab, x, y, width, height }. `window` and `tab` are indexes,
+    /// and the place is relative to the window.
+    Q_INVOKABLE void placeTabs(const QVariantList& places);
     /// Shows the workspace at @p index of `workspaces` in the large picture.
     Q_INVOKABLE void selectWorkspace(int index);
     Q_INVOKABLE void pickMode(const QString& mode);
@@ -275,6 +351,8 @@ Q_SIGNALS:
     void chipsChanged();
     void windowsChanged();
     void zonesChanged();
+    void cardsChanged();
+    void cardRowChanged();
     void workspacesChanged();
     void marksChanged();
     /// The keys now work on another window or workspace, or on the windows again after the controls or the name field.
@@ -334,10 +412,14 @@ private:
     [[nodiscard]] OverviewModel::State stateFor(OutputId output, const OverviewSections& sections) const;
     /// The windows of the large workspace and of the small ones.
     void describeWindows(OverviewModel::State& state, OutputId output, const OverviewSections& sections) const;
+    void describeCards(OverviewModel::State& state, OutputId output, const RectI& bounds,
+                       const OverviewSections& sections) const;
+    /// The name of the app in its desktop file, or @p appId.
+    [[nodiscard]] QString appNameOf(const QString& appId) const;
     void describeBars(OverviewModel::State& state, const RectI& bounds, const OverviewSections& sections) const;
     void syncScreen(Screen& screen);
     /// Gives the compositor the places of the windows on the strips.
-    void syncStrips();
+    void syncPlacement();
     void openPart(Screen& screen, OverlayPart& part, const QString& file, bool interactive, bool keyboard,
                   QVariantMap properties = {});
     static void closeScreen(Screen& screen);
@@ -349,6 +431,8 @@ private:
     InProcessOverlayManager* m_overlays;
     std::unique_ptr<QQmlEngine> m_engine;
     bool m_reducedMotion = false; ///< The value that the engine has
+    mutable QHash<QString, QString> m_appNames; ///< Of the apps that have a desktop file
+    mutable QSet<QString> m_appsWithoutFile;
     std::vector<std::unique_ptr<Screen>> m_screens;
     std::unordered_map<std::string, std::int32_t> m_chipWidths;
 };

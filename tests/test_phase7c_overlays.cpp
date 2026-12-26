@@ -1300,6 +1300,15 @@ private Q_SLOTS:
             comp.createXwaylandView(SurfaceId{}, RectI{0, 0, 300, 200}, "Dashed", "dashed-tool", ViewSizeHints{});
         QCOMPARE(SsdChromeCache::windowIcon(comp, dashed, 2.0).pixelColor(16, 16), QColor(Qt::red));
 
+        // The window switcher and the overview take the icons from here. An app without an icon gets the one for a
+        // program.
+        other.fill(Qt::green);
+        QVERIFY(other.save(root.filePath(QStringLiteral("icons/hicolor/32x32/apps/application-x-executable.png"))));
+        QIcon::setThemeSearchPaths({root.filePath(QStringLiteral("icons"))});
+        WindowIconProvider provider(&comp);
+        const QString unknownId = QUrl(WindowIconProvider::urlOf(comp, unknown)).path().mid(1);
+        QCOMPARE(provider.requestImage(unknownId, nullptr, QSize(32, 32)).pixelColor(16, 16), QColor(Qt::green));
+
         // QML keeps the image of a source, so a window that names its app late gets a new source.
         const QString source = WindowIconProvider::urlOf(comp, dashed);
         QCOMPARE(WindowIconProvider::urlOf(comp, dashed), source);

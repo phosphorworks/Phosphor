@@ -1031,6 +1031,7 @@ bool PlacementController::start()
         .onViewDestroyed = &PlacementController::cbViewDestroyed,
         .onViewGeometryChanged = &PlacementController::cbViewGeometryChanged,
         .onViewFocusChanged = &PlacementController::cbViewFocusChanged,
+        .onOverviewZone = &PlacementController::cbOverviewZone,
         .onActiveOutputChanged = &PlacementController::cbActiveOutputChanged,
         .onViewMetadataChanged = &PlacementController::cbViewMetadataChanged,
         .onViewStateChanged = &PlacementController::cbViewStateChanged,
@@ -2947,7 +2948,7 @@ QString PlacementController::engineScreenForView(ViewId id) const
     return engineScreenFor(id, screenIdForView(m_compositor ? m_compositor->shownTabFor(id) : id));
 }
 
-PlacementController::EnginePlace PlacementController::enginePlaceFor(ViewId id) const
+PlacementController::EnginePlace PlacementController::enginePlaceFor(ViewId id, WorkspaceId on) const
 {
     // A tab group is one window for the engine. It is where the tab that shows is, and the engine knows it by its
     // first tab.
@@ -2967,7 +2968,7 @@ PlacementController::EnginePlace PlacementController::enginePlaceFor(ViewId id) 
         if (!output.isValid()) {
             return isOwn ? cachedLayoutMode(vh->workspace, screenId) : WorkspaceLayoutMode::Default;
         }
-        const WorkspaceId active = m_compositor->activeWorkspaceForOutput(output);
+        const WorkspaceId active = on.isValid() && isOwn ? on : m_compositor->activeWorkspaceForOutput(output);
         if (m_compositor->isViewOnWorkspace(shown, active)) {
             return cachedLayoutMode(active, screenId);
         }
@@ -4074,6 +4075,12 @@ void PlacementController::cbViewGeometryChanged(void* userData, ViewId id, const
 void PlacementController::cbViewFocusChanged(void* userData, ViewId id)
 {
     static_cast<PlacementController*>(userData)->handleViewFocusChanged(id);
+}
+
+void PlacementController::cbOverviewZone(void* userData, ViewId view, OutputId output, WorkspaceId workspace,
+                                         const OverviewZone& zone)
+{
+    static_cast<PlacementController*>(userData)->putInZone(view, output, workspace, zone);
 }
 
 void PlacementController::cbActiveOutputChanged(void* userData)
@@ -6089,37 +6096,133 @@ void PlacementController::collectOverviewStrips(OutputId output, std::vector<Ove
     }
 }
 
-std::vector<EmptyZone> PlacementController::emptyZones(WorkspaceId workspace, OutputId output) const
+void PlacementController::collectOverviewZones(OutputId output, std::vector<OverviewZones>& out) const
 {
-    std::vector<EmptyZone> out;
     auto* const layouts = m_running && m_runtime ? m_runtime->layoutManager() : nullptr;
     const auto* const tracker = layouts && m_runtime->windowTracker() ? m_runtime->windowTracker()->service() : nullptr;
     if (!tracker) {
-        return out;
+        return;
     }
-    const int desktop = static_cast<int>(m_compositor->workspacePosition(workspace));
     const QStringList parts = partsOf(output);
-    for (const QString& screenId : parts.isEmpty() ? QStringList{screenIdForOutput(output)} : parts) {
-        auto* const layout = runningLayoutMode(workspace, screenId) == WorkspaceLayoutMode::Snap
-            ? layouts->layoutForScreen(screenId, desktop, QString{})
-            : nullptr;
-        if (!layout) {
-            continue;
-        }
-        const QSet<QUuid> used = tracker->buildOccupiedZoneSet(screenId, desktop);
-        for (PhosphorZones::Zone* const zone : layout->zones()) {
-            if (used.contains(zone->id())) {
+    const QStringList screenIds = parts.isEmpty() ? QStringList{screenIdForOutput(output)} : parts;
+    for (const WorkspaceId workspace : m_compositor->workspacesForOutput(output)) {
+        OverviewZones snapping{.output = output, .workspace = workspace, .zones = {}, .loose = {}};
+        const int desktop = static_cast<int>(m_compositor->workspacePosition(workspace));
+        bool snaps = false;
+        for (const QString& screenId : screenIds) {
+            if (cachedLayoutMode(workspace, screenId) != WorkspaceLayoutMode::Snap) {
                 continue;
             }
-            const QRect rect = PhosphorEngineRuntime::GeometryUtils::getZoneGeometryForScreen(
-                m_runtime->screenManager(), zone, nullptr, screenId, layout, m_runtime->settings(), layouts);
-            if (rect.isValid()) {
-                out.push_back(
-                    {.frame = RectI{rect.x(), rect.y(), rect.width(), rect.height()}, .number = zone->zoneNumber()});
+            snaps = true;
+            auto* const layout = layouts->layoutForScreen(screenId, desktop, QString{});
+            if (!layout) {
+                continue;
+            }
+            const QSet<QUuid> used = tracker->buildOccupiedZoneSet(screenId, desktop);
+            for (PhosphorZones::Zone* const zone : layout->zones()) {
+                const QRect rect = PhosphorEngineRuntime::GeometryUtils::getZoneGeometryForScreen(
+                    m_runtime->screenManager(), zone, nullptr, screenId, layout, m_runtime->settings(), layouts);
+                if (rect.isValid()) {
+                    snapping.zones.push_back({.id = zone->id().toString().toStdString(),
+                                              .screen = screenId.toStdString(),
+                                              .frame = RectI{rect.x(), rect.y(), rect.width(), rect.height()},
+                                              .number = zone->zoneNumber(),
+                                              .occupied = used.contains(zone->id())});
+                }
             }
         }
+        if (!snaps) {
+            continue;
+        }
+        std::vector<OverviewWindow> windows;
+        std::vector<OverviewWindow> cards;
+        m_compositor->overviewWindows(output, workspace, windows, &cards);
+        for (const auto* const list : {&windows, &cards}) {
+            for (const OverviewWindow& window : *list) {
+                // Another part of the output can tile its windows.
+                const EnginePlace place = enginePlaceFor(window.view, workspace);
+                const ViewHot* const vh = m_compositor->views().hot(window.view);
+                if (place.mode == WorkspaceLayoutMode::Snap && vh && (vh->floating || !place.isHeld)) {
+                    snapping.loose.push_back(window.view);
+                }
+            }
+        }
+        std::ranges::sort(snapping.loose, {}, &ViewId::raw);
+        out.push_back(std::move(snapping));
     }
-    return out;
+}
+
+void PlacementController::putInZone(ViewId view, OutputId output, WorkspaceId workspace, const OverviewZone& zone)
+{
+    auto* const snap = m_running && m_runtime ? m_runtime->snapService() : nullptr;
+    const auto* const tracker = snap && m_runtime->windowTracker() ? m_runtime->windowTracker()->service() : nullptr;
+    const QString windowId = engineWindowIdForView(view);
+    const ViewHot* const vh = m_compositor->views().hot(view);
+    // A dialog floats always, so it cannot have a zone.
+    if (!tracker || windowId.isEmpty() || !vh || m_compositor->isEffectiveDialog(vh->toplevel)) {
+        return;
+    }
+    const QString zoneId = QString::fromStdString(zone.id);
+    const QString screenId = QString::fromStdString(zone.screen);
+    // Two outputs with the same layout have the same zone ids.
+    const auto holds = [&](const QString& window, const QString& heldZone, const QString& screen) {
+        return tracker->screenForWindow(window) == screen && tracker->zonesForWindow(window).contains(heldZone);
+    };
+    const auto isThere = [&](ViewId id) {
+        return isPlacedByZone(id) && holds(engineWindowIdForView(id), zoneId, screenId);
+    };
+    if (isThere(view)) {
+        return;
+    }
+    const QStringList oldZones = isPlacedByZone(view) ? tracker->zonesForWindow(windowId) : QStringList();
+    const QString oldScreen = tracker->screenForWindow(windowId);
+    // The engine works on the workspace that the output shows, when snapping does not run there. A swap needs that for
+    // both places.
+    const WorkspaceId active = m_compositor->activeWorkspaceForOutput(output);
+    const auto snapsNow = [&](const QString& screen) {
+        return runningLayoutMode(active, screen) == WorkspaceLayoutMode::Snap;
+    };
+    const bool activates = active != workspace && !(snapsNow(screenId) && (oldZones.isEmpty() || snapsNow(oldScreen)));
+    if (activates && !m_compositor->activateWorkspace(workspace, output)) {
+        return;
+    }
+    // The windows in the zone go to the place of the other one. The first one shows.
+    std::vector<OverviewWindow> windows;
+    m_compositor->overviewWindows(output, workspace, windows);
+    QStringList others;
+    for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
+        if (isThere(it->view)) {
+            others.append(engineWindowIdForView(it->view));
+        }
+    }
+    if (!others.isEmpty() && !oldZones.isEmpty()) {
+        snap->swapWindowsById(windowId, others.takeFirst());
+    } else {
+        snap->moveWindowToZoneOnScreen(windowId, zoneId, screenId);
+    }
+    // A rule or a small size can keep a window out of a zone, and then each window keeps its place.
+    if (!holds(windowId, zoneId, screenId)) {
+        if (activates) {
+            (void)m_compositor->activateWorkspace(active, output);
+        }
+        return;
+    }
+    // The engine puts a window on the shown workspace when it gets no number.
+    const int desktop =
+        active == workspace || activates ? 0 : static_cast<int>(m_compositor->workspacePosition(workspace));
+    for (const QString& other : std::as_const(others)) {
+        if (oldZones.isEmpty()) {
+            snap->setWindowFloat(other, true);
+            continue;
+        }
+        snap->moveWindowToZoneOnScreen(other, oldZones.first(), oldScreen);
+        auto* const engine = m_runtime->windowTracker()->snapEngine();
+        if (oldZones.size() > 1 && engine && !holds(other, zoneId, screenId)
+            && holds(other, oldZones.first(), oldScreen)) {
+            engine->commitUserSnap(other, oldZones, oldScreen, tracker->resolveZoneGeometry(oldZones, oldScreen), {},
+                                   desktop);
+        }
+    }
 }
 
 bool PlacementController::isPartOff(WorkspaceId workspace, const QString& part) const

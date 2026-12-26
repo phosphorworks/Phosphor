@@ -601,6 +601,40 @@ struct OverviewStrip
     [[nodiscard]] bool operator==(const OverviewStrip&) const = default;
 };
 
+/// A zone of a snapping workspace.
+struct OverviewZone
+{
+    std::string id;
+    std::string screen; ///< The part of the output that has the zone
+    RectI frame;
+    std::int32_t number = 0;
+    bool occupied = false; ///< A window is in it
+
+    [[nodiscard]] bool operator==(const OverviewZone&) const = default;
+};
+
+/// A snapping workspace on an output.
+struct OverviewZones
+{
+    OutputId output;
+    WorkspaceId workspace;
+    std::vector<OverviewZone> zones;
+    std::vector<ViewId> loose; ///< The windows in no zone. The overview shows each one as a card
+
+    [[nodiscard]] bool operator==(const OverviewZones&) const = default;
+};
+
+/// A tab in the title of a window of the overview. The place is relative to the window, in the pixels of the picture.
+struct OverviewTab
+{
+    OutputId output;
+    ViewId window; ///< The tab that shows
+    ViewId view;
+    RectI place;
+
+    [[nodiscard]] bool operator==(const OverviewTab&) const noexcept = default;
+};
+
 /// A scroll position that moves to its target.
 struct OverviewScrollAxis
 {
@@ -620,6 +654,7 @@ struct OverviewScroll
     WorkspaceId workspace{}; ///< The workspace that `strip` is for
     OverviewScrollAxis column{}; ///< The column of the small workspaces
     OverviewScrollAxis strip{}; ///< From the part of the strip that the screen shows
+    OverviewScrollAxis cards{}; ///< The row of the windows in no zone
 };
 
 /// The parts of the overview of one output in global logical coordinates. The compositor draws the windows of the
@@ -633,7 +668,11 @@ struct OverviewSections
     std::size_t selected = 0; ///< The large one in `workspaces`, or their number when there is none
     std::int32_t columnOffset = 0;
     std::vector<OverviewWindow> windows; ///< Of the large workspace, from the lowest one to the highest one
-    ViewId selectedView; ///< The window of `windows` that the user used last
+    std::vector<OverviewWindow> cards; ///< The windows of the large workspace in no zone, each one a card in `cardRow`
+    OverviewCardRow cardRow;
+    std::int32_t cardOffset = 0;
+    std::vector<OverviewZone> zones; ///< Of the large workspace
+    ViewId selectedView; ///< The window of `windows` or of `cards` that the user used last
     RectI content; ///< The work area with the whole strip, in the coordinates of the screen
     std::int32_t stripX = 0; ///< How far the user moved the strip
     std::int32_t stripY = 0;
@@ -676,8 +715,19 @@ struct OverviewHit
     OutputId output;
     WorkspaceId workspace;
     ViewId view;
+    ViewId tab; ///< The tab of `view` below the pointer
     std::string tag;
     bool isCard = false; ///< `workspace` is a small card, and not the large workspace
+    bool isWindowCard = false; ///< `view` is a card below the large workspace
+    int arrow = 0; ///< -1 or 1 for an arrow of the row of cards
+    int zone = -1; ///< An index into the zones of the large workspace
+    bool isZoneOccupied = false;
+
+    /// The pointer is on a zone with no window, and no window covers it there.
+    [[nodiscard]] bool hasEmptyZone() const noexcept
+    {
+        return zone >= 0 && !isZoneOccupied && !view.isValid();
+    }
 };
 
 /// Active interactive drag-and-drop state inside workspace overview (workspace#106).
@@ -692,7 +742,12 @@ struct OverviewDragState
     WorkspaceId hoverWorkspace;
     ViewId hoverView;
     std::string hoverTag;
+    OutputId hoverOutput;
+    bool hoverIsCard = false; ///< `hoverWorkspace` is a small workspace
+    int hoverZone = -1; ///< An index into the zones of `hoverOutput`, when the drop puts the window there
     bool startsOnCard = false; ///< The press is on a small workspace
+    int arrow = 0; ///< The press is on an arrow of the row of cards
+    ViewId tab; ///< The press is on this tab of the window
     OutputId output;
     double startX = 0.0;
     double startY = 0.0;
@@ -1064,6 +1119,9 @@ struct PlacementObserver
     void (*onViewDestroyed)(void* userData, ViewId id) = nullptr;
     void (*onViewGeometryChanged)(void* userData, ViewId id, const RectI& geometry) = nullptr;
     void (*onViewFocusChanged)(void* userData, ViewId id) = nullptr;
+    /// The user puts @p view in @p zone of @p workspace in the overview.
+    void (*onOverviewZone)(void* userData, ViewId view, OutputId output, WorkspaceId workspace,
+                           const OverviewZone& zone) = nullptr;
     /// The pointer went to another output while no view is active, so activeOutput() changed.
     void (*onActiveOutputChanged)(void* userData) = nullptr;
     void (*onViewMetadataChanged)(void* userData, ViewId id) = nullptr;
@@ -2524,6 +2582,8 @@ public:
         return m_interactiveGrab.tabDropTarget;
     }
     bool mergeViewOrGroupIntoTarget(ViewId draggedView, ViewId targetView);
+    /// False for a window that is fullscreen or that a rule hides from others.
+    [[nodiscard]] bool canMergeViews(ViewId draggedView, ViewId targetView) const noexcept;
     /// The tab that shows in the group of @p viewId, or @p viewId itself without a group.
     [[nodiscard]] ViewId shownTabFor(ViewId viewId) const noexcept;
     /// The place of a tab group without the maximized or fullscreen state of the tab that shows. Empty when it has no
@@ -2634,12 +2694,31 @@ public:
     void setOverviewMeasures(const OverviewMeasures& measures);
     /// The placement gives the strips of the workspaces that scroll.
     void setOverviewStrips(std::vector<OverviewStrip> strips);
+    /// The snapping workspaces. The placement gives them with each frame of the overview.
+    void setOverviewZones(std::vector<OverviewZones> zones);
+    /// The places of the tabs in the titles of the large workspace of @p outputId, for a press on one.
+    void setOverviewTabs(OutputId outputId, std::vector<OverviewTab> tabs);
+    /// Moves the row of cards of @p outputId to the next one that wants attention in the direction @p by, or else to
+    /// the next cards. @p by is -1 or 1.
+    void stepOverviewCards(OutputId outputId, int by);
+    /// The selected window of @p sections can go to a zone.
+    [[nodiscard]] bool canFillOverviewZone(const OverviewSections& sections) const noexcept;
+    /// The window that the user drags over a zone makes a tab group with the window there, because Shift is down.
+    [[nodiscard]] bool overviewDragMakesTab() const noexcept;
+    /// Puts @p view in the zone at the index @p zone of OverviewSections::zones. A window in that zone takes the place
+    /// of @p view. The overview stays.
+    void placeInOverviewZone(OutputId outputId, ViewId view, int zone);
+    /// The cards that want attention and that do not show their dot, before (-1) or after (1) the part in view.
+    [[nodiscard]] std::vector<std::size_t> askingOverviewCards(const OverviewSections& sections, int by) const;
     /// The windows of @p workspace from the lowest one to the highest one.
-    void overviewWindows(OutputId outputId, WorkspaceId workspace, std::vector<OverviewWindow>& out) const;
+    /// @p outCards gets the windows in no zone, which are not in @p out.
+    void overviewWindows(OutputId outputId, WorkspaceId workspace, std::vector<OverviewWindow>& out,
+                         std::vector<OverviewWindow>* outCards = nullptr) const;
     /// The window of @p windows that the user selected with a key. Without one, the window that the user used last on
     /// @p workspace, or else the highest one.
     [[nodiscard]] ViewId overviewSelectedView(OutputId outputId, WorkspaceId workspace,
-                                              std::span<const OverviewWindow> windows) const;
+                                              std::span<const OverviewWindow> windows,
+                                              std::span<const OverviewWindow> cards) const;
     /// @p area with the whole strip of @p windows.
     [[nodiscard]] static RectI overviewContent(const RectI& area, std::span<const OverviewWindow> windows) noexcept;
     /// The tiles of the overview at the current progress of the zoom: the large workspace first, and then each small
@@ -3844,6 +3923,7 @@ private:
     [[nodiscard]] bool isTopOrOverlayLayerKeyboardFocused() const noexcept;
     [[nodiscard]] bool isShortcutsInhibitedEffective() const noexcept;
     void updateOverviewHoverAt(double globalX, double globalY) noexcept;
+    void clearOverviewHover() noexcept; ///< The pointer is on a surface above the overview.
     [[nodiscard]] OverviewScroll& overviewScrollOf(OutputId output);
     void revealOverviewSelection(bool animate);
     void revealOverviewSelection(OutputId output, bool animate);
@@ -3854,6 +3934,7 @@ private:
     [[nodiscard]] WorkspaceId overviewShownWorkspace(OutputId outputId) const;
     /// After a scroll, a different window can be below the pointer.
     void refreshOverviewHover();
+    void keepOverviewOriginals();
     bool m_overviewStepped = false;
     void clearOverviewCursor() noexcept;
     bool m_sessionLockLatchedNotified = false;
@@ -3964,6 +4045,10 @@ private:
     std::unordered_map<std::string, std::int32_t> m_overviewChipWidths;
     OverviewMeasures m_overviewMeasures;
     std::vector<OverviewStrip> m_overviewStrips;
+    std::vector<OverviewZones> m_overviewZones;
+    /// The workspace that each output showed when the overview opened, for Escape.
+    std::vector<std::pair<OutputId, WorkspaceId>> m_overviewOriginals;
+    std::vector<OverviewTab> m_overviewTabs;
     std::vector<OverviewScroll> m_overviewScrolls;
     std::uint64_t m_overviewScrollStepNs = 0;
     OverviewDragState m_overviewDrag{};
@@ -4041,6 +4126,15 @@ private:
     void executeHotCornerAction(HotCornerAction action);
     void clearPendingCornerAndEdgeDwell() noexcept;
     void navigateOverviewSelection(WorkspaceDirection dir);
+    /// True when @p view floats always, such as a dialog, so that no zone can have it.
+    [[nodiscard]] bool isOverviewDialog(ViewId view) const noexcept;
+    /// Finds what is below the window that the user drags in the overview.
+    void updateOverviewDragHover();
+    /// Shows the selected card of the row, from the start of the row.
+    void resetOverviewCards(const OverviewSections& sections, OverviewScroll& scroll);
+    void moveOverviewCards(OverviewScrollAxis& cards, std::int32_t target);
+    /// True when a tab of the group of @p view wants attention.
+    [[nodiscard]] bool overviewTabAsks(const ViewHot& view) const;
     /// Selects the next window in a direction. Left and right go on to the next workspace at the edge.
     void moveOverviewSelection(WorkspaceDirection dir);
     /// Moves the strip only as far as the selected window needs.

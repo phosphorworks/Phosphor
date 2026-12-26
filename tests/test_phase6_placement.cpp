@@ -1294,11 +1294,13 @@ struct ModeFixture
         return windows[index].create(client, comp, appId, appId, w, h) && settle();
     }
 
-    /// The screen gets a layout of three columns on @p desktop. Returns the id of the zone @p column, from the left.
-    QString assignColumns(const QString& screen = QStringLiteral("OUT-1"), int desktop = 1, int column = 0)
+    /// The screen gets a layout on @p desktop, with three columns or of another @p type. Returns the id of the zone
+    /// @p column, from the left.
+    QString assignColumns(const QString& screen = QStringLiteral("OUT-1"), int desktop = 1, int column = 0,
+                          const QString& type = QStringLiteral("columns"))
     {
         auto* const layouts = placement->runtime()->layoutService();
-        const QString layoutId = layouts->createLayout(QStringLiteral("TwoColumns"), QStringLiteral("columns"));
+        const QString layoutId = layouts->createLayout(QStringLiteral("TwoColumns"), type);
         layouts->setAssignmentEntry(screen, desktop, QString(), 0, layoutId, QString());
         layouts->applyAssignmentChanges();
         const QJsonObject layout = QJsonDocument::fromJson(layouts->getLayout(layoutId).toUtf8()).object();
@@ -1563,6 +1565,21 @@ QString modeRule(const QString& screen, const QString& mode)
     PhosphorRules::RuleAction action;
     action.type = QString(PhosphorEngineRules::ActionType::SetEngineMode);
     action.params.insert(QString(PhosphorEngineRules::ActionParam::Mode), mode);
+    rule.actions = {action};
+    return QString::fromUtf8(QJsonDocument(rule.toJson()).toJson(QJsonDocument::Compact));
+}
+
+/// A rule that gives the first workspace of @p screen a tiling algorithm and no mode.
+QString algorithmRule(const QString& screen)
+{
+    PhosphorRules::Rule rule;
+    rule.id = QUuid::createUuid();
+    rule.name = QStringLiteral("Algorithm");
+    rule.enabled = true;
+    rule.match = PhosphorEngineRules::ContextRuleBridge::makeContextMatch(screen, 1, {});
+    PhosphorRules::RuleAction action;
+    action.type = QString(PhosphorEngineRules::ActionType::SetTilingAlgorithm);
+    action.params.insert(QString(PhosphorEngineRules::ActionParam::Algorithm), QStringLiteral("p6-test-split"));
     rule.actions = {action};
     return QString::fromUtf8(QJsonDocument(rule.toJson()).toJson(QJsonDocument::Compact));
 }
@@ -2755,29 +2772,273 @@ private Q_SLOTS:
         QVERIFY(onScreen < static_cast<int>(views.size()));
     }
 
-    /// The overview shows the zones that have no window.
-    void testEmptyZonesOfASnappingWorkspace()
+    /// The overview shows the zones of a workspace that snaps, and its windows in no zone.
+    void testOverviewZonesOfASnappingWorkspace()
     {
         ModeFixture f;
-        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-emptyzones")));
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-overviewzones")));
         const WorkspaceId workspace = f.comp.activeWorkspace();
         const OutputId output = f.comp.outputs().ids().front();
         QVERIFY(!f.assignColumns().isEmpty());
+        const auto zonesNow = [&] {
+            std::vector<OverviewZones> all;
+            f.placement->collectOverviewZones(output, all);
+            const auto it = std::ranges::find(all, workspace, &OverviewZones::workspace);
+            return it == all.end() ? OverviewZones{} : *it;
+        };
         QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Snap));
-        const std::vector<EmptyZone> all = f.placement->emptyZones(workspace, output);
-        QVERIFY(all.size() > 1);
+        const std::vector<OverviewZone> zones = zonesNow().zones;
+        QCOMPARE(zones.size(), std::size_t{3});
         const RectI work = f.comp.outputs().hot(output)->workArea();
-        for (const EmptyZone& zone : all) {
+        for (const OverviewZone& zone : zones) {
             QVERIFY(zone.number > 0);
+            QVERIFY(!zone.occupied);
             QCOMPARE(zone.frame.intersected(work), zone.frame);
         }
-        QVERIFY(f.open(0, "app.emptyzones", 300, 200));
-        QVERIFY(f.placement->runPlacementAction(QStringLiteral("snap-all"), output));
+        std::vector<ViewId> views;
+        for (std::size_t i = 0; i < 3; ++i) {
+            QVERIFY(f.open(i, "app.overviewzones", 300, 200));
+            views.push_back(f.comp.stackingOrder().back());
+        }
+        QCOMPARE(zonesNow().loose, views);
+
+        const auto put = [&](ViewId view, std::size_t zone) {
+            f.placement->putInZone(view, output, workspace, zones[zone]);
+            return f.settle();
+        };
+        QVERIFY(put(views[0], 0));
+        QCOMPARE(f.comp.viewFrameGeometry(views[0]), zones[0].frame);
+        QVERIFY(zonesNow().zones[0].occupied);
+        QVERIFY(!zonesNow().zones[1].occupied);
+        QCOMPARE(zonesNow().loose, (std::vector<ViewId>{views[1], views[2]}));
+        // Its own zone changes nothing.
+        QVERIFY(put(views[0], 0));
+        QCOMPARE(f.comp.viewFrameGeometry(views[0]), zones[0].frame);
+
+        // Two windows in zones change their places.
+        QVERIFY(put(views[1], 1));
+        QVERIFY(put(views[1], 0));
+        QCOMPARE(f.comp.viewFrameGeometry(views[1]), zones[0].frame);
+        QCOMPARE(f.comp.viewFrameGeometry(views[0]), zones[1].frame);
+
+        // A window in no zone takes the zone, and the other window is then in no zone.
+        QVERIFY(put(views[2], 0));
+        QCOMPARE(f.comp.viewFrameGeometry(views[2]), zones[0].frame);
+        QCOMPARE(zonesNow().loose, std::vector<ViewId>{views[1]});
+        QVERIFY(put(views[1], 1));
+        QCOMPARE(f.comp.viewFrameGeometry(views[1]), zones[1].frame);
+        QCOMPARE(zonesNow().loose, std::vector<ViewId>{views[0]});
+
+        // All windows of a zone go to the other place, and also to each zone of it.
+        QVERIFY(put(views[0], 1));
+        QCOMPARE(zonesNow().loose, std::vector<ViewId>{views[1]});
+        auto* const snap = f.placement->runtime()->snapService();
+        snap->moveWindowToZoneOnScreen(f.placement->canonicalIdForView(views[1]), QString::fromStdString(zones[1].id),
+                                       QStringLiteral("OUT-1"));
         QVERIFY(f.settle());
-        QCOMPARE(f.placement->emptyZones(workspace, output).size(), all.size() - 1);
+        QVERIFY(zonesNow().loose.empty());
+        QVERIFY(put(views[2], 1));
+        QCOMPARE(f.comp.viewFrameGeometry(views[2]), zones[1].frame);
+        QCOMPARE(f.comp.viewFrameGeometry(views[0]), zones[0].frame);
+        QCOMPARE(f.comp.viewFrameGeometry(views[1]), zones[0].frame);
+        // A window in no zone takes the zone of both.
+        QVERIFY(f.open(4, "app.last", 300, 200));
+        const ViewId last = f.comp.stackingOrder().back();
+        QVERIFY(put(last, 0));
+        QCOMPARE(f.comp.viewFrameGeometry(last), zones[0].frame);
+        QCOMPARE(zonesNow().loose, (std::vector<ViewId>{views[0], views[1]}));
+        QVERIFY(put(views[1], 1));
+        QCOMPARE(zonesNow().loose, (std::vector<ViewId>{views[0], views[2]}));
+
+        // A window that is too small for a zone changes nothing.
+        QVERIFY(f.open(3, "app.small", 100, 80));
+        const ViewId small = f.comp.stackingOrder().back();
+        QVERIFY(put(small, 1));
+        QVERIFY(std::ranges::contains(zonesNow().loose, small));
+        QCOMPARE(f.comp.viewFrameGeometry(views[1]), zones[1].frame);
+        QVERIFY(zonesNow().zones[1].occupied);
+        QVERIFY(!std::ranges::contains(zonesNow().loose, views[1]));
+
+        // The user can also change a workspace that does not show, while another mode runs on the one that does.
+        const WorkspaceId other = f.comp.createWorkspace("Other");
+        QVERIFY(f.comp.setWorkspaceLayoutMode(other, WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.comp.activateWorkspace(other));
+        QVERIFY(f.settle());
+        QCOMPARE(zonesNow().zones.size(), zones.size());
+        f.comp.setWorkspaceOverview(true);
+        f.comp.selectOverviewWorkspace(workspace);
+        const OverviewSections before = f.comp.overviewSections(output);
+        QVERIFY(put(views[0], 1));
+        // The workspace comes to the screen, and the overview shows the same one at the same place.
+        const OverviewSections after = f.comp.overviewSections(output);
+        QVERIFY(f.comp.isWorkspaceOverview());
+        QCOMPARE(after.selected, before.selected);
+        QVERIFY(after.workspaces == before.workspaces);
+        QCOMPARE(after.layout.large, before.layout.large);
+        QCOMPARE(after.columnOffset, before.columnOffset);
+        f.comp.dismissOverview();
+        QCOMPARE(f.comp.activeWorkspace(), other);
+        QCOMPARE(f.comp.viewFrameGeometry(views[0]), zones[1].frame);
+        QVERIFY(std::ranges::contains(zonesNow().loose, views[1]));
 
         QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
-        QVERIFY(f.placement->emptyZones(workspace, output).empty());
+        QVERIFY(zonesNow().zones.empty());
+        QVERIFY(zonesNow().loose.empty());
+    }
+
+    /// A window on all workspaces has a tile on the workspace that shows. On one that snaps it is in no zone, so the
+    /// overview shows there what the user gets when that workspace comes to the screen.
+    void testOverviewZonesOfAWindowOnAllWorkspaces()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-overviewsticky")));
+        const OutputId output = f.comp.outputs().ids().front();
+        const WorkspaceId shown = f.comp.activeWorkspace();
+        const WorkspaceId snaps = f.comp.createWorkspace("Snaps");
+        QVERIFY(f.comp.setWorkspaceLayoutMode(snaps, WorkspaceLayoutMode::Snap));
+        QVERIFY(f.open(0, "app.overviewsticky", 300, 200));
+        const ViewId sticky = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.setViewSticky(sticky, true));
+        const auto looseOnSnaps = [&] {
+            std::vector<OverviewZones> all;
+            f.placement->collectOverviewZones(output, all);
+            const auto it = std::ranges::find(all, snaps, &OverviewZones::workspace);
+            return it == all.end() ? std::vector<ViewId>{} : it->loose;
+        };
+        for (const WorkspaceLayoutMode mode :
+             {WorkspaceLayoutMode::Off, WorkspaceLayoutMode::Scroll, WorkspaceLayoutMode::Snap}) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(shown, mode));
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.activeWorkspace(), shown);
+            QCOMPARE(looseOnSnaps(), std::vector<ViewId>{sticky});
+        }
+        QVERIFY(f.comp.activateWorkspace(snaps));
+        QVERIFY(f.settle());
+        QCOMPARE(looseOnSnaps(), std::vector<ViewId>{sticky});
+    }
+
+    /// A minimized window is not in the overview, and it leaves no gap there. The small picture of the workspace is
+    /// the same.
+    void testOverviewWithoutAMinimizedWindow_data()
+    {
+        QTest::addColumn<WorkspaceLayoutMode>("mode");
+        QTest::newRow("tiling") << WorkspaceLayoutMode::Autotile;
+        QTest::newRow("scrolling") << WorkspaceLayoutMode::Scroll;
+        QTest::newRow("snapping") << WorkspaceLayoutMode::Snap;
+    }
+    void testOverviewWithoutAMinimizedWindow()
+    {
+        QFETCH(WorkspaceLayoutMode, mode);
+        const bool snaps = mode == WorkspaceLayoutMode::Snap;
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-overviewminimize")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const OutputId output = f.comp.outputs().ids().front();
+        if (snaps) {
+            QVERIFY(!f.assignColumns().isEmpty());
+        }
+        const bool tiles = mode == WorkspaceLayoutMode::Autotile;
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, mode, tiles ? "p6-test-split" : ""));
+        // The overview takes the places from the placement, as with each frame.
+        const auto sync = [&] {
+            std::vector<OverviewStrip> strips;
+            std::vector<OverviewZones> zones;
+            f.placement->collectOverviewStrips(output, strips);
+            f.placement->collectOverviewZones(output, zones);
+            f.comp.setOverviewStrips(std::move(strips));
+            f.comp.setOverviewZones(std::move(zones));
+        };
+        const auto viewsOf = [](const std::vector<OverviewWindow>& windows) {
+            std::vector<ViewId> views;
+            std::ranges::transform(windows, std::back_inserter(views), &OverviewWindow::view);
+            std::ranges::sort(views, {}, &ViewId::raw);
+            return views;
+        };
+        std::array<ViewId, 4> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.overviewminimize", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        if (snaps) {
+            // The last two windows are in no zone.
+            sync();
+            for (const std::size_t i : {0U, 1U}) {
+                f.placement->putInZone(views[i], output, workspace, f.comp.overviewSections(output).zones[i]);
+                QVERIFY(f.settle());
+            }
+        }
+        std::int64_t area = 0; // of all windows before one is minimized
+        const auto check = [&](const std::vector<ViewId>& placed, const std::vector<ViewId>& cards) {
+            sync();
+            const OverviewSections sections = f.comp.overviewSections(output);
+            QCOMPARE(viewsOf(sections.windows), placed);
+            QCOMPARE(viewsOf(sections.cards), cards);
+            QVERIFY(sections.selectedView.isValid());
+            QVERIFY(!f.comp.views().hot(sections.selectedView)->minimized);
+            // A small picture of this workspace asks for the windows on its own.
+            std::vector<OverviewWindow> windows;
+            std::vector<OverviewWindow> loose;
+            f.comp.overviewWindows(output, workspace, windows, &loose);
+            QCOMPARE(viewsOf(windows), placed);
+            QCOMPARE(viewsOf(loose), cards);
+            std::int64_t areaNow = 0;
+            for (const OverviewWindow& window : windows) {
+                QCOMPARE(window.onStrip, mode == WorkspaceLayoutMode::Scroll);
+                QVERIFY(f.comp.isViewTiled(window.view));
+                areaNow += std::int64_t{window.frame.width} * window.frame.height;
+            }
+            if (tiles) {
+                // The other windows take the space of a minimized one.
+                QVERIFY2(areaNow >= area, qPrintable(QStringLiteral("%1 and before %2").arg(areaNow).arg(area)));
+                area = windows.size() == views.size() ? areaNow : area;
+            }
+            if (mode == WorkspaceLayoutMode::Scroll) {
+                // The columns follow each other with no space for the minimized one.
+                std::ranges::sort(windows, {}, [](const OverviewWindow& window) {
+                    return window.frame.x;
+                });
+                for (std::size_t i = 2; i < windows.size(); ++i) {
+                    QCOMPARE(windows[i].frame.x - windows[i - 1].frame.right(),
+                             windows[1].frame.x - windows[0].frame.right());
+                }
+            }
+        };
+        const std::vector<ViewId> all(views.begin(), views.end());
+        const auto without = [](std::vector<ViewId> list, ViewId view) {
+            std::erase(list, view);
+            return list;
+        };
+        const std::vector<ViewId> placed = snaps ? std::vector<ViewId>{views[0], views[1]} : all;
+        const std::vector<ViewId> cards = snaps ? std::vector<ViewId>{views[2], views[3]} : std::vector<ViewId>{};
+        check(placed, cards);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        // The minimized window has the focus, so the selection has to go to another one.
+        for (const std::size_t minimized : {1U, 2U}) {
+            const ViewId view = views[minimized];
+            f.comp.focusView(view);
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.setViewMinimized(view, true));
+            QVERIFY(f.settle());
+            check(without(placed, view), without(cards, view));
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            if (snaps) {
+                // The zone of the minimized window is empty, so the overview shows its number.
+                const std::vector<OverviewZone> zones = f.comp.overviewSections(output).zones;
+                QVERIFY(zones[0].occupied);
+                QCOMPARE(zones[1].occupied, minimized != 1U);
+            }
+            QVERIFY(f.comp.setViewMinimized(view, false));
+            QVERIFY(f.settle());
+            check(placed, cards);
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+        }
     }
 
     /// Two windows change their places, and the clients did not answer yet. The arrow keys use the new places.
@@ -2809,6 +3070,61 @@ private Q_SLOTS:
         f.comp.injectKey(2, KEY_LEFT, false);
         QCOMPARE(f.comp.overviewSections(output).selectedView, views[1]);
         QVERIFY(f.settle());
+    }
+
+    /// The windows of a zone get all zones of the window that comes, on a workspace that does not show too.
+    void testOverviewZoneGivesEachZoneOfAWindow()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-overviewspan")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const OutputId output = f.comp.outputs().ids().front();
+        const QString screen = QStringLiteral("OUT-1");
+        const WorkspaceId other = f.comp.createWorkspace("Other");
+        QVERIFY(!f.assignColumns(screen, 1, 0, QStringLiteral("grid")).isEmpty());
+        QVERIFY(!f.assignColumns(screen, 2, 0, QStringLiteral("grid")).isEmpty());
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Snap));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(other, WorkspaceLayoutMode::Snap));
+        const auto zonesOf = [&](WorkspaceId id) {
+            std::vector<OverviewZones> all;
+            f.placement->collectOverviewZones(output, all);
+            const auto it = std::ranges::find(all, id, &OverviewZones::workspace);
+            return it == all.end() ? std::vector<OverviewZone>{} : it->zones;
+        };
+        const std::vector<OverviewZone> zones = zonesOf(workspace);
+        QVERIFY(zones.size() >= 4);
+        std::array<ViewId, 3> views;
+        std::array<QString, 3> ids;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.overviewspan", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            ids[i] = f.placement->canonicalIdForView(views[i]);
+        }
+        const auto zoneId = [&](std::size_t zone) {
+            return QString::fromStdString(zones[zone].id);
+        };
+        const QStringList wide{zoneId(0), zoneId(1)};
+        auto* const windows = f.placement->runtime()->windowTracker();
+        windows->snapEngine()->commitUserSnap(ids[0], wide, screen,
+                                              windows->service()->resolveZoneGeometry(wide, screen), {});
+        for (const std::size_t i : {1, 2}) {
+            f.placement->runtime()->snapService()->moveWindowToZoneOnScreen(ids[i], zoneId(3), screen);
+        }
+        QVERIFY(f.settle());
+        QCOMPARE(windows->service()->zonesForWindow(ids[0]), wide);
+
+        QVERIFY(f.comp.activateWorkspace(other));
+        QVERIFY(f.settle());
+        f.placement->putInZone(views[0], output, workspace, zones[3]);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.activeWorkspace(), other);
+        QCOMPARE(windows->service()->zonesForWindow(ids[0]), QStringList{zoneId(3)});
+        QCOMPARE(windows->service()->zonesForWindow(ids[1]), wide);
+        QCOMPARE(windows->service()->zonesForWindow(ids[2]), wide);
+        // No window is on the workspace that shows.
+        QVERIFY(std::ranges::none_of(zonesOf(other), &OverviewZone::occupied));
+        const std::vector<OverviewZone> now = zonesOf(workspace);
+        QVERIFY(now[0].occupied && now[1].occupied && !now[2].occupied && now[3].occupied);
     }
 
     /// A client asks for a move of its window, and the window gets the focus with that. The strip scrolls to it.
@@ -16579,17 +16895,7 @@ return plugin
         auto* const runtime = f.placement->runtime();
         runtime->settings()->setSuppressDefaultLayoutAssignment(true);
         QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
-        PhosphorRules::Rule rule;
-        rule.id = QUuid::createUuid();
-        rule.name = QStringLiteral("Algorithm");
-        rule.enabled = true;
-        rule.match = PhosphorEngineRules::ContextRuleBridge::makeContextMatch(f.right, 1, {});
-        PhosphorRules::RuleAction action;
-        action.type = QString(PhosphorEngineRules::ActionType::SetTilingAlgorithm);
-        action.params.insert(QString(PhosphorEngineRules::ActionParam::Algorithm), QStringLiteral("p6-test-split"));
-        rule.actions = {action};
-        QVERIFY(runtime->ruleService()->addRule(
-            QString::fromUtf8(QJsonDocument(rule.toJson()).toJson(QJsonDocument::Compact))));
+        QVERIFY(runtime->ruleService()->addRule(algorithmRule(f.right)));
         QVERIFY(f.settle());
         QVERIFY(runtime->layoutManager()->hasEnabledAssignment(f.right, 1, {}));
         QVERIFY(f.placement->chooseLayoutModeOn(workspace, f.comp.primaryOutput(), f.right, WorkspaceLayoutMode::Snap));
@@ -17561,7 +17867,7 @@ return plugin
     {
         using Entry = PhosphorZones::AssignmentEntry;
         QFETCH(const QString, event);
-        QFETCH(const WorkspaceLayoutMode, mode);
+        QFETCH(WorkspaceLayoutMode, mode);
         const QString second = QStringLiteral("OUT-2");
         const QString third = QStringLiteral("OUT-3");
         const bool isOff = mode == WorkspaceLayoutMode::Off;

@@ -20,6 +20,9 @@ constexpr std::size_t kMaxTags = 12;
 constexpr std::int32_t kPageMargin = 24;
 /// The space after the last column of a strip, as between a window and the edge of the screen.
 constexpr std::int32_t kStripEndGap = 8;
+/// The red dot of a card of a window: its size, and the space from it to the edge of the card.
+constexpr std::int32_t kDotSize = 8;
+constexpr std::int32_t kCardDotMargin = 10;
 constexpr double kScrollTimeNs = 60'000'000.0; ///< The time constant of a scroll that a wheel or a key starts
 constexpr double kWheelFactor = 4.0; ///< One notch of a wheel is 15 units, and it moves the content 60 pixels
 
@@ -109,9 +112,81 @@ void Compositor::setOverviewStrips(std::vector<OverviewStrip> strips)
     damageAllOutputs();
 }
 
-void Compositor::overviewWindows(OutputId outputId, WorkspaceId workspace, std::vector<OverviewWindow>& out) const
+void Compositor::setOverviewZones(std::vector<OverviewZones> zones)
+{
+    if (m_overviewZones == zones) {
+        return;
+    }
+    const std::vector<OverviewZones> old = std::exchange(m_overviewZones, std::move(zones));
+    damageAllOutputs();
+    if (!m_workspaceStream.overviewActive) {
+        return;
+    }
+    refreshOverviewHover();
+    // The first zones of a workspace come after the overview opened on it, and only then there are cards.
+    for (const OutputId output : m_outputs.ids()) {
+        const auto scroll = std::ranges::find(m_overviewScrolls, output, &OverviewScroll::output);
+        if (scroll == m_overviewScrolls.end()) {
+            continue;
+        }
+        const auto isShown = [&](const OverviewZones& entry) {
+            return entry.output == output && entry.workspace == scroll->workspace;
+        };
+        if (std::ranges::any_of(m_overviewZones, isShown) && std::ranges::none_of(old, isShown)) {
+            resetOverviewCards(overviewSections(output), *scroll);
+            refreshOverviewHover();
+        }
+    }
+}
+
+void Compositor::updateOverviewDragHover()
+{
+    OverviewHit hit = overviewHitAt(m_overviewDrag.currentX, m_overviewDrag.currentY, m_overviewDrag.draggedView);
+    m_overviewDrag.hoverOutput = hit.output;
+    m_overviewDrag.hoverWorkspace = hit.workspace;
+    m_overviewDrag.hoverIsCard = hit.isCard;
+    m_overviewDrag.hoverView = hit.view;
+    m_overviewDrag.hoverTag = std::move(hit.tag);
+    // At a different workspace, the window goes to that workspace and not to a zone of it.
+    m_overviewDrag.hoverZone = hit.workspace == m_overviewDrag.sourceWorkspace ? hit.zone : -1;
+    if (m_overviewDrag.hoverZone >= 0 && isOverviewDialog(m_overviewDrag.draggedView)) {
+        m_overviewDrag.hoverZone = -1;
+        m_overviewDrag.hoverView = {};
+    }
+    damageAllOutputs();
+}
+
+bool Compositor::isOverviewDialog(ViewId view) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(view);
+    return vh && isEffectiveDialog(vh->toplevel);
+}
+
+bool Compositor::overviewDragMakesTab() const noexcept
+{
+    const OverviewDragState& drag = m_overviewDrag;
+    return drag.dragging && drag.hoverTag.empty() && drag.hoverZone >= 0
+        && canMergeViews(drag.draggedView, drag.hoverView) && (m_input.keymap().activeModifiers() & ModShift) != 0;
+}
+
+void Compositor::setOverviewTabs(OutputId outputId, std::vector<OverviewTab> tabs)
+{
+    std::erase_if(m_overviewTabs, [outputId](const OverviewTab& tab) {
+        return tab.output == outputId;
+    });
+    std::ranges::move(tabs, std::back_inserter(m_overviewTabs));
+}
+
+void Compositor::overviewWindows(OutputId outputId, WorkspaceId workspace, std::vector<OverviewWindow>& out,
+                                 std::vector<OverviewWindow>* outCards) const
 {
     out.clear();
+    if (outCards) {
+        outCards->clear();
+    }
+    const auto snapping = std::ranges::find_if(m_overviewZones, [&](const OverviewZones& entry) {
+        return entry.output == outputId && entry.workspace == workspace;
+    });
     const auto strip = std::ranges::find_if(m_overviewStrips, [&](const OverviewStrip& entry) {
         return entry.output == outputId && entry.workspace == workspace;
     });
@@ -151,17 +226,31 @@ void Compositor::overviewWindows(OutputId outputId, WorkspaceId workspace, std::
         if (!window.onStrip && !window.frame.intersects(oh->logicalGeometry)) {
             continue;
         }
+        if (snapping != m_overviewZones.end() && std::ranges::contains(snapping->loose, vid)) {
+            if (outCards) {
+                outCards->push_back(window);
+            }
+            continue;
+        }
         out.push_back(window);
+    }
+    // The cards keep their order when a window comes to the front.
+    if (outCards) {
+        std::ranges::sort(*outCards, {}, [](const OverviewWindow& window) {
+            return window.view.raw;
+        });
     }
 }
 
 ViewId Compositor::overviewSelectedView(OutputId outputId, WorkspaceId workspace,
-                                        std::span<const OverviewWindow> windows) const
+                                        std::span<const OverviewWindow> windows,
+                                        std::span<const OverviewWindow> cards) const
 {
-    if (windows.empty()) {
-        return {};
-    }
-    if (std::ranges::contains(windows, m_workspaceStream.overviewSelectedView, &OverviewWindow::view)) {
+    const auto isShown = [&](ViewId view) {
+        return std::ranges::contains(windows, view, &OverviewWindow::view)
+            || std::ranges::contains(cards, view, &OverviewWindow::view);
+    };
+    if (isShown(m_workspaceStream.overviewSelectedView)) {
         return m_workspaceStream.overviewSelectedView;
     }
     ViewId last = lastFocusedView(workspace, outputId);
@@ -170,7 +259,10 @@ ViewId Compositor::overviewSelectedView(OutputId outputId, WorkspaceId workspace
             last = tgh->activeView;
         }
     }
-    return std::ranges::contains(windows, last, &OverviewWindow::view) ? last : windows.back().view;
+    if (isShown(last)) {
+        return last;
+    }
+    return !windows.empty() ? windows.back().view : !cards.empty() ? cards.front().view : ViewId{};
 }
 
 RectI Compositor::overviewContent(const RectI& area, std::span<const OverviewWindow> windows) noexcept
@@ -255,16 +347,28 @@ OverviewSections Compositor::overviewSections(OutputId outputId) const
 
     out.content = out.layout.area;
     if (out.selected < out.workspaces.size()) {
-        overviewWindows(outputId, out.workspaces[out.selected], out.windows);
-        out.selectedView = overviewSelectedView(outputId, out.workspaces[out.selected], out.windows);
+        const WorkspaceId workspace = out.workspaces[out.selected];
+        overviewWindows(outputId, workspace, out.windows, &out.cards);
+        out.selectedView = overviewSelectedView(outputId, workspace, out.windows, out.cards);
+        const auto snapping = std::ranges::find_if(m_overviewZones, [&](const OverviewZones& entry) {
+            return entry.output == outputId && entry.workspace == workspace;
+        });
+        if (snapping != m_overviewZones.end()) {
+            out.zones = snapping->zones;
+        }
+        out.cardRow = computeOverviewCardRow(out.layout.slot, out.cards.size());
         if (out.selectedView.isValid()
             && (out.selectedView == m_workspaceStream.overviewSelectedView || m_workspaceStream.overviewShowsCursor)) {
             // The window that the user selects with a key comes to the front.
             const auto it = std::ranges::find(out.windows, out.selectedView, &OverviewWindow::view);
-            std::rotate(it, it + 1, out.windows.end());
+            if (it != out.windows.end()) {
+                std::rotate(it, it + 1, out.windows.end());
+            }
         }
         out.content = overviewContent(out.layout.area, out.windows);
-        if (hasScroll && scroll->workspace == out.workspaces[out.selected]) {
+        if (hasScroll && scroll->workspace == workspace) {
+            out.cardOffset =
+                std::clamp(static_cast<std::int32_t>(std::lround(scroll->cards.at)), 0, out.cardRow.maxOffset());
             // The strip goes back to its place on the screen while the overview closes.
             const double offset =
                 scroll->strip.at * static_cast<double>(std::clamp(m_workspaceStream.overviewProgress, 0.0f, 1.0f));
@@ -345,6 +449,28 @@ OverviewHit Compositor::overviewHitAt(double globalX, double globalY, ViewId exc
         if (tiles.empty()) {
             return hit;
         }
+        const OverviewCardRow& row = sections.cardRow;
+        for (const int by : {-1, 1}) {
+            if ((by < 0 ? row.before : row.after).contains(px, py)
+                && (by < 0 ? sections.cardOffset > 0 : sections.cardOffset < row.maxOffset())) {
+                hit.arrow = by;
+            }
+        }
+        // The place of the cards belongs to the large workspace, also beside the cards and at an arrow that does not
+        // show.
+        if (!sections.cards.empty() && sections.layout.slot.contains(px, py)) {
+            hit.workspace = sections.workspaces[sections.selected];
+            if (!row.view.contains(px, py)) {
+                return hit;
+            }
+            for (std::size_t i = 0; i < sections.cards.size(); ++i) {
+                if (sections.cards[i].view != excludeView && row.cardRect(i, sections.cardOffset).contains(px, py)) {
+                    hit.view = sections.cards[i].view;
+                    hit.isWindowCard = true;
+                }
+            }
+            return hit;
+        }
         const WorkspaceStreamTile& large = tiles.front();
         if (large.dstRect.contains(px, py)) {
             hit.workspace = large.workspace;
@@ -358,9 +484,30 @@ OverviewHit Compositor::overviewHitAt(double globalX, double globalY, ViewId exc
                 return hit;
             }
             for (auto it = sections.windows.rbegin(); it != sections.windows.rend(); ++it) {
-                if (it->view != excludeView && sections.shownFrame(*it).contains(wx, wy)) {
+                const RectI frame = sections.shownFrame(*it);
+                if (it->view != excludeView && frame.contains(wx, wy)) {
                     hit.view = it->view;
+                    // A press on a tab is for its window.
+                    const auto left = static_cast<std::int32_t>((wx - frame.x) * zoom);
+                    const auto top = static_cast<std::int32_t>((wy - frame.y) * zoom);
+                    const auto tab = std::ranges::find_if(m_overviewTabs, [&](const OverviewTab& entry) {
+                        return entry.output == oid && entry.window == it->view && entry.place.contains(left, top);
+                    });
+                    if (tab != m_overviewTabs.end() && m_views.alive(tab->view)) {
+                        hit.tab = tab->view;
+                    }
                     break;
+                }
+            }
+            // Zones can overlap, and the smallest one is then the one that the user means.
+            std::int64_t least = std::numeric_limits<std::int64_t>::max();
+            for (std::size_t i = 0; i < sections.zones.size(); ++i) {
+                const RectI& frame = sections.zones[i].frame;
+                const std::int64_t size = static_cast<std::int64_t>(frame.width) * frame.height;
+                if (frame.contains(wx, wy) && size < least) {
+                    least = size;
+                    hit.zone = static_cast<int>(i);
+                    hit.isZoneOccupied = sections.zones[i].occupied;
                 }
             }
             return hit;
@@ -399,6 +546,10 @@ WorkspaceId Compositor::overviewShownWorkspace(OutputId outputId) const
 
 void Compositor::refreshOverviewHover()
 {
+    if (m_overviewDrag.dragging && m_workspaceStream.overviewActive) {
+        // Another part is below the window that the user holds.
+        updateOverviewDragHover();
+    }
     if (!m_overviewDrag.active && !m_pointerOverOverlay && !m_input.pointerFocus().isValid()) {
         updateOverviewHoverAt(m_input.pointerX(), m_input.pointerY());
     }
@@ -436,9 +587,20 @@ void Compositor::revealOverviewSelection(OutputId output, bool animate)
     if (scroll.workspace != sections.workspaces[sections.selected]) {
         scroll.workspace = sections.workspaces[sections.selected];
         scroll.strip = {};
+        resetOverviewCards(sections, scroll);
     }
     refreshOverviewHover();
     damageAllOutputs();
+}
+
+void Compositor::resetOverviewCards(const OverviewSections& sections, OverviewScroll& scroll)
+{
+    scroll.cards = {};
+    const auto card = std::ranges::find(sections.cards, sections.selectedView, &OverviewWindow::view);
+    if (card != sections.cards.end()) {
+        scroll.cards.target = sections.cardRow.offsetFor(static_cast<std::size_t>(card - sections.cards.begin()), 0);
+        scroll.cards.at = scroll.cards.target;
+    }
 }
 
 void Compositor::selectOverviewWorkspace(WorkspaceId workspace)
@@ -478,6 +640,9 @@ void Compositor::openFromOverview(WorkspaceId workspace, OutputId outputId, View
     if (m_workspaces.alive(workspace)) {
         (void)activateWorkspace(workspace, outputId);
     }
+    if (const ViewHot* const vh = m_views.hot(view); vh && vh->tabGroup.isValid()) {
+        (void)activateTabInGroup(vh->tabGroup, view);
+    }
     if (m_views.alive(view) && isViewVisibleOnActiveWorkspace(view)) {
         raiseView(view);
         focusView(view);
@@ -485,13 +650,55 @@ void Compositor::openFromOverview(WorkspaceId workspace, OutputId outputId, View
     setWorkspaceOverview(false);
 }
 
+void Compositor::placeInOverviewZone(OutputId outputId, ViewId view, int zone)
+{
+    const OverviewSections sections = overviewSections(outputId);
+    if (!m_views.alive(view) || zone < 0 || std::cmp_greater_equal(zone, sections.zones.size())
+        || !m_placementObserver.onOverviewZone) {
+        return;
+    }
+    m_placementObserver.onOverviewZone(m_placementObserver.userData, view, outputId,
+                                       sections.workspaces[sections.selected],
+                                       sections.zones[static_cast<std::size_t>(zone)]);
+    if (m_views.alive(view)) {
+        m_workspaceStream.overviewSelectedView = view;
+    }
+    damageAllOutputs();
+}
+
+void Compositor::keepOverviewOriginals()
+{
+    m_overviewOriginals.clear();
+    for (const OutputId output : m_outputs.ids()) {
+        m_overviewOriginals.emplace_back(output, activeWorkspaceForOutput(output));
+    }
+}
+
+bool Compositor::canFillOverviewZone(const OverviewSections& sections) const noexcept
+{
+    return m_views.alive(sections.selectedView) && !isOverviewDialog(sections.selectedView);
+}
+
 void Compositor::dismissOverview()
 {
+    if (!m_workspaceStream.overviewActive) {
+        // It closes already, and the user can be on another workspace now.
+        return;
+    }
     const WorkspaceId original = m_workspaceStream.overviewOriginalWorkspace;
     if (const WorkspaceHot* const hot = original.isValid() ? m_workspaces.hot(original) : nullptr) {
         const OutputId output = hot->output.isValid() ? hot->output : overviewFocusOutput();
         if (activeWorkspaceForOutput(output) != original) {
             (void)activateWorkspace(original);
+        }
+    }
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) {
+        // An action or a drop can have changed the workspace of another output.
+        for (const auto& [output, workspace] : std::vector(m_overviewOriginals)) {
+            const WorkspaceHot* const hot = m_workspaces.hot(workspace);
+            if (hot && hot->output == output && activeWorkspaceForOutput(output) != workspace) {
+                (void)activateWorkspace(workspace, output);
+            }
         }
     }
     setWorkspaceOverview(false);
@@ -500,8 +707,21 @@ void Compositor::dismissOverview()
 ViewId Compositor::overviewNeighbor(const OverviewSections& sections, std::int32_t dx, std::int32_t dy)
 {
     const RectI& area = sections.layout.area;
-    const auto from = std::ranges::find(sections.windows, sections.selectedView, &OverviewWindow::view);
-    if (from == sections.windows.end() || area.isEmpty()) {
+    if (area.isEmpty()) {
+        return {};
+    }
+    // The cards are one row below the windows, and they share its width. The row is so far below them that Left and
+    // Right do not go from a window to a card. The scroll position of the row does not count.
+    std::vector<OverviewWindow> windows = sections.windows;
+    const auto count = static_cast<double>(sections.cards.size());
+    for (std::size_t i = 0; i < sections.cards.size(); ++i) {
+        const double x = (static_cast<double>(i) + 0.5) / count;
+        windows.push_back({.view = sections.cards[i].view,
+                           .frame = RectI{area.x + static_cast<std::int32_t>(std::lround(x * area.width)),
+                                          area.y + static_cast<std::int32_t>(std::lround(2.0 * area.height)), 0, 0}});
+    }
+    const auto from = std::ranges::find(windows, sections.selectedView, &OverviewWindow::view);
+    if (from == windows.end()) {
         return {};
     }
     // The middle of a window, in parts of the work area. Thus the distance has the same weight on both axes.
@@ -520,7 +740,7 @@ ViewId Compositor::overviewNeighbor(const OverviewSections& sections, std::int32
     ViewId same;
     ViewId best;
     double least = std::numeric_limits<double>::infinity();
-    for (const OverviewWindow& window : sections.windows) {
+    for (const OverviewWindow& window : windows) {
         const auto [x, y] = middle(window);
         const double along = dx * (x - fromX) + dy * (y - fromY);
         const double across = std::abs(dx != 0 ? y - fromY : x - fromX);
@@ -575,6 +795,14 @@ void Compositor::moveOverviewSelection(WorkspaceDirection dir)
 void Compositor::revealOverviewWindow(OutputId output)
 {
     const OverviewSections sections = overviewSections(output);
+    if (const auto card = std::ranges::find(sections.cards, sections.selectedView, &OverviewWindow::view);
+        card != sections.cards.end()) {
+        OverviewScrollAxis& cards = overviewScrollOf(output).cards;
+        moveOverviewCards(cards,
+                          sections.cardRow.offsetFor(static_cast<std::size_t>(card - sections.cards.begin()),
+                                                     static_cast<std::int32_t>(std::lround(cards.target))));
+        return;
+    }
     const auto it = std::ranges::find(sections.windows, sections.selectedView, &OverviewWindow::view);
     if (it == sections.windows.end() || !it->onStrip || !sections.stripScrolls()) {
         return;
@@ -597,6 +825,60 @@ void Compositor::revealOverviewWindow(OutputId output)
     if (!m_effectsConfig.animationsEnabled || m_accessibility.reducedMotion) {
         strip.at = strip.target;
     }
+}
+
+void Compositor::moveOverviewCards(OverviewScrollAxis& cards, std::int32_t target)
+{
+    cards.target = target;
+    if (!m_effectsConfig.animationsEnabled || m_accessibility.reducedMotion) {
+        cards.at = cards.target;
+    }
+    refreshOverviewHover();
+    damageAllOutputs();
+}
+
+std::vector<std::size_t> Compositor::askingOverviewCards(const OverviewSections& sections, int by) const
+{
+    std::vector<std::size_t> found;
+    const OverviewCardRow& row = sections.cardRow;
+    for (std::size_t i = 0; i < sections.cards.size(); ++i) {
+        const ViewHot* const vh = m_views.hot(sections.cards[i].view);
+        if (!vh || !(vh->urgent || overviewTabAsks(*vh))) {
+            continue;
+        }
+        const RectI card = row.cardRect(i, sections.cardOffset);
+        const std::int32_t dotEnd = card.right() - kCardDotMargin;
+        if (by < 0 ? dotEnd - kDotSize < row.view.x : dotEnd > row.view.right()) {
+            found.push_back(i);
+        }
+    }
+    return found;
+}
+
+bool Compositor::overviewTabAsks(const ViewHot& view) const
+{
+    const TabGroupCold* const group = view.tabGroup.isValid() ? m_tabGroups.cold(view.tabGroup) : nullptr;
+    return group && std::ranges::any_of(group->views, [this](ViewId tab) {
+               const ViewHot* const vh = m_views.hot(tab);
+               return vh && vh->urgent;
+           });
+}
+
+void Compositor::stepOverviewCards(OutputId outputId, int by)
+{
+    OverviewSections sections = overviewSections(outputId);
+    if (!m_workspaceStream.overviewActive || sections.cardRow.maxOffset() == 0) {
+        return;
+    }
+    // The row can still move after the last press, and the next step starts where it stops.
+    OverviewScrollAxis& cards = overviewScrollOf(outputId).cards;
+    sections.cardOffset =
+        std::clamp(static_cast<std::int32_t>(std::lround(cards.target)), 0, sections.cardRow.maxOffset());
+    const std::vector<std::size_t> asking = askingOverviewCards(sections, by);
+    moveOverviewCards(cards,
+                      asking.empty()
+                          ? sections.cardRow.pageFrom(sections.cardOffset, by)
+                          : sections.cardRow.offsetFor(by < 0 ? asking.back() : asking.front(), sections.cardOffset));
 }
 
 void Compositor::navigateOverviewSelection(WorkspaceDirection dir)
@@ -646,7 +928,10 @@ bool Compositor::scrollOverviewAt(double globalX, double globalY, double dx, dou
         double low = 0.0;
         double high = 0.0;
         double step = by;
-        if (layout.large.contains(px, py) || layout.slot.contains(px, py)) {
+        if (layout.slot.contains(px, py) && !sections.cards.empty()) {
+            axis = &scroll.cards;
+            high = sections.cardRow.maxOffset();
+        } else if (layout.large.contains(px, py) || layout.slot.contains(px, py)) {
             axis = &scroll.strip;
             const RectI& area = layout.area;
             const RectI& content = sections.content;
@@ -677,7 +962,7 @@ bool Compositor::isOverviewScrolling() const noexcept
 {
     return m_workspaceStream.mode == WorkspaceStreamMode::Overview
         && std::ranges::any_of(m_overviewScrolls, [](const OverviewScroll& scroll) {
-               return scroll.column.isMoving() || scroll.strip.isMoving();
+               return scroll.column.isMoving() || scroll.strip.isMoving() || scroll.cards.isMoving();
            });
 }
 
@@ -703,7 +988,7 @@ void Compositor::stepOverviewScrolls(std::uint64_t nowNs)
     const double elapsed = last == 0 || nowNs <= last ? 16'666'667.0 : static_cast<double>(nowNs - last);
     const double part = 1.0 - std::exp(-elapsed / kScrollTimeNs);
     for (OverviewScroll& scroll : m_overviewScrolls) {
-        for (OverviewScrollAxis* const axis : {&scroll.column, &scroll.strip}) {
+        for (OverviewScrollAxis* const axis : {&scroll.column, &scroll.strip, &scroll.cards}) {
             axis->at = mix(axis->at, axis->target, part);
             if (!axis->isMoving()) {
                 axis->at = axis->target;

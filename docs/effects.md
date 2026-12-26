@@ -55,14 +55,17 @@ Phosphor excludes views with active non-opaque transformers from opaque occlusio
 
 An animated workspace switch (`workspaceSwitchMs`) renders each participating workspace into a pooled offscreen render target. The workspace overview (`effects.setOverview`) renders the selected workspace into one such target. Phosphor animates overview entry and exit smoothly and completes immediately when reduced motion or a zero duration is active.
 
-The overview shows the selected workspace large, with its live windows. Each window has its icon, its title and its tabs. All workspaces are small cards in a column at the right, or in a row below the large workspace on an upright output. A small card shows the places and the icons of its windows, and the name of the workspace or its number. Nothing changes its place when you select a different workspace.
+The overview shows the selected workspace large, with its live windows. Each window has its icon, its title and its tabs. All workspaces are small cards in a column at the right, or in a row below the large workspace on an upright output. A small card shows the places and the icons of its windows, and the name of the workspace or its number. It does not show a window in no zone when another window has a place. When all its windows are in no zone, it shows their icons in a row, and a number such as `+3` for those that do not fit. Nothing changes its place when you select a different workspace.
 
-- A click on a small card makes that workspace large. A click on a window of the large workspace goes to that window. A click on an empty place there does nothing, and a click beside the workspaces closes the overview.
-- A window that you drag to a small card goes to that workspace. A window that you drag to a different window makes a tab group with it.
+- A click on a small card makes that workspace large. A click on a window of the large workspace goes to that window. A click on an empty place there does nothing, and a click beside the workspaces closes the overview, as `Escape` does.
+- A window that you drag to a small card goes to that workspace. A window that you drag to a different window makes a tab group with it. In a zone, this needs `Shift`.
 - When the column of the workspaces is too long, the wheel moves it while the pointer is over the column. A bar beside the column shows the part in view.
 - A workspace in mode `Scroll` can have a strip that is wider than the output. When the pointer is over the large workspace, the wheel moves the strip. A bar below the workspace shows the part in view. Phosphor does not show such a strip on a split output.
-- A zone of a snapping layout that has no window shows its number.
-- A red dot marks a window that wants attention. When that window is on a small card or in no part in view, its card or the bar has the dot.
+- A zone of a snapping layout that has no window shows its number. A click on it puts the selected window there.
+- On a workspace that snaps, each window in no zone is a card below the large workspace. A click on a card goes to its window. When the cards do not all fit, the arrows at the sides or the wheel show the others.
+- A window that you drag to a zone goes there. The windows in that zone get the place of the dragged one. When the dragged window was in no zone, they are then in no zone. With `Shift`, the dragged window makes a tab group with the window below the pointer. A dialog does not go to a zone. When the shown workspace does not snap, Phosphor also shows the selected one.
+- A click on a tab goes to the window of that tab.
+- A red dot marks a window that wants attention. When that window is on a small card or in no part in view, its card, the bar or the arrow has the dot.
 
 The chips at the top show the tags. A click on a chip shows the windows of that tag, and a window that you drop on a chip gets the tag.
 
@@ -86,7 +89,7 @@ These keys work in the overview:
 | `F2` | Renames the selected workspace. |
 | `Escape` | Closes the overview and goes back to the workspace that you came from. |
 
-The actions of the controls work on the selected window. The tag chips have no key. The arrow keys stop at the first and at the last workspace. The strip moves when the selected window is out of view. Phosphor keeps `TOP` and `OVERLAY` layer surfaces visible and pointer-reachable above the overview. `BACKGROUND` and `BOTTOM` layer surfaces render behind it with a dim scrim.
+The actions of the controls work on the selected window. The tag chips have no key. The arrow keys stop at the first and at the last workspace. The strip or the row of cards moves when the selected window is out of view. Phosphor keeps `TOP` and `OVERLAY` layer surfaces visible and pointer-reachable above the overview. `BACKGROUND` and `BOTTOM` layer surfaces render behind it with a dim scrim.
 
 ## Configuration
 

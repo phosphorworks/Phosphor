@@ -7,10 +7,13 @@
 #include <placement/ThemeDecorations.h>
 #include <placement/WindowIconProvider.h>
 
+#include <QLocale>
 #include <QLoggingCategory>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickItem>
+#include <QSettings>
+#include <QStandardPaths>
 #include <QUrl>
 
 #include <xkbcommon/xkbcommon-keysyms.h>
@@ -154,18 +157,27 @@ void OverviewModel::setState(const State& state)
     if (old.chips != m_state.chips) {
         Q_EMIT chipsChanged();
     }
-    if (old.windows != m_state.windows) {
+    // A tab has its title in the list, and two tabs can have the same title.
+    if (old.windows != m_state.windows || old.windowIds != m_state.windowIds || old.tabIds != m_state.tabIds) {
         Q_EMIT windowsChanged();
     }
     if (old.zones != m_state.zones) {
         Q_EMIT zonesChanged();
+    }
+    if (old.cards != m_state.cards) {
+        Q_EMIT cardsChanged();
+    }
+    if (old.cardRow != m_state.cardRow || old.cardWidth != m_state.cardWidth || old.cardPitch != m_state.cardPitch
+        || old.cardOffset != m_state.cardOffset || old.cardArrows != m_state.cardArrows) {
+        Q_EMIT cardRowChanged();
     }
     if (old.workspaces != m_state.workspaces) {
         Q_EMIT workspacesChanged();
     }
     if (old.selected != m_state.selected || old.hovered != m_state.hovered || old.target != m_state.target
         || old.renamed != m_state.renamed || old.hasCursor != m_state.hasCursor
-        || old.isKeyOutput != m_state.isKeyOutput) {
+        || old.isKeyOutput != m_state.isKeyOutput || old.zoneAt != m_state.zoneAt || old.dragged != m_state.dragged
+        || old.isDraggedAsTab != m_state.isDraggedAsTab) {
         Q_EMIT marksChanged();
     }
     if (old.hasControlsFocus != m_state.hasControlsFocus || old.isControlsFromEnd != m_state.isControlsFromEnd) {
@@ -192,6 +204,61 @@ void OverviewModel::openWindow(int index)
         m_compositor->openFromOverview(m_state.selectedId, m_output,
                                        m_state.windowIds[static_cast<std::size_t>(index)]);
     }
+}
+
+void OverviewModel::openTab(int index, int tab)
+{
+    if (index < 0 || std::cmp_greater_equal(index, m_state.tabIds.size())) {
+        return;
+    }
+    const std::vector<ViewId>& tabs = m_state.tabIds[static_cast<std::size_t>(index)];
+    if (tab >= 0 && std::cmp_less(tab, tabs.size())) {
+        m_compositor->openFromOverview(m_state.selectedId, m_output, tabs[static_cast<std::size_t>(tab)]);
+    }
+}
+
+void OverviewModel::openCard(int index)
+{
+    if (index >= 0 && std::cmp_less(index, m_state.cardIds.size())) {
+        m_compositor->openFromOverview(m_state.selectedId, m_output, m_state.cardIds[static_cast<std::size_t>(index)]);
+    }
+}
+
+void OverviewModel::stepCards(int by)
+{
+    m_compositor->stepOverviewCards(m_output, by < 0 ? -1 : 1);
+}
+
+void OverviewModel::fillZone(int index)
+{
+    if (index < 0 || index >= m_state.zones.size()
+        || m_state.zones.at(index).toMap().value(QStringLiteral("occupied")).toBool()
+        || !m_state.zones.at(index).toMap().value(QStringLiteral("fillable")).toBool()) {
+        return;
+    }
+    m_compositor->placeInOverviewZone(m_output, m_state.selectedView, index);
+}
+
+void OverviewModel::placeTabs(const QVariantList& places)
+{
+    std::vector<OverviewTab> tabs;
+    for (const QVariant& value : places) {
+        const QVariantMap entry = value.toMap();
+        const auto number = [&entry](QLatin1StringView key) {
+            return static_cast<std::int32_t>(std::lround(entry.value(key).toDouble()));
+        };
+        const auto window = static_cast<std::size_t>(number(QLatin1StringView("window")));
+        const auto tab = static_cast<std::size_t>(number(QLatin1StringView("tab")));
+        // The state can be newer than the items that tell their places.
+        if (window < m_state.tabIds.size() && tab < m_state.tabIds[window].size()) {
+            tabs.push_back({.output = m_output,
+                            .window = m_state.windowIds[window],
+                            .view = m_state.tabIds[window][tab],
+                            .place = RectI{number(QLatin1StringView("x")), number(QLatin1StringView("y")),
+                                           number(QLatin1StringView("width")), number(QLatin1StringView("height"))}});
+        }
+    }
+    m_compositor->setOverviewTabs(m_output, std::move(tabs));
 }
 
 void OverviewModel::selectWorkspace(int index)
@@ -397,15 +464,18 @@ void OverviewView::sync()
             return false;
         }
         closeScreen(*screen);
+        m_compositor->setOverviewTabs(screen->output, {});
         return true;
     });
     if (!shown) {
         m_compositor->setOverviewStrips({});
+        m_compositor->setOverviewZones({});
+        m_appsWithoutFile.clear();
         return;
     }
     prepare();
     syncMotion();
-    syncStrips();
+    syncPlacement();
     for (const OutputId output : m_compositor->outputs().ids()) {
         const OutputHot* const oh = m_compositor->outputs().hot(output);
         if (!oh || !oh->enabled || oh->logicalGeometry.isEmpty() || model(output)) {
@@ -444,15 +514,18 @@ RectI OverviewView::controlsGeometry(OutputId output) const
     return it == m_screens.cend() ? RectI{} : (*it)->controls.geometry;
 }
 
-void OverviewView::syncStrips()
+void OverviewView::syncPlacement()
 {
     std::vector<OverviewStrip> strips;
+    std::vector<OverviewZones> zones;
     for (const OutputId output : m_compositor->outputs().ids()) {
         if (const OutputHot* const oh = m_compositor->outputs().hot(output); oh && oh->enabled) {
             m_placement->collectOverviewStrips(output, strips);
+            m_placement->collectOverviewZones(output, zones);
         }
     }
     m_compositor->setOverviewStrips(std::move(strips));
+    m_compositor->setOverviewZones(std::move(zones));
 }
 
 OverviewModel::State OverviewView::stateFor(OutputId output, const OverviewSections& sections) const
@@ -479,8 +552,14 @@ OverviewModel::State OverviewView::stateFor(OutputId output, const OverviewSecti
     }
     state.hovered = indexOf(stream.overviewHoveredWorkspace);
     const OverviewDragState& drag = m_compositor->overviewDrag();
-    if (drag.dragging && drag.hoverWorkspace != state.selectedId) {
+    const bool isDragHere = drag.dragging && drag.hoverOutput == output;
+    if (isDragHere && drag.hoverWorkspace != state.selectedId) {
         state.target = indexOf(drag.hoverWorkspace);
+    }
+    if (isDragHere && drag.hoverTag.empty()) {
+        state.dragged = spokenTitleOf(*m_compositor, drag.draggedView);
+        state.zoneAt = drag.hoverZone;
+        state.isDraggedAsTab = m_compositor->overviewDragMakesTab();
     }
     if (stream.overviewRenamedOutput == output) {
         state.renamed = indexOf(stream.overviewRenamedWorkspace);
@@ -516,6 +595,7 @@ OverviewModel::State OverviewView::stateFor(OutputId output, const OverviewSecti
         };
         state.stripOffset = QPointF(whole(sections.stripX), whole(sections.stripY));
         describeWindows(state, output, sections);
+        describeCards(state, output, bounds, sections);
         describeBars(state, bounds, sections);
     }
 
@@ -621,29 +701,42 @@ void OverviewView::describeWindows(OverviewModel::State& state, OutputId output,
         entry.insert(QStringLiteral("spokenTitle"), spokenTitleOf(*m_compositor, window.view));
         entry.insert(QStringLiteral("icon"), WindowIconProvider::urlOf(*m_compositor, window.view));
         entry.insert(QStringLiteral("selected"), window.view == sections.selectedView);
+        // As wide as the compositor draws the edge, in whole pixels of the output.
+        const bool isWide = window.view == sections.selectedView
+            || (!m_compositor->overviewDrag().dragging
+                && m_compositor->workspaceStream().overviewHoveredView == window.view);
+        entry.insert(QStringLiteral("edge"), std::max(1.0, std::round((isWide ? 2.0 : 1.0) * scale)) / scale);
         entry.insert(QStringLiteral("urgent"), isUrgent(*m_compositor, window.view));
         entry.insert(QStringLiteral("onStrip"), window.onStrip);
         entry.insert(QStringLiteral("header"), parts);
         entry.insert(QStringLiteral("tabs"), tabList);
         state.windows.append(entry);
         state.windowIds.push_back(window.view);
+        state.tabIds.push_back(tabs);
     }
-    for (const EmptyZone& zone : m_placement->emptyZones(state.selectedId, output)) {
+    for (const OverviewZone& zone : sections.zones) {
         const RectI place = pictured(zone.frame);
         QVariantMap entry = entryOf(place);
         entry.insert(QStringLiteral("number"), zone.number);
-        entry.insert(QStringLiteral("parts"), uncovered(place, place, false, 0));
+        entry.insert(QStringLiteral("occupied"), zone.occupied);
+        entry.insert(QStringLiteral("fillable"), !zone.occupied && m_compositor->canFillOverviewZone(sections));
+        entry.insert(QStringLiteral("hovered"),
+                     m_compositor->workspaceStream().overviewHoveredOutput == output
+                         && state.zones.size() == m_compositor->workspaceStream().overviewHoveredZone);
+        entry.insert(QStringLiteral("parts"), zone.occupied ? QVariantList{} : uncovered(place, place, false, 0));
         state.zones.append(entry);
     }
 
     std::vector<OverviewWindow> windows;
+    std::vector<OverviewWindow> cards;
     for (std::size_t i = 0; i < sections.workspaces.size(); ++i) {
         const WorkspaceId workspace = sections.workspaces[i];
         const bool isLarge = i == sections.selected;
         if (isLarge) {
             windows = sections.windows;
+            cards = sections.cards;
         } else {
-            m_compositor->overviewWindows(output, workspace, windows);
+            m_compositor->overviewWindows(output, workspace, windows, &cards);
         }
         // The whole strip fits in the small picture.
         const RectI content = isLarge ? sections.content : Compositor::overviewContent(layout.area, windows);
@@ -661,6 +754,13 @@ void OverviewView::describeWindows(OverviewModel::State& state, OutputId output,
                             {QStringLiteral("focused"), isLarge && window.view == sections.selectedView},
                             {QStringLiteral("appIcon"), WindowIconProvider::urlOf(*m_compositor, window.view)}});
         }
+        // With no window at a place, the picture shows the icons of the windows in no zone, and it does not look empty.
+        QStringList looseIcons;
+        if (pictures.isEmpty()) {
+            for (const OverviewWindow& card : cards) {
+                looseIcons.append(WindowIconProvider::urlOf(*m_compositor, card.view));
+            }
+        }
         const bool asks = std::ranges::any_of(m_compositor->views().ids(), [&](ViewId view) {
             return isUrgent(*m_compositor, view) && m_compositor->isViewOnWorkspace(view, workspace);
         });
@@ -669,7 +769,94 @@ void OverviewView::describeWindows(OverviewModel::State& state, OutputId output,
             {QStringLiteral("name"), cold ? QString::fromStdString(cold->name) : QString()},
             {QStringLiteral("urgent"), asks},
             {QStringLiteral("windows"), pictures},
+            {QStringLiteral("looseIcons"), looseIcons},
         });
+    }
+}
+
+QString OverviewView::appNameOf(const QString& appId) const
+{
+    if (appId.isEmpty() || appId.contains(QLatin1Char('/'))) {
+        return appId;
+    }
+    if (m_appsWithoutFile.contains(appId)) {
+        return appId;
+    }
+    if (const auto known = m_appNames.constFind(appId); known != m_appNames.cend()) {
+        return *known;
+    }
+    const QString file =
+        QStandardPaths::locate(QStandardPaths::ApplicationsLocation, appId + QLatin1String(".desktop"));
+    QString name;
+    if (!file.isEmpty()) {
+        const QSettings entry(file, QSettings::IniFormat);
+        const QString locale = QLocale().name();
+        for (const QString& key :
+             {QStringLiteral("Name[%1]").arg(locale),
+              QStringLiteral("Name[%1]").arg(locale.section(QLatin1Char('_'), 0, 0)), QStringLiteral("Name")}) {
+            // A name with a comma comes as a list.
+            name = entry.value(QLatin1String("Desktop Entry/") + key)
+                       .toStringList()
+                       .join(QLatin1String(", "))
+                       .simplified();
+            if (!name.isEmpty()) {
+                break;
+            }
+        }
+    }
+    if (name.isEmpty()) {
+        // The user can install the file later, so this entry goes away when the overview closes.
+        m_appsWithoutFile.insert(appId);
+        return appId;
+    }
+    return *m_appNames.insert(appId, name);
+}
+
+void OverviewView::describeCards(OverviewModel::State& state, OutputId output, const RectI& bounds,
+                                 const OverviewSections& sections) const
+{
+    const auto asks = [this](ViewId view) {
+        return isUrgent(*m_compositor, view) || std::ranges::any_of(tabsOf(*m_compositor, view), [this](ViewId tab) {
+                   return isUrgent(*m_compositor, tab);
+               });
+    };
+    // A window that the user drags is on the pointer, and not below it.
+    const ViewId hovered =
+        m_compositor->overviewDrag().dragging ? ViewId{} : m_compositor->workspaceStream().overviewHoveredView;
+    for (const OverviewWindow& card : sections.cards) {
+        const ViewCold* const cold = m_compositor->views().cold(card.view);
+        const QString app = cold ? QString::fromStdString(cold->appId).simplified() : QString();
+        state.cards.append(QVariantMap{
+            {QStringLiteral("title"), titleOf(*m_compositor, card.view)},
+            {QStringLiteral("spokenTitle"), spokenTitleOf(*m_compositor, card.view)},
+            {QStringLiteral("app"), appNameOf(app)},
+            {QStringLiteral("icon"), WindowIconProvider::urlOf(*m_compositor, card.view)},
+            {QStringLiteral("selected"), card.view == sections.selectedView},
+            {QStringLiteral("hovered"), card.view == hovered},
+            {QStringLiteral("urgent"), asks(card.view)},
+        });
+        state.cardIds.push_back(card.view);
+    }
+    const OverviewCardRow& row = sections.cardRow;
+    state.cardRow = localRect(row.view, bounds);
+    state.cardWidth = row.width;
+    state.cardPitch = row.step;
+    state.cardOffset = sections.cardOffset;
+    if (row.maxOffset() == 0) {
+        return;
+    }
+    for (const int by : {-1, 1}) {
+        QStringList asking;
+        for (const std::size_t card : m_compositor->askingOverviewCards(sections, by)) {
+            asking.append(spokenTitleOf(*m_compositor, sections.cards[card].view));
+        }
+        state.cardArrows.append(QVariantMap{
+            {QStringLiteral("place"), localRect(by < 0 ? row.before : row.after, bounds)},
+            {QStringLiteral("shown"), by < 0 ? sections.cardOffset > 0 : sections.cardOffset < row.maxOffset()},
+            {QStringLiteral("hovered"),
+             m_compositor->workspaceStream().overviewHoveredOutput == output
+                 && by == m_compositor->workspaceStream().overviewHoveredArrow},
+            {QStringLiteral("asking"), asking}});
     }
 }
 

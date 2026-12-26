@@ -57,6 +57,32 @@ struct OverviewLayout
     [[nodiscard]] std::int32_t offsetFor(std::size_t index, std::int32_t offset) const noexcept;
 };
 
+/// The row of cards below the large workspace, one for each window in no zone. It shows only whole cards. When they do
+/// not all fit, the row has an arrow at each side.
+struct OverviewCardRow
+{
+    RectI view; ///< The part of the screen that shows the cards, or empty
+    std::int32_t width = 0; ///< Of a card
+    std::int32_t step = 0; ///< From one card to the next
+    std::int32_t length = 0; ///< Of all cards
+    RectI before; ///< The arrows, or empty when all cards fit
+    RectI after;
+
+    [[nodiscard]] std::int32_t maxOffset() const noexcept
+    {
+        return length > view.width ? length - view.width : 0;
+    }
+    /// The card at @p index when the row has the scroll position @p offset.
+    [[nodiscard]] RectI cardRect(std::size_t index, std::int32_t offset) const noexcept;
+    /// The scroll position nearest to @p offset that shows the whole card at @p index.
+    [[nodiscard]] std::int32_t offsetFor(std::size_t index, std::int32_t offset) const noexcept;
+    /// The scroll position that shows the next cards in the direction @p by, which is -1 or 1.
+    [[nodiscard]] std::int32_t pageFrom(std::int32_t offset, int by) const noexcept;
+};
+
+/// The row of @p cards cards in the place @p slot.
+[[nodiscard]] OverviewCardRow computeOverviewCardRow(const RectI& slot, std::size_t cards) noexcept;
+
 /// The space from the edge of the large card to its picture, and from the edge of a small card.
 inline constexpr std::int32_t kOverviewLargePadding = 8;
 inline constexpr std::int32_t kOverviewCardPadding = 6;
