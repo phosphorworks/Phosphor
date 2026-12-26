@@ -6,6 +6,7 @@
 // A private environment, a client with a window and the observer of the platform plugin, for the tests of the overlays.
 
 #include <core/Compositor.h>
+#include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
@@ -15,6 +16,7 @@
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QString>
 #include <QTemporaryDir>
 
@@ -400,6 +402,18 @@ struct SimpleClient
         return buffer != nullptr;
     }
 };
+
+/// Renders the damaged outputs when the renderer has finished the frames before. While the GPU is busy, renderFrame()
+/// renders nothing and keeps the damage for a later frame, so a slow software renderer would show no new frame.
+inline std::uint32_t renderNextFrame(GpuDevice& gpu, Renderer& renderer, Compositor& comp, std::uint32_t timeMs)
+{
+    QElapsedTimer waited;
+    waited.start();
+    while (!gpu.canStartNextFrame() && waited.elapsed() < 10000) {
+        ::usleep(500);
+    }
+    return renderer.renderFrame(comp, timeMs, /*forceRenderAll=*/false);
+}
 
 inline void pump(Compositor& comp, const std::vector<SimpleClient*>& clients, int rounds = 6)
 {
