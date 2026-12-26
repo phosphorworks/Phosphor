@@ -326,6 +326,14 @@ bool WindowsIpcTarget::focus(const QString& windowId)
     return true;
 }
 
+QString WindowsIpcTarget::createActivationToken(const QString& appId)
+{
+    if (!requireCompositor()) {
+        return {};
+    }
+    return QString::fromStdString(m_compositor->xdgActivation().createTokenForCommand(appId.toStdString()));
+}
+
 QVariantMap WindowsIpcTarget::focusDirection(const QString& direction)
 {
     if (!requireCompositor()) {

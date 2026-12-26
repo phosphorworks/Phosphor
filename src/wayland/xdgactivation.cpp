@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdio>
 #include <sys/random.h>
+#include <utility>
 
 namespace Phosphor {
 
@@ -91,6 +92,32 @@ std::string XdgActivationGlobal::generateToken()
     std::snprintf(buf, sizeof(buf), "phosphor-act-%016llx-%08llx", static_cast<unsigned long long>(ts),
                   static_cast<unsigned long long>(seq));
     return std::string(buf);
+}
+
+std::string XdgActivationGlobal::issueToken(std::string appId, SurfaceId sourceSurface, bool byUserAction)
+{
+    const std::uint64_t nowNs = m_compositor->currentMonotonicNs();
+    std::erase_if(m_tokens, [nowNs](const auto& entry) {
+        return nowNs >= entry.second.createdAtNs && (nowNs - entry.second.createdAtNs) > kTokenLifetimeNs;
+    });
+    if (m_tokens.size() >= kMaxActiveTokens) {
+        const auto oldest = std::ranges::min_element(m_tokens, {}, [](const auto& entry) {
+            return entry.second.createdAtNs;
+        });
+        m_tokens.erase(oldest);
+    }
+    std::string token = generateToken();
+    m_tokens.emplace(token,
+                     TokenState{.appId = std::move(appId),
+                                .sourceSurface = sourceSurface,
+                                .byUserAction = byUserAction,
+                                .createdAtNs = nowNs});
+    return token;
+}
+
+std::string XdgActivationGlobal::createTokenForCommand(std::string appId)
+{
+    return m_compositor ? issueToken(std::move(appId), SurfaceId{}, /*byUserAction=*/true) : std::string();
 }
 
 void XdgActivationGlobal::bind(wl_client* client, void* data, std::uint32_t version, std::uint32_t id)
@@ -186,35 +213,9 @@ void XdgActivationGlobal::getActivationToken(wl_client* client, wl_resource* res
                 }
                 b->committed = true;
 
-                // Prune expired tokens before inserting.
-                const std::uint64_t nowNs = b->compositor->currentMonotonicNs();
-                for (auto it = b->owner->m_tokens.begin(); it != b->owner->m_tokens.end();) {
-                    if (nowNs >= it->second.createdAtNs && (nowNs - it->second.createdAtNs) > kTokenLifetimeNs) {
-                        it = b->owner->m_tokens.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-
-                if (b->owner->m_tokens.size() >= kMaxActiveTokens) {
-                    auto oldest = std::min_element(b->owner->m_tokens.begin(), b->owner->m_tokens.end(),
-                                                   [](const auto& lhs, const auto& rhs) {
-                                                       return lhs.second.createdAtNs < rhs.second.createdAtNs;
-                                                   });
-                    if (oldest != b->owner->m_tokens.end()) {
-                        b->owner->m_tokens.erase(oldest);
-                    }
-                }
-
-                const std::string tokenStr = b->owner->generateToken();
-                b->owner->m_tokens.emplace(
-                    tokenStr,
-                    TokenState{
-                        .appId = b->appId,
-                        .sourceSurface = b->sourceSurface,
-                        .byUserAction = b->hasSerial && b->compositor->seat().isRecentInputSerial(c, b->serial),
-                        .createdAtNs = nowNs,
-                    });
+                const std::string tokenStr =
+                    b->owner->issueToken(b->appId, b->sourceSurface,
+                                         b->hasSerial && b->compositor->seat().isRecentInputSerial(c, b->serial));
                 xdg_activation_token_v1_send_done(r, tokenStr.c_str());
             },
         .destroy = resourceDestroy,
