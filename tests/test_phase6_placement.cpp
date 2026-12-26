@@ -2406,6 +2406,153 @@ private Q_SLOTS:
         f.checkLayout(scrolling, view);
     }
 
+    void testMinimizedWindowGivesItsSpaceAway_data()
+    {
+        QTest::addColumn<bool>("scrolling");
+        QTest::addColumn<bool>("floats");
+        QTest::newRow("tiling") << false << false;
+        QTest::newRow("scrolling") << true << false;
+        QTest::newRow("tiling, the user floats it while it is minimized") << false << true;
+        QTest::newRow("scrolling, the user floats it while it is minimized") << true << true;
+    }
+    void testMinimizedWindowGivesItsSpaceAway()
+    {
+        QFETCH(bool, scrolling);
+        QFETCH(bool, floats);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-minimize")));
+        QVERIFY(scrolling ? f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll)
+                          : f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Autotile,
+                                                          "p6-test-split"));
+        std::array<ViewId, 3> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.minimize", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        const auto places = [&f, &views] {
+            std::array<RectI, 3> rects;
+            std::ranges::transform(views, rects.begin(), [&f](ViewId view) {
+                return f.comp.views().hot(view)->geometry;
+            });
+            return rects;
+        };
+        f.comp.focusView(views[0]);
+        QVERIFY(f.settle());
+        const std::array<RectI, 3> before = places();
+
+        QVERIFY(f.comp.setViewMinimized(views[0], true));
+        QVERIFY(f.settle());
+        const std::array<RectI, 3> without = places();
+        QCOMPARE(without[1].x, before[0].x);
+        if (scrolling) {
+            // The next column moves up and keeps its size.
+            QCOMPARE(without[1].width, before[1].width);
+            QCOMPARE(without[2].x, before[1].x);
+        } else {
+            QVERIFY(without[1].width > before[1].width);
+            QCOMPARE(without[2].right(), before[2].right());
+        }
+        // A saved session gets this flag, and the window must not come back as a float.
+        QVERIFY(!f.comp.views().hot(views[0])->floating);
+        if (floats) {
+            QVERIFY(f.comp.setViewFloating(views[0], true));
+            QVERIFY(f.settle());
+        }
+
+        QVERIFY(f.comp.setViewMinimized(views[0], false));
+        f.comp.focusView(views[0]);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(views[0])->floating, floats);
+        QCOMPARE(f.comp.isViewTiled(views[0]), !floats);
+        const std::array<RectI, 3> after = places();
+        for (std::size_t i = floats ? 1 : 0; i < views.size(); ++i) {
+            const RectI& expected = floats ? without[i] : before[i];
+            QVERIFY2(
+                after[i] == expected,
+                qPrintable(QStringLiteral("window %1 is at %2, not at %3").arg(i).arg(after[i].x).arg(expected.x)));
+        }
+        if (floats) {
+            // The window goes back into the layout when the user ends the float.
+            QVERIFY(f.comp.setViewFloating(views[0], false));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.isViewTiled(views[0]));
+        }
+    }
+
+    void testMinimizeKeepsTheFloatOfTheView_data()
+    {
+        QTest::addColumn<bool>("scrolling");
+        QTest::addColumn<QString>("floated");
+        for (const bool scrolling : {false, true}) {
+            const char* const mode = scrolling ? "scrolling" : "tiling";
+            QTest::addRow("%s, before the engine knew the view", mode) << scrolling << QStringLiteral("before");
+            QTest::addRow("%s, on a workspace out of view", mode) << scrolling << QStringLiteral("hidden");
+            QTest::addRow("%s, by the engine while it is minimized", mode) << scrolling << QStringLiteral("engine");
+        }
+    }
+    void testMinimizeKeepsTheFloatOfTheView()
+    {
+        QFETCH(bool, scrolling);
+        QFETCH(QString, floated);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-minimizefloat")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace,
+                                              scrolling ? WorkspaceLayoutMode::Scroll : WorkspaceLayoutMode::Autotile));
+        QVERIFY(f.open(0, "app.keepsfloat", 300, 200));
+        const ViewId view = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.keepsfloat", 300, 200));
+        QVERIFY(f.comp.isViewTiled(view));
+        if (floated == QStringLiteral("before")) {
+            f.placement->stop();
+            QVERIFY(f.comp.setViewFloating(view, true));
+            QVERIFY(f.placement->start());
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.setViewMinimized(view, true));
+            QVERIFY(f.settle());
+        } else if (floated == QStringLiteral("engine")) {
+            QVERIFY(f.comp.setViewMinimized(view, true));
+            QVERIFY(f.settle());
+            f.placement->runtime()->windowTracker()->setWindowFloating(f.placement->canonicalIdForView(view), true);
+            QVERIFY(f.settle());
+        } else {
+            QVERIFY(f.comp.setViewMinimized(view, true));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.activateWorkspace(f.comp.createWorkspace()));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.setViewFloating(view, true));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.activateWorkspace(workspace));
+            QVERIFY(f.settle());
+        }
+        if (floated != QStringLiteral("engine")) {
+            QVERIFY(f.comp.views().hot(view)->floating);
+        }
+        QVERIFY(f.comp.setViewMinimized(view, false));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(view)->floating);
+        QVERIFY(!f.comp.isViewTiled(view));
+        QVERIFY(f.placement->runtime()->windowTracker()->isWindowFloating(f.placement->canonicalIdForView(view)));
+    }
+
+    /// Snapping has no zone to give back when the layout changed meanwhile.
+    void testMinimizedWindowWithoutItsZoneFloats()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-minimizezone")));
+        const ViewId view = f.openSnapped();
+        QVERIFY(view.isValid());
+        QVERIFY(f.comp.setViewMinimized(view, true));
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.views().hot(view)->floating);
+        f.assignColumns();
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewMinimized(view, false));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(view)->floating,
+                 f.placement->runtime()->windowTracker()->isWindowFloating(f.placement->canonicalIdForView(view)));
+    }
+
     /// A client asks for a move of its window, and the window gets the focus with that. The strip scrolls to it.
     void testClickOnAColumnOutsideTheScreen()
     {
