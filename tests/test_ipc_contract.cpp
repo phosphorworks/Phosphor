@@ -652,7 +652,9 @@ private Q_SLOTS:
                               QStringLiteral("plugins.list"), QStringLiteral("plugins.invoke"),
                               QStringLiteral("input.devices"), QStringLiteral("session.status"),
                               // They need a session manager: anIdleHoldStopsTheIdleTime() has them.
-                              QStringLiteral("session.inhibitIdle"), QStringLiteral("session.inhibitors")};
+                              QStringLiteral("session.inhibitIdle"), QStringLiteral("session.inhibitors"),
+                              // It needs a client: capturesAreListed() of test_phase13a_capture_vrr_tearing has it.
+                              QStringLiteral("session.captures")};
         for (const Row& row : rows) {
             const QString name = QString::fromLatin1(row.function);
             const QString target = name.section(QLatin1Char('.'), 0, 0);
@@ -932,6 +934,7 @@ private Q_SLOTS:
                                     QStringLiteral("workspaces.listTags"),
                                     QStringLiteral("workspaces.liveSnapshot"),
                                     QStringLiteral("session.inhibitors"),
+                                    QStringLiteral("session.captures"),
                                     QStringLiteral("binds.setSubmap"),
                                     QStringLiteral("effects.setOverview")};
         Fixture f;

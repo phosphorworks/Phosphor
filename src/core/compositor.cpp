@@ -326,6 +326,7 @@ void Compositor::shutdown()
     m_displayPolicyObserver = DisplayPolicyObserver{};
     m_accessibilityObserver = AccessibilityObserver{};
     m_systemBellObserver = SystemBellObserver{};
+    m_extImageCopyCapture.setObserver(nullptr, nullptr);
     m_sessionUnlockObserver = SessionUnlockObserver{};
     m_outputConfigurationObserver = OutputConfigurationObserver{};
     m_dueOutputConfigurations.clear();

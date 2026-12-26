@@ -1520,6 +1520,11 @@ public:
         return m_extImageCopyCapture.dmabufFormats();
     }
 
+    [[nodiscard]] ExtImageCopyCaptureGlobal& imageCopyCapture() noexcept
+    {
+        return m_extImageCopyCapture;
+    }
+
     [[nodiscard]] bool hasPendingImageCaptures() const noexcept
     {
         return m_extImageCopyCapture.hasPendingCaptures();

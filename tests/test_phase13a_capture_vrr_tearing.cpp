@@ -11,6 +11,7 @@
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
 #include <ipc/OutputsIpcTarget.h>
+#include <ipc/SessionIpcTarget.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
 #include <PhosphorIpc/IpcRouter.h>
@@ -1395,6 +1396,7 @@ class Phase13aCaptureVrrTearingTest : public QObject
 private Q_SLOTS:
     void extImageCopyCaptureOutputWithAndWithoutCursor();
     void extImageCopyCaptureToplevelAndStopOnClose();
+    void capturesAreListed();
     void windowGeometryPlacesAndCropsShadows_data();
     void windowGeometryPlacesAndCropsShadows();
     void extImageCopyCaptureProtocolErrorsAndSandboxDenied();
@@ -1728,6 +1730,129 @@ void Phase13aCaptureVrrTearingTest::extImageCopyCaptureToplevelAndStopOnClose()
     QCOMPARE(pendingFrame.failReason,
              static_cast<std::uint32_t>(EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED));
     QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+#endif
+}
+
+void Phase13aCaptureVrrTearingTest::capturesAreListed()
+{
+#ifndef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+    QSKIP("ext-image-copy-capture-v1 XML not available in wayland-protocols");
+#else
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    OutputSpec right = makeOutputSpec(200, 150);
+    right.name = "HEADLESS-2";
+    right.x = 320;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 240), right})));
+    const auto compGuard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    SessionIpcTarget target(&comp, nullptr, nullptr);
+    QSignalSpy changed(&target, &SessionIpcTarget::capturesChanged);
+    const auto takeCounts = [&changed] {
+        QList<int> counts;
+        for (const QVariantList& event : std::exchange(static_cast<QList<QVariantList>&>(changed), {})) {
+            counts.append(event.first().toMap().value(QStringLiteral("count")).toInt());
+        }
+        return counts;
+    };
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName()));
+    pump(comp, {&client});
+    ToplevelWindow window;
+    QVERIFY(window.mapSolid(client, comp, 100, 80, 0xFF20D040u, "Letter to my doctor", "org.example.Editor"));
+    const ViewId view = comp.views().ids().back();
+    QCOMPARE(comp.outputs().ids().size(), std::size_t{2});
+    QVERIFY(comp.moveViewToOutput(view, comp.outputs().ids().back()));
+    QVERIFY(!client.foreignHandles.empty());
+    QCOMPARE(target.captures(), QVariantList());
+
+    ext_image_capture_source_v1* const outputSource =
+        ext_output_image_capture_source_manager_v1_create_source(client.outputCaptureMgr, client.output);
+    ext_image_capture_source_v1* const windowSource =
+        ext_foreign_toplevel_image_capture_source_manager_v1_create_source(client.toplevelCaptureMgr,
+                                                                           client.foreignHandles.front()->handle);
+    const auto sourceGuard = qScopeGuard([&]() {
+        ext_image_capture_source_v1_destroy(outputSource);
+        ext_image_capture_source_v1_destroy(windowSource);
+    });
+    auto ofOutput = std::make_unique<CaptureSessionState>();
+    ofOutput->attach(ext_image_copy_capture_manager_v1_create_session(client.copyCaptureMgr, outputSource, 0u));
+    CaptureSessionState ofWindow;
+    ofWindow.attach(ext_image_copy_capture_manager_v1_create_session(client.copyCaptureMgr, windowSource, 0u));
+    pump(comp, {&client});
+    QCOMPARE(takeCounts(), (QList<int>{1, 2}));
+
+    // A session of the pointer copies no output and no window.
+    CursorSessionState pointer;
+    pointer.attach(ext_image_copy_capture_manager_v1_create_pointer_cursor_session(client.copyCaptureMgr, outputSource,
+                                                                                   client.pointer));
+    CaptureSessionState ofPointer;
+    ofPointer.attach(ext_image_copy_capture_cursor_session_v1_get_capture_session(pointer.cursorSession));
+    pump(comp, {&client});
+    QCOMPARE(ofPointer.doneCount, 1);
+    QCOMPARE(takeCounts(), QList<int>());
+
+    const QVariantList captures = target.captures();
+    QCOMPARE(captures.size(), 2);
+    const QVariantMap second = captures.last().toMap();
+    const QString program = QStringLiteral("test_phase13a_capture_vrr_tearing");
+    QCOMPARE(captures.first().toMap(),
+             (QVariantMap{{QStringLiteral("id"), QStringLiteral("capture-1")},
+                          {QStringLiteral("app"), program},
+                          {QStringLiteral("source"), QStringLiteral("output")},
+                          {QStringLiteral("output"), QStringLiteral("HEADLESS-1")},
+                          {QStringLiteral("windowId"), QString()}}));
+    QCOMPARE(second,
+             (QVariantMap{{QStringLiteral("id"), QStringLiteral("capture-2")},
+                          {QStringLiteral("app"), program},
+                          {QStringLiteral("source"), QStringLiteral("window")},
+                          {QStringLiteral("output"), QStringLiteral("HEADLESS-2")},
+                          {QStringLiteral("windowId"), QString::fromStdString(comp.views().cold(view)->stableId)}}));
+
+    // The client ends one capture. The other one stops with its window, and then its end tells nothing more.
+    ofOutput.reset();
+    pump(comp, {&client});
+    QCOMPARE(takeCounts(), QList<int>{1});
+    QCOMPARE(target.captures(), QVariantList{second});
+    window.destroy();
+    pump(comp, {&client});
+    QVERIFY(ofWindow.stopped);
+    QCOMPARE(takeCounts(), QList<int>{0});
+    ext_image_copy_capture_session_v1_destroy(std::exchange(ofWindow.session, nullptr));
+    pump(comp, {&client});
+    QCOMPARE(takeCounts(), QList<int>());
+    QCOMPARE(target.captures(), QVariantList());
+
+    // A client that goes away ends its captures. No flush sends its destroy requests before it disconnects.
+    {
+        TestClient other;
+        QVERIFY(other.connect(comp.display().socketName()));
+        pump(comp, {&other});
+        ext_image_capture_source_v1* const source =
+            ext_output_image_capture_source_manager_v1_create_source(other.outputCaptureMgr, other.output);
+        CaptureSessionState session;
+        session.attach(ext_image_copy_capture_manager_v1_create_session(other.copyCaptureMgr, source, 0u));
+        pump(comp, {&other});
+        QCOMPARE(takeCounts(), QList<int>{1});
+        ext_image_copy_capture_session_v1_destroy(std::exchange(session.session, nullptr));
+        ext_image_capture_source_v1_destroy(source);
+    }
+    pump(comp, {&client});
+    QCOMPARE(takeCounts(), QList<int>{0});
+
+    // The capture of an output ends with the output.
+    CaptureSessionState removed;
+    removed.attach(ext_image_copy_capture_manager_v1_create_session(client.copyCaptureMgr, outputSource, 0u));
+    pump(comp, {&client});
+    QCOMPARE(takeCounts(), QList<int>{1});
+    QVERIFY(comp.removeOutput(comp.outputs().ids().front()));
+    pump(comp, {&client});
+    QVERIFY(removed.stopped);
+    QCOMPARE(takeCounts(), QList<int>{0});
 #endif
 }
 

@@ -30,6 +30,7 @@ SessionIpcTarget::SessionIpcTarget(Compositor* compositor, SessionManager* sessi
         obs.userData = this;
         obs.onSystemBell = &SessionIpcTarget::handleSystemBell;
         m_compositor->setSystemBellObserver(obs);
+        m_compositor->imageCopyCapture().setObserver(this, &SessionIpcTarget::handleCapturesChanged);
     }
     if (m_session) {
         QObject::connect(m_session, &SessionManager::lockedChanged, this, [this](bool locked) {
@@ -51,6 +52,7 @@ SessionIpcTarget::~SessionIpcTarget()
 {
     if (m_compositor) {
         m_compositor->setSystemBellObserver(SystemBellObserver{});
+        m_compositor->imageCopyCapture().setObserver(nullptr, nullptr);
     }
 }
 
@@ -187,6 +189,41 @@ QVariantList SessionIpcTarget::inhibitors()
             entry.insert(QStringLiteral("reason"), inhibitor.reason);
         }
         list.append(entry);
+    }
+    return list;
+}
+
+void SessionIpcTarget::handleCapturesChanged(void* userData)
+{
+    auto* const self = static_cast<SessionIpcTarget*>(userData);
+    const QVariantMap state{
+        {QStringLiteral("count"), static_cast<int>(self->m_compositor->imageCopyCapture().captureCount())}};
+    const QPointer<SessionIpcTarget> guard(self);
+    Q_EMIT self->capturesChanged(state);
+    if (guard && guard->m_router) {
+        guard->m_router->broadcastEvent(QStringLiteral("session"), QStringLiteral("capturesChanged"),
+                                        QJsonArray{QJsonObject::fromVariantMap(state)});
+    }
+}
+
+QVariantList SessionIpcTarget::captures()
+{
+    // It has no private field, so a reduced answer is the whole one.
+    (void)isReduced();
+    QVariantList list;
+    if (!requireCompositor()) {
+        return list;
+    }
+    for (const ExtImageCopyCaptureGlobal::Capture& capture : m_compositor->imageCopyCapture().captures()) {
+        const OutputCold* const output = m_compositor->outputs().cold(capture.output);
+        const ViewCold* const view = m_compositor->views().cold(capture.view);
+        list.append(QVariantMap{
+            {QStringLiteral("id"), QStringLiteral("capture-%1").arg(capture.id)},
+            {QStringLiteral("app"), processName(capture.pid)},
+            {QStringLiteral("source"), capture.isWindow ? QStringLiteral("window") : QStringLiteral("output")},
+            {QStringLiteral("output"), output ? QString::fromStdString(output->name) : QString()},
+            {QStringLiteral("windowId"), view ? QString::fromStdString(view->stableId) : QString()},
+        });
     }
     return list;
 }

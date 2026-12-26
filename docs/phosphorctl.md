@@ -3350,6 +3350,26 @@ Result: array. The inhibitors.
 
 While the session is locked, the function does less.
 
+#### session.captures
+
+```text
+phosphorctl session captures
+```
+
+Gives each open capture of an output or a window. The previews of the shell are captures too.
+
+Result: array. The captures.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `id` | string |  |
+| `app` | string | The program that copies the image. For a call through a portal, it is the program of the portal. Empty: Phosphor does not know it. |
+| `source` | string | output or window. |
+| `output` | string | The output, or the one that the window is on. Empty: there is none. |
+| `windowId` | string | The stableId of the window. Empty for an output. |
+
+While the session is locked, the function does less.
+
 #### session.saveProjectSession
 
 ```text
@@ -3470,6 +3490,20 @@ The session became idle or active, or the number of inhibitors changed.
 | `state` | object | idle, inhibited and inhibitorCount. They are idle, idleInhibited and idleInhibitorCount of session.status. |
 
 This is an event. With `--initial`, the state comes from `session.status`.
+
+#### session.capturesChanged
+
+```text
+phosphorctl subscribe session.capturesChanged
+```
+
+A capture started or ended.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `state` | object | count, the number of entries of session.captures. |
+
+This is an event. With `--initial`, the state comes from `session.captures`.
 
 #### session.projectSessionSaved
 

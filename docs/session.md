@@ -312,7 +312,7 @@ The schema of each target (`phosphorctl schema TARGET`) gives the lock class of 
 | Class | What the function does | Functions |
 | --- | --- | --- |
 | `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `session.lock`, `session.status`, `session.inhibitIdle`, `session.releaseIdle`, `outputs.list`, `effects.status`, `effects.packs`, `effects.overviewState`, `plugins.status`, `plugins.list` |
-| `reduced` | An answer leaves out the private fields, if it has any. An action does only the allowed part | `session.inhibitors`, `windows.list`, `windows.get`, `windows.listGroups`, `windows.listPortals`, `windows.listScratchpads`, `workspaces.list`, `workspaces.settings`, `workspaces.listTags`, `workspaces.liveSnapshot`, `binds.setSubmap` (only the empty name), `effects.setOverview` (only `false`) |
+| `reduced` | An answer leaves out the private fields, if it has any. An action does only the allowed part | `session.inhibitors`, `session.captures`, `windows.list`, `windows.get`, `windows.listGroups`, `windows.listPortals`, `windows.listScratchpads`, `workspaces.list`, `workspaces.settings`, `workspaces.listTags`, `workspaces.liveSnapshot`, `binds.setSubmap` (only the empty name), `effects.setOverview` (only `false`) |
 | `refused` | Nothing. The error is `SESSION_LOCKED` | All others |
 
 The table does not have the targets of the placement engine. Their queries work while the session is locked, except

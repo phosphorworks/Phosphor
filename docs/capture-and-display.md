@@ -23,6 +23,8 @@ Passing `EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS` composites the
 
 When the session is locked through `ext_session_lock_v1`, Phosphor fills foreign toplevel captures with solid black instead of reading unlocked window contents. While locked, Phosphor also withholds cursor events on toplevel cursor sessions. When a captured output is removed or a captured toplevel closes, Phosphor sends `stopped` on the session and fails any pending frame with `STOPPED`.
 
+`phosphorctl call session.captures` lists each open capture of an output or a window, with the program that made it. The event `session.capturesChanged` tells when a capture starts or ends. A session that copies only the pointer is not in the list. The shell copies windows for its own previews, so the list has these too.
+
 ## Tearing control
 
 Phosphor implements `wp_tearing_control_manager_v1` v1. Phosphor publishes this global only when the active backend supports atomic asynchronous page flips. Headless and nested Wayland backends do not publish `wp_tearing_control_manager_v1`.
