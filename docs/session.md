@@ -208,6 +208,11 @@ To tile some screens only, keep snapping on and assign a tiling layout to those 
 A minimized window gives its space to the other windows of a tiling or scrolling layout. When the window is shown again,
 it takes its place back.
 
+Phosphor keeps the size and the place that a window has of its own before it gets a tile, a column or a zone. A window
+that floats goes back to them. A window that the user drops outside of the layout gets that size at the pointer. The
+snapping setting for the old size of a window can turn this off for a zone. The size of the zone is then its own. When
+the user changes the size or the place of a floating window, that is its own one from then on. It stays over a restart.
+
 ## Input triggers and default session keybinds
 
 Phosphor supports lone modifier tap binds such as `Super`, `Super_L`, or `Super_R`. A modifier tap fires on key

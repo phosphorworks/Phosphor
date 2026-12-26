@@ -803,6 +803,13 @@ struct ViewHot
     /// Set fitAfterConfigureSerial from the next initial configure when it is 0x0: the view has no geometry of
     /// its own (a remap, or a state that ended before the initial configure).
     bool fitAtInitialConfigure = false;
+    /// The geometry is that of a tile or a zone: the view has one now, it had one and nothing moved it since, or it
+    /// maps with the geometry of the tile from the last session.
+    bool hasTileGeometry = false;
+    /// The view floats only because it has no zone: the tiling of its screen ended, or the user dragged it out of a
+    /// zone. The user did not ask for the float, so the view becomes a tile when tiling begins. The end of the float
+    /// clears this.
+    bool floatsWithoutChoice = false;
     /// The view was moved to its output or workspace before it mapped, so the placement at map keeps that output.
     bool outputChosen = false;
     /// The geometry is that of maximized or fullscreen, not one of the view's own to go back to.
@@ -2117,6 +2124,9 @@ public:
     [[nodiscard]] bool fullscreenViewCoversOutput(OutputId outputId) const noexcept;
     [[nodiscard]] ViewSizeHints effectiveViewSizeHints(ViewId viewId) const noexcept;
 
+    /// The client or a plugin chooses the next geometry. It is the own one of a view without a place, also when the
+    /// view had the geometry of a tile until now.
+    void noteChosenGeometry(ViewId viewId);
     bool setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive = false, bool forceConfigure = false,
                          bool skipAnimation = false);
     bool setViewFloating(ViewId viewId, bool floating);

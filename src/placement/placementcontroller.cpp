@@ -923,6 +923,7 @@ bool PlacementController::start()
     // Without a delay: the compositor changes this state itself, so each change is meant.
     m_runtime->windowTracker()->setMinimizeFloatPolicy(/*enabled=*/true, /*minimizeDebounceMs=*/0,
                                                        /*unminimizeGraceMs=*/0);
+    noteRecordsOfLastSession();
 
     m_host.setCanonicalIdResolver([this](ViewId vid) {
         return canonicalIdForView(vid);
@@ -1182,8 +1183,14 @@ void PlacementController::stop()
     m_reportedMinSizes.clear();
     m_pendingEngineScreen.clear();
     m_floatingViews.clear();
+    m_refusedFloats.clear();
+    m_releasedTiles.clear();
+    m_releasedUserFloats.clear();
     m_fullscreenViews.clear();
     m_minimizedViews.clear();
+    m_unmappedOwnFrames.clear();
+    m_recordsOfLastSession.clear();
+    m_usedRecord.clear();
     m_maximizedViews.clear();
     m_preRuleLayers.clear();
     m_preRuleNoBorder.clear();
@@ -1301,6 +1308,10 @@ void PlacementController::connectRuntimeSignals()
             QObject::connect(engine, &PhosphorEngine::PlacementEngineBase::placementChanged, this, [this] {
                 m_layoutModes.clear();
             });
+            QObject::connect(engine, &PhosphorEngine::PlacementEngineBase::windowsReleased, this,
+                             [this, engine](const QStringList& windowIds) {
+                                 noteReleasedTiles(windowIds, engine->engineId());
+                             });
         }
     };
     watchLayoutOf(m_runtime->autotileEngine());
@@ -1322,7 +1333,12 @@ void PlacementController::connectRuntimeSignals()
 
     if (auto* tiling = m_runtime->tilingService()) {
         QObject::connect(tiling, &PhosphorEngineRuntime::TilingService::windowsTileRequested, this,
-                         [this](const PhosphorProtocol::TileRequestList& requests) {
+                         [this](PhosphorProtocol::TileRequestList requests) {
+                             // The engine can hold a batch until the workspace shows. A window of it can float since.
+                             requests.removeIf([this](const auto& request) {
+                                 auto* const windows = m_runtime ? m_runtime->windowTracker() : nullptr;
+                                 return windows && !request.floating && windows->isWindowFloating(request.windowId);
+                             });
                              if (!m_compositor || !m_tilingHandler || requests.isEmpty()) {
                                  return;
                              }
@@ -1599,6 +1615,7 @@ void PlacementController::connectRuntimeSignals()
                 // When a window opens, the engine says that it floats after it gives the geometry. The content has to
                 // fit the border of a free window, or the frame loses the difference of the two borders.
                 const auto takeFloat = [this, vid, &windowId]() {
+                    const QScopedValueRollback<ViewId> guard(m_placedFloat, m_compositor->shownTabFor(vid));
                     if (isViewManagedByPlacement(vid) && m_runtime->windowTracker()->isWindowFloating(windowId)) {
                         applyEngineFloatingState(vid, /*isFloating=*/true);
                     }
@@ -1622,8 +1639,14 @@ void PlacementController::connectRuntimeSignals()
                     takeFloat();
                 }
                 updateZoneFrame(vid, place);
-                const LayoutTransactionTarget target{vid, m_compositor->frameToContentGeometry(vid, frame),
-                                                     /*resizing=*/false, place, outputIdForScreenId(screenId)};
+                const RectI content = m_compositor->frameToContentGeometry(vid, frame);
+                if (zoneId.isEmpty()) {
+                    moveFloat({vid, fitToClientLimits(vid, content), /*resizing=*/false, place,
+                               outputIdForScreenId(screenId)});
+                    return;
+                }
+                const LayoutTransactionTarget target{vid, content, /*resizing=*/false, place,
+                                                     outputIdForScreenId(screenId)};
                 recordEngineMoveTargets({target});
                 (void)m_compositor->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
             });
@@ -1953,6 +1976,8 @@ void PlacementController::syncInitialOutputsAndViews()
                 m_maximizedViews.insert(vid.raw);
             }
             publishViewMetadata(vid);
+            // The file is of the last session. This window was open before the controller stopped.
+            m_recordsOfLastSession.remove(canonicalIdForView(vid));
             reportFloat(vid);
             evaluateWindowRules(vid, /*isInitialOpen=*/false);
         }
@@ -3033,6 +3058,8 @@ void PlacementController::queueZoneFrames()
 
 void PlacementController::syncZoneFrames()
 {
+    m_releasedTiles.clear();
+    m_releasedUserFloats.clear();
     const QSet<std::uint64_t> live = m_liveViews;
     for (const std::uint64_t raw : live) {
         const ViewId id{raw};
@@ -3242,6 +3269,9 @@ void PlacementController::restoreFreeSize(ViewId id, int width, int height)
         }
     }
     updateZoneFrame(vid, next);
+    if (ViewHot* const free = m_compositor->views().hot(vid)) {
+        free->hasTileGeometry = false;
+    }
     RectI content = m_compositor->frameToContentGeometry(vid, next);
     if (opening) {
         if (const OutputHot* const oh = m_compositor->outputs().hot(vh->output)) {
@@ -3253,6 +3283,48 @@ void PlacementController::restoreFreeSize(ViewId id, int width, int height)
     // The engine gave a size and knows no destination, so a change of the output is not recorded as its own.
     const LayoutTransactionTarget target{vid, content, /*resizing=*/false};
     (void)m_compositor->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+}
+
+void PlacementController::noteReleasedTiles(const QStringList& windowIds, const QString& engineId)
+{
+    const auto* const windows = m_running && m_compositor ? m_runtime->windowTracker()->service() : nullptr;
+    if (!windows) {
+        return;
+    }
+    for (const QString& windowId : windowIds) {
+        const ViewId vid = resolveViewByWindowId(windowId);
+        const ViewHot* const vh = m_compositor->views().hot(vid);
+        if (!vh) {
+            continue;
+        }
+        const auto record = windows->placementStore().peekExact(canonicalIdForView(vid));
+        // The engine has no record of a float that it refused.
+        if (m_refusedFloats.contains(vid.raw) || (record && record->slotFor(engineId).isUserFloat())) {
+            m_releasedUserFloats.insert(vid.raw);
+            continue;
+        }
+        m_releasedTiles.insert(vid.raw);
+        // The float can come before this message.
+        if (vh->floating) {
+            markFloatWithoutChoice(vid);
+        }
+    }
+    queueZoneFrames();
+}
+
+void PlacementController::markFloatWithoutChoice(ViewId vid)
+{
+    const auto mark = [this](ViewId tab) {
+        if (ViewHot* const vh = m_compositor->views().hot(tab)) {
+            vh->floatsWithoutChoice = true;
+        }
+    };
+    const ViewHot* const vh = m_compositor->views().hot(vid);
+    if (const TabGroupCold* const group = vh ? m_compositor->tabGroups().cold(vh->tabGroup) : nullptr) {
+        std::for_each(group->views.begin(), group->views.end(), mark);
+    } else {
+        mark(vid);
+    }
 }
 
 void PlacementController::applyEngineFloatingState(ViewId vid, bool isFloating)
@@ -3267,6 +3339,9 @@ void PlacementController::applyEngineFloatingState(ViewId vid, bool isFloating)
     if (!isFloating && vh->floating && m_compositor->isEffectiveDialog(vh->toplevel)) {
         // Modal and transient dialogs stay floating until their dialog role clears.
         return;
+    }
+    if (!isFloating && vh->floating && m_refusedFloats.contains(tileHolderFor(vid).raw)) {
+        return; // The engine does not know this float yet, so it does not end it.
     }
     const ViewHot* const shown = m_compositor->views().hot(m_compositor->shownTabFor(vid));
     if (const auto* const windows = m_runtime ? m_runtime->windowTracker() : nullptr; isFloating && !vh->floating
@@ -3300,31 +3375,42 @@ void PlacementController::applyEngineFloatingState(ViewId vid, bool isFloating)
     if (vh->floating == isFloating) {
         return;
     }
+    // On a screen that tiles, a drop out of the layout is a float that the user makes.
+    const bool isDropWithoutZone = m_isDropEnding && !isManagedScreen(engineScreenForView(vid));
+    if (isFloating && (m_releasedTiles.remove(vid.raw) || isDropWithoutZone) && !enginePlaceFor(vid).isTiling()) {
+        markFloatWithoutChoice(vid);
+    }
     (void)m_compositor->setViewFloating(vid, isFloating);
     if (!isFloating) {
         return;
     }
-    // A window that floats keeps the size of its tile, and a tile can be below the client's
-    // minimum: the engine floats a window whose minimum does not fit (overflow). A Wayland
-    // client draws its minimum on its own, but an X11 window keeps the size that the window
-    // manager gives it. So the float fits its size to the client's limits (min, max, increments),
-    // and moves only x/y: the tile's position can put the larger frame past the output's usable
-    // area, so the window moves back into it where its size lets it.
-    const ViewHot* const floated = m_compositor->views().hot(vid);
-    if (floated && floated->floating && !m_compositor->isViewFullscreen(vid) && !m_compositor->isViewMaximized(vid)) {
-        const RectI limited = clampRectToSizeHints(floated->geometry, m_compositor->effectiveViewSizeHints(vid));
-        if (limited != floated->geometry) {
-            RectI placed = limited;
-            if (const OutputHot* const oh = m_compositor->outputs().hot(floated->output)) {
-                const RectI workRect = oh->workArea();
-                const RectI inside = m_compositor->clampContentGeometryToUsableArea(vid, limited, workRect);
-                placed.x = inside.x;
-                placed.y = inside.y;
+    giveFloatItsFrame(vid);
+}
+
+void PlacementController::reportRefusedFloat(ViewId id)
+{
+    auto* const windows = m_compositor && m_runtime ? m_runtime->windowTracker() : nullptr;
+    if (!windows) {
+        return;
+    }
+    const QString windowId = engineWindowIdForView(id);
+    if (m_refusedFloats.contains(id.raw)) {
+        const ViewHot* const vh = m_compositor->views().hot(id);
+        if (!vh || !vh->floating || vh->floatsWithoutChoice) {
+            m_refusedFloats.remove(id.raw); // For example, it is a tab of a group with a tile now.
+        } else if (m_compositor->isViewVisibleOnActiveWorkspace(m_compositor->shownTabFor(id))) {
+            // This call can cause another change of the window.
+            m_refusedFloats.remove(id.raw);
+            windows->setWindowFloating(windowId, true);
+            const ViewHot* const live = m_compositor->views().hot(id);
+            if (live && live->floating && (enginePlaceFor(id).isHeld || !windows->isWindowFloating(windowId))) {
+                // The engine refuses the float until it knows that the workspace of the window shows.
+                m_refusedFloats.insert(id.raw);
             }
-            // An open layout would apply its target over this rect when it completes, and it sends
-            // nothing to an X11 window then.
-            (void)m_compositor->releaseViewFromLayoutTransaction(vid, placed);
         }
+    } else if (windows->service()->isSuspensionFloat(windowId) || enginePlaceFor(id).isTiling()) {
+        // A window on every workspace can have a zone on this one and float on another one. That float is no news.
+        reportFloat(id);
     }
 }
 
@@ -3332,12 +3418,11 @@ void PlacementController::reportFloat(ViewId id)
 {
     auto* const windows = m_compositor && m_runtime ? m_runtime->windowTracker() : nullptr;
     const ViewHot* const vh = windows ? m_compositor->views().hot(id) : nullptr;
-    if (!vh || !vh->floating) {
-        return;
+    if (!vh || !vh->floating || vh->floatsWithoutChoice) {
+        return; // The engine would take the float for one of the user, and keep the window out of the next layout.
     }
     const QString windowId = engineWindowIdForView(id);
-    const EnginePlace place = enginePlaceFor(id);
-    if ((windows->service() && windows->service()->isSuspensionFloat(windowId)) || (place.isHeld && place.isTiling())) {
+    if (enginePlaceFor(id).isHeld || (windows->service() && windows->service()->isSuspensionFloat(windowId))) {
         windows->setWindowFloating(windowId, true);
     }
 }
@@ -3348,6 +3433,10 @@ void PlacementController::takeFloatLeftByMinimize(ViewId id)
     const ViewHot* const vh = windows ? m_compositor->views().hot(id) : nullptr;
     const ViewHot* const shown = vh ? m_compositor->views().hot(m_compositor->shownTabFor(id)) : nullptr;
     if (shown && !shown->minimized && !vh->floating && windows->isWindowFloating(engineWindowIdForView(id))) {
+        if (!enginePlaceFor(id).isTiling()) {
+            // Its tile ended while it was minimized. A float of the user shows on the view at once.
+            markFloatWithoutChoice(id);
+        }
         applyEngineFloatingState(id, /*isFloating=*/true);
     }
 }
@@ -3706,6 +3795,9 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
     const bool effectiveCancelled =
         window.isValid() && m_moveEndCancelled ? *m_moveEndCancelled || (cancelled && inState) : cancelled;
 
+    // The engine floats the window during this call, and the window stays at the pointer.
+    const QScopedValueRollback<ViewId> placed(m_placedFloat, m_compositor ? m_compositor->shownTabFor(vid) : vid);
+    const QScopedValueRollback<bool> drop(m_isDropEnding, true);
     m_transport->callAsync(
         this, QString(PhosphorProtocol::Service::Interface::WindowDrag), QStringLiteral("endDrag"),
         QVariantList{dragId, cursorX, cursorY, modifiers, mouseButtons, effectiveCancelled},
@@ -3734,6 +3826,8 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
             }
             targetVid = m_compositor->shownTabFor(targetVid);
             const QString outcomeWindowId = outcome.windowId.isEmpty() ? fallbackDragId : outcome.windowId;
+            const QScopedValueRollback<ViewId> placed(m_placedFloat, targetVid);
+            const QScopedValueRollback<bool> drop(m_isDropEnding, true);
             switch (outcome.action) {
             case PhosphorProtocol::DragOutcome::ApplySnap:
                 if (outcome.width > 0 && outcome.height > 0) {
@@ -3753,12 +3847,17 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
                     (void)m_compositor->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
                 }
                 break;
-            case PhosphorProtocol::DragOutcome::ApplyFloat:
+            case PhosphorProtocol::DragOutcome::ApplyFloat: {
+                const ViewHot* const dropped = m_compositor->views().hot(targetVid);
+                const RectI own = dropped && !dropped->floating ? ownFrameOf(targetVid) : RectI{};
                 if (m_runtime && m_runtime->windowTracker()) {
                     m_runtime->windowTracker()->setWindowFloating(outcomeWindowId, true);
                 }
                 applyEngineFloatingState(targetVid, true);
+                // The window stays at the pointer and gets its own size.
+                restoreFreeSize(targetVid, own.width, own.height);
                 break;
+            }
             case PhosphorProtocol::DragOutcome::RestoreSize:
                 restoreFreeSize(targetVid, outcome.width, outcome.height);
                 break;
@@ -4290,6 +4389,12 @@ void PlacementController::handleViewMapped(ViewId id)
     if (m_compositor && m_compositor->isViewMaximized(id)) {
         m_maximizedViews.insert(id.raw);
     }
+    if (ViewHot* const vh = m_compositor ? m_compositor->views().hot(id) : nullptr; vh && !vh->floating
+        && m_unmappedOwnFrames.contains(id.raw)
+        && (m_compositor->isViewMaximized(id) || m_compositor->isViewFullscreen(id))) {
+        // It had a tile before, and the geometry below the state is still the one of that tile.
+        vh->hasTileGeometry = true;
+    }
     publishViewMetadata(id);
     reportFloat(id);
     forgetClosedWindows();
@@ -4304,15 +4409,24 @@ void PlacementController::handleViewMapped(ViewId id)
             const QString screenId = engineScreenForView(id);
             if (!screenId.isEmpty() && !isEffectiveDialog) {
                 const QSize minSz = minSizeForEngines(id);
+                storeOwnFrame(id);
                 if (m_tilingHandler && m_tilingHandler->isManagedScreen(screenId)) {
                     (void)m_tilingHandler->notifyWindowOpened(canonicalId, screenId, minSz, /*focusEligible=*/true);
                     syncTiledStates();
                 } else {
                     m_runtime->tilingService()->windowOpened(canonicalId, screenId, minSz.width(), minSz.height());
                 }
+                dropUsedRecord();
             }
         }
     }
+    if (const ViewHot* const vh = m_compositor ? m_compositor->views().hot(id) : nullptr;
+        vh && vh->floating && vh->floatsWithoutChoice) {
+        // Tiling can have started while the window was not mapped.
+        announceOpenWindows({engineScreenForView(id)});
+    }
+    // A window that opens without a place can get its first tile later.
+    queueFreeFrame(id, /*isFromUser=*/false);
     m_host.notifyWindowAdded(id);
     Q_EMIT viewOpened(id);
 }
@@ -4338,9 +4452,11 @@ void PlacementController::forgetClosedWindows()
 
 void PlacementController::handleViewUnmapped(ViewId id)
 {
-    if (!m_liveViews.remove(id.raw)) {
+    if (!m_liveViews.contains(id.raw)) {
         return;
     }
+    keepFrameForRemap(id);
+    m_liveViews.remove(id.raw);
     m_viewLastScreen.remove(id.raw);
     m_reportedFrames.remove(id.raw);
     m_skippedTiles.remove(id.raw);
@@ -4348,6 +4464,7 @@ void PlacementController::handleViewUnmapped(ViewId id)
     m_tileHolders.remove(id.raw);
     m_pendingEngineScreen.remove(id.raw);
     m_floatingViews.remove(id.raw);
+    m_refusedFloats.remove(id.raw);
     m_fullscreenViews.remove(id.raw);
     m_minimizedViews.remove(id.raw);
     m_maximizedViews.remove(id.raw);
@@ -4422,6 +4539,7 @@ void PlacementController::handleViewUnmapped(ViewId id)
 void PlacementController::handleViewDestroyed(ViewId id)
 {
     handleViewUnmapped(id);
+    m_unmappedOwnFrames.remove(id.raw);
     m_viewIdTexts.erase(id);
     m_reportedFrames.remove(id.raw);
 }
@@ -4457,6 +4575,9 @@ void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geom
         if (vc && m_compositor->shownTabFor(id) == id && isStateReported) {
             reportFrame(holder, utf8ToQString(vc->stableId), geometry,
                         m_compositor->contentToFrameGeometry(id, geometry));
+        }
+        if (vc && m_compositor->shownTabFor(id) == id) {
+            noteFreeFrame(id, /*isFromUser=*/false);
         }
         if (m_liveViews.contains(id.raw)) {
             currentScreen = screenIdForView(id);
@@ -4551,6 +4672,10 @@ void PlacementController::handleViewStateChanged(ViewId id)
             reportFloat(id);
         }
         publishViewMetadata(id);
+        if (m_refusedFloats.contains(id.raw)) {
+            // The window can have moved to a workspace that shows.
+            reportRefusedFloat(id);
+        }
         if (const auto holder = m_tileHolders.constFind(id.raw); holder != m_tileHolders.cend()) {
             publishViewMetadata(ViewId{holder.value()});
         }
@@ -4576,13 +4701,27 @@ void PlacementController::handleViewStateChanged(ViewId id)
                         syncTiledStates();
                     }
                     const QPointer<PlacementController> self(this);
+                    // On a workspace that does not show, the engine keeps the zone of a float.
+                    bool hasKeptZone = false;
                     if (auto* wt = m_runtime->windowTracker()) {
                         if (!canonicalId.isEmpty()) {
+                            hasKeptZone = !nowFloating && !wt->getZoneForWindow(canonicalId).isEmpty();
                             wt->setWindowFloating(canonicalId, nowFloating);
+                            if (nowFloating && enginePlaceFor(id).isHeld) {
+                                m_refusedFloats.insert(id.raw);
+                            } else {
+                                m_refusedFloats.remove(id.raw);
+                            }
                         }
                     }
                     if (!self || !m_running || !m_compositor) {
                         return;
+                    }
+                    if (nowFloating && m_compositor->shownTabFor(id) == id) {
+                        giveFloatItsFrame(id);
+                    }
+                    if (hasKeptZone) {
+                        giveKeptZoneItsFrame(id);
                     }
                     if (!nowFloating && m_tilingHandler && !canonicalId.isEmpty() && !enginePlaceFor(id).isHeld) {
                         const ViewHot* const liveVh = m_compositor->views().hot(id);
@@ -4655,6 +4794,7 @@ void PlacementController::handleViewStateChanged(ViewId id)
     // engines lay out. Last: an engine can relayout or float the view at once, and its nested
     // changes must not run before the writes above.
     reportMinSizeIfChanged(id);
+    giveMinimizedFloatItsFrame(id);
     Q_EMIT viewStateChanged(id);
 }
 
@@ -4981,6 +5121,9 @@ void PlacementController::handleViewMoveResizeFinished(ViewId id, bool isResize,
     const QScopedValueRollback<std::optional<bool>> moveEndGuard(
         m_moveEndCancelled, isResize ? std::optional<bool>{} : std::optional<bool>{cancelled});
     m_host.notifyWindowMoveResizeEnded(id, isResize);
+    if (!cancelled) {
+        queueFreeFrame(id, /*isFromUser=*/true);
+    }
 
     // The next tab of a group shows only after the resized one has unmapped, see handleViewUnmapped().
     const ViewHot* const resized = m_compositor ? m_compositor->views().hot(id) : nullptr;
@@ -5053,7 +5196,7 @@ void PlacementController::handleWorkspaceChanged(WorkspaceId activeWorkspace)
     m_host.notifyCurrentDesktopChanged(activeWorkspace);
     const QSet<std::uint64_t> views = m_liveViews;
     for (const std::uint64_t raw : views) {
-        reportFloat(ViewId{raw});
+        reportRefusedFloat(ViewId{raw});
     }
     reevaluateAllWindowRules();
     queueZoneFrames();
@@ -5100,6 +5243,11 @@ void PlacementController::handleWorkspacesUpdated()
     // The engine moved its numbers with the row. A workspace that went away while it showed has no number to move.
     reportScreenDesktops();
     applyModesOfMovedWorkspaces();
+    // The windows of a workspace that went away can be on one that shows.
+    const QSet<std::uint64_t> refused = m_refusedFloats;
+    for (const std::uint64_t raw : refused) {
+        reportRefusedFloat(ViewId{raw});
+    }
     Q_EMIT workspacesUpdated();
 }
 
@@ -5338,7 +5486,7 @@ void PlacementController::announceOpenWindows(const QSet<QString>& screens)
         }
         const ViewHot* const vh = m_compositor->views().hot(vid);
         const ViewCold* const vc = m_compositor->views().cold(vid);
-        if (!vh || !vc || !vh->mapped || vh->floating || m_compositor->isEffectiveDialog(vh->toplevel)
+        if (!vh || !vc || !vh->mapped || m_compositor->isEffectiveDialog(vh->toplevel)
             || m_tileHolders.contains(vid.raw)
             || !m_compositor->isViewVisibleOnActiveWorkspace(m_compositor->shownTabFor(vid))) {
             continue;
@@ -5352,12 +5500,36 @@ void PlacementController::announceOpenWindows(const QSet<QString>& screens)
         // The tiled marks can come from the engine that had the screen before, so ask the one that has it now.
         const auto* const owner =
             scrollingScreens.contains(screenId) ? m_runtime->scrollEngine() : m_runtime->autotileEngine();
-        if (canonicalId.isEmpty() || (owner && owner->isWindowTracked(canonicalId))
-            || (wt && wt->isWindowFloating(canonicalId))) {
+        if (canonicalId.isEmpty() || !owner || !wt || !wt->service() || wt->isWindowFloating(canonicalId)) {
             continue;
         }
-        (void)m_tilingHandler->clearWindowTiledAllScreens(canonicalId);
+        if (m_releasedUserFloats.remove(vid.raw) && !vh->floating) {
+            // The engine that let the window go ended its float with that. Only the user ends a float of the user.
+            applyEngineFloatingState(vid, /*isFloating=*/true);
+        }
+        if (vh->floating && !vh->floatsWithoutChoice) {
+            // The user asked for this float. An engine that knows it from before floats the window again itself.
+            const auto record = wt->service()->placementStore().peekExact(canonicalId);
+            if (!record || !record->slotFor(owner->engineId()).isUserFloat()) {
+                continue;
+            }
+        }
+        // The tiling engine can have the tile already, from the order of the windows before.
+        const bool hasTile = owner->isWindowTracked(canonicalId);
+        if (!hasTile) {
+            (void)m_tilingHandler->clearWindowTiledAllScreens(canonicalId);
+            storeOwnFrame(vid);
+        }
+        if (vh->floating) {
+            // The engine must know that the float ended, or it does not tell of the next one.
+            (void)wt->relayWindowFloatingChanged(canonicalId, /*floating=*/false, screenId);
+            applyEngineFloatingState(vid, /*isFloating=*/false);
+        }
+        if (hasTile) {
+            continue;
+        }
         openInEngine(vid);
+        dropUsedRecord();
         opened = true;
     }
     // Each open makes its window the current one of the engine, so the last one is current now. The window that has the

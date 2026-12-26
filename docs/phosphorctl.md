@@ -4425,7 +4425,7 @@ While the session is locked, the call fails.
 phosphorctl windows setFloating <windowId> <floating>
 ```
 
-Takes a window out of the layout, or puts it back.
+Takes a window out of the layout with its own size, or puts it back.
 
 | Argument | Value | Description |
 | --- | --- | --- |

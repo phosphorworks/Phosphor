@@ -681,11 +681,48 @@ private:
     };
     void applyWindowGeometries(const PhosphorProtocol::WindowGeometryList& geometries, FrameCause cause);
     void applyEngineFloatingState(ViewId vid, bool isFloating);
-    /// Tells the engine of a view that floats while the engine has a tile for it, or floats it only for a minimize. The
-    /// engine hears of no float on a workspace out of view, and of none that the view had before it knew the view.
+    /// Tells the engine of a view that floats while the engine has a place for it, or floats it only for a minimize.
+    /// The engine hears of no float on a workspace out of view, and of none that the view had before it knew the view.
     void reportFloat(ViewId id);
     /// Gives a view that is shown again the float that the engine did not end.
     void takeFloatLeftByMinimize(ViewId id);
+    /// The workspace or the window changed. Reports a float that the engine refused while the window was hidden.
+    void reportRefusedFloat(ViewId id);
+    /// The engine @p engineId let go of @p windowIds. A window that the user floated there keeps its float.
+    void noteReleasedTiles(const QStringList& windowIds, const QString& engineId);
+    /// The user did not ask for the float of the tab group of @p vid, or of @p vid alone.
+    void markFloatWithoutChoice(ViewId vid);
+    /// Forgets the record of the last session that the window which opens now took over.
+    void dropUsedRecord();
+    /// Remembers which placement records come from the session file.
+    void noteRecordsOfLastSession();
+    /// The own frame in the record that a new window gets from a window of the last session. Empty without one. A
+    /// restored tile also gets the record of a window that closed in this session.
+    [[nodiscard]] QRect ownFrameFromRecord(const QString& windowId, const QString& screenId, bool hasTileGeometry);
+    /// Stores the frame of @p id as its own one, before an engine gives it a place. A frame that is stored already
+    /// stays.
+    void storeOwnFrame(ViewId id);
+    /// Stores the frame of a window that no engine places. The frame of a tile that the window left does not count
+    /// until the user moves the window (@p isFromUser).
+    void noteFreeFrame(ViewId id, bool isFromUser);
+    /// The same after the engine answers.
+    void queueFreeFrame(ViewId id, bool isFromUser);
+    /// Keeps the own frame of a tile that unmaps, because the engine takes the view for a new window when it maps
+    /// again.
+    void keepFrameForRemap(ViewId id);
+    /// The own frame of a window that an engine placed, in the area of its screen. Empty when it has none.
+    [[nodiscard]] RectI ownFrameOf(ViewId id) const;
+    /// Gives a window that floats now its own size and place, within the size limits of the client.
+    void giveFloatItsFrame(ViewId given);
+    /// Moves a floating window. A window that has the geometry already gets no message.
+    void moveFloat(LayoutTransactionTarget target);
+    /// The same as giveFloatItsFrame() for a window that floated while it was minimized, when it shows again.
+    void giveMinimizedFloatItsFrame(ViewId id);
+    /// Puts a window that floated on a hidden workspace back in its zone. The engine kept the zone, so it sends no
+    /// geometry.
+    void giveKeptZoneItsFrame(ViewId id);
+    /// @p content within the size limits of the client. A changed size moves back into the usable area.
+    [[nodiscard]] RectI fitToClientLimits(ViewId id, const RectI& content) const;
     /// The view that holds the tile of @p id in the engines: the first tab of its group, or @p id itself.
     [[nodiscard]] ViewId tileHolderFor(ViewId id) const;
     /// True for a tab that left its group just now and needs no move of a tile to @p screen: the tile of the group is
@@ -818,6 +855,12 @@ private:
     QHash<std::uint64_t, QSize> m_reportedMinSizes;
     QHash<std::uint64_t, QString> m_pendingEngineScreen;
     QSet<std::uint64_t> m_floatingViews;
+    QSet<std::uint64_t> m_refusedFloats; ///< The engine keeps the place of these floats until their workspace shows
+    /// The windows that a tiling engine let go of a moment ago, until syncZoneFrames(). A float that the engines give
+    /// one of them now is not of the user (ViewHot::floatsWithoutChoice).
+    QSet<std::uint64_t> m_releasedTiles;
+    /// The same for the windows that the user floated in that engine. They float in the next tiling engine too.
+    QSet<std::uint64_t> m_releasedUserFloats;
     /// Tabs that are not in the engines, each with the first tab of its group, which holds the tile.
     QHash<std::uint64_t, std::uint64_t> m_tileHolders;
     QSet<std::uint64_t> m_fullscreenViews;
@@ -826,9 +869,14 @@ private:
     /// Views that are maximized. A view that leaves the set takes the tile that the layout has for it now.
     QSet<std::uint64_t> m_maximizedViews;
     bool m_applyingEngineFloat = false;
+    bool m_isDropEnding = false; ///< A float now comes from the drop of a window, and no user asked for it
+    ViewId m_placedFloat; ///< When this window floats, it stays where it is, or it gets a place from the caller
+    QHash<std::uint64_t, QRect> m_unmappedOwnFrames; ///< The own frames of tiles that unmapped, for their next map
+    QSet<QString> m_recordsOfLastSession; ///< The windows of the session file whose record no new window has yet
     bool m_forgotClosedWindows = false;
     std::optional<bool> m_moveEndCancelled; ///< What the compositor says about the move that ends now
     MoveStart m_moveStart;
+    QString m_usedRecord; ///< See dropUsedRecord()
     ViewId m_openingView; ///< The view whose map is in progress, so that its free size keeps its center.
     std::uint64_t m_inFlightResizeTxId = 0;
     std::uint64_t m_lastResizeTxFrame = 0;

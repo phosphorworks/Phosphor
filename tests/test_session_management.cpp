@@ -1089,6 +1089,32 @@ private Q_SLOTS:
             QVERIFY(comp.setViewMaximized(browserView, true));
             QVERIFY(pump(comp, client.dpy));
 
+            // A float that only comes from the end of the tiling is not saved. One of the user is.
+            const auto savesFloat = [&] {
+                const ToplevelSessionRecord* const record = comp.sessionStore().findToplevel(savedSessionId, "editor");
+                return record && record->hasFloating && record->floating;
+            };
+            QVERIFY(comp.setViewFloating(editorView, false));
+            comp.views().hot(editorView)->floatsWithoutChoice = true;
+            QVERIFY(comp.setViewFloating(editorView, true));
+            QVERIFY(!savesFloat());
+            QVERIFY(comp.setViewFloating(editorView, false));
+            QVERIFY(comp.setViewFloating(editorView, true));
+            QVERIFY(savesFloat());
+
+            // The geometry below a maximized window is still that of the tile.
+            const auto savesTile = [&] {
+                const ToplevelSessionRecord* const record = comp.sessionStore().findToplevel(savedSessionId, "editor");
+                return record && record->tiled;
+            };
+            QVERIFY(!savesTile());
+            comp.views().hot(editorView)->hasTileGeometry = true;
+            QVERIFY(comp.setViewMaximized(editorView, true));
+            QVERIFY(savesTile());
+            comp.views().hot(editorView)->hasTileGeometry = false;
+            QVERIFY(comp.setViewMaximized(editorView, false));
+            QVERIFY(!savesTile());
+
             // Rename "editor" to "editor-main" before destroying the session.
             xdg_toplevel_session_v1_rename(editor.toplevelSession, "editor-main");
             QVERIFY(pump(comp, client.dpy));
@@ -2117,6 +2143,7 @@ private Q_SLOTS:
         minRec.floating = false;
         minRec.hasFloating = true;
         minRec.minimized = true;
+        minRec.tiled = true;
         minRec.lastUsedEpochSec = 903;
         QVERIFY(seed.upsertToplevel("sess-placement", "nonfloat-min", minRec));
 
@@ -2272,6 +2299,9 @@ private Q_SLOTS:
         QCOMPARE(fsVh->output, out1);
         QVERIFY(comp.isViewFullscreen(viewIds[3]));
         QCOMPARE(fsVh->geometry, (RectI{0, 0, 1280, 720}));
+        // Only the window that was a tile when the client saved the session has the geometry of a tile.
+        QVERIFY(comp.views().hot(viewIds[2])->hasTileGeometry);
+        QVERIFY(!fsVh->hasTileGeometry && !maxVh->hasTileGeometry);
         const QString fsCanon = placement.canonicalIdForView(viewIds[3]);
         QVERIFY(placement.tilingHandler() != nullptr);
         QVERIFY(!placement.tilingHandler()->isWindowTiled(fsCanon));

@@ -2578,8 +2578,14 @@ bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
     const TabFrames shownFrames = tabFrames(gh->activeView);
     const WorkspaceId groupWs = gh->workspace;
     bool groupFloating = vh->floating;
+    bool groupFloatsWithoutChoice = vh->floatsWithoutChoice;
+    bool groupHasTileGeometry = vh->hasTileGeometry;
     if (const ViewHot* const activeVh = gh->activeView.isValid() ? m_views.hot(gh->activeView) : nullptr) {
         groupFloating = activeVh->floating;
+        groupFloatsWithoutChoice = activeVh->floatsWithoutChoice;
+        groupHasTileGeometry = activeVh->hasZoneFrame || activeVh->hasTileGeometry;
+        // The next frame is that of a tile or a zone, and not one of the window itself.
+        vh->hasTileGeometry = vh->hasTileGeometry || groupHasTileGeometry;
     }
     if (!groupGeom.isEmpty() && vh->geometry != groupGeom) {
         (void)setViewGeometry(viewId, groupGeom, /*interactive=*/false, /*forceConfigure=*/true);
@@ -2596,6 +2602,8 @@ bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
     const TabFrames joinedFrames = tabFrames(viewId);
     vh->tabGroup = groupId;
     vh->floating = groupFloating;
+    vh->floatsWithoutChoice = groupFloatsWithoutChoice;
+    vh->hasTileGeometry = groupHasTileGeometry;
     if (floatingChanged) {
         if (XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr) {
             tl->autoFloatedByDialog = false;
@@ -2672,6 +2680,14 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
     // The first tab has the zone of the group and takes it along.
     const bool inZone = shownBeforeVh && shownBeforeVh->hasZoneFrame;
     const bool isFirst = gc && !gc->views.empty() && gc->views.front() == viewId;
+    if (inZone && gc) {
+        // Each tab that shows next takes the frame of the group, which is that of a tile or a zone.
+        for (const ViewId tab : gc->views) {
+            if (ViewHot* const tabVh = m_views.hot(tab)) {
+                tabVh->hasTileGeometry = true;
+            }
+        }
+    }
     vh->tabGroup = {};
     if (!groupFrame.isEmpty() && !ownFrames.place.isEmpty()) {
         // The next lines fit the tab to a frame with this border.

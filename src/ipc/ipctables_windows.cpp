@@ -122,7 +122,7 @@ namespace {
         function("moveToOutput", Refused, "Moves a window to an output.",
                  {window(), argument("outputName", "The name of the output, such as DP-1, or its ID.")},
                  result("True."), {noWindow(), noOutput(), notSupported("The window cannot move there.")}),
-        function("setFloating", Refused, "Takes a window out of the layout, or puts it back.",
+        function("setFloating", Refused, "Takes a window out of the layout with its own size, or puts it back.",
                  {window(), argument("floating", "True takes it out.")}, result("True."),
                  {noWindow(), notSupported("The window cannot change.")}),
         function("setFullscreen", Refused, "Makes a window fill the output, or ends that.",

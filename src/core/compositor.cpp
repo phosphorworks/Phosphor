@@ -13003,6 +13003,13 @@ ViewSizeHints Compositor::effectiveViewSizeHints(ViewId viewId) const noexcept
     return hints;
 }
 
+void Compositor::noteChosenGeometry(ViewId viewId)
+{
+    if (ViewHot* const vh = m_views.hot(viewId); vh && !vh->hasZoneFrame) {
+        vh->hasTileGeometry = false;
+    }
+}
+
 bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive, bool forceConfigure,
                                  bool skipAnimation)
 {
@@ -13111,6 +13118,19 @@ bool Compositor::setViewFloating(ViewId viewId, bool floating)
         return false;
     }
     if (vh->floating == floating) {
+        // The user asks for the float that the view has. It is the one of the user from now on.
+        if (std::exchange(vh->floatsWithoutChoice, false)) {
+            if (const TabGroupCold* const group = m_tabGroups.cold(vh->tabGroup)) {
+                for (const ViewId tab : group->views) {
+                    if (ViewHot* const tabVh = m_views.hot(tab)) {
+                        tabVh->floatsWithoutChoice = false;
+                    }
+                }
+            }
+            if (vh->mapped && vh->toplevel.isValid()) {
+                m_xdgSessionManagement.onToplevelStateChanged(vh->toplevel, /*persistNow=*/true);
+            }
+        }
         return true;
     }
     const TabGroupId gid = vh->tabGroup;
@@ -13136,6 +13156,7 @@ bool Compositor::setViewFloating(ViewId viewId, bool floating)
             mvh->hasZoneFrame = false;
         }
         mvh->floating = floating;
+        mvh->floatsWithoutChoice = mvh->floatsWithoutChoice && floating;
         if (XdgToplevelHot* const tl = mvh->toplevel.isValid() ? m_xdgToplevels.hot(mvh->toplevel) : nullptr) {
             tl->autoFloatedByDialog = false;
         }

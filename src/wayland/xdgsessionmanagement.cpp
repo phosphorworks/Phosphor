@@ -329,6 +329,7 @@ RectI XdgSessionManagementGlobal::applyPendingRestore(XdgToplevelId toplevelId, 
             vh->pendingGeometry = clamped;
             vh->geometryIsState = false;
             vh->hasExplicitGeometry = true;
+            vh->hasTileGeometry = rec.tiled;
             m_compositor->scene().setGeometry(vh->viewRootNode, clamped);
             if (!tl->maximized && !tl->fullscreen) {
                 return clamped;
@@ -473,9 +474,11 @@ bool XdgSessionManagementGlobal::captureToplevelState(XdgToplevelId toplevelId, 
     rec.maximized = tl->maximized;
     rec.fullscreen = tl->fullscreen;
     rec.minimized = vh->minimized;
-    rec.floating = vh->floating;
+    // The next session has no engine that remembers why the window floats.
+    rec.floating = vh->floating && !vh->floatsWithoutChoice;
     rec.hasFloating = true;
-    rec.tiled = m_compositor->isViewTiled(tl->view);
+    // The saved geometry is that of a tile also while a maximized or fullscreen window covers it.
+    rec.tiled = vh->hasZoneFrame || vh->hasTileGeometry || m_compositor->isViewTiled(tl->view);
 
     RectI savedGeom;
     if (tl->fullscreen && !vh->preFullscreenGeometry.isEmpty()) {
