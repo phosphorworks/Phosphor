@@ -1626,15 +1626,20 @@ void PlacementController::connectRuntimeSignals()
                     restoreFreeSize(vid, width, height);
                     return;
                 }
-                if (zoneId.isEmpty() && m_placedFloat.isValid() && m_placedFloat == m_compositor->shownTabFor(vid)) {
+                // The engine names a tab group by its first tab, and the tab that shows gets the frame of a float.
+                const ViewId shown = m_compositor->shownTabFor(vid);
+                const ViewHot* const shownHot = m_compositor->views().hot(shown);
+                if (zoneId.isEmpty()
+                    && ((m_placedFloat.isValid() && m_placedFloat == shown)
+                        || (shownHot && shownHot->interactiveMoving))) {
                     takeFloat();
                     updateZoneFrame(vid, RectI{});
-                    return; // The user put the window where it is, for example with a drop.
+                    return; // The user put the window where it is, for example with a drop, or holds it now.
                 }
                 const RectI frame{x, y, width, height};
                 // Without a zone, the engine can move a window with its live size, which is the area of a
                 // maximized one. It limits that size to the area of the output.
-                const RectI live = m_compositor->viewFrameGeometry(m_compositor->shownTabFor(vid));
+                const RectI live = m_compositor->viewFrameGeometry(shown);
                 const OutputHot* const output = m_compositor->outputs().hot(outputIdForScreenId(screenIdAtRect(frame)));
                 const RectI area = output ? output->workArea() : live;
                 const bool isLiveSize = (width == live.width || width == std::min(live.width, area.width))
@@ -1644,12 +1649,13 @@ void PlacementController::connectRuntimeSignals()
                     takeFloat();
                 }
                 updateZoneFrame(vid, place);
-                const RectI content = m_compositor->frameToContentGeometry(vid, frame);
                 if (zoneId.isEmpty()) {
-                    moveFloat({vid, fitToClientLimits(vid, content), /*resizing=*/false, place,
+                    const RectI free = m_compositor->frameToContentGeometry(shown, frame);
+                    moveFloat({shown, fitToClientLimits(shown, free), /*resizing=*/false, place,
                                outputIdForScreenId(screenId)});
                     return;
                 }
+                const RectI content = m_compositor->frameToContentGeometry(vid, frame);
                 const LayoutTransactionTarget target{vid, content, /*resizing=*/false, place,
                                                      outputIdForScreenId(screenId)};
                 recordEngineMoveTargets({target});
@@ -4892,7 +4898,9 @@ bool PlacementController::handleViewMoveResizeStarted(ViewId id, bool isResize, 
                        .zone = zone.isEmpty() ? QRect{} : zone.constFirst().toRect(),
                        .screenId = screenIdForView(id),
                        .workArea = workAreaForView(id),
-                       .output = vh ? vh->output : OutputId{}};
+                       .output = vh ? vh->output : OutputId{},
+                       .ownFrame = vh && vh->hasZoneFrame ? ownFrameOf(id) : RectI{},
+                       .engineScreenId = engineScreenForView(id)};
     }
     m_host.notifyWindowMoveResizeStarted(id, isResize, hostEdges);
     m_moveStart.missedTile = missedAtBegin;
@@ -5200,6 +5208,15 @@ void PlacementController::handleViewMoveResizeFinished(ViewId id, bool isResize,
     m_host.notifyWindowMoveResizeEnded(id, isResize);
     if (!cancelled) {
         queueFreeFrame(id, /*isFromUser=*/true);
+    }
+    if (!isResize && m_moveStart.floated) {
+        // The answer of the engine to the drop is queued, and it can give the window a zone.
+        QMetaObject::invokeMethod(
+            this,
+            [this, id, cancelled, start = m_moveStart]() {
+                endHeldFloat(id, start, cancelled);
+            },
+            Qt::QueuedConnection);
     }
 
     // The next tab of a group shows only after the resized one has unmapped, see handleViewUnmapped().

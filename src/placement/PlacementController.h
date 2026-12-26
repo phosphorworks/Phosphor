@@ -473,6 +473,9 @@ private:
         QString screenId;
         RectI workArea;
         OutputId output;
+        RectI ownFrame; ///< Its own frame, when it has a tile or a zone
+        QString engineScreenId;
+        bool floated = false; ///< A key or a command floated the window during the move
         bool missedTile = false; ///< The layout can have changed while the user held the window, and it left it out
     };
     /// The layout of @p screenId can have another tile for the window that the user holds.
@@ -483,6 +486,9 @@ private:
     void layOutAgain(ViewId id);
     /// The user cancelled the move of @p id. No layout had it during the move, so its tile or zone can be another one.
     void takePlaceAfterCancel(ViewId id, const MoveStart& start);
+    /// The move of @p id ended, and the window floated during it. It gets its own size at the pointer, or its own frame
+    /// when the user cancelled the move.
+    void endHeldFloat(ViewId id, const MoveStart& start, bool cancelled);
     [[nodiscard]] RectI workAreaForView(ViewId id) const;
     /// The zone that the engine gives @p id now, or that of its tab group.
     [[nodiscard]] PhosphorProtocol::WindowGeometryList zoneGeometryFor(ViewId id) const;
@@ -718,8 +724,11 @@ private:
     [[nodiscard]] RectI ownFrameOf(ViewId id) const;
     /// Gives a window that floats now its own size and place, within the size limits of the client.
     void giveFloatItsFrame(ViewId given);
-    /// Moves a floating window. A window that has the geometry already gets no message.
-    void moveFloat(LayoutTransactionTarget target);
+    /// A maximized or fullscreen window keeps its area, and takes @p own when it leaves the state.
+    void keepFrameForStateEnd(ViewId id, RectI own);
+    /// Moves a floating window, which is the tab that shows in a group. A window that has the geometry already gets no
+    /// message.
+    void moveFloat(const LayoutTransactionTarget& target);
     /// The same as giveFloatItsFrame() for a window that floated while it was minimized, when it shows again.
     void giveMinimizedFloatItsFrame(ViewId id);
     /// Puts a window that floated on a hidden workspace back in its zone. The engine kept the zone, so it sends no
