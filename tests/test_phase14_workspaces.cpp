@@ -235,6 +235,7 @@ private Q_SLOTS:
     void overviewCutsTheShadowOfAClient();
     void overviewEdgesShowTheState();
     void overviewAsksTheOverlaysAfterAGesture();
+    void overviewKeepsTheFocusOfTheChosenWindow();
     void overviewEdgeCoversOnlyABorder();
     void overviewStripMovesByWholePixels();
     void overviewScrollsItsParts();
@@ -2521,6 +2522,114 @@ void TestPhase14Workspaces::overviewAsksTheOverlaysAfterAGesture()
     QVERIFY(!f.comp.workspaceStream().overviewAnimating);
     QVERIFY(asked > 0);
     QVERIFY(!f.comp.workspaceStream().overviewHoveredView.isValid());
+}
+
+/// The end of the overview is no motion of the pointer, so focus that follows the mouse does not replace the window
+/// that the user chose.
+void TestPhase14Workspaces::overviewKeepsTheFocusOfTheChosenWindow()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 1});
+    QVERIFY(f.ok);
+    const ViewId chosen = f.window(f.comp.activeWorkspace());
+    const ViewId other = f.window(f.comp.activeWorkspace());
+    QVERIFY(f.comp.setViewGeometry(other, RectI{900, 500, 400, 300}));
+    f.comp.applyCommits();
+    f.comp.injectPointerMotionAbsolute(1, 1000.0, 600.0);
+    FocusConfig focus = f.comp.input().focusConfig();
+    focus.policy = FocusPolicy::FollowMouse;
+    focus.focusFollowsMouseDelayMs = 0;
+    f.comp.input().setFocusConfig(focus);
+    const auto open = [&] {
+        f.comp.focusView(chosen);
+        f.comp.setWorkspaceOverview(true);
+        QCOMPARE(f.comp.activeView(), chosen);
+    };
+
+    open();
+    f.comp.setWorkspaceOverview(false);
+    QCOMPARE(f.comp.activeView(), chosen);
+
+    // A click opens the chosen window, and the other one is below the pointer then.
+    f.comp.focusView(other);
+    f.comp.setWorkspaceOverview(true);
+    const RectI under = f.comp.views().hot(other)->geometry;
+    QVERIFY(f.comp.setViewGeometry(chosen, RectI{150, 150, 1600, 750}));
+    f.comp.raiseView(other);
+    f.comp.applyCommits();
+    const OverviewSections sections = f.comp.overviewSections(f.comp.outputs().ids().front());
+    const RectI picture = sections.layout.picture;
+    double clickX = 0.0;
+    double clickY = 0.0;
+    for (int py = picture.y; py < picture.bottom() && clickX == 0.0; py += 10) {
+        for (int px = picture.x; px < picture.right(); px += 10) {
+            if (under.contains(px, py) && f.comp.overviewHitAt(px, py).view == chosen) {
+                clickX = px;
+                clickY = py;
+                break;
+            }
+        }
+    }
+    QVERIFY(clickX > 0.0);
+    f.comp.injectPointerMotionAbsolute(2, clickX, clickY);
+    f.comp.injectPointerButton(3, BTN_LEFT, true);
+    f.comp.injectPointerButton(4, BTN_LEFT, false);
+    QVERIFY(!f.comp.isWorkspaceOverview());
+    QCOMPARE(f.comp.activeView(), chosen);
+    f.comp.injectPointerMotionAbsolute(5, 1000.0, 600.0);
+
+    EffectsConfig fx = f.comp.effectsConfig();
+    fx.animationsEnabled = true;
+    fx.workspaceSwitchMs = 100;
+    f.comp.setEffectsConfig(fx);
+    std::uint64_t clock = f.comp.currentMonotonicNs();
+    const auto step = [&] {
+        clock += 200'000'000;
+        f.comp.setClockOverrideNs(clock);
+        f.comp.advanceOverview(clock);
+    };
+    f.comp.setClockOverrideNs(clock);
+    open();
+    step();
+    f.comp.setWorkspaceOverview(false);
+    step();
+    QVERIFY(f.comp.workspaceStream().mode != WorkspaceStreamMode::Overview);
+    QCOMPARE(f.comp.activeView(), chosen);
+
+    // Reduced motion ends the zoom at once.
+    open();
+    step();
+    f.comp.setWorkspaceOverview(false);
+    f.comp.setReducedMotion(true);
+    QVERIFY(f.comp.workspaceStream().mode != WorkspaceStreamMode::Overview);
+    QCOMPARE(f.comp.activeView(), chosen);
+
+    // A swipe that goes back to the start.
+    f.comp.injectPointerSwipeBegin(10, 4);
+    f.comp.injectPointerSwipeUpdate(20, 0.0, -60.0);
+    QVERIFY(f.comp.isOverviewInteractiveZoom());
+    f.comp.injectPointerSwipeEnd(30, true);
+    QVERIFY(f.comp.workspaceStream().mode != WorkspaceStreamMode::Overview);
+    QCOMPARE(f.comp.activeView(), chosen);
+
+    // The mouse chooses again when it moves.
+    f.comp.injectPointerMotionAbsolute(40, 1001.0, 600.0);
+    QCOMPARE(f.comp.activeView(), other);
+
+    // A window that waits for the focus loses its turn when the overview opens. Its time ends while the overview
+    // closes.
+    f.comp.setReducedMotion(false);
+    focus.focusFollowsMouseDelayMs = 250;
+    f.comp.input().setFocusConfig(focus);
+    f.comp.focusView(chosen);
+    f.comp.injectPointerMotionAbsolute(50, 1002.0, 600.0);
+    f.comp.setWorkspaceOverview(true);
+    step();
+    f.comp.setWorkspaceOverview(false);
+    clock += 60'000'000;
+    f.comp.setClockOverrideNs(clock);
+    QVERIFY(f.comp.isOverviewAnimating());
+    f.comp.advanceInputTimers(clock);
+    QCOMPARE(f.comp.activeView(), chosen);
 }
 
 /// The compositor covers its own border below a quiet line. A tab group has the place of its indicator at the left, and

@@ -8453,6 +8453,10 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
         return;
     }
     if (m_workspaceStream.overviewActive || m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
+        // A window that waits for the focus since before the overview must not take it after the overview.
+        m_pendingFfmView = ViewId{};
+        m_pendingFfmClearFocus = false;
+        m_pendingFfmDeadlineNs = 0;
         if (!m_overviewDrag.active && !m_sessionLocked) {
             double layerLx = 0.0;
             double layerLy = 0.0;
@@ -9109,7 +9113,8 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                 }
             }
             if (!m_workspaceStream.overviewAnimating) {
-                updatePointerAfterGrabOrUnlock(timeMs);
+                // A click that closed the overview chose the window, and the mouse did not move.
+                updatePointerAfterGrabOrUnlock(timeMs, /*mayMoveFocus=*/false);
             }
             return;
         }
@@ -19279,7 +19284,7 @@ void Compositor::cancelActivePointerGestures(std::uint32_t timeMs)
     }
 }
 
-void Compositor::refreshPointerOverOverlay()
+void Compositor::refreshPointerOverOverlay(bool mayMoveFocus)
 {
     if (m_sessionLocked || m_wlSeat.isPointerLocked() || m_wlDataDevice.isDragActive() || m_overviewDrag.active
         || m_interactiveGrab.kind != InteractiveGrabKind::None) {
@@ -19289,7 +19294,7 @@ void Compositor::refreshPointerOverOverlay()
         && m_overlayInputHooks.onPointerMotion(m_overlayInputHooks.userData, 0, m_input.pointerX(), m_input.pointerY());
     // The overview marks the window below the pointer, also when the pointer was never on the overlay that closed.
     if (over || m_pointerOverOverlay || m_workspaceStream.overviewActive) {
-        updatePointerAfterGrabOrUnlock(0);
+        updatePointerAfterGrabOrUnlock(0, mayMoveFocus);
     }
 }
 
