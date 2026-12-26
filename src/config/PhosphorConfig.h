@@ -5,6 +5,7 @@
 
 #include <backend/IBackend.h>
 #include <config/ConfigFileFingerprint.h>
+#include <config/ConfigKeys.h>
 #include <core/AccessibilityState.h>
 #include <core/Compositor.h>
 #include <core/DecorationStyle.h>
@@ -12,6 +13,7 @@
 #include <core/Input.h>
 #include <xwayland/XwaylandTypes.h>
 
+#include <QJsonObject>
 #include <QList>
 #include <QMap>
 #include <QString>
@@ -205,6 +207,7 @@ public:
     }
 
     /// Load or reload the JSON file. Returns true when parsed cleanly (or file absent -> defaults).
+    /// A wrong value of one setting does not count. The value from before stays, or the default at the first load.
     /// Returns false when the file exists but failed validation/parsing (defaults stay active).
     bool reload();
 
@@ -228,6 +231,9 @@ public:
     {
         return m_data;
     }
+    /// Checks @p content as the next reload does. The content of the last load gives the result of that load, because
+    /// a second check would compare it with itself.
+    [[nodiscard]] CheckedConfig check(const QJsonObject& content) const;
     [[nodiscard]] bool usingDefaults() const noexcept
     {
         return m_usingDefaults;
@@ -263,6 +269,11 @@ private:
     QString m_configPath;
     ConfigFileFingerprint m_loadedFingerprint;
     PhosphorConfigData m_data{};
+    /// The content of the file that m_data comes from. There is none for the defaults.
+    std::optional<QJsonObject> m_loadedContent;
+    /// What the check of it gave. A wrong value of the next load gives way to the one in this root. `useDefaultBinds`
+    /// is always in it, as it counts now.
+    CheckedConfig m_checked;
     std::vector<ConfigBindEntry> m_cliBinds;
     QStringList m_loadedSurfacePacks;
     bool m_usingDefaults = true;

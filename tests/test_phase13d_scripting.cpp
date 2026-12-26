@@ -681,7 +681,7 @@ void Phase13dScriptingTest::configParsingAndInvalidFallbacks()
     QVERIFY(tmpDir.isValid());
     const QString cfgPath = tmpDir.filePath(QStringLiteral("config.json"));
 
-    // Valid config with clamping.
+    // A number out of its range has the default at the start.
     {
         QFile f(cfgPath);
         QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
@@ -701,15 +701,15 @@ void Phase13dScriptingTest::configParsingAndInvalidFallbacks()
     QCOMPARE(mgr.data().plugins.enabled, false);
     QCOMPARE(mgr.data().plugins.paths, (QStringList{QStringLiteral("/tmp/p1"), QStringLiteral("/tmp/p2")}));
     QCOMPARE(mgr.data().plugins.disabled, (QStringList{QStringLiteral("foo.bar")}));
-    QCOMPARE(mgr.data().plugins.timeoutMs, PluginsConfig::kMaxTimeoutMs);
-    QCOMPARE(mgr.data().plugins.memoryCapMiB, PluginsConfig::kMinMemoryCapMiB);
+    QCOMPARE(mgr.data().plugins.timeoutMs, PluginsConfig::kDefaultTimeoutMs);
+    QCOMPARE(mgr.data().plugins.memoryCapMiB, PluginsConfig::kDefaultMemoryCapMiB);
 
     const QVariantMap serialized = mgr.toVariantMap().value(QStringLiteral("plugins")).toMap();
     QCOMPARE(serialized.value(QStringLiteral("enabled")).toBool(), false);
-    QCOMPARE(serialized.value(QStringLiteral("timeoutMs")).toInt(), PluginsConfig::kMaxTimeoutMs);
-    QCOMPARE(serialized.value(QStringLiteral("memoryCapMiB")).toInt(), PluginsConfig::kMinMemoryCapMiB);
+    QCOMPARE(serialized.value(QStringLiteral("timeoutMs")).toInt(), PluginsConfig::kDefaultTimeoutMs);
+    QCOMPARE(serialized.value(QStringLiteral("memoryCapMiB")).toInt(), PluginsConfig::kDefaultMemoryCapMiB);
 
-    // Invalid types keep defaults safely.
+    // A wrong value keeps the one from before.
     {
         QFile f(cfgPath);
         QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
@@ -724,9 +724,9 @@ void Phase13dScriptingTest::configParsingAndInvalidFallbacks()
         })json");
     }
     QVERIFY(mgr.reload());
-    QCOMPARE(mgr.data().plugins.enabled, true);
-    QVERIFY(mgr.data().plugins.paths.isEmpty());
-    QVERIFY(mgr.data().plugins.disabled.isEmpty());
+    QCOMPARE(mgr.data().plugins.enabled, false);
+    QCOMPARE(mgr.data().plugins.paths, (QStringList{QStringLiteral("/tmp/p1"), QStringLiteral("/tmp/p2")}));
+    QCOMPARE(mgr.data().plugins.disabled, (QStringList{QStringLiteral("foo.bar")}));
     QCOMPARE(mgr.data().plugins.timeoutMs, PluginsConfig::kDefaultTimeoutMs);
     QCOMPARE(mgr.data().plugins.memoryCapMiB, PluginsConfig::kDefaultMemoryCapMiB);
 }

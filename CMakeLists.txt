@@ -774,6 +774,8 @@ endif()
 # lock inhibitor, XDG autostart, and org.freedesktop.ScreenSaver bridge (Phase 11).
 add_library(phosphor_session STATIC
     src/config/ConfigFileFingerprint.h
+    src/config/ConfigFileNotice.h
+    src/config/configfilenotice.cpp
     src/config/ConfigFileWatcher.h
     src/config/configfilewatcher.cpp
     src/config/ProjectSessionStore.h
@@ -781,6 +783,8 @@ add_library(phosphor_session STATIC
     src/config/SurfacePackTheme.h
     src/config/surfacepacktheme.cpp
     src/config/PhosphorConfig.h
+    src/config/ConfigKeys.h
+    src/config/configkeys.cpp
     src/config/phosphorconfig.cpp
     src/session/DesktopNotifier.h
     src/session/desktopnotifier.cpp

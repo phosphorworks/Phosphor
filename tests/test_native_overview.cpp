@@ -1663,7 +1663,7 @@ void NativeOverviewTest::layerRulesConfigValidationAndReload()
     })JSON";
     const QVariantMap val = PhosphorConfigManager::validateJsonBytes(malformedJson, QStringLiteral("malformed.json"));
     QCOMPARE(val.value(QStringLiteral("valid")).toBool(), false);
-    QVERIFY(val.value(QStringLiteral("errors")).toList().size() >= 5);
+    QCOMPARE(val.value(QStringLiteral("errors")).toList().size(), 4);
     QVERIFY(!val.value(QStringLiteral("warnings")).toList().isEmpty());
 
     const QString cfgPath = env.dir.path() + QStringLiteral("/config/phosphor/config.json");
@@ -1684,13 +1684,10 @@ void NativeOverviewTest::layerRulesConfigValidationAndReload()
     PhosphorConfigManager cfgMgr(cfgPath);
     QVERIFY(cfgMgr.reload());
     cfgMgr.applyTo(comp);
-    // Only the two entries with valid non-empty namespaces load. Non-boolean flags stay false.
-    QCOMPARE(comp.layerRules().size(), std::size_t{2});
-    QCOMPARE(comp.layerRules()[0].namespacePattern, std::string("bad-bool"));
-    QCOMPARE(comp.layerRules()[0].overviewBackdrop, false);
-    QCOMPARE(comp.layerRules()[0].hideInOverview, false);
-    QCOMPARE(comp.layerRules()[1].namespacePattern, std::string("valid-bar"));
-    QCOMPARE(comp.layerRules()[1].hideInOverview, true);
+    // A wrong entry is left out.
+    QCOMPARE(comp.layerRules().size(), std::size_t{1});
+    QCOMPARE(comp.layerRules()[0].namespacePattern, std::string("valid-bar"));
+    QCOMPARE(comp.layerRules()[0].hideInOverview, true);
 
     // Reloading after removing layerRules clears active rules cleanly.
     {

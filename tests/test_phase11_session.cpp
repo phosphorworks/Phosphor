@@ -2572,7 +2572,8 @@ private Q_SLOTS:
         })json"));
         PhosphorConfigManager cfg3(cfgPath3);
         QVERIFY(cfg3.reload());
-        QCOMPARE(cfg3.data().binds.size(), std::size_t{6});
+        // Without b-bad-submap and sw-mistyped, which each have a wrong value.
+        QCOMPARE(cfg3.data().binds.size(), std::size_t{5});
         QCOMPARE(cfg3.data().binds[0].action, std::string("close"));
         QVERIFY((cfg3.data().binds[0].flags & BindFlagAllowWhenLocked) != 0);
         QVERIFY((cfg3.data().binds[0].flags & BindFlagOnRelease) != 0);
@@ -2581,18 +2582,17 @@ private Q_SLOTS:
         QCOMPARE(cfg3.data().binds[1].submap, std::string("resize"));
         // Canonical allowWhenLocked: false overrides snake_case allow_when_locked: true.
         QVERIFY((cfg3.data().binds[2].flags & BindFlagAllowWhenLocked) == 0);
-        // Switches: default true, explicit false respected, mistyped falls back to default true.
+        // Switches: default true, explicit false respected.
         QCOMPARE(cfg3.data().binds[3].trigger, BindTriggerKind::Switch);
         QCOMPARE(cfg3.data().binds[3].switchEvent, SwitchEventKind::LidClose);
         QVERIFY((cfg3.data().binds[3].flags & BindFlagAllowWhenLocked) != 0);
         QVERIFY((cfg3.data().binds[4].flags & BindFlagAllowWhenLocked) == 0);
-        QVERIFY((cfg3.data().binds[5].flags & BindFlagAllowWhenLocked) != 0);
 
         cfg3.applyTo(comp, nullptr, &mgr);
 
         BindsIpcTarget bindsTarget(&comp, &cfg3, nullptr, &mgr, nullptr);
         const QVariantList listed = bindsTarget.list();
-        QVERIFY(listed.size() >= 6);
+        QVERIFY(listed.size() >= 5);
         bool sawWheel = false;
         bool sawSwitch = false;
         for (const QVariant& item : listed) {
@@ -3053,7 +3053,13 @@ private Q_SLOTS:
         // Structured validation and schema parity for Tier 2D sections.
         const QVariantMap valRes = cfg.validateFile(cfgPath);
         QCOMPARE(valRes.value(QStringLiteral("valid")).toBool(), true);
-        QCOMPARE(valRes.value(QStringLiteral("warnings")).toList().size(), 0);
+        // Phosphor applies no color space, bit depth or ICC profile, so it does not know these keys.
+        QStringList unknown;
+        for (const QVariant& warning : valRes.value(QStringLiteral("warnings")).toList()) {
+            unknown.append(warning.toMap().value(QStringLiteral("path")).toString().section(u'.', -1));
+        }
+        QCOMPARE(unknown,
+                 (QStringList{QStringLiteral("bitDepth"), QStringLiteral("colorSpace"), QStringLiteral("iccProfile")}));
         const QVariantMap schemaProps =
             PhosphorConfigManager::configSchema().value(QStringLiteral("properties")).toMap();
         QVERIFY(schemaProps.contains(QStringLiteral("windows")));
@@ -4118,13 +4124,13 @@ private Q_SLOTS:
         QCOMPARE(test.data().idleLockTimeoutSec, 0);
         QCOMPARE(test.data().idleDpmsTimeoutSec, 4);
 
-        // A value that is not a whole number keeps the default of the mode.
+        // A value that is not a whole number keeps the one from before.
         QVERIFY(writeTextFile(cfgPath,
                               "{\n  \"session\": {\n    \"idleLockTimeoutSec\": \"300\",\n"
                               "    \"idleDpmsTimeoutSec\": 1.5\n  }\n}\n"));
         QVERIFY(test.reload());
         QCOMPARE(test.data().idleLockTimeoutSec, 0);
-        QCOMPARE(test.data().idleDpmsTimeoutSec, 0);
+        QCOMPARE(test.data().idleDpmsTimeoutSec, 4);
         QVERIFY(normal.reload());
         QCOMPARE(normal.data().idleLockTimeoutSec, 300);
         QCOMPARE(normal.data().idleDpmsTimeoutSec, 600);
