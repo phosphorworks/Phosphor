@@ -1575,12 +1575,13 @@ void PlacementController::connectRuntimeSignals()
                             == WorkspaceLayoutMode::Off;
                     });
                 }
-                applyWindowGeometries(geometries);
+                applyWindowGeometries(geometries,
+                                      action == QLatin1String("restate") ? FrameCause::Restate : FrameCause::Place);
             });
 
         QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::updatedWindowGeometriesReady, this,
                          [this](const PhosphorProtocol::WindowGeometryList& geometries) {
-                             applyWindowGeometries(geometries, /*reapplyOnly=*/true);
+                             applyWindowGeometries(geometries, FrameCause::Reapply);
                          });
 
         QObject::connect(
@@ -3152,7 +3153,7 @@ void PlacementController::recordEngineMoveTargets(const std::vector<LayoutTransa
 }
 
 void PlacementController::applyWindowGeometries(const PhosphorProtocol::WindowGeometryList& geometries,
-                                                bool reapplyOnly)
+                                                FrameCause cause)
 {
     if (!m_compositor || geometries.isEmpty()) {
         return;
@@ -3169,10 +3170,11 @@ void PlacementController::applyWindowGeometries(const PhosphorProtocol::WindowGe
         }
         const RectI frame{entry.x, entry.y, entry.width, entry.height};
         RectI shownFrame = frame;
-        if (reapplyOnly) {
-            // The engine names the first tab of a group, and the tab that shows gets the place.
-            const ViewId shown = m_compositor->shownTabFor(vid);
-            const ViewHot* const vh = m_compositor->views().hot(shown);
+        // The engine names the first tab of a group, and the tab that shows gets the place.
+        const ViewId shown = m_compositor->shownTabFor(vid);
+        const ViewHot* const vh = m_compositor->views().hot(shown);
+        const OutputId named = outputIdForScreenId(entry.screenId);
+        if (cause == FrameCause::Reapply) {
             if (!vh || !vh->mapped || vh->minimized || vh->interactiveMoving || vh->interactiveResizing
                 || m_compositor->isViewFullscreen(shown) || !m_compositor->isViewVisibleOnActiveWorkspace(shown)) {
                 continue;
@@ -3186,9 +3188,13 @@ void PlacementController::applyWindowGeometries(const PhosphorProtocol::WindowGe
                     || !PhosphorIdentity::VirtualScreenId::samePhysical(liveScreen, entry.screenId))) {
                 continue;
             }
-            if (const OutputHot* const output = m_compositor->outputs().hot(vh->output);
-                output && m_compositor->isViewMaximized(shown)) {
-                // The window keeps its area, and goes back to the zone when it leaves the state.
+        }
+        if (cause != FrameCause::Place && vh && m_compositor->isViewMaximized(shown)) {
+            // The window keeps its area, and goes back to the zone when it leaves the state.
+            // An entry without a zone names no screen, and its frame tells the output.
+            const OutputId framed = cause == FrameCause::Restate ? m_compositor->outputForFrame(frame) : vh->output;
+            const OutputHot* const output = m_compositor->outputs().hot(named.isValid() ? named : framed);
+            if (output && !output->workArea().isEmpty()) {
                 shownFrame = output->workArea();
             }
         }
@@ -3198,7 +3204,7 @@ void PlacementController::applyWindowGeometries(const PhosphorProtocol::WindowGe
             .targetGeometry = m_compositor->frameToContentGeometry(vid, shownFrame),
             .resizing = false,
             .placeFrame = frame,
-            .output = outputIdForScreenId(entry.screenId),
+            .output = named,
         });
     }
     if (!targets.empty()) {
@@ -4914,7 +4920,7 @@ void PlacementController::takePlaceAfterCancel(ViewId id, const MoveStart& start
         return waiting && waiting->placeFrame == RectI{rect.x(), rect.y(), rect.width(), rect.height()};
     };
     if (!zone.isEmpty() && zone.constFirst().toRect() != start.zone && !isWaiting(zone.constFirst().toRect())) {
-        applyWindowGeometries(zone, /*reapplyOnly=*/true);
+        applyWindowGeometries(zone, FrameCause::Reapply);
     }
 }
 

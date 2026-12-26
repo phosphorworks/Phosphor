@@ -667,7 +667,16 @@ private:
     /// point it sends it.
     [[nodiscard]] QSize minSizeForEngines(ViewId id);
     void recordEngineMoveTargets(const std::vector<LayoutTransactionTarget>& targets);
-    void applyWindowGeometries(const PhosphorProtocol::WindowGeometryList& geometries, bool reapplyOnly = false);
+    /// Why the engine gives the frames of a list of windows.
+    enum class FrameCause : std::uint8_t {
+        /// The user or the engine gives the windows other places.
+        Place,
+        /// The windows keep their zones, for example after a change of the gap. A maximized one keeps its area.
+        Restate,
+        /// The same as Restate, only for the windows that show in a zone and that nothing holds.
+        Reapply,
+    };
+    void applyWindowGeometries(const PhosphorProtocol::WindowGeometryList& geometries, FrameCause cause);
     void applyEngineFloatingState(ViewId vid, bool isFloating);
     /// Tells the engine of a view that floats while the engine has a tile for it, or floats it only for a minimize. The
     /// engine hears of no float on a workspace out of view, and of none that the view had before it knew the view.

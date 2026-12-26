@@ -2099,6 +2099,87 @@ private Q_SLOTS:
         QCOMPARE(f.comp.views().hot(view)->geometry, place);
     }
 
+    void testChangeOfTheGapKeepsAMaximizedWindow_data()
+    {
+        QTest::addColumn<bool>("grouped");
+        QTest::addColumn<bool>("hidden");
+        QTest::newRow("a window") << false << false;
+        QTest::newRow("the second tab of a group") << true << false;
+        QTest::newRow("a window on a hidden workspace") << false << true;
+    }
+
+    /// The user changes the gap while a window of a zone is maximized. The engine gives all zones again on its own. The
+    /// client gets no size of the zone until the window leaves the state.
+    void testChangeOfTheGapKeepsAMaximizedWindow()
+    {
+        QFETCH(const bool, grouped);
+        QFETCH(const bool, hidden);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-gapmax")));
+        const ViewId first = f.openSnapped();
+        QVERIFY(first.isValid());
+        ViewId view = first;
+        if (grouped) {
+            QVERIFY(f.open(1, "app.gapmax.second", 300, 200));
+            view = f.comp.stackingOrder().back();
+            const TabGroupId group = f.comp.createTabGroup(first);
+            QVERIFY(f.comp.addViewToTabGroup(group, view));
+            QVERIFY(f.comp.activateTabInGroup(group, view));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(f.comp.setViewMaximized(view, true));
+        QVERIFY(f.settle());
+        const RectI area = f.comp.views().hot(view)->geometry;
+        QCOMPARE(f.comp.viewFrameGeometry(view), f.comp.outputs().hot(f.comp.views().hot(view)->output)->workArea());
+        auto* const tracker = f.placement->runtime()->windowTracker();
+        const QString zone = tracker->getZoneForWindow(f.placement->canonicalIdForView(first));
+        const WorkspaceId home = f.comp.activeWorkspace();
+        if (hidden) {
+            QVERIFY(f.comp.activateWorkspace(f.comp.createWorkspace("Other")));
+            QVERIFY(f.settle());
+        }
+
+        TestToplevel& window = f.windows[grouped ? 1 : 0];
+        window.configureLog.clear();
+        QStringList actions;
+        const auto noted =
+            QObject::connect(tracker, &PhosphorEngineRuntime::WindowTracker::applyGeometriesBatch, tracker,
+                             [&actions](const PhosphorProtocol::WindowGeometryList&, const QString& action) {
+                                 actions << action;
+                             });
+        f.placement->runtime()->settings()->setOuterGap(24);
+        if (hidden) {
+            const RectI now = f.zoneFrame(zone);
+            PhosphorProtocol::WindowGeometryEntry entry;
+            entry.windowId = f.placement->canonicalIdForView(view);
+            entry.x = now.x;
+            entry.y = now.y;
+            entry.width = now.width;
+            entry.height = now.height;
+            entry.screenId = QStringLiteral("OUT-1");
+            Q_EMIT tracker->applyGeometriesBatch({entry}, QStringLiteral("restate"));
+        }
+        QTRY_COMPARE(actions, QStringList{QStringLiteral("restate")});
+        QObject::disconnect(noted);
+        QVERIFY(f.settle());
+        for (const auto& configure : window.configureLog) {
+            QCOMPARE(configure.width, area.width);
+            QCOMPARE(configure.height, area.height);
+        }
+        QCOMPARE(f.comp.views().hot(view)->geometry, area);
+        QVERIFY(f.comp.isViewMaximized(view));
+
+        if (hidden) {
+            QVERIFY(f.comp.activateWorkspace(home));
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.views().hot(view)->geometry, area);
+        }
+        QVERIFY(f.comp.setViewMaximized(view, false));
+        QVERIFY(f.settle());
+        QCOMPARE(f.zoneFrame(zone).x, 24);
+        QCOMPARE(f.comp.viewFrameGeometry(view), f.zoneFrame(zone));
+    }
+
     /// The gap at the edge of the screen changes while a window of a zone is maximized. The window keeps its area, and
     /// it goes back to its zone of now.
     void testMaximizedWindowOfAZoneKeepsItsArea()
