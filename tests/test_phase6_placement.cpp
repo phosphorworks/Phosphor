@@ -19298,7 +19298,8 @@ return plugin
         QTest::addColumn<QString>("ending");
         for (const char* const mode : {"snapping", "tiling", "scrolling"}) {
             for (const bool isGroup : {false, true}) {
-                for (const char* const ending : {"drop", "drop at once", "escape", "click", "tile again"}) {
+                for (const char* const ending :
+                     {"drop", "drop at once", "escape", "click", "tile again", "second move", "second resize"}) {
                     QTest::addRow("%s, %s, %s", mode, isGroup ? "a group" : "one window", ending)
                         << QString::fromLatin1(mode) << isGroup << QString::fromLatin1(ending);
                 }
@@ -19369,6 +19370,15 @@ return plugin
             QVERIFY(f.comp.setViewFloating(shown, false));
             QVERIFY(f.settle());
         }
+        if (ending == QStringLiteral("second move")) {
+            // The first move ends as a cancelled one.
+            QVERIFY(f.comp.beginInteractiveMove(shown, BTN_LEFT));
+            QVERIFY(f.settle());
+            f.comp.injectPointerMotionAbsolute(119, place.x + 180.0, place.y + 170.0);
+        } else if (ending == QStringLiteral("second resize")) {
+            QVERIFY(f.comp.beginInteractiveResize(shown, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT, BTN_LEFT));
+            QVERIFY(f.settle());
+        }
         if (ending == QStringLiteral("escape") || tilesAgain) {
             f.comp.injectKey(120, KEY_ESC, true);
             f.comp.injectKey(121, KEY_ESC, false);
@@ -19385,7 +19395,9 @@ return plugin
         }
         QVERIFY(f.comp.views().hot(shown)->floating);
         QVERIFY(!f.comp.isViewTiled(shown));
-        QVERIFY(isAtPointer() == (ending.startsWith(QStringLiteral("drop"))));
+        if (!ending.startsWith(QStringLiteral("second"))) {
+            QVERIFY(isAtPointer() == ending.startsWith(QStringLiteral("drop")));
+        }
         const RectI frame = f.comp.viewFrameGeometry(shown);
         QCOMPARE(QSize(frame.width + strip, frame.height), QSize(width, height));
     }

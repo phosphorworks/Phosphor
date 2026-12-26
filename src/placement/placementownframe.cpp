@@ -274,7 +274,7 @@ void PlacementController::endHeldFloat(ViewId id, const MoveStart& start, bool c
             service->markDirty(PhosphorPlacement::WindowTrackingService::DirtyWindowPlacements);
         }
     }
-    if (!vh->floating || vh->interactiveMoving || enginePlaceFor(id).isHeld) {
+    if (!vh->floating || vh->interactiveMoving || vh->interactiveResizing || enginePlaceFor(id).isHeld) {
         return;
     }
     if (cancelled) {

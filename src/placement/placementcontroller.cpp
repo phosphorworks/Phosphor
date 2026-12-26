@@ -5224,12 +5224,15 @@ void PlacementController::handleViewMoveResizeFinished(ViewId id, bool isResize,
     if (!cancelled) {
         queueFreeFrame(id, /*isFromUser=*/true);
     }
-    if (!isResize && m_moveStart.floated) {
+    if (!isResize && m_moveStart.floated && cancelled) {
+        // Another move or resize of the window can begin at once.
+        endHeldFloat(id, m_moveStart, cancelled);
+    } else if (!isResize && m_moveStart.floated) {
         // The answer of the engine to the drop is queued, and it can give the window a zone.
         QMetaObject::invokeMethod(
             this,
-            [this, id, cancelled, start = m_moveStart]() {
-                endHeldFloat(id, start, cancelled);
+            [this, id, start = m_moveStart]() {
+                endHeldFloat(id, start, /*cancelled=*/false);
             },
             Qt::QueuedConnection);
     }
