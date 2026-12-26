@@ -49,6 +49,8 @@ public:
     Q_INVOKABLE bool focus(const QString& windowId);
     /// The answer has `changed`, which is false when no window is in that direction.
     Q_INVOKABLE QVariantMap focusDirection(const QString& direction);
+    /// A shell gives the token to an app that a command activates. The app then gives the focus to its own window.
+    Q_INVOKABLE QString createActivationToken(const QString& appId = {});
     Q_INVOKABLE bool close(const QString& windowId);
     Q_INVOKABLE bool moveToWorkspace(const QString& windowId, const QString& workspace);
     Q_INVOKABLE bool moveToOutput(const QString& windowId, const QString& outputName);

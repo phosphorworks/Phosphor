@@ -2772,6 +2772,9 @@ private Q_SLOTS:
         // Firefox and Chromium give the serial of the keyboard focus, and Qt that of the pointer enter.
         row("keyboard focus", "keyboard", FocusStealingPrevention::Low, true);
         row("pointer enter", "pointer", FocusStealingPrevention::Low, true);
+        // The token comes from windows.createActivationToken, because a command has no input event.
+        row("command", "command", FocusStealingPrevention::Low, true);
+        row("command, high", "command", FocusStealingPrevention::High, false);
         row("click, medium", "click", FocusStealingPrevention::Medium, false);
         row("click, high", "click", FocusStealingPrevention::High, false);
     }
@@ -2875,6 +2878,9 @@ private Q_SLOTS:
         xdg_activation_token_v1_set_surface(tokenObj, win.surface);
         xdg_activation_token_v1_commit(tokenObj);
         client.pump(comp);
+        if (proof == QLatin1String("command")) {
+            token = comp.xdgActivation().createTokenForCommand("app.alert");
+        }
         QVERIFY(!token.empty());
         xdg_activation_v1_activate(client.activation, token.c_str(), win.surface);
         client.pump(comp);

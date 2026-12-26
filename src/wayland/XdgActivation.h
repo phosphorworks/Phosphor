@@ -39,6 +39,9 @@ public:
     /// Clear sourceSurface on pending tokens referencing @p surface (called on surface destroy).
     void onSurfaceDestroyed(SurfaceId surface);
 
+    /// Makes a token for a command of the user, which has no input event and so no serial. It counts as a user action.
+    [[nodiscard]] std::string createTokenForCommand(std::string appId);
+
     [[nodiscard]] std::size_t activeTokenCount() const noexcept
     {
         return m_tokens.size();
@@ -51,7 +54,7 @@ private:
     {
         std::string appId;
         SurfaceId sourceSurface;
-        /// The client asked for the token with the serial of a recent input event of the user.
+        /// The client asked for the token with the serial of a recent input event, or a command made it.
         bool byUserAction = false;
         std::uint64_t createdAtNs = 0;
     };
@@ -73,6 +76,7 @@ private:
     static void activate(wl_client* client, wl_resource* resource, const char* token, wl_resource* surfaceResource);
 
     [[nodiscard]] std::string generateToken();
+    [[nodiscard]] std::string issueToken(std::string appId, SurfaceId sourceSurface, bool byUserAction);
 
     Compositor* m_compositor = nullptr;
     wl_global* m_global = nullptr;

@@ -1177,6 +1177,21 @@ private Q_SLOTS:
         }
     }
 
+    void eachActivationTokenIsNew()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const auto token = [&f](const QJsonArray& args) {
+            return f.call(QStringLiteral("windows"), QStringLiteral("createActivationToken"), args).result.toString();
+        };
+        const QString first = token({QStringLiteral("app.chat")});
+        const QString second = token({});
+        QVERIFY(!first.isEmpty());
+        QVERIFY(!second.isEmpty());
+        QVERIFY(first != second);
+        QCOMPARE(f.s.comp.xdgActivation().activeTokenCount(), std::size_t{2});
+    }
+
     void aModeThatTheHardwareRefusesChangesNothing()
     {
         Fixture f;

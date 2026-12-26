@@ -110,6 +110,11 @@ namespace {
             "focusDirection", Refused, "Gives the focus to the next window in a direction.", {direction()},
             result("What happened.", {field("changed", "boolean", "False: there is no window in this direction.")}),
             {invalidArgument()}),
+        function("createActivationToken", Refused,
+                 "Makes a token for the Wayland protocol xdg-activation. With it, an app can give the focus to its own "
+                 "window. Use it for a command of the user, because a command has no input event.",
+                 {argument("appId", "The ID of the app that gets the token.", QString())},
+                 result("The token. It counts one time, for 30 seconds.")),
         function("close", Refused, "Asks a window to close. Its app can ask the user first.", {window()},
                  result("True."), {noWindow()}),
         function("moveToWorkspace", Refused, "Moves a window to a workspace.", {window(), workspace()}, result("True."),

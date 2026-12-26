@@ -4255,6 +4255,22 @@ Result: object. What happened.
 
 While the session is locked, the call fails.
 
+#### windows.createActivationToken
+
+```text
+phosphorctl windows createActivationToken [appId]
+```
+
+Makes a token for the Wayland protocol xdg-activation. With it, an app can give the focus to its own window. Use it for a command of the user, because a command has no input event.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `appId` | string; default "" | The ID of the app that gets the token. |
+
+Result: string. The token. It counts one time, for 30 seconds.
+
+While the session is locked, the call fails.
+
 #### windows.close
 
 ```text
