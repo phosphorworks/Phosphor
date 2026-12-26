@@ -528,6 +528,8 @@ private:
     /// Lays out the windows that can have moved while @p screenIds were off. The caller applies the assignments of
     /// @p shown, which the function adds to.
     void layOutAfterOff(WorkspaceId workspace, const QStringList& screenIds, QSet<QString>& shown);
+    /// Shows why the mode that applies to @p place does not run there, when it is off.
+    void showModeInEffectOff(WorkspaceId workspace, const QString& place, OutputId output);
     /// The choice of a mode with a key, or of the next one when @p mode is null. When the place that the user works in
     /// does not get the mode, nothing changes and the shell shows the reason. Tiling without an algorithm is saved, and
     /// the shell shows that it has no layout. A script that is not possible goes only to the log. A refused "off" of a
@@ -721,6 +723,8 @@ private:
     QString m_chosenPlace;
     /// A mode key runs that can end in tiling. It tells itself where tiling has no algorithm, so the engine does not.
     bool m_isTilingKey = false;
+    /// The outputs and parts whose change the last mode key gave the engine, which tells where the mode is off.
+    QSet<QString> m_screensOfKey;
     std::size_t m_rowSize = 0; ///< The number of workspaces at the last change of the row
     /// Workspaces that showed, or got a part that is off, since the start. A spare one that comes and goes is not here.
     std::unordered_set<std::uint64_t> m_usedWorkspaces;

@@ -14636,6 +14636,163 @@ private Q_SLOTS:
         QCOMPARE(messages.count, 0);
     }
 
+    /// The engine knows the parts of a split monitor, and not the monitor. A choice for the workspace tells about each
+    /// part that takes the mode.
+    void testChoiceOnASplitMonitorIsTold_data()
+    {
+        QTest::addColumn<QString>("setup");
+        QTest::addColumn<int>("missing"); ///< The messages that tiling has no algorithm
+        QTest::addColumn<int>("off"); ///< The messages that the mode is off
+        QTest::newRow("no algorithm") << QStringLiteral("no algorithm") << 2 << 0;
+        QTest::newRow("a part with its own mode") << QStringLiteral("own mode") << 1 << 0;
+        QTest::newRow("a part with its own mode for all desktops") << QStringLiteral("all desktops") << 1 << 0;
+        QTest::newRow("a workspace that is not in view") << QStringLiteral("hidden") << 0 << 0;
+        QTest::newRow("a part that is off") << QStringLiteral("off") << 1 << 0;
+        QTest::newRow("tiling is off in the settings") << QStringLiteral("tiling off") << 0 << 2;
+    }
+    void testChoiceOnASplitMonitorIsTold()
+    {
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        QFETCH(const QString, setup);
+        QFETCH(const int, missing);
+        QFETCH(const int, off);
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-splittold"), 0.5));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        auto* const runtime = f.placement->runtime();
+        runtime->settings()->setSuppressDefaultLayoutAssignment(true);
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Snap));
+        WorkspaceLayoutMode chosen = WorkspaceLayoutMode::Autotile;
+        WorkspaceId changed = workspace;
+        PhosphorZones::AssignmentEntry tiled;
+        tiled.mode = Mode::Autotile;
+        if (setup == QStringLiteral("own mode")) {
+            QVERIFY(f.tilePart(f.right));
+        } else if (setup == QStringLiteral("all desktops")) {
+            runtime->layoutManager()->setAssignmentEntryDirect(f.right, 0, QString(), tiled);
+        } else if (setup == QStringLiteral("hidden")) {
+            changed = f.comp.createWorkspace("second");
+            QVERIFY(changed.isValid());
+            QCOMPARE(f.comp.activeWorkspace(), workspace);
+        } else if (setup == QStringLiteral("off")) {
+            QVERIFY(
+                f.placement->chooseLayoutModeOn(workspace, f.comp.primaryOutput(), f.right, WorkspaceLayoutMode::Off));
+        } else if (setup == QStringLiteral("tiling off")) {
+            // All desktops tile, and the workspace has a mode of its own. The end of tiling would clear an earlier
+            // entry.
+            runtime->settings()->setAutotileEnabled(false);
+            runtime->layoutManager()->setAssignmentEntryDirect(QStringLiteral("OUT-1"), 0, QString(), tiled);
+            chosen = WorkspaceLayoutMode::Default;
+        }
+        QVERIFY(f.settle());
+        const MissingLayoutMessages messages;
+        if (setup == QStringLiteral("off")) {
+            QVERIFY(f.placement->chooseLayoutModeOn(workspace, f.comp.primaryOutput(), f.left, chosen));
+            QVERIFY(f.placement->isPartOff(workspace, f.right));
+        } else {
+            QVERIFY(f.placement->chooseWorkspaceLayoutMode(changed, chosen));
+        }
+        QCOMPARE(messages.count, missing);
+        QCOMPARE(messages.offCount, off);
+    }
+
+    /// The key for the mode of the settings tells each time that this mode is off, also when it changes nothing.
+    void testRepeatedKeyTellsThatTheModeIsOff_data()
+    {
+        QTest::addColumn<QString>("setup");
+        QTest::addColumn<bool>("isSplit");
+        for (const bool isSplit : {false, true}) {
+            QTest::addRow("off in the settings%s", isSplit ? ", split" : "") << QStringLiteral("settings") << isSplit;
+        }
+        QTest::newRow("off for the screen") << QStringLiteral("screen") << false;
+        QTest::newRow("off for the desktop") << QStringLiteral("desktop") << false;
+        QTest::newRow("on") << QStringLiteral("on") << false;
+        // The engine tells about the parts that come back, and the shell says nothing more.
+        QTest::newRow("after off, split") << QStringLiteral("after off") << true;
+        QTest::newRow("snapping is off for the screen, and nothing gives a mode")
+            << QStringLiteral("snapping screen") << false;
+        QTest::newRow("snapping is off for the screen and in the settings")
+            << QStringLiteral("unassigned, snapping screen") << false;
+        // Nothing asks for the snapping that is off, so there is no reason to tell.
+        QTest::newRow("snapping is off, and nothing gives a mode") << QStringLiteral("unassigned") << false;
+    }
+    void testRepeatedKeyTellsThatTheModeIsOff()
+    {
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        QFETCH(const QString, setup);
+        QFETCH(const bool, isSplit);
+        SplitFixture split;
+        ModeFixture whole;
+        ModeFixture& f = isSplit ? split : whole;
+        const QString name = QStringLiteral("phosphor-test-p6-keytwice");
+        QVERIFY(isSplit ? split.init(name, 0.5) : whole.init(name));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const QString output = QStringLiteral("OUT-1");
+        auto* const settings = f.placement->runtime()->settings();
+        const bool isUnassigned = setup.startsWith(QStringLiteral("unassigned"));
+        const bool isSnappingScreen = setup.endsWith(QStringLiteral("snapping screen"));
+        const bool isAssigned = !isUnassigned && !isSnappingScreen;
+        const bool isOffInSettings = setup == QStringLiteral("settings") || setup == QStringLiteral("after off");
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(
+            workspace, isAssigned ? WorkspaceLayoutMode::Snap : WorkspaceLayoutMode::Scroll));
+        if (isOffInSettings || isUnassigned) {
+            settings->setAutotileEnabled(false);
+        }
+        if (isAssigned) {
+            // The end of tiling would clear an earlier entry.
+            PhosphorZones::AssignmentEntry entry;
+            entry.mode = Mode::Autotile;
+            f.placement->runtime()->layoutManager()->setAssignmentEntryDirect(output, 0, QString(), entry);
+        } else if (isUnassigned) {
+            // Without a default algorithm, tiling is not the default mode.
+            settings->setSuppressDefaultLayoutAssignment(true);
+            settings->setSnappingEnabled(false);
+        }
+        if (isSnappingScreen) {
+            QVERIFY(settings->setDisabledMonitors(Mode::Snapping, {output}));
+        }
+        if (setup == QStringLiteral("after off")) {
+            QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Default));
+            QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Off));
+        }
+        if (setup == QStringLiteral("screen")) {
+            QVERIFY(settings->setDisabledMonitors(Mode::Autotile, {output}));
+        } else if (setup == QStringLiteral("desktop")) {
+            QVERIFY(settings->setDisabledDesktops(Mode::Autotile, {output + QStringLiteral("/1")}));
+        }
+        QVERIFY(f.settle());
+        const bool isOff = setup != QStringLiteral("unassigned") && setup != QStringLiteral("on");
+        PhosphorIpc::IpcRouter shell;
+        ShellDisplay display;
+        QVERIFY(shell.registerTarget(QStringLiteral("osd"), &display));
+        QVERIFY(shell.start(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent"))));
+        const MissingLayoutMessages messages;
+        f.comp.executeBindAction("layout-mode default");
+        QTest::qWait(100);
+        const int told = !isOff ? 0 : isSplit ? 2 : 1;
+        QCOMPARE(messages.offCount, told);
+        QCOMPARE(display.shown, QStringList());
+        const QString text = isOffInSettings ? QStringLiteral("Tiling is off in the settings")
+            : isAssigned                     ? QStringLiteral("Tiling is off for this screen")
+                                             : QStringLiteral("Snapping is off for this screen");
+        QStringList expected;
+        for (int press = 0; press < 2; ++press) {
+            f.comp.executeBindAction("layout-mode default");
+            if (isOff) {
+                expected.append(QStringLiteral("info|") + text + QStringLiteral("|OUT-1"));
+            }
+            QTRY_COMPARE(display.shown, expected);
+        }
+        QTest::qWait(100);
+        QCOMPARE(display.shown, expected);
+        QCOMPARE(messages.offCount, told);
+        if (isUnassigned) {
+            QCOMPARE(f.placement->runtime()->layoutManager()->modeForScreen(output, 1, {}), Mode::Snapping);
+        } else {
+            QCOMPARE(messages.count, 0);
+        }
+    }
+
     /// The line of a key has a script for a mode that takes none. Nothing changes, and the log names the script.
     void testModeKeyWithAWrongScript()
     {

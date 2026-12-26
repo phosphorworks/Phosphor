@@ -5983,6 +5983,30 @@ bool PlacementController::lacksAlgorithm(WorkspaceId workspace, const QString& s
         && !tilesContext(*layouts, *settings, screenId, position);
 }
 
+void PlacementController::showModeInEffectOff(WorkspaceId workspace, const QString& place, OutputId output)
+{
+    const auto* const layouts = m_runtime->layoutManager();
+    const auto* const settings = m_runtime->settings();
+    const auto* const service = m_runtime->layoutService();
+    const int desktop = static_cast<int>(m_compositor->workspacePosition(workspace));
+    if (!layouts || !settings || !service || desktop < 1 || place.isEmpty()) {
+        return;
+    }
+    const auto mode = layouts->modeForScreen(place, desktop, {});
+    const WorkspaceLayoutMode shown = workspaceModeOf(mode);
+    // As in the engine, a place that nothing gives a mode did not ask for snapping.
+    const bool isAssigned =
+        layouts->assignmentSource(place, desktop, {}) != PhosphorZones::LayoutRegistry::AssignmentSource::Default
+        || layouts->assignsMode(place, desktop, {});
+    const bool asksForMode = mode != PhosphorZones::AssignmentEntry::Snapping
+        || (isAssigned && layouts->snappingLayoutForScreen(place, desktop, {}) != PhosphorZones::NoSnappingLayout);
+    if (asksForMode && !isLayoutModeEnabled(shown)) {
+        showLayoutModeFault(LayoutModeFault::ModeOff, shown, output);
+    } else if (service->widerOffEntry(mode, place, {}) || settings->isDesktopDisabled(mode, place, desktop)) {
+        showLayoutModeFault(LayoutModeFault::ScreenOff, shown, output);
+    }
+}
+
 std::optional<OutputId> PlacementController::outputWithoutAlgorithm(WorkspaceId workspace, OutputId first) const
 {
     std::vector<OutputId> outputs = outputsOfWorkspace(workspace);
@@ -6081,6 +6105,7 @@ bool PlacementController::handleLayoutModeKey(WorkspaceId workspace, OutputId ou
     const QScopedValueRollback<bool> tilingKey(m_isTilingKey,
                                                target == WorkspaceLayoutMode::Default
                                                    || engineModeOf(target) == PhosphorZones::AssignmentEntry::Autotile);
+    m_screensOfKey.clear();
     bool isWrongScript = false;
     const auto choose = [&] {
         if (keepsMode) {
@@ -6119,6 +6144,9 @@ bool PlacementController::handleLayoutModeKey(WorkspaceId workspace, OutputId ou
             : outputWithoutAlgorithm(workspace, output);
         if (lacking) {
             showLayoutModeFault(LayoutModeFault::NoLayout, target, *lacking);
+        } else if (!m_screensOfKey.contains(place)) {
+            // The key changed nothing here, for example the second time, so the engine does not give the reason.
+            showModeInEffectOff(workspace, place, output);
         }
     }
     return true;
@@ -6670,6 +6698,23 @@ bool PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace, ModeCh
         layOutAfterOff(workspace, wasOff ? switched : offParts, changedScreens);
     }
     if (!changedScreens.isEmpty()) {
+        // The engine lays out the parts of a split output and tells about them, and not about the output. It does so
+        // for the workspace in view.
+        for (const QString& screenId : std::as_const(targetScreens)) {
+            const OutputId output = outputIdForScreenId(screenId);
+            if (!changedScreens.contains(screenId) || m_compositor->activeWorkspaceForOutput(output) != workspace) {
+                continue;
+            }
+            for (const QString& part : partsOf(output)) {
+                // A part with a mode of its own, also for all desktops, does not take the one of the workspace.
+                QString assigned;
+                layoutManager->assignmentSource(part, desktopNum, QString{}, &assigned);
+                if (assigned != part && !isPartOff(workspace, part)) {
+                    changedScreens.insert(part);
+                }
+            }
+        }
+        m_screensOfKey = changedScreens;
         layoutService->applyAssignmentChangesFor(
             changedScreens, /*announcesMissingLayout=*/!(m_isTilingKey && outputWithoutAlgorithm(workspace, {})));
     }
