@@ -2568,6 +2568,9 @@ bool Compositor::commitSurface(SurfaceId id)
             ++xdg->queuedResets;
         }
     }
+    if (LayerSurfaceHot* const layer = isNullBufferCommit ? m_layerSurfaces.hot(sh->layerSurface) : nullptr) {
+        ++layer->queuedResets;
+    }
 
     if (syncLocked) {
         if (const SubsurfaceHot* const sub = m_subsurfaces.hot(sh->subsurface)) {
@@ -2757,8 +2760,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         xdg->configured = true;
         if (xdg->popup.isValid()) {
             if (XdgPopupHot* const pop = m_xdgPopups.hot(xdg->popup)) {
-                if (pop->hasPendingGeometry
-                    && static_cast<std::int32_t>(snapshot.xdgState.ackedSerial - pop->pendingGeometrySerial) >= 0) {
+                if (pop->hasPendingGeometry && pop->pendingGeometrySerial
+                    && static_cast<std::int32_t>(snapshot.xdgState.ackedSerial - *pop->pendingGeometrySerial) >= 0) {
                     pop->geometry = pop->pendingGeometry;
                     pop->hasPendingGeometry = false;
                     syncXdgPopupPosition(xdg->popup);
@@ -2964,15 +2967,18 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     --xdg->queuedResets;
                 }
                 if (xdgc) {
-                    xdgc->pendingConfigureSerials.clear();
+                    xdgc->configureSerials.reset();
                 }
             }
             if (layerSurf) {
                 layerSurf->configured = false;
                 layerSurf->initialCommitted = false;
                 layerSurf->initialConfigureSent = false;
+                if (layerSurf->queuedResets > 0) {
+                    --layerSurf->queuedResets;
+                }
                 if (layerSurfCold) {
-                    layerSurfCold->pendingConfigureSerials.clear();
+                    layerSurfCold->configureSerials.reset();
                 }
             }
         }
@@ -3399,7 +3405,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     }
                 }
             } else if (xdg->popup.isValid()) {
-                if (const XdgPopupHot* const pop = m_xdgPopups.hot(xdg->popup)) {
+                if (XdgPopupHot* const pop = m_xdgPopups.hot(xdg->popup)) {
                     const bool hasLiveParent =
                         (pop->parentXdgSurface.isValid() && m_xdgSurfaces.alive(pop->parentXdgSurface))
                         || (pop->parentLayerSurface.isValid() && m_layerSurfaces.alive(pop->parentLayerSurface));
@@ -3407,6 +3413,10 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                         m_xdgShell.postWmBaseError(sh->xdgSurface, XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT,
                                                    "xdg_popup committed without a live parent");
                         return;
+                    }
+                    if (std::exchange(pop->hasPendingGeometry, false)) {
+                        // The client unmapped the popup before it took this geometry, or asked for it after that.
+                        pop->geometry = pop->pendingGeometry;
                     }
                     m_xdgShell.sendPopupConfigure(xdg->popup, pop->geometry.x, pop->geometry.y, pop->geometry.width,
                                                   pop->geometry.height);

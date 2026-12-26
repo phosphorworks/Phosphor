@@ -91,10 +91,7 @@ std::uint32_t WlrLayerShellGlobal::sendConfigure(LayerSurfaceId layerId, std::ui
     lh->lastSentWidth = width;
     lh->lastSentHeight = height;
     lh->initialConfigureSent = true;
-    lc->pendingConfigureSerials.push_back(serial);
-    if (lc->pendingConfigureSerials.size() > 128) {
-        lc->pendingConfigureSerials.erase(lc->pendingConfigureSerials.begin());
-    }
+    lc->configureSerials.add(serial);
     zwlr_layer_surface_v1_send_configure(lc->resource, serial, width, height);
     return serial;
 }
@@ -359,13 +356,18 @@ void WlrLayerShellGlobal::lsAckConfigure(wl_client*, wl_resource* resource, std:
     if (!lh || !lc) {
         return;
     }
-    auto it = std::find(lc->pendingConfigureSerials.begin(), lc->pendingConfigureSerials.end(), serial);
-    if (it == lc->pendingConfigureSerials.end()) {
+    if (lh->queuedResets > 0) {
+        lc->configureSerials.reset();
+    }
+    const ConfigureSerials::Answer answer = lc->configureSerials.acknowledge(serial);
+    if (answer == ConfigureSerials::Answer::Late) {
+        return;
+    }
+    if (answer == ConfigureSerials::Answer::Unknown) {
         wl_resource_post_error(resource, ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SURFACE_STATE,
                                "unknown layer_surface configure serial");
         return;
     }
-    lc->pendingConfigureSerials.erase(lc->pendingConfigureSerials.begin(), std::next(it));
     if (SurfaceCold* const sc = bind->owner->m_compositor->surfaces().cold(lh->surface)) {
         sc->pending.layerState.hasAckedSerial = true;
         sc->pending.layerState.ackedSerial = serial;

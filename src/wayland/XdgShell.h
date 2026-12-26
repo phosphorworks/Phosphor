@@ -39,7 +39,7 @@ public:
     std::uint32_t sendToplevelConfigure(XdgToplevelId toplevelId, std::int32_t width, std::int32_t height);
     /// Send a configure that changes the states only. While the client has a resize pending, it
     /// repeats the size of the last configure, because the view geometry still holds the old size.
-    /// Otherwise it sends the size that the client committed.
+    /// Otherwise it sends the size that the client committed. It sends nothing before the first configure.
     std::uint32_t sendToplevelStateConfigure(XdgToplevelId toplevelId);
     /// True when a configure of the toplevel carries the tiled states: the view is tiled, not maximized or
     /// fullscreen, and the client bound a version that has them.

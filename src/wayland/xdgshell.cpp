@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <utility>
 
 namespace Phosphor {
 
@@ -351,13 +353,18 @@ void XdgShellGlobal::wmBaseGetXdgSurface(wl_client* client, wl_resource* resourc
                     wl_resource_post_error(r, XDG_SURFACE_ERROR_NOT_CONSTRUCTED, "xdg_surface has no role object yet");
                     return;
                 }
-                auto it = std::find(xdgc->pendingConfigureSerials.begin(), xdgc->pendingConfigureSerials.end(), serial);
-                if (it == xdgc->pendingConfigureSerials.end()) {
+                if (xdg->queuedResets > 0) {
+                    xdgc->configureSerials.reset();
+                }
+                const ConfigureSerials::Answer answer = xdgc->configureSerials.acknowledge(serial);
+                if (answer == ConfigureSerials::Answer::Late) {
+                    return;
+                }
+                if (answer == ConfigureSerials::Answer::Unknown) {
                     wl_resource_post_error(r, XDG_SURFACE_ERROR_INVALID_SERIAL,
                                            "ack_configure serial does not match an unacknowledged configure");
                     return;
                 }
-                xdgc->pendingConfigureSerials.erase(xdgc->pendingConfigureSerials.begin(), std::next(it));
                 if (SurfaceCold* sc = b->compositor->surfaces().cold(xdg->surface)) {
                     sc->pending.xdgState.hasAckedSerial = true;
                     sc->pending.xdgState.ackedSerial = serial;
@@ -608,7 +615,8 @@ void XdgShellGlobal::popupReposition(wl_client* /*client*/, wl_resource* resourc
         return;
     }
     XdgPopupHot* const pop = b->compositor->xdgPopups().hot(b->id);
-    if (!pop) {
+    XdgPopupCold* const popc = b->compositor->xdgPopups().cold(b->id);
+    if (!pop || !popc) {
         return;
     }
     wl_resource* const wmBaseRes = (b->wmBase && b->wmBase->resource) ? b->wmBase->resource : resource;
@@ -620,8 +628,11 @@ void XdgShellGlobal::popupReposition(wl_client* /*client*/, wl_resource* resourc
 
     pop->pendingGeometry = resolvePositionerGeometry(*pos);
     pop->hasPendingGeometry = true;
-    if (wl_resource_get_version(resource) >= XDG_POPUP_REPOSITIONED_SINCE_VERSION) {
-        xdg_popup_send_repositioned(resource, token);
+    pop->pendingGeometrySerial.reset();
+    popc->repositionToken = token;
+    const XdgSurfaceHot* const xdg = b->compositor->xdgSurfaces().hot(pop->xdgSurface);
+    if (!xdg || !xdg->initialConfigureSent || xdg->queuedResets > 0) {
+        return; // The popup is not mapped. The first configure of its next map carries the geometry.
     }
     pop->pendingGeometrySerial = b->compositor->xdgShell().sendPopupConfigure(
         b->id, pop->pendingGeometry.x, pop->pendingGeometry.y, pop->pendingGeometry.width, pop->pendingGeometry.height);
@@ -755,8 +766,8 @@ std::uint32_t XdgShellGlobal::sendToplevelStateConfigure(XdgToplevelId toplevelI
     }
     const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(toplevelId);
     const XdgSurfaceHot* const xdg = tl ? m_compositor->xdgSurfaces().hot(tl->xdgSurface) : nullptr;
-    if (!tl || !xdg) {
-        return 0;
+    if (!tl || !xdg || !xdg->initialConfigureSent) {
+        return 0; // The first configure carries the states.
     }
     // While the client has not committed for the last configure, the view geometry still holds the
     // size before that configure. Repeat the configured size then. After that commit the view
@@ -859,7 +870,7 @@ std::uint32_t XdgShellGlobal::sendToplevelConfigure(XdgToplevelId toplevelId, st
 
     const std::uint32_t serial = m_compositor->display().nextSerial();
     xdg->lastSentSerial = serial;
-    xdgc->pendingConfigureSerials.push_back(serial);
+    xdgc->configureSerials.add(serial);
     xdg_surface_send_configure(xdgc->resource, serial);
     return serial;
 }
@@ -871,7 +882,7 @@ std::uint32_t XdgShellGlobal::sendPopupConfigure(XdgPopupId popupId, std::int32_
         return 0;
     }
     const XdgPopupHot* const pop = m_compositor->xdgPopups().hot(popupId);
-    const XdgPopupCold* const popc = m_compositor->xdgPopups().cold(popupId);
+    XdgPopupCold* const popc = m_compositor->xdgPopups().cold(popupId);
     if (!pop || !popc || !popc->resource) {
         return 0;
     }
@@ -881,10 +892,14 @@ std::uint32_t XdgShellGlobal::sendPopupConfigure(XdgPopupId popupId, std::int32_
         return 0;
     }
 
+    if (const std::optional<std::uint32_t> token = std::exchange(popc->repositionToken, std::nullopt);
+        token && wl_resource_get_version(popc->resource) >= XDG_POPUP_REPOSITIONED_SINCE_VERSION) {
+        xdg_popup_send_repositioned(popc->resource, *token);
+    }
     xdg_popup_send_configure(popc->resource, x, y, width, height);
     const std::uint32_t serial = m_compositor->display().nextSerial();
     xdg->lastSentSerial = serial;
-    xdgc->pendingConfigureSerials.push_back(serial);
+    xdgc->configureSerials.add(serial);
     xdg_surface_send_configure(xdgc->resource, serial);
     return serial;
 }
