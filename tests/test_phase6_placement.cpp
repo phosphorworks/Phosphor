@@ -1220,6 +1220,13 @@ struct ModeFixture
         return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
     }
 
+    /// After a start and after a new output, the engine lays out all outputs one more time. It tells the end of that.
+    [[nodiscard]] std::unique_ptr<QSignalSpy> watchLastLayout() const
+    {
+        return std::make_unique<QSignalSpy>(placement->runtime()->windowTracker(),
+                                            &PhosphorEngineRuntime::WindowTracker::reapplyWindowGeometriesRequested);
+    }
+
     /// The engine hears of a window that no client has.
     void reportWindow(const QString& stableId)
     {
@@ -18098,6 +18105,7 @@ private Q_SLOTS:
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-maxother")));
         const OutputId second = f.comp.addOutput(OutputSpec{"OUT-2", 1200, 800, 60000, 1200, 0, 1.0});
         QVERIFY(second.isValid());
+        const auto lastLayout = f.watchLastLayout();
         f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
         const WorkspaceId free = f.comp.createWorkspace("Free");
         QVERIFY(f.comp.setWorkspaceLayoutMode(free, WorkspaceLayoutMode::Snap));
@@ -18112,6 +18120,8 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QVERIFY(f.comp.isViewTiled(a));
         QVERIFY(f.comp.setViewMaximized(a, true));
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!lastLayout->isEmpty());
         QVERIFY(f.settle());
         // The tiling engine gives the window up before another engine places it.
         const QString id = f.placement->canonicalIdForView(a);
@@ -19810,6 +19820,7 @@ private Q_SLOTS:
         ModeFixture f;
         f.step = 7;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tileclick")));
+        const auto lastLayout = f.watchLastLayout();
         QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(),
                                               scrolling ? WorkspaceLayoutMode::Scroll : WorkspaceLayoutMode::Autotile,
                                               scrolling ? "" : "p6-test-split"));
@@ -19819,6 +19830,7 @@ private Q_SLOTS:
             QVERIFY(f.open(i, "app.tileclick", 300, 200));
             views[i] = f.comp.stackingOrder().back();
         }
+        QTRY_VERIFY(!lastLayout->isEmpty());
         QVERIFY(f.settle());
         const RectI before = f.comp.views().hot(views[1])->geometry;
         const std::uint64_t layouts = f.comp.layoutTransactions().startedCount();
