@@ -39,6 +39,8 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <ranges>
+#include <utility>
 #include <vector>
 
 using namespace Phosphor;
@@ -1500,6 +1502,294 @@ private Q_SLOTS:
         controller.stop();
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         QCoreApplication::processEvents();
+    }
+
+    /// No frame of the opening makes many items on all outputs together, and the small workspaces come the nearest ones
+    /// first. With reduced motion and with a name field, all of them come at once.
+    void testOverviewMakesFewItemsInEachFrame()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true)) {
+            QSKIP("Vulkan unavailable in test environment");
+        }
+        auto shutdownGpu = qScopeGuard([&]() {
+            gpu.shutdown();
+        });
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        auto shutdownRenderer = qScopeGuard([&]() {
+            renderer.shutdown();
+        });
+        OutputSpec spec;
+        spec.name = "HEADLESS-1";
+        spec.width = 1280;
+        spec.height = 720;
+        QpaSyncObserverCtx obsCtx{&renderer};
+        Compositor comp;
+        comp.setObserver(CompositorObserver{
+            &obsCtx,
+            &syncQpaOutputAdded,
+            &syncQpaOutputUpdated,
+            &syncQpaOutputRemoved,
+            &syncQpaSurfaceDestroyed,
+        });
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec})));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+        PlacementControllerOptions opts;
+        opts.appDirectoryName = QStringLiteral("test-phosphor-p7c");
+        opts.gpuDevice = &gpu;
+        opts.renderer = &renderer;
+        PlacementController controller(&comp, opts);
+        QVERIFY(controller.start());
+        QVERIFY(controller.setAnimationsEnabled(true));
+        auto stopController = qScopeGuard([&]() {
+            controller.stop();
+        });
+        comp.setReducedMotion(false);
+
+        SimpleClient client;
+        QVERIFY(client.connect(comp.display().socketName()));
+        pump(comp, {&client});
+        std::vector<WorkspaceId> ids = comp.workspaces().ids();
+        while (ids.size() < 12) {
+            ids.push_back(comp.createWorkspace());
+        }
+        for (const WorkspaceId id : ids) {
+            QVERIFY(comp.activateWorkspace(id));
+            QVERIFY(comp.setWorkspaceLayoutMode(id, WorkspaceLayoutMode::Autotile));
+            for (int window = 0; window < 3; ++window) {
+                QVERIFY(mapToplevel(comp, client, 320, 240, 0xFF334455u, "window"));
+            }
+        }
+        QVERIFY(comp.activateWorkspace(ids[5]));
+
+        // The windows had the real time, and the clock of the zoom does not go back.
+        std::uint64_t clock = comp.currentMonotonicNs();
+        comp.setClockOverrideNs(clock);
+        std::uint32_t now = 1000;
+        const auto frame = [&] {
+            const std::uint32_t rendered = renderNextFrame(gpu, renderer, comp, now);
+            QCoreApplication::processEvents();
+            now += 16;
+            clock += 16'000'000;
+            comp.setClockOverrideNs(clock);
+            return rendered;
+        };
+        const auto wait = [&] {
+            clock += 9'000'000;
+            comp.setClockOverrideNs(clock);
+        };
+        struct Column
+        {
+            int items = 0; ///< Of the labels with the small workspaces, on all outputs
+            std::vector<QQuickItem*> made;
+            std::vector<QQuickItem*> places;
+        };
+        const auto column = [] {
+            Column found;
+            const auto walk = [&found](auto&& self, QQuickItem* item) -> void {
+                ++found.items;
+                if (item->objectName() == QLatin1String("smallWorkspace")) {
+                    found.places.push_back(item);
+                    if (!item->childItems().isEmpty()) {
+                        found.made.push_back(item);
+                    }
+                }
+                for (QQuickItem* const child : item->childItems()) {
+                    self(self, child);
+                }
+            };
+            for (QWindow* const window : QGuiApplication::allWindows()) {
+                auto* const quick = qobject_cast<QQuickWindow*>(window);
+                if (!quick || !quick->isVisible()) {
+                    continue;
+                }
+                const int items = found.items;
+                const std::size_t places = found.places.size();
+                walk(walk, quick->contentItem());
+                if (found.places.size() == places) {
+                    found.items = items;
+                }
+            }
+            return found;
+        };
+        const auto distance = [](const QQuickItem* item) {
+            return std::abs(item->property("index").toInt() - 5);
+        };
+        const auto close = [&] {
+            comp.setWorkspaceOverview(false);
+            for (int i = 0; i < 60; ++i) {
+                frame();
+            }
+            QVERIFY(column().places.empty());
+        };
+        for (int i = 0; i < 10; ++i) {
+            frame();
+        }
+
+        // The controls come first, then the labels with no small workspace, and then some workspaces in each frame.
+        comp.setWorkspaceOverview(true);
+        wait();
+        frame();
+        QVERIFY(column().places.empty());
+        frame();
+        Column last = column();
+        QCOMPARE(last.places.size(), ids.size());
+        QVERIFY(last.made.empty());
+        int steps = 0;
+        while (last.made.size() < ids.size()) {
+            QVERIFY2(++steps <= 6, "The small workspaces come too late");
+            frame();
+            Column next = column();
+            QVERIFY(next.made.size() > last.made.size());
+            const int added = next.items - last.items;
+            QVERIFY2(added <= 200, qPrintable(QStringLiteral("A frame made %1 items").arg(added)));
+            const int farthest = std::ranges::max(next.made | std::views::transform(distance));
+            for (const QQuickItem* const place : next.places) {
+                QVERIFY(std::ranges::contains(next.made, place) || distance(place) > farthest);
+            }
+            for (const QQuickItem* const place : next.made) {
+                QVERIFY(std::ranges::contains(last.made, place) || place->opacity() < 1.0);
+            }
+            last = std::move(next);
+        }
+        QVERIFY(steps > 1);
+        const auto progress = [&] {
+            return controller.overviewView()->model(comp.outputs().ids()[0])->progress();
+        };
+        QVERIFY(progress() > 0.0 && progress() < 1.0);
+        // Those that came later than the labels fade in.
+        const auto isWhole = [&] {
+            frame();
+            const Column shown = column();
+            return progress() == 1.0 && shown.made.size() == ids.size()
+                && std::ranges::all_of(shown.made, [](const QQuickItem* place) {
+                       return place->opacity() == 1.0;
+                   });
+        };
+        QTRY_VERIFY(isWhole());
+        close();
+
+        // A swipe can rest after its first step. All workspaces come also then, and then the frames end.
+        comp.injectPointerSwipeBegin(now, 4);
+        comp.injectPointerSwipeUpdate(now, 0.0, -60.0);
+        QVERIFY(comp.isOverviewInteractiveZoom());
+        frame();
+        frame();
+        QCOMPARE(column().places.size(), ids.size());
+        for (std::size_t made = 0; made < ids.size();) {
+            frame();
+            const std::size_t next = column().made.size();
+            QVERIFY2(next > made, "A frame of the resting swipe made no workspace");
+            made = next;
+        }
+        int rest = 0;
+        while (frame() > 0) {
+            QVERIFY2(++rest <= 30, "The frames do not end");
+        }
+        QVERIFY(progress() > 0.0 && progress() < 1.0);
+        comp.injectPointerSwipeEnd(now, true);
+        close();
+
+        // The name field is in a small workspace.
+        comp.setWorkspaceOverview(true);
+        wait();
+        comp.injectKey(now, KEY_F2, true);
+        comp.injectKey(now, KEY_F2, false);
+        frame();
+        QCOMPARE(column().made.size(), ids.size());
+        close();
+
+        // It can also open while some workspaces wait. Those come at once and do not fade in.
+        comp.setWorkspaceOverview(true);
+        wait();
+        for (int i = 0; i < 3; ++i) {
+            frame();
+        }
+        last = column();
+        QVERIFY(!last.made.empty() && last.made.size() < ids.size());
+        comp.injectKey(now, KEY_F2, true);
+        comp.injectKey(now, KEY_F2, false);
+        frame();
+        Column named = column();
+        QCOMPARE(named.made.size(), ids.size());
+        for (const QQuickItem* const place : named.made) {
+            QVERIFY(std::ranges::contains(last.made, place) || place->opacity() == 1.0);
+        }
+        close();
+
+        // The selection moves far away while some workspaces wait.
+        comp.setWorkspaceOverview(true);
+        wait();
+        for (int i = 0; i < 3; ++i) {
+            frame();
+        }
+        last = column();
+        QVERIFY(last.made.size() < ids.size());
+        controller.overviewView()->model(comp.outputs().ids()[0])->selectWorkspace(11);
+        for (steps = 0; last.made.size() < ids.size();) {
+            QVERIFY2(++steps <= 8, "The small workspaces come too late after the selection moved");
+            frame();
+            Column next = column();
+            QVERIFY(next.items - last.items <= 200);
+            for (const QQuickItem* const place : last.made) {
+                QVERIFY(std::ranges::contains(next.made, place));
+            }
+            last = std::move(next);
+        }
+        close();
+
+        comp.setReducedMotion(true);
+        comp.injectPointerSwipeBegin(now, 4);
+        comp.injectPointerSwipeUpdate(now, 0.0, -60.0);
+        frame();
+        QVERIFY(progress() > 0.0 && progress() < 1.0);
+        last = column();
+        QCOMPARE(last.made.size(), ids.size());
+        for (const QQuickItem* const place : last.made) {
+            QCOMPARE(place->opacity(), 1.0);
+        }
+        comp.injectPointerSwipeEnd(now, true);
+        close();
+        comp.setWorkspaceOverview(true);
+        frame();
+        last = column();
+        QCOMPARE(last.made.size(), ids.size());
+        for (const QQuickItem* const place : last.made) {
+            QCOMPARE(place->opacity(), 1.0);
+        }
+        close();
+
+        // Two outputs open the overview in the same frame.
+        comp.setReducedMotion(false);
+        QVERIFY(comp.addOutput(OutputSpec{.name = "HEADLESS-2", .width = 1280, .height = 720, .x = 1280}).isValid());
+        QVERIFY(comp.activateWorkspace(ids[5]));
+        for (int i = 0; i < 10; ++i) {
+            frame();
+        }
+        comp.setWorkspaceOverview(true);
+        wait();
+        frame();
+        frame();
+        last = column();
+        const std::size_t all = last.places.size();
+        QCOMPARE(all, 2 * ids.size());
+        QVERIFY(last.made.empty());
+        for (steps = 0; last.made.size() < all;) {
+            QVERIFY2(++steps <= 12, "The small workspaces of two outputs come too late");
+            frame();
+            Column next = column();
+            QVERIFY(next.made.size() > last.made.size());
+            const int added = next.items - last.items;
+            QVERIFY2(added <= 200, qPrintable(QStringLiteral("A frame made %1 items on two outputs").arg(added)));
+            last = std::move(next);
+        }
+        close();
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
     }
 };
 

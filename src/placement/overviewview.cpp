@@ -60,6 +60,11 @@ QString runningMode(const PlacementController& placement, WorkspaceId workspace,
 // The measures of the title of a window in the large workspace, as in the design language.
 constexpr std::int32_t kEdgeWidth = 2; ///< Of the selected window
 constexpr std::int32_t kRenameHeight = 30;
+// About how many items a small workspace has. A frame of the opening makes no more than kItemsOfFrame of them on all
+// outputs together, but one workspace on each side at least.
+constexpr int kItemsOfWorkspace = 12;
+constexpr int kItemsOfWindow = 7;
+constexpr int kItemsOfFrame = 165;
 /// The dot of a window is at this distance from its right edge, and it has the size kDotSize.
 constexpr qreal kDotMargin = 12.0;
 constexpr qreal kCardDotMargin = 4.0;
@@ -177,6 +182,9 @@ void OverviewModel::setState(const State& state)
     }
     if (old.workspaces != m_state.workspaces) {
         Q_EMIT workspacesChanged();
+    }
+    if (old.columnReach != m_state.columnReach) {
+        Q_EMIT columnReachChanged();
     }
     if (old.selected != m_state.selected || old.hovered != m_state.hovered || old.target != m_state.target
         || old.renamed != m_state.renamed || old.hasCursor != m_state.hasCursor
@@ -540,6 +548,22 @@ OverviewModel::State sampleState(const QStringList& modes)
     return state;
 }
 
+/// About how many items come when OverviewModel::columnReach() becomes one more than @p reach.
+int itemsAtReach(const OverviewModel& model, int reach)
+{
+    const QVariantList workspaces = model.workspaces();
+    const auto itemsAt = [&workspaces](int index) {
+        if (index < 0 || index >= workspaces.size()) {
+            return 0;
+        }
+        const QVariantMap workspace = workspaces.at(index).toMap();
+        return kItemsOfWorkspace
+            + kItemsOfWindow * static_cast<int>(workspace.value(QStringLiteral("windows")).toList().size())
+            + static_cast<int>(workspace.value(QStringLiteral("looseIcons")).toStringList().size());
+    };
+    return itemsAt(model.selected() - reach) + (reach > 0 ? itemsAt(model.selected() + reach) : 0);
+}
+
 } // namespace
 
 // ── OverviewView ─────────────────────────────────────────────────────────────
@@ -680,6 +704,7 @@ void OverviewView::sync()
         });
         m_screens.push_back(std::move(screen));
     }
+    growColumns();
     const auto syncScreens = [this] {
         m_isStateOld = false;
         for (const auto& screen : m_screens) {
@@ -692,25 +717,47 @@ void OverviewView::sync()
         syncScreens();
     }
     bool hasNewScreen = false;
-    bool labelsWait = false;
+    bool partsWait = false;
     for (const auto& screen : m_screens) {
-        if (!std::exchange(screen->hadFrame, true)) {
-            hasNewScreen = true;
-            labelsWait |= !screen->labels.window;
-        }
+        hasNewScreen |= !std::exchange(screen->hadFrame, true);
+        partsWait |= screen->columnReach < OverviewModel::kWholeColumn;
     }
     if (hasNewScreen) {
         // The controls can come below a pointer that does not move.
         m_compositor->refreshPointerOverOverlay(/*mayMoveFocus=*/false);
     }
-    if (labelsWait) {
-        // A gesture can rest after its first step, and the labels must come then too.
+    if (partsWait) {
+        // A gesture can rest after its first step, and the other parts must come then too.
         QMetaObject::invokeMethod(
             this,
             [this] {
                 m_compositor->damageAllOutputs();
             },
             Qt::QueuedConnection);
+    }
+}
+
+void OverviewView::growColumns()
+{
+    const auto reach = [](const std::unique_ptr<Screen>& screen) {
+        return screen->labels.window ? screen->columnReach : OverviewModel::kWholeColumn;
+    };
+    for (int items = 0; !m_screens.empty();) {
+        Screen& screen = **std::ranges::min_element(m_screens, {}, reach);
+        if (!screen.labels.window || screen.columnReach == OverviewModel::kWholeColumn) {
+            return;
+        }
+        const int added = itemsAtReach(*screen.model, screen.columnReach);
+        if (items > 0 && items + added > kItemsOfFrame) {
+            return;
+        }
+        items += added;
+        ++screen.columnReach;
+        const int count = static_cast<int>(screen.model->workspaces().size());
+        const int selected = screen.model->selected();
+        if (screen.columnReach > std::max(selected, count - 1 - selected)) {
+            screen.columnReach = OverviewModel::kWholeColumn;
+        }
     }
 }
 
@@ -1183,14 +1230,26 @@ void OverviewView::syncScreen(Screen& screen)
     }
     openPart(screen, screen.controls, QStringLiteral("OverviewControls.qml"), true, false);
     const OverviewSections sections = m_compositor->overviewSections(screen.output);
-    const OverviewModel::State state = stateFor(screen.output, sections);
+    OverviewModel::State state = stateFor(screen.output, sections);
+    // The first frame of the zoom makes the controls, the second one the labels, and the next ones the small
+    // workspaces, so the time for all items is not in one frame. The labels are almost transparent in the first frame.
+    // They are below the name field and the menu, and the name field is in a small workspace.
+    const bool isWhole = !screen.hadFrame && (state.progress >= 1.0 || m_compositor->isReducedMotion());
+    if (isWhole || state.renamed >= 0) {
+        screen.columnReach = OverviewModel::kWholeColumn;
+    } else if (screen.columnReach < OverviewModel::kWholeColumn && state.selected != screen.model->selected()) {
+        // The workspaces near the new selection come next. Those that have their items keep them.
+        screen.columnReach = 0;
+    }
+    state.columnReach = screen.columnReach;
     screen.model->setState(state);
-
-    // The first frame of the zoom makes the controls, and the next one the labels, so the time for all items is not in
-    // one frame. The labels are almost transparent in the first frame. They are below the name field and the menu.
-    if (screen.hadFrame || state.progress >= 1.0 || state.renamed >= 0 || !state.menu.isEmpty()) {
+    if (screen.hadFrame || isWhole || state.renamed >= 0 || !state.menu.isEmpty()) {
         openPart(screen, screen.labels, QStringLiteral("OverviewLabels.qml"), false, false);
         screen.labels.place(*m_compositor, screen.output, bounds);
+        if (!screen.labels.window) {
+            // Nothing can follow.
+            screen.columnReach = OverviewModel::kWholeColumn;
+        }
     }
 
     if (screen.controls.item) {
