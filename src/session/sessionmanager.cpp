@@ -3,6 +3,7 @@
 
 #include <session/SessionManager.h>
 
+#include <config/ConfigKeys.h>
 #include <core/Compositor.h>
 
 #include <QCoreApplication>
@@ -565,57 +566,12 @@ void SessionManager::syncAppearanceEnvironment()
     }
 }
 
-bool SessionManager::isValidUserEnvironmentName(const QString& name) noexcept
-{
-    if (name.isEmpty() || name.size() > 128) {
-        return false;
-    }
-    for (qsizetype i = 0; i < name.size(); ++i) {
-        const ushort uc = name.at(i).unicode();
-        const bool isAlpha = (uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z') || uc == '_';
-        const bool isDigit = (uc >= '0' && uc <= '9');
-        if (i == 0 ? !isAlpha : (!isAlpha && !isDigit)) {
-            return false;
-        }
-    }
-    // Protect core session transport, compositor-managed, and loader/shell-hijack keys.
-    if (name.startsWith(QLatin1String("LD_"))) {
-        return false;
-    }
-    static constexpr QLatin1String kReservedKeys[] = {
-        QLatin1String("WAYLAND_DISPLAY"),
-        QLatin1String("PHOSPHOR_SOCKET"),
-        QLatin1String("PHOSPHOR_PLACEMENT_SOCKET"),
-        QLatin1String("XDG_SESSION_TYPE"),
-        QLatin1String("DISPLAY"),
-        QLatin1String("XAUTHORITY"),
-        QLatin1String("XDG_CURRENT_DESKTOP"),
-        QLatin1String("XDG_RUNTIME_DIR"),
-        QLatin1String("XDG_SESSION_ID"),
-        QLatin1String("DBUS_SESSION_BUS_ADDRESS"),
-        QLatin1String("QT_QPA_PLATFORM"),
-        QLatin1String("XCURSOR_THEME"),
-        QLatin1String("XCURSOR_SIZE"),
-        QLatin1String("GCONV_PATH"),
-        QLatin1String("HOSTALIASES"),
-        QLatin1String("BASH_ENV"),
-        QLatin1String("ENV"),
-        QLatin1String("IFS"),
-    };
-    for (const QLatin1String reserved : kReservedKeys) {
-        if (name == reserved) {
-            return false;
-        }
-    }
-    return true;
-}
-
 void SessionManager::setExtraEnvironment(const QMap<QString, QString>& env)
 {
     QMap<QString, QString> sanitized;
     for (auto it = env.cbegin(); it != env.cend(); ++it) {
         const QString key = it.key().trimmed();
-        if (isValidUserEnvironmentName(key) && !it.value().contains(QChar(u'\0'))) {
+        if (isValidEnvironmentName(key) && !it.value().contains(QChar(u'\0'))) {
             sanitized.insert(key, it.value());
         }
     }
@@ -789,7 +745,7 @@ QProcessEnvironment SessionManager::childProcessEnvironment() const
                    QString::fromLatin1(portalColorSchemeName(appearance.portalColorScheme)));
     }
     for (auto it = m_extraEnvironment.cbegin(); it != m_extraEnvironment.cend(); ++it) {
-        if (isValidUserEnvironmentName(it.key())) {
+        if (isValidEnvironmentName(it.key())) {
             env.insert(it.key(), it.value());
         }
     }
@@ -1644,7 +1600,7 @@ void SessionManager::exportActivationEnvironment(bool startTarget)
         }
     }
     for (auto it = m_extraEnvironment.cbegin(); it != m_extraEnvironment.cend(); ++it) {
-        if (isValidUserEnvironmentName(it.key()) && !vars.contains(it.key())) {
+        if (isValidEnvironmentName(it.key()) && !vars.contains(it.key())) {
             vars.append(it.key());
         }
     }
@@ -1717,7 +1673,7 @@ void SessionManager::unsetActivationEnvironment(const QStringList& more)
     }
     m_injectedQtPlatformTheme = false;
     for (auto it = m_extraEnvironment.cbegin(); it != m_extraEnvironment.cend(); ++it) {
-        if (isValidUserEnvironmentName(it.key()) && !unsetArgs.contains(it.key())) {
+        if (isValidEnvironmentName(it.key()) && !unsetArgs.contains(it.key())) {
             unsetArgs.append(it.key());
         }
     }

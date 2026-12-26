@@ -83,6 +83,8 @@ add_library(phosphor_control_module_core STATIC
     outputspagecontroller.h
     phosphorcomposition.cpp
     phosphorcomposition.h
+    jsonedit.cpp
+    jsonedit.h
     phosphorconfigstore.cpp
     phosphorconfigstore.h
     phosphoripcbridge.cpp
@@ -109,6 +111,8 @@ target_link_libraries(phosphor_control_module_core
         PhosphorControl::PhosphorControl
         PhosphorIpc::PhosphorIpc
         Qt6::Core
+    PRIVATE
+        phosphor_config_checks
 )
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(phosphor_control_module_core PRIVATE
@@ -149,4 +153,10 @@ phosphor_link_firewall(phosphor_control_module_placement
     TARGETS phosphor_control_module phosphor_control_module_core phosphor_control_module_qml
     FORBID "^PhosphorPlacementSettings"
     REASON "the phosphor module meets the placement module only through extension slots and configuration files"
+)
+
+phosphor_link_firewall(phosphor_control_module_compositor
+    TARGETS phosphor_control_module phosphor_control_module_core phosphor_control_module_qml phosphor_config_checks
+    FORBID "^phosphor_(core|session|xwayland|gpu|qpa|input|placement|scripting|ipc_targets|wayland_backend|drm_backend)$"
+    REASON "the phosphor module shares only the checks of config.json with the compositor"
 )

@@ -4,6 +4,7 @@
 #include "gesturespagecontroller.h"
 
 #include "bindspagecontroller.h"
+#include "jsonedit.h"
 #include "phosphorconfigstore.h"
 
 #include <QCoreApplication>
@@ -70,6 +71,11 @@ QString normalizeGesture(const QString& raw)
     s.replace(QLatin1String("inward"), QLatin1String("in"));
     s.replace(QLatin1String("outward"), QLatin1String("out"));
     return form.match(s).hasMatch() ? s : QString();
+}
+
+QString gestureOf(const QJsonValue& binding)
+{
+    return normalizeGesture(binding.toObject().value(QLatin1String("gesture")).toString());
 }
 
 QString gestureText(const QString& gesture)
@@ -236,7 +242,13 @@ bool GesturesPageController::setBinding(const QString& gesture, const QString& a
         if (normalizeGesture(value.toObject().value(QLatin1String("gesture")).toString()) != spec) {
             next.append(value);
         } else if (!placed) {
-            next.append(entry);
+            // The ID and the keys that the page does not know stay.
+            QJsonObject changed = value.toObject();
+            changed.remove(QLatin1String("command"));
+            for (auto it = entry.begin(); it != entry.end(); ++it) {
+                changed.insert(it.key(), it.value());
+            }
+            next.append(changed);
             placed = true;
         }
     }
@@ -521,98 +533,95 @@ void GesturesPageController::apply()
     }
 
     QString err;
-    const State target = m_staged;
-    const State defaults{};
-    const bool ok = m_store->mutateRoot(
-        [&target, &defaults](QJsonObject& root) {
-            QJsonObject obj = root.value(QLatin1String("gestures")).toObject();
-            auto setOrRemoveStr = [&](QLatin1String key, const QString& val, const QString& defVal) {
-                if (val == defVal) {
-                    obj.remove(key);
-                } else {
-                    obj.insert(key, val);
-                }
-            };
-            auto setOrRemoveInt = [&](QLatin1String key, int val, int defVal) {
-                if (val == defVal) {
-                    obj.remove(key);
-                } else {
-                    obj.insert(key, val);
-                }
-            };
-            auto setOrRemoveBool = [&](QLatin1String key, bool val, bool defVal) {
-                if (val == defVal) {
-                    obj.remove(key);
-                } else {
-                    obj.insert(key, val);
-                }
-            };
-
-            setOrRemoveStr(QLatin1String("swipe3Horizontal"), target.swipe3Horizontal, defaults.swipe3Horizontal);
-            setOrRemoveStr(QLatin1String("swipe3Vertical"), target.swipe3Vertical, defaults.swipe3Vertical);
-            setOrRemoveStr(QLatin1String("swipe4Horizontal"), target.swipe4Horizontal, defaults.swipe4Horizontal);
-            setOrRemoveStr(QLatin1String("swipe4Vertical"), target.swipe4Vertical, defaults.swipe4Vertical);
-            setOrRemoveInt(QLatin1String("swipeDistancePx"), target.swipeDistancePx, defaults.swipeDistancePx);
-            setOrRemoveBool(QLatin1String("invertHorizontal"), target.invertHorizontal, defaults.invertHorizontal);
-            setOrRemoveBool(QLatin1String("invertVertical"), target.invertVertical, defaults.invertVertical);
-            setOrRemoveBool(QLatin1String("dndEdgeWorkspaceSwitch"), target.dndEdgeWorkspaceSwitch,
-                            defaults.dndEdgeWorkspaceSwitch);
-            setOrRemoveInt(QLatin1String("dndEdgeDelayMs"), target.dndEdgeDelayMs, defaults.dndEdgeDelayMs);
-            setOrRemoveInt(QLatin1String("hotCornerDelayMs"), target.hotCornerDelayMs, defaults.hotCornerDelayMs);
-            setOrRemoveInt(QLatin1String("hotCornerBarrierPx"), target.hotCornerBarrierPx, defaults.hotCornerBarrierPx);
-
-            if (target.bindings.isEmpty()) {
-                obj.remove(QLatin1String("bindings"));
-            } else {
-                obj.insert(QLatin1String("bindings"), target.bindings);
-            }
-
-            QJsonObject hc = obj.value(QLatin1String("hotCorners")).toObject();
-            auto setCorner = [&](QLatin1String key, const QString& val, const QString& defVal) {
+    const auto write = [this](const State& state, QJsonObject& obj) {
+        const State defaults{};
+        auto setOrRemoveStr = [&](QLatin1String key, const QString& val, const QString& defVal) {
+            if (val == defVal) {
                 obj.remove(key);
-                if (val == defVal) {
-                    hc.remove(key);
-                } else {
-                    hc.insert(key, val);
-                }
-            };
-            setCorner(QLatin1String("topLeft"), target.topLeft, defaults.topLeft);
-            setCorner(QLatin1String("topRight"), target.topRight, defaults.topRight);
-            setCorner(QLatin1String("bottomLeft"), target.bottomLeft, defaults.bottomLeft);
-            setCorner(QLatin1String("bottomRight"), target.bottomRight, defaults.bottomRight);
-            if (hc.isEmpty()) {
-                obj.remove(QLatin1String("hotCorners"));
             } else {
-                obj.insert(QLatin1String("hotCorners"), hc);
+                obj.insert(key, val);
             }
+        };
+        auto setOrRemoveInt = [&](QLatin1String key, int val, int defVal) {
+            if (val == defVal) {
+                obj.remove(key);
+            } else {
+                obj.insert(key, val);
+            }
+        };
+        auto setOrRemoveBool = [&](QLatin1String key, bool val, bool defVal) {
+            if (val == defVal) {
+                obj.remove(key);
+            } else {
+                obj.insert(key, val);
+            }
+        };
 
-            QJsonObject se = obj.value(QLatin1String("screenEdges")).toObject();
-            auto setEdge = [&](QLatin1String key, QLatin1String flatKey, const QString& val, const QString& defVal) {
-                obj.remove(flatKey);
-                se.remove(flatKey);
-                if (val == defVal) {
-                    se.remove(key);
-                } else {
-                    se.insert(key, val);
-                }
-            };
-            setEdge(QLatin1String("top"), QLatin1String("edgeTop"), target.edgeTop, defaults.edgeTop);
-            setEdge(QLatin1String("bottom"), QLatin1String("edgeBottom"), target.edgeBottom, defaults.edgeBottom);
-            setEdge(QLatin1String("left"), QLatin1String("edgeLeft"), target.edgeLeft, defaults.edgeLeft);
-            setEdge(QLatin1String("right"), QLatin1String("edgeRight"), target.edgeRight, defaults.edgeRight);
-            if (se.isEmpty()) {
-                obj.remove(QLatin1String("screenEdges"));
-            } else {
-                obj.insert(QLatin1String("screenEdges"), se);
-            }
+        setOrRemoveStr(QLatin1String("swipe3Horizontal"), state.swipe3Horizontal, defaults.swipe3Horizontal);
+        setOrRemoveStr(QLatin1String("swipe3Vertical"), state.swipe3Vertical, defaults.swipe3Vertical);
+        setOrRemoveStr(QLatin1String("swipe4Horizontal"), state.swipe4Horizontal, defaults.swipe4Horizontal);
+        setOrRemoveStr(QLatin1String("swipe4Vertical"), state.swipe4Vertical, defaults.swipe4Vertical);
+        setOrRemoveInt(QLatin1String("swipeDistancePx"), state.swipeDistancePx, defaults.swipeDistancePx);
+        setOrRemoveBool(QLatin1String("invertHorizontal"), state.invertHorizontal, defaults.invertHorizontal);
+        setOrRemoveBool(QLatin1String("invertVertical"), state.invertVertical, defaults.invertVertical);
+        setOrRemoveBool(QLatin1String("dndEdgeWorkspaceSwitch"), state.dndEdgeWorkspaceSwitch,
+                        defaults.dndEdgeWorkspaceSwitch);
+        setOrRemoveInt(QLatin1String("dndEdgeDelayMs"), state.dndEdgeDelayMs, defaults.dndEdgeDelayMs);
+        setOrRemoveInt(QLatin1String("hotCornerDelayMs"), state.hotCornerDelayMs, defaults.hotCornerDelayMs);
+        setOrRemoveInt(QLatin1String("hotCornerBarrierPx"), state.hotCornerBarrierPx, defaults.hotCornerBarrierPx);
 
-            if (obj.isEmpty()) {
-                root.remove(QLatin1String("gestures"));
+        const QJsonArray bindings = withEntries(
+            obj.value(QLatin1String("bindings")).toArray(), m_saved.bindings, state.bindings,
+            [](const QJsonValue&) {
+                return true;
+            },
+            &gestureOf);
+        if (bindings.isEmpty()) {
+            obj.remove(QLatin1String("bindings"));
+        } else {
+            obj.insert(QLatin1String("bindings"), bindings);
+        }
+
+        QJsonObject hc = obj.value(QLatin1String("hotCorners")).toObject();
+        auto setCorner = [&](QLatin1String key, const QString& val, const QString& defVal) {
+            obj.remove(key);
+            if (val == defVal) {
+                hc.remove(key);
             } else {
-                root.insert(QLatin1String("gestures"), obj);
+                hc.insert(key, val);
             }
-        },
-        QStringLiteral("gestures"), err);
+        };
+        setCorner(QLatin1String("topLeft"), state.topLeft, defaults.topLeft);
+        setCorner(QLatin1String("topRight"), state.topRight, defaults.topRight);
+        setCorner(QLatin1String("bottomLeft"), state.bottomLeft, defaults.bottomLeft);
+        setCorner(QLatin1String("bottomRight"), state.bottomRight, defaults.bottomRight);
+        if (hc.isEmpty()) {
+            obj.remove(QLatin1String("hotCorners"));
+        } else {
+            obj.insert(QLatin1String("hotCorners"), hc);
+        }
+
+        QJsonObject se = obj.value(QLatin1String("screenEdges")).toObject();
+        auto setEdge = [&](QLatin1String key, QLatin1String flatKey, const QString& val, const QString& defVal) {
+            obj.remove(flatKey);
+            se.remove(flatKey);
+            if (val == defVal) {
+                se.remove(key);
+            } else {
+                se.insert(key, val);
+            }
+        };
+        setEdge(QLatin1String("top"), QLatin1String("edgeTop"), state.edgeTop, defaults.edgeTop);
+        setEdge(QLatin1String("bottom"), QLatin1String("edgeBottom"), state.edgeBottom, defaults.edgeBottom);
+        setEdge(QLatin1String("left"), QLatin1String("edgeLeft"), state.edgeLeft, defaults.edgeLeft);
+        setEdge(QLatin1String("right"), QLatin1String("edgeRight"), state.edgeRight, defaults.edgeRight);
+        if (se.isEmpty()) {
+            obj.remove(QLatin1String("screenEdges"));
+        } else {
+            obj.insert(QLatin1String("screenEdges"), se);
+        }
+    };
+    const bool ok = m_store->saveSection(QStringLiteral("gestures"), m_saved, m_staged, write, err);
 
     if (!ok) {
         Q_EMIT applyResult(false, err);

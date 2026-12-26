@@ -3,15 +3,20 @@
 
 #include "outputspagecontroller.h"
 
+#include "jsonedit.h"
 #include "phosphorconfigstore.h"
 #include "phosphoripcbridge.h"
+
+#include <config/ConfigKeys.h>
 
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonObject>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 
 namespace Phosphor::ControlModule {
 
@@ -55,19 +60,18 @@ constexpr const char* kKnownOutputKeys[] = {
     "nightLight",
     "customModes",
 };
-} // namespace
-
-bool OutputsPageController::DisplayState::fallbackIsDefault() const noexcept
+bool isProfileName(const QString& name)
 {
-    return fallbackPlacement == QLatin1String("right") && std::abs(fallbackScale) < 1e-3
-        && fallbackVrr == QLatin1String("inherit") && fallbackHdr == QLatin1String("inherit");
+    return !name.isEmpty() && name.size() <= 64;
 }
+
+} // namespace
 
 bool OutputsPageController::DisplayState::operator==(const DisplayState& other) const noexcept
 {
     return vrrMode == other.vrrMode && allowTearing == other.allowTearing && hdr == other.hdr
         && std::abs(sdrBrightnessNits - other.sdrBrightnessNits) < 1e-3
-        && hasFallbackSection == other.hasFallbackSection && fallbackPlacement == other.fallbackPlacement
+        && namesFallbackPlacement == other.namesFallbackPlacement && fallbackPlacement == other.fallbackPlacement
         && std::abs(fallbackScale - other.fallbackScale) < 1e-3 && fallbackVrr == other.fallbackVrr
         && fallbackHdr == other.fallbackHdr && savedOutputs == other.savedOutputs
         && activeDisplayProfile == other.activeDisplayProfile && displayProfiles == other.displayProfiles;
@@ -232,7 +236,9 @@ void OutputsPageController::setFallbackPlacement(const QString& placement)
 {
     DisplayState next = m_staged;
     next.fallbackPlacement = normalizeFallbackPlacement(placement);
-    next.hasFallbackSection = !next.fallbackIsDefault();
+    // A placement that the file names stays named. Only a reset takes it out.
+    next.namesFallbackPlacement =
+        m_saved.namesFallbackPlacement || next.fallbackPlacement != DisplayState{}.fallbackPlacement;
     setStaged(next);
 }
 
@@ -249,7 +255,6 @@ void OutputsPageController::setFallbackScale(double scale)
     } else {
         next.fallbackScale = std::clamp(scale, 0.1, 16.0);
     }
-    next.hasFallbackSection = !next.fallbackIsDefault();
     setStaged(next);
 }
 
@@ -262,7 +267,6 @@ void OutputsPageController::setFallbackVrr(const QString& vrr)
 {
     DisplayState next = m_staged;
     next.fallbackVrr = normalizeOptionalVrrMode(vrr);
-    next.hasFallbackSection = !next.fallbackIsDefault();
     setStaged(next);
 }
 
@@ -275,7 +279,6 @@ void OutputsPageController::setFallbackHdr(const QString& hdrMode)
 {
     DisplayState next = m_staged;
     next.fallbackHdr = normalizeOptionalTriState(hdrMode);
-    next.hasFallbackSection = !next.fallbackIsDefault();
     setStaged(next);
 }
 
@@ -601,7 +604,7 @@ bool OutputsPageController::upsertSavedOutput(const QVariantMap& entry)
         if (matchesSavedOutputKey(next.savedOutputs.at(i).normalized, norm)) {
             SavedOutputEntry updated;
             updated.normalized = norm;
-            updated.rawObject = mergeEntryJson(next.savedOutputs.at(i).rawObject, norm);
+            updated.rawObject = replacedEntryJson(next.savedOutputs.at(i).rawObject, norm);
             next.savedOutputs[i] = std::move(updated);
             replaced = true;
             break;
@@ -674,10 +677,12 @@ bool OutputsPageController::saveDisplayProfile(const QString& name)
                                 matchedExisting->normalized.value(QLatin1String("customModes")));
                 }
             }
-            entries.append(SavedOutputEntry{norm, mergeEntryJson(baseRaw, norm)});
+            entries.append(SavedOutputEntry{norm, replacedEntryJson(baseRaw, norm)});
         }
     } else {
-        entries = m_staged.savedOutputs;
+        for (const SavedOutputEntry& entry : std::as_const(m_staged.savedOutputs)) {
+            entries.append(SavedOutputEntry{entry.normalized, replacedEntryJson(entry.rawObject, entry.normalized)});
+        }
     }
 
     DisplayState next = m_staged;
@@ -736,100 +741,21 @@ void OutputsPageController::apply()
         return;
     }
 
-    const bool outputsChanged = (m_staged.savedOutputs != m_saved.savedOutputs);
-    const bool profilesChanged = (m_staged.displayProfiles != m_saved.displayProfiles);
-    const bool activeProfileChanged = (m_staged.activeDisplayProfile != m_saved.activeDisplayProfile);
-    const bool fallbackChanged = (m_staged.hasFallbackSection != m_saved.hasFallbackSection)
-        || (m_staged.fallbackPlacement != m_saved.fallbackPlacement)
-        || (std::abs(m_staged.fallbackScale - m_saved.fallbackScale) >= 1e-3)
-        || (m_staged.fallbackVrr != m_saved.fallbackVrr) || (m_staged.fallbackHdr != m_saved.fallbackHdr);
-    bool finalHasFallbackSection = m_staged.hasFallbackSection;
     QString err;
-    const bool committed = m_store->mutateRoot(
-        [&](QJsonObject& root) {
-            QJsonObject dispObj = root.value(QLatin1String("display")).toObject();
-            dispObj.insert(QLatin1String("vrr"), m_staged.vrrMode);
-            dispObj.insert(QLatin1String("allowTearing"), m_staged.allowTearing);
-            dispObj.insert(QLatin1String("hdr"), m_staged.hdr);
-            dispObj.insert(QLatin1String("sdrBrightnessNits"), m_staged.sdrBrightnessNits);
-            if (fallbackChanged || dispObj.contains(QLatin1String("newOutputFallback"))) {
-                QJsonObject fbObj = dispObj.value(QLatin1String("newOutputFallback")).toObject();
-                if (m_staged.fallbackIsDefault()) {
-                    fbObj.remove(QLatin1String("placement"));
-                    fbObj.remove(QLatin1String("scale"));
-                    fbObj.remove(QLatin1String("vrr"));
-                    fbObj.remove(QLatin1String("hdr"));
-                } else {
-                    fbObj.insert(QLatin1String("placement"), m_staged.fallbackPlacement);
-                    if (m_staged.fallbackScale > 0.0) {
-                        fbObj.insert(QLatin1String("scale"), m_staged.fallbackScale);
-                    } else {
-                        fbObj.remove(QLatin1String("scale"));
-                    }
-                    if (m_staged.fallbackVrr != QLatin1String("inherit")) {
-                        fbObj.insert(QLatin1String("vrr"), m_staged.fallbackVrr);
-                    } else {
-                        fbObj.remove(QLatin1String("vrr"));
-                    }
-                    if (m_staged.fallbackHdr != QLatin1String("inherit")) {
-                        fbObj.insert(QLatin1String("hdr"), m_staged.fallbackHdr == QLatin1String("on"));
-                    } else {
-                        fbObj.remove(QLatin1String("hdr"));
-                    }
-                }
-                if (fbObj.isEmpty()) {
-                    dispObj.remove(QLatin1String("newOutputFallback"));
-                    finalHasFallbackSection = false;
-                } else {
-                    dispObj.insert(QLatin1String("newOutputFallback"), fbObj);
-                    finalHasFallbackSection = true;
-                }
-            }
-            root.insert(QLatin1String("display"), dispObj);
-
-            if (outputsChanged) {
-                QJsonArray outArr;
-                for (const SavedOutputEntry& e : m_staged.savedOutputs) {
-                    outArr.append(mergeEntryJson(e.rawObject, e.normalized));
-                }
-                root.insert(QLatin1String("outputs"), outArr);
-            }
-            if (profilesChanged) {
-                if (m_staged.displayProfiles.isEmpty()) {
-                    root.remove(QLatin1String("displayProfiles"));
-                } else {
-                    QJsonArray profArr;
-                    for (const DisplayProfileEntry& prof : m_staged.displayProfiles) {
-                        QJsonObject pObj = prof.rawObject;
-                        pObj.insert(QLatin1String("name"), prof.name);
-                        QJsonArray pOuts;
-                        for (const SavedOutputEntry& e : prof.outputs) {
-                            pOuts.append(mergeEntryJson(e.rawObject, e.normalized));
-                        }
-                        pObj.insert(QLatin1String("outputs"), pOuts);
-                        profArr.append(pObj);
-                    }
-                    root.insert(QLatin1String("displayProfiles"), profArr);
-                }
-            }
-            if (activeProfileChanged) {
-                if (m_staged.activeDisplayProfile.isEmpty()) {
-                    root.remove(QLatin1String("activeDisplayProfile"));
-                } else {
-                    root.insert(QLatin1String("activeDisplayProfile"), m_staged.activeDisplayProfile);
-                }
-            }
-        },
-        QStringLiteral("display"), err);
-
-    if (!committed) {
+    const auto write = [this](const DisplayState& state) {
+        return [this, &state](QJsonObject& root) {
+            writeState(root, state);
+        };
+    };
+    if (!m_store->saveChanges(write(m_saved), write(m_staged), QStringLiteral("display"), err)) {
         Q_EMIT applyResult(false, err);
         return;
     }
 
-    m_staged.hasFallbackSection = finalHasFallbackSection;
-    m_saved = m_staged;
-    updateDirty();
+    // The file can have entries that came after the page read it.
+    DisplayState reloaded;
+    m_saved = loadFromStore(reloaded, err) ? reloaded : m_staged;
+    setStaged(m_saved);
 
     if (isIpcConnected()) {
         const QPointer<OutputsPageController> guard(this);
@@ -857,6 +783,124 @@ void OutputsPageController::discard()
     m_saved = reloaded;
     setStaged(m_saved);
     Q_EMIT discardResult(true, QString());
+}
+
+void OutputsPageController::writeState(QJsonObject& root, const DisplayState& state) const
+{
+    QJsonObject display = root.value(QLatin1String("display")).toObject();
+    display.insert(QLatin1String("vrr"), state.vrrMode);
+    display.insert(QLatin1String("allowTearing"), state.allowTearing);
+    display.insert(QLatin1String("hdr"), state.hdr);
+    display.insert(QLatin1String("sdrBrightnessNits"), state.sdrBrightnessNits);
+    QJsonObject fallback = display.value(QLatin1String("newOutputFallback")).toObject();
+    for (const char* key : {"placement", "scale", "vrr", "hdr"}) {
+        fallback.remove(QLatin1String(key));
+    }
+    if (state.namesFallbackPlacement) {
+        fallback.insert(QLatin1String("placement"), state.fallbackPlacement);
+    }
+    if (state.fallbackScale > 0.0) {
+        fallback.insert(QLatin1String("scale"), state.fallbackScale);
+    }
+    if (state.fallbackVrr != QLatin1String("inherit")) {
+        fallback.insert(QLatin1String("vrr"), state.fallbackVrr);
+    }
+    if (state.fallbackHdr != QLatin1String("inherit")) {
+        fallback.insert(QLatin1String("hdr"), state.fallbackHdr == QLatin1String("on"));
+    }
+    if (fallback.isEmpty()) {
+        display.remove(QLatin1String("newOutputFallback"));
+    } else {
+        display.insert(QLatin1String("newOutputFallback"), fallback);
+    }
+    root.insert(QLatin1String("display"), display);
+
+    const auto setList = [&root](QLatin1StringView key, const QJsonArray& list) {
+        if (list.isEmpty()) {
+            root.remove(key);
+        } else {
+            root.insert(key, list);
+        }
+    };
+    setList(QLatin1StringView("outputs"),
+            withOutputs(root.value(QLatin1String("outputs")).toArray(), m_saved.savedOutputs, state.savedOutputs));
+
+    const auto inFile = [](const DisplayProfileEntry& profile) {
+        QJsonObject object = profile.rawObject;
+        if (object.value(QLatin1String("name")).toString().trimmed() != profile.name) {
+            object.insert(QLatin1String("name"), profile.name);
+        }
+        const QJsonArray outputs = profile.rawObject.value(QLatin1String("outputs")).toArray();
+        const QJsonArray next = withOutputs(outputs, shownOutputs(outputs), profile.outputs);
+        if (next != outputs || !object.contains(QLatin1String("outputs"))) {
+            object.insert(QLatin1String("outputs"), next);
+        }
+        return QJsonValue(object);
+    };
+    const auto nameOf = [](const QJsonValue& profile) {
+        return profile.toObject().value(QLatin1String("name")).toString().trimmed();
+    };
+    QJsonArray shown;
+    for (const DisplayProfileEntry& profile : m_saved.displayProfiles) {
+        shown.append(profile.rawObject);
+    }
+    QJsonArray edited;
+    for (const DisplayProfileEntry& profile : state.displayProfiles) {
+        const bool isUnchanged = m_saved.displayProfiles.contains(profile);
+        edited.append(isUnchanged ? QJsonValue(profile.rawObject) : inFile(profile));
+    }
+    setList(QLatin1StringView("displayProfiles"),
+            withEntries(
+                root.value(QLatin1String("displayProfiles")).toArray(), shown, edited,
+                [&nameOf](const QJsonValue& profile) {
+                    return isProfileName(nameOf(profile));
+                },
+                nameOf));
+
+    if (state.activeDisplayProfile.isEmpty()) {
+        root.remove(QLatin1String("activeDisplayProfile"));
+    } else {
+        root.insert(QLatin1String("activeDisplayProfile"), state.activeDisplayProfile);
+    }
+}
+
+QList<OutputsPageController::SavedOutputEntry> OutputsPageController::shownOutputs(const QJsonArray& list)
+{
+    QList<SavedOutputEntry> shown;
+    for (const QJsonValue& entry : list) {
+        const QVariantMap normalized = normalizeSavedOutput(entry.toObject().toVariantMap());
+        if (!normalized.isEmpty()) {
+            shown.append(SavedOutputEntry{normalized, entry.toObject()});
+        }
+    }
+    return shown;
+}
+
+QJsonArray OutputsPageController::withOutputs(const QJsonArray& before, const QList<SavedOutputEntry>& shown,
+                                              const QList<SavedOutputEntry>& edited)
+{
+    const auto inFile = [](const QList<SavedOutputEntry>& entries) {
+        QJsonArray list;
+        for (const SavedOutputEntry& entry : entries) {
+            list.append(mergeEntryJson(entry.rawObject, entry.normalized));
+        }
+        return list;
+    };
+    return withEntries(
+        before, inFile(shown), inFile(edited),
+        [](const QJsonValue& entry) {
+            return !normalizeSavedOutput(entry.toObject().toVariantMap()).isEmpty();
+        },
+        [](const QJsonValue& entry) {
+            const auto textOf = [keys = entry.toObject()](QLatin1StringView key) {
+                return keys.value(key).toString().trimmed();
+            };
+            // With a serial number, the connector does not count (matchesSavedOutputKey()).
+            const QString serial = textOf(QLatin1StringView("serial"));
+            return QStringList{textOf(QLatin1StringView("make")), textOf(QLatin1StringView("model")), serial,
+                               serial.isEmpty() ? textOf(QLatin1StringView("name")) : QString()}
+                .join(QLatin1Char('\n'));
+        });
 }
 
 void OutputsPageController::resetToDefaults()
@@ -890,8 +934,8 @@ bool OutputsPageController::loadFromStore(DisplayState& outState, QString& error
             normalizeSdrBrightness(obj.value(QLatin1String("sdrBrightnessNits")).toDouble(kDefaultSdrNits));
     }
     if (obj.value(QLatin1String("newOutputFallback")).isObject()) {
-        outState.hasFallbackSection = true;
         const QJsonObject fbObj = obj.value(QLatin1String("newOutputFallback")).toObject();
+        outState.namesFallbackPlacement = fbObj.contains(QLatin1String("placement"));
         if (fbObj.value(QLatin1String("placement")).isString()) {
             outState.fallbackPlacement = normalizeFallbackPlacement(fbObj.value(QLatin1String("placement")).toString());
         }
@@ -909,17 +953,7 @@ bool OutputsPageController::loadFromStore(DisplayState& outState, QString& error
                 fbObj.value(QLatin1String("hdr")).toBool() ? QStringLiteral("on") : QStringLiteral("off");
         }
     }
-    const QJsonArray savedArr = root.value(QLatin1String("outputs")).toArray();
-    for (const QJsonValue& item : savedArr) {
-        if (!item.isObject()) {
-            continue;
-        }
-        const QJsonObject rawObj = item.toObject();
-        const QVariantMap norm = normalizeSavedOutput(rawObj.toVariantMap());
-        if (!norm.isEmpty()) {
-            outState.savedOutputs.append(SavedOutputEntry{norm, rawObj});
-        }
-    }
+    outState.savedOutputs = shownOutputs(root.value(QLatin1String("outputs")).toArray());
     if (root.value(QLatin1String("activeDisplayProfile")).isString()) {
         outState.activeDisplayProfile = root.value(QLatin1String("activeDisplayProfile")).toString().trimmed();
     }
@@ -930,24 +964,13 @@ bool OutputsPageController::loadFromStore(DisplayState& outState, QString& error
             }
             const QJsonObject pObj = pv.toObject();
             const QString pName = pObj.value(QLatin1String("name")).toString().trimmed();
-            if (pName.isEmpty() || pName.size() > 64) {
+            if (!isProfileName(pName)) {
                 continue;
             }
             DisplayProfileEntry prof;
             prof.name = pName;
             prof.rawObject = pObj;
-            if (pObj.value(QLatin1String("outputs")).isArray()) {
-                for (const QJsonValue& ov : pObj.value(QLatin1String("outputs")).toArray()) {
-                    if (!ov.isObject()) {
-                        continue;
-                    }
-                    const QJsonObject rawOut = ov.toObject();
-                    const QVariantMap norm = normalizeSavedOutput(rawOut.toVariantMap());
-                    if (!norm.isEmpty()) {
-                        prof.outputs.append(SavedOutputEntry{norm, rawOut});
-                    }
-                }
-            }
+            prof.outputs = shownOutputs(pObj.value(QLatin1String("outputs")).toArray());
             outState.displayProfiles.append(std::move(prof));
         }
     }
@@ -1004,50 +1027,11 @@ QString OutputsPageController::normalizeFallbackPlacement(const QString& placeme
 
 QString OutputsPageController::normalizeTransform(const QVariant& transform)
 {
-    auto fromInt = [](int n) -> QString {
-        switch (n) {
-        case 1:
-            return QStringLiteral("90");
-        case 2:
-            return QStringLiteral("180");
-        case 3:
-            return QStringLiteral("270");
-        case 4:
-            return QStringLiteral("flipped");
-        case 5:
-            return QStringLiteral("flipped-90");
-        case 6:
-            return QStringLiteral("flipped-180");
-        case 7:
-            return QStringLiteral("flipped-270");
-        case 0:
-        default:
-            return QStringLiteral("normal");
-        }
-    };
-
-    if (transform.metaType().id() == QMetaType::Int || transform.metaType().id() == QMetaType::LongLong
-        || transform.metaType().id() == QMetaType::Double) {
-        bool ok = false;
-        const double d = transform.toDouble(&ok);
-        if (ok && std::isfinite(d) && d >= -0.5 && d <= 7.5) {
-            return fromInt(static_cast<int>(std::lround(d)));
-        }
-        return QStringLiteral("normal");
-    }
-
-    const QString lower = transform.toString().trimmed().toLower();
-    bool ok = false;
-    const int num = lower.toInt(&ok);
-    if (ok && num >= 0 && num <= 7) {
-        return fromInt(num);
-    }
-    if (lower == QLatin1String("90") || lower == QLatin1String("180") || lower == QLatin1String("270")
-        || lower == QLatin1String("flipped") || lower == QLatin1String("flipped-90")
-        || lower == QLatin1String("flipped-180") || lower == QLatin1String("flipped-270")) {
-        return lower;
-    }
-    return QStringLiteral("normal");
+    static constexpr std::array<const char*, 8> names{"normal",  "90",         "180",         "270",
+                                                      "flipped", "flipped-90", "flipped-180", "flipped-270"};
+    std::int32_t number = 0;
+    return QLatin1String(names.at(
+        parseOutputTransformValue(QJsonValue::fromVariant(transform), number) ? static_cast<std::size_t>(number) : 0));
 }
 
 QVariantMap OutputsPageController::normalizeSavedOutput(const QVariantMap& raw)
@@ -1213,8 +1197,13 @@ QVariantMap OutputsPageController::normalizeSavedOutput(const QVariantMap& raw)
 QJsonObject OutputsPageController::mergeEntryJson(const QJsonObject& base, const QVariantMap& normalized)
 {
     QJsonObject merged = base;
+    const QVariantMap before = normalizeSavedOutput(base.toVariantMap());
     for (const char* key : kKnownOutputKeys) {
         const QLatin1String k(key);
+        // A setting that the user did not change stays as it is in the file, also when it is wrong.
+        if (before.value(k) == normalized.value(k)) {
+            continue;
+        }
         if (normalized.contains(k)) {
             merged.insert(k, QJsonValue::fromVariant(normalized.value(k)));
         } else {
@@ -1222,6 +1211,19 @@ QJsonObject OutputsPageController::mergeEntryJson(const QJsonObject& base, const
         }
     }
     return merged;
+}
+
+QJsonObject OutputsPageController::replacedEntryJson(const QJsonObject& base, const QVariantMap& normalized)
+{
+    QJsonObject entry = mergeEntryJson(base, normalized);
+    if (listEntryMistake(QLatin1StringView("outputs"), entry).isEmpty()) {
+        return entry;
+    }
+    // The compositor takes no entry with a mistake, and the user gave a value for each setting.
+    for (const char* key : kKnownOutputKeys) {
+        entry.remove(QLatin1String(key));
+    }
+    return mergeEntryJson(entry, normalized);
 }
 
 bool OutputsPageController::matchesSavedOutputKey(const QVariantMap& a, const QVariantMap& b)

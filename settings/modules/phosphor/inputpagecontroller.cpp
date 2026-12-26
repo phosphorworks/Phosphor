@@ -3,6 +3,7 @@
 
 #include "inputpagecontroller.h"
 
+#include "jsonedit.h"
 #include "phosphorconfigstore.h"
 #include "phosphoripcbridge.h"
 
@@ -1190,115 +1191,108 @@ void InputPageController::apply()
         return;
     }
 
-    QJsonObject obj;
     QString err;
-    if (!m_store->readSectionObject(QStringLiteral("input"), obj, err)) {
-        Q_EMIT applyResult(false, err);
-        return;
-    }
-    obj.insert(QLatin1String("focusPolicy"), m_staged.focusPolicy);
-    obj.insert(QLatin1String("raiseOnClick"), m_staged.raiseOnClick);
-    obj.insert(QLatin1String("raiseOnFocus"), m_staged.raiseOnFocus);
-    obj.insert(QLatin1String("warpMouseToFocus"), m_staged.warpMouseToFocus);
-    obj.insert(QLatin1String("focusFollowsMouseDelayMs"), m_staged.focusFollowsMouseDelayMs);
-    if (obj.contains(QLatin1String("focusFollowsMouseMaxScrollAmount"))
-        || !approxEqual(m_staged.focusFollowsMouseMaxScrollAmount, m_saved.focusFollowsMouseMaxScrollAmount)) {
-        obj.insert(QLatin1String("focusFollowsMouseMaxScrollAmount"), m_staged.focusFollowsMouseMaxScrollAmount);
-    }
-    obj.insert(QLatin1String("middleClickPaste"), m_staged.middleClickPaste);
-    obj.insert(QLatin1String("focusStealingPrevention"), m_staged.focusStealingPrevention);
+    const auto write = [this](const InputState& state, QJsonObject& obj) {
+        obj.insert(QLatin1String("focusPolicy"), state.focusPolicy);
+        obj.insert(QLatin1String("raiseOnClick"), state.raiseOnClick);
+        obj.insert(QLatin1String("raiseOnFocus"), state.raiseOnFocus);
+        obj.insert(QLatin1String("warpMouseToFocus"), state.warpMouseToFocus);
+        obj.insert(QLatin1String("focusFollowsMouseDelayMs"), state.focusFollowsMouseDelayMs);
+        obj.insert(QLatin1String("focusFollowsMouseMaxScrollAmount"), state.focusFollowsMouseMaxScrollAmount);
+        obj.insert(QLatin1String("middleClickPaste"), state.middleClickPaste);
+        obj.insert(QLatin1String("focusStealingPrevention"), state.focusStealingPrevention);
 
-    writeOptionalString(obj, QLatin1String("xkbRules"), m_staged.xkbRules);
-    writeOptionalString(obj, QLatin1String("xkbModel"), m_staged.xkbModel);
-    obj.insert(QLatin1String("xkbLayout"), m_staged.xkbLayout);
-    writeOptionalString(obj, QLatin1String("xkbVariant"), m_staged.xkbVariant);
-    writeOptionalString(obj, QLatin1String("xkbOptions"), m_staged.xkbOptions);
-    obj.insert(QLatin1String("repeatRate"), m_staged.repeatRate);
-    obj.insert(QLatin1String("repeatDelayMs"), m_staged.repeatDelayMs);
-    obj.insert(QLatin1String("numlockOnStartup"), m_staged.numlockOnStartup);
-    writeOptionalString(obj, QLatin1String("layoutToggleShortcut"), m_staged.layoutToggleShortcut);
-    writeOptionalString(obj, QLatin1String("composeKey"), m_staged.composeKey);
-    obj.insert(QLatin1String("perWindowLayout"), m_staged.perWindowLayout);
+        writeOptionalString(obj, QLatin1String("xkbRules"), state.xkbRules);
+        writeOptionalString(obj, QLatin1String("xkbModel"), state.xkbModel);
+        obj.insert(QLatin1String("xkbLayout"), state.xkbLayout);
+        writeOptionalString(obj, QLatin1String("xkbVariant"), state.xkbVariant);
+        writeOptionalString(obj, QLatin1String("xkbOptions"), state.xkbOptions);
+        obj.insert(QLatin1String("repeatRate"), state.repeatRate);
+        obj.insert(QLatin1String("repeatDelayMs"), state.repeatDelayMs);
+        obj.insert(QLatin1String("numlockOnStartup"), state.numlockOnStartup);
+        writeOptionalString(obj, QLatin1String("layoutToggleShortcut"), state.layoutToggleShortcut);
+        writeOptionalString(obj, QLatin1String("composeKey"), state.composeKey);
+        obj.insert(QLatin1String("perWindowLayout"), state.perWindowLayout);
 
-    // Sparse persistence for device sub-sections: only create/update sub-objects that
-    // already exist on disk or were modified in this edit.
-    if (obj.contains(QLatin1String("mouse")) || !m_staged.mouseEqual(m_saved)) {
         QJsonObject mo = obj.value(QLatin1String("mouse")).toObject();
-        mo.insert(QLatin1String("accelSpeed"), m_staged.mouseAccelSpeed);
-        mo.insert(QLatin1String("accelProfile"), m_staged.mouseAccelProfile);
-        mo.insert(QLatin1String("naturalScroll"), m_staged.mouseNaturalScroll);
-        mo.insert(QLatin1String("leftHanded"), m_staged.mouseLeftHanded);
-        mo.insert(QLatin1String("middleEmulation"), m_staged.mouseMiddleEmulation);
-        mo.insert(QLatin1String("scrollFactor"), m_staged.mouseScrollFactor);
-        mo.insert(QLatin1String("scrollMethod"), m_staged.mouseScrollMethod);
-        mo.insert(QLatin1String("scrollButton"), m_staged.mouseScrollButton);
-        mo.insert(QLatin1String("scrollButtonLock"), m_staged.mouseScrollButtonLock);
+        mo.insert(QLatin1String("accelSpeed"), state.mouseAccelSpeed);
+        mo.insert(QLatin1String("accelProfile"), state.mouseAccelProfile);
+        mo.insert(QLatin1String("naturalScroll"), state.mouseNaturalScroll);
+        mo.insert(QLatin1String("leftHanded"), state.mouseLeftHanded);
+        mo.insert(QLatin1String("middleEmulation"), state.mouseMiddleEmulation);
+        mo.insert(QLatin1String("scrollFactor"), state.mouseScrollFactor);
+        mo.insert(QLatin1String("scrollMethod"), state.mouseScrollMethod);
+        mo.insert(QLatin1String("scrollButton"), state.mouseScrollButton);
+        mo.insert(QLatin1String("scrollButtonLock"), state.mouseScrollButtonLock);
         obj.insert(QLatin1String("mouse"), mo);
-    }
 
-    if (obj.contains(QLatin1String("touchpad")) || !m_staged.touchpadEqual(m_saved)) {
         QJsonObject tp = obj.value(QLatin1String("touchpad")).toObject();
-        tp.insert(QLatin1String("tapToClick"), m_staged.touchpadTapToClick);
-        tp.insert(QLatin1String("tapAndDrag"), m_staged.touchpadTapAndDrag);
-        tp.insert(QLatin1String("tapDragLock"), m_staged.touchpadTapDragLock);
-        tp.insert(QLatin1String("tapButtonMap"), m_staged.touchpadTapButtonMap);
-        tp.insert(QLatin1String("naturalScroll"), m_staged.touchpadNaturalScroll);
-        tp.insert(QLatin1String("disableWhileTyping"), m_staged.touchpadDisableWhileTyping);
-        tp.insert(QLatin1String("leftHanded"), m_staged.touchpadLeftHanded);
-        tp.insert(QLatin1String("middleEmulation"), m_staged.touchpadMiddleEmulation);
-        tp.insert(QLatin1String("scrollMethod"), m_staged.touchpadScrollMethod);
-        tp.insert(QLatin1String("clickMethod"), m_staged.touchpadClickMethod);
-        tp.insert(QLatin1String("accelProfile"), m_staged.touchpadAccelProfile);
-        tp.insert(QLatin1String("accelSpeed"), m_staged.touchpadAccelSpeed);
-        tp.insert(QLatin1String("scrollFactor"), m_staged.touchpadScrollFactor);
-        tp.insert(QLatin1String("sendEventsMode"), m_staged.touchpadSendEventsMode);
+        tp.insert(QLatin1String("tapToClick"), state.touchpadTapToClick);
+        tp.insert(QLatin1String("tapAndDrag"), state.touchpadTapAndDrag);
+        tp.insert(QLatin1String("tapDragLock"), state.touchpadTapDragLock);
+        tp.insert(QLatin1String("tapButtonMap"), state.touchpadTapButtonMap);
+        tp.insert(QLatin1String("naturalScroll"), state.touchpadNaturalScroll);
+        tp.insert(QLatin1String("disableWhileTyping"), state.touchpadDisableWhileTyping);
+        tp.insert(QLatin1String("leftHanded"), state.touchpadLeftHanded);
+        tp.insert(QLatin1String("middleEmulation"), state.touchpadMiddleEmulation);
+        tp.insert(QLatin1String("scrollMethod"), state.touchpadScrollMethod);
+        tp.insert(QLatin1String("clickMethod"), state.touchpadClickMethod);
+        tp.insert(QLatin1String("accelProfile"), state.touchpadAccelProfile);
+        tp.insert(QLatin1String("accelSpeed"), state.touchpadAccelSpeed);
+        tp.insert(QLatin1String("scrollFactor"), state.touchpadScrollFactor);
+        tp.insert(QLatin1String("sendEventsMode"), state.touchpadSendEventsMode);
         obj.insert(QLatin1String("touchpad"), tp);
-    }
 
-    if (obj.contains(QLatin1String("trackpoint")) || !m_staged.trackpointEqual(m_saved)) {
         QJsonObject trk = obj.value(QLatin1String("trackpoint")).toObject();
-        trk.insert(QLatin1String("accelSpeed"), m_staged.trackpointAccelSpeed);
-        trk.insert(QLatin1String("accelProfile"), m_staged.trackpointAccelProfile);
-        trk.insert(QLatin1String("naturalScroll"), m_staged.trackpointNaturalScroll);
-        trk.insert(QLatin1String("scrollFactor"), m_staged.trackpointScrollFactor);
-        trk.insert(QLatin1String("scrollButton"), m_staged.trackpointScrollButton);
-        trk.insert(QLatin1String("scrollButtonLock"), m_staged.trackpointScrollButtonLock);
+        trk.insert(QLatin1String("accelSpeed"), state.trackpointAccelSpeed);
+        trk.insert(QLatin1String("accelProfile"), state.trackpointAccelProfile);
+        trk.insert(QLatin1String("naturalScroll"), state.trackpointNaturalScroll);
+        trk.insert(QLatin1String("scrollFactor"), state.trackpointScrollFactor);
+        trk.insert(QLatin1String("scrollButton"), state.trackpointScrollButton);
+        trk.insert(QLatin1String("scrollButtonLock"), state.trackpointScrollButtonLock);
         obj.insert(QLatin1String("trackpoint"), trk);
-    }
 
-    if (obj.contains(QLatin1String("tablet")) || !m_staged.tabletEqual(m_saved)) {
         QJsonObject tab = obj.value(QLatin1String("tablet")).toObject();
-        writeOptionalString(tab, QLatin1String("outputName"), m_staged.tabletOutputName);
-        tab.insert(QLatin1String("leftHanded"), m_staged.tabletLeftHanded);
-        tab.insert(QLatin1String("rotationDegrees"), m_staged.tabletRotationDegrees);
-        tab.insert(QLatin1String("relativeMode"), m_staged.tabletRelativeMode);
-        tab.insert(QLatin1String("regionX"), m_staged.tabletRegionX);
-        tab.insert(QLatin1String("regionY"), m_staged.tabletRegionY);
-        tab.insert(QLatin1String("regionW"), m_staged.tabletRegionW);
-        tab.insert(QLatin1String("regionH"), m_staged.tabletRegionH);
-        tab.insert(QLatin1String("pressureMin"), m_staged.tabletPressureMin);
-        tab.insert(QLatin1String("pressureMax"), m_staged.tabletPressureMax);
-        tab.insert(QLatin1String("pressureGamma"), m_staged.tabletPressureGamma);
+        writeOptionalString(tab, QLatin1String("outputName"), state.tabletOutputName);
+        tab.insert(QLatin1String("leftHanded"), state.tabletLeftHanded);
+        tab.insert(QLatin1String("rotationDegrees"), state.tabletRotationDegrees);
+        tab.insert(QLatin1String("relativeMode"), state.tabletRelativeMode);
+        tab.insert(QLatin1String("regionX"), state.tabletRegionX);
+        tab.insert(QLatin1String("regionY"), state.tabletRegionY);
+        tab.insert(QLatin1String("regionW"), state.tabletRegionW);
+        tab.insert(QLatin1String("regionH"), state.tabletRegionH);
+        tab.insert(QLatin1String("pressureMin"), state.tabletPressureMin);
+        tab.insert(QLatin1String("pressureMax"), state.tabletPressureMax);
+        tab.insert(QLatin1String("pressureGamma"), state.tabletPressureGamma);
         obj.insert(QLatin1String("tablet"), tab);
-    }
 
-    if (obj.contains(QLatin1String("touch")) || !m_staged.touchEqual(m_saved)) {
         QJsonObject touch = obj.value(QLatin1String("touch")).toObject();
-        writeOptionalString(touch, QLatin1String("outputName"), m_staged.touchOutputName);
+        writeOptionalString(touch, QLatin1String("outputName"), state.touchOutputName);
         if (touch.isEmpty()) {
             obj.remove(QLatin1String("touch"));
         } else {
             obj.insert(QLatin1String("touch"), touch);
         }
-    }
 
-    if (m_staged.deviceOverrides.isEmpty()) {
-        obj.remove(QLatin1String("devices"));
-    } else {
-        obj.insert(QLatin1String("devices"), m_staged.deviceOverrides);
-    }
-
-    if (!m_store->writeSectionObject(QStringLiteral("input"), obj, err)) {
+        const QJsonArray devices = withEntries(
+            obj.value(QLatin1String("devices")).toArray(), m_saved.deviceOverrides, state.deviceOverrides,
+            [](const QJsonValue& device) {
+                return hasValidOverrideMatcher(device.toObject());
+            },
+            [](const QJsonValue& device) {
+                const QJsonObject keys = device.toObject();
+                return QStringList{keys.value(QLatin1String("matchName")).toString().trimmed(),
+                                   keys.value(QLatin1String("vendorId")).toVariant().toString(),
+                                   keys.value(QLatin1String("productId")).toVariant().toString()}
+                    .join(QLatin1Char('\n'));
+            });
+        if (devices.isEmpty()) {
+            obj.remove(QLatin1String("devices"));
+        } else {
+            obj.insert(QLatin1String("devices"), devices);
+        }
+    };
+    if (!m_store->saveSection(QStringLiteral("input"), m_saved, m_staged, write, err)) {
         Q_EMIT applyResult(false, err);
         return;
     }

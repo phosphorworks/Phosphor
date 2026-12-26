@@ -240,21 +240,17 @@ void AccessibilityPageController::apply()
         return;
     }
 
-    QJsonObject obj;
     QString err;
-    if (!m_store->readSectionObject(QStringLiteral("accessibility"), obj, err)) {
-        Q_EMIT applyResult(false, err);
-        return;
-    }
-    obj.insert(QLatin1String("zoom"), m_staged.zoomFactor);
-    obj.insert(QLatin1String("zoomStep"), m_staged.zoomStep);
-    obj.insert(QLatin1String("zoomTracking"), m_staged.zoomTracking);
-    obj.insert(QLatin1String("followPointer"), m_staged.followPointer);
-    obj.insert(QLatin1String("invertColors"), m_staged.invertColors);
-    obj.insert(QLatin1String("grayscale"), m_staged.grayscale);
-    obj.insert(QLatin1String("reducedMotion"), m_staged.reducedMotion);
-
-    if (!m_store->writeSectionObject(QStringLiteral("accessibility"), obj, err)) {
+    const auto write = [](const AccessibilityConfigState& state, QJsonObject& obj) {
+        obj.insert(QLatin1String("zoom"), state.zoomFactor);
+        obj.insert(QLatin1String("zoomStep"), state.zoomStep);
+        obj.insert(QLatin1String("zoomTracking"), state.zoomTracking);
+        obj.insert(QLatin1String("followPointer"), state.followPointer);
+        obj.insert(QLatin1String("invertColors"), state.invertColors);
+        obj.insert(QLatin1String("grayscale"), state.grayscale);
+        obj.insert(QLatin1String("reducedMotion"), state.reducedMotion);
+    };
+    if (!m_store->saveSection(QStringLiteral("accessibility"), m_saved, m_staged, write, err)) {
         Q_EMIT applyResult(false, err);
         return;
     }

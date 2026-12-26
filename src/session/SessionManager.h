@@ -181,9 +181,6 @@ public:
         return m_options.cursorSize;
     }
 
-    /// True when @p name is a valid POSIX environment variable name not reserved by core session state.
-    [[nodiscard]] static bool isValidUserEnvironmentName(const QString& name) noexcept;
-
     /// Update custom user environment variables exported to child processes and session activation.
     void setExtraEnvironment(const QMap<QString, QString>& env);
     [[nodiscard]] QMap<QString, QString> extraEnvironment() const

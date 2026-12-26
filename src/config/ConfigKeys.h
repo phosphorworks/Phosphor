@@ -9,9 +9,11 @@
 #include <QList>
 #include <QString>
 #include <QStringList>
+#include <QVariantList>
 #include <QVariantMap>
 
 #include <cstdint>
+#include <functional>
 #include <span>
 
 namespace Phosphor {
@@ -84,8 +86,39 @@ struct CheckedConfig
 /// The keys of @p root that no part of the table names, also those in the entries of the lists
 [[nodiscard]] QStringList unknownConfigKeys(const QJsonObject& root);
 
+/// What is wrong in a file, for config.validate and for the settings pages. Each line has a `path`, a `severity` and a
+/// `message`.
+struct ConfigReport
+{
+    QVariantList errors;
+    QVariantList warnings;
+};
+[[nodiscard]] ConfigReport configReport(const QJsonObject& root);
+
+/// Why @p entry is wrong in the list @p path, for example "binds". It is empty for a good entry.
+[[nodiscard]] QString listEntryMistake(QLatin1StringView path, const QJsonValue& entry);
+
+/// What tells @p entry from the others in the list @p path, for example the keys of a binding in one spelling. It is
+/// empty when the entry does not say.
+[[nodiscard]] QString listEntryIdentity(QLatin1StringView path, const QJsonValue& entry);
+
+/// Whether @p value is a command: text, or a list of texts
+[[nodiscard]] bool isCommand(const QJsonValue& value);
+
+/// @p root with one spelling for each setting that has several: the first name has the value that counts. It changes
+/// only the settings whose first name @p isIncluded accepts.
+[[nodiscard]] QJsonObject withOneSpelling(const QJsonObject& root,
+                                          const std::function<bool(const QString& path)>& isIncluded = {});
+
 /// The JSON Schema of the keys, by section: the `properties` of the root
 [[nodiscard]] QVariantMap configKeysSchema();
+
+/// Whether @p combo is a shortcut, a mouse button, the wheel or a switch that a key binding can have
+[[nodiscard]] bool isKeyCombination(const QString& combo);
+
+/// Whether the user can set the variable @p name for the programs of the session. Phosphor sets some variables itself,
+/// and a program loader or a shell reads others.
+[[nodiscard]] bool isValidEnvironmentName(const QString& name) noexcept;
 
 /// The number of an output transform (0 to 7) from its number or its name.
 [[nodiscard]] bool parseOutputTransformValue(const QJsonValue& value, std::int32_t& outTransform);

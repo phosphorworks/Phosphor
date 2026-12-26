@@ -158,32 +158,23 @@ void WorkspacesPageController::apply()
         return;
     }
     QString err;
-    const State target = m_staged;
-    const bool ok = m_store->mutateRoot(
-        [&target](QJsonObject& root) {
-            QJsonObject obj = root.value(QLatin1String("workspaces")).toObject();
-            const State defaults{};
-            const auto setOrRemove = [&obj](QLatin1String key, const QJsonValue& value, const QJsonValue& standard) {
-                if (value == standard) {
-                    obj.remove(key);
-                } else {
-                    obj.insert(key, value);
-                }
-            };
-            setOrRemove(QLatin1String("dynamic"), target.dynamic, defaults.dynamic);
-            setOrRemove(QLatin1String("count"), target.count, defaults.count);
-            setOrRemove(QLatin1String("mode"),
-                        target.perOutput ? QStringLiteral("per-output") : QStringLiteral("global"),
-                        QStringLiteral("global"));
-            setOrRemove(QLatin1String("wrap"), target.wrap, defaults.wrap);
-            setOrRemove(QLatin1String("names"), QJsonArray::fromStringList(target.names), QJsonArray());
-            if (obj.isEmpty()) {
-                root.remove(QLatin1String("workspaces"));
+    const auto write = [](const State& state, QJsonObject& obj) {
+        const State defaults{};
+        const auto setOrRemove = [&obj](QLatin1String key, const QJsonValue& value, const QJsonValue& standard) {
+            if (value == standard) {
+                obj.remove(key);
             } else {
-                root.insert(QLatin1String("workspaces"), obj);
+                obj.insert(key, value);
             }
-        },
-        QStringLiteral("workspaces"), err);
+        };
+        setOrRemove(QLatin1String("dynamic"), state.dynamic, defaults.dynamic);
+        setOrRemove(QLatin1String("count"), state.count, defaults.count);
+        setOrRemove(QLatin1String("mode"), state.perOutput ? QStringLiteral("per-output") : QStringLiteral("global"),
+                    QStringLiteral("global"));
+        setOrRemove(QLatin1String("wrap"), state.wrap, defaults.wrap);
+        setOrRemove(QLatin1String("names"), QJsonArray::fromStringList(state.names), QJsonArray());
+    };
+    const bool ok = m_store->saveSection(QStringLiteral("workspaces"), m_saved, m_staged, write, err);
     if (!ok) {
         Q_EMIT applyResult(false, err);
         return;

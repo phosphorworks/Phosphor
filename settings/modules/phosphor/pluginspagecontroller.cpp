@@ -265,27 +265,23 @@ void PluginsPageController::apply()
         return;
     }
 
-    QJsonObject obj;
     QString err;
-    if (!m_store->readSectionObject(QStringLiteral("plugins"), obj, err)) {
-        Q_EMIT applyResult(false, err);
-        return;
-    }
-    obj.insert(QLatin1String("enabled"), m_staged.enabled);
-    QJsonArray pathArr;
-    for (const QString& p : m_staged.paths) {
-        pathArr.append(p);
-    }
-    obj.insert(QLatin1String("paths"), pathArr);
-    QJsonArray disabledArr;
-    for (const QString& idStr : m_staged.disabled) {
-        disabledArr.append(idStr);
-    }
-    obj.insert(QLatin1String("disabled"), disabledArr);
-    obj.insert(QLatin1String("timeoutMs"), m_staged.timeoutMs);
-    obj.insert(QLatin1String("memoryCapMiB"), m_staged.memoryCapMiB);
-
-    if (!m_store->writeSectionObject(QStringLiteral("plugins"), obj, err)) {
+    const auto write = [](const PluginsState& state, QJsonObject& obj) {
+        obj.insert(QLatin1String("enabled"), state.enabled);
+        QJsonArray pathArr;
+        for (const QString& p : state.paths) {
+            pathArr.append(p);
+        }
+        obj.insert(QLatin1String("paths"), pathArr);
+        QJsonArray disabledArr;
+        for (const QString& idStr : state.disabled) {
+            disabledArr.append(idStr);
+        }
+        obj.insert(QLatin1String("disabled"), disabledArr);
+        obj.insert(QLatin1String("timeoutMs"), state.timeoutMs);
+        obj.insert(QLatin1String("memoryCapMiB"), state.memoryCapMiB);
+    };
+    if (!m_store->saveSection(QStringLiteral("plugins"), m_saved, m_staged, write, err)) {
         Q_EMIT applyResult(false, err);
         return;
     }

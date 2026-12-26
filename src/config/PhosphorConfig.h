@@ -6,6 +6,7 @@
 #include <backend/IBackend.h>
 #include <config/ConfigFileFingerprint.h>
 #include <config/ConfigKeys.h>
+#include <config/PluginsConfig.h>
 #include <core/AccessibilityState.h>
 #include <core/Compositor.h>
 #include <core/DecorationStyle.h>
@@ -48,22 +49,6 @@ struct ConfigBindEntry
     std::string submap;
     std::string action;
     std::vector<std::string> command;
-};
-
-struct PluginsConfig
-{
-    static constexpr std::int32_t kMinTimeoutMs = 10;
-    static constexpr std::int32_t kMaxTimeoutMs = 5000;
-    static constexpr std::int32_t kDefaultTimeoutMs = 100;
-    static constexpr std::int32_t kMinMemoryCapMiB = 1;
-    static constexpr std::int32_t kMaxMemoryCapMiB = 256;
-    static constexpr std::int32_t kDefaultMemoryCapMiB = 16;
-
-    bool enabled = true;
-    QStringList paths;
-    QStringList disabled;
-    std::int32_t timeoutMs = kDefaultTimeoutMs;
-    std::int32_t memoryCapMiB = kDefaultMemoryCapMiB;
 };
 
 struct StartupConfig

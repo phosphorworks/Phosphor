@@ -3,8 +3,14 @@
 
 #include <config/ConfigKeys.h>
 
-#include <config/PhosphorConfig.h>
-#include <session/SessionManager.h>
+#include <backend/VrrMode.h>
+#include <config/PluginsConfig.h>
+#include <core/AccessibilityState.h>
+#include <core/ColorState.h>
+#include <core/DecorationStyle.h>
+#include <core/Input.h>
+#include <core/WorkspaceConfig.h>
+#include <xwayland/XwaylandTypes.h>
 
 #include <QColor>
 #include <QJsonArray>
@@ -149,15 +155,6 @@ bool isProfileName(const QJsonValue& value)
 bool isAppIdList(const QJsonValue& value)
 {
     return isListOf(value, &isShortName);
-}
-
-bool isCommand(const QJsonValue& value)
-{
-    if (value.isString()) {
-        const QStringList parts = QProcess::splitCommand(value.toString());
-        return !parts.isEmpty() && !parts.first().isEmpty();
-    }
-    return isTextList(value) && !value.toArray().first().toString().isEmpty();
 }
 
 /// Also an empty one, because an entry with an action needs no command
@@ -1003,7 +1000,8 @@ void setValueAt(QJsonObject& object, const QStringList& path, const QJsonValue& 
 }
 
 /// The value of @p path in @p used, also when it has another spelling there
-QJsonValue valueInUse(const QJsonObject& used, const QString& path)
+QJsonValue valueInUse(const QJsonObject& used, const QString& path,
+                      const std::function<bool(const QString& name, const QJsonValue& value)>& isAccepted = {})
 {
     const auto spellings = std::ranges::find_if(Spellings, [&path](const auto& names) {
         return std::ranges::contains(names, path);
@@ -1022,7 +1020,8 @@ QJsonValue valueInUse(const QJsonObject& used, const QString& path)
         if (section.isObject()) {
             depth = names.size();
         }
-        if (const QJsonValue value = section.toObject().value(names.last()); !value.isUndefined()) {
+        if (const QJsonValue value = section.toObject().value(names.last());
+            !value.isUndefined() && (!isAccepted || isAccepted(name, value))) {
             return value;
         }
     }
@@ -1041,7 +1040,7 @@ void checkEnvironment(QJsonObject& root, const QJsonObject& used, const QString&
     const QJsonObject variables = value.toObject();
     QJsonObject checked = variables;
     for (auto it = variables.begin(); it != variables.end(); ++it) {
-        const bool isAllowed = SessionManager::isValidUserEnvironmentName(it.key().trimmed());
+        const bool isAllowed = isValidEnvironmentName(it.key().trimmed());
         QString reason;
         if (!isAllowed) {
             reason = QStringLiteral("the name is not allowed");
@@ -1080,6 +1079,62 @@ void checkEnvironment(QJsonObject& root, const QJsonObject& used, const QString&
 }
 
 } // namespace
+
+bool isCommand(const QJsonValue& value)
+{
+    if (value.isString()) {
+        const QStringList parts = QProcess::splitCommand(value.toString());
+        return !parts.isEmpty() && !parts.first().isEmpty();
+    }
+    return isTextList(value) && !value.toArray().first().toString().isEmpty();
+}
+
+QString listEntryMistake(QLatin1StringView path, const QJsonValue& entry)
+{
+    const auto list = std::ranges::find(Lists, path, &ConfigList::path);
+    return list == std::end(Lists) ? QString() : entryMistake(*list, entry);
+}
+
+QString listEntryIdentity(QLatin1StringView path, const QJsonValue& entry)
+{
+    const auto list = std::ranges::find(Lists, path, &ConfigList::path);
+    return list == std::end(Lists) ? QString() : list->identity(entry.toObject());
+}
+
+QJsonObject withOneSpelling(const QJsonObject& root, const std::function<bool(const QString& path)>& isIncluded)
+{
+    const auto isGood = [](const QString& name, const QJsonValue& value) {
+        const auto key = std::ranges::find(Keys, name, &ConfigKey::path);
+        return key == std::end(Keys) || wrongValueReason(*key, value).isEmpty();
+    };
+    QJsonObject result = root;
+    for (const auto& names : Spellings) {
+        const QString path(names.front());
+        if (isIncluded && !isIncluded(path)) {
+            continue;
+        }
+        bool hasOther = false;
+        for (const QLatin1StringView name : std::span(names).subspan(1)) {
+            const QStringList place = QString(name).split(u'.');
+            if (!name.isEmpty() && !valueAt(root, place).isUndefined()) {
+                setValueAt(result, place, QJsonValue::Undefined);
+                hasOther = true;
+            }
+        }
+        if (!hasOther) {
+            continue;
+        }
+        QJsonValue value = valueInUse(root, path, isGood);
+        if (value.isUndefined()) {
+            value = valueInUse(root, path);
+        }
+        const QStringList place = path.split(u'.');
+        if (!value.isUndefined() || !valueAt(result, place).isUndefined()) {
+            setValueAt(result, place, value);
+        }
+    }
+    return result;
+}
 
 std::span<const ConfigKey> configKeys()
 {
@@ -1314,19 +1369,59 @@ QVariantMap configKeysSchema()
     return properties;
 }
 
+bool isValidEnvironmentName(const QString& name) noexcept
+{
+    if (name.isEmpty() || name.size() > 128) {
+        return false;
+    }
+    for (qsizetype i = 0; i < name.size(); ++i) {
+        const ushort uc = name.at(i).unicode();
+        const bool isAlpha = (uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z') || uc == '_';
+        const bool isDigit = (uc >= '0' && uc <= '9');
+        if (i == 0 ? !isAlpha : (!isAlpha && !isDigit)) {
+            return false;
+        }
+    }
+    // Protect core session transport, compositor-managed, and loader/shell-hijack keys.
+    if (name.startsWith(QLatin1String("LD_"))) {
+        return false;
+    }
+    static constexpr QLatin1String kReservedKeys[] = {
+        QLatin1String("WAYLAND_DISPLAY"),
+        QLatin1String("PHOSPHOR_SOCKET"),
+        QLatin1String("PHOSPHOR_PLACEMENT_SOCKET"),
+        QLatin1String("XDG_SESSION_TYPE"),
+        QLatin1String("DISPLAY"),
+        QLatin1String("XAUTHORITY"),
+        QLatin1String("XDG_CURRENT_DESKTOP"),
+        QLatin1String("XDG_RUNTIME_DIR"),
+        QLatin1String("XDG_SESSION_ID"),
+        QLatin1String("DBUS_SESSION_BUS_ADDRESS"),
+        QLatin1String("QT_QPA_PLATFORM"),
+        QLatin1String("XCURSOR_THEME"),
+        QLatin1String("XCURSOR_SIZE"),
+        QLatin1String("GCONV_PATH"),
+        QLatin1String("HOSTALIASES"),
+        QLatin1String("BASH_ENV"),
+        QLatin1String("ENV"),
+        QLatin1String("IFS"),
+    };
+    for (const QLatin1String reserved : kReservedKeys) {
+        if (name == reserved) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool parseOutputTransformValue(const QJsonValue& val, std::int32_t& outTransform)
 {
     if (val.isDouble()) {
-        const double d = val.toDouble();
-        if (!std::isfinite(d) || d < -0.5 || d > 7.5) {
+        if (!isWholeNumberIn(val, 0, 7)) {
             return false;
         }
-        const int n = static_cast<int>(std::lround(d));
-        if (n >= 0 && n <= 7) {
-            outTransform = n;
-            return true;
-        }
-        return false;
+        outTransform = val.toInt();
+        return true;
     }
     if (!val.isString()) {
         return false;
@@ -1371,6 +1466,28 @@ bool parseOutputTransformValue(const QJsonValue& val, std::int32_t& outTransform
         return true;
     }
     return false;
+}
+
+bool isKeyCombination(const QString& combo)
+{
+    return !triggerOf({{QLatin1StringView("combo"), combo}}).isEmpty();
+}
+
+ConfigReport configReport(const QJsonObject& root)
+{
+    const auto lineOf = [](const QString& path, const QString& severity, const QString& message) {
+        return QVariantMap{{QStringLiteral("path"), path},
+                           {QStringLiteral("severity"), severity},
+                           {QStringLiteral("message"), message}};
+    };
+    ConfigReport report;
+    for (const QString& key : unknownConfigKeys(root)) {
+        report.warnings.append(lineOf(key, QStringLiteral("warning"), QStringLiteral("Unknown setting.")));
+    }
+    for (const ConfigMistake& mistake : checkConfig(root, {}).mistakes) {
+        report.errors.append(lineOf(mistake.path, QStringLiteral("error"), mistake.reason + QLatin1Char('.')));
+    }
+    return report;
 }
 
 } // namespace Phosphor

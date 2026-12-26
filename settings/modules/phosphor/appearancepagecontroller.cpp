@@ -344,40 +344,31 @@ void AppearancePageController::apply()
     }
 
     QString err;
-    const State target = m_staged;
-    const State defaults{};
-    const bool ok = m_store->mutateRoot(
-        [&target, &defaults](QJsonObject& root) {
-            QJsonObject obj = root.value(QLatin1String("appearance")).toObject();
-            auto setOrRemoveStr = [&](QLatin1String key, const QString& val, const QString& defVal) {
-                if (val == defVal) {
-                    obj.remove(key);
-                } else {
-                    obj.insert(key, val);
-                }
-            };
-            auto setOrRemoveInt = [&](QLatin1String key, int val, int defVal) {
-                if (val == defVal) {
-                    obj.remove(key);
-                } else {
-                    obj.insert(key, val);
-                }
-            };
-
-            setOrRemoveStr(QLatin1String("fixedWidthFont"), target.fixedWidthFont, defaults.fixedWidthFont);
-            setOrRemoveInt(QLatin1String("fixedWidthFontSize"), target.fixedWidthFontSize, defaults.fixedWidthFontSize);
-            setOrRemoveStr(QLatin1String("subpixelRendering"), target.subpixelRendering, defaults.subpixelRendering);
-            setOrRemoveStr(QLatin1String("fontHinting"), target.fontHinting, defaults.fontHinting);
-            setOrRemoveStr(QLatin1String("iconTheme"), target.iconTheme, defaults.iconTheme);
-            setOrRemoveStr(QLatin1String("portalColorScheme"), target.portalColorScheme, defaults.portalColorScheme);
-
-            if (obj.isEmpty()) {
-                root.remove(QLatin1String("appearance"));
+    const auto write = [](const State& state, QJsonObject& obj) {
+        const State defaults{};
+        auto setOrRemoveStr = [&](QLatin1String key, const QString& val, const QString& defVal) {
+            if (val == defVal) {
+                obj.remove(key);
             } else {
-                root.insert(QLatin1String("appearance"), obj);
+                obj.insert(key, val);
             }
-        },
-        QStringLiteral("appearance"), err);
+        };
+        auto setOrRemoveInt = [&](QLatin1String key, int val, int defVal) {
+            if (val == defVal) {
+                obj.remove(key);
+            } else {
+                obj.insert(key, val);
+            }
+        };
+
+        setOrRemoveStr(QLatin1String("fixedWidthFont"), state.fixedWidthFont, defaults.fixedWidthFont);
+        setOrRemoveInt(QLatin1String("fixedWidthFontSize"), state.fixedWidthFontSize, defaults.fixedWidthFontSize);
+        setOrRemoveStr(QLatin1String("subpixelRendering"), state.subpixelRendering, defaults.subpixelRendering);
+        setOrRemoveStr(QLatin1String("fontHinting"), state.fontHinting, defaults.fontHinting);
+        setOrRemoveStr(QLatin1String("iconTheme"), state.iconTheme, defaults.iconTheme);
+        setOrRemoveStr(QLatin1String("portalColorScheme"), state.portalColorScheme, defaults.portalColorScheme);
+    };
+    const bool ok = m_store->saveSection(QStringLiteral("appearance"), m_saved, m_staged, write, err);
 
     if (!ok) {
         Q_EMIT applyResult(false, err);

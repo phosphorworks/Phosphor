@@ -3,8 +3,12 @@
 
 #include "phosphorconfigstore.h"
 
+#include "jsonedit.h"
+
 #include "phosphoripcbridge.h"
 #include "phosphormodulelogging.h"
+
+#include <config/ConfigKeys.h>
 
 #include <PhosphorConfig/JsonBackend.h>
 #include <PhosphorControl/ApplicationController.h>
@@ -16,6 +20,8 @@
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QTimer>
+
+#include <algorithm>
 
 namespace Phosphor::ControlModule {
 
@@ -56,7 +62,10 @@ bool PhosphorConfigStore::readRoot(QJsonObject& outRoot, QString& errorOut) cons
         errorOut = QCoreApplication::translate("phosphor", "Configuration backend is unavailable.");
         return false;
     }
-    const QString reloadErr = m_backend->reload();
+    QString reloadErr = m_backend->reload();
+    if (reloadErr.isEmpty() && m_backend->loadFailed() && m_backend->blankFile()) {
+        reloadErr = QCoreApplication::translate("phosphor", "%1 is empty").arg(m_backend->filePath());
+    }
     if (!reloadErr.isEmpty() || m_backend->loadFailed()) {
         errorOut = reloadErr.isEmpty()
             ? QCoreApplication::translate("phosphor", "Could not read Phosphor configuration file.")
@@ -73,7 +82,7 @@ bool PhosphorConfigStore::readSectionObject(const QString& section, QJsonObject&
     if (!readRoot(root, errorOut)) {
         return false;
     }
-    outObj = root.value(section).toObject();
+    outObj = withOneSpelling(root).value(section).toObject();
     return true;
 }
 
@@ -129,6 +138,33 @@ bool PhosphorConfigStore::mutateRoot(const std::function<void(QJsonObject&)>& mu
     }
     Q_EMIT fileWritten(sectionLabel);
     return true;
+}
+
+bool PhosphorConfigStore::saveChanges(const std::function<void(QJsonObject&)>& writeShown,
+                                      const std::function<void(QJsonObject&)>& writeEdited, const QString& sectionLabel,
+                                      QString& errorOut)
+{
+    return mutateRoot(
+        [&](QJsonObject& root) {
+            QJsonObject shown = withOneSpelling(root);
+            QJsonObject edited = shown;
+            writeShown(shown);
+            writeEdited(edited);
+            // The new value goes to the first spelling of a setting, so the others must not stay beside it.
+            const auto isChanged = [&shown, &edited](const QString& path) {
+                const QStringList names = path.split(u'.');
+                QJsonValue from = shown;
+                QJsonValue to = edited;
+                // One hot corner in the new form hides all of them in the old form.
+                for (const QString& name : names.first(std::min<qsizetype>(names.size(), 2))) {
+                    from = from.toObject().value(name);
+                    to = to.toObject().value(name);
+                }
+                return from != to;
+            };
+            root = withChanges(withOneSpelling(root, isChanged), shown, edited);
+        },
+        sectionLabel, errorOut);
 }
 
 bool PhosphorConfigStore::replaceRootDirect(const QJsonObject& root, const QString& sectionLabel, QString& errorOut)

@@ -73,16 +73,12 @@ void XwaylandPageController::apply()
         return;
     }
 
-    QJsonObject obj;
     QString err;
-    if (!m_store->readSectionObject(QStringLiteral("xwayland"), obj, err)) {
-        Q_EMIT applyResult(false, err);
-        return;
-    }
-    obj.insert(QLatin1String("enabled"), m_staged.enabled);
-    obj.insert(QLatin1String("scaleMode"), m_staged.scaleMode);
-
-    if (!m_store->writeSectionObject(QStringLiteral("xwayland"), obj, err)) {
+    const auto write = [](const XwaylandState& state, QJsonObject& obj) {
+        obj.insert(QLatin1String("enabled"), state.enabled);
+        obj.insert(QLatin1String("scaleMode"), state.scaleMode);
+    };
+    if (!m_store->saveSection(QStringLiteral("xwayland"), m_saved, m_staged, write, err)) {
         Q_EMIT applyResult(false, err);
         return;
     }

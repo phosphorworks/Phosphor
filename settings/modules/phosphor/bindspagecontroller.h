@@ -84,6 +84,7 @@ private:
         bool repeat = false;
         bool onRelease = false;
         bool inhibitBypass = false;
+        /// The entry in the file. It is empty for one that the user added.
         QJsonObject rawObject;
 
         bool operator==(const BindEntry& other) const noexcept
@@ -94,11 +95,25 @@ private:
         }
     };
 
-    [[nodiscard]] bool loadFromStore(QList<BindEntry>& outEntries, QList<QJsonObject>& outDisabledEntries,
-                                     bool& outUseDefaultBinds, QString& errorOut) const;
+    /// What config.json has for this page
+    struct State
+    {
+        QList<BindEntry> entries;
+        bool useDefaultBinds = true;
+        /// The IDs of the entries that the page does not show
+        QStringList hiddenIds;
+        /// Whether the page does not show an entry, because it is off or wrong
+        bool hasHidden = false;
+    };
+
+    [[nodiscard]] bool loadFromStore(State& outState, QString& errorOut) const;
+    /// Shows the state of the file again
+    [[nodiscard]] bool readAgain(QString& errorOut);
+    /// Writes @p entries over the list of @p root. The entries that the page does not show stay.
+    void writeState(QJsonObject& root, const QList<BindEntry>& entries, bool useDefaultBinds) const;
+    [[nodiscard]] static QJsonObject toJson(const BindEntry& entry);
     [[nodiscard]] QVariantList toVariantList(const QList<BindEntry>& entries) const;
-    [[nodiscard]] static QString generateUniqueId(const QList<BindEntry>& entries);
-    [[nodiscard]] static bool isValidKeyCombo(const QString& combo);
+    [[nodiscard]] static QString generateUniqueId(const QList<BindEntry>& entries, const QStringList& hiddenIds);
     [[nodiscard]] static bool isValidSubmapName(const QString& submap);
     [[nodiscard]] static QString formatCommandTokens(const QStringList& tokens);
     void setStaged(const QList<BindEntry>& next);
@@ -108,8 +123,10 @@ private:
     QPointer<PhosphorIpcBridge> m_ipc;
     QList<BindEntry> m_saved;
     QList<BindEntry> m_staged;
-    QList<QJsonObject> m_savedDisabledEntries;
-    QList<QJsonObject> m_stagedDisabledEntries;
+    QStringList m_hiddenIds;
+    bool m_hasHidden = false;
+    /// The user went back to the defaults, so a save also takes out what the page does not show.
+    bool m_isReset = false;
     bool m_savedUseDefaultBinds = true;
     bool m_stagedUseDefaultBinds = true;
     QVariantList m_liveBinds;

@@ -21,6 +21,7 @@
 #include <xwaylandpagecontroller.h>
 
 #include <backend/HeadlessBackend.h>
+#include <config/ConfigKeys.h>
 #include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
 #include <ipc/AccessibilityIpcTarget.h>
@@ -53,6 +54,7 @@
 #include <QTest>
 #include <QThread>
 
+#include <algorithm>
 #include <atomic>
 
 using namespace Phosphor;
@@ -117,6 +119,428 @@ class TestPhase14ControlModule final : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    // A page saves only what the user changed on it. The rest of the file stays: a wrong entry, its place, and what
+    // came after the page read the file.
+    void aPageSavesOnlyItsChanges()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")), nullptr);
+        QString error;
+        const auto write = [&](const QByteArray& json) {
+            const QJsonDocument document = QJsonDocument::fromJson(json);
+            QVERIFY(document.isObject());
+            QVERIFY(store.replaceRootDirect(document.object(), QStringLiteral("test"), error));
+        };
+        const auto read = [&](const char* section) {
+            QJsonObject root;
+            return store.readRoot(root, error) ? root.value(QLatin1String(section)) : QJsonValue();
+        };
+        const auto json = [](const QByteArray& text) {
+            return QJsonDocument::fromJson("[" + text + "]").array().first();
+        };
+
+        // The list of key bindings
+        const QByteArray wrong[] = {
+            R"({"combo": "Super+A", "action": 5})",
+            R"({"combo": "Super+B", "command": ["afterglow", 5]})",
+            R"({"combo": "Super+C", "action": "close", "allowWhenLocked": "yes"})",
+            R"({"combo": "Super+D", "action": "close", "id": 7})",
+            R"({"combo": "Super+E", "action": "close", "disabled": "yes"})",
+            R"({"id": "bind-1", "combo": "Super+Foo", "action": "close"})",
+        };
+        const QByteArray good = R"({"combo": "Super+G", "action": "close"})";
+        const QByteArray last = R"({"combo": "Super+H", "command": "afterglow --title  x"})";
+        QByteArray list = good;
+        for (const QByteArray& entry : wrong) {
+            list += ", " + entry;
+        }
+        write("{\"binds\": [" + list + ", " + last + "]}");
+        BindsPageController binds(QStringLiteral("phosphor:binds"), &store, nullptr);
+        QCOMPARE(binds.binds().size(), 2);
+        QVERIFY(binds.addBind(QStringLiteral("Super+N"), QStringLiteral("lambent")));
+        // The ID of a wrong entry is not free.
+        QCOMPARE(binds.binds().at(2).toMap().value(QLatin1String("id")).toString(), QStringLiteral("bind-2"));
+        binds.apply();
+        const QByteArray added = R"({"id": "bind-2", "combo": "Super+N", "command": ["lambent"]})";
+        QCOMPARE(read("binds"), json("[" + list + ", " + last + ", " + added + "]"));
+
+        // The user corrects one entry in the file while the page is open, and changes another one that the page shows.
+        const QByteArray corrected = R"({"combo": "Super+A", "action": "maximize"})";
+        const QByteArray changed = R"({"combo": "Super+G", "action": "minimize"})";
+        write("{\"binds\": [" + changed + ", " + corrected + ", " + last + ", " + added + "]}");
+        QVERIFY(binds.removeBind(2));
+        binds.apply();
+        QCOMPARE(read("binds"), json("[" + changed + ", " + corrected + ", " + last + "]"));
+        QCOMPARE(binds.binds().size(), 3);
+        QVERIFY(!binds.isDirty());
+
+        // For the same keys, the entry of the page counts.
+        write("{\"binds\": [" + changed + ", " + corrected + ", " + last
+              + R"(, {"combo": "super+n", "action": "close"}]})");
+        QVERIFY(binds.addBind(QStringLiteral("Super+N"), QStringLiteral("lambent")));
+        binds.apply();
+        QCOMPARE(read("binds").toArray().size(), 4);
+        QCOMPARE(read("binds").toArray().last().toObject().value(QLatin1String("combo")).toString(),
+                 QStringLiteral("Super+N"));
+
+        // A change gives no entry the ID that the compositor makes for another one.
+        write(R"({"useDefaultBinds": true, "binds": [
+            {"combo": "Super+F1", "disabled": true},
+            {"combo": "Super+F2", "action": "close"},
+            {"combo": "Super+F3", "action": "maximize"},
+            {"id": "config-bind-1", "combo": "Super+F4", "action": "close"}]})");
+        binds.discard();
+        QCOMPARE(binds.binds().size(), 3);
+        QVERIFY(binds.updateBindEx(1,
+                                   {{QStringLiteral("combo"), QStringLiteral("Super+F3")},
+                                    {QStringLiteral("action"), QStringLiteral("minimize")}}));
+        binds.apply();
+        QVERIFY(!read("binds").toArray().at(2).toObject().contains(QLatin1String("id")));
+        PhosphorConfigManager manager(store.configPath());
+        QVERIFY(manager.reload());
+        for (const char* combo : {"Super+F2", "Super+F3", "Super+F4"}) {
+            QVERIFY2(std::ranges::any_of(manager.data().binds,
+                                         [combo](const ConfigBindEntry& bind) {
+                                             return bind.combo == combo;
+                                         }),
+                     combo);
+        }
+
+        // An entry that came after the page read the file keeps its ID, and the new one of the page gets another.
+        write(R"({"binds": []})");
+        binds.discard();
+        QVERIFY(binds.addBind(QStringLiteral("Super+N"), QStringLiteral("lambent")));
+        write(R"({"binds": [{"id": "bind-1", "combo": "Super+M", "action": "close"}]})");
+        binds.apply();
+        QCOMPARE(read("binds").toArray().size(), 2);
+        QCOMPARE(read("binds").toArray().at(1).toObject().value(QLatin1String("id")).toString(),
+                 QStringLiteral("bind-2"));
+
+        // An entry that changed in the file and on the page stays one entry. Two spellings of the same keys are one,
+        // too.
+        write(R"({"useDefaultBinds": true, "binds": [{"id": "b1", "combo": "Super+F1", "action": "close"}]})");
+        binds.discard();
+        QVERIFY(binds.updateBindEx(0,
+                                   {{QStringLiteral("combo"), QStringLiteral("Super+F2")},
+                                    {QStringLiteral("action"), QStringLiteral("close")}}));
+        QVERIFY(binds.addBind(QStringLiteral("Ctrl+Shift+F3"), QStringLiteral("lambent")));
+        write(R"({"useDefaultBinds": true, "binds": [{"id": "b1", "combo": "Super+F1", "action": "maximize"},
+                                                     {"combo": "Shift+Ctrl+F3", "action": "close"}]})");
+        binds.apply();
+        QStringList combos;
+        for (const QJsonValue& entry : read("binds").toArray()) {
+            combos.append(entry.toObject().value(QLatin1String("combo")).toString());
+        }
+        QCOMPARE(combos, (QStringList{QStringLiteral("Super+F2"), QStringLiteral("Ctrl+Shift+F3")}));
+
+        // The page with only wrong entries shows the defaults, and a reset still takes the entries out.
+        write("{\"useDefaultBinds\": true, \"binds\": [" + wrong[0] + "]}");
+        binds.discard();
+        QCOMPARE(binds.binds().size(), 0);
+        QVERIFY(!binds.isDirty());
+        binds.resetToDefaults();
+        QVERIFY(binds.isDirty());
+        binds.apply();
+        QVERIFY(read("binds").isUndefined());
+        QVERIFY(!binds.isDirty());
+    }
+
+    void theStartupPageSavesOnlyItsChanges()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")), nullptr);
+        QString error;
+        const auto write = [&](const QByteArray& json) {
+            const QJsonDocument document = QJsonDocument::fromJson(json);
+            QVERIFY(document.isObject());
+            QVERIFY(store.replaceRootDirect(document.object(), QStringLiteral("test"), error));
+        };
+        const auto root = [&] {
+            QJsonObject object;
+            return store.readRoot(object, error) ? object : QJsonObject{{QLatin1String("error"), error}};
+        };
+        const auto json = [](const QByteArray& text) {
+            return QJsonDocument::fromJson(text).object();
+        };
+
+        write(R"({
+            "startup": {
+                "execOnce": [["sh", 5], "lambent --panel", ["sh", "-c", ""]],
+                "execOnReload": "sh 5",
+                "xdgAutostart": "no",
+                "environment": {"LD_PRELOAD": "a.so", "LEVEL": 5, "EDITOR": "vi"}
+            },
+            "privacy": {"screencastBlockAppIds": ["org.a", 7, ""]}
+        })");
+        StartupPageController page(QStringLiteral("phosphor:startup"), &store);
+        QCOMPARE(page.execOnce(), (QStringList{QStringLiteral("lambent --panel"), QStringLiteral("sh -c")}));
+        QCOMPARE(page.execOnReload(), QStringList());
+        QCOMPARE(page.environment().size(), 1);
+        QCOMPARE(page.screencastBlockAppIds(), QStringList{QStringLiteral("org.a")});
+        QVERIFY(page.setEnvVar(QStringLiteral("PAGER"), QStringLiteral("less")));
+        page.apply();
+        QCOMPARE(root(), json(R"({
+            "startup": {
+                "execOnce": [["sh", 5], "lambent --panel", ["sh", "-c", ""]],
+                "execOnReload": "sh 5",
+                "xdgAutostart": "no",
+                "environment": {"LD_PRELOAD": "a.so", "LEVEL": 5, "EDITOR": "vi", "PAGER": "less"}
+            },
+            "privacy": {"screencastBlockAppIds": ["org.a", 7, ""]}
+        })"));
+
+        // The compositor takes no list with a wrong entry, so a change of the list leaves the wrong entry out.
+        QVERIFY(page.addExecOnce(QStringLiteral("afterglow")));
+        QVERIFY(page.addBlockedAppId(QStringLiteral("org.b")));
+        page.apply();
+        QCOMPARE(root(), json(R"({
+            "startup": {
+                "execOnce": ["lambent --panel", ["sh", "-c", ""], ["afterglow"]],
+                "execOnReload": "sh 5",
+                "xdgAutostart": "no",
+                "environment": {"LD_PRELOAD": "a.so", "LEVEL": 5, "EDITOR": "vi", "PAGER": "less"}
+            },
+            "privacy": {"screencastBlockAppIds": ["org.a", "org.b"]}
+        })"));
+
+        // Back to a value of the defaults, but not with a reset: the wrong ones stay.
+        QVERIFY(page.removeEnvVar(QStringLiteral("EDITOR")));
+        QVERIFY(page.removeEnvVar(QStringLiteral("PAGER")));
+        for (int i = 0; i < 3; ++i) {
+            QVERIFY(page.removeExecOnce(0));
+        }
+        QVERIFY(page.removeBlockedAppId(0));
+        QVERIFY(page.removeBlockedAppId(0));
+        page.apply();
+        QCOMPARE(root(), json(R"({
+            "startup": {
+                "execOnReload": "sh 5",
+                "xdgAutostart": "no",
+                "environment": {"LD_PRELOAD": "a.so", "LEVEL": 5}
+            }
+        })"));
+        QVERIFY(!page.isDirty());
+        page.resetToDefaults();
+        QVERIFY(page.isDirty());
+        page.apply();
+        QCOMPARE(root(), QJsonObject());
+
+        // The order of the commands is the order on the page. A name with a space around it is the same variable.
+        write(R"({"startup": {"execOnce": ["a", "b"], "environment": {"FOO ": "1", " BAR": "2"}}})");
+        page.discard();
+        QVERIFY(page.removeExecOnce(0));
+        QVERIFY(page.addExecOnce(QStringLiteral("a")));
+        QVERIFY(page.setEnvVar(QStringLiteral("FOO"), QStringLiteral("3")));
+        QVERIFY(page.removeEnvVar(QStringLiteral("BAR")));
+        page.apply();
+        QCOMPARE(root(), json(R"({"startup": {"execOnce": ["b", "a"], "environment": {"FOO ": "3"}}})"));
+
+        // A second entry that came later stays, and a section that is no object gets only the change.
+        write(R"({"startup": {"execOnce": ["a"]}, "privacy": 5})");
+        page.discard();
+        write(R"({"startup": {"execOnce": ["a", "a"]}, "privacy": 5})");
+        QVERIFY(page.addExecOnce(QStringLiteral("b")));
+        page.apply();
+        QCOMPARE(root(), json(R"({"startup": {"execOnce": ["a", "a", ["b"]]}, "privacy": 5})"));
+        page.resetToDefaults();
+        page.apply();
+        QCOMPARE(root(), QJsonObject());
+        write(R"({"privacy": {"screencastBlockAppIds": ["org.a", "org.a", "org.b"]}})");
+        page.discard();
+        QVERIFY(page.removeBlockedAppId(0));
+        page.apply();
+        QCOMPARE(root(), json(R"({"privacy": {"screencastBlockAppIds": ["org.b"]}})"));
+
+        // A reset that changes nothing does not count for a later save. It touches no other section.
+        write(R"({"gestures": {"topLeft": "overview"}})");
+        page.discard();
+        page.resetToDefaults();
+        QVERIFY(!page.isDirty());
+        write(R"({"gestures": {"topLeft": "overview"}, "startup": {"exec": ["a"]}})");
+        QVERIFY(page.addExecOnce(QStringLiteral("b")));
+        page.apply();
+        QCOMPARE(root(), json(R"({"gestures": {"topLeft": "overview"},
+                                  "startup": {"exec": ["a"], "execOnce": [["b"]]}})"));
+        page.resetToDefaults();
+        page.apply();
+        QCOMPARE(root(), json(R"({"gestures": {"topLeft": "overview"}})"));
+
+        // A good value in the other spelling counts, and a removed one does not come back from there.
+        write(R"({"startup": {"environment": 5, "env": {"EDITOR": "vi", "PAGER": "less"},
+                              "exec_once": ["lambent"], "exec": ["afterglow"], "own": 1}})");
+        page.discard();
+        QCOMPARE(page.environment().size(), 2);
+        QVERIFY(page.removeEnvVar(QStringLiteral("PAGER")));
+        QVERIFY(page.removeExecOnce(0));
+        page.apply();
+        QCOMPARE(root(), json(R"({"startup": {"environment": {"EDITOR": "vi"}, "exec": ["afterglow"], "own": 1}})"));
+
+        // What the user changes in the file while the page is open stays.
+        write(R"({"startup": {"environment": {"EDITOR": "nano", "PAGER": "less"}, "execOnce": ["lambent"]}})");
+        QVERIFY(page.setEnvVar(QStringLiteral("LEVEL"), QStringLiteral("6")));
+        page.apply();
+        QCOMPARE(root(), json(R"({"startup": {"environment": {"EDITOR": "nano", "PAGER": "less", "LEVEL": "6"},
+                                              "execOnce": ["lambent"]}})"));
+        QCOMPARE(page.execOnce(), QStringList{QStringLiteral("lambent")});
+        QCOMPARE(page.environment().size(), 3);
+    }
+
+    // A change of one setting leaves each other one as the user wrote it, also a wrong one.
+    void theOtherPagesSaveOnlyTheirChanges()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")), nullptr);
+        QString error;
+        const auto parsed = [](const QByteArray& text) {
+            return QJsonDocument::fromJson(text).object();
+        };
+        const auto write = [&](const QByteArray& json) {
+            QVERIFY(!parsed(json).isEmpty());
+            QVERIFY(store.replaceRootDirect(parsed(json), QStringLiteral("test"), error));
+        };
+        const auto root = [&] {
+            QJsonObject object;
+            return store.readRoot(object, error) ? object : QJsonObject{{QLatin1String("error"), error}};
+        };
+
+        write(R"({"cursor": {"size": "big", "hideWhenTyping": 1}})");
+        CursorPageController cursor(QStringLiteral("phosphor:cursor"), &store, nullptr);
+        cursor.setShakeToFind(!cursor.shakeToFind());
+        cursor.apply();
+        QCOMPARE(root(),
+                 parsed(QStringLiteral(R"({"cursor": {"size": "big", "hideWhenTyping": 1, "shakeToFind": %1}})")
+                            .arg(cursor.shakeToFind() ? QStringLiteral("true") : QStringLiteral("false"))
+                            .toUtf8()));
+
+        // One corner changes. The others keep their value, and no old spelling stays beside the new one.
+        write(R"({"gestures": {"topLeft": "overview", "topRight": "none", "edgeTop": 5, "swipeDistancePx": 9999,
+                               "bindings": [7, {"gesture": "swipe:3:up", "action": "overview"}]}})");
+        GesturesPageController gestures(QStringLiteral("phosphor:gestures"), &store, nullptr);
+        QCOMPARE(gestures.topLeft(), QStringLiteral("overview"));
+        gestures.setBottomLeft(QStringLiteral("overview"));
+        gestures.apply();
+        const QJsonObject saved = root().value(QLatin1String("gestures")).toObject();
+        QCOMPARE(saved.value(QLatin1String("hotCorners")).toObject().value(QLatin1String("topLeft")).toString(),
+                 QStringLiteral("overview"));
+        QCOMPARE(saved.value(QLatin1String("hotCorners")).toObject().value(QLatin1String("bottomLeft")).toString(),
+                 QStringLiteral("overview"));
+        QVERIFY(!saved.contains(QLatin1String("topLeft")));
+        QCOMPARE(saved.value(QLatin1String("edgeTop")).toInt(), 5);
+        QCOMPARE(saved.value(QLatin1String("swipeDistancePx")).toInt(), 9999);
+        QCOMPARE(saved.value(QLatin1String("bindings")).toArray().size(), 2);
+
+        write(R"({"input": {"repeatRate": "fast", "mouse": {"accelSpeed": 7, "own": 1},
+                            "devices": [{"leftHanded": true}, {"matchName": "A"}, {"matchName": "B"}]}})");
+        InputPageController input(QStringLiteral("phosphor:input"), &store);
+        input.removeDeviceOverride(0);
+        input.apply();
+        QCOMPARE(root(), parsed(R"({"input": {"repeatRate": "fast", "mouse": {"accelSpeed": 7, "own": 1},
+                                              "devices": [{"leftHanded": true}, {"matchName": "B"}]}})"));
+
+        // A section that is no object gets only the change, and an entry with a new name keeps its place.
+        write(R"({"input": 5})");
+        input.discard();
+        input.addDeviceOverride(QStringLiteral("A"));
+        input.apply();
+        QCOMPARE(root(), parsed(R"({"input": {"devices": [{"matchName": "A"}]}})"));
+        write(R"({"input": {"devices": [{"matchName": "A"}, {"leftHanded": true}, {"matchName": "B"}]}})");
+        input.discard();
+        input.updateDeviceOverride(0, {{QStringLiteral("matchName"), QStringLiteral("C")}});
+        input.apply();
+        QCOMPARE(root(), parsed(R"({"input": {"devices": [{"matchName": "C"}, {"leftHanded": true},
+                                                          {"matchName": "B"}]}})"));
+
+        // The page adds the second override of the same device last, and an override that moved is at its new place.
+        write(R"({"input": {"devices": [{"matchName": "A"}, {"vendorId": "x"}, {"matchName": "B"}]}})");
+        input.discard();
+        input.removeDeviceOverride(0);
+        input.addDeviceOverride(QStringLiteral("A"));
+        input.addDeviceOverride(QStringLiteral("A"));
+        input.apply();
+        QStringList devices;
+        for (const QJsonValue& device :
+             root().value(QLatin1String("input")).toObject().value(QLatin1String("devices")).toArray()) {
+            devices.append(device.toObject().value(QLatin1String("matchName")).toString(QStringLiteral("-")));
+        }
+        QCOMPARE(devices.join(QLatin1Char(' ')), QStringLiteral("B A - A"));
+
+        write(R"({"display": {"vrr": 5}, "outputs": [{"scale": 2}, {"name": "DP-1", "transform": 1.4, "scale": 1},
+                                                     {"name": "DP-2"}]})");
+        OutputsPageController outputs(QStringLiteral("phosphor:outputs"), &store, nullptr);
+        QCOMPARE(outputs.savedOutputs().size(), 2);
+        QVERIFY(outputs.upsertSavedOutput(
+            {{QStringLiteral("name"), QStringLiteral("DP-1")}, {QStringLiteral("scale"), 1.5}}));
+        QVERIFY(outputs.removeSavedOutput(1));
+        outputs.apply();
+        const QJsonObject monitors = root();
+        QCOMPARE(monitors.value(QLatin1String("display")), QJsonValue(QJsonObject{{QLatin1String("vrr"), 5}}));
+        const QJsonArray list = monitors.value(QLatin1String("outputs")).toArray();
+        QCOMPARE(list.size(), 2);
+        QCOMPARE(list.at(0).toObject(), parsed(R"({"scale": 2})"));
+        QCOMPARE(list.at(1).toObject().value(QLatin1String("name")).toString(), QStringLiteral("DP-1"));
+        QCOMPARE(list.at(1).toObject().value(QLatin1String("scale")).toDouble(), 1.5);
+        QVERIFY(!outputs.isDirty());
+
+        // The user replaces the whole entry, so no wrong value stays in it: the compositor would take none of it.
+        write(R"({"outputs": [{"name": "DP-1", "transform": 1.4, "scale": "2", "own": 1}]})");
+        outputs.discard();
+        QVERIFY(outputs.upsertSavedOutput({{QStringLiteral("name"), QStringLiteral("DP-1")},
+                                           {QStringLiteral("scale"), 2.0},
+                                           {QStringLiteral("transform"), QStringLiteral("normal")}}));
+        QVERIFY(outputs.isDirty());
+        outputs.apply();
+        const QJsonValue entry = root().value(QLatin1String("outputs")).toArray().first();
+        QCOMPARE(listEntryMistake(QLatin1StringView("outputs"), entry), QString());
+        QCOMPARE(entry.toObject().value(QLatin1String("scale")).toDouble(), 2.0);
+        QCOMPARE(entry.toObject().value(QLatin1String("own")).toInt(), 1);
+    }
+
+    void theMonitorPageReadsATransformAsTheCompositorDoes()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")), nullptr);
+        QString error;
+        const QJsonValue values[] = {1, 1.4, QStringLiteral("Flipped-90"), QStringLiteral("3"), 8, true};
+        QJsonArray outputs;
+        for (const QJsonValue& value : values) {
+            outputs.append(QJsonObject{{QLatin1String("name"), QStringLiteral("DP-%1").arg(outputs.size())},
+                                       {QLatin1String("transform"), value}});
+        }
+        QVERIFY(store.writeSectionArray(QStringLiteral("outputs"), outputs, error));
+        OutputsPageController page(QStringLiteral("phosphor:outputs"), &store, nullptr);
+        QStringList names;
+        for (const QVariant& output : page.savedOutputs()) {
+            names.append(output.toMap().value(QLatin1String("transform")).toString());
+        }
+        QCOMPARE(names.join(QLatin1Char(' ')), QStringLiteral("90 normal flipped-90 270 normal normal"));
+    }
+
+    // Without a compositor, the check of the file finds the same mistakes as the compositor.
+    void theCheckWithoutTheCompositorFindsAWrongEntry()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")), nullptr);
+        QString error;
+        QVERIFY(store.replaceRootDirect(
+            QJsonDocument::fromJson(R"({"binds": [{"combo": "Super+Foo", "action": "close"}], "own": 1})").object(),
+            QStringLiteral("test"), error));
+        CompatibilityPageController page(QStringLiteral("phosphor:compatibility"), &store, nullptr);
+        page.validateConfig();
+        QVERIFY(!page.validationValid());
+        QStringList messages;
+        for (const QVariant& line : page.validationDiagnostics()) {
+            messages.append(line.toMap().value(QLatin1String("message")).toString());
+        }
+        QVERIFY2(messages.contains(QStringLiteral("in the key binding \"Super+Foo\", combo is not a key combination.")),
+                 qPrintable(messages.join(QLatin1Char('\n'))));
+        QVERIFY(messages.contains(QStringLiteral("Unknown setting.")));
+    }
+
     /// The app sends a reload again when it closes before the answer. With two reloads at the same time, the answer to
     /// the first one says nothing of the second one.
     void aReloadWaitsForItsOwnAnswer()
@@ -543,6 +967,7 @@ private Q_SLOTS:
         QVERIFY(!binds.addBind(QString(), QStringLiteral("afterglow")));
         QVERIFY(!binds.addBind(QStringLiteral("NotAMod+Return"), QStringLiteral("afterglow")));
         QVERIFY(!binds.addBind(QStringLiteral("Super+"), QStringLiteral("afterglow")));
+        QVERIFY(!binds.addBind(QStringLiteral("Super+Foo"), QStringLiteral("afterglow")));
         QVERIFY(!binds.addBind(QStringLiteral("Super+A"), QStringLiteral("\"\"")));
         QVERIFY(binds.addBind(QStringLiteral("Super+E"), QStringLiteral("afterglow --title \"two words\"")));
         QCOMPARE(binds.binds().size(), 2);
@@ -759,6 +1184,82 @@ private Q_SLOTS:
             QCOMPARE(defMgr.data().binds.size(), defaultBinds);
         }
 
+        // The page keeps the wrong entries of the user in the file, and does not show them.
+        {
+            QTemporaryDir wrongDir;
+            QVERIFY(wrongDir.isValid());
+            const QString path = wrongDir.filePath(QStringLiteral("config.json"));
+            const QByteArray wrong = R"json([
+                "no entry",
+                { "combo": "Super+Foo", "command": "afterglow" },
+                { "combo": "Super+B", "action": "fly", "command": "afterglow" },
+                { "combo": "Super+C", "action": "close", "submap": "two words" },
+                { "combo": "Super+D" }
+            ])json";
+            const QJsonArray wrongEntries = QJsonDocument::fromJson(wrong).array();
+            QCOMPARE(wrongEntries.size(), 5);
+            QJsonArray entries = wrongEntries;
+            entries.append(QJsonObject{{QLatin1String("combo"), QStringLiteral("Super+E")},
+                                       {QLatin1String("action"), QStringLiteral("close")}});
+            PhosphorConfigStore wrongStore(path, nullptr);
+            QString error;
+            QVERIFY(wrongStore.mutateRoot(
+                [&entries](QJsonObject& root) {
+                    root.insert(QLatin1String("binds"), entries);
+                },
+                QStringLiteral("test"), error));
+            BindsPageController page(QStringLiteral("phosphor:binds"), &wrongStore, nullptr);
+            QCOMPARE(page.binds().size(), 1);
+            QVERIFY(page.addBind(QStringLiteral("Super+T"), QStringLiteral("afterglow")));
+            page.apply();
+            QJsonObject root;
+            QVERIFY(wrongStore.readRoot(root, error));
+            const QJsonArray saved = root.value(QLatin1String("binds")).toArray();
+            QCOMPARE(saved.size(), 7);
+            for (const QJsonValue& entry : wrongEntries) {
+                QVERIFY(saved.contains(entry));
+            }
+            page.resetToDefaults();
+            page.apply();
+            QVERIFY(wrongStore.readRoot(root, error));
+            QVERIFY(!root.contains(QLatin1String("binds")));
+        }
+
+        // The startup page does the same for the variables.
+        {
+            QTemporaryDir wrongDir;
+            QVERIFY(wrongDir.isValid());
+            PhosphorConfigStore wrongStore(wrongDir.filePath(QStringLiteral("config.json")), nullptr);
+            QString error;
+            QVERIFY(wrongStore.mutateRoot(
+                [](QJsonObject& root) {
+                    root.insert(QLatin1String("startup"),
+                                QJsonObject{{QLatin1String("env"),
+                                             QJsonObject{{QLatin1String("LD_PRELOAD"), QStringLiteral("a.so")},
+                                                         {QLatin1String("LEVEL"), 5},
+                                                         {QLatin1String("LANGUAGE_LIST"), 7},
+                                                         {QLatin1String("EDITOR"), QStringLiteral("vi")}}}});
+                },
+                QStringLiteral("test"), error));
+            StartupPageController page(QStringLiteral("phosphor:startup"), &wrongStore);
+            QCOMPARE(page.environment().size(), 1);
+            QVERIFY(page.setEnvVar(QStringLiteral("LEVEL"), QStringLiteral("6")));
+            page.apply();
+            QJsonObject root;
+            QVERIFY(wrongStore.readRoot(root, error));
+            const QJsonObject startup = root.value(QLatin1String("startup")).toObject();
+            QCOMPARE(startup.value(QLatin1String("environment")).toObject(),
+                     (QJsonObject{{QLatin1String("LD_PRELOAD"), QStringLiteral("a.so")},
+                                  {QLatin1String("LEVEL"), QStringLiteral("6")},
+                                  {QLatin1String("LANGUAGE_LIST"), 7},
+                                  {QLatin1String("EDITOR"), QStringLiteral("vi")}}));
+            QVERIFY(!startup.contains(QLatin1String("env")));
+            page.resetToDefaults();
+            page.apply();
+            QVERIFY(wrongStore.readRoot(root, error));
+            QVERIFY(!root.contains(QLatin1String("startup")));
+        }
+
         // Verify disabled:true opt-out tombstones survive addBindEx()+apply(), stay out of binds(),
         // and are cleared by resetToDefaults()+apply().
         {
@@ -919,8 +1420,8 @@ private Q_SLOTS:
         QVERIFY(mgr.reload());
         QCOMPARE(mgr.data().workspaces, (WorkspaceConfig{.dynamic = true, .count = 4}));
 
-        QVERIFY(StartupPageController::isValidEnvVarName(QStringLiteral("MY_FLAG")));
-        QVERIFY(!StartupPageController::isValidEnvVarName(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET")));
+        QVERIFY(isValidEnvironmentName(QStringLiteral("MY_FLAG")));
+        QVERIFY(!isValidEnvironmentName(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET")));
         StartupPageController startup(QStringLiteral("phosphor:startup"), &store);
         QVERIFY(!startup.isDirty());
         QVERIFY(startup.addExecOnce(QStringLiteral("lambent --panel")));
@@ -1768,13 +2269,21 @@ private Q_SLOTS:
             QCOMPARE(normDeco.decorationTheme(), QString());
         }
 
-        // 3. Offline CompatibilityPageController validation accepts Tier 2D top-level keys with zero warnings,
+        // 3. Offline CompatibilityPageController validation accepts the Tier 2D keys without a warning,
         //    and rejects invalid Tier 2D windows / newOutputFallback values.
         {
             CompatibilityPageController compat(QStringLiteral("phosphor:compatibility"), &store, nullptr);
             compat.validateConfig();
             QCOMPARE(compat.validationValid(), true);
-            QCOMPARE(compat.validationDiagnostics().size(), 0);
+            // Only the names that this test made up, as the compositor reports them.
+            QStringList names;
+            for (const QVariant& line : compat.validationDiagnostics()) {
+                QCOMPARE(line.toMap().value(QStringLiteral("severity")).toString(), QStringLiteral("warning"));
+                names.append(line.toMap().value(QStringLiteral("path")).toString());
+            }
+            QCOMPARE(names,
+                     QStringList(
+                         {QStringLiteral("decorations.customUnknownDec"), QStringLiteral("windows.customUnknownWin")}));
 
             const QString badPath = dir.filePath(QStringLiteral("bad-tier2d.json"));
             QFile bf(badPath);
@@ -1815,6 +2324,57 @@ private Q_SLOTS:
             QVERIFY(!fbObj.contains(QLatin1String("placement")));
             QCOMPARE(fbObj.value(QLatin1String("transform")).toString(), QStringLiteral("90"));
             QCOMPARE(fbObj.value(QLatin1String("customFb")).toInt(), 7);
+            // The reset left nothing to save.
+            QVERIFY(!fbCtrl.isDirty());
+            fbCtrl.resetToDefaults();
+            QVERIFY(!fbCtrl.isDirty());
+        }
+        // A file that becomes empty stays, and the error names it.
+        {
+            const QString path = dir.filePath(QStringLiteral("emptied.json"));
+            const auto write = [&path](const QByteArray& text) {
+                QFile file(path);
+                return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(text) == text.size();
+            };
+            QVERIFY(write(R"json({"focus": {"mode": "click"}})json"));
+            PhosphorConfigStore emptied(path, nullptr);
+            QJsonObject root;
+            QString err;
+            QVERIFY(emptied.readRoot(root, err));
+            QVERIFY(write(" \n"));
+            QVERIFY(!emptied.writeSectionObject(QStringLiteral("gaps"), {{QStringLiteral("inner"), 4}}, err));
+            QCOMPARE(err, QStringLiteral("Could not read Phosphor configuration file: %1 is empty").arg(path));
+            QCOMPARE(QFileInfo(path).size(), 2);
+        }
+        // The default placement in the file is a rule of the user too. A reset takes it out, and no other edit does.
+        {
+            const QString fbPath = dir.filePath(QStringLiteral("fb-default.json"));
+            QFile ff(fbPath);
+            QVERIFY(ff.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            ff.write(R"json({"display": {"newOutputFallback": {"placement": "right", "scale": 2}}})json");
+            ff.close();
+            PhosphorConfigStore fbStore(fbPath, nullptr);
+            OutputsPageController fbCtrl(QStringLiteral("phosphor:outputs"), &fbStore, nullptr);
+            const auto fallback = [&fbStore] {
+                QJsonObject root;
+                QString err;
+                const bool isRead = fbStore.readRoot(root, err);
+                return isRead
+                    ? root.value(QLatin1String("display")).toObject().value(QLatin1String("newOutputFallback"))
+                    : QJsonValue(err);
+            };
+            fbCtrl.setFallbackPlacement(QStringLiteral("left"));
+            QVERIFY(fbCtrl.isDirty());
+            fbCtrl.setFallbackPlacement(QStringLiteral("right"));
+            QVERIFY(!fbCtrl.isDirty());
+            fbCtrl.setFallbackScale(0.0);
+            fbCtrl.apply();
+            QCOMPARE(fallback().toObject(), QJsonObject({{QStringLiteral("placement"), QStringLiteral("right")}}));
+            fbCtrl.resetToDefaults();
+            QVERIFY(fbCtrl.isDirty());
+            fbCtrl.apply();
+            QVERIFY(fallback().isUndefined());
+            QVERIFY(!fbCtrl.isDirty());
         }
     }
 

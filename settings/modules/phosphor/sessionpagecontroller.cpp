@@ -187,22 +187,18 @@ void SessionPageController::apply()
         return;
     }
 
-    QJsonObject obj;
     QString err;
-    if (!m_store->readSectionObject(QStringLiteral("session"), obj, err)) {
-        Q_EMIT applyResult(false, err);
-        return;
-    }
-    QJsonArray cmdArr;
-    for (const QString& arg : m_staged.lockCommand) {
-        cmdArr.append(arg);
-    }
-    obj.insert(QLatin1String("lockCommand"), cmdArr);
-    obj.insert(QLatin1String("lockBeforeSleep"), m_staged.lockBeforeSleep);
-    obj.insert(QLatin1String("idleLockTimeoutSec"), m_staged.idleLockTimeoutSec);
-    obj.insert(QLatin1String("idleDpmsTimeoutSec"), m_staged.idleDpmsTimeoutSec);
-
-    if (!m_store->writeSectionObject(QStringLiteral("session"), obj, err)) {
+    const auto write = [](const SessionState& state, QJsonObject& obj) {
+        QJsonArray cmdArr;
+        for (const QString& arg : state.lockCommand) {
+            cmdArr.append(arg);
+        }
+        obj.insert(QLatin1String("lockCommand"), cmdArr);
+        obj.insert(QLatin1String("lockBeforeSleep"), state.lockBeforeSleep);
+        obj.insert(QLatin1String("idleLockTimeoutSec"), state.idleLockTimeoutSec);
+        obj.insert(QLatin1String("idleDpmsTimeoutSec"), state.idleDpmsTimeoutSec);
+    };
+    if (!m_store->saveSection(QStringLiteral("session"), m_saved, m_staged, write, err)) {
         Q_EMIT applyResult(false, err);
         return;
     }

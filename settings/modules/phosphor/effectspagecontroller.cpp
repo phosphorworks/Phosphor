@@ -375,28 +375,24 @@ void EffectsPageController::apply()
         return;
     }
 
-    QJsonObject obj;
     QString err;
-    if (!m_store->readSectionObject(QStringLiteral("effects"), obj, err)) {
-        Q_EMIT applyResult(false, err);
-        return;
-    }
-    obj.insert(QLatin1String("blurEnabled"), m_staged.blurEnabled);
-    obj.insert(QLatin1String("blurRadiusPx"), m_staged.blurRadiusPx);
-    obj.insert(QLatin1String("blurStrength"), m_staged.blurStrength);
-    obj.insert(QLatin1String("blurNoise"), m_staged.blurNoise);
-    obj.insert(QLatin1String("blurBrightness"), m_staged.blurBrightness);
-    obj.insert(QLatin1String("blurContrast"), m_staged.blurContrast);
-    obj.insert(QLatin1String("blurSaturation"), m_staged.blurSaturation);
-    obj.insert(QLatin1String("analyticShadows"), m_staged.analyticShadows);
-    obj.insert(QLatin1String("wobblyEnabled"), m_staged.wobblyEnabled);
-    obj.insert(QLatin1String("wobblyStiffness"), m_staged.wobblyStiffness);
-    obj.insert(QLatin1String("wobblyDrag"), m_staged.wobblyDrag);
-    obj.insert(QLatin1String("layoutTransitionMs"), m_staged.layoutTransitionMs);
-    obj.insert(QLatin1String("workspaceSwitchMs"), m_staged.workspaceSwitchMs);
-    obj.insert(QLatin1String("windowAnimMs"), m_staged.windowAnimMs);
-
-    if (!m_store->writeSectionObject(QStringLiteral("effects"), obj, err)) {
+    const auto write = [](const EffectsState& state, QJsonObject& obj) {
+        obj.insert(QLatin1String("blurEnabled"), state.blurEnabled);
+        obj.insert(QLatin1String("blurRadiusPx"), state.blurRadiusPx);
+        obj.insert(QLatin1String("blurStrength"), state.blurStrength);
+        obj.insert(QLatin1String("blurNoise"), state.blurNoise);
+        obj.insert(QLatin1String("blurBrightness"), state.blurBrightness);
+        obj.insert(QLatin1String("blurContrast"), state.blurContrast);
+        obj.insert(QLatin1String("blurSaturation"), state.blurSaturation);
+        obj.insert(QLatin1String("analyticShadows"), state.analyticShadows);
+        obj.insert(QLatin1String("wobblyEnabled"), state.wobblyEnabled);
+        obj.insert(QLatin1String("wobblyStiffness"), state.wobblyStiffness);
+        obj.insert(QLatin1String("wobblyDrag"), state.wobblyDrag);
+        obj.insert(QLatin1String("layoutTransitionMs"), state.layoutTransitionMs);
+        obj.insert(QLatin1String("workspaceSwitchMs"), state.workspaceSwitchMs);
+        obj.insert(QLatin1String("windowAnimMs"), state.windowAnimMs);
+    };
+    if (!m_store->saveSection(QStringLiteral("effects"), m_saved, m_staged, write, err)) {
         Q_EMIT applyResult(false, err);
         return;
     }
