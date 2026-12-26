@@ -205,6 +205,9 @@ on:
 
 To tile some screens only, keep snapping on and assign a tiling layout to those screens.
 
+A minimized window gives its space to the other windows of a tiling or scrolling layout. When the window is shown again,
+it takes its place back.
+
 ## Input triggers and default session keybinds
 
 Phosphor supports lone modifier tap binds such as `Super`, `Super_L`, or `Super_R`. A modifier tap fires on key

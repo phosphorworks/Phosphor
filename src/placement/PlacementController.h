@@ -680,6 +680,11 @@ private:
     void recordEngineMoveTargets(const std::vector<LayoutTransactionTarget>& targets);
     void applyWindowGeometries(const PhosphorProtocol::WindowGeometryList& geometries, bool reapplyOnly = false);
     void applyEngineFloatingState(ViewId vid, bool isFloating);
+    /// Tells the engine of a view that floats while the engine has a tile for it, or floats it only for a minimize. The
+    /// engine hears of no float on a workspace out of view, and of none that the view had before it knew the view.
+    void reportFloat(ViewId id);
+    /// Gives a view that is shown again the float that the engine did not end.
+    void takeFloatLeftByMinimize(ViewId id);
     /// The view that holds the tile of @p id in the engines: the first tab of its group, or @p id itself.
     [[nodiscard]] ViewId tileHolderFor(ViewId id) const;
     /// True for a tab that left its group just now and needs no move of a tile to @p screen: the tile of the group is

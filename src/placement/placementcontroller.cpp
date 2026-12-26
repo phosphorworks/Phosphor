@@ -921,6 +921,9 @@ bool PlacementController::start()
     m_shellMessage =
         std::make_unique<ShellMessage>(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent")));
     m_runtime->start();
+    // Without a delay: the compositor changes this state itself, so each change is meant.
+    m_runtime->windowTracker()->setMinimizeFloatPolicy(/*enabled=*/true, /*minimizeDebounceMs=*/0,
+                                                       /*unminimizeGraceMs=*/0);
 
     m_host.setCanonicalIdResolver([this](ViewId vid) {
         return canonicalIdForView(vid);
@@ -1971,6 +1974,7 @@ void PlacementController::syncInitialOutputsAndViews()
                 m_maximizedViews.insert(vid.raw);
             }
             publishViewMetadata(vid);
+            reportFloat(vid);
             evaluateWindowRules(vid, /*isInitialOpen=*/false);
         }
     }
@@ -3280,6 +3284,18 @@ void PlacementController::applyEngineFloatingState(ViewId vid, bool isFloating)
         // Modal and transient dialogs stay floating until their dialog role clears.
         return;
     }
+    const ViewHot* const shown = m_compositor->views().hot(m_compositor->shownTabFor(vid));
+    if (const auto* const windows = m_runtime ? m_runtime->windowTracker() : nullptr; isFloating && !vh->floating
+        && shown && shown->minimized && windows && windows->service()
+        && windows->service()->isSuspensionFloat(engineWindowIdForView(vid))) {
+        // The engine keeps a minimized window out of the layout as a float. For the user and for a saved session, the
+        // window does not float.
+        if (m_tilingHandler) {
+            m_tilingHandler->clearWindowTiledAllScreens(engineWindowIdForView(vid));
+            syncTiledStates();
+        }
+        return;
+    }
     const QScopedValueRollback<bool> guard(m_applyingEngineFloat, true);
     // The tabs of a group float together, so none of them reports this change back to the engine.
     const auto mark = [&](ViewId tab) {
@@ -3325,6 +3341,30 @@ void PlacementController::applyEngineFloatingState(ViewId vid, bool isFloating)
             // nothing to an X11 window then.
             (void)m_compositor->releaseViewFromLayoutTransaction(vid, placed);
         }
+    }
+}
+
+void PlacementController::reportFloat(ViewId id)
+{
+    auto* const windows = m_compositor && m_runtime ? m_runtime->windowTracker() : nullptr;
+    const ViewHot* const vh = windows ? m_compositor->views().hot(id) : nullptr;
+    if (!vh || !vh->floating) {
+        return;
+    }
+    const QString windowId = engineWindowIdForView(id);
+    const EnginePlace place = enginePlaceFor(id);
+    if ((windows->service() && windows->service()->isSuspensionFloat(windowId)) || (place.isHeld && place.isTiling())) {
+        windows->setWindowFloating(windowId, true);
+    }
+}
+
+void PlacementController::takeFloatLeftByMinimize(ViewId id)
+{
+    auto* const windows = m_compositor && m_runtime ? m_runtime->windowTracker() : nullptr;
+    const ViewHot* const vh = windows ? m_compositor->views().hot(id) : nullptr;
+    const ViewHot* const shown = vh ? m_compositor->views().hot(m_compositor->shownTabFor(id)) : nullptr;
+    if (shown && !shown->minimized && !vh->floating && windows->isWindowFloating(engineWindowIdForView(id))) {
+        applyEngineFloatingState(id, /*isFloating=*/true);
     }
 }
 
@@ -4263,6 +4303,7 @@ void PlacementController::handleViewMapped(ViewId id)
         m_maximizedViews.insert(id.raw);
     }
     publishViewMetadata(id);
+    reportFloat(id);
     forgetClosedWindows();
     evaluateWindowRules(id, /*isInitialOpen=*/true);
     if (m_compositor && m_runtime && m_runtime->tilingService()) {
@@ -4496,9 +4537,17 @@ void PlacementController::handleViewStateChanged(ViewId id)
         }
     }
     if (m_liveViews.contains(id.raw)) {
+        const ViewHot* const hot = m_compositor ? m_compositor->views().hot(id) : nullptr;
+        const bool minimizedChanged = hot && hot->minimized != m_minimizedViews.contains(id.raw);
+        if (minimizedChanged) {
+            reportFloat(id);
+        }
         publishViewMetadata(id);
         if (const auto holder = m_tileHolders.constFind(id.raw); holder != m_tileHolders.cend()) {
             publishViewMetadata(ViewId{holder.value()});
+        }
+        if (minimizedChanged) {
+            reportFloat(id);
         }
     }
     if (m_compositor && m_runtime && m_liveViews.contains(id.raw)) {
@@ -4571,6 +4620,7 @@ void PlacementController::handleViewStateChanged(ViewId id)
                 m_minimizedViews.insert(id.raw);
             } else {
                 m_minimizedViews.remove(id.raw);
+                takeFloatLeftByMinimize(id);
                 // The mode can have changed while the window was minimized, and then no engine has a place for it.
                 restorePlaces({engineScreenForView(id)});
             }
@@ -4993,6 +5043,10 @@ void PlacementController::handleWorkspaceChanged(WorkspaceId activeWorkspace)
         m_desktopBackend->notifyWorkspaceChanged(activeWorkspace);
     }
     m_host.notifyCurrentDesktopChanged(activeWorkspace);
+    const QSet<std::uint64_t> views = m_liveViews;
+    for (const std::uint64_t raw : views) {
+        reportFloat(ViewId{raw});
+    }
     reevaluateAllWindowRules();
     queueZoneFrames();
     Q_EMIT workspaceChanged(activeWorkspace);
@@ -5414,6 +5468,7 @@ void PlacementController::handleTabGroupsChanged()
                 continue;
             }
             publishViewMetadata(holder);
+            takeFloatLeftByMinimize(holder);
             // Another tab can show now. The tile is held only while the tab that shows is fullscreen.
             const bool fullscreen = m_compositor->isViewFullscreen(m_compositor->shownTabFor(holder));
             if (m_tilingHandler && m_tilingHandler->isFullscreenHeld(canonicalIdForView(holder)) != fullscreen) {
