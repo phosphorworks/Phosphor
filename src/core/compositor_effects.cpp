@@ -882,7 +882,7 @@ void Compositor::stepOverview(std::uint64_t nowNs)
     if (!running) {
         destroyMotionTrack(m_workspaceStream.motionTrackId);
         if (!m_workspaceStream.overviewActive) {
-            updatePointerAfterGrabOrUnlock(0, /*mayMoveFocus=*/false);
+            updatePointerAfterOverview();
         } else {
             // The large workspace covered the column until now, and a drag that ended during the zoom asked no overlay.
             refreshPointerOverOverlay();
@@ -3405,7 +3405,7 @@ void Compositor::snapOverviewAnimationToTarget()
     m_workspaceStream.progress = m_workspaceStream.overviewProgress;
     if (!m_workspaceStream.overviewActive && m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
         m_workspaceStream.mode = WorkspaceStreamMode::None;
-        updatePointerAfterGrabOrUnlock(0, /*mayMoveFocus=*/false);
+        updatePointerAfterOverview();
     } else {
         // A drag that ended during the zoom asked no overlay.
         refreshPointerOverOverlay();
@@ -3609,7 +3609,7 @@ void Compositor::setWorkspaceOverview(bool active)
 
     cancelActivePointerGestures(0);
     if (active || !m_workspaceStream.overviewAnimating) {
-        updatePointerAfterGrabOrUnlock(0, /*mayMoveFocus=*/false);
+        updatePointerAfterOverview();
     }
     damageAllOutputs();
     if (m_effectsObserver.onOverviewChanged) {
@@ -3713,7 +3713,7 @@ void Compositor::endOverviewInteractiveZoom(bool commitOpen)
             m_workspaceStream.overviewHoveredZone = -1;
             m_workspaceStream.overviewHoveredView = {};
             clearOverviewCursor();
-            updatePointerAfterGrabOrUnlock(0, /*mayMoveFocus=*/false);
+            updatePointerAfterOverview();
         } else {
             // No overlay was asked during the gesture.
             refreshPointerOverOverlay();
@@ -3766,7 +3766,7 @@ void Compositor::setWorkspaceCube(bool active)
         m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
     } else {
         m_workspaceStream.mode = WorkspaceStreamMode::None;
-        updatePointerAfterGrabOrUnlock(0);
+        updatePointerAfterOverview();
     }
     damageAllOutputs();
     if (wasOverview && m_effectsObserver.onOverviewChanged) {
@@ -3919,7 +3919,7 @@ void Compositor::setWorkspaceOverview3D(bool active)
         m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
     } else {
         m_workspaceStream.mode = WorkspaceStreamMode::None;
-        updatePointerAfterGrabOrUnlock(0);
+        updatePointerAfterOverview();
     }
     damageAllOutputs();
     if (wasOverview && m_effectsObserver.onOverviewChanged) {

@@ -5577,7 +5577,8 @@ void Compositor::applyCommits()
     (void)tryCompleteLayoutTransaction(nowNs);
     drainCommits();
     settleWorkspaces();
-    syncTopLayerFullscreenVisibility();
+    // A panel that hides again after the overview is no motion of the pointer.
+    syncTopLayerFullscreenVisibility(/*mayMoveFocus=*/!m_focusWaitsForPointer);
     if (m_scene.isDirty()) {
         damageAllOutputs();
     }
@@ -8015,6 +8016,12 @@ void Compositor::updatePointerAfterGrabOrUnlock(std::uint32_t timeMs, bool mayMo
     updatePointerFocusAt(m_input.pointerX(), m_input.pointerY(), timeMs, /*sendMotion=*/false, mayMoveFocus);
 }
 
+void Compositor::updatePointerAfterOverview()
+{
+    m_focusWaitsForPointer = true;
+    updatePointerAfterGrabOrUnlock(0, /*mayMoveFocus=*/false);
+}
+
 void Compositor::clampPointerToOutputs(double& globalX, double& globalY) const noexcept
 {
     bool insideAny = false;
@@ -8860,6 +8867,7 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
     putPointerAt(globalX, globalY);
     const std::uint64_t motionNowNs = currentMonotonicNs();
     recordPointerActivityForCursor(motionNowNs, dx, dy);
+    m_focusWaitsForPointer = false;
     m_workspaceStream.overviewKeyIsLast = false;
     syncSoftwareCursorPosition();
     updateAccessibilityZoomForPointer(globalX, globalY);
@@ -8934,6 +8942,7 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
     putPointerAt(nextX, nextY);
     const std::uint64_t motionNowNs = currentMonotonicNs();
     recordPointerActivityForCursor(motionNowNs, dx, dy);
+    m_focusWaitsForPointer = false;
     m_workspaceStream.overviewKeyIsLast = false;
     syncSoftwareCursorPosition();
     updateAccessibilityZoomForPointer(nextX, nextY);
@@ -8984,6 +8993,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
     }
     notifyUserActivity();
     if (pressed) {
+        m_focusWaitsForPointer = false;
         m_workspaceStream.overviewKeyIsLast = false;
         m_input.cancelPendingModifierTap();
         // A press beside the switcher ends it, and the window under the pointer gets the press.
@@ -9009,7 +9019,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         if (m_input.interceptPointerButton(button, false, inhibited, m_sessionLocked)) {
             if (m_wlDataDevice.isDragActive() && m_input.pressedButtons().empty()) {
                 m_wlDataDevice.onPointerButtonReleased();
-                updatePointerAfterGrabOrUnlock(timeMs);
+                updatePointerAfterGrabOrUnlock(timeMs, /*mayMoveFocus=*/!m_focusWaitsForPointer);
             } else if (m_overviewDrag.active && m_input.pressedButtons().empty()) {
                 cancelOverviewDrag();
                 updatePointerAfterGrabOrUnlock(timeMs);
@@ -9023,7 +9033,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
     if (m_wlDataDevice.isDragActive()) {
         if (!pressed && m_input.pressedButtons().empty()) {
             m_wlDataDevice.onPointerButtonReleased();
-            updatePointerAfterGrabOrUnlock(timeMs);
+            updatePointerAfterGrabOrUnlock(timeMs, /*mayMoveFocus=*/!m_focusWaitsForPointer);
         }
         return;
     }
@@ -9068,7 +9078,8 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                         }
                     }
                 }
-                updatePointerAfterGrabOrUnlock(timeMs);
+                // The overview can close while the user holds the button. The chosen window keeps the focus then.
+                updatePointerAfterGrabOrUnlock(timeMs, /*mayMoveFocus=*/!m_focusWaitsForPointer);
                 return;
             }
         }
