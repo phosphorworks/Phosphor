@@ -307,6 +307,9 @@ public:
     [[nodiscard]] QVariantList describeParts(WorkspaceId workspace) const;
     /// The id that the engine has for the screen of @p id.
     [[nodiscard]] QString screenIdForOutput(OutputId id) const;
+    /// The minimized windows, in the order in which the engine takes them out of their places when a workspace shows.
+    /// Until then, a workspace that is not in view keeps their places.
+    [[nodiscard]] QStringList minimizedWindowIds() const;
     /// The strips of the workspaces of @p output that scroll, for the overview. An output with parts has none, because
     /// its strips end at the edge of their part.
     void collectOverviewStrips(OutputId output, std::vector<OverviewStrip>& out) const;
