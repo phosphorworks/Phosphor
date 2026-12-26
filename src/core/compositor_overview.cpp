@@ -650,6 +650,35 @@ void Compositor::openFromOverview(WorkspaceId workspace, OutputId outputId, View
     setWorkspaceOverview(false);
 }
 
+void Compositor::openOverviewMenu(OutputId outputId, ViewId view, std::int32_t globalX, std::int32_t globalY)
+{
+    const OverviewSections sections = overviewSections(outputId);
+    if (!m_workspaceStream.overviewActive || m_sessionLocked || m_overviewDrag.active
+        || sections.selected >= sections.workspaces.size()
+        || !(std::ranges::contains(sections.windows, view, &OverviewWindow::view)
+             || std::ranges::contains(sections.cards, view, &OverviewWindow::view))) {
+        return;
+    }
+    selectOverviewWorkspace(sections.workspaces[sections.selected]);
+    setOverviewRenamedWorkspace({});
+    setOverviewControlsFocus({});
+    m_workspaceStream.overviewSelectedView = view;
+    m_workspaceStream.overviewMenuView = view;
+    m_workspaceStream.overviewMenuOutput = outputId;
+    m_workspaceStream.overviewMenuX = globalX;
+    m_workspaceStream.overviewMenuY = globalY;
+    clearOverviewHover();
+    damageAllOutputs();
+}
+
+void Compositor::closeOverviewMenu()
+{
+    if (std::exchange(m_workspaceStream.overviewMenuView, {}).isValid()) {
+        m_workspaceStream.overviewMenuOutput = {};
+        damageAllOutputs();
+    }
+}
+
 void Compositor::placeInOverviewZone(OutputId outputId, ViewId view, int zone)
 {
     const OverviewSections sections = overviewSections(outputId);

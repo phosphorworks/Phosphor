@@ -189,13 +189,46 @@ void OverviewModel::setState(const State& state)
     if (old.modes != m_state.modes) {
         Q_EMIT modesChanged();
     }
+    if (old.menu != m_state.menu) {
+        Q_EMIT menuChanged();
+    }
     // The name can be new after the user typed one.
     const bool isOtherWorkspace = old.selectedId != m_state.selectedId || old.isKeyOutput != m_state.isKeyOutput
         || (old.renamed >= 0 && m_state.renamed < 0);
-    const bool leftControls = old.hasControlsFocus && !m_state.hasControlsFocus;
+    const bool leftControls =
+        (old.hasControlsFocus && !m_state.hasControlsFocus) || (old.menuView.isValid() && !m_state.menuView.isValid());
     if (m_state.isKeyOutput && (isOtherWorkspace || leftControls || old.selectedView != m_state.selectedView)) {
         Q_EMIT selectionChanged(isOtherWorkspace);
     }
+}
+
+void OverviewModel::closeMenu()
+{
+    // The menu can be on another output already.
+    if (m_compositor->workspaceStream().overviewMenuOutput == m_output) {
+        m_compositor->closeOverviewMenu();
+    }
+}
+
+void OverviewModel::openMenuWindow()
+{
+    m_compositor->openFromOverview(m_state.selectedId, m_output, m_state.menuView);
+}
+
+void OverviewModel::moveMenuWindow(int index)
+{
+    if (index < 0 || std::cmp_greater_equal(index, m_state.workspaceIds.size())) {
+        return;
+    }
+    const WorkspaceId workspace = m_state.workspaceIds[static_cast<std::size_t>(index)];
+    if (workspace != m_state.selectedId && m_compositor->views().alive(m_state.menuView)) {
+        (void)m_compositor->moveViewToWorkspace(m_state.menuView, workspace);
+    }
+}
+
+void OverviewModel::placeMenuWindow(int index)
+{
+    m_compositor->placeInOverviewZone(m_output, m_state.menuView, index);
 }
 
 void OverviewModel::openWindow(int index)
@@ -369,6 +402,12 @@ bool OverviewModel::passKey(int key, int modifiers)
         }
         keysym = XKB_KEY_F2;
         break;
+    case Qt::Key_Menu:
+        if (!isPlain) {
+            return false;
+        }
+        keysym = XKB_KEY_Menu;
+        break;
     default:
         if (!isPlain || key < Qt::Key_1 || key > Qt::Key_9) {
             return false;
@@ -430,6 +469,7 @@ OverviewView::~OverviewView()
         screen->labels.destroy();
         screen->controls.destroy();
         screen->rename.destroy();
+        screen->menu.destroy();
     }
 }
 
@@ -445,7 +485,8 @@ void OverviewView::prepare()
         new ThemeDecorations(colors, m_compositor);
     }
     // The engine keeps the compiled files, so the first overview only makes the items.
-    for (const char* const file : {"OverviewLabels.qml", "OverviewControls.qml", "OverviewRename.qml"}) {
+    for (const char* const file :
+         {"OverviewLabels.qml", "OverviewControls.qml", "OverviewRename.qml", "OverviewMenu.qml"}) {
         const QQmlComponent component(m_engine.get(),
                                       QUrl(QLatin1String("qrc:/phosphor/overview/") + QLatin1String(file)));
         if (component.isError()) {
@@ -569,7 +610,7 @@ OverviewModel::State OverviewView::stateFor(OutputId output, const OverviewSecti
     // Not while the overview closes, so that a screen reader hears nothing about it then.
     state.isKeyOutput = stream.overviewActive && m_compositor->overviewCursorOutput() == output;
     state.hasCursor = state.isKeyOutput && stream.overviewShowsCursor && !stream.overviewControlsOutput.isValid()
-        && state.renamed < 0;
+        && state.renamed < 0 && !stream.overviewMenuView.isValid();
     state.selectedView = sections.selectedView;
     state.workspaceIds.assign(sections.workspaces.begin(), sections.workspaces.end());
     if (state.renamed >= 0) {
@@ -597,6 +638,7 @@ OverviewModel::State OverviewView::stateFor(OutputId output, const OverviewSecti
         describeWindows(state, output, sections);
         describeCards(state, output, bounds, sections);
         describeBars(state, bounds, sections);
+        describeMenu(state, output, bounds, sections);
     }
 
     // The user presses the controls with the pointer, so its place there does not name a part.
@@ -860,6 +902,42 @@ void OverviewView::describeCards(OverviewModel::State& state, OutputId output, c
     }
 }
 
+void OverviewView::describeMenu(OverviewModel::State& state, OutputId output, const RectI& bounds,
+                                const OverviewSections& sections) const
+{
+    const WorkspaceStreamState& stream = m_compositor->workspaceStream();
+    const ViewId view = stream.overviewMenuView;
+    if (stream.overviewMenuOutput != output
+        || !(std::ranges::contains(state.windowIds, view) || std::ranges::contains(state.cardIds, view))) {
+        return;
+    }
+    QStringList names;
+    for (const QVariant& workspace : std::as_const(state.workspaces)) {
+        names.append(workspace.toMap().value(QStringLiteral("name")).toString());
+    }
+    QVariantList zones;
+    if (!m_compositor->isOverviewDialog(view)) {
+        for (const OverviewZone& zone : sections.zones) {
+            const bool isShared = std::ranges::any_of(sections.zones, [&zone](const OverviewZone& other) {
+                return other.number == zone.number && other.screen != zone.screen;
+            });
+            const QString screen = QString::fromStdString(zone.screen);
+            zones.append(
+                QVariantMap{{QStringLiteral("number"), zone.number},
+                            {QStringLiteral("screen"), screen},
+                            {QStringLiteral("part"), isShared ? m_placement->partName(output, screen) : QString()},
+                            {QStringLiteral("current"), m_placement->isInZone(view, zone)}});
+        }
+    }
+    state.menuView = view;
+    state.menu = {{QStringLiteral("x"), stream.overviewMenuX - bounds.x},
+                  {QStringLiteral("y"), stream.overviewMenuY - bounds.y},
+                  {QStringLiteral("title"), spokenTitleOf(*m_compositor, view)},
+                  {QStringLiteral("workspaces"), names},
+                  {QStringLiteral("workspace"), state.selected},
+                  {QStringLiteral("zones"), zones}};
+}
+
 void OverviewView::describeBars(OverviewModel::State& state, const RectI& bounds,
                                 const OverviewSections& sections) const
 {
@@ -942,6 +1020,7 @@ void OverviewView::syncScreen(Screen& screen)
                               RectI{controls.x - ringRoom, controls.y - ringRoom, width, height});
         screen.controls.setKeyboard(state.hasControlsFocus && state.renamed < 0);
     }
+    syncMenu(screen, bounds);
 
     if (state.renamed < 0) {
         screen.rename.close();
@@ -962,6 +1041,36 @@ void OverviewView::syncScreen(Screen& screen)
                               card.width - 2 * kOverviewCardPadding + 2 * ringRoom, renameHeight});
 }
 
+void OverviewView::syncMenu(Screen& screen, const RectI& bounds)
+{
+    if (screen.model->menu().isEmpty()) {
+        if (m_compositor->workspaceStream().overviewMenuOutput == screen.output) {
+            // The window went away, or it is on another workspace now.
+            m_compositor->closeOverviewMenu();
+        }
+        if (screen.menu.item && screen.menu.item->property("busy").toBool()) {
+            // The menu fades out, and the overview has the input again.
+            if (!screen.menu.window->flags().testFlag(Qt::WindowTransparentForInput)) {
+                screen.menu.window->setFlag(Qt::WindowTransparentForInput, true);
+                screen.menu.setKeyboard(false);
+                m_compositor->refreshPointerOverOverlay();
+            }
+        } else if (screen.menu.window) {
+            const bool hadInput = !screen.menu.window->flags().testFlag(Qt::WindowTransparentForInput);
+            screen.menu.close();
+            if (hadInput) {
+                m_compositor->refreshPointerOverOverlay();
+            }
+        }
+        return;
+    }
+    if (screen.menu.window && screen.menu.window->flags().testFlag(Qt::WindowTransparentForInput)) {
+        screen.menu.close();
+    }
+    openPart(screen, screen.menu, QStringLiteral("OverviewMenu.qml"), true, true);
+    screen.menu.place(*m_compositor, screen.output, bounds);
+}
+
 void OverviewView::openPart(Screen& screen, OverlayPart& part, const QString& file, bool interactive, bool keyboard,
                             QVariantMap properties)
 {
@@ -979,6 +1088,7 @@ void OverviewView::closeScreen(Screen& screen)
     screen.labels.close();
     screen.controls.close();
     screen.rename.close();
+    screen.menu.close();
     // The items read the model until their windows go.
     screen.model.release()->deleteLater();
 }

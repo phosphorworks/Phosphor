@@ -98,6 +98,10 @@ class OverviewModel final : public QObject
     /// The modes that can run: the engines that the settings turn on, and "off".
     Q_PROPERTY(QStringList modes READ modes NOTIFY modesChanged)
     Q_PROPERTY(QString renamedText READ renamedText CONSTANT)
+    /// The open menu of a window, or empty: { x, y, title, workspaces, workspace, zones }. `workspaces` has the names,
+    /// and `workspace` is the index of the one that has the window. A zone is { number, current, screen, part }. `part`
+    /// is the name of the part of a split output, when another part has a zone with the same number.
+    Q_PROPERTY(QVariantMap menu READ menu NOTIFY menuChanged)
 
 public:
     /// A bar that shows a part of something longer.
@@ -161,6 +165,8 @@ public:
         std::vector<ViewId> cardIds; ///< Of `cards`
         std::vector<WorkspaceId> workspaceIds; ///< Of `workspaces`
         WorkspaceId renamedId;
+        QVariantMap menu;
+        ViewId menuView;
     };
 
     OverviewModel(PlacementController* placement, Compositor* compositor, OutputId output, QObject* parent = nullptr);
@@ -316,6 +322,18 @@ public:
         return m_state.renamedText;
     }
 
+    [[nodiscard]] QVariantMap menu() const
+    {
+        return m_state.menu;
+    }
+
+    Q_INVOKABLE void closeMenu();
+    /// Goes to the window of the menu and closes the overview.
+    Q_INVOKABLE void openMenuWindow();
+    /// Moves the window of the menu to the workspace at @p index of `workspaces`. The overview stays.
+    Q_INVOKABLE void moveMenuWindow(int index);
+    /// Puts the window of the menu in the zone at @p index of `zones`. The overview stays.
+    Q_INVOKABLE void placeMenuWindow(int index);
     /// Goes to the window at @p index of `windows` and closes the overview.
     Q_INVOKABLE void openWindow(int index);
     /// Goes to the tab at @p tab of the window at @p index of `windows` and closes the overview.
@@ -355,12 +373,14 @@ Q_SIGNALS:
     void cardRowChanged();
     void workspacesChanged();
     void marksChanged();
-    /// The keys now work on another window or workspace, or on the windows again after the controls or the name field.
+    /// The keys now work on another window or workspace, or on the windows again after the controls, the name field
+    /// or the menu.
     /// It comes after the other signals of the same state.
     void selectionChanged(bool isOtherWorkspace);
     void controlsFocusChanged();
     void modeChanged();
     void modesChanged();
+    void menuChanged();
     void chipMeasured(const QString& text, int width);
 
 private:
@@ -407,6 +427,7 @@ private:
         OverlayPart labels;
         OverlayPart controls;
         OverlayPart rename;
+        OverlayPart menu;
     };
 
     [[nodiscard]] OverviewModel::State stateFor(OutputId output, const OverviewSections& sections) const;
@@ -416,8 +437,11 @@ private:
                        const OverviewSections& sections) const;
     /// The name of the app in its desktop file, or @p appId.
     [[nodiscard]] QString appNameOf(const QString& appId) const;
+    void describeMenu(OverviewModel::State& state, OutputId output, const RectI& bounds,
+                      const OverviewSections& sections) const;
     void describeBars(OverviewModel::State& state, const RectI& bounds, const OverviewSections& sections) const;
     void syncScreen(Screen& screen);
+    void syncMenu(Screen& screen, const RectI& bounds);
     /// Gives the compositor the places of the windows on the strips.
     void syncPlacement();
     void openPart(Screen& screen, OverlayPart& part, const QString& file, bool interactive, bool keyboard,

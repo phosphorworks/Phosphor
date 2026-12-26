@@ -220,6 +220,7 @@ private Q_SLOTS:
     void fixedCountAndConfiguredNames();
     void overviewLayoutFits();
     void overviewCardRowShowsWholeCards();
+    void overviewMenuTakesThePressOnAnotherOutput();
     void overviewEscapeRestoresEachOutput();
     void overviewCardsAndZonesTakeThePointer();
     void overviewDragsToAZoneOfAnotherOutput_data();
@@ -1347,6 +1348,50 @@ void TestPhase14Workspaces::renameFieldIsOnOneOutput()
     QVERIFY(!g.comp.overviewRenamedWorkspace().isValid());
 }
 
+/// A press on another output closes the menu, and no overlay there gets it.
+void TestPhase14Workspaces::overviewMenuTakesThePressOnAnotherOutput()
+{
+    RowFixture f(2, WorkspaceConfig{});
+    QVERIFY(f.ok);
+    const OutputId first = f.comp.outputs().ids()[0];
+    const ViewId view = f.window(f.comp.activeWorkspace());
+    int presses = 0;
+    f.comp.setOverlayInputHooks(OverlayInputHooks{
+        .userData = &presses,
+        .onPointerButton =
+            [](void* userData, std::uint32_t, std::uint32_t, bool, double, double) {
+                ++*static_cast<int*>(userData);
+                return true;
+            },
+    });
+    const auto endHooks = qScopeGuard([&f] {
+        f.comp.setOverlayInputHooks({});
+    });
+    f.comp.setWorkspaceOverview(true);
+    QVERIFY(f.comp.createWorkspace("Second").isValid());
+    f.comp.openOverviewMenu(first, view, 100, 100);
+    QCOMPARE(f.comp.workspaceStream().overviewMenuView, view);
+    // Before the menu has a window, a key is not for the overview, and Escape closes only the menu.
+    const WorkspaceId selected = f.comp.overviewSelectedWorkspace();
+    f.comp.injectKey(1, KEY_PAGEDOWN, true);
+    f.comp.injectKey(1, KEY_PAGEDOWN, false);
+    QCOMPARE(f.comp.workspaceStream().overviewMenuView, view);
+    QCOMPARE(f.comp.overviewSelectedWorkspace(), selected);
+    f.comp.injectKey(1, KEY_ESC, true);
+    f.comp.injectKey(1, KEY_ESC, false);
+    QVERIFY(!f.comp.workspaceStream().overviewMenuView.isValid());
+    QVERIFY(f.comp.isWorkspaceOverview());
+    f.comp.openOverviewMenu(first, view, 100, 100);
+    f.comp.injectPointerMotionAbsolute(1, 1920 + 900, 500);
+    // The keys stay with the output of the menu.
+    QCOMPARE(f.comp.overviewCursorOutput(), first);
+    f.comp.injectPointerButton(2, BTN_LEFT, true);
+    f.comp.injectPointerButton(3, BTN_LEFT, false);
+    QVERIFY(!f.comp.workspaceStream().overviewMenuView.isValid());
+    QCOMPARE(presses, 0);
+    QVERIFY(f.comp.isWorkspaceOverview());
+}
+
 /// An action can change the workspace of an output that is not the one in use.
 void TestPhase14Workspaces::overviewEscapeRestoresEachOutput()
 {
@@ -1808,6 +1853,29 @@ void TestPhase14Workspaces::overviewCardsAndZonesTakeThePointer()
     QCOMPARE(puts.back().zone, std::string("a"));
     QVERIFY(f.comp.isWorkspaceOverview());
     QVERIFY(!f.comp.views().hot(snapped)->tabGroup.isValid());
+
+    // The right button selects a window and opens its menu. It does nothing on an empty place.
+    const auto rightPress = [&](std::int32_t x, std::int32_t y) {
+        f.comp.injectPointerMotionAbsolute(16, x, y);
+        f.comp.injectPointerButton(17, BTN_RIGHT, true);
+        f.comp.injectPointerButton(18, BTN_RIGHT, false);
+    };
+    const RectI menuCard = sectionsNow().cardRow.cardRect(1, sectionsNow().cardOffset);
+    rightPress(menuCard.x + 20, menuCard.y + 20);
+    QCOMPARE(f.comp.workspaceStream().overviewMenuView, loose[1]);
+    QCOMPARE(f.comp.workspaceStream().overviewMenuX, menuCard.x + 20);
+    QCOMPARE(sectionsNow().selectedView, loose[1]);
+    // Nothing behind the menu scrolls.
+    const std::int32_t cardsAt = sectionsNow().cardOffset;
+    f.comp.injectPointerAxis(19, WL_POINTER_AXIS_VERTICAL_SCROLL, 15.0);
+    QCOMPARE(sectionsNow().cardOffset, cardsAt);
+    // No overlay shows the menu here, so the next press only closes it.
+    f.comp.injectPointerButton(19, BTN_LEFT, true);
+    f.comp.injectPointerButton(19, BTN_LEFT, false);
+    QVERIFY(!f.comp.workspaceStream().overviewMenuView.isValid());
+    QVERIFY(f.comp.isWorkspaceOverview());
+    rightPress(sectionsNow().layout.large.x + 1, sectionsNow().layout.large.y + 1);
+    QVERIFY(!f.comp.workspaceStream().overviewMenuView.isValid());
 
     // With Shift, the window makes a tab group with the one in the zone.
     QVERIFY(f.comp.setViewGeometry(snapped, left));
@@ -2310,6 +2378,14 @@ void TestPhase14Workspaces::overviewEdgesShowTheState()
     f.comp.setOverlayInputHooks({});
     f.comp.refreshPointerOverOverlay();
     QCOMPARE(f.comp.workspaceStream().overviewHoveredView, quiet);
+    compare(true);
+    // The menu covers all windows, and the pointer does not have to move when it closes.
+    f.comp.openOverviewMenu(output, f.comp.overviewSections(output).selectedView, 100, 100);
+    QVERIFY(f.comp.workspaceStream().overviewMenuView.isValid());
+    f.comp.injectPointerMotionAbsolute(1, x, y);
+    compare(false);
+    f.comp.closeOverviewMenu();
+    f.comp.refreshPointerOverOverlay();
     compare(true);
     f.comp.injectPointerButton(2, BTN_LEFT, true);
     f.comp.injectPointerMotionAbsolute(3, x + 40, y + 20);

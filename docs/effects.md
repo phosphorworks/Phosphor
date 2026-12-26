@@ -65,6 +65,7 @@ The overview shows the selected workspace large, with its live windows. Each win
 - On a workspace that snaps, each window in no zone is a card below the large workspace. A click on a card goes to its window. When the cards do not all fit, the arrows at the sides or the wheel show the others.
 - A window that you drag to a zone goes there. The windows in that zone get the place of the dragged one. When the dragged window was in no zone, they are then in no zone. With `Shift`, the dragged window makes a tab group with the window below the pointer. A dialog does not go to a zone. When the shown workspace does not snap, Phosphor also shows the selected one.
 - A click on a tab goes to the window of that tab.
+- A click with the right button on a window opens its menu. A card has the same menu. The menu goes to the window or moves it to another workspace. On a workspace that snaps, it also puts the window in a zone, but not a dialog. On a split output, a line is between the zones of the parts. When two parts have a zone with the same number, the entry also has the name of the part. This is the name in the settings, or the place of the part.
 - A red dot marks a window that wants attention. When that window is on a small card or in no part in view, its card, the bar or the arrow has the dot.
 
 The chips at the top show the tags. A click on a chip shows the windows of that tag, and a window that you drop on a chip gets the tag.
@@ -87,6 +88,7 @@ These keys work in the overview:
 | `1` to `9` | Go to the workspace with that number. |
 | `Tab`, `Shift+Tab` | Go to the controls and back to the windows. In the controls, `Space` presses a button, and `Left` and `Right` change the mode. |
 | `F2` | Renames the selected workspace. |
+| `Menu` | Opens the menu of the selected window. |
 | `Escape` | Closes the overview and goes back to the workspace that you came from. |
 
 The actions of the controls work on the selected window. The tag chips have no key. The arrow keys stop at the first and at the last workspace. The strip or the row of cards moves when the selected window is out of view. Phosphor keeps `TOP` and `OVERLAY` layer surfaces visible and pointer-reachable above the overview. `BACKGROUND` and `BOTTOM` layer surfaces render behind it with a dim scrim.
