@@ -14511,6 +14511,9 @@ private Q_SLOTS:
         QTest::newRow("the key for the mode of the settings") << settingsMode << none << none << first << 0;
         QTest::newRow("tiling is off in the settings")
             << settingsMode << none << QStringLiteral("tiling off") << none << 0;
+        // The end of tiling gives the assignment of the settings snapping, and there is no layout for it.
+        QTest::newRow("tiling goes off in the settings")
+            << settingsMode << none << QStringLiteral("tiling goes off") << none << 1;
         QTest::newRow("tiling is off for the desktop")
             << settingsMode << none << QStringLiteral("desktop off") << none << 0;
         QTest::newRow("two outputs") << tiling << none << QStringLiteral("second") << first << 0;
@@ -14553,11 +14556,14 @@ private Q_SLOTS:
         if (!algorithm.isEmpty()) {
             assign(number, Mode::Snapping, algorithm);
         }
+        if (setup == QStringLiteral("tiling off")) {
+            settings->setAutotileEnabled(false);
+        }
         if (key == QByteArrayLiteral("layout-mode default")) {
             // All desktops tile, and the workspace has a mode of its own.
             assign(0, Mode::Autotile, {});
         }
-        if (setup == QStringLiteral("tiling off")) {
+        if (setup == QStringLiteral("tiling goes off")) {
             settings->setAutotileEnabled(false);
         } else if (setup == QStringLiteral("desktop off")) {
             QVERIFY(
@@ -14579,7 +14585,8 @@ private Q_SLOTS:
             QCOMPARE(display.shown, QStringList());
             QCOMPARE(messages.count, engineTells);
             // Where tiling is off, the engine tells that instead.
-            QCOMPARE(messages.offCount, setup.endsWith(QStringLiteral(" off")) ? 1 : 0);
+            const bool isOff = setup == QStringLiteral("tiling off") || setup == QStringLiteral("desktop off");
+            QCOMPARE(messages.offCount, isOff ? 1 : 0);
             return;
         }
         QTRY_COMPARE(display.shown, QStringList{QStringLiteral("info|No layout for this mode|") + toldOn});
