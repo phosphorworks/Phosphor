@@ -3803,6 +3803,80 @@ int PlacementController::activeQtMouseButtons() const noexcept
     return buttons;
 }
 
+QString PlacementController::dragIdFor(ViewId id, const QString& stableId) const
+{
+    const QString dragId = id.isValid() ? engineWindowIdForView(id) : QString();
+    return dragId.isEmpty() ? stableId : dragId;
+}
+
+void PlacementController::beginEngineDrag(ViewId id, const QString& dragId)
+{
+    m_dragId = dragId;
+    m_transport->callFireAndForget(this, QString(PhosphorProtocol::Service::Interface::WindowDrag),
+                                   QStringLiteral("beginDrag"),
+                                   QVariantList{
+                                       dragId,
+                                       static_cast<int>(std::lround(m_dragFrame.x())),
+                                       static_cast<int>(std::lround(m_dragFrame.y())),
+                                       static_cast<int>(std::lround(m_dragFrame.width())),
+                                       static_cast<int>(std::lround(m_dragFrame.height())),
+                                       id.isValid() ? engineScreenForView(id) : QString(),
+                                       activeQtMouseButtons(),
+                                   },
+                                   QStringLiteral("WindowDrag.beginDrag"));
+}
+
+QString PlacementController::cancelEngineDragOfOldName(const QString& dragId)
+{
+    // The window joined another group, or the first tab of its own one left. The engine ends a drag only with the name
+    // that began it, and a drop would place the window that has this name now.
+    const QString begun = std::exchange(m_dragId, dragId);
+    if (begun.isEmpty() || begun == dragId) {
+        return {};
+    }
+    const int cursorX = m_compositor ? static_cast<int>(std::lround(m_compositor->input().pointerX())) : 0;
+    const int cursorY = m_compositor ? static_cast<int>(std::lround(m_compositor->input().pointerY())) : 0;
+    m_transport->callFireAndForget(
+        this, QString(PhosphorProtocol::Service::Interface::WindowDrag), QStringLiteral("endDrag"),
+        QVariantList{begun, cursorX, cursorY, 0, 0, /*cancelled=*/true}, QStringLiteral("WindowDrag.endDrag"));
+    return begun;
+}
+
+void PlacementController::renameEngineDrag()
+{
+    if (!m_transport || m_transport->isDetached() || !m_dragTracker || !m_dragTracker->isDragging()) {
+        return;
+    }
+    const QString stableId = m_dragTracker->draggedStableId();
+    const ViewId id = resolveViewByWindowId(stableId);
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    if (!vh || !vh->interactiveMoving) {
+        return; // The move ends, see onDragStopped().
+    }
+    const QString dragId = dragIdFor(id, stableId);
+    const QString begun = cancelEngineDragOfOldName(dragId);
+    if (begun.isEmpty()) {
+        return;
+    }
+    if (m_compositor->shownTabFor(id) != id) {
+        return; // The window is a hidden tab of another group now, and the user does not hold that group.
+    }
+    beginEngineDrag(id, dragId);
+    layOutTabThatLeft(begun);
+    // The user can drop the window without another motion, and the engine needs the pointer to find the zone.
+    onDragMoved(stableId, QPointF(m_compositor->input().pointerX(), m_compositor->input().pointerY()));
+}
+
+void PlacementController::layOutTabThatLeft(const QString& dragId)
+{
+    // The engine left the tab out of its layouts while it held it for dragged. A window that joined another group has
+    // the name of that group now, and the place of it.
+    const ViewId left = resolveViewByWindowId(dragId);
+    if (left.isValid() && isViewManagedByPlacement(left) && engineWindowIdForView(left) == dragId) {
+        layOutAgain(left);
+    }
+}
+
 void PlacementController::onDragStarted(PhosphorCompositor::WindowId window, const QString& stableId,
                                         const QRectF& frameGeometry)
 {
@@ -3810,27 +3884,11 @@ void PlacementController::onDragStarted(PhosphorCompositor::WindowId window, con
         return;
     }
     const ViewId vid = window.isValid() ? PhosphorHost::toViewId(window) : resolveViewByWindowId(stableId);
-    QString dragId = vid.isValid() ? engineWindowIdForView(vid) : stableId;
-    if (dragId.isEmpty()) {
-        dragId = stableId;
-    }
     if (m_snapHandler && window.isValid()) {
         m_snapHandler->storePreSnapGeometry(window, frameGeometry);
     }
-    const QString startScreenId = vid.isValid() ? engineScreenForView(vid) : QString();
-    const int mouseButtons = activeQtMouseButtons();
-    m_transport->callFireAndForget(this, QString(PhosphorProtocol::Service::Interface::WindowDrag),
-                                   QStringLiteral("beginDrag"),
-                                   QVariantList{
-                                       dragId,
-                                       static_cast<int>(std::lround(frameGeometry.x())),
-                                       static_cast<int>(std::lround(frameGeometry.y())),
-                                       static_cast<int>(std::lround(frameGeometry.width())),
-                                       static_cast<int>(std::lround(frameGeometry.height())),
-                                       startScreenId,
-                                       mouseButtons,
-                                   },
-                                   QStringLiteral("WindowDrag.beginDrag"));
+    m_dragFrame = frameGeometry;
+    beginEngineDrag(vid, dragIdFor(vid, stableId));
 }
 
 void PlacementController::onDragMoved(const QString& stableId, const QPointF& cursorPos)
@@ -3839,10 +3897,7 @@ void PlacementController::onDragMoved(const QString& stableId, const QPointF& cu
         return;
     }
     const ViewId vid = resolveViewByWindowId(stableId);
-    QString dragId = vid.isValid() ? engineWindowIdForView(vid) : stableId;
-    if (dragId.isEmpty()) {
-        dragId = stableId;
-    }
+    const QString dragId = dragIdFor(vid, stableId);
     const int modifiers = activeQtModifiers();
     const int mouseButtons = activeQtMouseButtons();
     m_transport->sendOneWay(QString(PhosphorProtocol::Service::Interface::WindowDrag),
@@ -3862,10 +3917,7 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
         return;
     }
     const ViewId vid = window.isValid() ? PhosphorHost::toViewId(window) : resolveViewByWindowId(stableId);
-    QString dragId = vid.isValid() ? engineWindowIdForView(vid) : stableId;
-    if (dragId.isEmpty()) {
-        dragId = stableId;
-    }
+    const QString dragId = dragIdFor(vid, stableId);
     const int cursorX = m_compositor ? static_cast<int>(std::lround(m_compositor->input().pointerX())) : 0;
     const int cursorY = m_compositor ? static_cast<int>(std::lround(m_compositor->input().pointerY())) : 0;
     const int modifiers = activeQtModifiers();
@@ -3875,6 +3927,9 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
     const bool inState = m_compositor && (m_compositor->isViewMaximized(vid) || m_compositor->isViewFullscreen(vid));
     const bool effectiveCancelled =
         window.isValid() && m_moveEndCancelled ? *m_moveEndCancelled || (cancelled && inState) : cancelled;
+    // A window that the user drops on a title bar has the name of that group now.
+    (void)cancelEngineDragOfOldName(dragId);
+    m_dragId.clear();
 
     const ViewHot* const dragged = m_compositor ? m_compositor->views().hot(vid) : nullptr;
     const bool isFloatOfUser = dragged && dragged->floating && !dragged->floatsWithoutChoice && !effectiveCancelled
@@ -5787,6 +5842,7 @@ void PlacementController::handleTabGroupsChanged()
         if (!screens.isEmpty()) {
             restorePlaces(screens);
         }
+        renameEngineDrag();
     }
     queueZoneFrames();
     Q_EMIT tabGroupsChanged();

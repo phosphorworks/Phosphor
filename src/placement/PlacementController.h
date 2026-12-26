@@ -510,6 +510,16 @@ private:
     void layOutAgain(ViewId id);
     /// The user cancelled the move of @p id. No layout had it during the move, so its tile or zone can be another one.
     void takePlaceAfterCancel(ViewId id, const MoveStart& start);
+    /// The name of @p id for a drag in the engine, or @p stableId when it has none.
+    [[nodiscard]] QString dragIdFor(ViewId id, const QString& stableId) const;
+    /// Begins the drag of @p id in the engine with the name @p dragId.
+    void beginEngineDrag(ViewId id, const QString& dragId);
+    /// Cancels the drag in the engine when it began with another name than @p dragId, and gives that name.
+    QString cancelEngineDragOfOldName(const QString& dragId);
+    /// Begins the drag that runs again when the dragged group has another first tab, and so another name.
+    void renameEngineDrag();
+    /// Gives the window with the name @p dragId its place in the layout when it left the group that the user drags.
+    void layOutTabThatLeft(const QString& dragId);
     /// The move of @p id ended, and the window floated during it. It gets its own size at the pointer, or its own frame
     /// when the user cancelled the move.
     void endHeldFloat(ViewId id, const MoveStart& start, bool cancelled);
@@ -912,6 +922,8 @@ private:
     bool m_forgotClosedWindows = false;
     std::optional<bool> m_moveEndCancelled; ///< What the compositor says about the move that ends now
     MoveStart m_moveStart;
+    QRectF m_dragFrame; ///< The frame of the window at the start of the drag
+    QString m_dragId; ///< The name that the engine has for the window of the drag that runs, or empty
     QString m_usedRecord; ///< See dropUsedRecord()
     ViewId m_openingView; ///< The view whose map is in progress, so that its free size keeps its center.
     std::uint64_t m_inFlightResizeTxId = 0;

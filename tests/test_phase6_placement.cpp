@@ -2424,6 +2424,250 @@ private Q_SLOTS:
         QCOMPARE(f.comp.viewFrameGeometry(f.comp.shownTabFor(target)), smaller);
     }
 
+    /// The user drops a window on the title bar of another one, and it leaves the group later. The engine does not hold
+    /// it for dragged any more, so it gets its place in the layout.
+    void testDropAsATabEndsTheDrag_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::newRow("tiling") << QStringLiteral("tiling");
+        QTest::newRow("scrolling") << QStringLiteral("scrolling");
+        QTest::newRow("snapping") << QStringLiteral("snapping");
+    }
+    void testDropAsATabEndsTheDrag()
+    {
+        QFETCH(const QString, mode);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-dropends")));
+        QVERIFY(f.useMode(mode));
+        QVERIFY(f.open(0, "app.target", 300, 200));
+        const ViewId target = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.dropped", 300, 200));
+        const ViewId dropped = f.comp.stackingOrder().back();
+        for (const ViewId view : {target, dropped}) {
+            f.comp.setViewServerDecorations(view, true);
+        }
+        QVERIFY(f.settle());
+        if (mode == QStringLiteral("snapping")) {
+            QVERIFY(f.comp.setViewGeometry(target, RectI{40, 60, 300, 200}));
+            QVERIFY(f.comp.setViewGeometry(dropped, RectI{700, 300, 300, 200}));
+            QVERIFY(f.settle());
+        }
+        auto* const windows = f.placement->runtime()->windowTracker();
+        const QString id = f.placement->canonicalIdForView(dropped);
+        const RectI from = f.comp.viewFrameGeometry(dropped);
+        const RectI to = f.comp.viewFrameGeometry(target);
+        f.comp.injectPointerMotionAbsolute(1, from.x + 30.0, from.y + 10.0);
+        f.comp.injectPointerButton(2, BTN_LEFT, true);
+        QVERIFY(f.comp.beginInteractiveMove(dropped, BTN_LEFT));
+        for (int step = 1; step <= 4; ++step) {
+            QTest::qWait(20);
+            f.comp.injectPointerMotionAbsolute(2 + step, from.x + 30.0 + (to.x - from.x) * step / 4.0,
+                                               from.y + 10.0 + (to.y - from.y) * step / 4.0);
+            QVERIFY(f.settle());
+        }
+        QVERIFY(windows->isInteractiveDragWindow(id));
+        QCOMPARE(f.comp.interactiveGrab().tabDropTarget, target);
+        f.comp.injectPointerButton(10, BTN_LEFT, false);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(dropped)->tabGroup.isValid());
+        QVERIFY(!windows->isInteractiveDragWindow(id));
+
+        QVERIFY(f.comp.removeViewFromTabGroup(dropped));
+        QVERIFY(f.settle());
+        if (mode != QStringLiteral("snapping")) {
+            QVERIFY(f.comp.isViewTiled(dropped));
+            QVERIFY(f.comp.isViewTiled(target));
+            QVERIFY(f.comp.viewFrameGeometry(dropped) != f.comp.viewFrameGeometry(target));
+        } else {
+            // A command of the user puts the window in a zone.
+            f.placement->runtime()->snapService()->moveWindowToZoneNumberOnScreen(id, 1, QStringLiteral("OUT-1"));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.isViewTiled(dropped));
+        }
+    }
+
+    /// A script puts the window that the user holds in the group of another window. The drop does not move that group.
+    void testJoinDuringADragKeepsTheOtherPlace_data()
+    {
+        testDropAsATabEndsTheDrag_data();
+    }
+    void testJoinDuringADragKeepsTheOtherPlace()
+    {
+        QFETCH(const QString, mode);
+        const bool isSnapping = mode == QStringLiteral("snapping");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-dragjoin")));
+        ViewId target;
+        if (isSnapping) {
+            target = f.openSnapped(1);
+            QVERIFY(target.isValid());
+        } else {
+            QVERIFY(f.useMode(mode));
+            QVERIFY(f.open(0, "app.target", 300, 200));
+            target = f.comp.stackingOrder().back();
+        }
+        QVERIFY(f.open(1, "app.held", 300, 200));
+        const ViewId held = f.comp.stackingOrder().back();
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(target));
+        auto* const windows = f.placement->runtime()->windowTracker();
+        const QString targetId = f.placement->canonicalIdForView(target);
+        const QString zone = windows->getZoneForWindow(targetId);
+        QCOMPARE(zone.isEmpty(), !isSnapping);
+        const RectI from = f.comp.viewFrameGeometry(held);
+        f.comp.injectPointerMotionAbsolute(1, from.x + 30.0, from.y + 30.0);
+        f.comp.injectPointerButton(2, BTN_LEFT, true);
+        QVERIFY(f.comp.beginInteractiveMove(held, BTN_LEFT));
+        QTest::qWait(50);
+        f.comp.injectPointerMotionAbsolute(3, from.x + 60.0, from.y + 60.0);
+        QVERIFY(f.settle());
+        const TabGroupId group = f.comp.createTabGroup(target);
+        QVERIFY(group.isValid() && f.comp.addViewToTabGroup(group, held));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.shownTabFor(held), target);
+        QVERIFY(!windows->isInteractiveDragWindow(targetId));
+        QVERIFY(!windows->isInteractiveDragWindow(f.placement->canonicalIdForView(held)));
+        QTest::qWait(50);
+        f.comp.injectPointerMotionAbsolute(4, from.x + 100.0, from.y + 100.0);
+        QVERIFY(f.settle());
+        f.comp.injectPointerButton(5, BTN_LEFT, false);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(target));
+        QVERIFY(!f.comp.views().hot(target)->floating);
+        QCOMPARE(windows->getZoneForWindow(targetId), zone);
+        QVERIFY(!windows->isInteractiveDragWindow(targetId));
+    }
+
+    /// The first tab of a group leaves while the user drags the group. The engine knows the group by the name of that
+    /// tab, and holds no window for dragged after the drop or Escape. The shown tab goes where the user drops it.
+    void testDragEndsAfterTheFirstTabLeft_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<bool>("closes");
+        QTest::addColumn<bool>("isCancelled");
+        QTest::addColumn<bool>("movesOn");
+        QTest::addColumn<bool>("inserts"); // The user holds the trigger that inserts, until the tab is gone.
+        for (const char* const mode : {"tiling", "scrolling", "snapping"}) {
+            for (const bool closes : {false, true}) {
+                for (const bool isCancelled : {false, true}) {
+                    for (const bool movesOn : {false, true}) {
+                        QTest::addRow("%s, the tab %s, %s %s", mode, closes ? "closes" : "leaves",
+                                      isCancelled ? "escape" : "drop", movesOn ? "after a motion" : "at once")
+                            << QString::fromLatin1(mode) << closes << isCancelled << movesOn << false;
+                    }
+                }
+            }
+        }
+        for (const char* const mode : {"tiling", "scrolling"}) {
+            for (const bool movesOn : {false, true}) {
+                QTest::addRow("%s, the tab leaves, drop %s, inserted before", mode,
+                              movesOn ? "after a motion" : "at once")
+                    << QString::fromLatin1(mode) << false << false << movesOn << true;
+            }
+        }
+    }
+    void testDragEndsAfterTheFirstTabLeft()
+    {
+        QFETCH(const QString, mode);
+        QFETCH(const bool, closes);
+        QFETCH(const bool, isCancelled);
+        QFETCH(const bool, movesOn);
+        QFETCH(const bool, inserts);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-dragfirst")));
+        QVERIFY(f.useMode(mode));
+        QVERIFY(f.open(0, "app.first", 300, 200));
+        const ViewId first = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.shown", 300, 200));
+        const ViewId shown = f.comp.stackingOrder().back();
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(group.isValid() && f.comp.addViewToTabGroup(group, shown));
+        QVERIFY(f.comp.activateTabInGroup(group, shown));
+        QVERIFY(f.settle());
+        auto* const windows = f.placement->runtime()->windowTracker();
+        const QString firstId = f.placement->canonicalIdForView(first);
+        const QString shownId = f.placement->canonicalIdForView(shown);
+        const RectI from = f.comp.viewFrameGeometry(shown);
+        const bool isSnapping = mode == QStringLiteral("snapping");
+        if (inserts) {
+            const QVariantList alt{
+                QVariantMap{{QStringLiteral("modifier"), static_cast<int>(PhosphorEngineRuntime::DragModifier::Alt)},
+                            {QStringLiteral("mouseButton"), 0}}};
+            f.placement->runtime()->settings()->setAutotileDragInsertTriggers(alt);
+            f.placement->runtime()->settings()->setScrollingDragInsertTriggers(alt);
+            // The trigger ends with its key.
+            f.placement->runtime()->settings()->setAutotileDragInsertGraceMs(0);
+            f.placement->runtime()->settings()->setScrollingDragInsertGraceMs(0);
+        }
+        if (isSnapping || inserts) {
+            f.comp.injectKey(1, 56 /* KEY_LEFTALT */, true); // In snapping, the zones show, and the drop takes one.
+        }
+        f.comp.injectPointerMotionAbsolute(1, from.x + 30.0, from.y + 30.0);
+        f.comp.injectPointerButton(2, BTN_LEFT, true);
+        QVERIFY(f.comp.beginInteractiveMove(shown, BTN_LEFT));
+        for (int step = 1; step <= 3; ++step) {
+            QTest::qWait(20);
+            f.comp.injectPointerMotionAbsolute(2 + step, from.x + 30.0 + 30 * step, from.y + 30.0 + 30 * step);
+            QVERIFY(f.settle());
+        }
+        QVERIFY(windows->isInteractiveDragWindow(firstId));
+        if (closes) {
+            f.windows[0].destroy();
+            f.client.pump(f.comp);
+        } else {
+            QVERIFY(f.comp.removeViewFromTabGroup(first));
+        }
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.interactiveGrab().view, shown);
+        QVERIFY(!windows->isInteractiveDragWindow(firstId));
+        QVERIFY(windows->isInteractiveDragWindow(shownId));
+        if (inserts) {
+            f.comp.injectKey(8, 56 /* KEY_LEFTALT */, false);
+        }
+        if (movesOn) {
+            QTest::qWait(50); // Longer than the time between two reports of the pointer
+            f.comp.injectPointerMotionAbsolute(9, from.x + 150.0, from.y + 150.0);
+            QVERIFY(f.settle());
+            QVERIFY(!windows->isInteractiveDragWindow(firstId));
+            QVERIFY(windows->isInteractiveDragWindow(shownId));
+        }
+        if (isCancelled) {
+            f.comp.endInteractiveGrab(/*cancelled=*/true);
+        }
+        f.comp.injectPointerButton(10, BTN_LEFT, false);
+        QVERIFY(f.settle());
+        QVERIFY(!windows->isInteractiveDragWindow(firstId));
+        QVERIFY(!windows->isInteractiveDragWindow(shownId));
+        if (isSnapping) {
+            QCOMPARE(f.comp.isViewTiled(shown), !isCancelled);
+            QCOMPARE(windows->getZoneForWindow(shownId).isEmpty(), isCancelled);
+        } else {
+            // The drop is one of the window at the pointer, and not of the tab that left.
+            QVERIFY(closes || f.comp.isViewTiled(first));
+            QVERIFY(closes || !f.comp.views().hot(first)->floating);
+            if (inserts && !movesOn) {
+                // The engine heard last that the user holds the trigger.
+                QVERIFY(f.comp.isViewTiled(shown) != f.comp.views().hot(shown)->floating);
+            } else {
+                QCOMPARE(f.comp.isViewTiled(shown), isCancelled);
+                QCOMPARE(f.comp.views().hot(shown)->floating, !isCancelled);
+            }
+            QVERIFY(!f.comp.views().hot(shown)->floating
+                    || f.comp.viewFrameGeometry(shown).contains(static_cast<std::int32_t>(f.comp.input().pointerX()),
+                                                                static_cast<std::int32_t>(f.comp.input().pointerY())));
+            // Each tile is where a new layout puts it.
+            for (const ViewId tile : {first, shown}) {
+                if ((tile == first && closes) || !f.comp.isViewTiled(tile)) {
+                    continue;
+                }
+                const RectI frame = f.comp.viewFrameGeometry(tile);
+                f.layOutAgain(mode == QStringLiteral("scrolling"), tile);
+                QVERIFY(f.settle());
+                QCOMPARE(f.comp.viewFrameGeometry(tile), frame);
+            }
+        }
+    }
+
     /// The user makes a window narrower than its zone. A click on the title bar and a cancelled move keep that size.
     void testCancelledMoveKeepsTheSizeInAZone_data()
     {
