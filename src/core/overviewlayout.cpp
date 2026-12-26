@@ -21,6 +21,8 @@ constexpr std::int32_t kMessageHeight = 60; // two lines of text
 constexpr std::int32_t kTrackLength = 200;
 constexpr std::int32_t kTrackWidth = 4;
 constexpr std::int32_t kPeek = 24; // the part of the next card that shows
+constexpr std::int32_t kWindowCardWidth = 220; // the most, and a row always has space for three
+constexpr std::int32_t kArrow = 28;
 
 std::int32_t round(double value) noexcept
 {
@@ -126,6 +128,54 @@ OverviewLayout computeOverviewLayout(const RectI& output, const RectI& work, std
             out.columnTrack =
                 RectI{out.column.right() + kGap, out.column.y + (out.column.height - length) / 2, kTrackWidth, length};
         }
+    }
+    return out;
+}
+
+RectI OverviewCardRow::cardRect(std::size_t index, std::int32_t offset) const noexcept
+{
+    return RectI{view.x + static_cast<std::int32_t>(index) * step - offset, view.y, width, view.height};
+}
+
+std::int32_t OverviewCardRow::offsetFor(std::size_t index, std::int32_t offset) const noexcept
+{
+    const std::int32_t start = static_cast<std::int32_t>(index) * step;
+    return std::clamp(std::min(std::max(offset, start + width - view.width), start), 0, maxOffset());
+}
+
+std::int32_t OverviewCardRow::pageFrom(std::int32_t offset, int by) const noexcept
+{
+    if (step <= 0) {
+        return 0;
+    }
+    const std::int32_t shown = (view.width + kGap) / step;
+    // From the first whole card. A touchpad can stop the row in the middle of one.
+    const std::int32_t first = by < 0 ? (offset + step - 1) / step - shown : offset / step + shown;
+    return std::clamp(first * step, 0, maxOffset());
+}
+
+OverviewCardRow computeOverviewCardRow(const RectI& slot, std::size_t cards) noexcept
+{
+    OverviewCardRow out;
+    if (slot.isEmpty() || cards == 0) {
+        return out;
+    }
+    const auto count = static_cast<std::int32_t>(std::min<std::size_t>(cards, 1024));
+    const auto widthIn = [](std::int32_t room) {
+        return std::clamp((room - 2 * kGap) / 3, 1, kWindowCardWidth);
+    };
+    const bool overflows = count * (widthIn(slot.width) + kGap) - kGap > slot.width;
+    const std::int32_t room = slot.width - (overflows ? 2 * (kArrow + kGap) : 0);
+    out.width = widthIn(room);
+    out.step = out.width + kGap;
+    out.length = count * out.step - kGap;
+    const std::int32_t shown = std::min(count, std::max(1, (room + kGap) / out.step));
+    const std::int32_t width = shown * out.step - kGap;
+    out.view = RectI{slot.x + (slot.width - width) / 2, slot.y, width, slot.height};
+    if (overflows) {
+        const std::int32_t y = slot.y + (slot.height - kArrow) / 2;
+        out.before = RectI{out.view.x - kGap - kArrow, y, kArrow, kArrow};
+        out.after = RectI{out.view.right() + kGap, y, kArrow, kArrow};
     }
     return out;
 }

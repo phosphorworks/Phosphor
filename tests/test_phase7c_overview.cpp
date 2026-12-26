@@ -20,9 +20,12 @@
 #include <QAccessible>
 #include <QCoreApplication>
 #include <QGuiApplication>
+#include <QQmlComponent>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QRegularExpression>
 #include <QScopeGuard>
+#include <QSet>
 #include <QSignalSpy>
 #include <QtPlugin>
 #include <QtTest>
@@ -135,6 +138,8 @@ private Q_SLOTS:
         const TabGroupId group = comp.createTabGroup(views[0]);
         QVERIFY(group.isValid());
         QVERIFY(comp.addViewToTabGroup(group, views[1]));
+        // Where the placement is on, a window in no zone is a card.
+        QVERIFY(comp.setWorkspaceLayoutMode(comp.activeWorkspaceForOutput(first), WorkspaceLayoutMode::Off));
         frames(2);
 
         static QStringList spoken;
@@ -190,12 +195,30 @@ private Q_SLOTS:
                 entry->role() == QAccessible::ListItem && entry->text(QAccessible::Name) == titleOf(front);
             for (int i = 0; i < entry->childCount(); ++i) {
                 open.append(entry->child(i));
-                if (isWindow) {
-                    tabs.append(entry->child(i)->text(QAccessible::Name)
-                                + entry->child(i)->text(QAccessible::Description));
+                for (int tab = 0; isWindow && tab < entry->child(i)->childCount(); ++tab) {
+                    QCOMPARE(entry->child(i)->role(), QAccessible::PageTabList);
+                    QAccessibleInterface* const item = entry->child(i)->child(tab);
+                    tabs.append(item->text(QAccessible::Name) + item->text(QAccessible::Description));
                 }
             }
         }
+        // A press on a tab opens the window of that tab.
+        const OverviewSections pressed = comp.overviewSections(first);
+        const RectI picture = pressed.layout.picture;
+        const RectI frame = pressed.windows.front().frame;
+        const double zoom = static_cast<double>(picture.width) / pressed.layout.area.width;
+        std::vector<ViewId> hits;
+        for (int x = 0; x < static_cast<int>(frame.width * zoom); x += 2) {
+            // The middle of the row of tabs, which is below the title.
+            const OverviewHit hit =
+                comp.overviewHitAt(picture.x + (frame.x - pressed.layout.area.x) * zoom + x,
+                                   picture.y + (frame.y - pressed.layout.area.y) * zoom + 2 + 36 + 13);
+            if (hit.tab.isValid() && !std::ranges::contains(hits, hit.tab)) {
+                hits.push_back(hit.tab);
+            }
+        }
+        QCOMPARE(hits.size(), std::size_t{2});
+        QVERIFY(std::ranges::contains(hits, front) && std::ranges::contains(hits, behind));
         tabs.sort();
         QStringList wanted{titleOf(front), titleOf(behind) + QStringLiteral("Needs attention")};
         wanted.sort();
@@ -265,6 +288,7 @@ private Q_SLOTS:
     /// the keyboard.
     void testOverviewLabelsChipsModeAndRename()
     {
+        QTest::failOnWarning(QRegularExpression(QStringLiteral("qrc:/phosphor/overview/")));
         ScopedTestEnv env;
         QVERIFY(env.dir.isValid());
 
@@ -319,6 +343,8 @@ private Q_SLOTS:
         pump(comp, {&client});
         QVERIFY(mapToplevel(comp, client, 640, 480, 0xFF334455u, "bg-app"));
         QVERIFY(comp.addViewTag(comp.views().ids().front(), "web"));
+        // Where the placement is on, a window in no zone is a card.
+        QVERIFY(comp.setWorkspaceLayoutMode(first, WorkspaceLayoutMode::Off));
 
         std::uint32_t now = 16;
         const auto frames = [&](int count) {
@@ -338,12 +364,82 @@ private Q_SLOTS:
         OverviewModel* const model = view->model(output);
         QVERIFY(model != nullptr);
         QCOMPARE(model->progress(), 1.0);
+        // The icons of windows in no zone are in one row inside a small workspace, and a number tells of the others.
+        const auto looseRow = [view](QSize size, qsizetype count) {
+            QQmlComponent component(&view->engine(),
+                                    QUrl(QStringLiteral("qrc:/phosphor/overview/OverviewWorkspace.qml")));
+            QStringList icons;
+            icons.resize(count);
+            const QVariantMap shown{{QStringLiteral("name"), QString()},
+                                    {QStringLiteral("urgent"), false},
+                                    {QStringLiteral("windows"), QVariantList()},
+                                    {QStringLiteral("looseIcons"), icons}};
+            const std::unique_ptr<QObject> object(
+                component.createWithInitialProperties({{QStringLiteral("workspace"), shown},
+                                                       {QStringLiteral("number"), 1},
+                                                       {QStringLiteral("width"), size.width()},
+                                                       {QStringLiteral("height"), size.height()}}));
+            auto* const card = qobject_cast<QQuickItem*>(object.get());
+            auto* const row = card ? card->findChild<QQuickItem*>(QStringLiteral("looseIcons")) : nullptr;
+            const auto* const more = row ? row->findChild<QQuickItem*>(QStringLiteral("moreIcons")) : nullptr;
+            if (!more) {
+                return component.errorString();
+            }
+            row->ensurePolished();
+            const auto children = row->childItems();
+            const auto icon = std::ranges::count(children, QStringLiteral("looseIcon"), &QObject::objectName);
+            const bool isInside = !row->isVisible() || (row->x() >= 6 && row->x() + row->width() <= size.width() - 6);
+            return QStringLiteral("%1 icons%2%3")
+                .arg(icon)
+                .arg(more->isVisible() ? QStringLiteral(", ") + more->property("text").toString() : QString(),
+                     isInside ? QString() : QStringLiteral(", not inside"));
+        };
+        const QSize beside(221, 137);
+        const QSize below(125, 220); // on an upright output
+        QCOMPARE(looseRow(beside, 0), QStringLiteral("0 icons"));
+        QCOMPARE(looseRow(beside, 6), QStringLiteral("6 icons"));
+        QCOMPARE(looseRow(beside, 7), QStringLiteral("7 icons"));
+        QCOMPARE(looseRow(beside, 8), QStringLiteral("6 icons, +2"));
+        QCOMPARE(looseRow(below, 4), QStringLiteral("4 icons"));
+        QCOMPARE(looseRow(below, 6), QStringLiteral("3 icons, +3"));
+
         // The large workspace shows the title of its window, and each small one has its windows.
         QCOMPARE(model->selected(), 0);
         QCOMPARE(model->windows().size(), 1);
         const QVariantMap window = model->windows().front().toMap();
         QVERIFY(window.value(QStringLiteral("selected")).toBool());
         QCOMPARE(window.value(QStringLiteral("header")).toList().size(), 1);
+        // The ground of a title and of its tabs leaves the edge free, which is 2 px below the pointer.
+        const auto groundOf = [view, &window](bool isHovered) {
+            QVariantMap shown = window;
+            shown.insert(QStringLiteral("selected"), false);
+            shown.insert(QStringLiteral("edge"), isHovered ? 2.0 : 1.0);
+            shown.insert(QStringLiteral("tabs"),
+                         QVariantList{QVariantMap{{QStringLiteral("title"), QStringLiteral("a")},
+                                                  {QStringLiteral("spokenTitle"), QStringLiteral("a")},
+                                                  {QStringLiteral("current"), true},
+                                                  {QStringLiteral("urgent"), false}}});
+            QQmlComponent component(&view->engine(), QUrl(QStringLiteral("qrc:/phosphor/overview/OverviewTitle.qml")));
+            const std::unique_ptr<QObject> object(component.createWithInitialProperties(
+                {{QStringLiteral("window"), shown}, {QStringLiteral("index"), 0}}));
+            const auto* const title = qobject_cast<QQuickItem*>(object.get());
+            QList<QRectF> places;
+            // A delegate is a visual child, and not a child object.
+            for (const QString& name : {QStringLiteral("titleGround"), QStringLiteral("tabsGround")}) {
+                QList<QQuickItem*> left = title ? title->childItems() : QList<QQuickItem*>();
+                while (!left.isEmpty()) {
+                    const QQuickItem* const item = left.takeFirst();
+                    left.append(item->childItems());
+                    if (item->objectName() == name) {
+                        const QRectF at = item->mapRectToItem(title, item->boundingRect());
+                        places.append(QRectF(at.x(), at.y(), title->width() - at.right(), at.bottom()));
+                    }
+                }
+            }
+            return places;
+        };
+        QCOMPARE(groundOf(false), (QList<QRectF>{QRectF(1, 1, 1, 37), QRectF(1, 37, 1, 63)}));
+        QCOMPARE(groundOf(true), (QList<QRectF>{QRectF(2, 2, 2, 37), QRectF(2, 37, 2, 63)}));
         QCOMPARE(model->workspaces().size(), 2);
         const auto workspace = [model](int index) {
             return model->workspaces().at(index).toMap();
@@ -355,6 +451,33 @@ private Q_SLOTS:
         QCOMPARE(model->chips().size(), 1);
         QCOMPARE(model->chips().front().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("web"));
 
+        // A small card without a workspace has an entry with the same parts, so it reads no missing value.
+        QVariantMap noWorkspace;
+        const auto windowsNow = QGuiApplication::allWindows();
+        for (QWindow* const shown : windowsNow) {
+            auto* const quick = qobject_cast<QQuickWindow*>(shown);
+            QList<QQuickItem*> items;
+            if (quick) {
+                items.append(quick->contentItem());
+            }
+            while (!items.isEmpty()) {
+                const QQuickItem* const item = items.takeFirst();
+                items.append(item->childItems());
+                if (const QVariant entry = item->property("_noWorkspace"); entry.isValid()) {
+                    noWorkspace = entry.toMap();
+                }
+            }
+        }
+        QCOMPARE(noWorkspace.keys(), workspace(0).keys());
+        // A workspace can go away while the overview is open.
+        const WorkspaceId third = comp.createWorkspace("Third");
+        QVERIFY(third.isValid());
+        frames(2);
+        QCOMPARE(model->workspaces().size(), 3);
+        QVERIFY(comp.removeWorkspace(third));
+        frames(2);
+        QCOMPARE(model->workspaces().size(), 2);
+
         // The control has four equal choices only by their text, so the test asks the items for their places.
         const auto pressText = [&](const QString& text) {
             QQuickItem* found = nullptr;
@@ -362,7 +485,12 @@ private Q_SLOTS:
             const auto windows = QGuiApplication::allWindows();
             for (QWindow* const window : windows) {
                 auto* const quick = qobject_cast<QQuickWindow*>(window);
-                if (!quick || !quick->isVisible()) {
+                // The message of the last layout change can still show, and it has the name of the mode too.
+                const bool hasControls =
+                    quick && std::ranges::any_of(quick->contentItem()->childItems(), [](const QQuickItem* item) {
+                        return QByteArray(item->metaObject()->className()).startsWith("OverviewControls");
+                    });
+                if (!hasControls || !quick->isVisible()) {
                     continue;
                 }
                 // A delegate is a visual child of its row, and not a child object.
@@ -599,7 +727,75 @@ private Q_SLOTS:
         layouts->setAssignmentEntry(controller.screenIdForOutput(output), 1, QString(), 0, columns, QString());
         layouts->applyAssignmentChanges();
         QVERIFY(comp.setWorkspaceLayoutMode(first, WorkspaceLayoutMode::Snap));
-        QVERIFY(comp.setViewGeometry(comp.views().ids().front(), RectI{400, 150, 480, 360}));
+        // The window is in no zone, so it is a card and not in the picture.
+        const ViewId loose = comp.views().ids().front();
+        frames(2);
+        QCOMPARE(model->windows().size(), 0);
+        QCOMPARE(model->cards().size(), 1);
+        const QVariantMap card = model->cards().front().toMap();
+        QCOMPARE(card.value(QStringLiteral("app")).toString(), QString::fromStdString(comp.views().cold(loose)->appId));
+        QVERIFY(card.value(QStringLiteral("selected")).toBool());
+        QVERIFY(!model->cardRow().isEmpty());
+        QVERIFY(model->cardArrows().isEmpty());
+        QCOMPARE(workspace(0).value(QStringLiteral("windows")).toList().size(), 0);
+        // No window has a place, so the small workspace shows the icon of this one.
+        QCOMPARE(workspace(0).value(QStringLiteral("looseIcons")).toStringList(),
+                 QStringList{card.value(QStringLiteral("icon")).toString()});
+        {
+            // The icons keep their order when another window comes to the front. A minimized window has no icon.
+            std::array<SimpleClient, 2> others;
+            const std::array<const char*, 2> apps{"second-app", "third-app"};
+            std::vector<ViewId> views{loose};
+            for (std::size_t i = 0; i < others.size(); ++i) {
+                QVERIFY(others[i].connect(comp.display().socketName()));
+                pump(comp, {&client, &others[i]});
+                QVERIFY(mapToplevel(comp, others[i], 320, 240, 0xFF556677u, apps[i]));
+                views.push_back(comp.stackingOrder().back());
+            }
+            frames(2);
+            const auto iconsNow = [&] {
+                return workspace(0).value(QStringLiteral("looseIcons")).toStringList();
+            };
+            const QStringList icons = iconsNow();
+            QCOMPARE(icons.size(), 3);
+            QCOMPARE(icons.front(), card.value(QStringLiteral("icon")).toString());
+            QCOMPARE(QSet<QString>(icons.cbegin(), icons.cend()).size(), 3);
+            for (const ViewId front : views) {
+                comp.raiseView(front);
+                comp.focusView(front);
+                frames(2);
+                QCOMPARE(iconsNow(), icons);
+            }
+            QVERIFY(comp.setViewMinimized(views[1], true));
+            frames(2);
+            QCOMPARE(iconsNow(), (QStringList{icons[0], icons[2]}));
+            QCOMPARE(model->cards().size(), 2);
+            QVERIFY(comp.setViewMinimized(views[1], false));
+            frames(2);
+            QCOMPARE(iconsNow(), icons);
+            for (SimpleClient& other : others) {
+                other.disconnect();
+            }
+            pump(comp, {&client});
+            comp.focusView(loose);
+            frames(2);
+            QCOMPARE(iconsNow().size(), 1);
+        }
+        const qsizetype zoneCount = model->zones().size();
+        QVERIFY(zoneCount > 1);
+        // The selected window goes to a zone, and the overview stays.
+        model->fillZone(0);
+        pump(comp, {&client});
+        frames(2);
+        QVERIFY(comp.isWorkspaceOverview());
+        QVERIFY(model->cards().isEmpty());
+        QCOMPARE(workspace(0).value(QStringLiteral("windows")).toList().size(), 1);
+        QVERIFY(workspace(0).value(QStringLiteral("looseIcons")).toStringList().isEmpty());
+        QCOMPARE(model->zones().size(), zoneCount);
+        QVERIFY(model->zones().front().toMap().value(QStringLiteral("occupied")).toBool());
+        // The layout can still wait for the client. When that wait ended, it would take the window to its zone.
+        comp.layoutTransactions().removeView(comp, loose);
+        QVERIFY(comp.setViewGeometry(loose, RectI{400, 150, 480, 360}));
         frames(2);
         const auto rectOf = [](const QVariant& entry) {
             const QVariantMap map = entry.toMap();
@@ -613,6 +809,10 @@ private Q_SLOTS:
         const QRectF covering = rectOf(model->windows().front());
         QVERIFY(!model->zones().isEmpty());
         for (const QVariant& zone : model->zones()) {
+            if (zone.toMap().value(QStringLiteral("occupied")).toBool()) {
+                QVERIFY(zone.toMap().value(QStringLiteral("parts")).toList().isEmpty());
+                continue;
+            }
             const QRectF place = rectOf(zone);
             const QRectF covered = place.intersected(covering);
             QVERIFY(!covered.isEmpty());
@@ -630,7 +830,44 @@ private Q_SLOTS:
         QVERIFY(mapToplevel(comp, client, 640, 480, 0xFF554433u, "bg-second"));
         pump(comp, {&client});
         frames(3);
+        // The clients of this test never draw a new size, so a layout change ends when its time is over. A window that
+        // moves later would leave the pointer.
+        const auto endLayoutChange = [&] {
+            QElapsedTimer waited;
+            waited.start();
+            while (comp.layoutTransactions().hasActiveTransaction() && waited.elapsed() < 10000) {
+                frames(1);
+            }
+            return !comp.layoutTransactions().hasActiveTransaction();
+        };
+        QVERIFY(endLayoutChange());
         QCOMPARE(model->windows().size(), 2);
+        // The title leaves place for the edge, which is wide for the selected window and below the pointer.
+        const auto quietEdge = [&](QPointF pointer) {
+            comp.injectPointerMotionAbsolute(now, pointer.x(), pointer.y());
+            frames(1);
+            qreal edge = 0.0;
+            const QVariantList windows = model->windows();
+            for (const QVariant& entry : windows) {
+                const QVariantMap shown = entry.toMap();
+                const qreal width = shown.value(QStringLiteral("edge")).toDouble();
+                if (!shown.value(QStringLiteral("selected")).toBool()) {
+                    edge = width;
+                } else if (width != 2.0) {
+                    return -1.0;
+                }
+            }
+            return edge;
+        };
+        const QVariantList shownWindows = model->windows();
+        const auto quietAt = std::ranges::find_if(shownWindows, [](const QVariant& entry) {
+            return !entry.toMap().value(QStringLiteral("selected")).toBool();
+        });
+        QVERIFY(quietAt != shownWindows.end());
+        const QPointF quietCenter = model->picture().topLeft() + rectOf(*quietAt).center();
+        QCOMPARE(quietEdge(QPointF(3, 600)), 1.0);
+        QCOMPARE(quietEdge(quietCenter), 2.0);
+        QCOMPARE(quietEdge(QPointF(3, 600)), 1.0);
         const ViewId focused = comp.overviewSections(output).selectedView;
         tap(KEY_LEFT);
         if (comp.overviewSections(output).selectedView == focused) {
@@ -803,6 +1040,7 @@ private Q_SLOTS:
         QVERIFY(!comp.isWorkspaceOverview());
         QCOMPARE(comp.activeView(), focused);
         QVERIFY(!view->model(output));
+
         // The title of each window ends at the pixel where the compositor draws the edge, also at a fractional scale.
         for (const double scale : {1.0, 1.25, 1.5, 1.75}) {
             QVERIFY(comp.setOutputScale(output, scale));

@@ -7979,11 +7979,6 @@ void Compositor::updatePointerAfterGrabOrUnlock(std::uint32_t timeMs, bool mayMo
         setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
         return;
     }
-    if (m_workspaceStream.overviewActive || m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
-        m_pointerOverOverlay = false;
-        updatePointerFocusAt(m_input.pointerX(), m_input.pointerY(), timeMs, /*sendMotion=*/false, mayMoveFocus);
-        return;
-    }
     if (!m_sessionLocked && m_overlayInputHooks.onPointerMotion
         && m_overlayInputHooks.onPointerMotion(m_overlayInputHooks.userData, timeMs, m_input.pointerX(),
                                                m_input.pointerY())) {
@@ -8452,12 +8447,7 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
             double layerLy = 0.0;
             const SurfaceId layerSurf = topOrOverlayLayerSurfaceAt(globalX, globalY, layerLx, layerLy);
             if (layerSurf.isValid()) {
-                if (m_workspaceStream.overviewHoveredWorkspace.isValid()
-                    || m_workspaceStream.overviewHoveredView.isValid()) {
-                    m_workspaceStream.overviewHoveredWorkspace = {};
-                    m_workspaceStream.overviewHoveredView = {};
-                    damageAllOutputs();
-                }
+                clearOverviewHover();
                 const SurfaceId prevFocus = m_input.pointerFocus();
                 if (layerSurf != prevFocus) {
                     m_wlPointerGestures.onPointerFocusChanged(layerSurf, timeMs);
@@ -8863,11 +8853,7 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
             }
         }
         if (m_overviewDrag.dragging) {
-            OverviewHit hit = overviewHitAt(globalX, globalY, m_overviewDrag.draggedView);
-            m_overviewDrag.hoverWorkspace = hit.workspace;
-            m_overviewDrag.hoverView = hit.view;
-            m_overviewDrag.hoverTag = std::move(hit.tag);
-            damageAllOutputs();
+            updateOverviewDragHover();
         }
         return;
     }
@@ -8940,11 +8926,7 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
             }
         }
         if (m_overviewDrag.dragging) {
-            OverviewHit hit = overviewHitAt(nextX, nextY, m_overviewDrag.draggedView);
-            m_overviewDrag.hoverWorkspace = hit.workspace;
-            m_overviewDrag.hoverView = hit.view;
-            m_overviewDrag.hoverTag = std::move(hit.tag);
-            damageAllOutputs();
+            updateOverviewDragHover();
         }
         return;
     }
@@ -9065,6 +9047,11 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
     if (!pressed && m_overviewDrag.active) {
         if (m_overviewDrag.triggerButton == 0 || m_overviewDrag.triggerButton == button
             || m_input.pressedButtons().empty()) {
+            if (m_overviewDrag.dragging && !m_sessionLocked && m_workspaceStream.overviewActive) {
+                // A key or a new layout can change what is below the pointer without a motion.
+                updateOverviewDragHover();
+            }
+            const bool makesTab = overviewDragMakesTab();
             const OverviewDragState drag = std::move(m_overviewDrag);
             m_overviewDrag = OverviewDragState{};
             if (!m_sessionLocked && m_workspaceStream.overviewActive) {
@@ -9072,6 +9059,8 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                 if (drag.dragging && dragVh && dragVh->mapped && !dragVh->minimized) {
                     if (!drag.hoverTag.empty()) {
                         (void)addViewTag(drag.draggedView, drag.hoverTag);
+                    } else if (drag.hoverZone >= 0 && !makesTab) {
+                        placeInOverviewZone(drag.hoverOutput, drag.draggedView, drag.hoverZone);
                     } else if (drag.hoverView.isValid() && drag.hoverView != drag.draggedView
                                && m_views.alive(drag.hoverView)) {
                         if (drag.hoverWorkspace.isValid() && drag.hoverWorkspace != drag.sourceWorkspace) {
@@ -9090,14 +9079,20 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                             (void)toggleActiveTag(drag.hoverTag, drag.output);
                         } else if (drag.startsOnCard) {
                             selectOverviewWorkspace(drag.sourceWorkspace);
+                        } else if (drag.arrow != 0) {
+                            stepOverviewCards(drag.output, drag.arrow);
                         } else if (drag.sourceWorkspace.isValid() && m_workspaces.alive(drag.sourceWorkspace)) {
                             // A press on an empty place of the large workspace does nothing.
                             if (drag.draggedView.isValid()) {
-                                openFromOverview(drag.sourceWorkspace, drag.output, drag.draggedView);
+                                openFromOverview(drag.sourceWorkspace, drag.output,
+                                                 m_views.alive(drag.tab) ? drag.tab : drag.draggedView);
+                            } else if (const OverviewHit hit = overviewHitAt(drag.currentX, drag.currentY);
+                                       hit.hasEmptyZone() && hit.workspace == drag.sourceWorkspace) {
+                                placeInOverviewZone(hit.output, overviewSections(hit.output).selectedView, hit.zone);
                             }
                         } else {
-                            // A press beside the workspaces and the tag chips closes the overview.
-                            setWorkspaceOverview(false);
+                            // A press beside the workspaces and the tag chips closes the overview, as Escape does.
+                            dismissOverview();
                         }
                     }
                 }
@@ -9203,7 +9198,10 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                     m_overviewDrag.sourceWorkspace = hit.workspace;
                     m_overviewDrag.hoverWorkspace = hit.workspace;
                     m_overviewDrag.hoverTag = std::move(hit.tag);
+                    m_overviewDrag.hoverOutput = hit.output;
                     m_overviewDrag.startsOnCard = hit.isCard;
+                    m_overviewDrag.arrow = hit.arrow;
+                    m_overviewDrag.tab = hit.tab;
                     m_overviewDrag.output = hit.output;
                     m_overviewDrag.startX = m_input.pointerX();
                     m_overviewDrag.startY = m_input.pointerY();
@@ -9973,6 +9971,9 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
         m_wlSeat.sendKey(timeMs, evdevKeycode, pressed);
         if (modsChanged) {
             m_wlSeat.sendModifiers(m_input.keymap().wireState());
+            if (m_overviewDrag.dragging) {
+                damageAllOutputs();
+            }
         }
         return;
     }
@@ -10049,6 +10050,11 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
         if (modsChanged) {
             m_input.syncKeybindRepeatModifiers();
         }
+    }
+
+    if (modsChanged && m_overviewDrag.dragging) {
+        // Shift changes what the drop does, and the card of the window shows that.
+        damageAllOutputs();
     }
 
     bool overlayConsumed = false;
@@ -11425,6 +11431,8 @@ bool Compositor::removeWorkspace(WorkspaceId id)
     }
     if (m_workspaceStream.overviewHoveredWorkspace == id) {
         m_workspaceStream.overviewHoveredWorkspace = {};
+        m_workspaceStream.overviewHoveredArrow = 0;
+        m_workspaceStream.overviewHoveredZone = -1;
         m_workspaceStream.overviewHoveredView = {};
     }
     cancelOverviewDrag();
@@ -19188,7 +19196,8 @@ void Compositor::refreshPointerOverOverlay()
     }
     const bool over = m_overlayInputHooks.onPointerMotion
         && m_overlayInputHooks.onPointerMotion(m_overlayInputHooks.userData, 0, m_input.pointerX(), m_input.pointerY());
-    if (over || m_pointerOverOverlay) {
+    // The overview marks the window below the pointer, also when the pointer was never on the overlay that closed.
+    if (over || m_pointerOverOverlay || m_workspaceStream.overviewActive) {
         updatePointerAfterGrabOrUnlock(0);
     }
 }
@@ -19203,6 +19212,7 @@ void Compositor::enterPointerOverOverlay(std::uint32_t timeMs)
     m_pendingHotCornerDeadlineNs = 0;
     const bool wasOverOverlay = m_pointerOverOverlay;
     m_pointerOverOverlay = true;
+    clearOverviewHover();
     if (!wasOverOverlay) {
         cancelActivePointerGestures(timeMs);
     }

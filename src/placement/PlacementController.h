@@ -54,13 +54,6 @@ class PhosphorVirtualDesktopBackend;
 class SwitcherView;
 class Renderer;
 
-/// A zone of a snapping layout that has no window, in global logical coordinates.
-struct EmptyZone
-{
-    RectI frame;
-    int number = 0;
-};
-
 /// Configuration for embedding EngineRuntime inside Phosphor.
 struct PlacementControllerOptions
 {
@@ -257,8 +250,9 @@ public:
         }
     };
     /// The one answer to the screen, the mode and the tile of @p id, from the engines. A window that no engine has is
-    /// on the screen where it, or the tab that shows for it, is.
-    [[nodiscard]] EnginePlace enginePlaceFor(ViewId id) const;
+    /// on the screen where it, or the tab that shows for it, is. With @p on, the answer is for the time when that
+    /// workspace of its output shows. A window on all workspaces can have another place there.
+    [[nodiscard]] EnginePlace enginePlaceFor(ViewId id, WorkspaceId on = {}) const;
 
     /// Reload window rules from EngineRuntime::ruleService() and re-evaluate every live view.
     void reloadWindowRules();
@@ -303,8 +297,11 @@ public:
     /// The strips of the workspaces of @p output that scroll, for the overview. An output with parts has none, because
     /// its strips end at the edge of their part.
     void collectOverviewStrips(OutputId output, std::vector<OverviewStrip>& out) const;
-    /// The zones without a window of @p workspace, when it snaps on @p output.
-    [[nodiscard]] std::vector<EmptyZone> emptyZones(WorkspaceId workspace, OutputId output) const;
+    /// The zones and the windows in no zone of the workspaces of @p output that snap, for the overview.
+    void collectOverviewZones(OutputId output, std::vector<OverviewZones>& out) const;
+    /// Puts @p view in @p zone of @p workspace on @p output. The windows in that zone get the place that
+    /// @p view had: its zones, or no zone.
+    void putInZone(ViewId view, OutputId output, WorkspaceId workspace, const OverviewZone& zone);
     /// Runs one action of the overview on the workspace that @p output shows: "snap-all", "retile", "promote",
     /// "expand-column" or "equalize-columns". False for an action that is not known or without a running engine.
     bool runPlacementAction(const QString& action, OutputId output);
@@ -417,6 +414,8 @@ private:
     static void cbViewDestroyed(void* userData, ViewId id);
     static void cbViewGeometryChanged(void* userData, ViewId id, const RectI& geometry);
     static void cbViewFocusChanged(void* userData, ViewId id);
+    static void cbOverviewZone(void* userData, ViewId view, OutputId output, WorkspaceId workspace,
+                               const OverviewZone& zone);
     static void cbActiveOutputChanged(void* userData);
     static void cbViewMetadataChanged(void* userData, ViewId id);
     /// Gives @p id the frame of a zone, or takes it away, before the engine sends it to @p nextFrame. Then the client

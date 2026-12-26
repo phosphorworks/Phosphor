@@ -219,6 +219,13 @@ private Q_SLOTS:
     void sessionRestoreKeepsWorkspacesApart();
     void fixedCountAndConfiguredNames();
     void overviewLayoutFits();
+    void overviewCardRowShowsWholeCards();
+    void overviewEscapeRestoresEachOutput();
+    void overviewCardsAndZonesTakeThePointer();
+    void overviewDragsToAZoneOfAnotherOutput_data();
+    void overviewDragsToAZoneOfAnotherOutput();
+    void overviewCardsComeAfterTheOverviewOpened();
+    void overviewTabTakesThePress();
     void overviewShowsANewTitle();
     void overviewContentStartsBelowTheTitle_data();
     void overviewContentStartsBelowTheTitle();
@@ -1340,6 +1347,24 @@ void TestPhase14Workspaces::renameFieldIsOnOneOutput()
     QVERIFY(!g.comp.overviewRenamedWorkspace().isValid());
 }
 
+/// An action can change the workspace of an output that is not the one in use.
+void TestPhase14Workspaces::overviewEscapeRestoresEachOutput()
+{
+    RowFixture f(2, WorkspaceConfig{.mode = WorkspaceSwitchMode::PerOutput});
+    QVERIFY(f.ok);
+    f.comp.injectPointerMotionAbsolute(1, 900, 500);
+    const OutputId second = f.comp.outputs().ids()[1];
+    const WorkspaceId shown = f.comp.activeWorkspaceForOutput(second);
+    const WorkspaceId next = f.comp.createWorkspace("Next", second);
+    QVERIFY(next.isValid());
+    f.comp.setWorkspaceOverview(true);
+    QVERIFY(f.comp.activateWorkspace(next, second));
+    f.comp.injectKey(2, KEY_ESC, true);
+    f.comp.injectKey(3, KEY_ESC, false);
+    QVERIFY(!f.comp.isWorkspaceOverview());
+    QCOMPARE(f.comp.activeWorkspaceForOutput(second), shown);
+}
+
 /// A group keeps its frame over a restore, whatever room its indicator takes then.
 void TestPhase14Workspaces::sessionRestoreKeepsTheFrameOfAGroup()
 {
@@ -1621,6 +1646,344 @@ void TestPhase14Workspaces::overviewLayoutFits()
     }
 }
 
+/// The row of cards shows only whole cards in the middle of its place, and an arrow at each side when not all fit.
+void TestPhase14Workspaces::overviewCardRowShowsWholeCards()
+{
+    QVERIFY(computeOverviewCardRow(RectI{0, 0, 900, 48}, 0).view.isEmpty());
+    for (const std::int32_t width : {300, 640, 900, 1600}) {
+        const RectI slot{40, 500, width, 48};
+        for (std::size_t count = 1; count < 30; ++count) {
+            const OverviewCardRow row = computeOverviewCardRow(slot, count);
+            QCOMPARE(row.view.intersected(slot), row.view);
+            QVERIFY(std::abs((row.view.x - slot.x) - (slot.right() - row.view.right())) <= 1);
+            QCOMPARE((row.view.width + 8) % row.step, 0);
+            QVERIFY(row.width <= 220);
+            QCOMPARE(row.before.isEmpty(), row.maxOffset() == 0);
+            if (row.maxOffset() == 0) {
+                QCOMPARE(row.cardRect(count - 1, 0).right(), row.view.right());
+                continue;
+            }
+            QCOMPARE(row.before.intersected(slot), row.before);
+            QCOMPARE(row.after.intersected(slot), row.after);
+            QVERIFY(!row.before.intersects(row.view) && !row.after.intersects(row.view));
+            // The arrows reach each card, and an offset for a card shows all of it.
+            std::int32_t offset = 0;
+            for (std::size_t i = 0; i < count && offset < row.maxOffset(); ++i) {
+                const std::int32_t next = row.pageFrom(offset, 1);
+                QVERIFY(next > offset && next - offset <= row.view.width + 8);
+                offset = next;
+            }
+            QCOMPARE(offset, row.maxOffset());
+            QCOMPARE(row.pageFrom(0, -1), 0);
+            QVERIFY(row.pageFrom(offset, -1) < offset);
+            for (std::size_t i = 0; i < count; ++i) {
+                const RectI card = row.cardRect(i, row.offsetFor(i, 0));
+                QCOMPARE(card.intersected(row.view), card);
+            }
+        }
+    }
+}
+
+/// A window in no zone is a card. The pointer opens a card, moves the row with an arrow and picks a zone.
+void TestPhase14Workspaces::overviewCardsAndZonesTakeThePointer()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 2});
+    QVERIFY(f.ok);
+    const OutputId output = f.comp.outputs().ids().front();
+    const WorkspaceId workspace = f.comp.activeWorkspace();
+    const ViewId snapped = f.window(workspace);
+    std::vector<ViewId> loose;
+    for (int i = 0; i < 12; ++i) {
+        loose.push_back(f.window(workspace));
+    }
+    const RectI work = f.comp.outputs().hot(output)->workArea();
+    const RectI left{work.x, work.y, work.width / 2, work.height};
+    const RectI right{work.x + work.width / 2, work.y, work.width / 2, work.height};
+    QVERIFY(f.comp.setViewGeometry(snapped, left));
+    f.comp.focusView(loose.back());
+    f.comp.applyCommits();
+    f.comp.setOverviewZones(
+        {OverviewZones{.output = output,
+                       .workspace = workspace,
+                       .zones = {{.id = "a", .screen = "DP-1", .frame = left, .number = 1, .occupied = true},
+                                 {.id = "b", .screen = "DP-1", .frame = right, .number = 2, .occupied = false}},
+                       .loose = loose}});
+    struct Put
+    {
+        ViewId view;
+        std::string zone;
+    };
+    std::vector<Put> puts;
+    f.comp.setPlacementObserver(PlacementObserver{
+        .userData = &puts,
+        .onOverviewZone =
+            [](void* userData, ViewId view, OutputId, WorkspaceId, const OverviewZone& zone) {
+                static_cast<std::vector<Put>*>(userData)->push_back({view, zone.id});
+            },
+    });
+    const auto endObserver = qScopeGuard([&f] {
+        f.comp.setPlacementObserver({});
+    });
+    const auto press = [&f](double x, double y) {
+        f.comp.injectPointerMotionAbsolute(1, x, y);
+        f.comp.injectPointerButton(2, BTN_LEFT, true);
+        f.comp.injectPointerButton(3, BTN_LEFT, false);
+    };
+    const auto pressRect = [&press](const RectI& rect) {
+        press(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+    };
+    const auto sectionsNow = [&] {
+        return f.comp.overviewSections(output);
+    };
+
+    f.comp.setWorkspaceOverview(true);
+    OverviewSections sections = sectionsNow();
+    QCOMPARE(sections.windows.size(), std::size_t{1});
+    QCOMPARE(sections.windows.front().view, snapped);
+    QCOMPARE(sections.cards.size(), loose.size());
+    QVERIFY(sections.cardRow.maxOffset() > 0);
+    // The last window has the focus, so the row shows its card.
+    QCOMPARE(sections.selectedView, loose.back());
+    QCOMPARE(sections.cardOffset, sections.cardRow.maxOffset());
+
+    // The arrow shows the next one that wants attention, or the next cards.
+    f.comp.views().hot(loose[1])->urgent = true;
+    sections = sectionsNow();
+    QCOMPARE(f.comp.askingOverviewCards(sections, -1), std::vector<std::size_t>{1});
+    QVERIFY(f.comp.askingOverviewCards(sections, 1).empty());
+    pressRect(sections.cardRow.before);
+    sections = sectionsNow();
+    QCOMPARE(sections.cardOffset, sections.cardRow.step);
+    QVERIFY(f.comp.askingOverviewCards(sections, -1).empty());
+    QCOMPARE(sections.selectedView, loose.back());
+    pressRect(sections.cardRow.after);
+    QVERIFY(f.comp.isWorkspaceOverview());
+    QCOMPARE(sectionsNow().cardOffset, sections.cardRow.pageFrom(sections.cardOffset, 1));
+
+    // The wheel moves the cards and not the workspaces.
+    for (int i = 0; i < 100; ++i) {
+        f.comp.injectPointerAxis(4, WL_POINTER_AXIS_VERTICAL_SCROLL, -15.0);
+    }
+    QCOMPARE(sectionsNow().cardOffset, 0);
+    QCOMPARE(sectionsNow().columnOffset, 0);
+
+    // A press on an empty zone gives it the selected window. A press on the space between the cards does nothing.
+    sections = sectionsNow();
+    const double zoom = static_cast<double>(sections.layout.picture.width) / sections.layout.area.width;
+    const auto pictured = [&](const RectI& rect) {
+        return std::pair{sections.layout.picture.x + (rect.x + rect.width / 2.0 - sections.layout.area.x) * zoom,
+                         sections.layout.picture.y + (rect.y + rect.height / 2.0 - sections.layout.area.y) * zoom};
+    };
+    const auto [zoneX, zoneY] = pictured(right);
+    press(zoneX, zoneY);
+    QCOMPARE(puts.size(), std::size_t{1});
+    QCOMPARE(puts.back().view, loose.back());
+    QCOMPARE(puts.back().zone, std::string("b"));
+    const RectI firstCard = sections.cardRow.cardRect(0, 0);
+    press(firstCard.right() + 3.0, firstCard.y + 10.0);
+    QVERIFY(f.comp.isWorkspaceOverview());
+
+    // A press at an arrow that does not show, or on a zone with a window beside that window, does nothing.
+    QCOMPARE(sections.cardOffset, 0);
+    pressRect(sections.cardRow.before);
+    QVERIFY(f.comp.isWorkspaceOverview());
+    QVERIFY(f.comp.setViewGeometry(snapped, RectI{left.x, left.y, 200, 200}));
+    f.comp.applyCommits();
+    const auto [besideX, besideY] = pictured(left);
+    QVERIFY(!f.comp.overviewHitAt(besideX, besideY).view.isValid());
+    press(besideX, besideY);
+    QCOMPARE(puts.size(), std::size_t{1});
+    QVERIFY(f.comp.isWorkspaceOverview());
+
+    // A card that the user drags to a zone goes there, also when a window is in that zone.
+    const auto [takenX, takenY] = pictured(left);
+    f.comp.injectPointerMotionAbsolute(10, firstCard.x + 20.0, firstCard.y + 20.0);
+    f.comp.injectPointerButton(11, BTN_LEFT, true);
+    f.comp.injectPointerMotionAbsolute(12, takenX, takenY);
+    QVERIFY(f.comp.overviewDrag().dragging);
+    QCOMPARE(f.comp.overviewDrag().hoverZone, 0);
+    f.comp.injectPointerButton(13, BTN_LEFT, false);
+    QCOMPARE(puts.size(), std::size_t{2});
+    QCOMPARE(puts.back().view, loose.front());
+    QCOMPARE(puts.back().zone, std::string("a"));
+    QVERIFY(f.comp.isWorkspaceOverview());
+    QVERIFY(!f.comp.views().hot(snapped)->tabGroup.isValid());
+
+    // With Shift, the window makes a tab group with the one in the zone.
+    QVERIFY(f.comp.setViewGeometry(snapped, left));
+    f.comp.applyCommits();
+    const auto dragToTaken = [&](bool withShift) {
+        const RectI from = sectionsNow().cardRow.cardRect(1, sectionsNow().cardOffset);
+        f.comp.injectPointerMotionAbsolute(20, from.x + 20.0, from.y + 20.0);
+        f.comp.injectPointerButton(21, BTN_LEFT, true);
+        f.comp.injectPointerMotionAbsolute(22, takenX, takenY);
+        QCOMPARE(f.comp.overviewDrag().hoverView, snapped);
+        QVERIFY(!f.comp.overviewDragMakesTab());
+        f.comp.injectKey(23, KEY_LEFTSHIFT, true);
+        QVERIFY(f.comp.overviewDragMakesTab());
+        if (!withShift) {
+            f.comp.injectKey(24, KEY_LEFTSHIFT, false);
+            QVERIFY(!f.comp.overviewDragMakesTab());
+        }
+        f.comp.injectPointerButton(25, BTN_LEFT, false);
+        f.comp.injectKey(26, KEY_LEFTSHIFT, false);
+    };
+    // A window in fullscreen makes no tab group, so Shift does not promise one.
+    QVERIFY(f.comp.canMergeViews(loose[1], snapped));
+    QVERIFY(f.comp.setViewFullscreen(loose[1], true));
+    QVERIFY(!f.comp.canMergeViews(loose[1], snapped));
+    QVERIFY(f.comp.setViewFullscreen(loose[1], false));
+    dragToTaken(false);
+    QCOMPARE(puts.size(), std::size_t{3});
+    QCOMPARE(puts.back().view, loose[1]);
+    dragToTaken(true);
+    QCOMPARE(puts.size(), std::size_t{3});
+    const TabGroupId joined = f.comp.views().hot(snapped)->tabGroup;
+    QVERIFY(joined.isValid());
+    QCOMPARE(f.comp.views().hot(loose[1])->tabGroup, joined);
+    QVERIFY(f.comp.removeViewFromTabGroup(loose[1]));
+    f.comp.applyCommits();
+    f.comp.focusView(loose.back());
+    f.comp.placeInOverviewZone(output, loose.front(), 0);
+
+    // The keys go from the picture to the cards and along them.
+    const auto tap = [&f](std::uint32_t code) {
+        f.comp.injectKey(100, code, true);
+        f.comp.injectKey(101, code, false);
+    };
+    tap(KEY_RIGHT);
+    QCOMPARE(sectionsNow().selectedView, loose[1]);
+    for (std::size_t i = 2; i < loose.size(); ++i) {
+        tap(KEY_RIGHT);
+        QCOMPARE(sectionsNow().selectedView, loose[i]);
+    }
+    QCOMPARE(sectionsNow().cardOffset, sections.cardRow.maxOffset());
+    tap(KEY_UP);
+    QCOMPARE(sectionsNow().selectedView, snapped);
+    tap(KEY_DOWN);
+    QVERIFY(std::ranges::contains(loose, sectionsNow().selectedView));
+    // Right on a window goes to the next workspace and not to a card, also when the window is low.
+    tap(KEY_UP);
+    QVERIFY(f.comp.setViewGeometry(snapped, RectI{left.x, left.y + left.height / 2, left.width, left.height / 2}));
+    f.comp.applyCommits();
+    tap(KEY_RIGHT);
+    QCOMPARE(sectionsNow().selected, std::size_t{1});
+    tap(KEY_LEFT);
+    QCOMPARE(sectionsNow().selected, std::size_t{0});
+
+    // A press on a card opens its window.
+    sections = sectionsNow();
+    QCOMPARE(sections.cardOffset, sections.cardRow.maxOffset());
+    pressRect(sections.cardRow.cardRect(loose.size() - 1, sections.cardRow.maxOffset()));
+    QVERIFY(!f.comp.isWorkspaceOverview());
+    QCOMPARE(f.comp.activeView(), loose.back());
+}
+
+/// The zone is the one of the output below the pointer. A window goes to a zone only on its own workspace.
+void TestPhase14Workspaces::overviewDragsToAZoneOfAnotherOutput_data()
+{
+    QTest::addColumn<bool>("perOutput");
+    QTest::newRow("one row of workspaces for all outputs") << false;
+    QTest::newRow("a row of workspaces for each output") << true;
+}
+void TestPhase14Workspaces::overviewDragsToAZoneOfAnotherOutput()
+{
+    QFETCH(bool, perOutput);
+    WorkspaceConfig config{.count = 2};
+    config.mode = perOutput ? WorkspaceSwitchMode::PerOutput : WorkspaceSwitchMode::GlobalSync;
+    RowFixture f(2, config);
+    QVERIFY(f.ok);
+    const std::vector<OutputId> outputs{f.comp.outputs().ids().begin(), f.comp.outputs().ids().end()};
+    QCOMPARE(outputs.size(), std::size_t{2});
+    const WorkspaceId from = f.comp.activeWorkspaceForOutput(outputs[0]);
+    const WorkspaceId to = f.comp.activeWorkspaceForOutput(outputs[1]);
+    QCOMPARE(from == to, !perOutput);
+    const ViewId dragged = f.window(from);
+    std::vector<OverviewZones> zones;
+    for (std::size_t i = 0; i < 2; ++i) {
+        const RectI work = f.comp.outputs().hot(outputs[i])->workArea();
+        zones.push_back({.output = outputs[i],
+                         .workspace = i == 0 ? from : to,
+                         .zones = {{.id = i == 0 ? "first" : "second", .screen = "DP", .frame = work, .number = 1}},
+                         .loose = {}});
+    }
+    f.comp.setOverviewZones(zones);
+    struct Put
+    {
+        OutputId output;
+        std::string zone;
+    };
+    std::vector<Put> puts;
+    f.comp.setPlacementObserver(PlacementObserver{
+        .userData = &puts,
+        .onOverviewZone =
+            [](void* userData, ViewId, OutputId output, WorkspaceId, const OverviewZone& zone) {
+                static_cast<std::vector<Put>*>(userData)->push_back({output, zone.id});
+            },
+    });
+    const auto endObserver = qScopeGuard([&f] {
+        f.comp.setPlacementObserver({});
+    });
+
+    f.comp.setWorkspaceOverview(true);
+    const OverviewSections sections = f.comp.overviewSections(outputs[0]);
+    QCOMPARE(sections.windows.size(), std::size_t{1});
+    const RectI picture = sections.layout.picture;
+    const RectI frame = sections.windows.front().frame;
+    const double zoom = static_cast<double>(picture.width) / sections.layout.area.width;
+    f.comp.injectPointerMotionAbsolute(1, picture.x + (frame.x + 50 - sections.layout.area.x) * zoom,
+                                       picture.y + (frame.y + 50 - sections.layout.area.y) * zoom);
+    f.comp.injectPointerButton(2, BTN_LEFT, true);
+    const RectI target = f.comp.overviewSections(outputs[1]).layout.picture;
+    f.comp.injectPointerMotionAbsolute(3, target.x + target.width / 2.0, target.y + target.height / 2.0);
+    QVERIFY(f.comp.overviewDrag().dragging);
+    QCOMPARE(f.comp.overviewDrag().hoverOutput, outputs[1]);
+    QVERIFY(!f.comp.overviewDrag().hoverIsCard);
+    QCOMPARE(f.comp.overviewDrag().hoverZone, perOutput ? -1 : 0);
+    f.comp.injectPointerButton(4, BTN_LEFT, false);
+    if (perOutput) {
+        QVERIFY(puts.empty());
+        QVERIFY(f.comp.isViewOnWorkspace(dragged, to));
+    } else {
+        QCOMPARE(puts.size(), std::size_t{1});
+        QCOMPARE(puts.front().output, outputs[1]);
+        QCOMPARE(puts.front().zone, std::string("second"));
+    }
+}
+
+/// The placement gives the zones after the overview opened. The row then shows the selected card, and two quick presses
+/// on an arrow move it two times.
+void TestPhase14Workspaces::overviewCardsComeAfterTheOverviewOpened()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 1});
+    QVERIFY(f.ok);
+    const OutputId output = f.comp.outputs().ids().front();
+    const WorkspaceId workspace = f.comp.activeWorkspace();
+    std::vector<ViewId> loose;
+    for (int i = 0; i < 16; ++i) {
+        loose.push_back(f.window(workspace));
+    }
+    f.comp.focusView(loose.back());
+    f.comp.setWorkspaceOverview(true);
+    f.comp.setOverviewZones({OverviewZones{.output = output, .workspace = workspace, .zones = {}, .loose = loose}});
+    const OverviewSections sections = f.comp.overviewSections(output);
+    QCOMPARE(sections.selectedView, loose.back());
+    QCOMPARE(sections.cardOffset, sections.cardRow.maxOffset());
+
+    EffectsConfig effects = f.comp.effectsConfig();
+    effects.animationsEnabled = true;
+    f.comp.setEffectsConfig(effects);
+    const std::int32_t one = sections.cardRow.pageFrom(sections.cardOffset, -1);
+    const std::int32_t two = sections.cardRow.pageFrom(one, -1);
+    QVERIFY(two < one);
+    f.comp.stepOverviewCards(output, -1);
+    f.comp.stepOverviewCards(output, -1);
+    effects.animationsEnabled = false;
+    f.comp.setEffectsConfig(effects);
+    f.comp.stepOverviewCards(output, 1);
+    QCOMPARE(f.comp.overviewSections(output).cardOffset, sections.cardRow.pageFrom(two, 1));
+}
+
 /// A window with its own title bar gets a new title or icon and draws nothing. The overview shows both, so it draws.
 void TestPhase14Workspaces::overviewShowsANewTitle()
 {
@@ -1635,6 +1998,36 @@ void TestPhase14Workspaces::overviewShowsANewTitle()
         f.comp.notifyViewMetadataChanged(view);
         QCOMPARE(scheduler->damagePending, isOpen);
     }
+}
+
+/// A press on a tab that does not show opens it.
+void TestPhase14Workspaces::overviewTabTakesThePress()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 1});
+    QVERIFY(f.ok);
+    const OutputId output = f.comp.outputs().ids().front();
+    const WorkspaceId workspace = f.comp.activeWorkspace();
+    const ViewId a = f.window(workspace);
+    const ViewId b = f.window(workspace);
+    QVERIFY(f.comp.addViewToTabGroup(f.comp.createTabGroup(a), b));
+    f.comp.applyCommits();
+    f.comp.setWorkspaceOverview(true);
+    const OverviewSections sections = f.comp.overviewSections(output);
+    QCOMPARE(sections.windows.size(), std::size_t{1});
+    const ViewId front = sections.windows.front().view;
+    const ViewId behind = front == a ? b : a;
+    f.comp.setOverviewTabs(output,
+                           {{.output = output, .window = front, .view = front, .place = RectI{4, 20, 40, 20}},
+                            {.output = output, .window = front, .view = behind, .place = RectI{50, 20, 40, 20}}});
+    const RectI frame = sections.windows.front().frame;
+    const double zoom = static_cast<double>(sections.layout.picture.width) / sections.layout.area.width;
+    f.comp.injectPointerMotionAbsolute(1, sections.layout.picture.x + (frame.x - sections.layout.area.x) * zoom + 70.0,
+                                       sections.layout.picture.y + (frame.y - sections.layout.area.y) * zoom + 30.0);
+    f.comp.injectPointerButton(2, BTN_LEFT, true);
+    f.comp.injectPointerButton(3, BTN_LEFT, false);
+    QVERIFY(!f.comp.isWorkspaceOverview());
+    QCOMPARE(f.comp.activeView(), behind);
+    QCOMPARE(f.comp.shownTabFor(front), behind);
 }
 
 namespace {
@@ -1900,6 +2293,22 @@ void TestPhase14Workspaces::overviewEdgesShowTheState()
     const double x = picture.x + (250 - area.x) * zoom;
     const double y = picture.y + (200 - area.y) * zoom;
     f.comp.injectPointerMotionAbsolute(1, x, y);
+    QCOMPARE(f.comp.workspaceStream().overviewHoveredView, quiet);
+    compare(true);
+    // The controls of the overview take the pointer, and then no window is below it.
+    f.comp.setOverlayInputHooks(OverlayInputHooks{
+        .onPointerMotion =
+            [](void*, std::uint32_t, double, double) {
+                return true;
+            },
+    });
+    f.comp.injectPointerMotionAbsolute(1, x, y);
+    QVERIFY(!f.comp.workspaceStream().overviewHoveredView.isValid());
+    f.comp.refreshPointerOverOverlay();
+    QVERIFY(!f.comp.workspaceStream().overviewHoveredView.isValid());
+    compare(false);
+    f.comp.setOverlayInputHooks({});
+    f.comp.refreshPointerOverOverlay();
     QCOMPARE(f.comp.workspaceStream().overviewHoveredView, quiet);
     compare(true);
     f.comp.injectPointerButton(2, BTN_LEFT, true);
@@ -3503,31 +3912,28 @@ void TestPhase14Workspaces::interactiveOverviewDragAcrossWorkspacesTagsAndGroups
     const double ws2EmptyY = static_cast<double>(tiles[2].dstRect.bottom() - 24);
     comp.injectPointerMotionAbsolute(10, v1X, v1Y);
     comp.injectPointerButton(11, 272, true);
+    const auto showsThumbAt = [&](double x, double y) {
+        FrameArena arena;
+        FramePlan ovPlan(arena.resource());
+        comp.buildWorkspaceStreamPlan(dp1, arena, ovPlan);
+        const RectI expectedThumb{
+            static_cast<std::int32_t>(std::lround(x)) - 120,
+            static_cast<std::int32_t>(std::lround(y)) - 75,
+            240,
+            150,
+        };
+        return ovPlan.outputPasses.size() == 1
+            && std::ranges::contains(ovPlan.outputPasses[0].draws, expectedThumb, &QuadDrawItem::dstPixels);
+    };
+    // The window follows the pointer. At another workspace the interface shows its card.
+    comp.injectPointerMotionAbsolute(12, v1X - 100.0, v1Y);
+    QVERIFY(comp.overviewDrag().dragging);
+    QVERIFY(showsThumbAt(v1X - 100.0, v1Y));
     comp.injectPointerMotionAbsolute(12, ws2EmptyX, ws2EmptyY);
     QVERIFY(comp.overviewDrag().dragging);
     QCOMPARE(comp.overviewDrag().draggedView, v1);
     QCOMPARE(comp.overviewDrag().hoverWorkspace, ws2);
-
-    // Verify overview frame plan emits the 240x150 dragged thumbnail rect. The overlay draws the tag pills.
-    {
-        FrameArena arena;
-        FramePlan ovPlan(arena.resource());
-        comp.buildWorkspaceStreamPlan(dp1, arena, ovPlan);
-        QCOMPARE(ovPlan.outputPasses.size(), std::size_t{1});
-        const RectI expectedThumb{
-            static_cast<std::int32_t>(std::lround(ws2EmptyX)) - 120,
-            static_cast<std::int32_t>(std::lround(ws2EmptyY)) - 75,
-            240,
-            150,
-        };
-        bool sawDraggedThumb = false;
-        for (const QuadDrawItem& item : ovPlan.outputPasses[0].draws) {
-            if (item.dstPixels == expectedThumb) {
-                sawDraggedThumb = true;
-            }
-        }
-        QVERIFY(sawDraggedThumb);
-    }
+    QVERIFY(!showsThumbAt(ws2EmptyX, ws2EmptyY));
 
     comp.injectPointerButton(13, 272, false);
     QVERIFY(comp.isWorkspaceOverview());

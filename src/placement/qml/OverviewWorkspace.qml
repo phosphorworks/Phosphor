@@ -8,12 +8,13 @@ import Phosphor.Design
 Rectangle {
     id: root
 
-    required property var workspace // { name, urgent, windows }
+    required property var workspace // { name, urgent, windows, looseIcons }
     required property int number
     property bool selected: false
     property bool hovered: false
     // The dragged window goes to this workspace.
     property bool isTarget: false
+    property string dragged // its title
     property bool renamed: false
 
     signal picked
@@ -66,11 +67,59 @@ Rectangle {
                 y: Math.round((modelData.y + modelData.h / 2) * picture.height - height / 2)
                 width: Math.max(0, size)
                 height: width
-                visible: size >= 8 && !covered
+                visible: size >= 8 && !covered && !dragCard.visible
                 sourceSize: Qt.size(Metrics.iconSmall * Screen.devicePixelRatio, Metrics.iconSmall * Screen.devicePixelRatio)
                 source: modelData.appIcon
                 mipmap: true
             }
+        }
+    }
+
+    // The windows in no zone, when no window has a place. The number takes the place of one icon.
+    Row {
+        id: loose
+
+        readonly property list<string> icons: root.workspace.looseIcons
+        readonly property int places: _fitting(spacing)
+        readonly property int shown: icons.length > places ? Math.max(0, places - 1) : icons.length
+
+        function _fitting(gap: int): int {
+            return Math.floor((picture.width + gap) / (Metrics.iconLarge + gap));
+        }
+
+        objectName: "looseIcons"
+        anchors.centerIn: picture
+        spacing: icons.length > _fitting(Metrics.space12) ? Metrics.space8 : Metrics.space12
+        visible: icons.length > 0 && !dragCard.visible
+
+        Repeater {
+            model: loose.shown
+
+            Image {
+                required property int index
+
+                objectName: "looseIcon"
+                width: Metrics.iconLarge
+                height: Metrics.iconLarge
+                sourceSize: Qt.size(Metrics.iconLarge * Screen.devicePixelRatio, Metrics.iconLarge * Screen.devicePixelRatio)
+                source: loose.icons[index] ?? ""
+                mipmap: true
+            }
+        }
+
+        Text {
+            objectName: "moreIcons"
+            width: Metrics.iconLarge
+            height: Metrics.iconLarge
+            visible: loose.icons.length > loose.shown
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+            text: "+" + (loose.icons.length - loose.shown)
+            textFormat: Text.PlainText
+            color: Theme.muted
+            font.family: Metrics.fontUi
+            font.pixelSize: Metrics.textLabel
+            font.weight: Metrics.weightBody
         }
     }
 
@@ -89,6 +138,15 @@ Rectangle {
         font.family: Metrics.fontUi
         font.pixelSize: Metrics.textCaption
         font.weight: root.selected ? Metrics.weightStrong : Metrics.weightBody
+    }
+
+    OverviewDragCard {
+        id: dragCard
+
+        anchors.centerIn: picture
+        visible: root.isTarget && title !== ""
+        title: root.dragged
+        maximumWidth: picture.width
     }
 
     // The large workspace shows its windows, so its small picture has no dot.

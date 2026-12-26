@@ -3324,17 +3324,22 @@ ViewId Compositor::findTabDropTarget(ViewId draggedView, double globalX, double 
     return {};
 }
 
+bool Compositor::canMergeViews(ViewId draggedView, ViewId targetView) const noexcept
+{
+    const ViewHot* const dragVh = m_views.hot(draggedView);
+    const ViewHot* const targetVh = m_views.hot(targetView);
+    return draggedView != targetView && dragVh && dragVh->mapped && targetVh && targetVh->mapped
+        && !isViewFullscreen(draggedView) && !isViewFullscreen(targetView) && !isRuleShieldedView(draggedView)
+        && !isRuleShieldedView(targetView);
+}
+
 bool Compositor::mergeViewOrGroupIntoTarget(ViewId draggedView, ViewId targetView)
 {
-    if (!draggedView.isValid() || !targetView.isValid() || draggedView == targetView) {
+    if (!canMergeViews(draggedView, targetView)) {
         return false;
     }
     const ViewHot* const dragVh = m_views.hot(draggedView);
     const ViewHot* const targetVh = m_views.hot(targetView);
-    if (!dragVh || !dragVh->mapped || !targetVh || !targetVh->mapped || isViewFullscreen(draggedView)
-        || isViewFullscreen(targetView) || isRuleShieldedView(draggedView) || isRuleShieldedView(targetView)) {
-        return false;
-    }
     if (dragVh->tabGroup.isValid() && dragVh->tabGroup == targetVh->tabGroup) {
         return true;
     }
@@ -3410,6 +3415,8 @@ void Compositor::resetOverviewState() noexcept
     m_workspaceStream.overviewOriginalWorkspace = {};
     m_workspaceStream.overviewSelectedWorkspace = {};
     m_workspaceStream.overviewHoveredWorkspace = {};
+    m_workspaceStream.overviewHoveredArrow = 0;
+    m_workspaceStream.overviewHoveredZone = -1;
     m_workspaceStream.overviewHoveredView = {};
     m_workspaceStream.overviewRenamedWorkspace = {};
     m_workspaceStream.overviewRenamedOutput = {};
@@ -3457,9 +3464,29 @@ void Compositor::updateOverviewHoverAt(double globalX, double globalY) noexcept
     // The large workspace has no hover color, only its windows have an edge.
     const OverviewHit hit = overviewHitAt(globalX, globalY);
     const WorkspaceId hovered = hit.isCard ? hit.workspace : WorkspaceId{};
-    if (hovered != m_workspaceStream.overviewHoveredWorkspace || hit.view != m_workspaceStream.overviewHoveredView) {
+    // A press on a zone does nothing for a dialog or without a window, so the zone shows no hover color then.
+    const int zone = hit.hasEmptyZone() && canFillOverviewZone(overviewSections(hit.output)) ? hit.zone : -1;
+    if (hovered != m_workspaceStream.overviewHoveredWorkspace || hit.view != m_workspaceStream.overviewHoveredView
+        || hit.output != m_workspaceStream.overviewHoveredOutput || hit.arrow != m_workspaceStream.overviewHoveredArrow
+        || zone != m_workspaceStream.overviewHoveredZone) {
+        m_workspaceStream.overviewHoveredOutput = hit.output;
+        m_workspaceStream.overviewHoveredArrow = hit.arrow;
+        m_workspaceStream.overviewHoveredZone = zone;
         m_workspaceStream.overviewHoveredWorkspace = hovered;
         m_workspaceStream.overviewHoveredView = hit.view;
+        damageAllOutputs();
+    }
+}
+
+void Compositor::clearOverviewHover() noexcept
+{
+    WorkspaceStreamState& stream = m_workspaceStream;
+    if (stream.overviewHoveredWorkspace.isValid() || stream.overviewHoveredView.isValid()
+        || stream.overviewHoveredArrow != 0 || stream.overviewHoveredZone >= 0) {
+        stream.overviewHoveredWorkspace = {};
+        stream.overviewHoveredArrow = 0;
+        stream.overviewHoveredZone = -1;
+        stream.overviewHoveredView = {};
         damageAllOutputs();
     }
 }
@@ -3499,12 +3526,15 @@ void Compositor::setWorkspaceOverview(bool active)
     m_workspaceStream.overviewRenamedWorkspace = {};
     m_workspaceStream.overviewRenamedOutput = {};
     m_workspaceStream.overviewHoveredWorkspace = {};
+    m_workspaceStream.overviewHoveredArrow = 0;
+    m_workspaceStream.overviewHoveredZone = -1;
     m_workspaceStream.overviewHoveredView = {};
     clearOverviewCursor();
     if (active) {
         const OutputId focusOut = overviewFocusOutput();
         const WorkspaceId curWs = activeWorkspaceForOutput(focusOut);
         m_workspaceStream.overviewOriginalWorkspace = curWs;
+        keepOverviewOriginals();
         m_workspaceStream.overviewSelectedWorkspace = curWs;
         // When the user opens the overview again during its zoom, the strip is still at its scroll position.
         if (m_workspaceStream.mode != WorkspaceStreamMode::Overview) {
@@ -3580,6 +3610,7 @@ void Compositor::beginOverviewInteractiveZoom()
         const OutputId focusOut = overviewFocusOutput();
         const WorkspaceId curWs = activeWorkspaceForOutput(focusOut);
         m_workspaceStream.overviewOriginalWorkspace = curWs;
+        keepOverviewOriginals();
         m_workspaceStream.overviewSelectedWorkspace = curWs;
         // When the user opens the overview again during its zoom, the strip is still at its scroll position.
         if (m_workspaceStream.mode != WorkspaceStreamMode::Overview) {
@@ -3654,6 +3685,8 @@ void Compositor::endOverviewInteractiveZoom(bool commitOpen)
             m_workspaceStream.overviewOriginalWorkspace = {};
             m_workspaceStream.overviewSelectedWorkspace = {};
             m_workspaceStream.overviewHoveredWorkspace = {};
+            m_workspaceStream.overviewHoveredArrow = 0;
+            m_workspaceStream.overviewHoveredZone = -1;
             m_workspaceStream.overviewHoveredView = {};
             clearOverviewCursor();
             updatePointerAfterGrabOrUnlock(0);
@@ -5568,9 +5601,33 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
         }
 
         if (overview) {
+            // A window that gets a card fades out where it is, also between the other windows.
+            const float shown = 1.0f - std::clamp(m_workspaceStream.overviewProgress, 0.0f, 1.0f);
+            const auto heightOf = [this](ViewId view) {
+                return std::ranges::find(m_stackingOrder, view) - m_stackingOrder.begin();
+            };
+            std::vector<OverviewWindow> cards;
+            std::size_t nextCard = 0;
+            if (shown > 0.0f) {
+                cards = overview->cards;
+                std::ranges::sort(cards, {}, [&heightOf](const OverviewWindow& card) {
+                    return heightOf(card.view);
+                });
+            }
+            const auto appendCard = [&](const OverviewWindow& card) {
+                const std::size_t first = offPass.draws.size();
+                appendWindowDraws(*oh, effScale, *m_views.hot(card.view), 0, 0, childScratch, offPass.draws);
+                for (std::size_t i = first; i < offPass.draws.size(); ++i) {
+                    offPass.draws[i].opacity *= shown;
+                    offPass.draws[i].opaque = false;
+                }
+            };
             const auto lowered = static_cast<std::int32_t>(
                 std::ceil((kOverviewTitleHeight + kOverviewTabsHeight + 1) * oh->fractionalScale / effScale));
             for (const OverviewWindow& window : overview->windows) {
+                while (nextCard < cards.size() && heightOf(cards[nextCard].view) < heightOf(window.view)) {
+                    appendCard(cards[nextCard++]);
+                }
                 const std::int32_t stripX = window.onStrip ? overview->stripX : 0;
                 const std::int32_t stripY = window.onStrip ? overview->stripY : 0;
                 const RectI framePx =
@@ -5583,6 +5640,9 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                 roundOverviewCorners(*oh, framePx, first, offPass.draws);
                 appendOverviewWindowEdge(*oh, effScale, window.view, window.view == overview->selectedView, framePx,
                                          offPass.draws);
+            }
+            while (nextCard < cards.size()) {
+                appendCard(cards[nextCard++]);
             }
             outPlan.offscreenPasses.push_back(std::move(offPass));
             return targetId;
@@ -5988,7 +6048,10 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                     kThumbW,
                     kThumbH,
                 };
-                if (thumbLogical.intersects(oh->logicalGeometry)) {
+                // The interface shows a card for the window at a zone and at another workspace.
+                const bool hasCard = m_overviewDrag.hoverZone >= 0
+                    || (m_overviewDrag.hoverIsCard && m_overviewDrag.hoverWorkspace != m_overviewDrag.sourceWorkspace);
+                if (!hasCard && thumbLogical.intersects(oh->logicalGeometry)) {
                     const double effScale =
                         (std::isfinite(oh->fractionalScale) && oh->fractionalScale > 0.01) ? oh->fractionalScale : 1.0;
                     const RectI thumbPx = logicalToOutputPixelsUnclamped(thumbLogical, oh->logicalGeometry, effScale);

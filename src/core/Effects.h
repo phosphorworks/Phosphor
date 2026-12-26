@@ -700,6 +700,9 @@ struct WorkspaceStreamState
     WorkspaceId overviewRenamedWorkspace; ///< The workspace that the user gives a name inside overview
     OutputId overviewRenamedOutput; ///< The output that shows the name field
     ViewId overviewHoveredView; ///< Pointer-hovered window card inside an overview tile
+    OutputId overviewHoveredOutput; ///< Of the arrow and the zone
+    int overviewHoveredArrow = 0; ///< -1 or 1 for an arrow of the row of cards
+    int overviewHoveredZone = -1; ///< A zone with no window at the pointer
     ViewId overviewSelectedView; ///< The window that the user selected with a key, or invalid for the last focused one
     bool overviewShowsCursor = false; ///< The last input was a key, so the selected window shows the keyboard cursor
     OutputId overviewControlsOutput; ///< The output where Tab gave the keyboard to the controls, or invalid
