@@ -257,6 +257,8 @@ void XwaylandWm::internAllAtoms()
         {"_NET_WM_WINDOW_TYPE_TOOLTIP", &m_atoms.netWmWindowTypeTooltip},
         {"_NET_WM_WINDOW_TYPE_NOTIFICATION", &m_atoms.netWmWindowTypeNotification},
         {"_NET_WM_WINDOW_TYPE_DND", &m_atoms.netWmWindowTypeDnd},
+        {"_NET_WM_WINDOW_TYPE_DOCK", &m_atoms.netWmWindowTypeDock},
+        {"_NET_WM_WINDOW_TYPE_DESKTOP", &m_atoms.netWmWindowTypeDesktop},
         {"_NET_ACTIVE_WINDOW", &m_atoms.netActiveWindow},
         {"_NET_CLIENT_LIST", &m_atoms.netClientList},
         {"_NET_CLIENT_LIST_STACKING", &m_atoms.netClientListStacking},
@@ -1178,6 +1180,10 @@ void XwaylandWm::onPropertyNotify(const xcb_property_notify_event_t& ev)
         }
     } else if (ev.atom == XCB_ATOM_WM_TRANSIENT_FOR) {
         readTransientForProperty(*rec);
+        syncSecondaryView(*rec);
+    } else if (ev.atom == m_atoms.netWmWindowType) {
+        readWindowTypeProperty(*rec);
+        syncSecondaryView(*rec);
     } else if (ev.atom == m_atoms.netWmPid) {
         readPidProperty(*rec);
     } else if (ev.atom == m_atoms.netWmState) {
@@ -1459,6 +1465,7 @@ void XwaylandWm::readAllWindowProperties(X11WindowRecord& rec)
     refreshNetWmStates(rec);
     readMotifHintsProperty(rec);
     readTransientForProperty(rec);
+    readWindowTypeProperty(rec);
     readPidProperty(rec);
 }
 
@@ -1727,11 +1734,55 @@ void XwaylandWm::readTransientForProperty(X11WindowRecord& rec)
     if (!m_conn) {
         return;
     }
+    rec.transientFor = XCB_WINDOW_NONE;
     xcb_window_t parent = XCB_WINDOW_NONE;
     if (xcb_icccm_get_wm_transient_for_reply(m_conn, xcb_icccm_get_wm_transient_for(m_conn, rec.window), &parent,
                                              nullptr)
         != 0) {
         rec.transientFor = parent;
+    }
+}
+
+void XwaylandWm::readWindowTypeProperty(X11WindowRecord& rec)
+{
+    rec.isSpecialType = false;
+    if (!m_conn) {
+        return;
+    }
+    const std::array<xcb_atom_t, 12> special{
+        m_atoms.netWmWindowTypeDialog,    m_atoms.netWmWindowTypeUtility, m_atoms.netWmWindowTypeToolbar,
+        m_atoms.netWmWindowTypeSplash,    m_atoms.netWmWindowTypeMenu,    m_atoms.netWmWindowTypeDropdownMenu,
+        m_atoms.netWmWindowTypePopupMenu, m_atoms.netWmWindowTypeTooltip, m_atoms.netWmWindowTypeNotification,
+        m_atoms.netWmWindowTypeDnd,       m_atoms.netWmWindowTypeDock,    m_atoms.netWmWindowTypeDesktop,
+    };
+    const xcb_get_property_cookie_t c =
+        xcb_get_property(m_conn, 0, rec.window, m_atoms.netWmWindowType, XCB_ATOM_ATOM, 0, 32);
+    xcb_get_property_reply_t* const r = xcb_get_property_reply(m_conn, c, nullptr);
+    if (!r) {
+        return;
+    }
+    if (r->format == 32) {
+        const std::span<const xcb_atom_t> types(static_cast<const xcb_atom_t*>(xcb_get_property_value(r)),
+                                                static_cast<std::size_t>(xcb_get_property_value_length(r))
+                                                    / sizeof(xcb_atom_t));
+        // The client lists its types in the order of preference, and it can name types that nobody else knows.
+        for (const xcb_atom_t type : types) {
+            if (type == m_atoms.netWmWindowTypeNormal) {
+                break;
+            }
+            if (std::ranges::contains(special, type)) {
+                rec.isSpecialType = true;
+                break;
+            }
+        }
+    }
+    std::free(r);
+}
+
+void XwaylandWm::syncSecondaryView(const X11WindowRecord& rec)
+{
+    if (m_compositor && rec.view.isValid()) {
+        m_compositor->setXwaylandViewSecondary(rec.view, rec.isSpecialType || rec.transientFor != XCB_WINDOW_NONE);
     }
 }
 
@@ -1929,6 +1980,7 @@ void XwaylandWm::associateSurfaceWithWindow(X11WindowRecord& rec, SurfaceId surf
             const RectI logical = x11ToLogical(rec.x11Geometry);
             rec.view = m_compositor->createXwaylandView(surfaceId, logical, rec.title, rec.appId, rec.logicalSizeHints);
             m_viewToWindow[rec.view] = rec.window;
+            syncSecondaryView(rec);
             if (rec.noDecorations) {
                 (void)m_compositor->setViewNoBorder(rec.view, true);
             }
@@ -2067,6 +2119,7 @@ void XwaylandWm::syncMappedState(X11WindowRecord& rec)
         const RectI logical = x11ToLogical(rec.x11Geometry);
         rec.view = m_compositor->createXwaylandView(rec.surface, logical, rec.title, rec.appId, rec.logicalSizeHints);
         m_viewToWindow[rec.view] = rec.window;
+        syncSecondaryView(rec);
         if (rec.noDecorations) {
             (void)m_compositor->setViewNoBorder(rec.view, true);
         }

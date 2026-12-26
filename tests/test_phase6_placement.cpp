@@ -38,6 +38,7 @@
 #include <PhosphorScreens/VirtualScreen.h>
 #include <PhosphorScrollEngine/ScrollEngine.h>
 #include <PhosphorSnapEngine/SnapEngine.h>
+#include <PhosphorSnapEngine/SnapState.h>
 #include <PhosphorTileEngine/AutotileEngine.h>
 #include <PhosphorTiles/AlgorithmRegistry.h>
 #include <PhosphorTiles/SplitTree.h>
@@ -94,6 +95,7 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <filesystem>
 #include <functional>
 #include <linux/input-event-codes.h>
 #include <memory>
@@ -1372,6 +1374,34 @@ struct ModeFixture
         runtime->windowTracker()->snapEngine()->commitSnap(placement->canonicalIdForView(vid), zone,
                                                            QStringLiteral("OUT-1"));
         return moveWindowTo(vid, RectI{rect.x(), rect.y(), rect.width(), rect.height()}) && comp.isViewTiled(vid);
+    }
+
+    /// The user puts @p vid in @p zone.
+    bool snapTo(ViewId vid, const QString& zone, const QString& screen = QStringLiteral("OUT-1"))
+    {
+        placement->runtime()->windowTracker()->snapEngine()->commitSnap(placement->canonicalIdForView(vid), zone,
+                                                                        screen);
+        return settle() && moveWindowTo(vid, zoneFrame(zone, screen));
+    }
+
+    /// An X11 window with a surface of its own maps.
+    ViewId openX11(const char* appId, const std::function<void(ViewId)>& beforeMap = {})
+    {
+        const std::vector<SurfaceId> before = comp.surfaces().ids();
+        (void)wl_compositor_create_surface(client.compositor);
+        client.pump(comp);
+        for (const SurfaceId surface : comp.surfaces().ids()) {
+            if (!std::ranges::contains(before, surface)) {
+                const ViewId view =
+                    comp.createXwaylandView(surface, RectI{700, 100, 300, 200}, appId, appId, ViewSizeHints{});
+                if (beforeMap) {
+                    beforeMap(view);
+                }
+                comp.setXwaylandViewMapped(view, true);
+                return view;
+            }
+        }
+        return {};
     }
 
     /// Gives the windows of @p appId one more rule.
@@ -13962,6 +13992,699 @@ private Q_SLOTS:
         QVERIFY(windows->getZoneForWindow(f.placement->canonicalIdForView(other)).isEmpty());
         QVERIFY(!f.comp.isViewTiled(other));
         QCOMPARE(f.comp.viewFrameGeometry(other), frame);
+    }
+
+    /// What the engine decides for a new window in a workspace that snaps, or that tiles.
+    void testANewWindowGetsThePlaceOfTheEngine_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<QString>("what");
+        const auto row = [](const char* mode, const char* what) {
+            QTest::addRow("%s, %s", mode, what) << QString::fromLatin1(mode) << QString::fromLatin1(what);
+        };
+        for (const char* const what : {"return to the zone",
+                                       "return as a float",
+                                       "rule zone",
+                                       "rule desktop",
+                                       "rule screen",
+                                       "rule screen, after a larger window",
+                                       "rule screen, a small window",
+                                       "rule screen that tiles, a small window",
+                                       "rule screen, maximized",
+                                       "rule float",
+                                       "last zone",
+                                       "empty zone of a layout",
+                                       "empty zone of each layout",
+                                       "nothing",
+                                       "no return by the setting",
+                                       "no return by a rule",
+                                       "rule zone and desktop",
+                                       "rule zone, a dialog",
+                                       "rule zone, fullscreen",
+                                       "rule zone, maximized",
+                                       "rule zone, X11",
+                                       "rule zone, X11 dialog",
+                                       "rule zone, X11 above",
+                                       "rule zone, workspace off",
+                                       "return, a dialog",
+                                       "return, fullscreen",
+                                       "return, the zone is gone"}) {
+            row("snapping", what);
+        }
+        for (const char* const what : {"return as a float", "rule desktop", "rule screen", "rule float"}) {
+            row("tiling", what);
+        }
+    }
+    void testANewWindowGetsThePlaceOfTheEngine()
+    {
+        QFETCH(const QString, mode);
+        QFETCH(const QString, what);
+        namespace Action = PhosphorEngineRules::ActionType;
+        namespace Param = PhosphorEngineRules::ActionParam;
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-newplace")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        auto* const runtime = f.placement->runtime();
+        auto* const windows = runtime->windowTracker();
+        const bool isSnapping = mode == QStringLiteral("snapping");
+        const WorkspaceId home = f.comp.activeWorkspace();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        f.comp.injectPointerMotionAbsolute(1, 600, 400);
+        QString zone;
+        if (isSnapping) {
+            zone = f.assignColumns(QStringLiteral("OUT-1"), 1, 1);
+            QVERIFY(!zone.isEmpty());
+        } else {
+            f.chooseTiling(1, /*forTheSession=*/false);
+        }
+        QVERIFY(f.settle());
+        const auto rule = [&](QLatin1StringView action, const QJsonObject& params) {
+            return f.setRule("app.new", QString(action), params);
+        };
+        const auto idOf = [&](ViewId view) {
+            return f.placement->canonicalIdForView(view);
+        };
+        const RectI free{500, 300, 340, 260};
+        bool wantsZone = false;
+        if (what.contains(QStringLiteral("return"))) {
+            QVERIFY(f.open(0, "app.new", 300, 200));
+            const ViewId before = f.comp.stackingOrder().back();
+            if (what == QStringLiteral("return as a float")) {
+                f.floatWindow(before);
+                QVERIFY(f.settle());
+                QVERIFY(f.moveWindowTo(before, free));
+            } else {
+                windows->snapEngine()->commitSnap(idOf(before), zone, QStringLiteral("OUT-1"));
+                QVERIFY(f.settle());
+                QCOMPARE(windows->getZoneForWindow(idOf(before)), zone);
+                wantsZone = what == QStringLiteral("return to the zone");
+            }
+            if (what == QStringLiteral("no return by the setting")) {
+                runtime->settings()->setRestoreWindowsToZonesOnLogin(false);
+            } else if (what == QStringLiteral("no return by a rule")) {
+                QVERIFY(rule(Action::SetRestoreToZoneOnLogin, {{QString(Param::Value), false}}));
+            }
+            f.windows[0].destroy();
+            f.client.pump(f.comp);
+            QVERIFY(f.settle());
+        } else if (what == QStringLiteral("rule zone and desktop")) {
+            QVERIFY(rule(Action::SnapToZone, {{QString(Param::Zones), QJsonArray{2}}}));
+            QVERIFY(!f.assignColumns(QStringLiteral("OUT-1"), 2, 1).isEmpty());
+            QVERIFY(rule(Action::RouteToDesktop, {{QString(Param::TargetDesktop), 2}}));
+            wantsZone = true;
+        } else if (what.startsWith(QStringLiteral("rule zone,"))) {
+            QVERIFY(rule(Action::SnapToZone, {{QString(Param::Zones), QJsonArray{2}}}));
+            wantsZone = what.endsWith(QStringLiteral("X11")) || what.endsWith(QStringLiteral("maximized"));
+        } else if (what == QStringLiteral("rule zone")) {
+            QVERIFY(rule(Action::SnapToZone, {{QString(Param::Zones), QJsonArray{2}}}));
+            wantsZone = true;
+        } else if (what == QStringLiteral("rule desktop")) {
+            QVERIFY(rule(Action::RouteToDesktop, {{QString(Param::TargetDesktop), 2}}));
+        } else if (what.startsWith(QStringLiteral("rule screen"))) {
+            if (what.endsWith(QStringLiteral("larger window"))) {
+                QVERIFY(f.open(0, "app.new", 300, 200));
+                QVERIFY(f.moveWindowTo(f.comp.stackingOrder().back(), RectI{200, 100, 640, 420}));
+                f.windows[0].destroy();
+                f.client.pump(f.comp);
+                QVERIFY(f.settle());
+            }
+            if (what.contains(QStringLiteral("that tiles"))) {
+                runtime->layoutManager()->assignLayoutById(QStringLiteral("OUT-2"), 1, QString(),
+                                                           QStringLiteral("autotile:p6-test-split"));
+                QVERIFY(f.settle());
+                QTRY_VERIFY(runtime->tilingService()->managedScreens().contains(QStringLiteral("OUT-2")));
+            }
+            QVERIFY(rule(Action::RouteToScreen, {{QString(Param::TargetScreenId), QStringLiteral("OUT-2")}}));
+        } else if (what == QStringLiteral("rule float")) {
+            QVERIFY(rule(Action::Float, {}));
+        } else if (what == QStringLiteral("last zone")) {
+            runtime->settings()->setMoveNewWindowsToLastZone(true);
+            QVERIFY(f.open(0, "app.new", 300, 200));
+            const RectI rect = f.zoneFrame(zone);
+            windows->snapEngine()->commitUserSnap(idOf(f.comp.stackingOrder().back()), {zone}, QStringLiteral("OUT-1"),
+                                                  QRect(rect.x, rect.y, rect.width, rect.height), QString(), 0);
+            QVERIFY(f.settle());
+            wantsZone = true;
+        } else if (what == QStringLiteral("empty zone of a layout")) {
+            const auto* const layout = runtime->layoutManager()->layoutForScreen(QStringLiteral("OUT-1"), 1, QString());
+            QVERIFY(layout && runtime->layoutService()->setLayoutAutoAssign(layout->id().toString(), true));
+            wantsZone = true;
+        } else if (what == QStringLiteral("empty zone of each layout")) {
+            runtime->settings()->setAutoAssignAllLayouts(true);
+            wantsZone = true;
+        }
+        const bool isDialog = what.endsWith(QStringLiteral("a dialog"));
+        const QSize own = what.endsWith(QStringLiteral("small window")) ? QSize(180, 120) : QSize(300, 200);
+        if (what.endsWith(QStringLiteral("workspace off"))) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Off));
+            QVERIFY(f.settle());
+        }
+        if (what.endsWith(QStringLiteral("the zone is gone"))) {
+            f.assignColumns(QStringLiteral("OUT-1"), 1, 0);
+        }
+        if (isDialog) {
+            QVERIFY(f.open(2, "app.parent", 300, 200));
+        }
+        if (what.contains(QStringLiteral("X11"))) {
+            QVERIFY(f.openX11("app.new", [&](ViewId view) {
+                         f.comp.setXwaylandViewSecondary(view, what.endsWith(QStringLiteral("dialog")));
+                         (void)f.comp.setViewKeepAbove(view, what.endsWith(QStringLiteral("above")));
+                     }).isValid());
+        } else {
+            QVERIFY(f.windows[1].create(f.client, f.comp, "app.new", "New", own.width(), own.height(),
+                                        [&](xdg_toplevel* toplevel) {
+                                            if (isDialog) {
+                                                xdg_toplevel_set_parent(toplevel, f.windows[2].toplevel);
+                                            } else if (what.endsWith(QStringLiteral("fullscreen"))) {
+                                                xdg_toplevel_set_fullscreen(toplevel, nullptr);
+                                            } else if (what.endsWith(QStringLiteral("maximized"))) {
+                                                xdg_toplevel_set_maximized(toplevel);
+                                            }
+                                        }));
+        }
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        const ViewId vid = f.comp.stackingOrder().back();
+        const ViewHot* const vh = f.comp.views().hot(vid);
+        const auto now = [&] {
+            const ViewHot* const hot = f.comp.views().hot(vid);
+            const RectI rect = f.comp.viewFrameGeometry(vid);
+            return QStringLiteral("zone %1, tiled %2, floating %3, workspace %4, output %5, frame %6 %7 %8 %9")
+                .arg(windows->getZoneForWindow(idOf(vid)).isEmpty() ? QStringLiteral("none") : QStringLiteral("yes"))
+                .arg(f.comp.isViewTiled(vid))
+                .arg(hot->floating)
+                .arg(hot->workspace == second     ? 2
+                         : hot->workspace == home ? 1
+                                                  : 0)
+                .arg(hot->output == f.comp.outputByName("OUT-2") ? 2 : 1)
+                .arg(rect.x)
+                .arg(rect.y)
+                .arg(rect.width)
+                .arg(rect.height);
+        };
+        const QString zoneNow = windows->getZoneForWindow(idOf(vid));
+        const RectI frame = f.comp.viewFrameGeometry(vid);
+        const bool isFloating = vh->floating;
+        const WorkspaceId workspace = vh->workspace;
+        const OutputId output = vh->output;
+        const QString got = now();
+        // A window that the engine refuses still counts as a tile on an output that tiles, so the engine tells here.
+        const bool isOnTiling = what.contains(QStringLiteral("that tiles"));
+        if (isSnapping) {
+            QVERIFY2(zoneNow.isEmpty() != wantsZone, qPrintable(got));
+            QVERIFY2(isOnTiling || vh->hasZoneFrame == wantsZone, qPrintable(got));
+        }
+        if (isOnTiling) {
+            QVERIFY2(!runtime->autotileEngine()->heldKeyForWindow(idOf(vid)), qPrintable(got));
+        }
+        QVERIFY2((workspace == second)
+                     == (what == QStringLiteral("rule desktop") || what == QStringLiteral("rule zone and desktop")),
+                 qPrintable(got));
+        QVERIFY2((output == f.comp.outputByName("OUT-2")) == what.startsWith(QStringLiteral("rule screen")),
+                 qPrintable(got));
+        if (what == QStringLiteral("rule screen, maximized")) {
+            QCOMPARE(frame, f.comp.outputs().hot(output)->workArea());
+            // The client never told a size of its own, so it chooses one now.
+            QVERIFY(f.comp.setViewMaximized(vid, false));
+            f.client.pump(f.comp);
+            QCOMPARE(f.windows[1].lastConfigureWidth, 0);
+            return;
+        }
+        if (isSnapping && what.startsWith(QStringLiteral("rule screen"))) {
+            QCOMPARE(QSize(vh->geometry.width, vh->geometry.height), own);
+            QVERIFY(isOnTiling || !f.comp.isViewTiled(vid));
+        }
+        if (what == QStringLiteral("return as a float")) {
+            QVERIFY2(isFloating && frame == free, qPrintable(got));
+        }
+        QVERIFY2(isFloating == (what == QStringLiteral("rule float") || what == QStringLiteral("return as a float")),
+                 qPrintable(got));
+    }
+
+    /// A window comes back to its zone after a close and after a restart. It never shows at another place, and it keeps
+    /// the size of its own for the time after the zone.
+    void testAWindowComesBackToItsZone_data()
+    {
+        QTest::addColumn<bool>("isRestart");
+        QTest::addColumn<QString>("what");
+        for (const bool isRestart : {false, true}) {
+            for (const char* const what : {"plain", "maximized", "X11", "zone taken", "monitor gone"}) {
+                if (isRestart || qstrcmp(what, "monitor gone") != 0) {
+                    QTest::addRow("%s, %s", isRestart ? "restart" : "close", what)
+                        << isRestart << QString::fromLatin1(what);
+                }
+            }
+        }
+    }
+    void testAWindowComesBackToItsZone()
+    {
+        QFETCH(const bool, isRestart);
+        QFETCH(const QString, what);
+        const bool isX11 = what == QStringLiteral("X11");
+        const bool isGone = what == QStringLiteral("monitor gone");
+        const QString screen = isGone ? QStringLiteral("OUT-2") : QStringLiteral("OUT-1");
+        const QString name = QStringLiteral("phosphor-test-p6-comeback");
+        const auto idOf = [](const ModeFixture& f, ViewId view) {
+            return f.placement->canonicalIdForView(view);
+        };
+        QTemporaryDir kept;
+        auto f = std::make_unique<ModeFixture>();
+        f->hasSecondOutput = isGone;
+        QVERIFY(f->init(name));
+        QTRY_VERIFY(!f->placement->screenChangeHandler()->isScreenChangeInProgress());
+        f->comp.injectPointerMotionAbsolute(1, isGone ? 1500 : 600, 400);
+        const QString zone = f->assignColumns(screen, 1, 1);
+        QVERIFY(!zone.isEmpty() && f->settle());
+        ViewId before;
+        if (isX11) {
+            before = f->openX11("app.back");
+        } else {
+            QVERIFY(f->open(0, "app.back", 300, 200));
+            before = f->comp.stackingOrder().back();
+        }
+        auto* windows = f->placement->runtime()->windowTracker();
+        QVERIFY(f->snapTo(before, zone, screen));
+        const RectI place = f->zoneFrame(zone, screen);
+        QCOMPARE(f->comp.viewFrameGeometry(before), place);
+        if (isRestart) {
+            const QByteArray session = f->endSession();
+            // The layouts are in files of the first session.
+            const auto copyFiles = [](const QString& from, const QString& to) {
+                for (const char* const directory : {"/config", "/data", "/state"}) {
+                    const std::filesystem::path source = from.toStdString() + directory;
+                    if (std::filesystem::exists(source)) {
+                        std::filesystem::copy(source, to.toStdString() + directory,
+                                              std::filesystem::copy_options::recursive
+                                                  | std::filesystem::copy_options::overwrite_existing
+                                                  | std::filesystem::copy_options::skip_symlinks);
+                    }
+                }
+            };
+            copyFiles(f->env.dir.path(), kept.path());
+            f.reset();
+            f = std::make_unique<ModeFixture>();
+            f->session = session;
+            copyFiles(kept.path(), f->env.dir.path());
+            QVERIFY(f->init(name));
+            QTRY_VERIFY(!f->placement->screenChangeHandler()->isScreenChangeInProgress());
+            f->comp.injectPointerMotionAbsolute(1, 600, 400);
+            QVERIFY(f->settle());
+            windows = f->placement->runtime()->windowTracker();
+        } else {
+            if (isX11) {
+                f->comp.setXwaylandViewMapped(before, false);
+            } else {
+                f->windows[0].destroy();
+                f->client.pump(f->comp);
+            }
+            QVERIFY(f->settle());
+        }
+        if (what == QStringLiteral("zone taken")) {
+            QVERIFY(f->open(3, "app.other", 300, 200));
+            QVERIFY(f->snapTo(f->comp.stackingOrder().back(), zone, screen));
+        }
+        ViewId back;
+        // The open animation starts at the frame of this moment.
+        RectI openedAt;
+        QObject::connect(f->placement.get(), &PlacementController::viewOpened, f->placement.get(), [&](ViewId view) {
+            openedAt = f->comp.viewFrameGeometry(view);
+        });
+        if (isX11) {
+            back = f->openX11("app.back");
+        } else {
+            TestToplevel& w = f->windows[1];
+            QVERIFY(w.createUnmapped(f->client, f->comp, "app.back", "Back", [&](xdg_toplevel* toplevel) {
+                if (what == QStringLiteral("maximized")) {
+                    xdg_toplevel_set_maximized(toplevel);
+                }
+            }));
+            const bool hasSize = w.initialConfigureWidth > 0;
+            QVERIFY(w.commitSize(f->client, f->comp, hasSize ? w.initialConfigureWidth : 300,
+                                 hasSize ? w.initialConfigureHeight : 200, w.lastConfigureSerial));
+            back = f->comp.stackingOrder().back();
+            if (!isGone && what != QStringLiteral("maximized")) {
+                const RectI content = f->comp.frameToContentGeometry(back, place);
+                QCOMPARE(QSize(w.initialConfigureWidth, w.initialConfigureHeight),
+                         QSize(content.width, content.height));
+            }
+        }
+        const ViewHot* const vh = f->comp.views().hot(back);
+        QVERIFY(vh);
+        if (isGone) {
+            QVERIFY(f->settle());
+            QVERIFY(windows->getZoneForWindow(idOf(*f, back)).isEmpty());
+            QVERIFY(!vh->floating && !vh->hasZoneFrame);
+            QCOMPARE(vh->output, f->comp.outputByName("OUT-1"));
+            return;
+        }
+        // The state right after the map, which is the one of the first frame.
+        QCOMPARE(windows->getZoneForWindow(idOf(*f, back)), zone);
+        if (what == QStringLiteral("maximized")) {
+            QVERIFY(f->comp.isViewMaximized(back));
+            QVERIFY(f->comp.viewFrameGeometry(back) != place);
+            QVERIFY(f->settle());
+            QVERIFY(f->comp.isViewMaximized(back));
+            QVERIFY(f->comp.setViewMaximized(back, false));
+            QVERIFY(f->settle());
+        } else {
+            QCOMPARE(openedAt, place);
+            QCOMPARE(f->comp.viewFrameGeometry(back), place);
+            QVERIFY(!f->comp.layoutTransactions().hasActiveTransaction());
+        }
+        QVERIFY(f->settle());
+        QCOMPARE(f->comp.viewFrameGeometry(back), place);
+        QVERIFY(!vh->floating);
+        f->floatWindow(back);
+        QVERIFY(f->settle());
+        const RectI own = f->comp.views().hot(back)->geometry;
+        QCOMPARE(QSize(own.width, own.height), QSize(300, 200));
+    }
+
+    /// Two windows of one application come back to two zones.
+    void testTwoWindowsComeBackToTheirOwnZones()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-twoback")));
+        const QString left = f.assignColumns();
+        const auto* const layout =
+            f.placement->runtime()->layoutManager()->layoutForScreen(QStringLiteral("OUT-1"), 1, QString());
+        QVERIFY(layout && f.settle());
+        const QString right = layout->zones().at(1)->id().toString();
+        auto* const windows = f.placement->runtime()->windowTracker();
+        const std::array<QString, 2> zones{left, right};
+        for (std::size_t i = 0; i < 2; ++i) {
+            QVERIFY(f.open(i, "app.two", 300, 200));
+            QVERIFY(f.snapTo(f.comp.stackingOrder().back(), zones[i]));
+        }
+        for (std::size_t i = 0; i < 2; ++i) {
+            f.windows[i].destroy();
+            f.client.pump(f.comp);
+            QVERIFY(f.settle());
+        }
+        QSet<QString> got;
+        for (std::size_t i = 2; i < 4; ++i) {
+            QVERIFY(f.open(i, "app.two", 300, 200));
+            got.insert(windows->getZoneForWindow(f.placement->canonicalIdForView(f.comp.stackingOrder().back())));
+        }
+        QCOMPARE(got, QSet<QString>({left, right}));
+    }
+
+    /// The window was in a zone of workspace 2, and it opens where the user is. The workspace does not change.
+    void testAWindowOfAnotherWorkspaceOpensOnThisOne()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-otherspace")));
+        const WorkspaceId home = f.comp.activeWorkspace();
+        const WorkspaceId second = f.comp.createWorkspace("second");
+        const QString zone = f.assignColumns(QStringLiteral("OUT-1"), 2, 1);
+        QVERIFY(!f.assignColumns(QStringLiteral("OUT-1"), 1, 1).isEmpty());
+        QVERIFY(f.comp.activateWorkspace(second) && f.settle());
+        QVERIFY(f.open(0, "app.space", 300, 200));
+        auto* const windows = f.placement->runtime()->windowTracker();
+        QVERIFY(f.snapTo(f.comp.stackingOrder().back(), zone));
+        f.windows[0].destroy();
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.activateWorkspace(home) && f.settle());
+        QVERIFY(f.open(1, "app.space", 300, 200));
+        const ViewId back = f.comp.stackingOrder().back();
+        QCOMPARE(f.comp.activeWorkspace(), home);
+        QCOMPARE(f.comp.views().hot(back)->workspace, home);
+        // The other workspace has another layout, so its zone does not exist here.
+        QVERIFY(windows->getZoneForWindow(f.placement->canonicalIdForView(back)).isEmpty());
+        QVERIFY(!f.comp.views().hot(back)->floating);
+    }
+
+    /// A window that the user put in no zone, or only dragged out of one, opens again without a float. Its client
+    /// chooses the size, and it gets a tile when the workspace begins to tile.
+    void testAFreeWindowOpensAgainWithoutAFloat_data()
+    {
+        QTest::addColumn<bool>("isRestart");
+        QTest::addColumn<bool>("isDraggedOut");
+        QTest::newRow("close") << false << false;
+        QTest::newRow("close, dragged out of a zone") << false << true;
+        QTest::newRow("restart") << true << false;
+    }
+    void testAFreeWindowOpensAgainWithoutAFloat()
+    {
+        QFETCH(const bool, isRestart);
+        QFETCH(const bool, isDraggedOut);
+        QByteArray session;
+        for (int start = 0; start < (isRestart ? 2 : 1); ++start) {
+            ModeFixture f;
+            f.session = session;
+            QVERIFY(f.init(QStringLiteral("phosphor-test-p6-freeagain")));
+            QVERIFY(!f.assignColumns().isEmpty() && f.settle());
+            ViewId view;
+            for (int i = 0; i < 3; ++i) {
+                if (i > 0) {
+                    f.windows[0].destroy();
+                    f.client.pump(f.comp);
+                    QVERIFY(f.settle());
+                }
+                QVERIFY(f.windows[0].createUnmapped(f.client, f.comp, "app.free", "Free"));
+                QCOMPARE(f.windows[0].initialConfigureWidth, 0);
+                QVERIFY(f.windows[0].commitSize(f.client, f.comp, 300, 200, f.windows[0].lastConfigureSerial));
+                QVERIFY(f.settle());
+                view = f.comp.stackingOrder().back();
+                const ViewHot* const vh = f.comp.views().hot(view);
+                QVERIFY(!vh->floating);
+                QCOMPARE(QSize(vh->geometry.width, vh->geometry.height), QSize(300, 200));
+                if (i < 2 && isDraggedOut) {
+                    QVERIFY(f.snapToFirstZone(view));
+                    QVERIFY(f.dragBy(view, 300, 200));
+                    QVERIFY(f.comp.views().hot(view)->floatsWithoutChoice);
+                }
+                if (i < 2 || (isRestart && start == 0)) {
+                    QVERIFY(f.moveWindowTo(view, RectI{420, 160, 640, 420}));
+                }
+            }
+            if (isRestart && start == 0) {
+                session = f.endSession();
+                continue;
+            }
+            QVERIFY(!f.placement->runtime()->windowTracker()->isWindowFloating(f.placement->canonicalIdForView(view)));
+            f.chooseTiling(1, /*forTheSession=*/false);
+            QVERIFY(f.settle());
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(view));
+            QVERIFY(!f.comp.views().hot(view)->floating);
+        }
+    }
+
+    /// The place or the window changes between the first configure and the map of the client.
+    void testAPlaceThatChangesBeforeTheMap_data()
+    {
+        QTest::addColumn<QString>("change");
+        QTest::newRow("the gap") << QStringLiteral("gap");
+        QTest::newRow("the output goes") << QStringLiteral("output");
+        QTest::newRow("a parent") << QStringLiteral("parent");
+        QTest::newRow("fullscreen") << QStringLiteral("fullscreen");
+        QTest::newRow("maximized") << QStringLiteral("maximized");
+        QTest::newRow("a restored session") << QStringLiteral("restored");
+        QTest::newRow("a fixed size") << QStringLiteral("fixed");
+        QTest::newRow("a small size") << QStringLiteral("small");
+        QTest::newRow("a small largest size") << QStringLiteral("small limit");
+        QTest::newRow("a small size, a narrow zone") << QStringLiteral("small in a narrow zone");
+        QTest::newRow("a small size, after a start") << QStringLiteral("small after a start");
+        QTest::newRow("a small size, another last zone") << QStringLiteral("small elsewhere");
+        QTest::newRow("an X11 dialog") << QStringLiteral("dialog");
+        QTest::newRow("fullscreen on the other output") << QStringLiteral("fullscreen there");
+    }
+    void testAPlaceThatChangesBeforeTheMap()
+    {
+        QFETCH(const QString, change);
+        const bool onSecond = change == QStringLiteral("output");
+        const QString screen = onSecond ? QStringLiteral("OUT-2") : QStringLiteral("OUT-1");
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-placechanges")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        f.comp.injectPointerMotionAbsolute(1, onSecond ? 1700 : 600, 400);
+        const QString zone = f.assignColumns(screen);
+        if (onSecond) {
+            // A new window opens on the output of the active window.
+            QVERIFY(f.settle() && f.open(2, "app.stays", 300, 200));
+            QVERIFY(f.comp.moveViewToOutput(f.comp.stackingOrder().back(), f.comp.outputByName("OUT-2")));
+        }
+        QVERIFY(f.settle() && f.open(0, "app.changes", 300, 200));
+        QVERIFY(f.snapTo(f.comp.stackingOrder().back(), zone, screen));
+        f.windows[0].destroy();
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        TestToplevel& w = f.windows[1];
+        auto* const service = f.placement->runtime()->windowTracker()->service();
+        QString lastZone = zone;
+        if (change == QStringLiteral("small after a start")) {
+            // The session file tells only the zone, for no screen.
+            const auto states = f.placement->runtime()->windowTracker()->snapEngine()->allSnapStates();
+            for (auto* const state : states) {
+                state->restoreLastUsedZone({}, {}, {}, 0);
+            }
+            service->setLastUsedZone(zone, {}, {}, 0);
+        } else {
+            service->updateLastUsedZone(zone, screen, QStringLiteral("app.changes"), 1);
+        }
+        if (change == QStringLiteral("small elsewhere")) {
+            lastZone = f.assignColumns(QStringLiteral("OUT-2"));
+            service->updateLastUsedZone(lastZone, QStringLiteral("OUT-2"), QStringLiteral("app.other"), 1);
+            QVERIFY(f.settle());
+        }
+        if (change == QStringLiteral("small in a narrow zone")) {
+            // The zone is below the limit for the width, and the window also below the one for the height.
+            f.placement->runtime()->settings()->setMinimumWindowWidth(f.zoneFrame(zone, screen).width + 20);
+            QVERIFY(f.settle());
+        }
+        QCOMPARE(service->lastUsedZoneId(), lastZone);
+        const auto givesThePlace = [&] {
+            if (service->lastUsedZoneId() != lastZone) {
+                qWarning() << "the last zone of the user is gone";
+                return false;
+            }
+            const bool isOpen = f.open(3, "app.changes", 300, 200);
+            const ViewId main = f.comp.stackingOrder().back();
+            return isOpen
+                && f.placement->runtime()->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(main))
+                == zone
+                && f.comp.views().hot(main)->hasZoneFrame
+                && f.comp.viewFrameGeometry(main).x == f.zoneFrame(zone, screen).x;
+        };
+        if (change == QStringLiteral("dialog")) {
+            const ViewId dialog = f.openX11("app.changes", [&](ViewId view) {
+                f.comp.setXwaylandViewSecondary(view, true);
+            });
+            QVERIFY(dialog.isValid() && f.settle());
+            QVERIFY(!f.comp.views().hot(dialog)->hasZoneFrame);
+            QVERIFY(givesThePlace());
+            return;
+        }
+        if (change == QStringLiteral("restored") || change == QStringLiteral("fixed")
+            || change.startsWith(QStringLiteral("small"))) {
+            const bool isFixed = change == QStringLiteral("fixed");
+            const bool isRestored = change == QStringLiteral("restored");
+            // The engine leaves out a window below 200x150.
+            const RectI own = isRestored ? RectI{500, 300, 320, 240} : RectI{500, 300, 180, 120};
+            QVERIFY(w.createUnmapped(f.client, f.comp, isRestored ? "" : "app.changes", "Changes",
+                                     [&](xdg_toplevel* toplevel) {
+                                         if (isFixed) {
+                                             xdg_toplevel_set_min_size(toplevel, own.width, own.height);
+                                             xdg_toplevel_set_max_size(toplevel, own.width, own.height);
+                                         } else if (change == QStringLiteral("small limit")) {
+                                             xdg_toplevel_set_min_size(toplevel, 100, 80);
+                                             xdg_toplevel_set_max_size(toplevel, own.width, own.height);
+                                         }
+                                     }));
+            // Only the client knows that a window without a fixed size is small.
+            QCOMPARE(w.initialConfigureWidth > 0, !isFixed && !isRestored);
+            if (isRestored) {
+                // The session of the client has this window without a zone.
+                ViewHot* const vh = f.comp.views().hot(f.comp.views().ids().back());
+                vh->geometry = own;
+                vh->pendingGeometry = own;
+                vh->hasExplicitGeometry = true;
+                vh->hasRestoredFreePlace = true;
+                xdg_toplevel_set_app_id(w.toplevel, "app.changes");
+            }
+            QVERIFY(w.commitSize(f.client, f.comp, own.width, own.height, w.lastConfigureSerial));
+            const ViewId view = f.comp.stackingOrder().back();
+            const RectI atMap = f.comp.views().hot(view)->geometry;
+            QCOMPARE(QSize(atMap.width, atMap.height), QSize(own.width, own.height));
+            QVERIFY(f.settle());
+            QVERIFY(!f.comp.views().hot(view)->hasZoneFrame);
+            QCOMPARE(f.comp.views().hot(view)->geometry, atMap);
+            // The place is still there for the main window.
+            QVERIFY(givesThePlace());
+            return;
+        }
+        if (change == QStringLiteral("parent")) {
+            QVERIFY(f.open(2, "app.parent", 300, 200));
+        }
+        QVERIFY(w.createUnmapped(f.client, f.comp, "app.changes", "Changes"));
+        QVERIFY(w.initialConfigureWidth > 0);
+        const RectI before = f.zoneFrame(zone, screen);
+        if (const bool isFullscreen = change.startsWith(QStringLiteral("fullscreen"));
+            isFullscreen || change == QStringLiteral("maximized")) {
+            const bool isThere = change == QStringLiteral("fullscreen there");
+            if (isFullscreen) {
+                const auto other = std::ranges::find(f.client.outputs, 1200, &TestOutput::x);
+                QVERIFY(!isThere || other != f.client.outputs.end());
+                xdg_toplevel_set_fullscreen(w.toplevel, isThere ? (*other)->output : nullptr);
+            } else {
+                xdg_toplevel_set_maximized(w.toplevel);
+            }
+            f.client.pump(f.comp);
+            QVERIFY(w.commitSize(f.client, f.comp, w.lastConfigureWidth, w.lastConfigureHeight, w.lastConfigureSerial));
+            const ViewId view = f.comp.stackingOrder().back();
+            QCOMPARE(f.comp.views().hot(view)->output, f.comp.outputByName(isThere ? "OUT-2" : "OUT-1"));
+            const auto* const output = f.comp.outputs().hot(f.comp.views().hot(view)->output);
+            const RectI area = isFullscreen ? output->logicalGeometry : output->workArea();
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.viewFrameGeometry(view), area);
+            QCOMPARE(QSize(w.lastConfigureWidth, w.lastConfigureHeight),
+                     QSize(f.comp.views().hot(view)->geometry.width, f.comp.views().hot(view)->geometry.height));
+            // The engine places its windows again.
+            const QSignalSpy placed(f.placement->runtime()->windowTracker(),
+                                    &PhosphorEngineRuntime::WindowTracker::applyGeometriesBatch);
+            f.placement->runtime()->settings()->setOuterGap(40);
+            QTRY_VERIFY(!placed.isEmpty());
+            QVERIFY(f.zoneFrame(zone, screen) != before);
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.viewFrameGeometry(view), area);
+            QVERIFY(isFullscreen ? f.comp.setViewFullscreen(view, false) : f.comp.setViewMaximized(view, false));
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.viewFrameGeometry(view), f.zoneFrame(zone, screen));
+            QCOMPARE(f.placement->runtime()->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(view)),
+                     zone);
+            return;
+        }
+        if (onSecond) {
+            QVERIFY(f.comp.removeOutput(f.comp.outputByName("OUT-2")));
+        } else if (change == QStringLiteral("parent")) {
+            xdg_toplevel_set_parent(w.toplevel, f.windows[2].toplevel);
+        } else {
+            f.placement->runtime()->settings()->setOuterGap(40);
+            QTRY_VERIFY(f.zoneFrame(zone, screen) != before);
+        }
+        QVERIFY(
+            w.commitSize(f.client, f.comp, w.initialConfigureWidth, w.initialConfigureHeight, w.lastConfigureSerial));
+        const ViewId view = f.comp.stackingOrder().back();
+        const RectI atMap = f.comp.viewFrameGeometry(view);
+        if (onSecond) {
+            QCOMPARE(f.comp.views().hot(view)->output, f.comp.outputByName("OUT-1"));
+            QVERIFY(atMap.x >= 0 && atMap.right() <= 1200);
+        } else if (change == QStringLiteral("parent")) {
+            QVERIFY(!f.comp.views().hot(view)->hasZoneFrame);
+            QVERIFY(f.placement->runtime()
+                        ->windowTracker()
+                        ->getZoneForWindow(f.placement->canonicalIdForView(view))
+                        .isEmpty());
+            QVERIFY(givesThePlace());
+            return;
+        } else {
+            QCOMPARE(atMap, f.zoneFrame(zone, screen));
+        }
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(view), atMap);
+    }
+
+    /// The user closes the client before its window shows. The next window still gets the place.
+    void testAWindowThatNeverShowedLeavesItsPlace()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-nevershown")));
+        const QString zone = f.assignColumns();
+        QVERIFY(f.settle() && f.open(0, "app.never", 300, 200));
+        auto* const windows = f.placement->runtime()->windowTracker();
+        QVERIFY(f.snapTo(f.comp.stackingOrder().back(), zone));
+        f.windows[0].destroy();
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        QVERIFY(f.windows[1].createUnmapped(f.client, f.comp, "app.never", "Never"));
+        QVERIFY(f.windows[1].initialConfigureWidth > 0);
+        f.windows[1].destroy();
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        QVERIFY(f.open(2, "app.never", 300, 200));
+        QCOMPARE(windows->getZoneForWindow(f.placement->canonicalIdForView(f.comp.stackingOrder().back())), zone);
     }
 
     /// A window on every workspace has its zone on one of them. The border changes with the workspace, and the frame

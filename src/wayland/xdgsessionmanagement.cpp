@@ -330,6 +330,7 @@ RectI XdgSessionManagementGlobal::applyPendingRestore(XdgToplevelId toplevelId, 
             vh->geometryIsState = false;
             vh->hasExplicitGeometry = true;
             vh->hasTileGeometry = rec.tiled;
+            vh->hasRestoredFreePlace = !rec.tiled;
             m_compositor->scene().setGeometry(vh->viewRootNode, clamped);
             if (!tl->maximized && !tl->fullscreen) {
                 return clamped;

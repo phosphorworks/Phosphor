@@ -1018,6 +1018,12 @@ struct ViewHot
     /// zone. The user did not ask for the float, so the view becomes a tile when tiling begins. The end of the float
     /// clears this.
     bool floatsWithoutChoice = false;
+    /// The view has the stable ID of its next map already. See PlacementObserver::onViewOpening.
+    bool hasStableIdForMap = false;
+    /// The client restores its session, and the window had no zone and no tile there. It opens at that place.
+    bool hasRestoredFreePlace = false;
+    /// An X11 window that belongs to another one or that is no normal window, for example a dialog.
+    bool isSecondaryXwayland = false;
     /// The view was moved to its output or workspace before it mapped, so the placement at map keeps that output.
     bool outputChosen = false;
     /// The geometry is that of maximized or fullscreen, not one of the view's own to go back to.
@@ -1166,6 +1172,9 @@ struct PlacementObserver
     void (*onOutputRemoved)(void* userData, OutputId id) = nullptr;
     void (*onOutputWorkAreaChanged)(void* userData, OutputId id, const OutputHot& hot,
                                     const OutputCold& cold) = nullptr;
+    /// Fired before the first configure of a view that is in no state. The result is the content geometry that the
+    /// view opens at, or empty when the client chooses its size. The view has the stable ID of its next map already.
+    RectI (*onViewOpening)(void* userData, ViewId id) = nullptr;
     void (*onViewMapped)(void* userData, ViewId id) = nullptr;
     void (*onViewUnmapped)(void* userData, ViewId id) = nullptr;
     void (*onViewDestroyed)(void* userData, ViewId id) = nullptr;
@@ -2360,6 +2369,13 @@ public:
     bool setViewKeepAbove(ViewId viewId, bool keepAbove);
     bool setViewKeepBelow(ViewId viewId, bool keepBelow);
     bool setViewNoBorder(ViewId viewId, bool noBorder);
+    /// See ViewHot::isSecondaryXwayland.
+    void setXwaylandViewSecondary(ViewId viewId, bool secondary);
+    /// Gives a window that opens its place before the user sees it. A client that has not drawn at this size yet is
+    /// cropped to it.
+    bool placeOpeningView(ViewId viewId, const RectI& content);
+    /// The size of the frame that the client drew last.
+    [[nodiscard]] RectI committedFrameSize(const ViewHot& vh) const noexcept;
     static constexpr float kMinViewScrollFactor = 0.05f;
     static constexpr float kMaxViewScrollFactor = 10.0f;
     bool setViewOpacity(ViewId viewId, float opacity);
@@ -3569,6 +3585,8 @@ private:
     void drainCommits();
     void syncViewVisibility(ViewId viewId);
     void prepareViewStableIdForMap(ViewId viewId);
+    /// Asks placement for the geometry of a view before its first configure. Empty when the client chooses.
+    [[nodiscard]] RectI openingGeometryFor(ViewId viewId);
     /// Gives a view that just mapped the focus when no view has it. Otherwise the client can ask for it once per map.
     void offerFocusToNewView(ViewId viewId);
     /// Handles the activation requests that came before the view mapped.

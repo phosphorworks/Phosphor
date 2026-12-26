@@ -1221,6 +1221,7 @@ private Q_SLOTS:
             QCOMPARE(edVh->output, out2);
             QCOMPARE(edVh->workspace, ws2);
             QVERIFY(edVh->floating);
+            QVERIFY(edVh->hasRestoredFreePlace);
             QCOMPARE(edVh->geometry, (RectI{-1800, -940, 720, 480}));
 
             const ViewHot* const brVh = comp2.views().hot(viewIds[1]);
@@ -1447,10 +1448,13 @@ private Q_SLOTS:
         QVERIFY(comp.beginInteractiveResize(keptView, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT));
         QVERIFY(comp.setViewGeometry(keptView, RectI{beforeResize.x, beforeResize.y, 300, beforeResize.height},
                                      /*interactive=*/true));
+        comp.views().hot(keptView)->hasRestoredFreePlace = true;
         wl_surface_attach(kept.surface, nullptr, 0, 0);
         wl_surface_commit(kept.surface);
         QVERIFY(pump(comp, client.dpy));
         QVERIFY(!comp.views().hot(keptView)->mapped);
+        // The next map is a new window for the engine.
+        QVERIFY(!comp.views().hot(keptView)->hasRestoredFreePlace);
         const ToplevelSessionRecord* const unmappedRecord = comp.sessionStore().findToplevel(sid, "kept");
         QVERIFY(unmappedRecord != nullptr);
         QCOMPARE(unmappedRecord->geometry, beforeResize);

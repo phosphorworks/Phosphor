@@ -431,6 +431,7 @@ private:
     static void cbOutputAboutToBeRemoved(void* userData, OutputId id);
     static void cbOutputRemoved(void* userData, OutputId id);
     static void cbOutputWorkAreaChanged(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold);
+    static RectI cbViewOpening(void* userData, ViewId id);
     static void cbViewMapped(void* userData, ViewId id);
     static void cbViewUnmapped(void* userData, ViewId id);
     static void cbViewDestroyed(void* userData, ViewId id);
@@ -484,11 +485,12 @@ private:
     void handleOutputAboutToBeRemoved(OutputId id);
     void handleOutputRemoved(OutputId id);
     void handleOutputWorkAreaChanged(OutputId id, const OutputHot& hot, const OutputCold& cold);
+    [[nodiscard]] RectI handleViewOpening(ViewId id);
     void handleViewMapped(ViewId id);
     void handleViewUnmapped(ViewId id);
     /// The engine forgets the windows of the last session when it knows the first open window. It refuses an empty
     /// list.
-    void forgetClosedWindows();
+    void forgetClosedWindows(ViewId opening = {});
     void handleViewDestroyed(ViewId id);
     void handleViewGeometryChanged(ViewId id, const RectI& geometry);
     void handleViewFocusChanged(ViewId id);
@@ -746,6 +748,38 @@ private:
     void noteReleasedTiles(const QStringList& windowIds, const QString& engineId);
     /// The user did not ask for the float of the tab group of @p vid, or of @p vid alone.
     void markFloatWithoutChoice(ViewId vid);
+    /// What the engine says about a window that opens.
+    struct OpeningPlace
+    {
+        ViewId view;
+        RectI frame{};
+        OutputId output{};
+        bool isZone = false;
+        bool isSizeOnly = false;
+        bool isFloating = false;
+        bool hasRecordOfFloat = false; ///< The float is one that the window had before
+        bool hasOwnSize = false; ///< The window keeps the size that its client chose
+        bool isOnlyOutput = false; ///< A maximized window goes to the output without a frame
+        RectI zoneContent{}; ///< The content for the frame at the first configure, empty when the client chooses
+        /// The record of the earlier window that this one got. It goes back when the window cannot have the place.
+        std::optional<PhosphorEngine::WindowPlacement> takenRecord{};
+    };
+    /// A dialog, a window with a parent, or one that its client keeps above the others.
+    [[nodiscard]] bool isLeftOutOfZones(ViewId id) const;
+    /// True for a window that the engine can place when it opens. The others open where they are, as in the effect.
+    [[nodiscard]] bool canAskForPlace(ViewId id) const;
+    /// Asks the engine for the place of a window that opens. The answer is only for the caller, and nothing moves,
+    /// except that a window rule can send the window to another workspace.
+    [[nodiscard]] OpeningPlace askForPlace(ViewId id);
+    /// The place of @p place at this moment. The zones, the outputs and the window can change until the client maps it.
+    [[nodiscard]] OpeningPlace refreshedPlace(OpeningPlace place);
+    /// Takes the zone from the window of @p place, and keeps the record for the next window of the app.
+    void giveBackPlace(const OpeningPlace& place);
+    /// Gives the window that maps now the place @p place, before the user sees it.
+    void takeOpeningPlace(const OpeningPlace& place);
+    /// Forgets the record of a window that closed without a zone and that the user did not float. The engine keeps
+    /// such a window as a float, and the next window would open as one.
+    void dropRecordOfFreeWindow(const QString& windowId);
     /// Forgets the record of the last session that the window which opens now took over.
     void dropUsedRecord();
     /// Remembers which placement records come from the session file.
@@ -943,6 +977,8 @@ private:
     QString m_dragId; ///< The name that the engine has for the window of the drag that runs, or empty
     QString m_usedRecord; ///< See dropUsedRecord()
     ViewId m_openingView; ///< The view whose map is in progress, so that its free size keeps its center.
+    OpeningPlace* m_askedPlace = nullptr; ///< The answer that askForPlace() waits for now
+    QHash<std::uint64_t, OpeningPlace> m_openingPlaces; ///< The places of windows that did not map yet
     std::uint64_t m_inFlightResizeTxId = 0;
     std::uint64_t m_lastResizeTxFrame = 0;
     std::uint64_t m_interactiveResizeTxCount = 0;
