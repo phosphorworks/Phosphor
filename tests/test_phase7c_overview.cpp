@@ -1,0 +1,340 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <backend/HeadlessBackend.h>
+#include <config/PhosphorConfig.h>
+#include <core/Compositor.h>
+#include <gpu/GpuDevice.h>
+#include <gpu/Renderer.h>
+#include <placement/InProcessOverlayHost.h>
+#include <placement/OverviewView.h>
+#include <placement/PlacementController.h>
+#include <qpa/PhosphorPlatformIntegration.h>
+
+#include "OverlayTestClients.h"
+
+#include <PhosphorEngineRuntime/Settings.h>
+#include <QColor>
+#include <QCoreApplication>
+#include <QGuiApplication>
+#include <QQuickItem>
+#include <QQuickWindow>
+#include <QScopeGuard>
+#include <QSignalSpy>
+#include <QtPlugin>
+#include <QtTest>
+
+Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
+
+#include <linux/input-event-codes.h>
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+using namespace Phosphor;
+using namespace Phosphor::OverlayTest;
+
+/// The labels, the controls and the menu of the overview, as the user, the keyboard and a screen reader get them.
+class TestPhase7cOverview : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    /// The overview shows the names of the user, the chips and the controls, and they work with the pointer and
+    /// the keyboard.
+    void testOverviewNamesChipsModeAndRename()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true)) {
+            QSKIP("Vulkan unavailable in test environment");
+        }
+        auto shutdownGpu = qScopeGuard([&]() {
+            gpu.shutdown();
+        });
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        auto shutdownRenderer = qScopeGuard([&]() {
+            renderer.shutdown();
+        });
+
+        OutputSpec outSpec;
+        outSpec.name = "HEADLESS-1";
+        outSpec.width = 1280;
+        outSpec.height = 720;
+        QpaSyncObserverCtx obsCtx{&renderer};
+        Compositor comp;
+        comp.setObserver(CompositorObserver{
+            &obsCtx,
+            &syncQpaOutputAdded,
+            &syncQpaOutputUpdated,
+            &syncQpaOutputRemoved,
+            &syncQpaSurfaceDestroyed,
+        });
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{outSpec})));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+
+        PlacementControllerOptions opts;
+        opts.appDirectoryName = QStringLiteral("test-phosphor-p7c");
+        opts.gpuDevice = &gpu;
+        opts.renderer = &renderer;
+        PlacementController controller(&comp, opts);
+        QVERIFY(controller.start());
+        QVERIFY(controller.setAnimationsEnabled(false));
+        auto stopController = qScopeGuard([&]() {
+            controller.stop();
+        });
+
+        const OutputId output = comp.outputs().ids().front();
+        const WorkspaceId first = comp.activeWorkspace();
+        const WorkspaceId second = comp.createWorkspace("Mail");
+        QVERIFY(second.isValid());
+        SimpleClient client;
+        QVERIFY(client.connect(comp.display().socketName()));
+        pump(comp, {&client});
+        QVERIFY(mapToplevel(comp, client, 640, 480, 0xFF334455u, "bg-app"));
+        QVERIFY(comp.addViewTag(comp.views().ids().front(), "web"));
+
+        std::uint32_t now = 16;
+        const auto frames = [&](int count) {
+            for (int i = 0; i < count; ++i) {
+                (void)renderer.renderFrame(comp, now, /*forceRenderAll=*/false);
+                QCoreApplication::processEvents();
+                now += 16;
+            }
+        };
+        OverviewView* const view = controller.overviewView();
+        QVERIFY(view != nullptr);
+        frames(1);
+        QVERIFY2(!view->model(output), "nothing shows while the overview is closed");
+
+        comp.setWorkspaceOverview(true);
+        frames(3);
+        OverviewModel* const model = view->model(output);
+        QVERIFY(model != nullptr);
+        QCOMPARE(model->progress(), 1.0);
+        // Only the workspace with a name of the user has one below its card.
+        QCOMPARE(model->names().size(), 1);
+        QCOMPARE(model->names().front().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("Mail"));
+        QCOMPARE(model->chips().size(), 1);
+        QCOMPARE(model->chips().front().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("web"));
+
+        // The control has four equal choices only by their text, so the test asks the items for their places.
+        const auto pressText = [&](const QString& text) {
+            QQuickItem* found = nullptr;
+            const RectI controls = view->controlsGeometry(output);
+            const auto windows = QGuiApplication::allWindows();
+            for (QWindow* const window : windows) {
+                auto* const quick = qobject_cast<QQuickWindow*>(window);
+                if (!quick || !quick->isVisible()) {
+                    continue;
+                }
+                // A delegate is a visual child of its row, and not a child object.
+                QList<QQuickItem*> items{quick->contentItem()};
+                while (!items.isEmpty()) {
+                    QQuickItem* const item = items.takeLast();
+                    if (item->property("text").toString() == text && item->isVisible()) {
+                        found = item;
+                    }
+                    items.append(item->childItems());
+                }
+            }
+            if (!found) {
+                return false;
+            }
+            const QPointF local = found->mapToScene(QPointF(found->width() / 2, found->height() / 2));
+            comp.injectPointerMotionAbsolute(now, controls.x + local.x(), controls.y + local.y());
+            comp.injectPointerButton(now, BTN_LEFT, true);
+            comp.injectPointerButton(now + 1, BTN_LEFT, false);
+            frames(2);
+            return true;
+        };
+        QVERIFY(pressText(QStringLiteral("Scrolling")));
+        QCOMPARE(comp.workspaceLayoutMode(first), WorkspaceLayoutMode::Scroll);
+        QCOMPARE(model->mode(), QStringLiteral("scrolling"));
+        QVERIFY2(comp.isWorkspaceOverview(), "a press on a control keeps the overview open");
+        QVERIFY(pressText(QStringLiteral("Off")));
+        QCOMPARE(comp.workspaceLayoutMode(first), WorkspaceLayoutMode::Off);
+        QCOMPARE(controller.runningLayoutMode(first), WorkspaceLayoutMode::Default);
+        QCOMPARE(model->mode(), QStringLiteral("off"));
+        QVERIFY(pressText(QStringLiteral("Tiling")));
+        QCOMPARE(controller.runningLayoutMode(first), WorkspaceLayoutMode::Autotile);
+        QCOMPARE(model->mode(), QStringLiteral("tiling"));
+
+        // On a split output, "Off" acts on one part, and the control shows the mode of that part.
+        const QString screen = controller.screenIdForOutput(comp.primaryOutput());
+        PhosphorScreens::VirtualScreenConfig split{screen, {}};
+        for (int i = 0; i < 2; ++i) {
+            split.screens.append({PhosphorIdentity::VirtualScreenId::make(screen, i), screen, QString::number(i),
+                                  QRectF(i * 0.5, 0, 0.5, 1), i});
+        }
+        auto* const screens = controller.runtime()->screenManager();
+        QVERIFY(screens->setVirtualScreenConfig(screen, split));
+        frames(2);
+        const QString part = controller.partInUse(first, comp.primaryOutput());
+        QVERIFY(!part.isEmpty());
+        QVERIFY(QStringList({split.screens[0].id, split.screens[1].id}).contains(model->part()));
+        QCOMPARE(model->part(), part);
+        QVERIFY(pressText(QStringLiteral("Off")));
+        QCOMPARE(comp.workspaceLayoutMode(first), WorkspaceLayoutMode::Autotile);
+        for (const auto& def : std::as_const(split.screens)) {
+            QCOMPARE(controller.isPartOff(first, def.id), def.id == part);
+        }
+        QVERIFY(screens->setVirtualScreenConfig(screen, PhosphorScreens::VirtualScreenConfig{screen, {}}));
+        frames(2);
+        QCOMPARE(model->mode(), QStringLiteral("tiling"));
+
+        // F2 gives the selected workspace a name.
+        const auto type = [&](std::uint32_t code) {
+            comp.injectKey(now, code, true);
+            comp.injectKey(now + 1, code, false);
+        };
+        type(KEY_F2);
+        frames(3);
+        QVERIFY(controller.overlayManager()->hasExclusiveKeyboardOverlay());
+        type(KEY_W);
+        type(KEY_E);
+        type(KEY_B);
+        type(KEY_ENTER);
+        frames(2);
+        QCOMPARE(QString::fromStdString(comp.workspaces().cold(first)->name), QStringLiteral("web"));
+        QVERIFY(!controller.overlayManager()->hasExclusiveKeyboardOverlay());
+        QVERIFY(comp.isWorkspaceOverview());
+        QCOMPARE(model->names().size(), 2);
+
+        // A name that is too long keeps the field and the old name.
+        type(KEY_F2);
+        frames(3);
+        QVERIFY(!model->finishRename(QString(200, QLatin1Char('x'))));
+        for (int i = 0; i < 140; ++i) {
+            type(KEY_X);
+        }
+        type(KEY_ENTER);
+        frames(2);
+        QVERIFY(controller.overlayManager()->hasExclusiveKeyboardOverlay());
+        // The window shows the full focus ring of the field with the error.
+        QQuickWindow* const nameWindow = controller.overlayManager()->exclusiveKeyboardWindow();
+        const QRectF nameBounds(QPointF(0, 0), QSizeF(nameWindow->size()));
+        int rings = 0;
+        for (QList<QQuickItem*> items{nameWindow->contentItem()}; !items.isEmpty();) {
+            QQuickItem* const item = items.takeFirst();
+            items.append(item->childItems());
+            if (item->isVisible() && QByteArray(item->metaObject()->className()).startsWith("FocusRing")) {
+                ++rings;
+                QVERIFY(nameBounds.contains(item->mapRectToScene(QRectF(0, 0, item->width(), item->height()))));
+            }
+        }
+        QCOMPARE(rings, 1);
+        QCOMPARE(QString::fromStdString(comp.workspaces().cold(first)->name), QStringLiteral("web"));
+        model->cancelRename();
+        frames(2);
+
+        // The settings turn the placement of the workspace off. A press on the mode that it has turns it on again, and
+        // a start or a new output does not.
+        auto* const settings = controller.runtime()->settings();
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        const QString entry = controller.screenIdForOutput(output) + QStringLiteral("/1");
+        const QString connector = QStringLiteral("HEADLESS-1/1");
+        settings->setDisabledDesktops(Mode::Autotile, {entry, connector});
+        frames(2);
+        // The engine snaps where the settings turn off only the tiling.
+        QCOMPARE(model->mode(), QStringLiteral("snapping"));
+        settings->setDisabledDesktops(Mode::Snapping, {entry, connector});
+        QVERIFY(comp.addOutput(OutputSpec{.name = "HEADLESS-2", .width = 640, .height = 480, .x = 4000}).isValid());
+        frames(2);
+        QVERIFY(settings->disabledDesktops(Mode::Autotile).contains(entry));
+        QCOMPARE(model->mode(), QStringLiteral("off"));
+        // A stored mode that comes back is no choice either.
+        QVERIFY(comp.setWorkspaceLayoutMode(first, WorkspaceLayoutMode::Scroll, {}, /*chosen=*/false));
+        QVERIFY(comp.setWorkspaceLayoutMode(first, WorkspaceLayoutMode::Autotile, {}, /*chosen=*/false));
+        QVERIFY(settings->disabledDesktops(Mode::Autotile).contains(entry));
+        model->pickMode(QStringLiteral("tiling"));
+        frames(2);
+        QVERIFY(!settings->disabledDesktops(Mode::Autotile).contains(entry));
+        QVERIFY(!settings->disabledDesktops(Mode::Autotile).contains(connector));
+        QVERIFY(!settings->disabledDesktops(Mode::Snapping).contains(entry));
+        QCOMPARE(model->mode(), QStringLiteral("tiling"));
+
+        // An action has no target on an output with no window.
+        QVERIFY(controller.runPlacementAction(QStringLiteral("retile"), output));
+        QVERIFY(!controller.runPlacementAction(QStringLiteral("retile"), comp.outputByName("HEADLESS-2")));
+        QVERIFY(comp.removeOutput(comp.outputByName("HEADLESS-2")));
+        frames(2);
+
+        // An engine that the settings turn off is no choice.
+        QCOMPARE(model->modes().size(), 4);
+        controller.runtime()->settings()->setScrollingEnabled(false);
+        frames(2);
+        QVERIFY(!model->modes().contains(QStringLiteral("scrolling")));
+        QSignalSpy modeSpy(model, &OverviewModel::modeChanged);
+        model->pickMode(QStringLiteral("scrolling"));
+        QVERIFY2(modeSpy.count() > 0, "the control returns to the mode that runs");
+        QVERIFY(model->mode() != QStringLiteral("scrolling"));
+        controller.runtime()->settings()->setScrollingEnabled(true);
+        frames(2);
+
+        // Escape leaves the name as it is.
+        type(KEY_F2);
+        frames(3);
+        type(KEY_X);
+        type(KEY_ESC);
+        frames(2);
+        QCOMPARE(QString::fromStdString(comp.workspaces().cold(first)->name), QStringLiteral("web"));
+        QVERIFY(comp.isWorkspaceOverview());
+
+        comp.setWorkspaceOverview(false);
+        frames(2);
+        QVERIFY(!view->model(output));
+
+        // The title bars follow the scheme while the session runs. A color that the user set stays.
+        QObject* const theme = view->theme();
+        QVERIFY(theme);
+        const auto hex = [](const std::array<float, 4>& color) {
+            return QColor::fromRgbF(color[0], color[1], color[2], color[3]).name(QColor::HexArgb);
+        };
+        const auto role = [theme](const char* name) {
+            return theme->property(name).value<QColor>().name(QColor::HexArgb);
+        };
+        DecorationStyle style = DecorationStyle::phosphorPreset();
+        style.inactiveTitleColor = {1.0f, 0.0f, 0.0f, 1.0f};
+        comp.setDecorationStyle(style);
+        const QString darkCard = role("card");
+        QCOMPARE(hex(comp.decorationStyle().activeTitleColor), darkCard);
+        theme->setProperty("scheme", QStringLiteral("light"));
+        QTRY_COMPARE(hex(comp.decorationStyle().activeTitleColor), role("card"));
+        QVERIFY(role("card") != darkCard);
+        QCOMPARE(hex(comp.decorationStyle().textColor), role("text"));
+        QCOMPARE(hex(comp.decorationStyle().activeBorderColor), role("accent"));
+        QCOMPARE(hex(comp.decorationStyle().inactiveTitleColor), QStringLiteral("#ffff0000"));
+        theme->setProperty("scheme", QStringLiteral("dark"));
+        QTRY_COMPARE(hex(comp.decorationStyle().activeTitleColor), darkCard);
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+
+        // The controller can go while the overview and its name field show.
+        comp.setWorkspaceOverview(true);
+        frames(3);
+        type(KEY_F2);
+        frames(3);
+        QVERIFY(controller.overlayManager()->hasExclusiveKeyboardOverlay());
+        controller.stop();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QCoreApplication::processEvents();
+    }
+};
+
+int main(int argc, char* argv[])
+{
+    ScopedTestEnv bootEnv;
+    qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("phosphor"));
+    QGuiApplication app(argc, argv);
+    TestPhase7cOverview tc;
+    return QTest::qExec(&tc, argc, argv);
+}
+
+#include "test_phase7c_overview.moc"

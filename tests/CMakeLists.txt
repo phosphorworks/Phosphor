@@ -584,6 +584,47 @@ set_property(TEST test_phase7c_overlays APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QSG_RHI_BACKEND=unset:"
 )
 
+add_executable(test_phase7c_overview
+    test_phase7c_overview.cpp
+)
+add_dependencies(test_phase7c_overview phosphor_wayland_backend)
+target_link_libraries(test_phase7c_overview
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        phosphor_placement
+        phosphor_session
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Qml
+        Qt6::Quick
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase7c_overview PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+# Each test function has an entry of its own, because one time limit is too short for all of them without a GPU.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS test_phase7c_overview.cpp)
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/test_phase7c_overview.cpp" overview_tests
+    REGEX "^    void test[A-Za-z0-9]+\\(\\)$")
+if(NOT overview_tests)
+    message(FATAL_ERROR "test_phase7c_overview.cpp has no test function")
+endif()
+foreach(overview_test IN LISTS overview_tests)
+    string(REGEX REPLACE "^    void ([A-Za-z0-9]+).*" "\\1" overview_test "${overview_test}")
+    set(overview_entry "test_phase7c_overview.${overview_test}")
+    add_test(NAME ${overview_entry} COMMAND test_phase7c_overview ${overview_test})
+    phosphor_configure_test_properties(${overview_entry})
+    set_property(TEST ${overview_entry} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+        "QT_QPA_PLATFORMTHEME=unset:"
+        "QSG_RHI_BACKEND=unset:"
+    )
+endforeach()
+
 add_executable(test_phase8_drm
     test_phase8_drm.cpp
     "${TEST_WLR_OUTPUT_MGMT_CLIENT_HDR}"
