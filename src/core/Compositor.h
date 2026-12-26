@@ -3464,6 +3464,9 @@ private:
     /// Without @p mayMoveFocus, focus-follows-mouse gives the window under the pointer no focus.
     void updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion,
                               bool mayMoveFocus = true);
+    /// False during a gesture that opens or closes the overview: an overlay that takes the pointer ends a gesture, and
+    /// the controls of the overview come below the pointer. Also false while the session is locked.
+    [[nodiscard]] bool overlaysTakePointer() const noexcept;
     void updatePointerAfterGrabOrUnlock(std::uint32_t timeMs, bool mayMoveFocus = true);
     void recordPointerActivityForCursor(std::uint64_t nowNs, double dx, double dy);
     void updateShakeToFind(std::uint64_t nowNs, double dx, double dy);

@@ -7975,6 +7975,11 @@ void Compositor::clearOverlayPointerFocus()
     }
 }
 
+bool Compositor::overlaysTakePointer() const noexcept
+{
+    return !m_sessionLocked && !m_workspaceStream.overviewInteractive && m_overlayInputHooks.onPointerMotion;
+}
+
 void Compositor::updatePointerAfterGrabOrUnlock(std::uint32_t timeMs, bool mayMoveFocus)
 {
     if (isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
@@ -7985,7 +7990,7 @@ void Compositor::updatePointerAfterGrabOrUnlock(std::uint32_t timeMs, bool mayMo
         setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
         return;
     }
-    if (!m_sessionLocked && m_overlayInputHooks.onPointerMotion
+    if (overlaysTakePointer()
         && m_overlayInputHooks.onPointerMotion(m_overlayInputHooks.userData, timeMs, m_input.pointerX(),
                                                m_input.pointerY())) {
         enterPointerOverOverlay(timeMs);
@@ -8868,7 +8873,7 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
         m_wlDataDevice.onPointerMotion(timeMs, globalX, globalY);
         return;
     }
-    if (!m_sessionLocked && m_overlayInputHooks.onPointerMotion
+    if (overlaysTakePointer()
         && m_overlayInputHooks.onPointerMotion(m_overlayInputHooks.userData, timeMs, globalX, globalY)) {
         enterPointerOverOverlay(timeMs);
         if (m_input.pointerFocus().isValid()) {
@@ -8941,7 +8946,7 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
         m_wlDataDevice.onPointerMotion(timeMs, nextX, nextY);
         return;
     }
-    if (!m_sessionLocked && m_overlayInputHooks.onPointerMotion
+    if (overlaysTakePointer()
         && m_overlayInputHooks.onPointerMotion(m_overlayInputHooks.userData, timeMs, nextX, nextY)) {
         enterPointerOverOverlay(timeMs);
         if (m_input.pointerFocus().isValid()) {
@@ -19280,7 +19285,7 @@ void Compositor::refreshPointerOverOverlay()
         || m_interactiveGrab.kind != InteractiveGrabKind::None) {
         return;
     }
-    const bool over = m_overlayInputHooks.onPointerMotion
+    const bool over = overlaysTakePointer()
         && m_overlayInputHooks.onPointerMotion(m_overlayInputHooks.userData, 0, m_input.pointerX(), m_input.pointerY());
     // The overview marks the window below the pointer, also when the pointer was never on the overlay that closed.
     if (over || m_pointerOverOverlay || m_workspaceStream.overviewActive) {

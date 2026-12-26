@@ -234,6 +234,7 @@ private Q_SLOTS:
     void overviewCutsTheShadowOfAClient_data();
     void overviewCutsTheShadowOfAClient();
     void overviewEdgesShowTheState();
+    void overviewAsksTheOverlaysAfterAGesture();
     void overviewEdgeCoversOnlyABorder();
     void overviewStripMovesByWholePixels();
     void overviewScrollsItsParts();
@@ -2390,12 +2391,136 @@ void TestPhase14Workspaces::overviewEdgesShowTheState()
     f.comp.injectPointerMotionAbsolute(1, x, y);
     compare(false);
     f.comp.closeOverviewMenu();
-    f.comp.refreshPointerOverOverlay();
+    compare(true);
+    // Escape can close the menu before it has a window.
+    f.comp.openOverviewMenu(output, f.comp.overviewSections(output).selectedView, 100, 100);
+    compare(false);
+    f.comp.injectKey(2, KEY_ESC, true);
+    f.comp.injectKey(2, KEY_ESC, false);
+    QVERIFY(!f.comp.workspaceStream().overviewMenuView.isValid());
     compare(true);
     f.comp.injectPointerButton(2, BTN_LEFT, true);
     f.comp.injectPointerMotionAbsolute(3, x + 40, y + 20);
     QVERIFY(f.comp.overviewDrag().dragging);
     compare(false);
+}
+
+/// The controls of the overview do not end the gesture that opens it. After the gesture or the zoom, they are asked.
+void TestPhase14Workspaces::overviewAsksTheOverlaysAfterAGesture()
+{
+    RowFixture f(1, WorkspaceConfig{.count = 1});
+    QVERIFY(f.ok);
+    const ViewId view = f.window(f.comp.activeWorkspace());
+    QVERIFY(view.isValid());
+    bool isOver = false;
+    int asked = 0;
+    struct Hook
+    {
+        bool& isOver;
+        int& asked;
+    } hook{isOver, asked};
+    f.comp.setOverlayInputHooks(OverlayInputHooks{
+        .userData = &hook,
+        .onPointerMotion =
+            [](void* userData, std::uint32_t, double, double) {
+                auto* const self = static_cast<Hook*>(userData);
+                ++self->asked;
+                return self->isOver;
+            },
+        .onPointerButton =
+            [](void*, std::uint32_t, std::uint32_t, bool, double, double) {
+                return false;
+            },
+    });
+    const auto endHooks = qScopeGuard([&f] {
+        f.comp.setOverlayInputHooks({});
+    });
+    const OutputId output = f.comp.outputs().ids().front();
+    f.comp.setWorkspaceOverview(true);
+    const OverviewSections sections = f.comp.overviewSections(output);
+    const double zoom = static_cast<double>(sections.layout.picture.width) / sections.layout.area.width;
+    const double x = sections.layout.picture.x + (250 - sections.layout.area.x) * zoom;
+    const double y = sections.layout.picture.y + (200 - sections.layout.area.y) * zoom;
+    f.comp.injectPointerMotionAbsolute(1, x, y);
+    QCOMPARE(f.comp.workspaceStream().overviewHoveredView, view);
+    f.comp.setWorkspaceOverview(false);
+
+    // The controls come below the pointer during the swipe, and a rule asks for the pointer.
+    f.comp.injectPointerSwipeBegin(10, 4);
+    f.comp.injectPointerSwipeUpdate(20, 0.0, -60.0);
+    QVERIFY(f.comp.isOverviewInteractiveZoom());
+    isOver = true;
+    f.comp.setLayerRules({LayerRule{}});
+    QVERIFY(f.comp.isOverviewInteractiveZoom());
+    // The mouse can move too, and the swipe goes on.
+    f.comp.injectPointerMotionAbsolute(21, x + 1, y);
+    QVERIFY(f.comp.isOverviewInteractiveZoom());
+    f.comp.injectPointerMotionRelative(22, -1.0, 0.0, -1.0, 0.0);
+    QVERIFY(f.comp.isOverviewInteractiveZoom());
+    // An overlay that hears of the pointer shows its hover color.
+    asked = 0;
+    f.comp.refreshPointerOverOverlay();
+    QCOMPARE(asked, 0);
+    f.comp.injectPointerSwipeUpdate(30, 0.0, -30.0);
+    f.comp.injectPointerSwipeEnd(40, false);
+    QVERIFY(f.comp.isWorkspaceOverview());
+    QVERIFY(!f.comp.workspaceStream().overviewHoveredView.isValid());
+    // A canceled gesture leaves the overview open, and it asks too.
+    isOver = false;
+    f.comp.injectPointerMotionAbsolute(41, x, y);
+    QCOMPARE(f.comp.workspaceStream().overviewHoveredView, view);
+    f.comp.injectPointerSwipeBegin(50, 4);
+    f.comp.injectPointerSwipeUpdate(60, 0.0, 60.0);
+    QVERIFY(f.comp.isOverviewInteractiveZoom());
+    isOver = true;
+    f.comp.injectPointerSwipeEnd(70, true);
+    QVERIFY(f.comp.isWorkspaceOverview());
+    QVERIFY(!f.comp.workspaceStream().overviewHoveredView.isValid());
+    f.comp.setWorkspaceOverview(false);
+
+    // A press takes the pointer from the overlays. The end of the zoom gives it back.
+    EffectsConfig fx = f.comp.effectsConfig();
+    fx.animationsEnabled = true;
+    fx.workspaceSwitchMs = 100;
+    f.comp.setEffectsConfig(fx);
+    isOver = false;
+    std::uint64_t clock = f.comp.currentMonotonicNs();
+    f.comp.setClockOverrideNs(clock);
+    f.comp.setWorkspaceOverview(true);
+    f.comp.injectPointerMotionAbsolute(80, x, y);
+    f.comp.injectPointerButton(81, BTN_LEFT, true);
+    QVERIFY(f.comp.overviewDrag().active);
+    isOver = true;
+    // A drag, because a click would open the window.
+    f.comp.injectPointerMotionAbsolute(82, x + 40, y + 20);
+    f.comp.injectPointerButton(83, BTN_LEFT, false);
+    QVERIFY(!f.comp.overviewDrag().active);
+    QVERIFY(f.comp.workspaceStream().overviewAnimating);
+    asked = 0;
+    clock += 200'000'000;
+    f.comp.setClockOverrideNs(clock);
+    f.comp.advanceOverview(clock);
+    QVERIFY(!f.comp.workspaceStream().overviewAnimating);
+    QVERIFY(asked > 0);
+    QVERIFY(!f.comp.workspaceStream().overviewHoveredView.isValid());
+
+    // Reduced motion ends the zoom at once, and that asks too.
+    f.comp.setWorkspaceOverview(false);
+    f.comp.advanceOverview(clock += 200'000'000);
+    isOver = false;
+    f.comp.setClockOverrideNs(clock);
+    f.comp.setWorkspaceOverview(true);
+    f.comp.injectPointerMotionAbsolute(90, x, y);
+    f.comp.injectPointerButton(91, BTN_LEFT, true);
+    isOver = true;
+    f.comp.injectPointerMotionAbsolute(92, x + 40, y + 20);
+    f.comp.injectPointerButton(93, BTN_LEFT, false);
+    QVERIFY(f.comp.workspaceStream().overviewAnimating);
+    asked = 0;
+    f.comp.setReducedMotion(true);
+    QVERIFY(!f.comp.workspaceStream().overviewAnimating);
+    QVERIFY(asked > 0);
+    QVERIFY(!f.comp.workspaceStream().overviewHoveredView.isValid());
 }
 
 /// The compositor covers its own border below a quiet line. A tab group has the place of its indicator at the left, and
