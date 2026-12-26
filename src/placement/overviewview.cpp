@@ -13,6 +13,8 @@
 #include <QQuickItem>
 #include <QUrl>
 
+#include <xkbcommon/xkbcommon-keysyms.h>
+
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -150,8 +152,11 @@ void OverviewModel::setState(const State& state)
         Q_EMIT workspacesChanged();
     }
     if (old.selected != m_state.selected || old.hovered != m_state.hovered || old.target != m_state.target
-        || old.renamed != m_state.renamed) {
+        || old.renamed != m_state.renamed || old.hasCursor != m_state.hasCursor) {
         Q_EMIT marksChanged();
+    }
+    if (old.hasControlsFocus != m_state.hasControlsFocus || old.isControlsFromEnd != m_state.isControlsFromEnd) {
+        Q_EMIT controlsFocusChanged();
     }
     if (old.mode != m_state.mode) {
         Q_EMIT modeChanged();
@@ -190,6 +195,11 @@ void OverviewModel::runAction(const QString& action)
         && !m_compositor->activateWorkspace(m_state.selectedId, m_output)) {
         return;
     }
+    // The action is for the window that the user selected with the keys.
+    if (const ViewId view = m_compositor->overviewSections(m_output).selectedView;
+        view.isValid() && view != m_compositor->activeView()) {
+        m_compositor->focusView(view);
+    }
     m_placement->runPlacementAction(action, m_output);
 }
 
@@ -222,6 +232,53 @@ bool OverviewModel::finishRename(const QString& name)
 void OverviewModel::cancelRename()
 {
     m_compositor->setOverviewRenamedWorkspace({});
+}
+
+bool OverviewModel::passKey(int key, int modifiers)
+{
+    // A shortcut with one of these keys is not for the overview, as when the windows have the keyboard.
+    const bool isPlain = (modifiers & ~static_cast<int>(Qt::KeypadModifier)) == 0;
+    std::uint32_t keysym = 0;
+    switch (key) {
+    case Qt::Key_Escape:
+        keysym = XKB_KEY_Escape;
+        break;
+    case Qt::Key_Left:
+        keysym = XKB_KEY_Left;
+        break;
+    case Qt::Key_Right:
+        keysym = XKB_KEY_Right;
+        break;
+    case Qt::Key_Up:
+        keysym = XKB_KEY_Up;
+        break;
+    case Qt::Key_Down:
+        keysym = XKB_KEY_Down;
+        break;
+    case Qt::Key_PageUp:
+        keysym = XKB_KEY_Prior;
+        break;
+    case Qt::Key_PageDown:
+        keysym = XKB_KEY_Next;
+        break;
+    case Qt::Key_F2:
+        if (!isPlain) {
+            return false;
+        }
+        keysym = XKB_KEY_F2;
+        break;
+    default:
+        if (!isPlain || key < Qt::Key_1 || key > Qt::Key_9) {
+            return false;
+        }
+        keysym = XKB_KEY_1 + static_cast<std::uint32_t>(key - Qt::Key_1);
+    }
+    return m_compositor->handleOverviewKey(0, keysym, 0);
+}
+
+void OverviewModel::leaveControls()
+{
+    m_compositor->setOverviewControlsFocus({});
 }
 
 // ── OverviewView ─────────────────────────────────────────────────────────────
@@ -393,6 +450,10 @@ OverviewModel::State OverviewView::stateFor(OutputId output, const OverviewSecti
     if (stream.overviewRenamedOutput == output) {
         state.renamed = indexOf(stream.overviewRenamedWorkspace);
     }
+    state.hasControlsFocus = stream.overviewControlsOutput == output;
+    state.isControlsFromEnd = state.hasControlsFocus && stream.overviewControlsFromEnd;
+    state.hasCursor = stream.overviewShowsCursor && !stream.overviewControlsOutput.isValid() && state.renamed < 0
+        && m_compositor->overviewCursorOutput() == output;
     if (state.renamed >= 0) {
         state.renamedId = stream.overviewRenamedWorkspace;
         state.renamedText = QString::fromStdString(m_compositor->workspaces().cold(state.renamedId)->name);
@@ -422,7 +483,8 @@ OverviewModel::State OverviewView::stateFor(OutputId output, const OverviewSecti
     // The user presses the controls with the pointer, so its place there does not name a part.
     const OverviewModel* const shown = model(output);
     const QStringList parts = m_placement->partsOf(output);
-    const ViewId last = m_compositor->lastFocusedView(state.selectedId, output);
+    const bool isChosen = sections.selectedView.isValid() && sections.selectedView == stream.overviewSelectedView;
+    const ViewId last = isChosen ? sections.selectedView : m_compositor->lastFocusedView(state.selectedId, output);
     if (const QString held = last.isValid() ? m_placement->engineScreenForView(last) : QString();
         parts.contains(held)) {
         state.part = held;
@@ -645,8 +707,11 @@ void OverviewView::syncScreen(Screen& screen)
         // The window has the size of the controls, so a press beside them closes the overview.
         const int width = std::max(1, static_cast<int>(std::ceil(screen.controls.item->implicitWidth())));
         const int height = std::max(1, static_cast<int>(std::ceil(screen.controls.item->implicitHeight())));
+        const int ringRoom = screen.controls.item->property("ringRoom").toInt();
         const RectI& controls = sections.layout.controls;
-        screen.controls.place(*m_compositor, screen.output, RectI{controls.x, controls.y, width, height});
+        screen.controls.place(*m_compositor, screen.output,
+                              RectI{controls.x - ringRoom, controls.y - ringRoom, width, height});
+        screen.controls.setKeyboard(state.hasControlsFocus && state.renamed < 0);
     }
 
     if (state.renamed < 0) {

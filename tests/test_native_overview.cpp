@@ -597,6 +597,7 @@ class NativeOverviewTest : public QObject
 private Q_SLOTS:
     void smoothZoomAnimationAndReducedMotion();
     void keyboardNavigationAndClientSuppression();
+    void arrowKeysGoFromWindowToWindow();
     void keyboardBalanceAndPreOverviewRelease();
     void perOutputKeyboardDoesNotMigrateWorkspaces();
     void windowHoverClickDismissAndCrossWorkspaceDrag();
@@ -812,7 +813,7 @@ void NativeOverviewTest::keyboardNavigationAndClientSuppression()
     QVERIFY(comp.isWorkspaceOverview());
     QCOMPARE(comp.overviewSelectedWorkspace(), ws1);
 
-    // Left, right and tab move along the workspaces and stop at the ends. Up and down do nothing.
+    // With one window, left and right move along the workspaces and stop at the ends. Up and down do nothing.
     tapKey(KEY_LEFT, t);
     QCOMPARE(comp.overviewSelectedWorkspace(), ws1);
     tapKey(KEY_RIGHT, t);
@@ -823,17 +824,28 @@ void NativeOverviewTest::keyboardNavigationAndClientSuppression()
     QCOMPARE(comp.overviewSelectedWorkspace(), ws2);
     tapKey(KEY_LEFT, t);
     QCOMPARE(comp.overviewSelectedWorkspace(), ws1);
-    tapKey(KEY_TAB, t);
+    tapKey(KEY_PAGEUP, t);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws1);
+    tapKey(KEY_PAGEDOWN, t);
     QCOMPARE(comp.overviewSelectedWorkspace(), ws2);
+    tapKey(KEY_PAGEUP, t);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws1);
 
-    // Shift+Tab moves backward to ws1.
+    // Tab gives the keyboard to the controls, and Shift+Tab comes to them from their end.
+    tapKey(KEY_TAB, t);
+    QCOMPARE(comp.workspaceStream().overviewControlsOutput, comp.outputs().ids().front());
+    QVERIFY(!comp.workspaceStream().overviewControlsFromEnd);
+    comp.setOverviewControlsFocus({});
     comp.injectKey(t, KEY_LEFTSHIFT, true);
     t += 5;
     tapKey(KEY_TAB, t);
     comp.injectKey(t, KEY_LEFTSHIFT, false);
     t += 5;
     OverviewTestClient::pump(client.dpy, comp, 6);
+    QVERIFY(comp.workspaceStream().overviewControlsOutput.isValid());
+    QVERIFY(comp.workspaceStream().overviewControlsFromEnd);
     QCOMPARE(comp.overviewSelectedWorkspace(), ws1);
+    comp.setOverviewControlsFocus({});
 
     // Arbitrary character key during overview must NOT leak to focused Wayland client.
     tapKey(KEY_A, t);
@@ -880,6 +892,107 @@ void NativeOverviewTest::keyboardNavigationAndClientSuppression()
     QCOMPARE(comp.activeWorkspace(), ws4);
 
     win1.destroy();
+    client.disconnect();
+}
+
+void NativeOverviewTest::arrowKeysGoFromWindowToWindow()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(800, 600)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-overview-arrows"));
+    const auto cleanup = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    const OutputId output = comp.outputs().ids().front();
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    const WorkspaceId ws2 = comp.createWorkspace("WS2");
+    OverviewTestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    // One window at the left, and two at the right above each other.
+    std::array<TestToplevel, 3> windows;
+    const std::array places{RectI{10, 10, 380, 580}, RectI{410, 10, 380, 280}, RectI{410, 310, 380, 280}};
+    for (std::size_t i = 0; i < windows.size(); ++i) {
+        QVERIFY(windows[i].map(client, comp, places[i].width, places[i].height, 0xFF3366CCu));
+        QVERIFY(comp.setViewGeometry(comp.views().ids()[i], places[i], false));
+    }
+    const std::vector<ViewId> views = comp.views().ids();
+    comp.focusView(views[0]);
+
+    std::uint32_t t = 100;
+    const auto tap = [&](std::uint32_t code) {
+        comp.injectKey(t++, code, true);
+        comp.injectKey(t++, code, false);
+    };
+    const auto selected = [&] {
+        return comp.overviewSections(output).selectedView;
+    };
+    comp.setWorkspaceOverview(true);
+    QCOMPARE(selected(), views[0]);
+    QVERIFY2(!comp.workspaceStream().overviewShowsCursor, "the cursor shows after the first key");
+    tap(KEY_RIGHT);
+    QVERIFY(comp.workspaceStream().overviewShowsCursor);
+    const ViewId right = selected();
+    QVERIFY(right == views[1] || right == views[2]);
+    QCOMPARE(comp.overviewSections(output).windows.back().view, right);
+    tap(KEY_DOWN);
+    QCOMPARE(selected(), views[2]);
+    tap(KEY_DOWN);
+    QCOMPARE(selected(), views[2]);
+    tap(KEY_UP);
+    QCOMPARE(selected(), views[1]);
+    tap(KEY_LEFT);
+    QCOMPARE(selected(), views[0]);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws1);
+
+    // At the edge, the next key goes to the next workspace. That one is empty, and Left goes back.
+    tap(KEY_RIGHT);
+    tap(KEY_RIGHT);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws2);
+    QVERIFY(!selected().isValid());
+    tap(KEY_LEFT);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws1);
+    QCOMPARE(selected(), views[0]);
+
+    // Two windows with the same place: the key goes through both.
+    QVERIFY(comp.setViewGeometry(views[1], places[2], false));
+    tap(KEY_RIGHT);
+    QCOMPARE(selected(), views[1]);
+    tap(KEY_RIGHT);
+    QCOMPARE(selected(), views[2]);
+    tap(KEY_LEFT);
+    QCOMPARE(selected(), views[1]);
+    tap(KEY_LEFT);
+    QCOMPARE(selected(), views[0]);
+    QVERIFY(comp.setViewGeometry(views[1], places[1], false));
+
+    // Enter goes to the selected window.
+    tap(KEY_RIGHT);
+    tap(KEY_DOWN);
+    QCOMPARE(selected(), views[2]);
+    tap(KEY_ENTER);
+    QVERIFY(!comp.isWorkspaceOverview());
+    QCOMPARE(comp.input().activeView(), views[2]);
+    QCOMPARE(comp.stackingOrder().back(), views[2]);
+
+    // Escape goes back, and forgets the selected window.
+    comp.setWorkspaceOverview(true);
+    tap(KEY_LEFT);
+    QCOMPARE(selected(), views[0]);
+    tap(KEY_ESC);
+    QCOMPARE(comp.input().activeView(), views[2]);
+    comp.setWorkspaceOverview(true);
+    QCOMPARE(selected(), views[2]);
+
+    // Enter on an empty workspace closes the overview and stays there.
+    tap(KEY_PAGEDOWN);
+    tap(KEY_ENTER);
+    QVERIFY(!comp.isWorkspaceOverview());
+    QCOMPARE(comp.activeWorkspace(), ws2);
+    for (TestToplevel& window : windows) {
+        window.destroy();
+    }
     client.disconnect();
 }
 
@@ -1010,6 +1123,8 @@ void NativeOverviewTest::perOutputKeyboardDoesNotMigrateWorkspaces()
     QCOMPARE(comp.overviewSelectedWorkspace(), ws1b);
 
     comp.injectPointerMotionAbsolute(70, 1000.0, 200.0);
+    // The next key, and not the pointer, brings the selection to the other output.
+    QCOMPARE(comp.overviewCursorOutput(), dp1);
     comp.injectKey(80, KEY_ENTER, true);
     comp.injectKey(85, KEY_ENTER, false);
     QVERIFY(!comp.isWorkspaceOverview());
@@ -1018,6 +1133,31 @@ void NativeOverviewTest::perOutputKeyboardDoesNotMigrateWorkspaces()
     QCOMPARE(ws1bHot->output, dp1);
     QCOMPARE(comp.activeWorkspaceForOutput(dp1), ws1b);
     QCOMPARE(comp.activeWorkspaceForOutput(dp2), ws2a);
+
+    comp.injectPointerMotionAbsolute(90, 200.0, 200.0);
+    comp.setWorkspaceOverview(true);
+    comp.injectPointerMotionAbsolute(100, 1000.0, 200.0);
+    comp.injectKey(110, KEY_PAGEDOWN, true);
+    comp.injectKey(115, KEY_PAGEDOWN, false);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws2b);
+    QCOMPARE(comp.overviewCursorOutput(), dp2);
+    comp.setWorkspaceOverview(false);
+
+    // A key does this also when it finds no next workspace, and so does Tab.
+    std::uint32_t now = 120;
+    for (const std::uint32_t key : {KEY_PAGEUP, KEY_LEFT, KEY_UP, KEY_TAB}) {
+        comp.injectPointerMotionAbsolute(now, 200.0, 200.0);
+        comp.setWorkspaceOverview(true);
+        comp.injectPointerMotionAbsolute(now + 1, 1000.0, 200.0);
+        QCOMPARE(comp.overviewCursorOutput(), dp1);
+        comp.injectKey(now + 2, key, true);
+        comp.injectKey(now + 3, key, false);
+        QCOMPARE(comp.overviewSelectedWorkspace(), ws2a);
+        comp.setOverviewControlsFocus({});
+        QCOMPARE(comp.overviewCursorOutput(), dp2);
+        comp.setWorkspaceOverview(false);
+        now += 10;
+    }
 }
 
 void NativeOverviewTest::windowHoverClickDismissAndCrossWorkspaceDrag()

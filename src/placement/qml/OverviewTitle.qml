@@ -12,12 +12,26 @@ Item {
 
     required property var window
     property point offset // how far the user moved the strip
+    // The keyboard cursor is on this window.
+    property bool cursor: false
     readonly property real line: window.selected ? Metrics.focusWidth : Metrics.lineWidth
 
     x: window.x - offset.x
     y: window.y - offset.y
     width: window.width
     height: window.height
+
+    // The compositor draws the window with the cursor on top, so nothing covers the frame.
+    Rectangle {
+        z: 1
+        anchors.fill: parent
+        anchors.margins: root.line + Metrics.space2
+        visible: root.cursor && root.window.selected
+        radius: Metrics.radiusControl - anchors.margins
+        color: "transparent"
+        border.width: Metrics.focusWidth
+        border.color: Theme.focus
+    }
 
     Repeater {
         model: root.window.header.length

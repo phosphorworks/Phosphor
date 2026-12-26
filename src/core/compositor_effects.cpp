@@ -3413,10 +3413,15 @@ void Compositor::resetOverviewState() noexcept
     m_workspaceStream.overviewHoveredView = {};
     m_workspaceStream.overviewRenamedWorkspace = {};
     m_workspaceStream.overviewRenamedOutput = {};
+    clearOverviewCursor();
 }
 
 OutputId Compositor::overviewFocusOutput() const noexcept
 {
+    // The keyboard is in the controls of this output, so the pointer does not choose one.
+    if (const OutputHot* const oh = m_outputs.hot(m_workspaceStream.overviewControlsOutput); oh && oh->enabled) {
+        return m_workspaceStream.overviewControlsOutput;
+    }
     const double px = m_input.pointerX();
     const double py = m_input.pointerY();
     if (std::isfinite(px) && std::isfinite(py)) {
@@ -3430,6 +3435,18 @@ OutputId Compositor::overviewFocusOutput() const noexcept
         }
     }
     return defaultWorkspaceOutput();
+}
+
+OutputId Compositor::overviewCursorOutput() const noexcept
+{
+    const OutputId focus = overviewFocusOutput();
+    const WorkspaceHot* const hot = m_workspaces.hot(m_workspaceStream.overviewSelectedWorkspace);
+    if (m_workspaceConfig.mode != WorkspaceSwitchMode::PerOutput || !hot
+        || m_workspaceStream.overviewControlsOutput == focus) {
+        return focus;
+    }
+    const OutputHot* const oh = m_outputs.hot(hot->output);
+    return oh && oh->enabled ? hot->output : focus;
 }
 
 void Compositor::updateOverviewHoverAt(double globalX, double globalY) noexcept
@@ -3483,6 +3500,7 @@ void Compositor::setWorkspaceOverview(bool active)
     m_workspaceStream.overviewRenamedOutput = {};
     m_workspaceStream.overviewHoveredWorkspace = {};
     m_workspaceStream.overviewHoveredView = {};
+    clearOverviewCursor();
     if (active) {
         const OutputId focusOut = overviewFocusOutput();
         const WorkspaceId curWs = activeWorkspaceForOutput(focusOut);
@@ -3637,6 +3655,7 @@ void Compositor::endOverviewInteractiveZoom(bool commitOpen)
             m_workspaceStream.overviewSelectedWorkspace = {};
             m_workspaceStream.overviewHoveredWorkspace = {};
             m_workspaceStream.overviewHoveredView = {};
+            clearOverviewCursor();
             updatePointerAfterGrabOrUnlock(0);
         }
     }

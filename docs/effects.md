@@ -74,7 +74,19 @@ A split output has parts, and each part acts like an output of its own. The cont
 
 Press `F2` to rename the selected workspace. `Return` stores the name, and `Escape` keeps the old one.
 
-Inside overview, Phosphor intercepts navigation keys (`Escape`, arrow keys, `Tab`, `Shift+Tab`, `Return`, `Space`, and unmodified `1` to `9`). `Left`, `Right`, `Tab` and `Shift+Tab` select a workspace and stop at the first and at the last one. Phosphor keeps `TOP` and `OVERLAY` layer surfaces visible and pointer-reachable above the overview. `BACKGROUND` and `BOTTOM` layer surfaces render behind it with a dim scrim.
+These keys work in the overview:
+
+| Key | What it does |
+| --- | --- |
+| Arrow keys | Go to the next window in that direction. Windows with the same place come one after the other. At the edge, `Left` and `Right` go to the next workspace. |
+| `Page Up`, `Page Down` | Go to the previous or the next workspace. |
+| `Return`, `Space` | Go to the selected window. On an empty workspace, they go to that workspace. |
+| `1` to `9` | Go to the workspace with that number. |
+| `Tab`, `Shift+Tab` | Go to the controls and back to the windows. In the controls, `Space` presses a button, and `Left` and `Right` change the mode. |
+| `F2` | Renames the selected workspace. |
+| `Escape` | Closes the overview and goes back to the workspace that you came from. |
+
+The actions of the controls work on the selected window. The tag chips have no key. The arrow keys stop at the first and at the last workspace. The strip moves when the selected window is out of view. Phosphor keeps `TOP` and `OVERLAY` layer surfaces visible and pointer-reachable above the overview. `BACKGROUND` and `BOTTOM` layer surfaces render behind it with a dim scrim.
 
 ## Configuration
 

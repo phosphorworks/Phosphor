@@ -178,6 +178,81 @@ private Q_SLOTS:
         QCOMPARE(controller.runningLayoutMode(first), WorkspaceLayoutMode::Autotile);
         QCOMPARE(model->mode(), QStringLiteral("tiling"));
 
+        // Tab gives the keyboard to the controls. An arrow key changes the mode there, and a key that no control uses
+        // is for the overview.
+        const auto tap = [&](std::uint32_t code) {
+            comp.injectKey(now, code, true);
+            comp.injectKey(now + 1, code, false);
+            frames(3);
+        };
+        // The controls that show the ring of the keyboard.
+        const auto ringItems = [] {
+            QList<QQuickItem*> found;
+            const auto allWindows = QGuiApplication::allWindows();
+            for (QWindow* const window : allWindows) {
+                auto* const quick = qobject_cast<QQuickWindow*>(window);
+                QList<QQuickItem*> items;
+                if (quick && quick->isVisible()) {
+                    items.append(quick->contentItem());
+                }
+                while (!items.isEmpty()) {
+                    QQuickItem* const item = items.takeLast();
+                    if (item->property("visualFocus").toBool()) {
+                        found.append(item);
+                    }
+                    items.append(item->childItems());
+                }
+            }
+            return found;
+        };
+        const auto focusRings = [&] {
+            return ringItems().size();
+        };
+        QCOMPARE(focusRings(), 0);
+        tap(KEY_TAB);
+        QVERIFY(model->hasControlsFocus());
+        QCOMPARE(focusRings(), 1);
+        tap(KEY_LEFT);
+        QCOMPARE(model->mode(), QStringLiteral("snapping"));
+        tap(KEY_RIGHT);
+        QCOMPARE(model->mode(), QStringLiteral("tiling"));
+        tap(KEY_PAGEDOWN);
+        QCOMPARE(model->selected(), 1);
+        tap(KEY_PAGEUP);
+        QCOMPARE(model->selected(), 0);
+        // The mode and two actions, and then the windows again.
+        tap(KEY_TAB);
+        tap(KEY_TAB);
+        QVERIFY(model->hasControlsFocus());
+        tap(KEY_TAB);
+        QVERIFY(!model->hasControlsFocus());
+        QVERIFY(model->hasCursor());
+        QCOMPARE(focusRings(), 0);
+
+        // Shift+Tab comes to the last control. It shows its ring also when a press gave it the focus before.
+        const auto tapBack = [&] {
+            comp.injectKey(now, KEY_LEFTSHIFT, true);
+            tap(KEY_TAB);
+            comp.injectKey(now, KEY_LEFTSHIFT, false);
+        };
+        tapBack();
+        QVERIFY(model->hasControlsFocus());
+        QCOMPARE(focusRings(), 1);
+        QQuickItem* const last = ringItems().front();
+        tap(KEY_TAB);
+        QVERIFY(!model->hasControlsFocus());
+        last->forceActiveFocus(Qt::MouseFocusReason);
+        QCOMPARE(focusRings(), 0);
+        tapBack();
+        QCOMPARE(ringItems(), QList<QQuickItem*>{last});
+        // A shortcut with a digit or F2 is not for the overview.
+        QVERIFY(!model->passKey(Qt::Key_1, Qt::ControlModifier));
+        QVERIFY(!model->passKey(Qt::Key_F2, Qt::ControlModifier));
+        QCOMPARE(model->renamed(), -1);
+        QVERIFY(comp.isWorkspaceOverview());
+        tap(KEY_TAB);
+        QVERIFY(!model->hasControlsFocus());
+
         // On a split output, "Off" acts on one part, and the control shows the mode of that part.
         const QString screen = controller.screenIdForOutput(comp.primaryOutput());
         PhosphorScreens::VirtualScreenConfig split{screen, {}};
@@ -330,6 +405,23 @@ private Q_SLOTS:
             }
             QCOMPARE(shown, area(place) - area(covered));
         }
+
+        // An action is for the window that the arrow keys selected, and not for the one that had the focus.
+        QVERIFY(comp.setWorkspaceLayoutMode(first, WorkspaceLayoutMode::Autotile));
+        QVERIFY(mapToplevel(comp, client, 640, 480, 0xFF554433u, "bg-second"));
+        pump(comp, {&client});
+        frames(3);
+        QCOMPARE(model->windows().size(), 2);
+        const ViewId focused = comp.overviewSections(output).selectedView;
+        tap(KEY_LEFT);
+        if (comp.overviewSections(output).selectedView == focused) {
+            tap(KEY_RIGHT);
+        }
+        QCOMPARE(model->selected(), 0);
+        const ViewId chosen = comp.overviewSections(output).selectedView;
+        QVERIFY(chosen.isValid() && chosen != focused);
+        model->runAction(QStringLiteral("promote"));
+        QCOMPARE(comp.activeView(), chosen);
 
         comp.setWorkspaceOverview(false);
         frames(2);

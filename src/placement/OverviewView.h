@@ -66,6 +66,12 @@ class OverviewModel final : public QObject
     Q_PROPERTY(int hovered READ hovered NOTIFY marksChanged)
     Q_PROPERTY(int target READ target NOTIFY marksChanged)
     Q_PROPERTY(int renamed READ renamed NOTIFY marksChanged)
+    /// The selected window shows the keyboard cursor, or the large workspace when it has no window.
+    Q_PROPERTY(bool cursor READ hasCursor NOTIFY marksChanged)
+    /// The controls have the keyboard.
+    Q_PROPERTY(bool controlsFocused READ hasControlsFocus NOTIFY controlsFocusChanged)
+    /// The keyboard came to the controls from their end, with Shift+Tab.
+    Q_PROPERTY(bool controlsFromEnd READ isControlsFromEnd NOTIFY controlsFocusChanged)
     /// "snapping", "tiling", "scrolling" or "off", for the selected workspace.
     Q_PROPERTY(QString mode READ mode NOTIFY modeChanged)
     /// The modes that can run: the engines that the settings turn on, and "off".
@@ -109,6 +115,9 @@ public:
         int hovered = -1;
         int target = -1;
         int renamed = -1;
+        bool hasCursor = false;
+        bool hasControlsFocus = false;
+        bool isControlsFromEnd = false;
         QString mode;
         QString part; ///< The part of a split output that the mode is for
         QStringList modes;
@@ -201,6 +210,18 @@ public:
     {
         return m_state.renamed;
     }
+    [[nodiscard]] bool hasCursor() const
+    {
+        return m_state.hasCursor;
+    }
+    [[nodiscard]] bool hasControlsFocus() const
+    {
+        return m_state.hasControlsFocus;
+    }
+    [[nodiscard]] bool isControlsFromEnd() const
+    {
+        return m_state.isControlsFromEnd;
+    }
     [[nodiscard]] QString mode() const
     {
         return m_state.mode;
@@ -226,6 +247,10 @@ public:
     /// Returns false when the workspace cannot have @p name, and the field stays.
     Q_INVOKABLE bool finishRename(const QString& name);
     Q_INVOKABLE void cancelRename();
+    /// Gives the overview a key that the controls do not use. False when the overview does not use it too.
+    Q_INVOKABLE bool passKey(int key, int modifiers);
+    /// Tab left the controls, so the windows get the keyboard.
+    Q_INVOKABLE void leaveControls();
 
 Q_SIGNALS:
     void stageChanged();
@@ -236,6 +261,7 @@ Q_SIGNALS:
     void zonesChanged();
     void workspacesChanged();
     void marksChanged();
+    void controlsFocusChanged();
     void modeChanged();
     void modesChanged();
     void chipMeasured(const QString& text, int width);
