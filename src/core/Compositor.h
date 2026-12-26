@@ -2081,7 +2081,8 @@ public:
     /// Ends the switch. The selected window comes to the front and gets the focus when @p accept is true.
     void endWindowSwitch(bool accept);
     /// Finds out again if the pointer is over an overlay window, after one appears or goes away below it.
-    void refreshPointerOverOverlay();
+    /// @p mayMoveFocus as in updatePointerFocusAt().
+    void refreshPointerOverOverlay(bool mayMoveFocus = true);
     /// The switch that runs, without the windows that closed.
     const WindowSwitch& windowSwitch();
     /// Focus the next (@p step 1) or the previous (-1) window in the order in which the windows opened.
