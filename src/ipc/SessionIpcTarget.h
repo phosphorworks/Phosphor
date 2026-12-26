@@ -10,6 +10,7 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QVariantList>
 #include <QVariantMap>
 
 namespace PhosphorIpc {
@@ -25,7 +26,8 @@ struct SystemBellEvent;
 /**
  * @brief IPC target registered under "session" (workspace#6 Phase 11, workspace#106).
  *
- * Exposes session.quit, session.lock, session.status, and atomic named project
+ * Exposes session.quit, session.lock, session.status, the holds of the idle time (inhibitIdle, releaseIdle,
+ * inhibitors, workspace#203), and atomic named project
  * session management (saveProjectSession, restoreProjectSession,
  * listProjectSessions, deleteProjectSession), and broadcasts session events
  * including system bell notifications (workspace#188).
@@ -35,6 +37,9 @@ class SessionIpcTarget final : public QObject, protected IpcTargetContext
     Q_OBJECT
 
 public:
+    /// The longest time of session.inhibitIdle: one week.
+    static constexpr int MaxIdleHoldMinutes = 7 * 24 * 60;
+
     SessionIpcTarget(Compositor* compositor, SessionManager* session, PhosphorIpc::IpcRouter* router,
                      QObject* parent = nullptr);
     ~SessionIpcTarget() override;
@@ -44,6 +49,9 @@ public:
     Q_INVOKABLE bool quit();
     Q_INVOKABLE bool lock();
     Q_INVOKABLE QVariantMap status();
+    Q_INVOKABLE QVariantMap inhibitIdle(const QString& reason, int minutes = 0, bool untilDisconnect = false);
+    Q_INVOKABLE bool releaseIdle(const QString& id);
+    Q_INVOKABLE QVariantList inhibitors();
     Q_INVOKABLE QVariantMap saveProjectSession(const QString& name);
     Q_INVOKABLE QVariantMap restoreProjectSession(const QString& name);
     Q_INVOKABLE QStringList listProjectSessions();
@@ -51,11 +59,13 @@ public:
 
 Q_SIGNALS:
     void lockedChanged(bool locked);
+    void idleChanged(const QVariantMap& state);
     void projectSessionSaved(const QVariantMap& summary);
     void projectSessionRestored(const QVariantMap& result);
     void systemBell(const QVariantMap& event);
 
 private:
+    void tellIdleState();
     static void handleSystemBell(void* userData, const SystemBellEvent& event);
 
     SessionManager* m_session = nullptr;

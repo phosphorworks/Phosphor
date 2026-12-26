@@ -228,6 +228,7 @@ SessionManager::SessionManager(Compositor* compositor, SessionManagerOptions opt
     QObject::connect(&m_reloadCommandsTimer, &QTimer::timeout, this, &SessionManager::onReloadCommandsDelayElapsed);
     m_lockRestartTimer.setSingleShot(true);
     QObject::connect(&m_lockRestartTimer, &QTimer::timeout, this, &SessionManager::onLockRestartDelayElapsed);
+    QObject::connect(&m_idleHolds, &IdleHolds::changed, this, &SessionManager::syncExternalIdleInhibit);
 }
 
 SessionManager::~SessionManager()
@@ -322,6 +323,7 @@ bool SessionManager::start()
     if (m_compositor) {
         m_compositor->setSessionObserver(SessionObserver{this, &SessionManager::onCompositorSessionLockedChanged,
                                                          &SessionManager::onCompositorLockClientLost});
+        m_compositor->idle().setObserver(this, &SessionManager::onCompositorIdleChanged);
         syncIdleWatchers();
     }
     m_sessionLockedActive = isSessionLocked();
@@ -384,6 +386,7 @@ void SessionManager::stop()
         if (m_compositor) {
             clearIdleWatchers();
             m_compositor->setSessionObserver(SessionObserver{});
+            m_compositor->idle().setObserver(nullptr, nullptr);
         }
     }
 
@@ -392,6 +395,7 @@ void SessionManager::stop()
     m_lockedSinceNs = 0ULL;
     m_screenSaverInhibits.clear();
     m_screenSaverThrottles.clear();
+    m_idleHolds.clear();
     syncExternalIdleInhibit();
     syncScreenSaverThrottleCount();
 }
@@ -498,6 +502,8 @@ void SessionManager::syncIdleWatchers()
         m_dpmsOffByIdle = false;
         m_compositor->turnAllOutputsOn();
     }
+    // A watcher that went away can have been idle.
+    syncIdleState();
 }
 
 void SessionManager::clearIdleWatchers()
@@ -1217,12 +1223,87 @@ void SessionManager::syncExternalIdleInhibit()
 {
     const auto count = static_cast<std::uint32_t>(m_screenSaverInhibits.size());
     if (m_compositor) {
-        m_compositor->idle().setExternalInhibitCount(count);
+        m_compositor->idle().setExternalInhibitCount(count + static_cast<std::uint32_t>(m_idleHolds.size()));
     }
     if (count != m_lastEmittedInhibitCount) {
         m_lastEmittedInhibitCount = count;
         Q_EMIT screenSaverInhibitCountChanged(count);
     }
+    syncIdleState();
+}
+
+SessionManager::IdleState SessionManager::idleState() const
+{
+    if (!m_compositor) {
+        return {};
+    }
+    const ExtIdleGlobal& idle = m_compositor->idle();
+    const std::uint32_t count = idle.externalInhibitCount() + idle.surfaceInhibitorCount();
+    return {.idle = idle.isInternalWatcherIdle(m_idleLockWatcherId) || idle.isInternalWatcherIdle(m_idleDpmsWatcherId),
+            .inhibited = count > 0,
+            .inhibitorCount = count};
+}
+
+void SessionManager::syncIdleState()
+{
+    const IdleState state = idleState();
+    if (std::exchange(m_idleState, state) != state) {
+        Q_EMIT idleStateChanged();
+    }
+}
+
+void SessionManager::onCompositorIdleChanged(void* userData)
+{
+    static_cast<SessionManager*>(userData)->syncIdleState();
+}
+
+std::vector<IdleInhibitor> SessionManager::idleInhibitors() const
+{
+    std::vector<IdleInhibitor> inhibitors = m_idleHolds.list();
+    std::vector<quint32> cookies;
+    cookies.reserve(m_screenSaverInhibits.size());
+    for (const auto& [cookie, _] : m_screenSaverInhibits) {
+        cookies.push_back(cookie);
+    }
+    std::ranges::sort(cookies);
+    for (const quint32 cookie : cookies) {
+        const ScreenSaverInhibitEntry& entry = m_screenSaverInhibits.at(cookie);
+        inhibitors.push_back({.id = QStringLiteral("dbus-%1").arg(cookie),
+                              .app = entry.applicationName,
+                              .kind = QStringLiteral("dbus"),
+                              .reason = entry.reason});
+    }
+    if (!m_compositor) {
+        return inhibitors;
+    }
+    for (const ExtIdleGlobal::SurfaceInhibitor& inhibitor : m_compositor->idle().surfaceInhibitors()) {
+        const ViewCold* const view = m_compositor->views().cold(m_compositor->viewIdFromSurface(inhibitor.surface));
+        const QString appId = view ? QString::fromStdString(view->appId) : QString();
+        // The protocol has no reason.
+        inhibitors.push_back({.id = QStringLiteral("wayland-%1").arg(inhibitor.id),
+                              .app = appId.isEmpty() ? processName(inhibitor.pid) : appId,
+                              .kind = QStringLiteral("wayland"),
+                              .reason = {}});
+    }
+    return inhibitors;
+}
+
+std::expected<QString, QString> SessionManager::inhibitIdle(const IdleHolds::Request& request)
+{
+    if (!m_running) {
+        return std::unexpected(QStringLiteral("The session does not run"));
+    }
+    return m_idleHolds.add(request);
+}
+
+bool SessionManager::releaseIdle(const QString& id)
+{
+    return m_idleHolds.release(id);
+}
+
+void SessionManager::releaseIdleHoldsOf(quint64 connection)
+{
+    m_idleHolds.releaseConnection(connection);
 }
 
 void SessionManager::syncScreenSaverThrottleCount()
@@ -1271,7 +1352,10 @@ QVariantMap SessionManager::statusMap() const
     map.insert(QStringLiteral("waitingForSleepLock"), m_waitingForSleepLock);
     map.insert(QStringLiteral("screenSaverInhibitCount"), static_cast<int>(m_screenSaverInhibits.size()));
     map.insert(QStringLiteral("screenSaverThrottleCount"), static_cast<int>(m_screenSaverThrottles.size()));
-    map.insert(QStringLiteral("idleInhibited"), m_compositor ? m_compositor->idle().isInhibited() : false);
+    const IdleState idle = idleState();
+    map.insert(QStringLiteral("idle"), idle.idle);
+    map.insert(QStringLiteral("idleInhibited"), idle.inhibited);
+    map.insert(QStringLiteral("idleInhibitorCount"), static_cast<int>(idle.inhibitorCount));
     return map;
 }
 

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace Phosphor {
 
@@ -85,6 +86,9 @@ void ExtIdleGlobal::clearBindings()
     m_inhibitors.clear();
     m_internalWatchers.clear();
     m_externalInhibitCount = 0;
+    m_surfaceInhibitCount = 0;
+    m_observerData = nullptr;
+    m_onChanged = nullptr;
     m_wasInhibited = false;
     m_compositor = nullptr;
 }
@@ -94,19 +98,50 @@ bool ExtIdleGlobal::isInhibited() const noexcept
     if (!m_compositor) {
         return false;
     }
-    if (m_externalInhibitCount > 0) {
-        return true;
+    return m_externalInhibitCount > 0 || surfaceInhibitorCount() > 0;
+}
+
+bool ExtIdleGlobal::isActive(const InhibitorBinding& binding) const noexcept
+{
+    if (!m_compositor || !binding.surface.isValid()) {
+        return false;
     }
+    const SurfaceHot* const sh = m_compositor->surfaces().hot(binding.surface);
+    return sh && sh->committed.mapped && sh->committed.visible;
+}
+
+std::uint32_t ExtIdleGlobal::surfaceInhibitorCount() const noexcept
+{
+    return static_cast<std::uint32_t>(std::ranges::count_if(m_inhibitors, [this](const auto& entry) {
+        return entry.second && isActive(*entry.second);
+    }));
+}
+
+std::vector<ExtIdleGlobal::SurfaceInhibitor> ExtIdleGlobal::surfaceInhibitors() const
+{
+    std::vector<SurfaceInhibitor> active;
     for (const auto& [res, binding] : m_inhibitors) {
-        if (!binding || !binding->surface.isValid()) {
-            continue;
-        }
-        const SurfaceHot* const sh = m_compositor->surfaces().hot(binding->surface);
-        if (sh && sh->committed.mapped && sh->committed.visible) {
-            return true;
+        if (binding && isActive(*binding)) {
+            SurfaceInhibitor inhibitor{.id = binding->id, .surface = binding->surface};
+            wl_client_get_credentials(wl_resource_get_client(res), &inhibitor.pid, nullptr, nullptr);
+            active.push_back(inhibitor);
         }
     }
-    return false;
+    std::ranges::sort(active, {}, &SurfaceInhibitor::id);
+    return active;
+}
+
+void ExtIdleGlobal::setObserver(void* userData, void (*onChanged)(void*)) noexcept
+{
+    m_observerData = userData;
+    m_onChanged = onChanged;
+}
+
+void ExtIdleGlobal::notifyObserver()
+{
+    if (m_onChanged) {
+        m_onChanged(m_observerData);
+    }
 }
 
 void ExtIdleGlobal::setExternalInhibitCount(std::uint32_t count)
@@ -154,9 +189,11 @@ void ExtIdleGlobal::notifyUserActivity(std::uint64_t nowNs)
 
     // Collect callbacks before invoking so re-entrant updates cannot invalidate iterators.
     std::vector<std::pair<void (*)(void*), void*>> resumedCallbacks;
+    bool hasResumed = false;
     for (InternalWatcher& w : m_internalWatchers) {
         if (w.isIdle) {
             w.isIdle = false;
+            hasResumed = true;
             if (w.onResumed) {
                 resumedCallbacks.emplace_back(w.onResumed, w.userData);
             }
@@ -167,6 +204,9 @@ void ExtIdleGlobal::notifyUserActivity(std::uint64_t nowNs)
     }
 
     rearmTimer(nowNs);
+    if (hasResumed) {
+        notifyObserver();
+    }
 }
 
 void ExtIdleGlobal::advanceTimers(std::uint64_t nowNs)
@@ -180,6 +220,8 @@ void ExtIdleGlobal::advanceTimers(std::uint64_t nowNs)
         m_lastUninhibitedNs = nowNs;
     }
     m_wasInhibited = inhibitedNow;
+    const std::uint32_t surfaceCount = surfaceInhibitorCount();
+    bool hasChanged = std::exchange(m_surfaceInhibitCount, surfaceCount) != surfaceCount;
 
     for (auto& [res, binding] : m_notifications) {
         if (!binding || binding->isIdle) {
@@ -214,6 +256,7 @@ void ExtIdleGlobal::advanceTimers(std::uint64_t nowNs)
         const std::uint64_t elapsedNs = nowNs >= baseNs ? (nowNs - baseNs) : 0ULL;
         if (elapsedNs >= thresholdNs) {
             w.isIdle = true;
+            hasChanged = true;
             if (w.onIdled) {
                 idledCallbacks.emplace_back(w.onIdled, w.userData);
             }
@@ -224,6 +267,9 @@ void ExtIdleGlobal::advanceTimers(std::uint64_t nowNs)
     }
 
     rearmTimer(nowNs);
+    if (hasChanged) {
+        notifyObserver();
+    }
 }
 
 void ExtIdleGlobal::rearmTimer(std::uint64_t nowNs)
@@ -482,6 +528,7 @@ void ExtIdleGlobal::inhibitMgrCreateInhibitor(wl_client* client, wl_resource* re
 
     auto binding = std::make_unique<InhibitorBinding>();
     binding->owner = self;
+    binding->id = self->m_nextInhibitorId++;
     binding->surface = surfId;
     InhibitorBinding* raw = binding.get();
     self->m_inhibitors[inhRes] = std::move(binding);

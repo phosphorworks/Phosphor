@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <ipc/IpcTableRows.h>
+#include <ipc/SessionIpcTarget.h>
 
 namespace Phosphor::IpcTables {
 
@@ -248,8 +249,37 @@ namespace {
                               "The number of apps that stop the idle time through D-Bus."),
                         field("screenSaverThrottleCount", "integer",
                               "The number of requests to slow down the lock screen."),
+                        field("idle", "boolean",
+                              "The time before the lock or before the outputs turn off ended, with no input since."),
                         field("idleInhibited", "boolean", "Something stops the idle time."),
+                        field("idleInhibitorCount", "integer", "The number of entries that session.inhibitors gives."),
                         field("version", "string", "The version of the running Phosphor.")})),
+            function("inhibitIdle", Allowed,
+                     "Stops the idle time, so the session does not lock and the outputs do not turn off by themselves. "
+                     "The hold ends with session.releaseIdle, after its time, or with Phosphor.",
+                     {argument("reason",
+                               "Why the session must stay awake, for session.inhibitors. Phosphor keeps the first 256 "
+                               "characters."),
+                      number("minutes", "The hold ends after this time. 0: no limit.", 0,
+                             SessionIpcTarget::MaxIdleHoldMinutes, "min", 0),
+                      argument("untilDisconnect",
+                               "The hold also ends when the connection that made it closes. A phosphorctl call closes "
+                               "its connection at once.",
+                               false)},
+                     result("The hold.", {field("id", "string", "The ID for session.releaseIdle.")}),
+                     {invalidArgument("The reason is empty, or the time is not possible."),
+                      error(PhosphorIpc::ErrorCode::Unavailable, "There are 256 holds already.")}),
+            function("releaseIdle", Allowed, "Ends a hold of session.inhibitIdle. Other apps end their own inhibitors.",
+                     {argument("id", "The ID that session.inhibitIdle gave.")}, result("True."),
+                     {error(IpcErrorCode::NoIdleHold, "There is no such hold, or it ended.")}),
+            function("inhibitors", Reduced, "Gives everything that stops the idle time now.", {},
+                     result("The inhibitors.",
+                            {field("id", "string"),
+                             field("app", "string", "The app or the program. Empty: Phosphor does not know it."),
+                             field("kind", "string",
+                                   "command for session.inhibitIdle, dbus for org.freedesktop.ScreenSaver, or wayland "
+                                   "for a visible window."),
+                             privateField("reason", "string", "The reason. Empty: the app gave none.")})),
             function(
                 "saveProjectSession", Refused, "Saves the workspaces, windows and tab groups under a name.",
                 {project()}, result("What was saved.", saved),
@@ -269,6 +299,11 @@ namespace {
         {
             event("lockedChanged", "The session locked or unlocked.",
                   {argument("locked", "True: the session is locked.")}, "status"),
+            event("idleChanged", "The session became idle or active, or the number of inhibitors changed.",
+                  {argument("state",
+                            "idle, inhibited and inhibitorCount. They are idle, idleInhibited and idleInhibitorCount "
+                            "of session.status.")},
+                  "status"),
             event("projectSessionSaved", "A project session was saved.",
                   {argument("summary", "The result of session.saveProjectSession.")}),
             event("projectSessionRestored", "The windows went into the places of a project session.",

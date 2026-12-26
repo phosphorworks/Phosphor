@@ -5744,9 +5744,19 @@
                                 "type": "integer"
                             },
                             {
+                                "description": "The time before the lock or before the outputs turn off ended, with no input since.",
+                                "name": "idle",
+                                "type": "boolean"
+                            },
+                            {
                                 "description": "Something stops the idle time.",
                                 "name": "idleInhibited",
                                 "type": "boolean"
+                            },
+                            {
+                                "description": "The number of entries that session.inhibitors gives.",
+                                "name": "idleInhibitorCount",
+                                "type": "integer"
                             },
                             {
                                 "description": "The version of the running Phosphor.",
@@ -5755,6 +5765,111 @@
                             }
                         ],
                         "type": "object"
+                    }
+                },
+                {
+                    "description": "Stops the idle time, so the session does not lock and the outputs do not turn off by themselves. The hold ends with session.releaseIdle, after its time, or with Phosphor.",
+                    "errors": [
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The reason is empty, or the time is not possible."
+                        },
+                        {
+                            "code": "UNAVAILABLE",
+                            "description": "There are 256 holds already."
+                        }
+                    ],
+                    "lockClass": "allowed",
+                    "name": "inhibitIdle",
+                    "params": [
+                        {
+                            "description": "Why the session must stay awake, for session.inhibitors. Phosphor keeps the first 256 characters.",
+                            "name": "reason",
+                            "type": "string"
+                        },
+                        {
+                            "default": 0,
+                            "description": "The hold ends after this time. 0: no limit.",
+                            "maximum": 10080,
+                            "minimum": 0,
+                            "name": "minutes",
+                            "optional": true,
+                            "type": "integer",
+                            "unit": "min"
+                        },
+                        {
+                            "default": false,
+                            "description": "The hold also ends when the connection that made it closes. A phosphorctl call closes its connection at once.",
+                            "name": "untilDisconnect",
+                            "optional": true,
+                            "type": "boolean"
+                        }
+                    ],
+                    "returns": {
+                        "description": "The hold.",
+                        "fields": [
+                            {
+                                "description": "The ID for session.releaseIdle.",
+                                "name": "id",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Ends a hold of session.inhibitIdle. Other apps end their own inhibitors.",
+                    "errors": [
+                        {
+                            "code": "NO_IDLE_HOLD",
+                            "description": "There is no such hold, or it ended."
+                        }
+                    ],
+                    "lockClass": "allowed",
+                    "name": "releaseIdle",
+                    "params": [
+                        {
+                            "description": "The ID that session.inhibitIdle gave.",
+                            "name": "id",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "True.",
+                        "type": "boolean"
+                    }
+                },
+                {
+                    "description": "Gives everything that stops the idle time now.",
+                    "lockClass": "reduced",
+                    "name": "inhibitors",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "The inhibitors.",
+                        "fields": [
+                            {
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The app or the program. Empty: Phosphor does not know it.",
+                                "name": "app",
+                                "type": "string"
+                            },
+                            {
+                                "description": "command for session.inhibitIdle, dbus for org.freedesktop.ScreenSaver, or wayland for a visible window.",
+                                "name": "kind",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The reason. Empty: the app gave none.",
+                                "name": "reason",
+                                "private": true,
+                                "type": "string"
+                            }
+                        ],
+                        "type": "array"
                     }
                 },
                 {
@@ -5921,6 +6036,18 @@
                             "description": "True: the session is locked.",
                             "name": "locked",
                             "type": "boolean"
+                        }
+                    ],
+                    "query": "status"
+                },
+                {
+                    "description": "The session became idle or active, or the number of inhibitors changed.",
+                    "name": "idleChanged",
+                    "params": [
+                        {
+                            "description": "idle, inhibited and inhibitorCount. They are idle, idleInhibited and idleInhibitorCount of session.status.",
+                            "name": "state",
+                            "type": "object"
                         }
                     ],
                     "query": "status"

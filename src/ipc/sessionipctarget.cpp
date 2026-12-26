@@ -14,6 +14,8 @@
 #include <QJsonObject>
 #include <QPointer>
 
+#include <chrono>
+
 namespace Phosphor {
 
 SessionIpcTarget::SessionIpcTarget(Compositor* compositor, SessionManager* session, PhosphorIpc::IpcRouter* router,
@@ -37,6 +39,11 @@ SessionIpcTarget::SessionIpcTarget(Compositor* compositor, SessionManager* sessi
                                          QJsonArray{locked});
             }
         });
+        QObject::connect(m_session, &SessionManager::idleStateChanged, this, &SessionIpcTarget::tellIdleState);
+        if (m_router) {
+            QObject::connect(m_router, &PhosphorIpc::IpcRouter::connectionClosed, m_session,
+                             &SessionManager::releaseIdleHoldsOf);
+        }
     }
 }
 
@@ -116,6 +123,72 @@ QVariantMap SessionIpcTarget::status()
     // The version of the running compositor. After an update, phosphorctl can have a newer one.
     status.insert(QStringLiteral("version"), QStringLiteral(PHOSPHOR_VERSION_STRING));
     return status;
+}
+
+void SessionIpcTarget::tellIdleState()
+{
+    const SessionManager::IdleState idle = m_session->idleState();
+    const QVariantMap state{{QStringLiteral("idle"), idle.idle},
+                            {QStringLiteral("inhibited"), idle.inhibited},
+                            {QStringLiteral("inhibitorCount"), static_cast<int>(idle.inhibitorCount)}};
+    Q_EMIT idleChanged(state);
+    if (m_router) {
+        m_router->broadcastEvent(QStringLiteral("session"), QStringLiteral("idleChanged"),
+                                 QJsonArray{QJsonObject::fromVariantMap(state)});
+    }
+}
+
+QVariantMap SessionIpcTarget::inhibitIdle(const QString& reason, int minutes, bool untilDisconnect)
+{
+    if (reason.trimmed().isEmpty()) {
+        failArgument(QLatin1StringView("reason"), QStringLiteral("The reason is empty"));
+        return {};
+    }
+    if (minutes < 0 || minutes > MaxIdleHoldMinutes) {
+        failArgument(QLatin1StringView("minutes"),
+                     QStringLiteral("minutes must be from 0 to %1").arg(MaxIdleHoldMinutes));
+        return {};
+    }
+    if (!m_session) {
+        fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Session manager is unavailable"));
+        return {};
+    }
+    const auto id = m_session->inhibitIdle({.app = processName(connectionPid()),
+                                            .reason = reason.trimmed(),
+                                            .duration = std::chrono::minutes(minutes),
+                                            .connection = untilDisconnect ? connectionId() : 0});
+    if (!id) {
+        fail(PhosphorIpc::ErrorCode::Unavailable, id.error());
+        return {};
+    }
+    return {{QStringLiteral("id"), *id}};
+}
+
+bool SessionIpcTarget::releaseIdle(const QString& id)
+{
+    if (m_session && m_session->releaseIdle(id)) {
+        return true;
+    }
+    return fail(IpcErrorCode::NoIdleHold, QStringLiteral("Unknown hold: %1").arg(id));
+}
+
+QVariantList SessionIpcTarget::inhibitors()
+{
+    const bool hasReason = !isReduced();
+    QVariantList list;
+    if (!m_session) {
+        return list;
+    }
+    for (const IdleInhibitor& inhibitor : m_session->idleInhibitors()) {
+        QVariantMap entry{{QStringLiteral("id"), inhibitor.id},
+                          {QStringLiteral("app"), inhibitor.app},
+                          {QStringLiteral("kind"), inhibitor.kind}};
+        if (hasReason) {
+            entry.insert(QStringLiteral("reason"), inhibitor.reason);
+        }
+        list.append(entry);
+    }
+    return list;
 }
 
 QVariantMap SessionIpcTarget::saveProjectSession(const QString& name)

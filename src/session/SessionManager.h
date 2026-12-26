@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <session/IdleHolds.h>
+
 #include <QDBusContext>
 #include <QList>
 #include <QMap>
@@ -16,6 +18,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <unordered_map>
@@ -260,6 +263,25 @@ public:
     bool unthrottleScreenSaver(quint32 cookie, const QString& callerService = {});
     void removeScreenSaverThrottlesForOwner(const QString& ownerService);
 
+    /// Whether the session is idle, and what stops the idle time.
+    struct IdleState
+    {
+        bool idle = false; ///< The time before the lock or before the outputs turn off ended, with no input since.
+        bool inhibited = false;
+        std::uint32_t inhibitorCount = 0;
+
+        bool operator==(const IdleState&) const = default;
+    };
+    [[nodiscard]] IdleState idleState() const;
+    /// Each hold, ScreenSaver inhibit and Wayland inhibitor that stops the idle time now.
+    [[nodiscard]] std::vector<IdleInhibitor> idleInhibitors() const;
+
+    /// Stop the idle time. Gives the ID for releaseIdle(), or the reason why there is no hold.
+    [[nodiscard]] std::expected<QString, QString> inhibitIdle(const IdleHolds::Request& request);
+    /// False when inhibitIdle() gave no such ID, or its hold ended.
+    bool releaseIdle(const QString& id);
+    void releaseIdleHoldsOf(quint64 connection);
+
     /// Simulate user activity (resets compositor idle timers and wakes idle DPMS without unlocking).
     void simulateUserActivity();
 
@@ -304,6 +326,8 @@ Q_SIGNALS:
     void screenSaverActiveChanged(bool active);
     void screenSaverInhibitCountChanged(quint32 count);
     void screenSaverThrottleCountChanged(quint32 count);
+    /// idleState() changed.
+    void idleStateChanged();
 
 private Q_SLOTS:
     void onDbusPrepareForSleep(bool goingToSleep);
@@ -324,6 +348,7 @@ private:
     static void onIdleLockTriggered(void* userData);
     static void onIdleDpmsTriggered(void* userData);
     static void onIdleDpmsResumed(void* userData);
+    static void onCompositorIdleChanged(void* userData);
 
     void syncIdleWatchers();
     void clearIdleWatchers();
@@ -350,6 +375,7 @@ private:
     void teardownScreenSaverBridge();
     void syncExternalIdleInhibit();
     void syncScreenSaverThrottleCount();
+    void syncIdleState();
     void emitScreenSaverActiveChanged(bool active);
     [[nodiscard]] std::uint64_t currentMonotonicNs() const noexcept;
     [[nodiscard]] bool hasWatchedScreenSaverEntries(const QString& ownerService) const noexcept;
@@ -405,6 +431,8 @@ private:
     QList<QStringList> m_execOnReloadCommands;
     std::unordered_map<quint32, ScreenSaverInhibitEntry> m_screenSaverInhibits;
     std::unordered_map<quint32, ScreenSaverInhibitEntry> m_screenSaverThrottles;
+    IdleHolds m_idleHolds;
+    IdleState m_idleState; ///< What idleStateChanged() told last.
 
     QTimer m_sleepLockTimer;
     QTimer m_reloadCommandsTimer;

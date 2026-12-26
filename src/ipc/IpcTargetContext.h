@@ -29,6 +29,7 @@ inline constexpr auto NoScratchpad = "NO_SCRATCHPAD";
 inline constexpr auto NoSubmap = "NO_SUBMAP";
 inline constexpr auto NoRecording = "NO_RECORDING";
 inline constexpr auto NoShortcutSession = "NO_SHORTCUT_SESSION";
+inline constexpr auto NoIdleHold = "NO_IDLE_HOLD";
 /// The configuration file has an error. The detail has the diagnostics.
 inline constexpr auto InvalidConfig = "INVALID_CONFIG";
 } // namespace IpcErrorCode
