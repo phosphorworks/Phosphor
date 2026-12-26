@@ -20,6 +20,7 @@
 
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -97,6 +98,11 @@ class OverviewModel final : public QObject
     Q_PROPERTY(QString mode READ mode NOTIFY modeChanged)
     /// The modes that can run: the engines that the settings turn on, and "off".
     Q_PROPERTY(QStringList modes READ modes NOTIFY modesChanged)
+    /// Why the selected workspace did not get the mode that the user chose, or empty.
+    Q_PROPERTY(QString refusal READ refusal NOTIFY refusalChanged)
+    /// The place of that message is beside the controls, and not above them.
+    Q_PROPERTY(bool messageBeside READ isMessageBeside NOTIFY placesChanged)
+    Q_PROPERTY(int messageWidth READ messageWidth CONSTANT)
     Q_PROPERTY(QString renamedText READ renamedText CONSTANT)
     /// The open menu of a window, or empty: { x, y, title, workspaces, workspace, zones }. `workspaces` has the names,
     /// and `workspace` is the index of the one that has the window. A zone is { number, current, screen, part }. `part`
@@ -131,6 +137,7 @@ public:
         qreal cardStep = 0.0;
         bool isUpright = false;
         qreal columnOffset = 0.0;
+        bool isMessageBeside = false;
         Bar stripBar;
         Bar columnBar;
         QVariantList chips;
@@ -317,6 +324,18 @@ public:
     {
         return m_state.modes;
     }
+    [[nodiscard]] const QString& refusal() const
+    {
+        return m_refusal;
+    }
+    [[nodiscard]] bool isMessageBeside() const
+    {
+        return m_state.isMessageBeside;
+    }
+    [[nodiscard]] int messageWidth() const
+    {
+        return kOverviewMessageWidth;
+    }
     [[nodiscard]] QString renamedText() const
     {
         return m_state.renamedText;
@@ -350,6 +369,9 @@ public:
     /// Shows the workspace at @p index of `workspaces` in the large picture.
     Q_INVOKABLE void selectWorkspace(int index);
     Q_INVOKABLE void pickMode(const QString& mode);
+    Q_INVOKABLE void dismissRefusal();
+    /// Closes the overview, as a press beside the workspaces does.
+    Q_INVOKABLE void dismiss();
     Q_INVOKABLE void runAction(const QString& action);
     Q_INVOKABLE void measureChip(const QString& text, qreal width);
     /// Tells the size of the mode control and of the longest row of actions.
@@ -380,14 +402,23 @@ Q_SIGNALS:
     void controlsFocusChanged();
     void modeChanged();
     void modesChanged();
+    void refusalChanged();
+    /// The user chose a mode that does not run, also when `refusal` has the same text already.
+    void refused(const QString& text);
     void menuChanged();
     void chipMeasured(const QString& text, int width);
 
 private:
+    void setRefusal(const QString& text);
+    /// The workspace, the part and the mode that @p state shows.
+    [[nodiscard]] static std::tuple<WorkspaceId, QString, QString> placeOf(const State& state);
+
     PlacementController* m_placement;
     Compositor* m_compositor;
     OutputId m_output;
     State m_state;
+    QString m_refusal;
+    std::tuple<WorkspaceId, QString, QString> m_refusedAt; ///< placeOf() when m_refusal came
 };
 
 /// The interface parts of the workspace overview: the chips, the titles of the windows, the small workspaces, the
@@ -455,6 +486,7 @@ private:
     InProcessOverlayManager* m_overlays;
     std::unique_ptr<QQmlEngine> m_engine;
     bool m_reducedMotion = false; ///< The value that the engine has
+    bool m_wasActive = false; ///< The overview was open at the last sync(), and did not close already
     mutable QHash<QString, QString> m_appNames; ///< Of the apps that have a desktop file
     mutable QSet<QString> m_appsWithoutFile;
     std::vector<std::unique_ptr<Screen>> m_screens;

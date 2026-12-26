@@ -35,6 +35,7 @@
 #include <QVector>
 
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <optional>
 #include <string>
@@ -287,9 +288,18 @@ public:
     [[nodiscard]] QString partInUse(WorkspaceId workspace, OutputId output) const;
     /// Whether the user turned off the placement of @p workspace on this one part of an output.
     [[nodiscard]] bool isPartOff(WorkspaceId workspace, const QString& part) const;
+    using LayoutModeFault = PhosphorEngineRuntime::LayoutService::ModeChoiceFault;
     /// chooseWorkspaceLayoutMode() for @p part of @p output, or for the whole output when @p part is empty. "Off" acts
     /// only on the part, and another mode does not turn on the other parts and outputs.
-    bool chooseLayoutModeOn(WorkspaceId workspace, OutputId output, const QString& part, WorkspaceLayoutMode mode);
+    /// When the place does not get the mode, the result is the reason. Tiling without an algorithm is saved, and
+    /// lacksAlgorithm() then tells it for the place. For another part or output of the workspace, the shell shows it.
+    std::expected<void, LayoutModeFault> chooseLayoutModeOn(WorkspaceId workspace, OutputId output, const QString& part,
+                                                            WorkspaceLayoutMode mode);
+    /// The text for the user about @p fault, the reason why a place does not get @p mode.
+    [[nodiscard]] static QString layoutModeFaultText(LayoutModeFault fault, WorkspaceLayoutMode mode);
+    /// @p screenId, an output or a part of it, has the tiling mode, but it has no algorithm and gets no default one, so
+    /// its windows do not tile.
+    [[nodiscard]] bool lacksAlgorithm(WorkspaceId workspace, const QString& screenId) const;
     /// The parts of the split outputs of @p workspace, each with its `id` and the `layoutMode` that runs there.
     [[nodiscard]] QVariantList describeParts(WorkspaceId workspace) const;
     /// The id that the engine has for the screen of @p id.
@@ -545,14 +555,11 @@ private:
     /// part can stay in some lists, and the next choice repairs them. False without a running engine.
     bool handleLayoutModeKey(WorkspaceId workspace, OutputId output, const WorkspaceLayoutMode* mode,
                              std::string_view scriptId);
-    using LayoutModeFault = PhosphorEngineRuntime::LayoutService::ModeChoiceFault;
     /// Why @p screenId, an output or a part of it, would not get @p mode on @p workspace. Nothing changes.
     [[nodiscard]] std::optional<LayoutModeFault> layoutModeFault(WorkspaceId workspace, const QString& screenId,
                                                                  WorkspaceLayoutMode mode) const;
     [[nodiscard]] bool isLayoutModeEnabled(WorkspaceLayoutMode mode) const;
     void showLayoutModeFault(LayoutModeFault fault, WorkspaceLayoutMode mode, OutputId output);
-    /// The place has the tiling mode, but it has no algorithm and gets no default one, so its windows do not tile.
-    [[nodiscard]] bool lacksAlgorithm(WorkspaceId workspace, const QString& screenId) const;
     /// An output of @p workspace where lacksAlgorithm() is true, @p first before the others.
     [[nodiscard]] std::optional<OutputId> outputWithoutAlgorithm(WorkspaceId workspace, OutputId first) const;
     /// The mode that the key for the next mode gives @p place, an output or a part of it, and why it does not.
@@ -791,8 +798,9 @@ private:
     QStringList m_partsKeptOff;
     /// The output or the part of a choice of the user (chooseOnPlace()). Empty for a choice for the whole workspace.
     QString m_chosenPlace;
-    /// A mode key runs that can end in tiling. It tells itself where tiling has no algorithm, so the engine does not.
-    bool m_isTilingKey = false;
+    /// A choice of the user runs that can end in tiling. Its caller tells where tiling has no algorithm, so the engine
+    /// does not.
+    bool m_isTilingChoice = false;
     /// The outputs and parts whose change the last mode key gave the engine, which tells where the mode is off.
     QSet<QString> m_screensOfKey;
     std::size_t m_rowSize = 0; ///< The number of workspaces at the last change of the row

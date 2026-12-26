@@ -9,6 +9,9 @@ import Phosphor.Design
 //
 // Tab comes here from the windows. After the last control, and before the first one, it goes back to them. The keys
 // that move in the overview also work here, when no control uses them. Return does nothing here.
+//
+// The message of a refused mode has a place of its own beside the controls, or above them on a narrow output. It is in
+// this window, so that Tab comes to its button.
 FocusScope {
     id: root
 
@@ -28,9 +31,21 @@ FocusScope {
         return widest;
     }
 
+    readonly property bool _isRefused: overview.refusal !== ""
+    readonly property real _rowWidth: mode.implicitWidth + Metrics.gapSection + _actionsWidth
+    readonly property real _rowHeight: Math.max(mode.implicitHeight, Metrics.controlHeight)
+    // The top left corner of the controls. The compositor puts it at the same place with a message and without one.
+    readonly property point controlsAt: {
+        if (!_isRefused)
+            return Qt.point(ringRoom, ringRoom);
+        if (overview.messageBeside)
+            return Qt.point(ringRoom + message.width + Metrics.gapSection, ringRoom + Math.max(0, Math.round((message.height - _rowHeight) / 2)));
+        return Qt.point(ringRoom + Math.max(0, Math.round((message.width - _rowWidth) / 2)), ringRoom + message.height + Metrics.gapLoose);
+    }
+
     // The compositor places the large workspace above the controls, so it asks for their size.
     function _measure() {
-        overview.measureControls(mode.implicitWidth, _actionsWidth, implicitHeight - 2 * ringRoom);
+        overview.measureControls(mode.implicitWidth, _actionsWidth, _rowHeight);
     }
 
     function _takeFocus() {
@@ -41,11 +56,14 @@ FocusScope {
     }
 
     opacity: overview.progress
-    implicitWidth: mode.implicitWidth + Metrics.gapSection + _actionsWidth + 2 * ringRoom
-    implicitHeight: Math.max(mode.implicitHeight, Metrics.controlHeight) + 2 * ringRoom
+    implicitWidth: Math.max(controlsAt.x + _rowWidth, _isRefused ? message.x + message.width : 0) + ringRoom
+    implicitHeight: Math.max(controlsAt.y + _rowHeight, _isRefused ? message.y + message.height : 0) + ringRoom
     focus: true
-    onImplicitWidthChanged: _measure()
-    onImplicitHeightChanged: _measure()
+    // The button of the message can have the focus when the message goes.
+    on_IsRefusedChanged: if (!_isRefused && message.activeFocus)
+        (overview.controlsFocused ? mode : idle).forceActiveFocus(Qt.TabFocusReason)
+    on_RowWidthChanged: _measure()
+    on_RowHeightChanged: _measure()
     Component.onCompleted: _measure()
     Keys.onPressed: event => event.accepted = overview.passKey(event.key, event.modifiers)
 
@@ -65,6 +83,11 @@ FocusScope {
             else
                 idle.forceActiveFocus();
         }
+
+        // The message does not get the focus, so a screen reader does not find it by itself.
+        function onRefused(text) {
+            messageText.Accessible.announce(text, Accessible.Assertive);
+        }
     }
 
     // Has the focus while the windows have the keyboard, so that no control shows a ring.
@@ -82,11 +105,52 @@ FocusScope {
             root.overview.leaveControls()
     }
 
+    // With a message, the window has empty parts. A press there is a press beside the workspaces.
+    MouseArea {
+        anchors.fill: parent
+        enabled: root._isRefused
+        onClicked: root.overview.dismiss()
+    }
+
+    // A press on the text of the message or between two controls does nothing.
+    MouseArea {
+        anchors.fill: message
+        enabled: root._isRefused
+    }
+
+    MouseArea {
+        x: root.controlsAt.x
+        y: root.controlsAt.y
+        width: root._rowWidth
+        height: root._rowHeight
+        enabled: root._isRefused
+    }
+
+    FocusScope {
+        id: message
+
+        x: root.overview.messageBeside ? root.ringRoom : root.controlsAt.x + Math.round((root._rowWidth - width) / 2)
+        y: root.overview.messageBeside ? root.controlsAt.y + Math.round((root._rowHeight - height) / 2) : root.ringRoom
+        width: root.overview.messageWidth
+        height: messageText.implicitHeight
+        visible: root._isRefused
+
+        InlineMessage {
+            id: messageText
+
+            anchors.fill: parent
+            kind: "error"
+            text: root.overview.refusal
+            dismissable: true
+            onDismissed: root.overview.dismissRefusal()
+        }
+    }
+
     Segmented {
         id: mode
 
-        x: root.ringRoom
-        anchors.verticalCenter: parent.verticalCenter
+        x: root.controlsAt.x
+        y: root.controlsAt.y + (root._rowHeight - height) / 2
         label: qsTr("Placement")
         options: [
             {
@@ -127,7 +191,7 @@ FocusScope {
             required property string modelData
 
             x: mode.x + mode.implicitWidth + Metrics.gapSection
-            anchors.verticalCenter: parent.verticalCenter
+            y: root.controlsAt.y + (root._rowHeight - height) / 2
             // An item with `visible` false gets no width, so the row of a different mode is only transparent.
             opacity: enabled ? 1 : 0
             enabled: modelData === root.overview.mode

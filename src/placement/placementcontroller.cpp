@@ -6372,7 +6372,7 @@ bool PlacementController::setPartOff(WorkspaceId workspace, const QString& part,
         layOutAfterOff(workspace, {part}, shown);
         if (auto* const layouts = m_runtime->layoutService(); layouts && !shown.isEmpty()) {
             layouts->applyAssignmentChangesFor(
-                shown, /*announcesMissingLayout=*/!(m_isTilingKey && lacksAlgorithm(workspace, part)));
+                shown, /*announcesMissingLayout=*/!(m_isTilingChoice && lacksAlgorithm(workspace, part)));
         }
     }
     return true;
@@ -6477,7 +6477,7 @@ PlacementController::layoutModeFault(WorkspaceId workspace, const QString& scree
                                                                          : std::optional(LayoutModeFault::ModeRule);
 }
 
-void PlacementController::showLayoutModeFault(LayoutModeFault fault, WorkspaceLayoutMode mode, OutputId output)
+QString PlacementController::layoutModeFaultText(LayoutModeFault fault, WorkspaceLayoutMode mode)
 {
     const auto translated = [](const char* text) {
         return QCoreApplication::translate("LayoutModeKey", text);
@@ -6493,29 +6493,29 @@ void PlacementController::showLayoutModeFault(LayoutModeFault fault, WorkspaceLa
         }
         return text;
     };
-    QString text;
     switch (fault) {
     case LayoutModeFault::ModeOff:
-        text = withName(translated(QT_TRANSLATE_NOOP("LayoutModeKey", "%1 is off in the settings")));
-        break;
+        return withName(translated(QT_TRANSLATE_NOOP("LayoutModeKey", "%1 is off in the settings")));
     case LayoutModeFault::ScreenOff:
     case LayoutModeFault::ActivityOff: // There are no activities here.
-        text = withName(translated(QT_TRANSLATE_NOOP("LayoutModeKey", "%1 is off for this screen")));
-        break;
+        return withName(translated(QT_TRANSLATE_NOOP("LayoutModeKey", "%1 is off for this screen")));
     case LayoutModeFault::ModeRule:
-        text = translated(QT_TRANSLATE_NOOP("LayoutModeKey", "A rule sets the mode"));
-        break;
+        return translated(QT_TRANSLATE_NOOP("LayoutModeKey", "A rule sets the mode"));
     case LayoutModeFault::NotSaved:
     case LayoutModeFault::WrongValue:
-        text = translated(QT_TRANSLATE_NOOP("LayoutModeKey", "Could not save the mode"));
-        break;
+        return translated(QT_TRANSLATE_NOOP("LayoutModeKey", "Could not save the mode"));
     case LayoutModeFault::NoLayout:
-        text = translated(QT_TRANSLATE_NOOP("LayoutModeKey", "No layout for this mode"));
-        break;
+        return translated(QT_TRANSLATE_NOOP("LayoutModeKey", "No layout for this mode"));
     }
+    return {};
+}
+
+void PlacementController::showLayoutModeFault(LayoutModeFault fault, WorkspaceLayoutMode mode, OutputId output)
+{
     const OutputCold* const cold = m_compositor->outputs().cold(output);
     if (m_shellMessage) {
-        m_shellMessage->show(QStringLiteral("info"), text, cold ? utf8ToQString(cold->name) : QString());
+        m_shellMessage->show(QStringLiteral("info"), layoutModeFaultText(fault, mode),
+                             cold ? utf8ToQString(cold->name) : QString());
     }
 }
 
@@ -6652,9 +6652,9 @@ bool PlacementController::handleLayoutModeKey(WorkspaceId workspace, OutputId ou
     }
 
     // The mode of the settings can be tiling too.
-    const QScopedValueRollback<bool> tilingKey(m_isTilingKey,
-                                               target == WorkspaceLayoutMode::Default
-                                                   || engineModeOf(target) == PhosphorZones::AssignmentEntry::Autotile);
+    const QScopedValueRollback<bool> tilingChoice(
+        m_isTilingChoice,
+        target == WorkspaceLayoutMode::Default || engineModeOf(target) == PhosphorZones::AssignmentEntry::Autotile);
     m_screensOfKey.clear();
     bool isWrongScript = false;
     const auto choose = [&] {
@@ -6687,7 +6687,7 @@ bool PlacementController::handleLayoutModeKey(WorkspaceId workspace, OutputId ou
                                        << QUtf8StringView(scriptId.data(), qsizetype(scriptId.size()));
     } else if (!isSaved) {
         showLayoutModeFault(LayoutModeFault::NotSaved, target, output);
-    } else if (m_isTilingKey) {
+    } else if (m_isTilingChoice) {
         // The mode is saved, but it starts only when the user gives the desktop an algorithm.
         const std::optional<OutputId> lacking = endsOffOfPart
             ? (lacksAlgorithm(workspace, place) ? std::optional(output) : std::nullopt)
@@ -6702,8 +6702,9 @@ bool PlacementController::handleLayoutModeKey(WorkspaceId workspace, OutputId ou
     return true;
 }
 
-bool PlacementController::chooseLayoutModeOn(WorkspaceId workspace, OutputId output, const QString& part,
-                                             WorkspaceLayoutMode mode)
+std::expected<void, PlacementController::LayoutModeFault>
+PlacementController::chooseLayoutModeOn(WorkspaceId workspace, OutputId output, const QString& part,
+                                        WorkspaceLayoutMode mode)
 {
     const bool isPart = m_running && partsOf(output).contains(part);
     const QString place = isPart ? part : screenIdForOutput(output);
@@ -6713,19 +6714,32 @@ bool PlacementController::chooseLayoutModeOn(WorkspaceId workspace, OutputId out
         if (const auto fault = layoutModeFault(workspace, place, mode)) {
             qCInfo(lcPhosphorPlacement) << "The mode of" << place << "stays, because of"
                                         << PhosphorEngineRuntime::LayoutService::modeChoiceFaultName(*fault);
-            return false;
+            return std::unexpected(*fault);
         }
     }
+    const QScopedValueRollback<bool> tilingChoice(m_isTilingChoice,
+                                                  engineModeOf(mode) == PhosphorZones::AssignmentEntry::Autotile);
+    bool isSaved = false;
     if (!m_running || m_compositor->workspaceLayoutMode(workspace) == WorkspaceLayoutMode::Off
         || (mode == WorkspaceLayoutMode::Off && !isPart)) {
-        return chooseWorkspaceLayoutMode(workspace, mode);
+        isSaved = chooseWorkspaceLayoutMode(workspace, mode);
+    } else if (mode == WorkspaceLayoutMode::Off) {
+        isSaved = setPartOff(workspace, part, true);
+    } else {
+        isSaved = chooseOnPlace(workspace, place, [&] {
+            return chooseWorkspaceLayoutMode(workspace, mode);
+        });
     }
-    if (mode == WorkspaceLayoutMode::Off) {
-        return setPartOff(workspace, part, true);
+    if (!isSaved) {
+        return std::unexpected(LayoutModeFault::NotSaved);
     }
-    return chooseOnPlace(workspace, place, [&] {
-        return chooseWorkspaceLayoutMode(workspace, mode);
-    });
+    // One message for each choice. The caller tells it when this place lacks the algorithm.
+    if (m_isTilingChoice && !lacksAlgorithm(workspace, place)) {
+        if (const auto lacking = outputWithoutAlgorithm(workspace, output)) {
+            showLayoutModeFault(LayoutModeFault::NoLayout, mode, *lacking);
+        }
+    }
+    return {};
 }
 
 void PlacementController::handleSplitChanged(const QString& screenId)
@@ -7266,7 +7280,7 @@ bool PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace, ModeCh
         }
         m_screensOfKey = changedScreens;
         layoutService->applyAssignmentChangesFor(
-            changedScreens, /*announcesMissingLayout=*/!(m_isTilingKey && outputWithoutAlgorithm(workspace, {})));
+            changedScreens, /*announcesMissingLayout=*/!(m_isTilingChoice && outputWithoutAlgorithm(workspace, {})));
     }
     return saved();
 }
