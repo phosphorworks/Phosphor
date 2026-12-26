@@ -30,7 +30,7 @@ state through `phosphorctl`.
    `./scripts/nested/record.sh /tmp/out.mp4 10`.
 
 `run-nested.sh` passes unknown options to Phosphor. In test mode, a screen reader on the private session bus cannot
-read Phosphor by default. To let one read it, add `--session-bus`:
+read Phosphor by default, and Phosphor shows no notifications there. To turn both on, add `--session-bus`:
 
 ```sh
 ./scripts/nested/run-nested.sh --output 1920x1080 --session-bus

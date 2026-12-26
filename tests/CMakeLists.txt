@@ -1866,6 +1866,42 @@ set_property(TEST test_test_mode APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "XDG_SESSION_ID=unset:"
 )
 
+# The notifications of Phosphor, with a notification server of the test on a private session bus.
+add_executable(test_desktop_notifier
+    test_desktop_notifier.cpp
+)
+target_link_libraries(test_desktop_notifier
+    PRIVATE
+        phosphor_session
+        Qt6::Core
+        Qt6::DBus
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_desktop_notifier PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+set(test_desktop_notifier_private_bus OFF)
+if(PHOSPHOR_DBUS_RUN_SESSION AND EXISTS "${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf")
+    add_test(NAME test_desktop_notifier
+        COMMAND "${PHOSPHOR_DBUS_RUN_SESSION}"
+                "--config-file=${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf"
+                "--"
+                "$<TARGET_FILE:test_desktop_notifier>"
+    )
+    set(test_desktop_notifier_private_bus ON)
+else()
+    # The test then fails with a message that names the missing private bus.
+    message(WARNING "test_desktop_notifier cannot start a private bus, because dbus-run-session or "
+                    "test-session-bus.conf is missing")
+    add_test(NAME test_desktop_notifier COMMAND test_desktop_notifier)
+endif()
+phosphor_configure_test_properties(test_desktop_notifier)
+if(test_desktop_notifier_private_bus)
+    set_property(TEST test_desktop_notifier APPEND PROPERTY ENVIRONMENT "PHOSPHOR_TEST_PRIVATE_BUS=1")
+endif()
+
 # Live org.freedesktop.ScreenSaver D-Bus integration test on a private session bus.
 add_executable(test_session_screensaver
     test_session_screensaver.cpp

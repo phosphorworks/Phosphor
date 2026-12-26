@@ -902,6 +902,9 @@ bool PlacementController::start()
 
     m_runtime = std::make_unique<PhosphorEngineRuntime::EngineRuntime>(std::move(platform), this);
     m_runtime->setFileReloadEnabled(m_engineFileReload);
+    m_runtime->setFileMessagesHeld(m_engineFileMessagesHeld);
+    QObject::connect(m_runtime.get(), &PhosphorEngineRuntime::EngineRuntime::settingsFileMistake, this,
+                     &PlacementController::engineFileMistake);
     m_workspaceHost = std::make_unique<CompositorWorkspaceHost>(m_compositor);
     m_runtime->setWorkspaceHost(m_workspaceHost.get());
     if (!m_runtime->init()) {
@@ -6038,6 +6041,14 @@ void PlacementController::setEngineFileReloadEnabled(bool enabled)
     m_engineFileReload = enabled;
     if (m_runtime) {
         m_runtime->setFileReloadEnabled(enabled);
+    }
+}
+
+void PlacementController::setEngineFileMessagesHeld(bool held)
+{
+    m_engineFileMessagesHeld = held;
+    if (m_runtime) {
+        m_runtime->setFileMessagesHeld(held);
     }
 }
 

@@ -782,6 +782,8 @@ add_library(phosphor_session STATIC
     src/config/surfacepacktheme.cpp
     src/config/PhosphorConfig.h
     src/config/phosphorconfig.cpp
+    src/session/DesktopNotifier.h
+    src/session/desktopnotifier.cpp
     src/session/IdleHolds.h
     src/session/idleholds.cpp
     src/session/SessionManager.h
