@@ -3,7 +3,10 @@
 
 #include "startuppagecontroller.h"
 
+#include "jsonedit.h"
 #include "phosphorconfigstore.h"
+
+#include <config/ConfigKeys.h>
 
 #include <QCoreApplication>
 #include <QJsonArray>
@@ -11,9 +14,16 @@
 #include <QProcess>
 #include <QVariantMap>
 
+#include <algorithm>
+
 namespace Phosphor::ControlModule {
 
 namespace {
+
+bool isGoodVariable(const QString& name, const QJsonValue& value)
+{
+    return isValidEnvironmentName(name) && value.isString() && !value.toString().contains(QChar(u'\0'));
+}
 
 QStringList nonEmptyTokens(const QString& cmd)
 {
@@ -57,44 +67,77 @@ QString formatCommandTokens(const QStringList& tokens)
     return formatted.join(QLatin1Char(' '));
 }
 
-void parseCommandArray(const QJsonValue& val, QStringList& outList)
+/// The command as the page shows it. It is empty for a wrong one.
+QString shownCommand(const QJsonValue& value)
 {
-    if (!val.isArray()) {
+    if (!isCommand(value)) {
+        return {};
+    }
+    if (value.isString()) {
+        return formatCommandTokens(nonEmptyTokens(value.toString()));
+    }
+    QStringList tokens = value.toVariant().toStringList();
+    tokens.removeAll(QString());
+    return formatCommandTokens(tokens);
+}
+
+QJsonValue commandInFile(const QString& command)
+{
+    return QJsonArray::fromStringList(nonEmptyTokens(command));
+}
+
+bool isShownAppId(const QString& appId)
+{
+    return !appId.isEmpty() && appId.size() <= 128;
+}
+
+QString shownAppId(const QJsonValue& value)
+{
+    const QString appId = value.toString().trimmed();
+    return isShownAppId(appId) ? appId : QString();
+}
+
+/// Writes the list @p key of @p section, of which the page showed @p shown and now has @p texts. The list is one
+/// setting: the compositor takes none of it when one entry is wrong. A change by the user thus leaves the wrong entries
+/// out.
+void writeTexts(QJsonObject& section, QLatin1StringView key, const QStringList& shown, const QStringList& texts,
+                QString (*shownText)(const QJsonValue&), QJsonValue (*inFile)(const QString&))
+{
+    if (texts == shown) {
         return;
     }
-    for (const QJsonValue& item : val.toArray()) {
-        QStringList tokens;
-        if (item.isArray()) {
-            for (const QJsonValue& tok : item.toArray()) {
-                const QString s = tok.toString();
-                if (!s.isEmpty()) {
-                    tokens.append(s);
-                }
-            }
-        } else if (item.isString()) {
-            tokens = nonEmptyTokens(item.toString());
+    QJsonArray before;
+    for (const QJsonValue& entry : section.value(key).toArray()) {
+        // The page shows an app one time.
+        const bool isRepeated =
+            shownText == &shownAppId && std::ranges::any_of(before, [&entry](const QJsonValue& other) {
+                return shownAppId(other) == shownAppId(entry);
+            });
+        if (!shownText(entry).isEmpty() && !isRepeated) {
+            before.append(entry);
         }
-        if (!tokens.isEmpty()) {
-            outList.append(formatCommandTokens(tokens));
-        }
+    }
+    QStringList known = shown;
+    QList<ListEntry> entries;
+    for (const QString& text : texts) {
+        entries.append(known.removeOne(text) ? ListEntry{.key = text}
+                                             : ListEntry{.key = QString(), .changed = inFile(text)});
+    }
+    const QJsonArray list = withListChanges(before, shown, entries, shownText, shownText);
+    if (list.isEmpty()) {
+        section.remove(key);
+    } else {
+        section.insert(key, list);
     }
 }
 
-QJsonArray serializeCommandList(const QStringList& commands)
+void setSection(QJsonObject& root, QLatin1StringView name, const QJsonObject& section)
 {
-    QJsonArray out;
-    for (const QString& cmd : commands) {
-        const QStringList tokens = nonEmptyTokens(cmd);
-        if (tokens.isEmpty()) {
-            continue;
-        }
-        QJsonArray argv;
-        for (const QString& tok : tokens) {
-            argv.append(tok);
-        }
-        out.append(argv);
+    if (section.isEmpty()) {
+        root.remove(name);
+    } else {
+        root.insert(name, section);
     }
-    return out;
 }
 
 } // namespace
@@ -105,7 +148,7 @@ StartupPageController::StartupPageController(const QString& id, PhosphorConfigSt
 {
     QString err;
     State initial;
-    if (loadFromStore(initial, err)) {
+    if (loadFromStore(initial, m_hasHidden, err)) {
         m_saved = initial;
     }
     m_staged = m_saved;
@@ -203,7 +246,7 @@ bool StartupPageController::removeExecOnReload(int index)
 bool StartupPageController::setEnvVar(const QString& key, const QString& value)
 {
     const QString trimmedKey = key.trimmed();
-    if (!isValidEnvVarName(trimmedKey) || value.contains(QChar(u'\0'))) {
+    if (!isValidEnvironmentName(trimmedKey) || value.contains(QChar(u'\0'))) {
         return false;
     }
     if (m_staged.environment.contains(trimmedKey) && m_staged.environment.value(trimmedKey) == value) {
@@ -229,7 +272,7 @@ bool StartupPageController::removeEnvVar(const QString& key)
 bool StartupPageController::addBlockedAppId(const QString& appId)
 {
     const QString trimmed = appId.trimmed();
-    if (trimmed.isEmpty() || trimmed.size() > 128 || m_staged.screencastBlockAppIds.contains(trimmed)) {
+    if (!isShownAppId(trimmed) || m_staged.screencastBlockAppIds.contains(trimmed)) {
         return false;
     }
     m_staged.screencastBlockAppIds.append(trimmed);
@@ -271,113 +314,129 @@ void StartupPageController::apply()
     }
 
     QString err;
-    const State target = m_staged;
-    const bool ok = m_store->mutateRoot(
-        [&target](QJsonObject& root) {
-            QJsonObject stObj = root.value(QLatin1String("startup")).toObject();
-            stObj.remove(QLatin1String("exec_once"));
-            stObj.remove(QLatin1String("exec"));
-            stObj.remove(QLatin1String("env"));
-
-            const QJsonArray onceArr = serializeCommandList(target.execOnce);
-            if (onceArr.isEmpty()) {
-                stObj.remove(QLatin1String("execOnce"));
-            } else {
-                stObj.insert(QLatin1String("execOnce"), onceArr);
-            }
-
-            const QJsonArray reloadArr = serializeCommandList(target.execOnReload);
-            if (reloadArr.isEmpty()) {
-                stObj.remove(QLatin1String("execOnReload"));
-            } else {
-                stObj.insert(QLatin1String("execOnReload"), reloadArr);
-            }
-
-            if (target.xdgAutostart) {
-                stObj.remove(QLatin1String("xdgAutostart"));
-            } else {
-                stObj.insert(QLatin1String("xdgAutostart"), false);
-            }
-
-            if (target.environment.isEmpty()) {
-                stObj.remove(QLatin1String("environment"));
-            } else {
-                QJsonObject envObj;
-                for (auto it = target.environment.cbegin(); it != target.environment.cend(); ++it) {
-                    envObj.insert(it.key(), it.value());
-                }
-                stObj.insert(QLatin1String("environment"), envObj);
-            }
-
-            if (stObj.isEmpty()) {
-                root.remove(QLatin1String("startup"));
-            } else {
-                root.insert(QLatin1String("startup"), stObj);
-            }
-
-            QJsonObject privObj = root.value(QLatin1String("privacy")).toObject();
-            privObj.remove(QLatin1String("blockOutFromScreencast"));
-            if (target.screencastBlockAppIds.isEmpty()) {
-                privObj.remove(QLatin1String("screencastBlockAppIds"));
-            } else {
-                QJsonArray blkArr;
-                for (const QString& app : target.screencastBlockAppIds) {
-                    blkArr.append(app);
-                }
-                privObj.insert(QLatin1String("screencastBlockAppIds"), blkArr);
-            }
-
-            if (privObj.isEmpty()) {
-                root.remove(QLatin1String("privacy"));
-            } else {
-                root.insert(QLatin1String("privacy"), privObj);
-            }
-        },
-        QStringLiteral("startup"), err);
+    const QString label = QStringLiteral("startup");
+    const auto write = [this](const State& state) {
+        return [this, &state](QJsonObject& root) {
+            writeState(root, m_saved, state);
+        };
+    };
+    const bool ok = m_isReset
+        ? m_store->mutateRoot(
+              [this](QJsonObject& root) {
+                  root = withOneSpelling(root, [](const QString& path) {
+                      return path.startsWith(QLatin1String("startup.")) || path.startsWith(QLatin1String("privacy."));
+                  });
+                  QJsonObject startup = root.value(QLatin1String("startup")).toObject();
+                  startup.remove(QLatin1String("execOnce"));
+                  startup.remove(QLatin1String("execOnReload"));
+                  startup.remove(QLatin1String("environment"));
+                  root.insert(QLatin1String("startup"), startup);
+                  QJsonObject privacy = root.value(QLatin1String("privacy")).toObject();
+                  privacy.remove(QLatin1String("screencastBlockAppIds"));
+                  root.insert(QLatin1String("privacy"), privacy);
+                  writeState(root, State{}, m_staged);
+              },
+              label, err)
+        : m_store->saveChanges(write(m_saved), write(m_staged), label, err);
 
     if (!ok) {
         Q_EMIT applyResult(false, err);
         return;
     }
 
-    m_saved = m_staged;
-    updateDirty();
+    // The file can have entries that came after the page read it.
+    if (!readAgain(err)) {
+        m_saved = m_staged;
+        m_isReset = false;
+        updateDirty();
+    }
     m_store->scheduleReload(false);
     Q_EMIT applyResult(true, QString());
 }
 
-void StartupPageController::discard()
+void StartupPageController::writeState(QJsonObject& root, const State& shown, const State& state)
+{
+    QJsonObject startup = root.value(QLatin1String("startup")).toObject();
+    writeTexts(startup, QLatin1StringView("execOnce"), shown.execOnce, state.execOnce, &shownCommand, &commandInFile);
+    writeTexts(startup, QLatin1StringView("execOnReload"), shown.execOnReload, state.execOnReload, &shownCommand,
+               &commandInFile);
+    if (state.xdgAutostart) {
+        startup.remove(QLatin1String("xdgAutostart"));
+    } else {
+        startup.insert(QLatin1String("xdgAutostart"), false);
+    }
+
+    QJsonObject environment = startup.value(QLatin1String("environment")).toObject();
+    QMap<QString, QString> missing = state.environment;
+    for (const QString& key : environment.keys()) {
+        // The name in the file can have spaces around it, which do not count.
+        const QString name = key.trimmed();
+        if (state.environment.contains(name)) {
+            environment.insert(key, state.environment.value(name));
+            missing.remove(name);
+        } else if (shown.environment.contains(name) && isGoodVariable(name, environment.value(key))) {
+            environment.remove(key);
+        }
+    }
+    for (auto it = missing.cbegin(); it != missing.cend(); ++it) {
+        environment.insert(it.key(), it.value());
+    }
+    if (environment.isEmpty()) {
+        startup.remove(QLatin1String("environment"));
+    } else {
+        startup.insert(QLatin1String("environment"), environment);
+    }
+    setSection(root, QLatin1StringView("startup"), startup);
+
+    QJsonObject privacy = root.value(QLatin1String("privacy")).toObject();
+    writeTexts(privacy, QLatin1StringView("screencastBlockAppIds"), shown.screencastBlockAppIds,
+               state.screencastBlockAppIds, &shownAppId, [](const QString& appId) {
+                   return QJsonValue(appId);
+               });
+    setSection(root, QLatin1StringView("privacy"), privacy);
+}
+
+bool StartupPageController::readAgain(QString& errorOut)
 {
     State reloaded;
-    QString err;
-    if (!loadFromStore(reloaded, err)) {
-        Q_EMIT discardResult(false, err);
-        return;
+    bool hasHidden = false;
+    if (!loadFromStore(reloaded, hasHidden, errorOut)) {
+        return false;
     }
     const bool changed = !(m_staged == reloaded);
     m_saved = reloaded;
     m_staged = m_saved;
+    m_hasHidden = hasHidden;
+    m_isReset = false;
     updateDirty();
     if (changed) {
         Q_EMIT stateChanged();
     }
-    Q_EMIT discardResult(true, QString());
+    return true;
+}
+
+void StartupPageController::discard()
+{
+    QString err;
+    const bool ok = readAgain(err);
+    Q_EMIT discardResult(ok, err);
 }
 
 void StartupPageController::resetToDefaults()
 {
-    const State defaults{};
-    if (m_staged == defaults) {
-        return;
-    }
-    m_staged = defaults;
+    const bool changed = !(m_staged == State{});
+    m_staged = State{};
+    m_isReset = true;
     updateDirty();
-    Q_EMIT stateChanged();
+    if (changed) {
+        Q_EMIT stateChanged();
+    }
 }
 
-bool StartupPageController::loadFromStore(State& outState, QString& errorOut) const
+bool StartupPageController::loadFromStore(State& outState, bool& outHasHidden, QString& errorOut) const
 {
     outState = State{};
+    outHasHidden = false;
     if (!m_store) {
         errorOut = QCoreApplication::translate("phosphor", "Configuration store is unavailable.");
         return false;
@@ -386,92 +445,52 @@ bool StartupPageController::loadFromStore(State& outState, QString& errorOut) co
     if (!m_store->readRoot(root, errorOut)) {
         return false;
     }
-    const QJsonObject stObj = root.value(QLatin1String("startup")).toObject();
-    parseCommandArray(stObj.contains(QLatin1String("execOnce")) ? stObj.value(QLatin1String("execOnce"))
-                                                                : stObj.value(QLatin1String("exec_once")),
-                      outState.execOnce);
-    parseCommandArray(stObj.contains(QLatin1String("execOnReload")) ? stObj.value(QLatin1String("execOnReload"))
-                                                                    : stObj.value(QLatin1String("exec")),
-                      outState.execOnReload);
-    if (stObj.value(QLatin1String("xdgAutostart")).isBool()) {
-        outState.xdgAutostart = stObj.value(QLatin1String("xdgAutostart")).toBool();
-    }
-    const QJsonValue envVal = stObj.contains(QLatin1String("environment")) ? stObj.value(QLatin1String("environment"))
-                                                                           : stObj.value(QLatin1String("env"));
-    if (envVal.isObject()) {
-        const QJsonObject envObj = envVal.toObject();
-        for (auto it = envObj.constBegin(); it != envObj.constEnd(); ++it) {
-            const QString key = it.key().trimmed();
-            if (isValidEnvVarName(key) && it.value().isString() && !it.value().toString().contains(QChar(u'\0'))) {
-                outState.environment.insert(key, it.value().toString());
+    root = withOneSpelling(root);
+    const auto readTexts = [&outHasHidden](const QJsonValue& list, QString (*shownText)(const QJsonValue&)) {
+        QStringList texts;
+        for (const QJsonValue& entry : list.toArray()) {
+            const QString text = shownText(entry);
+            if (!text.isEmpty()) {
+                texts.append(text);
             }
         }
-    }
-
-    const QJsonObject privObj = root.value(QLatin1String("privacy")).toObject();
-    const QJsonValue blkVal = privObj.contains(QLatin1String("screencastBlockAppIds"))
-        ? privObj.value(QLatin1String("screencastBlockAppIds"))
-        : privObj.value(QLatin1String("blockOutFromScreencast"));
-    if (blkVal.isArray()) {
-        for (const QJsonValue& item : blkVal.toArray()) {
-            if (item.isString()) {
-                const QString s = item.toString().trimmed();
-                if (!s.isEmpty() && s.size() <= 128 && !outState.screencastBlockAppIds.contains(s)) {
-                    outState.screencastBlockAppIds.append(s);
-                }
-            }
-        }
-    }
-    return true;
-}
-
-bool StartupPageController::isValidEnvVarName(const QString& name) noexcept
-{
-    if (name.isEmpty() || name.size() > 128) {
-        return false;
-    }
-    for (qsizetype i = 0; i < name.size(); ++i) {
-        const ushort uc = name.at(i).unicode();
-        const bool isAlpha = (uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z') || uc == '_';
-        const bool isDigit = (uc >= '0' && uc <= '9');
-        if (i == 0 ? !isAlpha : (!isAlpha && !isDigit)) {
-            return false;
-        }
-    }
-    if (name.startsWith(QLatin1String("LD_"))) {
-        return false;
-    }
-    static constexpr QLatin1String kReservedKeys[] = {
-        QLatin1String("WAYLAND_DISPLAY"),
-        QLatin1String("PHOSPHOR_SOCKET"),
-        QLatin1String("PHOSPHOR_PLACEMENT_SOCKET"),
-        QLatin1String("XDG_SESSION_TYPE"),
-        QLatin1String("DISPLAY"),
-        QLatin1String("XAUTHORITY"),
-        QLatin1String("XDG_CURRENT_DESKTOP"),
-        QLatin1String("XDG_RUNTIME_DIR"),
-        QLatin1String("XDG_SESSION_ID"),
-        QLatin1String("DBUS_SESSION_BUS_ADDRESS"),
-        QLatin1String("QT_QPA_PLATFORM"),
-        QLatin1String("XCURSOR_THEME"),
-        QLatin1String("XCURSOR_SIZE"),
-        QLatin1String("GCONV_PATH"),
-        QLatin1String("HOSTALIASES"),
-        QLatin1String("BASH_ENV"),
-        QLatin1String("ENV"),
-        QLatin1String("IFS"),
+        const bool isWhole = list.isUndefined() || (list.isArray() && texts.size() == list.toArray().size());
+        outHasHidden = outHasHidden || !isWhole;
+        return texts;
     };
-    for (const QLatin1String reserved : kReservedKeys) {
-        if (name == reserved) {
-            return false;
+    const QJsonObject startup = root.value(QLatin1String("startup")).toObject();
+    outState.execOnce = readTexts(startup.value(QLatin1String("execOnce")), &shownCommand);
+    outState.execOnReload = readTexts(startup.value(QLatin1String("execOnReload")), &shownCommand);
+    const QJsonValue autostart = startup.value(QLatin1String("xdgAutostart"));
+    outState.xdgAutostart = autostart.toBool(true);
+    const QJsonValue environment = startup.value(QLatin1String("environment"));
+    const QJsonObject variables = environment.toObject();
+    for (const char* section : {"startup", "privacy"}) {
+        const QJsonValue value = root.value(QLatin1String(section));
+        outHasHidden = outHasHidden || (!value.isUndefined() && !value.isObject());
+    }
+    outHasHidden = outHasHidden || (!autostart.isUndefined() && !autostart.isBool())
+        || (!environment.isUndefined() && !environment.isObject());
+    for (auto it = variables.constBegin(); it != variables.constEnd(); ++it) {
+        const QString name = it.key().trimmed();
+        if (isGoodVariable(name, it.value())) {
+            outState.environment.insert(name, it.value().toString());
+        } else {
+            outHasHidden = true;
         }
     }
+
+    const QJsonObject privacy = root.value(QLatin1String("privacy")).toObject();
+    outState.screencastBlockAppIds = readTexts(privacy.value(QLatin1String("screencastBlockAppIds")), &shownAppId);
+    outState.screencastBlockAppIds.removeDuplicates();
     return true;
 }
 
 void StartupPageController::updateDirty()
 {
-    const bool nextDirty = !(m_staged == m_saved);
+    const bool nextDirty = !(m_staged == m_saved) || (m_isReset && m_hasHidden);
+    // A reset that changes nothing is over.
+    m_isReset = m_isReset && nextDirty;
     if (m_dirty == nextDirty) {
         return;
     }

@@ -585,6 +585,23 @@ private Q_SLOTS:
         }
     }
 
+    void aFractionIsNoTransform()
+    {
+        std::int32_t transform = 0;
+        QVERIFY(parseOutputTransformValue(1, transform));
+        QCOMPARE(transform, 1);
+        QVERIFY(parseOutputTransformValue(QStringLiteral("270"), transform));
+        QCOMPARE(transform, 3);
+        for (const QJsonValue& wrong :
+             {QJsonValue(1.4), QJsonValue(-0.4), QJsonValue(7.4), QJsonValue(8), QJsonValue(QStringLiteral("1.4"))}) {
+            QVERIFY(!parseOutputTransformValue(wrong, transform));
+        }
+        QCOMPARE(transform, 3);
+        const CheckedConfig checked = checkConfig(json(R"({"outputs": [{"name": "DP-1", "transform": 1.4}]})"), {});
+        QCOMPARE(checked.mistakes.size(), 1);
+        QVERIFY(checked.root.value(QLatin1StringView("outputs")).toArray().isEmpty());
+    }
+
     void aReloadKeepsTheValuesFromBefore()
     {
         const ConfigFile file;

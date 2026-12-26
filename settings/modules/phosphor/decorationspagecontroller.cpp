@@ -946,133 +946,90 @@ void DecorationsPageController::apply()
     }
 
     QString err;
-    const bool windowsChanged = !m_staged.windowsEquals(m_saved);
-    const bool committed = m_store->mutateRoot(
-        [&](QJsonObject& root) {
+    const auto write = [this](const DecorationsState& state) {
+        return [this, &state](QJsonObject& root) {
             QJsonObject obj = root.value(QLatin1String("decorations")).toObject();
-            obj.insert(QLatin1String("mode"), m_staged.mode);
-            obj.insert(QLatin1String("enabled"), m_staged.enabled);
-            obj.insert(QLatin1String("compact"), m_staged.compact);
-            obj.insert(QLatin1String("titleBarHeight"), m_staged.titleBarHeight);
-            obj.insert(QLatin1String("inactiveBorderWidth"), m_staged.inactiveBorderWidth);
-            obj.insert(QLatin1String("activeTitleColor"), m_staged.activeTitleColor);
-            obj.insert(QLatin1String("inactiveTitleColor"), m_staged.inactiveTitleColor);
-            // Keep surface-pack-derived keys sparse so editing unrelated decoration fields
-            // (such as borderPack, shadowPack, or surfacePackPaths) does not overwrite pack defaults.
-            if (obj.contains(QLatin1String("borderWidth")) || m_staged.borderWidth != m_saved.borderWidth) {
-                obj.insert(QLatin1String("borderWidth"), m_staged.borderWidth);
-            }
-            if (obj.contains(QLatin1String("cornerRadius")) || m_staged.cornerRadius != m_saved.cornerRadius) {
-                obj.insert(QLatin1String("cornerRadius"), m_staged.cornerRadius);
-            }
+            obj.insert(QLatin1String("mode"), state.mode);
+            obj.insert(QLatin1String("enabled"), state.enabled);
+            obj.insert(QLatin1String("compact"), state.compact);
+            obj.insert(QLatin1String("titleBarHeight"), state.titleBarHeight);
+            obj.insert(QLatin1String("inactiveBorderWidth"), state.inactiveBorderWidth);
+            obj.insert(QLatin1String("activeTitleColor"), state.activeTitleColor);
+            obj.insert(QLatin1String("inactiveTitleColor"), state.inactiveTitleColor);
+            obj.insert(QLatin1String("borderWidth"), state.borderWidth);
+            obj.insert(QLatin1String("cornerRadius"), state.cornerRadius);
             // Clear per-corner cornerRadii when the user explicitly edited the uniform
             // cornerRadius so the compositor does not ignore the new uniform value.
-            if (m_staged.cornerRadius != m_saved.cornerRadius) {
+            if (state.cornerRadius != m_saved.cornerRadius) {
                 obj.remove(QLatin1String("cornerRadii"));
             }
-            if (obj.contains(QLatin1String("activeBorderColor"))
-                || m_staged.activeBorderColor != m_saved.activeBorderColor) {
-                obj.insert(QLatin1String("activeBorderColor"), m_staged.activeBorderColor);
+            obj.insert(QLatin1String("activeBorderColor"), state.activeBorderColor);
+            obj.insert(QLatin1String("inactiveBorderColor"), state.inactiveBorderColor);
+            obj.insert(QLatin1String("shadowEnabled"), state.shadowEnabled);
+            obj.insert(QLatin1String("shadowRadius"), state.shadowRadius);
+            obj.insert(QLatin1String("shadowOffsetX"), state.shadowOffsetX);
+            obj.insert(QLatin1String("shadowOffsetY"), state.shadowOffsetY);
+            obj.insert(QLatin1String("shadowColor"), state.shadowColor);
+            if (state.borderPack.isEmpty() || state.borderPack == QLatin1String("border")) {
+                obj.remove(QLatin1String("borderPack"));
+            } else {
+                obj.insert(QLatin1String("borderPack"), state.borderPack);
             }
-            if (obj.contains(QLatin1String("inactiveBorderColor"))
-                || m_staged.inactiveBorderColor != m_saved.inactiveBorderColor) {
-                obj.insert(QLatin1String("inactiveBorderColor"), m_staged.inactiveBorderColor);
+            if (state.shadowPack.isEmpty() || state.shadowPack == QLatin1String("shadow")) {
+                obj.remove(QLatin1String("shadowPack"));
+            } else {
+                obj.insert(QLatin1String("shadowPack"), state.shadowPack);
             }
-            if (obj.contains(QLatin1String("shadowEnabled")) || m_staged.shadowEnabled != m_saved.shadowEnabled) {
-                obj.insert(QLatin1String("shadowEnabled"), m_staged.shadowEnabled);
-            }
-            if (obj.contains(QLatin1String("shadowRadius")) || m_staged.shadowRadius != m_saved.shadowRadius) {
-                obj.insert(QLatin1String("shadowRadius"), m_staged.shadowRadius);
-            }
-            if (obj.contains(QLatin1String("shadowOffsetX")) || m_staged.shadowOffsetX != m_saved.shadowOffsetX) {
-                obj.insert(QLatin1String("shadowOffsetX"), m_staged.shadowOffsetX);
-            }
-            if (obj.contains(QLatin1String("shadowOffsetY")) || m_staged.shadowOffsetY != m_saved.shadowOffsetY) {
-                obj.insert(QLatin1String("shadowOffsetY"), m_staged.shadowOffsetY);
-            }
-            if (obj.contains(QLatin1String("shadowColor")) || m_staged.shadowColor != m_saved.shadowColor) {
-                obj.insert(QLatin1String("shadowColor"), m_staged.shadowColor);
-            }
-            if (m_staged.borderPack != m_saved.borderPack) {
-                if (m_staged.borderPack.isEmpty() || m_staged.borderPack == QLatin1String("border")) {
-                    obj.remove(QLatin1String("borderPack"));
-                } else {
-                    obj.insert(QLatin1String("borderPack"), m_staged.borderPack);
+            if (state.surfacePackPaths.isEmpty()) {
+                obj.remove(QLatin1String("surfacePackPaths"));
+            } else {
+                QJsonArray pathArr;
+                for (const QString& p : state.surfacePackPaths) {
+                    pathArr.append(p);
                 }
+                obj.insert(QLatin1String("surfacePackPaths"), pathArr);
             }
-            if (m_staged.shadowPack != m_saved.shadowPack) {
-                if (m_staged.shadowPack.isEmpty() || m_staged.shadowPack == QLatin1String("shadow")) {
-                    obj.remove(QLatin1String("shadowPack"));
-                } else {
-                    obj.insert(QLatin1String("shadowPack"), m_staged.shadowPack);
+            if (state.decorationTheme.isEmpty()) {
+                obj.remove(QLatin1String("decorationTheme"));
+            } else {
+                obj.insert(QLatin1String("decorationTheme"), state.decorationTheme);
+            }
+            obj.insert(QLatin1String("themeFollowsPalette"), state.themeFollowsPalette);
+            if (state.themeSearchPaths.isEmpty()) {
+                obj.remove(QLatin1String("themeSearchPaths"));
+            } else {
+                QJsonArray themePaths;
+                for (const QString& p : state.themeSearchPaths) {
+                    themePaths.append(p);
                 }
+                obj.insert(QLatin1String("themeSearchPaths"), themePaths);
             }
-            if (obj.contains(QLatin1String("surfacePackPaths"))
-                || m_staged.surfacePackPaths != m_saved.surfacePackPaths) {
-                if (m_staged.surfacePackPaths.isEmpty()) {
-                    obj.remove(QLatin1String("surfacePackPaths"));
-                } else {
-                    QJsonArray pathArr;
-                    for (const QString& p : m_staged.surfacePackPaths) {
-                        pathArr.append(p);
-                    }
-                    obj.insert(QLatin1String("surfacePackPaths"), pathArr);
-                }
+            QJsonArray lbArr;
+            for (const QString& b : state.leftButtons) {
+                lbArr.append(b);
             }
-            if (obj.contains(QLatin1String("decorationTheme")) || m_staged.decorationTheme != m_saved.decorationTheme) {
-                if (m_staged.decorationTheme.isEmpty()) {
-                    obj.remove(QLatin1String("decorationTheme"));
-                } else {
-                    obj.insert(QLatin1String("decorationTheme"), m_staged.decorationTheme);
-                }
+            obj.insert(QLatin1String("leftButtons"), lbArr);
+            QJsonArray rbArr;
+            for (const QString& b : state.rightButtons) {
+                rbArr.append(b);
             }
-            if (obj.contains(QLatin1String("themeFollowsPalette"))
-                || m_staged.themeFollowsPalette != m_saved.themeFollowsPalette) {
-                obj.insert(QLatin1String("themeFollowsPalette"), m_staged.themeFollowsPalette);
-            }
-            if (obj.contains(QLatin1String("themeSearchPaths"))
-                || m_staged.themeSearchPaths != m_saved.themeSearchPaths) {
-                if (m_staged.themeSearchPaths.isEmpty()) {
-                    obj.remove(QLatin1String("themeSearchPaths"));
-                } else {
-                    QJsonArray themePaths;
-                    for (const QString& p : m_staged.themeSearchPaths) {
-                        themePaths.append(p);
-                    }
-                    obj.insert(QLatin1String("themeSearchPaths"), themePaths);
-                }
-            }
-            if (obj.contains(QLatin1String("leftButtons")) || m_staged.leftButtons != m_saved.leftButtons) {
-                QJsonArray lbArr;
-                for (const QString& b : m_staged.leftButtons) {
-                    lbArr.append(b);
-                }
-                obj.insert(QLatin1String("leftButtons"), lbArr);
-            }
-            if (obj.contains(QLatin1String("rightButtons")) || m_staged.rightButtons != m_saved.rightButtons) {
-                QJsonArray rbArr;
-                for (const QString& b : m_staged.rightButtons) {
-                    rbArr.append(b);
-                }
-                obj.insert(QLatin1String("rightButtons"), rbArr);
-            }
+            obj.insert(QLatin1String("rightButtons"), rbArr);
             root.insert(QLatin1String("decorations"), obj);
 
-            if (root.contains(QLatin1String("windows")) || windowsChanged) {
-                QJsonObject winObj = root.value(QLatin1String("windows")).toObject();
-                winObj.insert(QLatin1String("titlebarDoubleClick"), m_staged.titlebarDoubleClick);
-                winObj.insert(QLatin1String("titlebarMiddleClick"), m_staged.titlebarMiddleClick);
-                winObj.insert(QLatin1String("titlebarWheelUp"), m_staged.titlebarWheelUp);
-                winObj.insert(QLatin1String("titlebarWheelDown"), m_staged.titlebarWheelDown);
-                winObj.insert(QLatin1String("floatingPlacement"), m_staged.floatingPlacement);
-                winObj.insert(QLatin1String("resizeBorderPx"), m_staged.resizeBorderPx);
-                winObj.insert(QLatin1String("snapResistancePx"), m_staged.snapResistancePx);
-                winObj.insert(QLatin1String("inactiveDimStrength"), m_staged.inactiveDimStrength);
-                winObj.insert(QLatin1String("inactiveDimDurationMs"), m_staged.inactiveDimDurationMs);
-                root.insert(QLatin1String("windows"), winObj);
-            }
-        },
-        QStringLiteral("decorations"), err);
+            QJsonObject winObj = root.value(QLatin1String("windows")).toObject();
+            winObj.insert(QLatin1String("titlebarDoubleClick"), state.titlebarDoubleClick);
+            winObj.insert(QLatin1String("titlebarMiddleClick"), state.titlebarMiddleClick);
+            winObj.insert(QLatin1String("titlebarWheelUp"), state.titlebarWheelUp);
+            winObj.insert(QLatin1String("titlebarWheelDown"), state.titlebarWheelDown);
+            winObj.insert(QLatin1String("floatingPlacement"), state.floatingPlacement);
+            winObj.insert(QLatin1String("resizeBorderPx"), state.resizeBorderPx);
+            winObj.insert(QLatin1String("snapResistancePx"), state.snapResistancePx);
+            winObj.insert(QLatin1String("inactiveDimStrength"), state.inactiveDimStrength);
+            winObj.insert(QLatin1String("inactiveDimDurationMs"), state.inactiveDimDurationMs);
+            root.insert(QLatin1String("windows"), winObj);
+        };
+    };
+    const bool committed = m_store->saveChanges(write(m_saved), write(m_staged), QStringLiteral("decorations"), err);
 
     if (!committed) {
         Q_EMIT applyResult(false, err);

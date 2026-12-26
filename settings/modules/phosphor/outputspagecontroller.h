@@ -177,16 +177,21 @@ private:
         double fallbackScale = 0.0; ///< 0.0 = automatic (unset)
         QString fallbackVrr = QStringLiteral("inherit");
         QString fallbackHdr = QStringLiteral("inherit");
-        bool hasFallbackSection = false;
+        /// The file has a placement for new monitors. The default one counts too: it is then a rule of the user.
+        bool namesFallbackPlacement = false;
         QList<SavedOutputEntry> savedOutputs;
         QString activeDisplayProfile;
         QList<DisplayProfileEntry> displayProfiles;
 
         bool operator==(const DisplayState& other) const noexcept;
-        [[nodiscard]] bool fallbackIsDefault() const noexcept;
     };
 
     [[nodiscard]] bool loadFromStore(DisplayState& outState, QString& errorOut) const;
+    void writeState(QJsonObject& root, const DisplayState& state) const;
+    /// The entries of @p list that the page shows. The others are wrong.
+    [[nodiscard]] static QList<SavedOutputEntry> shownOutputs(const QJsonArray& list);
+    [[nodiscard]] static QJsonArray withOutputs(const QJsonArray& before, const QList<SavedOutputEntry>& shown,
+                                                const QList<SavedOutputEntry>& edited);
     [[nodiscard]] static QString normalizeVrrMode(const QString& mode);
     [[nodiscard]] static QString normalizeOptionalVrrMode(const QString& mode);
     [[nodiscard]] static QString normalizeOptionalTriState(const QString& mode);
@@ -195,6 +200,8 @@ private:
     [[nodiscard]] static double normalizeSdrBrightness(double nits);
     [[nodiscard]] static QVariantMap snapshotLiveOutput(const QVariantMap& liveOutput);
     [[nodiscard]] static QVariantMap normalizeSavedOutput(const QVariantMap& raw);
+    /// mergeEntryJson() for an entry that the user replaces as a whole. It leaves no wrong setting.
+    [[nodiscard]] static QJsonObject replacedEntryJson(const QJsonObject& base, const QVariantMap& normalized);
     [[nodiscard]] static QJsonObject mergeEntryJson(const QJsonObject& base, const QVariantMap& normalized);
     [[nodiscard]] static bool matchesSavedOutputKey(const QVariantMap& a, const QVariantMap& b);
     void setStaged(const DisplayState& next);

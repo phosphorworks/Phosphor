@@ -50,12 +50,36 @@ public:
     /// Reload and snapshot the JSON root. Returns false without modifying
     /// @p outRoot when the file exists but cannot be opened or parsed.
     [[nodiscard]] bool readRoot(QJsonObject& outRoot, QString& errorOut) const;
+    /// The section, with the first spelling of each setting
     [[nodiscard]] bool readSectionObject(const QString& section, QJsonObject& outObj, QString& errorOut) const;
     [[nodiscard]] bool readSectionArray(const QString& section, QJsonArray& outArr, QString& errorOut) const;
 
     bool writeSectionObject(const QString& section, const QJsonObject& obj, QString& errorOut);
     bool writeSectionArray(const QString& section, const QJsonArray& arr, QString& errorOut);
     bool mutateRoot(const std::function<void(QJsonObject&)>& mutator, const QString& sectionLabel, QString& errorOut);
+    /// Saves what the user changed on a page. @p writeShown writes the settings as the page read them.
+    /// @p writeEdited writes them as they are now. Only the difference goes into the file.
+    bool saveChanges(const std::function<void(QJsonObject&)>& writeShown,
+                     const std::function<void(QJsonObject&)>& writeEdited, const QString& sectionLabel,
+                     QString& errorOut);
+    /// saveChanges() for a page with one section. @p write puts a state of the page into the section.
+    template<typename State, typename Write>
+    bool saveSection(const QString& section, const State& shown, const State& edited, const Write& write,
+                     QString& errorOut)
+    {
+        const auto writer = [&section, &write](const State& state) {
+            return [&section, &write, &state](QJsonObject& root) {
+                QJsonObject object = root.value(section).toObject();
+                write(state, object);
+                if (object.isEmpty()) {
+                    root.remove(section);
+                } else {
+                    root.insert(section, object);
+                }
+            };
+        };
+        return saveChanges(writer(shown), writer(edited), section, errorOut);
+    }
     /// Atomically replace the entire JSON root without reading the current file first.
     /// Used by validated config import so a valid backup can recover a corrupt config.json.
     bool replaceRootDirect(const QJsonObject& root, const QString& sectionLabel, QString& errorOut);

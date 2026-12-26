@@ -242,24 +242,20 @@ void CursorPageController::apply()
         return;
     }
 
-    QJsonObject obj;
     QString err;
-    if (!m_store->readSectionObject(QStringLiteral("cursor"), obj, err)) {
-        Q_EMIT applyResult(false, err);
-        return;
-    }
-    if (m_staged.theme.isEmpty()) {
-        obj.remove(QLatin1String("theme"));
-    } else {
-        obj.insert(QLatin1String("theme"), m_staged.theme);
-    }
-    obj.insert(QLatin1String("size"), m_staged.size);
-    obj.insert(QLatin1String("hideAfterInactiveMs"), m_staged.hideAfterInactiveMs);
-    obj.insert(QLatin1String("hideWhenTyping"), m_staged.hideWhenTyping);
-    obj.insert(QLatin1String("hardwarePolicy"), m_staged.hardwarePolicy);
-    obj.insert(QLatin1String("shakeToFind"), m_staged.shakeToFind);
-
-    if (!m_store->writeSectionObject(QStringLiteral("cursor"), obj, err)) {
+    const auto write = [](const CursorState& state, QJsonObject& obj) {
+        if (state.theme.isEmpty()) {
+            obj.remove(QLatin1String("theme"));
+        } else {
+            obj.insert(QLatin1String("theme"), state.theme);
+        }
+        obj.insert(QLatin1String("size"), state.size);
+        obj.insert(QLatin1String("hideAfterInactiveMs"), state.hideAfterInactiveMs);
+        obj.insert(QLatin1String("hideWhenTyping"), state.hideWhenTyping);
+        obj.insert(QLatin1String("hardwarePolicy"), state.hardwarePolicy);
+        obj.insert(QLatin1String("shakeToFind"), state.shakeToFind);
+    };
+    if (!m_store->saveSection(QStringLiteral("cursor"), m_saved, m_staged, write, err)) {
         Q_EMIT applyResult(false, err);
         return;
     }

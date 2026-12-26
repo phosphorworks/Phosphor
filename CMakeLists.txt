@@ -150,6 +150,40 @@ function(phosphor_add_wayland_client_protocol target xml_rel_path base_name gene
     endif()
 endfunction()
 
+# What the compositor and the module of the settings program share: the words of the input and workspace
+# settings, without Qt, and the checks of config.json. The module is a plugin, so both are position independent. They need no other part of the
+# compositor and no part of the settings program.
+add_library(phosphor_input_words STATIC
+    src/core/InputWords.h
+    src/core/inputwords.cpp
+    src/core/WorkspaceConfig.h
+)
+target_include_directories(phosphor_input_words PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(phosphor_input_words PUBLIC PkgConfig::XKBCOMMON)
+
+add_library(phosphor_config_checks STATIC
+    src/backend/VrrMode.h
+    src/config/ConfigKeys.h
+    src/config/configkeys.cpp
+    src/config/PluginsConfig.h
+)
+target_link_libraries(phosphor_config_checks
+    PUBLIC
+        phosphor_input_words
+        Qt6::Core
+    PRIVATE
+        Qt6::Gui
+)
+
+set_target_properties(phosphor_input_words phosphor_config_checks PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    foreach(_phosphor_checks_target IN ITEMS phosphor_input_words phosphor_config_checks)
+        target_compile_options(${_phosphor_checks_target} PRIVATE
+            -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+        )
+    endforeach()
+endif()
+
 # phosphor_core deliberately does not link Qt6::Core so the Qt-free core
 # boundary (workspace#32 rule 8) is enforced at compile time.
 add_library(phosphor_core STATIC
@@ -438,6 +472,7 @@ target_include_directories(phosphor_core
 
 target_link_libraries(phosphor_core
     PUBLIC
+        phosphor_input_words
         PkgConfig::WAYLAND_SERVER
         PkgConfig::XKBCOMMON
         PkgConfig::LIBDRM
@@ -783,8 +818,6 @@ add_library(phosphor_session STATIC
     src/config/SurfacePackTheme.h
     src/config/surfacepacktheme.cpp
     src/config/PhosphorConfig.h
-    src/config/ConfigKeys.h
-    src/config/configkeys.cpp
     src/config/phosphorconfig.cpp
     src/session/DesktopNotifier.h
     src/session/desktopnotifier.cpp
@@ -798,6 +831,7 @@ add_library(phosphor_session STATIC
 
 target_link_libraries(phosphor_session
     PUBLIC
+        phosphor_config_checks
         phosphor_core
         phosphor_xwayland
         PhosphorFsLoader::PhosphorFsLoader

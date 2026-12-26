@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <unordered_set>
 
 namespace Phosphor {
 
@@ -1130,6 +1131,10 @@ bool PhosphorConfigManager::reload()
 
     if (hasBindsArray) {
         const QJsonArray arr = root.value(QLatin1String("binds")).toArray();
+        std::unordered_set<std::string> ids;
+        for (const QJsonValue& val : arr) {
+            ids.insert(val.toObject().value(QLatin1String("id")).toString().trimmed().toStdString());
+        }
         int idx = 0;
         for (const QJsonValue& val : arr) {
             if (!val.isObject()) {
@@ -1195,8 +1200,11 @@ bool PhosphorConfigManager::reload()
             }
             ConfigBindEntry entry;
             entry.id = rawId;
-            if (entry.id.empty()) {
-                entry.id = "config-bind-" + std::to_string(idx);
+            // An entry replaces another one with the same ID, so a made ID is one that no entry has.
+            for (int n = idx; entry.id.empty(); ++n) {
+                if (const std::string id = "config-bind-" + std::to_string(n); ids.insert(id).second) {
+                    entry.id = id;
+                }
             }
             entry.combo = combo;
             entry.trigger = trigger;
@@ -2055,7 +2063,7 @@ bool PhosphorConfigManager::reload()
                 const QJsonObject envObj = envVal.toObject();
                 for (auto it = envObj.constBegin(); it != envObj.constEnd(); ++it) {
                     const QString key = it.key().trimmed();
-                    if (!SessionManager::isValidUserEnvironmentName(key)) {
+                    if (!isValidEnvironmentName(key)) {
                         qCWarning(lcPhosphorConfig) << "Ignoring invalid startup.environment variable name:" << key;
                         continue;
                     }
@@ -3239,44 +3247,25 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
 
 QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, const QString& sourceLabel)
 {
-    QVariantList errors;
-    QVariantList warnings;
-    auto addDiag = [](QVariantList& list, const QString& path, const QString& severity, const QString& message) {
-        QVariantMap d;
-        d.insert(QStringLiteral("path"), path);
-        d.insert(QStringLiteral("severity"), severity);
-        d.insert(QStringLiteral("message"), message);
-        list.append(d);
-    };
-
     const auto settings = PhosphorFsLoader::parseSettings(bytes);
     if (!settings) {
         const PhosphorFsLoader::SettingsFileMistake& mistake = settings.error();
-        addDiag(errors, QStringLiteral("$"), QStringLiteral("error"),
-                mistake.line > 0 ? QStringLiteral("Line %1: %2.").arg(mistake.line).arg(mistake.reason)
-                                 : mistake.reason + QLatin1Char('.'));
-        QVariantMap out;
-        out.insert(QStringLiteral("valid"), false);
-        out.insert(QStringLiteral("path"), sourceLabel);
-        out.insert(QStringLiteral("errors"), errors);
-        out.insert(QStringLiteral("warnings"), warnings);
-        return out;
+        const QVariantMap line{{QStringLiteral("path"), QStringLiteral("$")},
+                               {QStringLiteral("severity"), QStringLiteral("error")},
+                               {QStringLiteral("message"),
+                                mistake.line > 0 ? QStringLiteral("Line %1: %2.").arg(mistake.line).arg(mistake.reason)
+                                                 : mistake.reason + QLatin1Char('.')}};
+        return {{QStringLiteral("valid"), false},
+                {QStringLiteral("path"), sourceLabel},
+                {QStringLiteral("errors"), QVariantList{line}},
+                {QStringLiteral("warnings"), QVariantList{}}};
     }
 
-    const QJsonObject& root = *settings;
-    for (const QString& key : unknownConfigKeys(root)) {
-        addDiag(warnings, key, QStringLiteral("warning"), QStringLiteral("Unknown setting."));
-    }
-    for (const ConfigMistake& mistake : checkConfig(root, {}).mistakes) {
-        addDiag(errors, mistake.path, QStringLiteral("error"), mistake.reason + QLatin1Char('.'));
-    }
-
-    QVariantMap out;
-    out.insert(QStringLiteral("valid"), errors.isEmpty());
-    out.insert(QStringLiteral("path"), sourceLabel);
-    out.insert(QStringLiteral("errors"), errors);
-    out.insert(QStringLiteral("warnings"), warnings);
-    return out;
+    const ConfigReport report = configReport(*settings);
+    return {{QStringLiteral("valid"), report.errors.isEmpty()},
+            {QStringLiteral("path"), sourceLabel},
+            {QStringLiteral("errors"), report.errors},
+            {QStringLiteral("warnings"), report.warnings}};
 }
 
 QVariantMap PhosphorConfigManager::validateFile(const QString& path) const

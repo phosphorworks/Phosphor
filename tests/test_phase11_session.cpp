@@ -3,6 +3,7 @@
 
 #include <backend/HeadlessBackend.h>
 #include <config/ConfigFileWatcher.h>
+#include <config/ConfigKeys.h>
 #include <config/PhosphorConfig.h>
 #include <config/SurfacePackTheme.h>
 #include <core/Compositor.h>
@@ -2725,10 +2726,10 @@ private Q_SLOTS:
         QCOMPARE(env2c.value(QStringLiteral("MY_CUSTOM_FLAG")), QStringLiteral("42"));
         QCOMPARE(env2c.value(QStringLiteral("WAYLAND_DISPLAY")), QStringLiteral("wayland-test-2c"));
         QVERIFY(!env2c.contains(QStringLiteral("LD_PRELOAD")));
-        QVERIFY(!SessionManager::isValidUserEnvironmentName(QStringLiteral("LD_PRELOAD")));
-        QVERIFY(!SessionManager::isValidUserEnvironmentName(QStringLiteral("DISPLAY")));
-        QVERIFY(!SessionManager::isValidUserEnvironmentName(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET")));
-        QVERIFY(!SessionManager::isValidUserEnvironmentName(QStringLiteral("BASH_ENV")));
+        QVERIFY(!isValidEnvironmentName(QStringLiteral("LD_PRELOAD")));
+        QVERIFY(!isValidEnvironmentName(QStringLiteral("DISPLAY")));
+        QVERIFY(!isValidEnvironmentName(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET")));
+        QVERIFY(!isValidEnvironmentName(QStringLiteral("BASH_ENV")));
 
         startupMgr.runStartupCommands();
         QCOMPARE(launchedStartup.size(), 2);
