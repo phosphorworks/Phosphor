@@ -14604,6 +14604,45 @@ private Q_SLOTS:
         QCOMPARE(QSize(now.width, now.height), QSize(own.width, own.height));
     }
 
+    /// A window opens as a tile, floats for a moment at a place that the user gives it, and is a tile again. The user
+    /// ends the mode, and the window goes to that place. It does so when no mode comes next, too.
+    void testATileGoesToItsFreePlaceWhenItsModeEnds_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::addColumn<int>("next");
+        QTest::newRow("tiling, then snapping") << int(WorkspaceLayoutMode::Autotile) << int(WorkspaceLayoutMode::Snap);
+        QTest::newRow("tiling, then off") << int(WorkspaceLayoutMode::Autotile) << int(WorkspaceLayoutMode::Off);
+        QTest::newRow("scrolling, then snapping") << int(WorkspaceLayoutMode::Scroll) << int(WorkspaceLayoutMode::Snap);
+        QTest::newRow("scrolling, then off") << int(WorkspaceLayoutMode::Scroll) << int(WorkspaceLayoutMode::Off);
+    }
+    void testATileGoesToItsFreePlaceWhenItsModeEnds()
+    {
+        QFETCH(const int, mode);
+        QFETCH(const int, next);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-freetile")));
+        const WorkspaceId home = f.comp.activeWorkspace();
+        const bool tiles = WorkspaceLayoutMode(mode) == WorkspaceLayoutMode::Autotile;
+        QVERIFY(f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode(mode), tiles ? "p6-test-split" : ""));
+        QVERIFY(f.settle());
+        QVERIFY(f.open(0, "app.freetile", 300, 200));
+        const ViewId window = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.isViewTiled(window));
+        QVERIFY(f.comp.setViewFloating(window, true));
+        QVERIFY(f.settle());
+        const RectI place{140, 120, 420, 310};
+        QVERIFY(f.moveWindowTo(window, place));
+        QVERIFY(f.comp.setViewFloating(window, false));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(window));
+        QVERIFY(f.comp.viewFrameGeometry(window) != place);
+
+        QVERIFY(f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode(next)));
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(window));
+        QCOMPARE(f.comp.viewFrameGeometry(window), place);
+    }
+
     /// The user floats a group, and then its workspace tiles, or the user minimizes it. The other tab gets no zone from
     /// the first one.
     void testAFloatingGroupThatIsAwayTakesNoZone_data()
@@ -14865,8 +14904,8 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QVERIFY(f.comp.setViewFloating(window, true));
         QVERIFY(f.settle());
+        auto* const layouts = f.placement->runtime()->layoutService();
         if (isOtherLayout) {
-            auto* const layouts = f.placement->runtime()->layoutService();
             const QString layoutId = layouts->createLayout(QStringLiteral("Other"), QStringLiteral("columns"));
             layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(),
                                         WorkspaceLayoutMode(mode) == WorkspaceLayoutMode::Autotile ? 1 : 2, layoutId,
@@ -14883,6 +14922,13 @@ private Q_SLOTS:
             QVERIFY(f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Off));
             QVERIFY(f.settle());
             QVERIFY(f.comp.activateWorkspace(home));
+            QVERIFY(f.settle());
+            // A change of the layouts ends the zones that the layout of the workspace does not have. A workspace that
+            // tiled has the default layout while it is off.
+            const QString later = layouts->createLayout(QStringLiteral("Later"), QStringLiteral("columns"));
+            QVERIFY(!later.isEmpty());
+            f.placement->runtime()->settings()->setDefaultLayoutId(later);
+            QVERIFY(!layouts->createLayout(QStringLiteral("Last"), QStringLiteral("columns")).isEmpty());
             QVERIFY(f.settle());
         }
         QVERIFY(f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Snap));
