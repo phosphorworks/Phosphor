@@ -427,6 +427,36 @@ bool KmsDevice::setOutputHdr(OutputId outputId, bool enabled, const ColorImageDe
     return true;
 }
 
+bool KmsDevice::takeHdrRefusal(OutputId outputId) noexcept
+{
+    KmsOutput* const out = findOutputById(outputId);
+    return out && std::exchange(out->hdrRefused, false);
+}
+
+void KmsDevice::giveUpRefusedHdr(KmsOutput& out, const KmsStagedOutputState& refused)
+{
+    // A modeset with no HDR change keeps the HDR that the output had.
+    const bool hasHdr = refused.hasHdrUpdate ? refused.hdrEnabled : refused.fullModesetRequired && out.hdrEnabled;
+    if (!hasHdr) {
+        return;
+    }
+    KmsStagedOutputState sdr = refused;
+    sdr.hasHdrUpdate = true;
+    sdr.hdrEnabled = false;
+    if (const KmsConnectorInfo* const conn = findConnector(out.connectorId); conn && sdr.setMaxBpc) {
+        // The link can be too slow for the 10 bits of HDR.
+        sdr.maxBpc = computeMaxBpcForFormat(DRM_FORMAT_XRGB8888, conn->minBpc, conn->maxBpc);
+    }
+    // HDR is the reason when the same frame goes without it and still does not go with it.
+    if (!testOrCommitStaged({sdr}, /*commit=*/false) || testOrCommitStaged({refused}, /*commit=*/false)) {
+        return;
+    }
+    out.desiredHdrEnabled = false;
+    out.hdrUpdatePending = true;
+    out.hdrRefused = true;
+    m_scanoutConfigCache.clear();
+}
+
 bool KmsDevice::supportsOverlayPlanes(OutputId outputId) const noexcept
 {
     const KmsOutput* const out = findOutputById(outputId);
@@ -1085,6 +1115,7 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
         destroyCompositorBlob(rec.damageBlobId);
 
         if (!wantActive) {
+            out->isPictureLost = true;
             out->pendingPowerOff = false;
             out->currentFbId = 0;
             out->currentFbKey = 0;
@@ -1147,6 +1178,7 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
                 // A commit without a mode does not take the place of a modeset that is still due.
                 if (st.fullModesetRequired || st.hasMode) {
                     out->fullModesetRequired = false;
+                    out->isPictureLost = false;
                     out->clearLinkStatus = false;
                 }
             } else if (st.hasMode) {
@@ -1195,6 +1227,7 @@ bool KmsDevice::applyOutputConfiguration(const std::vector<OutputConfigProposal>
             }
         }
     } const blackBufferGuard{*m_ops, m_drmFd, blackBuffers};
+    std::vector<std::uint32_t> hdrWithNextFrame;
 
     for (const OutputConfigProposal& prop : proposals) {
         const KmsOutput* const out = findOutputById(prop.output);
@@ -1219,15 +1252,27 @@ bool KmsDevice::applyOutputConfiguration(const std::vector<OutputConfigProposal>
         st.clearLinkStatus = out->clearLinkStatus;
         // A refusal of HDR must not keep an output dark. The compositor sends HDR after the output is on.
         const bool wantsHdr = out->desiredHdrEnabled && (out->enabled || !prop.enabled);
+        // An HDR change that waits for a frame goes on waiting. A refusal of it must not refuse the modes of all
+        // outputs, and only a frame has the way back to SDR.
+        const bool isHdrLater = wantsHdr && prop.enabled && out->hdrUpdatePending;
+        // The same goes for the HDR that a waking output had before. Its next frame brings it back.
+        const bool isDark = wantsHdr && prop.enabled && out->hdrEnabled && out->isPictureLost;
         if (conn->hasMaxBpc) {
             st.setMaxBpc = true;
-            std::uint64_t bpc = computeMaxBpcForFormat(out->currentScanoutFormat, conn->minBpc, conn->maxBpc);
-            if (wantsHdr && conn->maxBpc >= 10) {
+            // The last HDR frame had 10 bits, and a slow link can refuse them too.
+            const bool isWithoutPicture = !out->enabled || out->isPictureLost;
+            std::uint64_t bpc = computeMaxBpcForFormat(
+                isWithoutPicture ? DRM_FORMAT_XRGB8888 : out->currentScanoutFormat, conn->minBpc, conn->maxBpc);
+            if (wantsHdr && !isWithoutPicture && (!isHdrLater || out->hdrEnabled) && conn->maxBpc >= 10) {
                 bpc = std::max<std::uint64_t>(bpc, 10);
             }
             st.maxBpc = std::clamp(bpc, conn->minBpc > 0 ? conn->minBpc : 8, conn->maxBpc > 0 ? conn->maxBpc : bpc);
         }
-        if (out->hdrUpdatePending || wantsHdr != out->desiredHdrEnabled) {
+        if (isDark) {
+            st.hasHdrUpdate = true;
+            st.hdrEnabled = false;
+            hdrWithNextFrame.push_back(st.connectorId);
+        } else if (!isHdrLater && (out->hdrUpdatePending || wantsHdr != out->desiredHdrEnabled)) {
             st.hasHdrUpdate = true;
             st.hdrEnabled = wantsHdr;
             st.hdrDescription = out->desiredHdrDescription;
@@ -1303,6 +1348,12 @@ bool KmsDevice::applyOutputConfiguration(const std::vector<OutputConfigProposal>
             }
         }
         releaseRetiredFramebuffers();
+        for (const std::uint32_t connectorId : hdrWithNextFrame) {
+            if (KmsOutput* const out = findOutputByConnector(connectorId)) {
+                out->desiredHdrEnabled = true;
+                out->hdrUpdatePending = true;
+            }
+        }
         for (const OutputConfigProposal& prop : proposals) {
             // A flip that completes later must not bring back the rectangle from before the commit.
             if (KmsOutput* const out = findOutputById(prop.output)) {
@@ -1401,6 +1452,7 @@ bool KmsDevice::setOutputPowerMode(OutputId outputId, bool powerOn)
             out->powerOn = false;
             out->pendingPowerOff = false;
             out->fullModesetRequired = true;
+            out->isPictureLost = true;
             clearOverlayPlanes(outputId);
             disableHardwareCursorPlane(*out);
             out->currentFbId = 0;
@@ -1851,6 +1903,9 @@ bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& bu
     st.damageClips = std::move(damageClips);
 
     const bool ok = testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData(*out));
+    if (!ok) {
+        giveUpRefusedHdr(*out, st);
+    }
     closeFence();
     if (overlayInFence >= 0) {
         ::close(overlayInFence);
@@ -2351,6 +2406,7 @@ bool KmsDevice::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremu
     }
 
     if (!testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData(*out))) {
+        giveUpRefusedHdr(*out, st);
         return false;
     }
     if (out->overlayStaged) {
@@ -3114,6 +3170,7 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
             if (isBadLink) {
                 existing->clearLinkStatus = true;
                 existing->fullModesetRequired = true;
+                existing->isPictureLost = true;
             }
             const bool hasNewModes = newModesConnIds.contains(asgn.connectorId);
             if (newMode || isBadLink || hasNewModes) {
@@ -3250,6 +3307,7 @@ std::vector<std::uint32_t> KmsDevice::turnAllPipesOff(const std::vector<KmsConne
         out.currentFbKey = 0;
         out.currentHasCustomRect = false;
         out.fullModesetRequired = true;
+        out.isPictureLost = true;
         out.hwCursorActive = false;
         out.hwCursorVisible = false;
         out.cursorCommitPending = false;
@@ -3271,6 +3329,7 @@ void KmsDevice::onSessionResumed()
     // Commit ACTIVE=0 on disabled or DPMS-off outputs in case another VT enabled them.
     for (KmsOutput& out : m_outputs) {
         out.fullModesetRequired = true;
+        out.isPictureLost = true;
         out.flipPending = false;
         out.pendingPowerOff = false;
         out.pendingWasAsyncFlip = false;

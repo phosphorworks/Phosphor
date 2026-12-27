@@ -371,8 +371,8 @@ std::vector<OutputState> Compositor::restoreOutputStates(std::vector<OutputState
 {
     const std::vector<OutputState> now = outputStates();
     for (const OutputState& state : target) {
-        // An HDR update that waits for a frame is a part of each request. When the hardware refuses it, it would keep
-        // the old mode away too.
+        // The HDR of an output that is on is a part of each request. When the hardware refuses it, it would keep the
+        // old mode away too.
         if (!state.hdr) {
             (void)setOutputHdr(state.output, false);
         }

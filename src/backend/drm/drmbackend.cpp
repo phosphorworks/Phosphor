@@ -838,7 +838,9 @@ bool DrmBackend::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& b
                                     const OutputDamageRing::DamageList& damagePx, bool allowAsyncFlip)
 {
     if (KmsDevice* const kms = kmsForOutput(outputId)) {
-        return kms->presentDmabufFrame(outputId, buffer, renderDoneSyncFd, damagePx, allowAsyncFlip);
+        const bool shown = kms->presentDmabufFrame(outputId, buffer, renderDoneSyncFd, damagePx, allowAsyncFlip);
+        followHdrRefusal(*kms, outputId);
+        return shown;
     }
     if (renderDoneSyncFd >= 0) {
         ::close(renderDoneSyncFd);
@@ -851,7 +853,19 @@ bool DrmBackend::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPrem
                                  const OutputDamageRing::DamageList& damagePx)
 {
     KmsDevice* const kms = kmsForOutput(outputId);
-    return kms && kms->presentShmFrame(outputId, rgbaPremul, width, height, strideBytes, damagePx);
+    if (!kms) {
+        return false;
+    }
+    const bool shown = kms->presentShmFrame(outputId, rgbaPremul, width, height, strideBytes, damagePx);
+    followHdrRefusal(*kms, outputId);
+    return shown;
+}
+
+void DrmBackend::followHdrRefusal(KmsDevice& kms, OutputId outputId)
+{
+    if (kms.takeHdrRefusal(outputId) && m_compositor) {
+        m_compositor->onBackendHdrRefused(outputId);
+    }
 }
 
 void DrmBackend::setQuitCallback(void (*fn)(void*), void* userData)

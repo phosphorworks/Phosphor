@@ -6012,6 +6012,9 @@ void Compositor::flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOut
 void Compositor::applyCommits()
 {
     PHOSPHOR_ZONE_SCOPED_N("Compositor::applyCommits");
+    for (const OutputId id : std::exchange(m_outputsRefusedHdr, {})) {
+        showInSdr(id);
+    }
     const std::uint64_t nowNs = currentMonotonicNs();
     (void)m_wlCommitTiming.advanceTime(nowNs);
     (void)tryCompleteLayoutTransaction(nowNs);
@@ -21411,7 +21414,9 @@ bool Compositor::setOutputColorManagement(OutputId id, float hdrMinLuminanceNits
             makeHdrPqImageDescription(oh->hdrMaxLuminanceNits, oh->hdrMaxFallNits, oh->hdrMinLuminanceNits,
                                       oh->sdrBrightnessNits, m_wpColorManagement.allocateIdentity());
         if (m_backend && m_backend->supportsHdr(id)) {
-            (void)m_backend->setOutputHdr(id, true, oh->colorDescription);
+            if (m_backend->setOutputHdr(id, true, oh->colorDescription)) {
+                std::erase(m_outputsRefusedHdr, id);
+            }
         }
         m_wpColorManagement.notifyOutputImageDescriptionChanged(id, oh->colorDescription.identity);
         m_outputManager.notifyOutputUpdated(id);
@@ -21759,18 +21764,45 @@ void Compositor::syncBackendOutputHdr(OutputId id)
         return;
     }
     if (!m_backend->supportsHdr(id) || !m_backend->setOutputHdr(id, true, oh->colorDescription)) {
-        oh->hdrEnabled = false;
-        oh->colorDescription =
-            makeDefaultSdrImageDescription(oh->sdrBrightnessNits, m_wpColorManagement.allocateIdentity());
-        m_wpColorManagement.notifyOutputImageDescriptionChanged(id, oh->colorDescription.identity);
-        m_outputManager.notifyOutputUpdated(id);
-        invalidateOutputBuffers(id);
-        if (m_observer.onOutputUpdated) {
-            m_observer.onOutputUpdated(m_observer.userData, id, *oh, *oc);
+        showInSdr(id);
+        return;
+    }
+    std::erase(m_outputsRefusedHdr, id);
+}
+
+void Compositor::onBackendHdrRefused(OutputId id)
+{
+    if (!std::ranges::contains(m_outputsRefusedHdr, id)) {
+        m_outputsRefusedHdr.push_back(id);
+    }
+}
+
+void Compositor::showInSdr(OutputId id)
+{
+    OutputHot* const oh = m_outputs.hot(id);
+    const OutputCold* const oc = m_outputs.cold(id);
+    if (!oh || !oc || !oh->hdrEnabled) {
+        return;
+    }
+    oh->hdrEnabled = false;
+    if (m_unconfirmedOutputs) {
+        // The user did not choose this. When nobody confirms the change, the HDR from before comes back with the old
+        // mode.
+        const auto applied = std::ranges::find(m_unconfirmedOutputs->applied, id, &OutputState::output);
+        if (applied != m_unconfirmedOutputs->applied.end()) {
+            applied->hdr = false;
         }
-        if (m_placementObserver.onOutputUpdated) {
-            m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *oh, *oc);
-        }
+    }
+    oh->colorDescription =
+        makeDefaultSdrImageDescription(oh->sdrBrightnessNits, m_wpColorManagement.allocateIdentity());
+    m_wpColorManagement.notifyOutputImageDescriptionChanged(id, oh->colorDescription.identity);
+    m_outputManager.notifyOutputUpdated(id);
+    invalidateOutputBuffers(id);
+    if (m_observer.onOutputUpdated) {
+        m_observer.onOutputUpdated(m_observer.userData, id, *oh, *oc);
+    }
+    if (m_placementObserver.onOutputUpdated) {
+        m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *oh, *oc);
     }
 }
 
@@ -21797,6 +21829,7 @@ bool Compositor::setOutputHdr(OutputId id, bool enabled)
             return false;
         }
     }
+    std::erase(m_outputsRefusedHdr, id);
 
     oh->hdrEnabled = enabled;
     oh->colorDescription = nextDesc;
@@ -21837,7 +21870,9 @@ bool Compositor::setOutputSdrBrightness(OutputId id, float nits)
         || std::abs(prevDesc.masteringMaxLuminanceNits - oh->colorDescription.masteringMaxLuminanceNits) > 1e-3f
         || std::abs(prevDesc.masteringMinLuminanceNits - oh->colorDescription.masteringMinLuminanceNits) > 1e-4f;
     if (oh->hdrEnabled && drmMetadataChanged && m_backend && m_backend->supportsHdr(id)) {
-        (void)m_backend->setOutputHdr(id, true, oh->colorDescription);
+        if (m_backend->setOutputHdr(id, true, oh->colorDescription)) {
+            std::erase(m_outputsRefusedHdr, id);
+        }
     }
     m_wpColorManagement.notifyOutputImageDescriptionChanged(id, oh->colorDescription.identity);
     m_outputManager.notifyOutputUpdated(id);

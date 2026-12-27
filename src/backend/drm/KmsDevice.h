@@ -67,7 +67,10 @@ struct KmsOutput
     bool desiredHdrEnabled = false;
     bool hdrUpdatePending = false;
     ColorImageDescription desiredHdrDescription{};
+    bool hdrRefused = false; ///< See KmsDevice::takeHdrRefusal().
     bool fullModesetRequired = true;
+    /// The screen shows no picture of this output, or another session drew over it. A commit with a picture ends it.
+    bool isPictureLost = false;
     bool clearLinkStatus = false;
     KmsMode currentMode{};
     /// The mode of the last commit. A hotplug can change currentMode before the next one.
@@ -209,6 +212,9 @@ public:
 
     [[nodiscard]] bool supportsHdr(OutputId outputId) const noexcept;
     [[nodiscard]] bool setOutputHdr(OutputId outputId, bool enabled, const ColorImageDescription& description);
+    /// Whether the hardware refused the HDR of the last frame. The next frame is then in SDR, so the caller must draw
+    /// it so. A second call gives false.
+    [[nodiscard]] bool takeHdrRefusal(OutputId outputId) noexcept;
 
     [[nodiscard]] bool supportsOverlayPlanes(OutputId outputId) const noexcept;
     [[nodiscard]] std::vector<DrmFormatModifier> overlayPlaneFormats(OutputId outputId) const;
@@ -451,6 +457,10 @@ private:
     [[nodiscard]] std::vector<std::uint32_t> turnAllPipesOff(const std::vector<KmsConnectorInfo>& present);
     [[nodiscard]] bool ensureCursorBuffers(KmsOutput& out);
     [[nodiscard]] bool ensureShmFallbackBuffers(KmsOutput& out, std::uint32_t width, std::uint32_t height);
+
+    /// Goes on in SDR when HDR is the only reason why the hardware refused @p refused. Otherwise the monitor would stay
+    /// dark, because each frame has the same HDR change.
+    void giveUpRefusedHdr(KmsOutput& out, const KmsStagedOutputState& refused);
 
     [[nodiscard]] bool tryAsyncAtomicFlip(KmsOutput& out, std::uint32_t fbId, int atomicInFence,
                                           const std::vector<drm_mode_rect>& damageClips);

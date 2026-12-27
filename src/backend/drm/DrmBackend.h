@@ -258,6 +258,9 @@ private:
 
     void (*m_quitCallback)(void*) = nullptr;
     void* m_quitUserData = nullptr;
+    /// Tells the compositor when the hardware refused the HDR of the last frame of @p outputId.
+    void followHdrRefusal(KmsDevice& kms, OutputId outputId);
+
     void (*m_frameReadyCallback)(void*, OutputId) = nullptr;
     void* m_frameReadyUserData = nullptr;
 

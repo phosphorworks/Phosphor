@@ -323,6 +323,8 @@ struct MockKmsState
     int refusedModeWidth = 0;
     /// Refuse the metadata of HDR.
     bool refusesHdr = false;
+    /// Refuse 10 bits for each channel, as a slow link does.
+    bool refusesTenBits = false;
     /// Refuse each request after which more than this number of CRTCs is on, as the bandwidth of a card does.
     std::ptrdiff_t maxActiveCrtcs = std::numeric_limits<std::ptrdiff_t>::max();
     /// A CRTC that another session left on, for a connector that we use with another CRTC. The kernel rejects each
@@ -423,6 +425,11 @@ public:
 
         const bool isTest = (flags & DRM_MODE_ATOMIC_TEST_ONLY) != 0;
         if (isTest && m_state->rejectAllTestOnly) {
+            return -EINVAL;
+        }
+        if (m_state->refusesTenBits && std::ranges::any_of(updates, [](const AtomicPropUpdate& u) {
+                return u.propId == 1003 && u.value >= 10;
+            })) {
             return -EINVAL;
         }
         if (m_state->rejectSeveralCrtcsOff
@@ -920,7 +927,7 @@ struct HotplugRig
     }
 
     /// Show a frame of the size that the output has.
-    [[nodiscard]] bool present(OutputId id, std::uint64_t key)
+    [[nodiscard]] bool present(OutputId id, std::uint64_t key, std::uint32_t format = DRM_FORMAT_XRGB8888)
     {
         const OutputHot* const hot = comp.outputs().hot(id);
         if (!hot) {
@@ -930,7 +937,7 @@ struct HotplugRig
         frame.bufferKey = key;
         frame.width = hot->pixelWidth;
         frame.height = hot->pixelHeight;
-        frame.drmFormat = DRM_FORMAT_XRGB8888;
+        frame.drmFormat = format;
         frame.modifier = DRM_FORMAT_MOD_LINEAR;
         frame.planeCount = 1;
         frame.planes[0] = DmabufPlane{static_cast<int>(key), 0, static_cast<std::uint32_t>(hot->pixelWidth) * 4};
@@ -1054,6 +1061,15 @@ private Q_SLOTS:
     void testARefusalOfHdrKeepsNoOutputDark_data();
     void testARefusalOfHdrKeepsNoOutputDark();
     void testARefusalOfHdrKeepsTheProfile();
+    void testARefusedFirstFrameWithHdrGoesOnInSdr_data();
+    void testARefusedFirstFrameWithHdrGoesOnInSdr();
+    void testARefusalOfHdrKeepsTheStoredMode();
+    void testHdrAfterARefusalStays();
+    void testARevertBringsTheRefusedHdrBack();
+    void testAWakingMonitorTakesTheStoredModeWithoutHdr();
+    void testAResumeWithARefusedHdrKeepsTheMonitorOn();
+    void testAMonitorWithoutPictureAsksForEightBits_data();
+    void testAMonitorWithoutPictureAsksForEightBits();
     void testTheRuleAppliesWhenTheStoredModeIsRefused();
     void testEachSetOfMonitorsHasItsOwnValues();
     void testAnEntryOfTheUserWinsOverAStoredValue();
@@ -4351,6 +4367,285 @@ void Phase8DrmTest::testARefusalOfHdrKeepsTheProfile()
     QVERIFY(outputs.confirm());
     QVERIFY(rig.onConnector(11)->enabled);
     QCOMPARE(rig.config->activeProfileName(), QStringLiteral("both"));
+}
+
+void Phase8DrmTest::testARefusedFirstFrameWithHdrGoesOnInSdr_data()
+{
+    QTest::addColumn<bool>("wakes");
+    QTest::addColumn<bool>("hasNewMetadata");
+    QTest::addColumn<bool>("isSlowLink");
+    QTest::addColumn<bool>("isShm");
+    QTest::newRow("a new monitor") << false << false << false << false;
+    QTest::newRow("a new monitor on a slow link") << false << false << true << false;
+    QTest::newRow("a new monitor without dma-buf") << false << false << false << true;
+    QTest::newRow("a monitor that wakes on a slow link") << true << false << true << false;
+    QTest::newRow("a monitor that wakes with new metadata") << true << true << false << false;
+}
+
+void Phase8DrmTest::testARefusedFirstFrameWithHdrGoesOnInSdr()
+{
+    QFETCH(const bool, wakes);
+    QFETCH(const bool, hasNewMetadata);
+    QFETCH(const bool, isSlowLink);
+    QFETCH(const bool, isShm);
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    for (KmsConnectorInfo& connector : rig.kms->connectors) {
+        connector.hdrCapable = true;
+        connector.hdrSupportsPq = true;
+        connector.props.hdrOutputMetadata = 1005;
+    }
+    QVERIFY(rig.start({}, R"({"hdr": true})"));
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    const OutputId hdmi = rig.output("HDMI-A-1");
+    const auto show = [&](std::uint64_t key) {
+        const OutputHot* const hot = rig.comp.outputs().hot(hdmi);
+        if (!isShm) {
+            return rig.present(hdmi, key);
+        }
+        const std::vector<std::uint8_t> pixels(std::size_t(hot->pixelWidth) * hot->pixelHeight * 4);
+        return rig.drm->presentShmFrame(hdmi, pixels.data(), hot->pixelWidth, hot->pixelHeight, hot->pixelWidth * 4,
+                                        {});
+    };
+    const auto hasHdr = [&]() {
+        return rig.comp.outputs().hot(hdmi)->hdrEnabled;
+    };
+    QVERIFY(hasHdr());
+    if (wakes) {
+        QVERIFY(show(401) && rig.completeFlip(21, 0));
+        QVERIFY(rig.onConnector(11)->hdrEnabled);
+        QVERIFY(rig.comp.setOutputPowerMode(hdmi, false));
+        QVERIFY(!rig.isLit(11, 21));
+        if (hasNewMetadata) {
+            QVERIFY(rig.comp.setOutputHdr(hdmi, false) && rig.comp.setOutputHdr(hdmi, true));
+        }
+        QVERIFY(rig.comp.setOutputPowerMode(hdmi, true));
+    }
+
+    // A frame that fails for another reason keeps HDR.
+    rig.kms->failCommit = true;
+    for (const bool failsTests : {false, true}) {
+        rig.kms->rejectAllTestOnly = failsTests;
+        QVERIFY(!show(402));
+        rig.comp.applyCommits();
+        QVERIFY(hasHdr());
+    }
+    rig.kms->rejectAllTestOnly = false;
+    rig.kms->failCommit = false;
+
+    (isSlowLink ? rig.kms->refusesTenBits : rig.kms->refusesHdr) = true;
+    QVERIFY(!show(403));
+    QVERIFY(hasHdr()); // Not in the middle of a frame.
+    rig.comp.outputScheduler(hdmi)->damagePending = false;
+    rig.comp.applyCommits();
+    QVERIFY(!hasHdr());
+    QVERIFY(rig.comp.outputScheduler(hdmi)->damagePending);
+    QVERIFY(show(404));
+    QVERIFY(rig.isLit(11, 21));
+    QVERIFY(!rig.onConnector(11)->hdrEnabled);
+    QVERIFY(rig.completeFlip(21, 0));
+
+    // The user can turn HDR on again.
+    QVERIFY(!rig.comp.setOutputHdr(hdmi, true));
+    rig.kms->refusesHdr = false;
+    rig.kms->refusesTenBits = false;
+    QVERIFY(rig.comp.setOutputHdr(hdmi, true));
+    QVERIFY(rig.onConnector(11)->hdrEnabled);
+}
+
+void Phase8DrmTest::testARefusalOfHdrKeepsTheStoredMode()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    for (KmsConnectorInfo& connector : rig.kms->connectors) {
+        connector.hdrCapable = true;
+        connector.hdrSupportsPq = true;
+        connector.props.hdrOutputMetadata = 1005;
+    }
+    QVERIFY(rig.start({}, R"({"hdr": true})"));
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    const OutputId hdmi = rig.output("HDMI-A-1");
+    rig.store({HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0), HotplugRig::storedEntry("HDMI-A-1", 1280, 720, 1.5)});
+    rig.kms->refusesHdr = true;
+    QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.5));
+    QVERIFY(rig.comp.outputs().hot(hdmi)->hdrEnabled);
+    QVERIFY(!rig.present(hdmi, 401));
+    rig.comp.applyCommits();
+    QVERIFY(!rig.comp.outputs().hot(hdmi)->hdrEnabled);
+    QVERIFY(rig.present(hdmi, 402) && rig.completeFlip(21, 0));
+    QVERIFY(rig.isLit(11, 21));
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.5));
+
+    // The other output gets the HDR that waited, with its first frame.
+    rig.kms->refusesHdr = false;
+    QVERIFY(rig.present(rig.output("DP-1"), 400));
+    QVERIFY(rig.onConnector(10)->hdrEnabled);
+}
+
+void Phase8DrmTest::testHdrAfterARefusalStays()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    rig.kms->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b11)};
+    rig.kms->connectors[0].hdrCapable = true;
+    rig.kms->connectors[0].hdrSupportsPq = true;
+    rig.kms->connectors[0].props.hdrOutputMetadata = 1005;
+    QVERIFY(rig.start({}, R"({"hdr": true})"));
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    const OutputId dp = rig.output("DP-1");
+    rig.kms->refusesHdr = true;
+    QVERIFY(!rig.present(dp, 400));
+    rig.kms->refusesHdr = false;
+    // New metadata before the next frame is a new request. Compositor and hardware then have the same state.
+    QVERIFY(rig.comp.setOutputColorManagement(dp, 0.01F, 800.0F, false));
+    rig.comp.applyCommits();
+    QVERIFY(rig.present(dp, 401));
+    QCOMPARE(rig.comp.outputs().hot(dp)->hdrEnabled, rig.onConnector(10)->hdrEnabled);
+}
+
+void Phase8DrmTest::testARevertBringsTheRefusedHdrBack()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    for (KmsConnectorInfo& connector : rig.kms->connectors) {
+        connector.hdrCapable = true;
+        connector.hdrSupportsPq = true;
+        connector.props.hdrOutputMetadata = 1005;
+    }
+    QVERIFY(rig.start({}, R"({"hdr": true})"));
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    const OutputId hdmi = rig.output("HDMI-A-1");
+    QVERIFY(rig.present(hdmi, 401) && rig.completeFlip(21, 0));
+    QVERIFY(rig.onConnector(11)->hdrEnabled);
+    OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+    const QVariantMap smallMode{
+        {QStringLiteral("output"), QStringLiteral("HDMI-A-1")},
+        {QStringLiteral("mode"), QVariantMap{{QStringLiteral("width"), 1280}, {QStringLiteral("height"), 720}}}};
+    QVERIFY(!outputs.configure({smallMode}).isEmpty());
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.0));
+
+    // The monitor wakes before the confirmation, and the link is too slow for HDR in the new mode.
+    QVERIFY(rig.comp.setOutputPowerMode(hdmi, false) && rig.comp.setOutputPowerMode(hdmi, true));
+    rig.kms->refusesTenBits = true;
+    QVERIFY(!rig.present(hdmi, 402));
+    rig.comp.applyCommits();
+    QVERIFY(rig.present(hdmi, 403) && rig.completeFlip(21, 0));
+    QVERIFY(!rig.comp.outputs().hot(hdmi)->hdrEnabled);
+
+    rig.kms->refusesTenBits = false;
+    rig.comp.revertOutputChanges();
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1920, 1.0));
+    QVERIFY(rig.comp.outputs().hot(hdmi)->hdrEnabled);
+    QVERIFY(rig.present(hdmi, 404));
+    QVERIFY(rig.onConnector(11)->hdrEnabled);
+}
+
+void Phase8DrmTest::testAWakingMonitorTakesTheStoredModeWithoutHdr()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    for (KmsConnectorInfo& connector : rig.kms->connectors) {
+        connector.hdrCapable = true;
+        connector.hdrSupportsPq = true;
+        connector.props.hdrOutputMetadata = 1005;
+    }
+    QVERIFY(rig.start({}, R"({"hdr": true})"));
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    const OutputId hdmi = rig.output("HDMI-A-1");
+    QVERIFY(rig.present(hdmi, 401, DRM_FORMAT_XRGB2101010) && rig.completeFlip(21, 0));
+    QVERIFY(rig.onConnector(11)->hdrEnabled);
+    QVERIFY(rig.comp.setOutputPowerMode(hdmi, false) && rig.comp.setOutputPowerMode(hdmi, true));
+    rig.store({HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0), HotplugRig::storedEntry("HDMI-A-1", 1280, 720, 1.5)});
+    rig.kms->refusesTenBits = true;
+    QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.5));
+    QVERIFY(rig.comp.outputs().hot(hdmi)->hdrEnabled);
+    rig.kms->refusesTenBits = false;
+    QVERIFY(rig.present(hdmi, 402));
+    QVERIFY(rig.onConnector(11)->hdrEnabled);
+}
+
+void Phase8DrmTest::testAResumeWithARefusedHdrKeepsTheMonitorOn()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    for (KmsConnectorInfo& connector : rig.kms->connectors) {
+        connector.hdrCapable = true;
+        connector.hdrSupportsPq = true;
+        connector.props.hdrOutputMetadata = 1005;
+    }
+    QVERIFY(rig.start({}, R"({"hdr": true})"));
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    const OutputId hdmi = rig.output("HDMI-A-1");
+    QVERIFY(rig.present(hdmi, 401, DRM_FORMAT_XRGB2101010) && rig.completeFlip(21, 0));
+    QVERIFY(rig.onConnector(11)->hdrEnabled);
+
+    // Another session was active, and the link is too slow for HDR now.
+    rig.seat->triggerDisable();
+    rig.kms->refusesTenBits = true;
+    rig.seat->triggerEnable();
+    QVERIFY(rig.isLit(11, 21));
+    QVERIFY(!rig.present(hdmi, 402));
+    rig.comp.applyCommits();
+    QVERIFY(rig.present(hdmi, 403));
+    QVERIFY(rig.isLit(11, 21));
+    QVERIFY(!rig.comp.outputs().hot(hdmi)->hdrEnabled);
+}
+
+void Phase8DrmTest::testAMonitorWithoutPictureAsksForEightBits_data()
+{
+    QTest::addColumn<bool>("isSessionSwitch");
+    QTest::newRow("turned off and on") << false;
+    QTest::newRow("HDR turned off during another session") << true;
+}
+
+void Phase8DrmTest::testAMonitorWithoutPictureAsksForEightBits()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    for (KmsConnectorInfo& connector : rig.kms->connectors) {
+        connector.hdrCapable = true;
+        connector.hdrSupportsPq = true;
+        connector.props.hdrOutputMetadata = 1005;
+    }
+    QVERIFY(rig.start({}, R"({"hdr": true})"));
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    const OutputId hdmi = rig.output("HDMI-A-1");
+    QVERIFY(rig.present(hdmi, 401, DRM_FORMAT_XRGB2101010) && rig.completeFlip(21, 0));
+    QVERIFY(rig.onConnector(11)->hdrEnabled);
+
+    // The last frame had 10 bits, and the link is too slow for them now.
+    QFETCH(const bool, isSessionSwitch);
+    if (isSessionSwitch) {
+        rig.seat->triggerDisable();
+        (void)rig.comp.setOutputHdr(hdmi, false);
+        rig.kms->refusesTenBits = true;
+        rig.seat->triggerEnable();
+    } else {
+        OutputConfigProposal config;
+        config.output = hdmi;
+        config.enabled = false;
+        QVERIFY(rig.drm->applyOutputConfiguration({config}, /*commit=*/true));
+        QVERIFY(!rig.isLit(11, 21));
+        rig.kms->refusesTenBits = true;
+        config.enabled = true;
+        QVERIFY(rig.drm->applyOutputConfiguration({config}, /*commit=*/true));
+    }
+    QVERIFY(rig.isLit(11, 21));
 }
 
 void Phase8DrmTest::testTheRuleAppliesWhenTheStoredModeIsRefused()

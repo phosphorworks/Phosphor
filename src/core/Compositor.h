@@ -1616,6 +1616,9 @@ public:
 
     bool setOutputHdr(OutputId id, bool enabled);
     void syncBackendOutputHdr(OutputId id);
+    /// The hardware refused the HDR of a frame of @p id, and the backend goes on in SDR. The output changes at the
+    /// start of the next frame, because a renderer calls this in the middle of one.
+    void onBackendHdrRefused(OutputId id);
     bool setOutputSdrBrightness(OutputId id, float nits);
     bool setOutputPrimary(OutputId id);
     [[nodiscard]] OutputId primaryOutput() const noexcept;
@@ -4334,6 +4337,10 @@ private:
     /// The outputs that get another try at the unlock and when the user does something. Those of m_outputsOffByLock
     /// wait for the unlock.
     std::vector<OutputId> m_outputsToTurnOn;
+    /// See onBackendHdrRefused().
+    std::vector<OutputId> m_outputsRefusedHdr;
+    /// Take HDR from an output that the backend shows in SDR.
+    void showInSdr(OutputId id);
     std::vector<OutputId> m_outputsOffUntilInput;
     std::vector<OutputId> m_outputsOffUntilCommand;
     std::vector<OutputId> m_outputsOffByIdle;

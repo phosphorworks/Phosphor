@@ -1041,7 +1041,9 @@ private Q_SLOTS:
         QCOMPARE(comp.outputs().hot(first)->enabled, out->enabled);
         QCOMPARE(comp.outputs().hot(first)->pixelWidth, out->currentMode.width);
         QVERIFY(comp.outputs().hot(first)->hdrEnabled);
-        QCOMPARE(out->activeHdrBlobId != 0, out->enabled);
+        // A new mode leaves HDR to the first frame. An output that comes back on gets it at once.
+        QCOMPARE(out->activeHdrBlobId != 0, out->enabled && turnOff);
+        QCOMPARE(out->desiredHdrEnabled && out->hdrUpdatePending, out->enabled && !turnOff);
         QCOMPARE(drm->canPresentOutput(first), out->enabled);
         QCOMPARE(std::find(repainted.begin(), repainted.end(), first) != repainted.end(), out->enabled);
         QVERIFY(comp.outputs().hot(second)->enabled);
