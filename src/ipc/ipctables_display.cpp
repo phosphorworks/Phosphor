@@ -193,9 +193,16 @@ namespace {
             function("setLayoutGroup", Allowed, "Changes to a keyboard layout.",
                      {number("group", "The layout, from 0 to layoutCount - 1 of input.status.", 0, {})},
                      result("True."), {invalidArgument("There is no such layout.")}, Temporary),
+            function("nextLayout", Allowed, "Changes to the next keyboard layout. After the last one comes the first.",
+                     {}, result("What happened.", {field("changed", "boolean", "False: there is only one layout.")}),
+                     {}, Temporary),
+            function("previousLayout", Allowed,
+                     "Changes to the keyboard layout before. Before the first one comes the last.", {},
+                     result("What happened.", {field("changed", "boolean", "False: there is only one layout.")}), {},
+                     Temporary),
         },
         {
-            event("layoutChanged", "input.setLayoutGroup changed the keyboard layout.",
+            event("layoutChanged", "A function of this target changed the keyboard layout.",
                   {argument("layout", "index and name of the layout.")}, "status"),
         },
     };

@@ -1012,6 +1012,61 @@ private Q_SLOTS:
         for (const QVariant& option : options) {
             offered.append(option.toMap().value(QStringLiteral("value")).toString());
         }
+        // The texts and the order that the user sees.
+        QStringList shown;
+        for (const QVariant& option : options) {
+            const QVariantMap map = option.toMap();
+            shown.append(map.value(QStringLiteral("text")).toString() + QStringLiteral(" = ")
+                         + map.value(QStringLiteral("value")).toString());
+        }
+        const QStringList expected{
+            QStringLiteral("Close focused window = close"),
+            QStringLiteral("Toggle maximize = maximize"),
+            QStringLiteral("Toggle fullscreen = fullscreen"),
+            QStringLiteral("Minimize window = minimize"),
+            QStringLiteral("Toggle floating = toggle-floating"),
+            QStringLiteral("Next workspace = workspace-next"),
+            QStringLiteral("Previous workspace = workspace-prev"),
+            QStringLiteral("Workspace 1 = workspace 1"),
+            QStringLiteral("Workspace 2 = workspace 2"),
+            QStringLiteral("Workspace 3 = workspace 3"),
+            QStringLiteral("Workspace 4 = workspace 4"),
+            QStringLiteral("Move window to workspace 1 = move-to-workspace 1"),
+            QStringLiteral("Move window to workspace 2 = move-to-workspace 2"),
+            QStringLiteral("Move window to workspace 3 = move-to-workspace 3"),
+            QStringLiteral("Move window to workspace 4 = move-to-workspace 4"),
+            QStringLiteral("Move window to next workspace = move-to-workspace-next"),
+            QStringLiteral("Move window to previous workspace = move-to-workspace-prev"),
+            QStringLiteral("Focus last used window = focus-last"),
+            QStringLiteral("Switch windows = switch-windows"),
+            QStringLiteral("Switch windows backward = switch-windows-prev"),
+            QStringLiteral("Switch windows of the app = switch-app-windows"),
+            QStringLiteral("Switch windows of the app backward = switch-app-windows-prev"),
+            QStringLiteral("Focus next window = focus-next"),
+            QStringLiteral("Focus previous window = focus-prev"),
+            QStringLiteral("Toggle overview = overview"),
+            QStringLiteral("Cycle workspace layout mode = layout-mode-next"),
+            QStringLiteral("Create window tab group = tab-group-create"),
+            QStringLiteral("Next tab in group = tab-group-next"),
+            QStringLiteral("Previous tab in group = tab-group-prev"),
+            QStringLiteral("Ungroup active window = tab-group-ungroup"),
+            QStringLiteral("Clear active tag view = tag-clear"),
+            QStringLiteral("Toggle live PiP portal = toggle-pip"),
+            QStringLiteral("Toggle capture privacy = toggle-private"),
+            QStringLiteral("Focus window left = focus-left"),
+            QStringLiteral("Focus window right = focus-right"),
+            QStringLiteral("Focus window up = focus-up"),
+            QStringLiteral("Focus window down = focus-down"),
+            QStringLiteral("Zoom in = zoom-in"),
+            QStringLiteral("Zoom out = zoom-out"),
+            QStringLiteral("Reset zoom = zoom-reset"),
+            QStringLiteral("Next keyboard layout = layout-next"),
+            QStringLiteral("Lock session = lock"),
+            QStringLiteral("Reload configuration = reload-config"),
+            QStringLiteral("Reset active submap = submap-reset"),
+            QStringLiteral("Quit compositor = quit"),
+        };
+        QCOMPARE(shown, expected);
         for (const QString& action : std::as_const(offered)) {
             QVERIFY2(BindsPageController::isValidCompositorAction(action), qPrintable(action));
             QVERIFY2(isValidCompositorAction(action.toStdString()), qPrintable(action));

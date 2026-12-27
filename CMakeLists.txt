@@ -154,6 +154,8 @@ endfunction()
 # settings, without Qt, and the checks of config.json. The module is a plugin, so both are position independent. They need no other part of the
 # compositor and no part of the settings program.
 add_library(phosphor_input_words STATIC
+    src/core/BindActions.h
+    src/core/bindactions.cpp
     src/core/InputWords.h
     src/core/inputwords.cpp
     src/core/WorkspaceConfig.h

@@ -594,6 +594,59 @@ Result: array. The binds.
 
 While the session is locked, the call fails.
 
+#### binds.actions
+
+```text
+phosphorctl binds actions
+```
+
+Gives each action that a bind can have. The actions of plugins are not in it.
+
+Result: array. The actions.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `name` | string | The first word of the action in a bind and in binds.run. |
+| `arguments` | array | The words that follow the name. Each has name, description and optional. |
+| `description` | string |  |
+| `allowedWhenLocked` | boolean | The action also works while the session is locked. |
+
+The function also works while the session is locked.
+
+#### binds.run
+
+```text
+phosphorctl binds run <action> [confirm]
+```
+
+Runs an action, as a bind does. While the session is locked, only the actions with allowedWhenLocked of binds.actions work.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `action` | string | The text of the action in a bind, such as workspace 3. |
+| `confirm` | boolean; default false | True: do it. Only quit needs it. |
+
+Result: object. What happened.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `changed` | boolean | False: there was nothing to change, such as no next window. |
+
+| Error | Meaning |
+| --- | --- |
+| `INVALID_ARG` | No action has this name, or its argument is wrong. |
+| `NO_WINDOW` | The action needs an active window. |
+| `NO_WORKSPACE` | There is no such workspace. |
+| `NO_TAB_GROUP` | The active window is in no tab group. |
+| `NO_SCRATCHPAD` | No window has this scratchpad. |
+| `NO_SUBMAP` | No bind has this submap. |
+| `NOT_SUPPORTED` | The settings do not let the layout mode run here, or it is an action of a plugin. plugins.invoke runs those. |
+| `NOT_CONFIRMED` | The action is quit, and confirm is not true. |
+| `INVALID_CONFIG` | The action is reload-config, and the file has an error. config.diagnostics gives it. |
+| `CALL_FAILED` | The action did not work, such as a layout mode that was not saved. |
+
+While the session is locked, the function does less.
+
 #### binds.submap
 
 ```text
@@ -1184,13 +1237,45 @@ Result: boolean. True.
 
 The value is temporary. The function also works while the session is locked.
 
+#### input.nextLayout
+
+```text
+phosphorctl input nextLayout
+```
+
+Changes to the next keyboard layout. After the last one comes the first.
+
+Result: object. What happened.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `changed` | boolean | False: there is only one layout. |
+
+The value is temporary. The function also works while the session is locked.
+
+#### input.previousLayout
+
+```text
+phosphorctl input previousLayout
+```
+
+Changes to the keyboard layout before. Before the first one comes the last.
+
+Result: object. What happened.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `changed` | boolean | False: there is only one layout. |
+
+The value is temporary. The function also works while the session is locked.
+
 #### input.layoutChanged
 
 ```text
 phosphorctl subscribe input.layoutChanged
 ```
 
-input.setLayoutGroup changed the keyboard layout.
+A function of this target changed the keyboard layout.
 
 | Argument | Value | Description |
 | --- | --- | --- |

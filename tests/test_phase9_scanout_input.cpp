@@ -3101,6 +3101,7 @@ void TestPhase9ScanoutInput::bindingsActionsFlagsSubmapsAndSwitches()
     hooks.userData = nullptr;
     hooks.onLock = [](void* ud) {
         ++(*static_cast<int*>(ud));
+        return true;
     };
     hooks.userData = &lockHooks;
     comp.setBindActionHooks(hooks);
@@ -3219,7 +3220,7 @@ void TestPhase9ScanoutInput::bindingsActionsFlagsSubmapsAndSwitches()
     QCOMPARE(lockHooks, 1);
 
     // Built-in zoom-reset and reload/quit hooks.
-    comp.executeBindAction("zoom-reset");
+    (void)comp.executeBindAction("zoom-reset");
     QCOMPARE(comp.accessibilityState().zoomFactor, 1.0f);
     BindActionHooks reloadQuitHooks;
     struct HookCounts
@@ -3230,13 +3231,15 @@ void TestPhase9ScanoutInput::bindingsActionsFlagsSubmapsAndSwitches()
     reloadQuitHooks.userData = &counts;
     reloadQuitHooks.onReloadConfig = [](void* ud) {
         ++(*static_cast<HookCounts*>(ud)->reload);
+        return true;
     };
     reloadQuitHooks.onQuit = [](void* ud) {
         ++(*static_cast<HookCounts*>(ud)->quit);
+        return true;
     };
     comp.setBindActionHooks(reloadQuitHooks);
-    comp.executeBindAction("reload-config");
-    comp.executeBindAction("quit");
+    (void)comp.executeBindAction("reload-config");
+    (void)comp.executeBindAction("quit");
     QCOMPARE(reloadHooks, 1);
     QCOMPARE(quitHooks, 1);
 
@@ -3262,17 +3265,17 @@ void TestPhase9ScanoutInput::bindingsActionsFlagsSubmapsAndSwitches()
     QCOMPARE(comp.input().activeSubmap(), std::string());
     QVERIFY(!comp.input().hasActiveKeybindRepeat());
 
-    comp.executeBindAction("quit");
-    comp.executeBindAction("reload-config");
-    comp.executeBindAction("submap resize");
+    (void)comp.executeBindAction("quit");
+    (void)comp.executeBindAction("reload-config");
+    (void)comp.executeBindAction("submap resize");
     QCOMPARE(reloadHooks, 1);
     QCOMPARE(quitHooks, 1);
     QCOMPARE(comp.input().activeSubmap(), std::string());
 
     // Lock-safe actions (zoom-in / zoom-reset) still work while locked.
-    comp.executeBindAction("zoom-in");
+    (void)comp.executeBindAction("zoom-in");
     QVERIFY(comp.accessibilityState().zoomFactor > 1.0f);
-    comp.executeBindAction("zoom-reset");
+    (void)comp.executeBindAction("zoom-reset");
     QCOMPARE(comp.accessibilityState().zoomFactor, 1.0f);
     comp.setSessionLocked(false);
 

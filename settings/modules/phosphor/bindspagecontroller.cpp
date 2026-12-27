@@ -8,6 +8,7 @@
 #include "phosphoripcbridge.h"
 
 #include <config/ConfigKeys.h>
+#include <core/BindActions.h>
 #include <core/Input.h>
 
 #include <QCoreApplication>
@@ -309,75 +310,22 @@ QVariantList BindsPageController::availableActions() const
 
 QVariantList BindsPageController::actionOptions()
 {
-    return {
-        makeActionOption(QCoreApplication::translate("phosphor", "Close focused window"), QStringLiteral("close")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Toggle maximize"), QStringLiteral("maximize")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Toggle fullscreen"), QStringLiteral("fullscreen")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Minimize window"), QStringLiteral("minimize")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Toggle floating"), QStringLiteral("toggle-floating")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Next workspace"), QStringLiteral("workspace-next")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Previous workspace"),
-                         QStringLiteral("workspace-prev")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Workspace 1"), QStringLiteral("workspace 1")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Workspace 2"), QStringLiteral("workspace 2")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Workspace 3"), QStringLiteral("workspace 3")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Workspace 4"), QStringLiteral("workspace 4")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Move window to workspace 1"),
-                         QStringLiteral("move-to-workspace 1")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Move window to workspace 2"),
-                         QStringLiteral("move-to-workspace 2")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Move window to workspace 3"),
-                         QStringLiteral("move-to-workspace 3")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Move window to workspace 4"),
-                         QStringLiteral("move-to-workspace 4")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Move window to next workspace"),
-                         QStringLiteral("move-to-workspace-next")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Move window to previous workspace"),
-                         QStringLiteral("move-to-workspace-prev")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Focus last used window"),
-                         QStringLiteral("focus-last")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Switch windows"), QStringLiteral("switch-windows")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Switch windows backward"),
-                         QStringLiteral("switch-windows-prev")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Switch windows of the app"),
-                         QStringLiteral("switch-app-windows")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Switch windows of the app backward"),
-                         QStringLiteral("switch-app-windows-prev")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Focus next window"), QStringLiteral("focus-next")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Focus previous window"),
-                         QStringLiteral("focus-prev")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Toggle overview"), QStringLiteral("overview")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Cycle workspace layout mode"),
-                         QStringLiteral("layout-mode-next")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Create window tab group"),
-                         QStringLiteral("tab-group-create")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Next tab in group"),
-                         QStringLiteral("tab-group-next")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Previous tab in group"),
-                         QStringLiteral("tab-group-prev")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Ungroup active window"),
-                         QStringLiteral("tab-group-ungroup")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Clear active tag view"), QStringLiteral("tag-clear")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Toggle live PiP portal"),
-                         QStringLiteral("toggle-pip")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Toggle capture privacy"),
-                         QStringLiteral("toggle-private")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Focus window left"), QStringLiteral("focus-left")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Focus window right"), QStringLiteral("focus-right")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Focus window up"), QStringLiteral("focus-up")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Focus window down"), QStringLiteral("focus-down")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Zoom in"), QStringLiteral("zoom-in")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Zoom out"), QStringLiteral("zoom-out")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Reset zoom"), QStringLiteral("zoom-reset")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Next keyboard layout"),
-                         QStringLiteral("layout-next")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Lock session"), QStringLiteral("lock")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Reload configuration"),
-                         QStringLiteral("reload-config")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Reset active submap"),
-                         QStringLiteral("submap-reset")),
-        makeActionOption(QCoreApplication::translate("phosphor", "Quit compositor"), QStringLiteral("quit")),
-    };
+    QVariantList options;
+    for (const BindActionInfo& info : bindActions()) {
+        const QString name = QString::fromLatin1(info.name);
+        if (info.argument == BindActionArgument::None) {
+            options.append(makeActionOption(QCoreApplication::translate("phosphor", info.description), name));
+        } else if (info.argument == BindActionArgument::Workspace) {
+            const QString text = info.verb == BindActionVerb::Workspace
+                ? QCoreApplication::translate("phosphor", "Workspace %1")
+                : QCoreApplication::translate("phosphor", "Move window to workspace %1");
+            for (int number = 1; number <= 4; ++number) {
+                options.append(makeActionOption(text.arg(number), QStringLiteral("%1 %2").arg(name).arg(number)));
+            }
+        }
+        // The other arguments are names that this list cannot know.
+    }
+    return options;
 }
 
 bool BindsPageController::addBind(const QString& combo, const QString& command)

@@ -587,10 +587,10 @@ private:
     void showModeInEffectOff(WorkspaceId workspace, const QString& place, OutputId output);
     /// The choice of a mode with a key, or of the next one when @p mode is null. When the place that the user works in
     /// does not get the mode, nothing changes and the shell shows the reason. Tiling without an algorithm is saved, and
-    /// the shell shows that it has no layout. A script that is not possible goes only to the log. A refused "off" of a
-    /// part can stay in some lists, and the next choice repairs them. False without a running engine.
-    bool handleLayoutModeKey(WorkspaceId workspace, OutputId output, const WorkspaceLayoutMode* mode,
-                             std::string_view scriptId);
+    /// the shell shows that it has no layout. A refused "off" of a part can stay in some lists, and the next choice
+    /// repairs them.
+    LayoutModeKeyResult handleLayoutModeKey(WorkspaceId workspace, OutputId output, const WorkspaceLayoutMode* mode,
+                                            std::string_view scriptId);
     /// Why @p screenId, an output or a part of it, would not get @p mode on @p workspace. Nothing changes.
     [[nodiscard]] std::optional<LayoutModeFault> layoutModeFault(WorkspaceId workspace, const QString& screenId,
                                                                  WorkspaceLayoutMode mode) const;

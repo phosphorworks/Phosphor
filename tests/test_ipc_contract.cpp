@@ -42,6 +42,7 @@
 #include <QDir>
 #include <QFile>
 #include <QGuiApplication>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -58,6 +59,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <optional>
 #include <utility>
 
@@ -598,6 +600,8 @@ private Q_SLOTS:
         const std::vector<Row> rows{
             {"accessibility.status"},
             {"binds.list"},
+            {"binds.actions"},
+            {"binds.run", {QStringLiteral("zoom-reset")}},
             {"config.list", {}, {QStringLiteral("engineConfigPath")}, true},
             {"config.reload", {}, {QStringLiteral("engineConfigPath")}, true},
             {"config.validate", {QString()}},
@@ -611,6 +615,8 @@ private Q_SLOTS:
             {"effects.windowEffects", {win}, {QStringLiteral("surfacePath"), QStringLiteral("viewTimePaused")}},
             {"effects.overviewState"},
             {"input.status"},
+            {"input.nextLayout"},
+            {"input.previousLayout"},
             {"outputs.list"},
             {"plugins.status"},
             {"plugins.reload"},
@@ -915,13 +921,13 @@ private Q_SLOTS:
     {
         const QSet<QString> allowedTargets{QStringLiteral("accessibility"), QStringLiteral("input"),
                                            QStringLiteral("shortcuts"), QStringLiteral("test")};
-        const QSet<QString> allowed{QStringLiteral("binds.submap"),          QStringLiteral("session.lock"),
-                                    QStringLiteral("session.status"),        QStringLiteral("session.inhibitIdle"),
-                                    QStringLiteral("session.releaseIdle"),   QStringLiteral("outputs.list"),
-                                    QStringLiteral("effects.status"),        QStringLiteral("effects.packs"),
-                                    QStringLiteral("effects.overviewState"), QStringLiteral("plugins.status"),
-                                    QStringLiteral("plugins.list")};
-        // With an empty name and with false, the last two do their allowed part.
+        const QSet<QString> allowed{QStringLiteral("binds.actions"),       QStringLiteral("binds.submap"),
+                                    QStringLiteral("session.lock"),        QStringLiteral("session.status"),
+                                    QStringLiteral("session.inhibitIdle"), QStringLiteral("session.releaseIdle"),
+                                    QStringLiteral("outputs.list"),        QStringLiteral("effects.status"),
+                                    QStringLiteral("effects.packs"),       QStringLiteral("effects.overviewState"),
+                                    QStringLiteral("plugins.status"),      QStringLiteral("plugins.list")};
+        // With an empty name and with false, the last two do their allowed part. An empty action is a wrong one.
         const QSet<QString> reduced{QStringLiteral("windows.list"),
                                     QStringLiteral("windows.get"),
                                     QStringLiteral("windows.listGroups"),
@@ -933,6 +939,7 @@ private Q_SLOTS:
                                     QStringLiteral("workspaces.liveSnapshot"),
                                     QStringLiteral("session.inhibitors"),
                                     QStringLiteral("session.captures"),
+                                    QStringLiteral("binds.run"),
                                     QStringLiteral("binds.setSubmap"),
                                     QStringLiteral("effects.setOverview")};
         Fixture f;
@@ -1109,6 +1116,18 @@ private Q_SLOTS:
         row("effects.setBlur", {true, 10, -0.5}, "INVALID_ARG", "strength");
         row("binds.setSubmap", {none}, "NO_SUBMAP");
         row("binds.setSubmap", {QStringLiteral("bad space")}, "INVALID_ARG", "name");
+        for (const char* const action : {"", "no-such-action", "close now", "workspace", "workspace 0", "workspace 65",
+                                         "layout-mode bogus", "submap", "scratchpad ../escape", "plugin:onlyone"}) {
+            row("binds.run", {QString::fromLatin1(action)}, "INVALID_ARG", "action");
+        }
+        row("binds.run", {QStringLiteral("workspace 64")}, "NO_WORKSPACE");
+        row("binds.run", {QStringLiteral("scratchpad none")}, "NO_SCRATCHPAD");
+        row("binds.run", {QStringLiteral("submap none")}, "NO_SUBMAP");
+        row("binds.run", {QStringLiteral("tab-group-next")}, "NO_TAB_GROUP");
+        row("binds.run", {QStringLiteral("plugin:demo:act left")}, "NOT_SUPPORTED");
+        row("binds.run", {QStringLiteral("quit")}, "NOT_CONFIRMED");
+        row("binds.run", {QStringLiteral("lock")}, "CALL_FAILED");
+        row("binds.run", {QStringLiteral("reload-config")}, "INVALID_CONFIG");
         row("input.setLayoutGroup", {99}, "INVALID_ARG", "group");
         row("accessibility.setZoom", {-1.0}, "INVALID_ARG", "factor");
         row("accessibility.setZoomTracking", {none}, "INVALID_ARG", "mode");
@@ -1122,6 +1141,442 @@ private Q_SLOTS:
         row("test.capture", {QString(), QString()}, "UNAVAILABLE");
         QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(QLatin1Char('\n'))));
         QVERIFY(rows > 100);
+    }
+
+    /// Each action without an argument, with its effect. A new action needs a row here.
+    void eachBindActionRuns()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        Compositor& comp = f.s.comp;
+        comp.setWorkspaceConfig(WorkspaceConfig{.count = 3});
+        struct Hooks
+        {
+            int locks = 0;
+            int reloads = 0;
+            int quits = 0;
+        } hooks;
+        comp.setBindActionHooks(BindActionHooks{
+            .userData = &hooks,
+            .onLock =
+                [](void* data) {
+                    return ++static_cast<Hooks*>(data)->locks > 0;
+                },
+            .onReloadConfig =
+                [](void* data) {
+                    return ++static_cast<Hooks*>(data)->reloads > 0;
+                },
+            .onQuit =
+                [](void* data) {
+                    return ++static_cast<Hooks*>(data)->quits > 0;
+                },
+        });
+        const ViewId view = comp.activeView();
+        QVERIFY(view.isValid());
+        const auto number = [&comp](WorkspaceId id) {
+            const WorkspaceHot* const hot = comp.workspaces().hot(id);
+            return hot ? int(hot->number) : 0;
+        };
+        const auto shown = [&]() {
+            return number(comp.activeWorkspaceForOutput(comp.outputs().ids().front()));
+        };
+        const auto home = [&]() {
+            return number(comp.views().hot(view)->workspace);
+        };
+        const auto inGroup = [&]() {
+            return comp.views().hot(view)->tabGroup.isValid();
+        };
+        const bool floats = comp.views().hot(view)->floating;
+        const int windowsOfPip = int(comp.portalMirrors().size());
+        const auto yes = []() {
+            return true;
+        };
+        struct Row
+        {
+            const char* action;
+            bool changed;
+            std::function<bool()> worked;
+        };
+        // In this order: a row uses what the one before it left. The window is the only one, so no other gets the
+        // focus.
+        const std::vector<Row> rows{
+            {"focus-last", false, yes},
+            {"focus-next", false, yes},
+            {"focus-prev", false, yes},
+            {"focus-left", false, yes},
+            {"focus-right", false, yes},
+            {"focus-up", false, yes},
+            {"focus-down", false, yes},
+            {"switch-windows", false, yes},
+            {"switch-windows-prev", false, yes},
+            {"switch-app-windows", false, yes},
+            {"switch-app-windows-prev", false, yes},
+            {"maximize", true,
+             [&]() {
+                 return comp.isViewMaximized(view);
+             }},
+            {"maximize", true,
+             [&]() {
+                 return !comp.isViewMaximized(view);
+             }},
+            {"fullscreen", true,
+             [&]() {
+                 return comp.isViewFullscreen(view);
+             }},
+            {"fullscreen", true,
+             [&]() {
+                 return !comp.isViewFullscreen(view);
+             }},
+            {"toggle-floating", true,
+             [&]() {
+                 return comp.views().hot(view)->floating != floats;
+             }},
+            {"toggle-private", true,
+             [&]() {
+                 return comp.isViewPrivate(view);
+             }},
+            {"toggle-pip", true,
+             [&]() {
+                 return int(comp.portalMirrors().size()) == windowsOfPip + 1;
+             }},
+            {"tab-group-create", true, inGroup},
+            {"tab-group-create", false, inGroup},
+            {"tab-group-next", false, inGroup},
+            {"tab-group-prev", false, inGroup},
+            {"tab-group-ungroup", true,
+             [&]() {
+                 return !inGroup();
+             }},
+            {"workspace-prev", false,
+             [&]() {
+                 return shown() == 1;
+             }},
+            {"move-to-workspace-next", true,
+             [&]() {
+                 return home() == 2 && shown() == 2;
+             }},
+            {"move-to-workspace-prev", true,
+             [&]() {
+                 return home() == 1 && shown() == 1;
+             }},
+            {"workspace-next", true,
+             [&]() {
+                 return shown() == 2;
+             }},
+            {"workspace-prev", true,
+             [&]() {
+                 return shown() == 1;
+             }},
+            {"workspace 1", false, yes},
+            {"workspace 3", true,
+             [&]() {
+                 return shown() == 3;
+             }},
+            {"workspace 1", true,
+             [&]() {
+                 return shown() == 1;
+             }},
+            {"move-to-workspace 1", false, yes},
+            {"overview", true,
+             [&]() {
+                 return comp.isWorkspaceOverview();
+             }},
+            {"overview", true,
+             [&]() {
+                 return !comp.isWorkspaceOverview();
+             }},
+            {"tag-clear", false, yes},
+            {"tag-view code", true, yes},
+            {"tag-view code", false, yes},
+            {"workspace 1", true, yes},
+            {"workspace 1", false, yes},
+            {"tag-clear", false, yes},
+            {"tag-view code", true, yes},
+            {"tag-clear", true, yes},
+            {"tag-toggle code", true, yes},
+            {"tag-toggle code", true, yes},
+            {"layout-mode-next", true, yes},
+            {"zoom-out", false, yes},
+            {"zoom-in", true,
+             [&]() {
+                 return comp.accessibilityState().zoomFactor > 1.0F;
+             }},
+            {"zoom-reset", true,
+             [&]() {
+                 return comp.accessibilityState().zoomFactor == 1.0F;
+             }},
+            {"layout-next", false, yes},
+            {"submap-reset", false, yes},
+            {"submap resize", true,
+             [&]() {
+                 return comp.input().activeSubmap() == "resize";
+             }},
+            {"submap-reset", true,
+             [&]() {
+                 return comp.input().activeSubmap().empty();
+             }},
+            {"submap resize", true, yes},
+            {"submap reset", true,
+             [&]() {
+                 return comp.input().activeSubmap().empty();
+             }},
+            {"submap default", false, yes},
+            {"lock", true,
+             [&]() {
+                 return hooks.locks == 1;
+             }},
+            {"reload-config", true,
+             [&]() {
+                 return hooks.reloads == 1;
+             }},
+            {"quit", true,
+             [&]() {
+                 return hooks.quits == 1;
+             }},
+            {"minimize", true,
+             [&]() {
+                 return comp.views().hot(view)->minimized;
+             }},
+        };
+        const QString binds = QStringLiteral("binds");
+        const QString run = QStringLiteral("run");
+        QStringList wrong;
+        QSet<QString> ran;
+        for (const Row& row : rows) {
+            const QString action = QString::fromLatin1(row.action);
+            if (!comp.activeView().isValid()) {
+                comp.focusView(view);
+            }
+            const auto reply = f.call(binds, run, {action, action == QLatin1String("quit")});
+            const QJsonValue changed = reply.result.toObject().value(QStringLiteral("changed"));
+            if (reply.isError() || changed != QJsonValue(row.changed) || !row.worked()) {
+                wrong.append(QStringLiteral("%1: %2 %3, changed %4, worked %5")
+                                 .arg(action, reply.errorCode, reply.errorMessage)
+                                 .arg(changed.toBool())
+                                 .arg(row.worked()));
+            }
+            ran.insert(action.section(QLatin1Char(' '), 0, 0));
+        }
+        QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(QLatin1Char('\n'))));
+
+        // Now no window is active.
+        const auto windowless = f.call(binds, run, {QStringLiteral("close")});
+        QCOMPARE(windowless.errorCode, QStringLiteral("NO_WINDOW"));
+        ran.insert(QStringLiteral("close"));
+        const QJsonArray actions = f.call(binds, QStringLiteral("actions")).result.toArray();
+        QCOMPARE(actions.size(), qsizetype(bindActions().size()));
+        for (const QJsonValue& action : actions) {
+            const QString name = action.toObject().value(QStringLiteral("name")).toString();
+            const bool hasArgument = !action.toObject().value(QStringLiteral("arguments")).toArray().isEmpty();
+            QVERIFY2(hasArgument || ran.contains(name), qPrintable(name));
+        }
+        comp.setBindActionHooks({});
+    }
+
+    void aFocusActionTellsThatAnotherWindowIsActive_data()
+    {
+        QTest::addColumn<QString>("action");
+        for (const char* const action :
+             {"focus-last", "focus-next", "focus-prev", "focus-left", "switch-windows", "switch-windows-prev"}) {
+            QTest::newRow(action) << QString::fromLatin1(action);
+        }
+    }
+    void aFocusActionTellsThatAnotherWindowIsActive()
+    {
+        QFETCH(QString, action);
+        Fixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.s.openNew());
+        f.s.comp.focusView(f.s.newView);
+        // Placement can have moved the windows, and focus-left needs them side by side.
+        QVERIFY(f.s.comp.setViewGeometry(f.s.oldView, RectI{100, 100, 300, 200}));
+        QVERIFY(f.s.comp.setViewGeometry(f.s.newView, RectI{700, 100, 300, 200}));
+        const auto reply = f.call(QStringLiteral("binds"), QStringLiteral("run"), {action});
+        QVERIFY2(!reply.isError(), qPrintable(reply.errorMessage));
+        QCOMPARE(reply.result.toObject().value(QStringLiteral("changed")), QJsonValue(true));
+        QCOMPARE(f.s.comp.activeView(), f.s.oldView);
+    }
+
+    void aBindActionForTheWorkspaceEndsThePins()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        f.s.comp.setWorkspaceConfig(WorkspaceConfig{.count = 2});
+        const ViewId view = f.s.comp.activeView();
+        const std::array pins{f.s.comp.workspaceByNumber(1), f.s.comp.workspaceByNumber(2)};
+        QVERIFY(f.s.comp.setViewWorkspaces(view, pins));
+        for (const bool changed : {true, false}) {
+            const auto reply =
+                f.call(QStringLiteral("binds"), QStringLiteral("run"), {QStringLiteral("move-to-workspace 1")});
+            QVERIFY2(!reply.isError(), qPrintable(reply.errorMessage));
+            QCOMPARE(reply.result.toObject().value(QStringLiteral("changed")), QJsonValue(changed));
+            QVERIFY(!f.s.comp.views().hot(view)->hasPinnedWorkspaces);
+        }
+        // The home of the window is the next workspace, and the pin shows it on this one.
+        const std::array pinsHere{f.s.comp.workspaceByNumber(2), f.s.comp.workspaceByNumber(1)};
+        QVERIFY(f.s.comp.setViewWorkspaces(view, pinsHere));
+        QCOMPARE(f.s.comp.views().hot(view)->workspace, pinsHere.front());
+        const auto reply =
+            f.call(QStringLiteral("binds"), QStringLiteral("run"), {QStringLiteral("move-to-workspace-next")});
+        QVERIFY2(!reply.isError(), qPrintable(reply.errorMessage));
+        QCOMPARE(reply.result.toObject().value(QStringLiteral("changed")), QJsonValue(true));
+        QCOMPARE(f.s.comp.activeWorkspace(), pinsHere.front());
+        QVERIFY(!f.s.comp.views().hot(view)->hasPinnedWorkspaces);
+    }
+
+    void aTagThatDoesNotFitIsAnError()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const OutputId output = f.s.comp.outputs().ids().front();
+        for (int i = 0; i < 64; ++i) {
+            const std::array tags{"tag" + std::to_string(i)};
+            QVERIFY(f.s.comp.setActiveTags(tags, output));
+        }
+        for (const char* const action : {"tag-view more", "tag-toggle more"}) {
+            const auto reply = f.call(QStringLiteral("binds"), QStringLiteral("run"), {QString::fromLatin1(action)});
+            QCOMPARE(reply.errorCode, QStringLiteral("CALL_FAILED"));
+        }
+    }
+
+    /// The action locks the session before its answer goes out. The answer is not a refusal then.
+    void theLockActionAnswers()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        struct Lock
+        {
+            LockScreen screen;
+            Compositor* comp = nullptr;
+        } lock;
+        lock.comp = &f.s.comp;
+        f.s.comp.setBindActionHooks(BindActionHooks{.userData = &lock, .onLock = [](void* data) {
+                                                        auto* const self = static_cast<Lock*>(data);
+                                                        return self->screen.lock(*self->comp);
+                                                    }});
+        const auto reply = f.call(QStringLiteral("binds"), QStringLiteral("run"), {QStringLiteral("lock")});
+        QVERIFY(f.s.comp.isSessionLocked());
+        QVERIFY2(!reply.isError(), qPrintable(reply.errorCode));
+        QCOMPARE(reply.result.toObject().value(QStringLiteral("changed")), QJsonValue(true));
+        f.s.comp.setBindActionHooks({});
+        lock.screen.unlock(f.s.comp);
+    }
+
+    /// The names that a configuration file can have. The parser takes these and no other ones.
+    void theBindActionsAreTheKnownOnes()
+    {
+        const QStringList known{QStringLiteral("close"),
+                                QStringLiteral("maximize"),
+                                QStringLiteral("fullscreen"),
+                                QStringLiteral("minimize"),
+                                QStringLiteral("toggle-floating"),
+                                QStringLiteral("workspace-next"),
+                                QStringLiteral("workspace-prev"),
+                                QStringLiteral("workspace 1"),
+                                QStringLiteral("move-to-workspace 64"),
+                                QStringLiteral("move-to-workspace-next"),
+                                QStringLiteral("move-to-workspace-prev"),
+                                QStringLiteral("focus-last"),
+                                QStringLiteral("switch-windows"),
+                                QStringLiteral("switch-windows-prev"),
+                                QStringLiteral("switch-app-windows"),
+                                QStringLiteral("switch-app-windows-prev"),
+                                QStringLiteral("focus-next"),
+                                QStringLiteral("focus-prev"),
+                                QStringLiteral("overview"),
+                                QStringLiteral("layout-mode-next"),
+                                QStringLiteral("layout-mode luau custom/deck.luau"),
+                                QStringLiteral("tab-group-create"),
+                                QStringLiteral("tab-group-next"),
+                                QStringLiteral("tab-group-prev"),
+                                QStringLiteral("tab-group-ungroup"),
+                                QStringLiteral("tag-clear"),
+                                QStringLiteral("tag-view code"),
+                                QStringLiteral("tag-toggle docs"),
+                                QStringLiteral("toggle-pip"),
+                                QStringLiteral("toggle-private"),
+                                QStringLiteral("focus-left"),
+                                QStringLiteral("focus-right"),
+                                QStringLiteral("focus-up"),
+                                QStringLiteral("focus-down"),
+                                QStringLiteral("scratchpad term"),
+                                QStringLiteral("zoom-in"),
+                                QStringLiteral("zoom-out"),
+                                QStringLiteral("zoom-reset"),
+                                QStringLiteral("layout-next"),
+                                QStringLiteral("lock"),
+                                QStringLiteral("reload-config"),
+                                QStringLiteral("submap resize"),
+                                QStringLiteral("submap-reset"),
+                                QStringLiteral("quit")};
+        QStringList names;
+        for (const QString& action : known) {
+            QVERIFY2(isValidCompositorAction(action.toStdString()), qPrintable(action));
+            QVERIFY2(isValidCompositorAction(action.toUpper().toStdString()) || action.contains(QLatin1Char(' ')),
+                     qPrintable(action));
+            names.append(action.section(QLatin1Char(' '), 0, 0));
+        }
+        QStringList listed;
+        for (const BindActionInfo& info : bindActions()) {
+            listed.append(QString::fromLatin1(info.name));
+        }
+        QCOMPARE(listed, names);
+    }
+
+    void eachBindActionFollowsTheLock()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        LockScreen lock;
+        QVERIFY(lock.lock(f.s.comp));
+        const QSet<QString> allowed{QStringLiteral("zoom-in"),    QStringLiteral("zoom-out"),
+                                    QStringLiteral("zoom-reset"), QStringLiteral("layout-next"),
+                                    QStringLiteral("lock"),       QStringLiteral("submap-reset")};
+        const QHash<QString, QString> arguments{{QStringLiteral("workspace"), QStringLiteral(" 1")},
+                                                {QStringLiteral("move-to-workspace"), QStringLiteral(" 1")},
+                                                {QStringLiteral("layout-mode"), QStringLiteral(" floating")},
+                                                {QStringLiteral("tag-view"), QStringLiteral(" code")},
+                                                {QStringLiteral("tag-toggle"), QStringLiteral(" code")},
+                                                {QStringLiteral("scratchpad"), QStringLiteral(" term")},
+                                                {QStringLiteral("submap"), QStringLiteral(" resize")}};
+        for (const BindActionInfo& info : bindActions()) {
+            const QString name = QString::fromLatin1(info.name);
+            const auto reply =
+                f.call(QStringLiteral("binds"), QStringLiteral("run"), {name + arguments.value(name), true});
+            QCOMPARE(info.allowedWhenLocked, allowed.contains(name));
+            QVERIFY2((reply.errorCode == QLatin1String("SESSION_LOCKED")) != info.allowedWhenLocked,
+                     qPrintable(name + QLatin1Char(' ') + reply.errorCode));
+        }
+        QVERIFY(f.s.comp.isSessionLocked());
+        lock.unlock(f.s.comp);
+    }
+
+    void theKeyboardLayoutSteps()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const QString input = QStringLiteral("input");
+        const auto step = [&](const char* function) {
+            return f.call(input, QString::fromLatin1(function)).result;
+        };
+        const QJsonValue changed(QJsonObject{{QStringLiteral("changed"), true}});
+        QCOMPARE(step("nextLayout"), QJsonValue(QJsonObject{{QStringLiteral("changed"), false}}));
+        KeyboardConfig keyboard = f.s.comp.input().keyboardConfig();
+        keyboard.layout = "us,de,fr";
+        QVERIFY(f.s.comp.setKeyboardConfig(keyboard));
+        QVERIFY(f.subscribe(input, QStringLiteral("layoutChanged")));
+        const auto status = [&]() {
+            return f.call(input, QStringLiteral("status")).result.toObject();
+        };
+        QCOMPARE(status().value(QStringLiteral("layouts")).toArray().size(), 3);
+        QCOMPARE(step("previousLayout"), changed);
+        QCOMPARE(status().value(QStringLiteral("layoutIndex")).toInt(), 2);
+        QCOMPARE(step("nextLayout"), changed);
+        QCOMPARE(status().value(QStringLiteral("layoutIndex")).toInt(), 0);
+        QCOMPARE(step("nextLayout"), changed);
+        QCOMPARE(status().value(QStringLiteral("layoutName")),
+                 status().value(QStringLiteral("layouts")).toArray().at(1));
+        QTRY_COMPARE(std::ranges::count(f.events, QStringLiteral("input.layoutChanged"), &Fixture::Event::name), 3);
     }
 
     void anIdleHoldStopsTheIdleTime()

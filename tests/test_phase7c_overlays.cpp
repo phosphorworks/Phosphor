@@ -1400,7 +1400,7 @@ private Q_SLOTS:
         QVERIFY(view != nullptr);
         const auto hold = [&] {
             comp.injectKey(now, kAlt, true);
-            comp.executeBindAction("switch-windows");
+            (void)comp.executeBindAction("switch-windows");
         };
         const auto release = [&] {
             comp.injectKey(now, kAlt, false);
@@ -1476,8 +1476,8 @@ private Q_SLOTS:
         hold();
         QTRY_VERIFY(view->model());
         frames(2);
-        comp.executeBindAction("switch-windows");
-        comp.executeBindAction("switch-windows");
+        (void)comp.executeBindAction("switch-windows");
+        (void)comp.executeBindAction("switch-windows");
         QCOMPARE(view->model()->current(), 1);
         click();
         QVERIFY(!view->model());
@@ -1731,7 +1731,7 @@ private Q_SLOTS:
         };
         const auto showSwitcher = [&] {
             comp.injectKey(now, 56 /* Alt */, true);
-            comp.executeBindAction("switch-windows");
+            (void)comp.executeBindAction("switch-windows");
             QTRY_VERIFY(controller.switcherView()->model());
             frames(2);
             QVERIFY(!controller.switcherView()->model()->windows()[0].picture.isEmpty());

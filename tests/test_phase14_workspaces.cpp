@@ -3285,10 +3285,10 @@ void TestPhase14Workspaces::mixedPerWorkspaceLayoutModesAndBinds()
     QVERIFY(!isValidCompositorAction("layout-mode luau /abs/path.luau"));
     QVERIFY(!isValidCompositorAction("layout-mode scroll trailing"));
 
-    comp.executeBindAction("layout-mode luau custom/spiral.luau");
+    (void)comp.executeBindAction("layout-mode luau custom/spiral.luau");
     QCOMPARE(comp.workspaceLayoutMode(ws1), WorkspaceLayoutMode::Luau);
     QCOMPARE(comp.workspaceLayoutScriptId(ws1), std::string_view("custom/spiral.luau"));
-    comp.executeBindAction("layout-mode-next");
+    (void)comp.executeBindAction("layout-mode-next");
     QCOMPARE(comp.workspaceLayoutMode(ws1), WorkspaceLayoutMode::Scroll);
 
     const QVariantList listed = wsIpc.list();
@@ -3607,9 +3607,9 @@ void TestPhase14Workspaces::universalWindowGroupsDragMergeAndTearOff()
     QVERIFY(isValidCompositorAction("tab-group-next"));
     QVERIFY(isValidCompositorAction("tab-group-prev"));
     QVERIFY(isValidCompositorAction("tab-group-ungroup"));
-    comp.executeBindAction("tab-group-prev");
+    (void)comp.executeBindAction("tab-group-prev");
     QCOMPARE(comp.activeView(), v2);
-    comp.executeBindAction("tab-group-ungroup");
+    (void)comp.executeBindAction("tab-group-ungroup");
     QVERIFY(!comp.views().hot(v2)->tabGroup.isValid());
     const QVariantList remainingGroups = winIpc.listGroups();
     QCOMPARE(remainingGroups.size(), 1);
@@ -3690,7 +3690,7 @@ void TestPhase14Workspaces::multiTagViewsGlobalPerOutputAndIpc()
     QVERIFY(isValidCompositorAction("tag-toggle docs"));
     QVERIFY(isValidCompositorAction("tag-clear"));
     QVERIFY(!isValidCompositorAction("tag-view bad/tag"));
-    comp.executeBindAction("tag-view code");
+    (void)comp.executeBindAction("tag-view code");
     QVERIFY(comp.isViewVisibleOnActiveWorkspace(vCodeWs2));
     // Activating a workspace exits tag filter mode cleanly.
     QVERIFY(comp.activateWorkspace(ws1));
@@ -4302,9 +4302,9 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
     QVERIFY(comp.activateWorkspace(ws2));
     comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
     comp.focusView(v2);
-    comp.executeBindAction("toggle-pip");
+    (void)comp.executeBindAction("toggle-pip");
     QCOMPARE(comp.portalMirrors().size(), std::size_t{1});
-    comp.executeBindAction("toggle-pip");
+    (void)comp.executeBindAction("toggle-pip");
     QVERIFY(comp.portalMirrors().empty());
 
     // Destroying the mirrored source view cleans up the portal and any active portal grab.
@@ -4631,9 +4631,9 @@ void TestPhase14Workspaces::perWindowAndPerTagCapturePrivacyRedaction()
     // Bind action toggle-private flips activeView privacy.
     QVERIFY(isValidCompositorAction("toggle-private"));
     comp.focusView(vSecret);
-    comp.executeBindAction("toggle-private");
+    (void)comp.executeBindAction("toggle-private");
     QVERIFY(!comp.isViewPrivate(vSecret));
-    comp.executeBindAction("toggle-private");
+    (void)comp.executeBindAction("toggle-private");
     QVERIFY(comp.isViewPrivate(vSecret));
 }
 
@@ -4767,9 +4767,9 @@ void TestPhase14Workspaces::smartDropdownScratchpads()
     QVERIFY(isValidCompositorAction("scratchpad term"));
     QVERIFY(!isValidCompositorAction("scratchpad ../escape"));
     QVERIFY(!isValidCompositorAction("scratchpad two words"));
-    comp.executeBindAction("scratchpad term");
+    (void)comp.executeBindAction("scratchpad term");
     QVERIFY(comp.views().hot(vProj)->minimized);
-    comp.executeBindAction("scratchpad term");
+    (void)comp.executeBindAction("scratchpad term");
     QVERIFY(!comp.views().hot(vProj)->minimized);
 
     // Unbinding "term" removes the highest-precedence project-scoped entry (vProj) while keeping vWs and vGlobal.
@@ -4879,9 +4879,9 @@ void TestPhase14Workspaces::directionalFocusNavigation()
     QVERIFY(isValidCompositorAction("focus-up"));
     QVERIFY(isValidCompositorAction("focus-down"));
     comp.focusView(vTL);
-    comp.executeBindAction("focus-right");
+    (void)comp.executeBindAction("focus-right");
     QCOMPARE(comp.activeView(), vTR);
-    comp.executeBindAction("focus-left");
+    (void)comp.executeBindAction("focus-left");
     QCOMPARE(comp.activeView(), vTL);
 }
 
@@ -5045,7 +5045,7 @@ void TestPhase14Workspaces::windowSwitch()
     // Without a held key, the action gives the focus to the last used window immediately.
     comp.focusView(a);
     comp.focusView(c);
-    comp.executeBindAction("switch-windows");
+    (void)comp.executeBindAction("switch-windows");
     QVERIFY(!comp.windowSwitch().active);
     QCOMPARE(comp.activeView(), a);
 
@@ -5181,25 +5181,25 @@ void TestPhase14Workspaces::focusHistoryStepsAndMoveToTheNextWorkspace()
     comp.focusView(b);
     comp.focusView(c);
     comp.focusView(a);
-    comp.executeBindAction("focus-last");
+    (void)comp.executeBindAction("focus-last");
     QCOMPARE(comp.activeView(), c);
-    comp.executeBindAction("focus-last");
+    (void)comp.executeBindAction("focus-last");
     QCOMPARE(comp.activeView(), a);
 
     // A minimized window is not a target: the one before it is.
     QVERIFY(comp.setViewMinimized(c, true));
     comp.focusView(a);
-    comp.executeBindAction("focus-last");
+    (void)comp.executeBindAction("focus-last");
     QCOMPARE(comp.activeView(), b);
     QVERIFY(comp.setViewMinimized(c, false));
 
     // The steps keep the order in which the windows opened, although each one raises a window.
     comp.focusView(a);
     for (const ViewId expected : {b, c, a}) {
-        comp.executeBindAction("focus-next");
+        (void)comp.executeBindAction("focus-next");
         QCOMPARE(comp.activeView(), expected);
     }
-    comp.executeBindAction("focus-prev");
+    (void)comp.executeBindAction("focus-prev");
     QCOMPARE(comp.activeView(), c);
 
     comp.setSessionLocked(true);
@@ -5210,16 +5210,16 @@ void TestPhase14Workspaces::focusHistoryStepsAndMoveToTheNextWorkspace()
     // The window goes one workspace on, keeps the focus, and comes back.
     comp.focusView(a);
     comp.setWorkspaceConfig(WorkspaceConfig{.dynamic = true}); // An empty workspace is at the end.
-    comp.executeBindAction("move-to-workspace-next");
+    (void)comp.executeBindAction("move-to-workspace-next");
     const WorkspaceId second = comp.activeWorkspace();
     QVERIFY(second != first);
     QCOMPARE(comp.views().hot(a)->workspace, second);
     QCOMPARE(comp.activeView(), a);
-    comp.executeBindAction("move-to-workspace-prev");
+    (void)comp.executeBindAction("move-to-workspace-prev");
     QCOMPARE(comp.activeWorkspace(), first);
     QCOMPARE(comp.views().hot(a)->workspace, first);
     // Nothing is before the first workspace.
-    comp.executeBindAction("move-to-workspace-prev");
+    (void)comp.executeBindAction("move-to-workspace-prev");
     QCOMPARE(comp.activeWorkspace(), first);
 }
 
