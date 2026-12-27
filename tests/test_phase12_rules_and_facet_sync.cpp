@@ -24,10 +24,13 @@
 #include <PhosphorEngineRuntime/RuleService.h>
 #include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/SettingsService.h>
+#include <PhosphorIdentity/VirtualScreenId.h>
 #include <PhosphorIpc/IpcRouter.h>
 #include <PhosphorRules/MatchExpression.h>
 #include <PhosphorRules/Rule.h>
 #include <PhosphorRules/RuleSet.h>
+#include <PhosphorScreens/Manager.h>
+#include <PhosphorScreens/VirtualScreen.h>
 
 #include "xdg-shell-client-protocol.h"
 #ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
@@ -40,6 +43,7 @@
 #include <QImage>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPalette>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QtPlugin>
@@ -568,6 +572,243 @@ private Q_SLOTS:
         QCOMPARE(comp.viewScrollFactor(vid), 1.0f);
         QVERIFY(!comp.isViewKeepPlacement(vid));
 
+        win.destroy();
+        client.pump(comp);
+    }
+
+    /// A rule for the color scheme, and one for all other schemes, apply to a window that opens. They also follow a
+    /// change of the scheme while the window is open.
+    void testARuleFollowsTheColorScheme_data()
+    {
+        QTest::addColumn<bool>("isNegated");
+        QTest::addColumn<bool>("isDark");
+        QTest::addColumn<bool>("changes");
+        for (const bool isNegated : {false, true}) {
+            for (const bool isDark : {false, true}) {
+                for (const bool changes : {false, true}) {
+                    QTest::addRow("%s, %s%s", isNegated ? "not in dark mode" : "in dark mode",
+                                  isDark ? "dark" : "light", changes ? ", the scheme changes" : "")
+                        << isNegated << isDark << changes;
+                }
+            }
+        }
+    }
+    void testARuleFollowsTheColorScheme()
+    {
+        QFETCH(const bool, isNegated);
+        QFETCH(const bool, isDark);
+        QFETCH(const bool, changes);
+        const QPalette before = QGuiApplication::palette();
+        const auto restore = qScopeGuard([&before]() {
+            QGuiApplication::setPalette(before);
+        });
+        const auto setDark = [&before](bool dark) {
+            QPalette palette = before;
+            palette.setColor(QPalette::Window, dark ? QColor(20, 20, 20) : QColor(250, 250, 250));
+            QGuiApplication::setPalette(palette);
+            QCoreApplication::processEvents();
+        };
+        setDark(changes ? !isDark : isDark);
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(
+            std::vector<OutputSpec>{OutputSpec{.name = "HEADLESS-1", .width = 800, .height = 600}})));
+        const auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        PlacementControllerOptions opts;
+        opts.enableInProcessOverlays = false;
+        opts.enableEffectsRuntime = false;
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        const auto placementGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+        using PhosphorRules::MatchExpression;
+        const MatchExpression inDarkMode = MatchExpression::makeLeaf(
+            PhosphorRules::Field::ColorScheme, PhosphorRules::Operator::Equals, QStringLiteral("dark"));
+        PhosphorRules::Rule rule =
+            makeAppRule(QStringLiteral("scheme"), 0, QStringLiteral("scheme.test"),
+                        {PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetOpacity),
+                                                   QJsonObject{{PhosphorEngineRules::ActionParam::Value, 0.5}}}});
+        rule.match =
+            MatchExpression::makeAll({rule.match, isNegated ? MatchExpression::makeNone({inDarkMode}) : inDarkMode});
+        QVERIFY(placement.runtime()->ruleService()->setAllRules(serializeRules({rule})));
+        QCoreApplication::processEvents();
+
+        Stage7WaylandClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        MappedTestWindow win;
+        QVERIFY(win.map(client, comp, "scheme.test", "Scheme", 300, 200, 0xFFCC3333u));
+        const ViewId vid = comp.views().ids().front();
+        if (changes) {
+            QCOMPARE(comp.viewOpacity(vid), isDark == isNegated ? 0.5f : 1.0f);
+            setDark(isDark);
+        }
+        QCOMPARE(comp.viewOpacity(vid), isDark != isNegated ? 0.5f : 1.0f);
+        win.destroy();
+        client.pump(comp);
+    }
+
+    /// A rule for the width of the screen in pixels follows the window to another output or part, and each change of
+    /// its output. While the window has no output, the width is unknown. Then no rule applies, also not one for all
+    /// other widths.
+    void testARuleFollowsTheWidthOfTheScreen_data()
+    {
+        QTest::addColumn<int>("width");
+        QTest::newRow("opens") << 800;
+        QTest::newRow("scaled") << 1600;
+        QTest::newRow("moves") << 1024;
+        QTest::newRow("new mode") << 1280;
+        QTest::newRow("turned") << 600;
+        QTest::newRow("split") << 400;
+        QTest::newRow("another part") << 600;
+        QTest::newRow("another divider") << 560;
+        QTest::newRow("another part by the scale") << 600;
+        QTest::newRow("unplugged") << 800;
+        QTest::newRow("no output") << 800;
+        QTest::newRow("no output, comes back") << 800;
+        QTest::newRow("off") << 800;
+        QTest::newRow("off, comes back") << 800;
+        QTest::newRow("off, another one comes") << 1024;
+    }
+    void testARuleFollowsTheWidthOfTheScreen()
+    {
+        QFETCH(const int, width);
+        const QString what = QString::fromUtf8(QTest::currentDataTag());
+        const bool isScaled = what == QStringLiteral("scaled");
+        const bool losesOutput = what.startsWith(QStringLiteral("no output"));
+        const bool goesOff = what == QStringLiteral("off") || what == QStringLiteral("off, comes back");
+        const OutputSpec spec{"OUT-1", isScaled ? 1600 : 800, isScaled ? 1200 : 600, 60000, 0, 0, isScaled ? 2.0 : 1.0};
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(
+            std::vector<OutputSpec>{spec, OutputSpec{"OUT-2", 1024, 768, 60000, 800, 0, 1.0}})));
+        const auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        PlacementControllerOptions opts;
+        opts.enableInProcessOverlays = false;
+        opts.enableEffectsRuntime = false;
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        const auto placementGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+        auto* const screens = placement.runtime()->screenManager();
+        const QString output = QStringLiteral("OUT-1");
+        const auto split = [&](double at) {
+            PhosphorScreens::VirtualScreenConfig config{output, {}};
+            config.screens.append({PhosphorIdentity::VirtualScreenId::make(output, 0), output, QStringLiteral("left"),
+                                   QRectF(0, 0, at, 1), 0});
+            config.screens.append({PhosphorIdentity::VirtualScreenId::make(output, 1), output, QStringLiteral("right"),
+                                   QRectF(at, 0, 1 - at, 1), 1});
+            return screens->setVirtualScreenConfig(output, config);
+        };
+        using PhosphorRules::MatchExpression;
+        const MatchExpression hasWidth =
+            MatchExpression::makeLeaf(PhosphorRules::Field::ScreenWidth, PhosphorRules::Operator::Equals, width);
+        PhosphorRules::Rule rule =
+            makeAppRule(QStringLiteral("width"), 0, QStringLiteral("width.test"),
+                        {PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetOpacity),
+                                                   QJsonObject{{PhosphorEngineRules::ActionParam::Value, 0.5}}}});
+        PhosphorRules::Rule other =
+            makeAppRule(QStringLiteral("other width"), 0, QStringLiteral("width.test"),
+                        {PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::ScrollFactor),
+                                                   QJsonObject{{PhosphorEngineRules::ActionParam::Value, 2.0}}}});
+        other.match = MatchExpression::makeAll({rule.match, MatchExpression::makeNone({hasWidth})});
+        rule.match = MatchExpression::makeAll({rule.match, hasWidth});
+        QVERIFY(placement.runtime()->ruleService()->setAllRules(serializeRules({rule, other})));
+        if (what == QStringLiteral("another part") || what == QStringLiteral("another part by the scale")) {
+            QVERIFY(split(0.25));
+        } else if (what == QStringLiteral("another divider")) {
+            QVERIFY(split(0.5));
+        }
+        QCoreApplication::processEvents();
+
+        Stage7WaylandClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        const OutputId first = comp.outputByName("OUT-1");
+        const OutputId second = comp.outputByName("OUT-2");
+        comp.injectPointerMotionAbsolute(1, 100, 100);
+        MappedTestWindow win;
+        QVERIFY(win.map(client, comp, "width.test", "Width", 300, 200, 0xFFCC3333u));
+        const ViewId vid = comp.views().ids().front();
+        QCOMPARE(comp.views().hot(vid)->output, first);
+        if (what == QStringLiteral("another part")) {
+            QVERIFY(comp.setViewGeometry(vid, RectI{0, 100, 300, 200}));
+        } else if (what == QStringLiteral("another part by the scale")) {
+            QVERIFY(comp.setViewGeometry(vid, RectI{30, 100, 300, 200}));
+        } else if (what == QStringLiteral("unplugged")) {
+            QVERIFY(comp.moveViewToOutput(vid, second));
+        }
+        client.pump(comp);
+        QCoreApplication::processEvents();
+        const bool appliesFirst = what == QStringLiteral("opens") || isScaled || losesOutput || goesOff;
+        QCOMPARE(comp.viewOpacity(vid), appliesFirst ? 0.5f : 1.0f);
+        QCOMPARE(comp.viewScrollFactor(vid), appliesFirst ? 1.0f : 2.0f);
+
+        // The engine lays out when it takes the size, so it has the new area of the output by then.
+        std::vector<QSize> areas;
+        connect(screens, &PhosphorScreens::ScreenManager::acceptedPixelSizeChanged, &placement, [&]() {
+            areas.push_back(screens->physicalScreenFor(output).geometry.size());
+        });
+        if (what == QStringLiteral("moves")) {
+            QVERIFY(comp.moveViewToOutput(vid, second));
+        } else if (what == QStringLiteral("new mode")) {
+            QVERIFY(comp.resizeOutput(first, 1280, 720, 1.0));
+        } else if (what == QStringLiteral("turned")) {
+            QVERIFY(comp.setOutputTransform(first, WL_OUTPUT_TRANSFORM_90));
+        } else if (what == QStringLiteral("split")) {
+            QVERIFY(split(0.5));
+        } else if (what == QStringLiteral("another part")) {
+            QVERIFY(comp.setViewGeometry(vid, RectI{400, 100, 300, 200}));
+        } else if (what == QStringLiteral("another part by the scale")) {
+            QVERIFY(comp.setOutputScale(first, 1.25)); // The divider goes from 200 to 160.
+        } else if (what == QStringLiteral("another divider")) {
+            QVERIFY(split(0.7));
+        } else if (what == QStringLiteral("unplugged")) {
+            QVERIFY(comp.removeOutput(second));
+        } else if (losesOutput) {
+            QVERIFY(comp.removeOutput(second) && comp.removeOutput(first));
+            client.pump(comp);
+            QCoreApplication::processEvents();
+            QCOMPARE(comp.viewOpacity(vid), 1.0f);
+            QCOMPARE(comp.viewScrollFactor(vid), 1.0f);
+            if (what == QStringLiteral("no output")) {
+                return;
+            }
+            QVERIFY(comp.addOutput(spec).isValid());
+        } else if (goesOff) {
+            QVERIFY(comp.setOutputEnabled(first, false));
+            client.pump(comp);
+            QCoreApplication::processEvents();
+            QCOMPARE(comp.viewOpacity(vid), 1.0f);
+            QCOMPARE(comp.viewScrollFactor(vid), 1.0f);
+            if (what == QStringLiteral("off")) {
+                return;
+            }
+            QVERIFY(comp.setOutputEnabled(first, true));
+        } else if (what == QStringLiteral("off, another one comes")) {
+            // The window goes to an output that is off, and an output at the same place comes on. The window stays
+            // where it is.
+            const OutputId third = comp.addOutput(OutputSpec{"OUT-3", 1024, 768, 60000, 0, 0, 1.0});
+            QVERIFY(third.isValid());
+            QVERIFY(comp.setOutputEnabled(second, false) && comp.setOutputEnabled(third, false));
+            QVERIFY(comp.setOutputPosition(second, 0, 0) && comp.setOutputPosition(third, 0, 0));
+            QVERIFY(comp.removeOutput(first));
+            client.pump(comp);
+            QCoreApplication::processEvents();
+            QVERIFY(comp.setOutputEnabled(third, true));
+            QCOMPARE(comp.views().hot(vid)->output, third);
+        }
+        client.pump(comp);
+        QCoreApplication::processEvents();
+        if (what == QStringLiteral("new mode") || what == QStringLiteral("turned")) {
+            const RectI area = comp.outputs().hot(first)->logicalGeometry;
+            QCOMPARE(areas, (std::vector<QSize>{QSize(area.width, area.height)}));
+        }
+        QTRY_COMPARE(comp.viewOpacity(vid), 0.5f);
+        QCOMPARE(comp.viewScrollFactor(vid), 1.0f);
         win.destroy();
         client.pump(comp);
     }
