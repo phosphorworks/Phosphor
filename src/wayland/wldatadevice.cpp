@@ -882,6 +882,36 @@ void WlDataDeviceGlobal::onSurfaceDestroyed(SurfaceId surfaceId)
     }
 }
 
+void WlDataDeviceGlobal::moveDragIcon(std::int32_t dx, std::int32_t dy)
+{
+    if (dx == 0 && dy == 0) {
+        return;
+    }
+    // A client can send any number, any number of times. The limit is far outside each output.
+    static constexpr std::int64_t kLimit = 1 << 24;
+    const auto moved = [](std::int32_t offset, std::int32_t by) {
+        return static_cast<std::int32_t>(std::clamp(std::int64_t{offset} + by, -kLimit, kLimit));
+    };
+    m_drag.iconOffsetX = moved(m_drag.iconOffsetX, dx);
+    m_drag.iconOffsetY = moved(m_drag.iconOffsetY, dy);
+    placeDragIcon(m_compositor->input().pointerX(), m_compositor->input().pointerY());
+}
+
+void WlDataDeviceGlobal::placeDragIcon(double globalX, double globalY)
+{
+    if (!m_drag.iconSurface.isValid()) {
+        return;
+    }
+    const SurfaceHot* const iconSh = m_compositor->surfaces().hot(m_drag.iconSurface);
+    if (!iconSh || !iconSh->containerNode.isValid()) {
+        return;
+    }
+    m_compositor->scene().setPosition(iconSh->containerNode,
+                                      static_cast<std::int32_t>(std::floor(globalX)) + m_drag.iconOffsetX,
+                                      static_cast<std::int32_t>(std::floor(globalY)) + m_drag.iconOffsetY);
+    m_compositor->damageAllOutputs();
+}
+
 void WlDataDeviceGlobal::onToplevelUnmappedOrDestroyed(XdgToplevelId toplevelId)
 {
     if (!toplevelId.isValid()) {
@@ -997,16 +1027,7 @@ void WlDataDeviceGlobal::onPointerMotion(std::uint32_t timeMs, double globalX, d
         }
     }
 
-    // Reposition drag icon node if mapped.
-    if (m_drag.iconSurface.isValid()) {
-        if (const SurfaceHot* const iconSh = m_compositor->surfaces().hot(m_drag.iconSurface)) {
-            if (iconSh->containerNode.isValid()) {
-                m_compositor->scene().setPosition(iconSh->containerNode, static_cast<std::int32_t>(std::floor(globalX)),
-                                                  static_cast<std::int32_t>(std::floor(globalY)));
-                m_compositor->damageAllOutputs();
-            }
-        }
-    }
+    placeDragIcon(globalX, globalY);
 
     double localX = 0.0;
     double localY = 0.0;
@@ -1600,6 +1621,7 @@ void WlDataDeviceGlobal::wlDeviceStartDrag(wl_client* client, wl_resource* resou
     const SurfaceId originId = originRes ? comp.surfaceIdFromResource(originRes) : SurfaceId{};
     self->m_drag = ActiveDragState{};
     self->m_drag.active = true;
+    ++self->m_dragCount;
     self->m_drag.originClient = client;
     self->m_drag.source = src;
     self->m_drag.toplevelDragResource = src ? src->toplevelDragResource : nullptr;

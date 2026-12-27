@@ -81,6 +81,16 @@ public:
     /// Called on surface unmap/destroy to cancel drags referencing the surface.
     void onSurfaceDestroyed(SurfaceId surfaceId);
 
+    /// The number of the active drag when @p surfaceId is its picture, else 0.
+    [[nodiscard]] std::uint64_t dragOfIcon(SurfaceId surfaceId) const noexcept
+    {
+        return m_drag.active && surfaceId.isValid() && m_drag.iconSurface == surfaceId ? m_dragCount : 0;
+    }
+
+    /// Moves the picture of the active drag by @p dx and @p dy (wl_surface.offset). It keeps that distance from the
+    /// pointer.
+    void moveDragIcon(std::int32_t dx, std::int32_t dy);
+
     /// Called when an xdg_toplevel unmaps or is destroyed to auto-detach any xdg_toplevel_drag_v1.
     void onToplevelUnmappedOrDestroyed(XdgToplevelId toplevelId);
 
@@ -217,6 +227,8 @@ private:
         wl_resource* toplevelDragResource = nullptr;
         SurfaceId originSurface;
         SurfaceId iconSurface;
+        std::int32_t iconOffsetX = 0; ///< from the pointer, the sum of the commits since the start
+        std::int32_t iconOffsetY = 0;
         SurfaceId hoveredSurface;
         wl_client* hoveredClient = nullptr;
         wl_resource* hoveredDevice = nullptr;
@@ -226,6 +238,9 @@ private:
         std::uint32_t xwaylandChosenAction = 0;
         std::uint32_t serial = 0;
     };
+
+    /// Puts the picture of the drag at the pointer, with its offset.
+    void placeDragIcon(double globalX, double globalY);
 
     // Selection helpers
     void setClipboardSource(DataSourceBinding* src, bool notifyBridge = true, bool notifyHost = true);
@@ -336,6 +351,7 @@ private:
     std::unique_ptr<DataSourceBinding> m_externalDrag;
     std::unique_ptr<DataSourceBinding> m_hostClipboard;
     ActiveDragState m_drag;
+    std::uint64_t m_dragCount = 0; ///< the drags so far, which is the number of the active one
 
     std::unordered_map<wl_resource*, std::unique_ptr<DataSourceBinding>> m_sources;
     std::unordered_map<wl_resource*, std::unique_ptr<DataOfferBinding>> m_offers;

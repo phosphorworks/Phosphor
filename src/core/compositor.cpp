@@ -2692,6 +2692,7 @@ bool Compositor::commitSurface(SurfaceId id)
 
     SurfaceStateSnapshot snap = std::move(sc->pending);
     sc->pending = SurfaceStateSnapshot{};
+    snap.iconDrag = m_wlDataDevice.dragOfIcon(id);
 
     const bool hasNonNullBuffer = snap.bufferAttached && snap.buffer.isValid();
     bool isDmabufBuffer = false;
@@ -3759,6 +3760,10 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
     const bool sceneVisible = contentVisible && !isCursorRole && !isShadedView && !hiddenTopLayer;
     m_scene.setEnabled(sh->containerNode, sceneVisible);
     m_scene.setEnabled(sh->contentNode, sceneVisible);
+    // A commit can wait in its queue until a later drag, so the drag of the commit counts.
+    if (snapshot.iconDrag != 0 && snapshot.iconDrag == m_wlDataDevice.dragOfIcon(surfaceId)) {
+        m_wlDataDevice.moveDragIcon(snapshot.offsetX, snapshot.offsetY);
+    }
 
     if (layerNeedsRecompute && layerRecomputeOutput.isValid()) {
         if (layerSurf && !layerSurf->initialConfigureSent) {
