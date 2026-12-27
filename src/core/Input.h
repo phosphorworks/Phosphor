@@ -516,7 +516,10 @@ public:
     XkbKeymapState(const XkbKeymapState&) = delete;
     XkbKeymapState& operator=(const XkbKeymapState&) = delete;
 
+    /// Takes the default keymap of the system when there is no keymap for @p config.
     [[nodiscard]] bool init(const KeyboardConfig& config);
+    /// Whether there is a keymap for @p config
+    [[nodiscard]] static bool hasKeymapFor(const KeyboardConfig& config);
     [[nodiscard]] bool setKeymapFromString(std::string_view keymapText);
     void shutdown();
 
@@ -668,6 +671,12 @@ struct PointerCursorState
 [[nodiscard]] bool matchInputDeviceOverride(const InputDeviceOverride& rule, std::string_view deviceName,
                                             std::uint32_t vendorId, std::uint32_t productId) noexcept;
 
+/// The settings that count for a device of @p type (InputDeviceInfo::type): those of its category, and over them the
+/// overrides that match it. A later override wins. A setting that the type does not have is empty.
+[[nodiscard]] InputDeviceOverride inputDeviceSettings(const InputDeviceConfigs& configs, std::string_view type,
+                                                      std::string_view deviceName, std::uint32_t vendorId,
+                                                      std::uint32_t productId);
+
 /// Apply TabletConfig pressure range and gamma curve to a normalized [0, 1] stylus pressure.
 [[nodiscard]] float mapTabletPressure(const TabletConfig& config, float rawPressure) noexcept;
 
@@ -705,6 +714,8 @@ public:
 
     [[nodiscard]] bool setKeyboardConfig(const KeyboardConfig& config);
     void setKeyboardRepeat(std::int32_t rate, std::int32_t delayMs) noexcept;
+    /// Changes the options that do not change the keymap. The active layout and the locks stay.
+    void setKeyboardOptions(bool numlockOnStartup, bool perWindowLayout) noexcept;
     [[nodiscard]] const KeyboardConfig& keyboardConfig() const noexcept
     {
         return m_keyboardConfig;

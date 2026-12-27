@@ -1141,6 +1141,93 @@ std::span<const ConfigKey> configKeys()
     return Keys;
 }
 
+bool isEntryList(const ConfigKey& key)
+{
+    return std::ranges::contains(Lists, key.path, &ConfigList::path);
+}
+
+QString firstSpelling(const QString& path)
+{
+    const auto spellings = std::ranges::find_if(Spellings, [&path](const auto& names) {
+        return std::ranges::contains(names, path);
+    });
+    return spellings == std::end(Spellings) ? path : QString(spellings->front());
+}
+
+std::expected<const ConfigKey*, QString> findConfigKey(const QString& path)
+{
+    if (const QString first = firstSpelling(path); first != path) {
+        return std::unexpected(QStringLiteral("%1 is another name of %2. Use %2").arg(path, first));
+    }
+    if (const auto key = std::ranges::find(Keys, path, &ConfigKey::path); key != std::end(Keys)) {
+        return key;
+    }
+    if (path == QLatin1StringView("idle") || path.startsWith(QLatin1StringView("idle."))) {
+        return std::unexpected(QStringLiteral("There is no setting %1. The idle times of Phosphor are "
+                                              "session.idleLockTimeoutSec and session.idleDpmsTimeoutSec")
+                                   .arg(path));
+    }
+    // The nearest section that exists. Without one, these are the names at the root.
+    QString section = path + u'.';
+    const auto isInSection = [&section](const ConfigKey& key) {
+        return key.path.startsWith(section);
+    };
+    while (!section.isEmpty() && std::ranges::none_of(Keys, isInSection)) {
+        section.truncate(section.lastIndexOf(u'.', -2) + 1);
+    }
+    QStringList names;
+    for (const ConfigKey& key : Keys) {
+        if (isInSection(key) && firstSpelling(key.path) == key.path) {
+            const QString name = QString(key.path).sliced(section.size()).section(u'.', 0, 0);
+            if (!names.contains(section + name)) {
+                names.append(section + name);
+            }
+        }
+    }
+    return std::unexpected(
+        QStringLiteral("There is no setting %1. These are possible: %2").arg(path, names.join(QStringLiteral(", "))));
+}
+
+QJsonValue configValue(const QJsonObject& root, const ConfigKey& key)
+{
+    const QJsonValue value = valueInUse(root, key.path, [](const QString& name, const QJsonValue& value) {
+        const auto spelled = std::ranges::find(Keys, name, &ConfigKey::path);
+        return spelled == std::end(Keys) || wrongValueReason(*spelled, value).isEmpty();
+    });
+    return value.isUndefined() || !wrongValueReason(key, value).isEmpty() ? QJsonValue(QJsonValue::Undefined) : value;
+}
+
+std::expected<QJsonObject, QString> withConfigValue(const QJsonObject& root, const ConfigKey& key,
+                                                    const QJsonValue& value)
+{
+    const QStringList path = QString(key.path).split(u'.');
+    for (qsizetype depth = 1; depth < path.size(); ++depth) {
+        const QJsonValue section = valueAt(root, path.first(depth));
+        if (!section.isUndefined() && !section.isObject()) {
+            return std::unexpected(
+                QStringLiteral("%1 must be an object of settings").arg(path.first(depth).join(u'.')));
+        }
+    }
+    // One hot corner in the new form hides all of them in the old form, so they change together.
+    const QString group = path.first(std::min<qsizetype>(path.size(), 2)).join(u'.');
+    QJsonObject result = withOneSpelling(root, [&group](const QString& name) {
+        return name == group || name.startsWith(group + u'.');
+    });
+    if (!value.isUndefined()) {
+        setValueAt(result, path, value);
+        return result;
+    }
+    // A section that gets empty goes away too. An empty `display.newOutputFallback` is a rule of its own.
+    for (qsizetype depth = path.size(); depth > 0; --depth) {
+        const QJsonValue present = valueAt(result, path.first(depth));
+        if (present.isUndefined() || (depth < path.size() && !present.toObject().isEmpty())) {
+            break;
+        }
+        setValueAt(result, path.first(depth), QJsonValue::Undefined);
+    }
+    return result;
+}
+
 QString wrongValueReason(const ConfigKey& key, const QJsonValue& value)
 {
     const QString path(key.path);
@@ -1273,6 +1360,32 @@ QStringList unknownConfigKeys(const QJsonObject& root)
         addUnknownEntryKeys(list, valueAt(root, QString(list.path).split(u'.')).toArray(), list.path, unknown);
     }
     return unknown;
+}
+
+QString settingMistake(const ConfigKey& key, const QJsonValue& value, const QJsonValue& present)
+{
+    const auto rootWith = [&key](const QJsonValue& of) {
+        QJsonObject root;
+        setValueAt(root, QString(key.path).split(u'.'), of);
+        return root;
+    };
+    const QJsonObject root = rootWith(value);
+    if (const QList<ConfigMistake> mistakes = checkConfig(root, {}).mistakes; !mistakes.isEmpty()) {
+        return mistakes.first().reason;
+    }
+    const auto nameOf = [](const QString& path) {
+        return path.sliced(path.lastIndexOf(QLatin1StringView("].")) + 2);
+    };
+    QStringList known;
+    for (const QString& path : unknownConfigKeys(rootWith(present))) {
+        known.append(nameOf(path));
+    }
+    for (const QString& path : unknownConfigKeys(root)) {
+        if (!known.contains(nameOf(path))) {
+            return QStringLiteral("%1 is no setting").arg(path);
+        }
+    }
+    return {};
 }
 
 namespace {

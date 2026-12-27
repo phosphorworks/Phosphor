@@ -733,6 +733,79 @@ Result: object. Each section of the configuration, and these fields.
 
 While the session is locked, the call fails.
 
+#### config.get
+
+```text
+phosphorctl config get <path>
+```
+
+Gives one setting of the configuration.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `path` | string; one of: decorations.mode, decorations.enabled, decorations.compact, decorations.titleBarHeight, decorations.borderWidth, decorations.inactiveBorderWidth, decorations.cornerRadius, decorations.cornerRadii, decorations.activeTitleColor, decorations.inactiveTitleColor, decorations.activeBorderColor, decorations.inactiveBorderColor, decorations.shadowColor, decorations.shadowEnabled, decorations.themeFollowsPalette, decorations.shadowRadius, decorations.shadowOffsetX, decorations.shadowOffsetY, decorations.leftButtons, decorations.rightButtons, decorations.decorationTheme, decorations.borderPack, decorations.shadowPack, decorations.surfacePackPaths, decorations.themeSearchPaths, decorations.packParameters, windows.titlebarDoubleClick, windows.titlebarMiddleClick, windows.titlebarWheelUp, windows.titlebarWheelDown, windows.floatingPlacement, windows.resizeBorderPx, windows.snapResistancePx, windows.inactiveDimStrength, windows.inactiveDimDurationMs, input.focusPolicy, input.raiseOnClick, input.raiseOnFocus, input.warpMouseToFocus, input.middleClickPaste, input.numlockOnStartup, input.perWindowLayout, input.focusFollowsMouseDelayMs, input.focusFollowsMouseMaxScrollAmount, input.focusStealingPrevention, input.xkbRules, input.xkbModel, input.xkbLayout, input.xkbVariant, input.xkbOptions, input.layoutToggleShortcut, input.composeKey, input.repeatRate, input.repeatDelayMs, input.mouse.accelSpeed, input.mouse.accelProfile, input.mouse.scrollFactor, input.mouse.naturalScroll, input.touchpad.accelSpeed, input.touchpad.accelProfile, input.touchpad.scrollFactor, input.touchpad.naturalScroll, input.trackpoint.accelSpeed, input.trackpoint.accelProfile, input.trackpoint.scrollFactor, input.trackpoint.naturalScroll, input.mouse.scrollMethod, input.mouse.leftHanded, input.mouse.middleEmulation, input.touchpad.scrollMethod, input.touchpad.leftHanded, input.touchpad.middleEmulation, input.mouse.scrollButton, input.mouse.scrollButtonLock, input.trackpoint.scrollButton, input.trackpoint.scrollButtonLock, input.touchpad.tapToClick, input.touchpad.tapAndDrag, input.touchpad.tapDragLock, input.touchpad.disableWhileTyping, input.touchpad.tapButtonMap, input.touchpad.clickMethod, input.touchpad.sendEventsMode, input.tablet.outputName, input.tablet.leftHanded, input.tablet.relativeMode, input.tablet.rotationDegrees, input.tablet.calibrationMatrix, input.tablet.regionX, input.tablet.regionY, input.tablet.regionW, input.tablet.regionH, input.tablet.pressureMin, input.tablet.pressureMax, input.tablet.pressureGamma, input.touch.outputName, input.touch.calibrationMatrix, input.devices, cursor.theme, cursor.size, cursor.hideAfterInactiveMs, cursor.hideWhenTyping, cursor.shakeToFind, cursor.hardwarePolicy, binds, switches, layerRules, outputs, displayProfiles, useDefaultBinds, configWatchReload, activeDisplayProfile, gestures.swipe3Horizontal, gestures.swipe3Vertical, gestures.swipe4Horizontal, gestures.swipe4Vertical, gestures.swipeDistancePx, gestures.pinchThreshold, gestures.invertHorizontal, gestures.invertVertical, gestures.dndEdgeWorkspaceSwitch, gestures.dndEdgeDelayMs, gestures.hotCornerDelayMs, gestures.hotCornerCooldownMs, gestures.hotCornerBarrierPx, gestures.bindings, gestures.hotCorners.topLeft, gestures.hotCorners.topRight, gestures.hotCorners.bottomLeft, gestures.hotCorners.bottomRight, gestures.screenEdges.top, gestures.screenEdges.bottom, gestures.screenEdges.left, gestures.screenEdges.right, xwayland.enabled, xwayland.scaleMode, session.lockCommand, session.lockBeforeSleep, session.idleLockTimeoutSec, session.idleDpmsTimeoutSec, startup.execOnce, startup.execOnReload, startup.xdgAutostart, startup.environment, privacy.screencastBlockAppIds, render.primaryGpu, render.directScanout, render.explicitSync, render.vfrIdle, effects.blurEnabled, effects.analyticShadows, effects.wobblyEnabled, effects.blurRadiusPx, effects.blurStrength, effects.blurNoise, effects.blurBrightness, effects.blurContrast, effects.blurSaturation, effects.wobblyStiffness, effects.wobblyDrag, effects.layoutTransitionMs, effects.workspaceSwitchMs, effects.windowAnimMs, display.vrr, display.allowTearing, display.hdr, display.sdrBrightnessNits, display.newOutputFallback.placement, display.newOutputFallback.scale, display.newOutputFallback.transform, display.newOutputFallback.vrr, display.newOutputFallback.hdr, accessibility.zoom, accessibility.zoomStep, accessibility.zoomTracking, accessibility.followPointer, accessibility.invertColors, accessibility.grayscale, accessibility.reducedMotion, plugins.enabled, plugins.paths, plugins.disabled, plugins.timeoutMs, plugins.memoryCapMiB, workspaces.mode, workspaces.dynamic, workspaces.wrap, workspaces.count, workspaces.names, appearance.fixedWidthFont, appearance.fixedWidthFontSize, appearance.iconTheme, appearance.subpixelRendering, appearance.fontHinting, appearance.portalColorScheme | The sections and the name of the setting. |
+
+Result: object. The setting. A setting with no value has null.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `value` | any value | The value that the configuration gives. A change by another function is not in it, such as accessibility.setZoom. |
+| `default` | any value | The value without this setting. It can depend on other settings: a border pack gives the default border. |
+| `saved` | boolean | The file has a good value for this setting, and no temporary value replaces it. |
+
+| Error | Meaning |
+| --- | --- |
+| `INVALID_ARG` | There is no such setting. |
+
+While the session is locked, the call fails.
+
+#### config.set
+
+```text
+phosphorctl config set <path> <value> [persist]
+```
+
+Changes one setting and applies it. All else in the file stays, and no reload is necessary. Some settings apply at the next start of Phosphor or for the next new output.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `path` | string; one of: decorations.mode, decorations.enabled, decorations.compact, decorations.titleBarHeight, decorations.borderWidth, decorations.inactiveBorderWidth, decorations.cornerRadius, decorations.cornerRadii, decorations.activeTitleColor, decorations.inactiveTitleColor, decorations.activeBorderColor, decorations.inactiveBorderColor, decorations.shadowColor, decorations.shadowEnabled, decorations.themeFollowsPalette, decorations.shadowRadius, decorations.shadowOffsetX, decorations.shadowOffsetY, decorations.leftButtons, decorations.rightButtons, decorations.decorationTheme, decorations.borderPack, decorations.shadowPack, decorations.surfacePackPaths, decorations.themeSearchPaths, decorations.packParameters, windows.titlebarDoubleClick, windows.titlebarMiddleClick, windows.titlebarWheelUp, windows.titlebarWheelDown, windows.floatingPlacement, windows.resizeBorderPx, windows.snapResistancePx, windows.inactiveDimStrength, windows.inactiveDimDurationMs, input.focusPolicy, input.raiseOnClick, input.raiseOnFocus, input.warpMouseToFocus, input.middleClickPaste, input.numlockOnStartup, input.perWindowLayout, input.focusFollowsMouseDelayMs, input.focusFollowsMouseMaxScrollAmount, input.focusStealingPrevention, input.xkbRules, input.xkbModel, input.xkbLayout, input.xkbVariant, input.xkbOptions, input.layoutToggleShortcut, input.composeKey, input.repeatRate, input.repeatDelayMs, input.mouse.accelSpeed, input.mouse.accelProfile, input.mouse.scrollFactor, input.mouse.naturalScroll, input.touchpad.accelSpeed, input.touchpad.accelProfile, input.touchpad.scrollFactor, input.touchpad.naturalScroll, input.trackpoint.accelSpeed, input.trackpoint.accelProfile, input.trackpoint.scrollFactor, input.trackpoint.naturalScroll, input.mouse.scrollMethod, input.mouse.leftHanded, input.mouse.middleEmulation, input.touchpad.scrollMethod, input.touchpad.leftHanded, input.touchpad.middleEmulation, input.mouse.scrollButton, input.mouse.scrollButtonLock, input.trackpoint.scrollButton, input.trackpoint.scrollButtonLock, input.touchpad.tapToClick, input.touchpad.tapAndDrag, input.touchpad.tapDragLock, input.touchpad.disableWhileTyping, input.touchpad.tapButtonMap, input.touchpad.clickMethod, input.touchpad.sendEventsMode, input.tablet.outputName, input.tablet.leftHanded, input.tablet.relativeMode, input.tablet.rotationDegrees, input.tablet.calibrationMatrix, input.tablet.regionX, input.tablet.regionY, input.tablet.regionW, input.tablet.regionH, input.tablet.pressureMin, input.tablet.pressureMax, input.tablet.pressureGamma, input.touch.outputName, input.touch.calibrationMatrix, input.devices, cursor.theme, cursor.size, cursor.hideAfterInactiveMs, cursor.hideWhenTyping, cursor.shakeToFind, cursor.hardwarePolicy, binds, switches, layerRules, outputs, displayProfiles, useDefaultBinds, configWatchReload, activeDisplayProfile, gestures.swipe3Horizontal, gestures.swipe3Vertical, gestures.swipe4Horizontal, gestures.swipe4Vertical, gestures.swipeDistancePx, gestures.pinchThreshold, gestures.invertHorizontal, gestures.invertVertical, gestures.dndEdgeWorkspaceSwitch, gestures.dndEdgeDelayMs, gestures.hotCornerDelayMs, gestures.hotCornerCooldownMs, gestures.hotCornerBarrierPx, gestures.bindings, gestures.hotCorners.topLeft, gestures.hotCorners.topRight, gestures.hotCorners.bottomLeft, gestures.hotCorners.bottomRight, gestures.screenEdges.top, gestures.screenEdges.bottom, gestures.screenEdges.left, gestures.screenEdges.right, xwayland.enabled, xwayland.scaleMode, session.lockCommand, session.lockBeforeSleep, session.idleLockTimeoutSec, session.idleDpmsTimeoutSec, startup.execOnce, startup.execOnReload, startup.xdgAutostart, startup.environment, privacy.screencastBlockAppIds, render.primaryGpu, render.directScanout, render.explicitSync, render.vfrIdle, effects.blurEnabled, effects.analyticShadows, effects.wobblyEnabled, effects.blurRadiusPx, effects.blurStrength, effects.blurNoise, effects.blurBrightness, effects.blurContrast, effects.blurSaturation, effects.wobblyStiffness, effects.wobblyDrag, effects.layoutTransitionMs, effects.workspaceSwitchMs, effects.windowAnimMs, display.vrr, display.allowTearing, display.hdr, display.sdrBrightnessNits, display.newOutputFallback.placement, display.newOutputFallback.scale, display.newOutputFallback.transform, display.newOutputFallback.vrr, display.newOutputFallback.hdr, accessibility.zoom, accessibility.zoomStep, accessibility.zoomTracking, accessibility.followPointer, accessibility.invertColors, accessibility.grayscale, accessibility.reducedMotion, plugins.enabled, plugins.paths, plugins.disabled, plugins.timeoutMs, plugins.memoryCapMiB, workspaces.mode, workspaces.dynamic, workspaces.wrap, workspaces.count, workspaces.names, appearance.fixedWidthFont, appearance.fixedWidthFontSize, appearance.iconTheme, appearance.subpixelRendering, appearance.fontHinting, appearance.portalColorScheme | The sections and the name of the setting. |
+| `value` | any value | The value. A list is one value. |
+| `persist` | boolean; default true | Save the value. False: it ends at the next reload that finds no syntax mistake. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `INVALID_ARG` | There is no such setting, or the value is not possible. |
+| `INVALID_CONFIG` | The configuration file has a mistake that Phosphor cannot write over. |
+| `WRITE_FAILED` | The file was not written, for example because another program uses it now. |
+
+The value is saved. While the session is locked, the call fails.
+
+#### config.unset
+
+```text
+phosphorctl config unset <path> [persist]
+```
+
+Goes back to the default of one setting and applies it.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `path` | string; one of: decorations.mode, decorations.enabled, decorations.compact, decorations.titleBarHeight, decorations.borderWidth, decorations.inactiveBorderWidth, decorations.cornerRadius, decorations.cornerRadii, decorations.activeTitleColor, decorations.inactiveTitleColor, decorations.activeBorderColor, decorations.inactiveBorderColor, decorations.shadowColor, decorations.shadowEnabled, decorations.themeFollowsPalette, decorations.shadowRadius, decorations.shadowOffsetX, decorations.shadowOffsetY, decorations.leftButtons, decorations.rightButtons, decorations.decorationTheme, decorations.borderPack, decorations.shadowPack, decorations.surfacePackPaths, decorations.themeSearchPaths, decorations.packParameters, windows.titlebarDoubleClick, windows.titlebarMiddleClick, windows.titlebarWheelUp, windows.titlebarWheelDown, windows.floatingPlacement, windows.resizeBorderPx, windows.snapResistancePx, windows.inactiveDimStrength, windows.inactiveDimDurationMs, input.focusPolicy, input.raiseOnClick, input.raiseOnFocus, input.warpMouseToFocus, input.middleClickPaste, input.numlockOnStartup, input.perWindowLayout, input.focusFollowsMouseDelayMs, input.focusFollowsMouseMaxScrollAmount, input.focusStealingPrevention, input.xkbRules, input.xkbModel, input.xkbLayout, input.xkbVariant, input.xkbOptions, input.layoutToggleShortcut, input.composeKey, input.repeatRate, input.repeatDelayMs, input.mouse.accelSpeed, input.mouse.accelProfile, input.mouse.scrollFactor, input.mouse.naturalScroll, input.touchpad.accelSpeed, input.touchpad.accelProfile, input.touchpad.scrollFactor, input.touchpad.naturalScroll, input.trackpoint.accelSpeed, input.trackpoint.accelProfile, input.trackpoint.scrollFactor, input.trackpoint.naturalScroll, input.mouse.scrollMethod, input.mouse.leftHanded, input.mouse.middleEmulation, input.touchpad.scrollMethod, input.touchpad.leftHanded, input.touchpad.middleEmulation, input.mouse.scrollButton, input.mouse.scrollButtonLock, input.trackpoint.scrollButton, input.trackpoint.scrollButtonLock, input.touchpad.tapToClick, input.touchpad.tapAndDrag, input.touchpad.tapDragLock, input.touchpad.disableWhileTyping, input.touchpad.tapButtonMap, input.touchpad.clickMethod, input.touchpad.sendEventsMode, input.tablet.outputName, input.tablet.leftHanded, input.tablet.relativeMode, input.tablet.rotationDegrees, input.tablet.calibrationMatrix, input.tablet.regionX, input.tablet.regionY, input.tablet.regionW, input.tablet.regionH, input.tablet.pressureMin, input.tablet.pressureMax, input.tablet.pressureGamma, input.touch.outputName, input.touch.calibrationMatrix, input.devices, cursor.theme, cursor.size, cursor.hideAfterInactiveMs, cursor.hideWhenTyping, cursor.shakeToFind, cursor.hardwarePolicy, binds, switches, layerRules, outputs, displayProfiles, useDefaultBinds, configWatchReload, activeDisplayProfile, gestures.swipe3Horizontal, gestures.swipe3Vertical, gestures.swipe4Horizontal, gestures.swipe4Vertical, gestures.swipeDistancePx, gestures.pinchThreshold, gestures.invertHorizontal, gestures.invertVertical, gestures.dndEdgeWorkspaceSwitch, gestures.dndEdgeDelayMs, gestures.hotCornerDelayMs, gestures.hotCornerCooldownMs, gestures.hotCornerBarrierPx, gestures.bindings, gestures.hotCorners.topLeft, gestures.hotCorners.topRight, gestures.hotCorners.bottomLeft, gestures.hotCorners.bottomRight, gestures.screenEdges.top, gestures.screenEdges.bottom, gestures.screenEdges.left, gestures.screenEdges.right, xwayland.enabled, xwayland.scaleMode, session.lockCommand, session.lockBeforeSleep, session.idleLockTimeoutSec, session.idleDpmsTimeoutSec, startup.execOnce, startup.execOnReload, startup.xdgAutostart, startup.environment, privacy.screencastBlockAppIds, render.primaryGpu, render.directScanout, render.explicitSync, render.vfrIdle, effects.blurEnabled, effects.analyticShadows, effects.wobblyEnabled, effects.blurRadiusPx, effects.blurStrength, effects.blurNoise, effects.blurBrightness, effects.blurContrast, effects.blurSaturation, effects.wobblyStiffness, effects.wobblyDrag, effects.layoutTransitionMs, effects.workspaceSwitchMs, effects.windowAnimMs, display.vrr, display.allowTearing, display.hdr, display.sdrBrightnessNits, display.newOutputFallback.placement, display.newOutputFallback.scale, display.newOutputFallback.transform, display.newOutputFallback.vrr, display.newOutputFallback.hdr, accessibility.zoom, accessibility.zoomStep, accessibility.zoomTracking, accessibility.followPointer, accessibility.invertColors, accessibility.grayscale, accessibility.reducedMotion, plugins.enabled, plugins.paths, plugins.disabled, plugins.timeoutMs, plugins.memoryCapMiB, workspaces.mode, workspaces.dynamic, workspaces.wrap, workspaces.count, workspaces.names, appearance.fixedWidthFont, appearance.fixedWidthFontSize, appearance.iconTheme, appearance.subpixelRendering, appearance.fontHinting, appearance.portalColorScheme | The sections and the name of the setting. |
+| `persist` | boolean; default true | Take the setting out of the file. False: the value of the file comes back at the next reload that finds no syntax mistake. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `INVALID_ARG` | There is no such setting, or the value is not possible. |
+| `INVALID_CONFIG` | The configuration file has a mistake that Phosphor cannot write over. |
+| `WRITE_FAILED` | The file was not written, for example because another program uses it now. |
+
+The value is saved. While the session is locked, the call fails.
+
 #### config.reload
 
 ```text
@@ -843,6 +916,20 @@ Phosphor read the configuration file again.
 | Argument | Value | Description |
 | --- | --- | --- |
 | `state` | object | The configuration, as config.list gives it, and ok. |
+
+This is an event. With `--initial`, the state comes from `config.list`.
+
+#### config.changed
+
+```text
+phosphorctl subscribe config.changed
+```
+
+Settings have another value, after a call or a reload of the configuration.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `paths` | array of string | The paths of the settings. config.get gives the value. |
 
 This is an event. With `--initial`, the state comes from `config.list`.
 
@@ -1206,6 +1293,7 @@ Result: array. The devices.
 | `hasTouch` | boolean |  |
 | `hasTablet` | boolean |  |
 | `hasGesture` | boolean |  |
+| `settings` | object | The settings that count for the device, with their names in the configuration. An entry of input.devices wins over the settings of the type. |
 
 The function also works while the session is locked.
 

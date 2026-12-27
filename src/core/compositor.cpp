@@ -21729,20 +21729,21 @@ bool Compositor::setOutputSdrBrightness(OutputId id, float nits)
     return true;
 }
 
-void Compositor::setGlobalHdr(bool enabled)
+void Compositor::setGlobalHdr(bool enabled, const std::function<bool(OutputId)>& valueFor)
 {
     m_globalHdrEnabled = enabled;
     for (const OutputId oid : m_outputs.ids()) {
         // The value of one output wins, and a step over the global one would blank its monitor two times.
-        const std::optional<StoredOutputEntry> stored = storedOutputEntry(oid);
+        const std::optional<StoredOutputEntry> stored = valueFor ? std::nullopt : storedOutputEntry(oid);
+        const bool wanted = valueFor ? valueFor(oid) : enabled;
         if (const OutputHot* const oh = m_outputs.hot(oid);
-            oh && (oh->hdrCapable || !enabled) && !(stored && stored->hdr)) {
-            (void)setOutputHdr(oid, enabled);
+            oh && (oh->hdrCapable || !wanted) && !(stored && stored->hdr)) {
+            (void)setOutputHdr(oid, wanted);
         }
     }
 }
 
-void Compositor::setGlobalSdrBrightness(float nits)
+void Compositor::setGlobalSdrBrightness(float nits, const std::function<float(OutputId)>& valueFor)
 {
     if (!std::isfinite(nits)) {
         return;
@@ -21754,7 +21755,9 @@ void Compositor::setGlobalSdrBrightness(float nits)
         m_wpColorManagement.syncAllSurfaceFeedbackPreferred();
     }
     for (const OutputId oid : m_outputs.ids()) {
-        if (const auto stored = storedOutputEntry(oid); !stored || !stored->sdrBrightnessNits) {
+        if (valueFor) {
+            (void)setOutputSdrBrightness(oid, valueFor(oid));
+        } else if (const auto stored = storedOutputEntry(oid); !stored || !stored->sdrBrightnessNits) {
             (void)setOutputSdrBrightness(oid, m_globalSdrBrightnessNits);
         }
     }

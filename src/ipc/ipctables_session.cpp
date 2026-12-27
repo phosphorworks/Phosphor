@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <config/ConfigKeys.h>
 #include <ipc/IpcTableRows.h>
 #include <ipc/SessionIpcTarget.h>
 
@@ -97,6 +98,26 @@ namespace {
             field("lastError", "string", "The error of the file. Empty: the file has no error.")};
 }
 
+/// The path of a setting, with each one that is possible
+[[nodiscard]] IpcArgumentInfo setting()
+{
+    IpcArgumentInfo info = argument("path", "The sections and the name of the setting.");
+    for (const ConfigKey& key : configKeys()) {
+        if (const QString path(key.path); firstSpelling(path) == path) {
+            info.allowedValues.append(path);
+        }
+    }
+    return info;
+}
+
+[[nodiscard]] QList<IpcErrorInfo> changeErrors()
+{
+    return {invalidArgument("There is no such setting, or the value is not possible."),
+            error(IpcErrorCode::InvalidConfig, "The configuration file has a mistake that Phosphor cannot write over."),
+            error(PhosphorIpc::ErrorCode::WriteFailed,
+                  "The file was not written, for example because another program uses it now.")};
+}
+
 [[nodiscard]] Table configTable()
 {
     const QList<IpcResultField> reloaded =
@@ -106,6 +127,32 @@ namespace {
         {
             function("list", Refused, "Gives the configuration that applies now.", {},
                      result("Each section of the configuration, and these fields.", configFields())),
+            function("get", Refused, "Gives one setting of the configuration.", {setting()},
+                     result("The setting. A setting with no value has null.",
+                            {field("value", "",
+                                   "The value that the configuration gives. A change by another function is not in it, "
+                                   "such as accessibility.setZoom."),
+                             field("default", "",
+                                   "The value without this setting. It can depend on other settings: a border pack "
+                                   "gives the default border."),
+                             field("saved", "boolean",
+                                   "The file has a good value for this setting, and no temporary value replaces it.")}),
+                     {invalidArgument("There is no such setting.")}),
+            function(
+                "set", Refused,
+                "Changes one setting and applies it. All else in the file stays, and no reload is necessary. Some "
+                "settings apply at the next start of Phosphor or for the next new output.",
+                {setting(), argument("value", "The value. A list is one value."),
+                 argument("persist", "Save the value. False: it ends at the next reload that finds no syntax mistake.",
+                          true)},
+                result("True."), changeErrors(), Saved),
+            function("unset", Refused, "Goes back to the default of one setting and applies it.",
+                     {setting(),
+                      argument("persist",
+                               "Take the setting out of the file. False: the value of the file comes back at the next "
+                               "reload that finds no syntax mistake.",
+                               true)},
+                     result("True."), changeErrors(), Saved),
             function("reload", Refused,
                      "Reads the configuration file and the changed files of the placement engine again, and runs the "
                      "reload commands.",
@@ -138,6 +185,8 @@ namespace {
                                                               "An output with no change gets no new frame.")})),
         },
         {
+            event("changed", "Settings have another value, after a call or a reload of the configuration.",
+                  {argument("paths", "The paths of the settings. config.get gives the value.")}, "list"),
             event("reloaded", "Phosphor read the configuration file again.",
                   {argument("state", "The configuration, as config.list gives it, and ok.")}, "list"),
         },

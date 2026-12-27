@@ -32,6 +32,7 @@
 #include <PhosphorEngineRuntime/WindowTracker.h>
 
 #include <PhosphorConfig/HostDirectory.h>
+#include <PhosphorConfig/JsonBackend.h>
 #include <PhosphorEngineRules/ActionParams.h>
 #include <PhosphorEngineRules/ActionTypes.h>
 #include <PhosphorIdentity/VirtualScreenId.h>
@@ -552,6 +553,10 @@ private Q_SLOTS:
                 };
                 for (qsizetype i = 0; i < args.size(); ++i) {
                     const PhosphorIpc::IpcArgumentInfo& argument = row.arguments.at(i);
+                    if (it.key() == QLatin1String("config") && row.name == QLatin1String("set")
+                        && argument.name == QLatin1String("path")) {
+                        continue; // Each path needs a value of its own. See test_config_mistakes.
+                    }
                     for (const QJsonValue& value : argument.allowedValues) {
                         const PhosphorIpc::IpcReply reply = callWith(i, value);
                         // The hardware or the state can refuse a value that is possible.
@@ -590,6 +595,9 @@ private Q_SLOTS:
             return result.isArray() ? result.toArray().first().toObject() : result.toObject();
         };
         const auto typeFits = [](const QString& type, const QJsonValue& value) {
+            if (type.isEmpty()) {
+                return true; // The value of a setting can have each type.
+            }
             switch (value.type()) {
             case QJsonValue::Bool:
                 return type == QLatin1String("boolean");
@@ -626,6 +634,7 @@ private Q_SLOTS:
             {"binds.run", {QStringLiteral("zoom-reset")}},
             {"config.list", {}, {QStringLiteral("engineConfigPath")}, true},
             {"config.reload", {}, {QStringLiteral("engineConfigPath")}, true},
+            {"config.get", {QStringLiteral("display.vrr")}},
             {"config.validate", {QString()}},
             {"config.diagnostics", {}, {QStringLiteral("engineConfigPath")}},
             {"effects.status",
@@ -1168,6 +1177,25 @@ private Q_SLOTS:
         row("session.quit", {}, "NOT_CONFIRMED");
         row("session.quit", {false}, "NOT_CONFIRMED");
         row("config.reloadEngine", {}, "UNAVAILABLE");
+        for (const char* const function : {"config.get", "config.unset"}) {
+            for (const char* const path : {"", "none", "display", "display.none", "idle.lock", "startup.exec_once"}) {
+                row(function, {QString::fromLatin1(path)}, "INVALID_ARG", "path");
+            }
+        }
+        row("config.set", {none, 1}, "INVALID_ARG", "path");
+        const auto refusedValue = [&row](const char* path, const QJsonValue& value) {
+            row("config.set", {QString::fromLatin1(path), value}, "INVALID_ARG", "value");
+        };
+        refusedValue("display.vrr", QStringLiteral("sometimes"));
+        refusedValue("display.vrr", QJsonValue::Null);
+        refusedValue("effects.blurRadiusPx", 65);
+        refusedValue("effects.blurRadiusPx", 1.5);
+        refusedValue("outputs", QJsonArray{QJsonObject{{QStringLiteral("scale"), 2}}});
+        refusedValue("input.devices",
+                     QJsonArray{QJsonObject{{QStringLiteral("matchName"), QStringLiteral("Mouse")},
+                                            {QStringLiteral("accelSped"), 1}}});
+        refusedValue("startup.environment", QJsonObject{{QStringLiteral("LD_PRELOAD"), QStringLiteral("x")}});
+        refusedValue("input.xkbLayout", QStringLiteral("no-such-layout"));
 
         row("effects.setBlur", {true, 65, 0.5}, "INVALID_ARG", "radiusPx");
         row("effects.setBlur", {true, -2, 0.5}, "INVALID_ARG", "radiusPx");
@@ -1740,6 +1768,28 @@ private Q_SLOTS:
                                          {QStringLiteral("name"), QStringLiteral("Mouse")}}}));
         setDevices({board});
         QCOMPARE(f.events.size(), 0);
+
+        // The settings of a device are those of its type, and an entry for the device wins. It stays the same device.
+        setDevices({mouse, board});
+        f.events.clear();
+        const QJsonArray entries{QJsonObject{{QStringLiteral("matchName"), QStringLiteral("mouse")},
+                                             {QStringLiteral("accelProfile"), QStringLiteral("flat")}}};
+        const auto set = [&f](const QString& path, const QJsonValue& value) {
+            return !f.call(QStringLiteral("config"), QStringLiteral("set"), {path, value, false}).isError();
+        };
+        QVERIFY(set(QStringLiteral("input.devices"), entries));
+        QVERIFY(set(QStringLiteral("input.mouse.scrollFactor"), 2));
+        setDevices({mouse, board});
+        QCOMPARE(f.events.size(), 0);
+        const QJsonArray now = f.call(input, QStringLiteral("devices")).result.toArray();
+        const QJsonObject settings = now.first().toObject().value(QStringLiteral("settings")).toObject();
+        QCOMPARE(settings.value(QStringLiteral("accelProfile")), QJsonValue(QStringLiteral("flat")));
+        QCOMPARE(settings.value(QStringLiteral("scrollFactor")), QJsonValue(2));
+        QCOMPARE(settings.value(QStringLiteral("naturalScroll")), QJsonValue(false));
+        QVERIFY(!settings.contains(QStringLiteral("tapToClick")));
+        QCOMPARE(now.last().toObject().value(QStringLiteral("settings")), QJsonValue(QJsonObject()));
+        setDevices({board});
+        f.events.clear();
 
         // Another device has the name in the kernel that the keyboard had.
         InputDeviceInfo pen = mouse;
@@ -3285,6 +3335,310 @@ private Q_SLOTS:
                         {QStringLiteral("left"), QString(), false})
                      .result,
                  QJsonValue(unchanged));
+    }
+
+    static QJsonObject readFile(const QString& path)
+    {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+    }
+
+    static QJsonObject settingOf(Fixture& f, const char* path)
+    {
+        return f.call(QStringLiteral("config"), QStringLiteral("get"), {QString::fromLatin1(path)}).result.toObject();
+    }
+
+    static QJsonObject settingWith(const QJsonValue& value, const QJsonValue& otherwise, bool isSaved)
+    {
+        return {{QStringLiteral("value"), value},
+                {QStringLiteral("default"), otherwise},
+                {QStringLiteral("saved"), isSaved}};
+    }
+
+    void oneSettingChangesAndGoesBack()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const QString config = QStringLiteral("config");
+        QVERIFY(f.writeConfig(R"({"mine": [1], "display": {"note": "x", "hdr": false}})"));
+        QVERIFY(!f.call(config, QStringLiteral("reload")).isError());
+        QVERIFY(f.subscribe(config, QStringLiteral("changed")));
+        const QString on = QStringLiteral("on");
+        const QString off = QStringLiteral("off");
+        const QString vrr = QStringLiteral("display.vrr");
+        QCOMPARE(settingOf(f, "display.vrr"), settingWith(off, off, false));
+        QCOMPARE(settingOf(f, "display.hdr"), settingWith(false, false, true));
+
+        const auto set = f.call(config, QStringLiteral("set"), {vrr, on, true});
+        QVERIFY2(!set.isError(), qPrintable(set.errorMessage));
+        QCOMPARE(f.s.comp.vrrMode(), VrrMode::On);
+        QCOMPARE(settingOf(f, "display.vrr"), settingWith(on, off, true));
+        QCOMPARE(f.take("config.changed"), QJsonArray{QJsonValue(QJsonArray{vrr})});
+        const QJsonObject changed =
+            QJsonDocument::fromJson(R"({"mine": [1], "display": {"note": "x", "hdr": false, "vrr": "on"}})").object();
+        QCOMPARE(readFile(f.configPath()), changed);
+        // The watcher has nothing to read again.
+        QCOMPARE(f.config->loadedFingerprint(), ConfigFileFingerprint::read(f.configPath()));
+
+        // The same value again is no change.
+        QVERIFY(!f.call(config, QStringLiteral("set"), {vrr, on, true}).isError());
+        QCOMPARE(f.take("config.changed"), QJsonArray());
+
+        QVERIFY(!f.call(config, QStringLiteral("unset"), {vrr, true}).isError());
+        QCOMPARE(f.s.comp.vrrMode(), VrrMode::Off);
+        QCOMPARE(settingOf(f, "display.vrr"), settingWith(off, off, false));
+        QCOMPARE(readFile(f.configPath()).value(QStringLiteral("display")).toObject().contains(QStringLiteral("vrr")),
+                 false);
+        // To take out what is not there writes nothing.
+        QVERIFY(!f.call(config, QStringLiteral("unset"), {QStringLiteral("cursor.size"), true}).isError());
+        QVERIFY(!readFile(f.configPath()).contains(QStringLiteral("cursor")));
+    }
+
+    void aTemporaryValueEndsWithTheNextReload()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const QString config = QStringLiteral("config");
+        QVERIFY(f.writeConfig(R"({"display": {"vrr": "on"}})"));
+        QVERIFY(!f.call(config, QStringLiteral("reload")).isError());
+        const QJsonObject file = readFile(f.configPath());
+        const QString vrr = QStringLiteral("display.vrr");
+        const QString off = QStringLiteral("off");
+        const QString fullscreen = QStringLiteral("fullscreen");
+
+        QVERIFY(!f.call(config, QStringLiteral("set"), {vrr, fullscreen, false}).isError());
+        QCOMPARE(f.s.comp.vrrMode(), VrrMode::Fullscreen);
+        QCOMPARE(readFile(f.configPath()), file);
+        QCOMPARE(settingOf(f, "display.vrr"), settingWith(fullscreen, off, false));
+        // The change of another setting keeps it.
+        QVERIFY(!f.call(config, QStringLiteral("set"), {QStringLiteral("display.allowTearing"), true, true}).isError());
+        QCOMPARE(settingOf(f, "display.vrr"), settingWith(fullscreen, off, false));
+        QCOMPARE(readFile(f.configPath()).value(QStringLiteral("display")).toObject().value(QStringLiteral("vrr")),
+                 QJsonValue(QStringLiteral("on")));
+
+        QVERIFY(!f.call(config, QStringLiteral("unset"), {vrr, false}).isError());
+        QCOMPARE(f.s.comp.vrrMode(), VrrMode::Off);
+        QCOMPARE(settingOf(f, "display.vrr"), settingWith(off, off, false));
+
+        QVERIFY(f.subscribe(config, QStringLiteral("changed")));
+        QVERIFY(!f.call(config, QStringLiteral("reload")).isError());
+        QCOMPARE(f.s.comp.vrrMode(), VrrMode::On);
+        QCOMPARE(settingOf(f, "display.vrr"), settingWith(QStringLiteral("on"), off, true));
+        QCOMPARE(f.take("config.changed"), QJsonArray{QJsonValue(QJsonArray{vrr})});
+        QVERIFY(f.s.comp.allowTearing());
+    }
+
+    void aChangeKeepsWhatAnotherProgramSaved()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const QString config = QStringLiteral("config");
+        const QString set = QStringLiteral("set");
+        // A settings page that read the file before the call and saves after it.
+        PhosphorConfig::JsonBackend page(f.configPath());
+        QVERIFY(!f.call(config, set, {QStringLiteral("display.vrr"), QStringLiteral("on"), true}).isError());
+        QJsonObject root = page.jsonRootSnapshot();
+        root.insert(QStringLiteral("cursor"), QJsonObject{{QStringLiteral("size"), 48}});
+        page.replaceRoot(root);
+        QVERIFY(page.commit());
+        // Phosphor did not read this save yet. It keeps it, and the watcher still sees a new file.
+        QVERIFY(!f.call(config, set, {QStringLiteral("display.allowTearing"), true, true}).isError());
+        const QJsonObject file = readFile(f.configPath());
+        QCOMPARE(file.value(QStringLiteral("cursor")).toObject().value(QStringLiteral("size")), QJsonValue(48));
+        QCOMPARE(file.value(QStringLiteral("display")).toObject(),
+                 (QJsonObject{{QStringLiteral("vrr"), QStringLiteral("on")}, {QStringLiteral("allowTearing"), true}}));
+        QVERIFY(file.contains(QStringLiteral("binds")));
+        QVERIFY(f.config->loadedFingerprint() != ConfigFileFingerprint::read(f.configPath()));
+        QCOMPARE(settingOf(f, "cursor.size").value(QStringLiteral("saved")), QJsonValue(false));
+        QVERIFY(!f.call(config, QStringLiteral("reload")).isError());
+        QCOMPARE(settingOf(f, "cursor.size").value(QStringLiteral("value")), QJsonValue(48));
+    }
+
+    void aChangeLeavesWhatOtherFunctionsSet()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const auto set = [&f](const char* path, const QJsonValue& value) {
+            return !f.call(QStringLiteral("config"), QStringLiteral("set"), {QString::fromLatin1(path), value, true})
+                        .isError();
+        };
+        QVERIFY(!f.call(QStringLiteral("accessibility"), QStringLiteral("setZoom"), {2.0}).isError());
+        QVERIFY(!f.call(QStringLiteral("effects"), QStringLiteral("setBlur"), {false, 20, 0.5}).isError());
+        const bool hasAnimations = f.s.comp.effectsConfig().animationsEnabled;
+        QVERIFY(set("accessibility.grayscale", true));
+        QVERIFY(set("effects.windowAnimMs", 70));
+        QVERIFY(set("display.vrr", QStringLiteral("on")));
+        QCOMPARE(f.s.comp.accessibilityState().zoomFactor, 2.0F);
+        QVERIFY(f.s.comp.accessibilityState().grayscale);
+        QCOMPARE(f.s.comp.effectsConfig().blurEnabled, false);
+        QCOMPARE(f.s.comp.effectsConfig().blurRadiusPx, 20);
+        QCOMPARE(f.s.comp.effectsConfig().windowAnimMs, 70U);
+        QCOMPARE(f.s.comp.effectsConfig().animationsEnabled, hasAnimations);
+
+        // The command line can set these at the start.
+        FocusConfig focus = f.s.comp.input().focusConfig();
+        focus.policy = FocusPolicy::Sloppy;
+        f.s.comp.setFocusConfig(focus);
+        f.s.comp.setDecorationMode(DecorationMode::ClientSide);
+        QVERIFY(set("input.xkbLayout", QStringLiteral("us,de")));
+        QVERIFY(f.s.comp.input().keymap().setActiveGroup(1));
+        QVERIFY(set("input.repeatRate", 31));
+        QVERIFY(set("input.perWindowLayout", true));
+        QVERIFY(set("input.raiseOnFocus", true));
+        QVERIFY(set("decorations.borderWidth", 3));
+        QCOMPARE(f.s.comp.input().keymap().wireState().group, 1U);
+        QCOMPARE(f.s.comp.input().keyboardConfig().repeatRate, 31);
+        QVERIFY(f.s.comp.input().keyboardConfig().perWindowLayout);
+        QCOMPARE(f.s.comp.input().focusConfig().policy, FocusPolicy::Sloppy);
+        QVERIFY(f.s.comp.input().focusConfig().raiseOnFocus);
+        QCOMPARE(f.s.comp.decorationMode(), DecorationMode::ClientSide);
+        QCOMPARE(f.s.comp.decorationStyle().borderWidth, 3);
+
+        // The value of the setting itself counts, also when the configuration had it before.
+        QVERIFY(set("accessibility.zoom", 1));
+        QCOMPARE(f.s.comp.accessibilityState().zoomFactor, 1.0F);
+    }
+
+    void aNewListOfOutputsChangesOnlyTheOutputsInIt()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        const std::vector<OutputId> ids(f.s.comp.outputs().ids().begin(), f.s.comp.outputs().ids().end());
+        const auto nameOf = [&f](OutputId id) {
+            return QString::fromStdString(f.s.comp.outputs().cold(id)->name);
+        };
+        const auto nitsOf = [&f](OutputId id) {
+            return f.call(QStringLiteral("outputs"), QStringLiteral("list"))
+                .result.toArray()
+                .at(id == f.s.comp.outputs().ids().front() ? 0 : 1)
+                .toObject()
+                .value(QStringLiteral("sdrBrightnessNits"))
+                .toDouble();
+        };
+        const auto set = [&f](const char* path, const QJsonValue& value) {
+            return !f.call(QStringLiteral("config"), QStringLiteral("set"), {QString::fromLatin1(path), value, true})
+                        .isError();
+        };
+        QVERIFY(
+            !f.call(QStringLiteral("outputs"), QStringLiteral("setSdrBrightness"), {nameOf(ids[1]), 300}).isError());
+        QVERIFY(set("outputs",
+                    QJsonArray{QJsonObject{{QStringLiteral("name"), nameOf(ids[0])},
+                                           {QStringLiteral("sdrBrightnessNits"), 250},
+                                           {QStringLiteral("nightLight"), false}}}));
+        QVERIFY(!f.s.comp.outputs().hot(ids[0])->nightLightEnabled);
+        QCOMPARE(nitsOf(ids[0]), 250.0);
+        QCOMPARE(nitsOf(ids[1]), 300.0);
+        // The value of the entry wins over the global one.
+        const auto description = f.s.comp.outputs().hot(ids[0])->colorDescription.identity;
+        QVERIFY(set("display.sdrBrightnessNits", 180));
+        QCOMPARE(f.s.comp.outputs().hot(ids[0])->colorDescription.identity, description);
+        QCOMPARE(nitsOf(ids[0]), 250.0);
+        QCOMPARE(nitsOf(ids[1]), 180.0);
+        // An entry that goes away takes its value along.
+        QVERIFY(set("outputs", QJsonArray()));
+        QCOMPARE(nitsOf(ids[0]), 180.0);
+        QVERIFY(f.s.comp.outputs().hot(ids[0])->nightLightEnabled);
+        QVERIFY(
+            set("outputs",
+                QJsonArray{QJsonObject{{QStringLiteral("name"), nameOf(ids[1])}, {QStringLiteral("enabled"), false}}}));
+        QVERIFY(!f.s.comp.outputs().hot(ids[1])->enabled);
+        QVERIFY(set("outputs", QJsonArray()));
+        QVERIFY(f.s.comp.outputs().hot(ids[1])->enabled);
+
+        // A temporary entry ends at the reload with all that it set.
+        QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("set"),
+                        {QStringLiteral("outputs"),
+                         QJsonArray{QJsonObject{{QStringLiteral("name"), nameOf(ids[1])},
+                                                {QStringLiteral("vrr"), QStringLiteral("on")},
+                                                {QStringLiteral("mirrorOf"), nameOf(ids[0])}}},
+                         false})
+                     .isError());
+        QVERIFY(f.s.comp.outputs().hot(ids[1])->vrrOverride);
+        QCOMPARE(f.s.comp.outputs().hot(ids[1])->mirrorOf, ids[0]);
+        QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("reload")).isError());
+        QVERIFY(!f.s.comp.outputs().hot(ids[1])->vrrOverride);
+        QVERIFY(!f.s.comp.outputs().hot(ids[1])->mirrorOf.isValid());
+
+        // The rule for new outputs places the output again after its entry.
+        const auto mirrorsFirst = [&] {
+            return f.s.comp.outputs().hot(ids[1])->mirrorOf == ids[0];
+        };
+        QVERIFY(f.s.comp.setOutputPrimary(ids[0]));
+        QVERIFY(set("display.newOutputFallback.placement", QStringLiteral("mirror-primary")));
+        QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("reload")).isError());
+        QVERIFY(mirrorsFirst());
+        QVERIFY(set("outputs", QJsonArray{QJsonObject{{QStringLiteral("name"), nameOf(ids[1])}}}));
+        QVERIFY(!mirrorsFirst());
+        QVERIFY(set("outputs", QJsonArray()));
+        QVERIFY(mirrorsFirst());
+
+        // Num Lock waits for the next start, also when the keymap changes later.
+        f.s.comp.endKeyboardStartup();
+        const std::uint32_t locked = f.s.comp.input().keymap().wireState().locked;
+        QVERIFY(set("input.numlockOnStartup", true));
+        QVERIFY(set("input.xkbLayout", QStringLiteral("de")));
+        QCOMPARE(f.s.comp.input().keymap().wireState().locked, locked);
+    }
+
+    void aRefusedChangeLeavesTheFileAndTheValue()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const QString config = QStringLiteral("config");
+        const auto codeOf = [&](const char* path, const QJsonValue& value) {
+            return f.call(config, QStringLiteral("set"), {QString::fromLatin1(path), value, true}).errorCode;
+        };
+        const auto stays = [&](const QByteArray& file) {
+            QFile now(f.configPath());
+            return now.open(QIODevice::ReadOnly) && now.readAll() == file && f.s.comp.vrrMode() == VrrMode::Off
+                && settingOf(f, "display.vrr").value(QStringLiteral("value")) == QJsonValue(QStringLiteral("off"));
+        };
+        const QByteArray radii = R"({"decorations": {"cornerRadii": [1, 2, 3, 4]}})";
+        QVERIFY(f.writeConfig(radii));
+        QVERIFY(!f.call(config, QStringLiteral("reload")).isError());
+        QCOMPARE(codeOf("decorations.cornerRadius", 5), QStringLiteral("INVALID_ARG"));
+        QCOMPARE(codeOf("display.vrr", QStringLiteral("never")), QStringLiteral("INVALID_ARG"));
+        QVERIFY(stays(radii));
+        const QString idle =
+            f.call(config, QStringLiteral("set"), {QStringLiteral("idle.lockTimeoutSec"), 5, true}).errorMessage;
+        QVERIFY2(idle.contains(QStringLiteral("session.idleLockTimeoutSec")), qPrintable(idle));
+        const QString section = f.call(config, QStringLiteral("get"), {QStringLiteral("cursor.none")}).errorMessage;
+        QVERIFY2(section.contains(QStringLiteral("cursor.size")), qPrintable(section));
+
+        for (const QByteArray& faulty : {QByteArray("{ not json"), QByteArray(), QByteArray(R"({"display": 5})")}) {
+            QVERIFY(f.writeConfig(faulty));
+            QCOMPARE(codeOf("display.vrr", QStringLiteral("on")), QStringLiteral("INVALID_CONFIG"));
+            QVERIFY2(stays(faulty), faulty.constData());
+        }
+
+        QVERIFY(f.writeConfig("{}"));
+        if (::geteuid() == 0) {
+            return; // Root can write to a folder that is read-only.
+        }
+        QVERIFY(QFile::setPermissions(f.dir.path(), QFile::ReadOwner | QFile::ExeOwner));
+        const QString code = codeOf("display.vrr", QStringLiteral("on"));
+        QVERIFY(QFile::setPermissions(f.dir.path(), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        QCOMPARE(code, QStringLiteral("WRITE_FAILED"));
+        QVERIFY(stays("{}"));
+    }
+
+    void aSettingWithAnOldNameMovesToTheNewOne()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.writeConfig(R"({"gestures": {"topLeft": "overview", "topRight": "lock"}})"));
+        QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("reload")).isError());
+        const QString topLeft = QStringLiteral("gestures.hotCorners.topLeft");
+        QCOMPARE(settingOf(f, "gestures.hotCorners.topLeft"),
+                 settingWith(QStringLiteral("overview"), QStringLiteral("none"), true));
+        QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("set"), {topLeft, QStringLiteral("close"), true})
+                     .isError());
+        QCOMPARE(f.s.comp.input().gestureConfig().topLeft, HotCornerAction::Close);
+        QCOMPARE(f.s.comp.input().gestureConfig().topRight, HotCornerAction::Lock);
+        QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("unset"), {topLeft, true}).isError());
+        QCOMPARE(f.s.comp.input().gestureConfig().topLeft, HotCornerAction::None);
+        QCOMPARE(readFile(f.configPath()),
+                 QJsonDocument::fromJson(R"({"gestures": {"hotCorners": {"topRight": "lock"}}})").object());
     }
 
     void aReloadOfABadFileGivesTheDiagnostics()

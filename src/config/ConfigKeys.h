@@ -13,6 +13,7 @@
 #include <QVariantMap>
 
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <span>
 
@@ -45,9 +46,30 @@ struct ConfigKey
 
 [[nodiscard]] std::span<const ConfigKey> configKeys();
 
+/// Whether the entries of the setting @p key have keys of their own, for example `binds`
+[[nodiscard]] bool isEntryList(const ConfigKey& key);
+
+/// The first name of the setting @p path, which can have several: "startup.execOnce" for "startup.exec_once"
+[[nodiscard]] QString firstSpelling(const QString& path);
+
+/// The setting with the first name @p path, or the reason why there is none. The reason names the settings nearby.
+[[nodiscard]] std::expected<const ConfigKey*, QString> findConfigKey(const QString& path);
+
 /// Why @p value is wrong for @p key, with the path of the key: "render.vfrIdle must be true or false". It is empty for
 /// a good value.
 [[nodiscard]] QString wrongValueReason(const ConfigKey& key, const QJsonValue& value);
+
+/// Like wrongValueReason(), and it also looks into the entries of a list and at the variables of the environment. A key
+/// that an entry does not have is a mistake too, unless the entries of @p present already have one with this name.
+[[nodiscard]] QString settingMistake(const ConfigKey& key, const QJsonValue& value, const QJsonValue& present);
+
+/// The value of @p key in @p root, also in another spelling. It is undefined when @p root has no good one.
+[[nodiscard]] QJsonValue configValue(const QJsonObject& root, const ConfigKey& key);
+
+/// @p root with @p value for @p key, in the first spelling. An undefined value takes the setting out. All else stays as
+/// it is. It fails when a section on the way is no object, because the value would replace what the user wrote there.
+[[nodiscard]] std::expected<QJsonObject, QString> withConfigValue(const QJsonObject& root, const ConfigKey& key,
+                                                                  const QJsonValue& value);
 
 struct ConfigMistake
 {

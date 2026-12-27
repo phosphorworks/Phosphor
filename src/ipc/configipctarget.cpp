@@ -36,6 +36,11 @@ void ConfigIpcTarget::setOnReloadedCallback(std::function<void()> callback)
     m_onReloaded = std::move(callback);
 }
 
+void ConfigIpcTarget::setOnSettingChangedCallback(std::function<void(const QString& path)> callback)
+{
+    m_onSettingChanged = std::move(callback);
+}
+
 void ConfigIpcTarget::setPluginHost(PluginHost* pluginHost)
 {
     m_pluginHost = pluginHost;
@@ -71,6 +76,100 @@ QVariantMap ConfigIpcTarget::list()
     return stateMap();
 }
 
+const ConfigKey* ConfigIpcTarget::requireSetting(const QString& path)
+{
+    if (!m_config || !m_compositor) {
+        fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Configuration manager is unavailable"));
+        return nullptr;
+    }
+    const auto key = findConfigKey(path);
+    if (!key) {
+        failArgument(QLatin1StringView("path"), key.error());
+        return nullptr;
+    }
+    return *key;
+}
+
+QVariantMap ConfigIpcTarget::get(const QString& path)
+{
+    const ConfigKey* const key = requireSetting(path);
+    if (!key) {
+        return {};
+    }
+    const ConfigSetting setting = m_config->setting(*key);
+    return {{QStringLiteral("value"), setting.value.toVariant()},
+            {QStringLiteral("default"), setting.defaultValue.toVariant()},
+            {QStringLiteral("saved"), setting.isSaved}};
+}
+
+bool ConfigIpcTarget::set(const QString& path, const QVariant& value, bool persist)
+{
+    const ConfigKey* const key = requireSetting(path);
+    if (!key) {
+        return false;
+    }
+    QJsonValue wanted = QJsonValue::fromVariant(value);
+    // On a command line, the transform 90 and the keyboard variant 3 look like numbers.
+    if (wanted.isDouble() && (key->type == ConfigKey::Type::Text || key->type == ConfigKey::Type::Word)) {
+        wanted = value.toString();
+    }
+    return change(*key, wanted, persist);
+}
+
+bool ConfigIpcTarget::unset(const QString& path, bool persist)
+{
+    const ConfigKey* const key = requireSetting(path);
+    return key && change(*key, QJsonValue::Undefined, persist);
+}
+
+bool ConfigIpcTarget::change(const ConfigKey& key, const QJsonValue& value, bool persists)
+{
+    const PhosphorConfigManager before = *m_config;
+    if (const auto done = m_config->changeSetting(key, value, persists, m_compositor->input().keyboardConfig());
+        !done) {
+        switch (done.error().kind) {
+        case ConfigChangeError::Kind::WrongValue:
+            return failArgument(value.isUndefined() ? QLatin1StringView("path") : QLatin1StringView("value"),
+                                done.error().reason);
+        case ConfigChangeError::Kind::FaultyFile:
+            return fail(IpcErrorCode::InvalidConfig, done.error().reason);
+        case ConfigChangeError::Kind::NoFile:
+            return fail(PhosphorIpc::ErrorCode::NotSupported, done.error().reason);
+        case ConfigChangeError::Kind::NotWritten:
+            return fail(PhosphorIpc::ErrorCode::WriteFailed, done.error().reason);
+        }
+    }
+    const QString path(key.path);
+    m_config->applySetting(path, before, *m_compositor, m_xwayland, m_session);
+    if (m_pluginHost && path.startsWith(QLatin1StringView("plugins."))) {
+        m_pluginHost->applyConfig(m_config->data().plugins);
+    }
+    if (m_onSettingChanged) {
+        m_onSettingChanged(path);
+    }
+    tellChanges(before.settingValues());
+    return true;
+}
+
+void ConfigIpcTarget::tellChanges(const QMap<QString, QJsonValue>& before)
+{
+    QStringList paths;
+    for (const auto& [path, value] : m_config->settingValues().asKeyValueRange()) {
+        if (before.value(path) != value) {
+            paths.append(path);
+        }
+    }
+    if (paths.isEmpty()) {
+        return;
+    }
+    Q_EMIT changed(paths);
+    if (m_router) {
+        // As a value: braces around an array alone copy it, and each path is then an argument.
+        m_router->broadcastEvent(QStringLiteral("config"), QStringLiteral("changed"),
+                                 QJsonArray{QJsonValue(QJsonArray::fromStringList(paths))});
+    }
+}
+
 void ConfigIpcTarget::emitReloaded(bool ok)
 {
     if (!m_config) {
@@ -91,6 +190,7 @@ QVariantMap ConfigIpcTarget::reload()
         fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Configuration manager is unavailable"));
         return {};
     }
+    const QMap<QString, QJsonValue> before = m_config->settingValues();
     const bool ok = m_config->reload();
     m_config->applyTo(*m_compositor, m_xwayland, m_session);
     if (ok && m_pluginHost) {
@@ -110,6 +210,7 @@ QVariantMap ConfigIpcTarget::reload()
     if (m_onReloaded) {
         m_onReloaded();
     }
+    tellChanges(before);
     QVariantMap result = stateMap();
     result.insert(QStringLiteral("ok"), ok);
     if (!ok) {

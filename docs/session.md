@@ -400,6 +400,57 @@ locked, `workspaces.settingsChanged` comes again after the unlock.
 `session.inhibitors` has no `reason`. `session.systemBell` never has the title of the window. With `--test-mode`, the
 `test` target works also while the session is locked, and `test.dump` then leaves out the same fields.
 
+The `version` field of `session.status` is the version of the running compositor. After an update, it can differ from
+`phosphorctl --version` until the next login.
+
+### One setting of the configuration
+
+`config.get` gives the value of the configuration, the default, and whether the file has the value. `config.set`
+changes one setting, saves it and applies it, and `config.unset` goes back to the default. A path has the sections and
+the name of the setting:
+
+```bash
+phosphorctl call config.get display.vrr
+phosphorctl call config.set display.vrr fullscreen
+phosphorctl call config.set effects.blurRadiusPx 20 false
+phosphorctl call config.unset display.vrr
+```
+
+With `false` as the last argument, the change is temporary. It ends at the next reload of the configuration that
+finds no syntax mistake.
+
+- All other values in the file stay, also a key that Phosphor does not know and a change that another program saved.
+  Old names in the same group become the new ones.
+- `config.unset` also removes a section that gets empty. Without a setting in `display.newOutputFallback`, the rule for
+  new outputs is off.
+- No reload is necessary, so `config.set` and `config.unset` work with `configWatchReload` set to `false`.
+- A list, for example `binds`, is one value. A list in `binds` turns the built-in key bindings off, unless
+  `useDefaultBinds` is `true`.
+- A wrong value gives an error with the reason, and nothing changes.
+- A faulty file gives the error `INVALID_CONFIG`, and Phosphor does not write over it. This is a file with a syntax
+  mistake, an empty file, or one where a section of the path is no object. A temporary change does not need the file.
+- When another program uses the file for more than 5 seconds, the change gives `WRITE_FAILED`, and nothing changes.
+- A change leaves what other functions set for other settings, for example the zoom from `accessibility.setZoom`.
+  `config.get` does not give such a value.
+- `display.hdr` and `display.sdrBrightnessNits` go to each output. A value in its `outputs` entry wins, and
+  then one that the user kept with `outputs.configure`. For an output without an entry, `display.newOutputFallback.hdr`
+  also wins over `display.hdr`.
+- `outputs`, `displayProfiles` and `activeDisplayProfile` change the outputs whose entry is another one. If this set of
+  monitors has stored values, they apply again for all outputs, together with the values of their entries. When an entry
+  goes away and no value is stored, the mode, the scale, the rotation and the place of the output stay, unless
+  `display.newOutputFallback` sets them. So an output that was a mirror stays at the place of its source.
+- `render.primaryGpu`, `xwayland.enabled`, `startup.execOnce`, `startup.xdgAutostart` and `input.numlockOnStartup`
+  apply at the next start of Phosphor. `render.explicitSync` applies to programs that start after the change.
+- `display.newOutputFallback` applies to the next new output and to an output whose entry goes away. At the next reload,
+  it applies to each output without an entry.
+- Phosphor does not support touch screens yet, so `input.touch` has no effect. The `outputName` of an entry in
+  `input.devices` has none either. For tablets, `input.tablet.outputName` counts.
+
+`config.changed` gives the paths of the settings that got another value, also after a reload. `input.devices` gives the
+settings that count for each device in `settings`.
+
+### Reload of the configuration
+
 Call `config.reload` to reload the JSON file live. The targets `config` and `binds` broadcast their `reloaded` event
 after Phosphor applies the configuration again. `config.reload` also reads the files of the placement engine again: its
 settings, rules, layouts, templates and tiling scripts. `config.reloadEngine` reads only those. An engine setting that
@@ -412,9 +463,6 @@ restore of the defaults.
 
 When a `reload-config` bind with `allowWhenLocked` runs in a locked session, the `startup.execOnReload` commands run once
 after the unlock.
-
-The `version` field of `session.status` is the version of the running compositor. After an update, it can differ from
-`phosphorctl --version` until the next login.
 
 ## Test mode
 
