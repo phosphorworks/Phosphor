@@ -2297,6 +2297,8 @@ public:
     [[nodiscard]] std::vector<WorkspaceId> viewWorkspaces(ViewId viewId) const;
     [[nodiscard]] bool isViewOnWorkspace(ViewId viewId, WorkspaceId workspaceId) const noexcept;
     [[nodiscard]] bool isViewVisibleOnActiveWorkspace(ViewId viewId) const noexcept;
+    /// The same, but also true for a minimized view.
+    [[nodiscard]] bool isViewOfShownWorkspace(ViewId viewId) const noexcept;
 
     // ── Per-workspace layout modes & multi-tag views (workspace#106) ─────
     /// @p chosen is false when a saved session gives the mode back. A desktop or a part that the user turned off stays
@@ -3907,7 +3909,6 @@ private:
     std::vector<ViewId> m_focusHistory;
     WindowSwitch m_windowSwitch;
     [[nodiscard]] bool canSwitchTo(ViewId viewId) const;
-    [[nodiscard]] bool isViewOfShownWorkspace(ViewId viewId) const noexcept;
     /// The tab @p leaving leaves its group. The next tab gets the minimized state of the group while it is still
     /// hidden, so nothing shows or moves. A hidden tab can have an old minimized state, which ends here.
     void passMinimizedState(ViewId leaving);

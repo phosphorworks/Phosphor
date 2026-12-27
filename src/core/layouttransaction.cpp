@@ -13,6 +13,16 @@
 
 namespace Phosphor {
 
+namespace {
+
+bool isOutOfView(const Compositor& compositor, ViewId view)
+{
+    const ViewHot* const vh = compositor.views().hot(view);
+    return vh && vh->mapped && !compositor.isViewOfShownWorkspace(compositor.shownTabFor(view));
+}
+
+} // namespace
+
 void LayoutTransactionManager::endEntry(Compositor& compositor, const LayoutTransactionEntry& entry, bool keepPending)
 {
     if (entry.isXwayland && entry.xwaylandSyncSerial != 0 && !entry.xwaylandSyncAcked) {
@@ -60,7 +70,7 @@ bool LayoutTransactionManager::hasTransactionOn(OutputId output) const noexcept
     return std::any_of(m_transactions.cbegin(), m_transactions.cend(), [output](const Transaction& transaction) {
         return std::any_of(transaction.entries.cbegin(), transaction.entries.cend(),
                            [output](const LayoutTransactionEntry& entry) {
-                               return entry.output == output;
+                               return entry.output == output && !entry.isOutOfView;
                            });
     });
 }
@@ -153,7 +163,8 @@ void LayoutTransactionManager::cancel(Compositor& compositor, std::span<const La
     };
     std::vector<OutputId> nextOutputs;
     for (const LayoutTransactionTarget& target : nextTargets) {
-        if (const OutputId output = outputOf(compositor, target); output.isValid()) {
+        if (const OutputId output = outputOf(compositor, target);
+            output.isValid() && !isOutOfView(compositor, target.view)) {
             nextOutputs.push_back(output);
         }
     }
@@ -163,7 +174,8 @@ void LayoutTransactionManager::cancel(Compositor& compositor, std::span<const La
                            [&entry](const LayoutTransactionTarget& target) {
                                return target.view == entry.view;
                            })
-            || std::find(nextOutputs.cbegin(), nextOutputs.cend(), entry.output) != nextOutputs.cend();
+            || (!entry.isOutOfView
+                && std::find(nextOutputs.cbegin(), nextOutputs.cend(), entry.output) != nextOutputs.cend());
     };
     // The next layout of an output can leave a window out, for example when it is for one other window. The engine
     // sends the place of the first window only once, so that window takes it now.
@@ -203,6 +215,7 @@ std::optional<LayoutTransactionEntry> LayoutTransactionManager::openEntry(Compos
     entry.isResizeStep = target.resizing;
     entry.placeFrame = target.placeFrame;
     entry.output = outputOf(compositor, target);
+    entry.isOutOfView = isOutOfView(compositor, target.view);
 
     const ViewSizeHints effectiveHints = compositor.effectiveViewSizeHints(target.view);
     // A maximized or fullscreen window keeps the size of its output, as setViewMaximized() gives it.

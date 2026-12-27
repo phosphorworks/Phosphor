@@ -3522,12 +3522,22 @@ private Q_SLOTS:
     {
         QTest::addColumn<WorkspaceLayoutMode>("mode");
         QTest::addColumn<QString>("change"); // of the second window
+        QTest::newRow("tiling, minimized") << WorkspaceLayoutMode::Autotile << QStringLiteral("minimized");
+        QTest::newRow("tiling, floating") << WorkspaceLayoutMode::Autotile << QStringLiteral("floating");
+        QTest::newRow("tiling, closed") << WorkspaceLayoutMode::Autotile << QStringLiteral("closed");
+        QTest::newRow("tiling, shown by a tag") << WorkspaceLayoutMode::Autotile << QStringLiteral("shown by a tag");
+        QTest::newRow("tiling, on two workspaces")
+            << WorkspaceLayoutMode::Autotile << QStringLiteral("on two workspaces");
         QTest::newRow("scrolling, minimized") << WorkspaceLayoutMode::Scroll << QStringLiteral("minimized");
         QTest::newRow("scrolling, floating") << WorkspaceLayoutMode::Scroll << QStringLiteral("floating");
         QTest::newRow("scrolling, closed") << WorkspaceLayoutMode::Scroll << QStringLiteral("closed");
+        QTest::newRow("scrolling, shown by a tag") << WorkspaceLayoutMode::Scroll << QStringLiteral("shown by a tag");
+        QTest::newRow("scrolling, on two workspaces")
+            << WorkspaceLayoutMode::Scroll << QStringLiteral("on two workspaces");
         QTest::newRow("snapping, minimized") << WorkspaceLayoutMode::Snap << QStringLiteral("minimized");
         QTest::newRow("snapping, floating") << WorkspaceLayoutMode::Snap << QStringLiteral("floating");
         QTest::newRow("snapping, closed") << WorkspaceLayoutMode::Snap << QStringLiteral("closed");
+        QTest::newRow("snapping, shown by a tag") << WorkspaceLayoutMode::Snap << QStringLiteral("shown by a tag");
     }
     /// A window of a workspace out of view loses its place there. The overview shows the other windows and the zones as
     /// they are after the switch to the workspace.
@@ -3543,7 +3553,9 @@ private Q_SLOTS:
         if (snaps) {
             QVERIFY(!f.assignColumns().isEmpty());
         }
-        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, mode, ""));
+        const char* const algorithm = mode == WorkspaceLayoutMode::Autotile ? "p6-test-split" : "";
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, mode, algorithm));
+        const bool isOnBoth = change == QLatin1String("on two workspaces");
         std::array<ViewId, 3> views;
         struct Picture
         {
@@ -3587,24 +3599,67 @@ private Q_SLOTS:
             }
         }
         const WorkspaceId other = f.comp.createWorkspace("Other");
+        if (isOnBoth) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(other, mode, algorithm));
+            const std::array<WorkspaceId, 2> both{workspace, other};
+            QVERIFY(f.comp.setViewWorkspaces(views[1], both));
+        }
+        const std::array<std::string, 1> tag{"seen"};
+        const bool isTagged = change == QLatin1String("shown by a tag");
+        if (isTagged) {
+            QVERIFY(f.comp.setViewTags(views[1], tag));
+        }
         QVERIFY(f.comp.activateWorkspace(other));
+        if (isTagged) {
+            QVERIFY(f.comp.setActiveTags(tag));
+        }
         QVERIFY(f.settle());
+        QCOMPARE(f.comp.isViewVisibleOnActiveWorkspace(views[1]), isTagged || isOnBoth);
         const Picture whole = picture();
         QCOMPARE(whole.windows.size(), 2);
 
         if (change == QLatin1String("closed")) {
             f.windows[1].destroy();
-        } else if (change == QLatin1String("floating")) {
+        } else if (change != QLatin1String("minimized")) {
             QVERIFY(f.comp.setViewFloating(views[1], true));
         } else {
             QVERIFY(f.comp.setViewMinimized(views[1], true));
         }
         QVERIFY(f.settle());
         const Picture hidden = picture();
+        if (change == QLatin1String("minimized") || change == QLatin1String("floating")) {
+            const auto set = [&](bool on) {
+                return (change == QLatin1String("minimized") ? f.comp.setViewMinimized(views[1], on)
+                                                             : f.comp.setViewFloating(views[1], on))
+                    && f.settle();
+            };
+            QVERIFY(set(false));
+            QCOMPARE(picture().windows, whole.windows);
+            QCOMPARE(picture().occupied, whole.occupied);
+            QVERIFY(set(true));
+            QCOMPARE(picture().windows, hidden.windows);
+            QCOMPARE(picture().occupied, hidden.occupied);
+        }
+        if (isOnBoth && mode == WorkspaceLayoutMode::Scroll) {
+            std::vector<OverviewWindow> windows;
+            f.comp.overviewWindows(output, workspace, windows);
+            const auto own = std::ranges::find(windows, views[1], &OverviewWindow::view);
+            QVERIFY(own != windows.end());
+            QVERIFY2(own->onStrip, "the window floats on the other workspace only");
+        }
+        if (isTagged) {
+            f.comp.clearActiveTags();
+        }
         QVERIFY(f.comp.activateWorkspace(workspace));
         QVERIFY(f.settle());
         const Picture shown = picture();
-        QVERIFY(shown.windows != whole.windows || shown.occupied != whole.occupied);
+        if (isOnBoth) {
+            // The float is one of the other workspace, so the window keeps its place on this one.
+            QCOMPARE(shown.windows, whole.windows);
+            QCOMPARE(shown.occupied, whole.occupied);
+        } else {
+            QVERIFY(shown.windows != whole.windows || shown.occupied != whole.occupied);
+        }
         QCOMPARE(hidden.windows, shown.windows);
         QCOMPARE(hidden.occupied, shown.occupied);
     }
@@ -3675,6 +3730,207 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QCOMPARE(f.comp.activeWorkspace(), workspace);
         QCOMPARE(hidden, places());
+    }
+
+    /// A tiling workspace out of view gets new frames, and the workspace in view goes on with its own layout.
+    void testLayoutOutOfViewLeavesTheWorkspaceInView()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-layoutoutofview")));
+        const OutputId output = f.comp.outputs().ids().front();
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        std::array<ViewId, 5> views;
+        const auto open = [&](std::size_t i) {
+            if (!f.open(i, "app.layoutoutofview", 300, 200)) {
+                return false;
+            }
+            views[i] = f.comp.stackingOrder().back();
+            return f.settle();
+        };
+        QVERIFY(open(0) && open(1) && open(2));
+        const std::array<std::string, 1> tag{"seen"};
+        QVERIFY(f.comp.setViewTags(views[2], tag));
+        const WorkspaceId other = f.comp.createWorkspace("Other");
+        QVERIFY(f.comp.setWorkspaceLayoutMode(other, WorkspaceLayoutMode::Off));
+        QVERIFY(f.comp.activateWorkspace(other));
+        QVERIFY(open(3));
+        QVERIFY(f.comp.setActiveTags(tag));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(views[2]));
+        const auto& layouts = f.comp.layoutTransactions();
+        const auto frameOf = [&](std::size_t i) {
+            return f.comp.views().hot(views[i])->geometry;
+        };
+
+        // The client of the window in view does not answer.
+        const RectI before = frameOf(3);
+        const std::array targets{
+            LayoutTransactionTarget{.view = views[3], .targetGeometry = RectI{50, 60, 500, 400}, .output = output}};
+        QVERIFY(f.comp.beginLayoutTransaction(targets) != 0);
+        const RectI hiddenBefore = frameOf(1);
+        const RectI taggedBefore = frameOf(2);
+        QVERIFY(f.comp.setViewMinimized(views[0], true));
+        QTRY_VERIFY(layouts.entryFor(views[1]));
+        QVERIFY(layouts.entryFor(views[1])->targetGeometry != hiddenBefore);
+        QVERIFY2(layouts.entryFor(views[3]), "the layout in view still waits for its client");
+        QCOMPARE(frameOf(3), before);
+        QVERIFY2(!layouts.entryFor(views[2]), "the tag shows this window, so its frame stays");
+        QVERIFY(f.settle());
+        QCOMPARE(frameOf(3), (RectI{50, 60, 500, 400}));
+        QCOMPARE(frameOf(2), taggedBefore);
+        QVERIFY(frameOf(1) != hiddenBefore);
+
+        // Nothing in view waits for a client out of view.
+        QVERIFY(f.comp.setViewMinimized(views[0], false));
+        QTRY_VERIFY(layouts.entryFor(views[1]));
+        QVERIFY(!layouts.hasTransactionOn(output));
+        // A layout in view leaves the one out of view as it is.
+        const std::array back{LayoutTransactionTarget{.view = views[3], .targetGeometry = before, .output = output}};
+        QVERIFY(f.comp.beginLayoutTransaction(back) != 0);
+        QVERIFY(layouts.entryFor(views[1]));
+        QVERIFY(f.settle());
+        QCOMPARE(frameOf(1), hiddenBefore);
+
+        // The frame of a new float is for a window out of view too.
+        QVERIFY(f.comp.beginLayoutTransaction(targets) != 0);
+        QVERIFY(f.comp.setViewFloating(views[0], true));
+        QTRY_VERIFY(layouts.entryFor(views[1]));
+        QVERIFY(layouts.entryFor(views[3]));
+        QCOMPARE(frameOf(3), before);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewFloating(views[0], false));
+        QVERIFY(f.settle());
+        QCOMPARE(frameOf(1), hiddenBefore);
+
+        // The window of the tag gets its place when the tag does not show it any more, before the switch.
+        QVERIFY(f.comp.setViewMinimized(views[0], true));
+        QVERIFY(f.settle());
+        QCOMPARE(frameOf(2), taggedBefore);
+        f.comp.clearActiveTags();
+        QTRY_VERIFY(f.settle() && frameOf(2) != taggedBefore);
+        const RectI alone = frameOf(2);
+
+        // A switch ends the tag too, also one to the workspace in view.
+        QVERIFY(f.comp.setActiveTags(tag));
+        QVERIFY(f.comp.setViewMinimized(views[0], false));
+        QVERIFY(f.settle());
+        QCOMPARE(frameOf(2), alone);
+        QVERIFY(f.comp.activateWorkspace(other));
+        QTRY_VERIFY(f.settle() && frameOf(2) == taggedBefore);
+
+        QVERIFY(f.comp.activateWorkspace(workspace));
+        QVERIFY(f.settle());
+        QCOMPARE(frameOf(2), taggedBefore);
+    }
+
+    void testWindowOfATagGetsItsPlaceAfterTheTag_data()
+    {
+        QTest::addColumn<QString>("change");
+        QTest::newRow("the window loses its tag while the user holds it") << QStringLiteral("held");
+        QTest::newRow("the shown tab of a group closes") << QStringLiteral("closes");
+        QTest::newRow("a tab without the tag shows") << QStringLiteral("tab");
+    }
+
+    /// A tag shows a window of a hidden workspace while the engine lays out that workspace.
+    void testWindowOfATagGetsItsPlaceAfterTheTag()
+    {
+        QFETCH(QString, change);
+        const bool isHeld = change == QLatin1String("held");
+        const bool closes = change == QLatin1String("closes");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-placeaftertag")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        std::array<ViewId, 4> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.placeaftertag", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        const std::array<std::string, 1> tag{"seen"};
+        const TabGroupId group = isHeld ? TabGroupId{} : f.comp.createTabGroup(views[2]);
+        if (!isHeld) {
+            QVERIFY(f.comp.addViewToTabGroup(group, views[3]));
+            QVERIFY(f.comp.activateTabInGroup(group, views[3]));
+            QVERIFY(f.comp.setViewTags(views[3], tag));
+        }
+        if (isHeld || closes) {
+            QVERIFY(f.comp.setViewTags(views[2], tag));
+        }
+        QVERIFY(f.settle());
+        const WorkspaceId other = f.comp.createWorkspace("Other");
+        QVERIFY(f.comp.setWorkspaceLayoutMode(other, WorkspaceLayoutMode::Off));
+        QVERIFY(f.comp.activateWorkspace(other));
+        QVERIFY(f.comp.setActiveTags(tag));
+        QVERIFY(f.settle());
+        const ViewId shown = views[isHeld ? 2 : 3];
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(shown));
+        const auto frameOf = [&](std::size_t i) {
+            return f.comp.viewFrameGeometry(views[i]);
+        };
+        const RectI before = f.comp.viewFrameGeometry(shown);
+        const RectI neighbor = frameOf(1);
+
+        if (isHeld) {
+            QVERIFY(f.comp.beginInteractiveMove(shown));
+        }
+        QVERIFY(f.comp.setViewMinimized(views[0], true));
+        QTRY_VERIFY(f.settle() && frameOf(1) != neighbor);
+        QCOMPARE(f.comp.viewFrameGeometry(shown), before);
+        if (isHeld) {
+            QVERIFY(f.comp.setViewTags(shown, {}));
+            QVERIFY(f.settle());
+            QVERIFY(!f.comp.isViewVisibleOnActiveWorkspace(shown));
+            QCOMPARE(frameOf(2), before);
+            f.comp.endInteractiveGrab(/*cancelled=*/true);
+        } else if (closes) {
+            f.windows[3].destroy();
+            QVERIFY(f.settle());
+            QCOMPARE(frameOf(2), before);
+            f.comp.clearActiveTags();
+        } else {
+            QVERIFY(f.comp.activateTabInGroup(group, views[2]));
+            QVERIFY(!f.comp.isViewVisibleOnActiveWorkspace(views[2]));
+        }
+        QTRY_VERIFY(f.settle() && frameOf(2) != before);
+        const RectI place = frameOf(2);
+        QVERIFY(f.comp.activateWorkspace(workspace));
+        QVERIFY(f.settle());
+        QCOMPARE(frameOf(2), place);
+    }
+
+    /// A window on every workspace has a tile on each. Its minimize takes the tile on the hidden workspace too.
+    void testMinimizeOfAStickyWindowLaysOutTheHiddenWorkspace()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-stickyhidden")));
+        const WorkspaceId first = f.comp.activeWorkspace();
+        const WorkspaceId second = f.comp.createWorkspace("Second");
+        for (const WorkspaceId id : {first, second}) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(id, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        }
+        QVERIFY(f.open(0, "app.stickyhidden", 300, 200));
+        const ViewId sticky = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.activateWorkspace(second));
+        QVERIFY(f.settle());
+        QVERIFY(f.open(1, "app.stickyhidden", 300, 200));
+        const ViewId neighbor = f.comp.stackingOrder().back();
+        QVERIFY(f.settle());
+        // Each workspace has a window before, so the engine does not pin the screen to one of them.
+        QVERIFY(f.comp.setViewSticky(sticky, true));
+        QVERIFY(f.settle());
+        const RectI shared = f.comp.views().hot(neighbor)->geometry;
+        QVERIFY(f.comp.activateWorkspace(first));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(neighbor)->geometry, shared);
+
+        QVERIFY(f.comp.setViewMinimized(sticky, true));
+        QVERIFY(f.settle());
+        const RectI alone = f.comp.views().hot(neighbor)->geometry;
+        QVERIFY(alone != shared);
+        QVERIFY(f.comp.activateWorkspace(second));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(neighbor)->geometry, alone);
     }
 
     /// Two windows change their places, and the clients did not answer yet. The arrow keys use the new places.

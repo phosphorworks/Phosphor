@@ -1195,6 +1195,7 @@ void PlacementController::stop()
     m_pendingEngineScreen.clear();
     m_floatingViews.clear();
     m_refusedFloats.clear();
+    m_skippedHiddenTiles.clear();
     m_releasedTiles.clear();
     m_releasedUserFloats.clear();
     m_fullscreenViews.clear();
@@ -1343,7 +1344,14 @@ void PlacementController::connectRuntimeSignals()
                          &PlacementController::provideRunningWindows);
     }
 
+    if (auto* const engine = m_runtime->autotileEngine()) {
+        engine->setHiddenLeftOutProvider([self = QPointer<PlacementController>(this)] {
+            return self ? self->windowIdsWithoutPlaceInView() : QStringList{};
+        });
+    }
     if (auto* tiling = m_runtime->tilingService()) {
+        QObject::connect(tiling, &PhosphorEngineRuntime::TilingService::hiddenWindowsTileRequested, this,
+                         &PlacementController::applyHiddenTiles);
         QObject::connect(tiling, &PhosphorEngineRuntime::TilingService::windowsTileRequested, this,
                          [this](PhosphorProtocol::TileRequestList requests) {
                              // The engine can hold a batch until the workspace shows. A window of it can float since.
@@ -3554,6 +3562,71 @@ void PlacementController::reportRefusedFloat(ViewId id)
     }
 }
 
+void PlacementController::queueHiddenLayoutsOf(ViewId id)
+{
+    auto* const engine = m_compositor && m_runtime ? m_runtime->autotileEngine() : nullptr;
+    const QString screenId = engine ? engineScreenForView(id) : QString();
+    if (screenId.isEmpty()) {
+        return;
+    }
+    // The engine leaves out the workspace in view.
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    for (const WorkspaceId workspace :
+         vh && vh->sticky ? m_compositor->workspacesForOutput(vh->output) : m_compositor->viewWorkspaces(id)) {
+        if (const std::uint32_t desktop = m_compositor->workspacePosition(workspace); desktop > 0) {
+            engine->queueHiddenLayout(screenId, static_cast<int>(desktop));
+        }
+    }
+}
+
+void PlacementController::queueSkippedHiddenLayouts()
+{
+    if (!m_compositor) {
+        return;
+    }
+    const QSet<std::uint64_t> skipped = m_skippedHiddenTiles;
+    for (const std::uint64_t raw : skipped) {
+        if (!m_compositor->isViewVisibleOnActiveWorkspace(ViewId{raw})) {
+            m_skippedHiddenTiles.remove(raw);
+            queueHiddenLayoutsOf(ViewId{raw});
+        }
+    }
+}
+
+void PlacementController::applyHiddenTiles(const PhosphorProtocol::TileRequestList& requests)
+{
+    if (!m_running || !m_compositor) {
+        return;
+    }
+    std::vector<LayoutTransactionTarget> targets;
+    targets.reserve(static_cast<std::size_t>(requests.size()));
+    for (const auto& request : requests) {
+        if (!request.validationError().isEmpty() || request.floating || request.width <= 0 || request.height <= 0) {
+            continue;
+        }
+        const ViewId named = resolveViewByWindowId(request.windowId);
+        const ViewId shown = m_compositor->shownTabFor(named);
+        const ViewHot* const vh = m_compositor->views().hot(shown);
+        if (!vh || vh->floating) {
+            continue;
+        }
+        // A tag can show a window of another workspace. It gets its frame when it does not show any more.
+        if (m_compositor->isViewVisibleOnActiveWorkspace(shown)) {
+            m_skippedHiddenTiles.insert(shown.raw);
+            continue;
+        }
+        if (vh->interactiveMoving || vh->interactiveResizing) {
+            continue;
+        }
+        targets.push_back(layoutTarget(named, RectI{request.x, request.y, request.width, request.height},
+                                       request.screenId, /*resizing=*/false));
+    }
+    if (!targets.empty()) {
+        recordEngineMoveTargets(targets);
+        (void)m_compositor->beginLayoutTransaction(targets);
+    }
+}
+
 void PlacementController::reportFloat(ViewId id)
 {
     auto* const windows = m_compositor && m_runtime ? m_runtime->windowTracker() : nullptr;
@@ -5081,6 +5154,7 @@ void PlacementController::handleViewUnmapped(ViewId id)
     m_pendingEngineScreen.remove(id.raw);
     m_floatingViews.remove(id.raw);
     m_refusedFloats.remove(id.raw);
+    m_skippedHiddenTiles.remove(id.raw);
     m_fullscreenViews.remove(id.raw);
     m_minimizedViews.remove(id.raw);
     m_maximizedViews.remove(id.raw);
@@ -5284,9 +5358,14 @@ void PlacementController::handleViewStateChanged(ViewId id)
             own->keepBelow = vh->keepBelow;
         }
     }
+    // The window can have lost the tag that shows it.
+    queueSkippedHiddenLayouts();
     if (m_liveViews.contains(id.raw)) {
         const ViewHot* const hot = m_compositor ? m_compositor->views().hot(id) : nullptr;
         const bool minimizedChanged = hot && hot->minimized != m_minimizedViews.contains(id.raw);
+        if (minimizedChanged || (hot && hot->floating != m_floatingViews.contains(id.raw))) {
+            queueHiddenLayoutsOf(id);
+        }
         if (minimizedChanged) {
             reportFloat(id);
         }
@@ -5745,6 +5824,10 @@ void PlacementController::handleViewMoveResizeFinished(ViewId id, bool isResize,
     if (!cancelled) {
         queueFreeFrame(id, /*isFromUser=*/true);
     }
+    if (m_compositor && !m_compositor->isViewVisibleOnActiveWorkspace(id)) {
+        // The window lost its tag while the user held it, and the layouts of its workspace left it out.
+        queueHiddenLayoutsOf(id);
+    }
     if (!isResize && m_moveStart.floated && cancelled) {
         // Another move or resize of the window can begin at once.
         endHeldFloat(id, m_moveStart, cancelled);
@@ -5827,6 +5910,8 @@ void PlacementController::handleWorkspaceChanged(WorkspaceId activeWorkspace)
         m_desktopBackend->notifyWorkspaceChanged(activeWorkspace);
     }
     m_host.notifyCurrentDesktopChanged(activeWorkspace);
+    // The switch ends the tag that shows a window of another workspace.
+    queueSkippedHiddenLayouts();
     const QSet<std::uint64_t> views = m_liveViews;
     for (const std::uint64_t raw : views) {
         reportRefusedFloat(ViewId{raw});
@@ -5884,6 +5969,7 @@ void PlacementController::handleWorkspacesUpdated()
             reportRefusedFloat(ViewId{raw});
         }
     }
+    queueSkippedHiddenLayouts();
     Q_EMIT workspacesUpdated();
 }
 
@@ -6443,6 +6529,8 @@ void PlacementController::handleTabGroupsChanged()
         if (!screens.isEmpty()) {
             restorePlaces(screens);
         }
+        // A tab without the tag can show now. When the tab that showed closes, the next one has the old frame too.
+        queueSkippedHiddenLayouts();
         renameEngineDrag();
     }
     queueZoneFrames();

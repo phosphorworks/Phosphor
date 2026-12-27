@@ -48,6 +48,7 @@ struct LayoutTransactionEntry
     bool isResizeStep = false; ///< See LayoutTransactionTarget::resizing
     RectI placeFrame{}; ///< See LayoutTransactionTarget::placeFrame
     OutputId output{}; ///< The output whose layout gave the target
+    bool isOutOfView = false; ///< The view did not show when it got the target, apart from a minimize
 };
 
 /**
@@ -60,7 +61,8 @@ struct LayoutTransactionEntry
  * stretching their buffers).
  *
  * Each output lays out its windows on its own, so more than one transaction can wait. A view is in one of them
- * at most, and an output has the targets of one of them at most.
+ * at most, and an output has the targets in view of one of them at most. A target for a view on a workspace that does
+ * not show ends no other target, and nothing in view waits for a transaction that has only such targets.
  *
  * Non-QObject Qt-free core component.
  */
@@ -73,8 +75,8 @@ public:
     LayoutTransactionManager() = default;
 
     /// Start a new atomic layout transaction covering @p targets.
-    /// A waiting target ends when @p targets has its view or another target on its output, and its held commit is
-    /// released first. The transactions of the other outputs go on.
+    /// A waiting target ends when @p targets has its view, or when both it and a target on its output are in view. Its
+    /// held commit is released first. The transactions of the other outputs go on.
     /// Returns the non-zero transaction id, or 0 if no live views were targeted.
     std::uint64_t beginTransaction(Compositor& compositor, std::span<const LayoutTransactionTarget> targets,
                                    std::uint64_t nowNs, std::uint64_t timeoutNs = kDefaultTimeoutNs);
@@ -146,7 +148,7 @@ public:
 
     /// True while the transaction @p id waits.
     [[nodiscard]] bool isActive(std::uint64_t id) const noexcept;
-    /// True while a transaction has a target on @p output.
+    /// True while a transaction has a target on @p output, for a workspace in view.
     [[nodiscard]] bool hasTransactionOn(OutputId output) const noexcept;
     /// The waiting target of @p view, or null. The next call that changes a transaction invalidates it.
     [[nodiscard]] const LayoutTransactionEntry* entryFor(ViewId view) const noexcept;
