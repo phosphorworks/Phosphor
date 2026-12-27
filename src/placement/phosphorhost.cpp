@@ -247,7 +247,8 @@ std::optional<WindowSnapshot> PhosphorHost::windowSnapshot(WindowId id) const
     snap.windowClass = snap.appId;
     snap.caption = toQString(vc->title);
 
-    if (const OutputCold* const oc = m_compositor->outputs().cold(vh->output)) {
+    // An output that is off is no screen for the engine. Its windows stay on it, and get their places when it is on.
+    if (const OutputCold* const oc = m_compositor->outputs().cold(vh->output); oc && isOutputAlive(snap.outputId)) {
         snap.screenId = PhosphorScreens::ScreenIdentity::idForName(toQString(oc->name));
     }
 

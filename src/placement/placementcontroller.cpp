@@ -4374,6 +4374,15 @@ void PlacementController::keepFloatAfterDrop(ViewId id)
     (void)m_compositor->setViewFloating(id, true);
 }
 
+bool PlacementController::isOutputOff(const QString& screenId) const
+{
+    const auto& outputs = m_compositor->outputs();
+    return std::ranges::any_of(outputs.ids(), [&](OutputId id) {
+        const OutputHot* const hot = outputs.hot(id);
+        return hot && !hot->enabled && screenIdForOutput(id) == screenId;
+    });
+}
+
 void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& prevScreen, const QString& currentScreen)
 {
     if (!m_compositor || !id.isValid() || prevScreen.isEmpty() || currentScreen.isEmpty()
@@ -4419,6 +4428,17 @@ void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& p
         }
     }
     if (m_screenChangeHandler) {
+        if (isOutputOff(prevScreen)) {
+            // The user took the window off an output that is off, so it does not go back when the output is on.
+            const auto endReturn = [&](ViewId tab) {
+                m_screenChangeHandler->noteParkDropped(canonicalIdForView(tab), prevScreen);
+            };
+            endReturn(id);
+            if (const TabGroupCold* const group = vh ? m_compositor->tabGroups().cold(vh->tabGroup) : nullptr;
+                group && movesGroup) {
+                std::for_each(group->views.begin(), group->views.end(), endReturn);
+            }
+        }
         if (movesGroup) {
             // The first tab has the zone of the group, and the group leaves it.
             m_screenChangeHandler->reportCrossing(PhosphorHost::toWindowId(holder), prevScreen, nextScreen);
@@ -5355,8 +5375,17 @@ void PlacementController::handleOutputAdded(OutputId id, const OutputHot& hot, c
 void PlacementController::handleOutputUpdated(OutputId id, const OutputHot& hot, const OutputCold& cold)
 {
     m_layoutModes.clear();
-    if (!hot.enabled && id == m_gestureOutput) {
-        cancelActiveTouchpadGesture();
+    if (!hot.enabled) {
+        if (id == m_gestureOutput) {
+            cancelActiveTouchpadGesture();
+        }
+        if (const QString screenId = m_screenSource ? m_screenSource->identifierForOutput(id) : QString();
+            !screenId.isEmpty()) {
+            capturePlacesOnOutput(id);
+            m_screensThatAreOff.insert_or_assign(id.raw, screenId);
+        }
+    } else {
+        m_screensThatAreOff.erase(id.raw);
     }
     // The engine takes the size of a new output together with it. It lays out at once for a new size of an output that
     // it knows, so that one has its new area first.
@@ -5441,12 +5470,21 @@ void PlacementController::handleOutputAboutToBeRemoved(OutputId id)
     if (id == m_gestureOutput) {
         cancelActiveTouchpadGesture();
     }
+    capturePlacesOnOutput(id);
+    m_screensThatAreOff.erase(id.raw);
+}
+
+void PlacementController::capturePlacesOnOutput(OutputId id)
+{
     if (!m_screenChangeHandler || !m_compositor) {
         return;
     }
     QString screenId;
     if (m_screenSource) {
         screenId = m_screenSource->identifierForOutput(id);
+    }
+    if (const auto it = m_screensThatAreOff.find(id.raw); screenId.isEmpty() && it != m_screensThatAreOff.end()) {
+        screenId = it->second;
     }
     if (screenId.isEmpty()) {
         if (const OutputCold* const oc = m_compositor->outputs().cold(id)) {
