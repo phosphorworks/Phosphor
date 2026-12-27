@@ -10693,10 +10693,11 @@ void Compositor::bringViewFromRemovedOutput(ViewId viewId, const RectI& removedG
         return;
     }
     // An observer can have laid the view out again, and another output can cover the same area.
-    // With onlyNewOutput, no other output counts.
-    const auto isLeftBehind = [this, onlyNewOutput, output = vh->output](const RectI& rect) noexcept {
+    // With onlyNewOutput, no other output counts. The place of a view that never had an output says nothing.
+    const auto isLeftBehind = [this, onlyNewOutput, isFirst = removedGeometry.isEmpty(),
+                               output = vh->output](const RectI& rect) noexcept {
         const OutputId at = enabledOutputAt(rect, OutputId{});
-        return !rect.isEmpty() && (onlyNewOutput ? at != output : !at.isValid());
+        return !rect.isEmpty() && (isFirst || (onlyNewOutput ? at != output : !at.isValid()));
     };
     for (RectI* const place : {&vh->preFullscreenGeometry, &vh->preMaximizedGeometry}) {
         if (isLeftBehind(*place)) {
@@ -10839,6 +10840,13 @@ void Compositor::returnViewsToOutput(OutputId id)
     // The observers can move views, so the entries are taken out first.
     std::vector<OutputReturn> entries;
     std::swap(entries, m_outputReturns);
+    // A view that opened while no output was on has none to go back to, so it takes this one.
+    for (const ViewId viewId : m_views.ids()) {
+        const ViewHot* const vh = m_views.hot(viewId);
+        if (vh && !vh->output.isValid() && !std::ranges::contains(entries, viewId, &OutputReturn::view)) {
+            entries.emplace_back().view = viewId;
+        }
+    }
     const bool wasMoving = std::exchange(m_isMovingViewsForOutput, true);
     for (OutputReturn& entry : entries) {
         ViewHot* const vh = m_views.hot(entry.view);
@@ -10903,7 +10911,9 @@ void Compositor::returnViewsToOutput(OutputId id)
             entry.refuge = id;
             bringViewFromRemovedOutput(entry.view, refugeArea, /*onlyNewOutput=*/true);
         }
-        m_outputReturns.push_back(std::move(entry));
+        if (!entry.outputName.empty()) {
+            m_outputReturns.push_back(std::move(entry));
+        }
     }
     m_isMovingViewsForOutput = wasMoving;
 }
