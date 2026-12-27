@@ -53,6 +53,7 @@ public:
     std::atomic<bool> screenReader{false};
     std::atomic<bool> registryAnswers{true};
     std::atomic<bool> registryFails{false};
+    std::atomic<bool> statusAnswers{true};
     std::atomic<int> statusCalls{0};
     std::atomic<int> addressCalls{0};
     std::atomic<int> registryCalls{0};
@@ -71,10 +72,17 @@ public:
             return connection.send(message.createReply(qEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS")));
         }
         if (member == QLatin1String("GetAll")) {
-            ++statusCalls;
             const QVariantMap status{{QStringLiteral("ScreenReaderEnabled"), screenReader.load()},
                                      {QStringLiteral("IsEnabled"), false}};
-            return connection.send(message.createReply(status));
+            const QDBusMessage answer = message.createReply(status);
+            const bool answers = statusAnswers;
+            if (!answers) {
+                const std::scoped_lock lock(m_mutex);
+                m_heldStatus = answer;
+            }
+            // After the status is read and held, because a test changes both when it sees the call.
+            ++statusCalls;
+            return !answers || connection.send(answer);
         }
         if (member == QLatin1String("GetRegisteredEvents")) {
             ++listenerCalls;
@@ -85,17 +93,18 @@ public:
         const QString property = message.arguments().value(1).toString();
         if (property == QLatin1String("ChildCount")) {
             const bool fails = registryFails;
+            const bool answers = registryAnswers;
+            if (!fails && !answers) {
+                // As from a program that did not start yet.
+                const std::scoped_lock lock(m_mutex);
+                m_held = message;
+            }
+            // After the call is held, because a test asks for its answer when it sees the call.
             ++registryCalls;
             if (fails) {
                 return connection.send(message.createErrorReply(QDBusError::Failed, QStringLiteral("not ready")));
             }
-            if (!registryAnswers) {
-                // As from a program that did not start yet.
-                const std::scoped_lock lock(m_mutex);
-                m_held = message;
-                return true;
-            }
-            return connection.send(message.createReply(asVariant(0)));
+            return !answers || connection.send(message.createReply(asVariant(0)));
         }
         return connection.send(
             message.createReply(asVariant(property == QLatin1String("ScreenReaderEnabled") && screenReader.load())));
@@ -109,9 +118,17 @@ public:
         return m_held && QDBusConnection(kFakeRegistryName).send(m_held->createReply(asVariant(0)));
     }
 
+    /// Sends the status that it held, with the values of the time of the call.
+    bool sendHeldStatus()
+    {
+        const std::scoped_lock lock(m_mutex);
+        return m_heldStatus && QDBusConnection(kFakeName).send(*m_heldStatus);
+    }
+
 private:
     std::mutex m_mutex;
     std::optional<QDBusMessage> m_held;
+    std::optional<QDBusMessage> m_heldStatus;
 
     static QVariant asVariant(const QVariant& value)
     {
@@ -360,6 +377,38 @@ private Q_SLOTS:
         QVERIFY(!QDBusConnection(QStringLiteral("a11y")).isConnected());
     }
 
+    /// The reader goes and comes back, and the answer from the time between comes last. The bridge of Qt reads the
+    /// status by itself and is on for the reader already, so the old answer must not take it away.
+    void anOldStatusDoesNotStopTheBridge()
+    {
+        publish();
+        m_fake->screenReader = true;
+        PhosphorPlatformIntegration::instance()->startAccessibility(QDBusConnection::sessionBus());
+        QTRY_VERIFY(QAccessible::isActive());
+        const QString phosphor = QDBusConnection(QStringLiteral("a11y")).baseService();
+
+        int statusCalls = m_fake->statusCalls;
+        m_fake->statusAnswers = false;
+        setScreenReader(false);
+        QTRY_COMPARE(m_fake->statusCalls.load(), statusCalls + 1);
+        QTRY_VERIFY(!QAccessible::isActive());
+
+        m_fake->statusAnswers = true;
+        statusCalls = m_fake->statusCalls;
+        setScreenReader(true);
+        QTRY_COMPARE(m_fake->statusCalls.load(), statusCalls + 1);
+        QTRY_VERIFY(QAccessible::isActive());
+        QVERIFY(m_fake->sendHeldStatus());
+        QTest::qWait(100);
+        QVERIFY(QAccessible::isActive());
+        QCOMPARE(QDBusConnection(QStringLiteral("a11y")).baseService(), phosphor);
+        QCOMPARE(m_fake->registryCalls.load(), 1);
+
+        // The newest answer still counts.
+        setScreenReader(false);
+        QTRY_VERIFY(!QDBusConnection(QStringLiteral("a11y")).isConnected());
+    }
+
     /// A program on the accessibility bus reads the name of an item in a window of QML.
     void aReaderGetsTheNamesOfTheItems()
     {
@@ -415,7 +464,10 @@ private Q_SLOTS:
 
         // The window stays while the reader goes and a new one comes.
         setScreenReader(false);
-        QTRY_VERIFY(!QAccessible::isActive());
+        // The bridge of Qt goes off before Phosphor drops it, and it could come on again for the new reader. This part
+        // is about a new bridge, so wait until the connection of the first one is gone.
+        QTRY_VERIFY(!QDBusConnection(QStringLiteral("a11y")).isConnected());
+        QVERIFY(!QAccessible::isActive());
         window->setProperty("title", QStringLiteral("Other"));
         setScreenReader(true);
         QTRY_VERIFY(QAccessible::isActive());
