@@ -188,6 +188,64 @@ private Q_SLOTS:
         QCOMPARE(s.comp.scene().globalGeometry(hot->contentNode), (RectI{180, 190, 80, 30}));
         s.comp.injectPointerButton(6, BTN_LEFT, false);
     }
+
+    /// A drop goes to the window below the picture, also where the picture has a surface in it.
+    void testThePictureIsNoPlaceForTheDrop()
+    {
+        Session s;
+        QVERIFY(s.init());
+        Client& client = s.oldClient;
+        wl_subcompositor* subcompositor = nullptr;
+        static const wl_registry_listener kListener = {
+            .global =
+                [](void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t) {
+                    if (std::string_view(iface) == wl_subcompositor_interface.name) {
+                        *static_cast<wl_subcompositor**>(data) =
+                            static_cast<wl_subcompositor*>(wl_registry_bind(reg, name, &wl_subcompositor_interface, 1));
+                    }
+                },
+            .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+        };
+        wl_registry* const registry = wl_display_get_registry(client.display);
+        wl_registry_add_listener(registry, &kListener, &subcompositor);
+        client.pump(s.comp);
+        QVERIFY(subcompositor);
+        wl_surface* const icon = wl_compositor_create_surface(client.compositor);
+        wl_surface* const inner = wl_compositor_create_surface(client.compositor);
+        wl_subsurface* const sub = wl_subcompositor_get_subsurface(subcompositor, inner, icon);
+        wl_buffer* const buffer = client.createBuffer(80, 30);
+        const auto cleanup = qScopeGuard([&] {
+            wl_subsurface_destroy(sub);
+            wl_surface_destroy(inner);
+            wl_surface_destroy(icon);
+            wl_buffer_destroy(buffer);
+            wl_subcompositor_destroy(subcompositor);
+            wl_registry_destroy(registry);
+        });
+        const auto below = [&] {
+            double x = 0.0;
+            double y = 0.0;
+            return s.comp.surfaceAt(200.0, 200.0, x, y);
+        };
+        const SurfaceId window = below();
+        QVERIFY(window.isValid());
+
+        s.comp.injectPointerMotionAbsolute(1, 200.0, 200.0);
+        s.comp.injectPointerButton(2, BTN_LEFT, true);
+        s.pump();
+        wl_data_device_start_drag(client.dataDevice, nullptr, s.oldWindow->surface, icon, client.lastButtonSerial);
+        wl_surface_attach(inner, buffer, 0, 0);
+        wl_surface_commit(inner);
+        wl_surface_attach(icon, buffer, -20, -10);
+        wl_surface_commit(icon);
+        s.pump();
+        s.comp.applyCommits();
+        const SurfaceHot* const hot = s.comp.surfaces().hot(s.comp.dataDevice().dragIconSurface());
+        QVERIFY(hot);
+        QCOMPARE(s.comp.scene().globalGeometry(hot->contentNode), (RectI{180, 190, 80, 30}));
+        QCOMPARE(below(), window);
+        s.comp.injectPointerButton(3, BTN_LEFT, false);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestDragIcon)

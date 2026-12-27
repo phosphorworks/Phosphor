@@ -7635,6 +7635,11 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
                                          std::uint32_t depth, double& outLocalX, double& outLocalY, ViewId* outView,
                                          ViewId excludeView, HitPart part) const noexcept
 {
+    // The picture of a drag is below the pointer, and no part of it is a place for the drop.
+    if (const SurfaceHot* const icon = m_surfaces.hot(m_wlDataDevice.dragIconSurface());
+        icon && icon->containerNode == nodeId) {
+        return {};
+    }
     constexpr std::uint32_t MaxSceneDepth = 128;
     if (depth >= MaxSceneDepth) {
         return {};
