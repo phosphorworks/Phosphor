@@ -319,6 +319,7 @@ bool WindowsIpcTarget::focus(const QString& windowId)
     if (!vid.isValid()) {
         return false;
     }
+    const Compositor::UserAct userActs(*m_compositor);
     if (!m_compositor->showAndFocusView(vid)) {
         return fail(PhosphorIpc::ErrorCode::NotSupported,
                     QStringLiteral("The window is not on the screen yet: %1").arg(windowId));
@@ -343,6 +344,7 @@ QVariantMap WindowsIpcTarget::focusDirection(const QString& direction)
     if (!dir) {
         return {};
     }
+    const Compositor::UserAct userActs(*m_compositor);
     return {{QStringLiteral("changed"), m_compositor->focusViewInDirection(*dir)}};
 }
 
@@ -655,6 +657,7 @@ bool WindowsIpcTarget::activateTab(const QString& groupOrWindowId, const QString
         fail(IpcErrorCode::NoTabGroup, QStringLiteral("Unknown tab group or window"));
         return false;
     }
+    const Compositor::UserAct userActs(*m_compositor);
     if (!m_compositor->activateTabInGroup(gid, targetView)) {
         fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Window does not belong to the specified tab group"));
         return false;
@@ -672,6 +675,7 @@ bool WindowsIpcTarget::cycleTab(const QString& groupOrWindowId, int delta)
         fail(IpcErrorCode::NoTabGroup, QStringLiteral("Unknown tab group or grouped window: %1").arg(groupOrWindowId));
         return false;
     }
+    const Compositor::UserAct userActs(*m_compositor);
     if (!m_compositor->cycleTabInGroup(gid, delta)) {
         fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Tab group requires at least two windows to cycle"));
         return false;
@@ -917,6 +921,7 @@ bool WindowsIpcTarget::toggleScratchpad(const QString& name)
         return false;
     }
     const QByteArray nameUtf8 = name.toUtf8();
+    const Compositor::UserAct userActs(*m_compositor);
     if (!m_compositor->toggleScratchpad(
             std::string_view(nameUtf8.constData(), static_cast<std::size_t>(nameUtf8.size())))) {
         fail(IpcErrorCode::NoScratchpad, QStringLiteral("Unknown or unavailable scratchpad: %1").arg(name));
@@ -931,6 +936,7 @@ bool WindowsIpcTarget::showScratchpad(const QString& name)
         return false;
     }
     const QByteArray nameUtf8 = name.toUtf8();
+    const Compositor::UserAct userActs(*m_compositor);
     if (!m_compositor->showScratchpad(
             std::string_view(nameUtf8.constData(), static_cast<std::size_t>(nameUtf8.size())))) {
         fail(IpcErrorCode::NoScratchpad, QStringLiteral("Unknown or unavailable scratchpad: %1").arg(name));

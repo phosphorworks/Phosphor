@@ -324,7 +324,7 @@ private:
     void readMotifHintsProperty(X11WindowRecord& rec);
     void readTransientForProperty(X11WindowRecord& rec);
     void readWindowTypeProperty(X11WindowRecord& rec);
-    /// Tells the compositor if the window belongs to another one or is no normal window.
+    /// Tells the compositor if the window belongs to another one or is no normal window, and the same for its dialogs.
     void syncSecondaryView(const X11WindowRecord& rec);
     void readPidProperty(X11WindowRecord& rec);
 

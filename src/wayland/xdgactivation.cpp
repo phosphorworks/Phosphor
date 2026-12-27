@@ -94,7 +94,8 @@ std::string XdgActivationGlobal::generateToken()
     return std::string(buf);
 }
 
-std::string XdgActivationGlobal::issueToken(std::string appId, SurfaceId sourceSurface, bool byUserAction)
+std::string XdgActivationGlobal::issueToken(std::string appId, SurfaceId sourceSurface, bool byUserAction,
+                                            const wl_client* client)
 {
     const std::uint64_t nowNs = m_compositor->currentMonotonicNs();
     std::erase_if(m_tokens, [nowNs](const auto& entry) {
@@ -111,13 +112,14 @@ std::string XdgActivationGlobal::issueToken(std::string appId, SurfaceId sourceS
                      TokenState{.appId = std::move(appId),
                                 .sourceSurface = sourceSurface,
                                 .byUserAction = byUserAction,
+                                .client = client,
                                 .createdAtNs = nowNs});
     return token;
 }
 
 std::string XdgActivationGlobal::createTokenForCommand(std::string appId)
 {
-    return m_compositor ? issueToken(std::move(appId), SurfaceId{}, /*byUserAction=*/true) : std::string();
+    return m_compositor ? issueToken(std::move(appId), SurfaceId{}, /*byUserAction=*/true, nullptr) : std::string();
 }
 
 void XdgActivationGlobal::bind(wl_client* client, void* data, std::uint32_t version, std::uint32_t id)
@@ -215,7 +217,7 @@ void XdgActivationGlobal::getActivationToken(wl_client* client, wl_resource* res
 
                 const std::string tokenStr =
                     b->owner->issueToken(b->appId, b->sourceSurface,
-                                         b->hasSerial && b->compositor->seat().isRecentInputSerial(c, b->serial));
+                                         b->hasSerial && b->compositor->seat().isRecentInputSerial(c, b->serial), c);
                 xdg_activation_token_v1_send_done(r, tokenStr.c_str());
             },
         .destroy = resourceDestroy,
@@ -255,6 +257,9 @@ void XdgActivationGlobal::activate(wl_client* /*client*/, wl_resource* resource,
     if (!targetSurface.isValid()) {
         return;
     }
+    // A program that asks for itself can have a serial too, and the user did not choose it then.
+    const Compositor::UserAct userActs(*self->m_compositor,
+                                       state.byUserAction && state.client != wl_resource_get_client(surfaceResource));
     self->m_compositor->handleSurfaceActivationRequest(targetSurface, state.sourceSurface, state.appId,
                                                        state.byUserAction);
 }

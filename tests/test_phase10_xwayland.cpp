@@ -716,6 +716,7 @@ private Q_SLOTS:
     void firstMapOfAnX11WindowTakesItsStates();
     void layerOfARuleDoesNotStayWithAnX11Window_data();
     void layerOfARuleDoesNotStayWithAnX11Window();
+    void anX11WindowStaysAboveWithItsDialog();
     void statesOfAnX11WindowFollowTheUserAndTheClient_data();
     void statesOfAnX11WindowFollowTheUserAndTheClient();
     void configureEchoesAndScaleModeAtAnOutputChange();
@@ -3361,6 +3362,103 @@ void TestPhase10Xwayland::layerOfARuleDoesNotStayWithAnX11Window()
     QVERIFY(hasLayer());
     xcb_destroy_window(xconn, window);
     xcb_flush(xconn);
+}
+
+/// The client asks that its window stays above. The dialog of that window comes above it.
+void TestPhase10Xwayland::anX11WindowStaysAboveWithItsDialog()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    Compositor comp;
+    OutputSpec spec;
+    spec.name = "HEADLESS-1";
+    spec.width = 1280;
+    spec.height = 720;
+    spec.scale = 1.0;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p10-above"));
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.scaleMode = XwaylandScaleMode::AppScale;
+    opts.displayNumberStart = 120;
+    QVERIFY(xwMgr.start(comp, opts));
+    auto cleanup = qScopeGuard([&]() {
+        xwMgr.stop();
+        comp.shutdown();
+    });
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xwMgr.isReady();
+        },
+        5000));
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+    xcb_connection_t* xconn = connectXcbWhilePumping(comp, nullptr, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    const xcb_atom_t netWmState = internXAtom(comp, nullptr, xconn, "_NET_WM_STATE");
+    const xcb_atom_t netWmStateAbove = internXAtom(comp, nullptr, xconn, "_NET_WM_STATE_ABOVE");
+    const auto create = [&](bool above, xcb_window_t parent) {
+        const xcb_window_t window = xcb_generate_id(xconn);
+        const std::uint32_t vals[2] = {screen->white_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+        xcb_create_window(xconn, XCB_COPY_FROM_PARENT, window, screen->root, 0, 0, 400, 300, 0,
+                          XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK,
+                          vals);
+        if (above) {
+            xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmState, XCB_ATOM_ATOM, 32, 1,
+                                &netWmStateAbove);
+        }
+        if (parent != XCB_WINDOW_NONE) {
+            xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, XCB_ATOM_WM_TRANSIENT_FOR, XCB_ATOM_WINDOW, 32, 1,
+                                &parent);
+        }
+        return window;
+    };
+    const auto show = [&](xcb_window_t window) {
+        const std::size_t before = comp.views().size();
+        return mapAndDrawX11Window(comp, nullptr, xconn, window, 400, 300, 0xFF884422u)
+            && pumpUntil(
+                   comp, nullptr,
+                   [&]() {
+                       return comp.views().size() > before && comp.views().hot(comp.views().ids().back())->mapped;
+                   },
+                   4000);
+    };
+    const auto open = [&](bool above, xcb_window_t parent) {
+        const xcb_window_t window = create(above, parent);
+        return show(window) ? window : xcb_window_t{XCB_WINDOW_NONE};
+    };
+    const xcb_window_t main = open(true, XCB_WINDOW_NONE);
+    QVERIFY(main != XCB_WINDOW_NONE);
+    const ViewId mainView = comp.views().ids().back();
+    QVERIFY(comp.views().hot(mainView)->keepAbove);
+    QVERIFY(open(false, main) != XCB_WINDOW_NONE);
+    const ViewId dialog = comp.views().ids().back();
+    QVERIFY(open(false, XCB_WINDOW_NONE) != XCB_WINDOW_NONE);
+    const ViewId other = comp.views().ids().back();
+
+    comp.raiseView(dialog);
+    comp.raiseView(other);
+    QCOMPARE(comp.stackingOrder(), (std::vector<ViewId>{other, mainView, dialog}));
+
+    // A dialog that is on the screen before its parent.
+    const xcb_window_t late = create(true, XCB_WINDOW_NONE);
+    QVERIFY(open(false, late) != XCB_WINDOW_NONE);
+    const ViewId early = comp.views().ids().back();
+    QVERIFY(show(late));
+    const ViewId lateView = comp.views().ids().back();
+    QVERIFY(comp.views().hot(lateView)->keepAbove);
+    comp.raiseView(mainView);
+    comp.raiseView(dialog);
+    comp.raiseView(lateView);
+    comp.raiseView(early);
+    comp.raiseView(other);
+    QCOMPARE(comp.stackingOrder(), (std::vector<ViewId>{other, mainView, dialog, lateView, early}));
 }
 
 void TestPhase10Xwayland::statesOfAnX11WindowFollowTheUserAndTheClient_data()

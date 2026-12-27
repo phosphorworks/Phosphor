@@ -85,6 +85,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 struct wl_resource;
@@ -1035,6 +1036,15 @@ struct ViewHot
     std::uint64_t tagMask = 0; ///< Bitmask of normalized multi-tag memberships (workspace#106)
     /// The time of the map, or 0 after the first focus or the first activation request.
     std::uint64_t mappedWithoutFocusNs = 0;
+    /// When the view mapped last, in the count of Compositor::m_stackSerial. 0 when it is new for no window.
+    std::uint64_t mapSerial = 0;
+    std::uint64_t mapNs = 0; ///< The time of that map
+    OutputId mapOutput; ///< Where the view opened, after the placement
+    WorkspaceId mapWorkspace; ///< Where the view opened, after the placement
+    /// When this fullscreen window covered all others last, in the same count. 0 for a window that is not fullscreen.
+    std::uint64_t coverSerial = 0;
+    OutputId coverOutput; ///< The output of that cover
+    WorkspaceId coverWorkspace; ///< The workspace of that cover
 };
 
 struct ViewCold
@@ -1044,6 +1054,7 @@ struct ViewCold
     std::string appId;
     std::string windowTag; ///< Client-provided toplevel tag (xdg-toplevel-tag-v1)
     std::string windowDescription; ///< Client-provided translated toplevel description (xdg-toplevel-tag-v1)
+    ViewId xwaylandParent; ///< See Compositor::setXwaylandViewSecondary()
     std::uint32_t mapGeneration = 0; ///< Incremented on each map transition so remaps rotate stableId
     std::vector<WorkspaceId> pinnedWorkspaces; ///< Additional workspaces when a view is pinned to multiple workspaces
     std::vector<std::string> tags; ///< Sorted normalized multi-tag labels assigned to this view (workspace#106)
@@ -2139,9 +2150,30 @@ public:
     /// Set the active view (updates XDG_TOPLEVEL_STATE_ACTIVATED and keyboard focus). During a session lock, this
     /// only records the view, and the unlock updates the clients.
     void focusView(ViewId viewId);
-    /// Focus a window that the user chose in a list, such as a taskbar. A minimized window, a hidden tab and a window
-    /// on another workspace show first. False when there is no such window.
+    /// Bring a window to the front and focus it. A minimized window, a hidden tab and a window on another workspace
+    /// show first. False when there is no such window.
     bool showAndFocusView(ViewId viewId);
+    /// Marks an act of the user that can choose a window, until the end of the scope. Programs, scripts and the
+    /// placement engine change the focus and the order too, and they do not cover a new window: see coverNewViews().
+    class UserAct
+    {
+    public:
+        explicit UserAct(Compositor& compositor, bool acts = true) noexcept
+            : m_compositor(compositor)
+            , m_before(std::exchange(compositor.m_userActs, acts))
+        {
+        }
+        ~UserAct()
+        {
+            m_compositor.m_userActs = m_before;
+        }
+        UserAct(const UserAct&) = delete;
+        UserAct& operator=(const UserAct&) = delete;
+
+    private:
+        Compositor& m_compositor;
+        const bool m_before;
+    };
 
     /// Focus the nearest visible window in @p direction from the active view.
     /// Returns false when no candidate exists in that direction (boundary).
@@ -2394,8 +2426,8 @@ public:
     bool setViewKeepAbove(ViewId viewId, bool keepAbove);
     bool setViewKeepBelow(ViewId viewId, bool keepBelow);
     bool setViewNoBorder(ViewId viewId, bool noBorder);
-    /// See ViewHot::isSecondaryXwayland.
-    void setXwaylandViewSecondary(ViewId viewId, bool secondary);
+    /// See ViewHot::isSecondaryXwayland. @p parent is the window that it belongs to, when that one has a view.
+    void setXwaylandViewSecondary(ViewId viewId, bool secondary, ViewId parent = {});
     /// Gives a window that opens its place before the user sees it. A client that has not drawn at this size yet is
     /// cropped to it.
     bool placeOpeningView(ViewId viewId, const RectI& content);
@@ -2520,7 +2552,7 @@ public:
     /// Whether @p entry of @p window is above the tab indicator: a popup with its subsurfaces, or the dim of a window
     /// without the focus. A decoration chain draws the dim with the window, so the dim is below the indicator there.
     [[nodiscard]] bool isAboveTabIndicator(const ViewHot& window, const DrawListEntry& entry) const noexcept;
-    /// The index of the first entry of @p drawList in a layer above the windows.
+    /// The index of the first entry of @p drawList that is above all windows: a menu, or one of a layer above them.
     [[nodiscard]] std::size_t firstEntryAboveWindows(const std::pmr::vector<DrawListEntry>& drawList) const noexcept;
     /// Whether the chip of @p tab is glass: not the current tab, not urgent, and the scene can blur.
     [[nodiscard]] bool isGlassChip(const TabGroupHot& group, ViewId tab) const;
@@ -3398,8 +3430,16 @@ public:
     {
         return m_stackingOrder;
     }
+    /// The windows in the order in which they came to the front, without their layers. The last one is the window that
+    /// the user had in front last, also when another one stays above it.
+    [[nodiscard]] const std::vector<ViewId>& raiseOrder() const noexcept
+    {
+        return m_raiseOrder;
+    }
 
+    /// Bring @p id to the front of its StackLayer.
     void raiseView(ViewId id);
+    /// Put @p id behind the others of its StackLayer.
     void lowerView(ViewId id);
 
     [[nodiscard]] Display& display() noexcept
@@ -3575,11 +3615,17 @@ private:
     [[nodiscard]] std::expected<bool, BindActionError> runLayoutModeAction(std::string_view argument);
     static void handleBindAction(void* userData, std::string_view action);
 
+    /// The nodes that a hit test looks at. See NodeFlags::InFrontOfLayer.
+    enum class HitPart : std::uint8_t {
+        All,
+        Front,
+        BehindFront
+    };
     [[nodiscard]] SurfaceId hitTestNodeReverse(NodeId nodeId, std::int64_t originX, std::int64_t originY,
                                                double globalX, double globalY, double screenX, double screenY,
                                                ViewId currentView, std::uint32_t depth, double& outLocalX,
-                                               double& outLocalY, ViewId* outView,
-                                               ViewId excludeView = {}) const noexcept;
+                                               double& outLocalY, ViewId* outView, ViewId excludeView = {},
+                                               HitPart part = HitPart::All) const noexcept;
     /// Without @p mayMoveFocus, focus-follows-mouse gives the window under the pointer no focus.
     void updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion,
                               bool mayMoveFocus = true);
@@ -3592,7 +3638,8 @@ private:
     void updatePointerAfterOverview();
     void recordPointerActivityForCursor(std::uint64_t nowNs, double dx, double dy);
     void updateShakeToFind(std::uint64_t nowNs, double dx, double dy);
-    void applyDeferredFocusTarget(ViewId target, bool clearFocus);
+    /// @p byMotion is false when the pointer rests and the windows under it changed.
+    void applyDeferredFocusTarget(ViewId target, bool clearFocus, bool byMotion);
     [[nodiscard]] bool isModifierEvdevKeycode(std::uint32_t evdevKeycode) const noexcept;
     [[nodiscard]] bool shouldAllowActivation(SurfaceId targetSurface, SurfaceId sourceSurface, bool isNewView,
                                              bool byUserAction) const noexcept;
@@ -3744,6 +3791,43 @@ private:
     [[nodiscard]] bool hasAdjacentOutput(OutputId outputId, std::uint32_t edge) const noexcept;
     [[nodiscard]] bool hasOutputAbove(OutputId outputId) const noexcept;
     bool clampMappedViewToOutputUsableArea(ViewId viewId);
+
+    /// The layers of the windows, from the back to the front. They are those of KWin, and New. A window comes to the
+    /// front of its own layer only. A dialog is in the layer of its parent, or in its own one when that is higher.
+    enum class StackLayer : std::uint8_t {
+        Below,
+        Normal,
+        Above,
+        ActiveFullscreen, ///< See isActiveFullscreen()
+        New ///< See isNewOverFullscreen()
+    };
+    /// An X11 client can make a ring of parents.
+    static constexpr int MaxParentDepth = 16;
+    /// The window that the dialog @p id belongs to.
+    [[nodiscard]] ViewId parentViewOf(ViewId id) const noexcept;
+    /// A fullscreen window covers the windows that stay above while it is active. That is also while its dialog is
+    /// active, and while the active window is on another output.
+    [[nodiscard]] bool isActiveFullscreen(ViewId id) const noexcept;
+    /// @p id, or the window that it is a dialog of, when that one is fullscreen.
+    [[nodiscard]] ViewId fullscreenViewOf(ViewId id) const noexcept;
+    /// A window that opens over a fullscreen window without the focus stays in front of it, or the user would not see
+    /// it. This ends that, when @p id is the fullscreen window or its dialog. It is for an act of the user, see
+    /// UserAct.
+    void coverNewViews(ViewId id);
+    /// A window covers all others when it becomes fullscreen, and when it goes to another output or workspace. A window
+    /// that leaves the place where it opened is no longer new.
+    void syncNewViews();
+    /// Puts the windows that are new for the fullscreen window of @p id behind it in the raise order again, when a
+    /// program raised it. They stay in front when another window gets the focus.
+    void keepNewViewsRaised(ViewId id);
+    /// True when @p id opened after each active fullscreen window of its output covered the others.
+    [[nodiscard]] bool isNewOverFullscreen(ViewId id) const noexcept;
+    [[nodiscard]] StackLayer stackLayerOf(ViewId id) const noexcept;
+    /// Make the stacking order again after a change of a layer or of the raise order.
+    void restackViews();
+    /// Put a new view into the stacking order. Its node is on top of the scene already.
+    void stackNewView(ViewId id);
+    void unstackView(ViewId id);
     void clampMappedViewsToOutputUsableArea(OutputId outputId);
     /// What the tab indicator takes from the frame of @p vh at its edge: the window of a tab group with no title bar
     /// for the tabs. 0 for each other window.
@@ -3947,6 +4031,11 @@ private:
     std::unordered_map<wl_resource*, BufferId> m_bufferResourceMap;
     std::unordered_map<BufferId, std::unique_ptr<BufferDestroyNode>> m_bufferDestroyNodes;
     std::vector<ViewId> m_stackingOrder;
+    std::vector<ViewId> m_raiseOrder; ///< See raiseOrder()
+    std::uint64_t m_stackSerial = 0; ///< See ViewHot::mapSerial
+    std::vector<ViewId> m_restackFullscreen; ///< The active fullscreen windows that show, for isNewOverFullscreen()
+    std::vector<StackLayer> m_restackLayers; ///< The layers of m_raiseOrder
+    std::vector<ViewId> m_restackScratch;
     ViewId m_activatedView;
     /// The windows in the order of their last focus, the latest one first.
     std::vector<ViewId> m_focusHistory;
@@ -4207,6 +4296,8 @@ private:
     ViewId m_pendingFfmView;
     bool m_pendingFfmClearFocus = false;
     std::uint64_t m_pendingFfmDeadlineNs = 0;
+    bool m_pendingFfmByMotion = false; ///< See applyDeferredFocusTarget()
+    bool m_userActs = false; ///< See UserAct
     double m_ffmScrollAccum = 0.0;
     std::uint64_t m_lastScrollNs = 0;
     double m_scrollOriginX = 0.0;

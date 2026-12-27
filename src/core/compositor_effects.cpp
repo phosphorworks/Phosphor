@@ -4468,6 +4468,9 @@ std::size_t Compositor::firstEntryAboveWindows(const std::pmr::vector<DrawListEn
         NodeId layer = entry.node;
         for (const NodeHot* node = m_scene.hot(layer); node && node->parent.isValid() && node->parent != m_scene.root();
              node = m_scene.hot(layer)) {
+            if (hasNodeFlag(node->flags, NodeFlags::InFrontOfLayer)) {
+                return true;
+            }
             layer = node->parent;
         }
         return isLayerAboveWindows(layer);
@@ -4507,7 +4510,10 @@ Compositor::tabIndicatorPlaces(const OutputHot& oh, const std::pmr::vector<DrawL
                 continue;
             }
             if (isAboveTabIndicator(*window, entry)) {
-                found = i;
+                // The popups are above the other windows too. See NodeFlags::InFrontOfLayer.
+                if (entry.node == window->ssdDimOverlayNode) {
+                    found = i;
+                }
                 break;
             }
             found = i + 1;

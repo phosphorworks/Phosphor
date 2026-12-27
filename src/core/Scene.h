@@ -36,6 +36,9 @@ enum class NodeFlags : std::uint16_t {
     Opaque = 1u << 1,
     /// Clips descendant nodes to this node's global bounds during flatten.
     ClipChildren = 1u << 2,
+    /// flatten() gives the node and its descendants after all others of the child of the root that they are in. Such a
+    /// node inside another one stays in it.
+    InFrontOfLayer = 1u << 3,
 };
 
 [[nodiscard]] constexpr NodeFlags operator|(NodeFlags a, NodeFlags b) noexcept
@@ -146,6 +149,8 @@ public:
     bool setPosition(NodeId id, std::int32_t x, std::int32_t y);
     bool setSize(NodeId id, std::int32_t width, std::int32_t height);
     bool setEnabled(NodeId id, bool enabled);
+    /// See NodeFlags::InFrontOfLayer.
+    bool setInFrontOfLayer(NodeId id, bool inFront);
     bool setSurface(NodeId id, SurfaceId surface);
     bool setView(NodeId id, ViewId view);
     bool setGhost(NodeId id, GhostId ghost);

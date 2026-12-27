@@ -19,6 +19,8 @@ struct FlattenFrame
     float opacity = 1.0f;
     bool hasClip = false;
     RectI clipRect;
+    bool frontDone = false; ///< The node, or one around it, has had its turn for NodeFlags::InFrontOfLayer.
+    bool isEndOfLayer = false; ///< No node: all others of the layer are done.
 };
 
 [[nodiscard]] bool isRenderableKind(NodeKind kind) noexcept
@@ -340,6 +342,20 @@ bool Scene::setSize(NodeId id, std::int32_t width, std::int32_t height)
     return true;
 }
 
+bool Scene::setInFrontOfLayer(NodeId id, bool inFront)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (hasNodeFlag(h->flags, NodeFlags::InFrontOfLayer) != inFront) {
+        h->flags = static_cast<NodeFlags>(static_cast<std::uint16_t>(h->flags)
+                                          ^ static_cast<std::uint16_t>(NodeFlags::InFrontOfLayer));
+        m_dirty = true;
+    }
+    return true;
+}
+
 bool Scene::setEnabled(NodeId id, bool enabled)
 {
     NodeHot* const h = m_nodes.hot(id);
@@ -593,14 +609,39 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
     std::pmr::vector<FlattenFrame> stack(out.get_allocator().resource());
     stack.reserve(std::clamp<std::size_t>(m_nodes.size(), 64, 2048));
     stack.push_back(FlattenFrame{subtreeRoot, 0, 0, 1.0f, false, RectI{}});
+    // The nodes with InFrontOfLayer that wait for the end of their layer, or of the subtree.
+    std::pmr::vector<FlattenFrame> front(out.get_allocator().resource());
+    const auto takeFront = [&stack, &front] {
+        for (; !front.empty(); front.pop_back()) {
+            stack.push_back(front.back());
+            stack.back().frontDone = true;
+        }
+    };
 
-    while (!stack.empty()) {
+    while (!stack.empty() || !front.empty()) {
+        if (stack.empty()) {
+            takeFront();
+        }
         const FlattenFrame frame = stack.back();
         stack.pop_back();
+        if (frame.isEndOfLayer) {
+            takeFront();
+            continue;
+        }
 
         const NodeHot* const h = m_nodes.hot(frame.node);
         if (!h || !hasNodeFlag(h->flags, NodeFlags::Enabled)) {
             continue;
+        }
+        if (hasNodeFlag(h->flags, NodeFlags::InFrontOfLayer) && !frame.frontDone && frame.node != subtreeRoot) {
+            front.push_back(frame);
+            continue;
+        }
+        // A container of a surface is a Layer node too, but only the children of the root are layers of the screen.
+        if (h->kind == NodeKind::Layer && h->parent == m_root) {
+            FlattenFrame end;
+            end.isEndOfLayer = true;
+            stack.push_back(end);
         }
 
         const std::int32_t gx = frame.offsetX + h->localGeometry.x;
@@ -664,7 +705,7 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
         NodeId child = h->lastChild;
         while (child.isValid()) {
             const NodeHot* const ch = m_nodes.hot(child);
-            stack.push_back(FlattenFrame{child, gx, gy, combinedOpacity, childHasClip, childClip});
+            stack.push_back(FlattenFrame{child, gx, gy, combinedOpacity, childHasClip, childClip, frame.frontDone});
             child = ch ? ch->prevSibling : NodeId{};
         }
     }
