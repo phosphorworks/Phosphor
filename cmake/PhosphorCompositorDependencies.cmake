@@ -49,10 +49,10 @@ set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_SHA256 "fd0dabe488e81eebf6886045736bbd
 
 # The phosphor-engine-libs commit (LGPL-2.1-or-later, phosphorworks/phosphor-engine-libs)
 # whose placement engines and EngineRuntime Phosphor embeds in-process.
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_VERSION "f8edafc1217a05b8d16dc16ca7d93fee32e560e1")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_URL "${PHOSPHOR_FORGE}/phosphor-engine-libs/archive/f8edafc1217a05b8d16dc16ca7d93fee32e560e1.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_FILE "phosphor-engine-libs-f8edafc1217a05b8d16dc16ca7d93fee32e560e1.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_SHA256 "1ac4d2ec291e2909b2b7cc52649c8f2207de55fe88e1bb699a454a545eed71a5")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_VERSION "b5f137e406eee6bd7b52f303a39ca1c0ad8d4c39")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_URL "${PHOSPHOR_FORGE}/phosphor-engine-libs/archive/b5f137e406eee6bd7b52f303a39ca1c0ad8d4c39.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_FILE "phosphor-engine-libs-b5f137e406eee6bd7b52f303a39ca1c0ad8d4c39.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_SHA256 "7622f7a04986929d3c7bd5b088d1e6130b3fc0e9f11bf9b7174b100dd055e03c")
 
 # The phosphor-components commit (LGPL-2.1-or-later, phosphorworks/phosphor-components)
 # whose Phosphor.Components QML module the in-process overlays render with.
