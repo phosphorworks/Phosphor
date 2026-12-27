@@ -87,7 +87,7 @@ AccessibilityBridge::~AccessibilityBridge()
 void AccessibilityBridge::onBusOwnerChanged(const QString& newOwner)
 {
     // The old bus is gone, and so is each answer that did not come yet.
-    ++m_busOwner;
+    ++m_statusRequest;
     ++m_start;
     m_starting = false;
     m_statusChanged = false;
@@ -120,8 +120,11 @@ void AccessibilityBridge::readStatus()
         QDBusMessage::createMethodCall(kBusService, kBusPath, kPropertiesInterface, QStringLiteral("GetAll"));
     getAll.setAutoStartService(false);
     getAll << kStatusInterface;
-    call<QVariantMap>(this, m_sessionBus, getAll, [this, owner = m_busOwner](const auto& reply) {
-        if (owner != m_busOwner) {
+    // An answer can come after a newer change. When an answer arrives before its watcher exists, Qt delivers it one
+    // turn of the event loop later than a signal. The bridge of Qt reads the status by itself, so it can already be on
+    // for a new reader. The old answer would take the bridge away from that reader.
+    call<QVariantMap>(this, m_sessionBus, getAll, [this, request = ++m_statusRequest](const auto& reply) {
+        if (request != m_statusRequest) {
             return;
         }
         if (m_starting) {

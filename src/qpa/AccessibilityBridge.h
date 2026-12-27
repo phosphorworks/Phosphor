@@ -80,7 +80,9 @@ private:
     QTimer m_check;
     QElapsedTimer m_bridgeAge;
     int m_failures = 0; ///< Since a bridge that stayed, or since the last change of the status
-    int m_busOwner = 0; ///< The number of the current owner of the bus. An answer of an earlier one has no effect.
+    /// The number of the newest request for the status. An answer to an earlier one, or of an earlier bus, has no
+    /// effect.
+    int m_statusRequest = 0;
     int m_start = 0; ///< The number of the current start. An answer to an earlier one has no effect.
     /// A request for the address or for the answer of the registry is on its way.
     bool m_starting = false;
