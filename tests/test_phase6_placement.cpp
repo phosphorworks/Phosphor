@@ -16268,6 +16268,124 @@ private Q_SLOTS:
         QVERIFY(f.comp.isViewTiled(vid));
     }
 
+    /// The rule of a window waits, because its app ID came late. The only monitor goes away, and another one comes in
+    /// its place. Nobody moves the window, so its rule still counts when the workspace begins to tile.
+    void testAnotherMonitorInThePlaceOfTheOnlyOneEndsNoRule_data()
+    {
+        QTest::addColumn<bool>("isFullscreen");
+        QTest::newRow("fullscreen") << true;
+        QTest::newRow("maximized") << false;
+    }
+    void testAnotherMonitorInThePlaceOfTheOnlyOneEndsNoRule()
+    {
+        QFETCH(const bool, isFullscreen);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-ruleother")));
+        QVERIFY(f.setRule("app.new", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                          {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), QStringLiteral("OUT-3")}}));
+        const ViewId vid = f.openWithLateAppId(0);
+        QVERIFY(vid.isValid());
+        const auto setState = [&](bool on) {
+            return isFullscreen ? f.comp.setViewFullscreen(vid, on) : f.comp.setViewMaximized(vid, on);
+        };
+        QVERIFY(setState(true));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.removeOutput(f.comp.outputByName("OUT-1")));
+        QVERIFY(f.settle());
+        const OutputId other = f.comp.addOutput(OutputSpec{"OUT-2", 1200, 800, 60000, 0, 0, 1.0});
+        const OutputId ruled = f.comp.addOutput(OutputSpec{"OUT-3", 1000, 700, 60000, 4000, 0, 1.0});
+        QVERIFY(other.isValid() && ruled.isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QCOMPARE(f.comp.views().hot(vid)->output, other);
+        QVERIFY(setState(false));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output, other);
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll));
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output, ruled);
+        QVERIFY(f.comp.isViewTiled(vid));
+    }
+
+    /// A window opens while no monitor is there. The first monitor that comes shows it. The window goes with its
+    /// monitor after that.
+    void testAWindowThatOpensWithoutAMonitorGetsTheFirstOne_data()
+    {
+        QTest::addColumn<bool>("isPerOutput");
+        QTest::addColumn<int>("x");
+        QTest::addColumn<QString>("state");
+        for (const bool isPerOutput : {false, true}) {
+            for (const int x : {0, 3000}) {
+                const char* const row = isPerOutput ? "a row for each output" : "one row";
+                QTest::addRow("%s, at %d, free", row, x) << isPerOutput << x << QString();
+                QTest::addRow("%s, at %d, fullscreen", row, x) << isPerOutput << x << QStringLiteral("fullscreen");
+                QTest::addRow("%s, at %d, maximized", row, x) << isPerOutput << x << QStringLiteral("maximized");
+            }
+        }
+    }
+    void testAWindowThatOpensWithoutAMonitorGetsTheFirstOne()
+    {
+        QFETCH(const bool, isPerOutput);
+        QFETCH(const int, x);
+        QFETCH(const QString, state);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-firstmonitor")));
+        if (isPerOutput) {
+            f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        }
+        const OutputSpec spec{"OUT-1", 1200, 800, 60000, 5000, 0, 1.0};
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.removeOutput(f.comp.outputByName("OUT-1")));
+        QVERIFY(f.settle());
+        QVERIFY(f.windows[0].create(f.client, f.comp, "app.new", "New", 300, 200));
+        const ViewId vid = f.comp.views().ids().back();
+        QVERIFY(!f.comp.views().hot(vid)->output.isValid());
+        if (state == QLatin1String("fullscreen")) {
+            (void)f.comp.setViewFullscreen(vid, true);
+        } else if (state == QLatin1String("maximized")) {
+            (void)f.comp.setViewMaximized(vid, true);
+        }
+        QVERIFY(f.settle());
+
+        // The first monitor is not the one of before.
+        const OutputId other = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, x, 0, 1.0});
+        QVERIFY(other.isValid());
+        const auto isShownOn = [&](OutputId output) {
+            const RectI area = f.comp.outputs().hot(output)->logicalGeometry;
+            const RectI frame = f.comp.viewFrameGeometry(vid);
+            return f.comp.views().hot(vid)->output == output && f.comp.isViewVisibleOnActiveWorkspace(vid)
+                && !frame.isEmpty() && area.contains(frame.x, frame.y)
+                && area.contains(frame.x + frame.width - 1, frame.y + frame.height - 1);
+        };
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        QVERIFY(isShownOn(other));
+        if (state == QLatin1String("fullscreen")) {
+            QCOMPARE(f.comp.viewFrameGeometry(vid), f.comp.outputs().hot(other)->logicalGeometry);
+        } else if (state == QLatin1String("maximized")) {
+            QCOMPARE(f.comp.viewFrameGeometry(vid), f.comp.outputs().hot(other)->workArea());
+        }
+
+        // A second monitor does not take the window, and the window comes back with its own one.
+        QVERIFY(f.comp.addOutput(spec).isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(isShownOn(other));
+        if (!isPerOutput) {
+            QVERIFY(f.comp.removeOutput(other));
+            QVERIFY(f.settle());
+            QVERIFY(isShownOn(f.comp.outputByName("OUT-1")));
+            const OutputId back = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, x, 0, 1.0});
+            QVERIFY(back.isValid());
+            QVERIFY(f.settle());
+            QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+            QVERIFY(isShownOn(back));
+        }
+    }
+
     /// A rule names a part of an output, and the window opens fullscreen or maximized. It gets its tile in that part,
     /// and it stays where the user moves it after that.
     void testAFullscreenWindowGetsItsTileInThePartOfItsRule_data()

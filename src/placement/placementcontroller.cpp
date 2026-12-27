@@ -1227,6 +1227,7 @@ void PlacementController::stop()
     m_viewIdTexts.clear();
     m_outputNameTexts.clear();
     m_viewLastScreen.clear();
+    m_viewsWithoutScreen.clear();
     m_waitingRules.clear();
     m_ruleScreens.clear();
     m_reportedFrames.clear();
@@ -4237,11 +4238,45 @@ void PlacementController::syncLiveViewScreens()
             m_viewLastScreen.insert(raw, sid);
         }
     }
+    syncWaitingRules();
+}
+
+void PlacementController::syncWaitingRules()
+{
     for (auto it = m_waitingRules.begin(); it != m_waitingRules.end(); ++it) {
         // The user moved none of these windows. The outputs did.
         if (const RulePlace now = rulePlaceFor(ViewId{it.key()}); !now.screen.isEmpty()) {
             *it = now;
+            m_viewLastScreen.insert(it.key(), screenIdForView(ViewId{it.key()}));
         }
+    }
+}
+
+void PlacementController::handleWindowsOnNewOutput()
+{
+    if (!m_compositor) {
+        return;
+    }
+    // A window can go to an output that is as large as its old one without a new frame. Its next frame is then no move
+    // to another output, which would give a window that still waits for its rule a place.
+    syncWaitingRules();
+    reevaluateAllWindowRules();
+    // The engine heard of the output before the window was on it. A window that comes back is not told here, because
+    // the engine keeps its place until the end of the change of the outputs.
+    QSet<QString> firstScreens;
+    QSet<std::uint64_t> firstViews;
+    for (auto it = m_viewsWithoutScreen.begin(); it != m_viewsWithoutScreen.end();) {
+        const QString screen = engineScreenForView(ViewId{*it});
+        if (screen.isEmpty()) {
+            ++it;
+            continue;
+        }
+        firstScreens.insert(screen);
+        firstViews.insert(*it);
+        it = m_viewsWithoutScreen.erase(it);
+    }
+    if (!firstViews.isEmpty()) {
+        announceOpenWindows(firstScreens, firstViews);
     }
 }
 
@@ -5109,7 +5144,7 @@ void PlacementController::handleOutputAdded(OutputId id, const OutputHot& hot, c
         handleSplitChanged(screenIdForOutput(id));
         reapplyLayoutModes();
         // The windows of an output that comes back go there after this call.
-        QMetaObject::invokeMethod(this, &PlacementController::reevaluateAllWindowRules, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(this, &PlacementController::handleWindowsOnNewOutput, Qt::QueuedConnection);
     }
     Q_EMIT outputAdded(id);
 }
@@ -5163,7 +5198,7 @@ void PlacementController::handleOutputUpdated(OutputId id, const OutputHot& hot,
     }
     if (!isKnown) {
         // The windows go to an output that comes on after this call.
-        QMetaObject::invokeMethod(this, &PlacementController::reevaluateAllWindowRules, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(this, &PlacementController::handleWindowsOnNewOutput, Qt::QueuedConnection);
     } else if (pixelSizeNow() != sizeBefore) {
         reevaluateAllWindowRules();
     } else {
@@ -5865,6 +5900,8 @@ void PlacementController::handleViewMapped(ViewId id)
     }
     if (const QString mappedScreen = screenIdForView(id); !mappedScreen.isEmpty()) {
         m_viewLastScreen.insert(id.raw, mappedScreen);
+    } else {
+        m_viewsWithoutScreen.insert(id.raw);
     }
     if (m_compositor && m_compositor->isViewFullscreen(id)) {
         m_fullscreenViews.insert(id.raw);
@@ -5997,6 +6034,7 @@ void PlacementController::handleViewUnmapped(ViewId id)
     keepFrameForRemap(id);
     m_liveViews.remove(id.raw);
     m_viewLastScreen.remove(id.raw);
+    m_viewsWithoutScreen.remove(id.raw);
     m_waitingRules.remove(id.raw);
     m_ruleScreens.remove(id.raw);
     m_reportedFrames.remove(id.raw);
@@ -7085,7 +7123,7 @@ void PlacementController::setEngineFullscreenHold(ViewId id, bool held)
     scrolling->clearWindowedFullscreen(canonicalId);
 }
 
-void PlacementController::announceOpenWindows(const QSet<QString>& screens)
+void PlacementController::announceOpenWindows(const QSet<QString>& screens, const QSet<std::uint64_t>& onlyViews)
 {
     if (!m_compositor || !m_runtime || !m_tilingHandler) {
         return;
@@ -7098,7 +7136,7 @@ void PlacementController::announceOpenWindows(const QSet<QString>& screens)
         m_runtime->scrollingService() ? m_runtime->scrollingService()->scrollingScreens() : QStringList{};
     bool opened = false;
     for (const ViewId vid : stackingSnapshot) {
-        if (!m_liveViews.contains(vid.raw)) {
+        if (!m_liveViews.contains(vid.raw) || (!onlyViews.isEmpty() && !onlyViews.contains(vid.raw))) {
             continue;
         }
         const ViewHot* const vh = m_compositor->views().hot(vid);

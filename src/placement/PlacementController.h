@@ -916,7 +916,8 @@ private:
     /// Holds the tile of a fullscreen window in the engine, or gives the tile back to the window.
     void setEngineFullscreenHold(ViewId id, bool held);
     /// Announces each open window on @p screens that the tiling engines can place and do not hold yet.
-    void announceOpenWindows(const QSet<QString>& screens);
+    /// With @p onlyViews, no other window counts.
+    void announceOpenWindows(const QSet<QString>& screens, const QSet<std::uint64_t>& onlyViews = {});
     /// Gives each open window on @p screens its place again after a state that kept it out of the layout. The engine
     /// lays out around a fullscreen or minimized window and sends it no geometry.
     void restorePlaces(const QSet<QString>& screens);
@@ -934,6 +935,10 @@ private:
     /// Sends the tiled states to the clients whose views the tiling handler tiled or untiled.
     void syncTiledStates();
     void syncLiveViewScreens();
+    /// Takes the place of each window that waits for its rule as it is now. The outputs moved it, not the user.
+    void syncWaitingRules();
+    /// An output came or came on, and the compositor gave it its windows.
+    void handleWindowsOnNewOutput();
     [[nodiscard]] static PhosphorEngine::ResizeEdges toResizeEdges(std::uint32_t xdgEdges) noexcept;
     [[nodiscard]] int activeQtModifiers() const noexcept;
     [[nodiscard]] int activeQtMouseButtons() const noexcept;
@@ -1034,6 +1039,7 @@ private:
     QSet<std::uint64_t> m_liveViews;
     std::uint64_t m_zoneFramesRequest = 0; ///< The last call of queueZoneFrames()
     QHash<std::uint64_t, QString> m_viewLastScreen;
+    QSet<std::uint64_t> m_viewsWithoutScreen; ///< The windows that mapped while no output was on.
     QHash<std::uint64_t, RulePlace> m_waitingRules; ///< Windows whose rules still count at the first tile.
     QHash<std::uint64_t, QString> m_ruleScreens; ///< The screen of each window when its rules were asked last.
     struct ReportedFrame
