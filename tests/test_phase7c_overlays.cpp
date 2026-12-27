@@ -1486,7 +1486,7 @@ private Q_SLOTS:
 
         // The switcher gets smaller when a window closes. A press beside it ends the switch. A screen reader hears each
         // window that becomes the selected one, also when it takes the place of a window that closed. The windows have
-        // no title, so it hears their application ids, and the switcher shows no text.
+        // no title, so it hears their application ids, and the switcher shows them.
         static QStringList spoken;
         spoken.clear();
         const auto oldHandler = QAccessible::installUpdateHandler([](QAccessibleEvent* event) {
@@ -1502,7 +1502,7 @@ private Q_SLOTS:
         frames(2);
         QCOMPARE(spoken.size(), 1);
         QCOMPARE(spoken.back(), QStringLiteral("second, minimized"));
-        QCOMPARE(view->model()->currentTitle(), QString());
+        QCOMPARE(view->model()->currentTitle(), QStringLiteral("second"));
         const int width = view->geometry().width;
         const double edge = view->geometry().x + 4.0;
         comp.injectPointerMotionAbsolute(now, edge, view->geometry().y + 60.0);
@@ -1527,13 +1527,17 @@ private Q_SLOTS:
         release();
         comp.setSessionLocked(false);
 
-        // A title with line breaks takes one line, also when the picture stays the same.
+        // A text with line breaks takes one line, also when the picture stays the same.
         comp.focusView(first);
         hold();
         QTRY_VERIFY(view->model());
         frames(2);
         const ViewId selected = view->model()->windows()[static_cast<std::size_t>(view->model()->current())].view;
         const int height = view->geometry().height;
+        comp.views().cold(selected)->appId = "an\napp";
+        frames(3);
+        QCOMPARE(view->model()->currentTitle(), QStringLiteral("an app"));
+        QCOMPARE(view->geometry().height, height);
         comp.views().cold(selected)->title = "one\ntwo\nthree";
         frames(3);
         QCOMPARE(view->model()->currentTitle(), QStringLiteral("one two three"));

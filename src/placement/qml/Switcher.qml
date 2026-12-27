@@ -5,7 +5,7 @@ import QtQuick
 import Phosphor.Design
 
 // The window switcher of Alt+Tab: one row with a live picture of each window, and the last used window first. The
-// title of the selected window is the only text. The row never becomes a grid. When the windows do not fit, it scrolls
+// title of the selected window, or its application id when it has none, is the only text. The row never becomes a grid. When the windows do not fit, it scrolls
 // to the selected window.
 Rectangle {
     id: root

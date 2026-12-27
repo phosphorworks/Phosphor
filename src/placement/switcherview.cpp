@@ -69,7 +69,11 @@ QHash<int, QByteArray> SwitcherModel::roleNames() const
 
 QString SwitcherModel::currentTitle() const
 {
-    return m_current >= 0 && m_current < rowCount() ? m_windows[static_cast<std::size_t>(m_current)].title : QString();
+    if (m_current < 0 || m_current >= rowCount()) {
+        return {};
+    }
+    const Window& window = m_windows[static_cast<std::size_t>(m_current)];
+    return window.title.isEmpty() ? window.appId : window.title;
 }
 
 void SwitcherModel::setWindows(std::vector<Window> windows, int current)
@@ -249,9 +253,9 @@ void SwitcherView::updateWindows(const WindowSwitch& run)
             window = *old;
         }
         window.view = view;
-        // A client can put line breaks in the title, and the switcher has one line for it.
+        // A client can put line breaks in both texts, and the switcher has one line for them.
         window.title = QString::fromStdString(cold->title).simplified();
-        window.appId = QString::fromStdString(cold->appId);
+        window.appId = QString::fromStdString(cold->appId).simplified();
         window.minimized = hot->minimized;
         window.urgent = hot->urgent;
         window.icon = WindowIconProvider::urlOf(*m_compositor, view);
