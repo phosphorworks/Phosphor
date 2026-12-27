@@ -1,0 +1,178 @@
+# SPDX-FileCopyrightText: 2026 Phosphor Works Team
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The nightly memory check: all tests with AddressSanitizer, LeakSanitizer and
+# UndefinedBehaviorSanitizer (the `asan` preset) on main. No pull request waits
+# for it. Start it by hand for a branch: Actions, "Memory check", "Run workflow".
+# A pull request that changes this file runs it too.
+#
+# A build from empty takes about 90 minutes on a runner of GitHub, so the check
+# has a compiler cache of its own. Each branch keeps one, of 1.5 GB at most: the
+# caches of a repository share 10 GB, and the pull requests need the most of it.
+
+name: Memory check
+
+on:
+  schedule:
+    - cron: "43 5 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/memory-check.yml]
+
+# actions: write, to delete the older compiler cache.
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: memory-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  asan:
+    name: Address sanitizer
+    # A fork has no use for the nightly run.
+    if: github.event_name != 'schedule' || github.repository == 'phosphorworks/Phosphor'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      CACHE_KEY_PREFIX: ccache-memory-check-
+    container:
+      image: ghcr.io/phosphorworks/ci-arch:latest
+      # udmabuf: as in ci.yml. LeakSanitizer stops the threads of a program with ptrace.
+      options: --device /dev/udmabuf --cap-add SYS_PTRACE
+    steps:
+      - name: Bootstrap git
+        run: for try in 1 2 3; do pacman -Syu --noconfirm --needed git && exit 0; sleep 10; done; exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t packages < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' .github/ci/arch-packages.txt)
+          for try in 1 2 3; do
+            pacman -S --noconfirm --needed "${packages[@]}" mold && exit 0
+            sleep 10
+          done
+          exit 1
+
+      # The archives that the CI of main saved.
+      - name: Restore the dependency archives
+        uses: actions/cache/restore@v5
+        with:
+          path: .cache/cpm
+          key: cpm-${{ hashFiles('cmake/PhosphorCompositorDependencies.cmake') }}
+
+      # The settings are those of cpp-ci.yml in the workspace repository.
+      - name: Set up the compiler cache
+        run: |
+          {
+            echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache"
+            echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+            echo "CCACHE_NOHASHDIR=true"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime"
+            echo "CCACHE_MAXSIZE=3500M"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore the compiler cache
+        id: restore
+        uses: actions/cache/restore@v5
+        with:
+          path: .ccache
+          key: ${{ env.CACHE_KEY_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ env.CACHE_KEY_PREFIX }}
+
+      # -g1 keeps the file and the line of each report. The full debug
+      # information needs twice the disk space.
+      - name: Configure
+        run: cmake --preset asan -DCMAKE_LINKER_TYPE=MOLD -DCMAKE_C_FLAGS_DEBUG=-g1 -DCMAKE_CXX_FLAGS_DEBUG=-g1
+
+      - name: Build
+        shell: bash
+        run: |
+          df -h .
+          echo "BUILD_START=$(date +%s)" >> "$GITHUB_ENV"
+          cmake --build --preset asan -j "$(nproc)"
+
+      - name: Disk space
+        if: always()
+        shell: bash
+        run: |
+          df -h .
+          du -sh build-asan
+
+      # The cache keeps only what this build used, also when a test fails later.
+      - name: Trim the compiler cache
+        id: trim
+        shell: bash
+        run: |
+          set -euo pipefail
+          ccache --show-stats
+          ccache --evict-older-than "$(($(date +%s) - BUILD_START + 60))s"
+          CCACHE_MAXSIZE=1500M ccache --cleanup
+          ccache --show-stats
+          du -sh .ccache
+
+      # Before the save, so that a branch never holds two of them.
+      - name: Delete the older compiler cache of the branch
+        id: delete-older
+        continue-on-error: true
+        uses: actions/github-script@v9
+        with:
+          retries: 3
+          script: |
+            const prefix = process.env.CACHE_KEY_PREFIX;
+            const entries = await github.paginate(github.rest.actions.getActionsCacheList, {
+              ...context.repo, ref: context.ref, key: prefix, per_page: 100,
+            });
+            for (const entry of entries.filter((e) => e.key.startsWith(prefix))) {
+              core.info(`Delete ${entry.key} (${Math.round(entry.size_in_bytes / 1e6)} MB)`);
+              try {
+                await github.rest.actions.deleteActionsCacheById({ ...context.repo, cache_id: entry.id });
+              } catch (error) {
+                // It is gone already.
+                if (error.status !== 404) throw error;
+              }
+            }
+
+      - name: Save the compiler cache
+        if: steps.delete-older.outcome == 'success'
+        uses: actions/cache/save@v5
+        with:
+          path: .ccache
+          key: ${{ env.CACHE_KEY_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Each program writes its reports into files, so that also a report of a
+      # program that a test started, or of a test that passed, counts.
+      #
+      # The software driver of Mesa keeps some memory in its own variables. The
+      # Vulkan loader unloads the driver at the end, and LeakSanitizer then calls
+      # that memory lost, with no name in the report. LD_PRELOAD keeps the driver
+      # loaded. The order check is off, because the driver comes before the
+      # sanitizer library then.
+      - name: Test
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -uo pipefail
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          export XDG_RUNTIME_DIR
+          reports=$RUNNER_TEMP/reports
+          mkdir -p "$reports"
+          export ASAN_OPTIONS="verify_asan_link_order=0:log_path=$reports/asan"
+          export UBSAN_OPTIONS="print_stacktrace=1:log_path=$reports/ubsan"
+          code=0
+          LD_PRELOAD=/usr/lib/libvulkan_lvp.so ctest --preset asan -j "$(nproc)" || code=$?
+          for report in "$reports"/*; do
+            [ -s "$report" ] || continue
+            code=1
+            echo "::group::${report##*/}: $(grep -m 1 -E 'SUMMARY|runtime error' "$report" | cut -c1-200)"
+            head -n 200 "$report"
+            echo "::endgroup::"
+          done
+          exit "$code"
