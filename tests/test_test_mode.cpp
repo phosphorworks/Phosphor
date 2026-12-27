@@ -79,6 +79,7 @@ QString privateTestBus()
 struct CallResult
 {
     int exitCode = -1;
+    QByteArray text;
     QJsonObject object;
     QJsonArray array;
     QByteArray stderrText;
@@ -288,7 +289,9 @@ public:
             return result;
         }
         result.exitCode = ctl.exitStatus() == QProcess::NormalExit ? ctl.exitCode() : -1;
-        const QJsonDocument answer = QJsonDocument::fromJson(ctl.readAllStandardOutput());
+        const QByteArray output = ctl.readAllStandardOutput();
+        const QJsonDocument answer = QJsonDocument::fromJson(output);
+        result.text = output.trimmed();
         result.object = answer.object();
         result.array = answer.array();
         result.stderrText = ctl.readAllStandardError();
@@ -309,6 +312,12 @@ public:
                 return readStderr().contains(text);
             },
             10000);
+    }
+
+    /// True when phosphor ends on its own.
+    bool waitForExit()
+    {
+        return m_proc.state() == QProcess::NotRunning || m_proc.waitForFinished(15000);
     }
 
     /// Ends phosphor. A process that start() began must end with status 0, so a crash at the exit fails the test.
@@ -588,6 +597,7 @@ private Q_SLOTS:
     void notificationsNeedTheSessionBusSwitch();
     void aNotificationWaitsForTheUnlock();
     void animationsStayOnWithTheSwitch();
+    void quitAnswersItsCaller();
     void thePlacementSocketIsForItsDisplay();
     void anotherHolderKeepsThePlacementSocket();
     void configReloadReloadsTheEngineSettings();
@@ -840,6 +850,18 @@ void TestTestMode::animationsStayOnWithTheSwitch()
         QVERIFY(status.contains(QStringLiteral("animationsEnabled")));
         QCOMPARE(status.value(QStringLiteral("animationsEnabled")).toBool(false), true);
     }
+}
+
+// The call ends the event loop that writes its reply.
+void TestTestMode::quitAnswersItsCaller()
+{
+    PhosphorProcess phosphor;
+    QVERIFY(phosphor.isValid());
+    QVERIFY2(phosphor.start({}), phosphor.readStderr().constData());
+    const CallResult quit = phosphor.call(QStringLiteral("session.quit"));
+    QVERIFY2(quit.exitCode == 0, quit.stderrText.constData());
+    QCOMPARE(quit.text, QByteArrayLiteral("true"));
+    QVERIFY(phosphor.waitForExit());
 }
 
 void TestTestMode::thePlacementSocketIsForItsDisplay()
