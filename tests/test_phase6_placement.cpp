@@ -3608,6 +3608,8 @@ private Q_SLOTS:
         QTest::newRow("snapping, floating") << WorkspaceLayoutMode::Snap << QStringLiteral("floating");
         QTest::newRow("snapping, closed") << WorkspaceLayoutMode::Snap << QStringLiteral("closed");
         QTest::newRow("snapping, shown by a tag") << WorkspaceLayoutMode::Snap << QStringLiteral("shown by a tag");
+        QTest::newRow("snapping, on two workspaces")
+            << WorkspaceLayoutMode::Snap << QStringLiteral("on two workspaces");
     }
     /// A window of a workspace out of view loses its place there. The overview shows the other windows and the zones as
     /// they are after the switch to the workspace.
@@ -3687,6 +3689,7 @@ private Q_SLOTS:
         QCOMPARE(f.comp.isViewVisibleOnActiveWorkspace(views[1]), isTagged || isOnBoth);
         const Picture whole = picture();
         QCOMPARE(whole.windows.size(), 2);
+        QCOMPARE(whole.occupied, snaps ? (std::vector<bool>{true, true, true}) : std::vector<bool>{});
 
         if (change == QLatin1String("closed")) {
             f.windows[1].destroy();
@@ -3739,6 +3742,7 @@ private Q_SLOTS:
         QTest::addColumn<QString>("change");
         QTest::addColumn<bool>("removes"); // the workspace in view, instead of a switch to the other one
         QTest::newRow("two floats") << QStringLiteral("floats") << false;
+        QTest::newRow("a float and a minimized window") << QStringLiteral("minimizes") << false;
         QTest::newRow("two floats, the workspace in view goes away") << QStringLiteral("floats") << true;
         QTest::newRow("a tab group") << QStringLiteral("group") << false;
     }
@@ -3790,7 +3794,8 @@ private Q_SLOTS:
             QVERIFY(f.comp.setViewFloating(views[4], true));
         } else {
             QVERIFY(f.comp.setViewFloating(views[2], true));
-            QVERIFY(f.comp.setViewFloating(views[3], true));
+            QVERIFY(change == QLatin1String("floats") ? f.comp.setViewFloating(views[3], true)
+                                                      : f.comp.setViewMinimized(views[3], true));
         }
         QVERIFY(f.settle());
         const QStringList hidden = places();
@@ -3969,9 +3974,17 @@ private Q_SLOTS:
         QCOMPARE(frameOf(2), place);
     }
 
+    void testMinimizeOfAStickyWindowLaysOutTheHiddenWorkspace_data()
+    {
+        QTest::addColumn<bool>("isPinned");
+        QTest::newRow("each workspace has a window before") << false;
+        // The screen has only a window on every workspace, so the engine keeps the state of the first workspace.
+        QTest::newRow("the engine pins the screen first") << true;
+    }
     /// A window on every workspace has a tile on each. Its minimize takes the tile on the hidden workspace too.
     void testMinimizeOfAStickyWindowLaysOutTheHiddenWorkspace()
     {
+        QFETCH(const bool, isPinned);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-stickyhidden")));
         const WorkspaceId first = f.comp.activeWorkspace();
@@ -3981,14 +3994,21 @@ private Q_SLOTS:
         }
         QVERIFY(f.open(0, "app.stickyhidden", 300, 200));
         const ViewId sticky = f.comp.stackingOrder().back();
+        if (isPinned) {
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.setViewSticky(sticky, true));
+        }
         QVERIFY(f.comp.activateWorkspace(second));
         QVERIFY(f.settle());
+        QCOMPARE(f.placement->runtime()->autotileEngine()->stickyPinnedDesktopForScreen(QStringLiteral("OUT-1")),
+                 isPinned ? 1 : 0);
         QVERIFY(f.open(1, "app.stickyhidden", 300, 200));
         const ViewId neighbor = f.comp.stackingOrder().back();
         QVERIFY(f.settle());
-        // Each workspace has a window before, so the engine does not pin the screen to one of them.
-        QVERIFY(f.comp.setViewSticky(sticky, true));
-        QVERIFY(f.settle());
+        if (!isPinned) {
+            QVERIFY(f.comp.setViewSticky(sticky, true));
+            QVERIFY(f.settle());
+        }
         const RectI shared = f.comp.views().hot(neighbor)->geometry;
         QVERIFY(f.comp.activateWorkspace(first));
         QVERIFY(f.settle());
