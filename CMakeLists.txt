@@ -203,6 +203,8 @@ add_library(phosphor_core STATIC
     src/core/OverviewLayout.h
     src/core/effects.cpp
     src/core/overviewlayout.cpp
+    src/core/PopupPlacement.h
+    src/core/popupplacement.cpp
     src/core/FrameScheduler.h
     src/core/Scene.h
     src/core/scene.cpp

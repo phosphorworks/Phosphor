@@ -47,6 +47,16 @@ using namespace Phosphor;
 
 namespace {
 
+/// The rules of a menu that opens at @p place in its parent.
+XdgPositionerHot positionerAt(const RectI& place)
+{
+    XdgPositionerHot positioner;
+    positioner.width = place.width;
+    positioner.height = place.height;
+    positioner.anchorRect = RectI{place.x + place.width / 2, place.y + place.height / 2, 0, 0};
+    return positioner;
+}
+
 class ScopedRuntimeDir
 {
 public:
@@ -2247,7 +2257,7 @@ void TestPhase14Workspaces::overviewContentMovesWithTheZoom()
     const RectI menuRect{50, 250, 100, 200};
     QVERIFY(f.comp
                 .createXdgPopup(f.comp.createXdgSurface(menu, nullptr), f.comp.surfaces().hot(content)->xdgSurface,
-                                menuRect, nullptr)
+                                positionerAt(menuRect), nullptr)
                 .isValid());
     place(menu, menuRect);
     // A part of the window that ends above the end of its frame.
@@ -4167,7 +4177,7 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
     const SurfaceId menu = comp.createSurface(nullptr);
     const RectI menuRect{0, 0, 200, 100};
     QVERIFY(comp.createXdgPopup(comp.createXdgSurface(menu, nullptr), comp.surfaces().hot(content)->xdgSurface,
-                                menuRect, nullptr)
+                                positionerAt(menuRect), nullptr)
                 .isValid());
     fillChild(menu, menuRect);
     QCOMPARE(indicatorIsAbove(nodeOf(menu)), std::optional(false));

@@ -2149,6 +2149,35 @@ set_property(TEST test_session_management APPEND PROPERTY ENVIRONMENT_MODIFICATI
     "XDG_SESSION_ID=unset:"
 )
 
+add_executable(test_popup_placement
+    test_popup_placement.cpp
+    "${TEST_SESSION_LOCK_CLIENT_HDR}"
+    "${TEST_TEXT_INPUT_V3_CLIENT_HDR}"
+    "${TEST_WLR_FOREIGN_TOPLEVEL_CLIENT_HDR}"
+    "${TEST_WLR_LAYER_SHELL_CLIENT_HDR}"
+    "${TEST_XDG_ACTIVATION_CLIENT_HDR}"
+)
+add_dependencies(test_popup_placement phosphor_wayland_backend)
+target_include_directories(test_popup_placement
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_popup_placement
+    PRIVATE
+        phosphor_core
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Core
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_popup_placement PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_popup_placement COMMAND test_popup_placement)
+phosphor_configure_test_properties(test_popup_placement)
+
 add_executable(test_stacking
     test_stacking.cpp
     "${TEST_SESSION_LOCK_CLIENT_HDR}"
