@@ -7,7 +7,9 @@
 
 #include <wayland-server-core.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -74,6 +76,10 @@ private:
     wl_client* m_xwaylandClient = nullptr;
     double m_xwaylandScale = 1.0;
     std::unordered_map<OutputId, std::unique_ptr<OutputBindingData>> m_outputs;
+    /// The globals of the last outputs that went away, the oldest first. A late bind of one gets an output without
+    /// events.
+    static constexpr std::size_t MaxWithdrawnGlobals = 64;
+    std::deque<wl_global*> m_withdrawnGlobals;
 };
 
 } // namespace Phosphor

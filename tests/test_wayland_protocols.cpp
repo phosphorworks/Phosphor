@@ -788,6 +788,154 @@ class TestWaylandProtocols : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    /// A client can bind an output after it went away, because it did not read the removal yet. libwayland ends a
+    /// client that binds a destroyed global, and that client can be Xwayland with all its windows.
+    void outputThatGoesAwayBeforeTheClientBindsIt()
+    {
+        ScopedRuntimeDir runtimeDir;
+        QVERIFY(runtimeDir.isValid());
+        OutputSpec spec;
+        spec.name = "HEADLESS-1";
+        spec.width = 1280;
+        spec.height = 720;
+        OutputSpec second = spec;
+        second.name = "HEADLESS-2";
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-late-bind"));
+        const auto shutdown = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+
+        struct Client
+        {
+            wl_display* display = nullptr;
+            wl_registry* registry = nullptr;
+            zxdg_output_manager_v1* xdgOutputs = nullptr;
+            std::vector<std::uint32_t> outputs;
+            std::vector<std::uint32_t> removed;
+
+            explicit Client(const std::string& socket)
+                : display(wl_display_connect(socket.c_str()))
+            {
+                static constexpr wl_registry_listener kListener = {
+                    .global =
+                        [](void* data, wl_registry* reg, std::uint32_t name, const char* interface, std::uint32_t) {
+                            auto* const self = static_cast<Client*>(data);
+                            if (std::strcmp(interface, wl_output_interface.name) == 0) {
+                                self->outputs.push_back(name);
+                            } else if (std::strcmp(interface, zxdg_output_manager_v1_interface.name) == 0) {
+                                self->xdgOutputs = static_cast<zxdg_output_manager_v1*>(
+                                    wl_registry_bind(reg, name, &zxdg_output_manager_v1_interface, 3));
+                            }
+                        },
+                    .global_remove =
+                        [](void* data, wl_registry*, std::uint32_t name) {
+                            static_cast<Client*>(data)->removed.push_back(name);
+                        },
+                };
+                if (display) {
+                    registry = wl_display_get_registry(display);
+                    wl_registry_add_listener(registry, &kListener, this);
+                }
+            }
+            ~Client()
+            {
+                if (xdgOutputs) {
+                    zxdg_output_manager_v1_destroy(xdgOutputs);
+                }
+                if (registry) {
+                    wl_registry_destroy(registry);
+                }
+                if (display) {
+                    wl_display_disconnect(display);
+                }
+            }
+            Q_DISABLE_COPY_MOVE(Client)
+
+            wl_output* bind(std::uint32_t name) const
+            {
+                return static_cast<wl_output*>(wl_registry_bind(registry, name, &wl_output_interface, 4));
+            }
+            /// The compositor reads the requests, and the client reads all answers.
+            bool roundtrip(Compositor& compositor) const
+            {
+                bool isDone = false;
+                static constexpr wl_callback_listener kDone = {.done = [](void* data, wl_callback*, std::uint32_t) {
+                    *static_cast<bool*>(data) = true;
+                }};
+                wl_callback* const callback = wl_display_sync(display);
+                wl_callback_add_listener(callback, &kDone, &isDone);
+                const auto destroy = qScopeGuard([callback]() {
+                    wl_callback_destroy(callback);
+                });
+                QElapsedTimer timer;
+                timer.start();
+                while (!isDone && wl_display_get_error(display) == 0 && timer.elapsed() < 5000) {
+                    wl_display_flush(display);
+                    compositor.display().dispatchPending(1);
+                    compositor.display().flushClients();
+                    pollfd pfd{wl_display_get_fd(display), POLLIN, 0};
+                    if (poll(&pfd, 1, 5) > 0 && wl_display_dispatch(display) < 0) {
+                        return false;
+                    }
+                }
+                return isDone;
+            }
+        };
+
+        Client client(comp.display().socketName());
+        QVERIFY(client.display);
+        QVERIFY(client.roundtrip(comp));
+        QVERIFY(client.xdgOutputs);
+        QCOMPARE(client.outputs.size(), std::size_t{1});
+
+        const OutputId away = comp.addOutput(second);
+        QVERIFY(away.isValid());
+        QVERIFY(client.roundtrip(comp));
+        QCOMPARE(client.outputs.size(), std::size_t{2});
+        QVERIFY(comp.removeOutput(away));
+        // The client still has the removal to read.
+        QVERIFY(client.removed.empty());
+        wl_output* const late = client.bind(client.outputs[1]);
+        int events = 0;
+        static constexpr wl_output_listener kOutput = {
+            .geometry =
+                [](void* data, wl_output*, std::int32_t, std::int32_t, std::int32_t, std::int32_t, std::int32_t,
+                   const char*, const char*, std::int32_t) {
+                    ++*static_cast<int*>(data);
+                },
+            .mode = [](void*, wl_output*, std::uint32_t, std::int32_t, std::int32_t, std::int32_t) { },
+            .done = [](void*, wl_output*) { },
+            .scale = [](void*, wl_output*, std::int32_t) { },
+            .name = [](void*, wl_output*, const char*) { },
+            .description = [](void*, wl_output*, const char*) { },
+        };
+        wl_output_add_listener(late, &kOutput, &events);
+        zxdg_output_v1* const lateXdg = zxdg_output_manager_v1_get_xdg_output(client.xdgOutputs, late);
+        QVERIFY(client.roundtrip(comp));
+        QCOMPARE(wl_display_get_error(client.display), 0);
+        QCOMPARE(events, 0);
+        QCOMPARE(client.removed, std::vector<std::uint32_t>{client.outputs[1]});
+        zxdg_output_v1_destroy(lateXdg);
+        wl_output_release(late);
+        QVERIFY(client.roundtrip(comp));
+
+        // Many more go away. The last one still accepts a late bind, and a new client sees only the output in use.
+        for (int i = 0; i < 100; ++i) {
+            const OutputId again = comp.addOutput(second);
+            QVERIFY(again.isValid());
+            QVERIFY(client.roundtrip(comp));
+            QVERIFY(comp.removeOutput(again));
+        }
+        wl_output_release(client.bind(client.outputs.back()));
+        QVERIFY(client.roundtrip(comp));
+        QCOMPARE(client.removed.size(), std::size_t{101});
+        Client next(comp.display().socketName());
+        QVERIFY(next.display);
+        QVERIFY(next.roundtrip(comp));
+        QCOMPARE(next.outputs, std::vector<std::uint32_t>{client.outputs[0]});
+    }
+
     void clientBindsCoreGlobalsCreatesToplevelPopupSubsurfaceAndTracksOutputs()
     {
         ScopedRuntimeDir runtimeDir;
