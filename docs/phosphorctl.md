@@ -3133,7 +3133,8 @@ Result: array. One entry for each monitor.
 | `primary` | boolean | Whether it is the primary screen. |
 | `pixelSize` | object | Width and height in device pixels, when known or estimated. |
 | `pixelSizeKnown` | boolean | Whether `pixelSize` comes from an accepted report or seed. |
-| `parts` | array | The parts of a split monitor, each with its ID, index, name, region from 0 to 1, geometry, availableGeometry, primary, pixelSize and pixelSizeKnown. |
+| `stripAxis` | string | The configured scrolling strip axis (`horizontal` or `vertical`) from settings and geometry. Excludes per-desktop and per-activity rules. The reply omits it when geometry is empty under Auto. |
+| `parts` | array | The parts of a split monitor, each with its ID, index, name, region from 0 to 1, geometry, availableGeometry, primary, pixelSize, pixelSizeKnown and stripAxis. |
 
 The function also works while the session is locked.
 
@@ -3161,7 +3162,8 @@ Result: object. The monitor, with `parts`, or the part, with `monitor`.
 | `primary` | boolean | Whether it is the primary screen. |
 | `pixelSize` | object | Width and height in device pixels, when known or estimated. |
 | `pixelSizeKnown` | boolean | Whether `pixelSize` comes from an accepted report or seed. |
-| `parts` | array | The parts of a split monitor, each with its ID, index, name, region from 0 to 1, geometry, availableGeometry, primary, pixelSize and pixelSizeKnown. |
+| `stripAxis` | string | The configured scrolling strip axis (`horizontal` or `vertical`) from settings and geometry. Excludes per-desktop and per-activity rules. The reply omits it when geometry is empty under Auto. |
+| `parts` | array | The parts of a split monitor, each with its ID, index, name, region from 0 to 1, geometry, availableGeometry, primary, pixelSize, pixelSizeKnown and stripAxis. |
 | `monitor` | string | Only for a part: the ID of its monitor. |
 | `index` | integer | Only for a part: its number in the ID. |
 | `region` | object | Only for a part: its share of the monitor, from 0 to 1. |
@@ -3197,7 +3199,8 @@ Result: object. The monitor.
 | `primary` | boolean | Whether it is the primary screen. |
 | `pixelSize` | object | Width and height in device pixels, when known or estimated. |
 | `pixelSizeKnown` | boolean | Whether `pixelSize` comes from an accepted report or seed. |
-| `parts` | array | The parts of a split monitor, each with its ID, index, name, region from 0 to 1, geometry, availableGeometry, primary, pixelSize and pixelSizeKnown. |
+| `stripAxis` | string | The configured scrolling strip axis (`horizontal` or `vertical`) from settings and geometry. Excludes per-desktop and per-activity rules. The reply omits it when geometry is empty under Auto. |
+| `parts` | array | The parts of a split monitor, each with its ID, index, name, region from 0 to 1, geometry, availableGeometry, primary, pixelSize, pixelSizeKnown and stripAxis. |
 
 | Error | Meaning |
 | --- | --- |
