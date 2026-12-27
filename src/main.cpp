@@ -965,15 +965,13 @@ int main(int argc, char* argv[])
             std::make_unique<Phosphor::WorkspacesIpcTarget>(&compositor, placementController.get(), &ipcRouter);
         configIpcTarget = std::make_unique<Phosphor::ConfigIpcTarget>(
             &configManager, &compositor, startXwayland ? xwaylandManager.get() : nullptr, &sessionManager, &ipcRouter);
-        bindsIpcTarget = std::make_unique<Phosphor::BindsIpcTarget>(
-            &compositor, &configManager, startXwayland ? xwaylandManager.get() : nullptr, &sessionManager, &ipcRouter);
+        bindsIpcTarget = std::make_unique<Phosphor::BindsIpcTarget>(&compositor, &ipcRouter);
         effectsIpcTarget = std::make_unique<Phosphor::EffectsIpcTarget>(&compositor, &ipcRouter);
         effectsIpcTarget->setPlacementController(placementController.get());
         configIpcTarget->setPlacementController(placementController.get());
         shortcutsIpcTarget = std::make_unique<Phosphor::ShortcutsIpcTarget>(&compositor, &ipcRouter);
         pluginsIpcTarget = std::make_unique<Phosphor::PluginsIpcTarget>(pluginHost.get(), &ipcRouter);
         configIpcTarget->setPluginHost(pluginHost.get());
-        bindsIpcTarget->setPluginHost(pluginHost.get());
 
         Phosphor::ConfigFileWatcherHooks configWatcherHooks;
         configWatcherHooks.enabled = [&configManager]() {
@@ -1035,13 +1033,6 @@ int main(int argc, char* argv[])
                 updateConfigNotice();
                 updateEngineFileReload();
                 bindsIpcTarget->emitReloaded();
-            });
-        bindsIpcTarget->setOnReloadedCallback(
-            [&configIpcTarget, &configWatcher, updateConfigNotice, updateEngineFileReload](bool ok) {
-                configWatcher->onLoaded();
-                updateConfigNotice();
-                updateEngineFileReload();
-                configIpcTarget->emitReloaded(ok);
             });
 
         registerIpcTarget(QStringLiteral("windows"), windowsIpcTarget.get());
@@ -1266,9 +1257,6 @@ int main(int argc, char* argv[])
     }
     if (configIpcTarget) {
         configIpcTarget->setOnReloadedCallback({});
-    }
-    if (bindsIpcTarget) {
-        bindsIpcTarget->setOnReloadedCallback({});
     }
     frameNotifier.setEnabled(false);
     frameTimer.disarm();

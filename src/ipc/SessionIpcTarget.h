@@ -46,7 +46,8 @@ public:
 
     void setProjectSessionDirectory(const QString& directory);
 
-    Q_INVOKABLE bool quit();
+    /// Closes all apps, so it needs @p confirm.
+    Q_INVOKABLE bool quit(bool confirm = false);
     Q_INVOKABLE bool lock();
     Q_INVOKABLE QVariantMap status();
     Q_INVOKABLE QVariantMap inhibitIdle(const QString& reason, int minutes = 0, bool untilDisconnect = false);

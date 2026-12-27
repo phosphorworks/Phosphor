@@ -26,13 +26,13 @@ class Renderer;
  *        phosphor is started with --test-mode (workspace#6 Phase 2).
  *
  * Exposes:
- *   - test.capture(outputName, pngPath): read back output framebuffer and save PNG
+ *   - test.capture(output, pngPath): read back output framebuffer and save PNG
  *   - test.dump(): structured snapshot of outputs, views, surfaces, stats, debug mode
  *   - test.setDebugMode(mode): switch debug render mode flags at runtime
  *   - test.renderNow(): force one synchronous compositor + GPU render frame
- *   - test.recordStart(outputName, path): stream every frame of an output to a file or FIFO as raw RGBA8888 at
+ *   - test.recordStart(output, path): stream every frame of an output to a file or FIFO as raw RGBA8888 at
  *     the output's refresh rate, for video capture (see OutputRecorder)
- *   - test.recordStop(outputName): end the stream and return its totals. An empty name stops the only recording
+ *   - test.recordStop(output): end the stream and return its totals. An empty name stops the only recording
  */
 class TestIpcTarget final : public QObject, protected IpcTargetContext
 {
@@ -43,12 +43,12 @@ public:
                   std::function<std::uint32_t()> clockMsFn, QObject* parent = nullptr);
     ~TestIpcTarget() override = default;
 
-    Q_INVOKABLE QVariantMap capture(const QString& outputName = {}, const QString& pngPath = {});
+    Q_INVOKABLE QVariantMap capture(const QString& output = {}, const QString& pngPath = {});
     Q_INVOKABLE QVariantMap dump();
     Q_INVOKABLE QVariantMap setDebugMode(const QString& mode);
     Q_INVOKABLE QVariantMap renderNow();
-    Q_INVOKABLE QVariantMap recordStart(const QString& outputName, const QString& path);
-    Q_INVOKABLE QVariantMap recordStop(const QString& outputName = {});
+    Q_INVOKABLE QVariantMap recordStart(const QString& output, const QString& path);
+    Q_INVOKABLE QVariantMap recordStop(const QString& output = {});
 
     /// Parse comma-separated debug mode tokens ("none", "damage=rerender",
     /// "damage=highlight", "highlight-transparent").
@@ -56,8 +56,8 @@ public:
     [[nodiscard]] static QString formatDebugModeString(DebugRenderMode mode);
 
 private:
-    /// The enabled output named @p outputName, or the first enabled output when the name is empty.
-    [[nodiscard]] OutputId findOutput(const QString& outputName, QString* resolvedName) const;
+    /// The enabled output named @p output, or the first enabled output when the name is empty.
+    [[nodiscard]] OutputId findOutput(const QString& output, QString* resolvedName) const;
 
     GpuDevice* m_device = nullptr;
     Renderer* m_renderer = nullptr;

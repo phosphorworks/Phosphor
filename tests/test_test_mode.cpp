@@ -601,7 +601,7 @@ private Q_SLOTS:
     void thePlacementSocketIsForItsDisplay();
     void anotherHolderKeepsThePlacementSocket();
     void configReloadReloadsTheEngineSettings();
-    void configReloadKeepsUnsavedEngineEdits();
+    void configReloadEndsATemporaryChange();
     void configChangeWhileLockedAppliesAfterUnlock();
     void engineFilesFollowTheRulesOfTheConfigFile();
     void storedMonitorValuesApplyAtTheStart();
@@ -858,7 +858,7 @@ void TestTestMode::quitAnswersItsCaller()
     PhosphorProcess phosphor;
     QVERIFY(phosphor.isValid());
     QVERIFY2(phosphor.start({}), phosphor.readStderr().constData());
-    const CallResult quit = phosphor.call(QStringLiteral("session.quit"));
+    const CallResult quit = phosphor.call(QStringLiteral("session.quit"), {QStringLiteral("confirm=true")});
     QVERIFY2(quit.exitCode == 0, quit.stderrText.constData());
     QCOMPARE(quit.text, QByteArrayLiteral("true"));
     QVERIFY(phosphor.waitForExit());
@@ -1140,7 +1140,7 @@ void TestTestMode::programsReportTheProjectVersion()
     QCOMPARE(status.value(QStringLiteral("version")).toString(), version);
 }
 
-void TestTestMode::configReloadKeepsUnsavedEngineEdits()
+void TestTestMode::configReloadEndsATemporaryChange()
 {
     PhosphorProcess phosphor;
     QVERIFY(phosphor.isValid());
@@ -1151,12 +1151,12 @@ void TestTestMode::configReloadKeepsUnsavedEngineEdits()
         return value.isBool() ? std::optional(value.toBool()) : std::nullopt;
     };
     QCOMPARE(animates(), std::optional(true));
+    // A change of only the running state ends at the reload.
     const CallResult set = phosphor.call(QStringLiteral("effects.setAnimations"), {QStringLiteral("enabled=false")});
     QVERIFY2(set.exitCode == 0, set.stderrText.constData());
-
-    // The engine saves this edit after a short delay. A reload within that delay keeps the edit.
-    QCOMPARE(phosphor.call(QStringLiteral("config.reload")).exitCode, 0);
     QCOMPARE(animates(), std::optional(false));
+    QCOMPARE(phosphor.call(QStringLiteral("config.reload")).exitCode, 0);
+    QCOMPARE(animates(), std::optional(true));
 }
 
 void TestTestMode::recorderRepeatsFramesOnTheGrid()
@@ -1407,12 +1407,12 @@ void TestTestMode::recordStartStreamsTheOutput()
     }
     QVERIFY(!settledHash.isEmpty());
 
-    const CallResult relative = phosphor.call(QStringLiteral("test.recordStart"),
-                                              {QStringLiteral("outputName="), QStringLiteral("path=out.rgba")});
+    const CallResult relative =
+        phosphor.call(QStringLiteral("test.recordStart"), {QStringLiteral("output="), QStringLiteral("path=out.rgba")});
     QVERIFY(relative.exitCode != 0);
     QVERIFY2(relative.stderrText.contains("must be absolute"), relative.stderrText.constData());
 
-    const QStringList startArgs{QStringLiteral("outputName="), QStringLiteral("path=") + path};
+    const QStringList startArgs{QStringLiteral("output="), QStringLiteral("path=") + path};
     const QJsonObject started = phosphor.call(QStringLiteral("test.recordStart"), startArgs).object;
     QVERIFY2(started.value(QStringLiteral("ok")).toBool(), QJsonDocument(started).toJson().constData());
     const int width = started.value(QStringLiteral("width")).toInt();
@@ -1472,12 +1472,11 @@ void TestTestMode::recordingEndsOnErrorsAndModeChanges()
     const QString badPath = dir.filePath(QStringLiteral("no-such-dir/out.rgba"));
     QVERIFY(phosphor
                 .call(QStringLiteral("test.recordStart"),
-                      {QStringLiteral("outputName=HEADLESS-1"), QStringLiteral("path=") + badPath})
+                      {QStringLiteral("output=HEADLESS-1"), QStringLiteral("path=") + badPath})
                 .object.value(QStringLiteral("ok"))
                 .toBool());
     QTest::qWait(300);
-    const CallResult failed =
-        phosphor.call(QStringLiteral("test.recordStop"), {QStringLiteral("outputName=HEADLESS-1")});
+    const CallResult failed = phosphor.call(QStringLiteral("test.recordStop"), {QStringLiteral("output=HEADLESS-1")});
     QVERIFY(failed.exitCode != 0);
     QVERIFY2(failed.stderrText.contains("cannot open"), failed.stderrText.constData());
     QVERIFY2(failed.stderrText.contains("WRITE_FAILED") && failed.stderrText.contains("framesWritten"),
@@ -1486,7 +1485,7 @@ void TestTestMode::recordingEndsOnErrorsAndModeChanges()
     // A failed stream stops at once, so the output can record again before recordStop collects the totals.
     QVERIFY(phosphor
                 .call(QStringLiteral("test.recordStart"),
-                      {QStringLiteral("outputName=HEADLESS-1"), QStringLiteral("path=") + badPath})
+                      {QStringLiteral("output=HEADLESS-1"), QStringLiteral("path=") + badPath})
                 .object.value(QStringLiteral("ok"))
                 .toBool());
     QTest::qWait(300);
@@ -1495,13 +1494,13 @@ void TestTestMode::recordingEndsOnErrorsAndModeChanges()
     const QString path = dir.filePath(QStringLiteral("out.rgba"));
     const QJsonObject started = phosphor
                                     .call(QStringLiteral("test.recordStart"),
-                                          {QStringLiteral("outputName=HEADLESS-1"), QStringLiteral("path=") + path})
+                                          {QStringLiteral("output=HEADLESS-1"), QStringLiteral("path=") + path})
                                     .object;
     QVERIFY2(started.value(QStringLiteral("ok")).toBool(), QJsonDocument(started).toJson().constData());
     QTest::qWait(200);
     QCOMPARE(phosphor
                  .call(QStringLiteral("outputs.setMode"),
-                       {QStringLiteral("name=HEADLESS-1"), QStringLiteral("width=200"), QStringLiteral("height=150"),
+                       {QStringLiteral("output=HEADLESS-1"), QStringLiteral("width=200"), QStringLiteral("height=150"),
                         QStringLiteral("refreshMilliHz=60000")})
                  .exitCode,
              0);

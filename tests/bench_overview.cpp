@@ -14,6 +14,8 @@
 #include "xdg-shell-client-protocol.h"
 #include <wayland-client.h>
 
+#include <PhosphorEngineRuntime/SettingsService.h>
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -294,7 +296,7 @@ bool run(int workspaces, int windows, int rounds, std::uint32_t stepKey, bool so
     const auto stopController = qScopeGuard([&] {
         controller.stop();
     });
-    controller.setAnimationsEnabled(true);
+    controller.runtime()->settingsService()->setSetting(QStringLiteral("animationsEnabled"), true);
 
     std::vector<WorkspaceId> ids = comp.workspaces().ids();
     while (static_cast<int>(ids.size()) < workspaces) {

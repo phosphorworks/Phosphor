@@ -12,6 +12,7 @@
 #include <gpu/Renderer.h>
 #include <gpu/SsdChromeCache.h>
 #include <ipc/EffectsIpcTarget.h>
+#include <ipc/WindowsIpcTarget.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
 #include <PhosphorIpc/IpcRouter.h>
@@ -1584,7 +1585,9 @@ void Phase12EffectsTest::effectsConfigAndIpcTarget()
 
     PhosphorIpc::IpcRouter router;
     EffectsIpcTarget effectsIpc(&comp, &router);
+    WindowsIpcTarget windowsIpc(&comp, nullptr, &router);
     QVERIFY(router.registerTarget(QStringLiteral("effects"), &effectsIpc));
+    QVERIFY(router.registerTarget(QStringLiteral("windows"), &windowsIpc));
     const QString sockPath = env.runtimePath(QStringLiteral("phosphor-p12.sock"));
     QVERIFY(router.start(sockPath));
 
@@ -1637,7 +1640,7 @@ void Phase12EffectsTest::effectsConfigAndIpcTarget()
         }(),
         2000);
 
-    // Map two windows and verify shadeWindow, groupWindows, listTabGroups, activateTab, and ungroupWindow via IPC.
+    // Map two windows and verify setShaded and the functions of the tab groups via IPC.
     TestClient client;
     QVERIFY(client.connect(comp.display().socketName(), comp));
     TestToplevel w1, w2;
@@ -1650,23 +1653,24 @@ void Phase12EffectsTest::effectsConfigAndIpcTarget()
     const QString id1 = QString::fromStdString(vc1->stableId);
     const QString id2 = QString::fromStdString(vc2->stableId);
 
-    QVERIFY(router.invoke(QStringLiteral("effects"), QStringLiteral("shadeWindow"), {id1, true}).toBool());
+    const QString windows = QStringLiteral("windows");
+    QVERIFY(router.invoke(windows, QStringLiteral("setShaded"), {id1, true}).toBool());
     QVERIFY(comp.isViewShaded(comp.views().ids()[0]));
-    QVERIFY(router.invoke(QStringLiteral("effects"), QStringLiteral("shadeWindow"), {id1, false}).toBool());
+    QVERIFY(router.invoke(windows, QStringLiteral("setShaded"), {id1, false}).toBool());
 
-    const QString grpId =
-        router.invoke(QStringLiteral("effects"), QStringLiteral("groupWindows"), {id1, id2}).toString();
-    QVERIFY(!grpId.isEmpty());
-    QCOMPARE(router.invoke(QStringLiteral("effects"), QStringLiteral("listTabGroups"), {}).toList().size(), 1);
-    QVERIFY(router.invoke(QStringLiteral("effects"), QStringLiteral("activateTab"), {id2}).toBool());
-    QVERIFY(router.invoke(QStringLiteral("effects"), QStringLiteral("ungroupWindow"), {id1}).toBool());
-    QCOMPARE(router.invoke(QStringLiteral("effects"), QStringLiteral("listTabGroups"), {}).toList().size(), 0);
+    // A window without a group gets one from the first call.
+    QVERIFY(router.invoke(windows, QStringLiteral("addToGroup"), {id1, id2}).toBool());
+    QCOMPARE(router.invoke(windows, QStringLiteral("listGroups"), {}).toList().size(), 1);
+    QVERIFY(router.invoke(windows, QStringLiteral("activateTab"), {id2}).toBool());
+    QVERIFY(router.invoke(windows, QStringLiteral("removeFromGroup"), {id1}).toBool());
+    QCOMPARE(router.invoke(windows, QStringLiteral("listGroups"), {}).toList().size(), 0);
 
     w2.destroy();
     w1.destroy();
     client.disconnect();
     sub.close();
     router.stop();
+    router.unregisterTarget(QStringLiteral("windows"), &windowsIpc);
     router.unregisterTarget(QStringLiteral("effects"), &effectsIpc);
     comp.shutdown();
 }

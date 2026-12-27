@@ -21,7 +21,7 @@ class PhosphorIpcBridge;
  *
  * Stages user command, compositor action, mouse/wheel, switch, and submap
  * binds in the `binds` array of config.json, saves them on apply() and invokes
- * `binds.reload`, and reads active compositor binds and submap state via IPC
+ * `config.reload`, and reads active compositor binds and submap state via IPC
  * when connected.
  */
 class BindsPageController final : public PhosphorControl::PageController

@@ -11,6 +11,7 @@
 #include <gpu/Renderer.h>
 #include <gpu/SurfaceDecorationController.h>
 #include <ipc/AccessibilityIpcTarget.h>
+#include <ipc/ConfigIpcTarget.h>
 #include <ipc/EffectsIpcTarget.h>
 #include <ipc/WindowsIpcTarget.h>
 #include <ipc/WorkspacesIpcTarget.h>
@@ -22,6 +23,7 @@
 #include <PhosphorEngineRules/ActionParams.h>
 #include <PhosphorEngineRules/ActionTypes.h>
 #include <PhosphorEngineRuntime/RuleService.h>
+#include <PhosphorEngineRuntime/OverlayService.h>
 #include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/SettingsService.h>
 #include <PhosphorIdentity/VirtualScreenId.h>
@@ -1423,18 +1425,20 @@ private Q_SLOTS:
         QCoreApplication::processEvents();
         QCOMPARE(comp.effectsConfig().animationsEnabled, true);
 
-        // The IPC call writes the same setting, and a reload of the compositor config leaves it alone. An old
-        // config file can still hold the key.
+        // The IPC call changes only the running state. An old config file can still hold the key, and it does not
+        // count.
         fxIpc.setPlacementController(&placement);
+        const auto* const overlays = placement.runtime()->overlayService();
+        QVERIFY(overlays);
+        QVERIFY(overlays->animationsEnabled());
         QVERIFY(fxIpc.setAnimations(false));
         QCoreApplication::processEvents();
-        QCOMPARE(settings->animationsEnabled(), false);
+        QCOMPARE(settings->animationsEnabled(), true);
         QCOMPARE(comp.effectsConfig().animationsEnabled, false);
-        // The change is saved, so a reload from the disk keeps it.
-        QTest::qWait(1000);
-        placement.runtime()->settingsService()->reloadSettings();
-        QCoreApplication::processEvents();
-        QCOMPARE(settings->animationsEnabled(), false);
+        QVERIFY(!overlays->animationsEnabled());
+        // A change of the shader packs does this, and it is no reload.
+        placement.syncFacetSettingsToEffects();
+        QCOMPARE(comp.effectsConfig().animationsEnabled, false);
         {
             QTemporaryDir configDir;
             QVERIFY(configDir.isValid());
@@ -1446,12 +1450,48 @@ private Q_SLOTS:
             PhosphorConfigManager config(path);
             QVERIFY(config.reload());
             config.applyTo(comp, nullptr);
+            QCOMPARE(comp.effectsConfig().animationsEnabled, false);
+
+            // Each reload over IPC goes back to the placement settings.
+            ConfigIpcTarget configIpc(&config, &comp, nullptr, nullptr, &router);
+            configIpc.setPlacementController(&placement);
+            QVERIFY(configIpc.reload().value(QStringLiteral("ok")).toBool());
+            QCOMPARE(comp.effectsConfig().animationsEnabled, true);
+            QVERIFY(overlays->animationsEnabled());
+            config.applyTo(comp, nullptr);
+            QCOMPARE(comp.effectsConfig().animationsEnabled, true);
+            QVERIFY(fxIpc.setAnimations(false));
+            QCOMPARE(comp.effectsConfig().animationsEnabled, false);
+            QVERIFY(configIpc.reloadEngine());
+            QCOMPARE(comp.effectsConfig().animationsEnabled, true);
+            QVERIFY(overlays->animationsEnabled());
+
+            // The engine saves this edit after a short delay. A reload within that delay keeps the edit.
+            auto* const service = placement.runtime()->settingsService();
+            QVERIFY(service->setSetting(QStringLiteral("animationsEnabled"), false));
+            QVERIFY(configIpc.reload().value(QStringLiteral("ok")).toBool());
+            QCOMPARE(settings->animationsEnabled(), false);
+            QCOMPARE(comp.effectsConfig().animationsEnabled, false);
+            QVERIFY(!overlays->animationsEnabled());
+
+            // A change of the setting ends a change over IPC.
+            QVERIFY(fxIpc.setAnimations(true));
+            QVERIFY(overlays->animationsEnabled());
+            QVERIFY(service->setSetting(QStringLiteral("animationsEnabled"), true));
+            QVERIFY(fxIpc.setAnimations(true));
+            QVERIFY(service->setSetting(QStringLiteral("animationsEnabled"), false));
+            QCOMPARE(comp.effectsConfig().animationsEnabled, false);
+            QVERIFY(!overlays->animationsEnabled());
+            QVERIFY(service->setSetting(QStringLiteral("animationsEnabled"), true));
         }
-        QCOMPARE(comp.effectsConfig().animationsEnabled, false);
-        QVERIFY(fxIpc.setAnimations(true));
-        QCoreApplication::processEvents();
         QCOMPARE(settings->animationsEnabled(), true);
-        QCOMPARE(comp.effectsConfig().animationsEnabled, true);
+        // Test mode keeps both off.
+        comp.setAnimationsForcedOff(true);
+        placement.applyAnimationSetting();
+        QCOMPARE(comp.effectsConfig().animationsEnabled, false);
+        QVERIFY(!overlays->animationsEnabled());
+        comp.setAnimationsForcedOff(false);
+        placement.applyAnimationSetting();
 
         // Verify EffectsIpcTarget::windowEffects() and reloadRules() on a mapped window.
         Stage7WaylandClient client;
@@ -1464,7 +1504,10 @@ private Q_SLOTS:
         QVERIFY(vc != nullptr);
         const QString stableId = QString::fromStdString(vc->stableId);
 
+        QVERIFY(fxIpc.setAnimations(false));
         QVERIFY(fxIpc.reloadRules());
+        QCOMPARE(comp.effectsConfig().animationsEnabled, true);
+        QVERIFY(overlays->animationsEnabled());
         const QVariantMap we = fxIpc.windowEffects(stableId);
         QCOMPARE(we.value(QStringLiteral("opacity")).toDouble(), 1.0);
         QCOMPARE(we.value(QStringLiteral("scrollFactor")).toDouble(), 1.0);

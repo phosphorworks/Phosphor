@@ -2460,9 +2460,6 @@ TabGroupId Compositor::createTabGroup(ViewId initialView)
     const TabGroupId gid = m_tabGroups.emplace(std::move(hot), std::move(cold));
     vh->tabGroup = gid;
     syncViewVisibility(initialView);
-    if (m_effectsObserver.onTabGroupsChanged) {
-        m_effectsObserver.onTabGroupsChanged(m_effectsObserver.userData);
-    }
     if (m_placementObserver.onTabGroupsChanged) {
         m_placementObserver.onTabGroupsChanged(m_placementObserver.userData);
     }
@@ -2668,9 +2665,6 @@ bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
     if ((floatingChanged || workspaceChanged) && m_placementObserver.onViewStateChanged && m_views.alive(viewId)) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
-    if (m_effectsObserver.onTabGroupsChanged) {
-        m_effectsObserver.onTabGroupsChanged(m_effectsObserver.userData);
-    }
     if (m_placementObserver.onTabGroupsChanged) {
         m_placementObserver.onTabGroupsChanged(m_placementObserver.userData);
     }
@@ -2868,9 +2862,6 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
     }
 
     damageAllOutputs();
-    if (m_effectsObserver.onTabGroupsChanged) {
-        m_effectsObserver.onTabGroupsChanged(m_effectsObserver.userData);
-    }
     if (m_placementObserver.onTabGroupsChanged) {
         m_placementObserver.onTabGroupsChanged(m_placementObserver.userData);
     }
@@ -2943,9 +2934,6 @@ bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
     raiseView(viewId);
     focusView(viewId);
     damageAllOutputs();
-    if (m_effectsObserver.onTabGroupsChanged) {
-        m_effectsObserver.onTabGroupsChanged(m_effectsObserver.userData);
-    }
     if (m_placementObserver.onTabGroupsChanged) {
         m_placementObserver.onTabGroupsChanged(m_placementObserver.userData);
     }

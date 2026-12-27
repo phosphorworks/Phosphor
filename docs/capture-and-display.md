@@ -97,8 +97,8 @@ period of the output, also while the screen does not change. So a player reads i
 
 | Call | Arguments | Answer |
 | --- | --- | --- |
-| `test.recordStart` | `outputName` (empty: the first enabled output), `path` (absolute) | `ok`, `output`, `path`, `width`, `height`, `pixelFormat` (`rgba`), `refreshMilliHz`, `frameRate` |
-| `test.recordStop` | `outputName` (empty: the only recording) | `ok`, `output`, `framesPresented`, `framesWritten`, `framesDropped`, `bytesWritten`, `readbacks`, `readbackMsAverage`, `error` (empty). When the stream ended with an error, the call fails with `WRITE_FAILED`. The detail then has these fields, and `error` has the reason |
+| `test.recordStart` | `output` (empty: the first enabled output), `path` (absolute) | `ok`, `output`, `path`, `width`, `height`, `pixelFormat` (`rgba`), `refreshMilliHz`, `frameRate` |
+| `test.recordStop` | `output` (empty: the only recording) | `ok`, `output`, `framesPresented`, `framesWritten`, `framesDropped`, `bytesWritten`, `readbacks`, `readbackMsAverage`, `error` (empty). When the stream ended with an error, the call fails with `WRITE_FAILED`. The detail then has these fields, and `error` has the reason |
 
 - Phosphor copies each frame into a texture of its own before it presents the frame, and reads the copy back at the
   start of the next frame. So the read-back does not wait for a host compositor or the display to release the

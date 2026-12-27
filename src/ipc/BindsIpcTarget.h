@@ -6,11 +6,8 @@
 #include <ipc/IpcTargetContext.h>
 
 #include <QObject>
-#include <QPointer>
 #include <QVariantList>
-#include <QVariantMap>
 
-#include <functional>
 #include <string_view>
 
 namespace PhosphorIpc {
@@ -20,34 +17,26 @@ class IpcRouter;
 namespace Phosphor {
 
 class Compositor;
-class PhosphorConfigManager;
-class PluginHost;
-class SessionManager;
-class XwaylandManager;
 
 /**
  * @brief IPC target registered under "binds" (workspace#6 Phase 11).
  *
- * Exposes binds.list, binds.reload, binds.submap, and binds.setSubmap, and
- * broadcasts binds.reloaded and binds.submapChanged events.
+ * Exposes binds.list, binds.submap, and binds.setSubmap, and broadcasts
+ * binds.reloaded and binds.submapChanged events. config.reload reads the binds again.
  */
 class BindsIpcTarget final : public QObject, protected IpcTargetContext
 {
     Q_OBJECT
 
 public:
-    BindsIpcTarget(Compositor* compositor, PhosphorConfigManager* config, XwaylandManager* xwayland,
-                   SessionManager* session, PhosphorIpc::IpcRouter* router, QObject* parent = nullptr);
+    BindsIpcTarget(Compositor* compositor, PhosphorIpc::IpcRouter* router, QObject* parent = nullptr);
     ~BindsIpcTarget() override;
 
-    void setOnReloadedCallback(std::function<void(bool)> callback);
-    void setPluginHost(PluginHost* pluginHost);
-
     Q_INVOKABLE QVariantList list();
-    Q_INVOKABLE QVariantMap reload();
     Q_INVOKABLE QString submap();
     Q_INVOKABLE bool setSubmap(const QString& name);
 
+    /// Broadcasts binds.reloaded with the binds, after a reload of the configuration.
     void emitReloaded();
 
 Q_SIGNALS:
@@ -56,12 +45,7 @@ Q_SIGNALS:
 
 private:
     static void handleSubmapChanged(void* userData, std::string_view submap);
-    PhosphorConfigManager* m_config = nullptr;
-    XwaylandManager* m_xwayland = nullptr;
-    SessionManager* m_session = nullptr;
     PhosphorIpc::IpcRouter* m_router = nullptr;
-    QPointer<PluginHost> m_pluginHost;
-    std::function<void(bool)> m_onReloaded;
 };
 
 } // namespace Phosphor

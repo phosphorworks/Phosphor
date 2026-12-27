@@ -333,9 +333,12 @@ public:
     /// "expand-column", "equalize-columns" or "edit-layout". When @p part names a split-screen part of @p output,
     /// "edit-layout" targets that part. False for an unknown action, when launch fails, or without a running engine.
     bool runPlacementAction(const QString& action, OutputId output, const QString& part = {});
-    /// Sets the animation switch in the placement settings, which own it. False without a running engine.
-    bool setAnimationsEnabled(bool enabled);
-    /// Synchronize all Facet settings (profiles, decoration policy, tab indicators, layers, touchpad gestures)
+    /// Gives the compositor the animation switch of the placement settings, which own it. This ends a change from
+    /// effects.setAnimations.
+    void applyAnimationSetting();
+    /// Turns the animations of the windows and of the overlays on or off, until applyAnimationSetting().
+    void setAnimationsRunning(bool enabled);
+    /// Synchronize the other Facet settings (profiles, decoration policy, tab indicators, layers, touchpad gestures)
     /// immediately.
     void syncFacetSettingsToEffects();
 

@@ -448,9 +448,9 @@ void TestKioskMode::testKioskIpcAllowlist()
          {QStringLiteral("setMode"), QStringLiteral("setScale"), QStringLiteral("setTransform"),
           QStringLiteral("setPosition"), QStringLiteral("setEnabled"), QStringLiteral("setVrrMode"),
           QStringLiteral("setAllowTearing"), QStringLiteral("setHdr"), QStringLiteral("setSdrBrightness"),
-          QStringLiteral("setPrimary"), QStringLiteral("setMirror"), QStringLiteral("setOutputVrr"),
-          QStringLiteral("setOutputDirectScanout"), QStringLiteral("setOutputVfr"),
-          QStringLiteral("setColorManagement"), QStringLiteral("addCustomMode")}) {
+          QStringLiteral("setPrimary"), QStringLiteral("setMirror"), QStringLiteral("setVrr"),
+          QStringLiteral("setDirectScanout"), QStringLiteral("setVfr"), QStringLiteral("setColorManagement"),
+          QStringLiteral("addCustomMode")}) {
         QVERIFY2(!isKioskAllowedFunction(u"outputs", fn, false), qPrintable(fn));
         QVERIFY2(!isKioskAllowedFunction(u"outputs", fn, true), qPrintable(fn));
     }
@@ -633,7 +633,7 @@ printf '%s\n' "${XAUTHORITY:-__UNSET__}" > "$OUT/xauthority"
 "$CTL" call session.status > "$OUT/session.json" 2> "$OUT/session.err"
 "$CTL" call binds.list > "$OUT/binds.out" 2> "$OUT/binds.err"; printf '%s' "$?" > "$OUT/binds.rc"
 "$CTL" call session.lock > "$OUT/lock.out" 2> "$OUT/lock.err"; printf '%s' "$?" > "$OUT/lock.rc"
-"$CTL" call outputs.setEnabled --arg name=HEADLESS-1 --arg enabled=false > "$OUT/out_set.out" 2> "$OUT/out_set.err"; printf '%s' "$?" > "$OUT/out_set.rc"
+"$CTL" call outputs.setEnabled --arg output=HEADLESS-1 --arg enabled=false > "$OUT/out_set.out" 2> "$OUT/out_set.err"; printf '%s' "$?" > "$OUT/out_set.rc"
 exit 37
 )")
                                .arg(reportDir, QStringLiteral(PHOSPHORCTL_BINARY_PATH));

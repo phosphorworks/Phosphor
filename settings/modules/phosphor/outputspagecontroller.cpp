@@ -420,17 +420,17 @@ void OutputsPageController::applyOutputMirror(const QString& name, const QString
 
 void OutputsPageController::applyOutputVrr(const QString& name, const QString& mode)
 {
-    sendLiveOutputCall(QStringLiteral("setOutputVrr"), {name, normalizeOptionalVrrMode(mode)});
+    sendLiveOutputCall(QStringLiteral("setVrr"), {name, normalizeOptionalVrrMode(mode)});
 }
 
 void OutputsPageController::applyOutputDirectScanout(const QString& name, const QString& mode)
 {
-    sendLiveOutputCall(QStringLiteral("setOutputDirectScanout"), {name, normalizeOptionalTriState(mode)});
+    sendLiveOutputCall(QStringLiteral("setDirectScanout"), {name, normalizeOptionalTriState(mode)});
 }
 
 void OutputsPageController::applyOutputVfr(const QString& name, const QString& mode)
 {
-    sendLiveOutputCall(QStringLiteral("setOutputVfr"), {name, normalizeOptionalTriState(mode)});
+    sendLiveOutputCall(QStringLiteral("setVfr"), {name, normalizeOptionalTriState(mode)});
 }
 
 void OutputsPageController::applyOutputColorManagement(const QString& name, double hdrMinLuminance,
@@ -766,7 +766,7 @@ void OutputsPageController::apply()
                         }
                     });
         m_ipc->call(QStringLiteral("outputs"), QStringLiteral("setAllowTearing"), {m_saved.allowTearing}, {});
-        m_store->scheduleReload(false);
+        m_store->scheduleReload();
     }
 
     Q_EMIT applyResult(true, QString());

@@ -38,23 +38,23 @@ public:
     ~OutputsIpcTarget() override;
 
     Q_INVOKABLE QVariantList list();
-    Q_INVOKABLE bool setMode(const QString& name, int width, int height, int refreshMilliHz = 60000);
-    Q_INVOKABLE bool setScale(const QString& name, double scale);
-    Q_INVOKABLE bool setTransform(const QString& name, const QString& transform);
-    Q_INVOKABLE bool setPosition(const QString& name, int x, int y);
-    Q_INVOKABLE bool setEnabled(const QString& name, bool enabled);
+    Q_INVOKABLE bool setMode(const QString& output, int width, int height, int refreshMilliHz = 60000);
+    Q_INVOKABLE bool setScale(const QString& output, double scale);
+    Q_INVOKABLE bool setTransform(const QString& output, const QString& transform);
+    Q_INVOKABLE bool setPosition(const QString& output, int x, int y);
+    Q_INVOKABLE bool setEnabled(const QString& output, bool enabled);
     Q_INVOKABLE bool setVrrMode(const QString& mode);
     Q_INVOKABLE bool setAllowTearing(bool allow);
-    Q_INVOKABLE bool setHdr(const QString& name, bool enabled);
-    Q_INVOKABLE bool setSdrBrightness(const QString& name, double nits);
-    Q_INVOKABLE bool setPrimary(const QString& name);
-    Q_INVOKABLE bool setMirror(const QString& name, const QString& sourceName);
-    Q_INVOKABLE bool setOutputVrr(const QString& name, const QString& mode);
-    Q_INVOKABLE bool setOutputDirectScanout(const QString& name, const QString& mode);
-    Q_INVOKABLE bool setOutputVfr(const QString& name, const QString& mode);
-    Q_INVOKABLE bool setColorManagement(const QString& name, double hdrMinLuminance, double hdrMaxLuminance,
+    Q_INVOKABLE bool setHdr(const QString& output, bool enabled);
+    Q_INVOKABLE bool setSdrBrightness(const QString& output, double nits);
+    Q_INVOKABLE bool setPrimary(const QString& output);
+    Q_INVOKABLE bool setMirror(const QString& output, const QString& sourceName);
+    Q_INVOKABLE bool setVrr(const QString& output, const QString& mode);
+    Q_INVOKABLE bool setDirectScanout(const QString& output, const QString& mode);
+    Q_INVOKABLE bool setVfr(const QString& output, const QString& mode);
+    Q_INVOKABLE bool setColorManagement(const QString& output, double hdrMinLuminance, double hdrMaxLuminance,
                                         bool nightLight);
-    Q_INVOKABLE bool addCustomMode(const QString& name, int width, int height, int refreshMilliHz);
+    Q_INVOKABLE bool addCustomMode(const QString& output, int width, int height, int refreshMilliHz);
 
 Q_SIGNALS:
     void outputAdded(const QVariantMap& output);

@@ -594,30 +594,6 @@ Result: array. The binds.
 
 While the session is locked, the call fails.
 
-#### binds.reload
-
-```text
-phosphorctl binds reload
-```
-
-Reads the configuration file again and gives the binds. config.reload also runs the reload commands and reads the files of the placement engine.
-
-Result: object. The state after the change.
-
-| Field | Value | Description |
-| --- | --- | --- |
-| `ok` | boolean | The file has no error. |
-| `usingDefaults` | boolean | The default values apply. |
-| `lastError` | string | The error of the file. |
-| `count` | integer | The number of binds. |
-| `binds` | array | The binds, as binds.list gives them. |
-
-| Error | Meaning |
-| --- | --- |
-| `INVALID_CONFIG` | The file has an error. The detail has the diagnostics. |
-
-While the session is locked, the call fails.
-
 #### binds.submap
 
 ```text
@@ -1083,7 +1059,7 @@ Result: boolean. True.
 | --- | --- |
 | `NOT_SUPPORTED` | The test mode keeps the animations off. |
 
-The value is saved. While the session is locked, the call fails.
+The value is temporary. While the session is locked, the call fails.
 
 #### effects.setBlur
 
@@ -1107,110 +1083,6 @@ Result: boolean. True.
 
 The value is temporary. While the session is locked, the call fails.
 
-#### effects.shadeWindow
-
-```text
-phosphorctl effects shadeWindow <windowId> <shaded>
-```
-
-Rolls a window up to its title bar, or down again.
-
-| Argument | Value | Description |
-| --- | --- | --- |
-| `windowId` | string | The ID of a window, or active for the window with the focus. |
-| `shaded` | boolean | True rolls it up. |
-
-Result: boolean. True.
-
-| Error | Meaning |
-| --- | --- |
-| `NO_WINDOW` | There is no such window, or no window is active. |
-| `NOT_SUPPORTED` | The window cannot roll up now. |
-
-While the session is locked, the call fails.
-
-#### effects.groupWindows
-
-```text
-phosphorctl effects groupWindows <firstWindowId> <secondWindowId>
-```
-
-Puts two windows into one tab group.
-
-| Argument | Value | Description |
-| --- | --- | --- |
-| `firstWindowId` | string | The ID of the window whose group takes the other one, or active. |
-| `secondWindowId` | string | The ID of the other window, or active. |
-
-Result: string. The ID of the group, as effects.listTabGroups gives it.
-
-| Error | Meaning |
-| --- | --- |
-| `NO_WINDOW` | There is no such window, or no window is active. |
-| `NOT_SUPPORTED` | The two IDs are one window, or a window cannot be in a group. |
-
-While the session is locked, the call fails.
-
-#### effects.ungroupWindow
-
-```text
-phosphorctl effects ungroupWindow <windowId>
-```
-
-Takes a window out of its tab group.
-
-| Argument | Value | Description |
-| --- | --- | --- |
-| `windowId` | string | The ID of a window, or active for the window with the focus. |
-
-Result: boolean. True.
-
-| Error | Meaning |
-| --- | --- |
-| `NO_WINDOW` | There is no such window, or no window is active. |
-| `NO_TAB_GROUP` | The window is not in a tab group. |
-
-While the session is locked, the call fails.
-
-#### effects.activateTab
-
-```text
-phosphorctl effects activateTab <windowId>
-```
-
-Shows the tab of a window.
-
-| Argument | Value | Description |
-| --- | --- | --- |
-| `windowId` | string | The ID of a window, or active for the window with the focus. |
-
-Result: boolean. True.
-
-| Error | Meaning |
-| --- | --- |
-| `NO_WINDOW` | There is no such window, or no window is active. |
-| `NO_TAB_GROUP` | The window is not in a tab group. |
-
-While the session is locked, the call fails.
-
-#### effects.listTabGroups
-
-```text
-phosphorctl effects listTabGroups
-```
-
-Gives each tab group. windows.listGroups gives more.
-
-Result: array. The groups.
-
-| Field | Value | Description |
-| --- | --- | --- |
-| `id` | string |  |
-| `activeWindowId` | string | The stableId of the window that shows. |
-| `windows` | array | The stableId of each window. |
-
-While the session is locked, the call fails.
-
 #### effects.overviewChanged
 
 ```text
@@ -1224,16 +1096,6 @@ The overview opened or closed.
 | `active` | boolean | True: the overview is open. |
 
 This is an event. With `--initial`, the state comes from `effects.overviewState`.
-
-#### effects.tabGroupsChanged
-
-```text
-phosphorctl subscribe effects.tabGroupsChanged
-```
-
-A tab group changed.
-
-This is an event. With `--initial`, the state comes from `effects.listTabGroups`.
 
 ### input
 
@@ -1650,14 +1512,14 @@ The function also works while the session is locked.
 #### outputs.setMode
 
 ```text
-phosphorctl outputs setMode <name> <width> <height> [refreshMilliHz]
+phosphorctl outputs setMode <output> <width> <height> [refreshMilliHz]
 ```
 
 Sets the size and the refresh rate of an output.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `name` | string | The name of an output, such as DP-1, or its ID. |
+| `output` | string | The name of an output, such as DP-1, or its ID. |
 | `width` | integer in px; from 1 to 16384 | The width. |
 | `height` | integer in px; from 1 to 16384 | The height. |
 | `refreshMilliHz` | integer in mHz; at least 1; default 60000 | The refresh rate. |
@@ -1676,14 +1538,14 @@ The value is temporary. While the session is locked, the call fails.
 #### outputs.setScale
 
 ```text
-phosphorctl outputs setScale <name> <scale>
+phosphorctl outputs setScale <output> <scale>
 ```
 
 Sets the scale of an output.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `name` | string | The name of an output, such as DP-1, or its ID. |
+| `output` | string | The name of an output, such as DP-1, or its ID. |
 | `scale` | number; from 0.1 to 16 | The scale. |
 
 Result: boolean. True.
@@ -1699,14 +1561,14 @@ The value is temporary. While the session is locked, the call fails.
 #### outputs.setTransform
 
 ```text
-phosphorctl outputs setTransform <name> <transform>
+phosphorctl outputs setTransform <output> <transform>
 ```
 
 Turns or mirrors the picture of an output.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `name` | string | The name of an output, such as DP-1, or its ID. |
+| `output` | string | The name of an output, such as DP-1, or its ID. |
 | `transform` | string; one of: normal, 90, 180, 270, flipped, flipped-90, flipped-180, flipped-270 | The rotation in degrees. flipped also mirrors the picture. |
 
 Result: boolean. True.
@@ -1722,14 +1584,14 @@ The value is temporary. While the session is locked, the call fails.
 #### outputs.setPosition
 
 ```text
-phosphorctl outputs setPosition <name> <x> <y>
+phosphorctl outputs setPosition <output> <x> <y>
 ```
 
 Moves an output in the layout of all outputs.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `name` | string | The name of an output, such as DP-1, or its ID. |
+| `output` | string | The name of an output, such as DP-1, or its ID. |
 | `x` | integer in px | The left edge. |
 | `y` | integer in px | The top edge. |
 
@@ -1745,14 +1607,14 @@ The value is temporary. While the session is locked, the call fails.
 #### outputs.setEnabled
 
 ```text
-phosphorctl outputs setEnabled <name> <enabled>
+phosphorctl outputs setEnabled <output> <enabled>
 ```
 
 Turns an output on or off.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `name` | string | The name of an output, such as DP-1, or its ID. |
+| `output` | string | The name of an output, such as DP-1, or its ID. |
 | `enabled` | boolean | True turns it on. |
 
 Result: boolean. True.
@@ -1804,14 +1666,14 @@ The value is temporary. While the session is locked, the call fails.
 #### outputs.setHdr
 
 ```text
-phosphorctl outputs setHdr <name> <enabled>
+phosphorctl outputs setHdr <output> <enabled>
 ```
 
 Turns HDR on or off.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `name` | string | The name of an output, such as DP-1, or its ID. |
+| `output` | string | The name of an output, such as DP-1, or its ID. |
 | `enabled` | boolean | True turns it on. |
 
 Result: boolean. True.
@@ -1826,14 +1688,14 @@ The value is temporary. While the session is locked, the call fails.
 #### outputs.setSdrBrightness
 
 ```text
-phosphorctl outputs setSdrBrightness <name> <nits>
+phosphorctl outputs setSdrBrightness <output> <nits>
 ```
 
 Sets the brightness of normal content in HDR.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `name` | string | The name of an output, such as DP-1, or its ID. |
+| `output` | string | The name of an output, such as DP-1, or its ID. |
 | `nits` | number in nits; from 80 to 600 | The brightness. |
 
 Result: boolean. True.
@@ -1849,14 +1711,14 @@ The value is temporary. While the session is locked, the call fails.
 #### outputs.setPrimary
 
 ```text
-phosphorctl outputs setPrimary <name>
+phosphorctl outputs setPrimary <output>
 ```
 
 Makes an output the primary one.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `name` | string | The name of an output, such as DP-1, or its ID. |
+| `output` | string | The name of an output, such as DP-1, or its ID. |
 
 Result: boolean. True.
 
@@ -1870,14 +1732,14 @@ The value is temporary. While the session is locked, the call fails.
 #### outputs.setMirror
 
 ```text
-phosphorctl outputs setMirror <name> <sourceName>
+phosphorctl outputs setMirror <output> <sourceName>
 ```
 
 Shows the picture of another output on an output.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `name` | string | The name of an output, such as DP-1, or its ID. |
+| `output` | string | The name of an output, such as DP-1, or its ID. |
 | `sourceName` | string | The name of the other output. An empty name ends the mirror. |
 
 Result: boolean. True.
@@ -1889,17 +1751,17 @@ Result: boolean. True.
 
 The value is temporary. While the session is locked, the call fails.
 
-#### outputs.setOutputVrr
+#### outputs.setVrr
 
 ```text
-phosphorctl outputs setOutputVrr <name> <mode>
+phosphorctl outputs setVrr <output> <mode>
 ```
 
 Sets when one output changes its refresh rate (VRR).
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `name` | string | The name of an output, such as DP-1, or its ID. |
+| `output` | string | The name of an output, such as DP-1, or its ID. |
 | `mode` | string; one of: inherit, off, fullscreen, on, on-demand | As outputs.setVrrMode. inherit takes the mode of all outputs. |
 
 Result: boolean. True.
@@ -1912,17 +1774,17 @@ Result: boolean. True.
 
 The value is temporary. While the session is locked, the call fails.
 
-#### outputs.setOutputDirectScanout
+#### outputs.setDirectScanout
 
 ```text
-phosphorctl outputs setOutputDirectScanout <name> <mode>
+phosphorctl outputs setDirectScanout <output> <mode>
 ```
 
 Sets if a fullscreen window can go to one output directly.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `name` | string | The name of an output, such as DP-1, or its ID. |
+| `output` | string | The name of an output, such as DP-1, or its ID. |
 | `mode` | string; one of: inherit, on, off | inherit takes the value of the configuration. |
 
 Result: boolean. True.
@@ -1935,17 +1797,17 @@ Result: boolean. True.
 
 The value is temporary. While the session is locked, the call fails.
 
-#### outputs.setOutputVfr
+#### outputs.setVfr
 
 ```text
-phosphorctl outputs setOutputVfr <name> <mode>
+phosphorctl outputs setVfr <output> <mode>
 ```
 
 Sets if one output lets Phosphor draw nothing while nothing changes. Phosphor stops only when each output lets it.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `name` | string | The name of an output, such as DP-1, or its ID. |
+| `output` | string | The name of an output, such as DP-1, or its ID. |
 | `mode` | string; one of: inherit, on, off | inherit takes the value of the configuration. |
 
 Result: boolean. True.
@@ -1961,14 +1823,14 @@ The value is temporary. While the session is locked, the call fails.
 #### outputs.setColorManagement
 
 ```text
-phosphorctl outputs setColorManagement <name> <hdrMinLuminance> <hdrMaxLuminance> <nightLight>
+phosphorctl outputs setColorManagement <output> <hdrMinLuminance> <hdrMaxLuminance> <nightLight>
 ```
 
 Sets the HDR range and the night light of an output.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `name` | string | The name of an output, such as DP-1, or its ID. |
+| `output` | string | The name of an output, such as DP-1, or its ID. |
 | `hdrMinLuminance` | number in nits; from 0 to 100 | The darkest value. |
 | `hdrMaxLuminance` | number in nits; from 0 to 10000 | The brightest value, not below the darkest one. 0: no value. |
 | `nightLight` | boolean | True: the night light can change the colors. |
@@ -1986,14 +1848,14 @@ The value is temporary. While the session is locked, the call fails.
 #### outputs.addCustomMode
 
 ```text
-phosphorctl outputs addCustomMode <name> <width> <height> <refreshMilliHz>
+phosphorctl outputs addCustomMode <output> <width> <height> <refreshMilliHz>
 ```
 
 Adds a mode to an output. outputs.setMode can then use it.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `name` | string | The name of an output, such as DP-1, or its ID. |
+| `output` | string | The name of an output, such as DP-1, or its ID. |
 | `width` | integer in px; from 320 to 16384 | The width. |
 | `height` | integer in px; from 200 to 16384 | The height. |
 | `refreshMilliHz` | integer in mHz; from 1000 to 1000000 | The refresh rate. |
@@ -3230,12 +3092,20 @@ This is an event. With `--initial`, the state comes from `screens.list`.
 #### session.quit
 
 ```text
-phosphorctl session quit
+phosphorctl session quit [confirm]
 ```
 
 Ends Phosphor. All apps of the session close.
 
+| Argument | Value | Description |
+| --- | --- | --- |
+| `confirm` | boolean; default false | It must be true, because all apps close. |
+
 Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NOT_CONFIRMED` | confirm is not true. |
 
 While the session is locked, the call fails.
 
@@ -4437,7 +4307,7 @@ While the session is locked, the call fails.
 #### windows.moveToOutput
 
 ```text
-phosphorctl windows moveToOutput <windowId> <outputName>
+phosphorctl windows moveToOutput <windowId> <output>
 ```
 
 Moves a window to an output.
@@ -4445,7 +4315,7 @@ Moves a window to an output.
 | Argument | Value | Description |
 | --- | --- | --- |
 | `windowId` | string | The ID of a window, or active for the window with the focus. |
-| `outputName` | string | The name of the output, such as DP-1, or its ID. |
+| `output` | string | The name of the output, such as DP-1, or its ID. |
 
 Result: boolean. True.
 
@@ -4454,6 +4324,98 @@ Result: boolean. True.
 | `NO_WINDOW` | There is no such window, or no window is active. |
 | `NO_OUTPUT` | There is no such output. |
 | `NOT_SUPPORTED` | The window cannot move there. |
+
+While the session is locked, the call fails.
+
+#### windows.pinToWorkspace
+
+```text
+phosphorctl windows pinToWorkspace <windowId> <workspace>
+```
+
+Shows a window on one more workspace.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `windowId` | string | The ID of a window, or active for the window with the focus. |
+| `workspace` | string | The number, the name or the UUID of a workspace. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NO_WINDOW` | There is no such window, or no window is active. |
+| `NO_WORKSPACE` | There is no such workspace. |
+| `NOT_SUPPORTED` | The workspace is on a different output. |
+
+While the session is locked, the call fails.
+
+#### windows.unpinFromWorkspace
+
+```text
+phosphorctl windows unpinFromWorkspace <windowId> <workspace>
+```
+
+Takes a window away from one of its workspaces.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `windowId` | string | The ID of a window, or active for the window with the focus. |
+| `workspace` | string | The number, the name or the UUID of a workspace. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NO_WINDOW` | There is no such window, or no window is active. |
+| `NO_WORKSPACE` | There is no such workspace. |
+| `NOT_SUPPORTED` | The window needs at least one workspace. |
+
+While the session is locked, the call fails.
+
+#### windows.setWorkspaces
+
+```text
+phosphorctl windows setWorkspaces <windowId> <workspaces>
+```
+
+Sets all workspaces of a window.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `windowId` | string | The ID of a window, or active for the window with the focus. |
+| `workspaces` | array of string | The numbers, names or UUIDs of the workspaces. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NO_WINDOW` | There is no such window, or no window is active. |
+| `NO_WORKSPACE` | There is no such workspace. |
+| `INVALID_ARG` | The list is empty. |
+| `NOT_SUPPORTED` | The workspaces are on different outputs. |
+
+While the session is locked, the call fails.
+
+#### windows.setSticky
+
+```text
+phosphorctl windows setSticky <windowId> <sticky>
+```
+
+Shows a window on each workspace, or ends that.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `windowId` | string | The ID of a window, or active for the window with the focus. |
+| `sticky` | boolean | True shows it on each workspace. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NO_WINDOW` | There is no such window, or no window is active. |
+| `NOT_SUPPORTED` | The window cannot change. |
 
 While the session is locked, the call fails.
 
@@ -4520,6 +4482,28 @@ Result: boolean. True.
 | --- | --- |
 | `NO_WINDOW` | There is no such window, or no window is active. |
 | `NOT_SUPPORTED` | The window cannot change. |
+
+While the session is locked, the call fails.
+
+#### windows.setShaded
+
+```text
+phosphorctl windows setShaded <windowId> <shaded>
+```
+
+Rolls a window up to its title bar, or down again.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `windowId` | string | The ID of a window, or active for the window with the focus. |
+| `shaded` | boolean | True rolls it up. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NO_WINDOW` | There is no such window, or no window is active. |
+| `NOT_SUPPORTED` | The window cannot roll up now. |
 
 While the session is locked, the call fails.
 
@@ -5394,121 +5378,6 @@ Result: boolean. True.
 | --- | --- |
 | `NO_WORKSPACE` | There is no such workspace. |
 | `NOT_SUPPORTED` | It is the last workspace, or the last one of its output, or the configuration names it. |
-
-While the session is locked, the call fails.
-
-#### workspaces.moveWindow
-
-```text
-phosphorctl workspaces moveWindow <windowId> <workspace>
-```
-
-Moves a window to a workspace, as windows.moveToWorkspace.
-
-| Argument | Value | Description |
-| --- | --- | --- |
-| `windowId` | string | The ID of a window, or active for the window with the focus. |
-| `workspace` | string | The number, the name or the UUID of a workspace. |
-
-Result: boolean. True.
-
-| Error | Meaning |
-| --- | --- |
-| `NO_WINDOW` | There is no such window, or no window is active. |
-| `NO_WORKSPACE` | There is no such workspace. |
-| `NOT_SUPPORTED` | The window cannot move there. |
-
-While the session is locked, the call fails.
-
-#### workspaces.pinWindow
-
-```text
-phosphorctl workspaces pinWindow <windowId> <workspace>
-```
-
-Shows a window on one more workspace.
-
-| Argument | Value | Description |
-| --- | --- | --- |
-| `windowId` | string | The ID of a window, or active for the window with the focus. |
-| `workspace` | string | The number, the name or the UUID of a workspace. |
-
-Result: boolean. True.
-
-| Error | Meaning |
-| --- | --- |
-| `NO_WINDOW` | There is no such window, or no window is active. |
-| `NO_WORKSPACE` | There is no such workspace. |
-| `NOT_SUPPORTED` | The workspace is on a different output. |
-
-While the session is locked, the call fails.
-
-#### workspaces.unpinWindow
-
-```text
-phosphorctl workspaces unpinWindow <windowId> <workspace>
-```
-
-Takes a window away from one of its workspaces.
-
-| Argument | Value | Description |
-| --- | --- | --- |
-| `windowId` | string | The ID of a window, or active for the window with the focus. |
-| `workspace` | string | The number, the name or the UUID of a workspace. |
-
-Result: boolean. True.
-
-| Error | Meaning |
-| --- | --- |
-| `NO_WINDOW` | There is no such window, or no window is active. |
-| `NO_WORKSPACE` | There is no such workspace. |
-| `NOT_SUPPORTED` | The window needs at least one workspace. |
-
-While the session is locked, the call fails.
-
-#### workspaces.setWindowWorkspaces
-
-```text
-phosphorctl workspaces setWindowWorkspaces <windowId> <workspaces>
-```
-
-Sets all workspaces of a window.
-
-| Argument | Value | Description |
-| --- | --- | --- |
-| `windowId` | string | The ID of a window, or active for the window with the focus. |
-| `workspaces` | array of string | The numbers, names or UUIDs of the workspaces. |
-
-Result: boolean. True.
-
-| Error | Meaning |
-| --- | --- |
-| `NO_WINDOW` | There is no such window, or no window is active. |
-| `NO_WORKSPACE` | There is no such workspace. |
-| `INVALID_ARG` | The list is empty. |
-| `NOT_SUPPORTED` | The workspaces are on different outputs. |
-
-While the session is locked, the call fails.
-
-#### workspaces.setWindowSticky
-
-```text
-phosphorctl workspaces setWindowSticky <windowId> <sticky>
-```
-
-Shows a window on each workspace, or ends that.
-
-| Argument | Value | Description |
-| --- | --- | --- |
-| `windowId` | string | The ID of a window, or active for the window with the focus. |
-| `sticky` | boolean | True shows it on each workspace. |
-
-Result: boolean. True.
-
-| Error | Meaning |
-| --- | --- |
-| `NO_WINDOW` | There is no such window, or no window is active. |
-| `NOT_SUPPORTED` | The window cannot change. |
 
 While the session is locked, the call fails.
 

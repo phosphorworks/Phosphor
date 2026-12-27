@@ -615,7 +615,7 @@ void TestInputTriggers::modifierOnlySuperTap()
     comp.input().clearUserCommandBinds();
     QVERIFY(addTriggerBind("tap-super-overview", "Super", "overview"));
     QVERIFY(addTriggerBind("tap-super-l-cmd", "Super_L", {}, {"cmd-l"}));
-    BindsIpcTarget bindsTarget(&comp, nullptr, nullptr, nullptr, nullptr);
+    BindsIpcTarget bindsTarget(&comp, nullptr);
     const QVariantList listed = bindsTarget.list();
     QCOMPARE(listed.size(), 2);
     QCOMPARE(listed.at(0).toMap().value(QStringLiteral("trigger")).toString(), QStringLiteral("modifier-tap"));
@@ -1260,7 +1260,7 @@ void TestInputTriggers::defaultSessionKeybindsAndConfigOverride()
     cfgMgr.applyTo(comp);
     const auto defaults = static_cast<qsizetype>(PhosphorConfigManager::defaultSessionBinds().size());
 
-    BindsIpcTarget bindsTarget(&comp, &cfgMgr, nullptr, nullptr, nullptr);
+    BindsIpcTarget bindsTarget(&comp, nullptr);
     const QVariantList listed = bindsTarget.list();
     QCOMPARE(listed.size(), defaults);
 

@@ -1036,7 +1036,7 @@ void TestPhase14Workspaces::rowNavigationSlideConfigAndIpc()
     const ViewId vid = createMappedTestView(comp, dp1, ws1, RectI{50, 50, 400, 300}, "IpcWin");
     QVERIFY(vid.isValid());
     const QString winIdStr = QString::number(vid.raw);
-    QVERIFY(wsIpc.setWindowWorkspaces(winIdStr, {QStringLiteral("1"), QStringLiteral("3")}));
+    QVERIFY(winIpc.setWorkspaces(winIdStr, {QStringLiteral("1"), QStringLiteral("3")}));
     const QVariantList wins = winIpc.list();
     QCOMPARE(wins.size(), 1);
     const QVariantList winWsList = wins.front().toMap().value(QStringLiteral("workspaces")).toList();
@@ -1065,13 +1065,13 @@ void TestPhase14Workspaces::rowNavigationSlideConfigAndIpc()
     QVERIFY(winIpc.focus(winIdStr));
     QCOMPARE(comp.activeWorkspace(), ws3);
 
-    QVERIFY(wsIpc.setWindowSticky(winIdStr, true));
+    QVERIFY(winIpc.setSticky(winIdStr, true));
     const ViewHot* const vidHot = comp.views().hot(vid);
     QVERIFY(vidHot != nullptr);
     QVERIFY(vidHot->sticky);
-    QVERIFY(wsIpc.unpinWindow(winIdStr, QStringLiteral("3")));
+    QVERIFY(winIpc.unpinFromWorkspace(winIdStr, QStringLiteral("3")));
     QCOMPARE(comp.viewWorkspaces(vid).size(), std::size_t{1});
-    QVERIFY(!wsIpc.unpinWindow(winIdStr, QStringLiteral("1")));
+    QVERIFY(!winIpc.unpinFromWorkspace(winIdStr, QStringLiteral("1")));
 }
 
 namespace {

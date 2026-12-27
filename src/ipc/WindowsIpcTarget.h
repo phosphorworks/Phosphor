@@ -30,9 +30,9 @@ void addPrivateViewFields(QVariantMap& view, const ViewCold& cold);
  * @brief IPC target registered under "windows" (workspace#6 Phase 6).
  *
  * Exposes window inspection and control verbs (list, focus, close,
- * moveToWorkspace, moveToOutput, setFloating, setFullscreen, setMaximized) and
- * broadcasts window lifecycle events via IpcRouter::broadcastEvent(). While the
- * session is locked, the answers and the events have no private field of a
+ * moveToWorkspace, moveToOutput, pinToWorkspace, setSticky, setFloating,
+ * setFullscreen, setMaximized, setShaded and others) and broadcasts window lifecycle events via
+ * IpcRouter::broadcastEvent(). While the session is locked, the answers and the events have no private field of a
  * window. After the unlock, windowMetadataChanged comes for each window.
  */
 class WindowsIpcTarget final : public QObject, protected IpcTargetContext
@@ -53,10 +53,15 @@ public:
     Q_INVOKABLE QString createActivationToken(const QString& appId = {});
     Q_INVOKABLE bool close(const QString& windowId);
     Q_INVOKABLE bool moveToWorkspace(const QString& windowId, const QString& workspace);
-    Q_INVOKABLE bool moveToOutput(const QString& windowId, const QString& outputName);
+    Q_INVOKABLE bool moveToOutput(const QString& windowId, const QString& output);
+    Q_INVOKABLE bool pinToWorkspace(const QString& windowId, const QString& workspace);
+    Q_INVOKABLE bool unpinFromWorkspace(const QString& windowId, const QString& workspace);
+    Q_INVOKABLE bool setWorkspaces(const QString& windowId, const QStringList& workspaces);
+    Q_INVOKABLE bool setSticky(const QString& windowId, bool sticky);
     Q_INVOKABLE bool setFloating(const QString& windowId, bool floating);
     Q_INVOKABLE bool setFullscreen(const QString& windowId, bool fullscreen);
     Q_INVOKABLE bool setMaximized(const QString& windowId, bool maximized);
+    Q_INVOKABLE bool setShaded(const QString& windowId, bool shaded);
     Q_INVOKABLE QVariantList listGroups();
     Q_INVOKABLE QString createGroup(const QString& windowId);
     Q_INVOKABLE bool addToGroup(const QString& groupOrWindowId, const QString& windowId);

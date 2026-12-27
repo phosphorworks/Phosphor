@@ -78,7 +78,7 @@ QString TestIpcTarget::formatDebugModeString(DebugRenderMode mode)
     return parts.join(QLatin1Char(','));
 }
 
-OutputId TestIpcTarget::findOutput(const QString& outputName, QString* resolvedName) const
+OutputId TestIpcTarget::findOutput(const QString& output, QString* resolvedName) const
 {
     OutputId targetId;
     m_compositor->outputs().forEach([&](OutputId id, const OutputHot& oh, const OutputCold& oc) {
@@ -86,7 +86,7 @@ OutputId TestIpcTarget::findOutput(const QString& outputName, QString* resolvedN
             return;
         }
         const QString name = QString::fromStdString(oc.name);
-        if (outputName.isEmpty() || name == outputName) {
+        if (output.isEmpty() || name == output) {
             targetId = id;
             if (resolvedName) {
                 *resolvedName = name;
@@ -96,7 +96,7 @@ OutputId TestIpcTarget::findOutput(const QString& outputName, QString* resolvedN
     return targetId;
 }
 
-QVariantMap TestIpcTarget::recordStart(const QString& outputName, const QString& path)
+QVariantMap TestIpcTarget::recordStart(const QString& output, const QString& path)
 {
     if (!m_compositor || !m_renderer) {
         fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Compositor or renderer is not available"));
@@ -107,9 +107,9 @@ QVariantMap TestIpcTarget::recordStart(const QString& outputName, const QString&
         return {};
     }
     QString resolvedName;
-    const OutputId targetId = findOutput(outputName, &resolvedName);
+    const OutputId targetId = findOutput(output, &resolvedName);
     if (!targetId.isValid()) {
-        fail(PhosphorIpc::ErrorCode::NoOutput, QStringLiteral("Output not found: %1").arg(outputName));
+        fail(PhosphorIpc::ErrorCode::NoOutput, QStringLiteral("Output not found: %1").arg(output));
         return {};
     }
     const Renderer::RecordingInfo info = m_renderer->startRecording(*m_compositor, targetId, path);
@@ -130,18 +130,18 @@ QVariantMap TestIpcTarget::recordStart(const QString& outputName, const QString&
     return out;
 }
 
-QVariantMap TestIpcTarget::recordStop(const QString& outputName)
+QVariantMap TestIpcTarget::recordStop(const QString& output)
 {
     if (!m_compositor || !m_renderer) {
         fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Compositor or renderer is not available"));
         return {};
     }
     const std::optional<Renderer::StoppedRecording> stopped =
-        m_renderer->stopRecording(*m_compositor, outputName.toStdString());
+        m_renderer->stopRecording(*m_compositor, output.toStdString());
     if (!stopped) {
         fail(IpcErrorCode::NoRecording,
-             outputName.isEmpty() ? QStringLiteral("No single recording to stop")
-                                  : QStringLiteral("No recording on output: %1").arg(outputName));
+             output.isEmpty() ? QStringLiteral("No single recording to stop")
+                              : QStringLiteral("No recording on output: %1").arg(output));
         return {};
     }
     const OutputRecorder::Stats& stats = stopped->stats;
@@ -165,7 +165,7 @@ QVariantMap TestIpcTarget::recordStop(const QString& outputName)
     return out;
 }
 
-QVariantMap TestIpcTarget::capture(const QString& outputName, const QString& pngPath)
+QVariantMap TestIpcTarget::capture(const QString& output, const QString& pngPath)
 {
     if (!m_compositor || !m_renderer) {
         fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Compositor or renderer is not available"));
@@ -173,9 +173,9 @@ QVariantMap TestIpcTarget::capture(const QString& outputName, const QString& png
     }
 
     QString resolvedName;
-    const OutputId targetId = findOutput(outputName, &resolvedName);
+    const OutputId targetId = findOutput(output, &resolvedName);
     if (!targetId.isValid()) {
-        fail(PhosphorIpc::ErrorCode::NoOutput, QStringLiteral("Output not found: %1").arg(outputName));
+        fail(PhosphorIpc::ErrorCode::NoOutput, QStringLiteral("Output not found: %1").arg(output));
         return {};
     }
 

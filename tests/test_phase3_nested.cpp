@@ -675,7 +675,7 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
         const QString recordPath = m_runtimeDir->path() + QStringLiteral("/nested-record.rgba");
         QByteArray startOut;
         QCOMPARE(runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"),
-                         QStringLiteral("test.recordStart"), QStringLiteral("--arg"), QStringLiteral("outputName="),
+                         QStringLiteral("test.recordStart"), QStringLiteral("--arg"), QStringLiteral("output="),
                          QStringLiteral("--arg"), QStringLiteral("path=") + recordPath},
                         startOut),
                  0);
@@ -708,7 +708,7 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
         const QString capturePath = m_runtimeDir->path() + QStringLiteral("/nested-capture.png");
         QByteArray captureOut;
         QCOMPARE(runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"),
-                         QStringLiteral("test.capture"), QStringLiteral("--arg"), QStringLiteral("outputName="),
+                         QStringLiteral("test.capture"), QStringLiteral("--arg"), QStringLiteral("output="),
                          QStringLiteral("--arg"), QStringLiteral("pngPath=") + capturePath},
                         captureOut),
                  0);
@@ -723,7 +723,7 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
                 QElapsedTimer captureClock;
                 captureClock.start();
                 QCOMPARE(runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"),
-                                 QStringLiteral("test.capture"), QStringLiteral("--arg"), QStringLiteral("outputName="),
+                                 QStringLiteral("test.capture"), QStringLiteral("--arg"), QStringLiteral("output="),
                                  QStringLiteral("--arg"), QStringLiteral("pngPath=") + capturePath},
                                 captureOut),
                          0);

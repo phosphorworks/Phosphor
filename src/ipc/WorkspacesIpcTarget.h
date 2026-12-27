@@ -27,8 +27,8 @@ enum class WorkspaceLayoutMode : std::uint8_t;
  * @brief IPC target registered under "workspaces" (workspace#6 Phase 6, workspace#128).
  *
  * Exposes workspace listing, per-output creation and activation, removal,
- * steps along the row, and sticky or multi-workspace pinning. Broadcasts
- * workspaceChanged, workspacesUpdated and activeOutputChanged events.
+ * steps along the row, layout modes and tags. Broadcasts workspaceChanged,
+ * workspacesUpdated and activeOutputChanged events.
  */
 class WorkspacesIpcTarget final : public QObject, protected IpcTargetContext
 {
@@ -55,11 +55,6 @@ public:
     Q_INVOKABLE QVariantMap create(const QString& name = {});
     Q_INVOKABLE QVariantMap createOnOutput(const QString& name, const QString& output);
     Q_INVOKABLE bool remove(const QString& workspace);
-    Q_INVOKABLE bool moveWindow(const QString& windowId, const QString& workspace);
-    Q_INVOKABLE bool pinWindow(const QString& windowId, const QString& workspace);
-    Q_INVOKABLE bool unpinWindow(const QString& windowId, const QString& workspace);
-    Q_INVOKABLE bool setWindowWorkspaces(const QString& windowId, const QStringList& workspaces);
-    Q_INVOKABLE bool setWindowSticky(const QString& windowId, bool sticky);
     Q_INVOKABLE bool setLayoutMode(const QString& workspace, const QString& mode, const QString& scriptId = {});
     Q_INVOKABLE QVariantMap layoutMode(const QString& workspace);
     Q_INVOKABLE bool cycleLayoutMode(const QString& workspace = {});
