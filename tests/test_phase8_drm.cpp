@@ -1054,6 +1054,7 @@ private Q_SLOTS:
     void testEachSetOfMonitorsHasItsOwnValues();
     void testAnEntryOfTheUserWinsOverAStoredValue();
     void testOneMonitorStaysOn();
+    void testTheFileCannotTurnAllMonitorsOff();
     void testAMirrorFollowsItsSource();
     void testAMirrorLinkComesBack();
     void testAChainOfMirrorsInARequest();
@@ -4364,6 +4365,336 @@ void Phase8DrmTest::testAnEntryOfTheUserWinsOverAStoredValue()
     QCOMPARE(dp.logicalGeometry.y, 6);
     QCOMPARE(dp.transform, 2);
     QVERIFY(!dp.adaptiveSync);
+}
+
+void Phase8DrmTest::testTheFileCannotTurnAllMonitorsOff()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    const QByteArray bothOff = R"({"name": "DP-1", "enabled": false}, {"name": "HDMI-A-1", "enabled": false})";
+    const auto isOn = [](const HotplugRig& rig, const char* name, std::uint32_t connector) {
+        const OutputHot* const hot = rig.comp.outputs().hot(rig.output(name));
+        const KmsOutput* const out = rig.onConnector(connector);
+        return hot && hot->enabled && out && out->enabled;
+    };
+    const auto told = [](const HotplugRig& rig) {
+        std::vector<std::string> names;
+        for (const auto& [name, problem] : rig.problems) {
+            if (problem == StoredOutputProblem::AllOff) {
+                names.push_back(name);
+            }
+        }
+        return names;
+    };
+    using Names = std::vector<std::string>;
+    {
+        // The primary monitor stays on. A reload with the same file gives no second message.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        QVERIFY(rig.start(bothOff));
+        rig.config->applyTo(rig.comp);
+        QVERIFY(isOn(rig, "DP-1", 10));
+        QVERIFY(!isOn(rig, "HDMI-A-1", 11));
+        rig.config->applyTo(rig.comp);
+        QVERIFY(isOn(rig, "DP-1", 10));
+        QCOMPARE(told(rig), Names{"DP-1"});
+
+        // The monitor that stays on goes away.
+        rig.kms->connectors.erase(rig.kms->connectors.begin());
+        QVERIFY(rig.drm->handleHotplug());
+        QVERIFY(isOn(rig, "HDMI-A-1", 11));
+        QCOMPARE(told(rig), (Names{"DP-1", "HDMI-A-1"}));
+
+        // The same monitor goes and comes back.
+        const KmsConnectorInfo hdmi = rig.kms->connectors.back();
+        rig.kms->connectors.clear();
+        QVERIFY(rig.drm->handleHotplug());
+        rig.kms->connectors.push_back(hdmi);
+        QVERIFY(rig.drm->handleHotplug());
+        QVERIFY(isOn(rig, "HDMI-A-1", 11));
+        QCOMPARE(told(rig).size(), std::size_t{2});
+    }
+    {
+        // Two monitors that take turns give one message each. Then the entries go out of the file.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        const std::vector<KmsConnectorInfo> both = rig.kms->connectors;
+        QVERIFY(rig.start(bothOff));
+        rig.config->applyTo(rig.comp);
+        for (const std::vector<KmsConnectorInfo>& now : {std::vector{both[1]}, {}, std::vector{both[0]}, both}) {
+            rig.kms->connectors = now;
+            QVERIFY(rig.drm->handleHotplug());
+        }
+        QVERIFY(isOn(rig, "DP-1", 10));
+        QCOMPARE(told(rig).size(), std::size_t{2});
+        // A command makes the last monitor dark, and it is still the one that is on.
+        QVERIFY(rig.comp.turnOutputOff(rig.output("DP-1"), /*wakesOnInput=*/true));
+        rig.config->applyTo(rig.comp);
+        QVERIFY(isOn(rig, "DP-1", 10));
+        QCOMPARE(told(rig).size(), std::size_t{2});
+        QFile file(rig.dir.filePath(QStringLiteral("config.json")));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("{}");
+        file.close();
+        QVERIFY(rig.config->reload());
+        rig.config->applyTo(rig.comp);
+        QVERIFY(isOn(rig, "DP-1", 10));
+        QVERIFY(isOn(rig, "HDMI-A-1", 11));
+    }
+    {
+        // The hardware can show one picture only, so the monitor of the file needs the other one off first.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        rig.kms->maxActiveCrtcs = 1;
+        QVERIFY(rig.start(bothOff));
+        rig.config->applyTo(rig.comp);
+        QVERIFY(isOn(rig, "DP-1", 10));
+        QVERIFY(rig.present(rig.output("DP-1"), 400) && rig.completeFlip(20, 0));
+        QFile file(rig.dir.filePath(QStringLiteral("config.json")));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(R"({"outputs": [{"name": "HDMI-A-1", "enabled": true}, {"name": "DP-1", "enabled": false}]})");
+        file.close();
+        QVERIFY(rig.config->reload());
+        rig.config->applyTo(rig.comp);
+        QVERIFY(!isOn(rig, "DP-1", 10));
+        QVERIFY(isOn(rig, "HDMI-A-1", 11));
+        QCOMPARE(rig.comp.primaryOutput(), rig.output("HDMI-A-1"));
+        QVERIFY(rig.problems.size() == told(rig).size());
+    }
+    {
+        // Without this rule, the main monitor comes back as the primary one at the left.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        QVERIFY(rig.start(R"({"name": "HDMI-A-1", "enabled": false})"));
+        rig.config->applyTo(rig.comp);
+        QVERIFY(!isOn(rig, "HDMI-A-1", 11));
+        const KmsConnectorInfo main = rig.kms->connectors.front();
+        rig.kms->connectors.erase(rig.kms->connectors.begin());
+        QVERIFY(rig.drm->handleHotplug());
+        QVERIFY(isOn(rig, "HDMI-A-1", 11));
+        rig.kms->connectors.insert(rig.kms->connectors.begin(), main);
+        QVERIFY(rig.drm->handleHotplug());
+        QVERIFY(isOn(rig, "DP-1", 10));
+        QVERIFY(!isOn(rig, "HDMI-A-1", 11));
+        QCOMPARE(rig.comp.primaryOutput(), rig.output("DP-1"));
+        QCOMPARE(rig.comp.outputs().hot(rig.output("DP-1"))->logicalGeometry.x, 0);
+    }
+    {
+        // The file changes while another virtual terminal is active, and a command turned the other monitor off.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        QVERIFY(rig.start(""));
+        QVERIFY(rig.comp.setOutputEnabled(rig.output("HDMI-A-1"), false));
+        rig.comp.setOutputConfigurationDue(rig.output("DP-1"), true);
+        QFile file(rig.dir.filePath(QStringLiteral("config.json")));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(R"({"outputs": [{"name": "DP-1", "enabled": false}]})");
+        file.close();
+        QVERIFY(rig.config->reload());
+        rig.comp.applyDueOutputConfigurations();
+        QVERIFY(!rig.comp.outputs().hot(rig.output("DP-1"))->enabled);
+        QVERIFY(rig.comp.outputs().hot(rig.output("HDMI-A-1"))->enabled);
+    }
+    for (const bool isRefused : {false, true}) {
+        // The entries go out of the file while another virtual terminal is active, or the hardware refuses the mode.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        QVERIFY(rig.start(bothOff));
+        rig.config->applyTo(rig.comp);
+        QVERIFY(!isOn(rig, "HDMI-A-1", 11));
+        QFile file(rig.dir.filePath(QStringLiteral("config.json")));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("{}");
+        file.close();
+        QVERIFY(rig.config->reload());
+        QVERIFY(rig.present(rig.output("DP-1"), 400) && rig.completeFlip(20, 0));
+        if (isRefused) {
+            rig.kms->maxActiveCrtcs = 1;
+        } else {
+            rig.seat->triggerDisable();
+        }
+        rig.config->applyTo(rig.comp);
+        QVERIFY(isOn(rig, "DP-1", 10));
+        QVERIFY(!isOn(rig, "HDMI-A-1", 11));
+        if (!isRefused) {
+            rig.seat->triggerEnable();
+            QVERIFY(isOn(rig, "HDMI-A-1", 11));
+        }
+    }
+    for (const bool isOneAtATime : {false, true}) {
+        // The other monitor comes on after the return to this virtual terminal, and it gets the primary role.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        if (isOneAtATime) {
+            rig.kms->maxActiveCrtcs = 1;
+        }
+        QVERIFY(rig.start(bothOff));
+        rig.config->applyTo(rig.comp);
+        QCOMPARE(rig.comp.primaryOutput(), rig.output("DP-1"));
+        QVERIFY(rig.present(rig.output("DP-1"), 400) && rig.completeFlip(20, 0));
+        QFile file(rig.dir.filePath(QStringLiteral("config.json")));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(R"({"outputs": [{"name": "DP-1", "enabled": false}, {"name": "HDMI-A-1", "enabled": true}]})");
+        file.close();
+        QVERIFY(rig.config->reload());
+        rig.seat->triggerDisable();
+        rig.config->applyTo(rig.comp);
+        rig.seat->triggerEnable();
+        QVERIFY(!isOn(rig, "DP-1", 10));
+        QVERIFY(isOn(rig, "HDMI-A-1", 11));
+        QCOMPARE(rig.comp.primaryOutput(), rig.output("HDMI-A-1"));
+    }
+    for (const bool isSaved : {true, false}) {
+        // config.set and config.unset change the same settings without a reload.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        QVERIFY(rig.start(""));
+        rig.config->applyTo(rig.comp);
+        const auto set = [&](const char* path, const QByteArray& json) {
+            const auto key = std::ranges::find(configKeys(), QLatin1StringView(path), &ConfigKey::path);
+            const PhosphorConfigManager before = *rig.config;
+            const QJsonValue value =
+                json.isEmpty() ? QJsonValue(QJsonValue::Undefined) : QJsonDocument::fromJson(json).array().first();
+            const bool isDone = rig.config->changeSetting(*key, value, isSaved).has_value();
+            rig.config->applySetting(QLatin1StringView(path), before, rig.comp);
+            return isDone;
+        };
+        QVERIFY(set("outputs", "[[" + bothOff + "]]"));
+        QVERIFY(isOn(rig, "DP-1", 10));
+        QVERIFY(!isOn(rig, "HDMI-A-1", 11));
+        QCOMPARE(told(rig), Names{"DP-1"});
+        QCOMPARE(rig.config->allOffMessage(QStringLiteral("DP-1")).startsWith(QLatin1StringView("config.json: ")),
+                 isSaved);
+        QVERIFY(set("outputs", R"([[{"name": "DP-1", "enabled": false}, {"name": "HDMI-A-1", "enabled": true}]])"));
+        QVERIFY(!isOn(rig, "DP-1", 10));
+        QVERIFY(isOn(rig, "HDMI-A-1", 11));
+        QCOMPARE(rig.comp.primaryOutput(), rig.output("HDMI-A-1"));
+        QVERIFY(set("displayProfiles", R"([[{"name": "Off", "outputs": [)" + bothOff + "]}]]"));
+        QCOMPARE(told(rig).size(), std::size_t{1});
+        QVERIFY(set("activeDisplayProfile", R"(["Off"])"));
+        QVERIFY(!isOn(rig, "DP-1", 10));
+        QVERIFY(isOn(rig, "HDMI-A-1", 11));
+        QCOMPARE(told(rig), (Names{"DP-1", "HDMI-A-1"}));
+        QVERIFY(set("outputs", "[[" + bothOff + "]]"));
+        QVERIFY(set("activeDisplayProfile", {}));
+        QVERIFY(isOn(rig, "HDMI-A-1", 11));
+        QVERIFY(set("outputs", {}));
+        QVERIFY(isOn(rig, "DP-1", 10));
+        QVERIFY(isOn(rig, "HDMI-A-1", 11));
+        // Only the primary monitor goes off, so none is kept on.
+        QCOMPARE(rig.comp.primaryOutput(), rig.output("HDMI-A-1"));
+        QVERIFY(set("outputs", R"([[{"name": "HDMI-A-1", "enabled": false}]])"));
+        QCOMPARE(rig.comp.primaryOutput(), rig.output("DP-1"));
+    }
+    {
+        // The other monitor waits for this virtual terminal. The user turned it off for the set that is there then.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        QVERIFY(rig.start(bothOff));
+        rig.config->applyTo(rig.comp);
+        QFile file(rig.dir.filePath(QStringLiteral("config.json")));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("{}");
+        file.close();
+        QVERIFY(rig.config->reload());
+        rig.seat->triggerDisable();
+        rig.config->applyTo(rig.comp);
+        StoredOutputEntry off = HotplugRig::storedEntry("HDMI-A-1", 1920, 1080, 1.0);
+        off.enabled = false;
+        rig.store({HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0), off});
+        rig.seat->triggerEnable();
+        QVERIFY(isOn(rig, "DP-1", 10));
+        QVERIFY(!isOn(rig, "HDMI-A-1", 11));
+    }
+    {
+        // The user turned the primary monitor off. It stays off and keeps its role.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        QVERIFY(rig.start(R"({"name": "DP-1", "enabled": true})"));
+        const OutputId primary = rig.output("DP-1");
+        QCOMPARE(rig.comp.primaryOutput(), primary);
+        QVERIFY(rig.comp.setOutputEnabled(primary, false));
+        // Another virtual terminal was active, and nothing waits for the return.
+        rig.seat->triggerDisable();
+        rig.seat->triggerEnable();
+        QVERIFY(!rig.comp.outputs().hot(primary)->enabled);
+        QCOMPARE(rig.comp.primaryOutput(), primary);
+    }
+    {
+        // The primary role on an output that is off does not move the choice, and a question changes nothing.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        QVERIFY(rig.start(bothOff));
+        rig.config->applyTo(rig.comp);
+        rig.store(
+            {HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0), HotplugRig::storedEntry("HDMI-A-1", 1920, 1080, 1.0)});
+        QVERIFY(rig.comp.setOutputPrimary(rig.output("HDMI-A-1")));
+        QVERIFY(rig.comp.storedOutputEntry(rig.output("HDMI-A-1")).has_value());
+        rig.configure(rig.output("DP-1"));
+        QVERIFY(isOn(rig, "DP-1", 10));
+        QVERIFY(!isOn(rig, "HDMI-A-1", 11));
+        QCOMPARE(told(rig), Names{"DP-1"});
+        QCOMPARE(rig.config->allOffMessage(QStringLiteral("DP-1")),
+                 QStringLiteral("config.json: outputs turns every connected monitor off. Keeping DP-1 on."));
+    }
+    {
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        QVERIFY(rig.start(bothOff));
+        QVERIFY(rig.comp.setOutputPrimary(rig.output("HDMI-A-1")));
+        // The values that a tool kept do not change it.
+        StoredOutputEntry off = HotplugRig::storedEntry("HDMI-A-1", 1920, 1080, 1.0);
+        off.enabled = false;
+        rig.store({HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0), off});
+        rig.config->applyTo(rig.comp);
+        QVERIFY(!isOn(rig, "DP-1", 10));
+        QVERIFY(isOn(rig, "HDMI-A-1", 11));
+        QCOMPARE(told(rig), Names{"HDMI-A-1"});
+    }
+    {
+        // The active display profile counts, and not the list of outputs.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        QVERIFY(rig.start(""));
+        QFile file(rig.dir.filePath(QStringLiteral("config.json")));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(R"({"activeDisplayProfile": "Off", "displayProfiles": [{"name": "Off", "outputs": [)" + bothOff
+                   + "]}]}");
+        file.close();
+        QVERIFY(rig.config->reload());
+        rig.config->applyTo(rig.comp);
+        QVERIFY(isOn(rig, "DP-1", 10));
+        QVERIFY(!isOn(rig, "HDMI-A-1", 11));
+        QCOMPARE(told(rig), Names{"DP-1"});
+    }
+    {
+        // Only connected monitors count. When another one comes, the file is right again.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        const KmsConnectorInfo hdmi = rig.kms->connectors.back();
+        rig.kms->connectors.pop_back();
+        QVERIFY(rig.start(R"({"name": "DP-1", "enabled": false}, {"name": "HDMI-A-1", "scale": 1.5})"));
+        rig.config->applyTo(rig.comp);
+        QVERIFY(isOn(rig, "DP-1", 10));
+        rig.kms->connectors.push_back(hdmi);
+        QVERIFY(rig.drm->handleHotplug());
+        QVERIFY(!isOn(rig, "DP-1", 10));
+        QVERIFY(isOn(rig, "HDMI-A-1", 11));
+        QCOMPARE(told(rig), Names{"DP-1"});
+        rig.kms->connectors.pop_back();
+        QVERIFY(rig.drm->handleHotplug());
+        QVERIFY(isOn(rig, "DP-1", 10));
+        QCOMPARE(told(rig), (Names{"DP-1", "DP-1"}));
+    }
+    // A command made the monitor dark, but it is not off.
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    QVERIFY(rig.start(R"({"name": "DP-1", "enabled": false})"));
+    QVERIFY(rig.comp.turnOutputOff(rig.output("HDMI-A-1"), /*wakesOnInput=*/true));
+    rig.config->applyTo(rig.comp);
+    QVERIFY(!isOn(rig, "DP-1", 10));
+    QVERIFY(isOn(rig, "HDMI-A-1", 11));
+    QVERIFY(told(rig).empty());
 }
 
 void Phase8DrmTest::testOneMonitorStaysOn()

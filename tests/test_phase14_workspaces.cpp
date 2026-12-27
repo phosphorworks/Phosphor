@@ -256,6 +256,7 @@ private Q_SLOTS:
     void overviewShowsTheWindowsOfItsOutput();
     void overviewEndsItsScrollsBesideADisabledOutput();
     void overviewKeysAreForOneOutput();
+    void windowsLeaveAnOutputThatIsNoLongerKeptOn();
     void overviewShowsTheCardThatTheUserRenames();
     void focusHistoryStepsAndMoveToTheNextWorkspace();
     void windowSwitch();
@@ -3064,6 +3065,39 @@ void TestPhase14Workspaces::overviewShowsTheWindowsOfItsOutput()
     };
     QCOMPARE(shown(0), (std::vector<ViewId>{left}));
     QCOMPARE(shown(1), (std::vector<ViewId>{right}));
+}
+
+/// The user opened the window there while the file had no other output, and did not ask to turn it off.
+void TestPhase14Workspaces::windowsLeaveAnOutputThatIsNoLongerKeptOn()
+{
+    RowFixture f(2, WorkspaceConfig{.count = 2});
+    QVERIFY(f.ok);
+    const OutputId left = f.comp.outputs().ids().front();
+    const OutputId right = f.comp.outputs().ids().back();
+    QVERIFY(f.comp.setOutputEnabled(left, false));
+    f.comp.setOutputKeptOn(right);
+    const ViewId window = f.window(f.comp.activeWorkspace(), 1);
+    QCOMPARE(f.comp.views().hot(window)->output, right);
+    {
+        const OutputChangeScope changes(f.comp);
+        f.comp.setOutputKeptOn({});
+        QVERIFY(f.comp.setOutputEnabled(right, false));
+        QVERIFY(f.comp.setOutputEnabled(left, true));
+    }
+    const ViewHot& view = *f.comp.views().hot(window);
+    QCOMPARE(view.output, left);
+    const RectI area = f.comp.outputs().hot(left)->logicalGeometry;
+    QVERIFY(view.geometry.x >= area.x && view.geometry.x < area.x + area.width);
+
+    // This one stays on when it is no longer kept on. The user turns it off later, and the window waits there.
+    f.comp.setOutputKeptOn(left);
+    f.comp.setOutputKeptOn({});
+    {
+        const OutputChangeScope changes(f.comp);
+        QVERIFY(f.comp.setOutputEnabled(right, true));
+        QVERIFY(f.comp.setOutputEnabled(left, false));
+    }
+    QCOMPARE(f.comp.views().hot(window)->output, left);
 }
 
 /// A wheel step runs to its end and then draws nothing more, also when one output is off.

@@ -52,6 +52,7 @@
 #include <QtPlugin>
 
 #include <csignal>
+#include <functional>
 #include <memory>
 #include <pthread.h>
 #include <string>
@@ -76,6 +77,10 @@ struct OutputConfigurationContext
 {
     const Phosphor::PhosphorConfigManager* config = nullptr;
     Phosphor::Compositor* compositor = nullptr;
+    /// Shows a message to the user, when there is something that can.
+    std::function<void(const QString&)> tell = {};
+    /// The last message from before that
+    QString untold = {};
 
     void apply(Phosphor::OutputId id) const
     {
@@ -95,12 +100,31 @@ struct OutputConfigurationContext
                     const auto* const self = static_cast<const OutputConfigurationContext*>(data);
                     self->config->applyToStoredOutput(*self->compositor, id, entry);
                 },
-            .onStoredProblem = &warnAboutStoredOutput,
+            .onStoredProblem =
+                [](void* data, std::string_view name, Phosphor::StoredOutputProblem problem) {
+                    if (problem == Phosphor::StoredOutputProblem::AllOff) {
+                        static_cast<OutputConfigurationContext*>(data)->tellAllOff(name);
+                    } else {
+                        warnAboutStoredOutput(name, problem);
+                    }
+                },
         };
     }
 
 private:
-    static void warnAboutStoredOutput(void*, std::string_view name, Phosphor::StoredOutputProblem problem)
+    void tellAllOff(std::string_view name)
+    {
+        const QString message =
+            config->allOffMessage(QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size())));
+        qWarning().noquote() << message;
+        if (tell) {
+            tell(message);
+        } else {
+            untold = message;
+        }
+    }
+
+    static void warnAboutStoredOutput(std::string_view name, Phosphor::StoredOutputProblem problem)
     {
         switch (problem) {
         case Phosphor::StoredOutputProblem::ModeMissing:
@@ -114,6 +138,8 @@ private:
             qWarning() << "Cannot write the change of the monitors to a file. It ends at the next start, change of the "
                           "connected monitors or reload of the configuration";
             break;
+        case Phosphor::StoredOutputProblem::AllOff:
+            break; // tellAllOff() has it.
         }
     }
 };
@@ -1011,6 +1037,12 @@ int main(int argc, char* argv[])
             configNotice->setHeld(compositor.isSessionLocked());
             configNotice->setFollowing(configManager.data().configWatchReload);
             configNotice->start();
+            outputConfiguration.tell = [&notifier](const QString& message) {
+                notifier->show(PhosphorFsLoader::settingsFileMessageTitle(), message);
+            };
+            if (compositor.outputKeptOn().isValid() && !outputConfiguration.untold.isEmpty()) {
+                outputConfiguration.tell(outputConfiguration.untold);
+            }
         }
 
         // The files of the placement engine follow the same rules. A lock that fails ends without a call of

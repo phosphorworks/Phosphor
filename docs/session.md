@@ -109,6 +109,9 @@ keeps changes only when `XDG_STATE_HOME` is explicitly set.
 - The values apply at the start, when a monitor comes or goes, and after a reload of the configuration.
 - A value in an `outputs` entry of `config.json`, or in the active entry of `displayProfiles`, wins. The kept values
   fill what the entry does not set. They win over `display.newOutputFallback`.
+- The configuration cannot turn every connected monitor off, also not with `config.set`. The primary monitor then stays
+  on, or else another one, and a notification gives the reason. When a monitor comes that the configuration leaves on,
+  this one goes off. The entries in the file stay as they are.
 - A monitor with `mirrorOf` follows the monitor that it mirrors, and its kept position has no effect. Phosphor also
   keeps which monitor another one mirrors.
 - A monitor that does not have its kept mode uses its preferred mode. When the hardware refuses the configuration of a

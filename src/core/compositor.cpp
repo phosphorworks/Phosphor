@@ -345,6 +345,9 @@ void Compositor::shutdown()
     m_unconfirmedOutputs.reset();
     m_keptOutputValues.clear();
     m_storedOutputConfigDue = false;
+    m_outputKeptOn = {};
+    m_outputsKeptOnTold.clear();
+    m_outputToLeave = {};
     m_scriptingObserver = ScriptingObserver{};
     m_bindActionHooks = BindActionHooks{};
     m_vrrMode = VrrMode::Off;
@@ -1389,6 +1392,87 @@ void Compositor::reportStoredProblem(std::string_view name, StoredOutputProblem 
     }
 }
 
+void Compositor::setOutputKeptOn(OutputId id)
+{
+    if (const OutputId before = std::exchange(m_outputKeptOn, id); before != id) {
+        m_outputToLeave = before;
+    }
+    if (m_outputChangeDepth == 0) {
+        reportOutputKeptOn();
+        leaveOutputKeptOn();
+    }
+}
+
+void Compositor::reportOutputKeptOn()
+{
+    if (!m_outputKeptOn.isValid()) {
+        m_outputsKeptOnTold.clear();
+        return;
+    }
+    const OutputHot* const hot = m_outputs.hot(m_outputKeptOn);
+    if (!hot || !hot->enabled) {
+        return; // It went, or it is not on yet.
+    }
+    const std::string name = m_outputs.cold(m_outputKeptOn)->name;
+    if (!std::ranges::contains(m_outputsKeptOnTold, name)) {
+        m_outputsKeptOnTold.push_back(name);
+        reportStoredProblem(name, StoredOutputProblem::AllOff);
+    }
+}
+
+void Compositor::leaveOutputKeptOn()
+{
+    const OutputHot* const left = m_outputs.hot(m_outputToLeave);
+    if (!left || left->enabled) {
+        // The hardware can refuse to turn it off while another virtual terminal is active. Without that, it stays on,
+        // and only the user turns it off later.
+        if (!std::ranges::contains(m_dueOutputConfigurations, m_outputToLeave)) {
+            m_outputToLeave = {};
+        }
+        return;
+    }
+    OutputId target = primaryOutput();
+    if (const OutputHot* const primary = m_outputs.hot(target); !primary || !primary->enabled) {
+        const auto enabled = std::ranges::find_if(m_outputs.ids(), [this](OutputId id) {
+            return m_outputs.hot(id)->enabled;
+        });
+        target = enabled != m_outputs.ids().end() ? *enabled : OutputId{};
+    }
+    if (!target.isValid()) {
+        return;
+    }
+    const OutputId from = std::exchange(m_outputToLeave, OutputId{});
+    std::vector<std::pair<ViewId, RectI>> moved;
+    for (const ViewId viewId : m_views.ids()) {
+        const ViewHot& view = *m_views.hot(viewId);
+        if (view.output != from) {
+            continue;
+        }
+        moved.emplace_back(viewId, view.geometry);
+        if (!std::ranges::contains(m_outputReturns, viewId, &OutputReturn::view)) {
+            OutputReturn& entry = m_outputReturns.emplace_back();
+            entry.view = viewId;
+            entry.refuge = from;
+            entry.refugeGeometry = m_outputs.hot(from)->logicalGeometry;
+        }
+    }
+    returnViewsToOutput(target);
+    // Both outputs can cover the same area. A view that keeps its place there still has a new output.
+    const bool wasMoving = std::exchange(m_isMovingViewsForOutput, true);
+    for (const auto& [viewId, before] : moved) {
+        const ViewHot* const view = m_views.hot(viewId);
+        if (!view || view->output == from) {
+            continue;
+        }
+        const RectI now = view->geometry;
+        m_foreignToplevel.onViewUpdated(viewId);
+        if (view->mapped && now == before && m_placementObserver.onViewGeometryChanged) {
+            m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, now);
+        }
+    }
+    m_isMovingViewsForOutput = wasMoving;
+}
+
 void Compositor::setOutputConfigurationDue(OutputId id, bool due)
 {
     std::erase(m_dueOutputConfigurations, id);
@@ -1407,6 +1491,11 @@ void Compositor::applyDueOutputConfigurations()
 {
     const std::vector<OutputId> outputs = std::exchange(m_dueOutputConfigurations, {});
     const bool storedConfigDue = std::exchange(m_storedOutputConfigDue, false);
+    const auto isOn = [this](OutputId id) {
+        const OutputHot* const hot = m_outputs.hot(id);
+        return hot && hot->enabled;
+    };
+    const bool wasPrimaryLeftOff = !isOn(primaryOutput()) && std::ranges::any_of(m_outputs.ids(), isOn);
     const OutputChangeScope changes(*this);
     if (m_unconfirmedOutputs && m_unconfirmedOutputs->isRevertDue) {
         revertOutputChanges();
@@ -1416,8 +1505,13 @@ void Compositor::applyDueOutputConfigurations()
             requestOutputConfiguration(id);
         }
     }
-    if (storedConfigDue) {
+    if (storedConfigDue || std::ranges::none_of(m_outputs.ids(), isOn)) {
         (void)applyStoredOutputConfigForCurrentSet();
+    }
+    // The primary output can go off here before another one is on. The host decides about its role now. One that was
+    // off before stays as the user left it.
+    if (!wasPrimaryLeftOff && primaryOutput().isValid() && !isOn(primaryOutput())) {
+        requestOutputConfiguration(primaryOutput());
     }
 }
 
@@ -1642,6 +1736,9 @@ bool Compositor::applyStoredOutputConfigForCurrentSet()
     const OutputChangeScope changes(*this);
     applyStoredEntries(entries);
     applyKeptOutputValues(entries);
+    if (const auto kept = std::ranges::find_if(entries, &StoredOutputEntry::isKeptOn); kept != entries.end()) {
+        setOutputKeptOn(outputByName(kept->name));
+    }
     return true;
 }
 
@@ -11210,14 +11307,30 @@ void Compositor::bringViewFromRemovedOutput(ViewId viewId, const RectI& removedG
         const OutputId at = enabledOutputAt(rect, OutputId{});
         return !rect.isEmpty() && (isFirst || (onlyNewOutput ? at != output : !at.isValid()));
     };
+    const auto fitsNewOutput = [&](const RectI& rect) {
+        // A place that was not on the output that went is right already.
+        const bool wasThere = removedGeometry.contains(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        return !wasThere || target->logicalGeometry == removedGeometry
+            ? rect
+            : clampContentGeometryToUsableArea(viewId, rect, target->workArea());
+    };
     for (RectI* const place : {&vh->preFullscreenGeometry, &vh->preMaximizedGeometry}) {
         if (isLeftBehind(*place)) {
             *place = placeOnOutput(viewId, *place, removedGeometry, *target);
+        } else if (onlyNewOutput) {
+            *place = fitsNewOutput(*place);
         }
     }
     const RectI waiting = takeWaitingPlace(viewId);
     // A layout that waits for the client and has a place on a live output moves the view itself.
     if (waiting.isEmpty() ? !isLeftBehind(vh->geometry) : !isLeftBehind(waiting)) {
+        // The new output can cover the same area with another size.
+        if (onlyNewOutput && waiting.isEmpty() && !m_layoutTransactions.entryFor(viewId)) {
+            const RectI fitting = fitsNewOutput(vh->geometry);
+            if (vh->geometryIsState || fitting != vh->geometry) {
+                putViewOnOutput(viewId, fitting, *target);
+            }
+        }
         return;
     }
     putViewOnOutput(viewId, placeOnOutput(viewId, waiting.isEmpty() ? vh->geometry : waiting, removedGeometry, *target),
@@ -18225,7 +18338,10 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
     const bool pointerMoved = isResize ? std::lround(m_input.pointerX() - grab.startPointerX) != 0
             || std::lround(m_input.pointerY() - grab.startPointerY) != 0
                                        : grab.moved;
-    if (!cancelled && (pointerMoved || grab.restarted)) {
+    const ViewHot* const grabbed = m_views.hot(grab.view);
+    const OutputHot* const grabOutput = grabbed ? m_outputs.hot(grabbed->output) : nullptr;
+    // An output that goes off during the grab shows no place that the user can choose.
+    if (!cancelled && (pointerMoved || grab.restarted) && !(grabOutput && !grabOutput->enabled)) {
         // The user chose this place. A click on the title bar is a move without motion, and it chooses nothing.
         forgetOutputOfView(grab.view);
     }
@@ -21034,9 +21150,11 @@ void Compositor::endOutputChanges() noexcept
         return;
     }
     keepOneOutputLit();
+    reportOutputKeptOn();
     for (const OutputId id : std::exchange(m_appearedOutputs, {})) {
         returnViewsToOutput(id);
     }
+    leaveOutputKeptOn();
     if (m_xwaylandOutputsPending) {
         m_xwaylandOutputsPending = false;
         notifyXwaylandOutputsChanged();

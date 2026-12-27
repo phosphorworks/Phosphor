@@ -1147,6 +1147,8 @@ enum class StoredOutputProblem : std::uint8_t {
     /// The changes of a display tool are in use, but neither the store nor the file has them. They end when the stored
     /// configuration applies again.
     NotSaved,
+    /// The configuration of the host turns every connected monitor off. This one stays on.
+    AllOff,
 };
 
 /// Plain function-pointer observer for the configuration of outputs (no QObject in core).
@@ -1485,6 +1487,14 @@ public:
     /// Apply each configuration that the hardware refused since the last call. The backend calls this when its session
     /// becomes active.
     void applyDueOutputConfigurations();
+
+    /// The output that stays on although the configuration of the host turns every connected one off. An invalid one
+    /// ends this. The host hears of a new one with StoredOutputProblem::AllOff when it is on, at the end of the change.
+    void setOutputKeptOn(OutputId id);
+    [[nodiscard]] OutputId outputKeptOn() const noexcept
+    {
+        return m_outputKeptOn;
+    }
 
     /// Ask the host for the configuration of an output that is there already.
     void requestOutputConfiguration(OutputId id)
@@ -1967,7 +1977,7 @@ public:
     /// The mode to use when a tool turns @p id on and names no mode, or none when the store has no mode for it.
     [[nodiscard]] std::optional<OutputModeInfo> storedOutputMode(OutputId id) const;
     /// Apply what the store has for the present set of monitors, under the configuration of the host. At least one
-    /// output stays on, unless the host turns all off. A set that is not stored keeps the values that its outputs have.
+    /// output stays on. A set that is not stored keeps the values that its outputs have.
     bool applyStoredOutputConfigForCurrentSet();
     [[nodiscard]] OutputConfigStore& outputConfigStore() noexcept
     {
@@ -4204,6 +4214,14 @@ private:
     OutputConfigurationObserver m_outputConfigurationObserver{};
     std::vector<OutputId> m_dueOutputConfigurations;
     bool m_storedOutputConfigDue = false;
+    OutputId m_outputKeptOn;
+    /// The names since the last time that the host left one on. A monitor that comes back has another ID.
+    std::vector<std::string> m_outputsKeptOnTold;
+    /// It is no longer kept on. When it goes off, its windows go to another output, because the user did not ask for
+    /// it. With workspaces per output, they stay with their workspaces.
+    OutputId m_outputToLeave;
+    void leaveOutputKeptOn();
+    void reportOutputKeptOn();
     EffectsObserver m_effectsObserver{};
     [[nodiscard]] float activePointerScrollFactor() const noexcept;
     std::uint64_t startMotionTrack(OutputId outputId, MotionEventKind kind, std::uint32_t durationMs,
