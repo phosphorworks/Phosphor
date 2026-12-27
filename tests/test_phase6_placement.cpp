@@ -17498,6 +17498,54 @@ private Q_SLOTS:
         QVERIFY(!f.comp.isViewTiled(vid));
     }
 
+    /// A dialog leaves a group that the user floated. The float of a dialog is no choice of the user, so the next
+    /// window of its application is a tile when the workspace tiles.
+    void testADialogLeavesAFloatingGroupWithoutAChoice_data()
+    {
+        QTest::addColumn<bool>("isFirstGone");
+        QTest::newRow("it leaves") << false;
+        QTest::newRow("the first tab closes") << true;
+    }
+    void testADialogLeavesAFloatingGroupWithoutAChoice()
+    {
+        QFETCH(const bool, isFirstGone);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-dialoggroup")));
+        const ViewId first = f.openSnapped(1);
+        QVERIFY(first.isValid());
+        QVERIFY(f.comp.setViewFloating(first, true));
+        QVERIFY(f.settle());
+        QVERIFY(f.open(2, "app.parent", 300, 200));
+        QVERIFY(f.windows[1].create(f.client, f.comp, "app.dialog", "Dialog", 300, 200, [&](xdg_toplevel* toplevel) {
+            xdg_toplevel_set_parent(toplevel, f.windows[2].toplevel);
+        }));
+        QVERIFY(f.client.wmDialog != nullptr);
+        xdg_dialog_v1* const role = xdg_wm_dialog_v1_get_xdg_dialog(f.client.wmDialog, f.windows[1].toplevel);
+        QVERIFY(f.settle());
+        const ViewId dialog = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.isEffectiveDialog(f.comp.views().hot(dialog)->toplevel));
+        QVERIFY(f.comp.addViewToTabGroup(f.comp.createTabGroup(first), dialog));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(dialog)->floating);
+        if (isFirstGone) {
+            f.windows[0].destroy();
+        } else {
+            QVERIFY(f.comp.removeViewFromTabGroup(dialog));
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(dialog)->floating);
+        const auto* const snapping = f.placement->runtime()->windowTracker()->snapEngine();
+        QVERIFY(!snapping->isUserFloat(f.placement->canonicalIdForView(dialog)));
+        xdg_dialog_v1_destroy(role);
+        f.windows[1].destroy();
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        QVERIFY(f.open(3, "app.dialog", 300, 200));
+        const ViewId next = f.comp.stackingOrder().back();
+        QVERIFY(f.useMode(QStringLiteral("tiling")));
+        QVERIFY(f.comp.isViewTiled(next));
+    }
+
     /// The first tab of a floating group of three goes, and the last tab shows. The next first tab had a zone before.
     /// The group keeps its frame and its float.
     void testAFloatingGroupStaysWhenItsFirstTabGoes_data()
