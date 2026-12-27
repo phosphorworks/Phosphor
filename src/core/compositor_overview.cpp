@@ -212,7 +212,8 @@ void Compositor::overviewWindows(OutputId outputId, WorkspaceId workspace, std::
         if (window.frame.isEmpty()) {
             continue;
         }
-        if (strip != m_overviewStrips.end() && !vh->floating) {
+        // A window on several workspaces can float on one of them and have a column here.
+        if (strip != m_overviewStrips.end()) {
             const auto place = std::ranges::find(strip->places, vid, &OverviewStripPlace::view);
             if (place != strip->places.end()) {
                 window.shiftX = place->x - window.frame.x;

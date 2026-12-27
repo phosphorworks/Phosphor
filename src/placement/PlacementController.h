@@ -741,6 +741,12 @@ private:
     /// The workspace or the window changed. Reports a float that the engine refused while the window was hidden.
     void reportRefusedFloat(ViewId id);
     void holdRefusedFloat(ViewId id);
+    /// The window lost its place on a workspace out of view, or got it back. Tiling then lays that workspace out again.
+    void queueHiddenLayoutsOf(ViewId id);
+    /// The new frames of a workspace out of view, so that its windows can draw them before the workspace shows.
+    void applyHiddenTiles(const PhosphorProtocol::TileRequestList& requests);
+    /// Asks again for the layouts of the windows that applyHiddenTiles() left out and that do not show any more.
+    void queueSkippedHiddenLayouts();
     /// Gives a window the zone that waits in its record for the workspace of now. No engine told of the end of its
     /// float, so none gives it the zone.
     void takeZoneOfRecord(ViewId id);
@@ -969,6 +975,8 @@ private:
     /// The windows that a tiling engine let go of a moment ago, until syncZoneFrames(). A float that the engines give
     /// one of them now is not of the user (ViewHot::floatsWithoutChoice).
     QSet<std::uint64_t> m_releasedTiles;
+    /// These windows were in view, for example by a tag, when their workspace out of view got a layout.
+    QSet<std::uint64_t> m_skippedHiddenTiles;
     /// The same for the windows that the user floated in that engine. They float in the next tiling engine too.
     QSet<std::uint64_t> m_releasedUserFloats;
     /// Tabs that are not in the engines, each with the first tab of its group, which holds the tile.
