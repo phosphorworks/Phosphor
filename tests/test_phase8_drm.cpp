@@ -1050,6 +1050,8 @@ private Q_SLOTS:
     void testAFaultyKeptValueIsLeftOut();
     void testKeptHdr();
     void testHdrOfAnEntryComesAfterTheOutputGoesOn();
+    void testARefusalOfHdrKeepsNoOutputDark_data();
+    void testARefusalOfHdrKeepsNoOutputDark();
     void testTheRuleAppliesWhenTheStoredModeIsRefused();
     void testEachSetOfMonitorsHasItsOwnValues();
     void testAnEntryOfTheUserWinsOverAStoredValue();
@@ -4204,7 +4206,7 @@ void Phase8DrmTest::testHdrOfAnEntryComesAfterTheOutputGoesOn()
         rig.config->applyTo(rig.comp, nullptr, nullptr);
         rig.config->applyTo(rig.comp, nullptr, nullptr);
         QVERIFY(!rig.onConnector(11)->enabled);
-        QVERIFY(!hasHdr(rig, "HDMI-A-1"));
+        QVERIFY(!rig.onConnector(11)->hdrEnabled);
         // The output goes on also when the hardware refuses HDR.
         rig.kms->refusesHdr = true;
         QVERIFY(setOutputs(rig, R"([{"name": "HDMI-A-1", "enabled": true, "hdr": true}])"));
@@ -4240,6 +4242,19 @@ void Phase8DrmTest::testHdrOfAnEntryComesAfterTheOutputGoesOn()
         rig.config->applyTo(rig.comp, nullptr, nullptr);
         QVERIFY(hasHdr(rig, "HDMI-A-1"));
     }
+    {
+        // An output that goes off gets the global value after that, so the hardware cannot refuse it.
+        HotplugRig rig;
+        prepare(rig);
+        QVERIFY(rig.start(R"({"name": "HDMI-A-1", "hdr": false})", R"({"hdr": true})"));
+        rig.config->applyTo(rig.comp, nullptr, nullptr);
+        QVERIFY(!hasHdr(rig, "HDMI-A-1"));
+        QVERIFY(rig.present(rig.output("HDMI-A-1"), 401) && rig.completeFlip(21, 0));
+        rig.kms->refusesHdr = true;
+        QVERIFY(setOutputs(rig, R"([{"name": "HDMI-A-1", "enabled": false}])"));
+        QVERIFY(!rig.onConnector(11)->enabled);
+        QVERIFY(hasHdr(rig, "HDMI-A-1"));
+    }
     // The rule for new outputs counts only until the output has an entry.
     HotplugRig rig;
     prepare(rig);
@@ -4249,6 +4264,59 @@ void Phase8DrmTest::testHdrOfAnEntryComesAfterTheOutputGoesOn()
     QVERIFY(setOutputs(rig, R"([{"name": "DP-1"}])"));
     QVERIFY(!hasHdr(rig, "DP-1"));
     QVERIFY(hasHdr(rig, "HDMI-A-1"));
+}
+
+void Phase8DrmTest::testARefusalOfHdrKeepsNoOutputDark_data()
+{
+    QTest::addColumn<QByteArray>("entry");
+    QTest::addColumn<QByteArray>("display");
+    QTest::newRow("the value for all outputs") << QByteArray() << QByteArray(R"({"hdr": true})");
+    QTest::newRow("the rule for new outputs") << QByteArray() << QByteArray(R"({"newOutputFallback": {"hdr": true}})");
+    QTest::newRow("an entry") << QByteArray(R"({"name": "HDMI-A-1", "hdr": true})") << QByteArray("{}");
+    QTest::newRow("an entry that turns the output off")
+        << QByteArray(R"({"name": "HDMI-A-1", "enabled": false, "hdr": true})") << QByteArray("{}");
+}
+
+void Phase8DrmTest::testARefusalOfHdrKeepsNoOutputDark()
+{
+    QFETCH(const QByteArray, entry);
+    QFETCH(const QByteArray, display);
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    for (KmsConnectorInfo& connector : rig.kms->connectors) {
+        connector.hdrCapable = true;
+        connector.hdrSupportsPq = true;
+        connector.props.hdrOutputMetadata = 1005;
+    }
+    QVERIFY(rig.start(entry, display));
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    const QString hdmi = QStringLiteral("HDMI-A-1");
+    const auto hasHdr = [&rig]() {
+        return rig.comp.outputs().hot(rig.output("HDMI-A-1"))->hdrEnabled;
+    };
+    OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+    QVERIFY(outputs.setEnabled(hdmi, false));
+    // A reload can give the value to an output that is off.
+    QVERIFY(rig.comp.setOutputHdr(rig.output("HDMI-A-1"), false));
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+
+    rig.kms->refusesHdr = true;
+    QVERIFY(outputs.setEnabled(hdmi, true));
+    QVERIFY(rig.onConnector(11)->enabled);
+    QVERIFY(!rig.onConnector(11)->hdrEnabled);
+    QVERIFY(!hasHdr());
+
+    rig.kms->refusesHdr = false;
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    if (entry.contains("false")) {
+        QVERIFY(!rig.onConnector(11)->enabled);
+    }
+    QVERIFY(outputs.setEnabled(hdmi, false));
+    QVERIFY(outputs.setEnabled(hdmi, true));
+    QVERIFY(hasHdr());
+    QVERIFY(rig.onConnector(11)->hdrEnabled);
 }
 
 void Phase8DrmTest::testTheRuleAppliesWhenTheStoredModeIsRefused()

@@ -271,6 +271,7 @@ public:
                                           bool nonblockingOnly = false);
 
     /// Atomically validate or commit a multi-output zwlr_output_manager_v1 configuration.
+    /// An output that goes on has no HDR after it.
     [[nodiscard]] bool applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals, bool commit);
 
     /// The part of the state of an output that applyOutputConfiguration() changes.

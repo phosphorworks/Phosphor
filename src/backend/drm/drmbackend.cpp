@@ -951,6 +951,10 @@ void DrmBackend::syncOutputAfterRollback(const KmsDevice& kms, OutputId outputId
         }
     }
     if (out->enabled) {
+        if (const OutputHot* const hot = m_compositor->outputs().hot(outputId);
+            hot && hot->hdrEnabled && !out->desiredHdrEnabled) {
+            m_compositor->syncBackendOutputHdr(outputId); // It went off and on again.
+        }
         m_compositor->invalidateOutputBuffers(outputId);
         if (out->powerOn && m_frameReadyCallback) {
             m_frameReadyCallback(m_frameReadyUserData, outputId);
