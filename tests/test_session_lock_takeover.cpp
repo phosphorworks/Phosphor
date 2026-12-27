@@ -224,6 +224,94 @@ private Q_SLOTS:
         QVERIFY(isConfirmed());
     }
 
+    void testAnOutputThatTheLockKeepsDark_data()
+    {
+        QTest::addColumn<bool>("isClient");
+        QTest::newRow("a command turns it off again") << false;
+        QTest::newRow("a client turns it off again") << true;
+    }
+
+    /// Input, the idle time and commands leave it dark until the unlock.
+    void testAnOutputThatTheLockKeepsDark()
+    {
+        QFETCH(const bool, isClient);
+        Session s;
+        auto owned = std::make_unique<FlippingMockBackend>(Session::outputSpecs(2));
+        FlippingMockBackend* const backend = owned.get();
+        QVERIFY(s.init(std::move(owned)));
+        const std::vector<OutputId> outputs(s.comp.outputs().ids().begin(), s.comp.outputs().ids().end());
+        const auto manager = makeSessionManager(s.comp, []() {
+            return true;
+        });
+        manager->setIdleDpmsTimeoutSec(600);
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        s.comp.commitOutputFrame(outputs[0], 1, 16'000'000ULL);
+        s.comp.onBackendPageFlipped(outputs[0], 0, 1, 0, true);
+        const auto dropFrames = [&]() {
+            for (int frame = 1; frame <= Compositor::MaxLockedFrameDiscards; ++frame) {
+                lock.client.pump(s.comp);
+                if (lock.confirmed) {
+                    return false;
+                }
+                s.comp.commitOutputFrame(outputs[1], frame, frame * 16'000'000ULL);
+                s.comp.onBackendPageFlipDiscarded(outputs[1]);
+            }
+            lock.client.pump(s.comp);
+            return true;
+        };
+        // The output does not go off either, so it can still show the desktop.
+        backend->powerChangeWorks = false;
+        QVERIFY(dropFrames());
+        QVERIFY(!lock.confirmed);
+        backend->powerChangeWorks = true;
+        QVERIFY(dropFrames());
+        QVERIFY(lock.confirmed);
+        const auto isLit = [&](int index) {
+            return s.comp.outputs().hot(outputs[std::size_t(index)])->powerOn;
+        };
+        QVERIFY(isLit(0) && !isLit(1));
+        std::uint64_t now = s.comp.currentMonotonicNs() + 2'000'000'000ULL;
+        s.comp.setClockOverrideNs(now);
+
+        // The end of the idle time turns only the other one on.
+        s.comp.turnOutputsOffByIdle();
+        QVERIFY(!isLit(0));
+        s.comp.notifyUserActivity();
+        s.comp.turnOutputsOnAfterIdle();
+        QVERIFY(isLit(0) && !isLit(1));
+
+        // An output that did not come on gets another try.
+        QVERIFY(s.comp.turnOutputOff(outputs[0], /*wakesOnInput=*/true));
+        backend->powerChangeWorks = false;
+        s.comp.notifyUserActivity();
+        backend->powerChangeWorks = true;
+        s.comp.notifyUserActivity(); // Too early.
+        QVERIFY(!isLit(0));
+        s.comp.setClockOverrideNs(now += 2'000'000'000ULL);
+        s.comp.notifyUserActivity();
+        QVERIFY(isLit(0) && !isLit(1));
+
+        // A command for all outputs, and then the lit one goes off.
+        if (isClient) {
+            QVERIFY(s.comp.setOutputPowerMode(outputs[1], false));
+            s.comp.forgetOutputWake(outputs[1]);
+        } else {
+            QVERIFY(s.comp.turnOutputOff(outputs[1], /*wakesOnInput=*/false));
+        }
+        s.comp.notifyUserActivity();
+        QVERIFY(!isLit(1));
+        QVERIFY(s.comp.setOutputEnabled(outputs[0], false));
+        QVERIFY(!isLit(1));
+        QVERIFY(s.comp.setOutputEnabled(outputs[0], true));
+
+        // The command came after the lock, so the unlock turns nothing on. The next input does.
+        s.comp.setSessionLocked(false);
+        QVERIFY(!isLit(1));
+        s.comp.notifyUserActivity();
+        QVERIFY(isLit(1));
+    }
+
     /// An output whose frames all fail must not keep the lock from the confirmation. The user could not unlock.
     void testOutputThatDropsEachFrame()
     {
@@ -261,6 +349,8 @@ private Q_SLOTS:
         QVERIFY(lock.confirmed);
         // The output can still show the desktop, so it is off until the unlock.
         QVERIFY(s.comp.outputs().hot(outputs[0])->powerOn);
+        QVERIFY(!s.comp.outputs().hot(outputs[1])->powerOn);
+        s.comp.notifyUserActivity(); // Input wakes only the other dark ones.
         QVERIFY(!s.comp.outputs().hot(outputs[1])->powerOn);
         // An output that does not come on at the unlock comes on when the user does something later.
         backend->powerChangeWorks = false;

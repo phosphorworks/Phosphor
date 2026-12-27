@@ -3,9 +3,12 @@
 
 #pragma once
 
+#include <backend/VrrMode.h>
+
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -44,6 +47,15 @@ struct StoredOutputEntry
     double scale = 1.0;
     std::int32_t transform = 0; ///< -1 when the file has no value that an output can have
     bool adaptiveSync = false;
+    /// What the user kept for this output with outputs.configure. Without a value, the output takes the one of the
+    /// host.
+    /// An inner value of nothing takes the VRR mode of all outputs.
+    std::optional<std::optional<VrrMode>> vrr = std::nullopt;
+    std::optional<bool> hdr = std::nullopt;
+    std::optional<float> sdrBrightnessNits = std::nullopt;
+    bool primary = false;
+
+    [[nodiscard]] bool operator==(const StoredOutputEntry&) const = default;
 };
 
 /// Stored output configuration for one exact set of connected monitors.

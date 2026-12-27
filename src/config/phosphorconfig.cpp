@@ -2275,6 +2275,20 @@ void PhosphorConfigManager::applyToStoredOutput(Compositor& compositor, OutputId
 {
     const OutputHot* const hot = compositor.outputs().hot(outputId);
     const OutputConfigEntry* const entry = outputEntryFor(compositor, outputId);
+    // The primary output of the file can be another one.
+    stored.primary = stored.primary && std::ranges::none_of(compositor.outputs().ids(), [&](OutputId id) {
+                         const OutputConfigEntry* const other = outputEntryFor(compositor, id);
+                         return other && other->primary.value_or(false) && other->enabled.value_or(true);
+                     });
+    if (hot && !entry) {
+        // The rule for new outputs fills what the user did not keep.
+        if (!stored.vrr && m_data.newOutputFallback.vrr) {
+            stored.vrr.emplace(m_data.newOutputFallback.vrr);
+        }
+        if (!stored.hdr) {
+            stored.hdr = m_data.newOutputFallback.hdr;
+        }
+    }
     if (!hot || !entry) {
         return;
     }
@@ -2311,6 +2325,13 @@ void PhosphorConfigManager::applyToStoredOutput(Compositor& compositor, OutputId
     stored.transform = entry->transform.value_or(stored.transform);
     if (entry->vrr) {
         stored.adaptiveSync = false; // The VRR mode of the entry decides.
+        stored.vrr.emplace(entry->vrr);
+    }
+    if (entry->hdr) {
+        stored.hdr = entry->hdr;
+    }
+    if (entry->sdrBrightnessNits) {
+        stored.sdrBrightnessNits = static_cast<float>(*entry->sdrBrightnessNits);
     }
 }
 
@@ -2370,11 +2391,11 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
             (void)compositor.setOutputTransform(outputId, *fb.transform);
             appliedFallback = true;
         }
-        if (fb.vrr.has_value()) {
+        if (fb.vrr.has_value() && !(stored && stored->vrr)) {
             (void)compositor.setOutputVrrMode(outputId, *fb.vrr);
             appliedFallback = true;
         }
-        if (fb.hdr.has_value()) {
+        if (fb.hdr.has_value() && !(stored && stored->hdr)) {
             (void)compositor.setOutputHdr(outputId, *fb.hdr);
             appliedFallback = true;
         }
@@ -2530,7 +2551,9 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
             (void)compositor.setOutputMirror(outputId, OutputId{});
         }
     }
-    (void)compositor.setOutputVrrMode(outputId, entry->vrr);
+    if (const auto stored = compositor.storedOutputEntry(outputId); entry->vrr || !stored || !stored->vrr) {
+        (void)compositor.setOutputVrrMode(outputId, entry->vrr);
+    }
     (void)compositor.setOutputDirectScanout(outputId, entry->directScanout);
     (void)compositor.setOutputVfrOverride(outputId, entry->vfrIdle);
     if (entry->sdrBrightnessNits.has_value()) {

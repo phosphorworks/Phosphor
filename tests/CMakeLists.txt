@@ -2313,6 +2313,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_ipc_contract COMMAND test_ipc_contract)
 phosphor_configure_test_properties(test_ipc_contract)
+# Most of its functions start a compositor, so a CI machine needs about a minute for all of them.
+set_tests_properties(test_ipc_contract PROPERTIES TIMEOUT 180)
 
 # Kiosk single-client mode (--kiosk), child environment/lifecycle, IPC allowlist, and multi-layout input.status.
 add_executable(test_kiosk_mode

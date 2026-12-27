@@ -342,6 +342,8 @@ void Compositor::shutdown()
     m_sessionUnlockObserver = SessionUnlockObserver{};
     m_outputConfigurationObserver = OutputConfigurationObserver{};
     m_dueOutputConfigurations.clear();
+    m_unconfirmedOutputs.reset();
+    m_keptOutputValues.clear();
     m_storedOutputConfigDue = false;
     m_scriptingObserver = ScriptingObserver{};
     m_bindActionHooks = BindActionHooks{};
@@ -824,6 +826,7 @@ bool Compositor::setOutputModes(OutputId id, std::vector<OutputModeInfo> modes)
     }
     oc->modes = std::move(modes);
     m_wlrOutputManagement.notifyOutputsChanged();
+    notifyOutputStateChanged(id);
     notifyXwaylandOutputsChanged();
     return true;
 }
@@ -988,8 +991,16 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
         if (!primaryOutput().isValid()) {
             (void)setOutputPrimary(id); // The primary output went while no other one was on.
         }
+        if (const std::optional<bool> hdr = dueOutputHdr(id)) {
+            (void)setOutputHdr(id, *hdr);
+        }
         const OutputChangeScope changes(*this);
         m_appearedOutputs.push_back(id);
+    } else {
+        m_litOutputWentAway |= oh->powerOn;
+        if (m_outputChangeDepth == 0) {
+            keepOneOutputLit();
+        }
     }
     return true;
 }
@@ -1040,9 +1051,15 @@ bool Compositor::setOutputPowerMode(OutputId id, bool powerOn)
     if (!oh) {
         return false;
     }
+    const auto forgetWaits = [&]() {
+        std::erase(m_outputsToTurnOn, id);
+        if (powerOn) {
+            forgetDarkOutput(id);
+        }
+    };
     // A later request decides about the output, and not the unlock.
     if (oh->powerOn == powerOn) {
-        std::erase(m_outputsToTurnOn, id);
+        forgetWaits();
         return true;
     }
     const bool hwPower = m_backend && m_backend->supportsHardwareOutputPower(id);
@@ -1080,7 +1097,7 @@ bool Compositor::setOutputPowerMode(OutputId id, bool powerOn)
         }
         return false;
     }
-    std::erase(m_outputsToTurnOn, id);
+    forgetWaits();
     oh = m_outputs.hot(id);
     if (!oh) {
         return false;
@@ -1111,8 +1128,16 @@ bool Compositor::setOutputPowerMode(OutputId id, bool powerOn)
             onHardwareOutputPoweredOff(id);
         }
     }
-    m_wlrOutputPower.onOutputPowerChanged(id, powerOn);
+    notifyOutputPowerChanged(id, powerOn);
     return true;
+}
+
+void Compositor::notifyOutputPowerChanged(OutputId id, bool powerOn)
+{
+    m_wlrOutputPower.onOutputPowerChanged(id, powerOn);
+    if (m_displayPolicyObserver.onOutputPowerChanged) {
+        m_displayPolicyObserver.onOutputPowerChanged(m_displayPolicyObserver.userData, id);
+    }
 }
 
 void Compositor::syncBackendOutputPowerMode(OutputId id, bool powerOn)
@@ -1120,6 +1145,9 @@ void Compositor::syncBackendOutputPowerMode(OutputId id, bool powerOn)
     OutputHot* oh = m_outputs.hot(id);
     if (!oh || oh->powerOn == powerOn) {
         return;
+    }
+    if (powerOn) {
+        forgetDarkOutput(id);
     }
     const bool hwPower = m_backend && m_backend->supportsHardwareOutputPower(id);
     oh->powerOn = powerOn;
@@ -1154,7 +1182,7 @@ void Compositor::syncBackendOutputPowerMode(OutputId id, bool powerOn)
     if (!powerOn && hwPower && !hasPendingFlip) {
         onHardwareOutputPoweredOff(id);
     }
-    m_wlrOutputPower.onOutputPowerChanged(id, powerOn);
+    notifyOutputPowerChanged(id, powerOn);
 }
 
 bool Compositor::setOutputAdaptiveSync(OutputId id, bool enabled)
@@ -1295,7 +1323,8 @@ std::optional<StoredOutputEntry> Compositor::currentOutputEntry(OutputId id) con
     };
 }
 
-bool Compositor::saveCurrentOutputConfigProfile(std::span<const OutputId> turnedOff)
+bool Compositor::saveCurrentOutputConfigProfile(std::span<const OutputId> turnedOff,
+                                                std::span<const OutputChange> chosen)
 {
     if (m_outputConfigStore.path().empty() || m_outputs.empty()) {
         return true;
@@ -1303,30 +1332,61 @@ bool Compositor::saveCurrentOutputConfigProfile(std::span<const OutputId> turned
     StoredOutputProfile profile;
     profile.monitorSetKey = currentMonitorSetKey();
     const StoredOutputProfile* const before = m_outputConfigStore.findProfile(profile.monitorSetKey);
-    for (const OutputId oid : m_outputs.ids()) {
-        std::optional<StoredOutputEntry> entry = currentOutputEntry(oid);
-        if (!entry) {
-            continue;
-        }
-        if (before && !entry->enabled && !std::ranges::contains(turnedOff, oid)) {
+    const bool hasNewPrimary = std::ranges::any_of(chosen, &OutputChange::primary);
+    for (OutputState& state : revertedOutputStates()) {
+        StoredOutputEntry& entry = state.entry;
+        const std::span<const StoredOutputEntry> old =
+            before ? std::span(before->outputs) : std::span<const StoredOutputEntry>{};
+        if (const auto stored = std::ranges::find(old, entry.name, &StoredOutputEntry::name); stored != old.end()) {
             // An output that is off cannot take its stored mode, so the one that it has is no choice of the user.
-            const auto stored = std::ranges::find(before->outputs, entry->name, &StoredOutputEntry::name);
-            if (stored != before->outputs.end() && stored->width > 0 && stored->height > 0) {
-                entry->width = stored->width;
-                entry->height = stored->height;
-                entry->refreshMilliHz = stored->refreshMilliHz;
+            if (!entry.enabled && !std::ranges::contains(turnedOff, state.output) && stored->width > 0
+                && stored->height > 0) {
+                entry.width = stored->width;
+                entry.height = stored->height;
+                entry.refreshMilliHz = stored->refreshMilliHz;
+            }
+            entry.vrr = stored->vrr;
+            entry.hdr = stored->hdr;
+            entry.sdrBrightnessNits = stored->sdrBrightnessNits;
+            entry.primary = stored->primary && !hasNewPrimary;
+        }
+        for (const OutputChange& change : chosen) {
+            if (change.output != state.output) {
+                continue;
+            }
+            if (change.vrr) {
+                entry.vrr.emplace(state.vrr);
+            }
+            if (change.hdr) {
+                entry.hdr = state.hdr;
+            }
+            if (change.sdrBrightnessNits) {
+                entry.sdrBrightnessNits = state.sdrBrightnessNits;
             }
         }
-        profile.outputs.push_back(std::move(*entry));
+        entry.primary |= hasNewPrimary && state.output == primaryOutput();
+        if (!chosen.empty()) {
+            // The output can still have a value of another set of monitors.
+            KeptOutputValues kept = keptOutputValues(state.output);
+            kept.hasVrr |= entry.vrr.has_value();
+            kept.hasHdr |= entry.hdr.has_value();
+            kept.hasSdrBrightness |= entry.sdrBrightnessNits.has_value();
+            rememberKeptOutputValues(kept);
+        }
+        profile.outputs.push_back(std::move(entry));
     }
     if (m_outputConfigStore.saveProfile(std::move(profile))) {
         return true;
     }
-    if (m_outputConfigurationObserver.onStoredProblem) {
-        m_outputConfigurationObserver.onStoredProblem(m_outputConfigurationObserver.userData, {},
-                                                      StoredOutputProblem::NotSaved);
-    }
+    reportStoredProblem({}, StoredOutputProblem::NotSaved);
     return false;
+}
+
+void Compositor::reportStoredProblem(std::string_view name, StoredOutputProblem problem) const
+{
+    if (m_outputConfigurationObserver.onStoredProblem) {
+        m_outputConfigurationObserver.onStoredProblem(m_outputConfigurationObserver.userData, name, problem);
+    }
 }
 
 void Compositor::setOutputConfigurationDue(OutputId id, bool due)
@@ -1348,6 +1408,9 @@ void Compositor::applyDueOutputConfigurations()
     const std::vector<OutputId> outputs = std::exchange(m_dueOutputConfigurations, {});
     const bool storedConfigDue = std::exchange(m_storedOutputConfigDue, false);
     const OutputChangeScope changes(*this);
+    if (m_unconfirmedOutputs && m_unconfirmedOutputs->isRevertDue) {
+        revertOutputChanges();
+    }
     for (const OutputId id : outputs) {
         if (m_outputs.alive(id)) {
             requestOutputConfiguration(id);
@@ -1435,7 +1498,7 @@ std::optional<OutputModeInfo> Compositor::storedOutputMode(OutputId id) const
     return outputModeFor(id, entry->width, entry->height, entry->refreshMilliHz);
 }
 
-bool Compositor::commitStoredEntries(std::span<const StoredOutputEntry> entries)
+bool Compositor::commitStoredEntries(std::span<const StoredOutputEntry> entries, bool commit)
 {
     if (!m_backend) {
         return true;
@@ -1474,7 +1537,7 @@ bool Compositor::commitStoredEntries(std::span<const StoredOutputEntry> entries)
         }
         proposals.push_back(prop);
     }
-    return proposals.empty() || m_backend->applyOutputConfiguration(proposals, /*commit=*/true);
+    return proposals.empty() || m_backend->applyOutputConfiguration(proposals, commit);
 }
 
 bool Compositor::turnOnWithOtherModes(std::vector<StoredOutputEntry>& entries)
@@ -1540,11 +1603,6 @@ bool Compositor::applyStoredOutputConfigForCurrentSet()
         return false;
     }
     applyHostToStoredEntries(entries);
-    const auto report = [this](std::string_view name, StoredOutputProblem problem) {
-        if (m_outputConfigurationObserver.onStoredProblem) {
-            m_outputConfigurationObserver.onStoredProblem(m_outputConfigurationObserver.userData, name, problem);
-        }
-    };
     // One monitor that does not have its stored size must not keep the others from their configuration.
     std::vector<std::string> outputsWithoutMode;
     for (StoredOutputEntry& e : entries) {
@@ -1565,11 +1623,13 @@ bool Compositor::applyStoredOutputConfigForCurrentSet()
         if (!m_backend->canConfigureOutputs()) {
             return false;
         }
-        report({}, StoredOutputProblem::Refused);
+        reportStoredProblem({}, StoredOutputProblem::Refused);
         const bool isOneOn = std::ranges::any_of(m_outputs.ids(), [this](OutputId id) {
             return m_outputs.hot(id)->enabled;
         });
         if (isOneOn) {
+            // The refusal is about the modes. The host left these values to this function.
+            applyKeptOutputValues(entries);
             return false;
         }
         if (!turnOnWithOtherModes(entries)) {
@@ -1577,8 +1637,16 @@ bool Compositor::applyStoredOutputConfigForCurrentSet()
         }
     }
     for (const std::string& name : outputsWithoutMode) {
-        report(name, StoredOutputProblem::ModeMissing);
+        reportStoredProblem(name, StoredOutputProblem::ModeMissing);
     }
+    const OutputChangeScope changes(*this);
+    applyStoredEntries(entries);
+    applyKeptOutputValues(entries);
+    return true;
+}
+
+void Compositor::applyStoredEntries(std::span<const StoredOutputEntry> entries)
+{
     const OutputChangeScope changes(*this);
     // The rule for new outputs can have made other links, also the reverse of a stored one. All of them end first, so
     // that no output moves with a source that it does not have, and no stored link closes a circle.
@@ -1620,7 +1688,6 @@ bool Compositor::applyStoredOutputConfigForCurrentSet()
     }
     // The commit gave the backend the stored flag, but a VRR mode of the host decides over it.
     syncOutputsAdaptiveSync();
-    return true;
 }
 
 void Compositor::attachDragIconNode(NodeId nodeId)
@@ -1818,6 +1885,10 @@ bool Compositor::removeOutput(OutputId id)
     }
     const OutputHot removedOutput = *h;
     m_outputs.erase(id);
+    forgetDarkOutput(id);
+    std::erase_if(m_keptOutputValues, [id](const KeptOutputValues& values) {
+        return values.output == id;
+    });
     // When only outputs that are off are left, one of them keeps the views until another output comes or goes on.
     OutputId fallbackOutput = m_outputs.empty() ? OutputId{} : m_outputs.ids().front();
     for (const OutputId oid : m_outputs.ids()) {
@@ -2030,6 +2101,10 @@ bool Compositor::removeOutput(OutputId id)
     }
     for (const OutputId survId : modifiedSurvivors) {
         notifyOutputStateChanged(survId);
+    }
+    m_litOutputWentAway |= removedOutput.enabled && removedOutput.powerOn;
+    if (m_outputChangeDepth == 0) {
+        keepOneOutputLit();
     }
     if (wasPrimary && nextPrimaryCandidate.isValid() && !m_placementObserver.onOutputUpdated
         && m_displayPolicyObserver.onDisplayPolicyChanged) {
@@ -6139,6 +6214,7 @@ void Compositor::giveUpOnLockedFrame(OutputId outputId)
     // the hardware off shows a black frame, and the lock waits for that frame.
     if (setOutputPowerMode(outputId, false)) {
         m_outputsToTurnOn.push_back(outputId);
+        m_outputsOffByLock.push_back(outputId);
     }
 }
 
@@ -6146,17 +6222,7 @@ void Compositor::retryOutputsToTurnOn(std::uint64_t nowNs)
 {
     m_outputsToTurnOnTriedNs = nowNs;
     for (const OutputId id : std::exchange(m_outputsToTurnOn, {})) {
-        if (!setOutputPowerMode(id, true) && m_outputs.hot(id)) {
-            m_outputsToTurnOn.push_back(id);
-        }
-    }
-}
-
-void Compositor::turnAllOutputsOn()
-{
-    for (const OutputId id : m_outputs.ids()) {
-        if (!setOutputPowerMode(id, true)
-            && std::find(m_outputsToTurnOn.begin(), m_outputsToTurnOn.end(), id) == m_outputsToTurnOn.end()) {
+        if (std::ranges::contains(m_outputsOffByLock, id) || (!setOutputPowerMode(id, true) && m_outputs.hot(id))) {
             m_outputsToTurnOn.push_back(id);
         }
     }
@@ -9351,7 +9417,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
     if (!m_input.trackButtonState(button, pressed)) {
         return;
     }
-    notifyUserActivity();
+    notifyUserActivity(pressed ? UserActivity::Input : UserActivity::Other);
     if (pressed) {
         m_focusWaitsForPointer = false;
         m_workspaceStream.overviewKeyIsLast = false;
@@ -9949,7 +10015,7 @@ float Compositor::activePointerScrollFactor() const noexcept
 
 void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, double value)
 {
-    notifyUserActivity();
+    notifyUserActivity(value != 0.0 ? UserActivity::Input : UserActivity::Other);
     if (std::isfinite(value) && std::abs(value) > 1e-6) {
         m_input.cancelPendingModifierTap();
     }
@@ -10080,7 +10146,7 @@ void Compositor::injectPointerAxisDiscrete(std::uint32_t axis, std::int32_t disc
 
 void Compositor::injectPointerAxisValue120(std::uint32_t axis, std::int32_t value120)
 {
-    notifyUserActivity();
+    notifyUserActivity(value120 != 0 ? UserActivity::Input : UserActivity::Other);
     if (value120 != 0) {
         m_input.cancelPendingModifierTap();
     }
@@ -10110,7 +10176,9 @@ void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t so
     if (!hasVert && !hasHoriz) {
         return;
     }
-    notifyUserActivity();
+    // The fingers can leave the touchpad after a command made the outputs dark.
+    const bool isScrolling = (hasVert && !vertStop) || (hasHoriz && !horizStop);
+    notifyUserActivity(isScrolling ? UserActivity::Input : UserActivity::Other);
     if ((hasVert && !vertStop && std::abs(vertVal) > 1e-6) || (hasHoriz && !horizStop && std::abs(horizVal) > 1e-6)) {
         m_input.cancelPendingModifierTap();
     }
@@ -10440,7 +10508,7 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
 {
     const UserAct userActs(*this);
     if (fromVirtualKeyboard) {
-        notifyUserActivity();
+        notifyUserActivity(pressed ? UserActivity::Input : UserActivity::Other);
         // Virtual keyboard keys (including keys forwarded by an input method during an active
         // keyboard grab) are deduplicated per virtual keyboard in WlSeatGlobal::vkbKey and
         // bypass physical m_input key tracking and the IM grab to prevent drops and loops.
@@ -10459,7 +10527,7 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
     if (!m_input.trackKeyState(evdevKeycode, pressed)) {
         return;
     }
-    notifyUserActivity();
+    notifyUserActivity(pressed ? UserActivity::Input : UserActivity::Other);
     if (pressed && m_input.cursorConfig().hideWhenTyping && !isModifierEvdevKeycode(evdevKeycode)
         && !m_cursorHiddenByTyping) {
         m_cursorWasVisibleBeforeAutoHide = m_cursorWasVisibleBeforeAutoHide || m_cursor.visible;
@@ -19000,9 +19068,23 @@ void Compositor::setSessionLocked(bool locked)
     m_lockedFlipMask = 0;
     m_lockedFrameDiscards.fill(0);
     m_lockedFrameFailures.fill({});
+    m_outputsOffByLock.clear();
     retryOutputsToTurnOn(currentMonotonicNs());
+    if (!locked) {
+        // An "off" of a client during the lock leaves an output in no list. The user must find the picture again.
+        for (const OutputId id : m_outputs.ids()) {
+            const OutputHot& hot = *m_outputs.hot(id);
+            if (hot.enabled && !hot.powerOn && !std::ranges::contains(m_outputsToTurnOn, id)
+                && !std::ranges::contains(m_outputsOffUntilInput, id)
+                && !std::ranges::contains(m_outputsOffByIdle, id)) {
+                m_outputsOffUntilInput.push_back(id);
+            }
+        }
+    }
 
     if (locked) {
+        // The user must find the lock screen again without a command.
+        m_outputsOffUntilInput.append_range(std::exchange(m_outputsOffUntilCommand, {}));
         const bool wasOverview = m_workspaceStream.overviewActive;
         cancelOverviewDrag();
         destroyMotionTrack(m_workspaceStream.motionTrackId);
@@ -19304,16 +19386,19 @@ void Compositor::updateLayerKeyboardFocus()
     }
 }
 
-void Compositor::notifyUserActivity()
+void Compositor::notifyUserActivity(UserActivity activity)
 {
     const std::uint64_t nowNs = currentMonotonicNs();
     // Input on the lock screen is no use of a window, so it does not protect the focus of the active one.
     if (!m_sessionLocked) {
         m_lastUserInputNs = nowNs;
-        // Each try can be a modeset, so not for each input event.
-        if (!m_outputsToTurnOn.empty() && nowNs - m_outputsToTurnOnTriedNs >= 1'000'000'000ULL) {
-            retryOutputsToTurnOn(nowNs);
-        }
+    }
+    // Each try can be a modeset, so not for each input event.
+    if (!m_outputsToTurnOn.empty() && nowNs - m_outputsToTurnOnTriedNs >= 1'000'000'000ULL) {
+        retryOutputsToTurnOn(nowNs);
+    }
+    if (activity == UserActivity::Input) {
+        turnOutputsOnForInput();
     }
     m_extIdle.notifyUserActivity(nowNs);
 }
@@ -20251,7 +20336,7 @@ void Compositor::injectPointerSwipeUpdate(std::uint32_t timeMs, double dx, doubl
 void Compositor::injectPointerSwipeEnd(std::uint32_t timeMs, bool cancelled)
 {
     const UserAct userActs(*this);
-    notifyUserActivity();
+    notifyUserActivity(UserActivity::Other);
     const bool wasPlacement = m_swipeConsumedByPlacement;
     const bool wasCompositor = m_swipeGestureActive;
     const bool wasOverviewInteractive = m_swipeOverviewInteractive;
@@ -20449,7 +20534,7 @@ void Compositor::injectPointerPinchUpdate(std::uint32_t timeMs, double dx, doubl
 void Compositor::injectPointerPinchEnd(std::uint32_t timeMs, bool cancelled)
 {
     const UserAct userActs(*this);
-    notifyUserActivity();
+    notifyUserActivity(UserActivity::Other);
     const bool wasPlacement = m_pinchConsumedByPlacement;
     const bool wasCompositor = m_pinchGestureActive;
     const bool wasOverviewInteractive = m_pinchOverviewInteractive;
@@ -20520,7 +20605,7 @@ void Compositor::injectPointerHoldBegin(std::uint32_t timeMs, std::uint32_t fing
 
 void Compositor::injectPointerHoldEnd(std::uint32_t timeMs, bool cancelled)
 {
-    notifyUserActivity();
+    notifyUserActivity(UserActivity::Other);
     if (m_placementObserver.onPointerHoldEnd
         && m_placementObserver.onPointerHoldEnd(m_placementObserver.userData, timeMs, cancelled)) {
         return;
@@ -20638,7 +20723,7 @@ void Compositor::injectTabletToolProximity(std::uint32_t toolId, std::uint32_t t
                                            double normY, std::uint32_t timeMs, bool alreadyCalibrated,
                                            bool libinputLeftHandedApplied)
 {
-    notifyUserActivity();
+    notifyUserActivity(inProximity ? UserActivity::Input : UserActivity::Other);
     if (!inProximity) {
         m_wlTabletV2.sendToolProximityOut(toolId, timeMs);
         syncTabletPadsFocusForTablet(tabletId, SurfaceId{});
@@ -20764,7 +20849,7 @@ void Compositor::injectTabletToolAxis(std::uint32_t toolId, std::uint32_t tablet
 void Compositor::injectTabletToolTip(std::uint32_t toolId, bool down, std::uint32_t timeMs)
 {
     const UserAct userActs(*this);
-    notifyUserActivity();
+    notifyUserActivity(down ? UserActivity::Input : UserActivity::Other);
     if (down) {
         m_workspaceStream.overviewKeyIsLast = false;
         m_input.cancelPendingModifierTap();
@@ -20798,7 +20883,7 @@ void Compositor::injectTabletToolTip(std::uint32_t toolId, bool down, std::uint3
 
 void Compositor::injectTabletToolButton(std::uint32_t toolId, std::uint32_t button, bool pressed, std::uint32_t timeMs)
 {
-    notifyUserActivity();
+    notifyUserActivity(pressed ? UserActivity::Input : UserActivity::Other);
     if (pressed) {
         m_input.cancelPendingModifierTap();
     }
@@ -20808,21 +20893,21 @@ void Compositor::injectTabletToolButton(std::uint32_t toolId, std::uint32_t butt
 
 void Compositor::injectTabletPadButton(std::uint32_t padId, std::uint32_t timeMs, std::uint32_t button, bool pressed)
 {
-    notifyUserActivity();
+    notifyUserActivity(pressed ? UserActivity::Input : UserActivity::Other);
     m_wlTabletV2.sendPadButton(padId, timeMs, button, pressed);
 }
 
 void Compositor::injectTabletPadRing(std::uint32_t padId, std::uint32_t groupIndex, std::uint32_t ringIndex,
                                      std::uint32_t source, double angleDegrees, bool stop, std::uint32_t timeMs)
 {
-    notifyUserActivity();
+    notifyUserActivity(stop ? UserActivity::Other : UserActivity::Input);
     m_wlTabletV2.sendPadRing(padId, groupIndex, ringIndex, source, angleDegrees, stop, timeMs);
 }
 
 void Compositor::injectTabletPadStrip(std::uint32_t padId, std::uint32_t groupIndex, std::uint32_t stripIndex,
                                       std::uint32_t source, double position, bool stop, std::uint32_t timeMs)
 {
-    notifyUserActivity();
+    notifyUserActivity(stop ? UserActivity::Other : UserActivity::Input);
     m_wlTabletV2.sendPadStrip(padId, groupIndex, stripIndex, source, position, stop, timeMs);
 }
 
@@ -20948,6 +21033,7 @@ void Compositor::endOutputChanges() noexcept
     if (m_outputChangeDepth <= 0 || --m_outputChangeDepth > 0) {
         return;
     }
+    keepOneOutputLit();
     for (const OutputId id : std::exchange(m_appearedOutputs, {})) {
         returnViewsToOutput(id);
     }
@@ -21273,7 +21359,7 @@ bool Compositor::addCustomOutputMode(OutputId id, std::int32_t width, std::int32
             return true;
         }
     }
-    oc->modes.push_back(OutputModeInfo{width, height, refreshMilliHz, false});
+    oc->modes.push_back(OutputModeInfo{width, height, refreshMilliHz, /*preferred=*/false, /*isCustom=*/true});
     m_wlrOutputManagement.notifyOutputsChanged();
     notifyOutputStateChanged(id);
     notifyXwaylandOutputsChanged();
@@ -21647,7 +21733,10 @@ void Compositor::setGlobalHdr(bool enabled)
 {
     m_globalHdrEnabled = enabled;
     for (const OutputId oid : m_outputs.ids()) {
-        if (const OutputHot* const oh = m_outputs.hot(oid); oh && (oh->hdrCapable || !enabled)) {
+        // The value of one output wins, and a step over the global one would blank its monitor two times.
+        const std::optional<StoredOutputEntry> stored = storedOutputEntry(oid);
+        if (const OutputHot* const oh = m_outputs.hot(oid);
+            oh && (oh->hdrCapable || !enabled) && !(stored && stored->hdr)) {
             (void)setOutputHdr(oid, enabled);
         }
     }
@@ -21665,7 +21754,9 @@ void Compositor::setGlobalSdrBrightness(float nits)
         m_wpColorManagement.syncAllSurfaceFeedbackPreferred();
     }
     for (const OutputId oid : m_outputs.ids()) {
-        (void)setOutputSdrBrightness(oid, m_globalSdrBrightnessNits);
+        if (const auto stored = storedOutputEntry(oid); !stored || !stored->sdrBrightnessNits) {
+            (void)setOutputSdrBrightness(oid, m_globalSdrBrightnessNits);
+        }
     }
 }
 

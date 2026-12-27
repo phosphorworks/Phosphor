@@ -242,12 +242,16 @@ namespace {
             field("pixelWidth", "integer", "The size of the mode.", "px"),
             field("pixelHeight", "integer", "The size of the mode.", "px"),
             field("refreshMilliHz", "integer", "The refresh rate.", "mHz"),
-            field("modes", "array", "Each mode with width, height, refreshMilliHz and preferred."),
+            field("modes", "array",
+                  "Each mode with width, height, refreshMilliHz, preferred and custom. outputs.addCustomMode adds a "
+                  "custom one."),
             field("scale", "number"),
             field("wlScale", "integer", "The scale for apps that take only whole numbers."),
             field("transform", "string", "The rotation, as outputs.setTransform takes it."),
             field("enabled", "boolean", "The output is on."),
             field("fullscreen", "boolean", "A fullscreen window covers the output."),
+            field("powered", "boolean",
+                  "The output shows a picture. False: it is off, or a command or the idle time made it dark."),
             field("primary", "boolean"),
             field("mirrorOf", "string", "The name of the output that this one shows. Empty: it is no mirror."),
             field("vrrCapable", "boolean", "The output can change its refresh rate (VRR)."),
@@ -303,8 +307,10 @@ namespace {
             setter("setPosition", "Moves an output in the layout of all outputs.",
                    {number("x", "The left edge.", {}, {}, "px"), number("y", "The top edge.", {}, {}, "px")},
                    {notSupported("The position cannot change.")}),
-            setter("setEnabled", "Turns an output on or off.", {argument("enabled", "True turns it on.")},
-                   {notSupported("The hardware refused the change."), terminal()}),
+            setter("setEnabled",
+                   "Turns an output on or off. Its windows go to another output. outputs.setPower only makes it dark.",
+                   {argument("enabled", "True turns it on.")},
+                   {notSupported("The hardware refused the change, or no other output is on."), terminal()}),
             function(
                 "setVrrMode", Refused,
                 "Sets when the outputs change their refresh rate (VRR). An output with a mode of its own keeps it. "
@@ -348,12 +354,85 @@ namespace {
                    {number("width", "The width.", 320, 16384, "px"), number("height", "The height.", 200, 16384, "px"),
                     number("refreshMilliHz", "The refresh rate.", 1000, 1000000, "mHz")},
                    {invalidArgument(), notSupported("The output cannot use this mode.")}),
+            setter("removeCustomMode",
+                   "Removes a custom mode. One of the configuration file comes back later, for example at a reload.",
+                   {number("width", "The width.", 320, 16384, "px"), number("height", "The height.", 200, 16384, "px"),
+                    number("refreshMilliHz", "The refresh rate.", 1000, 1000000, "mHz")},
+                   {invalidArgument(),
+                    notSupported(
+                        "The output has no such mode, uses it or can go back to it, or its monitor reports it.")}),
+            function(
+                "setPower", Allowed,
+                "Makes outputs dark, or turns them on again. The windows stay on them. An output that cannot sleep "
+                "shows black, and its backlight stays on. When the last output with a picture goes away, the dark "
+                "ones come on.",
+                {argument("on", "True turns them on."),
+                 argument("output", "The name of an output, such as DP-1, or its ID. Empty: all outputs.", QString()),
+                 argument("wake",
+                          "True: the next key press, click or movement turns them on. False: input does not, but "
+                          "another command or the end of a sleep does. While the session is locked, input always turns "
+                          "them on.",
+                          true)},
+                result("True."), {noOutput(), notSupported("The output is off, or the hardware refused.")}, Temporary),
+            function(
+                "layers", Allowed, "Gives each surface of a panel, a wallpaper or another part of the shell.",
+                {argument("output", "The name of an output, such as DP-1, or its ID. Empty: all outputs.", QString())},
+                result("The surfaces.",
+                       {field("output", "string", "The name of the output."),
+                        field("layer", "string", "background, bottom, top or overlay."),
+                        field("namespace", "string", "The name that the program gives the surface."),
+                        field("geometry", "object", "x, y, width and height, relative to the output."),
+                        field("exclusiveZone", "integer",
+                              "The space that windows leave free. -1: the surface ignores the space of others.", "px"),
+                        field("keyboard", "string", "none, exclusive or on-demand.")}),
+                {noOutput()}),
+            function(
+                "configure", Refused,
+                "Changes several outputs in one step. All changes apply, or none. The old state comes back unless "
+                "outputs.confirm comes in time, also when the caller is gone. What the user changed since then stays. "
+                "A second "
+                "call starts the time again.",
+                {argument("changes",
+                          "A list of objects. output is the name or the ID. The other members are optional. enabled "
+                          "and hdr are true or false, and primary can only be true. mode has width, height and "
+                          "refreshMilliHz, which is 60000 without a value. position has x and y, and ends a mirror. "
+                          "mirror is the name of the output to show, or empty. transform is as in "
+                          "outputs.setTransform, and vrr as in outputs.setVrr. scale and sdrBrightness are numbers."),
+                 argument("test", "True checks the changes and applies nothing.", false),
+                 argument("persist",
+                          "True keeps the changes for this set of monitors after outputs.confirm. A value of the "
+                          "configuration file still wins at the next start.",
+                          false),
+                 number(
+                     "revertAfter",
+                     "The time to confirm. 0: the changes need no confirmation, and one that waits is confirmed too.",
+                     0, 3600, "s", 15)},
+                result("What happened.",
+                       {field("applied", "boolean", "False: it was a test."),
+                        field("revertsInSeconds", "integer", "The time to confirm. 0: no confirmation is necessary.",
+                              "s")}),
+                {invalidArgument("A change is not possible, or no output would stay on. The detail has output and "
+                                 "field."),
+                 noOutput(),
+                 notSupported("The monitor or the hardware cannot do it, or this session keeps no changes. The detail "
+                              "has output and field if one is the reason."),
+                 terminal(), error(PhosphorIpc::ErrorCode::WriteFailed, "The changes apply, but are not in the file.")},
+                Temporary),
+            function("confirm", Refused, "Keeps the changes of outputs.configure.", {}, result("True."),
+                     {error(IpcErrorCode::NothingToConfirm, "No change waits for it."),
+                      error(PhosphorIpc::ErrorCode::Unavailable,
+                            "The monitors changed after the call, so the file does not keep the changes."),
+                      error(PhosphorIpc::ErrorCode::WriteFailed, "The changes apply, but are not in the file.")},
+                     Temporary),
         },
         {
             event("outputAdded", "An output came.", {argument("output", "The output, as outputs.list gives it.")},
                   "list"),
             event("outputChanged", "An output changed.", {argument("output", "The output, as outputs.list gives it.")},
                   "list"),
+            event("configurationReverted",
+                  "Nobody confirmed the changes of outputs.configure, so the old state is back.",
+                  {argument("state", "outputs has the name of each output that changed.")}, "list"),
             event("outputRemoved", "An output went away.", {argument("output", "id and name that the output had.")},
                   "list"),
         },

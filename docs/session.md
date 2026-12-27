@@ -108,19 +108,30 @@ keeps changes only when `XDG_STATE_HOME` is explicitly set.
   connector name, make, model and serial number identify a monitor.
 - The values apply at the start, when a monitor comes or goes, and after a reload of the configuration.
 - A value in an `outputs` entry of `config.json`, or in the active entry of `displayProfiles`, wins. The kept values
-  fill what the entry does not set. They win over `display.newOutputFallback`, but its `vrr` and `hdr` values stay.
-- A monitor with `mirrorOf` follows the monitor that it mirrors, and its kept position has no effect. Phosphor also keeps
-  which monitor another one mirrors.
+  fill what the entry does not set. They win over `display.newOutputFallback`.
+- A monitor with `mirrorOf` follows the monitor that it mirrors, and its kept position has no effect. Phosphor also
+  keeps which monitor another one mirrors.
 - A monitor that does not have its kept mode uses its preferred mode. When the hardware refuses the configuration of a
   set, the monitors stay as they are. Phosphor logs a warning in both cases.
 - When the kept values turn all monitors off, Phosphor turns on each monitor that `config.json` does not turn off. It
   does the same when the last monitor that is on goes away. When the hardware then refuses the kept modes, the monitors
   use their preferred modes. When it refuses those too, Phosphor tries each monitor alone, and then the other modes.
 - A monitor that a display tool turns on without a mode gets its kept mode.
-- The functions of the `outputs` IPC target change a monitor for the session only. But the next change of a display tool
+- The setters of the `outputs` IPC target change a monitor for the session only. But the next change of a display tool
   keeps the whole present state of the set. A monitor that was off before that change keeps its kept mode.
-- The kept state includes the values that come from an `outputs` entry. They stay when you remove the entry. Use a
-  display tool to change them.
+- `outputs.configure` changes several monitors in one step. With `persist`, Phosphor keeps the state after
+  `outputs.confirm`, or at once with a `revertAfter` of 0. It then also keeps a VRR mode, HDR, SDR brightness and the
+  primary monitor from these calls. When a monitor comes or goes before the confirmation, Phosphor keeps nothing.
+- Without `outputs.confirm`, the old state comes back after `revertAfter` seconds. A later choice of the user or of a
+  display tool stays. While another virtual terminal is active, the old state comes back when Phosphor is active again.
+- `outputs.setEnabled` and `outputs.configure` never turn the last monitor off. When the last monitor with a picture
+  goes off or away, the monitors that `outputs.setPower` made dark come on.
+- While the session is locked, input always turns dark monitors on, also after `outputs.setPower` with `wake=false`. The
+  lock ends `wake=false`, so after the unlock it applies only when a command sets it again. A monitor that could still
+  show the desktop stays dark until the unlock, the end of a sleep, or a command that turns it on.
+- A monitor that went off during the lock comes on with the first input after the unlock.
+- The kept mode, place, scale and transform include the values of an `outputs` entry. They stay when you remove the
+  entry. Use a display tool to change them.
 
 ## Configuration
 
@@ -374,7 +385,7 @@ The schema of each target (`phosphorctl schema TARGET`) gives the lock class of 
 
 | Class | What the function does | Functions |
 | --- | --- | --- |
-| `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `binds.actions`, `session.lock`, `session.status`, `session.inhibitIdle`, `session.releaseIdle`, `session.activeProject`, `outputs.list`, `effects.status`, `effects.packs`, `effects.overviewState`, `plugins.status`, `plugins.list` |
+| `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `binds.actions`, `session.lock`, `session.status`, `session.inhibitIdle`, `session.releaseIdle`, `session.activeProject`, `outputs.list`, `outputs.setPower`, `outputs.layers`, `effects.status`, `effects.packs`, `effects.overviewState`, `plugins.status`, `plugins.list` |
 | `reduced` | An answer leaves out the private fields, if it has any. An action does only the allowed part | `session.inhibitors`, `session.captures`, `windows.list`, `windows.get`, `windows.listGroups`, `windows.listPortals`, `windows.listScratchpads`, `workspaces.list`, `workspaces.settings`, `workspaces.listTags`, `workspaces.liveSnapshot`, `binds.setSubmap` (only the empty name), `binds.run` (only the actions with `allowedWhenLocked` in `binds.actions`), `effects.setOverview` (only `false`) |
 | `refused` | Nothing. The error is `SESSION_LOCKED` | All others |
 

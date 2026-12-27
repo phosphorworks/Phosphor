@@ -18,6 +18,7 @@
 #include <core/Handle.h>
 #include <core/Input.h>
 #include <core/LayoutTransaction.h>
+#include <core/OutputChange.h>
 #include <core/OutputConfigStore.h>
 #include <core/OverviewLayout.h>
 #include <core/PopupPlacement.h>
@@ -1354,6 +1355,34 @@ struct DisplayPolicyObserver
 {
     void* userData = nullptr;
     void (*onDisplayPolicyChanged)(void* userData) = nullptr;
+    /// The output went dark, or shows a picture again.
+    void (*onOutputPowerChanged)(void* userData, OutputId id) = nullptr;
+    /// Nobody confirmed the changes, and @p outputs have the state from before them again.
+    void (*onOutputChangesReverted)(void* userData, std::span<const OutputId> outputs) = nullptr;
+};
+
+/// Which values of an output come from the configuration of the set of monitors.
+struct KeptOutputValues
+{
+    OutputId output;
+    bool hasVrr = false;
+    bool hasHdr = false;
+    bool hasSdrBrightness = false;
+};
+
+/// Why a mode stays in the list of an output.
+enum class CustomModeProblem : std::uint8_t {
+    NoSuchMode,
+    ModeOfMonitor, ///< The monitor reports it.
+    InUse,
+};
+
+/// What notifyUserActivity() tells about.
+enum class UserActivity : std::uint8_t {
+    Input, ///< The user started something, so a dark output that waits for input comes on.
+    /// The end of an input, such as the release of a key, or a program that asks for activity. The user can have
+    /// started it before the output went dark.
+    Other,
 };
 
 /// A part of the state whose changes the IPC targets tell. Each part has one observer.
@@ -1606,6 +1635,9 @@ public:
     /// The refresh rate that the output has when it gets a mode of this size and refresh rate.
     [[nodiscard]] std::int32_t outputRefreshFor(OutputId id, std::int32_t width, std::int32_t height,
                                                 std::int32_t refreshMilliHz) const;
+    /// Take a mode of addCustomOutputMode() from the list.
+    std::expected<void, CustomModeProblem> removeCustomOutputMode(OutputId id, std::int32_t width, std::int32_t height,
+                                                                  std::int32_t refreshMilliHz);
     bool addCustomOutputMode(OutputId id, std::int32_t width, std::int32_t height, std::int32_t refreshMilliHz);
     void setGlobalHdr(bool enabled);
     [[nodiscard]] bool globalHdrEnabled() const noexcept
@@ -1914,7 +1946,21 @@ public:
     /// Keep the present configuration for the present set of monitors. When the file cannot be written, the store
     /// keeps what it had, and the result is false. An output that is off keeps its stored mode, but not one of
     /// @p turnedOff, because the change turned these off and their mode was in use.
-    bool saveCurrentOutputConfigProfile(std::span<const OutputId> turnedOff = {});
+    /// VRR, HDR, SDR brightness and the primary output get their present values only for the members that @p chosen
+    /// has. The rest keeps the stored ones, because the present ones can be for the session only. Changes that wait
+    /// for a confirmation are not a part of it.
+    bool saveCurrentOutputConfigProfile(std::span<const OutputId> turnedOff = {},
+                                        std::span<const OutputChange> chosen = {});
+    /// Apply all of @p changes, or none.
+    [[nodiscard]] std::expected<OutputChangeResult, OutputChangeProblem>
+    changeOutputs(std::span<const OutputChange> changes, const OutputChangeOptions& options);
+    /// Keep the changes that wait for it.
+    OutputChangeResult confirmOutputChanges();
+    /// Go back to the state before the changes that wait for a confirmation. What the user changed since then stays.
+    /// While another virtual terminal is active, this waits until the session is active again.
+    void revertOutputChanges();
+    /// A display tool gave each output its mode, place, scale, transform and adaptive sync, so these do not go back.
+    void acceptOutputEntries();
     /// What the store has for @p id in the present set of monitors, under the configuration of the host.
     [[nodiscard]] std::optional<StoredOutputEntry> storedOutputEntry(OutputId id) const;
     /// The mode to use when a tool turns @p id on and names no mode, or none when the store has no mode for it.
@@ -2540,6 +2586,7 @@ public:
     [[nodiscard]] std::uint32_t effectiveFocusFadeMs() const noexcept;
     [[nodiscard]] bool tryHandleTitlebarWheel(double vertValue);
     void notifyOutputStateChanged(OutputId id);
+    void notifyOutputPowerChanged(OutputId id, bool powerOn);
     /// Tell XWayland that the outputs changed. A change that can move the scale or the geometry
     /// of an output calls it after the placement observer heard of the change, so the new
     /// minimum of an X11 window is judged against the outputs as they are now. Inside an
@@ -3339,9 +3386,18 @@ public:
         return m_sessionLocked;
     }
 
-    void notifyUserActivity();
-    /// Turn each output on. An output that does not come on gets another try at the unlock, and then when the user
-    /// does something.
+    void notifyUserActivity(UserActivity activity = UserActivity::Input);
+    /// Turn an output dark. The next input turns it on again, or with @p wakesOnInput false only a call of
+    /// setOutputPowerMode() or turnAllOutputsOn(). A lock of the session ends @p wakesOnInput false.
+    bool turnOutputOff(OutputId id, bool wakesOnInput);
+    /// The next input does not turn the output on any more, except while the session is locked and after the unlock.
+    void forgetOutputWake(OutputId id);
+    /// The user is idle, so each output goes dark until turnOutputsOnAfterIdle().
+    void turnOutputsOffByIdle();
+    /// As turnAllOutputsOn(), but an output that does not wake on input stays dark.
+    void turnOutputsOnAfterIdle();
+    /// Turn each output on. An output that does not come on gets another try at the unlock and when the user does
+    /// something.
     void turnAllOutputsOn();
     void advanceIdleTimers(std::uint64_t nowNs);
 
@@ -4020,7 +4076,32 @@ private:
     /// End a stored mirror link in each circle of links, so that the links of the host can apply.
     void openMirrorCircles(std::vector<StoredOutputEntry>& entries) const;
     /// Ask the hardware for @p entries. The outputs that have their values already are left out.
-    [[nodiscard]] bool commitStoredEntries(std::span<const StoredOutputEntry> entries);
+    [[nodiscard]] bool commitStoredEntries(std::span<const StoredOutputEntry> entries, bool commit = true);
+    /// Give the outputs the values of @p entries, which the hardware has already.
+    void applyStoredEntries(std::span<const StoredOutputEntry> entries);
+    void reportStoredProblem(std::string_view name, StoredOutputProblem problem) const;
+    /// The present state of each output
+    [[nodiscard]] std::vector<OutputState> outputStates() const;
+    /// The state of each output with @p changes
+    [[nodiscard]] std::expected<std::vector<OutputState>, OutputChangeProblem>
+    planOutputChanges(std::span<const OutputChange> changes) const;
+    /// Give the hardware the states that differ from the present ones.
+    [[nodiscard]] bool commitOutputStates(std::span<const OutputState> states, bool commit);
+    /// Give the outputs the states that the hardware has already. The result is the outputs that refused HDR.
+    std::vector<OutputId> takeOutputStates(std::span<const OutputState> states);
+    /// The state of each output without the changes that nobody confirmed. One output is always on.
+    [[nodiscard]] std::vector<OutputState> revertedOutputStates() const;
+    [[nodiscard]] OutputId revertedPrimary() const;
+    /// Go to @p target as far as the hardware allows it. The result is what the outputs have then.
+    [[nodiscard]] std::vector<OutputState> restoreOutputStates(std::vector<OutputState> target);
+    /// VRR, HDR, SDR brightness and the primary output of @p entries
+    void applyKeptOutputValues(std::span<const StoredOutputEntry> entries);
+    void rememberKeptOutputValues(const KeptOutputValues& values);
+    [[nodiscard]] KeptOutputValues keptOutputValues(OutputId id) const;
+    /// The HDR state that the output gets when it goes on, or nothing when it keeps the present one.
+    [[nodiscard]] std::optional<bool> dueOutputHdr(OutputId id) const;
+    std::vector<KeptOutputValues> m_keptOutputValues;
+    std::optional<UnconfirmedOutputChanges> m_unconfirmedOutputs;
     /// Turn on as many outputs of @p entries as the hardware takes, when all are off and it refused @p entries. The
     /// entries get the modes that are in use. Returns false when no output is on.
     [[nodiscard]] bool turnOnWithOtherModes(std::vector<StoredOutputEntry>& entries);
@@ -4221,8 +4302,23 @@ private:
         std::uint64_t lastNs = 0;
     };
     std::array<LockedFrameFailure, 64> m_lockedFrameFailures{};
-    /// The outputs to turn on after the unlock. They could not show a locked frame, or an earlier try failed.
+    /// The outputs that get another try at the unlock and when the user does something. Those of m_outputsOffByLock
+    /// wait for the unlock.
     std::vector<OutputId> m_outputsToTurnOn;
+    std::vector<OutputId> m_outputsOffUntilInput;
+    std::vector<OutputId> m_outputsOffUntilCommand;
+    std::vector<OutputId> m_outputsOffByIdle;
+    /// Each of them could still show the desktop, so it stays dark until the unlock, the end of a sleep, or a command
+    /// that turns it on.
+    std::vector<OutputId> m_outputsOffByLock;
+    void forgetDarkOutput(OutputId id);
+    /// An output with a picture went off or away since the last keepOneOutputLit().
+    bool m_litOutputWentAway = false;
+    /// Without the output that went away, the user can have only dark ones left. Turn these on.
+    void keepOneOutputLit();
+    void turnOutputsOnFor(std::span<const OutputId> outputs);
+    /// The outputs that wait for input. While the session is locked, all dark ones except m_outputsOffByLock.
+    void turnOutputsOnForInput();
     std::uint64_t m_outputsToTurnOnTriedNs = 0;
     void giveUpOnLockedFrame(OutputId outputId);
     /// Turn the outputs of m_outputsToTurnOn on. An output that does not come on stays in the list for the next try.

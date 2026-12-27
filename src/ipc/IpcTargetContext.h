@@ -30,6 +30,8 @@ inline constexpr auto NoSubmap = "NO_SUBMAP";
 inline constexpr auto NoRecording = "NO_RECORDING";
 inline constexpr auto NoShortcutSession = "NO_SHORTCUT_SESSION";
 inline constexpr auto NoIdleHold = "NO_IDLE_HOLD";
+/// No change of the outputs waits for a confirmation.
+inline constexpr auto NothingToConfirm = "NOTHING_TO_CONFIRM";
 /// The configuration file has an error. The detail has the diagnostics.
 inline constexpr auto InvalidConfig = "INVALID_CONFIG";
 } // namespace IpcErrorCode

@@ -316,6 +316,8 @@ struct MockKmsState
     bool failDumbBuffer = false;
     /// Refuse each mode of this width, as a monitor behind a weak link does.
     int refusedModeWidth = 0;
+    /// Refuse the metadata of HDR.
+    bool refusesHdr = false;
     /// Refuse each request after which more than this number of CRTCs is on, as the bandwidth of a card does.
     std::ptrdiff_t maxActiveCrtcs = std::numeric_limits<std::ptrdiff_t>::max();
     /// A CRTC that another session left on, for a connector that we use with another CRTC. The kernel rejects each
@@ -383,6 +385,9 @@ public:
 
     bool createPropertyBlob(int /*drmFd*/, const void* data, std::size_t length, std::uint32_t& outBlobId) override
     {
+        if (m_state->refusesHdr && length == sizeof(hdr_output_metadata)) {
+            return false;
+        }
         if (m_state->refusedModeWidth != 0 && length == sizeof(drm_mode_modeinfo)
             && static_cast<const drm_mode_modeinfo*>(data)->hdisplay == m_state->refusedModeWidth) {
             return false;
@@ -1033,6 +1038,14 @@ private Q_SLOTS:
     void testTheConfigurationOfAnOutputThatStaysOff();
     void testASizeThatTheMonitorDoesNotHave();
     void testAMonitorChangeComesBackAfterARestart();
+    void testAConfirmedChangeComesBackAfterARestart();
+    void testNobodyConfirmsOnAnotherTerminal();
+    void testTheOldStateComesBackAfterARefusal();
+    void testAConfirmationAfterTheMonitorsChanged();
+    void testKeptValuesOfAnotherSetEnd();
+    void testAFaultyKeptValueIsLeftOut();
+    void testKeptHdr();
+    void testTheRuleAppliesWhenTheStoredModeIsRefused();
     void testEachSetOfMonitorsHasItsOwnValues();
     void testAnEntryOfTheUserWinsOverAStoredValue();
     void testOneMonitorStaysOn();
@@ -1983,6 +1996,22 @@ void Phase8DrmTest::testMultiOutputAtomicConfigPowerAndGammaProtocols()
     QCOMPARE(c.cfgSucceeded, 3);
     QCOMPARE(comp.outputs().hot(out0)->refreshMilliHz, 60000);
 
+    // The heads of a request keep their values when nobody confirms the change before it.
+    {
+        OutputsIpcTarget outputs(&comp, nullptr, nullptr);
+        const double scale = comp.outputs().hot(out0)->fractionalScale;
+        QVERIFY(!outputs
+                     .configure({QVariantMap{{QStringLiteral("output"), QStringLiteral("DP-1")},
+                                             {QStringLiteral("scale"), 1.5}}})
+                     .isEmpty());
+        applyEnableMask(true, true);
+        QCOMPARE(c.cfgSucceeded, 4);
+        c.cfgSucceeded = 3;
+        comp.revertOutputChanges();
+        QCOMPARE(comp.outputs().hot(out0)->fractionalScale, 1.5);
+        QVERIFY(comp.setOutputScale(out0, scale));
+    }
+
     // 2. zwlr_output_power_v1 sends failed event when KMS rejects the power-mode commit.
     powerObj = zwlr_output_power_manager_v1_get_output_power(c.powerMgr, c.wlOutputs[0]);
     static const zwlr_output_power_v1_listener kPowL = {
@@ -2661,6 +2690,26 @@ void Phase8DrmTest::testOnlyModesOfTheMonitor()
     QVERIFY(outputs.setMode(name, 1280, 720, 59940));
     QVERIFY((mode() == OutputModeInfo{1280, 720, 60000, false}));
     QVERIFY(!kmsState->atomicCalls.empty());
+
+    // A custom mode is one of the monitor, so it adds none that a new list of the monitor could remove.
+    QVERIFY(outputs.addCustomMode(name, 1280, 720, 59940));
+    QCOMPARE(comp.outputs().cold(id)->modes.size(), modes);
+    int updates = 0;
+    comp.setPlacementObserver(PlacementObserver{
+        .userData = &updates,
+        .onOutputUpdated =
+            [](void* d, OutputId, const OutputHot&, const OutputCold&) {
+                ++*static_cast<int*>(d);
+            },
+    });
+    const auto observerGuard = qScopeGuard([&comp]() {
+        comp.setPlacementObserver(PlacementObserver{});
+    });
+    kmsState->connectors[0].modes.push_back(kmsModeFromRaw(makeRawMode(1920, 1080, 297000, 2200, 1125, false)));
+    QVERIFY(static_cast<DrmBackend*>(comp.backend())->handleHotplug());
+    QCOMPARE(comp.outputs().cold(id)->modes.size(), modes + 1);
+    QVERIFY((mode() == OutputModeInfo{1280, 720, 60000, false}));
+    QVERIFY(updates > 0);
 }
 
 /// The host applies the configuration of a new output inside the hotplug, so the hardware must know the output by then.
@@ -3609,6 +3658,8 @@ void Phase8DrmTest::testTheConfigurationOfAnOutputThatStaysOff()
     ScopedTestEnv env;
     QVERIFY(env.isValid());
     HotplugRig rig;
+    rig.kms->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 0b11),
+                           makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 0b11)};
     QVERIFY(rig.start(R"({"name": "DP-1", "width": 1280, "height": 720, "scale": 1.25})"));
     const QString name = QStringLiteral("DP-1");
     const OutputId id = rig.output("DP-1");
@@ -3739,6 +3790,397 @@ void Phase8DrmTest::testAMonitorChangeComesBackAfterARestart()
     QCOMPARE(kept->width, 1280);
     QCOMPARE(kept->scale, 1.25);
     QCOMPARE(kept->x, 700);
+}
+
+void Phase8DrmTest::testAConfirmedChangeComesBackAfterARestart()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    QTemporaryDir state;
+    const QVariantMap dpChange{{QStringLiteral("output"), QStringLiteral("DP-1")},
+                               {QStringLiteral("scale"), 1.5},
+                               {QStringLiteral("vrr"), QStringLiteral("fullscreen")}};
+    const QVariantMap hdmiChange{
+        {QStringLiteral("output"), QStringLiteral("HDMI-A-1")},
+        {QStringLiteral("mode"), QVariantMap{{QStringLiteral("width"), 1280}, {QStringLiteral("height"), 720}}},
+        {QStringLiteral("sdrBrightness"), 300.0},
+        {QStringLiteral("primary"), true}};
+    const auto storedScale = [&state]() {
+        OutputConfigStore store;
+        store.setPath(stateFileIn(state));
+        const StoredOutputProfile* const profile =
+            store.load() ? store.findProfile("DP-1|DEL|U2723QE|SN-10,HDMI-A-1|DEL|U2723QE|SN-11") : nullptr;
+        return profile ? std::ranges::find(profile->outputs, "DP-1", &StoredOutputEntry::name)->scale : 0.0;
+    };
+    {
+        HotplugRig rig;
+        useTwoMonitors(rig, stateFileIn(state));
+        QVERIFY(rig.start(""));
+        OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+        QVERIFY(!outputs.configure({dpChange, hdmiChange}, false, /*persist=*/true).isEmpty());
+        QVERIFY(rig.isConfigured("DP-1", 1920, 1.5));
+        QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.0));
+        QCOMPARE(storedScale(), 0.0);
+        // Another program saves before the user confirms.
+        QVERIFY(rig.comp.saveCurrentOutputConfigProfile());
+        QCOMPARE(storedScale(), 1.0);
+        // The file gets the later choice.
+        QVERIFY(outputs.setVrr(QStringLiteral("DP-1"), QStringLiteral("off")));
+        QVERIFY(outputs.confirm());
+        QCOMPARE(storedScale(), 1.5);
+        // Without persist, the change is for the session only.
+        QVERIFY(!outputs
+                     .configure({QVariantMap{{QStringLiteral("output"), QStringLiteral("DP-1")},
+                                             {QStringLiteral("scale"), 2.0}}},
+                                false, false, 0)
+                     .isEmpty());
+        QCOMPARE(storedScale(), 1.5);
+    }
+    {
+        HotplugRig rig;
+        useTwoMonitors(rig, stateFileIn(state));
+        QVERIFY(rig.start("", R"({"sdrBrightnessNits": 200})"));
+        // The values of all outputs come after the ones of each output at a reload.
+        for (int pass = 0; pass < 2; ++pass) {
+            QVERIFY(rig.isConfigured("DP-1", 1920, 1.5));
+            QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.0));
+            QVERIFY(rig.comp.outputs().hot(rig.output("DP-1"))->vrrOverride == VrrMode::Off);
+            QCOMPARE(rig.comp.outputs().hot(rig.output("HDMI-A-1"))->sdrBrightnessNits, 300.0F);
+            QCOMPARE(rig.comp.primaryOutput(), rig.output("HDMI-A-1"));
+            rig.config->applyTo(rig.comp, nullptr, nullptr);
+        }
+    }
+    // The file of the user wins.
+    HotplugRig rig;
+    useTwoMonitors(rig, stateFileIn(state));
+    QVERIFY(rig.start(R"({"name": "DP-1", "scale": 1.25, "vrr": "fullscreen", "primary": true},
+                         {"name": "HDMI-A-1", "sdrBrightnessNits": 150})"));
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.25));
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1280, 1.0));
+    QVERIFY(rig.comp.outputs().hot(rig.output("DP-1"))->vrrOverride == VrrMode::Fullscreen);
+    QCOMPARE(rig.comp.outputs().hot(rig.output("HDMI-A-1"))->sdrBrightnessNits, 150.0F);
+    QCOMPARE(rig.comp.primaryOutput(), rig.output("DP-1"));
+}
+
+void Phase8DrmTest::testNobodyConfirmsOnAnotherTerminal()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    QVERIFY(rig.start(""));
+    OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+    QSignalSpy reverted(&outputs, &OutputsIpcTarget::configurationReverted);
+    QVERIFY(
+        !outputs
+             .configure({QVariantMap{{QStringLiteral("output"), QStringLiteral("DP-1")},
+                                     {QStringLiteral("mode"),
+                                      QVariantMap{{QStringLiteral("width"), 1280}, {QStringLiteral("height"), 720}}}},
+                         QVariantMap{{QStringLiteral("output"), QStringLiteral("HDMI-A-1")},
+                                     {QStringLiteral("enabled"), false}}},
+                        false, false, 3600)
+             .isEmpty());
+    QVERIFY(rig.isConfigured("DP-1", 1280, 1.0));
+    QVERIFY(!rig.onConnector(11)->enabled);
+    rig.seat->triggerDisable();
+    rig.comp.revertOutputChanges();
+    QVERIFY(rig.isConfigured("DP-1", 1280, 1.0));
+    QCOMPARE(reverted.count(), 0);
+    rig.seat->triggerEnable();
+    QTRY_COMPARE(reverted.count(), 1);
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.0));
+    QVERIFY(rig.onConnector(11)->enabled);
+    QVERIFY(rig.comp.outputs().hot(rig.output("HDMI-A-1"))->enabled);
+}
+
+void Phase8DrmTest::testTheOldStateComesBackAfterARefusal()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    const auto change = [](const char* name) {
+        return QVariantMap{
+            {QStringLiteral("output"), QString::fromLatin1(name)},
+            {QStringLiteral("mode"), QVariantMap{{QStringLiteral("width"), 1280}, {QStringLiteral("height"), 720}}}};
+    };
+    {
+        // HDR waits for a frame while a flip is in flight, and the hardware refuses it then.
+        HotplugRig rig;
+        useTwoMonitors(rig);
+        rig.kms->connectors[0].hdrCapable = true;
+        rig.kms->connectors[0].hdrSupportsPq = true;
+        rig.kms->connectors[0].props.hdrOutputMetadata = 1005;
+        QVERIFY(rig.start(""));
+        const OutputId dp = rig.output("DP-1");
+        QVERIFY(rig.present(dp, 400));
+        QVERIFY(rig.onConnector(10)->flipPending);
+        rig.kms->refusesHdr = true;
+        OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+        QVariantMap withHdr = change("DP-1");
+        withHdr.insert(QStringLiteral("hdr"), true);
+        QVERIFY(!outputs.configure({withHdr}).isEmpty());
+        QVERIFY(rig.isConfigured("DP-1", 1280, 1.0));
+        QVERIFY(rig.onConnector(10)->desiredHdrEnabled);
+        rig.comp.revertOutputChanges();
+        QVERIFY(rig.isConfigured("DP-1", 1920, 1.0));
+        QVERIFY(!rig.onConnector(10)->desiredHdrEnabled);
+        QVERIFY(!rig.comp.outputs().hot(dp)->hdrEnabled);
+        QVERIFY(rig.problems.empty());
+    }
+    // DP-1 cannot take its old mode any more. The rest goes back.
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    QVERIFY(rig.start(""));
+    OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+    QVariantMap dpChange = change("DP-1");
+    dpChange.insert(QStringLiteral("scale"), 1.25);
+    QVERIFY(!outputs
+                 .configure({dpChange,
+                             QVariantMap{{QStringLiteral("output"), QStringLiteral("HDMI-A-1")},
+                                         {QStringLiteral("scale"), 1.5}}})
+                 .isEmpty());
+    rig.kms->refusedModeWidth = 1920;
+    rig.comp.revertOutputChanges();
+    rig.kms->refusedModeWidth = 0;
+    QCOMPARE(rig.problems.size(), std::size_t{1});
+    QVERIFY(rig.isConfigured("DP-1", 1280, 1.0));
+    QVERIFY(rig.isConfigured("HDMI-A-1", 1920, 1.0));
+
+    // A display tool takes the values that wait.
+    QVERIFY(!outputs.configure({dpChange}).isEmpty());
+    rig.comp.acceptOutputEntries();
+    rig.comp.revertOutputChanges();
+    QVERIFY(rig.isConfigured("DP-1", 1280, 1.25));
+}
+
+void Phase8DrmTest::testAConfirmationAfterTheMonitorsChanged()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    QTemporaryDir state;
+    HotplugRig rig;
+    useTwoMonitors(rig, stateFileIn(state));
+    QVERIFY(rig.start(""));
+    OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+    const QVariantMap change{{QStringLiteral("output"), QStringLiteral("DP-1")}, {QStringLiteral("scale"), 1.5}};
+    QVERIFY(!outputs.configure({change}, false, /*persist=*/true).isEmpty());
+    rig.kms->connectors.pop_back();
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(!outputs.confirm());
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.5));
+    QVERIFY(!QFile::exists(QString::fromStdString(stateFileIn(state).string())));
+}
+
+void Phase8DrmTest::testKeptValuesOfAnotherSetEnd()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    QVERIFY(rig.start("", R"({"sdrBrightnessNits": 180, "newOutputFallback": {"vrr": "on"}})"));
+    StoredOutputEntry dp = HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0);
+    dp.vrr = VrrMode::Off;
+    dp.sdrBrightnessNits = 300.0F;
+    StoredOutputEntry hdmi = HotplugRig::storedEntry("HDMI-A-1", 1920, 1080, 1.0);
+    hdmi.enabled = false;
+    hdmi.vrr.emplace(); // The mode of all outputs, and not the one of the rule for new outputs
+    hdmi.sdrBrightnessNits = 250.0F;
+    rig.store({dp, hdmi});
+    StoredOutputProfile alone;
+    alone.monitorSetKey = OutputConfigStore::makeMonitorSetKey({OutputIdentity{"DP-1", "DEL", "U2723QE", "SN-10"}});
+    alone.outputs = {HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0)};
+    rig.comp.outputConfigStore().setProfile(std::move(alone));
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    const auto hot = [&rig](const char* name) -> const OutputHot& {
+        return *rig.comp.outputs().hot(rig.output(name));
+    };
+    QVERIFY(hot("DP-1").vrrOverride == VrrMode::Off);
+    QCOMPARE(hot("DP-1").sdrBrightnessNits, 300.0F);
+    // An output that is off has its values when a tool turns it on.
+    QVERIFY(!hot("HDMI-A-1").enabled);
+    QVERIFY(!hot("HDMI-A-1").vrrOverride);
+    QCOMPARE(hot("HDMI-A-1").sdrBrightnessNits, 250.0F);
+
+    const KmsConnectorInfo hdmiConnector = rig.kms->connectors.back();
+    rig.kms->connectors.pop_back();
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(hot("DP-1").vrrOverride == VrrMode::On);
+    QCOMPARE(hot("DP-1").sdrBrightnessNits, 180.0F);
+
+    // A set with no file entry keeps the present values. A save of another value in it does not make them its own.
+    rig.comp.outputConfigStore().clear();
+    QTemporaryDir state;
+    QVERIFY(rig.comp.setOutputConfigPath(stateFileIn(state)));
+    StoredOutputEntry bright = HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0);
+    bright.sdrBrightnessNits = 300.0F;
+    StoredOutputProfile single;
+    single.monitorSetKey = OutputConfigStore::makeMonitorSetKey({OutputIdentity{"DP-1", "DEL", "U2723QE", "SN-10"}});
+    single.outputs = {bright};
+    rig.comp.outputConfigStore().setProfile(std::move(single));
+    QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+    rig.kms->connectors.push_back(hdmiConnector);
+    QVERIFY(rig.drm->handleHotplug());
+    QCOMPARE(hot("DP-1").sdrBrightnessNits, 300.0F);
+    OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+    QVERIFY(!outputs
+                 .configure({QVariantMap{{QStringLiteral("output"), QStringLiteral("HDMI-A-1")},
+                                         {QStringLiteral("scale"), 1.5}}},
+                            false, /*persist=*/true, 0)
+                 .isEmpty());
+    QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+    QCOMPARE(hot("DP-1").sdrBrightnessNits, 180.0F);
+}
+
+void Phase8DrmTest::testAFaultyKeptValueIsLeftOut()
+{
+    QTemporaryDir state;
+    const std::filesystem::path path = stateFileIn(state);
+    StoredOutputEntry entry = HotplugRig::storedEntry("DP-1", 1280, 720, 1.5);
+    entry.vrr = VrrMode::Off;
+    entry.hdr = true;
+    entry.sdrBrightnessNits = 300.0F;
+    entry.primary = true;
+    StoredOutputProfile profile;
+    profile.monitorSetKey = "set";
+    profile.outputs = {entry};
+    OutputConfigStore store;
+    store.setPath(path);
+    QVERIFY(store.saveProfile(profile));
+    const auto load = [&path]() {
+        OutputConfigStore read;
+        read.setPath(path);
+        return read.load() ? read.findProfile("set")->outputs.front() : StoredOutputEntry{};
+    };
+    QVERIFY(load() == entry);
+    entry.vrr.emplace();
+    profile.outputs = {entry};
+    QVERIFY(store.saveProfile(profile));
+    QVERIFY(load() == entry);
+    entry.vrr = VrrMode::Off;
+    profile.outputs = {entry};
+    QVERIFY(store.saveProfile(profile));
+
+    QFile file(QString::fromStdString(path.string()));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QByteArray text = file.readAll();
+    file.close();
+    for (const auto& [good, wrong] :
+         {std::pair{R"("vrr": "off")", R"("vrr": 3)"}, std::pair{R"("hdr": true)", R"("hdr": "yes")"},
+          std::pair{R"("sdrBrightnessNits": 300)", R"("sdrBrightnessNits": 9000)"},
+          std::pair{R"("primary": true)", R"("primary": null)"}}) {
+        QVERIFY2(text.contains(good), text.constData());
+        text.replace(good, wrong);
+    }
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    file.write(text);
+    file.close();
+    QVERIFY(load() == HotplugRig::storedEntry("DP-1", 1280, 720, 1.5));
+}
+
+void Phase8DrmTest::testKeptHdr()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    for (KmsConnectorInfo& connector : rig.kms->connectors) {
+        connector.hdrCapable = true;
+        connector.hdrSupportsPq = true;
+        connector.props.hdrOutputMetadata = 1005;
+    }
+    const KmsConnectorInfo hdmiConnector = rig.kms->connectors[1];
+    QVERIFY(rig.start(""));
+    const auto entry = [](const char* name, bool enabled, std::optional<bool> hdr) {
+        StoredOutputEntry made = HotplugRig::storedEntry(name, 1920, 1080, 1.0);
+        made.enabled = enabled;
+        made.hdr = hdr;
+        return made;
+    };
+    const auto hasHdr = [&rig](const char* name) {
+        return rig.comp.outputs().hot(rig.output(name))->hdrEnabled;
+    };
+    rig.store({entry("DP-1", true, true), entry("HDMI-A-1", false, true)});
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    QVERIFY(hasHdr("DP-1"));
+    // The hardware refuses to end HDR.
+    const auto setHdr = [](const char* name, bool on) {
+        return QVariantList{
+            QVariantMap{{QStringLiteral("output"), QString::fromLatin1(name)}, {QStringLiteral("hdr"), on}}};
+    };
+    {
+        QVERIFY(rig.present(rig.output("DP-1"), 400));
+        QVERIFY(rig.completeFlip(20, 0));
+        OutputsIpcTarget early(&rig.comp, nullptr, nullptr);
+        rig.kms->failCommit = true;
+        QVERIFY(early.configure(setHdr("DP-1", false), false, false, 0).isEmpty());
+        rig.kms->failCommit = false;
+        QVERIFY(hasHdr("DP-1"));
+    }
+    // HDR waits until the output goes on. A refusal does not keep the output off.
+    QVERIFY(!hasHdr("HDMI-A-1"));
+    OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+    const auto turnHdmi = [&outputs](bool on) {
+        return !outputs
+                    .configure({QVariantMap{{QStringLiteral("output"), QStringLiteral("HDMI-A-1")},
+                                            {QStringLiteral("enabled"), on}}},
+                               false, false, 0)
+                    .isEmpty();
+    };
+    rig.kms->refusesHdr = true;
+    QVERIFY(turnHdmi(true));
+    QVERIFY(rig.onConnector(11)->enabled);
+    rig.kms->refusesHdr = false;
+    QVERIFY(turnHdmi(false));
+    QVERIFY(turnHdmi(true));
+    QVERIFY(hasHdr("HDMI-A-1"));
+
+    // DP-1 has HDR only when it is alone.
+    rig.store({entry("DP-1", false, std::nullopt), entry("HDMI-A-1", true, std::nullopt)});
+    StoredOutputProfile alone;
+    alone.monitorSetKey = OutputConfigStore::makeMonitorSetKey({OutputIdentity{"DP-1", "DEL", "U2723QE", "SN-10"}});
+    alone.outputs = {entry("DP-1", true, true)};
+    rig.comp.outputConfigStore().setProfile(std::move(alone));
+    rig.kms->connectors.pop_back();
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(hasHdr("DP-1"));
+    rig.kms->connectors.push_back(hdmiConnector);
+    QVERIFY(rig.drm->handleHotplug());
+    QVERIFY(!rig.comp.outputs().hot(rig.output("DP-1"))->enabled);
+    QVERIFY(!hasHdr("DP-1"));
+    QVERIFY(outputs.setEnabled(QStringLiteral("DP-1"), true));
+    QVERIFY(!hasHdr("DP-1"));
+
+    // The hardware checks no HDR for a dark output.
+    QVERIFY(outputs.setPower(false, QStringLiteral("DP-1")));
+    QVERIFY(outputs.configure(setHdr("DP-1", true), false, false, 0).isEmpty());
+    QVERIFY(outputs.setPower(true, QStringLiteral("DP-1")));
+    QVERIFY(!outputs.configure(setHdr("DP-1", true), false, false, 0).isEmpty());
+
+    // Only the pair has a value, and all other outputs have HDR. DP-1 is off when the set changes.
+    rig.store({entry("DP-1", true, false), entry("HDMI-A-1", true, std::nullopt)});
+    rig.comp.setGlobalHdr(true);
+    QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+    QVERIFY(!hasHdr("DP-1"));
+    rig.store({entry("DP-1", false, std::nullopt), entry("HDMI-A-1", true, std::nullopt)});
+    QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
+    QVERIFY(outputs.setEnabled(QStringLiteral("DP-1"), true));
+    QVERIFY(hasHdr("DP-1"));
+}
+
+void Phase8DrmTest::testTheRuleAppliesWhenTheStoredModeIsRefused()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    QVERIFY(rig.start("", R"({"newOutputFallback": {"vrr": "on"}})"));
+    QVERIFY(rig.comp.setOutputVrrMode(rig.output("DP-1"), std::nullopt));
+    rig.store({HotplugRig::storedEntry("DP-1", 1280, 720, 1.0)});
+    rig.kms->refusedModeWidth = 1280;
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    QVERIFY(!rig.problems.empty());
+    QVERIFY(rig.isConfigured("DP-1", 1920, 1.0));
+    QVERIFY(rig.comp.outputs().hot(rig.output("DP-1"))->vrrOverride == VrrMode::On);
 }
 
 void Phase8DrmTest::testEachSetOfMonitorsHasItsOwnValues()

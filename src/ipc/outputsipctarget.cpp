@@ -13,8 +13,15 @@
 #include <QJsonArray>
 #include <QJsonObject>
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <expected>
+#include <limits>
 #include <optional>
+#include <span>
+#include <utility>
 
 namespace Phosphor {
 
@@ -49,6 +56,24 @@ namespace {
     }
 }
 
+/// The VRR mode of one output, or an inner value of nothing for the mode of all outputs. An unknown name gives nothing.
+[[nodiscard]] std::optional<std::optional<VrrMode>> parseVrrOverride(const QString& text)
+{
+    const QString trimmed = text.trimmed().toLower();
+    if (trimmed.isEmpty() || trimmed == QLatin1String("inherit") || trimmed == QLatin1String("default")) {
+        return std::optional<VrrMode>{};
+    }
+    const QByteArray utf8 = trimmed.toUtf8();
+    VrrMode mode = VrrMode::Off;
+    if (!parseVrrMode(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())), mode)) {
+        return std::nullopt;
+    }
+    return std::optional(mode);
+}
+
+/// One hour. A longer wait would hide that nobody confirmed the change.
+constexpr int MaxRevertSeconds = 3600;
+
 } // namespace
 
 OutputsIpcTarget::OutputsIpcTarget(Compositor* compositor, PlacementController* placement,
@@ -73,11 +98,32 @@ OutputsIpcTarget::OutputsIpcTarget(Compositor* compositor, PlacementController* 
         DisplayPolicyObserver obs;
         obs.userData = this;
         obs.onDisplayPolicyChanged = &OutputsIpcTarget::handleDisplayPolicyChanged;
+        obs.onOutputPowerChanged = [](void* userData, OutputId id) {
+            static_cast<OutputsIpcTarget*>(userData)->emitOutputChanged(id);
+        };
+        obs.onOutputChangesReverted = [](void* userData, std::span<const OutputId> outputs) {
+            auto* const self = static_cast<OutputsIpcTarget*>(userData);
+            QStringList names;
+            for (const OutputId id : outputs) {
+                names.append(toQString(self->m_compositor->outputs().cold(id)->name));
+            }
+            const QVariantMap state{{QStringLiteral("outputs"), names}};
+            Q_EMIT self->configurationReverted(state);
+            if (self->m_router) {
+                self->m_router->broadcastEvent(QStringLiteral("outputs"), QStringLiteral("configurationReverted"),
+                                               QJsonArray{QJsonObject::fromVariantMap(state)});
+            }
+        };
         m_compositor->setDisplayPolicyObserver(obs);
         m_compositor->setStateObserver(StatePart::FullscreenOutputs,
                                        {this, [](void* userData) {
                                             static_cast<OutputsIpcTarget*>(userData)->m_fullscreen.check();
                                         }});
+        // It also ends after the caller is gone, because phosphorctl closes its connection after each call.
+        m_revertTimer.setSingleShot(true);
+        QObject::connect(&m_revertTimer, &QTimer::timeout, this, [this]() {
+            m_compositor->revertOutputChanges();
+        });
     }
     if (m_placement) {
         QObject::connect(m_placement, &PlacementController::outputAdded, this, [this](OutputId id) {
@@ -180,6 +226,7 @@ QVariantMap OutputsIpcTarget::describeOutput(OutputId id) const
             {QStringLiteral("height"), m.height},
             {QStringLiteral("refreshMilliHz"), m.refreshMilliHz},
             {QStringLiteral("preferred"), m.preferred},
+            {QStringLiteral("custom"), m.isCustom},
         });
     }
     QString mirrorSourceName;
@@ -216,6 +263,7 @@ QVariantMap OutputsIpcTarget::describeOutput(OutputId id) const
         {QStringLiteral("transform"), transformToString(oh->transform)},
         {QStringLiteral("enabled"), oh->enabled},
         {QStringLiteral("fullscreen"), m_compositor->showedFullscreenView(id)},
+        {QStringLiteral("powered"), oh->enabled && oh->powerOn},
         {QStringLiteral("primary"), oh->primary},
         {QStringLiteral("mirrorOf"), mirrorSourceName},
         {QStringLiteral("vrrCapable"), vrrCapable},
@@ -315,6 +363,17 @@ bool OutputsIpcTarget::requireConfigurableOutputs()
     return !backend || backend->canConfigureOutputs()
         || fail(PhosphorIpc::ErrorCode::Unavailable,
                 QStringLiteral("Another virtual terminal is active, so the outputs cannot change now"));
+}
+
+bool OutputsIpcTarget::requireAnotherOutput(OutputId id)
+{
+    // Without a picture, the user cannot see what to type to get one again.
+    return std::ranges::any_of(m_compositor->outputs().ids(),
+                               [&](OutputId other) {
+                                   return other != id && m_compositor->outputs().hot(other)->enabled;
+                               })
+        || fail(PhosphorIpc::ErrorCode::NotSupported,
+                QStringLiteral("At least one output must stay on. outputs.setPower makes the last one dark"));
 }
 
 bool OutputsIpcTarget::setMode(const QString& output, int width, int height, int refreshMilliHz)
@@ -427,7 +486,7 @@ bool OutputsIpcTarget::setEnabled(const QString& output, bool enabled)
     // The hardware goes first. An output that is off only here still shows its last frame.
     if (IBackend* const backend = m_compositor->backend();
         backend && m_compositor->outputs().hot(oid)->enabled != enabled) {
-        if (!requireConfigurableOutputs()) {
+        if (!requireConfigurableOutputs() || (!enabled && !requireAnotherOutput(oid))) {
             return false;
         }
         OutputConfigProposal proposal;
@@ -574,20 +633,13 @@ bool OutputsIpcTarget::setVrr(const QString& output, const QString& mode)
     if (!oid.isValid()) {
         return false;
     }
-    const QString trimmed = mode.trimmed().toLower();
-    std::optional<VrrMode> parsed;
-    if (!trimmed.isEmpty() && trimmed != QLatin1String("inherit") && trimmed != QLatin1String("default")) {
-        const QByteArray utf8 = trimmed.toUtf8();
-        VrrMode v = VrrMode::Off;
-        if (!parseVrrMode(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())), v)) {
-            failArgument(
-                QLatin1StringView("mode"),
-                QStringLiteral("Per-output VRR mode must be inherit, off, fullscreen, on, or on-demand: %1").arg(mode));
-            return false;
-        }
-        parsed = v;
+    const std::optional<std::optional<VrrMode>> parsed = parseVrrOverride(mode);
+    if (!parsed) {
+        return failArgument(
+            QLatin1StringView("mode"),
+            QStringLiteral("Per-output VRR mode must be inherit, off, fullscreen, on, or on-demand: %1").arg(mode));
     }
-    if (!m_compositor->setOutputVrrMode(oid, parsed)) {
+    if (!m_compositor->setOutputVrrMode(oid, *parsed)) {
         fail(PhosphorIpc::ErrorCode::NotSupported,
              QStringLiteral("Failed to update per-output VRR mode for %1").arg(output));
         return false;
@@ -703,18 +755,21 @@ bool OutputsIpcTarget::setColorManagement(const QString& output, double hdrMinLu
     return keepChoice(oid);
 }
 
+bool OutputsIpcTarget::requireCustomModeRange(int width, int height, int refreshMilliHz)
+{
+    const bool badWidth = width < 320 || width > 16384;
+    const bool badHeight = height < 200 || height > 16384;
+    if (!badWidth && !badHeight && refreshMilliHz >= 1000 && refreshMilliHz <= 1000000) {
+        return true;
+    }
+    return failArgument(QLatin1StringView(badWidth ? "width" : (badHeight ? "height" : "refreshMilliHz")),
+                        QStringLiteral("Custom mode must be 320..16384 x 200..16384 at 1..1000 Hz"));
+}
+
 bool OutputsIpcTarget::addCustomMode(const QString& output, int width, int height, int refreshMilliHz)
 {
     const OutputId oid = requireOutput(output);
-    if (!oid.isValid()) {
-        return false;
-    }
-    if (width < 320 || height < 200 || width > 16384 || height > 16384 || refreshMilliHz < 1000
-        || refreshMilliHz > 1000000) {
-        failArgument(QLatin1StringView(width < 320 || width > 16384         ? "width"
-                                           : height < 200 || height > 16384 ? "height"
-                                                                            : "refreshMilliHz"),
-                     QStringLiteral("Custom mode must be 320..16384 x 200..16384 at 1..1000 Hz"));
+    if (!oid.isValid() || !requireCustomModeRange(width, height, refreshMilliHz)) {
         return false;
     }
     const OutputCold* const beforeCold = m_compositor->outputs().cold(oid);
@@ -730,6 +785,321 @@ bool OutputsIpcTarget::addCustomMode(const QString& output, int width, int heigh
         }
     }
     return true;
+}
+
+bool OutputsIpcTarget::removeCustomMode(const QString& output, int width, int height, int refreshMilliHz)
+{
+    const OutputId oid = requireOutput(output);
+    if (!oid.isValid() || !requireCustomModeRange(width, height, refreshMilliHz)) {
+        return false;
+    }
+    const auto removed = m_compositor->removeCustomOutputMode(oid, width, height, refreshMilliHz);
+    if (removed) {
+        if (!m_placement) {
+            emitOutputChanged(oid);
+        }
+        return true;
+    }
+    switch (removed.error()) {
+    case CustomModeProblem::NoSuchMode:
+        return fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Output %1 has no such mode").arg(output));
+    case CustomModeProblem::ModeOfMonitor:
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("The monitor of output %1 reports this mode, so it stays").arg(output));
+    case CustomModeProblem::InUse:
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("Output %1 uses this mode, or can go back to it").arg(output));
+    }
+    return false;
+}
+
+bool OutputsIpcTarget::setPower(bool on, const QString& output, bool wake)
+{
+    const std::optional<OutputId> wanted = requireOutputOrNone(output);
+    if (!wanted) {
+        return false;
+    }
+    std::vector<OutputId> outputs;
+    for (const OutputId id : m_compositor->outputs().ids()) {
+        if (m_compositor->outputs().hot(id)->enabled && (!wanted->isValid() || id == *wanted)) {
+            outputs.push_back(id);
+        }
+    }
+    if (outputs.empty()) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    wanted->isValid() ? QStringLiteral("Output %1 is off. outputs.setEnabled turns it on").arg(output)
+                                      : QStringLiteral("No output is on"));
+    }
+    QStringList refused;
+    for (const OutputId id : outputs) {
+        if (!(on ? m_compositor->setOutputPowerMode(id, true) : m_compositor->turnOutputOff(id, wake))) {
+            refused.append(toQString(m_compositor->outputs().cold(id)->name));
+        }
+    }
+    return refused.isEmpty()
+        || fail(PhosphorIpc::ErrorCode::NotSupported,
+                QStringLiteral("The hardware refused the change of %1").arg(refused.join(QLatin1String(", "))));
+}
+
+QVariantList OutputsIpcTarget::layers(const QString& output)
+{
+    const std::optional<OutputId> wanted = requireOutputOrNone(output);
+    if (!wanted) {
+        return {};
+    }
+    static constexpr std::array Layers{"background", "bottom", "top", "overlay"};
+    static constexpr std::array Keyboards{"none", "exclusive", "on-demand"};
+    QVariantList result;
+    for (const LayerSurfaceId id : m_compositor->layerSurfaces().ids()) {
+        const LayerSurfaceHot& hot = *m_compositor->layerSurfaces().hot(id);
+        const SurfaceHot* const surface = m_compositor->surfaces().hot(hot.surface);
+        const OutputCold* const cold = m_compositor->outputs().cold(hot.output);
+        if (hot.closed || !surface || !surface->committed.mapped || !cold
+            || (wanted->isValid() && hot.output != *wanted)) {
+            continue;
+        }
+        const RectI& place = m_compositor->outputs().hot(hot.output)->logicalGeometry;
+        result.append(QVariantMap{
+            {QStringLiteral("output"), toQString(cold->name)},
+            {QStringLiteral("layer"), QString::fromLatin1(Layers.at(std::min<std::size_t>(hot.layer, 3)))},
+            {QStringLiteral("namespace"), toQString(m_compositor->layerSurfaces().cold(id)->namespaceName)},
+            {QStringLiteral("geometry"),
+             QVariantMap{
+                 {QStringLiteral("x"), hot.geometry.x - place.x},
+                 {QStringLiteral("y"), hot.geometry.y - place.y},
+                 {QStringLiteral("width"), hot.geometry.width},
+                 {QStringLiteral("height"), hot.geometry.height},
+             }},
+            {QStringLiteral("exclusiveZone"), hot.exclusiveZone},
+            {QStringLiteral("keyboard"),
+             QString::fromLatin1(Keyboards.at(std::min<std::size_t>(hot.keyboardInteractivity, 2)))},
+        });
+    }
+    return result;
+}
+
+std::expected<OutputChange, OutputsIpcTarget::ChangeError> OutputsIpcTarget::readChange(const QVariant& value) const
+{
+    const auto wrong = [](const char* field, const QString& reason) {
+        return std::unexpected(ChangeError{PhosphorIpc::ErrorCode::InvalidArg, QString::fromLatin1(field), reason});
+    };
+    if (value.typeId() != QMetaType::QVariantMap) {
+        return wrong("", QStringLiteral("Each change must be an object"));
+    }
+    const QVariantMap members = value.toMap();
+    const QVariant name = members.value(QStringLiteral("output"));
+    if (name.typeId() != QMetaType::QString || name.toString().isEmpty()) {
+        return wrong("output", QStringLiteral("It must be the name or the ID of an output"));
+    }
+    OutputChange change;
+    change.output = resolveOutput(name.toString());
+    if (!change.output.isValid()) {
+        return std::unexpected(ChangeError{PhosphorIpc::ErrorCode::NoOutput, QStringLiteral("output"),
+                                           QStringLiteral("There is no such output")});
+    }
+    const auto number = [](const QVariant& from, double minimum, double maximum) -> std::optional<double> {
+        const bool isNumber = from.typeId() == QMetaType::Double || from.typeId() == QMetaType::LongLong
+            || from.typeId() == QMetaType::Int;
+        const double real = from.toDouble();
+        return isNumber && real >= minimum && real <= maximum ? std::optional(real) : std::nullopt;
+    };
+    const auto whole = [&number](const QVariant& from, double minimum, double maximum) -> std::optional<int> {
+        const std::optional<double> real = number(from, minimum, maximum);
+        return real && *real == std::floor(*real) ? std::optional(static_cast<int>(*real)) : std::nullopt;
+    };
+    // An object with other members has a mistake in a name, and a guess could set the wrong thing.
+    const auto hasOnly = [](const QVariantMap& map, std::initializer_list<const char*> names) {
+        return std::ranges::all_of(map.keys(), [&names](const QString& key) {
+            return std::ranges::any_of(names, [&key](const char* known) {
+                return key == QLatin1String(known);
+            });
+        });
+    };
+    constexpr double MaxPlace = 1'000'000.0;
+    for (const auto& [key, member] : members.asKeyValueRange()) {
+        const bool isBool = member.typeId() == QMetaType::Bool;
+        const bool isText = member.typeId() == QMetaType::QString;
+        const QVariantMap parts = member.typeId() == QMetaType::QVariantMap ? member.toMap() : QVariantMap{};
+        if (key == QLatin1String("output")) {
+            continue;
+        }
+        if (key == QLatin1String("enabled")) {
+            if (!isBool) {
+                return wrong("enabled", QStringLiteral("It must be true or false"));
+            }
+            change.enabled = member.toBool();
+        } else if (key == QLatin1String("hdr")) {
+            if (!isBool) {
+                return wrong("hdr", QStringLiteral("It must be true or false"));
+            }
+            change.hdr = member.toBool();
+        } else if (key == QLatin1String("primary")) {
+            if (!isBool || !member.toBool()) {
+                return wrong("primary", QStringLiteral("It must be true. Another output can become the primary one"));
+            }
+            change.primary = true;
+        } else if (key == QLatin1String("mode")) {
+            const std::optional<int> width = whole(parts.value(QStringLiteral("width")), 1, 16384);
+            const std::optional<int> height = whole(parts.value(QStringLiteral("height")), 1, 16384);
+            const std::optional<int> rate =
+                whole(parts.value(QStringLiteral("refreshMilliHz"), 60000), 1, std::numeric_limits<int>::max());
+            if (!width || !height || !rate || !hasOnly(parts, {"width", "height", "refreshMilliHz"})) {
+                return wrong("mode",
+                             QStringLiteral("It must be an object with width and height from 1 to 16384, and it can "
+                                            "have refreshMilliHz above 0"));
+            }
+            change.mode = OutputModeInfo{.width = *width, .height = *height, .refreshMilliHz = *rate};
+        } else if (key == QLatin1String("position")) {
+            const std::optional<int> x = whole(parts.value(QStringLiteral("x")), -MaxPlace, MaxPlace);
+            const std::optional<int> y = whole(parts.value(QStringLiteral("y")), -MaxPlace, MaxPlace);
+            if (!x || !y || !hasOnly(parts, {"x", "y"})) {
+                return wrong("position", QStringLiteral("It must be an object with the whole numbers x and y"));
+            }
+            change.position = std::pair{*x, *y};
+        } else if (key == QLatin1String("scale")) {
+            change.scale = number(member, 0.1, 16.0);
+            if (!change.scale) {
+                return wrong("scale", QStringLiteral("It must be a number from 0.1 to 16"));
+            }
+        } else if (key == QLatin1String("sdrBrightness")) {
+            const std::optional<double> nits =
+                number(member, static_cast<double>(kMinSdrBrightnessNits), static_cast<double>(kMaxSdrBrightnessNits));
+            if (!nits) {
+                return wrong("sdrBrightness", QStringLiteral("It must be a number from 80 to 600"));
+            }
+            change.sdrBrightnessNits = static_cast<float>(*nits);
+        } else if (key == QLatin1String("transform")) {
+            std::int32_t transform = 0;
+            if (!isText || !parseTransform(member.toString(), transform)) {
+                return wrong("transform", QStringLiteral("It must be a value that outputs.setTransform takes"));
+            }
+            change.transform = transform;
+        } else if (key == QLatin1String("vrr")) {
+            const std::optional<std::optional<VrrMode>> vrr =
+                isText ? parseVrrOverride(member.toString()) : std::nullopt;
+            if (!vrr) {
+                return wrong("vrr", QStringLiteral("It must be inherit, off, fullscreen, on or on-demand"));
+            }
+            change.vrr = vrr;
+        } else if (key == QLatin1String("mirror")) {
+            const OutputId source = isText ? resolveOutput(member.toString()) : OutputId{};
+            if (!isText || (!source.isValid() && !member.toString().isEmpty())) {
+                return wrong("mirror", QStringLiteral("It must be the name of another output, or empty"));
+            }
+            change.mirrorOf = source;
+        } else {
+            return std::unexpected(
+                ChangeError{PhosphorIpc::ErrorCode::InvalidArg, key,
+                            QStringLiteral("There is no such member. The members are output, enabled, mode, scale, "
+                                           "position, transform, vrr, hdr, sdrBrightness, mirror and primary")});
+        }
+    }
+    return change;
+}
+
+QVariantMap OutputsIpcTarget::configure(const QVariantList& changes, bool test, bool persist, int revertAfter)
+{
+    if (!requireCompositor()) {
+        return {};
+    }
+    if (revertAfter < 0 || revertAfter > MaxRevertSeconds) {
+        failArgument(QLatin1StringView("revertAfter"),
+                     QStringLiteral("The time must be from 0 to %1 seconds").arg(MaxRevertSeconds));
+        return {};
+    }
+    if (changes.isEmpty()) {
+        failArgument(QLatin1StringView("changes"), QStringLiteral("The list of changes is empty"));
+        return {};
+    }
+    if (persist && m_compositor->outputConfigStore().path().empty()) {
+        fail(PhosphorIpc::ErrorCode::NotSupported,
+             QStringLiteral("This session keeps no changes of the outputs. Call without persist"));
+        return {};
+    }
+    // Names the output and the member, so that a program can mark the wrong value.
+    const auto failChange = [this](const char* code, const QString& output, const QString& field,
+                                   const QString& reason) {
+        QStringList where;
+        QJsonObject detail;
+        if (qstrcmp(code, PhosphorIpc::ErrorCode::InvalidArg) == 0) {
+            detail.insert(QLatin1StringView(PhosphorIpc::ErrorDetail::Argument), QStringLiteral("changes"));
+        }
+        for (const auto& [key, value] : {std::pair{"output", output}, std::pair{"field", field}}) {
+            if (!value.isEmpty()) {
+                where.append(value);
+                detail.insert(QLatin1StringView(key), value);
+            }
+        }
+        where.append(reason);
+        fail(code, where.join(QLatin1String(": ")), detail);
+        return QVariantMap{};
+    };
+    std::vector<OutputChange> list;
+    for (const QVariant& value : changes) {
+        const std::expected<OutputChange, ChangeError> change = readChange(value);
+        if (!change) {
+            return failChange(change.error().code, value.toMap().value(QStringLiteral("output")).toString(),
+                              change.error().field, change.error().reason);
+        }
+        list.push_back(*change);
+    }
+    const auto applied = m_compositor->changeOutputs(
+        list, OutputChangeOptions{.isTest = test, .waitsForConfirm = revertAfter > 0, .save = persist});
+    if (!applied) {
+        const OutputChangeProblem& problem = applied.error();
+        const OutputCold* const cold = m_compositor->outputs().cold(problem.output);
+        const char* const code = problem.kind == OutputChangeProblem::Kind::Invalid ? PhosphorIpc::ErrorCode::InvalidArg
+            : problem.kind == OutputChangeProblem::Kind::Unavailable ? PhosphorIpc::ErrorCode::Unavailable
+                                                                     : PhosphorIpc::ErrorCode::NotSupported;
+        return failChange(code, cold ? toQString(cold->name) : QString(), toQString(problem.field),
+                          toQString(problem.reason));
+    }
+    if (!test) {
+        m_revertTimer.stop();
+        if (revertAfter > 0) {
+            m_revertTimer.start(std::chrono::seconds(revertAfter));
+        }
+        if (!m_placement) {
+            for (const OutputChange& change : list) {
+                emitOutputChanged(change.output);
+            }
+        }
+    }
+    if (*applied == OutputChangeResult::NotSaved) {
+        failNotSaved();
+        return {};
+    }
+    return QVariantMap{
+        {QStringLiteral("applied"), !test},
+        {QStringLiteral("revertsInSeconds"), test ? 0 : revertAfter},
+    };
+}
+
+bool OutputsIpcTarget::confirm()
+{
+    if (!requireCompositor()) {
+        return false;
+    }
+    m_revertTimer.stop();
+    switch (m_compositor->confirmOutputChanges()) {
+    case OutputChangeResult::Done:
+        return true;
+    case OutputChangeResult::NotSaved:
+        return failNotSaved();
+    case OutputChangeResult::MonitorsChanged:
+        return fail(PhosphorIpc::ErrorCode::Unavailable,
+                    QStringLiteral("The monitors changed after outputs.configure, so the file does not keep the "
+                                   "changes"));
+    case OutputChangeResult::NothingToConfirm:
+        break;
+    }
+    return fail(IpcErrorCode::NothingToConfirm, QStringLiteral("No change of the outputs waits for a confirmation"));
+}
+
+bool OutputsIpcTarget::failNotSaved()
+{
+    return fail(PhosphorIpc::ErrorCode::WriteFailed,
+                QStringLiteral("The outputs have the changes, but the file cannot keep them"));
 }
 
 } // namespace Phosphor

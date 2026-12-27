@@ -159,6 +159,10 @@ void WlrOutputPowerGlobal::powerSetMode(wl_client*, wl_resource* resource, std::
         b->failed = true;
         b->output = OutputId{};
         zwlr_output_power_v1_send_failed(resource);
+        return;
+    }
+    if (!powerOn) {
+        b->owner->m_compositor->forgetOutputWake(b->output);
     }
 }
 

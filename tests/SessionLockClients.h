@@ -80,8 +80,9 @@ public:
         return sessionActive;
     }
 
-    bool applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals, bool /*commit*/) override
+    bool applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals, bool commit) override
     {
+        lastWasCommit = commit;
         configurations.push_back(proposals);
         return acceptsConfigurations;
     }
@@ -94,6 +95,7 @@ public:
     std::vector<InputDeviceInfo> inputDevices;
     std::vector<std::vector<OutputConfigProposal>> configurations;
     bool acceptsConfigurations = true;
+    bool lastWasCommit = false;
     /// False while another virtual terminal is active.
     bool sessionActive = true;
 

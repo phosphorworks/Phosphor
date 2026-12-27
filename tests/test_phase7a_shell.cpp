@@ -1591,6 +1591,18 @@ private Q_SLOTS:
         QCOMPARE(oh->logicalGeometry.x, 100);
         QCOMPARE(oh->logicalGeometry.y, 50);
 
+        // The last output that is on stays on.
+        QVERIFY(!outputsTarget.setEnabled(QStringLiteral("DP-1"), false));
+
+        // Add and remove a second output to verify outputAdded / outputRemoved events.
+        OutputSpec out2;
+        out2.name = "HDMI-A-1";
+        out2.width = 1280;
+        out2.height = 720;
+        const OutputId out2Id = comp.addOutput(out2);
+        QVERIFY(out2Id.isValid());
+        QCOMPARE(addedSpy.count(), 1);
+
         // Disabling an output removes it from ScreenManager. Re-enabling restores it.
         QVERIFY(outputsTarget.setEnabled(QStringLiteral("DP-1"), false));
         oh = comp.outputs().hot(outId);
@@ -1601,14 +1613,6 @@ private Q_SLOTS:
         QVERIFY(placement.runtime()->screenManager()->screenByName(QStringLiteral("DP-1")).isValid());
         QVERIFY(changedSpy.count() >= 6);
 
-        // Add and remove a second output to verify outputAdded / outputRemoved events.
-        OutputSpec out2;
-        out2.name = "HDMI-A-1";
-        out2.width = 1280;
-        out2.height = 720;
-        const OutputId out2Id = comp.addOutput(out2);
-        QVERIFY(out2Id.isValid());
-        QCOMPARE(addedSpy.count(), 1);
         QVERIFY(comp.removeOutput(out2Id));
         QCOMPARE(removedSpy.count(), 1);
         QCOMPARE(removedSpy.first().first().toMap().value(QStringLiteral("name")).toString(),

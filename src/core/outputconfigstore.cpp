@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <core/ColorState.h>
 #include <core/OutputConfigStore.h>
 #include <core/SessionStore.h>
 
@@ -382,6 +383,38 @@ bool parseEntryField(JsonCursor& cur, std::string_view key, StoredOutputEntry& e
     if (key == "adaptiveSync") {
         return parseField(cur, entry.adaptiveSync, &JsonCursor::parseBool);
     }
+    if (key == "vrr") {
+        std::string name;
+        VrrMode mode = VrrMode::Off;
+        const bool isRead = parseField(cur, name, &JsonCursor::parseString);
+        if (name == "inherit") {
+            entry.vrr.emplace();
+        } else if (parseVrrMode(name, mode)) {
+            entry.vrr = mode;
+        }
+        return isRead;
+    }
+    if (key == "hdr") {
+        const JsonCursor start = cur;
+        bool isOn = false;
+        if (cur.parseBool(isOn)) {
+            entry.hdr = isOn;
+            return true;
+        }
+        cur = start;
+        return cur.skipValue();
+    }
+    if (key == "sdrBrightnessNits") {
+        double nits = 0.0;
+        const bool isRead = parseField(cur, nits, &JsonCursor::parseDouble);
+        if (nits >= kMinSdrBrightnessNits && nits <= kMaxSdrBrightnessNits) {
+            entry.sdrBrightnessNits = static_cast<float>(nits);
+        }
+        return isRead;
+    }
+    if (key == "primary") {
+        return parseField(cur, entry.primary, &JsonCursor::parseBool);
+    }
     return cur.skipValue();
 }
 
@@ -694,7 +727,20 @@ bool OutputConfigStore::save() const
                 writeJsonString(os, e.mirrorOf);
             }
             os << ", \"scale\": " << safeScale << ", \"transform\": " << e.transform
-               << ", \"adaptiveSync\": " << (e.adaptiveSync ? "true" : "false") << "}";
+               << ", \"adaptiveSync\": " << (e.adaptiveSync ? "true" : "false");
+            if (e.vrr) {
+                os << ", \"vrr\": \"" << (*e.vrr ? vrrModeName(**e.vrr) : "inherit") << '"';
+            }
+            if (e.hdr) {
+                os << ", \"hdr\": " << (*e.hdr ? "true" : "false");
+            }
+            if (e.sdrBrightnessNits) {
+                os << ", \"sdrBrightnessNits\": " << *e.sdrBrightnessNits;
+            }
+            if (e.primary) {
+                os << ", \"primary\": true";
+            }
+            os << "}";
             if (ei + 1 < prof.outputs.size()) {
                 os << ",";
             }
