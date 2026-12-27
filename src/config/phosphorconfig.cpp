@@ -268,25 +268,43 @@ bool PhosphorConfigManager::reload()
 {
     const auto useDefaults = [this] {
         m_loadedContent.reset();
-        m_checked = {.root = {{QStringLiteral("useDefaultBinds"), true}}, .mistakes = {}};
+        m_checked = {.root = {{QStringLiteral("useDefaultBinds"), !m_defaultBindsDisabled}}, .mistakes = {}};
     };
-    // Before the read. A write that comes later then gives a different fingerprint, and the watcher sees it.
-    m_loadedFingerprint = ConfigFileFingerprint::read(m_configPath);
     m_lastError.clear();
     PhosphorConfigData next{};
     if (m_idleTimersOffByDefault) {
         next.idleLockTimeoutSec = 0;
         next.idleDpmsTimeoutSec = 0;
     }
-
-    QFile file(m_configPath);
-    if (!file.exists()) {
+    if (m_defaultGesturesDisabled) {
+        next.gestures.swipe3Horizontal = SwipeGestureAction::None;
+        next.gestures.swipe3Vertical = SwipeGestureAction::None;
+        next.gestures.swipe4Horizontal = SwipeGestureAction::None;
+        next.gestures.swipe4Vertical = SwipeGestureAction::None;
+        next.gestures.dndEdgeWorkspaceSwitch = false;
+    }
+    const auto applyDefaults = [&]() {
         next.decorationStyle = DecorationStyle::phosphorPreset();
-        next.binds = defaultSessionBinds();
+        next.useDefaultBinds = !m_defaultBindsDisabled;
+        next.binds = m_defaultBindsDisabled ? std::vector<ConfigBindEntry>{} : defaultSessionBinds();
         m_loadedSurfacePacks.clear();
         m_data = std::move(next);
         useDefaults();
         m_usingDefaults = true;
+    };
+
+    if (m_skipFileLoad) {
+        m_loadedFingerprint = {};
+        applyDefaults();
+        return true;
+    }
+
+    // Before the read. A write that comes later then gives a different fingerprint, and the watcher sees it.
+    m_loadedFingerprint = ConfigFileFingerprint::read(m_configPath);
+
+    QFile file(m_configPath);
+    if (!file.exists()) {
+        applyDefaults();
         return true;
     }
 
@@ -297,12 +315,7 @@ bool PhosphorConfigManager::reload()
             return false;
         }
         qCWarning(lcPhosphorConfig) << m_lastError << "- falling back to defaults";
-        next.decorationStyle = DecorationStyle::phosphorPreset();
-        next.binds = defaultSessionBinds();
-        m_loadedSurfacePacks.clear();
-        m_data = std::move(next);
-        useDefaults();
-        m_usingDefaults = true;
+        applyDefaults();
         return false;
     }
 
@@ -318,12 +331,7 @@ bool PhosphorConfigManager::reload()
             return false;
         }
         qCWarning(lcPhosphorConfig) << m_lastError << "- falling back to defaults";
-        next.decorationStyle = DecorationStyle::phosphorPreset();
-        next.binds = defaultSessionBinds();
-        m_loadedSurfacePacks.clear();
-        m_data = std::move(next);
-        useDefaults();
-        m_usingDefaults = true;
+        applyDefaults();
         return false;
     }
 
@@ -1116,7 +1124,9 @@ bool PhosphorConfigManager::reload()
             qCWarning(lcPhosphorConfig) << "Ignoring non-boolean useDefaultBinds value";
         }
     }
-    next.useDefaultBinds = explicitUseDefaults ? root.value(QLatin1String("useDefaultBinds")).toBool() : !hasBindsArray;
+    next.useDefaultBinds = m_defaultBindsDisabled
+        ? false
+        : (explicitUseDefaults ? root.value(QLatin1String("useDefaultBinds")).toBool() : !hasBindsArray);
     if (next.useDefaultBinds) {
         next.binds = defaultSessionBinds();
     }

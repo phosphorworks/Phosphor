@@ -2256,6 +2256,40 @@ endif()
 add_test(NAME test_ipc_contract COMMAND test_ipc_contract)
 phosphor_configure_test_properties(test_ipc_contract)
 
+# Kiosk single-client mode (--kiosk), child environment/lifecycle, IPC allowlist, and multi-layout input.status.
+add_executable(test_kiosk_mode
+    test_kiosk_mode.cpp
+)
+add_dependencies(test_kiosk_mode phosphor phosphorctl)
+target_link_libraries(test_kiosk_mode
+    PRIVATE
+        phosphor_core
+        phosphor_ipc_targets
+        phosphor_session
+        PhosphorIpc::PhosphorIpc
+        Qt6::Core
+        Qt6::Test
+)
+target_compile_definitions(test_kiosk_mode
+    PRIVATE
+        PHOSPHOR_BINARY_PATH="$<TARGET_FILE:phosphor>"
+        PHOSPHORCTL_BINARY_PATH="$<TARGET_FILE:phosphorctl>"
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_kiosk_mode PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_kiosk_mode COMMAND test_kiosk_mode)
+phosphor_configure_test_properties(test_kiosk_mode)
+set_tests_properties(test_kiosk_mode PROPERTIES TIMEOUT 120)
+set_property(TEST test_kiosk_mode APPEND PROPERTY ENVIRONMENT "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1")
+set_property(TEST test_kiosk_mode APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
+
 # The page has all that the schemas and the text about the program have.
 add_test(NAME test_phosphorctl_page
     COMMAND PhosphorIpc::phosphor-ipc-reference markdown

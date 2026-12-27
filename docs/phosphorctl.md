@@ -1289,6 +1289,7 @@ Result: object. The state.
 | `layoutIndex` | integer | The active keyboard layout, from 0. |
 | `layoutCount` | integer | The number of keyboard layouts. |
 | `layoutName` | string | The name of the active keyboard layout. |
+| `layouts` | array | The names of all keyboard layouts, in index order. |
 | `pointerX` | number in px | The place of the pointer. |
 | `pointerY` | number in px | The place of the pointer. |
 | `cursorTheme` | string |  |

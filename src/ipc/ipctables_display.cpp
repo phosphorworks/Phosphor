@@ -201,6 +201,7 @@ namespace {
                             {field("layoutIndex", "integer", "The active keyboard layout, from 0."),
                              field("layoutCount", "integer", "The number of keyboard layouts."),
                              field("layoutName", "string", "The name of the active keyboard layout."),
+                             field("layouts", "array", "The names of all keyboard layouts, in index order."),
                              field("pointerX", "number", "The place of the pointer.", "px"),
                              field("pointerY", "number", "The place of the pointer.", "px"),
                              field("cursorTheme", "string"), field("cursorSize", "integer", "", "px"),

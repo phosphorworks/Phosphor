@@ -222,6 +222,9 @@ SessionManager::SessionManager(Compositor* compositor, SessionManagerOptions opt
     m_options.idleDpmsTimeoutSec = std::clamp<std::int32_t>(m_options.idleDpmsTimeoutSec, 0, 86400);
     m_options.cursorTheme = m_options.cursorTheme.trimmed();
     m_options.cursorSize = std::clamp(m_options.cursorSize, 16, 96);
+    if (!m_options.enableLocking) {
+        m_options.lockCommand.clear();
+    }
     m_sleepLockTimer.setSingleShot(true);
     QObject::connect(&m_sleepLockTimer, &QTimer::timeout, this, &SessionManager::onSleepLockTimeout);
     m_reloadCommandsTimer.setSingleShot(true);
@@ -247,7 +250,7 @@ void SessionManager::onCompositorSessionLockedChanged(void* userData, bool locke
 void SessionManager::onCompositorLockClientLost(void* userData)
 {
     auto* const self = static_cast<SessionManager*>(userData);
-    if (!self || !self->m_running) {
+    if (!self || !self->m_running || !self->m_options.enableLocking) {
         return;
     }
     qCWarning(lcPhosphorSession) << "The lock client is gone. The session stays locked.";
@@ -322,14 +325,15 @@ bool SessionManager::start()
     ++m_sessionGeneration;
 
     if (m_compositor) {
-        m_compositor->setSessionObserver(SessionObserver{this, &SessionManager::onCompositorSessionLockedChanged,
-                                                         &SessionManager::onCompositorLockClientLost});
+        m_compositor->setSessionObserver(
+            SessionObserver{this, &SessionManager::onCompositorSessionLockedChanged,
+                            m_options.enableLocking ? &SessionManager::onCompositorLockClientLost : nullptr});
         m_compositor->idle().setObserver(this, &SessionManager::onCompositorIdleChanged);
         syncIdleWatchers();
     }
     m_sessionLockedActive = isSessionLocked();
     m_lockedSinceNs = m_sessionLockedActive ? currentMonotonicNs() : 0ULL;
-    if (isLockOrphaned()) {
+    if (m_options.enableLocking && isLockOrphaned()) {
         startLockRestartTimer();
     }
 
@@ -403,6 +407,9 @@ void SessionManager::stop()
 
 void SessionManager::setLockCommand(const QStringList& command)
 {
+    if (!m_options.enableLocking) {
+        return;
+    }
     if (!command.isEmpty() && !command.first().isEmpty()) {
         m_options.lockCommand = command;
     }
@@ -754,6 +761,9 @@ QProcessEnvironment SessionManager::childProcessEnvironment() const
 
 bool SessionManager::requestLock()
 {
+    if (!m_options.enableLocking) {
+        return false;
+    }
     const bool orphaned = isLockOrphaned();
     if (isSessionLocked() && !orphaned) {
         return true;
@@ -768,6 +778,9 @@ bool SessionManager::requestLock()
 
 bool SessionManager::launchLockCommand()
 {
+    if (!m_options.enableLocking) {
+        return false;
+    }
     if (m_options.lockCommand.isEmpty() || m_options.lockCommand.first().isEmpty()) {
         qCWarning(lcPhosphorSession) << "Lock requested with empty lockCommand";
         return false;
