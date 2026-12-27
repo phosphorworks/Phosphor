@@ -258,6 +258,28 @@ bool WorkspacesIpcTarget::activateOnOutput(const QString& workspace, const QStri
     return true;
 }
 
+bool WorkspacesIpcTarget::moveToOutput(const QString& workspace, const QString& output)
+{
+    const WorkspaceId wid = requireWorkspace(workspace);
+    if (!wid.isValid()) {
+        return false;
+    }
+    const OutputId oid = requireOutput(output);
+    if (!oid.isValid()) {
+        return false;
+    }
+    if (m_compositor->workspaceSwitchMode() != WorkspaceSwitchMode::PerOutput) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("All outputs show the same workspace. See workspaces.setMode"));
+    }
+    if (!m_compositor->assignWorkspaceToOutput(wid, oid)) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("Workspace '%1' is the only one of its output, so it cannot move to output '%2'")
+                        .arg(workspace, output));
+    }
+    return true;
+}
+
 QVariantMap WorkspacesIpcTarget::activateDirection(const QString& direction, const QString& output, bool wrap)
 {
     const std::optional<OutputId> oid = requireOutputOrNone(output);

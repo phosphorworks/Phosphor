@@ -26,17 +26,23 @@
 #include <session/SessionManager.h>
 
 #include <PhosphorEngineRuntime/EngineRuntime.h>
+#include <PhosphorEngineRuntime/RuleService.h>
 #include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/SettingsService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
 
 #include <PhosphorConfig/HostDirectory.h>
+#include <PhosphorEngineRules/ActionParams.h>
+#include <PhosphorEngineRules/ActionTypes.h>
 #include <PhosphorIdentity/VirtualScreenId.h>
 #include <PhosphorIpc/IpcClient.h>
 #include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
 #include <PhosphorIpc/IpcSchemaFile.h>
 #include <PhosphorPlacementIpc/Names.h>
+#include <PhosphorRules/MatchExpression.h>
+#include <PhosphorRules/Rule.h>
+#include <PhosphorRules/RuleSet.h>
 #include <PhosphorScreens/VirtualScreen.h>
 
 #include <QDir>
@@ -625,6 +631,7 @@ private Q_SLOTS:
             {"shortcuts.sessions"},
             {"windows.list"},
             {"windows.get", {win}},
+            {"windows.active"},
             {"windows.focusDirection", {QStringLiteral("left")}},
             {"windows.listGroups"},
             {"windows.createPortal", {win, 0, 0, 0, 0}},
@@ -928,19 +935,13 @@ private Q_SLOTS:
                                     QStringLiteral("effects.packs"),       QStringLiteral("effects.overviewState"),
                                     QStringLiteral("plugins.status"),      QStringLiteral("plugins.list")};
         // With an empty name and with false, the last two do their allowed part. An empty action is a wrong one.
-        const QSet<QString> reduced{QStringLiteral("windows.list"),
-                                    QStringLiteral("windows.get"),
-                                    QStringLiteral("windows.listGroups"),
-                                    QStringLiteral("windows.listPortals"),
-                                    QStringLiteral("windows.listScratchpads"),
-                                    QStringLiteral("workspaces.list"),
-                                    QStringLiteral("workspaces.settings"),
-                                    QStringLiteral("workspaces.listTags"),
-                                    QStringLiteral("workspaces.liveSnapshot"),
-                                    QStringLiteral("session.inhibitors"),
-                                    QStringLiteral("session.captures"),
-                                    QStringLiteral("binds.run"),
-                                    QStringLiteral("binds.setSubmap"),
+        const QSet<QString> reduced{QStringLiteral("windows.list"),        QStringLiteral("windows.get"),
+                                    QStringLiteral("windows.active"),      QStringLiteral("windows.listGroups"),
+                                    QStringLiteral("windows.listPortals"), QStringLiteral("windows.listScratchpads"),
+                                    QStringLiteral("workspaces.list"),     QStringLiteral("workspaces.settings"),
+                                    QStringLiteral("workspaces.listTags"), QStringLiteral("workspaces.liveSnapshot"),
+                                    QStringLiteral("session.inhibitors"),  QStringLiteral("session.captures"),
+                                    QStringLiteral("binds.run"),           QStringLiteral("binds.setSubmap"),
                                     QStringLiteral("effects.setOverview")};
         Fixture f;
         QVERIFY(f.init());
@@ -1023,12 +1024,13 @@ private Q_SLOTS:
         const QString ws = QStringLiteral("1");
 
         for (const char* const function :
-             {"windows.get", "windows.focus", "windows.close", "windows.createGroup", "windows.removeFromGroup",
-              "windows.togglePortal", "effects.windowEffects", "placement.toggleFloating"}) {
+             {"windows.get", "windows.focus", "windows.close", "windows.raise", "windows.lower", "windows.createGroup",
+              "windows.removeFromGroup", "windows.togglePortal", "effects.windowEffects", "placement.toggleFloating"}) {
             row(function, {none}, "NO_WINDOW");
         }
-        for (const char* const function : {"windows.setFloating", "windows.setFullscreen", "windows.setMaximized",
-                                           "windows.setPrivate", "windows.setSticky", "windows.setShaded"}) {
+        for (const char* const function :
+             {"windows.setFloating", "windows.setFullscreen", "windows.setMaximized", "windows.setPrivate",
+              "windows.setSticky", "windows.setShaded", "windows.setMinimized"}) {
             row(function, {none, true}, "NO_WINDOW");
         }
         for (const char* const function : {"windows.addTag", "windows.removeTag"}) {
@@ -1041,6 +1043,28 @@ private Q_SLOTS:
         row("windows.moveToOutput", {none, out}, "NO_WINDOW");
         row("windows.moveToOutput", {win, none}, "NO_OUTPUT");
         row("windows.focusDirection", {QStringLiteral("sideways")}, "INVALID_ARG", "direction");
+        row("windows.setGeometry", {none, 0, 0, 10, 10}, "NO_WINDOW");
+        row("windows.setGeometry", {win, 40000, 0, 10, 10}, "INVALID_ARG", "x");
+        row("windows.setGeometry", {win, 0, -40000, 10, 10}, "INVALID_ARG", "y");
+        row("windows.setGeometry", {win, 0, 0, 0, 10}, "INVALID_ARG", "width");
+        row("windows.setGeometry", {win, 0, 0, 10, 20000}, "INVALID_ARG", "height");
+        row("windows.setGeometry", {win, 20000, 0, 10, 10}, "NOT_SUPPORTED");
+        const auto properties = [&](const QString& name, const QJsonValue& value) {
+            row("windows.setProperties", {win, QJsonObject{{name, value}}}, "INVALID_ARG", "properties");
+        };
+        row("windows.setProperties", {none, QJsonObject{}}, "NO_WINDOW");
+        properties(QStringLiteral("sticky"), true);
+        properties(QStringLiteral("keepAbove"), 1);
+        properties(QStringLiteral("urgent"), QStringLiteral("yes"));
+        properties(QStringLiteral("opacity"), true);
+        properties(QStringLiteral("opacity"), 1.5);
+        properties(QStringLiteral("scrollFactor"), 0);
+        row("windows.setProperties",
+            {win, QJsonObject{{QStringLiteral("keepAbove"), true}, {QStringLiteral("keepBelow"), true}}}, "INVALID_ARG",
+            "properties");
+        row("workspaces.moveToOutput", {none, out}, "NO_WORKSPACE");
+        row("workspaces.moveToOutput", {ws, none}, "NO_OUTPUT");
+        row("workspaces.moveToOutput", {ws, out}, "NOT_SUPPORTED");
         row("windows.cycleTab", {none, 1}, "NO_TAB_GROUP");
         row("windows.removeFromGroup", {win}, "NO_TAB_GROUP");
         row("windows.addTag", {win, QString()}, "INVALID_ARG", "tag");
@@ -1767,6 +1791,15 @@ private Q_SLOTS:
             {"windows", "setFloating", {id, true}},
             {"windows", "setFullscreen", {id, true}},
             {"windows", "setMaximized", {id, true}},
+            {"windows", "setMaximized", {id, false}},
+            {"windows", "setFullscreen", {id, false}},
+            {"windows", "setGeometry", {id, 50, 60, 300, 200}},
+            {"windows", "setMinimized", {id, true}},
+            {"windows", "setMinimized", {id, false}},
+            {"windows", "raise", {id}},
+            {"windows", "lower", {id}},
+            {"windows", "setProperties", {id, QJsonObject{{QStringLiteral("opacity"), 0.5}}}},
+            {"windows", "setProperties", {id, QJsonObject{}}},
             {"windows", "setPrivate", {id, true}},
             {"windows", "moveToWorkspace", {id, one}},
             {"windows", "moveToOutput", {id, out}},
@@ -1898,6 +1931,426 @@ private Q_SLOTS:
                      .isError());
         QCOMPARE(activate().result, QJsonValue(true));
         QCOMPARE(comp.activeWorkspaceForOutput(outputs[1]), first);
+    }
+
+    void aWorkspaceMovesToAnotherOutput()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        Compositor& comp = f.s.comp;
+        comp.setWorkspaceConfig(WorkspaceConfig{.mode = WorkspaceSwitchMode::PerOutput, .count = 1});
+        const std::vector<OutputId> outputs{comp.outputs().ids().begin(), comp.outputs().ids().end()};
+        const WorkspaceId first = comp.activeWorkspaceForOutput(outputs[0]);
+        const WorkspaceId second = comp.activeWorkspaceForOutput(outputs[1]);
+        const auto nameOf = [&comp](OutputId id) {
+            return QString::fromStdString(comp.outputs().cold(id)->name);
+        };
+        const QString uuid = QString::fromStdString(comp.workspaces().cold(first)->uuid);
+        const auto move = [&] {
+            return f.call(QStringLiteral("workspaces"), QStringLiteral("moveToOutput"), {uuid, nameOf(outputs[1])});
+        };
+        QCOMPARE(move().errorCode, QStringLiteral("NOT_SUPPORTED"));
+        QCOMPARE(comp.workspaces().hot(first)->output, outputs[0]);
+        QVERIFY(!f.call(QStringLiteral("workspaces"), QStringLiteral("createOnOutput"),
+                        {QStringLiteral("more"), nameOf(outputs[0])})
+                     .isError());
+        QCOMPARE(move().result, QJsonValue(true));
+        QCOMPARE(comp.workspaces().hot(first)->output, outputs[1]);
+        QCOMPARE(comp.views().hot(f.s.oldView)->output, outputs[1]);
+        // It moves without a change of what the output shows.
+        QCOMPARE(comp.activeWorkspaceForOutput(outputs[1]), second);
+        QVERIFY(comp.activeWorkspaceForOutput(outputs[0]) != first);
+    }
+
+    void aPropertyWinsOverTheWindowRules()
+    {
+        const auto action = [](QLatin1StringView type, const QJsonValue& value) {
+            return PhosphorRules::RuleAction{QString(type),
+                                             QJsonObject{{PhosphorEngineRules::ActionParam::Value, value}}};
+        };
+        Fixture f;
+        QVERIFY(f.init());
+        namespace ActionType = PhosphorEngineRules::ActionType;
+        PhosphorRules::Rule rule;
+        rule.id = QUuid::createUuid();
+        rule.name = QStringLiteral("old");
+        rule.match = PhosphorRules::MatchExpression::makeLeaf(PhosphorRules::Field::AppId,
+                                                              PhosphorRules::Operator::Equals, QStringLiteral("old"));
+        rule.actions = {action(ActionType::SetOpacity, 0.5), action(ActionType::ScrollFactor, 3),
+                        action(ActionType::SetHideTitleBar, true),
+                        action(ActionType::SetWindowLayer, QString(PhosphorEngineRules::WindowLayerToken::Above))};
+        PhosphorRules::RuleSet rules;
+        (void)rules.setRules({rule});
+        QVERIFY(f.placement->runtime()->ruleService()->setAllRules(
+            QString::fromUtf8(QJsonDocument(rules.toJson()).toJson(QJsonDocument::Compact))));
+
+        const QString windows = QStringLiteral("windows");
+        const QStringList names{QStringLiteral("opacity"),   QStringLiteral("scrollFactor"), QStringLiteral("noBorder"),
+                                QStringLiteral("keepAbove"), QStringLiteral("keepBelow"),    QStringLiteral("urgent")};
+        const auto state = [&] {
+            const QJsonObject window = f.call(windows, QStringLiteral("get"), {f.stableId()}).result.toObject();
+            QJsonObject some;
+            for (const QString& name : names) {
+                some.insert(name, window.value(name));
+            }
+            return some;
+        };
+        const auto of = [&names](const QJsonArray& values) {
+            QJsonObject all;
+            for (qsizetype i = 0; i < names.size(); ++i) {
+                all.insert(names[i], values[i]);
+            }
+            return all;
+        };
+        const auto set = [&](const QJsonObject& properties) {
+            return f.call(windows, QStringLiteral("setProperties"), {f.stableId(), properties});
+        };
+        // The title bar of a client is not a part that Phosphor can take away.
+        QTRY_COMPARE(state(), of({0.5, 3, false, true, false, false}));
+        QCOMPARE(set({{QStringLiteral("opacity"), 0.8}, {QStringLiteral("noBorder"), true}}).errorCode,
+                 QStringLiteral("NOT_SUPPORTED"));
+        QCOMPARE(state(), of({0.5, 3, false, true, false, false}));
+        (void)f.s.comp.setViewServerDecorations(f.s.oldView, true);
+        const QJsonObject ofRule = of({0.5, 3, true, true, false, false});
+        QTRY_COMPARE(state(), ofRule);
+
+        // A window with the focus asks for no attention.
+        f.s.comp.focusView(ViewId{});
+        const QJsonObject chosen = of({0.8, 2.5, false, false, true, true});
+        QVERIFY(f.subscribe(windows, QStringLiteral("windowStateChanged")));
+        f.events.clear();
+        QCOMPARE(set(chosen).result, QJsonValue(true));
+        QCOMPARE(state(), chosen);
+        QTRY_VERIFY(!f.events.isEmpty()
+                    && f.events.last().args.first().toObject().value(names.first()).toDouble() == 0.8);
+        f.placement->reloadWindowRules();
+        QCOMPARE(state(), chosen);
+
+        // One wrong part, and nothing changes.
+        QCOMPARE(set({{QStringLiteral("opacity"), 0.1}, {QStringLiteral("wrong"), true}}).errorCode,
+                 QStringLiteral("INVALID_ARG"));
+        QCOMPARE(state(), chosen);
+
+        // The rules have it again, one property at a time.
+        QVERIFY(!set({{QStringLiteral("opacity"), QJsonValue::Null}}).isError());
+        QCOMPARE(state(), of({0.5, 2.5, false, false, true, true}));
+        QVERIFY(!set({{QStringLiteral("scrollFactor"), QJsonValue::Null},
+                      {QStringLiteral("noBorder"), QJsonValue::Null},
+                      {QStringLiteral("keepAbove"), QJsonValue::Null},
+                      {QStringLiteral("keepBelow"), QJsonValue::Null},
+                      {QStringLiteral("urgent"), QJsonValue::Null}})
+                     .isError());
+        QCOMPARE(state(), ofRule);
+
+        // The choice ends with the window.
+        QVERIFY(!set({{QStringLiteral("opacity"), 0.8}}).isError());
+        f.s.oldWindow->hide();
+        wl_surface_commit(f.s.oldWindow->surface); // The next map starts with a commit without content.
+        f.s.pump();
+        QVERIFY(f.placement->windowProperties(f.s.oldView) == WindowProperties{});
+        QCOMPARE(set({{QStringLiteral("opacity"), 0.8}}).errorCode, QStringLiteral("NOT_SUPPORTED"));
+        QCOMPARE(f.s.map(f.s.oldClient, *f.s.oldWindow), f.s.oldView);
+        QTRY_COMPARE(state(), ofRule);
+    }
+
+    void theLayerOfACommandEndsWithAChoiceOfTheUser()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const auto set = [&f](const char* name, const QJsonValue& value) {
+            return !f.call(QStringLiteral("windows"), QStringLiteral("setProperties"),
+                           {f.stableId(), QJsonObject{{QLatin1StringView(name), value}}})
+                        .isError();
+        };
+        const auto layer = [&f] {
+            const ViewHot* const vh = f.s.comp.views().hot(f.s.oldView);
+            return vh->keepAbove ? 1 : vh->keepBelow ? -1 : 0;
+        };
+        const int before = layer();
+        QVERIFY(set("keepBelow", true));
+        QCOMPARE(layer(), -1);
+        QVERIFY(set("keepAbove", true));
+        QCOMPARE(layer(), 1);
+        QVERIFY(set("keepAbove", QJsonValue::Null));
+        QCOMPARE(layer(), before);
+
+        QVERIFY(set("keepAbove", true));
+        QVERIFY(f.s.comp.setViewKeepBelow(f.s.oldView, true));
+        QVERIFY(!f.placement->windowProperties(f.s.oldView).keepAbove);
+        QCOMPARE(layer(), -1);
+    }
+
+    void theBorderAndTheUrgentStateOfACommandEndWithTheWindow()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        Compositor& comp = f.s.comp;
+        const ViewId view = f.s.oldView;
+        (void)comp.setViewServerDecorations(view, true);
+        const auto set = [&f](const char* name, const QJsonValue& value) {
+            return f
+                .call(QStringLiteral("windows"), QStringLiteral("setProperties"),
+                      {f.stableId(), QJsonObject{{QLatin1StringView(name), value}}})
+                .errorCode;
+        };
+        const auto hasBorder = [&] {
+            return !comp.views().hot(view)->noBorder;
+        };
+        comp.focusView(view);
+        QCOMPARE(set("urgent", true), QStringLiteral("NOT_SUPPORTED"));
+        comp.focusView(ViewId{});
+        QCOMPARE(set("urgent", true), QString());
+        QCOMPARE(set("noBorder", true), QString());
+        QVERIFY(!hasBorder());
+        QVERIFY(f.subscribe(QStringLiteral("windows"), QStringLiteral("windowStateChanged")));
+        f.events.clear();
+        comp.focusView(view);
+        QTRY_VERIFY(!f.events.isEmpty()
+                    && f.events.last().args.first().toObject().value(QStringLiteral("urgent")) == QJsonValue(false));
+
+        comp.focusView(ViewId{});
+        QCOMPARE(set("urgent", true), QString());
+        f.s.oldWindow->hide();
+        wl_surface_commit(f.s.oldWindow->surface); // The next map starts with a commit without content.
+        f.s.pump();
+        for (const char* const name : {"urgent", "noBorder", "opacity"}) {
+            QCOMPARE(set(name, QJsonValue::Null), QStringLiteral("NOT_SUPPORTED"));
+        }
+        for (const char* const function : {"raise", "lower"}) {
+            QCOMPARE(f.call(QStringLiteral("windows"), QString::fromLatin1(function), {f.stableId()}).errorCode,
+                     QStringLiteral("NOT_SUPPORTED"));
+        }
+        QCOMPARE(f.s.map(f.s.oldClient, *f.s.oldWindow), view);
+        QVERIFY(hasBorder());
+        QVERIFY(!comp.views().hot(view)->urgent);
+    }
+
+    /// An X11 client can ask for no border, and it can change its mind while a command hides the border.
+    void theBorderOfACommandComesBeforeTheOneOfTheClient()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        Compositor& comp = f.s.comp;
+        const ViewId view = f.s.oldView;
+        (void)comp.setViewServerDecorations(view, true);
+        const auto set = [&f](const QJsonValue& value) {
+            return f
+                .call(QStringLiteral("windows"), QStringLiteral("setProperties"),
+                      {f.stableId(), QJsonObject{{QStringLiteral("noBorder"), value}}})
+                .errorCode;
+        };
+        const auto hasBorder = [&] {
+            return !comp.views().hot(view)->noBorder;
+        };
+        const RectI content = comp.views().hot(view)->geometry;
+        const RectI frame = comp.viewFrameGeometry(view);
+        QVERIFY(content != frame);
+        QCOMPARE(set(true), QString());
+        QCOMPARE(comp.views().hot(view)->geometry, frame);
+        QVERIFY(comp.setViewClientNoBorder(view, false));
+        QVERIFY(!hasBorder());
+        QVERIFY(comp.setViewClientNoBorder(view, true));
+        QVERIFY(comp.setViewClientNoBorder(view, false));
+        QVERIFY(!hasBorder());
+        QCOMPARE(comp.views().hot(view)->geometry, frame);
+        QCOMPARE(set(QJsonValue::Null), QString());
+        QVERIFY(hasBorder());
+        QCOMPARE(comp.views().hot(view)->geometry, content);
+
+        QCOMPARE(set(true), QString());
+        QVERIFY(comp.setViewClientNoBorder(view, true));
+        QCOMPARE(set(QJsonValue::Null), QString());
+        QVERIFY(!hasBorder());
+        QCOMPARE(set(false), QStringLiteral("NOT_SUPPORTED"));
+        QVERIFY(comp.setViewClientNoBorder(view, false));
+        QVERIFY(hasBorder());
+        QCOMPARE(set(false), QString());
+    }
+
+    void aTabGroupChangesAsOneWindow()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.s.openNew(/*asks=*/false));
+        Compositor& comp = f.s.comp;
+        const TabGroupId group = comp.createTabGroup(f.s.oldView);
+        QVERIFY(comp.addViewToTabGroup(group, f.s.newView));
+        const ViewId shown = comp.shownTabFor(f.s.oldView);
+        const ViewId hidden = shown == f.s.oldView ? f.s.newView : f.s.oldView;
+        const auto call = [&](const char* function, QJsonArray args) {
+            args.prepend(QString::number(hidden.raw));
+            return f.call(QStringLiteral("windows"), QString::fromLatin1(function), args).errorCode;
+        };
+        const auto isMinimized = [&] {
+            return comp.views().hot(shown)->minimized;
+        };
+        QCOMPARE(call("setMinimized", {true}), QString());
+        QVERIFY(isMinimized());
+        QCOMPARE(call("setMinimized", {false}), QString());
+        QVERIFY(!isMinimized());
+        QVERIFY(comp.setViewFloating(shown, true));
+        QCOMPARE(call("setGeometry", {200, 210, 320, 240}), QString());
+        f.s.pump();
+        QCOMPARE(comp.views().hot(shown)->geometry, (RectI{200, 210, 320, 240}));
+        QCOMPARE(call("raise", {}), QString());
+        QCOMPARE(call("lower", {}), QString());
+    }
+
+    void aWindowGetsItsPlace()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        Compositor& comp = f.s.comp;
+        const ViewId view = f.s.oldView;
+        const QString windows = QStringLiteral("windows");
+        const auto place = [&](int x, int y, int width, int height) {
+            return f.call(windows, QStringLiteral("setGeometry"), {f.stableId(), x, y, width, height});
+        };
+        const auto refused = [&] {
+            const RectI before = comp.views().hot(view)->geometry;
+            const auto reply = place(200, 210, 320, 240);
+            return reply.errorCode == QLatin1String("NOT_SUPPORTED")
+                && reply.errorMessage.contains(QStringLiteral("windows.setFloating"))
+                && comp.views().hot(view)->geometry == before;
+        };
+        const auto toggle = [&](const char* function, bool on) {
+            return !f.call(windows, QString::fromLatin1(function), {f.stableId(), on}).isError();
+        };
+        QVERIFY(toggle("setFloating", true));
+        QCOMPARE(place(200, 210, 320, 240).result, QJsonValue(true));
+        QCOMPARE(comp.views().hot(view)->geometry, (RectI{200, 210, 320, 240}));
+        QVERIFY(place(20000, 0, 320, 240).errorMessage.contains(QStringLiteral("No output")));
+
+        f.s.oldWindow->setSizeLimits(250, 150, 400, 300);
+        f.s.oldWindow->show(320, 240);
+        f.s.pump();
+        const QJsonObject window = f.call(windows, QStringLiteral("get"), {f.stableId()}).result.toObject();
+        QCOMPARE(window.value(QStringLiteral("minSize")).toObject(),
+                 (QJsonObject{{QStringLiteral("width"), 250}, {QStringLiteral("height"), 150}}));
+        QCOMPARE(window.value(QStringLiteral("maxSize")).toObject(),
+                 (QJsonObject{{QStringLiteral("width"), 400}, {QStringLiteral("height"), 300}}));
+        QVERIFY(!place(200, 210, 100, 900).isError());
+        QCOMPARE(comp.views().hot(view)->geometry, (RectI{200, 210, 250, 300}));
+        // A terminal of X11 grows in steps.
+        comp.views().hot(view)->sizeHints.widthInc = 30;
+        QVERIFY(!place(200, 210, 300, 240).isError());
+        QCOMPARE(comp.views().hot(view)->geometry, (RectI{200, 210, 280, 240}));
+        comp.views().hot(view)->sizeHints = {};
+
+        QVERIFY(toggle("setMaximized", true));
+        QVERIFY(refused());
+        QVERIFY(toggle("setMaximized", false));
+        QVERIFY(toggle("setFullscreen", true));
+        QVERIFY(refused());
+        QVERIFY(toggle("setFullscreen", false));
+        QVERIFY(!place(200, 210, 320, 240).isError());
+
+        QVERIFY(comp.setWorkspaceLayoutMode(comp.activeWorkspace(), WorkspaceLayoutMode::Scroll));
+        QVERIFY(toggle("setFloating", false));
+        QTRY_VERIFY(f.placement->enginePlaceFor(view).isHeld);
+        QVERIFY(refused());
+        QVERIFY(toggle("setMinimized", true));
+        QVERIFY(refused());
+        QVERIFY(toggle("setMinimized", false));
+        QTRY_VERIFY(f.placement->enginePlaceFor(view).isHeld);
+        QVERIFY(toggle("setFloating", true));
+        // The float gets its own frame in a layout that waits for the client.
+        QVERIFY(comp.layoutTransactions().entryFor(view));
+        QCOMPARE(place(300, 310, 320, 240).errorCode, QString());
+        for (int i = 0; i < 5; ++i) {
+            f.s.advance(100'000'000);
+            f.s.pump();
+        }
+        QCOMPARE(comp.views().hot(view)->geometry, (RectI{300, 310, 320, 240}));
+    }
+
+    void theListTellsTheStateOfAWindow()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.s.openNew());
+        const QString windows = QStringLiteral("windows");
+        const QString newId = QString::fromStdString(f.s.comp.views().cold(f.s.newView)->stableId);
+        const auto value = [&](const QString& id, const char* field) {
+            return f.call(windows, QStringLiteral("get"), {id}).result.toObject().value(QLatin1StringView(field));
+        };
+        f.s.comp.focusView(f.s.newView);
+        QCOMPARE(value(newId, "focusOrder"), QJsonValue(0));
+        QCOMPARE(value(f.stableId(), "focusOrder"), QJsonValue(1));
+        // The clients of the test are in this process.
+        QCOMPARE(value(newId, "pid"), QJsonValue(static_cast<qint64>(::getpid())));
+        QCOMPARE(value(newId, "xwayland"), QJsonValue(false));
+
+        const auto active = [&] {
+            const auto reply = f.call(windows, QStringLiteral("active"));
+            return reply.isError() ? reply.errorCode
+                                   : reply.result.toObject().value(QStringLiteral("stableId")).toString();
+        };
+        QCOMPARE(active(), newId);
+        f.s.comp.focusView(ViewId{});
+        QCOMPARE(active(), QString());
+
+        QVERIFY(!f.call(windows, QStringLiteral("setMinimized"), {newId, true}).isError());
+        QCOMPARE(value(newId, "minimized"), QJsonValue(true));
+        QVERIFY(!f.call(windows, QStringLiteral("setMinimized"), {newId, false}).isError());
+        QCOMPARE(value(newId, "minimized"), QJsonValue(false));
+        QVERIFY(!f.call(windows, QStringLiteral("setShaded"), {newId, true}).isError());
+        QCOMPARE(value(newId, "shaded"), QJsonValue(true));
+    }
+
+    /// The order of windows.list is the one that the screen shows.
+    void aWindowThatStaysAboveKeepsItsPlace()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.s.openNew(/*asks=*/false));
+        Compositor& comp = f.s.comp;
+        const ViewId a = f.s.oldView;
+        const ViewId b = f.s.newView;
+        Window third(f.s.newClient, "third");
+        const ViewId c = f.s.map(f.s.newClient, third);
+        const auto setLayer = [&](ViewId view, const char* name, bool on) {
+            return !f.call(QStringLiteral("windows"), QStringLiteral("setProperties"),
+                           {QString::number(view.raw), QJsonObject{{QLatin1StringView(name), on}}})
+                        .isError();
+        };
+        for (const ViewId view : {a, b, c}) {
+            // Without this, a window that floats stays above.
+            QVERIFY(setLayer(view, "keepAbove", false));
+        }
+        const auto call = [&](const char* function, ViewId view) {
+            return !f.call(QStringLiteral("windows"), QString::fromLatin1(function), {QString::number(view.raw)})
+                        .isError();
+        };
+        const auto order = [&] {
+            // The nodes of the scene must have the order of the list.
+            std::vector<ViewId> drawn;
+            const NodeId parent = comp.scene().hot(comp.views().hot(a)->viewRootNode)->parent;
+            for (NodeId node = comp.scene().hot(parent)->firstChild; node.isValid();
+                 node = comp.scene().hot(node)->nextSibling) {
+                for (const ViewId view : comp.views().ids()) {
+                    if (comp.views().hot(view)->viewRootNode == node) {
+                        drawn.push_back(view);
+                    }
+                }
+            }
+            return drawn == comp.stackingOrder() ? drawn : std::vector<ViewId>{};
+        };
+        using Order = std::vector<ViewId>;
+        QVERIFY(call("raise", a) && call("raise", b) && call("raise", c));
+        QCOMPARE(order(), (Order{a, b, c}));
+        QVERIFY(call("raise", a));
+        QCOMPARE(order(), (Order{b, c, a}));
+        QVERIFY(call("lower", a));
+        QCOMPARE(order(), (Order{a, b, c}));
+
+        QVERIFY(setLayer(a, "keepAbove", true));
+        QCOMPARE(order(), (Order{b, c, a}));
+        QVERIFY(call("raise", b));
+        QCOMPARE(order(), (Order{c, b, a}));
+        comp.focusView(c);
+        QVERIFY(call("raise", c) && call("lower", a));
+        QCOMPARE(order(), (Order{b, c, a}));
     }
 
     void theEndOfTheRowIsNoError()

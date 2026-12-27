@@ -1029,7 +1029,7 @@ void XwaylandWm::onMapNotify(const xcb_map_notify_event_t& ev)
     }
     if (!rec->overrideRedirect && rec->view.isValid() && m_compositor) {
         m_compositor->updateXwaylandViewMetadata(rec->view, rec->title, rec->appId, rec->logicalSizeHints);
-        (void)m_compositor->setViewNoBorder(rec->view, rec->noDecorations);
+        (void)m_compositor->setViewClientNoBorder(rec->view, rec->noDecorations);
     }
     syncMappedState(*rec);
     updateClientListProperties();
@@ -1176,7 +1176,7 @@ void XwaylandWm::onPropertyNotify(const xcb_property_notify_event_t& ev)
     } else if (ev.atom == m_atoms.motifWmHints) {
         readMotifHintsProperty(*rec);
         if (m_compositor && rec->view.isValid()) {
-            (void)m_compositor->setViewNoBorder(rec->view, rec->noDecorations);
+            (void)m_compositor->setViewClientNoBorder(rec->view, rec->noDecorations);
         }
     } else if (ev.atom == XCB_ATOM_WM_TRANSIENT_FOR) {
         readTransientForProperty(*rec);
@@ -1818,6 +1818,9 @@ void XwaylandWm::readPidProperty(X11WindowRecord& rec)
         std::memcpy(&rec.pid, xcb_get_property_value(r), sizeof(std::uint32_t));
     }
     std::free(r);
+    if (m_compositor && rec.view.isValid()) {
+        m_compositor->setXwaylandProcessId(rec.view, static_cast<std::int32_t>(rec.pid));
+    }
 }
 
 void XwaylandWm::writeNetWmState(X11WindowRecord& rec)
@@ -1997,9 +2000,10 @@ void XwaylandWm::associateSurfaceWithWindow(X11WindowRecord& rec, SurfaceId surf
             const RectI logical = x11ToLogical(rec.x11Geometry);
             rec.view = m_compositor->createXwaylandView(surfaceId, logical, rec.title, rec.appId, rec.logicalSizeHints);
             m_viewToWindow[rec.view] = rec.window;
+            m_compositor->setXwaylandProcessId(rec.view, static_cast<std::int32_t>(rec.pid));
             syncSecondaryView(rec);
             if (rec.noDecorations) {
-                (void)m_compositor->setViewNoBorder(rec.view, true);
+                (void)m_compositor->setViewClientNoBorder(rec.view, true);
             }
         } else {
             m_compositor->attachXwaylandViewSurface(rec.view, surfaceId);
@@ -2136,9 +2140,10 @@ void XwaylandWm::syncMappedState(X11WindowRecord& rec)
         const RectI logical = x11ToLogical(rec.x11Geometry);
         rec.view = m_compositor->createXwaylandView(rec.surface, logical, rec.title, rec.appId, rec.logicalSizeHints);
         m_viewToWindow[rec.view] = rec.window;
+        m_compositor->setXwaylandProcessId(rec.view, static_cast<std::int32_t>(rec.pid));
         syncSecondaryView(rec);
         if (rec.noDecorations) {
-            (void)m_compositor->setViewNoBorder(rec.view, true);
+            (void)m_compositor->setViewClientNoBorder(rec.view, true);
         }
     }
     if (rec.view.isValid()) {

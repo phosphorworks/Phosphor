@@ -5257,6 +5257,11 @@ void Compositor::releaseUnmappedView(ViewId viewId)
     m_layoutTransactions.onViewDestroyed(*this, viewId);
     if (ViewHot* const vh = m_views.hot(viewId)) {
         vh->hasRestoredFreePlace = false;
+        if (std::exchange(vh->urgent, false)) {
+            if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup)) {
+                ++tgh->indicatorCacheRevision;
+            }
+        }
         if (hasNewPlace || vh->hasZoneFrame) {
             // A new map is a new window for the engine, and it has no zone yet. The frame of the place stays the same.
             vh->hasZoneFrame = false;
@@ -7889,6 +7894,9 @@ void Compositor::focusView(ViewId viewId)
     if (m_scriptingObserver.onViewFocusChanged && !m_shuttingDown) {
         m_scriptingObserver.onViewFocusChanged(m_scriptingObserver.userData, viewId);
     }
+    if (wasUrgent && m_views.alive(viewId) && m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
 }
 
 void Compositor::moveActiveViewToAdjacentWorkspace(WorkspaceDirection direction)
@@ -7919,6 +7927,44 @@ bool Compositor::canTakeFocus(ViewId viewId) const
         }
     }
     return true;
+}
+
+int Compositor::focusOrderOf(ViewId viewId) const
+{
+    // The history can hold views that closed since the last change of the focus.
+    int order = 0;
+    for (const ViewId id : m_focusHistory) {
+        if (id == viewId) {
+            return order;
+        }
+        order += m_views.alive(id) ? 1 : 0;
+    }
+    return -1;
+}
+
+std::int32_t Compositor::viewProcessId(ViewId viewId) const
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return 0;
+    }
+    if (vh->isXwayland) {
+        // The Wayland client of an X11 window is Xwayland.
+        return m_views.cold(viewId)->xwaylandProcessId;
+    }
+    const SurfaceCold* const surface = m_surfaces.cold(vh->surface);
+    pid_t pid = 0;
+    if (surface && surface->resource) {
+        wl_client_get_credentials(wl_resource_get_client(surface->resource), &pid, nullptr, nullptr);
+    }
+    return pid;
+}
+
+void Compositor::setXwaylandProcessId(ViewId viewId, std::int32_t processId)
+{
+    if (ViewCold* const vc = m_views.cold(viewId)) {
+        vc->xwaylandProcessId = processId;
+    }
 }
 
 ViewId Compositor::lastFocusedView(WorkspaceId workspace, OutputId output) const
@@ -14527,6 +14573,19 @@ bool Compositor::setViewNoBorder(ViewId viewId, bool noBorder)
     return true;
 }
 
+bool Compositor::setViewClientNoBorder(ViewId viewId, bool noBorder)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    if (vh->clientNoBorder == noBorder) {
+        return true; // A client can write the same hint again, and that is no new wish.
+    }
+    vh->clientNoBorder = noBorder;
+    return setViewNoBorder(viewId, noBorder || vh->borderHiddenByRule);
+}
+
 bool Compositor::setViewOpacity(ViewId viewId, float opacity)
 {
     ViewHot* const vh = m_views.hot(viewId);
@@ -14549,6 +14608,9 @@ bool Compositor::setViewOpacity(ViewId viewId, float opacity)
     if (!dmg.isEmpty()) {
         damageGlobalRect(dmg);
     }
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
     return true;
 }
 
@@ -14565,7 +14627,13 @@ bool Compositor::setViewScrollFactor(ViewId viewId, float factor)
         return false;
     }
     const float clamped = std::isfinite(factor) ? std::clamp(factor, kMinViewScrollFactor, kMaxViewScrollFactor) : 1.0f;
+    if (vh->scrollFactor == clamped) {
+        return true;
+    }
     vh->scrollFactor = clamped;
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
     return true;
 }
 
@@ -14792,7 +14860,8 @@ void Compositor::setDecorationMode(DecorationMode mode)
     m_xdgDecoration.reconfigureAll();
     const std::vector<ViewId> viewIds = m_views.ids();
     for (const ViewId vid : viewIds) {
-        if (ViewHot* const vh = m_views.hot(vid); vh && vh->isXwayland) {
+        if (ViewHot* const vh = m_views.hot(vid);
+            vh && vh->isXwayland && vh->serverDecorations != (mode != DecorationMode::ClientSide)) {
             const ExclusiveInsets prevInsets = viewDecorationInsets(vid);
             const ExclusiveInsets prevTileInsets = viewTileDecorationInsets(vid);
             vh->serverDecorations = (mode != DecorationMode::ClientSide);
@@ -14813,6 +14882,10 @@ void Compositor::setDecorationMode(DecorationMode mode)
             // view keeps its current insets, so this is the only report of the change.
             if (mapped && tileInsetsChanged) {
                 notifyViewSizeHintsChanged(vid);
+            }
+            // A rule can hide the border only from now on.
+            if (mapped && m_views.hot(vid) && m_placementObserver.onViewStateChanged) {
+                m_placementObserver.onViewStateChanged(m_placementObserver.userData, vid);
             }
         }
     }
@@ -15109,6 +15182,10 @@ bool Compositor::setViewServerDecorations(ViewId viewId, bool enabled)
     // its current insets, so this is the only report of the change.
     if (mapped && tileInsetsChanged && m_views.hot(viewId)) {
         notifyViewSizeHintsChanged(viewId);
+    }
+    // A rule can hide the border only from now on.
+    if (mapped && m_views.hot(viewId) && m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
     return sentConfigure;
 }

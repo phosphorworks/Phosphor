@@ -13,7 +13,12 @@
 #include <QJsonArray>
 #include <QJsonObject>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <expected>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace Phosphor {
@@ -188,6 +193,17 @@ TabGroupId WindowsIpcTarget::resolveGroup(const QString& groupOrWindowId) const
     return {};
 }
 
+static QVariantMap sizeMap(int width, int height)
+{
+    return {{QStringLiteral("width"), width}, {QStringLiteral("height"), height}};
+}
+
+/// The number that the caller set, and not the nearest one that a float has.
+static double shortNumber(float value)
+{
+    return std::round(static_cast<double>(value) * 10000.0) / 10000.0;
+}
+
 QVariantMap WindowsIpcTarget::describeView(ViewId id, bool withPrivateFields) const
 {
     if (!m_compositor || !id.isValid()) {
@@ -243,6 +259,7 @@ QVariantMap WindowsIpcTarget::describeView(ViewId id, bool withPrivateFields) co
     }
 
     const RectI frame = m_compositor->viewFrameGeometry(id);
+    const ViewSizeHints limits = m_compositor->effectiveViewSizeHints(id);
 
     QVariantMap view{
         {QStringLiteral("id"), QString::number(id.raw)},
@@ -274,6 +291,17 @@ QVariantMap WindowsIpcTarget::describeView(ViewId id, bool withPrivateFields) co
         {QStringLiteral("maximized"), m_compositor->isViewMaximized(id)},
         {QStringLiteral("fullscreen"), m_compositor->isViewFullscreen(id)},
         {QStringLiteral("minimized"), vh->minimized},
+        {QStringLiteral("shaded"), vh->shaded},
+        {QStringLiteral("keepAbove"), vh->keepAbove},
+        {QStringLiteral("keepBelow"), vh->keepBelow},
+        {QStringLiteral("noBorder"), vh->noBorder},
+        {QStringLiteral("opacity"), shortNumber(vh->opacity)},
+        {QStringLiteral("scrollFactor"), shortNumber(vh->scrollFactor)},
+        {QStringLiteral("minSize"), sizeMap(limits.minWidth, limits.minHeight)},
+        {QStringLiteral("maxSize"), sizeMap(limits.maxWidth, limits.maxHeight)},
+        {QStringLiteral("focusOrder"), m_compositor->focusOrderOf(id)},
+        {QStringLiteral("pid"), m_compositor->viewProcessId(id)},
+        {QStringLiteral("xwayland"), vh->isXwayland},
         {QStringLiteral("sticky"), vh->sticky},
         {QStringLiteral("dialog"), m_compositor->isEffectiveDialog(vh->toplevel)},
         {QStringLiteral("modal"), tl ? tl->isModal : false},
@@ -311,6 +339,12 @@ QVariantMap WindowsIpcTarget::get(const QString& windowId)
         return {};
     }
     return describeView(vid, !reduced);
+}
+
+QVariantMap WindowsIpcTarget::active()
+{
+    const bool reduced = isReduced();
+    return requireCompositor() ? describeView(m_compositor->activeView(), !reduced) : QVariantMap{};
 }
 
 bool WindowsIpcTarget::focus(const QString& windowId)
@@ -522,6 +556,212 @@ bool WindowsIpcTarget::setShaded(const QString& windowId, bool shaded)
     if (!m_compositor->setViewShaded(vid, shaded)) {
         return fail(PhosphorIpc::ErrorCode::NotSupported,
                     QStringLiteral("Window cannot be shaded in its current state"));
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::setMinimized(const QString& windowId, bool minimized)
+{
+    const ViewId vid = requireView(windowId);
+    if (!vid.isValid()) {
+        return false;
+    }
+    if (!m_compositor->setViewMinimized(m_compositor->shownTabFor(vid), minimized)) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("Cannot change the minimized state of window: %1").arg(windowId));
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::setGeometry(const QString& windowId, int x, int y, int width, int height)
+{
+    constexpr int MaxPlace = 32768;
+    constexpr int MaxSize = 16384;
+    const ViewId named = requireView(windowId);
+    if (!named.isValid()) {
+        return false;
+    }
+    for (const auto& [name, value] : {std::pair{"x", x}, std::pair{"y", y}}) {
+        if (value < -MaxPlace || value > MaxPlace) {
+            return failArgument(QLatin1StringView(name),
+                                QStringLiteral("The place must be from %1 to %2").arg(-MaxPlace).arg(MaxPlace));
+        }
+    }
+    for (const auto& [name, value] : {std::pair{"width", width}, std::pair{"height", height}}) {
+        if (value < 1 || value > MaxSize) {
+            return failArgument(QLatin1StringView(name), QStringLiteral("The size must be from 1 to %1").arg(MaxSize));
+        }
+    }
+    // The windows of a tab group have one place, the one of the tab that shows.
+    const ViewId vid = m_compositor->shownTabFor(named);
+    const ViewHot* const vh = m_compositor->views().hot(vid);
+    if (!vh->mapped) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("The window has no content yet: %1").arg(windowId));
+    }
+    const bool inLayout = !vh->floating && m_placement && m_placement->isPlacedByLayout(vid);
+    const char* const state = m_compositor->isViewFullscreen(vid) ? "fullscreen"
+        : m_compositor->isViewMaximized(vid)                      ? "maximized"
+        : inLayout                                                ? "tiled"
+                                                                  : nullptr;
+    if (state) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("The window is %1, so it has no place of its own. End a fullscreen or maximized "
+                                   "state first, and take the window out of the layout with windows.setFloating")
+                        .arg(QLatin1StringView(state)));
+    }
+    const RectI place = clampRectToSizeHints(RectI{x, y, width, height}, m_compositor->effectiveViewSizeHints(vid));
+    if (!m_compositor->outputForFrame(place).isValid()) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("No output shows this place"));
+    }
+    m_compositor->noteChosenGeometry(vid);
+    // A layout that is still open would put the window back when it completes.
+    if (!(m_compositor->layoutTransactions().entryFor(vid) ? m_compositor->releaseViewFromLayoutTransaction(vid, place)
+                                                           : m_compositor->setViewGeometry(vid, place))) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Cannot move window: %1").arg(windowId));
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::raise(const QString& windowId)
+{
+    const ViewId named = requireView(windowId);
+    if (!named.isValid()) {
+        return false;
+    }
+    const ViewId vid = m_compositor->shownTabFor(named);
+    if (!m_compositor->views().hot(vid)->mapped) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("The window has no content yet: %1").arg(windowId));
+    }
+    const Compositor::UserAct userActs(*m_compositor);
+    m_compositor->raiseView(vid);
+    return true;
+}
+
+bool WindowsIpcTarget::lower(const QString& windowId)
+{
+    const ViewId named = requireView(windowId);
+    if (!named.isValid()) {
+        return false;
+    }
+    const ViewId vid = m_compositor->shownTabFor(named);
+    if (!m_compositor->views().hot(vid)->mapped) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("The window has no content yet: %1").arg(windowId));
+    }
+    m_compositor->lowerView(vid);
+    return true;
+}
+
+namespace {
+
+/// The properties that a call names. The inner value is empty for a null.
+struct PropertyChange
+{
+    std::optional<std::optional<bool>> keepAbove;
+    std::optional<std::optional<bool>> keepBelow;
+    std::optional<std::optional<bool>> noBorder;
+    std::optional<std::optional<bool>> urgent;
+    std::optional<std::optional<float>> opacity;
+    std::optional<std::optional<float>> scrollFactor;
+};
+
+/// @p properties as a change, or the reason why one of them is not possible.
+std::expected<PropertyChange, QString> readPropertyChange(const QVariantMap& properties)
+{
+    PropertyChange change;
+    const std::array flags{std::pair{QLatin1StringView("keepAbove"), &change.keepAbove},
+                           std::pair{QLatin1StringView("keepBelow"), &change.keepBelow},
+                           std::pair{QLatin1StringView("noBorder"), &change.noBorder},
+                           std::pair{QLatin1StringView("urgent"), &change.urgent}};
+    struct Number
+    {
+        QLatin1StringView name;
+        std::optional<std::optional<float>>* value;
+        float minimum;
+        float maximum;
+    };
+    const std::array numbers{Number{QLatin1StringView("opacity"), &change.opacity, 0.0F, 1.0F},
+                             Number{QLatin1StringView("scrollFactor"), &change.scrollFactor,
+                                    Compositor::kMinViewScrollFactor, Compositor::kMaxViewScrollFactor}};
+    for (const auto& [key, value] : properties.asKeyValueRange()) {
+        if (const auto flag = std::ranges::find(flags, key, &decltype(flags)::value_type::first); flag != flags.end()) {
+            if (!value.isNull() && value.typeId() != QMetaType::Bool) {
+                return std::unexpected(QStringLiteral("%1 must be true, false or null").arg(key));
+            }
+            flag->second->emplace(value.isNull() ? std::nullopt : std::optional(value.toBool()));
+            continue;
+        }
+        const auto number = std::ranges::find(numbers, key, &Number::name);
+        if (number == numbers.end()) {
+            return std::unexpected(QStringLiteral("There is no property %1. The properties are keepAbove, keepBelow, "
+                                                  "noBorder, opacity, scrollFactor and urgent")
+                                       .arg(key));
+        }
+        const bool isNumber = value.typeId() == QMetaType::Double || value.typeId() == QMetaType::LongLong
+            || value.typeId() == QMetaType::Int;
+        const auto real = static_cast<float>(value.toDouble());
+        if (!value.isNull() && !(isNumber && real >= number->minimum && real <= number->maximum)) {
+            return std::unexpected(QStringLiteral("%1 must be a number from %2 to %3, or null")
+                                       .arg(key)
+                                       .arg(static_cast<double>(number->minimum), 0, 'g', 3)
+                                       .arg(static_cast<double>(number->maximum)));
+        }
+        number->value->emplace(value.isNull() ? std::nullopt : std::optional(real));
+    }
+    const std::optional yes(std::optional(true));
+    if (change.keepAbove == yes && change.keepBelow == yes) {
+        return std::unexpected(QStringLiteral("A window cannot stay above and below"));
+    }
+    return change;
+}
+
+} // namespace
+
+bool WindowsIpcTarget::setProperties(const QString& windowId, const QVariantMap& properties)
+{
+    const ViewId vid = requireView(windowId);
+    if (!vid.isValid()) {
+        return false;
+    }
+    const std::expected<PropertyChange, QString> change = readPropertyChange(properties);
+    if (!change) {
+        return failArgument(QLatin1StringView("properties"), change.error());
+    }
+    const ViewHot* const vh = m_compositor->views().hot(vid);
+    if (!vh->mapped || m_compositor->isRuleShieldedView(vid)) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("The window has no content yet, or it is one that window rules cannot change: %1")
+                        .arg(windowId));
+    }
+    if (const std::optional<bool> noBorder = change->noBorder.value_or(std::nullopt);
+        noBorder && (!vh->serverDecorations || (!*noBorder && vh->clientNoBorder))) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("The window decides about its title bar and border itself: %1").arg(windowId));
+    }
+    if (change->urgent == std::optional(std::optional(true)) && m_compositor->activeView() == vid) {
+        return fail(
+            PhosphorIpc::ErrorCode::NotSupported,
+            QStringLiteral("The window has the focus already, so it cannot ask for attention: %1").arg(windowId));
+    }
+    const WindowProperties before = m_placement ? m_placement->windowProperties(vid) : WindowProperties{};
+    WindowProperties next = before;
+    next.keepAbove = change->keepAbove.value_or(next.keepAbove);
+    next.keepBelow = change->keepBelow.value_or(next.keepBelow);
+    next.noBorder = change->noBorder.value_or(next.noBorder);
+    next.opacity = change->opacity.value_or(next.opacity);
+    next.scrollFactor = change->scrollFactor.value_or(next.scrollFactor);
+    if (next.keepAbove.value_or(false) && next.keepBelow.value_or(false)) {
+        // The new layer ends the one of an earlier call.
+        (change->keepAbove ? next.keepBelow : next.keepAbove).reset();
+    }
+    if (next != before && !(m_placement && m_placement->setWindowProperties(vid, next))) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("The window cannot change now: %1").arg(windowId));
+    }
+    if (change->urgent) {
+        (void)m_compositor->setViewUrgent(vid, change->urgent->value_or(false));
     }
     return true;
 }

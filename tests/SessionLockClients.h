@@ -460,6 +460,12 @@ public:
         return m_xdgSurface;
     }
 
+    void setSizeLimits(std::int32_t minWidth, std::int32_t minHeight, std::int32_t maxWidth, std::int32_t maxHeight)
+    {
+        xdg_toplevel_set_min_size(m_toplevel, minWidth, minHeight);
+        xdg_toplevel_set_max_size(m_toplevel, maxWidth, maxHeight);
+    }
+
     void show(std::int32_t width = 300, std::int32_t height = 200)
     {
         if (m_buffer) {

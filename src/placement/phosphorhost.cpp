@@ -547,7 +547,9 @@ void PhosphorHost::setNoBorder(WindowId id, bool noBorder)
     if (!m_compositor || !id.isValid()) {
         return;
     }
-    (void)m_compositor->setViewNoBorder(toViewId(id), noBorder);
+    const ViewHot* const vh = m_compositor->views().hot(toViewId(id));
+    // The end of a rule does not give a border to a client that asked for none.
+    (void)m_compositor->setViewNoBorder(toViewId(id), noBorder || (vh && vh->clientNoBorder));
 }
 
 void PhosphorHost::activateWindow(WindowId id)

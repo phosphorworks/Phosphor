@@ -717,6 +717,7 @@ private Q_SLOTS:
     void layerOfARuleDoesNotStayWithAnX11Window_data();
     void layerOfARuleDoesNotStayWithAnX11Window();
     void anX11WindowStaysAboveWithItsDialog();
+    void anX11WindowHasItsProcessAndItsBorder();
     void statesOfAnX11WindowFollowTheUserAndTheClient_data();
     void statesOfAnX11WindowFollowTheUserAndTheClient();
     void configureEchoesAndScaleModeAtAnOutputChange();
@@ -3459,6 +3460,114 @@ void TestPhase10Xwayland::anX11WindowStaysAboveWithItsDialog()
     comp.raiseView(early);
     comp.raiseView(other);
     QCOMPARE(comp.stackingOrder(), (std::vector<ViewId>{other, mainView, dialog, lateView, early}));
+}
+
+/// The process and the border are those that the client tells.
+void TestPhase10Xwayland::anX11WindowHasItsProcessAndItsBorder()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    Compositor comp;
+    OutputSpec spec;
+    spec.name = "HEADLESS-1";
+    spec.width = 1280;
+    spec.height = 720;
+    spec.scale = 1.0;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p10-process"));
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.scaleMode = XwaylandScaleMode::AppScale;
+    opts.displayNumberStart = 120;
+    QVERIFY(xwMgr.start(comp, opts));
+    auto cleanup = qScopeGuard([&]() {
+        xwMgr.stop();
+        comp.shutdown();
+    });
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xwMgr.isReady();
+        },
+        5000));
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+    xcb_connection_t* xconn = connectXcbWhilePumping(comp, nullptr, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    const xcb_atom_t netWmPid = internXAtom(comp, nullptr, xconn, "_NET_WM_PID");
+    const auto open = [&](std::uint32_t pid) {
+        const xcb_window_t window = xcb_generate_id(xconn);
+        const std::uint32_t vals[2] = {screen->white_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+        xcb_create_window(xconn, XCB_COPY_FROM_PARENT, window, screen->root, 0, 0, 400, 300, 0,
+                          XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK,
+                          vals);
+        if (pid != 0) {
+            xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmPid, XCB_ATOM_CARDINAL, 32, 1, &pid);
+        }
+        const std::size_t before = comp.views().size();
+        return mapAndDrawX11Window(comp, nullptr, xconn, window, 400, 300, 0xFF884422u)
+                && pumpUntil(
+                    comp, nullptr,
+                    [&]() {
+                        return comp.views().size() > before && comp.views().hot(comp.views().ids().back())->mapped;
+                    },
+                    4000)
+            ? window
+            : xcb_window_t{XCB_WINDOW_NONE};
+    };
+    const xcb_window_t main = open(4711);
+    QVERIFY(main != XCB_WINDOW_NONE);
+    const ViewId mainView = comp.views().ids().back();
+    QCOMPARE(comp.viewProcessId(mainView), 4711);
+    QVERIFY(open(0) != XCB_WINDOW_NONE);
+    QCOMPARE(comp.viewProcessId(comp.views().ids().back()), 0);
+
+    const std::uint32_t later = 4712;
+    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, main, netWmPid, XCB_ATOM_CARDINAL, 32, 1, &later);
+    xcb_flush(xconn);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return comp.viewProcessId(mainView) == 4712;
+        },
+        4000));
+
+    // The border goes and comes with the hint of the client. The same hint again does not end the choice of a rule.
+    const xcb_atom_t motif = internXAtom(comp, nullptr, xconn, "_MOTIF_WM_HINTS");
+    const auto writeHint = [&](std::uint32_t decorations) {
+        const std::uint32_t hints[5] = {2, 0, decorations, 0, 0};
+        xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, main, motif, motif, 32, 5, hints);
+        xcb_flush(xconn);
+    };
+    const auto hasNoBorder = [&](bool expected) {
+        return pumpUntil(
+            comp, nullptr,
+            [&]() {
+                return comp.views().hot(mainView)->noBorder == expected;
+            },
+            4000);
+    };
+    writeHint(0);
+    QVERIFY(hasNoBorder(true));
+    writeHint(1);
+    QVERIFY(hasNoBorder(false));
+    QVERIFY(comp.setViewNoBorder(mainView, true));
+    writeHint(1);
+    const std::uint32_t last = 4713; // The compositor reads this one after the hint.
+    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, main, netWmPid, XCB_ATOM_CARDINAL, 32, 1, &last);
+    xcb_flush(xconn);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return comp.viewProcessId(mainView) == 4713;
+        },
+        4000));
+    QVERIFY(comp.views().hot(mainView)->noBorder);
 }
 
 void TestPhase10Xwayland::statesOfAnX11WindowFollowTheUserAndTheClient_data()

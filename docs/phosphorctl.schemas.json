@@ -7291,6 +7291,63 @@
                                 "type": "boolean"
                             },
                             {
+                                "description": "The window is rolled up to its title bar.",
+                                "name": "shaded",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The window stays above the others.",
+                                "name": "keepAbove",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The window stays below the others.",
+                                "name": "keepBelow",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The window has no title bar and no border from Phosphor.",
+                                "name": "noBorder",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "From 0 to 1.",
+                                "name": "opacity",
+                                "type": "number"
+                            },
+                            {
+                                "description": "The scroll distance of the window is multiplied by this number.",
+                                "name": "scrollFactor",
+                                "type": "number"
+                            },
+                            {
+                                "description": "The least width and height that the app allows. 0 is no limit.",
+                                "name": "minSize",
+                                "type": "object",
+                                "unit": "px"
+                            },
+                            {
+                                "description": "The largest width and height that the app allows. 0 is no limit.",
+                                "name": "maxSize",
+                                "type": "object",
+                                "unit": "px"
+                            },
+                            {
+                                "description": "0 for the window that had the focus last, 1 for the one before it, and so on. -1: it had no focus yet. windows.windowFocused tells about a change.",
+                                "name": "focusOrder",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The process of the app, or 0 when it is not known.",
+                                "name": "pid",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The app uses X11.",
+                                "name": "xwayland",
+                                "type": "boolean"
+                            },
+                            {
                                 "description": "The window shows on each workspace.",
                                 "name": "sticky",
                                 "type": "boolean"
@@ -7511,6 +7568,332 @@
                             },
                             {
                                 "name": "minimized",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The window is rolled up to its title bar.",
+                                "name": "shaded",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The window stays above the others.",
+                                "name": "keepAbove",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The window stays below the others.",
+                                "name": "keepBelow",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The window has no title bar and no border from Phosphor.",
+                                "name": "noBorder",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "From 0 to 1.",
+                                "name": "opacity",
+                                "type": "number"
+                            },
+                            {
+                                "description": "The scroll distance of the window is multiplied by this number.",
+                                "name": "scrollFactor",
+                                "type": "number"
+                            },
+                            {
+                                "description": "The least width and height that the app allows. 0 is no limit.",
+                                "name": "minSize",
+                                "type": "object",
+                                "unit": "px"
+                            },
+                            {
+                                "description": "The largest width and height that the app allows. 0 is no limit.",
+                                "name": "maxSize",
+                                "type": "object",
+                                "unit": "px"
+                            },
+                            {
+                                "description": "0 for the window that had the focus last, 1 for the one before it, and so on. -1: it had no focus yet. windows.windowFocused tells about a change.",
+                                "name": "focusOrder",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The process of the app, or 0 when it is not known.",
+                                "name": "pid",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The app uses X11.",
+                                "name": "xwayland",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The window shows on each workspace.",
+                                "name": "sticky",
+                                "type": "boolean"
+                            },
+                            {
+                                "name": "dialog",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The dialog blocks its parent window.",
+                                "name": "modal",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The window asks for attention.",
+                                "name": "urgent",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "windows.setPrivate hides the window from screen capture.",
+                                "name": "private",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Screen capture does not show the window, for any reason.",
+                                "name": "blockedFromCapture",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The name of the scratchpad, or empty.",
+                                "name": "scratchpad",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The title.",
+                                "name": "title",
+                                "private": true,
+                                "type": "string"
+                            },
+                            {
+                                "description": "The tag that the app gave the window.",
+                                "name": "windowTag",
+                                "private": true,
+                                "type": "string"
+                            },
+                            {
+                                "description": "The description that the app gave the window.",
+                                "name": "windowDescription",
+                                "private": true,
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Gives the window with the focus.",
+                    "lockClass": "reduced",
+                    "name": "active",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "The window, or an empty object when no window has the focus. While the session is locked, the private fields are absent.",
+                        "fields": [
+                            {
+                                "description": "The ID of the window until it closes.",
+                                "name": "id",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The ID of the window in events and in other results.",
+                                "name": "stableId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The ID in the Wayland protocol ext-foreign-toplevel-list.",
+                                "name": "foreignToplevelId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The ID of the app.",
+                                "name": "appId",
+                                "type": "string"
+                            },
+                            {
+                                "name": "iconName",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The app gave a picture for the icon.",
+                                "name": "hasIconBuffer",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The number changes with the icon.",
+                                "name": "iconRevision",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The name of the output.",
+                                "name": "output",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The number of the workspace.",
+                                "name": "workspace",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The UUID of the workspace.",
+                                "name": "workspaceUuid",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The numbers of all workspaces of the window.",
+                                "name": "workspaces",
+                                "type": "array"
+                            },
+                            {
+                                "name": "tags",
+                                "type": "array"
+                            },
+                            {
+                                "description": "The ID of the tab group, or empty.",
+                                "name": "tabGroup",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The place in the tab group from 0, or -1.",
+                                "name": "tabIndex",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The number of windows in the tab group.",
+                                "name": "tabCount",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The place of the content.",
+                                "name": "x",
+                                "type": "integer",
+                                "unit": "px"
+                            },
+                            {
+                                "description": "The place of the content.",
+                                "name": "y",
+                                "type": "integer",
+                                "unit": "px"
+                            },
+                            {
+                                "description": "The size of the content.",
+                                "name": "width",
+                                "type": "integer",
+                                "unit": "px"
+                            },
+                            {
+                                "description": "The size of the content.",
+                                "name": "height",
+                                "type": "integer",
+                                "unit": "px"
+                            },
+                            {
+                                "description": "The place with the title bar and the border.",
+                                "name": "frameX",
+                                "type": "integer",
+                                "unit": "px"
+                            },
+                            {
+                                "description": "The place with the title bar and the border.",
+                                "name": "frameY",
+                                "type": "integer",
+                                "unit": "px"
+                            },
+                            {
+                                "description": "The size with the title bar and the border.",
+                                "name": "frameWidth",
+                                "type": "integer",
+                                "unit": "px"
+                            },
+                            {
+                                "description": "The size with the title bar and the border.",
+                                "name": "frameHeight",
+                                "type": "integer",
+                                "unit": "px"
+                            },
+                            {
+                                "description": "The window has content.",
+                                "name": "mapped",
+                                "type": "boolean"
+                            },
+                            {
+                                "name": "focused",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The window is not in the layout.",
+                                "name": "floating",
+                                "type": "boolean"
+                            },
+                            {
+                                "name": "maximized",
+                                "type": "boolean"
+                            },
+                            {
+                                "name": "fullscreen",
+                                "type": "boolean"
+                            },
+                            {
+                                "name": "minimized",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The window is rolled up to its title bar.",
+                                "name": "shaded",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The window stays above the others.",
+                                "name": "keepAbove",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The window stays below the others.",
+                                "name": "keepBelow",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The window has no title bar and no border from Phosphor.",
+                                "name": "noBorder",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "From 0 to 1.",
+                                "name": "opacity",
+                                "type": "number"
+                            },
+                            {
+                                "description": "The scroll distance of the window is multiplied by this number.",
+                                "name": "scrollFactor",
+                                "type": "number"
+                            },
+                            {
+                                "description": "The least width and height that the app allows. 0 is no limit.",
+                                "name": "minSize",
+                                "type": "object",
+                                "unit": "px"
+                            },
+                            {
+                                "description": "The largest width and height that the app allows. 0 is no limit.",
+                                "name": "maxSize",
+                                "type": "object",
+                                "unit": "px"
+                            },
+                            {
+                                "description": "0 for the window that had the focus last, 1 for the one before it, and so on. -1: it had no focus yet. windows.windowFocused tells about a change.",
+                                "name": "focusOrder",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The process of the app, or 0 when it is not known.",
+                                "name": "pid",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The app uses X11.",
+                                "name": "xwayland",
                                 "type": "boolean"
                             },
                             {
@@ -8000,6 +8383,187 @@
                             "description": "True rolls it up.",
                             "name": "shaded",
                             "type": "boolean"
+                        }
+                    ],
+                    "returns": {
+                        "description": "True.",
+                        "type": "boolean"
+                    }
+                },
+                {
+                    "description": "Hides a window, or shows it again. windows.focus also shows it. A tab group changes as one window.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window, or no window is active."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "The window cannot change."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "setMinimized",
+                    "params": [
+                        {
+                            "description": "The ID of a window, or active for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "True hides it.",
+                            "name": "minimized",
+                            "type": "boolean"
+                        }
+                    ],
+                    "returns": {
+                        "description": "True.",
+                        "type": "boolean"
+                    }
+                },
+                {
+                    "description": "Moves a window and changes its size. The numbers are those of the content, without the title bar and the border. The size stays in the limits of the app. A tab group changes as one window.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window, or no window is active."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "A number is out of range."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "No output shows the place, or the window is tiled, maximized or fullscreen, or it has no content yet. windows.setFloating takes it out of the layout."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "setGeometry",
+                    "params": [
+                        {
+                            "description": "The ID of a window, or active for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The left edge.",
+                            "maximum": 32768,
+                            "minimum": -32768,
+                            "name": "x",
+                            "type": "integer",
+                            "unit": "px"
+                        },
+                        {
+                            "description": "The top edge.",
+                            "maximum": 32768,
+                            "minimum": -32768,
+                            "name": "y",
+                            "type": "integer",
+                            "unit": "px"
+                        },
+                        {
+                            "description": "The width.",
+                            "maximum": 16384,
+                            "minimum": 1,
+                            "name": "width",
+                            "type": "integer",
+                            "unit": "px"
+                        },
+                        {
+                            "description": "The height.",
+                            "maximum": 16384,
+                            "minimum": 1,
+                            "name": "height",
+                            "type": "integer",
+                            "unit": "px"
+                        }
+                    ],
+                    "returns": {
+                        "description": "True.",
+                        "type": "boolean"
+                    }
+                },
+                {
+                    "description": "Puts a window in front of the others that do not stay above it.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window, or no window is active."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "The window has no content yet."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "raise",
+                    "params": [
+                        {
+                            "description": "The ID of a window, or active for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "True.",
+                        "type": "boolean"
+                    }
+                },
+                {
+                    "description": "Puts a window behind the others that do not stay below it.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window, or no window is active."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "The window has no content yet."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "lower",
+                    "params": [
+                        {
+                            "description": "The ID of a window, or active for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "True.",
+                        "type": "boolean"
+                    }
+                },
+                {
+                    "description": "Changes properties of a window until it closes. A value wins over the window rules. A null gives the property back to the rules. When one part is wrong, nothing changes. A tab group has the layer of the tab that shows.",
+                    "effect": "temporary",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window, or no window is active."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "A property has a different name or a value that is not possible."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "The window has no content yet, window rules cannot change it, it decides about its border itself, or it has the focus and cannot be urgent."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "setProperties",
+                    "params": [
+                        {
+                            "description": "The ID of a window, or active for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "An object with one or more of keepAbove, keepBelow, noBorder and urgent (true or false), opacity (0 to 1) and scrollFactor (0.05 to 10). urgent also ends when the window gets the focus.",
+                            "name": "properties",
+                            "type": "object"
                         }
                     ],
                     "returns": {
@@ -9110,6 +9674,41 @@
                         {
                             "description": "The number, the name or the UUID of a workspace.",
                             "name": "workspace",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "True.",
+                        "type": "boolean"
+                    }
+                },
+                {
+                    "description": "Moves a workspace with its windows to an output. The output shows the same workspace as before.",
+                    "errors": [
+                        {
+                            "code": "NO_WORKSPACE",
+                            "description": "There is no such workspace."
+                        },
+                        {
+                            "code": "NO_OUTPUT",
+                            "description": "There is no such output."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "The mode is not per-output, or the workspace is the only one of its output."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "moveToOutput",
+                    "params": [
+                        {
+                            "description": "The number, the name or the UUID of a workspace.",
+                            "name": "workspace",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The name of the output, or its ID.",
+                            "name": "output",
                             "type": "string"
                         }
                     ],
