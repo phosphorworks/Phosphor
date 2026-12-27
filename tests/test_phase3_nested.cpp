@@ -1427,11 +1427,14 @@ struct PacedClient
     int frameCallbacks = 0;
     int nextBuffer = 0;
     std::vector<Presented> presented;
+    wl_callback* frame = nullptr; ///< The one that the compositor did not answer yet
+    std::vector<struct wp_presentation_feedback*> feedbacks; ///< Those without an answer
 
     static void onFrameDone(void* data, wl_callback* cb, std::uint32_t)
     {
         wl_callback_destroy(cb);
         auto* self = static_cast<PacedClient*>(data);
+        self->frame = nullptr;
         ++self->frameCallbacks;
         self->drawFrame();
     }
@@ -1445,19 +1448,22 @@ struct PacedClient
                 [](void* d, struct wp_presentation_feedback* fb, std::uint32_t tvSecHi, std::uint32_t tvSecLo,
                    std::uint32_t tvNsec, std::uint32_t refresh, std::uint32_t seqHi, std::uint32_t seqLo,
                    std::uint32_t) {
+                    std::erase(static_cast<PacedClient*>(d)->feedbacks, fb);
                     static_cast<PacedClient*>(d)->presented.push_back(
                         Presented{(((static_cast<std::uint64_t>(tvSecHi) << 32) | tvSecLo) * 1'000'000'000ULL) + tvNsec,
                                   (static_cast<std::uint64_t>(seqHi) << 32) | seqLo, refresh});
                     wp_presentation_feedback_destroy(fb);
                 },
             .discarded =
-                [](void*, struct wp_presentation_feedback* fb) {
+                [](void* d, struct wp_presentation_feedback* fb) {
+                    std::erase(static_cast<PacedClient*>(d)->feedbacks, fb);
                     wp_presentation_feedback_destroy(fb);
                 },
         };
-        wl_callback_add_listener(wl_surface_frame(surface), &kFrameListener, this);
-        wp_presentation_feedback_add_listener(wp_presentation_feedback(presentation, surface), &kFeedbackListener,
-                                              this);
+        frame = wl_surface_frame(surface);
+        wl_callback_add_listener(frame, &kFrameListener, this);
+        feedbacks.push_back(wp_presentation_feedback(presentation, surface));
+        wp_presentation_feedback_add_listener(feedbacks.back(), &kFeedbackListener, this);
         wl_surface_attach(surface, buffers[nextBuffer], 0, 0);
         nextBuffer ^= 1;
         wl_surface_damage_buffer(surface, 0, 0, 64, 64);
@@ -1576,10 +1582,43 @@ struct PacedClient
 
     ~PacedClient()
     {
-        // The disconnect destroys every proxy of the connection on the compositor side.
-        if (display) {
-            wl_display_disconnect(display);
+        if (!display) {
+            return;
         }
+        for (struct wp_presentation_feedback* const feedback : feedbacks) {
+            wp_presentation_feedback_destroy(feedback);
+        }
+        if (frame) {
+            wl_callback_destroy(frame);
+        }
+        if (toplevel) {
+            xdg_toplevel_destroy(toplevel);
+        }
+        if (xdgSurface) {
+            xdg_surface_destroy(xdgSurface);
+        }
+        if (surface) {
+            wl_surface_destroy(surface);
+        }
+        for (wl_buffer* const buffer : buffers) {
+            if (buffer) {
+                wl_buffer_destroy(buffer);
+            }
+        }
+        if (presentation) {
+            wp_presentation_destroy(presentation);
+        }
+        if (wmBase) {
+            xdg_wm_base_destroy(wmBase);
+        }
+        if (shm) {
+            wl_shm_destroy(shm);
+        }
+        if (compositor) {
+            wl_compositor_destroy(compositor);
+        }
+        wl_registry_destroy(registry);
+        wl_display_disconnect(display);
     }
 };
 

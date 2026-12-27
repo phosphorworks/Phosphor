@@ -404,6 +404,7 @@ struct MockDmabufHost
     wl_display* display = nullptr;
     std::string socketName;
     int wakeFd = -1;
+    wl_event_source* wakeSource = nullptr;
     std::atomic<bool> running{false};
     std::thread thread;
 
@@ -1251,7 +1252,8 @@ struct MockDmabufHost
 #endif
 
         wakeFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        wl_event_loop_add_fd(wl_display_get_event_loop(display), wakeFd, WL_EVENT_READABLE, onWakeFd, this);
+        wakeSource =
+            wl_event_loop_add_fd(wl_display_get_event_loop(display), wakeFd, WL_EVENT_READABLE, onWakeFd, this);
 
         running.store(true, std::memory_order_release);
         thread = std::thread([this]() {
@@ -1305,6 +1307,10 @@ struct MockDmabufHost
                 }
             }
             committedDmabufs.clear();
+        }
+        if (wakeSource) {
+            wl_event_source_remove(wakeSource);
+            wakeSource = nullptr;
         }
         if (display) {
             wl_display_destroy(display);

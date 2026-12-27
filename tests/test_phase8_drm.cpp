@@ -4080,6 +4080,9 @@ void Phase8DrmTest::testAChainOfMirrorsInARequest()
     {
         zwlr_output_manager_v1* manager = nullptr;
         std::vector<std::pair<zwlr_output_head_v1*, std::string>> heads;
+        /// They stay until the end. The event for the current mode names one of them, and the Wayland library keeps a
+        /// mode forever when the client releases it before that event.
+        std::vector<zwlr_output_mode_v1*> modes;
         std::uint32_t serial = 0;
         int succeeded = 0;
     } client;
@@ -4087,6 +4090,9 @@ void Phase8DrmTest::testAChainOfMirrorsInARequest()
     QVERIFY(display);
     wl_registry* const registry = wl_display_get_registry(display);
     const auto guard = qScopeGuard([&]() {
+        for (zwlr_output_mode_v1* const mode : client.modes) {
+            zwlr_output_mode_v1_release(mode);
+        }
         for (const auto& [head, name] : client.heads) {
             zwlr_output_head_v1_release(head);
         }
@@ -4106,8 +4112,8 @@ void Phase8DrmTest::testAChainOfMirrorsInARequest()
         .description = [](void*, zwlr_output_head_v1*, const char*) { },
         .physical_size = [](void*, zwlr_output_head_v1*, std::int32_t, std::int32_t) { },
         .mode =
-            [](void*, zwlr_output_head_v1*, zwlr_output_mode_v1* mode) {
-                zwlr_output_mode_v1_release(mode);
+            [](void* data, zwlr_output_head_v1*, zwlr_output_mode_v1* mode) {
+                static_cast<Client*>(data)->modes.push_back(mode);
             },
         .enabled = [](void*, zwlr_output_head_v1*, std::int32_t) { },
         .current_mode = [](void*, zwlr_output_head_v1*, zwlr_output_mode_v1*) { },

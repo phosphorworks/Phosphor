@@ -129,10 +129,25 @@ private:
     QThread m_thread;
     std::unique_ptr<FakeBus> m_fake;
 
+    /// Registers the fake on @p connection in the thread of the fake. Qt makes a child for the object there, and the
+    /// child would have no parent in any other thread.
+    bool registerFake(QDBusConnection connection)
+    {
+        bool registered = false;
+        QMetaObject::invokeMethod(
+            m_fake.get(),
+            [&] {
+                registered = connection.registerVirtualObject(QStringLiteral("/org/a11y"), m_fake.get(),
+                                                              QDBusConnection::SubPath);
+            },
+            Qt::BlockingQueuedConnection);
+        return registered;
+    }
+
     void publish()
     {
         QDBusConnection bus = QDBusConnection::connectToBus(QDBusConnection::SessionBus, kFakeName);
-        QVERIFY(bus.registerVirtualObject(QStringLiteral("/org/a11y"), m_fake.get(), QDBusConnection::SubPath));
+        QVERIFY(registerFake(bus));
         publishRegistry();
         QVERIFY(bus.registerService(kBusService));
     }
@@ -141,7 +156,7 @@ private:
     void publishRegistry()
     {
         QDBusConnection registry = QDBusConnection::connectToBus(QDBusConnection::SessionBus, kFakeRegistryName);
-        QVERIFY(registry.registerVirtualObject(QStringLiteral("/org/a11y"), m_fake.get(), QDBusConnection::SubPath));
+        QVERIFY(registerFake(registry));
         QVERIFY(registry.registerService(kRegistryService));
     }
 

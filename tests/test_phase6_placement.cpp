@@ -282,6 +282,8 @@ struct TestClient
     wp_fifo_manager_v1* fifoMgr = nullptr;
 #endif
     std::vector<std::unique_ptr<TestOutput>> outputs;
+    /// The surfaces of the X11 windows (ModeFixture::openX11).
+    std::vector<wl_surface*> x11Surfaces;
 
     std::vector<std::int32_t> advertisedIconSizes;
     bool iconSizesDone = false;
@@ -442,6 +444,9 @@ struct TestClient
 
     ~TestClient()
     {
+        for (wl_surface* const surface : x11Surfaces) {
+            wl_surface_destroy(surface);
+        }
         if (decorationMgr) {
             zxdg_decoration_manager_v1_destroy(decorationMgr);
         }
@@ -1388,7 +1393,7 @@ struct ModeFixture
     ViewId openX11(const char* appId, const std::function<void(ViewId)>& beforeMap = {})
     {
         const std::vector<SurfaceId> before = comp.surfaces().ids();
-        (void)wl_compositor_create_surface(client.compositor);
+        client.x11Surfaces.push_back(wl_compositor_create_surface(client.compositor));
         client.pump(comp);
         for (const SurfaceId surface : comp.surfaces().ids()) {
             if (!std::ranges::contains(before, surface)) {
@@ -11044,6 +11049,7 @@ private Q_SLOTS:
 
             wl_subsurface_destroy(popupChild);
             wl_surface_destroy(popupChildSurface);
+            xdg_positioner_destroy(edgePositioner);
             xdg_popup_destroy(edgePopup);
             xdg_surface_destroy(edgeXdg);
             wl_surface_destroy(edgeSurface);
