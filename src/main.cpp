@@ -42,7 +42,6 @@
 #include <QDBusConnection>
 #include <QDebug>
 #include <QDir>
-#include <QEvent>
 #include <QGuiApplication>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -1155,11 +1154,8 @@ int main(int argc, char* argv[])
         backendNotifier->setEnabled(false);
     }
     placementRouter.stop();
-    // session.quit ends the event loop before the loop writes its reply. One more pass writes one block (32 KiB) to
-    // each client, which is enough for that reply. The router then leaves its sockets to deleteLater().
+    // session.quit ends the event loop before the loop writes its reply, so the router writes it here.
     ipcRouter.stop(PhosphorIpc::IpcRouter::StopMode::Flush);
-    QCoreApplication::processEvents();
-    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     if (auto* const host = placementController.ipcHost()) {
         host->unregister();
     }
