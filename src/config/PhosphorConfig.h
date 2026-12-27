@@ -191,6 +191,35 @@ public:
         m_idleTimersOffByDefault = off;
     }
 
+    /// When @p skip is true, reload() never opens a configuration file and applies defaults only.
+    void setSkipFileLoad(bool skip) noexcept
+    {
+        m_skipFileLoad = skip;
+    }
+
+    /// When @p disabled is true, default session keybinds are never loaded and useDefaultBinds stays false.
+    void setDefaultBindsDisabled(bool disabled) noexcept
+    {
+        m_defaultBindsDisabled = disabled;
+        if (m_defaultBindsDisabled) {
+            m_data.useDefaultBinds = false;
+            m_data.binds.clear();
+        }
+    }
+
+    /// When @p disabled is true, default compositor swipe gestures and DnD edge workspace switching start disabled.
+    void setDefaultGesturesDisabled(bool disabled) noexcept
+    {
+        m_defaultGesturesDisabled = disabled;
+        if (m_defaultGesturesDisabled) {
+            m_data.gestures.swipe3Horizontal = SwipeGestureAction::None;
+            m_data.gestures.swipe3Vertical = SwipeGestureAction::None;
+            m_data.gestures.swipe4Horizontal = SwipeGestureAction::None;
+            m_data.gestures.swipe4Vertical = SwipeGestureAction::None;
+            m_data.gestures.dndEdgeWorkspaceSwitch = false;
+        }
+    }
+
     /// Load or reload the JSON file. Returns true when parsed cleanly (or file absent -> defaults).
     /// A wrong value of one setting does not count. The value from before stays, or the default at the first load.
     /// Returns false when the file exists but failed validation/parsing (defaults stay active).
@@ -264,6 +293,9 @@ private:
     bool m_usingDefaults = true;
     bool m_hasLoadedValidConfig = false;
     bool m_idleTimersOffByDefault = false;
+    bool m_skipFileLoad = false;
+    bool m_defaultBindsDisabled = false;
+    bool m_defaultGesturesDisabled = false;
     QString m_lastError;
     mutable std::set<std::pair<std::uintptr_t, std::uint64_t>> m_fallbackPlacedOutputs;
 };

@@ -2119,6 +2119,11 @@
                                 "type": "string"
                             },
                             {
+                                "description": "The names of all keyboard layouts, in index order.",
+                                "name": "layouts",
+                                "type": "array"
+                            },
+                            {
                                 "description": "The place of the pointer.",
                                 "name": "pointerX",
                                 "type": "number",

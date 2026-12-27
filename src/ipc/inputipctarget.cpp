@@ -74,9 +74,16 @@ QVariantMap InputIpcTarget::status()
     const CursorConfig& cur = inp.cursorConfig();
     const FocusConfig& foc = inp.focusConfig();
 
+    QStringList layouts;
+    layouts.reserve(static_cast<qsizetype>(count));
+    for (std::uint32_t i = 0; i < count; ++i) {
+        layouts.append(QString::fromStdString(inp.keymap().layoutName(i)));
+    }
+
     out.insert(QStringLiteral("layoutIndex"), static_cast<int>(wire.group));
     out.insert(QStringLiteral("layoutCount"), static_cast<int>(count));
     out.insert(QStringLiteral("layoutName"), QString::fromStdString(inp.keymap().layoutName(wire.group)));
+    out.insert(QStringLiteral("layouts"), layouts);
     out.insert(QStringLiteral("pointerX"), inp.pointerX());
     out.insert(QStringLiteral("pointerY"), inp.pointerY());
     out.insert(QStringLiteral("cursorTheme"), QString::fromStdString(m_compositor->effectiveCursorTheme()));

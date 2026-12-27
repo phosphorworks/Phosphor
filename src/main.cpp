@@ -29,6 +29,7 @@
 #include <qpa/PhosphorPlatformIntegration.h>
 #include <scripting/PluginHost.h>
 #include <session/DesktopNotifier.h>
+#include <session/KioskSession.h>
 #include <session/SessionManager.h>
 #include <session/TestSessionBus.h>
 #include <xwayland/XwaylandManager.h>
@@ -61,8 +62,11 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 
 namespace {
 
-int onTerminationSignal(int /*signalNumber*/, void* /*data*/)
+int onTerminationSignal(int /*signalNumber*/, void* data)
 {
+    if (auto* shuttingDown = static_cast<bool*>(data)) {
+        *shuttingDown = true;
+    }
     QCoreApplication::quit();
     return 0;
 }
@@ -158,8 +162,11 @@ void handleSurfaceDestroyed(void* userData, Phosphor::SurfaceId id)
     }
 }
 
-void handleBackendQuit(void* /*userData*/)
+void handleBackendQuit(void* userData)
 {
+    if (auto* shuttingDown = static_cast<bool*>(userData)) {
+        *shuttingDown = true;
+    }
     QCoreApplication::quit();
 }
 
@@ -347,7 +354,16 @@ int main(int argc, char* argv[])
         }
     }
 
-    QGuiApplication app(argc, argv);
+    QStringList rawArguments;
+    rawArguments.reserve(argc);
+    for (int i = 0; i < argc && argv[i]; ++i) {
+        rawArguments.append(QString::fromLocal8Bit(argv[i]));
+    }
+    // Pass only argv[0] to QGuiApplication so Qt does not consume Phosphor's --session flag
+    // (which Qt treats as X11 session-management -session <id>) or kiosk client arguments after --.
+    int qtArgc = argc > 0 ? 1 : 0;
+    char* qtArgv[2] = {argc > 0 ? argv[0] : nullptr, nullptr};
+    QGuiApplication app(qtArgc, qtArgv);
     if (injectedPhosphorQpa) {
         qunsetenv("QT_QPA_PLATFORM");
     }
@@ -356,8 +372,12 @@ int main(int argc, char* argv[])
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("Phosphor Wayland compositor"));
+    parser.setOptionsAfterPositionalArgumentsMode(QCommandLineParser::ParseAsPositionalArguments);
     parser.addHelpOption();
     parser.addVersionOption();
+    parser.addPositionalArgument(QStringLiteral("command"),
+                                 QStringLiteral("Client command and arguments for --kiosk mode (pass after --)."),
+                                 QStringLiteral("[-- command [args...]]"));
 
     QCommandLineOption backendOption(
         QStringList{QStringLiteral("b"), QStringLiteral("backend")},
@@ -440,6 +460,10 @@ int main(int argc, char* argv[])
         QStringLiteral("session"),
         QStringLiteral("Enable full desktop session integration (systemd/D-Bus env export, XDG autostart, logind, "
                        "and org.freedesktop.ScreenSaver)."));
+    QCommandLineOption kioskOption(
+        QStringLiteral("kiosk"),
+        QStringLiteral("Run a single client command in kiosk mode with session services, default keybinds, "
+                       "XWayland, placement, plugins, and state persistence disabled."));
     QCommandLineOption decorationModeOption(
         QStringLiteral("decoration-mode"), QStringLiteral("Window decoration mode: server (default), client, or auto."),
         QStringLiteral("mode"));
@@ -468,8 +492,18 @@ int main(int argc, char* argv[])
     parser.addOption(printX11DisplayOption);
     parser.addOption(configOption);
     parser.addOption(sessionOption);
+    parser.addOption(kioskOption);
     parser.addOption(decorationModeOption);
-    parser.process(app);
+    parser.process(rawArguments);
+
+    auto kioskParsed = Phosphor::parseKioskCommand(parser.isSet(kioskOption), parser.isSet(sessionOption),
+                                                   parser.positionalArguments());
+    if (!kioskParsed) {
+        QTextStream(stderr) << kioskParsed.error() << "\n";
+        return 2;
+    }
+    const std::optional<Phosphor::KioskCommand> kioskCommand = std::move(*kioskParsed);
+    const bool kioskMode = kioskCommand.has_value();
 
     const bool testMode = parser.isSet(testModeOption);
     if (!testMode && (parser.isSet(sessionBusOption) || parser.isSet(animationsOption))) {
@@ -619,7 +653,8 @@ int main(int argc, char* argv[])
 
     // Load config.json before backend/compositor initialization so startup-only
     // settings such as render.primaryGpu and render.explicitSync take effect immediately.
-    Phosphor::PhosphorConfigManager configManager(parser.value(configOption));
+    const bool hasExplicitConfig = parser.isSet(configOption) && !parser.value(configOption).isEmpty();
+    Phosphor::PhosphorConfigManager configManager(hasExplicitConfig ? parser.value(configOption) : QString{});
     {
         std::vector<Phosphor::ConfigBindEntry> cliBinds;
         cliBinds.reserve(userBinds.size());
@@ -636,7 +671,16 @@ int main(int argc, char* argv[])
             cliBinds.push_back(std::move(entry));
         }
         configManager.setCliBinds(std::move(cliBinds));
-        configManager.setIdleTimersOffByDefault(testMode);
+        if (kioskMode) {
+            if (!hasExplicitConfig) {
+                configManager.setSkipFileLoad(true);
+            }
+            configManager.setDefaultBindsDisabled(true);
+            configManager.setDefaultGesturesDisabled(true);
+            configManager.setIdleTimersOffByDefault(true);
+        } else {
+            configManager.setIdleTimersOffByDefault(testMode);
+        }
         (void)configManager.reload();
     }
 
@@ -673,7 +717,7 @@ int main(int argc, char* argv[])
     compositor.setDebugRenderMode(initialDebugMode);
     compositor.setFocusPolicy(focusPolicy);
     compositor.setRenderCompatibilityConfig(configManager.data().render);
-    if (!testMode || !qEnvironmentVariableIsEmpty("XDG_STATE_HOME")) {
+    if (!kioskMode && (!testMode || !qEnvironmentVariableIsEmpty("XDG_STATE_HOME"))) {
         (void)compositor.setSessionStorePath(Phosphor::SessionStore::defaultStatePath());
         // A nested window takes its size from its host, and it must not change what the real session keeps.
         const std::filesystem::path path = backendName == QLatin1String("drm") || testMode
@@ -729,19 +773,26 @@ int main(int argc, char* argv[])
     const QString waylandDisplayName = QString::fromUtf8(compositor.display().socketName().c_str());
     const QString ipcSocketPath = resolveSocketPath(QStringLiteral("phosphor"), waylandDisplayName);
 
-    const bool fullSession = parser.isSet(sessionOption) || (backendName == QLatin1String("drm") && !testMode);
+    bool shuttingDown = false;
+    const bool fullSession =
+        !kioskMode && (parser.isSet(sessionOption) || (backendName == QLatin1String("drm") && !testMode));
     Phosphor::SessionManagerOptions sessionOpts;
     sessionOpts.waylandDisplay = waylandDisplayName;
     sessionOpts.ipcSocketPath = ipcSocketPath;
-    sessionOpts.lockCommand = configManager.data().lockCommand;
-    sessionOpts.lockBeforeSleep = configManager.data().lockBeforeSleep;
-    sessionOpts.idleLockTimeoutSec = configManager.data().idleLockTimeoutSec;
+    sessionOpts.enableLocking = !kioskMode;
+    sessionOpts.lockCommand = kioskMode ? QStringList{} : configManager.data().lockCommand;
+    sessionOpts.lockBeforeSleep = !kioskMode && configManager.data().lockBeforeSleep;
+    sessionOpts.idleLockTimeoutSec = kioskMode ? 0 : configManager.data().idleLockTimeoutSec;
     sessionOpts.idleDpmsTimeoutSec = configManager.data().idleDpmsTimeoutSec;
     sessionOpts.exportEnvironment = fullSession;
     sessionOpts.enableAutostart = fullSession;
     sessionOpts.enableStartupCommands = fullSession;
     sessionOpts.connectLogind = fullSession;
     sessionOpts.enableScreenSaverBridge = fullSession;
+    sessionOpts.quitCallback = [&shuttingDown]() {
+        shuttingDown = true;
+        QCoreApplication::quit();
+    };
     Phosphor::SessionManager sessionManager(&compositor, std::move(sessionOpts));
     // The selected font can appear or go away while Phosphor runs. Queued: a title bar can register the fonts.
     QObject::connect(
@@ -758,20 +809,25 @@ int main(int argc, char* argv[])
     cmdRunnerCtx.printX11Display = parser.isSet(printX11DisplayOption);
     compositor.input().setCommandRunner(&handleUserCommandBind, &cmdRunnerCtx);
 
-    Phosphor::XwaylandManager xwaylandManager;
-    cmdRunnerCtx.xwaylandManager = &xwaylandManager;
-    const bool startXwayland = !parser.isSet(noXwaylandOption) && configManager.data().xwaylandEnabled;
+    std::unique_ptr<Phosphor::XwaylandManager> xwaylandManager;
+    const bool startXwayland = !kioskMode && !parser.isSet(noXwaylandOption) && configManager.data().xwaylandEnabled;
     if (startXwayland) {
+        xwaylandManager = std::make_unique<Phosphor::XwaylandManager>();
+        cmdRunnerCtx.xwaylandManager = xwaylandManager.get();
         Phosphor::XwaylandOptions xwOpts;
         xwOpts.scaleMode = hasXwaylandScaleOverride ? xwaylandScaleMode : configManager.data().xwaylandScaleMode;
         Phosphor::XwaylandManagerCallbacks xwCbs{&cmdRunnerCtx, &handleXwaylandReady, &handleXwaylandStopped};
-        if (!xwaylandManager.start(compositor, xwOpts, xwCbs)) {
+        if (!xwaylandManager->start(compositor, xwOpts, xwCbs)) {
             QTextStream(stderr) << "Warning: failed to start rootless XWayland\n";
         }
     }
 
     // Apply loaded JSON config, then re-apply explicit CLI flags so CLI wins at startup.
-    configManager.applyTo(compositor, startXwayland ? &xwaylandManager : nullptr, &sessionManager);
+    configManager.applyTo(compositor, startXwayland ? xwaylandManager.get() : nullptr, &sessionManager);
+    if (kioskMode) {
+        sessionManager.setIdleLockTimeoutSec(0);
+        sessionManager.setLockBeforeSleep(false);
+    }
     // Test mode with no config file turns animations off, so that a test sees each window at its final geometry.
     // Every later effects config (config.reload, the placement engine's settings) keeps them off.
     compositor.setAnimationsForcedOff(testMode && configManager.usingDefaults() && !parser.isSet(animationsOption));
@@ -781,8 +837,8 @@ int main(int argc, char* argv[])
     if (parser.isSet(focusPolicyOption)) {
         compositor.setFocusPolicy(focusPolicy);
     }
-    if (hasXwaylandScaleOverride && startXwayland) {
-        xwaylandManager.setScaleMode(xwaylandScaleMode);
+    if (hasXwaylandScaleOverride && startXwayland && xwaylandManager) {
+        xwaylandManager->setScaleMode(xwaylandScaleMode);
     }
     if (hasXkbOverride) {
         Phosphor::KeyboardConfig mergedKb = compositor.input().keyboardConfig();
@@ -815,167 +871,202 @@ int main(int argc, char* argv[])
         return static_cast<std::uint32_t>(compositor.currentMonotonicNs() / 1'000'000ULL);
     };
 
-    Phosphor::PlacementControllerOptions placementOpts;
-    placementOpts.gpuDevice = &gpuDevice;
-    placementOpts.renderer = &renderer;
-    placementOpts.childProcessEnvironment = [&sessionManager]() {
-        return sessionManager.childProcessEnvironment();
-    };
-    Phosphor::PlacementController placementController(&compositor, placementOpts);
+    std::unique_ptr<Phosphor::PlacementController> placementController;
     std::unique_ptr<Phosphor::DesktopNotifier> notifier;
-    if (!testMode || parser.isSet(sessionBusOption)) {
-        notifier = std::make_unique<Phosphor::DesktopNotifier>(QDBusConnection::sessionBus());
-        QObject::connect(&placementController, &Phosphor::PlacementController::engineFileMistake, notifier.get(),
-                         [&notifier](const QString& message) {
-                             notifier->show(PhosphorFsLoader::settingsFileMessageTitle(), message);
-                         });
-        // The engine holds only what it did not tell yet. A message that waits for its server is here. A lock that
-        // fails ends without a call of lockedChanged(), so both hold the messages when the lock is complete.
-        QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, notifier.get(),
-                         &Phosphor::DesktopNotifier::setHeld);
-        notifier->setHeld(compositor.isSessionLocked());
-    }
-    QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, &placementController,
-                     &Phosphor::PlacementController::setEngineFileMessagesHeld);
-    placementController.setEngineFileMessagesHeld(compositor.isSessionLocked());
-    if (!placementController.start()) {
-        QTextStream(stderr) << "Warning: failed to start in-process placement runtime\n";
-    }
     auto* const platform = Phosphor::PhosphorPlatformIntegration::instance();
-    if (platform && (!testMode || parser.isSet(sessionBusOption))) {
-        platform->startAccessibility(QDBusConnection::sessionBus());
-    }
+    std::unique_ptr<Phosphor::PluginHost> pluginHost;
 
-    Phosphor::PluginHost pluginHost(&compositor);
-    pluginHost.setPartsProvider([&placementController](Phosphor::WorkspaceId workspace) {
-        return placementController.describeParts(workspace);
-    });
-    pluginHost.applyConfig(configManager.data().plugins);
-    compositor.setPluginActionInvoker(
-        [&pluginHost](std::string_view pluginId, std::string_view actionName, std::string_view arg) -> bool {
+    if (!kioskMode) {
+        Phosphor::PlacementControllerOptions placementOpts;
+        placementOpts.gpuDevice = &gpuDevice;
+        placementOpts.renderer = &renderer;
+        placementOpts.childProcessEnvironment = [&sessionManager]() {
+            return sessionManager.childProcessEnvironment();
+        };
+        placementController = std::make_unique<Phosphor::PlacementController>(&compositor, placementOpts);
+        if (!testMode || parser.isSet(sessionBusOption)) {
+            notifier = std::make_unique<Phosphor::DesktopNotifier>(QDBusConnection::sessionBus());
+            QObject::connect(placementController.get(), &Phosphor::PlacementController::engineFileMistake,
+                             notifier.get(), [&notifier](const QString& message) {
+                                 notifier->show(PhosphorFsLoader::settingsFileMessageTitle(), message);
+                             });
+            // The engine holds only what it did not tell yet. A message that waits for its server is here. A lock that
+            // fails ends without a call of lockedChanged(), so both hold the messages when the lock is complete.
+            QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, notifier.get(),
+                             &Phosphor::DesktopNotifier::setHeld);
+            notifier->setHeld(compositor.isSessionLocked());
+        }
+        QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, placementController.get(),
+                         &Phosphor::PlacementController::setEngineFileMessagesHeld);
+        placementController->setEngineFileMessagesHeld(compositor.isSessionLocked());
+        if (!placementController->start()) {
+            QTextStream(stderr) << "Warning: failed to start in-process placement runtime\n";
+        }
+        if (platform && (!testMode || parser.isSet(sessionBusOption))) {
+            platform->startAccessibility(QDBusConnection::sessionBus());
+        }
+
+        pluginHost = std::make_unique<Phosphor::PluginHost>(&compositor);
+        pluginHost->setPartsProvider([&placementController](Phosphor::WorkspaceId workspace) {
+            return placementController->describeParts(workspace);
+        });
+        pluginHost->applyConfig(configManager.data().plugins);
+        compositor.setPluginActionInvoker([&pluginHost](std::string_view pluginId, std::string_view actionName,
+                                                        std::string_view arg) -> bool {
             QVariantMap args;
             if (!arg.empty()) {
                 args.insert(QStringLiteral("arg"), QString::fromUtf8(arg.data(), static_cast<qsizetype>(arg.size())));
             }
-            const Phosphor::PluginInvokeResult res = pluginHost.invokeAction(
+            const Phosphor::PluginInvokeResult res = pluginHost->invokeAction(
                 QString::fromUtf8(pluginId.data(), static_cast<qsizetype>(pluginId.size())),
                 QString::fromUtf8(actionName.data(), static_cast<qsizetype>(actionName.size())), args);
             return res.ok;
         });
+    }
 
     PhosphorIpc::IpcRouter ipcRouter;
     // Only the targets of the placement engine, for clients that do not know which program places the windows.
-    PhosphorIpc::IpcRouter placementRouter;
-    Phosphor::OutputsIpcTarget outputsIpcTarget(&compositor, &placementController, &ipcRouter);
-    QObject::connect(&placementController, &Phosphor::PlacementController::outputAdded, &placementController,
-                     [&outputConfiguration](Phosphor::OutputId oid) {
-                         outputConfiguration.apply(oid);
-                     });
-    Phosphor::WindowsIpcTarget windowsIpcTarget(&compositor, &placementController, &ipcRouter);
-    Phosphor::WorkspacesIpcTarget workspacesIpcTarget(&compositor, &placementController, &ipcRouter);
+    std::unique_ptr<PhosphorIpc::IpcRouter> placementRouter;
+    Phosphor::OutputsIpcTarget outputsIpcTarget(&compositor, placementController.get(), &ipcRouter);
     Phosphor::SessionIpcTarget sessionIpcTarget(&compositor, &sessionManager, &ipcRouter);
-    Phosphor::ConfigIpcTarget configIpcTarget(&configManager, &compositor, startXwayland ? &xwaylandManager : nullptr,
-                                              &sessionManager, &ipcRouter);
-    Phosphor::BindsIpcTarget bindsIpcTarget(&compositor, &configManager, startXwayland ? &xwaylandManager : nullptr,
-                                            &sessionManager, &ipcRouter);
-    Phosphor::EffectsIpcTarget effectsIpcTarget(&compositor, &ipcRouter);
-    effectsIpcTarget.setPlacementController(&placementController);
-    configIpcTarget.setPlacementController(&placementController);
     Phosphor::AccessibilityIpcTarget accessibilityIpcTarget(&compositor, &ipcRouter);
     Phosphor::InputIpcTarget inputIpcTarget(&compositor, &ipcRouter);
-    Phosphor::ShortcutsIpcTarget shortcutsIpcTarget(&compositor, &ipcRouter);
-    Phosphor::PluginsIpcTarget pluginsIpcTarget(&pluginHost, &ipcRouter);
-    configIpcTarget.setPluginHost(&pluginHost);
-    bindsIpcTarget.setPluginHost(&pluginHost);
-    Phosphor::ConfigFileWatcherHooks configWatcherHooks;
-    configWatcherHooks.enabled = [&configManager]() {
-        return configManager.data().configWatchReload;
-    };
-    const auto watchLock = [&compositor]() {
-        if (!compositor.isSessionLocked()) {
-            return Phosphor::ConfigWatchLock::Unlocked;
+
+    std::unique_ptr<Phosphor::WindowsIpcTarget> windowsIpcTarget;
+    std::unique_ptr<Phosphor::WorkspacesIpcTarget> workspacesIpcTarget;
+    std::unique_ptr<Phosphor::ConfigIpcTarget> configIpcTarget;
+    std::unique_ptr<Phosphor::BindsIpcTarget> bindsIpcTarget;
+    std::unique_ptr<Phosphor::EffectsIpcTarget> effectsIpcTarget;
+    std::unique_ptr<Phosphor::ShortcutsIpcTarget> shortcutsIpcTarget;
+    std::unique_ptr<Phosphor::PluginsIpcTarget> pluginsIpcTarget;
+    std::unique_ptr<Phosphor::ConfigFileWatcher> configWatcher;
+    std::unique_ptr<Phosphor::ConfigFileNotice> configNotice;
+
+    const auto registerIpcTarget = [&ipcRouter, kioskMode, testMode](const QString& name, QObject* target) {
+        if (!kioskMode || Phosphor::isKioskAllowedTarget(name, testMode)) {
+            (void)ipcRouter.registerTarget(name, target);
         }
-        return compositor.sessionLock().hasPendingLockedOutputs() ? Phosphor::ConfigWatchLock::Locking
-                                                                  : Phosphor::ConfigWatchLock::Locked;
     };
-    configWatcherHooks.lock = watchLock;
-    configWatcherHooks.loaded = [&configManager]() {
-        return configManager.loadedFingerprint();
-    };
-    configWatcherHooks.reload = [&configIpcTarget]() {
-        (void)configIpcTarget.reload();
-    };
-    Phosphor::ConfigFileWatcher configWatcher(configManager.configPath(), std::move(configWatcherHooks));
-    QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, &configWatcher,
-                     &Phosphor::ConfigFileWatcher::onSessionLockedChanged);
 
-    Phosphor::ConfigFileNotice configNotice(configManager.configPath(), [&configManager](const QJsonObject& content) {
-        return configManager.check(content);
-    });
-    if (notifier) {
-        QObject::connect(&configNotice, &Phosphor::ConfigFileNotice::mistakeFound, notifier.get(),
-                         [&notifier](const QString& message) {
-                             notifier->show(PhosphorFsLoader::settingsFileMessageTitle(), message);
+    registerIpcTarget(QStringLiteral("outputs"), &outputsIpcTarget);
+    registerIpcTarget(QStringLiteral("session"), &sessionIpcTarget);
+    registerIpcTarget(QStringLiteral("accessibility"), &accessibilityIpcTarget);
+    registerIpcTarget(QStringLiteral("input"), &inputIpcTarget);
+
+    if (!kioskMode) {
+        placementRouter = std::make_unique<PhosphorIpc::IpcRouter>();
+        QObject::connect(placementController.get(), &Phosphor::PlacementController::outputAdded,
+                         placementController.get(), [&outputConfiguration](Phosphor::OutputId oid) {
+                             outputConfiguration.apply(oid);
                          });
-        QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, &configNotice,
-                         &Phosphor::ConfigFileNotice::setHeld);
-        configNotice.setHeld(compositor.isSessionLocked());
-        configNotice.setFollowing(configManager.data().configWatchReload);
-        configNotice.start();
+        windowsIpcTarget =
+            std::make_unique<Phosphor::WindowsIpcTarget>(&compositor, placementController.get(), &ipcRouter);
+        workspacesIpcTarget =
+            std::make_unique<Phosphor::WorkspacesIpcTarget>(&compositor, placementController.get(), &ipcRouter);
+        configIpcTarget = std::make_unique<Phosphor::ConfigIpcTarget>(
+            &configManager, &compositor, startXwayland ? xwaylandManager.get() : nullptr, &sessionManager, &ipcRouter);
+        bindsIpcTarget = std::make_unique<Phosphor::BindsIpcTarget>(
+            &compositor, &configManager, startXwayland ? xwaylandManager.get() : nullptr, &sessionManager, &ipcRouter);
+        effectsIpcTarget = std::make_unique<Phosphor::EffectsIpcTarget>(&compositor, &ipcRouter);
+        effectsIpcTarget->setPlacementController(placementController.get());
+        configIpcTarget->setPlacementController(placementController.get());
+        shortcutsIpcTarget = std::make_unique<Phosphor::ShortcutsIpcTarget>(&compositor, &ipcRouter);
+        pluginsIpcTarget = std::make_unique<Phosphor::PluginsIpcTarget>(pluginHost.get(), &ipcRouter);
+        configIpcTarget->setPluginHost(pluginHost.get());
+        bindsIpcTarget->setPluginHost(pluginHost.get());
+
+        Phosphor::ConfigFileWatcherHooks configWatcherHooks;
+        configWatcherHooks.enabled = [&configManager]() {
+            return configManager.data().configWatchReload;
+        };
+        const auto watchLock = [&compositor]() {
+            if (!compositor.isSessionLocked()) {
+                return Phosphor::ConfigWatchLock::Unlocked;
+            }
+            return compositor.sessionLock().hasPendingLockedOutputs() ? Phosphor::ConfigWatchLock::Locking
+                                                                      : Phosphor::ConfigWatchLock::Locked;
+        };
+        configWatcherHooks.lock = watchLock;
+        configWatcherHooks.loaded = [&configManager]() {
+            return configManager.loadedFingerprint();
+        };
+        configWatcherHooks.reload = [&configIpcTarget]() {
+            (void)configIpcTarget->reload();
+        };
+        configWatcher =
+            std::make_unique<Phosphor::ConfigFileWatcher>(configManager.configPath(), std::move(configWatcherHooks));
+        QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, configWatcher.get(),
+                         &Phosphor::ConfigFileWatcher::onSessionLockedChanged);
+
+        configNotice = std::make_unique<Phosphor::ConfigFileNotice>(configManager.configPath(),
+                                                                    [&configManager](const QJsonObject& content) {
+                                                                        return configManager.check(content);
+                                                                    });
+        if (notifier) {
+            QObject::connect(configNotice.get(), &Phosphor::ConfigFileNotice::mistakeFound, notifier.get(),
+                             [&notifier](const QString& message) {
+                                 notifier->show(PhosphorFsLoader::settingsFileMessageTitle(), message);
+                             });
+            QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, configNotice.get(),
+                             &Phosphor::ConfigFileNotice::setHeld);
+            configNotice->setHeld(compositor.isSessionLocked());
+            configNotice->setFollowing(configManager.data().configWatchReload);
+            configNotice->start();
+        }
+
+        // The files of the placement engine follow the same rules. A lock that fails ends without a call of
+        // lockedChanged(), so the engine stops reading them when the lock is complete.
+        const auto updateEngineFileReload = [&configManager, &placementController, watchLock]() {
+            placementController->setEngineFileReloadEnabled(configManager.data().configWatchReload
+                                                            && watchLock() != Phosphor::ConfigWatchLock::Locked);
+        };
+        QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, placementController.get(),
+                         updateEngineFileReload);
+        updateEngineFileReload();
+
+        // A reload that somebody asks for also tells a mistake when Phosphor does not follow the file.
+        const auto updateConfigNotice = [&configManager, &configNotice]() {
+            configNotice->setFollowing(configManager.data().configWatchReload);
+            configNotice->checkOnce();
+        };
+        configIpcTarget->setOnReloadedCallback(
+            [&bindsIpcTarget, &configWatcher, updateConfigNotice, updateEngineFileReload]() {
+                configWatcher->onLoaded();
+                updateConfigNotice();
+                updateEngineFileReload();
+                bindsIpcTarget->emitReloaded();
+            });
+        bindsIpcTarget->setOnReloadedCallback(
+            [&configIpcTarget, &configWatcher, updateConfigNotice, updateEngineFileReload](bool ok) {
+                configWatcher->onLoaded();
+                updateConfigNotice();
+                updateEngineFileReload();
+                configIpcTarget->emitReloaded(ok);
+            });
+
+        registerIpcTarget(QStringLiteral("windows"), windowsIpcTarget.get());
+        registerIpcTarget(QStringLiteral("workspaces"), workspacesIpcTarget.get());
+        registerIpcTarget(QStringLiteral("plugins"), pluginsIpcTarget.get());
+        registerIpcTarget(QStringLiteral("config"), configIpcTarget.get());
+        registerIpcTarget(QStringLiteral("binds"), bindsIpcTarget.get());
+        registerIpcTarget(QStringLiteral("effects"), effectsIpcTarget.get());
+        registerIpcTarget(QStringLiteral("shortcuts"), shortcutsIpcTarget.get());
     }
-
-    // The files of the placement engine follow the same rules. A lock that fails ends without a call of
-    // lockedChanged(), so the engine stops reading them when the lock is complete.
-    const auto updateEngineFileReload = [&configManager, &placementController, watchLock]() {
-        placementController.setEngineFileReloadEnabled(configManager.data().configWatchReload
-                                                       && watchLock() != Phosphor::ConfigWatchLock::Locked);
-    };
-    QObject::connect(&sessionManager, &Phosphor::SessionManager::lockedChanged, &placementController,
-                     updateEngineFileReload);
-    updateEngineFileReload();
-
-    // A reload that somebody asks for also tells a mistake when Phosphor does not follow the file.
-    const auto updateConfigNotice = [&configManager, &configNotice]() {
-        configNotice.setFollowing(configManager.data().configWatchReload);
-        configNotice.checkOnce();
-    };
-    configIpcTarget.setOnReloadedCallback(
-        [&bindsIpcTarget, &configWatcher, updateConfigNotice, updateEngineFileReload]() {
-            configWatcher.onLoaded();
-            updateConfigNotice();
-            updateEngineFileReload();
-            bindsIpcTarget.emitReloaded();
-        });
-    bindsIpcTarget.setOnReloadedCallback(
-        [&configIpcTarget, &configWatcher, updateConfigNotice, updateEngineFileReload](bool ok) {
-            configWatcher.onLoaded();
-            updateConfigNotice();
-            updateEngineFileReload();
-            configIpcTarget.emitReloaded(ok);
-        });
-
-    (void)ipcRouter.registerTarget(QStringLiteral("outputs"), &outputsIpcTarget);
-    (void)ipcRouter.registerTarget(QStringLiteral("windows"), &windowsIpcTarget);
-    (void)ipcRouter.registerTarget(QStringLiteral("workspaces"), &workspacesIpcTarget);
-    (void)ipcRouter.registerTarget(QStringLiteral("plugins"), &pluginsIpcTarget);
-    (void)ipcRouter.registerTarget(QStringLiteral("session"), &sessionIpcTarget);
-    (void)ipcRouter.registerTarget(QStringLiteral("config"), &configIpcTarget);
-    (void)ipcRouter.registerTarget(QStringLiteral("binds"), &bindsIpcTarget);
-    (void)ipcRouter.registerTarget(QStringLiteral("effects"), &effectsIpcTarget);
-    (void)ipcRouter.registerTarget(QStringLiteral("accessibility"), &accessibilityIpcTarget);
-    (void)ipcRouter.registerTarget(QStringLiteral("input"), &inputIpcTarget);
-    (void)ipcRouter.registerTarget(QStringLiteral("shortcuts"), &shortcutsIpcTarget);
 
     std::unique_ptr<Phosphor::TestIpcTarget> testIpcTarget;
     if (testMode) {
         testIpcTarget = std::make_unique<Phosphor::TestIpcTarget>(&compositor, &gpuDevice, &renderer, monotonicNowMs);
-        (void)ipcRouter.registerTarget(QStringLiteral("test"), testIpcTarget.get());
+        registerIpcTarget(QStringLiteral("test"), testIpcTarget.get());
     }
     Phosphor::setIpcFunctionTables(ipcRouter);
-    for (PhosphorIpc::IpcRouter* const router : {&ipcRouter, &placementRouter}) {
-        router->setAccessCheck(Phosphor::lockedSessionCheck(compositor, placementController));
-        if (auto* const host = placementController.ipcHost(); host && !host->registerOn(*router)) {
-            QTextStream(stderr) << "Error: an IPC target of the placement engine has the name of another target\n";
+    if (kioskMode) {
+        ipcRouter.setAccessCheck(Phosphor::kioskSessionCheck(compositor, testMode));
+    } else {
+        for (PhosphorIpc::IpcRouter* const router : {&ipcRouter, placementRouter.get()}) {
+            router->setAccessCheck(Phosphor::lockedSessionCheck(compositor, placementController.get()));
+            if (auto* const host = placementController->ipcHost(); host && !host->registerOn(*router)) {
+                QTextStream(stderr) << "Error: an IPC target of the placement engine has the name of another target\n";
+            }
         }
     }
     if (!ipcSocketPath.isEmpty()) {
@@ -984,14 +1075,16 @@ int main(int argc, char* argv[])
         }
     }
     // A client that connects expects an engine, so without one there is no socket.
-    if (const QString path = resolveSocketPath(QString(PhosphorPlacementIpc::SocketRole), waylandDisplayName);
-        placementController.ipcHost() && !path.isEmpty()) {
-        if (placementRouter.start(path)) {
-            sessionManager.setPlacementSocketPath(path);
-            cmdRunnerCtx.placementSocketPath = path;
-        } else {
-            QTextStream(stderr) << "Error: failed to bind the placement socket at " << path
-                                << ". Another process can have it\n";
+    if (!kioskMode && placementController && placementRouter) {
+        if (const QString path = resolveSocketPath(QString(PhosphorPlacementIpc::SocketRole), waylandDisplayName);
+            placementController->ipcHost() && !path.isEmpty()) {
+            if (placementRouter->start(path)) {
+                sessionManager.setPlacementSocketPath(path);
+                cmdRunnerCtx.placementSocketPath = path;
+            } else {
+                QTextStream(stderr) << "Error: failed to bind the placement socket at " << path
+                                    << ". Another process can have it\n";
+            }
         }
     }
 
@@ -1000,19 +1093,21 @@ int main(int argc, char* argv[])
         Phosphor::SessionManager* session = nullptr;
         Phosphor::ConfigIpcTarget* configIpc = nullptr;
     };
-    BindActionContext bindActionCtx{&sessionManager, &configIpcTarget};
+    BindActionContext bindActionCtx{&sessionManager, configIpcTarget.get()};
     Phosphor::BindActionHooks bindActionHooks;
     bindActionHooks.userData = &bindActionCtx;
-    bindActionHooks.onLock = [](void* data) {
-        if (auto* ctx = static_cast<BindActionContext*>(data); ctx && ctx->session) {
-            (void)ctx->session->requestLock();
-        }
-    };
-    bindActionHooks.onReloadConfig = [](void* data) {
-        if (auto* ctx = static_cast<BindActionContext*>(data); ctx && ctx->configIpc) {
-            (void)ctx->configIpc->reload();
-        }
-    };
+    if (!kioskMode) {
+        bindActionHooks.onLock = [](void* data) {
+            if (auto* ctx = static_cast<BindActionContext*>(data); ctx && ctx->session) {
+                (void)ctx->session->requestLock();
+            }
+        };
+        bindActionHooks.onReloadConfig = [](void* data) {
+            if (auto* ctx = static_cast<BindActionContext*>(data); ctx && ctx->configIpc) {
+                (void)ctx->configIpc->reload();
+            }
+        };
+    }
     bindActionHooks.onQuit = [](void* data) {
         if (auto* ctx = static_cast<BindActionContext*>(data); ctx && ctx->session) {
             (void)ctx->session->requestQuit();
@@ -1028,20 +1123,21 @@ int main(int argc, char* argv[])
     // Handle SIGINT and SIGTERM through libwayland's signalfd event source on
     // the main thread (completely async-signal-safe).
     wl_event_source* sigIntSource =
-        wl_event_loop_add_signal(compositor.display().eventLoop(), SIGINT, &onTerminationSignal, nullptr);
+        wl_event_loop_add_signal(compositor.display().eventLoop(), SIGINT, &onTerminationSignal, &shuttingDown);
     wl_event_source* sigTermSource =
-        wl_event_loop_add_signal(compositor.display().eventLoop(), SIGTERM, &onTerminationSignal, nullptr);
+        wl_event_loop_add_signal(compositor.display().eventLoop(), SIGTERM, &onTerminationSignal, &shuttingDown);
 
     // The frame clock: one tick at each vblank of the output grid, at absolute CLOCK_MONOTONIC deadlines.
     // A tick runs the full render pipeline. When render.vfrIdle is on and the scene is idle, the clock
     // steps down to about 10 ticks per second until a client, a device or the backend has an event.
     bool frameClockIdle = false;
-    const auto armFrameClock = [&frameTimer, &frameClockIdle, &compositor, &app](bool idle) {
+    const auto armFrameClock = [&frameTimer, &frameClockIdle, &compositor, &app, &shuttingDown](bool idle) {
         constexpr std::uint64_t kIdleTickNs = 100'000'000ULL;
         const std::uint64_t nowNs = compositor.currentMonotonicNs();
         if (!frameTimer.armAt(compositor.nextFrameTickNs(idle ? nowNs + kIdleTickNs : nowNs))) {
             // Without the timer no frame renders again. Stop with an error, not with a frozen screen.
             // The exit is queued, so that it also works for the first arm, before the event loop runs.
+            shuttingDown = true;
             QTextStream(stderr) << "Failed to arm the Phosphor frame timer\n";
             QMetaObject::invokeMethod(
                 &app,
@@ -1070,11 +1166,12 @@ int main(int argc, char* argv[])
     QTimer hostWakeTimer;
     hostWakeTimer.setSingleShot(true);
     QObject::connect(&hostWakeTimer, &QTimer::timeout, &app,
-                     [&compositor, &renderer, &monotonicNowMs, &wakeFrameClock]() {
+                     [&compositor, &renderer, &monotonicNowMs, &wakeFrameClock, &shuttingDown]() {
                          wakeFrameClock();
                          compositor.display().dispatchPending(0);
                          if (Phosphor::IBackend* b = compositor.backend()) {
                              if (!b->dispatchEvents()) {
+                                 shuttingDown = true;
                                  QCoreApplication::quit();
                                  return;
                              }
@@ -1085,16 +1182,17 @@ int main(int argc, char* argv[])
     FrameWakeContext wakeCtx{&hostWakeTimer};
     std::unique_ptr<QSocketNotifier> backendNotifier;
     if (Phosphor::IBackend* b = compositor.backend()) {
-        b->setQuitCallback(&handleBackendQuit, nullptr);
+        b->setQuitCallback(&handleBackendQuit, &shuttingDown);
         b->setFrameReadyCallback(&handleHostFrameReady, &wakeCtx);
         if (b->eventFd() >= 0) {
             backendNotifier = std::make_unique<QSocketNotifier>(b->eventFd(), QSocketNotifier::Read);
             QSocketNotifier* notifierPtr = backendNotifier.get();
             QObject::connect(notifierPtr, &QSocketNotifier::activated, &app,
-                             [&compositor, notifierPtr, &wakeFrameClock]() {
+                             [&compositor, notifierPtr, &wakeFrameClock, &shuttingDown]() {
                                  wakeFrameClock();
                                  if (Phosphor::IBackend* bk = compositor.backend()) {
                                      if (!bk->dispatchEvents()) {
+                                         shuttingDown = true;
                                          notifierPtr->setEnabled(false);
                                          QCoreApplication::quit();
                                      }
@@ -1105,7 +1203,7 @@ int main(int argc, char* argv[])
 
     QSocketNotifier frameNotifier(frameTimer.fd(), QSocketNotifier::Read);
     QObject::connect(&frameNotifier, &QSocketNotifier::activated, &app,
-                     [&compositor, &renderer, &monotonicNowMs, &frameTimer, &armFrameClock]() {
+                     [&compositor, &renderer, &monotonicNowMs, &frameTimer, &armFrameClock, &shuttingDown]() {
                          if (frameTimer.drain() == 0) {
                              return;
                          }
@@ -1115,6 +1213,7 @@ int main(int argc, char* argv[])
                          compositor.display().dispatchPending(0);
                          if (Phosphor::IBackend* b = compositor.backend()) {
                              if (!b->dispatchEvents()) {
+                                 shuttingDown = true;
                                  compositor.endFrameTick();
                                  QCoreApplication::quit();
                                  return;
@@ -1130,25 +1229,47 @@ int main(int argc, char* argv[])
     (void)renderer.renderFrame(compositor, monotonicNowMs(), /*forceRenderAll=*/true);
     compositor.display().flushClients();
 
-    // Announce bound sockets once startup rendering completes and the event loop
-    // is actively serving Wayland and IPC requests.
-    if (parser.isSet(printSocketOption) || parser.isSet(printIpcSocketOption)) {
+    std::unique_ptr<Phosphor::KioskSession> kioskSession;
+    if (kioskMode) {
+        QProcessEnvironment kioskEnv = Phosphor::buildKioskChildEnvironment(QProcessEnvironment::systemEnvironment(),
+                                                                            waylandDisplayName, ipcRouter.socketPath());
+        kioskSession = std::make_unique<Phosphor::KioskSession>(*kioskCommand, std::move(kioskEnv));
+        QObject::connect(kioskSession.get(), &Phosphor::KioskSession::exited, &app, [&shuttingDown](int code) {
+            shuttingDown = true;
+            QCoreApplication::exit(code);
+        });
+    }
+
+    // Announce bound sockets and start the kiosk client once startup rendering completes and
+    // the event loop is actively serving Wayland and IPC requests.
+    if (parser.isSet(printSocketOption) || parser.isSet(printIpcSocketOption) || kioskSession) {
         QTimer::singleShot(0, &app, [&]() {
-            QTextStream out(stdout);
-            if (parser.isSet(printSocketOption)) {
-                out << waylandDisplayName << "\n";
+            if (parser.isSet(printSocketOption) || parser.isSet(printIpcSocketOption)) {
+                QTextStream out(stdout);
+                if (parser.isSet(printSocketOption)) {
+                    out << waylandDisplayName << "\n";
+                }
+                if (parser.isSet(printIpcSocketOption)) {
+                    out << ipcRouter.socketPath() << "\n";
+                }
+                out.flush();
             }
-            if (parser.isSet(printIpcSocketOption)) {
-                out << ipcRouter.socketPath() << "\n";
+            if (kioskSession && !shuttingDown) {
+                (void)kioskSession->start();
             }
-            out.flush();
         });
     }
 
     const int exitCode = app.exec();
-    configWatcher.stop();
-    configIpcTarget.setOnReloadedCallback({});
-    bindsIpcTarget.setOnReloadedCallback({});
+    if (configWatcher) {
+        configWatcher->stop();
+    }
+    if (configIpcTarget) {
+        configIpcTarget->setOnReloadedCallback({});
+    }
+    if (bindsIpcTarget) {
+        bindsIpcTarget->setOnReloadedCallback({});
+    }
     frameNotifier.setEnabled(false);
     frameTimer.disarm();
     hostWakeTimer.stop();
@@ -1156,44 +1277,71 @@ int main(int argc, char* argv[])
     if (backendNotifier) {
         backendNotifier->setEnabled(false);
     }
-    placementRouter.stop();
+    if (placementRouter) {
+        placementRouter->stop();
+    }
     // session.quit ends the event loop before the loop writes its reply, so the router writes it here.
     ipcRouter.stop(PhosphorIpc::IpcRouter::StopMode::Flush);
-    if (auto* const host = placementController.ipcHost()) {
-        host->unregister();
+    if (kioskSession) {
+        kioskSession->stop();
+    }
+    if (placementController) {
+        if (auto* const host = placementController->ipcHost()) {
+            host->unregister();
+        }
     }
     if (testIpcTarget) {
         ipcRouter.unregisterTarget(QStringLiteral("test"), testIpcTarget.get());
         testIpcTarget.reset();
     }
-    ipcRouter.unregisterTarget(QStringLiteral("shortcuts"), &shortcutsIpcTarget);
+    if (shortcutsIpcTarget) {
+        ipcRouter.unregisterTarget(QStringLiteral("shortcuts"), shortcutsIpcTarget.get());
+    }
     ipcRouter.unregisterTarget(QStringLiteral("input"), &inputIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("accessibility"), &accessibilityIpcTarget);
-    ipcRouter.unregisterTarget(QStringLiteral("effects"), &effectsIpcTarget);
-    ipcRouter.unregisterTarget(QStringLiteral("binds"), &bindsIpcTarget);
-    ipcRouter.unregisterTarget(QStringLiteral("config"), &configIpcTarget);
+    if (effectsIpcTarget) {
+        ipcRouter.unregisterTarget(QStringLiteral("effects"), effectsIpcTarget.get());
+    }
+    if (bindsIpcTarget) {
+        ipcRouter.unregisterTarget(QStringLiteral("binds"), bindsIpcTarget.get());
+    }
+    if (configIpcTarget) {
+        ipcRouter.unregisterTarget(QStringLiteral("config"), configIpcTarget.get());
+    }
     ipcRouter.unregisterTarget(QStringLiteral("session"), &sessionIpcTarget);
-    ipcRouter.unregisterTarget(QStringLiteral("plugins"), &pluginsIpcTarget);
-    ipcRouter.unregisterTarget(QStringLiteral("workspaces"), &workspacesIpcTarget);
-    ipcRouter.unregisterTarget(QStringLiteral("windows"), &windowsIpcTarget);
+    if (pluginsIpcTarget) {
+        ipcRouter.unregisterTarget(QStringLiteral("plugins"), pluginsIpcTarget.get());
+    }
+    if (workspacesIpcTarget) {
+        ipcRouter.unregisterTarget(QStringLiteral("workspaces"), workspacesIpcTarget.get());
+    }
+    if (windowsIpcTarget) {
+        ipcRouter.unregisterTarget(QStringLiteral("windows"), windowsIpcTarget.get());
+    }
     ipcRouter.unregisterTarget(QStringLiteral("outputs"), &outputsIpcTarget);
     compositor.setBindActionHooks(Phosphor::BindActionHooks{});
     compositor.setOutputConfigurationObserver(Phosphor::OutputConfigurationObserver{});
     compositor.setPluginActionInvoker({});
-    pluginHost.unloadAll();
+    if (pluginHost) {
+        pluginHost->unloadAll();
+    }
     sessionManager.stop();
     cmdRunnerCtx.sessionManager = nullptr;
-    if (platform) {
+    if (platform && !kioskMode) {
         platform->stopAccessibility();
     }
-    placementController.stop();
+    if (placementController) {
+        placementController->stop();
+    }
     if (sigIntSource) {
         wl_event_source_remove(sigIntSource);
     }
     if (sigTermSource) {
         wl_event_source_remove(sigTermSource);
     }
-    xwaylandManager.stop();
+    if (xwaylandManager) {
+        xwaylandManager->stop();
+    }
     compositor.input().setCommandRunner(nullptr, nullptr);
     renderer.detachCompositor(compositor);
     compositor.shutdown();

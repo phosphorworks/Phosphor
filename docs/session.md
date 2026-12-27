@@ -19,7 +19,8 @@ Phosphor installs three session integration files for display managers, `systemd
 ## Session lifecycle
 
 Pass `--session` to enable full desktop session integration. The native `drm` backend enables it automatically unless
-`--test-mode` is set. Headless and nested sessions leave host systemd and logind untouched unless `--session` is set.
+`--test-mode` or `--kiosk` is set. Headless and nested sessions leave host systemd and logind untouched unless
+`--session` is set.
 
 When session integration is active, Phosphor performs these steps at startup:
 
@@ -153,7 +154,7 @@ only when it is still in the file. A message that already waits for a server als
 | `gestures` | `swipe3Horizontal`, `swipe3Vertical`, `swipe4Horizontal`, `swipe4Vertical`, `swipeDistancePx`, `pinchThreshold`, `invertHorizontal`, `invertVertical`, `bindings`, `dndEdgeWorkspaceSwitch`, `dndEdgeDelayMs`, `hotCorners`, `screenEdges`, `hotCornerDelayMs`, `hotCornerCooldownMs`, `hotCornerBarrierPx` | 3-finger horizontal `scrolling-pan`, 4-finger horizontal `workspace-switch`, 4-finger vertical `overview`, DnD edge switching on (450 ms), hot corners opt-in (`none`) |
 | `workspaces` | `dynamic`, `count`, `mode` (`global`, `per-output`), `wrap`, `names` | `true`, 4 (used when `dynamic` is `false`), `global`, `false`, no names |
 | `xwayland` | `enabled` (startup only), `scaleMode` (`app`, `compositor`, `unscaled`) | `true`, `app` |
-| `session` | `lockCommand`, `lockBeforeSleep`, `idleLockTimeoutSec`, `idleDpmsTimeoutSec` | `["lambentctl", "call", "lock.lock"]`, `true`, 300 s, 600 s (0 and 0 in `--test-mode`) |
+| `session` | `lockCommand`, `lockBeforeSleep`, `idleLockTimeoutSec`, `idleDpmsTimeoutSec` | `["lambentctl", "call", "lock.lock"]`, `true`, 300 s, 600 s (0 and 0 in `--test-mode` and `--kiosk`) |
 
 The settings pages have no control for `decorations.packParameters`, `gestures.pinchThreshold`,
 `gestures.hotCornerCooldownMs`, `layerRules` and the `calibrationMatrix` of a tablet or a touchscreen. Set these keys in
@@ -403,6 +404,64 @@ A bus of `dbus-launch` can have any address of the third row, so a harness confi
 `PHOSPHOR_PRIVATE_SESSION_BUS`. Without `--test-mode`, Phosphor ignores `--session-bus` and `--animations` and prints a
 warning.
 
+## Kiosk mode
+
+Pass `--kiosk` to run one client program in an isolated compositor session, such as a `greetd` greeter.
+
+```sh
+phosphor --kiosk -- lanthorn [args...]
+```
+
+Put the client command and its arguments after `--`. Phosphor exits with status `2` when `--kiosk` has no command or
+when `--session` is also set. You can combine `--kiosk` with `--test-mode` for headless or nested tests, and with
+`--config <path>` for a custom file.
+
+### Disabled features
+
+Kiosk mode disables desktop session services, default keybinds, default gestures, and persistent state so the client
+runs alone.
+
+- Full session integration stays off, even on the `drm` backend. Phosphor skips `systemd --user`, D-Bus environment
+  export, `phosphor-session.target`, XDG autostart, startup commands, `systemd-logind`, and
+  `org.freedesktop.ScreenSaver`.
+- Phosphor ignores `$XDG_CONFIG_HOME/phosphor/config.json` unless `--config <path>` is set, and does not watch config
+  files for reload.
+- Default session keybinds stay off (`useDefaultBinds` is `false`), so shortcuts such as `Super+Return` or `Super` do
+  not escape the client.
+- Default workspace and overview swipe gestures and drag-and-drop edge workspace switching stay off.
+- Idle lock timers stay off, and Phosphor refuses `session.lock`.
+- XWayland, Luau plugins, `PlacementController` (`PHOSPHOR_PLACEMENT_SOCKET`), `sessions.json`, and `outputs.json` stay
+  off.
+
+### Kiosk IPC targets
+
+In kiosk mode, Phosphor registers only a restricted set of IPC targets on `PHOSPHOR_SOCKET`.
+
+| Target | Allowed functions |
+| --- | --- |
+| `input` | All functions (`devices`, `cursorThemes`, `status`, `setLayoutGroup`) |
+| `accessibility` | All functions (`status`, zoom controls, color filters, `setReducedMotion`) |
+| `outputs` | `list` only |
+| `session` | `status`, `quit`, `inhibitIdle`, `releaseIdle`, `inhibitors`, `captures` |
+| `test` | All functions when `--test-mode` is also set |
+
+Phosphor does not register `binds`, `config`, `effects`, `plugins`, `shortcuts`, `windows`, `workspaces`, or placement
+targets. Calls to unregistered targets fail with `NO_SUCH_TARGET`. Calls to restricted functions on `outputs` or
+`session` fail with `NOT_SUPPORTED`.
+
+### Client lifecycle and environment
+
+Phosphor starts the kiosk client after the Wayland socket and IPC socket are ready.
+
+- The child environment sets `WAYLAND_DISPLAY`, `PHOSPHOR_SOCKET`, and `XDG_SESSION_TYPE=wayland`, and keeps
+  `GREETD_SOCK` when present.
+- Phosphor removes `QT_QPA_PLATFORM` when its value is `phosphor`, and removes `PHOSPHOR_PLACEMENT_SOCKET`, `DISPLAY`,
+  and `XAUTHORITY`.
+- When the client exits normally, Phosphor exits with the same status code.
+- When the client crashes or fails to start, Phosphor exits with a non-zero status code.
+- When Phosphor receives `SIGTERM`, `SIGINT`, or `session.quit`, it sends `SIGTERM` to the client and waits up to
+  3000 ms before sending `SIGKILL`.
+
 ## Server-side decorations
 
 Phosphor answers `SERVER_SIDE` to `xdg-decoration-unstable-v1` by default. Clients that do not bind
@@ -457,6 +516,7 @@ loads an optional SVG decoration theme pack.
 | `hotCornerBarrierPx` | 0 to 64 px | Clamped to the range on config load |
 | `idleLockTimeoutSec` / `idleDpmsTimeoutSec` | 0 to 86400 s | Clamped to the range on config load |
 | Sleep lock wait timeout | 2000 ms | Releases the logind delay inhibitor so suspend does not hang |
+| Kiosk client shutdown timeout | 3000 ms | Sends `SIGKILL` to the kiosk client if it does not exit after `SIGTERM` |
 | Active holds of `session.inhibitIdle` | 256 total | Rejects further calls with `UNAVAILABLE` |
 | Active ScreenSaver inhibits | 256 total, 32 per D-Bus peer | Rejects further `Inhibit` calls with `LimitsExceeded` |
 | System bell cooldown (`xdg_system_bell_v1`) | 100 ms per client, 50 ms global | Drops excess `ring` requests without protocol errors |

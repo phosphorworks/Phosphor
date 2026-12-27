@@ -825,6 +825,8 @@ add_library(phosphor_session STATIC
     src/session/desktopnotifier.cpp
     src/session/IdleHolds.h
     src/session/idleholds.cpp
+    src/session/KioskSession.h
+    src/session/kiosksession.cpp
     src/session/SessionManager.h
     src/session/sessionmanager.cpp
     src/session/TestSessionBus.h

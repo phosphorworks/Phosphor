@@ -65,6 +65,7 @@ struct SessionManagerOptions
     bool enableStartupCommands = false;
     bool connectLogind = false;
     bool enableScreenSaverBridge = false;
+    bool enableLocking = true;
 
     QString currentDesktop = QStringLiteral("Phosphor");
     QStringList autostartSearchDirs;
