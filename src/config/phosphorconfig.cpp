@@ -193,7 +193,7 @@ std::vector<ConfigBindEntry> PhosphorConfigManager::defaultSessionBinds()
     addDefault("default-dashboard", "Super+d", {}, {"lambentctl", "call", "dashboard.toggle"});
     addDefault("default-lock", "Super+l", {}, {"lambentctl", "call", "lock.lock"});
     addDefault("default-control-center", "Super+c", {}, {"lambentctl", "call", "panels.toggle", "quick-settings"});
-    addDefault("default-power", "Super+Shift+e", {}, {"lambentctl", "call", "panels.toggle", "power"});
+    addDefault("default-power", "Super+Escape", {}, {"lambentctl", "call", "panels.toggle", "power"});
     addDefault("default-cheatsheet", "Super+slash", {}, {"lambentctl", "call", "cheatsheet.toggle"});
 
     // Workspaces. The step keys are those of the shared placement defaults.
