@@ -32,6 +32,7 @@
 
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 
+#include <array>
 #include <cstring>
 #include <linux/input-event-codes.h>
 #include <memory>
@@ -704,6 +705,127 @@ private Q_SLOTS:
         scrollWin3.destroy();
         scrollWin2.destroy();
         scrollWin1.destroy();
+        client.pump(comp, 8);
+    }
+
+    void aTileStaysUnderThePointerInThePicture_data()
+    {
+        QTest::addColumn<bool>("goesBack");
+        QTest::newRow("on another tile") << false;
+        QTest::newRow("on its own tile, after another one") << true;
+    }
+    /// The bar draws the tiles again while the user holds a window over its picture, because the others make room. The
+    /// window gets the tile below the pointer, also when the pointer moves on in it.
+    void aTileStaysUnderThePointerInThePicture()
+    {
+        QFETCH(const bool, goesBack);
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        QVERIFY(env.algorithmsStaged);
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1",
+                                                 .width = 1200,
+                                                 .height = 800,
+                                                 .x = 0,
+                                                 .y = 0,
+                                                 .scale = 1.0,
+                                                 .hasExplicitPosition = true}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        comp.setClockOverrideNs(20'000'000'000ULL);
+        PlacementControllerOptions opts;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-drop-proxy-picture");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        const auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+        PlacementSocket socket(placement);
+        QVERIFY(socket.start());
+        IpcClient shell;
+        QVERIFY(shell.connectToServer(socket.path()));
+        auto* const rt = placement.runtime();
+        QVERIFY(rt != nullptr);
+        rt->settings()->setDragActivationTriggers({});
+        const QString screen = QStringLiteral("OUT-1");
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        rt->layoutService()->setAssignmentEntry(screen, 1, QString(), 1, QString(), QStringLiteral("master-stack"));
+        rt->layoutService()->applyAssignmentChanges();
+        client.pump(comp, 8);
+        std::array<TestToplevel, 3> windows;
+        for (std::size_t i = 0; i < windows.size(); ++i) {
+            const std::string name = "tile" + std::to_string(i);
+            QVERIFY(windows[i].create(client, comp, name.c_str(), name.c_str(), 400, 300));
+        }
+        client.pump(comp, 8);
+
+        // The bar: the tiles of the host at a tenth of their size.
+        const auto cells = [&shell, &screen] {
+            QList<std::pair<QString, QRect>> result;
+            const QJsonArray tiles =
+                callPlacement(shell, QStringLiteral("placement"), QStringLiteral("tiles"), {screen}).result.toArray();
+            for (const QJsonValue& value : tiles) {
+                const QJsonObject tile = value.toObject();
+                const QJsonObject at = tile.value(QStringLiteral("geometry")).toObject();
+                if (!tile.value(QStringLiteral("floating")).toBool()) {
+                    result.append(
+                        {tile.value(QStringLiteral("windowId")).toString(),
+                         QRect(at.value(QStringLiteral("x")).toInt() / 10, at.value(QStringLiteral("y")).toInt() / 10,
+                               at.value(QStringLiteral("width")).toInt() / 10,
+                               at.value(QStringLiteral("height")).toInt() / 10)});
+                }
+            }
+            return result;
+        };
+        const auto cellOf = [&cells](const QString& window) {
+            for (const auto& [id, rect] : cells()) {
+                if (id == window) {
+                    return rect;
+                }
+            }
+            return QRect();
+        };
+        const auto draw = [&] {
+            return !setDropProxy(shell, screen, makeProxy(QRect(0, 0, 120, 80), cells())).isError();
+        };
+        QTRY_COMPARE(cells().size(), 3);
+        const auto before = cells();
+        const QString held = before.at(0).first;
+        const QString other = before.at(1).first;
+        const QPoint own = before.at(0).second.center();
+        const QPoint second = before.at(1).second.center();
+        const ViewId view = placement.resolveViewByWindowId(held);
+        QVERIFY(view.isValid());
+        QVERIFY(draw());
+
+        std::uint32_t time = 101;
+        const auto moveTo = [&](const QPoint& to) {
+            comp.injectPointerMotionAbsolute(time++, to.x(), to.y());
+            placement.onDragMoved(held, to);
+            client.pump(comp, 4);
+            pumpEvents();
+            return draw();
+        };
+        comp.injectPointerMotionAbsolute(time++, 200.0, 200.0);
+        comp.injectPointerButton(time++, BTN_LEFT, true);
+        placement.onDragStarted(PhosphorHost::toWindowId(view), held, QRectF(100, 100, 400, 300));
+        pumpEvents();
+        QVERIFY(moveTo(second));
+        QCOMPARE(cellOf(held), before.at(1).second);
+        QVERIFY(moveTo(second + QPoint(1, 0)));
+        if (goesBack) {
+            QVERIFY(moveTo(own));
+            QCOMPARE(cellOf(held), before.at(0).second);
+            QVERIFY(moveTo(own + QPoint(1, 0)));
+        }
+        comp.injectPointerButton(time++, BTN_LEFT, false);
+        placement.onDragStopped(PhosphorHost::toWindowId(view), held, false);
+        client.pump(comp, 10);
+        pumpEvents();
+        QTRY_COMPARE(cells().size(), 3);
+        QCOMPARE(cellOf(held), before.at(goesBack ? 0 : 1).second);
+        QCOMPARE(cellOf(other), before.at(goesBack ? 1 : 0).second);
+        QVERIFY(!rt->windowTracker()->isWindowFloating(held));
         client.pump(comp, 8);
     }
 };
