@@ -2896,6 +2896,9 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
         (void)compositor.setOutputEnabled(outputId, *wantedEnabled);
         if (!*wantedEnabled) {
             m_turnedOffOutputs.insert(outputKey);
+            if (entry->hdr) {
+                (void)compositor.setOutputHdr(outputId, *entry->hdr); // It counts when a tool turns the output on.
+            }
             return true;
         }
         m_turnedOffOutputs.erase(outputKey);
@@ -3100,6 +3103,7 @@ void PhosphorConfigManager::applyChangedOutputs(Compositor& compositor, const Ph
 {
     const OutputChangeScope outputChanges(compositor);
     std::vector<OutputId> changed;
+    std::vector<std::pair<OutputId, bool>> hdrAfterOff;
     for (const OutputId id : compositor.outputs().ids()) {
         const OutputConfigEntry* const old = before.outputEntryFor(compositor, id);
         const OutputConfigEntry* const entry = outputEntryFor(compositor, id);
@@ -3114,11 +3118,14 @@ void PhosphorConfigManager::applyChangedOutputs(Compositor& compositor, const Ph
         // The rule for new outputs counts only without an entry.
         const bool hadOwnHdr = (old ? old->hdr : before.m_data.newOutputFallback.hdr).has_value();
         if (hadOwnHdr && !(entry && entry->hdr)) {
-            // The hardware could refuse to turn an output on with HDR. So its own value comes after it is on.
-            const std::optional<bool> own = ownHdrOf(compositor, id);
+            const bool hdr = ownHdrOf(compositor, id).value_or(m_data.hdr);
             const auto stored = compositor.storedOutputEntry(id);
-            const bool isOn = compositor.outputs().hot(id)->enabled && (!stored || stored->enabled);
-            (void)compositor.setOutputHdr(id, own ? *own && isOn : m_data.hdr);
+            const bool staysOn = entry && entry->enabled ? *entry->enabled : !stored || stored->enabled;
+            if (compositor.outputs().hot(id)->enabled && !staysOn) {
+                hdrAfterOff.emplace_back(id, hdr); // An output that goes off now must not change HDR before.
+            } else {
+                (void)compositor.setOutputHdr(id, hdr);
+            }
         }
         clearMirror(compositor, id, entry);
     }
@@ -3146,6 +3153,9 @@ void PhosphorConfigManager::applyChangedOutputs(Compositor& compositor, const Ph
     handOverPrimary(compositor);
     (void)compositor.applyStoredOutputConfigForCurrentSet();
     handOverPrimary(compositor);
+    for (const auto& [id, hdr] : hdrAfterOff) {
+        (void)compositor.setOutputHdr(id, hdr);
+    }
 }
 
 void PhosphorConfigManager::applySetting(const QString& path, const PhosphorConfigManager& before,

@@ -1217,17 +1217,19 @@ bool KmsDevice::applyOutputConfiguration(const std::vector<OutputConfigProposal>
         st.adaptiveSync = prop.hasAdaptiveSync ? prop.adaptiveSync : out->desiredAdaptiveSync;
         st.fullModesetRequired = true;
         st.clearLinkStatus = out->clearLinkStatus;
+        // A refusal of HDR must not keep an output dark. The compositor sends HDR after the output is on.
+        const bool wantsHdr = out->desiredHdrEnabled && (out->enabled || !prop.enabled);
         if (conn->hasMaxBpc) {
             st.setMaxBpc = true;
             std::uint64_t bpc = computeMaxBpcForFormat(out->currentScanoutFormat, conn->minBpc, conn->maxBpc);
-            if (out->desiredHdrEnabled && conn->maxBpc >= 10) {
+            if (wantsHdr && conn->maxBpc >= 10) {
                 bpc = std::max<std::uint64_t>(bpc, 10);
             }
             st.maxBpc = std::clamp(bpc, conn->minBpc > 0 ? conn->minBpc : 8, conn->maxBpc > 0 ? conn->maxBpc : bpc);
         }
-        if (out->hdrUpdatePending) {
+        if (out->hdrUpdatePending || wantsHdr != out->desiredHdrEnabled) {
             st.hasHdrUpdate = true;
-            st.hdrEnabled = out->desiredHdrEnabled;
+            st.hdrEnabled = wantsHdr;
             st.hdrDescription = out->desiredHdrDescription;
         }
         if (out->overlayActive || out->overlayStaged) {

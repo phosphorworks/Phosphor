@@ -984,6 +984,9 @@ private Q_SLOTS:
         };
         const auto firstCard = makeCard(10);
         const auto secondCard = makeCard(110);
+        firstCard->connectors[0].hdrCapable = true;
+        firstCard->connectors[0].hdrSupportsPq = true;
+        firstCard->connectors[0].props.hdrOutputMetadata = 1005;
 
         DrmBackendOptions opts;
         opts.preferredCardPath = "/dev/dri/card0";
@@ -1008,6 +1011,7 @@ private Q_SLOTS:
         const OutputId first = comp.outputByName("HDMI-A-1");
         const OutputId second = comp.outputByName("card1-HDMI-A-1");
         QVERIFY(first.isValid() && second.isValid());
+        QVERIFY(comp.setOutputHdr(first, true));
         std::vector<OutputId> repainted;
         drm->setFrameReadyCallback(
             [](void* ud, OutputId id) {
@@ -1036,6 +1040,8 @@ private Q_SLOTS:
         // The compositor has the state of the hardware in each case.
         QCOMPARE(comp.outputs().hot(first)->enabled, out->enabled);
         QCOMPARE(comp.outputs().hot(first)->pixelWidth, out->currentMode.width);
+        QVERIFY(comp.outputs().hot(first)->hdrEnabled);
+        QCOMPARE(out->activeHdrBlobId != 0, out->enabled);
         QCOMPARE(drm->canPresentOutput(first), out->enabled);
         QCOMPARE(std::find(repainted.begin(), repainted.end(), first) != repainted.end(), out->enabled);
         QVERIFY(comp.outputs().hot(second)->enabled);

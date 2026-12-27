@@ -994,8 +994,12 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
         if (!primaryOutput().isValid()) {
             (void)setOutputPrimary(id); // The primary output went while no other one was on.
         }
+        const bool hadHdr = oh->hdrEnabled;
         if (const std::optional<bool> hdr = dueOutputHdr(id)) {
             (void)setOutputHdr(id, *hdr);
+        }
+        if (hadHdr && oh->hdrEnabled && m_backend && m_backend->supportsHdr(id)) {
+            syncBackendOutputHdr(id); // The backend turned the output on without it.
         }
         const OutputChangeScope changes(*this);
         m_appearedOutputs.push_back(id);
