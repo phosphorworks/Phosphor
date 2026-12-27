@@ -186,6 +186,7 @@ Compositor::planOutputChanges(std::span<const OutputChange> changes) const
             // A display tool can have set adaptive sync, which would win over each mode.
             entry.adaptiveSync = entry.adaptiveSync && !*change.vrr;
         }
+        entry.adaptiveSync = change.adaptiveSync.value_or(entry.adaptiveSync);
         state->sdrBrightnessNits = change.sdrBrightnessNits.value_or(state->sdrBrightnessNits);
         if (change.primary) {
             if (primary.isValid() || !entry.enabled) {
@@ -291,7 +292,7 @@ std::expected<OutputChangeResult, OutputChangeProblem> Compositor::changeOutputs
         unconfirmed.before = revertedOutputStates();
         unconfirmed.primaryBefore = revertedPrimary();
         unconfirmed.isRevertDue = false;
-        if (unconfirmed.monitorSetKey != monitorSetKey) {
+        if (options.replacesUnconfirmed || unconfirmed.monitorSetKey != monitorSetKey) {
             unconfirmed.toSave.clear();
             unconfirmed.save = false;
         }
@@ -300,7 +301,7 @@ std::expected<OutputChangeResult, OutputChangeProblem> Compositor::changeOutputs
     const std::vector<OutputId> refused = takeOutputStates(*next);
     // An output that goes on can also refuse HDR that it had before. It stays on without HDR then.
     const auto wrongHdr = std::ranges::find_if(changes, [&](const OutputChange& change) {
-        return change.hdr && std::ranges::contains(refused, change.output);
+        return !options.isHdrOptional && change.hdr && std::ranges::contains(refused, change.output);
     });
     if (wrongHdr != changes.end()) {
         (void)restoreOutputStates(old);

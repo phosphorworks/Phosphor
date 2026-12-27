@@ -12,8 +12,10 @@
 #include <core/DecorationStyle.h>
 #include <core/Effects.h>
 #include <core/Input.h>
+#include <core/OutputChange.h>
 #include <xwayland/XwaylandTypes.h>
 
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QList>
@@ -30,6 +32,10 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace PhosphorConfig {
+class JsonBackend;
+} // namespace PhosphorConfig
 
 namespace Phosphor {
 
@@ -100,6 +106,34 @@ struct DisplayProfileConfig
 {
     QString name;
     std::vector<OutputConfigEntry> outputs;
+};
+
+/// A display profile as outputs.profiles tells it
+struct DisplayProfileState
+{
+    QString name;
+    bool isActive = false;
+    /// Each connected monitor has an entry, and each entry has its monitor.
+    bool matches = false;
+};
+
+/// What a display profile changes now
+struct DisplayProfileChanges
+{
+    std::vector<OutputChange> changes;
+    /// The monitors of the profile that are not connected
+    QStringList missing;
+};
+
+struct DisplayProfileProblem
+{
+    enum class Kind : std::uint8_t {
+        NoProfile,
+        /// The profile does not fit the connected monitors.
+        DoesNotFit,
+    };
+    Kind kind = Kind::NoProfile;
+    QString reason;
 };
 
 struct NewOutputFallbackConfig
@@ -277,6 +311,8 @@ public:
     /// Apply the active configuration to compositor, optional XWayland, and optional SessionManager.
     void applyTo(Compositor& compositor, XwaylandManager* xwayland = nullptr, SessionManager* session = nullptr) const;
 
+    /// Apply the entries of all outputs, and the stored values that they leave.
+    void applyOutputs(Compositor& compositor) const;
     /// Apply any matching per-output configuration entry from `outputs` to @p outputId.
     /// Returns true if a matching entry was found and applied.
     bool applyOutputConfig(Compositor& compositor, OutputId outputId) const;
@@ -284,6 +320,27 @@ public:
     void applyToStoredOutput(Compositor& compositor, OutputId outputId, StoredOutputEntry& stored) const;
     /// The message for the user when @p outputName stays on although the entries turn every connected output off
     [[nodiscard]] QString allOffMessage(const QString& outputName) const;
+
+    /// Each display profile. Of two with the same name, only the first one counts.
+    [[nodiscard]] std::vector<DisplayProfileState> displayProfileStates(const Compositor& compositor) const;
+    /// The name of the display profile that counts, or an empty one for the list of outputs
+    [[nodiscard]] QString activeProfileName() const;
+    /// The entries of the active display profile, or else the list of outputs
+    [[nodiscard]] const std::vector<OutputConfigEntry>& outputEntries() const;
+    /// The changes that bring the outputs to the display profile @p name, or to the list of outputs with an empty
+    /// @p name. They start from the state that the user confirmed, and have each value that a change can have. The
+    /// stored values fill what no entry sets.
+    [[nodiscard]] std::expected<DisplayProfileChanges, DisplayProfileProblem>
+    displayProfileChanges(Compositor& compositor, const QString& name) const;
+    /// The list `displayProfiles` of the file with the present state of the outputs as the profile @p name. Without
+    /// @p replace, a profile with this name is a wrong value.
+    [[nodiscard]] std::expected<QJsonArray, ConfigChangeError>
+    displayProfilesWith(const Compositor& compositor, const QString& name, bool replace) const;
+    /// False when the session uses no settings file.
+    [[nodiscard]] bool usesFile() const noexcept
+    {
+        return !m_skipFileLoad;
+    }
 
     /// The fingerprint of the config file from just before the last reload() read it. The file differs from it when
     /// somebody wrote the file during or after that load.
@@ -332,11 +389,12 @@ private:
     [[nodiscard]] PhosphorConfigData initialData() const;
     /// Makes m_data from @p root, which has no wrong value.
     void adopt(const QJsonObject& root);
+    /// The present content of the settings file. @p file must have its path.
+    [[nodiscard]] std::expected<QJsonObject, ConfigChangeError> readFile(PhosphorConfig::JsonBackend& file) const;
     /// The checked file with the temporary values over it
     [[nodiscard]] QJsonObject rootInUse() const;
     [[nodiscard]] QJsonValue valueInUse(const ConfigKey& key, const QJsonObject& root, const QJsonObject& active) const;
 
-    void applyOutputs(Compositor& compositor) const;
     /// Applies only the entries that are not the same in @p before.
     void applyChangedOutputs(Compositor& compositor, const PhosphorConfigManager& before) const;
     /// Takes away the mirror link of @p entry, or that of an entry that is gone.

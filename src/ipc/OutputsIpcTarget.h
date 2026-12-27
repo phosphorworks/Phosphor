@@ -10,12 +10,16 @@
 #include <core/OutputChange.h>
 
 #include <QObject>
+#include <QPointer>
 #include <QString>
 #include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
 
 #include <expected>
+#include <optional>
+#include <string>
+#include <vector>
 
 namespace PhosphorIpc {
 class IpcRouter;
@@ -24,15 +28,17 @@ class IpcRouter;
 namespace Phosphor {
 
 class Compositor;
+class ConfigIpcTarget;
 class PlacementController;
 
 /**
  * @brief IPC target registered under "outputs" (workspace#6 Phase 7).
  *
  * Exposes output inspection and live mode, scale, transform, position,
- * enablement, power, VRR mode, tearing, HDR, and SDR brightness control, and
- * changes of several outputs in one step. It broadcasts outputAdded /
- * outputRemoved / outputChanged / configurationReverted.
+ * enablement, power, VRR mode, tearing, HDR, and SDR brightness control,
+ * changes of several outputs in one step, and the display profiles. It
+ * broadcasts outputAdded / outputRemoved / outputChanged /
+ * configurationReverted / profileChanged.
  */
 class OutputsIpcTarget final : public QObject, protected IpcTargetContext
 {
@@ -42,6 +48,9 @@ public:
     OutputsIpcTarget(Compositor* compositor, PlacementController* placement, PhosphorIpc::IpcRouter* router,
                      QObject* parent = nullptr);
     ~OutputsIpcTarget() override;
+
+    /// The display profiles are in the configuration. Without it, their functions fail.
+    void setConfig(ConfigIpcTarget* config);
 
     Q_INVOKABLE QVariantList list();
     Q_INVOKABLE bool setMode(const QString& output, int width, int height, int refreshMilliHz = 60000);
@@ -65,6 +74,9 @@ public:
     Q_INVOKABLE QVariantMap configure(const QVariantList& changes, bool test = false, bool persist = false,
                                       int revertAfter = 15);
     Q_INVOKABLE bool confirm();
+    Q_INVOKABLE QVariantList profiles();
+    Q_INVOKABLE QVariantMap applyProfile(const QString& name, int revertAfter = 15);
+    Q_INVOKABLE bool saveProfile(const QString& name, bool replace = false);
 
 Q_SIGNALS:
     void outputAdded(const QVariantMap& output);
@@ -72,6 +84,7 @@ Q_SIGNALS:
     /// The `id` and the `name` that the output had.
     void outputRemoved(const QVariantMap& output);
     void configurationReverted(const QVariantMap& state);
+    void profileChanged(const QVariantMap& profile);
 
 private:
     /// The caller chose something for @p id, so no configuration that the hardware refused before may replace it.
@@ -95,6 +108,22 @@ private:
     };
     /// One entry of the list of configure()
     [[nodiscard]] std::expected<OutputChange, ChangeError> readChange(const QVariant& value) const;
+    /// Fails the call because of one change in the argument @p argument. It names the output and the member, so that a
+    /// program can mark the wrong value.
+    void failChange(QLatin1StringView argument, const char* code, const QString& output, const QString& field,
+                    const QString& reason);
+    void failChange(QLatin1StringView argument, const OutputChangeProblem& problem);
+    [[nodiscard]] bool requireRevertTime(int seconds);
+    /// Starts the time to confirm after @p changes applied. 0: there is none.
+    void onChangesApplied(const std::vector<OutputChange>& changes, int revertAfter);
+    [[nodiscard]] bool requireConfig();
+    /// Makes the profile that waits the active one. After an error, it still waits.
+    bool confirmProfile();
+    /// Ends the wait when the configuration applies to the outputs, or no longer has the profile that waits. The
+    /// configuration then applies over the state from before the wait.
+    void leaveUnconfirmedProfile(bool appliesOutputs);
+    /// Tells the active profile when it is another one.
+    void checkActiveProfile();
     /// Tells that a change is in use and not in the file. Always false.
     bool failNotSaved();
     [[nodiscard]] bool requireCustomModeRange(int width, int height, int refreshMilliHz);
@@ -104,6 +133,18 @@ private:
     PhosphorIpc::IpcRouter* m_router = nullptr;
     StateEvent m_fullscreen;
     QTimer m_revertTimer;
+    QPointer<ConfigIpcTarget> m_config;
+    QString m_activeProfile;
+    /// The outputs have the display profile, and nobody confirmed it yet.
+    struct UnconfirmedProfile
+    {
+        QString name;
+        std::string monitorSetKey;
+    };
+    std::optional<UnconfirmedProfile> m_unconfirmedProfile;
+    /// The wait for a profile ended while another virtual terminal is active. The outputs go back when Phosphor is
+    /// active again, and get the configuration then.
+    bool m_isReturnDue = false;
 };
 
 } // namespace Phosphor

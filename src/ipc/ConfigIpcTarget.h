@@ -13,6 +13,7 @@
 #include <QVariant>
 #include <QVariantMap>
 
+#include <expected>
 #include <functional>
 
 namespace PhosphorIpc {
@@ -27,6 +28,7 @@ class PlacementController;
 class PluginHost;
 class SessionManager;
 class XwaylandManager;
+struct ConfigChangeError;
 struct ConfigKey;
 
 /**
@@ -49,6 +51,9 @@ public:
     void setOnReloadedCallback(std::function<void()> callback);
     /// @p callback runs after config.set and config.unset, with the path of the setting.
     void setOnSettingChangedCallback(std::function<void(const QString& path)> callback);
+    /// @p callback runs when the configuration has new values that the compositor does not have yet.
+    /// @p appliesOutputs is true when the entries of the outputs apply next.
+    void setBeforeApplyCallback(std::function<void(bool appliesOutputs)> callback);
     void setPluginHost(PluginHost* pluginHost);
     void setPlacementController(PlacementController* placement) noexcept;
 
@@ -65,6 +70,17 @@ public:
 
     void emitReloaded(bool ok);
 
+    /// Null without a configuration
+    [[nodiscard]] PhosphorConfigManager* config() const noexcept
+    {
+        return m_config;
+    }
+    /// Changes the setting @p path in the file and applies it, as config.set does. An undefined @p value goes back to
+    /// the default.
+    std::expected<void, ConfigChangeError> save(const QString& path, const QJsonValue& value);
+    /// The IPC error for a change that failed
+    [[nodiscard]] static const char* errorCodeOf(const ConfigChangeError& error);
+
     /// The settings file of the placement engine (tiling, snapping, gaps, layouts), or an empty string when no
     /// placement engine runs.
     [[nodiscard]] QString engineConfigPath() const;
@@ -77,6 +93,8 @@ private:
     /// The setting @p path. Without one, it sends the error and gives null.
     [[nodiscard]] const ConfigKey* requireSetting(const QString& path);
     /// Changes the setting and applies it. An undefined @p value goes back to the default.
+    std::expected<void, ConfigChangeError> applyChange(const ConfigKey& key, const QJsonValue& value, bool persists);
+    /// Like applyChange(), and sends the error.
     bool change(const ConfigKey& key, const QJsonValue& value, bool persists);
     /// Tells the settings that have another value than in @p before.
     void tellChanges(const QMap<QString, QJsonValue>& before);
@@ -89,6 +107,7 @@ private:
     PhosphorIpc::IpcRouter* m_router = nullptr;
     QPointer<PluginHost> m_pluginHost;
     std::function<void()> m_onReloaded;
+    std::function<void(bool appliesOutputs)> m_beforeApply;
     std::function<void(const QString& path)> m_onSettingChanged;
 };
 

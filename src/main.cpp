@@ -999,6 +999,7 @@ int main(int argc, char* argv[])
         shortcutsIpcTarget = std::make_unique<Phosphor::ShortcutsIpcTarget>(&compositor, &ipcRouter);
         pluginsIpcTarget = std::make_unique<Phosphor::PluginsIpcTarget>(pluginHost.get(), &ipcRouter);
         configIpcTarget->setPluginHost(pluginHost.get());
+        outputsIpcTarget.setConfig(configIpcTarget.get());
 
         Phosphor::ConfigFileWatcherHooks configWatcherHooks;
         configWatcherHooks.enabled = [&configManager]() {

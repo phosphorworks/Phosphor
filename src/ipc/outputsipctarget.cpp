@@ -4,7 +4,9 @@
 #include <ipc/OutputsIpcTarget.h>
 
 #include <backend/IBackend.h>
+#include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
+#include <ipc/ConfigIpcTarget.h>
 #include <placement/PlacementController.h>
 
 #include <PhosphorIpc/IpcProtocol.h>
@@ -103,6 +105,7 @@ OutputsIpcTarget::OutputsIpcTarget(Compositor* compositor, PlacementController* 
         };
         obs.onOutputChangesReverted = [](void* userData, std::span<const OutputId> outputs) {
             auto* const self = static_cast<OutputsIpcTarget*>(userData);
+            self->m_unconfirmedProfile.reset();
             QStringList names;
             for (const OutputId id : outputs) {
                 names.append(toQString(self->m_compositor->outputs().cold(id)->name));
@@ -112,6 +115,9 @@ OutputsIpcTarget::OutputsIpcTarget(Compositor* compositor, PlacementController* 
             if (self->m_router) {
                 self->m_router->broadcastEvent(QStringLiteral("outputs"), QStringLiteral("configurationReverted"),
                                                QJsonArray{QJsonObject::fromVariantMap(state)});
+            }
+            if (std::exchange(self->m_isReturnDue, false) && self->m_config) {
+                self->m_config->config()->applyOutputs(*self->m_compositor);
             }
         };
         m_compositor->setDisplayPolicyObserver(obs);
@@ -155,6 +161,7 @@ OutputsIpcTarget::OutputsIpcTarget(Compositor* compositor, PlacementController* 
 
 OutputsIpcTarget::~OutputsIpcTarget()
 {
+    setConfig(nullptr);
     if (m_compositor) {
         m_compositor->setDisplayPolicyObserver(DisplayPolicyObserver{});
         m_compositor->setStateObserver(StatePart::FullscreenOutputs, {});
@@ -972,14 +979,60 @@ std::expected<OutputChange, OutputsIpcTarget::ChangeError> OutputsIpcTarget::rea
     return change;
 }
 
+bool OutputsIpcTarget::requireRevertTime(int seconds)
+{
+    return (seconds >= 0 && seconds <= MaxRevertSeconds)
+        || failArgument(QLatin1StringView("revertAfter"),
+                        QStringLiteral("The time must be from 0 to %1 seconds").arg(MaxRevertSeconds));
+}
+
+void OutputsIpcTarget::failChange(QLatin1StringView argument, const char* code, const QString& output,
+                                  const QString& field, const QString& reason)
+{
+    QStringList where;
+    QJsonObject detail;
+    if (qstrcmp(code, PhosphorIpc::ErrorCode::InvalidArg) == 0) {
+        detail.insert(QLatin1StringView(PhosphorIpc::ErrorDetail::Argument), argument);
+    }
+    for (const auto& [key, value] : {std::pair{"output", output}, std::pair{"field", field}}) {
+        if (!value.isEmpty()) {
+            where.append(value);
+            detail.insert(QLatin1StringView(key), value);
+        }
+    }
+    where.append(reason);
+    fail(code, where.join(QLatin1String(": ")), detail);
+}
+
+void OutputsIpcTarget::failChange(QLatin1StringView argument, const OutputChangeProblem& problem)
+{
+    const OutputCold* const cold = m_compositor->outputs().cold(problem.output);
+    const char* const code = problem.kind == OutputChangeProblem::Kind::Invalid ? PhosphorIpc::ErrorCode::InvalidArg
+        : problem.kind == OutputChangeProblem::Kind::Unavailable                ? PhosphorIpc::ErrorCode::Unavailable
+                                                                                : PhosphorIpc::ErrorCode::NotSupported;
+    failChange(argument, code, cold ? toQString(cold->name) : QString(), toQString(problem.field),
+               toQString(problem.reason));
+}
+
+void OutputsIpcTarget::onChangesApplied(const std::vector<OutputChange>& changes, int revertAfter)
+{
+    m_revertTimer.stop();
+    if (revertAfter > 0) {
+        m_revertTimer.start(std::chrono::seconds(revertAfter));
+    }
+    if (!m_placement) {
+        for (const OutputChange& change : changes) {
+            emitOutputChanged(change.output);
+        }
+    }
+}
+
 QVariantMap OutputsIpcTarget::configure(const QVariantList& changes, bool test, bool persist, int revertAfter)
 {
     if (!requireCompositor()) {
         return {};
     }
-    if (revertAfter < 0 || revertAfter > MaxRevertSeconds) {
-        failArgument(QLatin1StringView("revertAfter"),
-                     QStringLiteral("The time must be from 0 to %1 seconds").arg(MaxRevertSeconds));
+    if (!requireRevertTime(revertAfter)) {
         return {};
     }
     if (changes.isEmpty()) {
@@ -991,54 +1044,27 @@ QVariantMap OutputsIpcTarget::configure(const QVariantList& changes, bool test, 
              QStringLiteral("This session keeps no changes of the outputs. Call without persist"));
         return {};
     }
-    // Names the output and the member, so that a program can mark the wrong value.
-    const auto failChange = [this](const char* code, const QString& output, const QString& field,
-                                   const QString& reason) {
-        QStringList where;
-        QJsonObject detail;
-        if (qstrcmp(code, PhosphorIpc::ErrorCode::InvalidArg) == 0) {
-            detail.insert(QLatin1StringView(PhosphorIpc::ErrorDetail::Argument), QStringLiteral("changes"));
-        }
-        for (const auto& [key, value] : {std::pair{"output", output}, std::pair{"field", field}}) {
-            if (!value.isEmpty()) {
-                where.append(value);
-                detail.insert(QLatin1StringView(key), value);
-            }
-        }
-        where.append(reason);
-        fail(code, where.join(QLatin1String(": ")), detail);
-        return QVariantMap{};
-    };
+    const QLatin1StringView argument("changes");
     std::vector<OutputChange> list;
     for (const QVariant& value : changes) {
         const std::expected<OutputChange, ChangeError> change = readChange(value);
         if (!change) {
-            return failChange(change.error().code, value.toMap().value(QStringLiteral("output")).toString(),
-                              change.error().field, change.error().reason);
+            failChange(argument, change.error().code, value.toMap().value(QStringLiteral("output")).toString(),
+                       change.error().field, change.error().reason);
+            return {};
         }
         list.push_back(*change);
     }
     const auto applied = m_compositor->changeOutputs(
         list, OutputChangeOptions{.isTest = test, .waitsForConfirm = revertAfter > 0, .save = persist});
     if (!applied) {
-        const OutputChangeProblem& problem = applied.error();
-        const OutputCold* const cold = m_compositor->outputs().cold(problem.output);
-        const char* const code = problem.kind == OutputChangeProblem::Kind::Invalid ? PhosphorIpc::ErrorCode::InvalidArg
-            : problem.kind == OutputChangeProblem::Kind::Unavailable ? PhosphorIpc::ErrorCode::Unavailable
-                                                                     : PhosphorIpc::ErrorCode::NotSupported;
-        return failChange(code, cold ? toQString(cold->name) : QString(), toQString(problem.field),
-                          toQString(problem.reason));
+        failChange(argument, applied.error());
+        return {};
     }
     if (!test) {
-        m_revertTimer.stop();
-        if (revertAfter > 0) {
-            m_revertTimer.start(std::chrono::seconds(revertAfter));
-        }
-        if (!m_placement) {
-            for (const OutputChange& change : list) {
-                emitOutputChanged(change.output);
-            }
-        }
+        // The user confirms these changes, and the profile would replace them.
+        m_unconfirmedProfile.reset();
+        onChangesApplied(list, revertAfter);
     }
     if (*applied == OutputChangeResult::NotSaved) {
         failNotSaved();
@@ -1055,6 +1081,13 @@ bool OutputsIpcTarget::confirm()
     if (!requireCompositor()) {
         return false;
     }
+    if (m_unconfirmedProfile) {
+        return confirmProfile();
+    }
+    if (m_isReturnDue) {
+        return fail(IpcErrorCode::NothingToConfirm,
+                    QStringLiteral("The configuration changed, so the display profile no longer waits"));
+    }
     m_revertTimer.stop();
     switch (m_compositor->confirmOutputChanges()) {
     case OutputChangeResult::Done:
@@ -1069,6 +1102,185 @@ bool OutputsIpcTarget::confirm()
         break;
     }
     return fail(IpcErrorCode::NothingToConfirm, QStringLiteral("No change of the outputs waits for a confirmation"));
+}
+
+void OutputsIpcTarget::setConfig(ConfigIpcTarget* config)
+{
+    if (m_config) {
+        m_config->setBeforeApplyCallback({});
+        m_config->disconnect(this);
+    }
+    m_config = config;
+    if (!config) {
+        return;
+    }
+    m_activeProfile = config->config()->activeProfileName();
+    config->setBeforeApplyCallback([this](bool appliesOutputs) {
+        leaveUnconfirmedProfile(appliesOutputs);
+    });
+    QObject::connect(config, &ConfigIpcTarget::changed, this, [this]() {
+        checkActiveProfile();
+    });
+}
+
+bool OutputsIpcTarget::requireConfig()
+{
+    if (!requireCompositor()) {
+        return false;
+    }
+    if (!m_config) {
+        return fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Configuration manager is unavailable"));
+    }
+    return true;
+}
+
+void OutputsIpcTarget::leaveUnconfirmedProfile(bool appliesOutputs)
+{
+    if (!m_unconfirmedProfile) {
+        return;
+    }
+    const PhosphorConfigManager& config = *m_config->config();
+    const QString waiting = m_unconfirmedProfile->name;
+    const bool isGone = !waiting.isEmpty()
+        && !std::ranges::contains(config.data().displayProfiles, waiting, &DisplayProfileConfig::name);
+    if (!appliesOutputs && !isGone) {
+        return;
+    }
+    m_unconfirmedProfile.reset();
+    m_revertTimer.stop();
+    if (!isGone && config.activeProfileName() == waiting) {
+        (void)m_compositor->confirmOutputChanges(); // The outputs have the profile already.
+        return;
+    }
+    m_compositor->revertOutputChanges();
+    // While another virtual terminal is active, the outputs go back later, over the new configuration.
+    m_isReturnDue = m_compositor->hasUnconfirmedOutputChanges();
+}
+
+void OutputsIpcTarget::checkActiveProfile()
+{
+    const QString name = m_config->config()->activeProfileName();
+    if (name == m_activeProfile) {
+        return;
+    }
+    m_activeProfile = name;
+    const QVariantMap profile{{QStringLiteral("name"), name}};
+    Q_EMIT profileChanged(profile);
+    if (m_router) {
+        m_router->broadcastEvent(QStringLiteral("outputs"), QStringLiteral("profileChanged"),
+                                 QJsonArray{QJsonObject::fromVariantMap(profile)});
+    }
+}
+
+QVariantList OutputsIpcTarget::profiles()
+{
+    QVariantList result;
+    if (!requireConfig()) {
+        return result;
+    }
+    for (const DisplayProfileState& profile : m_config->config()->displayProfileStates(*m_compositor)) {
+        result.append(QVariantMap{{QStringLiteral("name"), profile.name},
+                                  {QStringLiteral("active"), profile.isActive},
+                                  {QStringLiteral("matches"), profile.matches}});
+    }
+    return result;
+}
+
+QVariantMap OutputsIpcTarget::applyProfile(const QString& name, int revertAfter)
+{
+    if (!requireConfig() || !requireRevertTime(revertAfter)) {
+        return {};
+    }
+    if (!m_config->config()->usesFile()) {
+        fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("This session uses no settings file"));
+        return {};
+    }
+    const QLatin1StringView argument("name");
+    const QString wanted = name.trimmed();
+    const auto profile = m_config->config()->displayProfileChanges(*m_compositor, wanted);
+    if (!profile) {
+        if (profile.error().kind == DisplayProfileProblem::Kind::NoProfile) {
+            fail(IpcErrorCode::NoProfile, profile.error().reason);
+        } else {
+            failArgument(argument, profile.error().reason);
+        }
+        return {};
+    }
+    const auto applied = m_compositor->changeOutputs(
+        profile->changes,
+        OutputChangeOptions{.waitsForConfirm = true, .replacesUnconfirmed = true, .isHdrOptional = true});
+    if (!applied) {
+        failChange(argument, applied.error());
+        return {};
+    }
+    m_unconfirmedProfile = UnconfirmedProfile{wanted, m_compositor->currentMonitorSetKey()};
+    onChangesApplied(profile->changes, revertAfter);
+    if (revertAfter == 0 && !confirmProfile()) {
+        m_compositor->revertOutputChanges();
+        return {};
+    }
+    return QVariantMap{
+        {QStringLiteral("revertsInSeconds"), revertAfter},
+        {QStringLiteral("missing"), profile->missing},
+    };
+}
+
+bool OutputsIpcTarget::confirmProfile()
+{
+    if (!requireConfig()) {
+        return false;
+    }
+    if (m_unconfirmedProfile->monitorSetKey != m_compositor->currentMonitorSetKey()) {
+        return fail(PhosphorIpc::ErrorCode::Unavailable,
+                    QStringLiteral("The monitors changed after outputs.applyProfile, so the old state comes back"));
+    }
+    // The save tells about the new profile, which must not look like the choice of somebody else.
+    const UnconfirmedProfile profile = *std::exchange(m_unconfirmedProfile, std::nullopt);
+    const auto saved = m_config->save(QStringLiteral("activeDisplayProfile"),
+                                      profile.name.isEmpty() ? QJsonValue(QJsonValue::Undefined) : profile.name);
+    if (!saved) {
+        m_unconfirmedProfile = profile;
+        return fail(ConfigIpcTarget::errorCodeOf(saved.error()), saved.error().reason);
+    }
+    m_revertTimer.stop();
+    (void)m_compositor->confirmOutputChanges();
+    return true;
+}
+
+bool OutputsIpcTarget::saveProfile(const QString& name, bool replace)
+{
+    if (!requireConfig()) {
+        return false;
+    }
+    const QLatin1StringView argument("name");
+    const QString wanted = name.trimmed();
+    if (wanted.isEmpty() || wanted.size() > 64) {
+        return failArgument(argument, QStringLiteral("The name must have 1 to 64 characters"));
+    }
+    if (m_compositor->outputs().empty()) {
+        return fail(PhosphorIpc::ErrorCode::NoOutput, QStringLiteral("No monitor is connected"));
+    }
+    if (m_compositor->hasUnconfirmedOutputChanges() && wanted == m_config->config()->data().activeDisplayProfile) {
+        // The old state can still come back, and the active profile would then have another one.
+        return fail(PhosphorIpc::ErrorCode::Unavailable,
+                    QStringLiteral("Changes of the outputs wait for outputs.confirm, so the active profile cannot "
+                                   "change now"));
+    }
+    const auto profiles = m_config->config()->displayProfilesWith(*m_compositor, wanted, replace);
+    if (!profiles) {
+        return profiles.error().kind == ConfigChangeError::Kind::WrongValue
+            ? failArgument(argument, profiles.error().reason)
+            : fail(ConfigIpcTarget::errorCodeOf(profiles.error()), profiles.error().reason);
+    }
+    const auto saved = m_config->save(QStringLiteral("displayProfiles"), *profiles);
+    if (!saved) {
+        // Another entry of the list is wrong. Phosphor writes no list with a mistake.
+        return fail(saved.error().kind == ConfigChangeError::Kind::WrongValue
+                        ? IpcErrorCode::InvalidConfig
+                        : ConfigIpcTarget::errorCodeOf(saved.error()),
+                    saved.error().reason);
+    }
+    return true;
 }
 
 bool OutputsIpcTarget::failNotSaved()
