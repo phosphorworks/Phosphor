@@ -1089,20 +1089,17 @@ int main(int argc, char* argv[])
     bindActionHooks.userData = &bindActionCtx;
     if (!kioskMode) {
         bindActionHooks.onLock = [](void* data) {
-            if (auto* ctx = static_cast<BindActionContext*>(data); ctx && ctx->session) {
-                (void)ctx->session->requestLock();
-            }
+            auto* const ctx = static_cast<BindActionContext*>(data);
+            return ctx && ctx->session && ctx->session->requestLock();
         };
         bindActionHooks.onReloadConfig = [](void* data) {
-            if (auto* ctx = static_cast<BindActionContext*>(data); ctx && ctx->configIpc) {
-                (void)ctx->configIpc->reload();
-            }
+            auto* const ctx = static_cast<BindActionContext*>(data);
+            return ctx && ctx->configIpc && ctx->configIpc->reload().value(QStringLiteral("ok")).toBool();
         };
     }
     bindActionHooks.onQuit = [](void* data) {
-        if (auto* ctx = static_cast<BindActionContext*>(data); ctx && ctx->session) {
-            (void)ctx->session->requestQuit();
-        }
+        auto* const ctx = static_cast<BindActionContext*>(data);
+        return ctx && ctx->session && ctx->session->requestQuit();
     };
     compositor.setBindActionHooks(bindActionHooks);
 

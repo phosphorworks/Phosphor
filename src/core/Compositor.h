@@ -5,6 +5,7 @@
 
 #include <backend/IBackend.h>
 #include <core/AccessibilityState.h>
+#include <core/BindActions.h>
 #include <core/CommitQueue.h>
 #include <core/CursorTheme.h>
 #include <core/DamageRing.h>
@@ -75,6 +76,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -1160,6 +1162,15 @@ struct OutputConfigurationObserver
     void (*onStoredProblem)(void* userData, std::string_view outputName, StoredOutputProblem problem) = nullptr;
 };
 
+/// What a key for a layout mode did.
+enum class LayoutModeKeyResult : std::uint8_t {
+    NotRunning, ///< Placement does not run, and the compositor changes the mode of the workspace.
+    Unchanged,
+    Changed,
+    Refused, ///< The settings or a rule do not let the mode run here. The shell shows the reason, or the log has it.
+    NotSaved, ///< The shell shows it, or the log has it.
+};
+
 /// Plain function-pointer observer for placement, workspace, and IPC boundaries (no QObject in core).
 struct PlacementObserver
 {
@@ -1218,10 +1229,9 @@ struct PlacementObserver
     /// False when placement cannot save a mode that the user chose. The workspace then keeps its old mode.
     bool (*onWorkspaceLayoutModeChanged)(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
                                          std::string_view scriptId, bool chosen) = nullptr;
-    /// A key chooses a layout mode on @p output, or the next one when @p mode is null. False when placement does not
-    /// run, and the compositor then changes the mode of the workspace.
-    bool (*onLayoutModeKey)(void* userData, WorkspaceId workspace, OutputId output, const WorkspaceLayoutMode* mode,
-                            std::string_view scriptId) = nullptr;
+    /// A key chooses a layout mode on @p output, or the next one when @p mode is null.
+    LayoutModeKeyResult (*onLayoutModeKey)(void* userData, WorkspaceId workspace, OutputId output,
+                                           const WorkspaceLayoutMode* mode, std::string_view scriptId) = nullptr;
     /// False when the settings turn @p mode off. The next mode of a workspace passes over it.
     bool (*isLayoutModeEnabled)(void* userData, WorkspaceLayoutMode mode) = nullptr;
     /// False while a stored mode of @p workspace is not saved. The user can choose the same mode to save it.
@@ -1354,13 +1364,14 @@ struct AccessibilityObserver
     void (*onAccessibilityChanged)(void* userData, const AccessibilityState& state) = nullptr;
 };
 
-/// Plain function-pointer hooks for Qt-boundary bind actions (lock, reload-config, quit).
+/// Plain function-pointer hooks for Qt-boundary bind actions (lock, reload-config, quit). Each gives false when it
+/// failed.
 struct BindActionHooks
 {
     void* userData = nullptr;
-    void (*onLock)(void* userData) = nullptr;
-    void (*onReloadConfig)(void* userData) = nullptr;
-    void (*onQuit)(void* userData) = nullptr;
+    bool (*onLock)(void* userData) = nullptr;
+    bool (*onReloadConfig)(void* userData) = nullptr;
+    bool (*onQuit)(void* userData) = nullptr;
 };
 
 /// Plain function-pointer observer for Qt-boundary Luau scripting plugins (no QObject in core).
@@ -2178,7 +2189,11 @@ public:
     void injectModifiers(std::uint32_t depressed, std::uint32_t latched, std::uint32_t locked, std::uint32_t group,
                          bool fromVirtualKeyboard = false);
     void injectSwitchToggle(SwitchEventKind ev);
-    void executeBindAction(std::string_view action);
+    /// Runs an action of bindActions() or of a plugin. The value tells whether something changed. A key ignores it.
+    std::expected<bool, BindActionError> executeBindAction(std::string_view action);
+    /// Changes to the next keyboard layout, or to the one before with -1. False with only one layout.
+    bool stepKeyboardLayout(int step);
+    bool setKeyboardLayout(std::uint32_t group);
 
     // ── Pointer gestures (Phase 9) ───────────────────────────────────────
     void injectPointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers);
@@ -3538,6 +3553,26 @@ private:
 
     static void handleBufferDestroyed(wl_listener* listener, void* data);
     static bool filterGlobal(const wl_client* client, const wl_global* global, void* data);
+    /// The workspace and the tag view of all outputs and of each one. An action compares it to tell what it changed.
+    struct ShownState
+    {
+        WorkspaceId workspace;
+        std::uint64_t tags = 0;
+        std::vector<std::pair<WorkspaceId, std::uint64_t>> outputs;
+        bool operator==(const ShownState&) const = default;
+    };
+    struct ViewPlace
+    {
+        WorkspaceId workspace;
+        OutputId output;
+        bool isPinned = false;
+        bool operator==(const ViewPlace&) const = default;
+    };
+    [[nodiscard]] ShownState shownState() const;
+    [[nodiscard]] ViewPlace viewPlace(ViewId view) const;
+    [[nodiscard]] std::expected<bool, BindActionError> runBindAction(const ParsedBindAction& action);
+    [[nodiscard]] std::expected<bool, BindActionError> runWindowAction(BindActionVerb verb, ViewId view);
+    [[nodiscard]] std::expected<bool, BindActionError> runLayoutModeAction(std::string_view argument);
     static void handleBindAction(void* userData, std::string_view action);
 
     [[nodiscard]] SurfaceId hitTestNodeReverse(NodeId nodeId, std::int64_t originX, std::int64_t originY,

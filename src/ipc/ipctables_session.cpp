@@ -38,6 +38,36 @@ namespace {
         QStringLiteral("binds"),
         {
             function("list", Refused, "Gives each bind.", {}, result("The binds.", bindFields())),
+            function(
+                "actions", Allowed, "Gives each action that a bind can have. The actions of plugins are not in it.", {},
+                result("The actions.",
+                       {field("name", "string", "The first word of the action in a bind and in binds.run."),
+                        field("arguments", "array",
+                              "The words that follow the name. Each has name, description and optional."),
+                        field("description", "string"),
+                        field("allowedWhenLocked", "boolean", "The action also works while the session is locked.")})),
+            function(
+                "run", Reduced,
+                "Runs an action, as a bind does. While the session is locked, only the actions with "
+                "allowedWhenLocked of binds.actions work.",
+                {argument("action", "The text of the action in a bind, such as workspace 3."),
+                 argument("confirm", "True: do it. Only quit needs it.", false)},
+                result("What happened.",
+                       {field("changed", "boolean", "False: there was nothing to change, such as no next window.")}),
+                {invalidArgument("No action has this name, or its argument is wrong."),
+                 error(PhosphorIpc::ErrorCode::NoWindow, "The action needs an active window."),
+                 error(PhosphorIpc::ErrorCode::NoWorkspace, "There is no such workspace."),
+                 error(IpcErrorCode::NoTabGroup, "The active window is in no tab group."),
+                 error(IpcErrorCode::NoScratchpad, "No window has this scratchpad."),
+                 error(IpcErrorCode::NoSubmap, "No bind has this submap."),
+                 error(PhosphorIpc::ErrorCode::NotSupported,
+                       "The settings do not let the layout mode run here, or it is an action of a plugin. "
+                       "plugins.invoke runs those."),
+                 error(PhosphorIpc::ErrorCode::NotConfirmed, "The action is quit, and confirm is not true."),
+                 error(IpcErrorCode::InvalidConfig,
+                       "The action is reload-config, and the file has an error. config.diagnostics gives it."),
+                 error(PhosphorIpc::ErrorCode::CallFailed,
+                       "The action did not work, such as a layout mode that was not saved.")}),
             function("submap", Allowed, "Gives the active submap.", {},
                      result("The name of the submap. Empty: no submap is active.")),
             // Only back to no submap.

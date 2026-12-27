@@ -108,24 +108,47 @@ bool InputIpcTarget::setLayoutGroup(int group)
         failArgument(QLatin1StringView("group"), QStringLiteral("Layout group index is out of range"));
         return false;
     }
-    if (m_compositor->input().keymap().setActiveGroup(static_cast<std::uint32_t>(group))) {
-        const XkbModifierWireState mods = m_compositor->input().keymap().wireState();
-        const bool grabbed = m_compositor->textInputMethod().forwardModifiersToGrab(mods);
-        if (!grabbed) {
-            m_compositor->seat().sendModifiers(mods);
-        }
-        m_compositor->display().flushClients();
-        const QVariantMap layout{
-            {QStringLiteral("index"), group},
-            {QStringLiteral("name"), QString::fromStdString(m_compositor->input().keymap().layoutName(mods.group))},
-        };
-        Q_EMIT layoutChanged(layout);
-        if (m_router) {
-            m_router->broadcastEvent(QStringLiteral("input"), QStringLiteral("layoutChanged"),
-                                     QJsonArray{QJsonObject::fromVariantMap(layout)});
-        }
+    if (m_compositor->setKeyboardLayout(static_cast<std::uint32_t>(group))) {
+        tellLayout();
     }
     return true;
+}
+
+QVariantMap InputIpcTarget::nextLayout()
+{
+    return stepLayout(1);
+}
+
+QVariantMap InputIpcTarget::previousLayout()
+{
+    return stepLayout(-1);
+}
+
+QVariantMap InputIpcTarget::stepLayout(int step)
+{
+    if (!requireCompositor()) {
+        return {};
+    }
+    const bool changed = m_compositor->stepKeyboardLayout(step);
+    if (changed) {
+        tellLayout();
+    }
+    return {{QStringLiteral("changed"), changed}};
+}
+
+void InputIpcTarget::tellLayout()
+{
+    const XkbKeymapState& keymap = m_compositor->input().keymap();
+    const std::uint32_t group = keymap.wireState().group;
+    const QVariantMap layout{
+        {QStringLiteral("index"), static_cast<int>(group)},
+        {QStringLiteral("name"), QString::fromStdString(keymap.layoutName(group))},
+    };
+    Q_EMIT layoutChanged(layout);
+    if (m_router) {
+        m_router->broadcastEvent(QStringLiteral("input"), QStringLiteral("layoutChanged"),
+                                 QJsonArray{QJsonObject::fromVariantMap(layout)});
+    }
 }
 
 } // namespace Phosphor

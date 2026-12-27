@@ -19358,7 +19358,7 @@ private Q_SLOTS:
         const std::size_t messages = f.windows[1].configureLog.size();
 
         if (by == QStringLiteral("key")) {
-            f.comp.executeBindAction("toggle-floating");
+            (void)f.comp.executeBindAction("toggle-floating");
         } else if (by == QStringLiteral("engine key")) {
             auto* const engine = mode == QStringLiteral("tiling") ? runtime->autotileEngine()
                 : mode == QStringLiteral("scrolling")             ? runtime->scrollEngine()
@@ -19631,7 +19631,7 @@ private Q_SLOTS:
                 return dropped.x == frame.x + x && dropped.y == dropY;
             }
             f.comp.focusView(vid);
-            f.comp.executeBindAction("move-to-workspace " + std::to_string(desktopOf(output)));
+            (void)f.comp.executeBindAction("move-to-workspace " + std::to_string(desktopOf(output)));
             return f.settle();
         };
         RectI before; // The frame of the first visit
@@ -19651,7 +19651,7 @@ private Q_SLOTS:
             }
             QVERIFY(f.comp.isViewTiled(vid));
             f.comp.focusView(vid);
-            f.comp.executeBindAction("toggle-floating");
+            (void)f.comp.executeBindAction("toggle-floating");
             QVERIFY(f.settle());
             QVERIFY(floatsOn(vid, first));
             QVERIFY(moveTo(vid, second));
@@ -19682,7 +19682,7 @@ private Q_SLOTS:
             if (isTiling(returns ? from : to)) {
                 // The engine there has the window, so the key gives it a tile there.
                 f.comp.focusView(vid);
-                f.comp.executeBindAction("toggle-floating");
+                (void)f.comp.executeBindAction("toggle-floating");
                 QVERIFY(f.settle());
                 QVERIFY(f.comp.isViewTiled(vid));
                 QVERIFY(!f.comp.views().hot(vid)->floating);
@@ -19726,7 +19726,7 @@ private Q_SLOTS:
         QVERIFY(f.comp.moveViewToOutput(vid, f.comp.outputByName("OUT-2")));
         QVERIFY(f.settle());
         f.comp.focusView(vid);
-        f.comp.executeBindAction("toggle-floating");
+        (void)f.comp.executeBindAction("toggle-floating");
         QVERIFY(f.settle());
         const RectI place{1400, 150, 640, 420};
         QVERIFY(f.moveWindowTo(vid, place));
@@ -19865,18 +19865,18 @@ private Q_SLOTS:
             const RectI place = f.comp.viewFrameGeometry(vid);
             f.comp.focusView(vid);
             if (start == 0) {
-                f.comp.executeBindAction("toggle-floating");
+                (void)f.comp.executeBindAction("toggle-floating");
                 QVERIFY(f.settle());
                 QVERIFY(f.moveWindowTo(vid, byHand));
-                f.comp.executeBindAction("toggle-floating");
+                (void)f.comp.executeBindAction("toggle-floating");
                 QVERIFY(f.settle());
                 QCOMPARE(f.comp.viewFrameGeometry(vid), place);
             }
             for (int round = 0; round < 2; ++round) {
-                f.comp.executeBindAction("toggle-floating");
+                (void)f.comp.executeBindAction("toggle-floating");
                 QVERIFY(f.settle());
                 QCOMPARE(f.comp.viewFrameGeometry(vid), byHand);
-                f.comp.executeBindAction("toggle-floating");
+                (void)f.comp.executeBindAction("toggle-floating");
                 QVERIFY(f.settle());
                 QCOMPARE(f.comp.viewFrameGeometry(vid), place);
             }
@@ -19893,7 +19893,7 @@ private Q_SLOTS:
             }
             QVERIFY(f.comp.isViewTiled(second));
             f.comp.focusView(second);
-            f.comp.executeBindAction("toggle-floating");
+            (void)f.comp.executeBindAction("toggle-floating");
             QVERIFY(f.settle());
             const RectI other = f.comp.views().hot(second)->geometry;
             QCOMPARE(QSize(other.width, other.height), size);
@@ -20139,7 +20139,7 @@ return plugin
         QTRY_VERIFY(f.settle() && f.comp.isViewTiled(vid));
         QVERIFY(f.comp.viewFrameGeometry(vid) != byHand);
         f.comp.focusView(vid);
-        f.comp.executeBindAction("toggle-floating");
+        (void)f.comp.executeBindAction("toggle-floating");
         QVERIFY(f.settle());
         QCOMPARE(f.comp.viewFrameGeometry(vid), byHand);
     }
@@ -20170,10 +20170,10 @@ return plugin
             QVERIFY(f.open(0, "app.own", 300, 200));
             const ViewId first = f.comp.stackingOrder().back();
             f.comp.focusView(first);
-            f.comp.executeBindAction("toggle-floating");
+            (void)f.comp.executeBindAction("toggle-floating");
             QVERIFY(f.settle());
             QVERIFY(f.moveWindowTo(first, byHand));
-            f.comp.executeBindAction("toggle-floating");
+            (void)f.comp.executeBindAction("toggle-floating");
             QVERIFY(f.settle());
             QVERIFY(f.comp.isViewTiled(first));
             tile = f.comp.views().hot(first)->geometry;
@@ -20220,7 +20220,7 @@ return plugin
         QVERIFY(f.comp.isViewTiled(vid));
         const RectI place = f.comp.viewFrameGeometry(vid);
         f.comp.focusView(vid);
-        f.comp.executeBindAction("toggle-floating");
+        (void)f.comp.executeBindAction("toggle-floating");
         QVERIFY(f.settle());
         QCOMPARE(f.comp.viewFrameGeometry(vid), hasRecord ? byHand : place);
     }
@@ -20266,7 +20266,7 @@ return plugin
             f.placement->runtime()->autotileEngine()->toggleWindowFloat(f.placement->canonicalIdForView(vid),
                                                                         QStringLiteral("OUT-1"));
         } else {
-            f.comp.executeBindAction("toggle-floating");
+            (void)f.comp.executeBindAction("toggle-floating");
         }
         QVERIFY(f.settle());
         QVERIFY(f.comp.views().hot(vid)->floating);
@@ -21058,7 +21058,7 @@ return plugin
 
         QVERIFY(writeRules(good));
         const QByteArray action = QByteArrayLiteral("layout-mode ") + to.toUtf8();
-        f.comp.executeBindAction(std::string_view(action.constData(), static_cast<std::size_t>(action.size())));
+        (void)f.comp.executeBindAction(std::string_view(action.constData(), static_cast<std::size_t>(action.size())));
         QVERIFY(f.comp.workspaceLayoutMode(workspace) != stored);
         QVERIFY(readRules() != good);
         QCOMPARE(layouts->hasExplicitAssignment(screen, 1, {}), to != QStringLiteral("default"));
@@ -21368,7 +21368,7 @@ return plugin
         // The active window names the part, and not the pointer.
         f.comp.focusView(inRight);
         f.comp.injectPointerMotionAbsolute(1, 100, 100);
-        f.comp.executeBindAction("layout-mode off");
+        (void)f.comp.executeBindAction("layout-mode off");
         QVERIFY(f.settle());
         QCOMPARE(modes(), (QStringList{on, off}));
         QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Autotile);
@@ -21379,24 +21379,24 @@ return plugin
         QCOMPARE(f.comp.viewFrameGeometry(inLeft), leftTile);
         // Another mode in the left part keeps the right one off.
         f.comp.focusView(inLeft);
-        f.comp.executeBindAction("layout-mode scroll");
+        (void)f.comp.executeBindAction("layout-mode scroll");
         QVERIFY(f.settle());
         QCOMPARE(modes(), (QStringList{QStringLiteral("scroll"), off}));
         QCOMPARE(f.comp.views().hot(inRight)->geometry, moved);
-        f.comp.executeBindAction("layout-mode autotile");
+        (void)f.comp.executeBindAction("layout-mode autotile");
         QVERIFY(f.settle());
         QCOMPARE(modes(), (QStringList{on, off}));
 
         // The next mode in a part that is off turns it on, with the mode of the workspace.
         f.comp.focusView(inRight);
-        f.comp.executeBindAction("layout-mode-next");
+        (void)f.comp.executeBindAction("layout-mode-next");
         QVERIFY(f.settle());
         QCOMPARE(modes(), (QStringList{on, on}));
         QTRY_VERIFY(f.settle() && f.comp.viewFrameGeometry(inRight) == rightTile);
 
         // Without an active window, the pointer names the part.
         f.comp.focusView({});
-        f.comp.executeBindAction("layout-mode off");
+        (void)f.comp.executeBindAction("layout-mode off");
         QCOMPARE(modes(), (QStringList{off, on}));
         // A call names the whole workspace, also with the mode that it has.
         QVERIFY(ipc.setLayoutMode({}, on));
@@ -21634,22 +21634,24 @@ return plugin
             QtWarningMsg,
             QRegularExpression(
                 QStringLiteral("No shell shows the message: \"%1\"").arg(QRegularExpression::escape(text))));
-        f.comp.executeBindAction(action);
+        const auto done = f.comp.executeBindAction(action);
+        QVERIFY(!done);
+        QCOMPARE(done.error(), reason == QStringLiteral("file") ? BindActionError::Failed : BindActionError::Refused);
         QTest::qWait(100);
 
         PhosphorIpc::IpcRouter shell;
         ShellDisplay display;
         QVERIFY(shell.registerTarget(QStringLiteral("osd"), &display));
         QVERIFY(shell.start(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent"))));
-        f.comp.executeBindAction(action);
+        (void)f.comp.executeBindAction(action);
         QTRY_COMPARE(display.shown, QStringList{QStringLiteral("info|") + text + QStringLiteral("|OUT-1")});
         QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Snap);
         QCOMPARE(f.placement->runningLayoutMode(workspace), WorkspaceLayoutMode::Snap);
         if (reason == QStringLiteral("rule")) {
             // The next mode ends "off" with the mode of the rule.
-            f.comp.executeBindAction("layout-mode off");
+            (void)f.comp.executeBindAction("layout-mode off");
             QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Off);
-            f.comp.executeBindAction("layout-mode-next");
+            (void)f.comp.executeBindAction("layout-mode-next");
             QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Snap);
             QCOMPARE(f.placement->runningLayoutMode(workspace), WorkspaceLayoutMode::Snap);
         }
@@ -21744,7 +21746,7 @@ return plugin
         QVERIFY(shell.registerTarget(QStringLiteral("osd"), &display));
         QVERIFY(shell.start(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent"))));
         const MissingLayoutMessages messages;
-        f.comp.executeBindAction(std::string_view(key.constData(), static_cast<std::size_t>(key.size())));
+        (void)f.comp.executeBindAction(std::string_view(key.constData(), static_cast<std::size_t>(key.size())));
         if (toldOn.isEmpty()) {
             QTest::qWait(100);
             QCOMPARE(display.shown, QStringList());
@@ -21775,7 +21777,7 @@ return plugin
         f.placement->runtime()->settings()->setSuppressDefaultLayoutAssignment(true);
         QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Autotile));
         QVERIFY(f.settle());
-        f.comp.executeBindAction("layout-mode off");
+        (void)f.comp.executeBindAction("layout-mode off");
         QVERIFY(f.settle());
         QVERIFY(f.placement->isPartOff(workspace, f.right));
         PhosphorIpc::IpcRouter shell;
@@ -21783,7 +21785,7 @@ return plugin
         QVERIFY(shell.registerTarget(QStringLiteral("osd"), &display));
         QVERIFY(shell.start(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent"))));
         const MissingLayoutMessages messages;
-        f.comp.executeBindAction("layout-mode-next");
+        (void)f.comp.executeBindAction("layout-mode-next");
         QVERIFY(!f.placement->isPartOff(workspace, f.right));
         QTRY_COMPARE(display.shown, QStringList{QStringLiteral("info|No layout for this mode|OUT-1")});
         QCOMPARE(messages.count, 0);
@@ -21923,7 +21925,7 @@ return plugin
         QVERIFY(shell.registerTarget(QStringLiteral("osd"), &display));
         QVERIFY(shell.start(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent"))));
         const MissingLayoutMessages messages;
-        f.comp.executeBindAction("layout-mode default");
+        (void)f.comp.executeBindAction("layout-mode default");
         QTest::qWait(100);
         const int told = !isOff ? 0 : isSplit ? 2 : 1;
         QCOMPARE(messages.offCount, told);
@@ -21933,7 +21935,7 @@ return plugin
                                              : QStringLiteral("Snapping is off for this screen");
         QStringList expected;
         for (int press = 0; press < 2; ++press) {
-            f.comp.executeBindAction("layout-mode default");
+            (void)f.comp.executeBindAction("layout-mode default");
             if (isOff) {
                 expected.append(QStringLiteral("info|") + text + QStringLiteral("|OUT-1"));
             }
@@ -21961,11 +21963,60 @@ return plugin
         ShellDisplay display;
         QVERIFY(shell.registerTarget(QStringLiteral("osd"), &display));
         QVERIFY(shell.start(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent"))));
-        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("a script that it cannot have: \"?foo")));
-        f.comp.executeBindAction("layout-mode scroll foo");
+        const auto done = f.comp.executeBindAction("layout-mode scroll foo");
+        QVERIFY(!done && done.error() == BindActionError::BadArgument);
         QTest::qWait(100);
         QCOMPARE(display.shown, QStringList());
         QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Snap);
+    }
+
+    void testModeKeyTellsWhetherItChangedSomething()
+    {
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-keychanged")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Snap));
+        QVERIFY(f.settle());
+        const auto changes = [&f](std::string_view action) {
+            const auto done = f.comp.executeBindAction(action);
+            return done ? (*done ? QStringLiteral("changed") : QStringLiteral("same")) : QStringLiteral("error");
+        };
+        for (const std::string_view action : {"layout-mode scroll", "layout-mode off"}) {
+            QCOMPARE(changes(action), QStringLiteral("changed"));
+            QVERIFY(f.settle());
+            QCOMPARE(changes(action), QStringLiteral("same"));
+        }
+        // The user turns the desktop on again in the settings, and the workspace is still off.
+        auto* const settings = f.placement->runtime()->settings();
+        for (const Mode mode : {Mode::Snapping, Mode::Autotile, Mode::Scrolling}) {
+            QVERIFY(settings->setDisabledDesktops(mode, {}));
+        }
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Off);
+        QCOMPARE(changes("layout-mode off"), QStringLiteral("changed"));
+        QCOMPARE(changes("layout-mode off"), QStringLiteral("same"));
+    }
+
+    /// A rule keeps another monitor in its mode, so the key never changes that one.
+    void testModeKeyIgnoresAMonitorWithARule()
+    {
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-keyrule")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const OutputId second = f.comp.outputs().ids().back();
+        QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Snap));
+        QVERIFY(f.placement->runtime()->ruleService()->addRule(
+            modeRule(f.placement->screenIdForOutput(second), QStringLiteral("snapping"))));
+        QVERIFY(f.settle());
+        f.comp.injectPointerMotionAbsolute(1, 100, 100);
+        for (const bool changed : {true, false}) {
+            const auto done = f.comp.executeBindAction("layout-mode scroll");
+            QVERIFY(done);
+            QCOMPARE(*done, changed);
+            QVERIFY(f.settle());
+        }
     }
 
     /// The settings turned the desktop off for the mode that the workspace has. The key for this mode turns it on, and
@@ -21984,7 +22035,7 @@ return plugin
         QVERIFY(settings->setDisabledDesktops(Mode::Scrolling, {here, other}));
         QVERIFY(f.settle());
         QVERIFY(f.placement->runningLayoutMode(workspace) != WorkspaceLayoutMode::Scroll);
-        f.comp.executeBindAction("layout-mode scroll");
+        (void)f.comp.executeBindAction("layout-mode scroll");
         QCOMPARE(settings->disabledDesktops(Mode::Scrolling), QStringList{other});
         QCOMPARE(f.placement->runningLayoutMode(workspace), WorkspaceLayoutMode::Scroll);
     }
@@ -22008,7 +22059,7 @@ return plugin
                 QVERIFY(settings->setDisabledDesktops(Mode::Scrolling, {here, there}));
                 QVERIFY(f.settle());
                 if (isKey) {
-                    f.comp.executeBindAction("layout-mode scroll");
+                    (void)f.comp.executeBindAction("layout-mode scroll");
                 } else {
                     QVERIFY(f.placement->chooseLayoutModeOn(workspace, f.comp.primaryOutput(), {},
                                                             WorkspaceLayoutMode::Scroll));
@@ -22226,7 +22277,7 @@ return plugin
             QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, mode, "p6-test-split"));
             QVERIFY(settings->setDisabledDesktops(Mode::Autotile, {entry}));
             QVERIFY(f.settle());
-            f.comp.executeBindAction("layout-mode-next");
+            (void)f.comp.executeBindAction("layout-mode-next");
             QVERIFY(settings->disabledDesktops(Mode::Autotile).isEmpty());
             QVERIFY(f.comp.cycleWorkspaceLayoutMode(workspace));
             QCOMPARE(f.comp.workspaceLayoutMode(workspace), mode);
@@ -22249,7 +22300,7 @@ return plugin
         f.comp.focusView({});
         f.comp.injectPointerMotionAbsolute(1, 900, 100);
         QCOMPARE(f.placement->partInUse(workspace, f.comp.primaryOutput()), f.right);
-        f.comp.executeBindAction("layout-mode scroll");
+        (void)f.comp.executeBindAction("layout-mode scroll");
         QCOMPARE(settings->disabledDesktops(Mode::Scrolling), QStringList{f.left + QStringLiteral("/1")});
     }
 
@@ -22263,9 +22314,9 @@ return plugin
         QVERIFY(f.tilePart(f.right));
         f.comp.focusView({});
         f.comp.injectPointerMotionAbsolute(1, 900, 100);
-        f.comp.executeBindAction("layout-mode off");
+        (void)f.comp.executeBindAction("layout-mode off");
         QVERIFY(f.placement->isPartOff(workspace, f.right));
-        f.comp.executeBindAction("layout-mode-next");
+        (void)f.comp.executeBindAction("layout-mode-next");
         QVERIFY(!f.placement->isPartOff(workspace, f.right));
         QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Scroll);
         QCOMPARE(f.placement->runtime()->layoutManager()->modeForScreen(f.right, 1, {}),
@@ -22274,19 +22325,19 @@ return plugin
         // Its own mode is off for this part. The part stays off, and the reason is not a rule.
         using Mode = PhosphorZones::AssignmentEntry::Mode;
         auto* const settings = f.placement->runtime()->settings();
-        f.comp.executeBindAction("layout-mode off");
+        (void)f.comp.executeBindAction("layout-mode off");
         QVERIFY(settings->setDisabledMonitors(Mode::Autotile, {f.right}));
         QTest::ignoreMessage(
             QtWarningMsg,
             QRegularExpression(QStringLiteral("No shell shows the message: \"Tiling is off for this screen\"")));
-        f.comp.executeBindAction("layout-mode-next");
+        (void)f.comp.executeBindAction("layout-mode-next");
         QTest::qWait(100);
         QVERIFY(f.placement->isPartOff(workspace, f.right));
 
         // The settings turn tiling off. The engine then gives the part snapping, and the key turns it on with that.
         QVERIFY(settings->setDisabledMonitors(Mode::Autotile, {}));
         settings->setAutotileEnabled(false);
-        f.comp.executeBindAction("layout-mode-next");
+        (void)f.comp.executeBindAction("layout-mode-next");
         QVERIFY(!f.placement->isPartOff(workspace, f.right));
         QCOMPARE(f.placement->runningLayoutMode(workspace, f.right), WorkspaceLayoutMode::Snap);
         QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Scroll);
@@ -22303,7 +22354,7 @@ return plugin
         QVERIFY(f.placement->chooseWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Autotile));
         for (const WorkspaceLayoutMode mode :
              {WorkspaceLayoutMode::Snap, WorkspaceLayoutMode::Autotile, WorkspaceLayoutMode::Snap}) {
-            f.comp.executeBindAction("layout-mode-next");
+            (void)f.comp.executeBindAction("layout-mode-next");
             QCOMPARE(f.comp.workspaceLayoutMode(workspace), mode);
         }
         settings->setScrollingEnabled(true);
@@ -22311,7 +22362,7 @@ return plugin
                                               {f.placement->screenIdForOutput(f.comp.primaryOutput())}));
         for (const WorkspaceLayoutMode mode :
              {WorkspaceLayoutMode::Scroll, WorkspaceLayoutMode::Snap, WorkspaceLayoutMode::Scroll}) {
-            f.comp.executeBindAction("layout-mode-next");
+            (void)f.comp.executeBindAction("layout-mode-next");
             QCOMPARE(f.comp.workspaceLayoutMode(workspace), mode);
         }
         settings->setScrollingEnabled(false);
@@ -22325,7 +22376,7 @@ return plugin
         QCOMPARE(f.placement->runtime()->layoutManager()->modeForScreen(
                      f.placement->screenIdForOutput(f.comp.primaryOutput()), 1, {}),
                  PhosphorZones::AssignmentEntry::Snapping);
-        f.comp.executeBindAction("layout-mode-next");
+        (void)f.comp.executeBindAction("layout-mode-next");
         QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Default);
     }
 
@@ -22343,7 +22394,7 @@ return plugin
         f.comp.focusView({});
         f.comp.injectPointerMotionAbsolute(1, 1500, 100);
         for (const std::string_view key : {"layout-mode scroll", "layout-mode-next", "layout-mode default"}) {
-            f.comp.executeBindAction(key);
+            (void)f.comp.executeBindAction(key);
             QVERIFY(f.settle());
             QVERIFY2(f.placement->isPartOff(workspace, f.right), key.data());
             QVERIFY(!f.placement->isPartOff(workspace, f.left));
@@ -22351,7 +22402,7 @@ return plugin
         QVERIFY(f.placement->chooseLayoutModeOn(workspace, second, {}, WorkspaceLayoutMode::Snap));
         QVERIFY(f.placement->isPartOff(workspace, f.right));
         // The monitor has no parts, so "off" there is for the whole workspace.
-        f.comp.executeBindAction("layout-mode off");
+        (void)f.comp.executeBindAction("layout-mode off");
         QCOMPARE(f.comp.workspaceLayoutMode(workspace), WorkspaceLayoutMode::Off);
     }
 

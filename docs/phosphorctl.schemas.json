@@ -976,6 +976,110 @@
                     }
                 },
                 {
+                    "description": "Gives each action that a bind can have. The actions of plugins are not in it.",
+                    "lockClass": "allowed",
+                    "name": "actions",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "The actions.",
+                        "fields": [
+                            {
+                                "description": "The first word of the action in a bind and in binds.run.",
+                                "name": "name",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The words that follow the name. Each has name, description and optional.",
+                                "name": "arguments",
+                                "type": "array"
+                            },
+                            {
+                                "name": "description",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The action also works while the session is locked.",
+                                "name": "allowedWhenLocked",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "array"
+                    }
+                },
+                {
+                    "description": "Runs an action, as a bind does. While the session is locked, only the actions with allowedWhenLocked of binds.actions work.",
+                    "errors": [
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "No action has this name, or its argument is wrong."
+                        },
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "The action needs an active window."
+                        },
+                        {
+                            "code": "NO_WORKSPACE",
+                            "description": "There is no such workspace."
+                        },
+                        {
+                            "code": "NO_TAB_GROUP",
+                            "description": "The active window is in no tab group."
+                        },
+                        {
+                            "code": "NO_SCRATCHPAD",
+                            "description": "No window has this scratchpad."
+                        },
+                        {
+                            "code": "NO_SUBMAP",
+                            "description": "No bind has this submap."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "The settings do not let the layout mode run here, or it is an action of a plugin. plugins.invoke runs those."
+                        },
+                        {
+                            "code": "NOT_CONFIRMED",
+                            "description": "The action is quit, and confirm is not true."
+                        },
+                        {
+                            "code": "INVALID_CONFIG",
+                            "description": "The action is reload-config, and the file has an error. config.diagnostics gives it."
+                        },
+                        {
+                            "code": "CALL_FAILED",
+                            "description": "The action did not work, such as a layout mode that was not saved."
+                        }
+                    ],
+                    "lockClass": "reduced",
+                    "name": "run",
+                    "params": [
+                        {
+                            "description": "The text of the action in a bind, such as workspace 3.",
+                            "name": "action",
+                            "type": "string"
+                        },
+                        {
+                            "default": false,
+                            "description": "True: do it. Only quit needs it.",
+                            "name": "confirm",
+                            "optional": true,
+                            "type": "boolean"
+                        }
+                    ],
+                    "returns": {
+                        "description": "What happened.",
+                        "fields": [
+                            {
+                                "description": "False: there was nothing to change, such as no next window.",
+                                "name": "changed",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
                     "description": "Gives the active submap.",
                     "lockClass": "allowed",
                     "name": "submap",
@@ -2002,11 +2106,49 @@
                         "description": "True.",
                         "type": "boolean"
                     }
+                },
+                {
+                    "description": "Changes to the next keyboard layout. After the last one comes the first.",
+                    "effect": "temporary",
+                    "lockClass": "allowed",
+                    "name": "nextLayout",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "What happened.",
+                        "fields": [
+                            {
+                                "description": "False: there is only one layout.",
+                                "name": "changed",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Changes to the keyboard layout before. Before the first one comes the last.",
+                    "effect": "temporary",
+                    "lockClass": "allowed",
+                    "name": "previousLayout",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "What happened.",
+                        "fields": [
+                            {
+                                "description": "False: there is only one layout.",
+                                "name": "changed",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "object"
+                    }
                 }
             ],
             "signals": [
                 {
-                    "description": "input.setLayoutGroup changed the keyboard layout.",
+                    "description": "A function of this target changed the keyboard layout.",
                     "name": "layoutChanged",
                     "params": [
                         {

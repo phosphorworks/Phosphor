@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <core/Compositor.h>
+
+#include <core/InputWords.h>
 #include <core/Trace.h>
 
 #include "cursor-shape-v1-server-protocol.h"
@@ -6777,19 +6779,19 @@ void Compositor::executeHotCornerAction(HotCornerAction action)
 {
     switch (action) {
     case HotCornerAction::Overview:
-        executeBindAction("overview");
+        (void)executeBindAction("overview");
         break;
     case HotCornerAction::WorkspaceNext:
-        executeBindAction("workspace-next");
+        (void)executeBindAction("workspace-next");
         break;
     case HotCornerAction::WorkspacePrev:
-        executeBindAction("workspace-prev");
+        (void)executeBindAction("workspace-prev");
         break;
     case HotCornerAction::Lock:
-        executeBindAction("lock");
+        (void)executeBindAction("lock");
         break;
     case HotCornerAction::Close:
-        executeBindAction("close");
+        (void)executeBindAction("close");
         break;
     case HotCornerAction::None:
     default:
@@ -7832,7 +7834,7 @@ void Compositor::handleWindowSwitchKey(std::uint32_t evdevKeycode, std::uint32_t
         break;
     }
     m_input.armKeybindRepeat(evdevKeycode, action, nowNs);
-    executeBindAction(action);
+    (void)executeBindAction(action);
 }
 
 bool Compositor::focusAdjacentView(int step)
@@ -10269,241 +10271,327 @@ void Compositor::injectSwitchToggle(SwitchEventKind ev)
 void Compositor::handleBindAction(void* userData, std::string_view action)
 {
     if (auto* const self = static_cast<Compositor*>(userData)) {
-        self->executeBindAction(action);
+        (void)self->executeBindAction(action);
     }
 }
 
-void Compositor::executeBindAction(std::string_view action)
+std::expected<bool, BindActionError> Compositor::executeBindAction(std::string_view action)
 {
-    auto trim = [](std::string_view s) noexcept -> std::string_view {
-        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
-            s.remove_prefix(1);
+    const auto parsed = parseBindAction(action);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
+    }
+    return runBindAction(*parsed);
+}
+
+bool Compositor::setKeyboardLayout(std::uint32_t group)
+{
+    if (group >= m_input.keymap().layoutCount() || !m_input.keymap().setActiveGroup(group)) {
+        return false;
+    }
+    const XkbModifierWireState mods = m_input.keymap().wireState();
+    if (!m_textInputMethod.forwardModifiersToGrab(mods)) {
+        m_wlSeat.sendModifiers(mods);
+    }
+    m_display.flushClients();
+    return true;
+}
+
+bool Compositor::stepKeyboardLayout(int step)
+{
+    const auto count = static_cast<std::int64_t>(m_input.keymap().layoutCount());
+    if (count < 2) {
+        return false;
+    }
+    const auto from = static_cast<std::int64_t>(m_input.keymap().wireState().group);
+    return setKeyboardLayout(static_cast<std::uint32_t>(((from + step) % count + count) % count));
+}
+
+std::expected<bool, BindActionError> Compositor::runLayoutModeAction(std::string_view argument)
+{
+    std::optional<WorkspaceLayoutMode> mode;
+    std::string_view script;
+    if (!argument.empty()) {
+        const std::size_t space = argument.find(' ');
+        WorkspaceLayoutMode parsed = WorkspaceLayoutMode::Default;
+        if (!parseWorkspaceLayoutMode(argument.substr(0, space), parsed)) {
+            return std::unexpected(BindActionError::BadArgument);
         }
-        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) {
-            s.remove_suffix(1);
+        mode = parsed;
+        if (space != std::string_view::npos) {
+            script = trimAscii(argument.substr(space + 1));
         }
-        return s;
-    };
-    auto eq = [](std::string_view a, std::string_view b) noexcept -> bool {
-        if (a.size() != b.size()) {
+    }
+    const OutputId output = layoutModeOutput();
+    const WorkspaceId workspace = activeWorkspaceForOutput(output);
+    if (!workspace.isValid()) {
+        return std::unexpected(BindActionError::NoWorkspace);
+    }
+    if (m_placementObserver.onLayoutModeKey) {
+        switch (m_placementObserver.onLayoutModeKey(m_placementObserver.userData, workspace, output,
+                                                    mode ? &*mode : nullptr, script)) {
+        case LayoutModeKeyResult::NotRunning:
+            break;
+        case LayoutModeKeyResult::Unchanged:
             return false;
+        case LayoutModeKeyResult::Changed:
+            return true;
+        case LayoutModeKeyResult::Refused:
+            return std::unexpected(BindActionError::Refused);
+        case LayoutModeKeyResult::NotSaved:
+            return std::unexpected(BindActionError::Failed);
         }
-        for (std::size_t i = 0; i < a.size(); ++i) {
-            const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
-            const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
-            if (ca != cb) {
-                return false;
-            }
+    }
+    const WorkspaceLayoutMode modeBefore = workspaceLayoutMode(workspace);
+    const std::string scriptBefore(workspaceLayoutScriptId(workspace));
+    if (!(mode ? setWorkspaceLayoutMode(workspace, *mode, script) : cycleWorkspaceLayoutMode(workspace))) {
+        return std::unexpected(BindActionError::Refused);
+    }
+    return workspaceLayoutMode(workspace) != modeBefore || workspaceLayoutScriptId(workspace) != scriptBefore;
+}
+
+Compositor::ShownState Compositor::shownState() const
+{
+    ShownState state{.workspace = m_activeWorkspace, .tags = m_globalActiveTagMask, .outputs = {}};
+    for (const OutputId id : m_outputs.ids()) {
+        state.outputs.emplace_back(activeWorkspaceForOutput(id), m_outputs.hot(id)->activeTagMask);
+    }
+    return state;
+}
+
+Compositor::ViewPlace Compositor::viewPlace(ViewId view) const
+{
+    const ViewHot* const hot = m_views.hot(view);
+    return hot ? ViewPlace{hot->workspace, hot->output, hot->hasPinnedWorkspaces} : ViewPlace{};
+}
+
+std::expected<bool, BindActionError> Compositor::runWindowAction(BindActionVerb verb, ViewId view)
+{
+    const TabGroupId group = m_views.hot(view)->tabGroup;
+    switch (verb) {
+    case BindActionVerb::Close:
+        closeView(view);
+        return true;
+    case BindActionVerb::Maximize: {
+        const bool before = isViewMaximized(view);
+        (void)setViewMaximized(view, !before);
+        return isViewMaximized(view) != before;
+    }
+    case BindActionVerb::Fullscreen: {
+        const bool before = isViewFullscreen(view);
+        (void)setViewFullscreen(view, !before);
+        return isViewFullscreen(view) != before;
+    }
+    case BindActionVerb::Minimize:
+        return setViewMinimized(view, true);
+    case BindActionVerb::ToggleFloating: {
+        const bool before = m_views.hot(view)->floating;
+        (void)setViewFloating(view, !before);
+        const ViewHot* const after = m_views.hot(view);
+        return after && after->floating != before;
+    }
+    case BindActionVerb::MoveToWorkspaceNext:
+    case BindActionVerb::MoveToWorkspacePrev: {
+        // The window can also go to the shown workspace that is its home already.
+        const ShownState shownBefore = shownState();
+        const ViewPlace before = viewPlace(view);
+        moveActiveViewToAdjacentWorkspace(verb == BindActionVerb::MoveToWorkspaceNext ? WorkspaceDirection::Right
+                                                                                      : WorkspaceDirection::Left);
+        return viewPlace(view) != before || shownState() != shownBefore;
+    }
+    case BindActionVerb::TabGroupCreate:
+        return !group.isValid() && createTabGroup(view).isValid();
+    case BindActionVerb::TabGroupNext:
+    case BindActionVerb::TabGroupPrev:
+        if (!group.isValid()) {
+            return std::unexpected(BindActionError::NoTabGroup);
+        }
+        return cycleTabInGroup(group, verb == BindActionVerb::TabGroupNext ? 1 : -1);
+    case BindActionVerb::TabGroupUngroup:
+        if (!group.isValid()) {
+            return std::unexpected(BindActionError::NoTabGroup);
+        }
+        return removeViewFromTabGroup(view);
+    case BindActionVerb::TogglePip:
+        if (!togglePortalMirror(view)) {
+            return std::unexpected(BindActionError::Failed);
+        }
+        return true;
+    case BindActionVerb::TogglePrivate:
+        return setViewPrivate(view, !isViewPrivate(view));
+    default:
+        return std::unexpected(BindActionError::Unknown);
+    }
+}
+
+std::expected<bool, BindActionError> Compositor::runBindAction(const ParsedBindAction& action)
+{
+    if (!action.info) {
+        if (m_sessionLocked) {
+            return std::unexpected(BindActionError::SessionLocked);
+        }
+        if (!m_pluginActionInvoker || !m_pluginActionInvoker(action.plugin, action.pluginAction, action.argument)) {
+            return std::unexpected(BindActionError::Failed);
+        }
+        return true;
+    }
+    const BindActionInfo& info = *action.info;
+    if (m_sessionLocked && !info.allowedWhenLocked) {
+        return std::unexpected(BindActionError::SessionLocked);
+    }
+    const ViewId view = activeView();
+    if (info.needsWindow && !m_views.hot(view)) {
+        return std::unexpected(BindActionError::NoWindow);
+    }
+    const auto runHook = [this](bool (*hook)(void*)) -> std::expected<bool, BindActionError> {
+        if (!hook || !hook(m_bindActionHooks.userData)) {
+            return std::unexpected(BindActionError::Failed);
         }
         return true;
     };
+    const auto changesZoom = [this](void (Compositor::*zoom)()) {
+        const float before = m_accessibility.zoomFactor;
+        (this->*zoom)();
+        return m_accessibility.zoomFactor != before;
+    };
+    const auto stepsWorkspace = [this](WorkspaceDirection direction) {
+        const ShownState before = shownState();
+        (void)stepWorkspace(direction);
+        return shownState() != before;
+    };
+    const auto switchesWindow = [this, view](int step, bool isSameApp) {
+        // The switch stays open while the user holds a modifier. Without one, it ends at once.
+        return stepWindowSwitch(step, isSameApp) && (windowSwitch().active || activeView() != view);
+    };
+    const auto changesTags = [this](auto&& change) -> std::expected<bool, BindActionError> {
+        const ShownState before = shownState();
+        if (!change(defaultWorkspaceOutput())) {
+            return std::unexpected(BindActionError::Failed);
+        }
+        return shownState() != before;
+    };
+    const auto changesSubmap = [this](std::string_view name) {
+        const std::string before = m_input.activeSubmap();
+        m_input.setActiveSubmap(std::string(name));
+        return m_input.activeSubmap() != before;
+    };
+    const auto numberedWorkspace = [this, &action]() {
+        std::uint32_t number = 0;
+        for (const char ch : action.argument) {
+            number = number * 10u + static_cast<std::uint32_t>(ch - '0');
+        }
+        return workspaceByNumber(number);
+    };
 
-    const std::string_view s = trim(action);
-    if (s.empty()) {
-        return;
+    switch (info.verb) {
+    case BindActionVerb::Close:
+    case BindActionVerb::Maximize:
+    case BindActionVerb::Fullscreen:
+    case BindActionVerb::Minimize:
+    case BindActionVerb::ToggleFloating:
+    case BindActionVerb::MoveToWorkspaceNext:
+    case BindActionVerb::MoveToWorkspacePrev:
+    case BindActionVerb::TabGroupCreate:
+    case BindActionVerb::TabGroupNext:
+    case BindActionVerb::TabGroupPrev:
+    case BindActionVerb::TabGroupUngroup:
+    case BindActionVerb::TogglePip:
+    case BindActionVerb::TogglePrivate:
+        return runWindowAction(info.verb, view);
+    case BindActionVerb::WorkspaceNext:
+        return stepsWorkspace(WorkspaceDirection::Right);
+    case BindActionVerb::WorkspacePrev:
+        return stepsWorkspace(WorkspaceDirection::Left);
+    case BindActionVerb::Workspace: {
+        const WorkspaceId workspace = numberedWorkspace();
+        if (!workspace.isValid()) {
+            return std::unexpected(BindActionError::NoWorkspace);
+        }
+        const ShownState before = shownState();
+        (void)activateWorkspace(workspace);
+        return shownState() != before;
     }
-    const std::size_t sp = s.find(' ');
-    const std::string_view verb = (sp == std::string_view::npos) ? s : s.substr(0, sp);
-    const std::string_view arg = (sp == std::string_view::npos) ? std::string_view{} : trim(s.substr(sp + 1));
-
-    if (eq(verb, "submap-reset")) {
-        m_input.setActiveSubmap({});
-        return;
+    case BindActionVerb::MoveToWorkspace: {
+        const WorkspaceId workspace = numberedWorkspace();
+        if (!workspace.isValid()) {
+            return std::unexpected(BindActionError::NoWorkspace);
+        }
+        const ViewPlace before = viewPlace(view);
+        (void)moveViewToWorkspace(view, workspace);
+        return viewPlace(view) != before;
     }
-    if (eq(verb, "lock")) {
-        if (m_bindActionHooks.onLock) {
-            m_bindActionHooks.onLock(m_bindActionHooks.userData);
-        }
-        return;
+    case BindActionVerb::FocusLast:
+        return focusLastView();
+    case BindActionVerb::FocusNext:
+        return focusAdjacentView(1);
+    case BindActionVerb::FocusPrev:
+        return focusAdjacentView(-1);
+    case BindActionVerb::SwitchWindows:
+        return switchesWindow(1, false);
+    case BindActionVerb::SwitchWindowsPrev:
+        return switchesWindow(-1, false);
+    case BindActionVerb::SwitchAppWindows:
+        return switchesWindow(1, true);
+    case BindActionVerb::SwitchAppWindowsPrev:
+        return switchesWindow(-1, true);
+    case BindActionVerb::Overview: {
+        const bool before = isWorkspaceOverview();
+        setWorkspaceOverview(!before);
+        return isWorkspaceOverview() != before;
     }
-    if (eq(verb, "zoom-in")) {
-        zoomIn();
-        return;
+    case BindActionVerb::LayoutModeNext:
+    case BindActionVerb::LayoutMode:
+        return runLayoutModeAction(action.argument);
+    case BindActionVerb::TagClear:
+        return changesTags([this](OutputId output) {
+            clearActiveTags(output);
+            return true;
+        });
+    case BindActionVerb::TagView:
+        return changesTags([this, &action](OutputId output) {
+            const std::array<std::string, 1> tags{normalizeTagName(action.argument)};
+            return setActiveTags(tags, output);
+        });
+    case BindActionVerb::TagToggle:
+        return changesTags([this, &action](OutputId output) {
+            return toggleActiveTag(action.argument, output);
+        });
+    case BindActionVerb::FocusLeft:
+        return focusViewInDirection(WorkspaceDirection::Left);
+    case BindActionVerb::FocusRight:
+        return focusViewInDirection(WorkspaceDirection::Right);
+    case BindActionVerb::FocusUp:
+        return focusViewInDirection(WorkspaceDirection::Up);
+    case BindActionVerb::FocusDown:
+        return focusViewInDirection(WorkspaceDirection::Down);
+    case BindActionVerb::Scratchpad:
+        if (!toggleScratchpad(action.argument)) {
+            return std::unexpected(BindActionError::NoScratchpad);
+        }
+        return true;
+    case BindActionVerb::ZoomIn:
+        return changesZoom(&Compositor::zoomIn);
+    case BindActionVerb::ZoomOut:
+        return changesZoom(&Compositor::zoomOut);
+    case BindActionVerb::ZoomReset:
+        return changesZoom(&Compositor::resetZoom);
+    case BindActionVerb::LayoutNext:
+        return stepKeyboardLayout(1);
+    case BindActionVerb::Lock: {
+        const bool wasLocked = m_sessionLocked;
+        const auto locked = runHook(m_bindActionHooks.onLock);
+        return locked ? std::expected<bool, BindActionError>(!wasLocked) : locked;
     }
-    if (eq(verb, "zoom-out")) {
-        zoomOut();
-        return;
+    case BindActionVerb::ReloadConfig:
+        return runHook(m_bindActionHooks.onReloadConfig);
+    case BindActionVerb::Submap:
+        return changesSubmap(action.argument);
+    case BindActionVerb::SubmapReset:
+        return changesSubmap({});
+    case BindActionVerb::Quit:
+        return runHook(m_bindActionHooks.onQuit);
     }
-    if (eq(verb, "zoom-reset")) {
-        resetZoom();
-        return;
-    }
-    if (eq(verb, "layout-next")) {
-        const std::uint32_t count = m_input.keymap().layoutCount();
-        if (count > 1u) {
-            const std::uint32_t next = (m_input.keymap().wireState().group + 1u) % count;
-            if (m_input.keymap().setActiveGroup(next)) {
-                const XkbModifierWireState mods = m_input.keymap().wireState();
-                if (!m_textInputMethod.forwardModifiersToGrab(mods)) {
-                    m_wlSeat.sendModifiers(mods);
-                }
-                m_display.flushClients();
-            }
-        }
-        return;
-    }
-    if (m_sessionLocked) {
-        return;
-    }
-    if (verb.size() > 7 && eq(verb.substr(0, 7), "plugin:")) {
-        const std::string_view rest = verb.substr(7);
-        const std::size_t sep = rest.find(':');
-        if (sep != std::string_view::npos && sep > 0 && sep + 1 < rest.size() && m_pluginActionInvoker) {
-            const std::string_view pluginId = rest.substr(0, sep);
-            const std::string_view actionName = rest.substr(sep + 1);
-            (void)m_pluginActionInvoker(pluginId, actionName, arg);
-        }
-        return;
-    }
-    if (eq(verb, "submap")) {
-        m_input.setActiveSubmap(std::string(arg));
-        return;
-    }
-    if (eq(verb, "reload-config")) {
-        if (m_bindActionHooks.onReloadConfig) {
-            m_bindActionHooks.onReloadConfig(m_bindActionHooks.userData);
-        }
-        return;
-    }
-    if (eq(verb, "quit")) {
-        if (m_bindActionHooks.onQuit) {
-            m_bindActionHooks.onQuit(m_bindActionHooks.userData);
-        }
-        return;
-    }
-    if (eq(verb, "close")) {
-        if (const ViewId av = activeView(); av.isValid()) {
-            closeView(av);
-        }
-    } else if (eq(verb, "maximize")) {
-        if (const ViewId av = activeView(); av.isValid()) {
-            (void)setViewMaximized(av, !isViewMaximized(av));
-        }
-    } else if (eq(verb, "fullscreen")) {
-        if (const ViewId av = activeView(); av.isValid()) {
-            (void)setViewFullscreen(av, !isViewFullscreen(av));
-        }
-    } else if (eq(verb, "minimize")) {
-        if (const ViewId av = activeView(); av.isValid()) {
-            (void)setViewMinimized(av, true);
-        }
-    } else if (eq(verb, "toggle-floating")) {
-        if (const ViewId av = activeView(); av.isValid()) {
-            if (const ViewHot* const vh = m_views.hot(av)) {
-                (void)setViewFloating(av, !vh->floating);
-            }
-        }
-    } else if (eq(verb, "workspace-next")) {
-        (void)stepWorkspace(WorkspaceDirection::Right);
-    } else if (eq(verb, "workspace-prev")) {
-        (void)stepWorkspace(WorkspaceDirection::Left);
-    } else if (eq(verb, "move-to-workspace-next") || eq(verb, "move-to-workspace-prev")) {
-        moveActiveViewToAdjacentWorkspace(eq(verb, "move-to-workspace-next") ? WorkspaceDirection::Right
-                                                                             : WorkspaceDirection::Left);
-    } else if (eq(verb, "focus-last")) {
-        (void)focusLastView();
-    } else if (eq(verb, "focus-next")) {
-        (void)focusAdjacentView(1);
-    } else if (eq(verb, "focus-prev")) {
-        (void)focusAdjacentView(-1);
-    } else if (eq(verb, "switch-windows") || eq(verb, "switch-app-windows")) {
-        (void)stepWindowSwitch(1, eq(verb, "switch-app-windows"));
-    } else if (eq(verb, "switch-windows-prev") || eq(verb, "switch-app-windows-prev")) {
-        (void)stepWindowSwitch(-1, eq(verb, "switch-app-windows-prev"));
-    } else if (eq(verb, "overview")) {
-        setWorkspaceOverview(!isWorkspaceOverview());
-    } else if (eq(verb, "layout-mode-next")) {
-        const OutputId output = layoutModeOutput();
-        const WorkspaceId activeWs = activeWorkspaceForOutput(output);
-        if (activeWs.isValid()
-            && !(m_placementObserver.onLayoutModeKey
-                 && m_placementObserver.onLayoutModeKey(m_placementObserver.userData, activeWs, output, nullptr, {}))) {
-            (void)cycleWorkspaceLayoutMode(activeWs);
-        }
-    } else if (eq(verb, "layout-mode") && !arg.empty()) {
-        const std::size_t sp2 = arg.find(' ');
-        const std::string_view modeTok = (sp2 == std::string_view::npos) ? arg : arg.substr(0, sp2);
-        const std::string_view scriptTok =
-            (sp2 == std::string_view::npos) ? std::string_view{} : trim(arg.substr(sp2 + 1));
-        WorkspaceLayoutMode parsedMode = WorkspaceLayoutMode::Default;
-        if (parseWorkspaceLayoutMode(modeTok, parsedMode)) {
-            const OutputId output = layoutModeOutput();
-            const WorkspaceId activeWs = activeWorkspaceForOutput(output);
-            if (activeWs.isValid()
-                && !(m_placementObserver.onLayoutModeKey
-                     && m_placementObserver.onLayoutModeKey(m_placementObserver.userData, activeWs, output, &parsedMode,
-                                                            scriptTok))) {
-                (void)setWorkspaceLayoutMode(activeWs, parsedMode, scriptTok);
-            }
-        }
-    } else if (eq(verb, "tab-group-create")) {
-        if (const ViewId av = activeView(); av.isValid()) {
-            (void)createTabGroup(av);
-        }
-    } else if (eq(verb, "tab-group-next")) {
-        if (const ViewId av = activeView(); av.isValid()) {
-            if (const ViewHot* const vh = m_views.hot(av); vh && vh->tabGroup.isValid()) {
-                (void)cycleTabInGroup(vh->tabGroup, 1);
-            }
-        }
-    } else if (eq(verb, "tab-group-prev")) {
-        if (const ViewId av = activeView(); av.isValid()) {
-            if (const ViewHot* const vh = m_views.hot(av); vh && vh->tabGroup.isValid()) {
-                (void)cycleTabInGroup(vh->tabGroup, -1);
-            }
-        }
-    } else if (eq(verb, "tab-group-ungroup")) {
-        if (const ViewId av = activeView(); av.isValid()) {
-            (void)removeViewFromTabGroup(av);
-        }
-    } else if (eq(verb, "tag-clear")) {
-        clearActiveTags(defaultWorkspaceOutput());
-    } else if (eq(verb, "tag-view") && !arg.empty()) {
-        const std::string tag = normalizeTagName(arg);
-        if (!tag.empty()) {
-            const std::array<std::string, 1> list{tag};
-            (void)setActiveTags(list, defaultWorkspaceOutput());
-        }
-    } else if (eq(verb, "tag-toggle") && !arg.empty()) {
-        (void)toggleActiveTag(arg, defaultWorkspaceOutput());
-    } else if (eq(verb, "toggle-pip")) {
-        if (const ViewId av = activeView(); av.isValid()) {
-            (void)togglePortalMirror(av);
-        }
-    } else if (eq(verb, "toggle-private")) {
-        if (const ViewId av = activeView(); av.isValid()) {
-            (void)setViewPrivate(av, !isViewPrivate(av));
-        }
-    } else if (eq(verb, "focus-left")) {
-        (void)focusViewInDirection(WorkspaceDirection::Left);
-    } else if (eq(verb, "focus-right")) {
-        (void)focusViewInDirection(WorkspaceDirection::Right);
-    } else if (eq(verb, "focus-up")) {
-        (void)focusViewInDirection(WorkspaceDirection::Up);
-    } else if (eq(verb, "focus-down")) {
-        (void)focusViewInDirection(WorkspaceDirection::Down);
-    } else if (eq(verb, "scratchpad") && !arg.empty()) {
-        (void)toggleScratchpad(arg);
-    } else if ((eq(verb, "workspace") || eq(verb, "move-to-workspace")) && !arg.empty()) {
-        std::uint32_t num = 0;
-        bool valid = arg.size() <= 2;
-        for (char ch : arg) {
-            if (ch < '0' || ch > '9') {
-                valid = false;
-                break;
-            }
-            num = num * 10u + static_cast<std::uint32_t>(ch - '0');
-        }
-        if (valid && num >= 1u && num <= 64u) {
-            if (eq(verb, "workspace")) {
-                (void)activateWorkspaceByNumber(num);
-            } else if (const ViewId av = activeView(); av.isValid()) {
-                if (const WorkspaceId ws = workspaceByNumber(num); ws.isValid()) {
-                    (void)moveViewToWorkspace(av, ws);
-                }
-            }
-        }
-    }
+    return std::unexpected(BindActionError::Unknown);
 }
 
 void Compositor::injectModifiers(std::uint32_t depressed, std::uint32_t latched, std::uint32_t locked,

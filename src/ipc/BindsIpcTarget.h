@@ -7,6 +7,7 @@
 
 #include <QObject>
 #include <QVariantList>
+#include <QVariantMap>
 
 #include <string_view>
 
@@ -21,7 +22,7 @@ class Compositor;
 /**
  * @brief IPC target registered under "binds" (workspace#6 Phase 11).
  *
- * Exposes binds.list, binds.submap, and binds.setSubmap, and broadcasts
+ * Exposes binds.list, binds.actions, binds.run, binds.submap and binds.setSubmap, and broadcasts
  * binds.reloaded and binds.submapChanged events. config.reload reads the binds again.
  */
 class BindsIpcTarget final : public QObject, protected IpcTargetContext
@@ -33,6 +34,8 @@ public:
     ~BindsIpcTarget() override;
 
     Q_INVOKABLE QVariantList list();
+    Q_INVOKABLE QVariantList actions();
+    Q_INVOKABLE QVariantMap run(const QString& action, bool confirm = false);
     Q_INVOKABLE QString submap();
     Q_INVOKABLE bool setSubmap(const QString& name);
 

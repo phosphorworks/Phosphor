@@ -99,6 +99,7 @@
 #include <mutex>
 #include <ranges>
 #include <span>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -8453,17 +8454,48 @@ PlacementController::NextLayoutMode PlacementController::nextLayoutModeOn(Worksp
     return next;
 }
 
-bool PlacementController::handleLayoutModeKey(WorkspaceId workspace, OutputId output, const WorkspaceLayoutMode* mode,
-                                              std::string_view scriptId)
+LayoutModeKeyResult PlacementController::handleLayoutModeKey(WorkspaceId workspace, OutputId output,
+                                                             const WorkspaceLayoutMode* mode, std::string_view scriptId)
 {
     if (!m_running || !m_compositor || !m_runtime) {
-        return false;
+        return LayoutModeKeyResult::NotRunning;
     }
     if (auto* const layouts = m_runtime->layoutManager()) {
         // The user can have repaired the file, and the checks below read its entries.
         layouts->rereadRulesAfterFailure();
     }
     const WorkspaceLayoutMode stored = m_compositor->workspaceLayoutMode(workspace);
+    // All that a choice of a mode can change. A rule can win over the choice on another output, so the screens that the
+    // engine lays out again do not tell it.
+    const auto modeState = [this, workspace]() {
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        struct Place
+        {
+            bool isAssigned;
+            PhosphorZones::AssignmentEntry entry;
+            Mode mode;
+            QList<int> switches;
+            bool operator==(const Place&) const = default;
+        };
+        std::vector<Place> places;
+        if (const auto* const layouts = m_runtime->layoutManager()) {
+            const int desktop = static_cast<int>(m_compositor->workspacePosition(workspace));
+            for (const OutputId id : m_compositor->outputs().ids()) {
+                for (const QString& screen : QStringList{screenIdForOutput(id)} + partsOf(id)) {
+                    places.push_back({layouts->hasEnabledAssignment(screen, desktop, {}),
+                                      layouts->exactContextEntry(screen, desktop, {}),
+                                      layouts->modeForScreen(screen, desktop, {}),
+                                      sessionSwitchesFor(*layouts, screen, desktop)});
+                }
+            }
+        }
+        const auto* const settings = m_runtime->settings();
+        return std::tuple(std::move(places), settings->disabledDesktops(Mode::Snapping),
+                          settings->disabledDesktops(Mode::Autotile), settings->disabledDesktops(Mode::Scrolling),
+                          m_compositor->workspaceLayoutMode(workspace),
+                          std::string(m_compositor->workspaceLayoutScriptId(workspace)));
+    };
+    const auto before = modeState();
     const bool isWhollyOff = stored == WorkspaceLayoutMode::Off;
     const QString part = partInUse(workspace, output);
     const bool isOff = !isWhollyOff && !part.isEmpty() && isPartOff(workspace, part);
@@ -8493,7 +8525,7 @@ bool PlacementController::handleLayoutModeKey(WorkspaceId workspace, OutputId ou
     const WorkspaceLayoutMode target = keepsMode ? stored : chosen.mode;
     if (chosen.fault) {
         showLayoutModeFault(*chosen.fault, target, output);
-        return true;
+        return LayoutModeKeyResult::Refused;
     }
 
     // The mode of the settings can be tiling too.
@@ -8501,7 +8533,6 @@ bool PlacementController::handleLayoutModeKey(WorkspaceId workspace, OutputId ou
         m_isTilingChoice,
         target == WorkspaceLayoutMode::Default || engineModeOf(target) == PhosphorZones::AssignmentEntry::Autotile);
     m_screensOfKey.clear();
-    bool isWrongScript = false;
     const auto choose = [&] {
         if (keepsMode) {
             return applyWorkspaceLayoutMode(workspace, ModeChange::Chosen);
@@ -8510,11 +8541,7 @@ bool PlacementController::handleLayoutModeKey(WorkspaceId workspace, OutputId ou
         if (stored == target && m_compositor->workspaceLayoutScriptId(workspace) == scriptId) {
             return applyWorkspaceLayoutMode(workspace, ModeChange::Chosen);
         }
-        bool isRefused = false;
-        const bool isTaken =
-            m_compositor->setWorkspaceLayoutMode(workspace, target, scriptId, /*chosen=*/true, &isRefused);
-        isWrongScript = !isTaken && !isRefused;
-        return isTaken;
+        return m_compositor->setWorkspaceLayoutMode(workspace, target, scriptId);
     };
     bool isSaved = false;
     if (target == WorkspaceLayoutMode::Off && !isWhollyOff && !part.isEmpty()) {
@@ -8526,11 +8553,7 @@ bool PlacementController::handleLayoutModeKey(WorkspaceId workspace, OutputId ou
     } else {
         isSaved = chooseOnPlace(workspace, place, choose);
     }
-    if (isWrongScript) {
-        // The line of the key is wrong, and nothing tried to save it.
-        qCWarning(lcPhosphorPlacement) << "A key gives a layout mode a script that it cannot have:"
-                                       << QUtf8StringView(scriptId.data(), qsizetype(scriptId.size()));
-    } else if (!isSaved) {
+    if (!isSaved) {
         showLayoutModeFault(LayoutModeFault::NotSaved, target, output);
     } else if (m_isTilingChoice) {
         // The mode is saved, but it starts only when the user gives the desktop an algorithm.
@@ -8544,7 +8567,10 @@ bool PlacementController::handleLayoutModeKey(WorkspaceId workspace, OutputId ou
             showModeInEffectOff(workspace, place, output);
         }
     }
-    return true;
+    if (!isSaved) {
+        return LayoutModeKeyResult::NotSaved;
+    }
+    return modeState() != before ? LayoutModeKeyResult::Changed : LayoutModeKeyResult::Unchanged;
 }
 
 std::expected<void, PlacementController::LayoutModeFault>

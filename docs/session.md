@@ -322,6 +322,17 @@ Each function that fails sends an error with a code and a reason. `phosphorctl` 
 `config.reload` of a file with an error sends `INVALID_CONFIG` with the diagnostics.
 `binds.setSubmap` takes a submap that a bind has. An empty name goes back to no submap.
 
+`binds.run` runs an action as a key binding does, and `binds.actions` lists each action with its arguments:
+
+```bash
+phosphorctl binds run "workspace 3"
+phosphorctl binds run switch-app-windows
+```
+
+The answer has `changed`, which is false when there was nothing to change. `quit` also needs true for
+its second argument `confirm`. An action of a plugin runs with `plugins.invoke`, and `binds.run` cannot start a
+program.
+
 ### Placement
 
 The targets `placement`, `screens`, `desktops`, `strip`, `layouts`, `assignments`, `rules`, `settings` and `overlay` are
@@ -344,8 +355,8 @@ The schema of each target (`phosphorctl schema TARGET`) gives the lock class of 
 
 | Class | What the function does | Functions |
 | --- | --- | --- |
-| `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `session.lock`, `session.status`, `session.inhibitIdle`, `session.releaseIdle`, `outputs.list`, `effects.status`, `effects.packs`, `effects.overviewState`, `plugins.status`, `plugins.list` |
-| `reduced` | An answer leaves out the private fields, if it has any. An action does only the allowed part | `session.inhibitors`, `session.captures`, `windows.list`, `windows.get`, `windows.listGroups`, `windows.listPortals`, `windows.listScratchpads`, `workspaces.list`, `workspaces.settings`, `workspaces.listTags`, `workspaces.liveSnapshot`, `binds.setSubmap` (only the empty name), `effects.setOverview` (only `false`) |
+| `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `binds.actions`, `session.lock`, `session.status`, `session.inhibitIdle`, `session.releaseIdle`, `outputs.list`, `effects.status`, `effects.packs`, `effects.overviewState`, `plugins.status`, `plugins.list` |
+| `reduced` | An answer leaves out the private fields, if it has any. An action does only the allowed part | `session.inhibitors`, `session.captures`, `windows.list`, `windows.get`, `windows.listGroups`, `windows.listPortals`, `windows.listScratchpads`, `workspaces.list`, `workspaces.settings`, `workspaces.listTags`, `workspaces.liveSnapshot`, `binds.setSubmap` (only the empty name), `binds.run` (only the actions with `allowedWhenLocked` in `binds.actions`), `effects.setOverview` (only `false`) |
 | `refused` | Nothing. The error is `SESSION_LOCKED` | All others |
 
 The table does not have the targets of the placement engine. Their queries work while the session is locked, except

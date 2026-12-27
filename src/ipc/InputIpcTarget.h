@@ -23,7 +23,8 @@ class Compositor;
  *
  * Exposes connected libinput devices (`input.devices`), installed XCursor
  * themes (`input.cursorThemes`), runtime keyboard/pointer/cursor status
- * (`input.status`), and live XKB layout switching (`input.setLayoutGroup`).
+ * (`input.status`), and live XKB layout switching (`input.setLayoutGroup`,
+ * `input.nextLayout`, `input.previousLayout`).
  */
 class InputIpcTarget final : public QObject, protected IpcTargetContext
 {
@@ -38,12 +39,17 @@ public:
     Q_INVOKABLE QStringList cursorThemes();
     Q_INVOKABLE QVariantMap status();
     Q_INVOKABLE bool setLayoutGroup(int group);
+    Q_INVOKABLE QVariantMap nextLayout();
+    Q_INVOKABLE QVariantMap previousLayout();
 
 Q_SIGNALS:
-    /// The `index` and the `name` of the keyboard layout that setLayoutGroup() set.
+    /// The `index` and the `name` of the keyboard layout that a function of this target set.
     void layoutChanged(const QVariantMap& layout);
 
 private:
+    QVariantMap stepLayout(int step);
+    void tellLayout();
+
     PhosphorIpc::IpcRouter* m_router = nullptr;
 };
 

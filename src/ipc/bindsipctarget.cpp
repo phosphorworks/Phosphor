@@ -3,7 +3,9 @@
 
 #include <ipc/BindsIpcTarget.h>
 
+#include <core/BindActions.h>
 #include <core/Compositor.h>
+#include <core/InputWords.h>
 
 #include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
@@ -118,6 +120,33 @@ namespace {
     return map;
 }
 
+[[nodiscard]] QVariantMap describeArgument(const char* name, const char* description, bool isOptional = false)
+{
+    return {{QStringLiteral("name"), QString::fromLatin1(name)},
+            {QStringLiteral("description"), QString::fromLatin1(description)},
+            {QStringLiteral("optional"), isOptional}};
+}
+
+[[nodiscard]] QVariantList describeArguments(BindActionArgument argument)
+{
+    switch (argument) {
+    case BindActionArgument::None:
+        break;
+    case BindActionArgument::Workspace:
+        return {describeArgument("number", "The number of the workspace, from 1 to 64.")};
+    case BindActionArgument::LayoutMode:
+        return {describeArgument("mode", "A mode, as workspaces.setLayoutMode takes it."),
+                describeArgument("script", "The layout script, for a mode of tiling.", true)};
+    case BindActionArgument::Tag:
+        return {describeArgument("tag", "The name of the tag.")};
+    case BindActionArgument::Scratchpad:
+        return {describeArgument("name", "The name of the scratchpad.")};
+    case BindActionArgument::Submap:
+        return {describeArgument("submap", "A submap that a bind has.")};
+    }
+    return {};
+}
+
 } // namespace
 
 BindsIpcTarget::BindsIpcTarget(Compositor* compositor, PhosphorIpc::IpcRouter* router, QObject* parent)
@@ -189,6 +218,98 @@ bool BindsIpcTarget::setSubmap(const QString& name)
     }
     m_compositor->input().setActiveSubmap(std::string(sv));
     return true;
+}
+
+QVariantList BindsIpcTarget::actions()
+{
+    QVariantList result;
+    for (const BindActionInfo& info : bindActions()) {
+        result.append(QVariantMap{
+            {QStringLiteral("name"), QString::fromLatin1(info.name)},
+            {QStringLiteral("arguments"), describeArguments(info.argument)},
+            {QStringLiteral("description"), QString::fromLatin1(info.description)},
+            {QStringLiteral("allowedWhenLocked"), info.allowedWhenLocked},
+        });
+    }
+    return result;
+}
+
+QVariantMap BindsIpcTarget::run(const QString& action, bool confirm)
+{
+    if (!requireCompositor()) {
+        return {};
+    }
+    const bool isLocked = isReduced();
+    const QByteArray text = action.toUtf8();
+    const std::string_view view(text.constData(), static_cast<std::size_t>(text.size()));
+    const auto parsed = parseBindAction(view);
+    std::expected<bool, BindActionError> done = std::unexpected(BindActionError::Unknown);
+    if (!parsed) {
+        done = std::unexpected(parsed.error());
+    } else if (!parsed->info) {
+        fail(PhosphorIpc::ErrorCode::NotSupported,
+             QStringLiteral("This is an action of a plugin. Run it with plugins.invoke"));
+        return {};
+    } else if (isLocked && !parsed->info->allowedWhenLocked) {
+        done = std::unexpected(BindActionError::SessionLocked);
+    } else if (parsed->info->verb == BindActionVerb::Quit && !confirm) {
+        fail(PhosphorIpc::ErrorCode::NotConfirmed,
+             QStringLiteral("This closes all apps of the session. Give confirm=true to do it"));
+        return {};
+    } else if (parsed->info->verb == BindActionVerb::Submap && !iequalsAscii(parsed->argument, "reset")
+               && !iequalsAscii(parsed->argument, "default")
+               && !std::ranges::contains(m_compositor->input().binds(), parsed->argument, &Keybind::submap)) {
+        fail(IpcErrorCode::NoSubmap, QStringLiteral("No bind has the submap of: %1").arg(action));
+        return {};
+    } else {
+        done = m_compositor->executeBindAction(view);
+        // The action can lock the session, and the answer has nothing that is private.
+        (void)isReduced();
+    }
+    if (done) {
+        return {{QStringLiteral("changed"), *done}};
+    }
+    switch (done.error()) {
+    case BindActionError::Unknown:
+        failArgument(QLatin1StringView("action"),
+                     QStringLiteral("No action has this name: %1. binds.actions gives all of them").arg(action));
+        break;
+    case BindActionError::BadArgument:
+        failArgument(
+            QLatin1StringView("action"),
+            QStringLiteral("The argument of the action is wrong: %1. binds.actions tells what it takes").arg(action));
+        break;
+    case BindActionError::SessionLocked:
+        fail(PhosphorIpc::ErrorCode::SessionLocked,
+             QStringLiteral("The session is locked, and this action does not run then: %1").arg(action));
+        break;
+    case BindActionError::NoWindow:
+        fail(PhosphorIpc::ErrorCode::NoWindow, QStringLiteral("No window is active"));
+        break;
+    case BindActionError::NoWorkspace:
+        fail(PhosphorIpc::ErrorCode::NoWorkspace, QStringLiteral("There is no such workspace: %1").arg(action));
+        break;
+    case BindActionError::NoTabGroup:
+        fail(IpcErrorCode::NoTabGroup, QStringLiteral("The active window is in no tab group"));
+        break;
+    case BindActionError::NoScratchpad:
+        fail(IpcErrorCode::NoScratchpad, QStringLiteral("No window has the scratchpad of: %1").arg(action));
+        break;
+    case BindActionError::Refused:
+        fail(PhosphorIpc::ErrorCode::NotSupported,
+             QStringLiteral("The settings do not let this happen here: %1. The shell shows the reason").arg(action));
+        break;
+    case BindActionError::Failed:
+        if (parsed->info->verb == BindActionVerb::ReloadConfig) {
+            // The error of the reload belongs to no call of this target.
+            fail(IpcErrorCode::InvalidConfig,
+                 QStringLiteral("The configuration file has an error. config.diagnostics gives it"));
+            break;
+        }
+        fail(PhosphorIpc::ErrorCode::CallFailed, QStringLiteral("The action failed: %1").arg(action));
+        break;
+    }
+    return {};
 }
 
 QVariantList BindsIpcTarget::list()
