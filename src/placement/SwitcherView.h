@@ -39,7 +39,7 @@ public:
     {
         ViewId view;
         QString title;
-        QString appId; ///< The name for a screen reader when the window has no title
+        QString appId; ///< The name of the window when it has no title
         QString picture;
         QString icon;
         bool minimized = false;
@@ -70,6 +70,7 @@ public:
     {
         return m_current;
     }
+    /// The text for the selected window: its title, or its application id when it has none.
     [[nodiscard]] QString currentTitle() const;
 
     /// The user presses the window at @p index.
