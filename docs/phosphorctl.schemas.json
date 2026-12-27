@@ -5441,7 +5441,12 @@
                                 "type": "boolean"
                             },
                             {
-                                "description": "The parts of a split monitor, each with its ID, index, name, region from 0 to 1, geometry, availableGeometry, primary, pixelSize and pixelSizeKnown.",
+                                "description": "The configured scrolling strip axis (`horizontal` or `vertical`) from settings and geometry. Excludes per-desktop and per-activity rules. The reply omits it when geometry is empty under Auto.",
+                                "name": "stripAxis",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The parts of a split monitor, each with its ID, index, name, region from 0 to 1, geometry, availableGeometry, primary, pixelSize, pixelSizeKnown and stripAxis.",
                                 "name": "parts",
                                 "type": "array"
                             }
@@ -5510,7 +5515,12 @@
                                 "type": "boolean"
                             },
                             {
-                                "description": "The parts of a split monitor, each with its ID, index, name, region from 0 to 1, geometry, availableGeometry, primary, pixelSize and pixelSizeKnown.",
+                                "description": "The configured scrolling strip axis (`horizontal` or `vertical`) from settings and geometry. Excludes per-desktop and per-activity rules. The reply omits it when geometry is empty under Auto.",
+                                "name": "stripAxis",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The parts of a split monitor, each with its ID, index, name, region from 0 to 1, geometry, availableGeometry, primary, pixelSize, pixelSizeKnown and stripAxis.",
                                 "name": "parts",
                                 "type": "array"
                             },
@@ -5608,7 +5618,12 @@
                                 "type": "boolean"
                             },
                             {
-                                "description": "The parts of a split monitor, each with its ID, index, name, region from 0 to 1, geometry, availableGeometry, primary, pixelSize and pixelSizeKnown.",
+                                "description": "The configured scrolling strip axis (`horizontal` or `vertical`) from settings and geometry. Excludes per-desktop and per-activity rules. The reply omits it when geometry is empty under Auto.",
+                                "name": "stripAxis",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The parts of a split monitor, each with its ID, index, name, region from 0 to 1, geometry, availableGeometry, primary, pixelSize, pixelSizeKnown and stripAxis.",
                                 "name": "parts",
                                 "type": "array"
                             }
