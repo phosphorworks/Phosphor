@@ -10839,6 +10839,7 @@ void Compositor::returnViewsToOutput(OutputId id)
     // The observers can move views, so the entries are taken out first.
     std::vector<OutputReturn> entries;
     std::swap(entries, m_outputReturns);
+    const bool wasMoving = std::exchange(m_isMovingViewsForOutput, true);
     for (OutputReturn& entry : entries) {
         ViewHot* const vh = m_views.hot(entry.view);
         const OutputHot* const now = vh ? m_outputs.hot(vh->output) : nullptr;
@@ -10904,6 +10905,7 @@ void Compositor::returnViewsToOutput(OutputId id)
         }
         m_outputReturns.push_back(std::move(entry));
     }
+    m_isMovingViewsForOutput = wasMoving;
 }
 
 bool Compositor::reconcileViewWorkspacesForOutput(ViewId viewId, OutputId outputId)
@@ -11105,11 +11107,13 @@ void Compositor::setWorkspaceConfig(const WorkspaceConfig& config)
     // The row first: the state of a view names its workspace by the place in the new row.
     notifyWorkspacesChanged();
     if (m_placementObserver.onViewStateChanged) {
+        const bool wasMoving = std::exchange(m_isMovingViewsForOutput, true);
         for (const ViewId vid : remappedViews) {
             if (m_views.alive(vid)) {
                 m_placementObserver.onViewStateChanged(m_placementObserver.userData, vid);
             }
         }
+        m_isMovingViewsForOutput = wasMoving;
     }
 }
 
@@ -14954,11 +14958,17 @@ bool Compositor::clampMappedViewToOutputUsableArea(ViewId viewId)
     if (area.isEmpty()) {
         return false;
     }
+    const auto fit = [&](const RectI& target, bool forceConfigure) {
+        const bool wasMoving = std::exchange(m_isMovingViewsForOutput, true);
+        const bool changed =
+            setViewGeometry(viewId, target, /*interactive=*/false, forceConfigure, /*skipAnimation=*/true);
+        m_isMovingViewsForOutput = wasMoving;
+        return changed;
+    };
     if (isViewMaximized(viewId)) {
         const RectI target = frameToContentGeometry(viewId, area);
         if (!target.isEmpty() && target != vh->geometry) {
-            return setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true,
-                                   /*skipAnimation=*/true);
+            return fit(target, true);
         }
         return false;
     }
@@ -14976,8 +14986,7 @@ bool Compositor::clampMappedViewToOutputUsableArea(ViewId viewId)
     const RectI clamped = clampContentGeometryToUsableArea(viewId, vh->geometry, area);
     if (!clamped.isEmpty() && clamped != vh->geometry) {
         const bool sizeChanged = (clamped.width != vh->geometry.width || clamped.height != vh->geometry.height);
-        return setViewGeometry(viewId, clamped, /*interactive=*/false, /*forceConfigure=*/sizeChanged,
-                               /*skipAnimation=*/true);
+        return fit(clamped, sizeChanged);
     }
     return false;
 }

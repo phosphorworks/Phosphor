@@ -1405,16 +1405,31 @@ struct ModeFixture
     }
 
     /// Gives the windows of @p appId one more rule.
-    bool setRule(const char* appId, const QString& action, const QJsonObject& params)
+    bool setRule(const char* value, const QString& action, const QJsonObject& params,
+                 PhosphorRules::Field field = PhosphorRules::Field::AppId)
     {
         PhosphorRules::Rule rule;
         rule.id = QUuid::createUuid();
         rule.name = action;
-        rule.match = PhosphorRules::MatchExpression::makeLeaf(
-            PhosphorRules::Field::AppId, PhosphorRules::Operator::Equals, QString::fromLatin1(appId));
+        rule.match = PhosphorRules::MatchExpression::makeLeaf(field, PhosphorRules::Operator::Equals,
+                                                              QString::fromLatin1(value));
         rule.actions = {PhosphorRules::RuleAction{action, params}};
         const QString json = QString::fromUtf8(QJsonDocument(rule.toJson()).toJson(QJsonDocument::Compact));
         return placement->runtime()->ruleService()->addRule(json) && settle();
+    }
+
+    /// Opens a window of app.new, which gets its app ID after the map.
+    ViewId openWithLateAppId(std::size_t index)
+    {
+        TestToplevel& w = windows[index];
+        if (!w.create(client, comp, "", "New", 300, 200)) {
+            return {};
+        }
+        const ViewId vid = comp.views().ids().back();
+        xdg_toplevel_set_app_id(w.toplevel, "app.new");
+        wl_surface_commit(w.surface);
+        client.pump(comp);
+        return settle() ? vid : ViewId{};
     }
 
     /// The user drags a window by its title bar.
@@ -15744,6 +15759,723 @@ private Q_SLOTS:
         QCOMPARE(f.comp.views().hot(vid)->output, first);
         QCOMPARE(f.comp.views().hot(vid)->workspace, home);
         QVERIFY(f.comp.isViewTiled(vid));
+    }
+
+    /// A rule for an output counts once, when the window opens. The user moves the window to the other output, and it
+    /// stays there also when an engine takes it for the first time after that.
+    void testARuleForAnOutputDoesNotTakeAMovedWindowBack_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<QString>("what");
+        for (const char* const mode : {"tiling", "scrolling", "snapping"}) {
+            for (const char* const what : {"fullscreen", "maximized", "minimized", "out of view", "tiles later"}) {
+                if (qstrcmp(what, "tiles later") != 0 || qstrcmp(mode, "snapping") == 0) {
+                    QTest::addRow("%s, %s", mode, what) << QString::fromLatin1(mode) << QString::fromLatin1(what);
+                }
+            }
+        }
+    }
+    void testARuleForAnOutputDoesNotTakeAMovedWindowBack()
+    {
+        QFETCH(const QString, mode);
+        QFETCH(const QString, what);
+        const bool isFullscreen = what == QStringLiteral("fullscreen");
+        const bool isMaximized = what == QStringLiteral("maximized");
+        const bool isMinimized = what == QStringLiteral("minimized");
+        const bool isHidden = what == QStringLiteral("out of view");
+        const bool isSnapping = mode == QStringLiteral("snapping");
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-rulemoved")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        const OutputId first = f.comp.outputByName("OUT-1");
+        const OutputId second = f.comp.outputByName("OUT-2");
+        const WorkspaceId home = f.comp.activeWorkspace();
+        const WorkspaceId mail = f.comp.createWorkspace("mail", first);
+        for (const WorkspaceId workspace : {home, mail}) {
+            if (isSnapping) {
+                for (const char* const screen : {"OUT-1", "OUT-2"}) {
+                    f.assignColumns(QString::fromLatin1(screen), static_cast<int>(f.comp.workspacePosition(workspace)));
+                }
+            } else {
+                QVERIFY(mode == QStringLiteral("scrolling")
+                            ? f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll)
+                            : f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+            }
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.setRule("app.new", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                          {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), QStringLiteral("OUT-2")}}));
+        if (isHidden) {
+            QVERIFY(
+                f.setRule("app.new", QString(PhosphorEngineRules::ActionType::RouteToWorkspace),
+                          {{QString(PhosphorEngineRules::ActionParam::TargetWorkspaceName), QStringLiteral("mail")}}));
+        }
+        f.comp.injectPointerMotionAbsolute(1, 600, 400);
+        TestToplevel& w = f.windows[1];
+        QVERIFY(w.createUnmapped(f.client, f.comp, "app.new", "New", [&](xdg_toplevel* toplevel) {
+            if (isFullscreen) {
+                xdg_toplevel_set_fullscreen(toplevel, nullptr);
+            } else if (isMaximized) {
+                xdg_toplevel_set_maximized(toplevel);
+            }
+        }));
+        const ViewId vid = f.comp.views().ids().back();
+        f.comp.views().hot(vid)->minimized = isMinimized;
+        QVERIFY(w.commitSize(f.client, f.comp, 300, 200, w.lastConfigureSerial));
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output, second);
+        QCOMPARE(f.comp.views().hot(vid)->workspace, isHidden ? mail : home);
+
+        QVERIFY(f.comp.moveViewToOutput(vid, first));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output, first);
+        if (isFullscreen) {
+            QVERIFY(f.comp.setViewFullscreen(vid, false));
+        } else if (isMaximized) {
+            QVERIFY(f.comp.setViewMaximized(vid, false));
+        } else if (isMinimized) {
+            QVERIFY(f.comp.setViewMinimized(vid, false));
+        } else if (isHidden) {
+            QVERIFY(f.comp.activateWorkspace(mail));
+        } else {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        }
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output, first);
+        QCOMPARE(f.comp.views().hot(vid)->workspace, isHidden ? mail : home);
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(vid));
+        if (!isSnapping || what == QStringLiteral("tiles later")) {
+            QVERIFY(f.comp.isViewTiled(vid));
+        }
+    }
+
+    /// The rules of a window end when it opened. A window without a rule still goes to the part of the output where a
+    /// closed window of its app was.
+    void testAWindowWithoutARuleGoesToItsSavedPlace_data()
+    {
+        QTest::addColumn<QString>("mode");
+        for (const char* const mode : {"tiling", "scrolling", "snapping"}) {
+            QTest::newRow(mode) << QString::fromLatin1(mode);
+        }
+    }
+    void testAWindowWithoutARuleGoesToItsSavedPlace()
+    {
+        QFETCH(const QString, mode);
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-savedplace"), 0.6));
+        const ViewId older = f.openAt(0, RectI{860, 200, 200, 200});
+        QVERIFY(older.isValid());
+        QCOMPARE(f.placement->engineScreenForView(older), f.right);
+        const WorkspaceId home = f.comp.activeWorkspace();
+        QString zone;
+        if (mode == QStringLiteral("snapping")) {
+            f.assignColumns(f.left);
+            zone = f.assignColumns(f.right);
+            QVERIFY(f.settle());
+            QVERIFY(f.snapTo(older, zone, f.right));
+        } else {
+            QVERIFY(mode == QStringLiteral("scrolling")
+                        ? f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Scroll)
+                        : f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(f.comp.isViewTiled(older));
+        const RectI saved = f.comp.viewFrameGeometry(older);
+        QVERIFY(saved.x >= 720);
+        f.windows[0].destroy();
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+
+        // Another app opens in the left part.
+        QVERIFY(f.open(1, "app.other", 200, 200));
+        QCOMPARE(f.placement->engineScreenForView(f.comp.views().ids().back()), f.left);
+        QVERIFY(f.open(2, "app.part", 200, 200));
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        const ViewId vid = f.comp.views().ids().back();
+        QCOMPARE(f.placement->engineScreenForView(vid), f.right);
+        QVERIFY(f.comp.isViewTiled(vid));
+        const RectI frame = f.comp.viewFrameGeometry(vid);
+        QCOMPARE(QPoint(frame.x, frame.y), QPoint(saved.x, saved.y));
+        if (zone.isEmpty()) {
+            QCOMPARE(frame, saved);
+        } else {
+            // The client of the test keeps the size of its first buffer.
+            QCOMPARE(f.placement->runtime()->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(vid)),
+                     zone);
+        }
+    }
+
+    /// Some clients set the app ID after the map. The rule counts when a scrolling workspace takes the window for the
+    /// first time after that, and only once. In the other rows, the engine has the window or gets no first announce.
+    void testARuleCountsOnceForALateAppId_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<QString>("what");
+        for (const char* const mode : {"tiling", "scrolling"}) {
+            for (const char* const what : {"fullscreen", "maximized", "minimized"}) {
+                QTest::addRow("%s, %s", mode, what) << QString::fromLatin1(mode) << QString::fromLatin1(what);
+            }
+        }
+    }
+    void testARuleCountsOnceForALateAppId()
+    {
+        QFETCH(const QString, mode);
+        QFETCH(const QString, what);
+        const bool isFullscreen = what == QStringLiteral("fullscreen");
+        const bool isMaximized = what == QStringLiteral("maximized");
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-lateapp")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        const OutputId first = f.comp.outputByName("OUT-1");
+        const OutputId second = f.comp.outputByName("OUT-2");
+        const WorkspaceId home = f.comp.activeWorkspace();
+        QVERIFY(mode == QStringLiteral("scrolling")
+                    ? f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Scroll)
+                    : f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        QVERIFY(f.settle());
+        QVERIFY(f.setRule("app.new", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                          {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), QStringLiteral("OUT-2")}}));
+        TestToplevel& w = f.windows[1];
+        QVERIFY(w.createUnmapped(f.client, f.comp, "", "New"));
+        const ViewId vid = f.comp.views().ids().back();
+        const auto setState = [&](bool on) {
+            return isFullscreen ? f.comp.setViewFullscreen(vid, on)
+                : isMaximized   ? f.comp.setViewMaximized(vid, on)
+                                : f.comp.setViewMinimized(vid, on);
+        };
+        if (isFullscreen || isMaximized) {
+            QVERIFY(setState(true));
+        } else {
+            f.comp.views().hot(vid)->minimized = true;
+        }
+        QVERIFY(w.commitSize(f.client, f.comp, 300, 200, w.lastConfigureSerial));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output, first);
+        xdg_toplevel_set_app_id(w.toplevel, "app.new");
+        wl_surface_commit(w.surface);
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        QVERIFY(setState(false));
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        const bool isRouted = mode == QStringLiteral("scrolling") && what != QStringLiteral("minimized");
+        QCOMPARE(f.comp.views().hot(vid)->output, isRouted ? second : first);
+
+        const OutputId other = isRouted ? first : second;
+        QVERIFY(f.comp.moveViewToOutput(vid, other));
+        QVERIFY(f.settle());
+        for (const bool on : {true, false}) {
+            QVERIFY(setState(on));
+            QTest::qWait(100);
+            QVERIFY(f.settle());
+        }
+        QCOMPARE(f.comp.views().hot(vid)->output, other);
+        QVERIFY(f.comp.isViewTiled(vid));
+    }
+
+    /// The app ID comes while the window is fullscreen. A move by the user ends its rule before the first tile. A
+    /// monitor that goes away does not, also when it comes back.
+    void testARuleForALateAppIdEndsWithAMoveByTheUser_data()
+    {
+        QTest::addColumn<QString>("what");
+        for (const char* const what :
+             {"nothing moves", "the user moves the window", "its monitor goes away",
+              "its monitor goes away and comes back", "the user moves it before the app ID",
+              "the user moves it to another workspace", "the user moves it while a monitor arrives",
+              "the user moves it before the app ID, a rule for its title"}) {
+            QTest::newRow(what) << QString::fromLatin1(what);
+        }
+    }
+    void testARuleForALateAppIdEndsWithAMoveByTheUser()
+    {
+        QFETCH(const QString, what);
+        const bool isMoved = what.startsWith(QStringLiteral("the user"));
+        const bool isUnplugged = what.startsWith(QStringLiteral("its monitor goes away"));
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-latemove")));
+        const OutputId third = f.comp.addOutput(OutputSpec{"OUT-3", 1000, 700, 60000, 2200, 0, 1.0});
+        QVERIFY(third.isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.settle());
+        if (what.endsWith(QStringLiteral("its title"))) {
+            QVERIFY(f.setRule("New", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                              {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), QStringLiteral("OUT-3")}},
+                              PhosphorRules::Field::Title));
+        } else {
+            QVERIFY(f.setRule("app.new", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                              {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), QStringLiteral("OUT-3")}}));
+        }
+        // A new window opens on the output of the active window.
+        QVERIFY(f.open(0, "app.stays", 300, 200));
+        QVERIFY(f.comp.moveViewToOutput(f.comp.views().ids().back(), f.comp.outputByName("OUT-2")));
+        QVERIFY(f.settle());
+        f.comp.injectPointerMotionAbsolute(1, 1700, 300);
+        TestToplevel& w = f.windows[1];
+        QVERIFY(w.create(f.client, f.comp, "", "New", 300, 200, [&](xdg_toplevel* toplevel) {
+            xdg_toplevel_set_fullscreen(toplevel, nullptr);
+        }));
+        QVERIFY(f.settle());
+        const ViewId vid = f.comp.views().ids().back();
+        QCOMPARE(f.comp.views().hot(vid)->output, f.comp.outputByName("OUT-2"));
+        const bool isEarly = what.contains(QStringLiteral("before the app ID"));
+        if (isEarly) {
+            QVERIFY(f.comp.moveViewToOutput(vid, f.comp.outputByName("OUT-1")));
+            QVERIFY(f.settle());
+        }
+        xdg_toplevel_set_app_id(w.toplevel, "app.new");
+        wl_surface_commit(w.surface);
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        if (isUnplugged) {
+            QVERIFY(f.comp.removeOutput(f.comp.outputByName("OUT-2")));
+            if (what.endsWith(QStringLiteral("comes back"))) {
+                QVERIFY(f.settle());
+                QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+                QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+            }
+        } else if (what.endsWith(QStringLiteral("another workspace"))) {
+            const WorkspaceId next = f.comp.createWorkspace("next", f.comp.outputByName("OUT-2"));
+            QVERIFY(f.comp.setWorkspaceLayoutMode(next, WorkspaceLayoutMode::Scroll));
+            QVERIFY(f.comp.moveViewToWorkspace(vid, next));
+            QVERIFY(f.comp.activateWorkspace(next, f.comp.outputByName("OUT-2")));
+        } else if (isMoved && !isEarly) {
+            if (what.endsWith(QStringLiteral("a monitor arrives"))) {
+                QVERIFY(f.comp.addOutput(OutputSpec{"OUT-4", 1000, 700, 60000, 3200, 0, 1.0}).isValid());
+            }
+            QVERIFY(f.comp.moveViewToOutput(vid, f.comp.outputByName("OUT-1")));
+        }
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewFullscreen(vid));
+        QVERIFY(f.comp.views().hot(vid)->output != third);
+        QVERIFY(f.comp.setViewFullscreen(vid, false));
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output == third, !isMoved);
+        QVERIFY(f.comp.isViewTiled(vid));
+    }
+
+    /// The rule of the first tab of a group still waits, because its app ID came late. The user moves the group while
+    /// another tab shows. The group stays there when the workspace begins to tile.
+    void testAMoveOfATabGroupEndsTheRuleOfEachTab_data()
+    {
+        QTest::addColumn<bool>("isFullscreen");
+        QTest::newRow("to another output") << false;
+        QTest::newRow("to another workspace, with a fullscreen tab") << true;
+    }
+    void testAMoveOfATabGroupEndsTheRuleOfEachTab()
+    {
+        QFETCH(const bool, isFullscreen);
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-rulegroup")));
+        const OutputId third = f.comp.addOutput(OutputSpec{"OUT-3", 1000, 700, 60000, 2200, 0, 1.0});
+        QVERIFY(third.isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.setRule("app.new", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                          {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), QStringLiteral("OUT-3")}}));
+        const ViewId first = f.openWithLateAppId(0);
+        QVERIFY(first.isValid());
+        QVERIFY(f.open(1, "app.other", 300, 200));
+        const ViewId shown = f.comp.views().ids().back();
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(f.comp.addViewToTabGroup(group, shown));
+        QVERIFY(f.comp.activateTabInGroup(group, shown));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.shownTabFor(first), shown);
+        const OutputId second = f.comp.outputByName("OUT-2");
+        const OutputId home = f.comp.views().hot(shown)->output;
+        const OutputId target = isFullscreen ? home : home == second ? f.comp.outputByName("OUT-1") : second;
+        if (isFullscreen) {
+            const WorkspaceId next = f.comp.createWorkspace("next", home);
+            QVERIFY(f.comp.setViewFullscreen(shown, true));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.moveViewToWorkspace(shown, next));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.activateWorkspace(next));
+            QVERIFY(f.comp.setViewFullscreen(shown, false));
+        } else {
+            QVERIFY(f.comp.moveViewToOutput(shown, target));
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll));
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(shown)->output, target);
+        QVERIFY(f.comp.isViewTiled(shown));
+    }
+
+    /// The rule of a window waits, because its app ID came late. The user moves the window to another workspace while a
+    /// monitor arrives. It stays there when that workspace shows and takes it.
+    void testAMoveToAWorkspaceEndsTheRuleWhileAMonitorArrives()
+    {
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-rulews")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.setRule("app.new", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                          {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), QStringLiteral("OUT-2")}}));
+        const OutputId first = f.comp.outputByName("OUT-1");
+        const WorkspaceId next = f.comp.createWorkspace("next", first);
+        QVERIFY(f.comp.setWorkspaceLayoutMode(next, WorkspaceLayoutMode::Scroll));
+        const ViewId vid = f.openWithLateAppId(0);
+        QVERIFY(vid.isValid());
+        QCOMPARE(f.comp.views().hot(vid)->output, first);
+
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-4", 1000, 700, 60000, 3200, 0, 1.0}).isValid());
+        QVERIFY(f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.comp.moveViewToWorkspace(vid, next));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateWorkspace(next));
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->workspace, next);
+        QCOMPARE(f.comp.views().hot(vid)->output, first);
+        QVERIFY(f.comp.isViewTiled(vid));
+    }
+
+    /// The rule of a window waits, because its app ID came late. Two monitors change their places, or each output gets
+    /// a row of workspaces. Nobody moves the window, so its rule still counts when the workspace begins to tile.
+    void testAChangeOfTheMonitorsEndsNoRule_data()
+    {
+        QTest::addColumn<bool>("isFullscreen");
+        QTest::addColumn<bool>("isPerOutput");
+        QTest::addColumn<bool>("isModeSwitched");
+        QTest::newRow("fullscreen") << true << false << false;
+        QTest::newRow("maximized") << false << false << false;
+        QTest::newRow("fullscreen, a row of workspaces for each output") << true << true << false;
+        QTest::newRow("maximized, a row of workspaces for each output") << false << true << false;
+        QTest::newRow("fullscreen, each output gets a row of workspaces") << true << false << true;
+    }
+    void testAChangeOfTheMonitorsEndsNoRule()
+    {
+        QFETCH(const bool, isFullscreen);
+        QFETCH(const bool, isPerOutput);
+        QFETCH(const bool, isModeSwitched);
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-rulelayout")));
+        const OutputId third = f.comp.addOutput(OutputSpec{"OUT-3", 1000, 700, 60000, 4000, 0, 1.0});
+        QVERIFY(third.isValid());
+        if (isPerOutput) {
+            f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        }
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.setRule("app.new", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                          {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), QStringLiteral("OUT-3")}}));
+        const OutputId first = f.comp.outputByName("OUT-1");
+        const OutputId second = f.comp.outputByName("OUT-2");
+        // A new window opens on the output of the active window.
+        QVERIFY(f.open(0, "app.stays", 300, 200));
+        const ViewId stays = f.comp.views().ids().back();
+        QVERIFY(f.comp.moveViewToOutput(stays, second));
+        QVERIFY(f.settle());
+        f.comp.injectPointerMotionAbsolute(1, 1700, 300);
+        const ViewId vid = f.openWithLateAppId(1);
+        QVERIFY(vid.isValid());
+        QCOMPARE(f.comp.views().hot(vid)->output, second);
+        QVERIFY(f.comp.setViewGeometry(vid, RectI{1400, 200, 300, 200}));
+        QCOMPARE(f.comp.views().hot(vid)->output, second);
+        const auto setState = [&](bool on) {
+            return isFullscreen ? f.comp.setViewFullscreen(vid, on) : f.comp.setViewMaximized(vid, on);
+        };
+        QVERIFY(setState(true));
+        QVERIFY(f.settle());
+
+        if (isModeSwitched) {
+            // The output of the active window keeps the workspace, so the window on the other one gets a new one.
+            QVERIFY(f.comp.moveViewToOutput(stays, first));
+            f.comp.focusView(stays);
+            QVERIFY(f.settle());
+            const WorkspaceId before = f.comp.views().hot(vid)->workspace;
+            f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+            QCOMPARE(f.comp.views().hot(vid)->output, second);
+            QVERIFY(f.comp.views().hot(vid)->workspace != before);
+        } else {
+            QVERIFY(f.comp.setOutputPosition(second, 0, 0));
+            QVERIFY(f.comp.setOutputPosition(first, 1000, 0));
+        }
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(setState(false));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(vid)->output != third);
+        for (const WorkspaceId workspace :
+             {f.comp.activeWorkspaceForOutput(third), f.comp.views().hot(vid)->workspace}) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        }
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output, third);
+        QVERIFY(f.comp.isViewTiled(vid));
+    }
+
+    /// A window opens while no monitor is there. It gets its first monitor later, and a new state on it. Its rule still
+    /// counts when the workspace begins to tile, but not after the user moved the window.
+    void testARuleWaitsForTheFirstMonitor_data()
+    {
+        QTest::addColumn<bool>("isMoved");
+        QTest::newRow("a new state") << false;
+        QTest::newRow("the user moves the window") << true;
+    }
+    void testARuleWaitsForTheFirstMonitor()
+    {
+        QFETCH(const bool, isMoved);
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-rulenomonitor")));
+        const QString ruleOutput = isMoved ? QStringLiteral("OUT-1") : QStringLiteral("OUT-2");
+        QVERIFY(f.setRule("app.new", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                          {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), ruleOutput}}));
+        QVERIFY(f.comp.removeOutput(f.comp.outputByName("OUT-2")));
+        QVERIFY(f.comp.removeOutput(f.comp.outputByName("OUT-1")));
+        QVERIFY(f.settle());
+        QVERIFY(f.windows[0].create(f.client, f.comp, "app.new", "New", 300, 200));
+        const ViewId vid = f.comp.views().ids().back();
+        QVERIFY(!f.comp.views().hot(vid)->output.isValid());
+        const OutputId first = f.comp.addOutput(OutputSpec{"OUT-1", 1200, 800, 60000, 0, 0, 1.0});
+        QVERIFY(first.isValid());
+        const OutputId second = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        QVERIFY(second.isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.comp.moveViewToOutput(vid, first));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output, first);
+        if (isMoved) {
+            QVERIFY(f.comp.moveViewToOutput(vid, second));
+        } else {
+            QVERIFY(f.comp.setViewKeepAbove(vid, true));
+            QVERIFY(f.comp.setViewKeepAbove(vid, false));
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll));
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output, second);
+        QVERIFY(f.comp.isViewTiled(vid));
+    }
+
+    /// A rule names a part of an output, and the window opens fullscreen or maximized. It gets its tile in that part,
+    /// and it stays where the user moves it after that.
+    void testAFullscreenWindowGetsItsTileInThePartOfItsRule_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<bool>("isMaximized");
+        QTest::addColumn<bool>("isOnOtherOutput");
+        QTest::addColumn<int>("part");
+        for (const char* const mode : {"tiling", "scrolling"}) {
+            for (const bool isMaximized : {false, true}) {
+                for (const bool isOnOtherOutput : {false, true}) {
+                    for (const int part : {0, 1}) {
+                        QTest::addRow("%s, %s, part %d of %s output", mode, isMaximized ? "maximized" : "fullscreen",
+                                      part, isOnOtherOutput ? "the other" : "its")
+                            << QString::fromLatin1(mode) << isMaximized << isOnOtherOutput << part;
+                    }
+                }
+            }
+        }
+    }
+    void testAFullscreenWindowGetsItsTileInThePartOfItsRule()
+    {
+        QFETCH(const QString, mode);
+        QFETCH(const bool, isMaximized);
+        QFETCH(const bool, isOnOtherOutput);
+        QFETCH(const int, part);
+        const char* const ruledOutput = isOnOtherOutput ? "OUT-2" : "OUT-1";
+        const QString output = QString::fromLatin1(ruledOutput);
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-rulepart")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        PhosphorScreens::VirtualScreenConfig config{output, {}};
+        for (int i = 0; i < 2; ++i) {
+            config.screens.append({PhosphorIdentity::VirtualScreenId::make(output, i), output, QString::number(i),
+                                   QRectF(i / 2.0, 0, 0.5, 1), i});
+        }
+        QVERIFY(f.placement->runtime()->screenManager()->setVirtualScreenConfig(output, config));
+        const WorkspaceId home = f.comp.activeWorkspace();
+        QVERIFY(mode == QStringLiteral("scrolling")
+                    ? f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Scroll)
+                    : f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        QVERIFY(f.settle());
+        const QString ruled = PhosphorIdentity::VirtualScreenId::make(output, part);
+        QVERIFY(f.setRule("app.new", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                          {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), ruled}}));
+        QVERIFY(f.windows[1].create(f.client, f.comp, "app.new", "New", 300, 200, [&](xdg_toplevel* toplevel) {
+            if (isMaximized) {
+                xdg_toplevel_set_maximized(toplevel);
+            } else {
+                xdg_toplevel_set_fullscreen(toplevel, nullptr);
+            }
+        }));
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        const ViewId vid = f.comp.views().ids().back();
+        QCOMPARE(f.comp.views().hot(vid)->output, f.comp.outputByName(ruledOutput));
+        const auto setState = [&](bool on) {
+            return isMaximized ? f.comp.setViewMaximized(vid, on) : f.comp.setViewFullscreen(vid, on);
+        };
+        QVERIFY(setState(false));
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        QCOMPARE(f.placement->engineScreenForView(vid), ruled);
+        QVERIFY(f.comp.isViewTiled(vid));
+
+        const OutputId other = f.comp.outputByName(isOnOtherOutput ? "OUT-1" : "OUT-2");
+        QVERIFY(f.comp.moveViewToOutput(vid, other));
+        QVERIFY(f.settle());
+        for (const bool on : {true, false}) {
+            QVERIFY(setState(on));
+            QTest::qWait(100);
+            QVERIFY(f.settle());
+        }
+        QCOMPARE(f.comp.views().hot(vid)->output, other);
+        QVERIFY(f.comp.isViewTiled(vid));
+    }
+
+    /// The rule of a window names a part of the output that is less than half as wide as the window. So the center of
+    /// the window is in the other part when it opens. The engine still gets it into the part of its rule.
+    void testAWindowThatIsTooWideGetsToThePartOfItsRule_data()
+    {
+        QTest::addColumn<bool>("isScrolling");
+        QTest::newRow("tiling") << false;
+        QTest::newRow("scrolling") << true;
+    }
+    void testAWindowThatIsTooWideGetsToThePartOfItsRule()
+    {
+        QFETCH(const bool, isScrolling);
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-widewindow"), 0.25));
+        const WorkspaceId home = f.comp.activeWorkspace();
+        QVERIFY(isScrolling ? f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Scroll)
+                            : f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        QVERIFY(f.settle());
+        QVERIFY(f.setRule("app.part", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                          {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), f.left}}));
+        QVERIFY(f.windows[0].create(f.client, f.comp, "app.part", "Part", 700, 200, [&](xdg_toplevel* toplevel) {
+            xdg_toplevel_set_min_size(toplevel, 700, 100);
+        }));
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        const ViewId vid = f.comp.views().ids().back();
+        const PhosphorEngine::PlacementEngineBase* const engine = isScrolling
+            ? static_cast<PhosphorEngine::PlacementEngineBase*>(f.placement->runtime()->scrollEngine())
+            : f.placement->runtime()->autotileEngine();
+        QCOMPARE(engine->heldScreenForWindow(f.placement->canonicalIdForView(vid)), f.left);
+    }
+
+    /// A window opens fullscreen on a workspace without tiles, and its rule names the right part. The user drags it to
+    /// the left part. It stays there when the workspace begins to tile.
+    void testADragToAnotherPartEndsTheRule()
+    {
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-partdrag"), 0.5));
+        QVERIFY(f.setRule("app.part", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                          {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), f.right}}));
+        QVERIFY(f.windows[0].create(f.client, f.comp, "app.part", "Part", 200, 200, [&](xdg_toplevel* toplevel) {
+            xdg_toplevel_set_fullscreen(toplevel, nullptr);
+        }));
+        QVERIFY(f.settle());
+        const ViewId vid = f.comp.views().ids().back();
+        QVERIFY(f.comp.setViewFullscreen(vid, false));
+        QVERIFY(f.settle());
+        QVERIFY(f.moveWindowTo(vid, RectI{800, 300, 200, 200}));
+        QCOMPARE(f.placement->engineScreenForView(vid), f.right);
+        f.comp.injectPointerMotionAbsolute(1, 900, 400);
+        QVERIFY(f.comp.beginInteractiveMove(vid));
+        f.comp.injectPointerMotionAbsolute(2, 200, 400);
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        QVERIFY(f.settle());
+        QCOMPARE(f.placement->engineScreenForView(vid), f.left);
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll));
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewTiled(vid));
+        QCOMPARE(f.placement->engineScreenForView(vid), f.left);
+    }
+
+    /// The monitor of a window goes away and comes back. The window goes with it, also when a rule names the monitor
+    /// that stays, and when the app ID came after the map.
+    void testAWindowWithARuleComesBackWithItsMonitor_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<QString>("what");
+        for (const char* const mode : {"tiling", "scrolling", "snapping"}) {
+            for (const char* const what : {"rule for its monitor", "rule for the other one", "late app ID"}) {
+                QTest::addRow("%s, %s", mode, what) << QString::fromLatin1(mode) << QString::fromLatin1(what);
+            }
+        }
+    }
+    void testAWindowWithARuleComesBackWithItsMonitor()
+    {
+        QFETCH(const QString, mode);
+        QFETCH(const QString, what);
+        const bool isLate = what == QStringLiteral("late app ID");
+        const bool isForItsMonitor = what == QStringLiteral("rule for its monitor");
+        const QString name = QStringLiteral("OUT-2");
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-rulemonitor")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        const WorkspaceId home = f.comp.activeWorkspace();
+        QString zone;
+        if (mode == QStringLiteral("snapping")) {
+            f.assignColumns(QStringLiteral("OUT-1"));
+            zone = f.assignColumns(name);
+        } else {
+            QVERIFY(mode == QStringLiteral("scrolling")
+                        ? f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Scroll)
+                        : f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.setRule("app.new", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                          {{QString(PhosphorEngineRules::ActionParam::TargetScreenId),
+                            isForItsMonitor ? name : QStringLiteral("OUT-1")}}));
+        QVERIFY(f.open(1, isLate ? "" : "app.new", 300, 200));
+        const ViewId vid = f.comp.views().ids().back();
+        QCOMPARE(f.comp.views().hot(vid)->output, f.comp.outputByName(isForItsMonitor ? "OUT-2" : "OUT-1"));
+        if (!isForItsMonitor) {
+            QVERIFY(f.comp.moveViewToOutput(vid, f.comp.outputByName("OUT-2")));
+            QVERIFY(f.settle());
+        }
+        if (isLate) {
+            xdg_toplevel_set_app_id(f.windows[1].toplevel, "app.new");
+            wl_surface_commit(f.windows[1].surface);
+            f.client.pump(f.comp);
+            QVERIFY(f.settle());
+        }
+        if (!zone.isEmpty()) {
+            QVERIFY(f.snapTo(vid, zone, name));
+        }
+        QVERIFY(f.comp.isViewTiled(vid));
+        const RectI place = f.comp.viewFrameGeometry(vid);
+
+        QVERIFY(f.comp.removeOutput(f.comp.outputByName("OUT-2")));
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output, f.comp.outputByName("OUT-1"));
+        QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QTest::qWait(500);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output, f.comp.outputByName("OUT-2"));
+        QVERIFY(f.comp.isViewTiled(vid));
+        QCOMPARE(f.comp.viewFrameGeometry(vid), place);
     }
 
     /// A rule names an output or a part of it. A window that has a place of its own keeps it there.

@@ -1227,6 +1227,7 @@ void PlacementController::stop()
     m_viewIdTexts.clear();
     m_outputNameTexts.clear();
     m_viewLastScreen.clear();
+    m_waitingRules.clear();
     m_ruleScreens.clear();
     m_reportedFrames.clear();
     m_reportedMinSizes.clear();
@@ -4236,6 +4237,12 @@ void PlacementController::syncLiveViewScreens()
             m_viewLastScreen.insert(raw, sid);
         }
     }
+    for (auto it = m_waitingRules.begin(); it != m_waitingRules.end(); ++it) {
+        // The user moved none of these windows. The outputs did.
+        if (const RulePlace now = rulePlaceFor(ViewId{it.key()}); !now.screen.isEmpty()) {
+            *it = now;
+        }
+    }
 }
 
 void PlacementController::publishViewMetadata(ViewId id)
@@ -5468,6 +5475,72 @@ void PlacementController::routeByRules(ViewId id)
     }
 }
 
+void PlacementController::endOpenRouting(ViewId id)
+{
+    auto* const windows = m_runtime ? m_runtime->windowTracker() : nullptr;
+    const ViewCold* const vc = m_compositor ? m_compositor->views().cold(id) : nullptr;
+    if (!windows || !vc) {
+        return;
+    }
+    m_waitingRules.remove(id.raw);
+    windows->endOpenRouting(canonicalIdForView(*vc));
+}
+
+PlacementController::RulePlace PlacementController::rulePlaceFor(ViewId id) const
+{
+    const ViewId shown = m_compositor->shownTabFor(id);
+    const ViewHot* const vh = m_compositor->views().hot(shown);
+    return {screenIdForView(shown), vh ? vh->workspace : WorkspaceId{}};
+}
+
+void PlacementController::endWaitingRules(ViewId id)
+{
+    if (m_waitingRules.isEmpty()) {
+        return;
+    }
+    const ViewHot* const vh = m_compositor ? m_compositor->views().hot(id) : nullptr;
+    const TabGroupCold* const group = vh ? m_compositor->tabGroups().cold(vh->tabGroup) : nullptr;
+    for (const ViewId tab : group ? group->views : std::vector<ViewId>{id}) {
+        if (m_waitingRules.contains(tab.raw)) {
+            endOpenRouting(tab);
+        }
+    }
+}
+
+void PlacementController::updateWaitingRules(ViewId id)
+{
+    if (m_waitingRules.isEmpty() || !m_compositor) {
+        return;
+    }
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    const TabGroupCold* const group = vh ? m_compositor->tabGroups().cold(vh->tabGroup) : nullptr;
+    const bool isMoved = !isMovedByItsOutputOrState(id);
+    for (const ViewId tab : group ? group->views : std::vector<ViewId>{id}) {
+        const auto waiting = m_waitingRules.find(tab.raw);
+        const RulePlace now = rulePlaceFor(tab);
+        if (waiting == m_waitingRules.end() || now.screen.isEmpty() || now == *waiting) {
+            continue;
+        }
+        if (isMoved && !waiting->screen.isEmpty()) {
+            endOpenRouting(tab);
+        } else {
+            *waiting = now;
+        }
+    }
+}
+
+bool PlacementController::isMovedByItsOutputOrState(ViewId id) const
+{
+    if (m_compositor->isMovingViewsForOutput()) {
+        return true;
+    }
+    // The report of a new state comes after the new place. A group has the state of the tab that shows.
+    const ViewId shown = m_compositor->shownTabFor(id);
+    const auto reported = m_reportedFrames.constFind(tileHolderFor(id).raw);
+    return reported != m_reportedFrames.cend()
+        && reported->fillsOutput != (m_compositor->isViewMaximized(shown) || m_compositor->isViewFullscreen(shown));
+}
+
 PlacementController::OpeningPlace PlacementController::askForPlace(ViewId id)
 {
     using PhosphorEngine::WindowPlacement;
@@ -5814,11 +5887,26 @@ void PlacementController::handleViewMapped(ViewId id)
     evaluateWindowRules(id, /*isInitialOpen=*/true);
     if (m_compositor && m_runtime && m_runtime->tilingService()) {
         const bool isAsked = m_openingPlaces.contains(id.raw);
+        const QString ruled = screenOfRules(id);
         if (isAsked || canAskForPlace(id)) {
             storeOwnFrame(id);
             takeOpeningPlace(isAsked ? refreshedPlace(m_openingPlaces.take(id.raw)) : askForPlace(id));
         } else {
             routeByRules(id);
+        }
+        // Before the engine hears of the window, which can also be much later.
+        if (m_compositor->views().alive(id)) {
+            const QString screenId = engineScreenForView(id);
+            const ViewCold* const vc = m_compositor->views().cold(id);
+            // The rules did not count for a window without an app ID. A window that fills its output, or that is too
+            // wide for the part of its rule, gets there at its first tile.
+            const bool isBesideItsPart =
+                PhosphorIdentity::VirtualScreenId::isVirtual(ruled) && !isOnScreen(screenId, ruled);
+            if (!vc || vc->appId.empty() || screenId.isEmpty() || isBesideItsPart) {
+                m_waitingRules.insert(id.raw, rulePlaceFor(id));
+            } else {
+                endOpenRouting(id);
+            }
         }
         // The place can send a configure, and a client that is gone takes its view with it.
         const ViewHot* const vh = m_compositor->views().hot(id);
@@ -5909,6 +5997,7 @@ void PlacementController::handleViewUnmapped(ViewId id)
     keepFrameForRemap(id);
     m_liveViews.remove(id.raw);
     m_viewLastScreen.remove(id.raw);
+    m_waitingRules.remove(id.raw);
     m_ruleScreens.remove(id.raw);
     m_reportedFrames.remove(id.raw);
     m_skippedTiles.remove(id.raw);
@@ -6009,6 +6098,7 @@ void PlacementController::handleViewDestroyed(ViewId id)
     m_unmappedOwnFrames.remove(id.raw);
     m_viewIdTexts.erase(id);
     m_reportedFrames.remove(id.raw);
+    m_waitingRules.remove(id.raw);
     m_ruleScreens.remove(id.raw); // The engine can place a window that never maps.
 }
 
@@ -6028,6 +6118,7 @@ void PlacementController::reportFrame(ViewId holder, const QString& stableId, co
 void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geometry)
 {
     bool screenChanged = false;
+    bool isNewScreen = false; // Also the first screen of a window that mapped without one.
     QString prevScreen;
     QString currentScreen;
     if (m_compositor && m_runtime) {
@@ -6052,6 +6143,7 @@ void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geom
             prevScreen = m_viewLastScreen.value(id.raw);
             if (!currentScreen.isEmpty() && currentScreen != prevScreen) {
                 m_viewLastScreen.insert(id.raw, currentScreen);
+                isNewScreen = true;
                 screenChanged = !prevScreen.isEmpty();
             }
         }
@@ -6061,6 +6153,9 @@ void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geom
         flags |= PhosphorCompositor::WindowChangeFlags::Output;
     }
     m_host.notifyWindowChanged(id, flags);
+    if (isNewScreen) {
+        updateWaitingRules(id);
+    }
     if (screenChanged) {
         const QString pendingEngine = m_pendingEngineScreen.take(id.raw);
         if (pendingEngine == currentScreen) {
@@ -6138,6 +6233,7 @@ void PlacementController::handleViewStateChanged(ViewId id)
     queueSkippedHiddenLayouts();
     if (m_liveViews.contains(id.raw)) {
         const ViewHot* const hot = m_compositor ? m_compositor->views().hot(id) : nullptr;
+        updateWaitingRules(id);
         const bool minimizedChanged = hot && hot->minimized != m_minimizedViews.contains(id.raw);
         if (minimizedChanged || (hot && hot->floating != m_floatingViews.contains(id.raw))) {
             queueHiddenLayoutsOf(id);
@@ -6606,6 +6702,9 @@ void PlacementController::handleViewMoveResizeFinished(ViewId id, bool isResize,
     const QScopedValueRollback<std::optional<bool>> moveEndGuard(
         m_moveEndCancelled, isResize ? std::optional<bool>{} : std::optional<bool>{cancelled});
     m_host.notifyWindowMoveResizeEnded(id, isResize);
+    if (!isResize && !cancelled && engineScreenForView(id) != m_moveStart.engineScreenId) {
+        endWaitingRules(id); // The user moved the window to another part of the output.
+    }
     if (!cancelled) {
         queueFreeFrame(id, /*isFromUser=*/true);
     }

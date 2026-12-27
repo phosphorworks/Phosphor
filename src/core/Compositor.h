@@ -2349,6 +2349,12 @@ public:
 
     [[nodiscard]] bool isViewMaximized(ViewId viewId) const noexcept;
     [[nodiscard]] bool isViewFullscreen(ViewId viewId) const noexcept;
+    /// A window gets another place or workspace now because its output came back or has another area, or because each
+    /// output gets its own workspaces. The user does not move it.
+    [[nodiscard]] bool isMovingViewsForOutput() const noexcept
+    {
+        return m_isMovingViewsForOutput;
+    }
     /// The output is on and shows a fullscreen window.
     [[nodiscard]] bool outputHasFullscreenView(OutputId outputId) const noexcept;
     /// A fullscreen window covers the output now, also while the output sleeps.
@@ -4081,6 +4087,7 @@ private:
         bool homeOnly = false; ///< The view is fullscreen on another output, and leaving that goes to this one.
     };
     std::vector<OutputReturn> m_outputReturns;
+    bool m_isMovingViewsForOutput = false;
     std::vector<OutputId> m_appearedOutputs; ///< The outputs that the open OutputChangeScope added or enabled.
     void rememberOutputOfView(ViewId viewId, OutputId removed, const std::string& outputName,
                               const RectI& outputGeometry, bool homeOnly = false);

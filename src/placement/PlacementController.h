@@ -842,6 +842,24 @@ private:
     int routeToWorkspace(const QString& windowId, const PhosphorRules::RuleAction& route, QString* screenId);
     /// Applies the rules for a workspace and an output to a window that opens and that no engine places.
     void routeByRules(ViewId id);
+    /// The rules for an output and a workspace count no more. An engine that takes the window later leaves it where it
+    /// is, so the user can move it. The engine forgets this when the window closes.
+    void endOpenRouting(ViewId id);
+    /// The output and the workspace where a window has its rules waiting. A tab is where the shown tab of its group is.
+    struct RulePlace
+    {
+        QString screen;
+        WorkspaceId workspace;
+        bool operator==(const RulePlace&) const = default;
+    };
+    [[nodiscard]] RulePlace rulePlaceFor(ViewId id) const;
+    /// The user moved the window, and all tabs of its group with it. The rules of those that still wait count no more.
+    void endWaitingRules(ViewId id);
+    /// Ends the waiting rules of a window that has another output or workspace, if somebody moved it there.
+    void updateWaitingRules(ViewId id);
+    /// The window gets another output or workspace because its output came back or has another area, or because it
+    /// leaves or enters fullscreen or maximized. The user does not move it.
+    [[nodiscard]] bool isMovedByItsOutputOrState(ViewId id) const;
     /// Asks the engine for the place of a window that opens. The answer is only for the caller, and nothing moves,
     /// except that a window rule can send the window to another workspace.
     [[nodiscard]] OpeningPlace askForPlace(ViewId id);
@@ -1016,6 +1034,7 @@ private:
     QSet<std::uint64_t> m_liveViews;
     std::uint64_t m_zoneFramesRequest = 0; ///< The last call of queueZoneFrames()
     QHash<std::uint64_t, QString> m_viewLastScreen;
+    QHash<std::uint64_t, RulePlace> m_waitingRules; ///< Windows whose rules still count at the first tile.
     QHash<std::uint64_t, QString> m_ruleScreens; ///< The screen of each window when its rules were asked last.
     struct ReportedFrame
     {
