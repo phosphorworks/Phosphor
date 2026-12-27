@@ -132,6 +132,8 @@ struct SurfaceStateSnapshot
     BufferId buffer;
     std::int32_t offsetX = 0;
     std::int32_t offsetY = 0;
+    /// The drag that had this surface as its picture at the commit, 0 for none.
+    std::uint64_t iconDrag = 0;
     std::int32_t bufferScale = 1;
     std::int32_t bufferTransform = 0;
     bool scaleChanged = false;
