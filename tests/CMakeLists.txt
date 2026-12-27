@@ -46,6 +46,39 @@ function(phosphor_configure_test_properties target)
     endif()
 endfunction()
 
+# Shares the test functions of a program between PARTS entries of ctest, because one time limit is too short for all of
+# them on a CI machine. REGEX finds the lines of the functions in the source file of the program.
+function(phosphor_add_split_test program parts regex)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${program}.cpp")
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/${program}.cpp" tests REGEX "${regex}")
+    list(TRANSFORM tests REPLACE "^    void ([A-Za-z0-9]+).*" "\\1")
+    list(LENGTH tests count)
+    foreach(part RANGE 1 ${parts})
+        set(functions)
+        math(EXPR index "${part} - 1")
+        # With no function, the program runs all of them.
+        if(index GREATER_EQUAL count)
+            message(FATAL_ERROR "${program}.cpp has too few test functions for its entries")
+        endif()
+        while(index LESS count)
+            list(GET tests ${index} test)
+            list(APPEND functions ${test})
+            math(EXPR index "${index} + ${parts}")
+        endwhile()
+        add_test(NAME ${program}.${part} COMMAND ${program} ${functions})
+        phosphor_configure_test_properties(${program}.${part})
+        set_tests_properties(${program}.${part} PROPERTIES TIMEOUT 180)
+    endforeach()
+    # A function that the expression does not find would run in no entry.
+    list(JOIN tests "\n" lines)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${program}.functions" "${lines}\n")
+    add_test(NAME ${program}.functions
+        COMMAND "${CMAKE_COMMAND}" "-DPROGRAM=$<TARGET_FILE:${program}>"
+            "-DLIST=${CMAKE_CURRENT_BINARY_DIR}/${program}.functions"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/check_test_functions.cmake")
+    phosphor_configure_test_properties(${program}.functions)
+endfunction()
+
 function(phosphor_add_test target source)
     add_executable(${target} ${source})
     target_link_libraries(${target}
@@ -437,37 +470,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
     )
 endif()
-# Five entries share the test functions, because one time limit is too short for all of them on a CI machine.
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS test_phase6_placement.cpp)
-file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/test_phase6_placement.cpp" placement_tests
-    REGEX "^    void test[A-Za-z0-9]+\\(\\)")
-list(TRANSFORM placement_tests REPLACE "^    void ([A-Za-z0-9]+).*" "\\1")
-foreach(placement_part RANGE 1 5)
-    set(placement_functions)
-    math(EXPR placement_index "${placement_part} - 1")
-    list(LENGTH placement_tests placement_count)
-    # With no function, the program runs all of them.
-    if(placement_index GREATER_EQUAL placement_count)
-        message(FATAL_ERROR "test_phase6_placement.cpp has too few test functions for its entries")
-    endif()
-    while(placement_index LESS placement_count)
-        list(GET placement_tests ${placement_index} placement_function)
-        list(APPEND placement_functions ${placement_function})
-        math(EXPR placement_index "${placement_index} + 5")
-    endwhile()
-    set(placement_entry "test_phase6_placement.${placement_part}")
-    add_test(NAME ${placement_entry} COMMAND test_phase6_placement ${placement_functions})
-    phosphor_configure_test_properties(${placement_entry})
-    set_tests_properties(${placement_entry} PROPERTIES TIMEOUT 180)
-endforeach()
-# A function that the expression above does not find would run in no entry.
-list(JOIN placement_tests "\n" placement_lines)
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/test_phase6_placement.functions" "${placement_lines}\n")
-add_test(NAME test_phase6_placement.functions
-    COMMAND "${CMAKE_COMMAND}" "-DPROGRAM=$<TARGET_FILE:test_phase6_placement>"
-        "-DLIST=${CMAKE_CURRENT_BINARY_DIR}/test_phase6_placement.functions"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_test_functions.cmake")
-phosphor_configure_test_properties(test_phase6_placement.functions)
+phosphor_add_split_test(test_phase6_placement 5 "^    void test[A-Za-z0-9]+\\(\\)")
 
 phosphor_add_test_client_header(TEST_SESSION_LOCK_CLIENT_HDR
     "${WAYLAND_PROTOCOLS_DATADIR}/staging/ext-session-lock/ext-session-lock-v1.xml"
@@ -2311,10 +2314,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
     )
 endif()
-add_test(NAME test_ipc_contract COMMAND test_ipc_contract)
-phosphor_configure_test_properties(test_ipc_contract)
-# Most of its functions start a compositor, so a CI machine needs about a minute for all of them.
-set_tests_properties(test_ipc_contract PROPERTIES TIMEOUT 180)
+phosphor_add_split_test(test_ipc_contract 3 "^    void [A-Za-z0-9]+\\(\\)$")
 
 # Kiosk single-client mode (--kiosk), child environment/lifecycle, IPC allowlist, and multi-layout input.status.
 add_executable(test_kiosk_mode
