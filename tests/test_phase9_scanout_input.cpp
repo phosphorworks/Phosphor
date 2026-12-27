@@ -3409,6 +3409,23 @@ void TestPhase9ScanoutInput::gesturesHotCornersScreencastPrivacyAndDirectScanout
     QCOMPARE(comp.isWorkspaceOverview(), false);
     comp.setSessionLocked(false);
 
+    // A program that runs while explicit synchronization goes off can still bind what the registry announced to it.
+    wl_display* const early = wl_display_connect(comp.display().socketName().c_str());
+    QVERIFY(early != nullptr);
+    std::uint32_t syncName = 0;
+    static constexpr wl_registry_listener kEarlyListener = {
+        .global =
+            [](void* data, wl_registry*, std::uint32_t name, const char* iface, std::uint32_t) {
+                if (std::strcmp(iface, "wp_linux_drm_syncobj_manager_v1") == 0) {
+                    *static_cast<std::uint32_t*>(data) = name;
+                }
+            },
+        .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+    };
+    wl_registry* const earlyRegistry = wl_display_get_registry(early);
+    wl_registry_add_listener(earlyRegistry, &kEarlyListener, &syncName);
+    pumpWayland(comp, early);
+
     // Direct scanout and explicit-sync compatibility toggles.
     RenderCompatibilityConfig rc;
     rc.directScanout = false;
@@ -3421,6 +3438,17 @@ void TestPhase9ScanoutInput::gesturesHotCornersScreencastPrivacyAndDirectScanout
     QCOMPARE(comp.renderCompatibilityConfig().vfrIdle, true);
     const OutputId oid = comp.outputs().ids().front();
     QCOMPARE(comp.evaluateOutputDirectScanout(oid).status, DirectScanoutStatus::Ineligible);
+
+    // Without a render node there is nothing to bind.
+    if (syncName != 0) {
+        static constexpr wl_interface kManager = {"wp_linux_drm_syncobj_manager_v1", 1, 0, nullptr, 0, nullptr};
+        auto* const manager = static_cast<wl_proxy*>(wl_registry_bind(earlyRegistry, syncName, &kManager, 1));
+        pumpWayland(comp, early);
+        QCOMPARE(wl_display_get_error(early), 0);
+        wl_proxy_destroy(manager);
+    }
+    wl_registry_destroy(earlyRegistry);
+    wl_display_disconnect(early);
 
     // When explicitSync is false, filterGlobal hides wp_linux_drm_syncobj_manager_v1 from new clients.
     {

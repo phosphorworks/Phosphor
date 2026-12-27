@@ -23,6 +23,8 @@ struct ClientHot
     uid_t uid = 0;
     gid_t gid = 0;
     bool sandboxed = false;
+    /// The client was here when explicit synchronization went off.
+    bool keepsExplicitSync = false;
 };
 
 struct ClientCold
@@ -118,6 +120,20 @@ public:
     {
         const ClientHot* ch = m_clients.hot(findClient(client));
         return ch != nullptr && ch->sandboxed;
+    }
+    /// The clients of now keep the explicit synchronization that the registry announced to them.
+    void keepExplicitSyncOfClients() noexcept
+    {
+        for (const ClientId id : m_clients.ids()) {
+            if (ClientHot* const ch = m_clients.hot(id)) {
+                ch->keepsExplicitSync = true;
+            }
+        }
+    }
+    [[nodiscard]] bool keepsExplicitSync(wl_client* client) const noexcept
+    {
+        const ClientHot* const ch = m_clients.hot(findClient(client));
+        return ch != nullptr && ch->keepsExplicitSync;
     }
     [[nodiscard]] std::size_t clientCount() const noexcept
     {
