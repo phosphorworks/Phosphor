@@ -1639,12 +1639,13 @@ public:
     std::expected<void, CustomModeProblem> removeCustomOutputMode(OutputId id, std::int32_t width, std::int32_t height,
                                                                   std::int32_t refreshMilliHz);
     bool addCustomOutputMode(OutputId id, std::int32_t width, std::int32_t height, std::int32_t refreshMilliHz);
-    void setGlobalHdr(bool enabled);
+    /// @p valueFor gives the value of each output. Without it, each output gets the global one.
+    void setGlobalHdr(bool enabled, const std::function<bool(OutputId)>& valueFor = {});
     [[nodiscard]] bool globalHdrEnabled() const noexcept
     {
         return m_globalHdrEnabled;
     }
-    void setGlobalSdrBrightness(float nits);
+    void setGlobalSdrBrightness(float nits, const std::function<float(OutputId)>& valueFor = {});
     [[nodiscard]] float globalSdrBrightnessNits() const noexcept
     {
         return m_globalSdrBrightnessNits;
@@ -2147,6 +2148,11 @@ public:
 
     [[nodiscard]] bool setKeyboardConfig(const KeyboardConfig& config);
     void setKeyboardRepeat(std::int32_t rate, std::int32_t delayMs);
+    /// From now on, KeyboardConfig::numlockOnStartup waits for the next start.
+    void endKeyboardStartup() noexcept
+    {
+        m_numlockStartupApplied = true;
+    }
     void setInputDeviceConfigs(const InputDeviceConfigs& config);
     void setTouchpadConfig(const TouchpadConfig& config);
     void setTabletConfig(const TabletConfig& config);

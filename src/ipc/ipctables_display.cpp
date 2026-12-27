@@ -182,7 +182,10 @@ namespace {
                        {field("sysname", "string", "The name of the device in the kernel, such as event3."),
                         field("name", "string"), field("type", "string"), field("vendorId", "integer"),
                         field("productId", "integer"), field("hasPointer", "boolean"), field("hasKeyboard", "boolean"),
-                        field("hasTouch", "boolean"), field("hasTablet", "boolean"), field("hasGesture", "boolean")})),
+                        field("hasTouch", "boolean"), field("hasTablet", "boolean"), field("hasGesture", "boolean"),
+                        field("settings", "object",
+                              "The settings that count for the device, with their names in the configuration. An "
+                              "entry of input.devices wins over the settings of the type.")})),
             function("cursorThemes", Allowed, "Gives the names of the installed cursor themes.", {},
                      result("The names.")),
             function("status", Allowed, "Gives the state of the keyboard, the pointer and the cursor.", {},

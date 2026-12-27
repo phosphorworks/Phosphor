@@ -83,7 +83,49 @@ InputIpcTarget::~InputIpcTarget()
 
 namespace {
 
-[[nodiscard]] QVariantMap describeDevice(const InputDeviceInfo& dev)
+/// The settings that count for the device, with the names of the configuration
+[[nodiscard]] QVariantMap describeDeviceSettings(const InputDeviceInfo& dev, const InputDeviceConfigs& configs)
+{
+    const InputDeviceOverride settings = inputDeviceSettings(configs, dev.type, dev.name, dev.vendorId, dev.productId);
+    QVariantMap out;
+    const auto put = [&out](const char* name, const auto& value) {
+        if (value) {
+            out.insert(QString::fromLatin1(name), *value);
+        }
+    };
+    const auto putWord = [&out](const char* name, const auto& value, auto nameOf) {
+        if (value) {
+            out.insert(QString::fromLatin1(name), QString::fromLatin1(nameOf(*value)));
+        }
+    };
+    put("accelSpeed", settings.accelSpeed);
+    putWord("accelProfile", settings.accelProfile, &accelProfileName);
+    put("naturalScroll", settings.naturalScroll);
+    put("leftHanded", settings.leftHanded);
+    put("middleEmulation", settings.middleEmulation);
+    put("scrollFactor", settings.scrollFactor);
+    putWord("scrollMethod", settings.scrollMethod, &scrollMethodName);
+    put("scrollButton", settings.scrollButton);
+    put("scrollButtonLock", settings.scrollButtonLock);
+    put("tapToClick", settings.tapToClick);
+    put("disableWhileTyping", settings.disableWhileTyping);
+    putWord("sendEventsMode", settings.sendEventsMode, &sendEventsModeName);
+    if (dev.type == "touchpad") {
+        const TouchpadConfig& touchpad = configs.touchpad;
+        out.insert(QStringLiteral("tapAndDrag"), touchpad.tapAndDrag);
+        out.insert(QStringLiteral("tapDragLock"), touchpad.tapDragLock);
+        out.insert(QStringLiteral("tapButtonMap"), QString::fromLatin1(tapButtonMapName(touchpad.tapButtonMap)));
+        out.insert(QStringLiteral("clickMethod"), QString::fromLatin1(clickMethodName(touchpad.clickMethod)));
+    } else if (dev.type == "tablet") {
+        const TabletConfig& tablet = configs.tablet;
+        out.insert(QStringLiteral("outputName"), QString::fromStdString(tablet.outputName));
+        out.insert(QStringLiteral("rotationDegrees"), tablet.rotationDegrees);
+        out.insert(QStringLiteral("relativeMode"), tablet.relativeMode);
+    }
+    return out;
+}
+
+[[nodiscard]] QVariantMap describeDevice(const InputDeviceInfo& dev, const InputDeviceConfigs& configs)
 {
     return {
         {QStringLiteral("sysname"), QString::fromStdString(dev.sysname)},
@@ -96,6 +138,7 @@ namespace {
         {QStringLiteral("hasTouch"), dev.hasTouch},
         {QStringLiteral("hasTablet"), dev.hasTablet},
         {QStringLiteral("hasGesture"), dev.hasGesture},
+        {QStringLiteral("settings"), describeDeviceSettings(dev, configs)},
     };
 }
 
@@ -109,7 +152,7 @@ QVariantList InputIpcTarget::devices()
     }
     if (const IBackend* const backend = m_compositor->backend()) {
         for (const InputDeviceInfo& dev : backend->listInputDevices()) {
-            out.append(describeDevice(dev));
+            out.append(describeDevice(dev, m_compositor->input().inputDeviceConfigs()));
         }
     }
     return out;
@@ -120,7 +163,8 @@ QVariantMap InputIpcTarget::describeDevices() const
     QVariantMap out;
     if (const IBackend* const backend = m_compositor ? m_compositor->backend() : nullptr) {
         for (const InputDeviceInfo& dev : backend->listInputDevices()) {
-            out.insert(QString::fromStdString(dev.sysname), describeDevice(dev));
+            out.insert(QString::fromStdString(dev.sysname),
+                       describeDevice(dev, m_compositor->input().inputDeviceConfigs()));
         }
     }
     return out;
@@ -128,9 +172,17 @@ QVariantMap InputIpcTarget::describeDevices() const
 
 void InputIpcTarget::tellDevices(const QVariantMap& before, const QVariantMap& now)
 {
+    // A device with other settings is the same one. config.changed tells of those.
+    const auto isSame = [](const QVariant& a, const QVariant& b) {
+        QVariantMap first = a.toMap();
+        QVariantMap second = b.toMap();
+        first.remove(QStringLiteral("settings"));
+        second.remove(QStringLiteral("settings"));
+        return first == second;
+    };
     // Another device can get the sysname of one that went away in the same turn. It is a new device then.
     for (const auto& [sysname, device] : before.asKeyValueRange()) {
-        if (now.value(sysname) == device) {
+        if (isSame(now.value(sysname), device)) {
             continue;
         }
         const QVariantMap removed{{QStringLiteral("id"), sysname},
@@ -142,7 +194,7 @@ void InputIpcTarget::tellDevices(const QVariantMap& before, const QVariantMap& n
         }
     }
     for (const auto& [sysname, device] : now.asKeyValueRange()) {
-        if (before.value(sysname) == device) {
+        if (isSame(before.value(sysname), device)) {
             continue;
         }
         const QVariantMap added = device.toMap();

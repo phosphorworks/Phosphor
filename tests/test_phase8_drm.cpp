@@ -6,6 +6,7 @@
 #include <backend/drm/KmsDevice.h>
 #include <backend/drm/KmsHelpers.h>
 #include <backend/drm/LibinputManager.h>
+#include <config/ConfigKeys.h>
 #include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
 #include <ipc/OutputsIpcTarget.h>
@@ -21,6 +22,9 @@
 
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QTemporaryDir>
@@ -1045,6 +1049,7 @@ private Q_SLOTS:
     void testKeptValuesOfAnotherSetEnd();
     void testAFaultyKeptValueIsLeftOut();
     void testKeptHdr();
+    void testHdrOfAnEntryComesAfterTheOutputGoesOn();
     void testTheRuleAppliesWhenTheStoredModeIsRefused();
     void testEachSetOfMonitorsHasItsOwnValues();
     void testAnEntryOfTheUserWinsOverAStoredValue();
@@ -4165,6 +4170,84 @@ void Phase8DrmTest::testKeptHdr()
     QVERIFY(rig.comp.applyStoredOutputConfigForCurrentSet());
     QVERIFY(outputs.setEnabled(QStringLiteral("DP-1"), true));
     QVERIFY(hasHdr("DP-1"));
+}
+
+void Phase8DrmTest::testHdrOfAnEntryComesAfterTheOutputGoesOn()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    const auto prepare = [](HotplugRig& rig) {
+        useTwoMonitors(rig);
+        for (KmsConnectorInfo& connector : rig.kms->connectors) {
+            connector.hdrCapable = true;
+            connector.hdrSupportsPq = true;
+            connector.props.hdrOutputMetadata = 1005;
+        }
+    };
+    const auto hasHdr = [](HotplugRig& rig, const char* name) {
+        return rig.comp.outputs().hot(rig.output(name))->hdrEnabled;
+    };
+    const auto set = [](HotplugRig& rig, const QString& path, const QJsonValue& value) {
+        const PhosphorConfigManager before = *rig.config;
+        const bool isDone = rig.config->changeSetting(**findConfigKey(path), value, false).has_value();
+        rig.config->applySetting(path, before, rig.comp);
+        return isDone;
+    };
+    const auto setOutputs = [&set](HotplugRig& rig, const char* entries) {
+        return set(rig, QStringLiteral("outputs"), QJsonDocument::fromJson(entries).array());
+    };
+    {
+        HotplugRig rig;
+        prepare(rig);
+        QVERIFY(rig.start(R"({"name": "HDMI-A-1", "enabled": false, "hdr": true})"));
+        rig.config->applyTo(rig.comp, nullptr, nullptr);
+        rig.config->applyTo(rig.comp, nullptr, nullptr);
+        QVERIFY(!rig.onConnector(11)->enabled);
+        QVERIFY(!hasHdr(rig, "HDMI-A-1"));
+        // The output goes on also when the hardware refuses HDR.
+        rig.kms->refusesHdr = true;
+        QVERIFY(setOutputs(rig, R"([{"name": "HDMI-A-1", "enabled": true, "hdr": true}])"));
+        QVERIFY(rig.onConnector(11)->enabled);
+        rig.kms->refusesHdr = false;
+        rig.config->applyTo(rig.comp, nullptr, nullptr);
+        QVERIFY(hasHdr(rig, "HDMI-A-1"));
+        // The global value changes only the output that has no value of its own.
+        const QString global = QStringLiteral("display.hdr");
+        QVERIFY(set(rig, global, true));
+        QVERIFY(hasHdr(rig, "DP-1"));
+        QVERIFY(set(rig, global, false));
+        QVERIFY(!hasHdr(rig, "DP-1"));
+        QVERIFY(hasHdr(rig, "HDMI-A-1"));
+        QVERIFY(rig.comp.setOutputHdr(rig.output("HDMI-A-1"), false));
+        QVERIFY(set(rig, global, true));
+        QVERIFY(!hasHdr(rig, "HDMI-A-1"));
+    }
+    {
+        // The entry goes away, and the user kept HDR for the output.
+        HotplugRig rig;
+        prepare(rig);
+        QVERIFY(rig.start(R"({"name": "HDMI-A-1", "enabled": false, "hdr": false})"));
+        StoredOutputEntry kept = HotplugRig::storedEntry("HDMI-A-1", 1920, 1080, 1.0);
+        kept.hdr = true;
+        rig.store({HotplugRig::storedEntry("DP-1", 1920, 1080, 1.0), kept});
+        rig.config->applyTo(rig.comp, nullptr, nullptr);
+        QVERIFY(!rig.onConnector(11)->enabled);
+        rig.kms->refusesHdr = true;
+        QVERIFY(setOutputs(rig, "[]"));
+        QVERIFY(rig.onConnector(11)->enabled);
+        rig.kms->refusesHdr = false;
+        rig.config->applyTo(rig.comp, nullptr, nullptr);
+        QVERIFY(hasHdr(rig, "HDMI-A-1"));
+    }
+    // The rule for new outputs counts only until the output has an entry.
+    HotplugRig rig;
+    prepare(rig);
+    QVERIFY(rig.start("", R"({"newOutputFallback": {"hdr": true}})"));
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    QVERIFY(hasHdr(rig, "DP-1"));
+    QVERIFY(setOutputs(rig, R"([{"name": "DP-1"}])"));
+    QVERIFY(!hasHdr(rig, "DP-1"));
+    QVERIFY(hasHdr(rig, "HDMI-A-1"));
 }
 
 void Phase8DrmTest::testTheRuleAppliesWhenTheStoredModeIsRefused()

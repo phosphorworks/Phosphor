@@ -69,6 +69,19 @@ std::vector<pid_t>& spawnedChildPids()
     return fd;
 }
 
+/// The keymap for the names in @p config, or null when there is none
+[[nodiscard]] xkb_keymap* compileKeymap(xkb_context* context, const KeyboardConfig& config)
+{
+    const std::string effectiveOptions = buildEffectiveXkbOptions(config);
+    xkb_rule_names names{};
+    names.rules = config.rules.empty() ? nullptr : config.rules.c_str();
+    names.model = config.model.empty() ? nullptr : config.model.c_str();
+    names.layout = config.layout.empty() ? nullptr : config.layout.c_str();
+    names.variant = config.variant.empty() ? nullptr : config.variant.c_str();
+    names.options = effectiveOptions.empty() ? nullptr : effectiveOptions.c_str();
+    return xkb_keymap_new_from_names(context, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+}
+
 [[nodiscard]] bool isSingleModifierBit(std::uint32_t mods) noexcept
 {
     return mods == ModShift || mods == ModCtrl || mods == ModAlt || mods == ModSuper;
@@ -122,15 +135,7 @@ bool XkbKeymapState::init(const KeyboardConfig& config)
         }
     }
 
-    const std::string effectiveOptions = buildEffectiveXkbOptions(config);
-    xkb_rule_names names{};
-    names.rules = config.rules.empty() ? nullptr : config.rules.c_str();
-    names.model = config.model.empty() ? nullptr : config.model.c_str();
-    names.layout = config.layout.empty() ? nullptr : config.layout.c_str();
-    names.variant = config.variant.empty() ? nullptr : config.variant.c_str();
-    names.options = effectiveOptions.empty() ? nullptr : effectiveOptions.c_str();
-
-    xkb_keymap* keymap = xkb_keymap_new_from_names(m_context, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    xkb_keymap* keymap = compileKeymap(m_context, config);
     if (!keymap) {
         // Fall back to system default keymap if user layout config is invalid.
         keymap = xkb_keymap_new_from_names(m_context, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS);
@@ -139,6 +144,18 @@ bool XkbKeymapState::init(const KeyboardConfig& config)
         }
     }
     return installKeymap(keymap);
+}
+
+bool XkbKeymapState::hasKeymapFor(const KeyboardConfig& config)
+{
+    xkb_context* const context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!context) {
+        return false;
+    }
+    xkb_keymap* const keymap = compileKeymap(context, config);
+    xkb_keymap_unref(keymap);
+    xkb_context_unref(context);
+    return keymap != nullptr;
 }
 
 bool XkbKeymapState::setKeymapFromString(std::string_view keymapText)
@@ -446,6 +463,12 @@ void InputManager::setKeyboardRepeat(std::int32_t rate, std::int32_t delayMs) no
 {
     m_keyboardConfig.repeatRate = std::max<std::int32_t>(0, rate);
     m_keyboardConfig.repeatDelayMs = std::max<std::int32_t>(0, delayMs);
+}
+
+void InputManager::setKeyboardOptions(bool numlockOnStartup, bool perWindowLayout) noexcept
+{
+    m_keyboardConfig.numlockOnStartup = numlockOnStartup;
+    m_keyboardConfig.perWindowLayout = perWindowLayout;
 }
 
 bool InputManager::isKeySuppressed(std::uint32_t keycode) const noexcept
@@ -1164,6 +1187,62 @@ bool matchInputDeviceOverride(const InputDeviceOverride& rule, std::string_view 
         }
     }
     return true;
+}
+
+InputDeviceOverride inputDeviceSettings(const InputDeviceConfigs& configs, std::string_view type,
+                                        std::string_view deviceName, std::uint32_t vendorId, std::uint32_t productId)
+{
+    InputDeviceOverride settings;
+    const auto takePointer = [&settings](const auto& from) {
+        settings.accelSpeed = from.accelSpeed;
+        settings.accelProfile = from.accelProfile;
+        settings.naturalScroll = from.naturalScroll;
+        settings.scrollFactor = from.scrollFactor;
+    };
+    if (type == "touchpad") {
+        takePointer(configs.touchpad);
+        settings.leftHanded = configs.touchpad.leftHanded;
+        settings.middleEmulation = configs.touchpad.middleEmulation;
+        settings.scrollMethod = configs.touchpad.scrollMethod;
+        settings.tapToClick = configs.touchpad.tapToClick;
+        settings.disableWhileTyping = configs.touchpad.disableWhileTyping;
+        settings.sendEventsMode = configs.touchpad.sendEventsMode;
+    } else if (type == "mouse") {
+        takePointer(configs.mouse);
+        settings.leftHanded = configs.mouse.leftHanded;
+        settings.middleEmulation = configs.mouse.middleEmulation;
+        settings.scrollMethod = configs.mouse.scrollMethod;
+        settings.scrollButton = configs.mouse.scrollButton;
+        settings.scrollButtonLock = configs.mouse.scrollButtonLock;
+        settings.sendEventsMode = SendEventsMode::Enabled;
+    } else if (type == "trackpoint") {
+        takePointer(configs.trackpoint);
+        settings.leftHanded = false;
+        settings.middleEmulation = false;
+        settings.scrollMethod = ScrollMethod::OnButtonDown;
+        settings.scrollButton = configs.trackpoint.scrollButton;
+        settings.scrollButtonLock = configs.trackpoint.scrollButtonLock;
+        settings.sendEventsMode = SendEventsMode::Enabled;
+    } else if (type == "touch") {
+        settings.sendEventsMode = SendEventsMode::Enabled;
+    } else if (type == "tablet") {
+        settings.leftHanded = configs.tablet.leftHanded;
+        settings.sendEventsMode = SendEventsMode::Enabled;
+    }
+    for (const InputDeviceOverride& rule : configs.overrides) {
+        if (!matchInputDeviceOverride(rule, deviceName, vendorId, productId)) {
+            continue;
+        }
+        const auto take = [&settings, &rule](auto... members) {
+            ((settings.*members && rule.*members ? void(settings.*members = rule.*members) : void()), ...);
+        };
+        take(&InputDeviceOverride::accelSpeed, &InputDeviceOverride::accelProfile, &InputDeviceOverride::naturalScroll,
+             &InputDeviceOverride::leftHanded, &InputDeviceOverride::middleEmulation,
+             &InputDeviceOverride::scrollFactor, &InputDeviceOverride::scrollMethod, &InputDeviceOverride::scrollButton,
+             &InputDeviceOverride::scrollButtonLock, &InputDeviceOverride::tapToClick,
+             &InputDeviceOverride::disableWhileTyping, &InputDeviceOverride::sendEventsMode);
+    }
+    return settings;
 }
 
 float mapTabletPressure(const TabletConfig& config, float rawPressure) noexcept

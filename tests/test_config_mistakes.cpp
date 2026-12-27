@@ -65,6 +65,177 @@ class TestConfigMistakes : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    void eachSettingHasAGoodDefaultAndTakesIt()
+    {
+        ConfigFile file;
+        PhosphorConfigManager config(file.path);
+        QVERIFY(config.reload());
+        QStringList wrong;
+        for (const ConfigKey& key : configKeys()) {
+            const QString path(key.path);
+            if (firstSpelling(path) != path) {
+                QVERIFY(!findConfigKey(path));
+                continue;
+            }
+            const auto found = findConfigKey(path);
+            QVERIFY(found);
+            QCOMPARE((*found)->path, key.path);
+            const ConfigSetting before = config.setting(key);
+            QVERIFY2(!before.isSaved && before.value == before.defaultValue, qPrintable(path));
+            // These have no value until the user gives one.
+            if (before.value.isNull()) {
+                if (!path.endsWith(QStringLiteral(".calibrationMatrix"))
+                    && !path.startsWith(QStringLiteral("display.newOutputFallback."))) {
+                    wrong.append(path + QStringLiteral(" has no default"));
+                }
+                continue;
+            }
+            const auto done = config.changeSetting(key, before.value, false);
+            if (!done) {
+                wrong.append(path + QStringLiteral(": ") + done.error().reason);
+            } else if (config.setting(key).value != before.value) {
+                wrong.append(path + QStringLiteral(" does not keep its value"));
+            }
+            QVERIFY(config.changeSetting(key, QJsonValue::Undefined, false));
+        }
+        QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(u'\n')));
+        QVERIFY(!QFile::exists(file.path));
+    }
+
+    void theRuleForNewOutputsEndsWithItsLastSetting()
+    {
+        ConfigFile file;
+        PhosphorConfigManager config(file.path);
+        QVERIFY(config.reload());
+        for (const bool persists : {false, true}) {
+            const ConfigKey& scale = **findConfigKey(QStringLiteral("display.newOutputFallback.scale"));
+            QVERIFY(config.changeSetting(scale, 2, persists));
+            QVERIFY(config.data().newOutputFallback.configured);
+            QCOMPARE(config.setting(scale).value, QJsonValue(2));
+            QVERIFY(config.setting(scale).defaultValue.isNull());
+            QVERIFY(config.changeSetting(scale, QJsonValue::Undefined, persists));
+            QVERIFY(!config.data().newOutputFallback.configured);
+        }
+        QVERIFY(config.reload());
+        QVERIFY(!config.data().newOutputFallback.configured);
+    }
+
+    void theValueIsTheOneInUse()
+    {
+        ConfigFile file;
+        QVERIFY(file.save(R"({"cursor": {"size": "big"}, "input": {"tablet": {"regionW": 1}}, "effects": 5})"));
+        PhosphorConfigManager config(file.path);
+        QVERIFY(config.reload());
+        const auto key = [](const char* path) -> const ConfigKey& {
+            return **findConfigKey(QString::fromLatin1(path));
+        };
+        // A wrong value is not saved.
+        QVERIFY(!config.setting(key("cursor.size")).isSaved);
+        // The place of the region limits its size.
+        QCOMPARE(config.setting(key("input.tablet.regionW")).value, QJsonValue(1));
+        QVERIFY(config.changeSetting(key("input.tablet.regionX"), 0.75, false));
+        QCOMPARE(config.setting(key("input.tablet.regionW")).value, QJsonValue(0.25));
+
+        // The user corrects the file, and Phosphor did not read it again.
+        QVERIFY(!config.changeSetting(key("effects.blurRadiusPx"), 5, true));
+        QVERIFY(file.save("{ not json"));
+        QVERIFY(!config.reload());
+        QVERIFY(!config.lastError().isEmpty());
+        QVERIFY(file.save(R"({"effects": {"windowAnimMs": 70}})"));
+        const auto done = config.changeSetting(key("effects.blurRadiusPx"), 5, true);
+        QVERIFY2(done, qPrintable(done.error_or(ConfigChangeError{}).reason));
+        QCOMPARE(config.data().effects.blurRadiusPx, 5);
+        QVERIFY(config.lastError().isEmpty());
+        QVERIFY(!config.setting(key("useDefaultBinds")).isSaved);
+        const QJsonArray matrix{0.9, 0, 0, 0, 0.9, 0};
+        QVERIFY(config.changeSetting(key("input.tablet.calibrationMatrix"), matrix, false));
+        QCOMPARE(config.setting(key("input.tablet.calibrationMatrix")).value, QJsonValue(matrix));
+        QVERIFY(config.reload());
+        QCOMPARE(config.data().effects.windowAnimMs, 70U);
+        QCOMPARE(config.data().effects.blurRadiusPx, 5);
+    }
+
+    void aKeymapThatDoesNotExistIsRefused()
+    {
+        ConfigFile file;
+        QVERIFY(file.save(R"({"input": {"xkbLayout": "nolayout", "xkbVariant": "novariant"}})"));
+        PhosphorConfigManager config(file.path);
+        QVERIFY(config.reload());
+        const ConfigKey& layout = **findConfigKey(QStringLiteral("input.xkbLayout"));
+        const ConfigKey& variant = **findConfigKey(QStringLiteral("input.xkbVariant"));
+        // Both are wrong, and one change after the other corrects them.
+        QVERIFY(!config.changeSetting(layout, QStringLiteral("alsonone"), true));
+        QVERIFY(config.changeSetting(layout, QStringLiteral("de"), true));
+        QVERIFY(config.changeSetting(variant, QStringLiteral("nodeadkeys"), true));
+        const auto done = config.changeSetting(variant, QStringLiteral("novariant"), true);
+        QVERIFY(!done);
+        QCOMPARE(done.error().kind, ConfigChangeError::Kind::WrongValue);
+        QCOMPARE(config.data().keyboard.variant, std::string("nodeadkeys"));
+
+        // The command line gave another layout, and that one has no such variant.
+        KeyboardConfig inUse = config.data().keyboard;
+        inUse.layout = "us";
+        inUse.variant.clear();
+        QVERIFY(!config.changeSetting(variant, QStringLiteral("neo"), true, inUse));
+        QVERIFY(config.changeSetting(variant, QStringLiteral("neo"), true));
+
+        // The file must also be good after the end of a temporary layout.
+        QVERIFY(config.changeSetting(variant, QJsonValue::Undefined, true));
+        QVERIFY(config.changeSetting(layout, QJsonValue::Undefined, true));
+        QVERIFY(config.changeSetting(layout, QStringLiteral("de"), false));
+        QVERIFY(!config.changeSetting(variant, QStringLiteral("neo"), true));
+        QVERIFY(config.changeSetting(variant, QStringLiteral("neo"), false));
+    }
+
+    void aBadFileDoesNotEndATemporaryValue()
+    {
+        ConfigFile file;
+        PhosphorConfigManager config(file.path);
+        QVERIFY(config.reload());
+        QVERIFY(config.changeSetting(**findConfigKey(QStringLiteral("effects.blurRadiusPx")), 5, false));
+        QVERIFY(file.save("{ not json"));
+        QVERIFY(!config.reload());
+        QCOMPARE(config.data().effects.blurRadiusPx, 5);
+        QVERIFY(file.save("{}"));
+        QVERIFY(config.reload());
+        QVERIFY(config.data().effects.blurRadiusPx != 5);
+    }
+
+    void bindsWithoutTheDefaultsTurnThemOff()
+    {
+        ConfigFile file;
+        PhosphorConfigManager config(file.path);
+        QVERIFY(config.reload());
+        const std::size_t defaults = config.data().binds.size();
+        QVERIFY(defaults > 1);
+        const QJsonArray binds{QJsonObject{{QStringLiteral("combo"), QStringLiteral("Super+g")},
+                                           {QStringLiteral("action"), QStringLiteral("zoom-in")}}};
+        const ConfigKey& key = **findConfigKey(QStringLiteral("binds"));
+        for (const bool persists : {false, true}) {
+            QVERIFY(config.changeSetting(key, binds, persists));
+            QCOMPARE(config.data().binds.size(), std::size_t{1});
+            QVERIFY(!config.data().useDefaultBinds);
+            QVERIFY(config.changeSetting(key, QJsonValue::Undefined, persists));
+            QCOMPARE(config.data().binds.size(), defaults);
+        }
+        QVERIFY(QFile::exists(file.path));
+    }
+
+    void aSessionWithoutAFileSavesNothing()
+    {
+        ConfigFile file;
+        PhosphorConfigManager config(file.path);
+        config.setSkipFileLoad(true);
+        QVERIFY(config.reload());
+        const ConfigKey& key = **findConfigKey(QStringLiteral("cursor.size"));
+        const auto saved = config.changeSetting(key, 48, true);
+        QVERIFY(!saved);
+        QCOMPARE(saved.error().kind, ConfigChangeError::Kind::NoFile);
+        QVERIFY(config.changeSetting(key, 48, false));
+        QCOMPARE(config.data().cursor.size, 48);
+        QVERIFY(!QFile::exists(file.path));
+    }
+
     void eachKeyRefusesAWrongValue()
     {
         QStringList seen;

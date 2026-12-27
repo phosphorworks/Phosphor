@@ -15,6 +15,7 @@
 #include <xwayland/XwaylandTypes.h>
 
 #include <QJsonObject>
+#include <QJsonValue>
 #include <QList>
 #include <QMap>
 #include <QString>
@@ -23,6 +24,7 @@
 #include <QVariantMap>
 
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <set>
 #include <string>
@@ -90,6 +92,8 @@ struct OutputConfigEntry
     std::optional<double> hdrMaxLuminance;
     std::optional<bool> nightLight;
     std::vector<OutputModeInfo> customModes;
+
+    [[nodiscard]] bool operator==(const OutputConfigEntry&) const = default;
 };
 
 struct DisplayProfileConfig
@@ -156,6 +160,31 @@ struct PhosphorConfigData
     PluginsConfig plugins{};
     WorkspaceConfig workspaces{.dynamic = true, .count = 4};
     std::vector<LayerRule> layerRules;
+};
+
+/// One setting, for config.get
+struct ConfigSetting
+{
+    /// The value in use. It is null for a setting that has no value and no default, for example a calibration.
+    QJsonValue value;
+    /// The value without this setting. It can depend on others: a border pack gives the default width of the border.
+    QJsonValue defaultValue;
+    /// Whether the file has a good value, and no temporary one replaces it
+    bool isSaved = false;
+};
+
+struct ConfigChangeError
+{
+    enum class Kind : std::uint8_t {
+        WrongValue,
+        /// The file has a mistake, so a save could lose what the user wrote.
+        FaultyFile,
+        /// The session uses no file.
+        NoFile,
+        NotWritten,
+    };
+    Kind kind = Kind::WrongValue;
+    QString reason;
 };
 
 /**
@@ -225,6 +254,26 @@ public:
     /// Returns false when the file exists but failed validation/parsing (defaults stay active).
     bool reload();
 
+    [[nodiscard]] ConfigSetting setting(const ConfigKey& key) const;
+    /// The value in use of each setting, by its path
+    [[nodiscard]] QMap<QString, QJsonValue> settingValues() const;
+
+    /// Changes one setting, in the file too when @p persists is true. An undefined @p value goes back to the default.
+    /// A change that is not in the file ends with the next reload(). After an error, nothing changed.
+    ///
+    /// It does not take the other changes of the file that no reload() read yet. The fingerprint then stays the old
+    /// one, so that the watcher reads them. applySetting() brings the change to the compositor.
+    ///
+    /// @p keyboardInUse can differ from the configuration after an option of the command line. A setting of the keymap
+    /// must fit both.
+    std::expected<void, ConfigChangeError> changeSetting(const ConfigKey& key, const QJsonValue& value, bool persists,
+                                                         const std::optional<KeyboardConfig>& keyboardInUse = {});
+
+    /// Applies only the setting @p path. Values that other functions changed since the last applyTo() stay, for example
+    /// the zoom. @p before is the configuration from before changeSetting().
+    void applySetting(const QString& path, const PhosphorConfigManager& before, Compositor& compositor,
+                      XwaylandManager* xwayland = nullptr, SessionManager* session = nullptr) const;
+
     /// Apply the active configuration to compositor, optional XWayland, and optional SessionManager.
     void applyTo(Compositor& compositor, XwaylandManager* xwayland = nullptr, SessionManager* session = nullptr) const;
 
@@ -274,6 +323,28 @@ public:
     [[nodiscard]] static QVariantMap configSchema();
 
 private:
+    /// The values before the file counts
+    [[nodiscard]] PhosphorConfigData initialData() const;
+    /// Makes m_data from @p root, which has no wrong value.
+    void adopt(const QJsonObject& root);
+    /// The checked file with the temporary values over it
+    [[nodiscard]] QJsonObject rootInUse() const;
+    [[nodiscard]] QJsonValue valueInUse(const ConfigKey& key, const QJsonObject& root, const QJsonObject& active) const;
+
+    void applyOutputs(Compositor& compositor) const;
+    /// Applies only the entries that are not the same in @p before.
+    void applyChangedOutputs(Compositor& compositor, const PhosphorConfigManager& before) const;
+    /// Takes away the mirror link of @p entry, or that of an entry that is gone.
+    void clearMirror(Compositor& compositor, OutputId outputId, const OutputConfigEntry* entry) const;
+    void applySdrBrightness(Compositor& compositor) const;
+    /// Applies a change of display.hdr alone. An output with a value of its own does not change.
+    void applyHdr(Compositor& compositor) const;
+    void applyBinds(Compositor& compositor) const;
+    /// The value of its entry, the one that the user kept, or that of the rule for new outputs
+    [[nodiscard]] std::optional<bool> ownHdrOf(const Compositor& compositor, OutputId outputId) const;
+    /// The value of the configuration for one output: that of its entry, or the global one
+    [[nodiscard]] float sdrBrightnessFor(const Compositor& compositor, OutputId outputId) const;
+
     /// The entry of the active display profile, or else of the outputs, that fits this output.
     [[nodiscard]] const OutputConfigEntry* outputEntryFor(const Compositor& compositor, OutputId outputId) const;
     /// Make each output with an entry that mirrors @p source follow it. The source can come back after the mirror.
@@ -288,6 +359,8 @@ private:
     /// What the check of it gave. A wrong value of the next load gives way to the one in this root. `useDefaultBinds`
     /// is always in it, as it counts now.
     CheckedConfig m_checked;
+    /// The values of changeSetting() that are not in the file, by path. An undefined one is the default.
+    QMap<QString, QJsonValue> m_temporary;
     std::vector<ConfigBindEntry> m_cliBinds;
     QStringList m_loadedSurfacePacks;
     bool m_usingDefaults = true;
@@ -298,6 +371,10 @@ private:
     bool m_defaultGesturesDisabled = false;
     QString m_lastError;
     mutable std::set<std::pair<std::uintptr_t, std::uint64_t>> m_fallbackPlacedOutputs;
+    /// The outputs that an entry configured, turned off or made a mirror. They get the defaults back without it.
+    mutable std::set<std::pair<std::uintptr_t, std::uint64_t>> m_configuredOutputs;
+    mutable std::set<std::pair<std::uintptr_t, std::uint64_t>> m_turnedOffOutputs;
+    mutable std::set<std::pair<std::uintptr_t, std::uint64_t>> m_mirroredOutputs;
 };
 
 } // namespace Phosphor

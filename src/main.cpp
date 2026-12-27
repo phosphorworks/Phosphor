@@ -866,6 +866,7 @@ int main(int argc, char* argv[])
         const std::int32_t delay = hasRepeatDelayOverride ? kbConfig.repeatDelayMs : currentKb.repeatDelayMs;
         compositor.setKeyboardRepeat(rate, delay);
     }
+    compositor.endKeyboardStartup();
 
     const auto monotonicNowMs = [&compositor]() -> std::uint32_t {
         return static_cast<std::uint32_t>(compositor.currentMonotonicNs() / 1'000'000ULL);
@@ -1034,6 +1035,17 @@ int main(int argc, char* argv[])
                 updateEngineFileReload();
                 bindsIpcTarget->emitReloaded();
             });
+
+        configIpcTarget->setOnSettingChangedCallback([&bindsIpcTarget, &configManager, &configNotice, &configWatcher,
+                                                      updateEngineFileReload](const QString& path) {
+            configWatcher->onLoaded();
+            configNotice->setFollowing(configManager.data().configWatchReload);
+            updateEngineFileReload();
+            if (path == QLatin1StringView("binds") || path == QLatin1StringView("switches")
+                || path == QLatin1StringView("useDefaultBinds")) {
+                bindsIpcTarget->emitReloaded();
+            }
+        });
 
         registerIpcTarget(QStringLiteral("windows"), windowsIpcTarget.get());
         registerIpcTarget(QStringLiteral("workspaces"), workspacesIpcTarget.get());

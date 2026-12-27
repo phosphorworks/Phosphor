@@ -8,6 +8,7 @@
 #include <session/SessionManager.h>
 #include <xwayland/XwaylandManager.h>
 
+#include <PhosphorConfig/JsonBackend.h>
 #include <PhosphorFsLoader/SettingsFile.h>
 
 #include <QColor>
@@ -22,8 +23,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 #include <unordered_set>
+#include <utility>
 
 namespace Phosphor {
 
@@ -264,6 +267,23 @@ CheckedConfig PhosphorConfigManager::check(const QJsonObject& content) const
     return content == m_loadedContent ? m_checked : checkConfig(content, m_checked.root);
 }
 
+PhosphorConfigData PhosphorConfigManager::initialData() const
+{
+    PhosphorConfigData data{};
+    if (m_idleTimersOffByDefault) {
+        data.idleLockTimeoutSec = 0;
+        data.idleDpmsTimeoutSec = 0;
+    }
+    if (m_defaultGesturesDisabled) {
+        data.gestures.swipe3Horizontal = SwipeGestureAction::None;
+        data.gestures.swipe3Vertical = SwipeGestureAction::None;
+        data.gestures.swipe4Horizontal = SwipeGestureAction::None;
+        data.gestures.swipe4Vertical = SwipeGestureAction::None;
+        data.gestures.dndEdgeWorkspaceSwitch = false;
+    }
+    return data;
+}
+
 bool PhosphorConfigManager::reload()
 {
     const auto useDefaults = [this] {
@@ -271,25 +291,15 @@ bool PhosphorConfigManager::reload()
         m_checked = {.root = {{QStringLiteral("useDefaultBinds"), !m_defaultBindsDisabled}}, .mistakes = {}};
     };
     m_lastError.clear();
-    PhosphorConfigData next{};
-    if (m_idleTimersOffByDefault) {
-        next.idleLockTimeoutSec = 0;
-        next.idleDpmsTimeoutSec = 0;
-    }
-    if (m_defaultGesturesDisabled) {
-        next.gestures.swipe3Horizontal = SwipeGestureAction::None;
-        next.gestures.swipe3Vertical = SwipeGestureAction::None;
-        next.gestures.swipe4Horizontal = SwipeGestureAction::None;
-        next.gestures.swipe4Vertical = SwipeGestureAction::None;
-        next.gestures.dndEdgeWorkspaceSwitch = false;
-    }
     const auto applyDefaults = [&]() {
+        PhosphorConfigData next = initialData();
         next.decorationStyle = DecorationStyle::phosphorPreset();
         next.useDefaultBinds = !m_defaultBindsDisabled;
         next.binds = m_defaultBindsDisabled ? std::vector<ConfigBindEntry>{} : defaultSessionBinds();
         m_loadedSurfacePacks.clear();
         m_data = std::move(next);
         useDefaults();
+        m_temporary.clear();
         m_usingDefaults = true;
     };
 
@@ -310,7 +320,7 @@ bool PhosphorConfigManager::reload()
 
     if (!file.open(QIODevice::ReadOnly)) {
         m_lastError = QStringLiteral("Failed to open config file: %1").arg(file.errorString());
-        if (m_hasLoadedValidConfig) {
+        if (m_hasLoadedValidConfig || !m_temporary.isEmpty()) {
             qCWarning(lcPhosphorConfig) << m_lastError << "- keeping previous valid configuration";
             return false;
         }
@@ -326,7 +336,7 @@ bool PhosphorConfigManager::reload()
                   .arg(settings.error().line)
                   .arg(settings.error().reason)
             : QStringLiteral("Invalid JSON in config file: %1").arg(settings.error().reason);
-        if (m_hasLoadedValidConfig) {
+        if (m_hasLoadedValidConfig || !m_temporary.isEmpty()) {
             qCWarning(lcPhosphorConfig) << m_lastError << "- keeping previous valid configuration";
             return false;
         }
@@ -340,8 +350,33 @@ bool PhosphorConfigManager::reload()
     for (const ConfigMistake& mistake : std::as_const(m_checked.mistakes)) {
         qCWarning(lcPhosphorConfig).noquote() << m_configPath << mistake.reason;
     }
-    const QJsonObject& root = m_checked.root;
+    m_temporary.clear();
+    adopt(rootInUse());
+    // Without the key it depends on `binds`, so the rule can give another value for the next file.
+    m_checked.root.insert(QStringLiteral("useDefaultBinds"), m_data.useDefaultBinds);
+    m_usingDefaults = false;
+    m_hasLoadedValidConfig = true;
+    return true;
+}
 
+QJsonObject PhosphorConfigManager::rootInUse() const
+{
+    QJsonObject root = m_checked.root;
+    const QLatin1StringView useDefaultBinds("useDefaultBinds");
+    if (!m_loadedContent || !m_loadedContent->contains(useDefaultBinds)) {
+        root.remove(useDefaultBinds); // It depends on `binds`, which can have a temporary value.
+    }
+    for (const auto& [path, value] : m_temporary.asKeyValueRange()) {
+        const auto key = std::ranges::find(configKeys(), path, &ConfigKey::path);
+        // The sections of a checked root are objects.
+        root = withConfigValue(root, *key, value).value_or(root);
+    }
+    return root;
+}
+
+void PhosphorConfigManager::adopt(const QJsonObject& root)
+{
+    PhosphorConfigData next = initialData();
     auto parseClampedInt = [](const QJsonValue& val, std::int32_t minVal, std::int32_t maxVal,
                               std::int32_t& outVal) -> bool {
         if (!val.isDouble()) {
@@ -2243,12 +2278,216 @@ bool PhosphorConfigManager::reload()
         next.configWatchReload = root.value(QLatin1String("configWatchReload")).toBool();
     }
 
-    // Without the key it depends on `binds`, so the rule can give another value for the next file.
-    m_checked.root.insert(QStringLiteral("useDefaultBinds"), next.useDefaultBinds);
     m_data = std::move(next);
-    m_usingDefaults = false;
-    m_hasLoadedValidConfig = true;
-    return true;
+}
+
+namespace {
+
+/// A float as the user would write it: 0.85, and not 0.8500000238418579
+double withoutFloatNoise(double value)
+{
+    return QString::number(value, 'g', 6).toDouble();
+}
+
+/// Gives @p to the member of @p from that belongs to the setting @p path. @p names and @p members have the same order.
+void takeMember(const QString& path, auto& to, const auto& from, std::initializer_list<const char*> names,
+                auto... members)
+{
+    static_assert(sizeof...(members) > 0);
+    Q_ASSERT(names.size() == sizeof...(members));
+    std::size_t index = 0;
+    ((path == QLatin1StringView(names.begin()[index++]) ? void(to.*members = from.*members) : void()), ...);
+}
+
+void takeKeyboardSetting(const QString& path, KeyboardConfig& to, const KeyboardConfig& from)
+{
+    takeMember(path, to, from,
+               {"input.xkbRules", "input.xkbModel", "input.xkbLayout", "input.xkbVariant", "input.xkbOptions",
+                "input.layoutToggleShortcut", "input.composeKey", "input.numlockOnStartup", "input.perWindowLayout",
+                "input.repeatRate", "input.repeatDelayMs"},
+               &KeyboardConfig::rules, &KeyboardConfig::model, &KeyboardConfig::layout, &KeyboardConfig::variant,
+               &KeyboardConfig::options, &KeyboardConfig::layoutToggleShortcut, &KeyboardConfig::composeKey,
+               &KeyboardConfig::numlockOnStartup, &KeyboardConfig::perWindowLayout, &KeyboardConfig::repeatRate,
+               &KeyboardConfig::repeatDelayMs);
+}
+
+bool isKeymapPart(const ConfigKey& key)
+{
+    return key.path.startsWith(QLatin1StringView("input.xkb"))
+        || key.path == QLatin1StringView("input.layoutToggleShortcut")
+        || key.path == QLatin1StringView("input.composeKey");
+}
+
+} // namespace
+
+QJsonValue PhosphorConfigManager::valueInUse(const ConfigKey& key, const QJsonObject& root,
+                                             const QJsonObject& active) const
+{
+    const QJsonValue written = configValue(root, key);
+    if (isEntryList(key)) {
+        return written.isUndefined() ? QJsonValue(QJsonArray()) : written;
+    }
+    QJsonValue value = active;
+    for (const QString& name : QString(key.path).split(u'.')) {
+        value = value.toObject().value(name);
+    }
+    if (value.isUndefined()) {
+        return QJsonValue::Null;
+    }
+    // Another setting can limit a number, for example the place and the size of the region of a tablet.
+    const auto numberInUse = [](const QJsonValue& writtenNumber, const QJsonValue& number) {
+        const bool isWritten =
+            writtenNumber.isDouble() && std::abs(writtenNumber.toDouble() - number.toDouble()) < 1e-6;
+        return isWritten ? writtenNumber : QJsonValue(withoutFloatNoise(number.toDouble()));
+    };
+    if (value.isArray()) {
+        QJsonArray list = value.toArray();
+        for (qsizetype index = 0; index < list.size(); ++index) {
+            if (list.at(index).isDouble()) {
+                list[index] = numberInUse(written.toArray().at(index), list.at(index));
+            }
+        }
+        return list;
+    }
+    return key.type == ConfigKey::Type::Number ? numberInUse(written, value) : value;
+}
+
+QMap<QString, QJsonValue> PhosphorConfigManager::settingValues() const
+{
+    const QJsonObject root = rootInUse();
+    const QJsonObject active = QJsonObject::fromVariantMap(toVariantMap());
+    QMap<QString, QJsonValue> values;
+    for (const ConfigKey& key : configKeys()) {
+        if (const QString path(key.path); firstSpelling(path) == path) {
+            values.insert(path, valueInUse(key, root, active));
+        }
+    }
+    return values;
+}
+
+ConfigSetting PhosphorConfigManager::setting(const ConfigKey& key) const
+{
+    const QString path(key.path);
+    const QJsonObject root = rootInUse();
+    PhosphorConfigManager without = *this;
+    const QJsonObject rootWithout = withConfigValue(root, key, QJsonValue::Undefined).value_or(root);
+    without.adopt(rootWithout);
+    return {.value = valueInUse(key, root, QJsonObject::fromVariantMap(toVariantMap())),
+            .defaultValue = without.valueInUse(key, rootWithout, QJsonObject::fromVariantMap(without.toVariantMap())),
+            .isSaved =
+                !m_temporary.contains(path) && m_loadedContent && !configValue(*m_loadedContent, key).isUndefined()};
+}
+
+std::expected<void, ConfigChangeError>
+PhosphorConfigManager::changeSetting(const ConfigKey& key, const QJsonValue& value, bool persists,
+                                     const std::optional<KeyboardConfig>& keyboardInUse)
+{
+    using Kind = ConfigChangeError::Kind;
+    const auto refused = [](Kind kind, const QString& reason) {
+        return std::unexpected(ConfigChangeError{.kind = kind, .reason = reason});
+    };
+    const QString path(key.path);
+    const QJsonObject root = rootInUse();
+    if (!value.isUndefined()) {
+        if (const QString mistake = settingMistake(key, value, configValue(root, key)); !mistake.isEmpty()) {
+            return refused(Kind::WrongValue, mistake);
+        }
+        if (key.path == QLatin1StringView("decorations.cornerRadius")
+            && root.value(QLatin1StringView("decorations")).toObject().contains(QLatin1StringView("cornerRadii"))) {
+            return refused(Kind::WrongValue,
+                           QStringLiteral("decorations.cornerRadii has a radius for each corner and wins over "
+                                          "decorations.cornerRadius. Unset decorations.cornerRadii first"));
+        }
+    }
+
+    // The change goes to a copy first, so an error changes nothing here.
+    PhosphorConfigManager next = *this;
+    const QJsonObject loaded = m_loadedContent.value_or(QJsonObject());
+    std::optional<PhosphorConfig::JsonBackend> file;
+    QJsonObject before;
+    QJsonObject after;
+    if (persists) {
+        if (m_skipFileLoad) {
+            return refused(Kind::NoFile, QStringLiteral("This session uses no settings file"));
+        }
+        file.emplace(m_configPath, PhosphorConfig::JsonBackend::Load::Deferred);
+        const QString problem = file->reload();
+        if (file->loadFailed()) {
+            return refused(Kind::FaultyFile,
+                           QStringLiteral("%1 has a mistake: %2")
+                               .arg(m_configPath, problem.isEmpty() ? QStringLiteral("it is empty") : problem));
+        }
+        before = file->jsonRootSnapshot();
+        const auto edited = withConfigValue(before, key, value);
+        if (!edited) {
+            return refused(Kind::FaultyFile, QStringLiteral("%1 has a mistake: %2").arg(m_configPath, edited.error()));
+        }
+        // The loaded content can have a mistake that the user corrected since then. The checked one has none.
+        const auto content = withConfigValue(loaded, key, value).or_else([&](const QString&) {
+            QJsonObject checked = m_checked.root;
+            if (!loaded.contains(QLatin1StringView("useDefaultBinds"))) {
+                checked.remove(QLatin1StringView("useDefaultBinds")); // reload() added it.
+            }
+            return withConfigValue(checked, key, value);
+        });
+        after = *edited;
+        next.m_temporary.remove(path);
+        next.m_lastError.clear(); // The file is good now.
+        if (content && *content != loaded) {
+            next.m_checked = checkConfig(*content, m_checked.root);
+            next.m_loadedContent = *content;
+        }
+    } else {
+        next.m_temporary.insert(path, value);
+    }
+    next.adopt(next.rootInUse());
+    if (isKeymapPart(key)) {
+        // Two wrong settings need two changes. The first one is possible when its own value is good.
+        const auto isPossible = [&path](const KeyboardConfig& present, const KeyboardConfig& wanted) {
+            KeyboardConfig changed = present;
+            KeyboardConfig alone;
+            takeKeyboardSetting(path, changed, wanted);
+            takeKeyboardSetting(path, alone, wanted);
+            return XkbKeymapState::hasKeymapFor(changed)
+                || (!XkbKeymapState::hasKeymapFor(present) && XkbKeymapState::hasKeymapFor(alone));
+        };
+        // The file must also be good without the temporary values.
+        const auto savedKeyboard = [](PhosphorConfigManager config) {
+            config.m_temporary.clear();
+            config.adopt(config.rootInUse());
+            return config.m_data.keyboard;
+        };
+        const KeyboardConfig& wanted = next.m_data.keyboard;
+        if (!isPossible(m_data.keyboard, wanted) || !isPossible(keyboardInUse.value_or(m_data.keyboard), wanted)
+            || (persists && !isPossible(savedKeyboard(*this), savedKeyboard(next)))) {
+            return refused(
+                Kind::WrongValue,
+                QStringLiteral("There is no keymap with this %1 and the other settings of the keyboard").arg(path));
+        }
+    }
+    next.m_usingDefaults = !next.m_loadedContent && next.m_temporary.isEmpty();
+
+    if (persists) {
+        if (after != before) {
+            file->replaceRoot(after);
+            if (!file->commit()) {
+                file->clearDirty(); // It would try again when it goes away.
+                return refused(Kind::NotWritten, QStringLiteral("Phosphor could not write %1").arg(m_configPath));
+            }
+        }
+        next.m_hasLoadedValidConfig = next.m_hasLoadedValidConfig || next.m_loadedContent;
+        // A change that no reload() read yet must still look new to the watcher.
+        const ConfigFileFingerprint written = ConfigFileFingerprint::read(m_configPath);
+        if (before == loaded && file->reload().isEmpty() && !file->loadFailed() && file->jsonRootSnapshot() == after) {
+            next.m_loadedFingerprint = written;
+        }
+    }
+    // The rule for `useDefaultBinds` can have another result with a temporary value of `binds`.
+    if (next.m_temporary.isEmpty()) {
+        next.m_checked.root.insert(QStringLiteral("useDefaultBinds"), next.m_data.useDefaultBinds);
+    }
+    *this = std::move(next);
+    return {};
 }
 
 const OutputConfigEntry* PhosphorConfigManager::outputEntryFor(const Compositor& compositor, OutputId outputId) const
@@ -2357,6 +2596,24 @@ void PhosphorConfigManager::linkMirrorsOf(Compositor& compositor, OutputId sourc
     }
 }
 
+namespace {
+[[nodiscard]] std::pair<std::uintptr_t, std::uint64_t> keyOf(const Compositor& compositor, OutputId outputId)
+{
+    return {reinterpret_cast<std::uintptr_t>(&compositor), outputId.raw};
+}
+} // namespace
+
+void PhosphorConfigManager::clearMirror(Compositor& compositor, OutputId outputId, const OutputConfigEntry* entry) const
+{
+    const auto key = keyOf(compositor, outputId);
+    if (m_mirroredOutputs.erase(key) > 0 || entry) {
+        (void)compositor.setOutputMirror(outputId, OutputId{});
+    }
+    if (entry && !entry->mirrorOf.isEmpty()) {
+        m_mirroredOutputs.insert(key);
+    }
+}
+
 bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, OutputId outputId, bool applyMirror) const
 {
     if (!outputId.isValid()) {
@@ -2370,8 +2627,43 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
         return false;
     }
     const OutputConfigEntry* const entry = outputEntryFor(compositor, outputId);
+    const auto outputKey = keyOf(compositor, outputId);
+    if (entry && !entry->mirrorOf.isEmpty()) {
+        m_mirroredOutputs.insert(outputKey); // The link can also come later, when its source arrives.
+    }
+    if (m_turnedOffOutputs.contains(outputKey) && !(entry && entry->enabled)) {
+        // An entry turned the output off, and no entry says so now. A display tool can have turned it off too.
+        const std::optional<StoredOutputEntry> stored = compositor.storedOutputEntry(outputId);
+        const bool staysOff = stored && !stored->enabled;
+        if (IBackend* const backend = compositor.backend(); backend && !oh->enabled && !staysOff) {
+            OutputConfigProposal proposal;
+            proposal.output = outputId;
+            proposal.enabled = true;
+            if (!backend->applyOutputConfiguration({proposal}, /*commit=*/true)) {
+                compositor.setOutputConfigurationDue(outputId, true);
+                if (backend->canConfigureOutputs()) {
+                    qCWarning(lcPhosphorConfig) << "Backend cannot turn on" << QString::fromStdString(oc->name);
+                }
+                return false;
+            }
+        }
+        if (!staysOff) {
+            (void)compositor.setOutputEnabled(outputId, true);
+        }
+        m_turnedOffOutputs.erase(outputKey);
+    }
     if (!entry) {
         compositor.setOutputConfigurationDue(outputId, false); // The entry that was refused is gone.
+        if (m_configuredOutputs.erase(outputKey) > 0) {
+            m_fallbackPlacedOutputs.erase(outputKey); // The entry can have changed the place.
+            (void)compositor.setOutputColorManagement(outputId, oc->edidHdrMinLuminanceNits,
+                                                      oc->edidHdrMaxLuminanceNits, /*nightLightEnabled=*/true);
+            if (const auto stored = compositor.storedOutputEntry(outputId); !stored || !stored->vrr) {
+                (void)compositor.setOutputVrrMode(outputId, std::nullopt);
+            }
+            (void)compositor.setOutputDirectScanout(outputId, std::nullopt);
+            (void)compositor.setOutputVfrOverride(outputId, std::nullopt);
+        }
         // Apply new-output fallback rule if configured (placement only once per output so reloads never leapfrog).
         const NewOutputFallbackConfig& fb = m_data.newOutputFallback;
         if (!fb.configured) {
@@ -2399,13 +2691,12 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
             (void)compositor.setOutputHdr(outputId, *fb.hdr);
             appliedFallback = true;
         }
-        const auto placedKey = std::make_pair(reinterpret_cast<std::uintptr_t>(&compositor), outputId.raw);
-        if (!m_fallbackPlacedOutputs.contains(placedKey)) {
+        if (!m_fallbackPlacedOutputs.contains(outputKey)) {
             if (fb.placement == QLatin1String("mirror-primary")) {
                 const OutputId prim = compositor.primaryOutput();
                 if (prim.isValid() && prim != outputId) {
                     (void)compositor.setOutputMirror(outputId, prim);
-                    m_fallbackPlacedOutputs.insert(placedKey);
+                    m_fallbackPlacedOutputs.insert(outputKey);
                     appliedFallback = true;
                 }
             } else if (fb.placement == QLatin1String("right") || fb.placement == QLatin1String("left")
@@ -2447,7 +2738,7 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
                         targetY = maxBottom;
                     }
                     (void)compositor.setOutputPosition(outputId, targetX, targetY);
-                    m_fallbackPlacedOutputs.insert(placedKey);
+                    m_fallbackPlacedOutputs.insert(outputKey);
                     appliedFallback = true;
                 }
             }
@@ -2523,8 +2814,10 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
     if (entry->enabled.has_value()) {
         (void)compositor.setOutputEnabled(outputId, *entry->enabled);
         if (!*entry->enabled) {
+            m_turnedOffOutputs.insert(outputKey);
             return true;
         }
+        m_turnedOffOutputs.erase(outputKey);
     }
     if (nextMode) {
         (void)compositor.setOutputMode(outputId, nextMode->width, nextMode->height, nextMode->refreshMilliHz);
@@ -2548,7 +2841,7 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
                 (void)compositor.setOutputMirror(outputId, mirrorSrc);
             }
         } else {
-            (void)compositor.setOutputMirror(outputId, OutputId{});
+            clearMirror(compositor, outputId, entry);
         }
     }
     if (const auto stored = compositor.storedOutputEntry(outputId); entry->vrr || !stored || !stored->vrr) {
@@ -2571,107 +2864,76 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
     const float maxLum = static_cast<float>(entry->hdrMaxLuminance.value_or(static_cast<double>(defaultMaxLum)));
     const bool nl = entry->nightLight.value_or(true);
     (void)compositor.setOutputColorManagement(outputId, minLum, maxLum, nl);
+    m_configuredOutputs.insert(outputKey);
     return true;
 }
 
-void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwayland, SessionManager* session) const
-{
-    compositor.setDecorationMode(m_data.decorationMode);
-    compositor.setDecorationStyle(m_data.decorationStyle);
-    compositor.setWindowBehaviorConfig(m_data.windowBehavior);
-    compositor.setAppearanceConfig(m_data.appearance);
-    // The placement settings own the animation switch, so the config must not turn it back on.
-    EffectsConfig effects = m_data.effects;
-    effects.animationsEnabled = compositor.effectsConfig().animationsEnabled;
-    compositor.setEffectsConfig(effects);
-    compositor.setLayerRules(m_data.layerRules);
-    compositor.setWorkspaceConfig(m_data.workspaces);
-    compositor.setVrrMode(m_data.vrrMode);
-    compositor.setAllowTearing(m_data.allowTearing);
-    compositor.setGlobalSdrBrightness(static_cast<float>(m_data.sdrBrightnessNits));
-    compositor.setGlobalHdr(m_data.hdr);
+namespace {
 
+FocusConfig focusInUse(const PhosphorConfigData& data)
+{
+    FocusConfig focus = data.focus;
+    focus.policy = data.focusPolicy;
+    focus.raiseOnClick = data.raiseOnClick;
+    focus.raiseOnFocus = data.raiseOnFocus;
+    return focus;
+}
+
+std::vector<std::string> blockedAppIds(const PhosphorConfigData& data)
+{
+    std::vector<std::string> blocked;
+    blocked.reserve(static_cast<std::size_t>(data.privacy.screencastBlockAppIds.size()));
+    for (const QString& pattern : data.privacy.screencastBlockAppIds) {
+        blocked.push_back(pattern.toStdString());
+    }
+    return blocked;
+}
+
+} // namespace
+
+void PhosphorConfigManager::applyOutputs(Compositor& compositor) const
+{
     // Ordered multi-pass output application:
     // 1. Classify matched vs unmatched outputs and clear mirrors on matched outputs first (prevents stale cycles when
     //    swapping mirror direction A->B to B->A).
-    {
-        // Every output of the configuration and the XWayland scale mode apply as one change.
-        const OutputChangeScope outputChanges(compositor);
-        if (xwayland) {
-            xwayland->setScaleMode(m_data.xwaylandScaleMode);
+    const OutputChangeScope outputChanges(compositor);
+    std::vector<std::pair<OutputId, const OutputConfigEntry*>> matchedOutputs;
+    std::vector<OutputId> unmatchedOutputs;
+    for (const OutputId oid : compositor.outputs().ids()) {
+        const OutputConfigEntry* const entry = outputEntryFor(compositor, oid);
+        clearMirror(compositor, oid, entry);
+        if (entry) {
+            matchedOutputs.emplace_back(oid, entry);
+        } else {
+            unmatchedOutputs.push_back(oid);
         }
-        std::vector<std::pair<OutputId, const OutputConfigEntry*>> matchedOutputs;
-        std::vector<OutputId> unmatchedOutputs;
-        for (const OutputId oid : compositor.outputs().ids()) {
-            const OutputConfigEntry* const entry = outputEntryFor(compositor, oid);
-            if (entry) {
-                matchedOutputs.emplace_back(oid, entry);
-                (void)compositor.setOutputMirror(oid, OutputId{});
-            } else {
-                unmatchedOutputs.push_back(oid);
+    }
+    // 2. Apply matched outputs (mode, position, primary, color, VRR, direct scanout) without applying mirrors yet.
+    for (const auto& [oid, _entry] : matchedOutputs) {
+        (void)applyOutputConfigInternal(compositor, oid, /*applyMirror=*/false);
+    }
+    // 3. Apply mirrorOf links on enabled matched outputs now that all source positions are finalized.
+    for (const auto& [oid, entry] : matchedOutputs) {
+        if (!entry || (entry->enabled.has_value() && !*entry->enabled)) {
+            continue;
+        }
+        if (!entry->mirrorOf.isEmpty()) {
+            const OutputId mirrorSrc = compositor.outputByName(entry->mirrorOf.toStdString());
+            if (mirrorSrc.isValid()) {
+                (void)compositor.setOutputMirror(oid, mirrorSrc);
             }
         }
-        // 2. Apply matched outputs (mode, position, primary, color, VRR, direct scanout) without applying mirrors yet.
-        for (const auto& [oid, _entry] : matchedOutputs) {
-            (void)applyOutputConfigInternal(compositor, oid, /*applyMirror=*/false);
-        }
-        // 3. Apply mirrorOf links on enabled matched outputs now that all source positions are finalized.
-        for (const auto& [oid, entry] : matchedOutputs) {
-            if (!entry || (entry->enabled.has_value() && !*entry->enabled)) {
-                continue;
-            }
-            if (!entry->mirrorOf.isEmpty()) {
-                const OutputId mirrorSrc = compositor.outputByName(entry->mirrorOf.toStdString());
-                if (mirrorSrc.isValid()) {
-                    (void)compositor.setOutputMirror(oid, mirrorSrc);
-                }
-            }
-        }
-        // 4. Apply new-output fallback to unmatched outputs after matched outputs & primary are configured.
-        for (const OutputId oid : unmatchedOutputs) {
-            (void)applyOutputConfig(compositor, oid);
-        }
-        // 5. The changes of display tools fill what no entry sets. They win over the rule for new outputs.
-        (void)compositor.applyStoredOutputConfigForCurrentSet();
     }
-    AccessibilityState nextAccessibility = m_data.accessibility;
-    nextAccessibility.centerX = compositor.accessibilityState().centerX;
-    nextAccessibility.centerY = compositor.accessibilityState().centerY;
-    compositor.setAccessibilityState(nextAccessibility);
-
-    FocusConfig effectiveFocus = m_data.focus;
-    effectiveFocus.policy = m_data.focusPolicy;
-    effectiveFocus.raiseOnClick = m_data.raiseOnClick;
-    effectiveFocus.raiseOnFocus = m_data.raiseOnFocus;
-    compositor.setFocusConfig(effectiveFocus);
-    compositor.setInputDeviceConfigs(m_data.inputDevices);
-    compositor.setCursorConfig(m_data.cursor);
-    compositor.setGestureConfig(m_data.gestures);
-    {
-        std::vector<std::string> blocked;
-        blocked.reserve(static_cast<std::size_t>(m_data.privacy.screencastBlockAppIds.size()));
-        for (const QString& pat : m_data.privacy.screencastBlockAppIds) {
-            blocked.push_back(pat.toStdString());
-        }
-        compositor.setScreencastBlockAppIds(std::move(blocked));
+    // 4. Apply new-output fallback to unmatched outputs after matched outputs & primary are configured.
+    for (const OutputId oid : unmatchedOutputs) {
+        (void)applyOutputConfig(compositor, oid);
     }
-    compositor.setRenderCompatibilityConfig(m_data.render);
+    // 5. The changes of display tools fill what no entry sets. They win over the rule for new outputs.
+    (void)compositor.applyStoredOutputConfigForCurrentSet();
+}
 
-    const KeyboardConfig& currentKb = compositor.input().keyboardConfig();
-    if (currentKb.rules != m_data.keyboard.rules || currentKb.model != m_data.keyboard.model
-        || currentKb.layout != m_data.keyboard.layout || currentKb.variant != m_data.keyboard.variant
-        || currentKb.options != m_data.keyboard.options
-        || currentKb.layoutToggleShortcut != m_data.keyboard.layoutToggleShortcut
-        || currentKb.composeKey != m_data.keyboard.composeKey
-        || currentKb.numlockOnStartup != m_data.keyboard.numlockOnStartup
-        || currentKb.perWindowLayout != m_data.keyboard.perWindowLayout) {
-        if (!compositor.setKeyboardConfig(m_data.keyboard)) {
-            qCWarning(lcPhosphorConfig) << "Failed to apply XKB keyboard config from config file";
-        }
-    } else {
-        compositor.setKeyboardRepeat(m_data.keyboard.repeatRate, m_data.keyboard.repeatDelayMs);
-    }
-
+void PhosphorConfigManager::applyBinds(Compositor& compositor) const
+{
     // A bind of the file that is still equal to the default is one. The settings page writes the defaults too.
     const std::vector<ConfigBindEntry> defaults = defaultSessionBinds();
     const auto isDefault = [&defaults](const ConfigBindEntry& b) {
@@ -2706,6 +2968,278 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
         compositor.input().addUserBind(std::move(bind));
     }
     compositor.reconcileGlobalShortcutConflicts();
+}
+
+std::optional<bool> PhosphorConfigManager::ownHdrOf(const Compositor& compositor, OutputId outputId) const
+{
+    const OutputConfigEntry* const entry = outputEntryFor(compositor, outputId);
+    if (entry && entry->hdr) {
+        return entry->hdr;
+    }
+    if (const auto stored = compositor.storedOutputEntry(outputId); stored && stored->hdr) {
+        return stored->hdr; // The user kept it with outputs.configure.
+    }
+    return entry ? std::nullopt : m_data.newOutputFallback.hdr;
+}
+
+float PhosphorConfigManager::sdrBrightnessFor(const Compositor& compositor, OutputId outputId) const
+{
+    const OutputConfigEntry* const entry = outputEntryFor(compositor, outputId);
+    if (entry && entry->sdrBrightnessNits) {
+        return static_cast<float>(*entry->sdrBrightnessNits);
+    }
+    const auto stored = compositor.storedOutputEntry(outputId);
+    return stored && stored->sdrBrightnessNits ? *stored->sdrBrightnessNits
+                                               : static_cast<float>(m_data.sdrBrightnessNits);
+}
+
+// An output with a value of its own gets it at once. A step over the global value can set the mode of the monitor
+// again.
+void PhosphorConfigManager::applySdrBrightness(Compositor& compositor) const
+{
+    const OutputChangeScope outputChanges(compositor);
+    compositor.setGlobalSdrBrightness(static_cast<float>(m_data.sdrBrightnessNits), [&](OutputId id) {
+        return sdrBrightnessFor(compositor, id);
+    });
+}
+
+void PhosphorConfigManager::applyHdr(Compositor& compositor) const
+{
+    const OutputChangeScope outputChanges(compositor);
+    compositor.setGlobalHdr(m_data.hdr, [&](OutputId id) {
+        const OutputHot* const hot = compositor.outputs().hot(id);
+        return hot && ownHdrOf(compositor, id) ? hot->hdrEnabled : m_data.hdr;
+    });
+}
+
+void PhosphorConfigManager::applyChangedOutputs(Compositor& compositor, const PhosphorConfigManager& before) const
+{
+    const OutputChangeScope outputChanges(compositor);
+    std::vector<OutputId> changed;
+    for (const OutputId id : compositor.outputs().ids()) {
+        const OutputConfigEntry* const old = before.outputEntryFor(compositor, id);
+        const OutputConfigEntry* const entry = outputEntryFor(compositor, id);
+        if (old && entry ? *old == *entry : old == entry) {
+            continue;
+        }
+        changed.push_back(id);
+        // What only the old entry set goes back. A swap of two mirrors needs both links gone first.
+        if (old && old->sdrBrightnessNits && !(entry && entry->sdrBrightnessNits)) {
+            (void)compositor.setOutputSdrBrightness(id, sdrBrightnessFor(compositor, id));
+        }
+        // The rule for new outputs counts only without an entry.
+        const bool hadOwnHdr = (old ? old->hdr : before.m_data.newOutputFallback.hdr).has_value();
+        if (hadOwnHdr && !(entry && entry->hdr)) {
+            // The hardware could refuse to turn an output on with HDR. So its own value comes after it is on.
+            const std::optional<bool> own = ownHdrOf(compositor, id);
+            const auto stored = compositor.storedOutputEntry(id);
+            const bool isOn = compositor.outputs().hot(id)->enabled && (!stored || stored->enabled);
+            (void)compositor.setOutputHdr(id, own ? *own && isOn : m_data.hdr);
+        }
+        clearMirror(compositor, id, entry);
+    }
+    if (changed.empty()) {
+        return;
+    }
+    for (const OutputId id : changed) {
+        (void)applyOutputConfigInternal(compositor, id, /*applyMirror=*/false);
+    }
+    // The places of all sources are final now.
+    for (const OutputId id : changed) {
+        const OutputConfigEntry* const entry = outputEntryFor(compositor, id);
+        if (entry && entry->enabled.value_or(true) && !entry->mirrorOf.isEmpty()) {
+            if (const OutputId source = compositor.outputByName(entry->mirrorOf.toStdString()); source.isValid()) {
+                (void)compositor.setOutputMirror(id, source);
+            }
+        }
+        linkMirrorsOf(compositor, id);
+    }
+    (void)compositor.applyStoredOutputConfigForCurrentSet();
+}
+
+void PhosphorConfigManager::applySetting(const QString& path, const PhosphorConfigManager& before,
+                                         Compositor& compositor, XwaylandManager* xwayland,
+                                         SessionManager* session) const
+{
+    const auto isIn = [&path](std::initializer_list<QLatin1StringView> places) {
+        return std::ranges::any_of(places, [&path](QLatin1StringView place) {
+            return path == place || path.startsWith(place + QLatin1StringView("."));
+        });
+    };
+    // A function or an option of the command line can have changed other members since the last applyTo(). Only the
+    // member of this setting goes over.
+    if (isIn({QLatin1StringView("decorations")})) {
+        if (path == QLatin1StringView("decorations.mode")) {
+            compositor.setDecorationMode(m_data.decorationMode);
+        } else {
+            compositor.setDecorationStyle(m_data.decorationStyle);
+        }
+    } else if (isIn({QLatin1StringView("windows")})) {
+        compositor.setWindowBehaviorConfig(m_data.windowBehavior);
+    } else if (isIn({QLatin1StringView("appearance")})) {
+        compositor.setAppearanceConfig(m_data.appearance);
+        if (session) {
+            session->syncAppearanceEnvironment();
+        }
+        if (xwayland) {
+            xwayland->refreshRootProperties(); // The X resources have the hinting of the fonts.
+        }
+    } else if (isIn({QLatin1StringView("effects")})) {
+        EffectsConfig effects = compositor.effectsConfig();
+        takeMember(path, effects, m_data.effects,
+                   {"effects.blurEnabled", "effects.blurRadiusPx", "effects.blurStrength", "effects.blurNoise",
+                    "effects.blurBrightness", "effects.blurContrast", "effects.blurSaturation",
+                    "effects.analyticShadows", "effects.wobblyEnabled", "effects.wobblyStiffness", "effects.wobblyDrag",
+                    "effects.layoutTransitionMs", "effects.workspaceSwitchMs", "effects.windowAnimMs"},
+                   &EffectsConfig::blurEnabled, &EffectsConfig::blurRadiusPx, &EffectsConfig::blurStrength,
+                   &EffectsConfig::blurNoise, &EffectsConfig::blurBrightness, &EffectsConfig::blurContrast,
+                   &EffectsConfig::blurSaturation, &EffectsConfig::analyticShadows, &EffectsConfig::wobblyEnabled,
+                   &EffectsConfig::wobblyStiffness, &EffectsConfig::wobblyDrag, &EffectsConfig::layoutTransitionMs,
+                   &EffectsConfig::workspaceSwitchMs, &EffectsConfig::windowAnimMs);
+        compositor.setEffectsConfig(effects);
+    } else if (isIn({QLatin1StringView("layerRules")})) {
+        compositor.setLayerRules(m_data.layerRules);
+    } else if (isIn({QLatin1StringView("workspaces")})) {
+        WorkspaceConfig workspaces = compositor.workspaceConfig();
+        takeMember(path, workspaces, m_data.workspaces,
+                   {"workspaces.mode", "workspaces.dynamic", "workspaces.count", "workspaces.wrap", "workspaces.names"},
+                   &WorkspaceConfig::mode, &WorkspaceConfig::dynamic, &WorkspaceConfig::count, &WorkspaceConfig::wrap,
+                   &WorkspaceConfig::names);
+        compositor.setWorkspaceConfig(workspaces);
+    } else if (isIn({QLatin1StringView("display.vrr")})) {
+        compositor.setVrrMode(m_data.vrrMode);
+    } else if (isIn({QLatin1StringView("display.allowTearing")})) {
+        compositor.setAllowTearing(m_data.allowTearing);
+    } else if (path == QLatin1StringView("display.sdrBrightnessNits")) {
+        applySdrBrightness(compositor);
+    } else if (path == QLatin1StringView("display.hdr")) {
+        applyHdr(compositor);
+    } else if (isIn({QLatin1StringView("outputs"), QLatin1StringView("displayProfiles"),
+                     QLatin1StringView("activeDisplayProfile")})) {
+        applyChangedOutputs(compositor, before);
+    } else if (isIn({QLatin1StringView("accessibility")})) {
+        AccessibilityState accessibility = compositor.accessibilityState();
+        takeMember(path, accessibility, m_data.accessibility,
+                   {"accessibility.zoom", "accessibility.zoomStep", "accessibility.zoomTracking",
+                    "accessibility.followPointer", "accessibility.invertColors", "accessibility.grayscale",
+                    "accessibility.reducedMotion"},
+                   &AccessibilityState::zoomFactor, &AccessibilityState::zoomStep, &AccessibilityState::trackingMode,
+                   &AccessibilityState::followPointer, &AccessibilityState::invertColors,
+                   &AccessibilityState::grayscale, &AccessibilityState::reducedMotion);
+        compositor.setAccessibilityState(accessibility);
+    } else if (isIn({QLatin1StringView("input.mouse"), QLatin1StringView("input.touchpad"),
+                     QLatin1StringView("input.trackpoint"), QLatin1StringView("input.tablet"),
+                     QLatin1StringView("input.touch"), QLatin1StringView("input.devices")})) {
+        compositor.setInputDeviceConfigs(m_data.inputDevices);
+    } else if (isIn({QLatin1StringView("input")})) {
+        KeyboardConfig keyboard = compositor.input().keyboardConfig();
+        const KeyboardConfig current = keyboard;
+        takeKeyboardSetting(path, keyboard, m_data.keyboard);
+        if (isIn({QLatin1StringView("input.repeatRate"), QLatin1StringView("input.repeatDelayMs")})) {
+            compositor.setKeyboardRepeat(keyboard.repeatRate, keyboard.repeatDelayMs);
+        } else if (isIn({QLatin1StringView("input.numlockOnStartup"), QLatin1StringView("input.perWindowLayout")})) {
+            compositor.input().setKeyboardOptions(keyboard.numlockOnStartup, keyboard.perWindowLayout);
+        } else if (keyboard != current && !compositor.setKeyboardConfig(keyboard)) {
+            qCWarning(lcPhosphorConfig) << "Failed to apply" << path;
+        }
+        FocusConfig focus = compositor.input().focusConfig();
+        takeMember(path, focus, focusInUse(m_data),
+                   {"input.focusPolicy", "input.raiseOnClick", "input.raiseOnFocus", "input.warpMouseToFocus",
+                    "input.focusFollowsMouseDelayMs", "input.focusFollowsMouseMaxScrollAmount",
+                    "input.middleClickPaste", "input.focusStealingPrevention"},
+                   &FocusConfig::policy, &FocusConfig::raiseOnClick, &FocusConfig::raiseOnFocus,
+                   &FocusConfig::warpMouseToFocus, &FocusConfig::focusFollowsMouseDelayMs,
+                   &FocusConfig::focusFollowsMouseMaxScrollAmount, &FocusConfig::middleClickPaste,
+                   &FocusConfig::focusStealingPrevention);
+        compositor.setFocusConfig(focus);
+    } else if (isIn({QLatin1StringView("cursor")})) {
+        compositor.setCursorConfig(m_data.cursor);
+        if (session) {
+            session->setCursorEnvironment(QString::fromStdString(compositor.effectiveCursorTheme()),
+                                          compositor.effectiveCursorBaseSize());
+        }
+    } else if (isIn({QLatin1StringView("gestures")})) {
+        compositor.setGestureConfig(m_data.gestures);
+    } else if (isIn({QLatin1StringView("privacy")})) {
+        compositor.setScreencastBlockAppIds(blockedAppIds(m_data));
+    } else if (isIn({QLatin1StringView("render")})) {
+        compositor.setRenderCompatibilityConfig(m_data.render);
+    } else if (isIn(
+                   {QLatin1StringView("binds"), QLatin1StringView("switches"), QLatin1StringView("useDefaultBinds")})) {
+        applyBinds(compositor);
+    } else if (xwayland && isIn({QLatin1StringView("xwayland.scaleMode")})) {
+        xwayland->setScaleMode(m_data.xwaylandScaleMode);
+        xwayland->refreshRootProperties();
+    } else if (session && isIn({QLatin1StringView("session.lockCommand")})) {
+        session->setLockCommand(m_data.lockCommand);
+    } else if (session && isIn({QLatin1StringView("session.lockBeforeSleep")})) {
+        session->setLockBeforeSleep(m_data.lockBeforeSleep);
+    } else if (session && isIn({QLatin1StringView("session.idleLockTimeoutSec")})) {
+        session->setIdleLockTimeoutSec(m_data.idleLockTimeoutSec);
+    } else if (session && isIn({QLatin1StringView("session.idleDpmsTimeoutSec")})) {
+        session->setIdleDpmsTimeoutSec(m_data.idleDpmsTimeoutSec);
+    } else if (session && isIn({QLatin1StringView("startup")})) {
+        session->setExtraEnvironment(m_data.startup.environment);
+        session->setStartupCommands(m_data.startup.execOnce, m_data.startup.execOnReload);
+        session->setXdgAutostartEnabled(m_data.startup.xdgAutostart);
+    }
+    // The rest counts when it is next used: display.newOutputFallback, xwayland.enabled and configWatchReload. The
+    // plugins are not part of the compositor.
+}
+
+void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwayland, SessionManager* session) const
+{
+    compositor.setDecorationMode(m_data.decorationMode);
+    compositor.setDecorationStyle(m_data.decorationStyle);
+    compositor.setWindowBehaviorConfig(m_data.windowBehavior);
+    compositor.setAppearanceConfig(m_data.appearance);
+    // The placement settings own the animation switch, so the config must not turn it back on.
+    EffectsConfig effects = m_data.effects;
+    effects.animationsEnabled = compositor.effectsConfig().animationsEnabled;
+    compositor.setEffectsConfig(effects);
+    compositor.setLayerRules(m_data.layerRules);
+    compositor.setWorkspaceConfig(m_data.workspaces);
+    compositor.setVrrMode(m_data.vrrMode);
+    compositor.setAllowTearing(m_data.allowTearing);
+    applySdrBrightness(compositor);
+    compositor.setGlobalHdr(m_data.hdr); // applyOutputs() sets the values of single outputs.
+
+    {
+        // The XWayland scale mode and every output of the configuration apply as one change.
+        const OutputChangeScope outputChanges(compositor);
+        if (xwayland) {
+            xwayland->setScaleMode(m_data.xwaylandScaleMode);
+        }
+        applyOutputs(compositor);
+    }
+    AccessibilityState nextAccessibility = m_data.accessibility;
+    nextAccessibility.centerX = compositor.accessibilityState().centerX;
+    nextAccessibility.centerY = compositor.accessibilityState().centerY;
+    compositor.setAccessibilityState(nextAccessibility);
+
+    compositor.setFocusConfig(focusInUse(m_data));
+    compositor.setInputDeviceConfigs(m_data.inputDevices);
+    compositor.setCursorConfig(m_data.cursor);
+    compositor.setGestureConfig(m_data.gestures);
+    compositor.setScreencastBlockAppIds(blockedAppIds(m_data));
+    compositor.setRenderCompatibilityConfig(m_data.render);
+
+    const KeyboardConfig& currentKb = compositor.input().keyboardConfig();
+    if (currentKb.rules != m_data.keyboard.rules || currentKb.model != m_data.keyboard.model
+        || currentKb.layout != m_data.keyboard.layout || currentKb.variant != m_data.keyboard.variant
+        || currentKb.options != m_data.keyboard.options
+        || currentKb.layoutToggleShortcut != m_data.keyboard.layoutToggleShortcut
+        || currentKb.composeKey != m_data.keyboard.composeKey
+        || currentKb.numlockOnStartup != m_data.keyboard.numlockOnStartup
+        || currentKb.perWindowLayout != m_data.keyboard.perWindowLayout) {
+        if (!compositor.setKeyboardConfig(m_data.keyboard)) {
+            qCWarning(lcPhosphorConfig) << "Failed to apply XKB keyboard config from config file";
+        }
+    } else {
+        compositor.setKeyboardRepeat(m_data.keyboard.repeatRate, m_data.keyboard.repeatDelayMs);
+    }
+
+    applyBinds(compositor);
 
     if (xwayland) {
         xwayland->refreshRootProperties();
@@ -2739,6 +3273,10 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     dec.insert(QStringLiteral("borderWidth"), m_data.decorationStyle.borderWidth);
     dec.insert(QStringLiteral("inactiveBorderWidth"), m_data.decorationStyle.inactiveBorderWidth);
     dec.insert(QStringLiteral("cornerRadii"), radiiList);
+    const auto& radii = m_data.decorationStyle.cornerRadii;
+    if (std::ranges::count(radii, radii.front()) == std::ssize(radii)) {
+        dec.insert(QStringLiteral("cornerRadius"), static_cast<int>(radii.front()));
+    }
     dec.insert(QStringLiteral("activeTitleColor"), formatColorHex(m_data.decorationStyle.activeTitleColor));
     dec.insert(QStringLiteral("inactiveTitleColor"), formatColorHex(m_data.decorationStyle.inactiveTitleColor));
     dec.insert(QStringLiteral("activeBorderColor"), formatColorHex(m_data.decorationStyle.activeBorderColor));
@@ -2751,6 +3289,7 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     dec.insert(QStringLiteral("borderPack"), m_data.borderPackId);
     dec.insert(QStringLiteral("shadowPack"), m_data.shadowPackId);
     dec.insert(QStringLiteral("surfacePackPaths"), m_data.surfacePackPaths);
+    dec.insert(QStringLiteral("packParameters"), m_data.packParameterOverrides);
     dec.insert(QStringLiteral("loadedSurfacePacks"), m_loadedSurfacePacks);
     {
         QStringList leftBtns;
