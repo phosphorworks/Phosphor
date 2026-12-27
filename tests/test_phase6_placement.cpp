@@ -16343,19 +16343,23 @@ private Q_SLOTS:
         QVERIFY(f.comp.isViewTiled(vid));
     }
 
-    /// A window opens while no monitor is there. The first monitor that comes shows it. The window goes with its
-    /// monitor after that.
+    /// A window opens while no monitor is there. The first monitor that comes shows it, and gives it a tile where the
+    /// workspace tiles. The window goes with its monitor after that.
     void testAWindowThatOpensWithoutAMonitorGetsTheFirstOne_data()
     {
         QTest::addColumn<bool>("isPerOutput");
         QTest::addColumn<int>("x");
+        QTest::addColumn<bool>("isTiling");
         QTest::addColumn<QString>("state");
         for (const bool isPerOutput : {false, true}) {
             for (const int x : {0, 3000}) {
                 const char* const row = isPerOutput ? "a row for each output" : "one row";
-                QTest::addRow("%s, at %d, free", row, x) << isPerOutput << x << QString();
-                QTest::addRow("%s, at %d, fullscreen", row, x) << isPerOutput << x << QStringLiteral("fullscreen");
-                QTest::addRow("%s, at %d, maximized", row, x) << isPerOutput << x << QStringLiteral("maximized");
+                QTest::addRow("%s, at %d, free", row, x) << isPerOutput << x << false << QString();
+                QTest::addRow("%s, at %d, tiling", row, x) << isPerOutput << x << true << QString();
+                QTest::addRow("%s, at %d, fullscreen", row, x)
+                    << isPerOutput << x << false << QStringLiteral("fullscreen");
+                QTest::addRow("%s, at %d, maximized", row, x)
+                    << isPerOutput << x << false << QStringLiteral("maximized");
             }
         }
     }
@@ -16363,6 +16367,7 @@ private Q_SLOTS:
     {
         QFETCH(const bool, isPerOutput);
         QFETCH(const int, x);
+        QFETCH(const bool, isTiling);
         QFETCH(const QString, state);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-firstmonitor")));
@@ -16370,6 +16375,10 @@ private Q_SLOTS:
             f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
         }
         const OutputSpec spec{"OUT-1", 1200, 800, 60000, 5000, 0, 1.0};
+        if (isTiling) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspaceForOutput(f.comp.outputByName("OUT-1")),
+                                                  WorkspaceLayoutMode::Scroll));
+        }
         QVERIFY(f.settle());
         QVERIFY(f.comp.removeOutput(f.comp.outputByName("OUT-1")));
         QVERIFY(f.settle());
@@ -16403,6 +16412,10 @@ private Q_SLOTS:
         } else if (state == QLatin1String("maximized")) {
             QCOMPARE(f.comp.viewFrameGeometry(vid), f.comp.outputs().hot(other)->workArea());
         }
+        const WorkspaceHot* const workspace = f.comp.workspaces().hot(f.comp.views().hot(vid)->workspace);
+        QVERIFY(workspace);
+        QCOMPARE(workspace->layoutMode == WorkspaceLayoutMode::Scroll, isTiling);
+        QCOMPARE(f.comp.isViewTiled(vid), isTiling);
 
         // A second monitor does not take the window, and the window comes back with its own one.
         QVERIFY(f.comp.addOutput(spec).isValid());
@@ -16419,6 +16432,49 @@ private Q_SLOTS:
             QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
             QVERIFY(isShownOn(back));
         }
+    }
+
+    /// The only monitor goes away while a window has a tile on it, and a new window opens before the monitor comes
+    /// back. The first window gets its tile back.
+    void testANewWindowWithoutAMonitorTakesNoTileOfAnother_data()
+    {
+        QTest::addColumn<bool>("isScrolling");
+        QTest::addColumn<bool>("hasNewWindow");
+        QTest::newRow("tiling, no new window") << false << false;
+        QTest::newRow("scrolling, no new window") << true << false;
+        QTest::newRow("tiling") << false << true;
+        QTest::newRow("scrolling") << true << true;
+    }
+    void testANewWindowWithoutAMonitorTakesNoTileOfAnother()
+    {
+        QFETCH(const bool, isScrolling);
+        QFETCH(const bool, hasNewWindow);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-firsttile")));
+        const WorkspaceId home = f.comp.activeWorkspace();
+        QVERIFY(isScrolling ? f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Scroll)
+                            : f.comp.setWorkspaceLayoutMode(home, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        QVERIFY(f.settle());
+        QVERIFY(f.open(0, "app.tile", 300, 200));
+        const ViewId tile = f.comp.views().ids().back();
+        QTRY_VERIFY(f.settle() && f.comp.isViewTiled(tile));
+
+        QVERIFY(f.comp.removeOutput(f.comp.outputByName("OUT-1")));
+        QVERIFY(f.settle());
+        QVERIFY(!hasNewWindow || f.windows[1].create(f.client, f.comp, "app.new", "New", 300, 200));
+        const ViewId vid = f.comp.views().ids().back();
+        QVERIFY(!f.comp.views().hot(vid)->output.isValid());
+        const OutputId back = f.comp.addOutput(OutputSpec{"OUT-1", 1200, 800, 60000, 0, 0, 1.0});
+        QVERIFY(back.isValid());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(tile)->output, back);
+        QCOMPARE(f.comp.views().hot(vid)->output, back);
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(vid));
+        QVERIFY(f.comp.isViewTiled(tile));
+        QVERIFY(f.comp.isViewTiled(vid));
     }
 
     /// A rule names a part of an output, and the window opens fullscreen or maximized. It gets its tile in that part,
