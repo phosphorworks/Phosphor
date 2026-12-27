@@ -20,6 +20,7 @@
 #include <core/LayoutTransaction.h>
 #include <core/OutputConfigStore.h>
 #include <core/OverviewLayout.h>
+#include <core/PopupPlacement.h>
 #include <core/RectRegion.h>
 #include <core/Scene.h>
 #include <core/SlotMap.h>
@@ -263,24 +264,6 @@ struct RegionCold
     RectRegion region;
 };
 
-struct XdgPositionerHot
-{
-    std::int32_t width = 0;
-    std::int32_t height = 0;
-    RectI anchorRect;
-    bool hasAnchorRect = false;
-    std::uint32_t anchor = 0;
-    std::uint32_t gravity = 0;
-    std::uint32_t constraintAdjustment = 0;
-    std::int32_t offsetX = 0;
-    std::int32_t offsetY = 0;
-    bool reactive = false;
-    bool hasParentSize = false;
-    std::int32_t parentWidth = 0;
-    std::int32_t parentHeight = 0;
-    std::uint32_t parentConfigure = 0;
-};
-
 struct XdgPositionerCold
 {
     wl_resource* resource = nullptr;
@@ -454,6 +437,7 @@ struct XdgPopupHot
     SurfaceId surface;
     XdgSurfaceId parentXdgSurface;
     LayerSurfaceId parentLayerSurface;
+    XdgPositionerHot positioner; ///< The rules of now. The client can destroy its object at once.
     RectI geometry;
     RectI pendingGeometry;
     /// The configure that carries pendingGeometry. It has no value while no configure carried it yet.
@@ -2289,7 +2273,10 @@ public:
     [[nodiscard]] bool isToplevelAncestor(XdgToplevelId candidateAncestor, XdgToplevelId toplevel) const noexcept;
 
     [[nodiscard]] XdgPopupId createXdgPopup(XdgSurfaceId xdgSurface, XdgSurfaceId parentXdgSurface,
-                                            const RectI& geometry, wl_resource* resource);
+                                            const XdgPositionerHot& positioner, wl_resource* resource);
+    /// The place of @p popupId in its parent. It keeps the popup in the usable area of the output that has its
+    /// anchor, and in the whole output when the window of the popup is fullscreen. A popup can cover its own panel.
+    [[nodiscard]] RectI placeXdgPopup(XdgPopupId popupId) const;
     void destroyXdgPopup(XdgPopupId id);
 
     // ── Placement, Workspaces, Transactions & Phase 6 Protocols ──────────
@@ -3778,6 +3765,10 @@ private:
     /// Places the surface of @p popupId so that its window geometry is at the position of the positioner,
     /// which is relative to the window geometry of its parent.
     void syncXdgPopupPosition(XdgPopupId popupId);
+    /// The area for @p popup, relative to its parent. It has no value while no window or panel shows the popup.
+    [[nodiscard]] std::optional<RectI> areaForPopup(const XdgPopupHot& popup) const;
+    /// Places the popups of a reactive positioner again after a move of the parent or a change of its screen.
+    void syncReactivePopups();
     /// End the crop of @p vh when no commit of its surface is queued and the committed content
     /// fits its geometry. Otherwise the crop stays and clips to the geometry as it is now.
     void endCropIfContentFits(ViewHot& vh);

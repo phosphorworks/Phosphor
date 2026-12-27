@@ -31,88 +31,6 @@ void resourceDestroy(wl_client* /*client*/, wl_resource* resource)
     wl_resource_destroy(resource);
 }
 
-[[nodiscard]] RectI resolvePositionerGeometry(const XdgPositionerHot& pos) noexcept
-{
-    std::int32_t x = pos.anchorRect.x + pos.offsetX;
-    std::int32_t y = pos.anchorRect.y + pos.offsetY;
-
-    // Anchor point on the anchor rectangle.
-    switch (pos.anchor) {
-    case XDG_POSITIONER_ANCHOR_RIGHT:
-    case XDG_POSITIONER_ANCHOR_TOP_RIGHT:
-    case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT:
-        x += pos.anchorRect.width;
-        break;
-    case XDG_POSITIONER_ANCHOR_TOP:
-    case XDG_POSITIONER_ANCHOR_BOTTOM:
-    case XDG_POSITIONER_ANCHOR_NONE:
-        x += pos.anchorRect.width / 2;
-        break;
-    case XDG_POSITIONER_ANCHOR_LEFT:
-    case XDG_POSITIONER_ANCHOR_TOP_LEFT:
-    case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:
-    default:
-        break;
-    }
-
-    switch (pos.anchor) {
-    case XDG_POSITIONER_ANCHOR_BOTTOM:
-    case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:
-    case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT:
-        y += pos.anchorRect.height;
-        break;
-    case XDG_POSITIONER_ANCHOR_LEFT:
-    case XDG_POSITIONER_ANCHOR_RIGHT:
-    case XDG_POSITIONER_ANCHOR_NONE:
-        y += pos.anchorRect.height / 2;
-        break;
-    case XDG_POSITIONER_ANCHOR_TOP:
-    case XDG_POSITIONER_ANCHOR_TOP_LEFT:
-    case XDG_POSITIONER_ANCHOR_TOP_RIGHT:
-    default:
-        break;
-    }
-
-    // Gravity direction relative to the anchor point.
-    switch (pos.gravity) {
-    case XDG_POSITIONER_GRAVITY_LEFT:
-    case XDG_POSITIONER_GRAVITY_TOP_LEFT:
-    case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT:
-        x -= pos.width;
-        break;
-    case XDG_POSITIONER_GRAVITY_TOP:
-    case XDG_POSITIONER_GRAVITY_BOTTOM:
-    case XDG_POSITIONER_GRAVITY_NONE:
-        x -= pos.width / 2;
-        break;
-    case XDG_POSITIONER_GRAVITY_RIGHT:
-    case XDG_POSITIONER_GRAVITY_TOP_RIGHT:
-    case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT:
-    default:
-        break;
-    }
-
-    switch (pos.gravity) {
-    case XDG_POSITIONER_GRAVITY_TOP:
-    case XDG_POSITIONER_GRAVITY_TOP_LEFT:
-    case XDG_POSITIONER_GRAVITY_TOP_RIGHT:
-        y -= pos.height;
-        break;
-    case XDG_POSITIONER_GRAVITY_LEFT:
-    case XDG_POSITIONER_GRAVITY_RIGHT:
-    case XDG_POSITIONER_GRAVITY_NONE:
-        y -= pos.height / 2;
-        break;
-    case XDG_POSITIONER_GRAVITY_BOTTOM:
-    case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT:
-    case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT:
-    default:
-        break;
-    }
-
-    return RectI{x, y, pos.width, pos.height};
-}
-
 } // namespace
 
 // ── xdg_wm_base handlers ─────────────────────────────────────────────────────
@@ -626,7 +544,8 @@ void XdgShellGlobal::popupReposition(wl_client* /*client*/, wl_resource* resourc
         return;
     }
 
-    pop->pendingGeometry = resolvePositionerGeometry(*pos);
+    pop->positioner = *pos;
+    pop->pendingGeometry = b->compositor->placeXdgPopup(b->id);
     pop->hasPendingGeometry = true;
     pop->pendingGeometrySerial.reset();
     popc->repositionToken = token;
@@ -675,8 +594,7 @@ void XdgShellGlobal::xdgSurfaceGetPopup(wl_client* client, wl_resource* resource
         wl_client_post_no_memory(client);
         return;
     }
-    const RectI geom = resolvePositionerGeometry(*pos);
-    const XdgPopupId popId = b->compositor->createXdgPopup(b->id, parentId, geom, popRes);
+    const XdgPopupId popId = b->compositor->createXdgPopup(b->id, parentId, *pos, popRes);
     if (!popId.isValid()) {
         wl_resource_destroy(popRes);
         wl_resource_post_error(resource, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED, "xdg_surface already has a role");

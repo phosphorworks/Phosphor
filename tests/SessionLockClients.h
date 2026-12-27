@@ -282,7 +282,7 @@ private:
         } else if (iface == wl_output_interface.name) {
             outputs.push_back(static_cast<wl_output*>(wl_registry_bind(reg, name, &wl_output_interface, 1)));
         } else if (iface == xdg_wm_base_interface.name) {
-            wmBase = static_cast<xdg_wm_base*>(wl_registry_bind(reg, name, &xdg_wm_base_interface, 1));
+            wmBase = static_cast<xdg_wm_base*>(wl_registry_bind(reg, name, &xdg_wm_base_interface, 3));
         } else if (iface == xdg_activation_v1_interface.name) {
             activation = static_cast<xdg_activation_v1*>(wl_registry_bind(reg, name, &xdg_activation_v1_interface, 1));
         } else if (iface == ext_session_lock_manager_v1_interface.name) {
@@ -600,14 +600,17 @@ private:
     xdg_popup* m_popup = nullptr;
 };
 
-/// A bar at the top edge, on the top layer, that takes no keyboard.
+/// A bar on the top layer, at the top edge by default, that takes no keyboard.
 class Panel
 {
 public:
-    explicit Panel(Client& client)
+    explicit Panel(Client& client, std::int32_t exclusiveZone = 0, std::int32_t width = 1280, std::int32_t height = 40,
+                   std::uint32_t anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, wl_output* output = nullptr)
         : m_client(client)
+        , m_width(width)
+        , m_height(height)
         , m_surface(wl_compositor_create_surface(client.compositor))
-        , m_layer(zwlr_layer_shell_v1_get_layer_surface(client.layerShell, m_surface, nullptr,
+        , m_layer(zwlr_layer_shell_v1_get_layer_surface(client.layerShell, m_surface, output,
                                                         ZWLR_LAYER_SHELL_V1_LAYER_TOP, "panel"))
     {
         wl_surface_set_user_data(m_surface, &m_name);
@@ -617,7 +620,7 @@ public:
                     auto* const self = static_cast<Panel*>(d);
                     zwlr_layer_surface_v1_ack_configure(layer, serial);
                     if (!self->m_buffer) {
-                        self->m_buffer = self->m_client.createBuffer(1280, 40);
+                        self->m_buffer = self->m_client.createBuffer(self->m_width, self->m_height);
                     }
                     wl_surface_attach(self->m_surface, self->m_buffer, 0, 0);
                     wl_surface_commit(self->m_surface);
@@ -625,13 +628,20 @@ public:
             .closed = [](void*, zwlr_layer_surface_v1*) { },
         };
         zwlr_layer_surface_v1_add_listener(m_layer, &kListener, this);
-        zwlr_layer_surface_v1_set_anchor(m_layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP);
-        zwlr_layer_surface_v1_set_size(m_layer, 1280, 40);
+        zwlr_layer_surface_v1_set_anchor(m_layer, anchor);
+        zwlr_layer_surface_v1_set_size(m_layer, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height));
+        zwlr_layer_surface_v1_set_exclusive_zone(m_layer, exclusiveZone);
         wl_surface_commit(m_surface);
     }
 
     Panel(const Panel&) = delete;
     Panel& operator=(const Panel&) = delete;
+
+    /// Makes @p popup, which has no parent, a menu of this panel.
+    void adopt(xdg_popup* popup)
+    {
+        zwlr_layer_surface_v1_get_popup(m_layer, popup);
+    }
 
     ~Panel()
     {
@@ -644,6 +654,8 @@ public:
 
 private:
     Client& m_client;
+    std::int32_t m_width = 0;
+    std::int32_t m_height = 0;
     std::string m_name = "panel";
     wl_surface* m_surface = nullptr;
     zwlr_layer_surface_v1* m_layer = nullptr;

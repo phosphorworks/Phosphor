@@ -3427,10 +3427,10 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                                                    "xdg_popup committed without a live parent");
                         return;
                     }
-                    if (std::exchange(pop->hasPendingGeometry, false)) {
-                        // The client unmapped the popup before it took this geometry, or asked for it after that.
-                        pop->geometry = pop->pendingGeometry;
-                    }
+                    // Only now the popup has each parent. A place that waits for the client is out of date.
+                    pop->hasPendingGeometry = false;
+                    pop->geometry = placeXdgPopup(xdg->popup);
+                    syncXdgPopupPosition(xdg->popup);
                     m_xdgShell.sendPopupConfigure(xdg->popup, pop->geometry.x, pop->geometry.y, pop->geometry.width,
                                                   pop->geometry.height);
                     xdg->initialConfigureSent = true;
@@ -5394,8 +5394,8 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
     }
 }
 
-XdgPopupId Compositor::createXdgPopup(XdgSurfaceId xdgSurface, XdgSurfaceId parentXdgSurface, const RectI& geometry,
-                                      wl_resource* resource)
+XdgPopupId Compositor::createXdgPopup(XdgSurfaceId xdgSurface, XdgSurfaceId parentXdgSurface,
+                                      const XdgPositionerHot& positioner, wl_resource* resource)
 {
     XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(xdgSurface);
     if (!xdg || xdg->toplevel.isValid() || xdg->popup.isValid()) {
@@ -5420,7 +5420,8 @@ XdgPopupId Compositor::createXdgPopup(XdgSurfaceId xdgSurface, XdgSurfaceId pare
     hot.xdgSurface = xdgSurface;
     hot.surface = xdg->surface;
     hot.parentXdgSurface = parentXdgSurface;
-    hot.geometry = geometry;
+    hot.positioner = positioner;
+    hot.geometry = popupPlace(positioner);
     XdgPopupCold cold;
     cold.resource = resource;
     const XdgPopupId id = m_xdgPopups.emplace(hot, cold);
@@ -5821,6 +5822,7 @@ void Compositor::applyCommits()
     restackViews();
     // A panel that hides again after the overview is no motion of the pointer.
     syncTopLayerFullscreenVisibility(/*mayMoveFocus=*/!m_focusWaitsForPointer);
+    syncReactivePopups();
     if (m_scene.isDirty()) {
         damageAllOutputs();
     }
@@ -16886,6 +16888,109 @@ void Compositor::syncXdgPopupPosition(XdgPopupId popupId)
     const std::int64_t y = static_cast<std::int64_t>(pop->geometry.y) + (parent ? parent->effectiveGeometry.y : 0)
         - (own ? own->effectiveGeometry.y : 0);
     m_scene.setPosition(sh->containerNode, RectI::clampInt32(x), RectI::clampInt32(y));
+}
+
+std::optional<RectI> Compositor::areaForPopup(const XdgPopupHot& popup) const
+{
+    // The place of the direct parent on the screens, from the window or the panel at the end of the chain.
+    std::int64_t x = 0;
+    std::int64_t y = 0;
+    OutputId output;
+    bool wholeOutput = false;
+    RectI panel;
+    ViewId fullscreen;
+    const XdgPopupHot* current = &popup;
+    for (std::size_t depth = 0; current && depth <= m_xdgPopups.size(); ++depth) {
+        if (const LayerSurfaceHot* const layer = m_layerSurfaces.hot(current->parentLayerSurface)) {
+            const SurfaceHot* const sh = m_surfaces.hot(layer->surface);
+            if (!sh || layer->closed) {
+                return std::nullopt;
+            }
+            panel = m_scene.globalGeometry(sh->containerNode);
+            panel.width = sh->committed.surfaceWidth;
+            panel.height = sh->committed.surfaceHeight;
+            x += panel.x;
+            y += panel.y;
+            output = layer->output;
+            // This surface ignores the other panels itself.
+            wholeOutput = layer->exclusiveZone == -1;
+            break;
+        }
+        const XdgSurfaceHot* const parent = m_xdgSurfaces.hot(current->parentXdgSurface);
+        if (!parent) {
+            return std::nullopt;
+        }
+        if (const XdgToplevelHot* const toplevel = m_xdgToplevels.hot(parent->toplevel)) {
+            const ViewHot* const vh = m_views.hot(toplevel->view);
+            if (!vh || !vh->mapped) {
+                return std::nullopt;
+            }
+            x += vh->geometry.x;
+            y += vh->geometry.y;
+            output = vh->output;
+            wholeOutput = isViewFullscreen(toplevel->view);
+            fullscreen = fullscreenViewOf(toplevel->view);
+            break;
+        }
+        current = m_xdgPopups.hot(parent->popup);
+        if (!current) {
+            return std::nullopt;
+        }
+        x += current->geometry.x;
+        y += current->geometry.y;
+    }
+    // A window can be on two screens. The popup stays on the one that has the center of its anchor.
+    if (!wholeOutput) {
+        const RectI& anchor = popup.positioner.anchorRect;
+        output = enabledOutputAt(RectI{RectI::clampInt32(x + anchor.x + anchor.width / 2),
+                                       RectI::clampInt32(y + anchor.y + anchor.height / 2), 0, 0},
+                                 output);
+        // A dialog of a fullscreen window has the whole output too, but not on another output.
+        const ViewHot* const cover = m_views.hot(fullscreen);
+        wholeOutput = cover && cover->output == output;
+    }
+    const OutputHot* const oh = m_outputs.hot(output);
+    if (!oh || oh->logicalGeometry.isEmpty()) {
+        return std::nullopt;
+    }
+    RectI area = wholeOutput || oh->usableArea.isEmpty() ? oh->logicalGeometry : oh->usableArea;
+    if (const RectI own = panel.intersected(oh->logicalGeometry); !own.isEmpty()) {
+        // The usable area leaves out each panel. A menu can cover the panel that it belongs to.
+        area = area.united(own);
+    }
+    return RectI{RectI::clampInt32(area.x - x), RectI::clampInt32(area.y - y), area.width, area.height};
+}
+
+RectI Compositor::placeXdgPopup(XdgPopupId popupId) const
+{
+    const XdgPopupHot* const popup = m_xdgPopups.hot(popupId);
+    if (!popup) {
+        return {};
+    }
+    const std::optional<RectI> area = areaForPopup(*popup);
+    return area ? popupPlaceWithin(popup->positioner, *area) : popupPlace(popup->positioner);
+}
+
+void Compositor::syncReactivePopups()
+{
+    for (const XdgPopupId id : m_xdgPopups.ids()) {
+        XdgPopupHot* const popup = m_xdgPopups.hot(id);
+        const XdgSurfaceHot* const xdg = popup ? m_xdgSurfaces.hot(popup->xdgSurface) : nullptr;
+        if (!xdg || !popup->positioner.reactive || !xdg->initialConfigureSent || xdg->queuedResets > 0) {
+            continue;
+        }
+        if (popup->hasPendingGeometry) {
+            continue; // The client gets the newest place after its answer, so a slow one still follows.
+        }
+        const std::optional<RectI> area = areaForPopup(*popup);
+        const RectI place = area ? popupPlaceWithin(popup->positioner, *area) : popup->geometry;
+        if (place == popup->geometry) {
+            continue;
+        }
+        popup->pendingGeometry = place;
+        popup->hasPendingGeometry = true;
+        popup->pendingGeometrySerial = m_xdgShell.sendPopupConfigure(id, place.x, place.y, place.width, place.height);
+    }
 }
 
 void Compositor::cropViewUntilLayoutCompletes(ViewId viewId)
