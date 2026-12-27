@@ -13192,6 +13192,9 @@ bool Compositor::setViewFloating(ViewId viewId, bool floating)
                 m_xdgSessionManagement.onToplevelStateChanged(vh->toplevel, /*persistNow=*/true);
             }
         }
+        if (m_placementObserver.onViewFloatChosen) {
+            m_placementObserver.onViewFloatChosen(m_placementObserver.userData, viewId, floating);
+        }
         return true;
     }
     const TabGroupId gid = vh->tabGroup;

@@ -448,6 +448,7 @@ private:
     void queueZoneFrames();
     void syncZoneFrames();
     static void cbViewStateChanged(void* userData, ViewId id);
+    static void cbViewFloatChosen(void* userData, ViewId id, bool isFloating);
     static void cbViewSizeHintsChanged(void* userData, ViewId id);
     static bool cbIsViewManagedByPlacement(void* userData, ViewId id);
     static bool cbViewMoveResizeStarted(void* userData, ViewId id, bool isResize, std::uint32_t edges,
@@ -742,18 +743,49 @@ private:
     void takeFloatLeftByMinimize(ViewId id);
     /// The workspace or the window changed. Reports a float that the engine refused while the window was hidden.
     void reportRefusedFloat(ViewId id);
-    void holdRefusedFloat(ViewId id);
     /// The window lost its place on a workspace out of view, or got it back. Tiling then lays that workspace out again.
     void queueHiddenLayoutsOf(ViewId id);
     /// The new frames of a workspace out of view, so that its windows can draw them before the workspace shows.
     void applyHiddenTiles(const PhosphorProtocol::TileRequestList& requests);
     /// Asks again for the layouts of the windows that applyHiddenTiles() left out and that do not show any more.
     void queueSkippedHiddenLayouts();
+    struct WantedFloat;
+    /// Keeps the choice of the user until an engine can take it. A choice for a window that does not show can be one
+    /// @p isForAll workspaces of it.
+    void holdRefusedFloat(ViewId id, bool isFloating, bool isForAll);
+    /// The mode of a workspace in view changed, and a choice can wait for that mode.
+    void reportRefusedFloatsInView();
+    void queueRefusedFloatsInView();
+    /// The same for a float in a tiling mode of which no engine knows, for example one from the session of the client.
+    void holdUnknownFloat(ViewId id);
+    /// The engine took a choice for the workspace in view.
+    void dropRefusedFloatInView(ViewId id);
+    /// Tells the engine that the user floats the window, or ends its float.
+    void reportChoice(ViewId id, bool isFloating, bool isForAll);
+    /// The user asks for a float, or for its end, and the window has that state already.
+    void handleViewFloatChosen(ViewId id, bool isFloating);
+    /// Whether @p wanted counts in the mode that runs on the workspace of the window.
+    [[nodiscard]] bool countsNow(ViewId id, const WantedFloat& wanted) const;
+    /// The choice that the engine still has to hear of on the workspace of now, or null.
+    [[nodiscard]] const WantedFloat* wantedFloatNow(ViewId id) const;
+    [[nodiscard]] bool isOnSeveralWorkspaces(ViewId id) const;
+    /// A window that was minimized or fullscreen during a switch takes the float of the workspace that shows now.
+    void endFloatOfBefore(ViewId member);
+    /// Whether the float that the engine still has to hear of is one of another workspace than the one in view.
+    [[nodiscard]] bool isRefusedElsewhere(ViewId id) const;
+    /// A window on several workspaces has its own float on each. It gets the one of the workspace that shows now.
+    void takeFloatOfWorkspace(ViewId id);
+    /// Whether the engine of the tiling mode that runs for @p id knows its float as one of the user.
+    [[nodiscard]] bool isFloatOfUserInTiling(ViewId id) const;
+    /// The engine knows who made a float that it brings back, for example after a restart.
+    void takeChoiceOfEngine(ViewId id);
     /// Gives a window the zone that waits in its record for the workspace of now. No engine told of the end of its
     /// float, so none gives it the zone.
     void takeZoneOfRecord(ViewId id);
     /// Whether the engine still has to hear of the float. A float in a tiling mode ends when the workspace snaps.
     [[nodiscard]] bool isRefusedFloat(ViewId id) const;
+    /// True when the window @p id shows and the engine has it without a float.
+    [[nodiscard]] bool isFloatEndTaken(ViewId id) const;
     /// The workspace in view if the shown tab of the group of @p id is on it, else the own workspace of that tab.
     [[nodiscard]] WorkspaceId workspaceOfGroup(ViewId id) const;
     /// The mode that runs on workspaceOfGroup().
@@ -998,15 +1030,30 @@ private:
     QHash<std::uint64_t, QSize> m_reportedMinSizes;
     QHash<std::uint64_t, QString> m_pendingEngineScreen;
     QSet<std::uint64_t> m_floatingViews;
-    /// The engine keeps the place of these floats until their workspace shows. The mode is that of the float.
-    QHash<std::uint64_t, WorkspaceLayoutMode> m_refusedFloats;
+    /// A float of the user, or its end, that the engine did not take. It counts for this workspace in this mode only.
+    struct WantedFloat
+    {
+        WorkspaceId workspace;
+        WorkspaceLayoutMode mode = WorkspaceLayoutMode::Default;
+        bool isFloating = true;
+    };
+    struct RefusedFloat
+    {
+        /// The workspace in view. When the window does not show, the user means all of its workspaces.
+        std::vector<WantedFloat> wanted;
+        bool waits = false; ///< The window showed with another state since.
+    };
+    /// The engine keeps the place of these windows until their workspace shows.
+    QHash<std::uint64_t, RefusedFloat> m_refusedFloats;
+    /// These windows were minimized or fullscreen when another workspace showed. Their float is the one from before.
+    QSet<std::uint64_t> m_floatsOfBefore;
+    QSet<std::uint64_t> m_dialogFloats; ///< These windows float because they are dialogs
+    bool m_reportsFloatsInView = false; ///< syncZoneFrames() tells the engines of the refused floats
     /// The windows that a tiling engine let go of a moment ago, until syncZoneFrames(). A float that the engines give
     /// one of them now is not of the user (ViewHot::floatsWithoutChoice).
     QSet<std::uint64_t> m_releasedTiles;
     /// These windows were in view, for example by a tag, when their workspace out of view got a layout.
     QSet<std::uint64_t> m_skippedHiddenTiles;
-    /// The same for the windows that the user floated in that engine. They float in the next tiling engine too.
-    QSet<std::uint64_t> m_releasedUserFloats;
     /// Tabs that are not in the engines, each with the first tab of its group, which holds the tile.
     QHash<std::uint64_t, std::uint64_t> m_tileHolders;
     QSet<std::uint64_t> m_fullscreenViews;

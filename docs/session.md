@@ -230,6 +230,11 @@ that floats goes back to them. A window that the user drops outside of the layou
 snapping setting for the old size of a window can turn this off for a zone. The size of the zone is then its own. When
 the user changes the size or the place of a floating window, that is its own one from then on. It stays over a restart.
 
+Snapping, tiling and scrolling each keep their own float of a window on a workspace. A float in one of them does not
+change what the others know of the window. A tiling or scrolling layout that does not know the window yet starts from the
+float that the user made in snapping. A window that only had no zone, or that the user dragged out of one, gets a tile
+there. The session keeps this difference. A window that joins a tab group takes the state of the group.
+
 In a workspace that snaps, a window goes back to the zone that the last window of its application had there. This works
 after the window closes and after a restart of the session. A window that the user floated goes back to its old place and
 floats. The window opens in its place directly, and the first size that the client gets is the one of the zone. When

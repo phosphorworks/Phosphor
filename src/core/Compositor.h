@@ -1187,6 +1187,9 @@ struct PlacementObserver
     void (*onActiveOutputChanged)(void* userData) = nullptr;
     void (*onViewMetadataChanged)(void* userData, ViewId id) = nullptr;
     void (*onViewStateChanged)(void* userData, ViewId id) = nullptr;
+    /// The user asks for a float, or for its end, and the view has that state already. A float is one of the user from
+    /// now on.
+    void (*onViewFloatChosen)(void* userData, ViewId id, bool isFloating) = nullptr;
     /// Fired when the minimum a view tiles at can change: the client changes its size hints (an
     /// xdg_toplevel min or max size in a commit, or X11 WM_NORMAL_HINTS, also after an XWayland
     /// scale change converts them again), or a change of the decoration style, the decoration
