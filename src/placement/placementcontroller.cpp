@@ -2955,7 +2955,12 @@ QString PlacementController::screenPartOf(ViewId id, const QString& screenId) co
     // A hidden tab is where its group is, and a maximized window is where its own place is.
     const ViewId shown = m_compositor->shownTabFor(id);
     const RectI own = m_compositor->ownFrame(shown);
-    const RectI frame = own.isEmpty() ? m_compositor->viewFrameGeometry(shown) : own;
+    RectI frame = own;
+    if (const ViewHot* const vh = m_compositor->views().hot(shown); vh && own.isEmpty()) {
+        // A window that waits for a size from its client has no frame of its own. viewFrameGeometry() would ask for the
+        // place in the engine, and that asks for the part again. A fullscreen window has no border.
+        frame = m_compositor->isViewFullscreen(shown) ? vh->geometry : m_compositor->placeFrame(shown, vh->geometry);
+    }
     if (frame.isEmpty()) {
         return screenId;
     }

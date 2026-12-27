@@ -1488,15 +1488,18 @@ struct SplitFixture : ModeFixture
     const QString left = PhosphorIdentity::VirtualScreenId::make(QStringLiteral("OUT-1"), 0);
     const QString right = PhosphorIdentity::VirtualScreenId::make(QStringLiteral("OUT-1"), 1);
 
-    bool init(const QString& name, double border)
+    /// @p isStacked gives an upper part in place of the left one, and a lower part in place of the right one.
+    bool init(const QString& name, double border, bool isStacked = false)
     {
         if (!ModeFixture::init(name)) {
             return false;
         }
         const QString output = QStringLiteral("OUT-1");
         PhosphorScreens::VirtualScreenConfig config{output, {}};
-        config.screens.append({left, output, QStringLiteral("Left"), QRectF(0, 0, border, 1), 0});
-        config.screens.append({right, output, QStringLiteral("Right"), QRectF(border, 0, 1 - border, 1), 1});
+        config.screens.append(
+            {left, output, QStringLiteral("Left"), isStacked ? QRectF(0, 0, 1, border) : QRectF(0, 0, border, 1), 0});
+        config.screens.append({right, output, QStringLiteral("Right"),
+                               isStacked ? QRectF(0, border, 1, 1 - border) : QRectF(border, 0, 1 - border, 1), 1});
         return placement->runtime()->screenManager()->setVirtualScreenConfig(output, config) && settle();
     }
 
@@ -18347,6 +18350,58 @@ return plugin
         QCOMPARE(settings->disabledDesktops(kMode).size(), 1);
         QVERIFY(ipc.setLayoutMode({}, QStringLiteral("scroll")));
         QVERIFY(settings->disabledDesktops(kMode).isEmpty());
+    }
+
+    /// A window opens maximized or fullscreen on a split monitor, and leaves the state. It has a part also while its
+    /// client chooses a size.
+    void testAWindowLeavesAStateOnASplitMonitor_data()
+    {
+        QTest::addColumn<bool>("isMaximized");
+        QTest::addColumn<double>("border");
+        for (const double border : {0.3, 0.7}) {
+            QTest::addRow("maximized, border at %g", border) << true << border;
+            QTest::addRow("fullscreen, border at %g", border) << false << border;
+        }
+    }
+    void testAWindowLeavesAStateOnASplitMonitor()
+    {
+        QFETCH(const bool, isMaximized);
+        QFETCH(const double, border);
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-splitstate"), border));
+        QVERIFY(f.windows[0].create(f.client, f.comp, "app.state", "State", 1200, 800, [&](xdg_toplevel* toplevel) {
+            if (isMaximized) {
+                xdg_toplevel_set_maximized(toplevel);
+            } else {
+                xdg_toplevel_set_fullscreen(toplevel, nullptr);
+            }
+        }));
+        QVERIFY(f.settle());
+        const ViewId view = f.comp.stackingOrder().back();
+        QCOMPARE(f.comp.views().hot(view)->geometry, (RectI{0, 0, 1200, 800}));
+        QVERIFY(isMaximized ? f.comp.setViewMaximized(view, false) : f.comp.setViewFullscreen(view, false));
+        // The window still has the area of the state, and its center is in the larger part.
+        QCOMPARE(f.placement->engineScreenForView(view), border < 0.5 ? f.right : f.left);
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(view));
+        QVERIFY(PhosphorIdentity::VirtualScreenId::isVirtual(f.placement->engineScreenForView(view)));
+    }
+
+    /// The monitor has an upper and a lower part. The center of a fullscreen window is just below the border. A title
+    /// bar above it would move the center to the other part.
+    void testAFullscreenWindowOnASplitMonitorHasNoTitleBar()
+    {
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-splitfull"), 0.49, /*isStacked=*/true));
+        QVERIFY(f.windows[0].create(f.client, f.comp, "app.full", "Full", 1200, 800, [](xdg_toplevel* toplevel) {
+            xdg_toplevel_set_fullscreen(toplevel, nullptr);
+        }));
+        const ViewId view = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(view, true);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(view), (RectI{0, 0, 1200, 800}));
+        QVERIFY(f.comp.placeFrame(view, RectI{0, 0, 1200, 800}).y < -20);
+        QCOMPARE(f.placement->engineScreenForView(view), f.right);
     }
 
     /// "Off" with a key acts on the part of a split monitor that the user works in.
