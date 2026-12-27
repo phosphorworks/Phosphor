@@ -18332,6 +18332,33 @@ return plugin
         QVERIFY(told.first().at(0).toString().endsWith(QStringLiteral("Using the defaults.")));
     }
 
+    /// So does a mistake in the rules, and an empty file of rules.
+    void testMistakeInTheRulesOfTheEngine()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-rulemistake")));
+        const QString path = f.placement->runtime()->settings()->rulesFilePath();
+        const auto writeRules = [&path](const QByteArray& json) {
+            QFile file(path);
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(json) == json.size();
+        };
+        const QJsonObject wrong{{QStringLiteral("id"), QUuid::createUuid().toString()},
+                                {QStringLiteral("name"), QStringLiteral("Wrong")},
+                                {QStringLiteral("enabled"), QStringLiteral("yes")}};
+        const QJsonObject root{{QStringLiteral("_version"), PhosphorRules::RuleSet::SchemaVersion},
+                               {QStringLiteral("rules"), QJsonArray{wrong}}};
+        QSignalSpy told(f.placement.get(), &PlacementController::engineFileMistake);
+        QVERIFY(writeRules(QJsonDocument(root).toJson()));
+        QTRY_COMPARE(told.count(), 1);
+        QVERIFY2(told.first().at(0).toString().startsWith(QStringLiteral("rules.json: in the rule \"Wrong\", ")),
+                 qPrintable(told.first().at(0).toString()));
+        told.clear();
+        QVERIFY(writeRules({}));
+        QTRY_COMPARE(told.count(), 1);
+        QVERIFY2(told.first().at(0).toString().startsWith(QStringLiteral("rules.json: the file is empty. ")),
+                 qPrintable(told.first().at(0).toString()));
+    }
+
     void testModeThatTheEngineCannotSave_data()
     {
         QTest::addColumn<QString>("from");
