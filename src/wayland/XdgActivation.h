@@ -56,6 +56,8 @@ private:
         SurfaceId sourceSurface;
         /// The client asked for the token with the serial of a recent input event, or a command made it.
         bool byUserAction = false;
+        /// The client that asked, or null for a command. Only to compare: the client can be gone.
+        const wl_client* client = nullptr;
         std::uint64_t createdAtNs = 0;
     };
 
@@ -76,7 +78,8 @@ private:
     static void activate(wl_client* client, wl_resource* resource, const char* token, wl_resource* surfaceResource);
 
     [[nodiscard]] std::string generateToken();
-    [[nodiscard]] std::string issueToken(std::string appId, SurfaceId sourceSurface, bool byUserAction);
+    [[nodiscard]] std::string issueToken(std::string appId, SurfaceId sourceSurface, bool byUserAction,
+                                         const wl_client* client);
 
     Compositor* m_compositor = nullptr;
     wl_global* m_global = nullptr;

@@ -1394,6 +1394,8 @@ void XwaylandWm::onClientMessage(const xcb_client_message_event_t& ev)
         rec->activatesAtMap =
             willMap && (!viewMapped || (rec->surface.isValid() && rec->surface == rec->surfaceBeforeUnmap));
         if (viewMapped) {
+            // A taskbar or a tool has the source 2 there, and the window itself has 1.
+            const Compositor::UserAct userActs(*m_compositor, ev.data.data32[0] == 2);
             activateView(*rec);
         }
         return;
@@ -1781,8 +1783,23 @@ void XwaylandWm::readWindowTypeProperty(X11WindowRecord& rec)
 
 void XwaylandWm::syncSecondaryView(const X11WindowRecord& rec)
 {
-    if (m_compositor && rec.view.isValid()) {
-        m_compositor->setXwaylandViewSecondary(rec.view, rec.isSpecialType || rec.transientFor != XCB_WINDOW_NONE);
+    if (!m_compositor) {
+        return;
+    }
+    const auto sync = [this](const X11WindowRecord& window) {
+        if (window.view.isValid()) {
+            const auto parent = m_windows.find(window.transientFor);
+            m_compositor->setXwaylandViewSecondary(window.view,
+                                                   window.isSpecialType || window.transientFor != XCB_WINDOW_NONE,
+                                                   parent != m_windows.end() ? parent->second.view : ViewId{});
+        }
+    };
+    sync(rec);
+    // A dialog can have its view before its parent has one.
+    for (const auto& [id, other] : m_windows) {
+        if (other.transientFor == rec.window) {
+            sync(other);
+        }
     }
 }
 

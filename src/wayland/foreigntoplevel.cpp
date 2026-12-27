@@ -612,6 +612,7 @@ void ForeignToplevelGlobal::wlrHandleActivate(wl_client*, wl_resource* resource,
     if (!h || !h->owner || !h->owner->m_compositor || h->closed || !h->view.isValid()) {
         return;
     }
+    const Compositor::UserAct userActs(*h->owner->m_compositor);
     (void)h->owner->m_compositor->showAndFocusView(h->view);
 }
 

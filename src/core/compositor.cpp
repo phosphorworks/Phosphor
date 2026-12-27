@@ -27,6 +27,7 @@
 
 #include <random>
 #include <algorithm>
+#include <functional>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -36,6 +37,9 @@
 namespace Phosphor {
 
 namespace {
+
+/// The time in which a client asks for the focus of a window that opens, and in which a rule places it.
+constexpr std::uint64_t kOpeningNs = 5'000'000'000ULL;
 
 /// The deepest subsurface tree that the walks of a tree follow.
 constexpr int kMaxSubsurfaceDepth = 64;
@@ -468,6 +472,7 @@ void Compositor::shutdown()
     m_flushCallbacksScratch.clear();
     m_presentedFeedbacksScratch.clear();
     m_stackingOrder.clear();
+    m_raiseOrder.clear();
     m_bufferResourceMap.clear();
     destroyAllGhosts();
     for (const LayoutCrossfadeState& cf : m_layoutCrossfades) {
@@ -5199,7 +5204,7 @@ XdgToplevelId Compositor::createXdgToplevel(XdgSurfaceId xdgSurface, wl_resource
     const ViewId viewId = m_views.emplace(viewHot, std::move(viewCold));
     m_scene.setView(viewRoot, viewId);
     m_scene.setView(sh->contentNode, viewId);
-    m_stackingOrder.push_back(viewId);
+    stackNewView(viewId);
 
     XdgToplevelHot hot;
     hot.xdgSurface = xdgSurface;
@@ -5376,7 +5381,7 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
             m_scene.destroyNode(vh->viewRootNode);
         }
     }
-    m_stackingOrder.erase(std::remove(m_stackingOrder.begin(), m_stackingOrder.end(), viewId), m_stackingOrder.end());
+    unstackView(viewId);
     m_views.erase(viewId);
     m_xdgToplevels.erase(id);
     if (wasActive || m_input.activeView() == viewId) {
@@ -5402,6 +5407,8 @@ XdgPopupId Compositor::createXdgPopup(XdgSurfaceId xdgSurface, XdgSurfaceId pare
         if (!parentSurf || !m_scene.reparent(sh->containerNode, parentSurf->containerNode)) {
             return {};
         }
+        // A menu is above all windows. It keeps the place, the opacity and the effects of its own one.
+        m_scene.setInFrontOfLayer(sh->containerNode, m_scene.isAncestor(m_layerWindows, sh->containerNode));
     }
 
     XdgPopupHot hot;
@@ -5437,6 +5444,7 @@ void Compositor::destroyXdgPopup(XdgPopupId id)
         m_scene.setEnabled(sh->containerNode, false);
         m_scene.setEnabled(sh->contentNode, false);
         m_scene.reparent(sh->containerNode, m_scene.root());
+        m_scene.setInFrontOfLayer(sh->containerNode, false);
         clearSurfaceOutputs(pop->surface);
     }
     m_xdgPopups.erase(id);
@@ -5444,30 +5452,248 @@ void Compositor::destroyXdgPopup(XdgPopupId id)
 
 void Compositor::raiseView(ViewId id)
 {
-    const ViewHot* const vh = m_views.hot(id);
-    if (!vh) {
+    const auto it = std::ranges::find(m_raiseOrder, id);
+    if (it == m_raiseOrder.end()) {
         return;
     }
-    const auto it = std::find(m_stackingOrder.begin(), m_stackingOrder.end(), id);
-    if (it != m_stackingOrder.end()) {
-        m_stackingOrder.erase(it);
-        m_stackingOrder.push_back(id);
+    std::rotate(it, it + 1, m_raiseOrder.end());
+    if (m_userActs) {
+        coverNewViews(id);
+    } else {
+        keepNewViewsRaised(id);
     }
-    m_scene.raiseToTop(vh->viewRootNode);
+    restackViews();
+    // The picture of a window that closes can still be above it, also when no window moved.
+    const NodeId root = m_views.hot(id)->viewRootNode;
+    const auto next = std::ranges::find(m_stackingOrder, id) + 1;
+    if (next == m_stackingOrder.end()) {
+        m_scene.raiseToTop(root);
+    } else if (const NodeId above = m_views.hot(*next)->viewRootNode; m_scene.hot(above)->prevSibling != root) {
+        m_scene.placeBefore(root, above);
+    }
 }
 
 void Compositor::lowerView(ViewId id)
 {
-    const ViewHot* const vh = m_views.hot(id);
-    if (!vh) {
+    const auto it = std::ranges::find(m_raiseOrder, id);
+    if (it == m_raiseOrder.end()) {
         return;
     }
-    const auto it = std::find(m_stackingOrder.begin(), m_stackingOrder.end(), id);
-    if (it != m_stackingOrder.end()) {
-        m_stackingOrder.erase(it);
-        m_stackingOrder.insert(m_stackingOrder.begin(), id);
+    std::rotate(m_raiseOrder.begin(), it, it + 1);
+    m_views.hot(id)->mapSerial = 0;
+    restackViews();
+    if (m_stackingOrder.front() == id) {
+        m_scene.lowerToBottom(m_views.hot(id)->viewRootNode);
     }
-    m_scene.lowerToBottom(vh->viewRootNode);
+}
+
+void Compositor::stackNewView(ViewId id)
+{
+    m_raiseOrder.push_back(id);
+    m_stackingOrder.push_back(id);
+    restackViews();
+}
+
+void Compositor::unstackView(ViewId id)
+{
+    std::erase(m_raiseOrder, id);
+    std::erase(m_stackingOrder, id);
+}
+
+ViewId Compositor::parentViewOf(ViewId id) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(id);
+    if (!vh) {
+        return {};
+    }
+    if (vh->isXwayland) {
+        return m_views.cold(id)->xwaylandParent;
+    }
+    const XdgToplevelHot* const own = m_xdgToplevels.hot(vh->toplevel);
+    if (!own) {
+        return {};
+    }
+    const XdgToplevelHot* const parent = m_xdgToplevels.hot(own->parent);
+    const XdgToplevelHot* const foreign = m_xdgToplevels.hot(own->foreignParent);
+    return parent ? parent->view : foreign ? foreign->view : ViewId{};
+}
+
+bool Compositor::isActiveFullscreen(ViewId id) const noexcept
+{
+    // The focus can be on no window, for example with the pointer over the wallpaper of another output. The last
+    // active window counts then.
+    ViewId view = m_input.activeView();
+    if (!view.isValid()) {
+        const auto last = std::ranges::find_if(m_focusHistory, [this](ViewId other) {
+            return m_views.alive(other);
+        });
+        view = last != m_focusHistory.end() ? *last : ViewId{};
+    }
+    const ViewHot* const active = m_views.hot(view);
+    if (!active || !isViewFullscreen(id)) {
+        return false;
+    }
+    if (active->output != m_views.hot(id)->output) {
+        return true;
+    }
+    for (int depth = 0; depth < MaxParentDepth && view.isValid(); ++depth) {
+        if (view == id) {
+            return true;
+        }
+        view = parentViewOf(view);
+    }
+    return false;
+}
+
+ViewId Compositor::fullscreenViewOf(ViewId id) const noexcept
+{
+    for (int depth = 0; depth < MaxParentDepth && id.isValid() && !isViewFullscreen(id); ++depth) {
+        id = parentViewOf(id);
+    }
+    return isViewFullscreen(id) ? id : ViewId{};
+}
+
+void Compositor::coverNewViews(ViewId id)
+{
+    if (ViewHot* const fullscreen = m_views.hot(fullscreenViewOf(id))) {
+        fullscreen->coverSerial = ++m_stackSerial;
+    }
+}
+
+void Compositor::keepNewViewsRaised(ViewId id)
+{
+    const ViewId shown = fullscreenViewOf(id);
+    // A window that does not show is over no other one.
+    const ViewHot* const fullscreen = isViewVisibleOnActiveWorkspace(shown) ? m_views.hot(shown) : nullptr;
+    const auto isNew = [&](ViewId other) {
+        const ViewHot* const vh = m_views.hot(other);
+        return vh->output == fullscreen->output && isViewVisibleOnActiveWorkspace(other)
+            && vh->mapSerial > fullscreen->coverSerial;
+    };
+    // A dialog that opens is new too, and comes in front of the others.
+    if (fullscreen && fullscreen->coverSerial != 0 && !isNew(id)) {
+        std::ranges::stable_partition(m_raiseOrder, std::not_fn(isNew));
+    }
+}
+
+void Compositor::syncNewViews()
+{
+    for (const ViewId id : m_raiseOrder) {
+        ViewHot* const vh = m_views.hot(id);
+        // A rule can give a window that opens another place some time after the map.
+        if (!vh->mapOutput.isValid() || currentMonotonicNs() - vh->mapNs <= kOpeningNs) {
+            vh->mapOutput = vh->output;
+            vh->mapWorkspace = vh->workspace;
+        } else if (vh->mapOutput != vh->output || vh->mapWorkspace != vh->workspace) {
+            vh->mapSerial = 0;
+        }
+        if (!isViewFullscreen(id)) {
+            vh->coverSerial = 0;
+        } else if (vh->coverSerial == 0 || vh->coverOutput != vh->output || vh->coverWorkspace != vh->workspace) {
+            vh->coverSerial = ++m_stackSerial;
+            vh->coverOutput = vh->output;
+            vh->coverWorkspace = vh->workspace;
+        }
+    }
+}
+
+bool Compositor::isNewOverFullscreen(ViewId id) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(id);
+    if (vh->mapSerial == 0 || std::ranges::contains(m_restackFullscreen, id)) {
+        return false;
+    }
+    bool isNew = false;
+    for (const ViewId other : m_restackFullscreen) {
+        const ViewHot* const fullscreen = m_views.hot(other);
+        if (fullscreen->output != vh->output) {
+            continue;
+        }
+        if (fullscreen->coverSerial == 0 || fullscreen->coverSerial > vh->mapSerial) {
+            return false;
+        }
+        isNew = true;
+    }
+    return isNew;
+}
+
+Compositor::StackLayer Compositor::stackLayerOf(ViewId id) const noexcept
+{
+    if (const ViewHot* const own = m_views.hot(id); own && own->keepBelow) {
+        return StackLayer::Below;
+    } else if (own && isNewOverFullscreen(id)) {
+        return StackLayer::New;
+    }
+    // A dialog goes with its parent, or the parent would cover it.
+    StackLayer layer = StackLayer::Normal;
+    for (int depth = 0; depth < MaxParentDepth; ++depth) {
+        const ViewHot* const view = m_views.hot(id);
+        if (!view) {
+            break;
+        }
+        if (!view->keepBelow && isActiveFullscreen(id)) {
+            return StackLayer::ActiveFullscreen;
+        }
+        if (view->keepAbove) {
+            layer = StackLayer::Above;
+        }
+        id = parentViewOf(id);
+    }
+    return layer;
+}
+
+void Compositor::restackViews()
+{
+    // The layers part the order in which the windows came to the front. So a window that leaves its layer goes back
+    // to its place between the others.
+    m_restackFullscreen.clear();
+    std::ranges::copy_if(m_raiseOrder, std::back_inserter(m_restackFullscreen), [this](ViewId id) {
+        return isViewFullscreen(id) && !m_views.hot(id)->keepBelow && isViewVisibleOnActiveWorkspace(id)
+            && isActiveFullscreen(id);
+    });
+    m_restackLayers.clear();
+    std::ranges::transform(m_raiseOrder, std::back_inserter(m_restackLayers), [this](ViewId id) {
+        return stackLayerOf(id);
+    });
+    m_restackScratch.clear();
+    for (const StackLayer layer :
+         {StackLayer::Below, StackLayer::Normal, StackLayer::Above, StackLayer::ActiveFullscreen, StackLayer::New}) {
+        for (std::size_t i = 0; i < m_raiseOrder.size(); ++i) {
+            if (m_restackLayers[i] == layer) {
+                m_restackScratch.push_back(m_raiseOrder[i]);
+            }
+        }
+    }
+    if (m_restackScratch == m_stackingOrder) {
+        return;
+    }
+    // The scene has other nodes between the windows, so only the windows that move get a new place in it.
+    const auto rootOf = [this](ViewId id) {
+        return m_views.hot(id)->viewRootNode;
+    };
+    // Each loop puts one window at its place from the top down.
+    for (auto i = std::ssize(m_restackScratch) - 1; i >= 0; --i) {
+        const ViewId id = m_restackScratch[i];
+        const ViewId now = m_stackingOrder[i];
+        if (now == id) {
+            continue;
+        }
+        const auto at = m_stackingOrder.begin() + i;
+        // One window goes down: the ones that it leaves behind keep their nodes.
+        const auto below = std::ranges::find(m_restackScratch, now) - m_restackScratch.begin();
+        if (std::equal(m_stackingOrder.begin() + below, at, m_restackScratch.begin() + below + 1)) {
+            m_scene.placeBefore(rootOf(now), rootOf(m_restackScratch[below + 1]));
+            std::rotate(m_stackingOrder.begin() + below, at, at + 1);
+            continue;
+        }
+        if (i + 1 == std::ssize(m_restackScratch)) {
+            m_scene.raiseToTop(rootOf(id));
+        } else {
+            m_scene.placeBefore(rootOf(id), rootOf(m_restackScratch[i + 1]));
+        }
+        const auto from = std::ranges::find(m_stackingOrder, id);
+        std::rotate(from, from + 1, at + 1);
+    }
 }
 
 void Compositor::flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOutput)
@@ -5585,6 +5811,9 @@ void Compositor::applyCommits()
     (void)tryCompleteLayoutTransaction(nowNs);
     drainCommits();
     settleWorkspaces();
+    // A window can go to another output, and a dialog can lose its parent.
+    syncNewViews();
+    restackViews();
     // A panel that hides again after the overview is no motion of the pointer.
     syncTopLayerFullscreenVisibility(/*mayMoveFocus=*/!m_focusWaitsForPointer);
     if (m_scene.isDirty()) {
@@ -7184,7 +7413,7 @@ void Compositor::setRaiseOnFocus(bool enabled) noexcept
 SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, std::int64_t originY, double globalX,
                                          double globalY, double screenX, double screenY, ViewId currentView,
                                          std::uint32_t depth, double& outLocalX, double& outLocalY, ViewId* outView,
-                                         ViewId excludeView) const noexcept
+                                         ViewId excludeView, HitPart part) const noexcept
 {
     constexpr std::uint32_t MaxSceneDepth = 128;
     if (depth >= MaxSceneDepth) {
@@ -7193,6 +7422,12 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
     const NodeHot* const nh = m_scene.hot(nodeId);
     if (!nh || !hasNodeFlag(nh->flags, NodeFlags::Enabled)) {
         return {};
+    }
+    if (hasNodeFlag(nh->flags, NodeFlags::InFrontOfLayer)) {
+        if (part == HitPart::BehindFront) {
+            return {};
+        }
+        part = HitPart::All;
     }
     const std::int64_t gx = originX + static_cast<std::int64_t>(nh->localGeometry.x);
     const std::int64_t gy = originY + static_cast<std::int64_t>(nh->localGeometry.y);
@@ -7224,20 +7459,36 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
     }
 
     // Walk children top-to-bottom (lastChild -> prevSibling).
-    for (NodeId child = nh->lastChild; child.isValid();) {
-        const NodeHot* const ch = m_scene.hot(child);
-        if (!ch) {
-            break;
+    const auto hitChildren = [&](HitPart childPart) -> SurfaceId {
+        for (NodeId child = nh->lastChild; child.isValid();) {
+            const NodeHot* const ch = m_scene.hot(child);
+            if (!ch) {
+                break;
+            }
+            const NodeId prev = ch->prevSibling;
+            const SurfaceId hit = hitTestNodeReverse(child, gx, gy, testX, testY, screenX, screenY, effectiveView,
+                                                     depth + 1, outLocalX, outLocalY, outView, excludeView, childPart);
+            if (hit.isValid()) {
+                return hit;
+            }
+            child = prev;
         }
-        const NodeId prev = ch->prevSibling;
-        const SurfaceId hit = hitTestNodeReverse(child, gx, gy, testX, testY, screenX, screenY, effectiveView,
-                                                 depth + 1, outLocalX, outLocalY, outView, excludeView);
-        if (hit.isValid()) {
+        return {};
+    };
+    if (nodeId == m_layerWindows && m_xdgPopups.size() > 0) {
+        // The order of Scene::flatten(): the menus of all windows are in front of the windows.
+        if (const SurfaceId hit = hitChildren(HitPart::Front); hit.isValid()) {
             return hit;
         }
-        child = prev;
+        part = HitPart::BehindFront;
+    }
+    if (const SurfaceId hit = hitChildren(part); hit.isValid()) {
+        return hit;
     }
 
+    if (part == HitPart::Front) {
+        return {};
+    }
     if (nh->kind == NodeKind::Surface && nh->surface.isValid()) {
         const SurfaceHot* const sh = m_surfaces.hot(nh->surface);
         const SurfaceCold* const sc = m_surfaces.cold(nh->surface);
@@ -7368,7 +7619,10 @@ SurfaceId Compositor::topOrOverlayLayerSurfaceAt(double globalX, double globalY,
 
 void Compositor::focusTopmostMappedView()
 {
-    for (auto it = m_stackingOrder.rbegin(); it != m_stackingOrder.rend(); ++it) {
+    // The compositor chooses here, also when the user closed a window.
+    const UserAct userActs(*this, false);
+    // The window that came to the front last, and not one that only stays above.
+    for (auto it = m_raiseOrder.rbegin(); it != m_raiseOrder.rend(); ++it) {
         if (isViewVisibleOnActiveWorkspace(*it)) {
             focusView(*it);
             return;
@@ -7513,11 +7767,16 @@ void Compositor::focusView(ViewId viewId)
     if (prevView == viewId) {
         if (viewId.isValid()) {
             if (const ViewHot* vh = m_views.hot(viewId); vh && isViewVisibleOnActiveWorkspace(viewId)) {
+                if (m_userActs) {
+                    coverNewViews(viewId);
+                    restackViews();
+                }
                 if (!suppressWaylandKb) {
                     m_wlSeat.setKeyboardFocus(vh->surface);
                 }
             } else {
                 m_input.setActiveView(ViewId{});
+                restackViews();
                 if (!suppressWaylandKb) {
                     m_wlSeat.setKeyboardFocus(SurfaceId{});
                 }
@@ -7555,6 +7814,7 @@ void Compositor::focusView(ViewId viewId)
 
     if (!viewId.isValid()) {
         m_input.setActiveView(ViewId{});
+        restackViews();
         if (!suppressWaylandKb) {
             m_wlSeat.setKeyboardFocus(SurfaceId{});
         }
@@ -7570,6 +7830,7 @@ void Compositor::focusView(ViewId viewId)
     ViewHot* const nextVh = m_views.hot(viewId);
     if (!nextVh || !isViewVisibleOnActiveWorkspace(viewId)) {
         m_input.setActiveView(ViewId{});
+        restackViews();
         if (!suppressWaylandKb) {
             m_wlSeat.setKeyboardFocus(SurfaceId{});
         }
@@ -7591,6 +7852,10 @@ void Compositor::focusView(ViewId viewId)
         }
     }
     m_input.setActiveView(viewId);
+    if (m_userActs) {
+        coverNewViews(viewId);
+    }
+    restackViews();
     std::erase_if(m_focusHistory, [this, viewId](ViewId id) {
         return id == viewId || !m_views.alive(id);
     });
@@ -7789,6 +8054,7 @@ void Compositor::endWindowSwitch(bool accept)
     if (m_views.hot(target)->minimized) {
         (void)setViewMinimized(target, false);
     }
+    const UserAct userActs(*this);
     raiseView(target);
     focusView(target);
 }
@@ -7885,7 +8151,7 @@ bool Compositor::focusViewInDirection(WorkspaceDirection direction)
 
     const ViewId current = activeView();
     if (!current.isValid() || !isCandidate(current)) {
-        for (auto it = m_stackingOrder.rbegin(); it != m_stackingOrder.rend(); ++it) {
+        for (auto it = m_raiseOrder.rbegin(); it != m_raiseOrder.rend(); ++it) {
             if (isCandidate(*it)) {
                 const ViewId target = *it;
                 raiseView(target);
@@ -8382,7 +8648,9 @@ bool Compositor::tabIndicatorUnder(double globalX, double globalY, SurfaceId hit
         return false;
     }
     const SurfaceHot* const hitSh = hitSurf.isValid() ? m_surfaces.hot(hitSurf) : nullptr;
-    const bool isOwnClientBody = hitView == owner && hitSh && hitSh->role != SurfaceRole::XdgPopup
+    // The content of a menu can be in a subsurface.
+    const SurfaceHot* const hitRoot = m_surfaces.hot(rootSurfaceOf(hitSurf));
+    const bool isOwnClientBody = hitView == owner && hitSh && hitRoot && hitRoot->role != SurfaceRole::XdgPopup
         && hitSh->role != SurfaceRole::InputPopup
         && !(hitSh->role == SurfaceRole::XwaylandSurface && hitSh->xwaylandOverrideRedirect);
     if (!isOwnClientBody && isSurfaceAboveViewDecoration(hitSurf, hitView, owner)) {
@@ -8445,9 +8713,10 @@ bool Compositor::isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView,
             }
             return true;
         }
-        if (hitView == decView) {
-            return true;
-        }
+    }
+    if (const SurfaceHot* const root = m_surfaces.hot(rootSurfaceOf(hitSurf));
+        root && root->role == SurfaceRole::XdgPopup && hitView.isValid()) {
+        return true; // A menu is in front of all windows.
     }
     if (hitView.isValid()) {
         if (hitView == decView) {
@@ -8680,19 +8949,22 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
                 m_pendingFfmClearFocus = false;
                 m_pendingFfmDeadlineNs = 0;
             } else if (focusCfg.focusFollowsMouseDelayMs == 0) {
-                applyDeferredFocusTarget(targetView, clearFocus);
+                applyDeferredFocusTarget(targetView, clearFocus, sendMotion);
             } else if (m_pendingFfmView != targetView || m_pendingFfmClearFocus != clearFocus
                        || m_pendingFfmDeadlineNs == 0) {
                 m_pendingFfmView = targetView;
                 m_pendingFfmClearFocus = clearFocus;
+                m_pendingFfmByMotion = sendMotion;
                 m_pendingFfmDeadlineNs =
                     nowNs + static_cast<std::uint64_t>(focusCfg.focusFollowsMouseDelayMs) * 1'000'000ULL;
+            } else {
+                m_pendingFfmByMotion = m_pendingFfmByMotion || sendMotion;
             }
         }
     }
 }
 
-void Compositor::applyDeferredFocusTarget(ViewId target, bool clearFocus)
+void Compositor::applyDeferredFocusTarget(ViewId target, bool clearFocus, bool byMotion)
 {
     m_pendingFfmView = ViewId{};
     m_pendingFfmClearFocus = false;
@@ -8704,6 +8976,7 @@ void Compositor::applyDeferredFocusTarget(ViewId target, bool clearFocus)
     }
     const bool prevInPointerUpdate = m_inPointerFocusUpdate;
     m_inPointerFocusUpdate = true;
+    const UserAct userActs(*this, byMotion);
     if (clearFocus) {
         if (m_input.activeView().isValid()) {
             focusView(ViewId{});
@@ -8996,6 +9269,7 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
 
 void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button, bool pressed)
 {
+    const UserAct userActs(*this);
     if (!m_input.trackButtonState(button, pressed)) {
         return;
     }
@@ -10086,6 +10360,7 @@ bool Compositor::handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t key
 
 void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed, bool fromVirtualKeyboard)
 {
+    const UserAct userActs(*this);
     if (fromVirtualKeyboard) {
         notifyUserActivity();
         // Virtual keyboard keys (including keys forwarded by an input method during an active
@@ -10244,6 +10519,7 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
 
 void Compositor::injectKeyRepeat(std::uint32_t timeMs, std::uint32_t evdevKeycode)
 {
+    const UserAct userActs(*this);
     const auto& pressed = m_input.pressedKeys();
     if (std::find(pressed.begin(), pressed.end(), evdevKeycode) == pressed.end()) {
         return;
@@ -10277,6 +10553,7 @@ void Compositor::handleBindAction(void* userData, std::string_view action)
 
 std::expected<bool, BindActionError> Compositor::executeBindAction(std::string_view action)
 {
+    const UserAct userActs(*this);
     const auto parsed = parseBindAction(action);
     if (!parsed) {
         return std::unexpected(parsed.error());
@@ -12169,10 +12446,12 @@ bool Compositor::placeOpeningView(ViewId viewId, const RectI& content)
     return true;
 }
 
-void Compositor::setXwaylandViewSecondary(ViewId viewId, bool secondary)
+void Compositor::setXwaylandViewSecondary(ViewId viewId, bool secondary, ViewId parent)
 {
     if (ViewHot* const vh = m_views.hot(viewId); vh && vh->isXwayland) {
         vh->isSecondaryXwayland = secondary;
+        m_views.cold(viewId)->xwaylandParent = parent;
+        restackViews();
     }
 }
 
@@ -12193,6 +12472,24 @@ void Compositor::offerFocusToNewView(ViewId viewId)
 {
     if (ViewHot* const vh = m_views.hot(viewId)) {
         vh->mappedWithoutFocusNs = currentMonotonicNs();
+        vh->mapSerial = ++m_stackSerial;
+        vh->mapNs = currentMonotonicNs();
+        vh->mapOutput = {};
+        if (isViewFullscreen(viewId)) {
+            vh->coverSerial = ++m_stackSerial;
+            vh->coverOutput = vh->output;
+            vh->coverWorkspace = vh->workspace;
+        }
+        // A motion from before is no choice between the fullscreen window and this one.
+        m_pendingFfmByMotion = false;
+        // The order can be from before a fullscreen window, when a client shows its window again.
+        if (const auto it = std::ranges::find(m_raiseOrder, viewId);
+            it != m_raiseOrder.end() && std::ranges::any_of(m_raiseOrder, [this](ViewId other) {
+                return isViewFullscreen(other) && m_views.hot(other)->mapped;
+            })) {
+            std::rotate(it, it + 1, m_raiseOrder.end());
+        }
+        restackViews();
     }
     if (!m_input.activeView().isValid()) {
         focusView(viewId);
@@ -12216,8 +12513,7 @@ void Compositor::applyActivationsBeforeMap(ViewId viewId)
 bool Compositor::awaitsFirstActivation(const ViewHot& view) const noexcept
 {
     // Clients ask when they show the window. A later request is a call for attention.
-    constexpr std::uint64_t MaxAgeNs = 5'000'000'000ULL;
-    return view.mappedWithoutFocusNs != 0 && currentMonotonicNs() - view.mappedWithoutFocusNs <= MaxAgeNs;
+    return view.mappedWithoutFocusNs != 0 && currentMonotonicNs() - view.mappedWithoutFocusNs <= kOpeningNs;
 }
 
 void Compositor::syncViewVisibility(ViewId viewId)
@@ -13533,6 +13829,14 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
     } else if (vh->isXwayland) {
         vh->xwaylandFullscreen = fullscreen;
     }
+    // A player can end the state for a moment. So the serial goes away with the next commit only, and the state that
+    // comes back covers no new window.
+    if (fullscreen && vh->coverSerial == 0) {
+        vh->coverSerial = ++m_stackSerial;
+        vh->coverOutput = vh->output;
+        vh->coverWorkspace = vh->workspace;
+    }
+    restackViews();
     // The new state decides the size. letClientChooseSize() sets the serial again when the client chooses.
     vh->fitAfterConfigureSerial = 0;
     if (prevFs && !fullscreen) {
@@ -14153,6 +14457,8 @@ bool Compositor::setViewKeepAbove(ViewId viewId, bool keepAbove)
     if (keepAbove) {
         vh->keepBelow = false;
         raiseView(viewId);
+    } else {
+        restackViews();
     }
     if (!vh->ssdBounds.isEmpty()) {
         damageGlobalRect(vh->ssdBounds);
@@ -14184,6 +14490,8 @@ bool Compositor::setViewKeepBelow(ViewId viewId, bool keepBelow)
                 damageGlobalRect(vh->ssdBounds);
             }
         }
+    } else {
+        restackViews();
     }
     notifyXwaylandViewState(viewId);
     if (m_placementObserver.onViewStateChanged) {
@@ -15636,7 +15944,7 @@ ViewId Compositor::createXwaylandView(SurfaceId surfaceId, const RectI& geometry
 
     const ViewId viewId = m_views.emplace(vh, std::move(vc));
     m_scene.setView(vh.viewRootNode, viewId);
-    m_stackingOrder.push_back(viewId);
+    stackNewView(viewId);
 
     if (surfaceId.isValid()) {
         attachXwaylandViewSurface(viewId, surfaceId);
@@ -15911,7 +16219,7 @@ void Compositor::destroyXwaylandView(ViewId viewId)
     if (m_scriptingObserver.onViewDestroyed && !m_shuttingDown) {
         m_scriptingObserver.onViewDestroyed(m_scriptingObserver.userData, viewId, false);
     }
-    m_stackingOrder.erase(std::remove(m_stackingOrder.begin(), m_stackingOrder.end(), viewId), m_stackingOrder.end());
+    unstackView(viewId);
     m_views.erase(viewId);
     if (rootNode.isValid()) {
         m_scene.destroyNode(rootNode);
@@ -17748,6 +18056,8 @@ void Compositor::handleSurfaceActivationRequest(SurfaceId targetSurface, Surface
     vh->mappedWithoutFocusNs = 0;
     if (isViewVisibleOnActiveWorkspace(viewId)
         && shouldAllowActivation(targetSurface, sourceSurface, isNewView, byUserAction)) {
+        // A window that opens takes the focus with the token of the click that started it.
+        const UserAct userActs(*this, m_userActs && !isNewView);
         raiseView(viewId);
         focusView(viewId);
     } else if (!vh->urgent) {
@@ -17831,6 +18141,7 @@ void Compositor::setToplevelParent(XdgToplevelId childToplevel, XdgToplevelId pa
     }
     tl->parent = parentToplevel;
     tl->foreignParent = {};
+    restackViews();
     // Placement places the view for its new state, with a configure that carries the tiled states.
     const ViewId view = tl->view;
     holdTiledStates(view);
@@ -18012,6 +18323,7 @@ void Compositor::setForeignParent(XdgToplevelId childToplevel, XdgToplevelId par
     }
     tl->parent = {};
     tl->foreignParent = parentToplevel;
+    restackViews();
     // Placement places the view for its new state, with a configure that carries the tiled states.
     const ViewId view = tl->view;
     holdTiledStates(view);
@@ -18033,6 +18345,7 @@ void Compositor::clearForeignParent(XdgToplevelId childToplevel, XdgToplevelId e
         return;
     }
     tl->foreignParent = {};
+    restackViews();
     // Placement places the view for its new state, with a configure that carries the tiled states.
     const ViewId view = tl->view;
     holdTiledStates(view);
@@ -18847,7 +19160,7 @@ void Compositor::advanceInputTimers(std::uint64_t nowNs)
     }
     if ((m_pendingFfmView.isValid() || m_pendingFfmClearFocus) && m_pendingFfmDeadlineNs > 0
         && nowNs >= m_pendingFfmDeadlineNs) {
-        applyDeferredFocusTarget(m_pendingFfmView, m_pendingFfmClearFocus);
+        applyDeferredFocusTarget(m_pendingFfmView, m_pendingFfmClearFocus, m_pendingFfmByMotion);
     }
     const CursorConfig& cursorCfg = m_input.cursorConfig();
     if (cursorCfg.hideAfterInactiveMs > 0 && !m_cursorHiddenByInactivity) {
@@ -19468,6 +19781,7 @@ namespace {
 
 void Compositor::injectPointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers)
 {
+    const UserAct userActs(*this);
     notifyUserActivity();
     m_input.cancelPendingModifierTap();
     if (m_swipeGestureActive || m_swipeConsumedByPlacement || m_swipeOverviewInteractive || m_pinchGestureActive
@@ -19551,6 +19865,7 @@ void Compositor::injectPointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fin
 
 void Compositor::injectPointerSwipeUpdate(std::uint32_t timeMs, double dx, double dy)
 {
+    const UserAct userActs(*this);
     notifyUserActivity();
     if (m_sessionLocked || m_pointerOverOverlay || m_interactiveGrab.kind != InteractiveGrabKind::None
         || m_wlDataDevice.isDragActive() || !std::isfinite(dx) || !std::isfinite(dy)) {
@@ -19712,6 +20027,7 @@ void Compositor::injectPointerSwipeUpdate(std::uint32_t timeMs, double dx, doubl
 
 void Compositor::injectPointerSwipeEnd(std::uint32_t timeMs, bool cancelled)
 {
+    const UserAct userActs(*this);
     notifyUserActivity();
     const bool wasPlacement = m_swipeConsumedByPlacement;
     const bool wasCompositor = m_swipeGestureActive;
@@ -19777,6 +20093,7 @@ void Compositor::injectPointerSwipeEnd(std::uint32_t timeMs, bool cancelled)
 
 void Compositor::injectPointerPinchBegin(std::uint32_t timeMs, std::uint32_t fingers)
 {
+    const UserAct userActs(*this);
     notifyUserActivity();
     m_input.cancelPendingModifierTap();
     if (m_swipeGestureActive || m_swipeConsumedByPlacement || m_swipeOverviewInteractive || m_pinchGestureActive
@@ -19828,6 +20145,7 @@ void Compositor::injectPointerPinchBegin(std::uint32_t timeMs, std::uint32_t fin
 
 void Compositor::injectPointerPinchUpdate(std::uint32_t timeMs, double dx, double dy, double scale, double rotation)
 {
+    const UserAct userActs(*this);
     notifyUserActivity();
     if (m_sessionLocked || m_pointerOverOverlay || m_interactiveGrab.kind != InteractiveGrabKind::None
         || m_wlDataDevice.isDragActive() || !std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(scale)
@@ -19907,6 +20225,7 @@ void Compositor::injectPointerPinchUpdate(std::uint32_t timeMs, double dx, doubl
 
 void Compositor::injectPointerPinchEnd(std::uint32_t timeMs, bool cancelled)
 {
+    const UserAct userActs(*this);
     notifyUserActivity();
     const bool wasPlacement = m_pinchConsumedByPlacement;
     const bool wasCompositor = m_pinchGestureActive;
@@ -20221,6 +20540,7 @@ void Compositor::injectTabletToolAxis(std::uint32_t toolId, std::uint32_t tablet
 
 void Compositor::injectTabletToolTip(std::uint32_t toolId, bool down, std::uint32_t timeMs)
 {
+    const UserAct userActs(*this);
     notifyUserActivity();
     if (down) {
         m_workspaceStream.overviewKeyIsLast = false;

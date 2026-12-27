@@ -449,6 +449,17 @@ public:
         xdg_toplevel_set_title(m_toplevel, title);
     }
 
+    /// Makes this window a dialog of @p parent, a window of the same client.
+    void setParent(const Window& parent)
+    {
+        xdg_toplevel_set_parent(m_toplevel, parent.m_toplevel);
+    }
+
+    [[nodiscard]] xdg_surface* xdgSurface() const
+    {
+        return m_xdgSurface;
+    }
+
     void show(std::int32_t width = 300, std::int32_t height = 200)
     {
         if (m_buffer) {
@@ -518,6 +529,69 @@ private:
     xdg_surface* m_xdgSurface = nullptr;
     xdg_toplevel* m_toplevel = nullptr;
     wl_buffer* m_buffer = nullptr;
+};
+
+/// A menu of 200x100 whose top left corner is at (@p x, @p y) in its parent, a window or a menu.
+class Menu
+{
+public:
+    Menu(Client& client, xdg_surface* parent, std::int32_t x, std::int32_t y)
+        : surface(wl_compositor_create_surface(client.compositor))
+        , m_buffer(client.createBuffer(200, 100))
+        , m_xdgSurface(xdg_wm_base_get_xdg_surface(client.wmBase, surface))
+    {
+        wl_surface_set_user_data(surface, &m_name);
+        static const xdg_surface_listener kSurface = {
+            .configure =
+                [](void* d, xdg_surface* xs, std::uint32_t serial) {
+                    auto* const self = static_cast<Menu*>(d);
+                    xdg_surface_ack_configure(xs, serial);
+                    wl_surface_attach(self->surface, self->m_buffer, 0, 0);
+                    wl_surface_commit(self->surface);
+                },
+        };
+        xdg_surface_add_listener(m_xdgSurface, &kSurface, this);
+        xdg_positioner* const positioner = xdg_wm_base_create_positioner(client.wmBase);
+        xdg_positioner_set_size(positioner, 200, 100);
+        xdg_positioner_set_anchor_rect(positioner, x, y, 1, 1);
+        xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+        xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+        m_popup = xdg_surface_get_popup(m_xdgSurface, parent, positioner);
+        xdg_positioner_destroy(positioner);
+        static const xdg_popup_listener kPopup = []() {
+            xdg_popup_listener l{};
+            l.configure = [](void*, xdg_popup*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) { };
+            l.popup_done = [](void*, xdg_popup*) { };
+            l.repositioned = [](void*, xdg_popup*, std::uint32_t) { };
+            return l;
+        }();
+        xdg_popup_add_listener(m_popup, &kPopup, this);
+        wl_surface_commit(surface);
+    }
+
+    Menu(const Menu&) = delete;
+    Menu& operator=(const Menu&) = delete;
+
+    ~Menu()
+    {
+        xdg_popup_destroy(m_popup);
+        xdg_surface_destroy(m_xdgSurface);
+        wl_surface_destroy(surface);
+        wl_buffer_destroy(m_buffer);
+    }
+
+    [[nodiscard]] xdg_surface* xdgSurface() const
+    {
+        return m_xdgSurface;
+    }
+
+    wl_surface* surface = nullptr;
+
+private:
+    std::string m_name = "menu";
+    wl_buffer* m_buffer = nullptr;
+    xdg_surface* m_xdgSurface = nullptr;
+    xdg_popup* m_popup = nullptr;
 };
 
 /// A bar at the top edge, on the top layer, that takes no keyboard.
@@ -865,8 +939,12 @@ struct Session
         client.pump(comp);
         window.show();
         client.pump(comp);
-        const auto& order = comp.stackingOrder();
-        return order.empty() ? ViewId{} : order.back();
+        // The new window is not on top when another one stays above.
+        const auto all = comp.views().ids();
+        const auto newest = std::ranges::max_element(all, {}, [this](ViewId id) {
+            return comp.views().hot(id)->openSerial;
+        });
+        return newest == all.end() ? ViewId{} : *newest;
     }
 
     /// Open the window "new" and let it ask for the focus, as Qt and Firefox do.

@@ -24787,6 +24787,70 @@ return plugin
         QVERIFY(windows->isWindowFloating(windowId));
     }
 
+    /// A window stays above by a setting, a rule, a choice of the user or a state of its X11 client. The user clicks
+    /// another window, and that one comes to the front of the others only.
+    void testAClickDoesNotCoverAWindowThatStaysAbove_data()
+    {
+        QTest::addColumn<QString>("way");
+        for (const char* const way : {"the setting for floating windows", "a rule", "the user", "the X11 client"}) {
+            QTest::newRow(way) << QString::fromLatin1(way);
+        }
+    }
+    void testAClickDoesNotCoverAWindowThatStaysAbove()
+    {
+        QFETCH(const QString, way);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-staysabove")));
+        QVERIFY(f.useMode(QStringLiteral("snapping")));
+        TestShmBuffer picture;
+        ViewId top;
+        if (way == QStringLiteral("the X11 client")) {
+            top = f.openX11("app.top", [&f](ViewId view) {
+                (void)f.comp.setViewKeepAbove(view, true);
+            });
+            QVERIFY(picture.create(f.client.shm, 300, 200));
+            wl_surface_attach(f.client.x11Surfaces.back(), picture.buffer, 0, 0);
+            wl_surface_damage_buffer(f.client.x11Surfaces.back(), 0, 0, 300, 200);
+            wl_surface_commit(f.client.x11Surfaces.back());
+            f.client.pump(f.comp);
+        } else {
+            QVERIFY(f.open(0, "app.top", 300, 200));
+            top = f.comp.views().ids().back();
+        }
+        QVERIFY(f.open(1, "app.other", 300, 200));
+        const ViewId other = f.comp.views().ids().back();
+        QVERIFY(top.isValid() && other != top);
+        QVERIFY(f.snapToFirstZone(other));
+        f.floatWindow(top);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(top)->floating && !f.comp.views().hot(other)->floating);
+        if (way == QStringLiteral("the setting for floating windows")) {
+            f.placement->runtime()->settings()->setSnappingKeepFloatingAbove(true);
+        } else if (way == QStringLiteral("a rule")) {
+            QVERIFY(f.setRule("app.top", QString(PhosphorEngineRules::ActionType::SetWindowLayer),
+                              QJsonObject{{PhosphorEngineRules::ActionParam::Value,
+                                           QString(PhosphorEngineRules::WindowLayerToken::Above)}}));
+        } else if (way == QStringLiteral("the user")) {
+            QVERIFY(f.comp.setViewKeepAbove(top, true));
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(top)->keepAbove);
+
+        const RectI zone = f.comp.viewFrameGeometry(other);
+        QVERIFY(f.moveWindowTo(top, RectI{zone.x + 40, zone.y + 40, 300, 200}));
+        f.comp.injectPointerMotionAbsolute(1, zone.x + 20.0, zone.y + zone.height - 40.0);
+        f.comp.injectPointerButton(2, BTN_LEFT, true);
+        f.comp.injectPointerButton(3, BTN_LEFT, false);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.activeView(), other);
+        QCOMPARE(f.comp.stackingOrder().back(), top);
+        // The pointer finds the window that the screen shows there.
+        f.comp.injectPointerMotionAbsolute(4, zone.x + 100.0, zone.y + 150.0);
+        f.comp.injectPointerButton(5, BTN_LEFT, true);
+        f.comp.injectPointerButton(6, BTN_LEFT, false);
+        QCOMPARE(f.comp.activeView(), top);
+    }
+
     /// A window on every workspace has a zone on the first one. The user floats it on the second one.
     void testAFloatOnAnotherWorkspaceKeepsTheZone_data()
     {

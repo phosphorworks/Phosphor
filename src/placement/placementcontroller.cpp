@@ -7825,7 +7825,7 @@ bool PlacementController::runPlacementAction(const QString& action, OutputId out
     if (here(m_compositor->activeView())) {
         target = m_compositor->activeView();
     } else {
-        const auto& order = m_compositor->stackingOrder();
+        const auto& order = m_compositor->raiseOrder();
         const auto it = std::find_if(order.rbegin(), order.rend(), here);
         if (it == order.rend()) {
             return false;

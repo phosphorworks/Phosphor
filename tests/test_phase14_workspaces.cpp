@@ -4185,6 +4185,8 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
     WindowBehaviorConfig dimmed = behavior;
     dimmed.inactiveDimStrength = 0.4f;
     comp.setWindowBehaviorConfig(dimmed);
+    // An active fullscreen window would cover the group.
+    QVERIFY(comp.setViewFullscreen(game, false));
     comp.focusView(game);
     comp.raiseView(v1);
     comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
