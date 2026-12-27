@@ -228,6 +228,37 @@ static_assert(PhosphorCompositor::DecorationDefaults::BlurScaleMultiplierMax == 
     return s;
 }
 
+/// The facts of the session and of the screen that @p query does not have.
+[[nodiscard]] QSet<PhosphorRules::Field> unknownFacts(const PhosphorRules::WindowQuery& query)
+{
+    using PhosphorRules::Field;
+    QSet<Field> unknown;
+    const auto note = [&unknown](bool isKnown, Field field) {
+        if (!isKnown) {
+            unknown.insert(field);
+        }
+    };
+    note(!query.colorScheme.isEmpty(), Field::ColorScheme);
+    note(!query.screenOrientation.isEmpty(), Field::ScreenOrientation);
+    note(!query.screenAspectRatio.isEmpty(), Field::ScreenAspectRatio);
+    note(query.screenWidth.has_value(), Field::ScreenWidth);
+    note(query.screenHeight.has_value(), Field::ScreenHeight);
+    return unknown;
+}
+
+/// Asks the rules of @p evaluator. A rule "not in dark mode" does not apply while the color scheme is unknown.
+[[nodiscard]] PhosphorRules::ResolvedActions resolveByKnownFacts(const PhosphorRules::RuleEvaluator& evaluator,
+                                                                 const PhosphorRules::WindowQuery& query)
+{
+    const QSet<PhosphorRules::Field> unknown = unknownFacts(query);
+    if (unknown.isEmpty()) {
+        return evaluator.resolve(query);
+    }
+    return evaluator.resolveFiltered(query, [&unknown](const PhosphorRules::Rule& rule) {
+        return !rule.match.negatesAnyField(unknown);
+    });
+}
+
 void ensurePlacementHostInitialized()
 {
     static std::once_flag once;
@@ -1092,7 +1123,10 @@ bool PlacementController::start()
                                  m_parts.insert(screenId, {}); // It had no split before this change.
                              }
                              handleSplitChanged(screenId);
+                             reevaluateAllWindowRules();
                          });
+        QObject::connect(screens, &PhosphorScreens::ScreenManager::virtualScreenRegionsChanged, this,
+                         &PlacementController::reevaluateAllWindowRules);
         // The engine moves the lists to the new name of the monitor.
         QObject::connect(screens, &PhosphorScreens::ScreenManager::screenIdentifierChanged, this,
                          [this, screens](const QString& oldId, const QString& newId) {
@@ -1192,6 +1226,7 @@ void PlacementController::stop()
     m_viewIdTexts.clear();
     m_outputNameTexts.clear();
     m_viewLastScreen.clear();
+    m_ruleScreens.clear();
     m_reportedFrames.clear();
     m_reportedMinSizes.clear();
     m_pendingEngineScreen.clear();
@@ -1930,6 +1965,8 @@ void PlacementController::connectRuntimeSignals()
         QObject::connect(settings, &PhosphorEngineRuntime::Settings::scrollingKeepFloatingAboveChanged, this, [this]() {
             reevaluateAllWindowRules();
         });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::systemColorSchemeChanged, this,
+                         &PlacementController::reevaluateAllWindowRules);
         QObject::connect(settings, &PhosphorEngineRuntime::Settings::disabledDesktopsChanged, this,
                          &PlacementController::runningLayoutModesChanged);
         QObject::connect(settings, &PhosphorEngineRuntime::Settings::disabledMonitorsChanged, this,
@@ -2030,6 +2067,7 @@ void PlacementController::syncInitialOutputsAndViews()
             const RectI workRect = oh->workArea();
             const QRect avail(workRect.x, workRect.y, workRect.width, workRect.height);
             sm->setCompositorAvailableGeometry(name, avail);
+            reportPixelSize(*oh, *oc);
         }
     }
     for (const ViewId vid : m_compositor->views().ids()) {
@@ -2376,6 +2414,13 @@ PhosphorRules::WindowQuery PlacementController::buildWindowQuery(ViewId id) cons
 
     // A hidden tab counts where its group shows.
     q.screenId = screenIdForView(m_compositor->shownTabFor(id));
+    if (m_runtime && m_runtime->settings()) {
+        q.colorScheme = m_runtime->settings()->colorSchemeToken();
+    }
+    if (m_runtime && m_runtime->layoutManager()) {
+        // Each part of a split screen has a size of its own.
+        m_runtime->layoutManager()->stampScreenShape(q, engineScreenForView(id));
+    }
     const std::uint32_t wsPos = m_compositor->workspacePosition(vh->workspace);
     q.virtualDesktop = vh->sticky ? 0 : (wsPos > 0 ? static_cast<int>(wsPos) : 1);
 
@@ -2428,6 +2473,7 @@ void PlacementController::evaluateWindowRules(ViewId id, bool isInitialOpen)
     if (!m_compositor || !id.isValid() || m_applyingRuleState) {
         return;
     }
+    m_ruleScreens.insert(id.raw, engineScreenForView(id));
     // Structural surface shielding: never mutate layer-shell, lockscreen, popups,
     // drag icons, cursors, subsurfaces, or XWayland override-redirect surfaces.
     if (m_compositor->isRuleShieldedView(id)) {
@@ -2445,7 +2491,7 @@ void PlacementController::evaluateWindowRules(ViewId id, bool isInitialOpen)
 
     // 1. Verdict evaluator (Scope::Verdict). Honors Exclude only and is not canceled by ExcludeAnimations.
     // Higher-priority rules above a terminal exclusion keep their filled slots.
-    const PhosphorRules::ResolvedActions verdictRes = m_verdictEvaluator.resolve(query);
+    const PhosphorRules::ResolvedActions verdictRes = resolveByKnownFacts(m_verdictEvaluator, query);
     if (isInitialOpen) {
         if (const auto fsAct = verdictRes.slot(QString(PhosphorEngineRules::ActionSlot::OpenFullscreen))) {
             const QJsonValue v = fsAct->params.value(PhosphorEngineRules::ActionParam::Value);
@@ -2482,12 +2528,12 @@ void PlacementController::evaluateWindowRules(ViewId id, bool isInitialOpen)
     (void)m_compositor->setViewKeepPlacement(id, keepPlacement);
 
     // 2. Decoration exclusion slice (Exclude union ExcludeDecorations).
-    const bool decExcluded = m_decorationExclusionEvaluator.resolve(query).isExcluded();
+    const bool decExcluded = resolveByKnownFacts(m_decorationExclusionEvaluator, query).isExcluded();
     (void)m_compositor->setViewDecorationsExcluded(id, decExcluded);
 
     // 3. Appearance evaluator (Scope::Appearance). Honors Exclude and ExcludeAnimations.
     // Higher-priority rules above a terminal exclusion keep their filled slots.
-    const PhosphorRules::ResolvedActions appRes = m_appearanceEvaluator.resolve(query);
+    const PhosphorRules::ResolvedActions appRes = resolveByKnownFacts(m_appearanceEvaluator, query);
     const bool animExcluded = appRes.isExcluded();
     (void)m_compositor->setViewAnimationsExcluded(id, animExcluded);
 
@@ -4612,9 +4658,22 @@ void PlacementController::cbPointerGestureCancelled(void* userData, std::uint32_
 
 // ── Instance event handlers ──────────────────────────────────────────────────
 
+void PlacementController::reportPixelSize(const OutputHot& hot, const OutputCold& cold)
+{
+    if (!m_runtime || !m_runtime->screenManager()) {
+        return;
+    }
+    QSize size = hot.enabled ? QSize(hot.pixelWidth, hot.pixelHeight) : QSize();
+    if (hot.transform % 2 != 0) {
+        size.transpose(); // The rules mean the screen as the user sees it.
+    }
+    m_runtime->screenManager()->setCompositorPixelSize(utf8ToQString(cold.name), size);
+}
+
 void PlacementController::handleOutputAdded(OutputId id, const OutputHot& hot, const OutputCold& cold)
 {
     m_layoutModes.clear();
+    reportPixelSize(hot, cold);
     if (m_screenSource) {
         m_screenSource->onOutputAdded(id, hot, cold);
     }
@@ -4633,6 +4692,8 @@ void PlacementController::handleOutputAdded(OutputId id, const OutputHot& hot, c
         noteShownWorkspaces();
         handleSplitChanged(screenIdForOutput(id));
         reapplyLayoutModes();
+        // The windows of an output that comes back go there after this call.
+        QMetaObject::invokeMethod(this, &PlacementController::reevaluateAllWindowRules, Qt::QueuedConnection);
     }
     Q_EMIT outputAdded(id);
 }
@@ -4642,6 +4703,17 @@ void PlacementController::handleOutputUpdated(OutputId id, const OutputHot& hot,
     m_layoutModes.clear();
     if (!hot.enabled && id == m_gestureOutput) {
         cancelActiveTouchpadGesture();
+    }
+    // The engine takes the size of a new output together with it. It lays out at once for a new size of an output that
+    // it knows, so that one has its new area first.
+    const bool isKnown = hot.enabled && m_screenSource && !m_screenSource->identifierForOutput(id).isEmpty();
+    const auto pixelSizeNow = [this, id]() -> std::optional<QSize> {
+        return m_runtime && m_runtime->screenManager() ? m_runtime->screenManager()->pixelSize(screenIdForOutput(id))
+                                                       : std::nullopt;
+    };
+    const std::optional<QSize> sizeBefore = isKnown ? pixelSizeNow() : std::nullopt;
+    if (!isKnown) {
+        reportPixelSize(hot, cold);
     }
     if (m_screenSource) {
         m_screenSource->onOutputUpdated(id, hot, cold);
@@ -4656,6 +4728,9 @@ void PlacementController::handleOutputUpdated(OutputId id, const OutputHot& hot,
             m_runtime->screenManager()->setCompositorAvailableGeometry(name, QRect());
         }
     }
+    if (isKnown) {
+        reportPixelSize(hot, cold);
+    }
     if (hot.enabled && m_panelSource) {
         m_panelSource->notifyOutputOffsetsChanged(name);
     }
@@ -4669,6 +4744,20 @@ void PlacementController::handleOutputUpdated(OutputId id, const OutputHot& hot,
         m_outputsWithModes.erase(id.raw);
     } else {
         reapplyLayoutModes();
+    }
+    if (!isKnown) {
+        // The windows go to an output that comes on after this call.
+        QMetaObject::invokeMethod(this, &PlacementController::reevaluateAllWindowRules, Qt::QueuedConnection);
+    } else if (pixelSizeNow() != sizeBefore) {
+        reevaluateAllWindowRules();
+    } else {
+        // The divider of a split output can move over a window that stays, for example with a new scale.
+        const QSet<std::uint64_t> views = m_liveViews;
+        for (const std::uint64_t raw : views) {
+            if (m_liveViews.contains(raw) && m_ruleScreens.value(raw) != engineScreenForView(ViewId{raw})) {
+                evaluateWindowRules(ViewId{raw}, /*isInitialOpen=*/false);
+            }
+        }
     }
     Q_EMIT outputChanged(id);
 }
@@ -4721,6 +4810,7 @@ void PlacementController::handleOutputRemoved(OutputId id)
         m_screenSource->onOutputRemoved(id);
     }
     syncLiveViewScreens();
+    reevaluateAllWindowRules(); // The windows have their new output already.
     if (m_overlayManager) {
         m_overlayManager->onOutputRemoved(id);
     }
@@ -4778,9 +4868,6 @@ PhosphorRules::ResolvedActions PlacementController::rulesForOpening(ViewId id) c
                                       layouts->assignmentIdForScreen(query.screenId, position, QString()));
         layouts->stampScreenShape(query, query.screenId);
     }
-    if (const auto* const settings = m_runtime->settings()) {
-        query.colorScheme = settings->colorSchemeToken();
-    }
     // The other facts of the window are those of publishViewMetadata(). The engine knows no more when it opens.
     if (query.appId && query.appId->isEmpty()) {
         query.appId.reset();
@@ -4811,18 +4898,8 @@ PhosphorRules::ResolvedActions PlacementController::rulesForOpening(ViewId id) c
     static const QSet<PhosphorRules::Field> unknown{PhosphorEngineRules::MatchField::Mode,
                                                     PhosphorEngineRules::MatchField::TiledWindowCount};
     using PhosphorRules::Field;
-    QSet<Field> unknownWhenNegated{Field::WindowClass, IsFloating, IsSnapped, PhosphorEngineRules::MatchField::Zone,
-                                   IsTiled};
-    const auto refuseWithout = [&unknownWhenNegated](bool isKnown, Field field) {
-        if (!isKnown) {
-            unknownWhenNegated.insert(field);
-        }
-    };
-    refuseWithout(!query.colorScheme.isEmpty(), Field::ColorScheme);
-    refuseWithout(!query.screenOrientation.isEmpty(), Field::ScreenOrientation);
-    refuseWithout(!query.screenAspectRatio.isEmpty(), Field::ScreenAspectRatio);
-    refuseWithout(query.screenWidth.has_value(), Field::ScreenWidth);
-    refuseWithout(query.screenHeight.has_value(), Field::ScreenHeight);
+    const QSet<Field> unknownWhenNegated = unknownFacts(query)
+        + QSet<Field>{Field::WindowClass, IsFloating, IsSnapped, PhosphorEngineRules::MatchField::Zone, IsTiled};
     return m_openingEvaluator.resolveFiltered(query, [&unknownWhenNegated](const PhosphorRules::Rule& rule) {
         return !rule.match.referencesAnyField(unknown) && !rule.match.negatesAnyField(unknownWhenNegated);
     });
@@ -5079,7 +5156,8 @@ PlacementController::OpeningPlace PlacementController::askForPlace(ViewId id)
     }
     // Unlike for a route, a rule for a float can name the mode.
     if (place.isFloating && !place.hasRecordOfFloat
-        && !m_verdictEvaluator.resolve(buildWindowQuery(id)).slot(QString(PhosphorEngineRules::ActionSlot::Float))) {
+        && !resolveByKnownFacts(m_verdictEvaluator, buildWindowQuery(id))
+                .slot(QString(PhosphorEngineRules::ActionSlot::Float))) {
         // The engine has only zones and floats, so a window without a zone is a float for it. Here such a window is
         // free, and it becomes a tile when the workspace begins to tile.
         place.isFloating = false;
@@ -5113,7 +5191,8 @@ RectI PlacementController::handleViewOpening(ViewId id)
         // A window of a fixed size can be a splash that the engine leaves out for its size. The map knows the size.
         return {};
     }
-    if (m_verdictEvaluator.resolve(buildWindowQuery(id)).slot(QString(PhosphorEngineRules::ActionSlot::OpenFullscreen))
+    if (resolveByKnownFacts(m_verdictEvaluator, buildWindowQuery(id))
+            .slot(QString(PhosphorEngineRules::ActionSlot::OpenFullscreen))
         || rulesForOpening(id).slot(QString(PhosphorEngineRules::ActionSlot::RouteScreen))) {
         // The map asks. Then the window has its state, and the engine knows the frame that goes to the other output.
         return {};
@@ -5413,6 +5492,7 @@ void PlacementController::handleViewUnmapped(ViewId id)
     keepFrameForRemap(id);
     m_liveViews.remove(id.raw);
     m_viewLastScreen.remove(id.raw);
+    m_ruleScreens.remove(id.raw);
     m_reportedFrames.remove(id.raw);
     m_skippedTiles.remove(id.raw);
     m_reportedMinSizes.remove(id.raw);
@@ -5501,6 +5581,7 @@ void PlacementController::handleViewDestroyed(ViewId id)
     m_unmappedOwnFrames.remove(id.raw);
     m_viewIdTexts.erase(id);
     m_reportedFrames.remove(id.raw);
+    m_ruleScreens.remove(id.raw); // The engine can place a window that never maps.
 }
 
 void PlacementController::reportFrame(ViewId holder, const QString& stableId, const RectI& content, const RectI& frame)
@@ -5561,9 +5642,10 @@ void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geom
         } else if (!m_dragTracker || m_dragTracker->draggedWindow() != PhosphorHost::toWindowId(id)) {
             handleWindowScreenCrossing(id, prevScreen, currentScreen);
         }
-        if (m_liveViews.contains(id.raw)) {
-            evaluateWindowRules(id, /*isInitialOpen=*/false);
-        }
+    }
+    if (m_compositor && m_liveViews.contains(id.raw)
+        && (screenChanged || m_ruleScreens.value(id.raw) != engineScreenForView(id))) {
+        evaluateWindowRules(id, /*isInitialOpen=*/false);
     }
     Q_EMIT viewGeometryChanged(id);
 }

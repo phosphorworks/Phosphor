@@ -15510,6 +15510,8 @@ private Q_SLOTS:
                                        "for its desktop file, fullscreen",
                                        "for its caption, fullscreen",
                                        "for no narrow screen, fullscreen",
+                                       "for the width of its screen, fullscreen",
+                                       "for another width, fullscreen",
                                        "for a window that a rule leaves out, fullscreen",
                                        "an output that is not there, fullscreen"}) {
             QTest::newRow(what) << QString::fromLatin1(what);
@@ -15528,13 +15530,12 @@ private Q_SLOTS:
         const bool isFullscreen = what.endsWith(QStringLiteral("fullscreen"));
         const bool isGone = what.startsWith(QStringLiteral("an output that is not there"));
         const bool isLeftOut = what.startsWith(QStringLiteral("for a window that a rule leaves out"));
-        // The engine knows no window class, no caption without additions and no width of the screen in pixels. It
+        // The engine knows no window class and no caption without additions. It
         // takes no route from such a rule for any window.
         const bool isElsewhere = isLeftOut || what.startsWith(QStringLiteral("for another color scheme"))
             || what.startsWith(QStringLiteral("for a window class"))
             || what.startsWith(QStringLiteral("for its caption"))
-            || what.startsWith(QStringLiteral("for no narrow screen"))
-            || what.startsWith(QStringLiteral("for a title"));
+            || what.startsWith(QStringLiteral("for another width")) || what.startsWith(QStringLiteral("for a title"));
         const bool stays = isGone || isElsewhere;
         ModeFixture f;
         f.hasSecondOutput = true;
@@ -15579,6 +15580,9 @@ private Q_SLOTS:
                  leaf(PhosphorRules::Field::DesktopFile, QStringLiteral("app.new"))},
                 {QStringLiteral("for its caption"), leaf(PhosphorRules::Field::CaptionNormal, QStringLiteral("New"))},
                 {QStringLiteral("for no narrow screen"), MatchExpression::makeNone({isNarrow})},
+                {QStringLiteral("for another width"), isNarrow},
+                {QStringLiteral("for the width of its screen"),
+                 MatchExpression::makeLeaf(PhosphorRules::Field::ScreenWidth, PhosphorRules::Operator::Equals, 1200)},
                 {QStringLiteral("for no tiny window"),
                  MatchExpression::makeNone(
                      {MatchExpression::makeLeaf(PhosphorRules::Field::Width, PhosphorRules::Operator::LessThan, 100),

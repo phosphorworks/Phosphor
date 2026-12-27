@@ -480,6 +480,8 @@ private:
     static bool cbPointerHoldEnd(void* userData, std::uint32_t timeMs, bool cancelled);
     static void cbPointerGestureCancelled(void* userData, std::uint32_t timeMs);
 
+    /// Tells the engine the size of an output in pixels, and none while the output is off.
+    void reportPixelSize(const OutputHot& hot, const OutputCold& cold);
     void handleOutputAdded(OutputId id, const OutputHot& hot, const OutputCold& cold);
     void handleOutputUpdated(OutputId id, const OutputHot& hot, const OutputCold& cold);
     void handleOutputAboutToBeRemoved(OutputId id);
@@ -982,6 +984,7 @@ private:
     QSet<std::uint64_t> m_liveViews;
     std::uint64_t m_zoneFramesRequest = 0; ///< The last call of queueZoneFrames()
     QHash<std::uint64_t, QString> m_viewLastScreen;
+    QHash<std::uint64_t, QString> m_ruleScreens; ///< The screen of each window when its rules were asked last.
     struct ReportedFrame
     {
         /// The content geometry of the last frame that the engine got, see reportFrame().
