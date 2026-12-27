@@ -282,6 +282,8 @@ public:
     bool applyOutputConfig(Compositor& compositor, OutputId outputId) const;
     /// Replace the values of @p stored that an entry of the configuration has for this output.
     void applyToStoredOutput(Compositor& compositor, OutputId outputId, StoredOutputEntry& stored) const;
+    /// The message for the user when @p outputName stays on although the entries turn every connected output off
+    [[nodiscard]] QString allOffMessage(const QString& outputName) const;
 
     /// The fingerprint of the config file from just before the last reload() read it. The file differs from it when
     /// somebody wrote the file during or after that load.
@@ -345,6 +347,16 @@ private:
     /// The value of the configuration for one output: that of its entry, or the global one
     [[nodiscard]] float sdrBrightnessFor(const Compositor& compositor, OutputId outputId) const;
 
+    /// The display profile that counts, or null for the list of outputs.
+    [[nodiscard]] const DisplayProfileConfig* activeProfile() const;
+    /// The output that stays on when the entries turn every connected one off, or an invalid one.
+    [[nodiscard]] OutputId outputToKeepOn(const Compositor& compositor) const;
+    /// Call it before the entry of an output applies. When that output can stay on, the one that is on against its
+    /// entry goes off first, so that it takes no place, no primary role and no bandwidth from the other.
+    void updateOutputKeptOn(Compositor& compositor) const;
+    /// Another output that is on becomes the primary one when an entry turned the primary one off. It can have gone off
+    /// before the other came on. One that the user turned off keeps its role.
+    void handOverPrimary(Compositor& compositor) const;
     /// The entry of the active display profile, or else of the outputs, that fits this output.
     [[nodiscard]] const OutputConfigEntry* outputEntryFor(const Compositor& compositor, OutputId outputId) const;
     /// Make each output with an entry that mirrors @p source follow it. The source can come back after the mirror.

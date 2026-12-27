@@ -124,8 +124,9 @@ std::int32_t DrmBackend::nextOutputX() const noexcept
         return 0;
     }
     std::int64_t maxRight = 0;
-    m_compositor->outputs().forEach([&](OutputId, const OutputHot& oh, const OutputCold&) {
-        if (oh.enabled) {
+    m_compositor->outputs().forEach([&](OutputId id, const OutputHot& oh, const OutputCold&) {
+        // The one that the host keeps on goes off when the new output can stay on.
+        if (oh.enabled && id != m_compositor->outputKeptOn()) {
             maxRight = std::max<std::int64_t>(maxRight, oh.logicalGeometry.right64());
         }
     });

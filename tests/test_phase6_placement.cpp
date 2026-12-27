@@ -7285,6 +7285,126 @@ private Q_SLOTS:
         QCOMPARE(f.onlyView()->geometry, own);
     }
 
+    /// Both outputs cover the same place with other sizes. The window gets the area of the one that takes it.
+    void testWindowFitsTheOutputThatFollowsTheOneKeptOn_data()
+    {
+        QTest::addColumn<QString>("state");
+        for (const char* const state : {"normal", "maximized", "fullscreen"}) {
+            QTest::addRow("%s", state) << QString::fromLatin1(state);
+        }
+    }
+    void testWindowFitsTheOutputThatFollowsTheOneKeptOn()
+    {
+        QFETCH(const QString, state);
+        StateFixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.comp.setOutputEnabled(f.firstOutput, false));
+        QVERIFY(f.comp.setOutputPosition(f.secondOutputId, 0, 0));
+        f.comp.setOutputKeptOn(f.secondOutputId);
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        const ViewId view = f.onlyViewId();
+        QVERIFY(f.comp.setViewGeometry(view, RectI{100, 100, 1000, 600}));
+        if (state == QStringLiteral("maximized")) {
+            QVERIFY(f.comp.setViewMaximized(view, true));
+        } else if (state == QStringLiteral("fullscreen")) {
+            QVERIFY(f.comp.setViewFullscreen(view, true));
+        }
+        QCOMPARE(f.onlyView()->output, f.secondOutputId);
+        {
+            const OutputChangeScope changes(f.comp);
+            f.comp.setOutputKeptOn({});
+            QVERIFY(f.comp.setOutputEnabled(f.secondOutputId, false));
+            QVERIFY(f.comp.setOutputEnabled(f.firstOutput, true));
+        }
+        QCOMPARE(f.onlyView()->output, f.firstOutput);
+        const RectI frame = f.comp.viewFrameGeometry(view);
+        if (state == QStringLiteral("fullscreen")) {
+            QCOMPARE(f.onlyView()->geometry, f.firstArea);
+        } else if (state == QStringLiteral("maximized")) {
+            QCOMPARE(frame, f.comp.outputs().hot(f.firstOutput)->workArea());
+        } else {
+            QVERIFY(frame.y >= f.firstArea.y && frame.bottom64() <= f.firstArea.bottom64());
+        }
+    }
+
+    /// The kept output goes off during a drag, and the drag ends without more motion.
+    void testDragEndsAfterTheKeptOutputWentOff()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.comp.setOutputEnabled(f.firstOutput, false));
+        f.comp.setOutputKeptOn(f.secondOutputId);
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        const ViewId view = f.onlyViewId();
+        QVERIFY(f.comp.setViewGeometry(view, RectI{1400, 100, 400, 300}));
+        f.comp.injectPointerMotionAbsolute(1, 1500, 200);
+        QVERIFY(f.comp.beginInteractiveMove(view, 272 /* BTN_LEFT */));
+        f.comp.injectPointerMotionAbsolute(2, 1600, 250);
+        {
+            const OutputChangeScope changes(f.comp);
+            f.comp.setOutputKeptOn({});
+            QVERIFY(f.comp.setOutputEnabled(f.secondOutputId, false));
+            QVERIFY(f.comp.setOutputEnabled(f.firstOutput, true));
+        }
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        QCOMPARE(f.onlyView()->output, f.firstOutput);
+        QVERIFY(f.frameInsideOwnOutput());
+    }
+
+    /// The window has its own place on the first output, partly below it, and is fullscreen on the second one.
+    void testPlaceStaysWhenTheFullscreenOutputGoes()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        const ViewId view = f.onlyViewId();
+        const RectI own{200, 450, 400, 300};
+        QVERIFY(f.comp.setViewGeometry(view, own));
+        QVERIFY(f.comp.setViewFullscreen(view, true, /*forceConfigure=*/false, f.secondOutputId));
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        QCOMPARE(f.onlyView()->output, f.firstOutput);
+        QCOMPARE(f.onlyView()->preFullscreenGeometry, own);
+    }
+
+    /// The window has a tile, and the next output lays it out although it covers the same place.
+    void testTileGoesToTheOutputThatFollowsTheOneKeptOn()
+    {
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-kepton")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        auto* const layouts = f.placement->runtime()->layoutService();
+        for (const char* const screen : {"OUT-1", "OUT-2"}) {
+            layouts->setAssignmentEntry(QString::fromLatin1(screen), 1, QString(), 1, QString(),
+                                        QStringLiteral("p6-test-split"));
+        }
+        layouts->applyAssignmentChanges();
+        const OutputId first = f.comp.outputByName("OUT-1");
+        const OutputId second = f.comp.outputByName("OUT-2");
+        QVERIFY(f.comp.setOutputEnabled(first, false));
+        QVERIFY(f.comp.setOutputPosition(second, 0, 0));
+        f.comp.setOutputKeptOn(second);
+        QVERIFY(f.settle());
+        QVERIFY(f.open(0, "app.tile", 300, 200));
+        const ViewId view = f.comp.stackingOrder().back();
+        QTRY_VERIFY(f.settle() && f.comp.isViewTiled(view));
+        QCOMPARE(f.comp.views().hot(view)->output, second);
+        QVERIFY(f.comp.viewFrameGeometry(view).width <= 1000);
+        {
+            const OutputChangeScope changes(f.comp);
+            f.comp.setOutputKeptOn({});
+            QVERIFY(f.comp.setOutputEnabled(second, false));
+            QVERIFY(f.comp.setOutputEnabled(first, true));
+        }
+        QCOMPARE(f.comp.views().hot(view)->output, first);
+        QTRY_VERIFY(f.settle() && f.comp.viewFrameGeometry(view).width > 1000);
+        QVERIFY(f.comp.isViewTiled(view));
+        QCOMPARE(f.comp.views().hot(view)->output, first);
+    }
+
     /// Both outputs go away, as when all monitors sleep, and come back one after the other.
     void testAllOutputsRemovedAndBack()
     {

@@ -42,6 +42,8 @@ struct StoredOutputEntry
     std::string mirrorOf;
     /// Not in the file. The host makes this output a mirror, so no stored link can end this one.
     bool isMirrorOfHost = false;
+    /// Not in the file. The host turns every connected output off, and this one stays on.
+    bool isKeptOn = false;
     std::int32_t x = 0;
     std::int32_t y = 0;
     double scale = 1.0;

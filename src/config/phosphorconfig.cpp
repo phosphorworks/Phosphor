@@ -2496,17 +2496,91 @@ const OutputConfigEntry* PhosphorConfigManager::outputEntryFor(const Compositor&
     if (!oc) {
         return nullptr;
     }
-    const std::vector<OutputConfigEntry>* entries = &m_data.outputs;
-    if (!m_data.activeDisplayProfile.isEmpty()) {
-        for (const DisplayProfileConfig& prof : m_data.displayProfiles) {
-            if (prof.name == m_data.activeDisplayProfile) {
-                entries = &prof.outputs;
-                break;
-            }
+    const DisplayProfileConfig* const profile = activeProfile();
+    return findMatchingOutputEntry(profile ? profile->outputs : m_data.outputs, QString::fromStdString(oc->name),
+                                   QString::fromStdString(oc->make), QString::fromStdString(oc->model),
+                                   QString::fromStdString(oc->serial));
+}
+
+const DisplayProfileConfig* PhosphorConfigManager::activeProfile() const
+{
+    if (m_data.activeDisplayProfile.isEmpty()) {
+        return nullptr;
+    }
+    const auto profile =
+        std::ranges::find(m_data.displayProfiles, m_data.activeDisplayProfile, &DisplayProfileConfig::name);
+    return profile != m_data.displayProfiles.end() ? &*profile : nullptr;
+}
+
+OutputId PhosphorConfigManager::outputToKeepOn(const Compositor& compositor) const
+{
+    const auto& ids = compositor.outputs().ids();
+    const bool isOneOn = std::ranges::any_of(ids, [&](OutputId id) {
+        const OutputConfigEntry* const entry = outputEntryFor(compositor, id);
+        return !entry || entry->enabled.value_or(true);
+    });
+    if (ids.empty() || isOneOn) {
+        return {};
+    }
+    // The present one first, so that the choice does not change while entries apply. No other monitor flickers then.
+    const auto isEnabled = [&](OutputId id) {
+        const OutputHot* const hot = compositor.outputs().hot(id);
+        return hot && hot->enabled;
+    };
+    const OutputId primary = compositor.primaryOutput();
+    for (const OutputId id : {compositor.outputKeptOn(), primary}) {
+        if (isEnabled(id)) {
+            return id;
         }
     }
-    return findMatchingOutputEntry(*entries, QString::fromStdString(oc->name), QString::fromStdString(oc->make),
-                                   QString::fromStdString(oc->model), QString::fromStdString(oc->serial));
+    const auto enabled = std::ranges::find_if(ids, isEnabled);
+    return enabled != ids.end() ? *enabled : (primary.isValid() ? primary : ids.front());
+}
+
+void PhosphorConfigManager::updateOutputKeptOn(Compositor& compositor) const
+{
+    const OutputId before = compositor.outputKeptOn();
+    const OutputId now = outputToKeepOn(compositor);
+    if (before == now) {
+        return;
+    }
+    compositor.setOutputKeptOn(now);
+    const OutputConfigEntry* const entry = outputEntryFor(compositor, before);
+    if (entry && !entry->enabled.value_or(true)) {
+        (void)applyOutputConfigInternal(compositor, before, /*applyMirror=*/true);
+        handOverPrimary(compositor);
+    }
+}
+
+void PhosphorConfigManager::handOverPrimary(Compositor& compositor) const
+{
+    const OutputId primary = compositor.primaryOutput();
+    const OutputHot* const hot = compositor.outputs().hot(primary);
+    const OutputConfigEntry* const entry = outputEntryFor(compositor, primary);
+    if (!hot || hot->enabled || !entry || entry->enabled.value_or(true)) {
+        return;
+    }
+    const auto& ids = compositor.outputs().ids();
+    const auto next = std::ranges::find_if(ids, [&compositor](OutputId id) {
+        return compositor.outputs().hot(id)->enabled;
+    });
+    if (next != ids.end()) {
+        (void)compositor.setOutputPrimary(*next);
+    }
+}
+
+QString PhosphorConfigManager::allOffMessage(const QString& outputName) const
+{
+    const DisplayProfileConfig* const profile = activeProfile();
+    const QString list =
+        profile ? QStringLiteral("the display profile \"%1\"").arg(profile->name) : QStringLiteral("outputs");
+    // A value that is not saved is not in the file.
+    const bool isTemporary = std::ranges::any_of(m_temporary.keys(), [](const QString& path) {
+        return path == QLatin1StringView("outputs") || path == QLatin1StringView("displayProfiles")
+            || path == QLatin1StringView("activeDisplayProfile");
+    });
+    const QString place = isTemporary ? QString() : QFileInfo(m_configPath).fileName() + QStringLiteral(": ");
+    return QStringLiteral("%1%2 turns every connected monitor off. Keeping %3 on.").arg(place, list, outputName);
 }
 
 void PhosphorConfigManager::applyToStoredOutput(Compositor& compositor, OutputId outputId,
@@ -2531,7 +2605,9 @@ void PhosphorConfigManager::applyToStoredOutput(Compositor& compositor, OutputId
     if (!hot || !entry) {
         return;
     }
-    stored.enabled = entry->enabled.value_or(stored.enabled);
+    const bool staysOn = outputToKeepOn(compositor) == outputId;
+    stored.isKeptOn = staysOn;
+    stored.enabled = staysOn || entry->enabled.value_or(stored.enabled);
     if (entry->width && entry->height) {
         // The configured mode can be one of the custom modes. applyOutputConfig() reports the ones that do not fit.
         for (const OutputModeInfo& mode : entry->customModes) {
@@ -2555,7 +2631,7 @@ void PhosphorConfigManager::applyToStoredOutput(Compositor& compositor, OutputId
         stored.mirrorOf.clear();
     }
     if (const OutputId source = compositor.outputByName(entry->mirrorOf.toStdString());
-        source.isValid() && source != outputId) {
+        source.isValid() && source != outputId && !staysOn) {
         stored.hasPosition = false; // The output follows the one that it mirrors.
         stored.mirrorOf = entry->mirrorOf.toStdString();
         stored.isMirrorOfHost = true;
@@ -2576,7 +2652,10 @@ void PhosphorConfigManager::applyToStoredOutput(Compositor& compositor, OutputId
 
 bool PhosphorConfigManager::applyOutputConfig(Compositor& compositor, OutputId outputId) const
 {
+    const OutputChangeScope changes(compositor);
+    updateOutputKeptOn(compositor);
     const bool applied = applyOutputConfigInternal(compositor, outputId, /*applyMirror=*/true);
+    handOverPrimary(compositor);
     linkMirrorsOf(compositor, outputId);
     return applied;
 }
@@ -2753,7 +2832,9 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
         }
     }
 
-    const bool nextEnabled = entry->enabled.value_or(oh->enabled);
+    const bool staysOn = outputToKeepOn(compositor) == outputId;
+    const std::optional<bool> wantedEnabled = staysOn ? std::optional(true) : entry->enabled;
+    const bool nextEnabled = wantedEnabled.value_or(oh->enabled);
     const std::int32_t fallbackRefresh = (oh->refreshMilliHz > 0) ? oh->refreshMilliHz : 60000;
     const std::int32_t wantedRefresh = entry->refreshMilliHz.value_or(fallbackRefresh);
     // An output that stays off keeps its mode, which must be the one that the hardware has.
@@ -2761,7 +2842,7 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
     if (nextEnabled && entry->width.has_value() && entry->height.has_value()) {
         nextMode = compositor.outputModeFor(outputId, *entry->width, *entry->height, wantedRefresh);
     }
-    const bool enableChanged = entry->enabled.has_value() && (*entry->enabled != oh->enabled);
+    const bool enableChanged = wantedEnabled.has_value() && (*wantedEnabled != oh->enabled);
     const bool modeChanged = nextMode
         && (nextMode->width != oh->pixelWidth || nextMode->height != oh->pixelHeight
             || nextMode->refreshMilliHz != oh->refreshMilliHz);
@@ -2811,9 +2892,9 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
                                     << nextMode->width << "x" << nextMode->height;
     }
 
-    if (entry->enabled.has_value()) {
-        (void)compositor.setOutputEnabled(outputId, *entry->enabled);
-        if (!*entry->enabled) {
+    if (wantedEnabled.has_value()) {
+        (void)compositor.setOutputEnabled(outputId, *wantedEnabled);
+        if (!*wantedEnabled) {
             m_turnedOffOutputs.insert(outputKey);
             return true;
         }
@@ -2835,7 +2916,7 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
         (void)compositor.setOutputPrimary(outputId);
     }
     if (applyMirror) {
-        if (!entry->mirrorOf.isEmpty()) {
+        if (!entry->mirrorOf.isEmpty() && !staysOn) { // Its source is off.
             const OutputId mirrorSrc = compositor.outputByName(entry->mirrorOf.toStdString());
             if (mirrorSrc.isValid()) {
                 (void)compositor.setOutputMirror(outputId, mirrorSrc);
@@ -2897,6 +2978,7 @@ void PhosphorConfigManager::applyOutputs(Compositor& compositor) const
     // 1. Classify matched vs unmatched outputs and clear mirrors on matched outputs first (prevents stale cycles when
     //    swapping mirror direction A->B to B->A).
     const OutputChangeScope outputChanges(compositor);
+    updateOutputKeptOn(compositor);
     std::vector<std::pair<OutputId, const OutputConfigEntry*>> matchedOutputs;
     std::vector<OutputId> unmatchedOutputs;
     for (const OutputId oid : compositor.outputs().ids()) {
@@ -2924,12 +3006,14 @@ void PhosphorConfigManager::applyOutputs(Compositor& compositor) const
             }
         }
     }
+    handOverPrimary(compositor);
     // 4. Apply new-output fallback to unmatched outputs after matched outputs & primary are configured.
     for (const OutputId oid : unmatchedOutputs) {
         (void)applyOutputConfig(compositor, oid);
     }
     // 5. The changes of display tools fill what no entry sets. They win over the rule for new outputs.
     (void)compositor.applyStoredOutputConfigForCurrentSet();
+    handOverPrimary(compositor); // The next one can be on only now.
 }
 
 void PhosphorConfigManager::applyBinds(Compositor& compositor) const
@@ -3041,6 +3125,11 @@ void PhosphorConfigManager::applyChangedOutputs(Compositor& compositor, const Ph
     if (changed.empty()) {
         return;
     }
+    updateOutputKeptOn(compositor);
+    if (const OutputId kept = compositor.outputKeptOn();
+        kept.isValid() && !compositor.outputs().hot(kept)->enabled && !std::ranges::contains(changed, kept)) {
+        changed.push_back(kept);
+    }
     for (const OutputId id : changed) {
         (void)applyOutputConfigInternal(compositor, id, /*applyMirror=*/false);
     }
@@ -3054,7 +3143,9 @@ void PhosphorConfigManager::applyChangedOutputs(Compositor& compositor, const Ph
         }
         linkMirrorsOf(compositor, id);
     }
+    handOverPrimary(compositor);
     (void)compositor.applyStoredOutputConfigForCurrentSet();
+    handOverPrimary(compositor);
 }
 
 void PhosphorConfigManager::applySetting(const QString& path, const PhosphorConfigManager& before,
