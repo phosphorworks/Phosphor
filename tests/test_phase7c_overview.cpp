@@ -15,11 +15,13 @@
 #include "OverlayTestClients.h"
 
 #include <PhosphorEngineRuntime/Settings.h>
+#include <PhosphorZones/ScrollingTemplate.h>
 #include <QElapsedTimer>
 #include <QColor>
 #include <QAccessible>
 #include <QCoreApplication>
 #include <QGuiApplication>
+#include <QJsonDocument>
 #include <QQmlComponent>
 #include <QQuickItem>
 #include <QQuickWindow>
@@ -1789,6 +1791,253 @@ private Q_SLOTS:
             last = std::move(next);
         }
         close();
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// "Edit the layout" works on an empty workspace in snapping and scrolling modes and dismisses the overview on
+    /// success. When Mullion cannot start, the overview stays open and shows a refusal message.
+    void testOverviewEditLayoutAction()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true)) {
+            QSKIP("Vulkan unavailable in test environment");
+        }
+        auto shutdownGpu = qScopeGuard([&]() {
+            gpu.shutdown();
+        });
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        auto shutdownRenderer = qScopeGuard([&]() {
+            renderer.shutdown();
+        });
+
+        OutputSpec spec;
+        spec.name = "HEADLESS-1";
+        spec.width = 1280;
+        spec.height = 720;
+        QpaSyncObserverCtx obsCtx{&renderer};
+        Compositor comp;
+        comp.setObserver(CompositorObserver{
+            &obsCtx,
+            &syncQpaOutputAdded,
+            &syncQpaOutputUpdated,
+            &syncQpaOutputRemoved,
+            &syncQpaSurfaceDestroyed,
+        });
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec})));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+
+        bool shouldSucceed = true;
+        QString launchedProgram;
+        QStringList launchedArgs;
+        int launchCount = 0;
+
+        PlacementControllerOptions opts;
+        opts.appDirectoryName = QStringLiteral("test-phosphor-p7c-edit-layout");
+        opts.gpuDevice = &gpu;
+        opts.renderer = &renderer;
+        opts.editorLauncher = [&](const QString& program, const QStringList& args, const QProcessEnvironment&) {
+            launchedProgram = program;
+            launchedArgs = args;
+            ++launchCount;
+            return shouldSucceed;
+        };
+        opts.editorExecutableResolver = []() {
+            return QStringLiteral("/usr/bin/mullion");
+        };
+        PlacementController controller(&comp, opts);
+        QVERIFY(controller.start());
+        auto stopController = qScopeGuard([&]() {
+            controller.stop();
+        });
+
+        const OutputId output = comp.outputs().ids().front();
+        const WorkspaceId first = comp.activeWorkspace();
+        const QString screenId = controller.screenIdForOutput(output);
+        QVERIFY(!screenId.isEmpty());
+        QVERIFY(comp.views().ids().empty());
+
+        std::uint32_t now = 100;
+        const auto frames = [&](int count) {
+            for (int i = 0; i < count; ++i) {
+                (void)renderNextFrame(gpu, renderer, comp, now);
+                QCoreApplication::processEvents();
+                now += 16;
+            }
+        };
+        const auto hasActionButton = [](const QString& text) {
+            const auto windows = QGuiApplication::allWindows();
+            for (QWindow* const window : windows) {
+                auto* const quick = qobject_cast<QQuickWindow*>(window);
+                const bool hasControls =
+                    quick && std::ranges::any_of(quick->contentItem()->childItems(), [](const QQuickItem* item) {
+                        return QByteArray(item->metaObject()->className()).startsWith("OverviewControls");
+                    });
+                if (!hasControls || !quick->isVisible()) {
+                    continue;
+                }
+                QList<QQuickItem*> items{quick->contentItem()};
+                while (!items.isEmpty()) {
+                    QQuickItem* const item = items.takeLast();
+                    if (item->property("text").toString() == text && item->isEnabled() && item->isVisible()
+                        && item->parentItem() && item->parentItem()->isEnabled()) {
+                        return true;
+                    }
+                    items.append(item->childItems());
+                }
+            }
+            return false;
+        };
+
+        auto* const layouts = controller.runtime()->layoutService();
+        QVERIFY(layouts != nullptr);
+        const QString columns = layouts->createLayout(QStringLiteral("TwoColumns"), QStringLiteral("columns"));
+        QVERIFY(!columns.isEmpty());
+        layouts->setAssignmentEntry(screenId, 1, QString(), 0, columns, QString());
+        layouts->applyAssignmentChanges();
+        QVERIFY(comp.setWorkspaceLayoutMode(first, WorkspaceLayoutMode::Snap));
+
+        // On an empty snapping workspace, "Edit the layout" succeeds and dismisses the overview.
+        comp.setWorkspaceOverview(true);
+        frames(3);
+        OverviewView* const view = controller.overviewView();
+        QVERIFY(view != nullptr);
+        OverviewModel* model = view->model(output);
+        QVERIFY(model != nullptr);
+        QCOMPARE(model->mode(), QStringLiteral("snapping"));
+        QVERIFY(hasActionButton(QStringLiteral("Edit the layout")));
+
+        model->runAction(QStringLiteral("edit-layout"));
+        QCOMPARE(launchCount, 1);
+        QCOMPARE(launchedProgram, QStringLiteral("/usr/bin/mullion"));
+        QCOMPARE(launchedArgs,
+                 (QStringList{QStringLiteral("--layout"), columns, QStringLiteral("--screen"), screenId}));
+        QVERIFY(!comp.isWorkspaceOverview());
+        frames(2);
+
+        // When Mullion fails to start, the overview stays open and surfaces a refusal message.
+        shouldSucceed = false;
+        comp.setWorkspaceOverview(true);
+        frames(3);
+        model = view->model(output);
+        QVERIFY(model != nullptr);
+        QSignalSpy refusedSpy(model, &OverviewModel::refused);
+        model->runAction(QStringLiteral("edit-layout"));
+        QCOMPARE(launchCount, 2);
+        QVERIFY(comp.isWorkspaceOverview());
+        const QString expectedRefusal = QStringLiteral("Mullion is missing or cannot start");
+        QCOMPARE(model->refusal(), expectedRefusal);
+        QCOMPARE(refusedSpy.count(), 1);
+        QCOMPARE(refusedSpy.first().first().toString(), expectedRefusal);
+        frames(2);
+        QCOMPARE(model->refusal(), expectedRefusal);
+
+        // Empty workspace in scrolling mode without a template launches with --new-scrolling-template.
+        shouldSucceed = true;
+        QVERIFY(comp.setWorkspaceLayoutMode(first, WorkspaceLayoutMode::Scroll));
+        frames(3);
+        QCOMPARE(model->mode(), QStringLiteral("scrolling"));
+        QVERIFY(model->refusal().isEmpty());
+        QVERIFY(hasActionButton(QStringLiteral("Edit the layout")));
+
+        model->runAction(QStringLiteral("edit-layout"));
+        QCOMPARE(launchCount, 3);
+        QCOMPARE(launchedArgs, (QStringList{QStringLiteral("--new-scrolling-template")}));
+        QVERIFY(!comp.isWorkspaceOverview());
+        frames(2);
+
+        // With an assigned scrolling template, "Edit the layout" opens that template.
+        PhosphorZones::ScrollingTemplate templ;
+        templ.name = QStringLiteral("Overview Scroll Template");
+        templ.columns = {{0.6, 0}, {0.4, 1}};
+        const QString templateId = layouts->saveScrollingTemplate(
+            QString::fromUtf8(QJsonDocument(templ.toJson()).toJson(QJsonDocument::Compact)));
+        QVERIFY(!templateId.isEmpty());
+        layouts->setScrollingTemplateLayout(screenId, 1, QString(), templateId);
+        layouts->applyAssignmentChanges();
+
+        comp.setWorkspaceOverview(true);
+        frames(3);
+        model = view->model(output);
+        QVERIFY(model != nullptr);
+        QCOMPARE(model->mode(), QStringLiteral("scrolling"));
+        model->runAction(QStringLiteral("edit-layout"));
+        QCOMPARE(launchCount, 4);
+        QCOMPARE(launchedArgs, (QStringList{QStringLiteral("--scrolling-template"), templateId}));
+        QVERIFY(!comp.isWorkspaceOverview());
+        frames(2);
+
+        // Non-snapping, non-scrolling modes fall back to screen-only editor launch without --layout.
+        QVERIFY(comp.setWorkspaceLayoutMode(first, WorkspaceLayoutMode::Autotile));
+        frames(2);
+        QVERIFY(controller.runPlacementAction(QStringLiteral("edit-layout"), output));
+        QCOMPARE(launchCount, 5);
+        QCOMPARE(launchedArgs, (QStringList{QStringLiteral("--screen"), screenId}));
+
+        // On an empty split workspace, resting the pointer over OverviewControls keeps the inspected part instead of
+        // picking the part behind it.
+        const QString rightLayout = layouts->createLayout(QStringLiteral("RightSplitLayout"), QStringLiteral("grid"));
+        QVERIFY(!rightLayout.isEmpty());
+        PhosphorScreens::VirtualScreenConfig split{screenId, {}};
+        for (int i = 0; i < 2; ++i) {
+            split.screens.append({PhosphorIdentity::VirtualScreenId::make(screenId, i), screenId, QString::number(i),
+                                  QRectF(i * 0.5, 0, 0.5, 1), i});
+        }
+        auto* const screens = controller.runtime()->screenManager();
+        QVERIFY(screens != nullptr);
+        QVERIFY(screens->setVirtualScreenConfig(screenId, split));
+        const QString leftPart = split.screens[0].id;
+        const QString rightPart = split.screens[1].id;
+        layouts->setAssignmentEntry(leftPart, 1, QString(), 0, columns, QString());
+        layouts->setAssignmentEntry(rightPart, 1, QString(), 0, rightLayout, QString());
+        layouts->applyAssignmentChanges();
+        QVERIFY(comp.setWorkspaceLayoutMode(first, WorkspaceLayoutMode::Snap));
+
+        comp.injectPointerMotionAbsolute(now, 1000.0, 100.0);
+        comp.setWorkspaceOverview(true);
+        frames(3);
+        model = view->model(output);
+        QVERIFY(model != nullptr);
+        QCOMPARE(model->part(), rightPart);
+        const RectI controls = view->controlsGeometry(output);
+        QVERIFY(!controls.isEmpty());
+        QVERIFY(controls.x < 640);
+        comp.injectPointerMotionAbsolute(now, controls.x + 8.0, controls.y + controls.height / 2.0);
+        frames(2);
+        QCOMPARE(controller.partInUse(first, output), leftPart);
+        QCOMPARE(model->part(), rightPart);
+
+        model->runAction(QStringLiteral("edit-layout"));
+        QCOMPARE(launchCount, 6);
+        QCOMPARE(launchedArgs,
+                 (QStringList{QStringLiteral("--layout"), rightLayout, QStringLiteral("--screen"), rightPart}));
+        QVERIFY(!comp.isWorkspaceOverview());
+        frames(2);
+
+        // Selecting a second workspace in the overview and running "edit-layout" keeps that workspace active after the
+        // overview closes.
+        QVERIFY(screens->setVirtualScreenConfig(screenId, PhosphorScreens::VirtualScreenConfig{screenId, {}}));
+        const WorkspaceId second = comp.createWorkspace("Second");
+        QVERIFY(second.isValid());
+        QVERIFY(comp.setWorkspaceLayoutMode(second, WorkspaceLayoutMode::Snap));
+        QCOMPARE(comp.activeWorkspace(), first);
+        comp.setWorkspaceOverview(true);
+        frames(3);
+        model = view->model(output);
+        QVERIFY(model != nullptr);
+        model->selectWorkspace(1);
+        frames(2);
+        QCOMPARE(model->selected(), 1);
+        model->runAction(QStringLiteral("edit-layout"));
+        QCOMPARE(launchCount, 7);
+        QVERIFY(!comp.isWorkspaceOverview());
+        frames(2);
+        QCOMPARE(comp.activeWorkspace(), second);
+
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
     }
 };

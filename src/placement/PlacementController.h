@@ -8,6 +8,7 @@
 #include <gpu/MotionRuntime.h>
 #include <gpu/PointerTrailController.h>
 #include <gpu/SurfaceDecorationController.h>
+#include <placement/PhosphorApps.h>
 #include <placement/PhosphorHost.h>
 
 #include <PhosphorAnimation/QtQuickClockManager.h>
@@ -83,6 +84,13 @@ struct PlacementControllerOptions
     QStringList extraSurfacePackPaths;
     QStringList extraPointerPackPaths;
     QStringList extraCurvePaths;
+
+    /// Builds the environment for host applications that EngineRuntime launches (such as Mullion).
+    PhosphorApps::EnvironmentProvider childProcessEnvironment = {};
+    /// Optional override for launching the layout editor (for tests).
+    PhosphorApps::ProcessLauncher editorLauncher = {};
+    /// Optional override for locating the layout editor executable (for tests).
+    PhosphorApps::ExecutableResolver editorExecutableResolver = {};
 };
 
 /// "appId|stableId" (or the stable id alone when there is no app id), built once for a pair of ids.
@@ -322,8 +330,9 @@ public:
     /// @p view had: its zones, or no zone.
     void putInZone(ViewId view, OutputId output, WorkspaceId workspace, const OverviewZone& zone);
     /// Runs one action of the overview on the workspace that @p output shows: "snap-all", "retile", "promote",
-    /// "expand-column" or "equalize-columns". False for an action that is not known or without a running engine.
-    bool runPlacementAction(const QString& action, OutputId output);
+    /// "expand-column", "equalize-columns" or "edit-layout". When @p part names a split-screen part of @p output,
+    /// "edit-layout" targets that part. False for an unknown action, when launch fails, or without a running engine.
+    bool runPlacementAction(const QString& action, OutputId output, const QString& part = {});
     /// Sets the animation switch in the placement settings, which own it. False without a running engine.
     bool setAnimationsEnabled(bool enabled);
     /// Synchronize all Facet settings (profiles, decoration policy, tab indicators, layers, touchpad gestures)
@@ -987,6 +996,7 @@ private:
     std::unique_ptr<ShellCheatsheet> m_shellCheatsheet;
     std::unique_ptr<ShellMessage> m_shellMessage;
     std::unique_ptr<CompositorWorkspaceHost> m_workspaceHost; ///< Outlives m_runtime, which borrows it
+    std::unique_ptr<PhosphorApps> m_hostApps; ///< Outlives m_runtime, which borrows it
     std::unique_ptr<PhosphorEngineRuntime::EngineRuntime> m_runtime;
     std::unique_ptr<PhosphorEngineRuntime::EnginePlacementTransport> m_transport;
     std::unique_ptr<PhosphorCompositor::DecorationManager> m_decorationManager;

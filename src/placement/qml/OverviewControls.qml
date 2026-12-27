@@ -20,9 +20,9 @@ FocusScope {
     readonly property int ringRoom: Math.ceil(Metrics.focusOffset)
 
     readonly property var actions: ({
-            "snapping": [["zones", qsTr("Snap all"), "snap-all"]],
+            "snapping": [["zones", qsTr("Snap all"), "snap-all"], ["edit", qsTr("Edit the layout"), "edit-layout"]],
             "tiling": [["sync", qsTr("Arrange again"), "retile"], ["star", qsTr("Make it the main window"), "promote"]],
-            "scrolling": [["fullscreen", qsTr("Fill the column"), "expand-column"], ["scrolling", qsTr("Same width"), "equalize-columns"]]
+            "scrolling": [["fullscreen", qsTr("Fill the column"), "expand-column"], ["scrolling", qsTr("Same width"), "equalize-columns"], ["edit", qsTr("Edit the layout"), "edit-layout"]]
         })
     readonly property real _actionsWidth: {
         let widest = 0;

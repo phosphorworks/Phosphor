@@ -101,7 +101,7 @@ class OverviewModel final : public QObject
     Q_PROPERTY(QString mode READ mode NOTIFY modeChanged)
     /// The modes that can run: the engines that the settings turn on, and "off".
     Q_PROPERTY(QStringList modes READ modes NOTIFY modesChanged)
-    /// Why the selected workspace did not get the mode that the user chose, or empty.
+    /// Reason why a chosen mode or action does not run, or empty.
     Q_PROPERTY(QString refusal READ refusal NOTIFY refusalChanged)
     /// The place of that message is beside the controls, and not above them.
     Q_PROPERTY(bool messageBeside READ isMessageBeside NOTIFY placesChanged)
@@ -415,7 +415,7 @@ Q_SIGNALS:
     void modeChanged();
     void modesChanged();
     void refusalChanged();
-    /// The user chose a mode that does not run, also when `refusal` has the same text already.
+    /// Emits when a chosen mode or action does not run, even if `refusal` already holds the same text.
     void refused(const QString& text);
     void menuChanged();
     void chipMeasured(const QString& text, int width);
