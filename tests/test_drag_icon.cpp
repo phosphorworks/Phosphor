@@ -173,8 +173,11 @@ private Q_SLOTS:
             QVERIFY(s.comp.commitQueues().unlock(gate));
             s.comp.applyCommits();
         }
+        // The picture shows with no other commit.
         const SurfaceHot* const hot = s.comp.surfaces().hot(id);
         QVERIFY(hot);
+        QVERIFY(hasNodeFlag(s.comp.scene().hot(hot->containerNode)->flags, NodeFlags::Enabled));
+        QVERIFY(hasNodeFlag(s.comp.scene().hot(hot->contentNode)->flags, NodeFlags::Enabled));
         QCOMPARE(s.comp.scene().globalGeometry(hot->contentNode), (RectI{200, 200, 80, 30}));
 
         // An offset needs no new buffer.
