@@ -48,6 +48,8 @@ public:
     Q_INVOKABLE bool rename(const QString& workspace, const QString& name);
     Q_INVOKABLE bool setPinned(const QString& workspace, bool pinned);
     Q_INVOKABLE bool activate(const QString& workspace);
+    /// Only with workspaces for each output. The workspace that shows there stays active.
+    Q_INVOKABLE bool moveToOutput(const QString& workspace, const QString& output);
     Q_INVOKABLE bool activateOnOutput(const QString& workspace, const QString& output);
     /// The answer has `changed`, which is false at the end of the row.
     Q_INVOKABLE QVariantMap activateDirection(const QString& direction, const QString& output = {}, bool wrap = false);

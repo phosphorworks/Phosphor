@@ -110,6 +110,18 @@ class CompositorWorkspaceHost;
 class ShellCheatsheet;
 class ShellMessage;
 
+/// What a command set for one window. A property without a value comes from the window rules.
+struct WindowProperties
+{
+    std::optional<bool> keepAbove;
+    std::optional<bool> keepBelow;
+    std::optional<bool> noBorder;
+    std::optional<float> opacity; ///< From 0 to 1
+    std::optional<float> scrollFactor; ///< From Compositor::kMinViewScrollFactor to kMaxViewScrollFactor
+
+    [[nodiscard]] bool operator==(const WindowProperties&) const noexcept = default;
+};
+
 /**
  * @brief In-process placement composition root for Phosphor (workspace#6 Phase 6).
  *
@@ -265,6 +277,14 @@ public:
     /// on the screen where it, or the tab that shows for it, is. With @p on, the answer is for the time when that
     /// workspace of its output shows. A window on all workspaces can have another place there.
     [[nodiscard]] EnginePlace enginePlaceFor(ViewId id, WorkspaceId on = {}) const;
+
+    /// The layout decides the place of @p id, also when it is a tile that is minimized now.
+    [[nodiscard]] bool isPlacedByLayout(ViewId id) const;
+
+    /// The properties of @p id that win over the window rules, until the window closes.
+    [[nodiscard]] WindowProperties windowProperties(ViewId id) const;
+    /// Replaces them and applies the rules again. False: the window has no content yet, or no rule may change it.
+    [[nodiscard]] bool setWindowProperties(ViewId id, const WindowProperties& properties);
 
     /// Reload window rules from EngineRuntime::ruleService() and re-evaluate every live view.
     void reloadWindowRules();
@@ -1031,7 +1051,8 @@ private:
         bool ruleBelow = false;
     };
     QHash<std::uint64_t, PreRuleLayerSnapshot> m_preRuleLayers;
-    QHash<std::uint64_t, bool> m_preRuleNoBorder;
+    QSet<std::uint64_t> m_ruledBorders; ///< The views whose border comes from a rule or a command
+    QHash<std::uint64_t, WindowProperties> m_windowProperties;
     ViewId m_lastFocusedView;
     bool m_applyingRuleState = false;
     bool m_running = false;

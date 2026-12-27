@@ -994,6 +994,8 @@ struct ViewHot
     bool keepAbove = false;
     bool keepBelow = false;
     bool noBorder = false;
+    bool clientNoBorder = false; ///< The client asked for a window without a border
+    bool borderHiddenByRule = false; ///< A window rule or a command hides the border, whatever the client asks
     bool urgent = false;
     bool interactiveMoving = false;
     bool interactiveResizing = false;
@@ -1055,6 +1057,7 @@ struct ViewCold
     std::string windowTag; ///< Client-provided toplevel tag (xdg-toplevel-tag-v1)
     std::string windowDescription; ///< Client-provided translated toplevel description (xdg-toplevel-tag-v1)
     ViewId xwaylandParent; ///< See Compositor::setXwaylandViewSecondary()
+    std::int32_t xwaylandProcessId = 0; ///< See Compositor::setXwaylandProcessId()
     std::uint32_t mapGeneration = 0; ///< Incremented on each map transition so remaps rotate stableId
     std::vector<WorkspaceId> pinnedWorkspaces; ///< Additional workspaces when a view is pinned to multiple workspaces
     std::vector<std::string> tags; ///< Sorted normalized multi-tag labels assigned to this view (workspace#106)
@@ -2426,6 +2429,8 @@ public:
     bool setViewKeepAbove(ViewId viewId, bool keepAbove);
     bool setViewKeepBelow(ViewId viewId, bool keepBelow);
     bool setViewNoBorder(ViewId viewId, bool noBorder);
+    /// What the client asks for. The window rules and the commands can hide the border of a window that wants one.
+    bool setViewClientNoBorder(ViewId viewId, bool noBorder);
     /// See ViewHot::isSecondaryXwayland. @p parent is the window that it belongs to, when that one has a view.
     void setXwaylandViewSecondary(ViewId viewId, bool secondary, ViewId parent = {});
     /// Gives a window that opens its place before the user sees it. A client that has not drawn at this size yet is
@@ -3130,6 +3135,12 @@ public:
         m_xwaylandHooks = hooks;
     }
     void setXwaylandClient(wl_client* client) noexcept;
+    /// The process that the X11 client of @p viewId tells in _NET_WM_PID.
+    void setXwaylandProcessId(ViewId viewId, std::int32_t processId);
+    /// The process of the app that made the window, or 0 when it is not known.
+    [[nodiscard]] std::int32_t viewProcessId(ViewId viewId) const;
+    /// The place of @p viewId in the order of the last focus. 0 is the last one, and -1 had no focus yet.
+    [[nodiscard]] int focusOrderOf(ViewId viewId) const;
     void setXwaylandScale(double scale);
     [[nodiscard]] double xwaylandScale() const noexcept
     {

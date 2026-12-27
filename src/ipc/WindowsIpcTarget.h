@@ -31,8 +31,8 @@ void addPrivateViewFields(QVariantMap& view, const ViewCold& cold);
  *
  * Exposes window inspection and control verbs (list, focus, close,
  * moveToWorkspace, moveToOutput, pinToWorkspace, setSticky, setFloating,
- * setFullscreen, setMaximized, setShaded and others) and broadcasts window lifecycle events via
- * IpcRouter::broadcastEvent(). While the session is locked, the answers and the events have no private field of a
+ * setFullscreen, setMaximized, setShaded, setGeometry, setProperties and others) and broadcasts window lifecycle events
+ * via IpcRouter::broadcastEvent(). While the session is locked, the answers and the events have no private field of a
  * window. After the unlock, windowMetadataChanged comes for each window.
  */
 class WindowsIpcTarget final : public QObject, protected IpcTargetContext
@@ -46,6 +46,8 @@ public:
 
     Q_INVOKABLE QVariantList list();
     Q_INVOKABLE QVariantMap get(const QString& windowId);
+    /// The window with the focus. The answer is empty when no window has it.
+    Q_INVOKABLE QVariantMap active();
     Q_INVOKABLE bool focus(const QString& windowId);
     /// The answer has `changed`, which is false when no window is in that direction.
     Q_INVOKABLE QVariantMap focusDirection(const QString& direction);
@@ -62,6 +64,12 @@ public:
     Q_INVOKABLE bool setFullscreen(const QString& windowId, bool fullscreen);
     Q_INVOKABLE bool setMaximized(const QString& windowId, bool maximized);
     Q_INVOKABLE bool setShaded(const QString& windowId, bool shaded);
+    Q_INVOKABLE bool setMinimized(const QString& windowId, bool minimized);
+    Q_INVOKABLE bool setGeometry(const QString& windowId, int x, int y, int width, int height);
+    Q_INVOKABLE bool raise(const QString& windowId);
+    Q_INVOKABLE bool lower(const QString& windowId);
+    /// Each value wins over the window rules until the window closes. A null gives the property back to the rules.
+    Q_INVOKABLE bool setProperties(const QString& windowId, const QVariantMap& properties);
     Q_INVOKABLE QVariantList listGroups();
     Q_INVOKABLE QString createGroup(const QString& windowId);
     Q_INVOKABLE bool addToGroup(const QString& groupOrWindowId, const QString& windowId);

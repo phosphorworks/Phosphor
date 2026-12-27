@@ -73,6 +73,19 @@ namespace {
             field("maximized", "boolean"),
             field("fullscreen", "boolean"),
             field("minimized", "boolean"),
+            field("shaded", "boolean", "The window is rolled up to its title bar."),
+            field("keepAbove", "boolean", "The window stays above the others."),
+            field("keepBelow", "boolean", "The window stays below the others."),
+            field("noBorder", "boolean", "The window has no title bar and no border from Phosphor."),
+            field("opacity", "number", "From 0 to 1."),
+            field("scrollFactor", "number", "The scroll distance of the window is multiplied by this number."),
+            field("minSize", "object", "The least width and height that the app allows. 0 is no limit.", "px"),
+            field("maxSize", "object", "The largest width and height that the app allows. 0 is no limit.", "px"),
+            field("focusOrder", "integer",
+                  "0 for the window that had the focus last, 1 for the one before it, and so on. -1: it had no focus "
+                  "yet. windows.windowFocused tells about a change."),
+            field("pid", "integer", "The process of the app, or 0 when it is not known."),
+            field("xwayland", "boolean", "The app uses X11."),
             field("sticky", "boolean", "The window shows on each workspace."),
             field("dialog", "boolean"),
             field("modal", "boolean", "The dialog blocks its parent window."),
@@ -104,6 +117,10 @@ namespace {
         function("get", Reduced, "Gives one window.", {window()},
                  result("The window. While the session is locked, the private fields are absent.", windowFields()),
                  {noWindow()}),
+        function("active", Reduced, "Gives the window with the focus.", {},
+                 result("The window, or an empty object when no window has the focus. While the session is locked, the "
+                        "private fields are absent.",
+                        windowFields())),
         function("focus", Refused, "Shows a window and gives it the focus. It changes the workspace when necessary.",
                  {window()}, result("True."), {noWindow(), notSupported("The window has no content yet.")}),
         function(
@@ -146,6 +163,41 @@ namespace {
         function("setShaded", Refused, "Rolls a window up to its title bar, or down again.",
                  {window(), argument("shaded", "True rolls it up.")}, result("True."),
                  {noWindow(), notSupported("The window cannot roll up now.")}),
+        function("setMinimized", Refused,
+                 "Hides a window, or shows it again. windows.focus also shows it. A tab group changes as one window.",
+                 {window(), argument("minimized", "True hides it.")}, result("True."),
+                 {noWindow(), notSupported("The window cannot change.")}),
+        function("setGeometry", Refused,
+                 "Moves a window and changes its size. The numbers are those of the content, without the title bar and "
+                 "the border. The size stays in the limits of the app. A tab group changes as one window.",
+                 {window(), number("x", "The left edge.", -32768, 32768, "px"),
+                  number("y", "The top edge.", -32768, 32768, "px"), number("width", "The width.", 1, 16384, "px"),
+                  number("height", "The height.", 1, 16384, "px")},
+                 result("True."),
+                 {noWindow(), invalidArgument("A number is out of range."),
+                  notSupported("No output shows the place, or the window is tiled, maximized or fullscreen, or it has "
+                               "no content yet. "
+                               "windows.setFloating takes it out of the layout.")}),
+        function("raise", Refused, "Puts a window in front of the others that do not stay above it.", {window()},
+                 result("True."), {noWindow(), notSupported("The window has no content yet.")}),
+        function("lower", Refused, "Puts a window behind the others that do not stay below it.", {window()},
+                 result("True."), {noWindow(), notSupported("The window has no content yet.")}),
+        function(
+            "setProperties", Refused,
+            "Changes properties of a window until it closes. A value wins over the window rules. A null gives the "
+            "property back to the rules. When one part is wrong, nothing changes. A tab group has the layer of the tab "
+            "that "
+            "shows.",
+            {window(),
+             argument("properties",
+                      "An object with one or more of keepAbove, keepBelow, noBorder and urgent (true or false), "
+                      "opacity (0 to 1) and scrollFactor (0.05 to 10). urgent also ends when the window gets the "
+                      "focus.")},
+            result("True."),
+            {noWindow(), invalidArgument("A property has a different name or a value that is not possible."),
+             notSupported("The window has no content yet, window rules cannot change it, it decides about its border "
+                          "itself, or it has the focus and cannot be urgent.")},
+            Temporary),
         function("setPrivate", Refused, "Hides a window from screen capture, or shows it again.",
                  {window(), argument("isPrivate", "True hides it.")}, result("True."),
                  {noWindow(), notSupported("The window cannot change.")}, Temporary),
@@ -347,6 +399,11 @@ namespace {
                  result("True."),
                  {noWorkspace(), noOutput(),
                   notSupported("The workspace is the only one of its output, or it cannot show.")}),
+        function("moveToOutput", Refused,
+                 "Moves a workspace with its windows to an output. The output shows the same workspace as before.",
+                 {workspace(), output("The name of the output, or its ID.")}, result("True."),
+                 {noWorkspace(), noOutput(),
+                  notSupported("The mode is not per-output, or the workspace is the only one of its output.")}),
         function(
             "activateDirection", Refused, "Shows the next workspace in a direction.",
             {choice("direction", "The direction in the row. up and down change nothing.", {"left", "right"}),

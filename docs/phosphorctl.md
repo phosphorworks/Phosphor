@@ -4210,6 +4210,17 @@ Result: array. The windows. While the session is locked, the private fields are 
 | `maximized` | boolean |  |
 | `fullscreen` | boolean |  |
 | `minimized` | boolean |  |
+| `shaded` | boolean | The window is rolled up to its title bar. |
+| `keepAbove` | boolean | The window stays above the others. |
+| `keepBelow` | boolean | The window stays below the others. |
+| `noBorder` | boolean | The window has no title bar and no border from Phosphor. |
+| `opacity` | number | From 0 to 1. |
+| `scrollFactor` | number | The scroll distance of the window is multiplied by this number. |
+| `minSize` | object in px | The least width and height that the app allows. 0 is no limit. |
+| `maxSize` | object in px | The largest width and height that the app allows. 0 is no limit. |
+| `focusOrder` | integer | 0 for the window that had the focus last, 1 for the one before it, and so on. -1: it had no focus yet. windows.windowFocused tells about a change. |
+| `pid` | integer | The process of the app, or 0 when it is not known. |
+| `xwayland` | boolean | The app uses X11. |
 | `sticky` | boolean | The window shows on each workspace. |
 | `dialog` | boolean |  |
 | `modal` | boolean | The dialog blocks its parent window. |
@@ -4268,6 +4279,17 @@ Result: object. The window. While the session is locked, the private fields are 
 | `maximized` | boolean |  |
 | `fullscreen` | boolean |  |
 | `minimized` | boolean |  |
+| `shaded` | boolean | The window is rolled up to its title bar. |
+| `keepAbove` | boolean | The window stays above the others. |
+| `keepBelow` | boolean | The window stays below the others. |
+| `noBorder` | boolean | The window has no title bar and no border from Phosphor. |
+| `opacity` | number | From 0 to 1. |
+| `scrollFactor` | number | The scroll distance of the window is multiplied by this number. |
+| `minSize` | object in px | The least width and height that the app allows. 0 is no limit. |
+| `maxSize` | object in px | The largest width and height that the app allows. 0 is no limit. |
+| `focusOrder` | integer | 0 for the window that had the focus last, 1 for the one before it, and so on. -1: it had no focus yet. windows.windowFocused tells about a change. |
+| `pid` | integer | The process of the app, or 0 when it is not known. |
+| `xwayland` | boolean | The app uses X11. |
 | `sticky` | boolean | The window shows on each workspace. |
 | `dialog` | boolean |  |
 | `modal` | boolean | The dialog blocks its parent window. |
@@ -4282,6 +4304,71 @@ Result: object. The window. While the session is locked, the private fields are 
 | Error | Meaning |
 | --- | --- |
 | `NO_WINDOW` | There is no such window, or no window is active. |
+
+While the session is locked, the function does less.
+
+#### windows.active
+
+```text
+phosphorctl windows active
+```
+
+Gives the window with the focus.
+
+Result: object. The window, or an empty object when no window has the focus. While the session is locked, the private fields are absent.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `id` | string | The ID of the window until it closes. |
+| `stableId` | string | The ID of the window in events and in other results. |
+| `foreignToplevelId` | string | The ID in the Wayland protocol ext-foreign-toplevel-list. |
+| `appId` | string | The ID of the app. |
+| `iconName` | string |  |
+| `hasIconBuffer` | boolean | The app gave a picture for the icon. |
+| `iconRevision` | integer | The number changes with the icon. |
+| `output` | string | The name of the output. |
+| `workspace` | integer | The number of the workspace. |
+| `workspaceUuid` | string | The UUID of the workspace. |
+| `workspaces` | array | The numbers of all workspaces of the window. |
+| `tags` | array |  |
+| `tabGroup` | string | The ID of the tab group, or empty. |
+| `tabIndex` | integer | The place in the tab group from 0, or -1. |
+| `tabCount` | integer | The number of windows in the tab group. |
+| `x` | integer in px | The place of the content. |
+| `y` | integer in px | The place of the content. |
+| `width` | integer in px | The size of the content. |
+| `height` | integer in px | The size of the content. |
+| `frameX` | integer in px | The place with the title bar and the border. |
+| `frameY` | integer in px | The place with the title bar and the border. |
+| `frameWidth` | integer in px | The size with the title bar and the border. |
+| `frameHeight` | integer in px | The size with the title bar and the border. |
+| `mapped` | boolean | The window has content. |
+| `focused` | boolean |  |
+| `floating` | boolean | The window is not in the layout. |
+| `maximized` | boolean |  |
+| `fullscreen` | boolean |  |
+| `minimized` | boolean |  |
+| `shaded` | boolean | The window is rolled up to its title bar. |
+| `keepAbove` | boolean | The window stays above the others. |
+| `keepBelow` | boolean | The window stays below the others. |
+| `noBorder` | boolean | The window has no title bar and no border from Phosphor. |
+| `opacity` | number | From 0 to 1. |
+| `scrollFactor` | number | The scroll distance of the window is multiplied by this number. |
+| `minSize` | object in px | The least width and height that the app allows. 0 is no limit. |
+| `maxSize` | object in px | The largest width and height that the app allows. 0 is no limit. |
+| `focusOrder` | integer | 0 for the window that had the focus last, 1 for the one before it, and so on. -1: it had no focus yet. windows.windowFocused tells about a change. |
+| `pid` | integer | The process of the app, or 0 when it is not known. |
+| `xwayland` | boolean | The app uses X11. |
+| `sticky` | boolean | The window shows on each workspace. |
+| `dialog` | boolean |  |
+| `modal` | boolean | The dialog blocks its parent window. |
+| `urgent` | boolean | The window asks for attention. |
+| `private` | boolean | windows.setPrivate hides the window from screen capture. |
+| `blockedFromCapture` | boolean | Screen capture does not show the window, for any reason. |
+| `scratchpad` | string | The name of the scratchpad, or empty. |
+| `title` | string; not in a reduced answer | The title. |
+| `windowTag` | string; not in a reduced answer | The tag that the app gave the window. |
+| `windowDescription` | string; not in a reduced answer | The description that the app gave the window. |
 
 While the session is locked, the function does less.
 
@@ -4591,6 +4678,119 @@ Result: boolean. True.
 | `NOT_SUPPORTED` | The window cannot roll up now. |
 
 While the session is locked, the call fails.
+
+#### windows.setMinimized
+
+```text
+phosphorctl windows setMinimized <windowId> <minimized>
+```
+
+Hides a window, or shows it again. windows.focus also shows it. A tab group changes as one window.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `windowId` | string | The ID of a window, or active for the window with the focus. |
+| `minimized` | boolean | True hides it. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NO_WINDOW` | There is no such window, or no window is active. |
+| `NOT_SUPPORTED` | The window cannot change. |
+
+While the session is locked, the call fails.
+
+#### windows.setGeometry
+
+```text
+phosphorctl windows setGeometry <windowId> <x> <y> <width> <height>
+```
+
+Moves a window and changes its size. The numbers are those of the content, without the title bar and the border. The size stays in the limits of the app. A tab group changes as one window.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `windowId` | string | The ID of a window, or active for the window with the focus. |
+| `x` | integer in px; from -32768 to 32768 | The left edge. |
+| `y` | integer in px; from -32768 to 32768 | The top edge. |
+| `width` | integer in px; from 1 to 16384 | The width. |
+| `height` | integer in px; from 1 to 16384 | The height. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NO_WINDOW` | There is no such window, or no window is active. |
+| `INVALID_ARG` | A number is out of range. |
+| `NOT_SUPPORTED` | No output shows the place, or the window is tiled, maximized or fullscreen, or it has no content yet. windows.setFloating takes it out of the layout. |
+
+While the session is locked, the call fails.
+
+#### windows.raise
+
+```text
+phosphorctl windows raise <windowId>
+```
+
+Puts a window in front of the others that do not stay above it.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `windowId` | string | The ID of a window, or active for the window with the focus. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NO_WINDOW` | There is no such window, or no window is active. |
+| `NOT_SUPPORTED` | The window has no content yet. |
+
+While the session is locked, the call fails.
+
+#### windows.lower
+
+```text
+phosphorctl windows lower <windowId>
+```
+
+Puts a window behind the others that do not stay below it.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `windowId` | string | The ID of a window, or active for the window with the focus. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NO_WINDOW` | There is no such window, or no window is active. |
+| `NOT_SUPPORTED` | The window has no content yet. |
+
+While the session is locked, the call fails.
+
+#### windows.setProperties
+
+```text
+phosphorctl windows setProperties <windowId> <properties>
+```
+
+Changes properties of a window until it closes. A value wins over the window rules. A null gives the property back to the rules. When one part is wrong, nothing changes. A tab group has the layer of the tab that shows.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `windowId` | string | The ID of a window, or active for the window with the focus. |
+| `properties` | object | An object with one or more of keepAbove, keepBelow, noBorder and urgent (true or false), opacity (0 to 1) and scrollFactor (0.05 to 10). urgent also ends when the window gets the focus. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NO_WINDOW` | There is no such window, or no window is active. |
+| `INVALID_ARG` | A property has a different name or a value that is not possible. |
+| `NOT_SUPPORTED` | The window has no content yet, window rules cannot change it, it decides about its border itself, or it has the focus and cannot be urgent. |
+
+The value is temporary. While the session is locked, the call fails.
 
 #### windows.listGroups
 
@@ -5320,6 +5520,29 @@ Result: boolean. True.
 | --- | --- |
 | `NO_WORKSPACE` | There is no such workspace. |
 | `NOT_SUPPORTED` | The workspace cannot show. |
+
+While the session is locked, the call fails.
+
+#### workspaces.moveToOutput
+
+```text
+phosphorctl workspaces moveToOutput <workspace> <output>
+```
+
+Moves a workspace with its windows to an output. The output shows the same workspace as before.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `workspace` | string | The number, the name or the UUID of a workspace. |
+| `output` | string | The name of the output, or its ID. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NO_WORKSPACE` | There is no such workspace. |
+| `NO_OUTPUT` | There is no such output. |
+| `NOT_SUPPORTED` | The mode is not per-output, or the workspace is the only one of its output. |
 
 While the session is locked, the call fails.
 

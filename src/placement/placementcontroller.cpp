@@ -1257,7 +1257,13 @@ void PlacementController::stop()
     m_usedRecord.clear();
     m_maximizedViews.clear();
     m_preRuleLayers.clear();
-    m_preRuleNoBorder.clear();
+    for (const std::uint64_t raw : std::as_const(m_ruledBorders)) {
+        if (ViewHot* const vh = m_compositor ? m_compositor->views().hot(ViewId{raw}) : nullptr) {
+            vh->borderHiddenByRule = false;
+        }
+    }
+    m_ruledBorders.clear();
+    m_windowProperties.clear();
     m_lastFocusedView = {};
     m_ruleSet.clear();
     m_decorationExclusionRules.clear();
@@ -2438,8 +2444,7 @@ PhosphorRules::WindowQuery PlacementController::buildWindowQuery(ViewId id) cons
         q.keepAbove = vh->keepAbove;
         q.keepBelow = vh->keepBelow;
     }
-    const bool preNoBorder = m_preRuleNoBorder.contains(id.raw) ? m_preRuleNoBorder.value(id.raw) : vh->noBorder;
-    q.hasDecoration = vh->serverDecorations && !preNoBorder;
+    q.hasDecoration = vh->serverDecorations && !vh->clientNoBorder;
     const RectI frame = m_compositor->viewFrameGeometry(id);
     q.width = frame.width;
     q.height = frame.height;
@@ -2528,6 +2533,7 @@ void PlacementController::evaluateWindowRules(ViewId id, bool isInitialOpen)
 
     PhosphorRules::WindowQuery query = buildWindowQuery(id);
     const QString canonicalId = canonicalIdForView(*vc);
+    const WindowProperties chosen = windowProperties(id);
     const QScopedValueRollback<bool> guard(m_applyingRuleState, true);
 
     // 1. Verdict evaluator (Scope::Verdict). Honors Exclude only and is not canceled by ExcludeAnimations.
@@ -2559,7 +2565,7 @@ void PlacementController::evaluateWindowRules(ViewId id, bool isInitialOpen)
                 std::clamp(v.toDouble(), PhosphorEngineRules::MinScrollFactor, PhosphorEngineRules::MaxScrollFactor));
         }
     }
-    (void)m_compositor->setViewScrollFactor(id, scrollFactor);
+    (void)m_compositor->setViewScrollFactor(id, chosen.scrollFactor.value_or(scrollFactor));
 
     bool keepPlacement = false;
     if (const auto kpAct = verdictRes.slot(QString(PhosphorEngineRules::ActionSlot::KeepPlacement))) {
@@ -2586,7 +2592,7 @@ void PlacementController::evaluateWindowRules(ViewId id, bool isInitialOpen)
             opacity = static_cast<float>(std::clamp(v.toDouble(), 0.0, 1.0));
         }
     }
-    (void)m_compositor->setViewOpacity(id, opacity);
+    (void)m_compositor->setViewOpacity(id, chosen.opacity.value_or(opacity));
 
     // 3b. SetHideTitleBar maps to DecorationManager::setRuleOverride.
     if (m_decorationManager && !canonicalId.isEmpty()) {
@@ -2597,14 +2603,40 @@ void PlacementController::evaluateWindowRules(ViewId id, bool isInitialOpen)
                 hideTitleBar = v.toBool();
             }
         }
-        if (hideTitleBar.has_value()) {
-            if (!m_preRuleNoBorder.contains(id.raw)) {
-                const ViewHot* const liveVh = m_compositor->views().hot(id);
-                m_preRuleNoBorder.insert(id.raw, liveVh ? liveVh->noBorder : false);
-            }
+        if (chosen.noBorder) {
+            hideTitleBar = chosen.noBorder;
+        }
+        const bool hides = hideTitleBar.value_or(false);
+        // A new map of a Wayland window has the size that its client chose now, and that one stays.
+        const ViewHot* const now = m_compositor->views().hot(id);
+        const bool keepsFrame = now && now->noBorder && (!isInitialOpen || now->isXwayland)
+            && !m_compositor->isViewFullscreen(id) && !m_compositor->isViewMaximized(id);
+        const auto before = keepsFrame ? m_host.windowSnapshot(PhosphorHost::toWindowId(id)) : std::nullopt;
+        if (ViewHot* const live = m_compositor->views().hot(id)) {
+            live->borderHiddenByRule = hides && live->serverDecorations;
+        }
+        if (const ViewHot* const live = m_compositor->views().hot(id);
+            hides && live && !live->noBorder && m_decorationManager->isOwned(canonicalId)) {
+            // The window has a border only since then. The manager hides it only for a window that it does not know.
+            m_decorationManager->forgetWindow(canonicalId);
+        }
+        if (hideTitleBar) {
+            m_ruledBorders.insert(id.raw);
             m_decorationManager->setRuleOverride(canonicalId, hideTitleBar);
-        } else if (m_preRuleNoBorder.remove(id.raw) > 0) {
+        } else if (m_ruledBorders.remove(id.raw)) {
             m_decorationManager->setRuleOverride(canonicalId, std::nullopt);
+        }
+        if (const ViewHot* const live = m_compositor->views().hot(id);
+            live && !m_decorationManager->isOwned(canonicalId)) {
+            // The manager forgets a window that closes, and the same window can open again without its border.
+            (void)m_compositor->setViewNoBorder(id, live->clientNoBorder);
+        }
+        if (const ViewHot* const live = m_compositor->views().hot(id); before && live && !live->noBorder) {
+            // The border took the place of the content when it went, so it gives it back.
+            const QRectF frame = before->pendingGeometry.isValid() ? before->pendingGeometry : before->frameGeometry;
+            m_host.applyGeometry(PhosphorHost::toWindowId(id), frame,
+                                 PhosphorCompositor::GeometryApplyFlags::Raw
+                                     | PhosphorCompositor::GeometryApplyFlags::SkipAnimation);
         }
     }
 
@@ -2627,7 +2659,7 @@ void PlacementController::evaluateWindowRules(ViewId id, bool isInitialOpen)
             && liveVh->floating && !m_compositor->isViewFullscreen(id)
             && m_compositor->isViewVisibleOnActiveWorkspace(id)
             && effectiveKeepFloatingAboveForScreen(engineScreenForView(id));
-        if (layerToken.has_value() || wantKeepFloatingAbove) {
+        if (layerToken.has_value() || wantKeepFloatingAbove || chosen.keepAbove || chosen.keepBelow) {
             if (!m_preRuleLayers.contains(id.raw) && liveVh) {
                 m_preRuleLayers.insert(
                     id.raw, PreRuleLayerSnapshot{.keepAbove = liveVh->keepAbove, .keepBelow = liveVh->keepBelow});
@@ -2640,8 +2672,19 @@ void PlacementController::evaluateWindowRules(ViewId id, bool isInitialOpen)
                 } else if (*layerToken == PhosphorEngineRules::WindowLayerToken::Below) {
                     targetBelow = true;
                 }
-            } else {
+            } else if (wantKeepFloatingAbove) {
                 targetAbove = true;
+            } else {
+                const PreRuleLayerSnapshot before = m_preRuleLayers.value(id.raw);
+                targetAbove = before.keepAbove;
+                targetBelow = before.keepBelow;
+            }
+            targetAbove = chosen.keepAbove.value_or(targetAbove);
+            targetBelow = chosen.keepBelow.value_or(targetBelow);
+            if (targetAbove && targetBelow) {
+                // A window has one layer, and the one of the command wins.
+                targetAbove = chosen.keepAbove.value_or(false);
+                targetBelow = !targetAbove;
             }
             if (const auto own = m_preRuleLayers.find(id.raw); own != m_preRuleLayers.end()) {
                 own->ruleAbove = targetAbove;
@@ -2795,6 +2838,36 @@ void PlacementController::evaluateWindowRules(ViewId id, bool isInitialOpen)
     }
 }
 
+bool PlacementController::isPlacedByLayout(ViewId id) const
+{
+    if (enginePlaceFor(id).isHeld) {
+        return true;
+    }
+    const auto* const windows = m_runtime ? m_runtime->windowTracker() : nullptr;
+    // The engine keeps the tile of a minimized window as a float.
+    return windows && windows->service() && windows->service()->isSuspensionFloat(engineWindowIdForView(id));
+}
+
+WindowProperties PlacementController::windowProperties(ViewId id) const
+{
+    return m_windowProperties.value(id.raw);
+}
+
+bool PlacementController::setWindowProperties(ViewId id, const WindowProperties& properties)
+{
+    const ViewHot* const vh = m_compositor ? m_compositor->views().hot(id) : nullptr;
+    if (!m_running || !vh || !vh->mapped || !m_liveViews.contains(id.raw) || m_compositor->isRuleShieldedView(id)) {
+        return false;
+    }
+    if (properties == WindowProperties{}) {
+        m_windowProperties.remove(id.raw);
+    } else {
+        m_windowProperties.insert(id.raw, properties);
+    }
+    evaluateWindowRules(id, /*isInitialOpen=*/false);
+    return true;
+}
+
 void PlacementController::reevaluateAllWindowRules()
 {
     if (!m_compositor) {
@@ -2809,7 +2882,11 @@ void PlacementController::reevaluateAllWindowRules()
 void PlacementController::clearWindowRuleState(ViewId id)
 {
     m_preRuleLayers.remove(id.raw);
-    m_preRuleNoBorder.remove(id.raw);
+    m_ruledBorders.remove(id.raw);
+    if (ViewHot* const vh = m_compositor ? m_compositor->views().hot(id) : nullptr) {
+        vh->borderHiddenByRule = false;
+    }
+    m_windowProperties.remove(id.raw);
     if (m_lastFocusedView == id) {
         m_lastFocusedView = {};
     }
@@ -6279,6 +6356,11 @@ void PlacementController::handleViewStateChanged(ViewId id)
             // The user or the client chose another layer. The rule applies again, and this layer comes after it.
             own->keepAbove = vh->keepAbove;
             own->keepBelow = vh->keepBelow;
+            // It also ends the layer that a command chose before.
+            if (const auto chosen = m_windowProperties.find(id.raw); chosen != m_windowProperties.end()) {
+                chosen->keepAbove.reset();
+                chosen->keepBelow.reset();
+            }
         }
     }
     // The window can have lost the tag that shows it.

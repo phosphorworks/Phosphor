@@ -8890,7 +8890,7 @@ private Q_SLOTS:
         QCOMPARE(winA.lastConfigureWidth, 520);
 
         // 4. CSD / noBorder view has zero decoration insets.
-        QVERIFY(comp.setViewNoBorder(viewA, true));
+        QVERIFY(comp.setViewClientNoBorder(viewA, true));
         const ExclusiveInsets noBorderInsets = comp.viewDecorationInsets(viewA);
         QCOMPARE(noBorderInsets, ExclusiveInsets{});
         QCOMPARE(comp.viewFrameGeometry(viewA), comp.views().hot(viewA)->geometry);
@@ -9856,10 +9856,10 @@ private Q_SLOTS:
         pumpAll();
         QTRY_VERIFY(placement.tilingHandler()->isWindowTiled(idA));
 
-        QVERIFY(comp.setViewNoBorder(viewA, true));
+        QVERIFY(comp.setViewClientNoBorder(viewA, true));
         pumpAll();
         QTRY_COMPARE(autotile->windowMinimumSize(idA), QSize(300, 200));
-        QVERIFY(comp.setViewNoBorder(viewA, false));
+        QVERIFY(comp.setViewClientNoBorder(viewA, false));
         pumpAll();
         QTRY_COMPARE(autotile->windowMinimumSize(idA), decoratedMin);
 
