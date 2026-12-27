@@ -779,11 +779,35 @@ private:
         RectI zoneContent{}; ///< The content for the frame at the first configure, empty when the client chooses
         /// The record of the earlier window that this one got. It goes back when the window cannot have the place.
         std::optional<PhosphorEngine::WindowPlacement> takenRecord{};
+        WorkspaceId workspaceBefore{}; ///< Where the window was before a rule moved it
     };
+    /// A dialog, or a window with a parent.
+    [[nodiscard]] bool isDialogOrChild(ViewId id) const;
     /// A dialog, a window with a parent, or one that its client keeps above the others.
     [[nodiscard]] bool isLeftOutOfZones(ViewId id) const;
     /// True for a window that the engine can place when it opens. The others open where they are, as in the effect.
     [[nodiscard]] bool canAskForPlace(ViewId id) const;
+    /// The workspace that the rule action @p route names for the window @p id, by its id or else by its name. Of
+    /// workspaces with the same name, the one on the output of a rule counts first, then the one on the output of the
+    /// window. Invalid when none has the id or the name.
+    [[nodiscard]] WorkspaceId workspaceOfRoute(ViewId id, const PhosphorRules::RuleAction& route);
+    /// The routes that the rules give a window that opens. The engine asks the same rules, with the same facts of the
+    /// screen.
+    [[nodiscard]] PhosphorRules::ResolvedActions rulesForOpening(ViewId id) const;
+    /// The screen of a rule for an output in @p rules: an output, or one of its parts. Empty when it is not there.
+    [[nodiscard]] QString screenOfScreenRule(const PhosphorRules::ResolvedActions& rules) const;
+    /// The screen that a rule gives the window @p id, empty when no rule does. A workspace that shows on one output
+    /// decides the output itself.
+    [[nodiscard]] QString screenOfRules(ViewId id);
+    /// True when @p current is @p screenId or a part of it.
+    [[nodiscard]] static bool isOnScreen(const QString& current, const QString& screenId);
+    /// @p frame at the same place of the screen @p to as it has on the screen @p from. Empty when one has no area.
+    [[nodiscard]] RectI carriedFrame(const RectI& frame, const QString& from, const QString& to) const;
+    /// Sends the window that opens to the workspace of a rule, and tells the engine where that is. Gives the position
+    /// of the workspace, or 0 when no workspace has the id or the name.
+    int routeToWorkspace(const QString& windowId, const PhosphorRules::RuleAction& route, QString* screenId);
+    /// Applies the rules for a workspace and an output to a window that opens and that no engine places.
+    void routeByRules(ViewId id);
     /// Asks the engine for the place of a window that opens. The answer is only for the caller, and nothing moves,
     /// except that a window rule can send the window to another workspace.
     [[nodiscard]] OpeningPlace askForPlace(ViewId id);
@@ -920,12 +944,13 @@ private:
     std::unique_ptr<SurfaceDecorationController> m_surfaceController;
     std::unique_ptr<PointerTrailController> m_pointerController;
 
-    // Dual RuleEvaluators (Scope::Appearance + Scope::Verdict) plus decoration-exclusion slice.
+    // RuleEvaluators for Scope::Appearance, Scope::Verdict and Scope::Placement, plus the decoration-exclusion slice.
     // RuleSets are declared BEFORE their evaluators so destruction order stays valid.
     PhosphorRules::RuleSet m_ruleSet;
     PhosphorRules::RuleSet m_decorationExclusionRules;
     PhosphorRules::RuleEvaluator m_appearanceEvaluator;
     PhosphorRules::RuleEvaluator m_verdictEvaluator;
+    PhosphorRules::RuleEvaluator m_openingEvaluator; ///< The scope in which the engine asks for a window that opens.
     PhosphorRules::RuleEvaluator m_decorationExclusionEvaluator;
 
     struct PreRuleLayerSnapshot
