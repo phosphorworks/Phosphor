@@ -1642,12 +1642,13 @@ Result: array. The outputs.
 | `pixelWidth` | integer in px | The size of the mode. |
 | `pixelHeight` | integer in px | The size of the mode. |
 | `refreshMilliHz` | integer in mHz | The refresh rate. |
-| `modes` | array | Each mode with width, height, refreshMilliHz and preferred. |
+| `modes` | array | Each mode with width, height, refreshMilliHz, preferred and custom. outputs.addCustomMode adds a custom one. |
 | `scale` | number |  |
 | `wlScale` | integer | The scale for apps that take only whole numbers. |
 | `transform` | string | The rotation, as outputs.setTransform takes it. |
 | `enabled` | boolean | The output is on. |
 | `fullscreen` | boolean | A fullscreen window covers the output. |
+| `powered` | boolean | The output shows a picture. False: it is off, or a command or the idle time made it dark. |
 | `primary` | boolean |  |
 | `mirrorOf` | string | The name of the output that this one shows. Empty: it is no mirror. |
 | `vrrCapable` | boolean | The output can change its refresh rate (VRR). |
@@ -1770,7 +1771,7 @@ The value is temporary. While the session is locked, the call fails.
 phosphorctl outputs setEnabled <output> <enabled>
 ```
 
-Turns an output on or off.
+Turns an output on or off. Its windows go to another output. outputs.setPower only makes it dark.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -1782,7 +1783,7 @@ Result: boolean. True.
 | Error | Meaning |
 | --- | --- |
 | `NO_OUTPUT` | There is no such output. |
-| `NOT_SUPPORTED` | The hardware refused the change. |
+| `NOT_SUPPORTED` | The hardware refused the change, or no other output is on. |
 | `UNAVAILABLE` | Another virtual terminal is active, so the outputs cannot change. |
 
 The value is temporary. While the session is locked, the call fails.
@@ -2030,6 +2031,133 @@ Result: boolean. True.
 
 The value is temporary. While the session is locked, the call fails.
 
+#### outputs.removeCustomMode
+
+```text
+phosphorctl outputs removeCustomMode <output> <width> <height> <refreshMilliHz>
+```
+
+Removes a custom mode. One of the configuration file comes back later, for example at a reload.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `output` | string | The name of an output, such as DP-1, or its ID. |
+| `width` | integer in px; from 320 to 16384 | The width. |
+| `height` | integer in px; from 200 to 16384 | The height. |
+| `refreshMilliHz` | integer in mHz; from 1000 to 1000000 | The refresh rate. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NO_OUTPUT` | There is no such output. |
+| `INVALID_ARG` | A value is not possible. |
+| `NOT_SUPPORTED` | The output has no such mode, uses it or can go back to it, or its monitor reports it. |
+
+The value is temporary. While the session is locked, the call fails.
+
+#### outputs.setPower
+
+```text
+phosphorctl outputs setPower <on> [output] [wake]
+```
+
+Makes outputs dark, or turns them on again. The windows stay on them. An output that cannot sleep shows black, and its backlight stays on. When the last output with a picture goes away, the dark ones come on.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `on` | boolean | True turns them on. |
+| `output` | string; default "" | The name of an output, such as DP-1, or its ID. Empty: all outputs. |
+| `wake` | boolean; default true | True: the next key press, click or movement turns them on. False: input does not, but another command or the end of a sleep does. While the session is locked, input always turns them on. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NO_OUTPUT` | There is no such output. |
+| `NOT_SUPPORTED` | The output is off, or the hardware refused. |
+
+The value is temporary. The function also works while the session is locked.
+
+#### outputs.layers
+
+```text
+phosphorctl outputs layers [output]
+```
+
+Gives each surface of a panel, a wallpaper or another part of the shell.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `output` | string; default "" | The name of an output, such as DP-1, or its ID. Empty: all outputs. |
+
+Result: array. The surfaces.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `output` | string | The name of the output. |
+| `layer` | string | background, bottom, top or overlay. |
+| `namespace` | string | The name that the program gives the surface. |
+| `geometry` | object | x, y, width and height, relative to the output. |
+| `exclusiveZone` | integer in px | The space that windows leave free. -1: the surface ignores the space of others. |
+| `keyboard` | string | none, exclusive or on-demand. |
+
+| Error | Meaning |
+| --- | --- |
+| `NO_OUTPUT` | There is no such output. |
+
+The function also works while the session is locked.
+
+#### outputs.configure
+
+```text
+phosphorctl outputs configure <changes> [test] [persist] [revertAfter]
+```
+
+Changes several outputs in one step. All changes apply, or none. The old state comes back unless outputs.confirm comes in time, also when the caller is gone. What the user changed since then stays. A second call starts the time again.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `changes` | array | A list of objects. output is the name or the ID. The other members are optional. enabled and hdr are true or false, and primary can only be true. mode has width, height and refreshMilliHz, which is 60000 without a value. position has x and y, and ends a mirror. mirror is the name of the output to show, or empty. transform is as in outputs.setTransform, and vrr as in outputs.setVrr. scale and sdrBrightness are numbers. |
+| `test` | boolean; default false | True checks the changes and applies nothing. |
+| `persist` | boolean; default false | True keeps the changes for this set of monitors after outputs.confirm. A value of the configuration file still wins at the next start. |
+| `revertAfter` | integer in s; from 0 to 3600; default 15 | The time to confirm. 0: the changes need no confirmation, and one that waits is confirmed too. |
+
+Result: object. What happened.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `applied` | boolean | False: it was a test. |
+| `revertsInSeconds` | integer in s | The time to confirm. 0: no confirmation is necessary. |
+
+| Error | Meaning |
+| --- | --- |
+| `INVALID_ARG` | A change is not possible, or no output would stay on. The detail has output and field. |
+| `NO_OUTPUT` | There is no such output. |
+| `NOT_SUPPORTED` | The monitor or the hardware cannot do it, or this session keeps no changes. The detail has output and field if one is the reason. |
+| `UNAVAILABLE` | Another virtual terminal is active, so the outputs cannot change. |
+| `WRITE_FAILED` | The changes apply, but are not in the file. |
+
+The value is temporary. While the session is locked, the call fails.
+
+#### outputs.confirm
+
+```text
+phosphorctl outputs confirm
+```
+
+Keeps the changes of outputs.configure.
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `NOTHING_TO_CONFIRM` | No change waits for it. |
+| `UNAVAILABLE` | The monitors changed after the call, so the file does not keep the changes. |
+| `WRITE_FAILED` | The changes apply, but are not in the file. |
+
+The value is temporary. While the session is locked, the call fails.
+
 #### outputs.outputAdded
 
 ```text
@@ -2069,6 +2197,20 @@ An output went away.
 | Argument | Value | Description |
 | --- | --- | --- |
 | `output` | object | id and name that the output had. |
+
+This is an event. With `--initial`, the state comes from `outputs.list`.
+
+#### outputs.configurationReverted
+
+```text
+phosphorctl subscribe outputs.configurationReverted
+```
+
+Nobody confirmed the changes of outputs.configure, so the old state is back.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `state` | object | outputs has the name of each output that changed. |
 
 This is an event. With `--initial`, the state comes from `outputs.list`.
 

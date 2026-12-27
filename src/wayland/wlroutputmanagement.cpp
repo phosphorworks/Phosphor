@@ -862,6 +862,7 @@ void WlrOutputManagementGlobal::executeConfig(ConfigBinding& cfg, bool commit)
     m_inApply = false;
 
     // The change is active also when the file cannot be written, so the tool gets no failure. The observer reports it.
+    m_compositor->acceptOutputEntries();
     (void)m_compositor->saveCurrentOutputConfigProfile(turnedOff);
     zwlr_output_configuration_v1_send_succeeded(cfg.resource);
     notifyOutputsChanged();

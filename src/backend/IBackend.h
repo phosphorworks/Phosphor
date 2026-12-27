@@ -76,6 +76,8 @@ struct OutputModeInfo
     std::int32_t height = 0;
     std::int32_t refreshMilliHz = 60000;
     bool preferred = false;
+    /// The user added it. The monitor does not report it.
+    bool isCustom = false;
 
     [[nodiscard]] constexpr bool operator==(const OutputModeInfo&) const noexcept = default;
 };

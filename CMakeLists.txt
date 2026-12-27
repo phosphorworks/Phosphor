@@ -224,6 +224,7 @@ add_library(phosphor_core STATIC
     src/core/input.cpp
     src/core/LayoutTransaction.h
     src/core/layouttransaction.cpp
+    src/core/OutputChange.h
     src/core/OutputConfigStore.h
     src/core/outputconfigstore.cpp
     src/core/SessionStore.h
@@ -231,6 +232,7 @@ add_library(phosphor_core STATIC
     src/core/Compositor.h
     src/core/compositor.cpp
     src/core/compositor_effects.cpp
+    src/core/compositor_outputs.cpp
     src/core/compositor_overview.cpp
     src/backend/DmabufTypes.h
     src/backend/IBackend.h

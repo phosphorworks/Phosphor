@@ -2289,6 +2289,14 @@ private Q_SLOTS:
         const QRgb blackPx = img.pixel(50, 50);
         QVERIFY(qRed(blackPx) == 0 && qGreen(blackPx) == 0 && qBlue(blackPx) == 0);
 
+        // The later request of the client wins, so input does not turn the output on any more.
+        QVERIFY(comp.turnOutputOff(outId, /*wakesOnInput=*/true));
+        zwlr_output_power_v1_set_mode(pwr, ZWLR_OUTPUT_POWER_V1_MODE_OFF);
+        pump(comp, {&c1});
+        comp.injectKey(1, KEY_A, true);
+        comp.injectKey(1, KEY_A, false);
+        QVERIFY(!comp.outputs().hot(outId)->powerOn);
+
         // DPMS ON restores the red LUT without re-uploading.
         zwlr_output_power_v1_set_mode(pwr, ZWLR_OUTPUT_POWER_V1_MODE_ON);
         pump(comp, {&c1});

@@ -529,6 +529,8 @@ private Q_SLOTS:
                         args[i] = f.outputName();
                     } else if (argument.name == QLatin1String("name")) {
                         args[i] = QStringLiteral("notes");
+                    } else if (argument.name == QLatin1String("changes")) {
+                        args[i] = QJsonArray{QJsonObject{{QStringLiteral("output"), f.outputName()}}};
                     } else if (argument.name == QLatin1String("reason")) {
                         args[i] = QStringLiteral("a film");
                     } else if (argument.name == QLatin1String("hdrMaxLuminance")) {
@@ -638,6 +640,8 @@ private Q_SLOTS:
             {"input.nextLayout"},
             {"input.previousLayout"},
             {"outputs.list"},
+            {"outputs.configure",
+             {QJsonArray{QJsonObject{{QStringLiteral("output"), f.outputName()}}}, false, false, 0}},
             {"plugins.status"},
             {"plugins.reload"},
             {"shortcuts.bind", {sid, QJsonArray{shortcut}}},
@@ -677,6 +681,8 @@ private Q_SLOTS:
                               QStringLiteral("test.recordStart"), QStringLiteral("test.recordStop"),
                               QStringLiteral("plugins.list"), QStringLiteral("plugins.invoke"),
                               QStringLiteral("input.devices"), QStringLiteral("session.status"),
+                              // It needs a panel: thePartsOfTheShellAreListed() has it.
+                              QStringLiteral("outputs.layers"),
                               // They need a session manager: anIdleHoldStopsTheIdleTime() has them.
                               QStringLiteral("session.inhibitIdle"), QStringLiteral("session.inhibitors"),
                               // It needs a client: capturesAreListed() of test_phase13a_capture_vrr_tearing has it.
@@ -947,6 +953,7 @@ private Q_SLOTS:
                                     QStringLiteral("session.lock"),          QStringLiteral("session.status"),
                                     QStringLiteral("session.inhibitIdle"),   QStringLiteral("session.releaseIdle"),
                                     QStringLiteral("session.activeProject"), QStringLiteral("outputs.list"),
+                                    QStringLiteral("outputs.setPower"),      QStringLiteral("outputs.layers"),
                                     QStringLiteral("effects.status"),        QStringLiteral("effects.packs"),
                                     QStringLiteral("effects.overviewState"), QStringLiteral("plugins.status"),
                                     QStringLiteral("plugins.list")};
@@ -1139,6 +1146,18 @@ private Q_SLOTS:
         row("outputs.setVfr", {out, none}, "INVALID_ARG", "mode");
         row("outputs.setColorManagement", {out, -1.0, 100.0, false}, "INVALID_ARG", "hdrMinLuminance");
         row("outputs.addCustomMode", {out, 1, 600, 60000}, "INVALID_ARG", "width");
+        row("outputs.removeCustomMode", {none, 800, 600, 60000}, "NO_OUTPUT");
+        row("outputs.removeCustomMode", {out, 800, 1, 60000}, "INVALID_ARG", "height");
+        row("outputs.removeCustomMode", {out, 801, 601, 60000}, "NOT_SUPPORTED");
+        row("outputs.setPower", {false, none}, "NO_OUTPUT");
+        row("outputs.setEnabled", {out, false}, "NOT_SUPPORTED");
+        row("outputs.layers", {none}, "NO_OUTPUT");
+        row("outputs.confirm", {}, "NOTHING_TO_CONFIRM");
+        row("outputs.configure", {QJsonValue(QJsonArray{})}, "INVALID_ARG", "changes");
+        const QJsonArray noChange{QJsonObject{{QStringLiteral("output"), out}}};
+        row("outputs.configure", {noChange, false, false, -1}, "INVALID_ARG", "revertAfter");
+        // The fixture has no file for the state.
+        row("outputs.configure", {noChange, false, true}, "NOT_SUPPORTED");
 
         row("placement.retile", {none}, "NO_SCREEN");
         row("placement.resizeStep", {win, QJsonArray{QStringLiteral("middle")}, 10, 0}, "INVALID_ARG", "edges");
@@ -2240,6 +2259,494 @@ private Q_SLOTS:
                 QCOMPARE(reply.result, QJsonValue(true));
             }
         }
+    }
+
+    void aDarkOutputComesOnAgain()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        Compositor& comp = f.s.comp;
+        const QString outputs = QStringLiteral("outputs");
+        const QString setPower = QStringLiteral("setPower");
+        const QString second = QStringLiteral("OUT-2");
+        const auto powered = [&]() {
+            QStringList names;
+            for (const QJsonValue& output : f.call(outputs, QStringLiteral("list")).result.toArray()) {
+                if (output[QStringLiteral("powered")].toBool()) {
+                    names.append(output[QStringLiteral("name")].toString());
+                }
+            }
+            return names;
+        };
+        const QStringList both{QStringLiteral("OUT-1"), second};
+        QCOMPARE(powered(), both);
+        QVERIFY(f.subscribe(outputs, QStringLiteral("outputChanged")));
+
+        // The end of the key press that started the command does not wake them.
+        comp.injectKey(1, KEY_A, true);
+        QCOMPARE(f.call(outputs, setPower, {false}).result, QJsonValue(true));
+        comp.injectKey(1, KEY_A, false);
+        QCOMPARE(powered(), QStringList());
+        QCOMPARE(f.events.size(), 2);
+        QCOMPARE(f.events.first().args.first()[QStringLiteral("powered")], QJsonValue(false));
+        comp.injectKey(1, KEY_B, true);
+        comp.injectKey(1, KEY_B, false);
+        QCOMPARE(powered(), both);
+
+        // Only a command ends this one.
+        QCOMPARE(f.call(outputs, setPower, {false, second, false}).result, QJsonValue(true));
+        f.s.type(KEY_A);
+        comp.injectPointerMotionAbsolute(1, 30, 30);
+        QCOMPARE(powered(), QStringList{QStringLiteral("OUT-1")});
+        QCOMPARE(f.call(outputs, setPower, {true}).result, QJsonValue(true));
+        QCOMPARE(powered(), both);
+
+        // The output with the picture goes off, so the dark one comes on.
+        QCOMPARE(f.call(outputs, setPower, {false, second, false}).result, QJsonValue(true));
+        QCOMPARE(f.call(outputs, QStringLiteral("setEnabled"), {QStringLiteral("OUT-1"), false}).result,
+                 QJsonValue(true));
+        QCOMPARE(powered(), QStringList{second});
+        QCOMPARE(f.call(outputs, setPower, {true, QStringLiteral("OUT-1")}).errorCode, QStringLiteral("NOT_SUPPORTED"));
+
+        LockScreen lock;
+        QVERIFY(lock.lock(comp));
+        QCOMPARE(f.call(outputs, setPower, {false}).result, QJsonValue(true));
+        QCOMPARE(powered(), QStringList());
+        f.s.type(KEY_A);
+        QCOMPARE(powered(), QStringList{second});
+        QVERIFY(comp.isSessionLocked());
+    }
+
+    void inputAlwaysWakesALockedSession()
+    {
+        SessionManagerOptions options;
+        options.idleLockTimeoutSec = 0;
+        options.idleDpmsTimeoutSec = 2;
+        Fixture f;
+        f.session = std::make_unique<SessionManager>(&f.s.comp, options);
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        Compositor& comp = f.s.comp;
+        comp.idle().notifyUserActivity(f.s.nowNs);
+        QVERIFY(f.session->start());
+        const auto lit = [&comp]() {
+            return std::ranges::count_if(comp.outputs().ids(), [&comp](OutputId id) {
+                return comp.outputs().hot(id)->powerOn;
+            });
+        };
+        const auto turnOff = [&f](const QString& output = {}) {
+            return !f.call(QStringLiteral("outputs"), QStringLiteral("setPower"), {false, output, false}).isError();
+        };
+        const auto type = [&f]() {
+            f.s.type(KEY_A);
+        };
+
+        // They are dark before the lock. The lock itself turns nothing on.
+        QVERIFY(turnOff());
+        type();
+        QCOMPARE(lit(), 0);
+        {
+            LockScreen lock;
+            QVERIFY(lock.lock(comp));
+            QCOMPARE(lit(), 0);
+            type();
+            QCOMPARE(lit(), 2);
+
+            // They go dark while the session is locked.
+            QVERIFY(turnOff());
+            QCOMPARE(lit(), 0);
+            type();
+            QCOMPARE(lit(), 2);
+            for (const OutputId id : comp.outputs().ids()) {
+                QVERIFY(comp.setOutputPowerMode(id, false)); // As a client does it.
+                comp.forgetOutputWake(id);
+            }
+            type();
+            QCOMPARE(lit(), 2);
+
+            // The idle time ends. A program that asks for activity is no input.
+            QVERIFY(turnOff(QStringLiteral("OUT-2")));
+            f.s.advance(3 * LockTest::Second);
+            QCOMPARE(lit(), 0);
+            f.session->simulateUserActivity();
+            QCOMPARE(lit(), 1);
+            type();
+            QCOMPARE(lit(), 2);
+
+            // The unlock comes without input.
+            QVERIFY(turnOff());
+            const OutputId first = comp.outputs().ids().front();
+            QVERIFY(comp.setOutputPowerMode(first, false)); // As a client does it.
+            comp.forgetOutputWake(first);
+            lock.unlock(comp);
+            QVERIFY(!comp.isSessionLocked());
+            QCOMPARE(lit(), 0);
+        }
+        type();
+        QCOMPARE(lit(), 2);
+        QVERIFY(turnOff());
+        type();
+        QCOMPARE(lit(), 0);
+    }
+
+    void aDarkOutputDoesNotFollowTheIdleTime()
+    {
+        SessionManagerOptions options;
+        options.idleLockTimeoutSec = 0;
+        options.idleDpmsTimeoutSec = 2;
+        Fixture f;
+        f.session = std::make_unique<SessionManager>(&f.s.comp, options);
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        Compositor& comp = f.s.comp;
+        // The compositor started on the clock of the system, which is ahead of the clock of the test.
+        comp.idle().notifyUserActivity(f.s.nowNs);
+        QVERIFY(f.session->start());
+        const auto isLit = [&comp](const char* name) {
+            return comp.outputs().hot(comp.outputByName(name))->powerOn;
+        };
+        const auto turnOff = [&f](bool wake) {
+            return !f.call(QStringLiteral("outputs"), QStringLiteral("setPower"),
+                           {false, QStringLiteral("OUT-2"), wake})
+                        .isError();
+        };
+        QVERIFY(turnOff(false));
+        f.s.advance(3 * LockTest::Second);
+        QVERIFY(!isLit("OUT-1"));
+        f.s.type(KEY_A);
+        QVERIFY(isLit("OUT-1"));
+        QVERIFY(!isLit("OUT-2"));
+
+        // A program that asks for activity is no input.
+        QVERIFY(turnOff(true));
+        f.s.advance(3 * LockTest::Second);
+        QVERIFY(!isLit("OUT-1"));
+        f.session->simulateUserActivity();
+        QVERIFY(isLit("OUT-1"));
+        QVERIFY(!isLit("OUT-2"));
+        comp.injectPointerScrollGroup(1, 1, true, 0.0, false, 0, true, false, 0.0, false, 0, false);
+        QVERIFY(!isLit("OUT-2"));
+        comp.injectPointerScrollGroup(1, 1, true, 4.0, false, 0, false, false, 0.0, false, 0, false);
+        QVERIFY(isLit("OUT-2"));
+
+        // An output that comes and goes in the idle time wakes no other one.
+        f.s.advance(3 * LockTest::Second);
+        QVERIFY(!isLit("OUT-1") && !isLit("OUT-2"));
+        const OutputId third = comp.addOutput(OutputSpec{.name = "OUT-3", .width = 1280, .height = 720});
+        QVERIFY(comp.removeOutput(third));
+        QVERIFY(!isLit("OUT-1") && !isLit("OUT-2"));
+        f.s.type(KEY_A);
+        QVERIFY(isLit("OUT-1") && isLit("OUT-2"));
+        // The one with the picture goes away. A tool made the other one dark.
+        QVERIFY(turnOff(true));
+        QVERIFY(comp.setOutputPowerMode(comp.outputByName("OUT-2"), false));
+        comp.forgetOutputWake(comp.outputByName("OUT-2"));
+        f.s.type(KEY_A);
+        QVERIFY(!isLit("OUT-2"));
+        QVERIFY(comp.removeOutput(comp.outputByName("OUT-1")));
+        QVERIFY(isLit("OUT-2"));
+    }
+
+    void changesOfOutputsNeedAConfirmation()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        const QString outputs = QStringLiteral("outputs");
+        const QString configure = QStringLiteral("configure");
+        const QString first = QStringLiteral("OUT-1");
+        const QString second = QStringLiteral("OUT-2");
+        const auto list = [&f]() {
+            return f.call(QStringLiteral("outputs"), QStringLiteral("list")).result.toArray();
+        };
+        const auto scales = [&list]() {
+            QList<double> all;
+            for (const QJsonValue& output : list()) {
+                all.append(output[QStringLiteral("scale")].toDouble());
+            }
+            return all;
+        };
+        const auto change = [](const QString& output, double scale) {
+            return QJsonObject{{QStringLiteral("output"), output}, {QStringLiteral("scale"), scale}};
+        };
+        const QJsonArray changes{change(first, 1.25), change(second, 1.5)};
+        const QJsonArray before = list();
+        QVERIFY(f.subscribe(outputs, QStringLiteral("configurationReverted")));
+
+        const auto tested = f.call(outputs, configure, {changes, true});
+        QCOMPARE(tested.result.toObject(),
+                 (QJsonObject{{QStringLiteral("applied"), false}, {QStringLiteral("revertsInSeconds"), 0}}));
+        QCOMPARE(list(), before);
+
+        // The time ends.
+        const auto applied = f.call(outputs, configure, {changes, false, false, 1});
+        QVERIFY2(!applied.isError(), qPrintable(applied.errorMessage));
+        QCOMPARE(applied.result.toObject(),
+                 (QJsonObject{{QStringLiteral("applied"), true}, {QStringLiteral("revertsInSeconds"), 1}}));
+        QCOMPARE(scales(), (QList<double>{1.25, 1.5}));
+        QTRY_COMPARE(f.events.size(), 1);
+        QCOMPARE(f.events.first().args.first()[QStringLiteral("outputs")], QJsonValue(QJsonArray{first, second}));
+        QCOMPARE(list(), before);
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).errorCode, QStringLiteral("NOTHING_TO_CONFIRM"));
+
+        // The caller goes away. phosphorctl does that after each call.
+        {
+            PhosphorIpc::IpcClient caller;
+            QVERIFY(caller.connectToServer(f.dir.filePath(QStringLiteral("ipc.sock"))));
+            QTRY_COMPARE(caller.state(), PhosphorIpc::IpcClient::State::Connected);
+            QVERIFY(!Fixture::callOn(caller, outputs, configure, {changes, false, false, 1}).isError());
+            caller.close();
+        }
+        QCOMPARE(scales(), (QList<double>{1.25, 1.5}));
+        QTRY_COMPARE(f.events.size(), 2);
+        QCOMPARE(list(), before);
+
+        // The user picks another scale for one of them, and that stays.
+        QVERIFY(!f.call(outputs, configure, {changes, false, false, 1}).isError());
+        QVERIFY(!f.call(outputs, QStringLiteral("setScale"), {second, 2.0}).isError());
+        QTRY_COMPARE(f.events.size(), 3);
+        QCOMPARE(f.events.last().args.first()[QStringLiteral("outputs")], QJsonValue(QJsonArray{first}));
+        QCOMPARE(scales(), (QList<double>{1.0, 2.0}));
+
+        // A second call before the confirmation goes back to the state before the first one.
+        QVERIFY(!f.call(outputs, configure, {QJsonArray{change(first, 1.25)}, false, false, 60}).isError());
+        QVERIFY(!f.call(outputs, configure, {QJsonArray{change(second, 1.5)}, false, false, 1}).isError());
+        QCOMPARE(scales(), (QList<double>{1.25, 1.5}));
+        QTRY_COMPARE(f.events.size(), 4);
+        QCOMPARE(scales(), (QList<double>{1.0, 2.0}));
+
+        // The confirmation comes in time.
+        QVERIFY(!f.call(outputs, configure, {changes, false, false, 1}).isError());
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).result, QJsonValue(true));
+        QTest::qWait(1200);
+        QCOMPARE(f.events.size(), 4);
+        QCOMPARE(scales(), (QList<double>{1.25, 1.5}));
+        QVERIFY(!f.call(outputs, configure, {QJsonArray{change(first, 1.0)}, false, false, 0}).isError());
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).errorCode, QStringLiteral("NOTHING_TO_CONFIRM"));
+
+        // The lock screen covers the question, so nobody can confirm.
+        QVERIFY(!f.call(outputs, configure, {QJsonArray{change(first, 2.0)}, false, false, 1}).isError());
+        LockScreen lock;
+        QVERIFY(lock.lock(f.s.comp));
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).errorCode, QStringLiteral("SESSION_LOCKED"));
+        QTRY_COMPARE(f.s.comp.outputs().hot(f.s.comp.outputByName("OUT-1"))->fractionalScale, 1.0);
+    }
+
+    void eachMemberOfAChangeApplies()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        const auto call = [&f](const QByteArray& changes) {
+            return f.call(QStringLiteral("outputs"), QStringLiteral("configure"),
+                          {QJsonDocument::fromJson(changes).array(), false, false, 0});
+        };
+        const auto applied = call(R"([{"output": "OUT-2", "mode": {"width": 1920, "height": 1080}, "scale": 1.5,
+            "position": {"x": 40, "y": 50}, "transform": "90", "vrr": "fullscreen", "sdrBrightness": 250,
+            "primary": true}])");
+        QVERIFY2(!applied.isError(), qPrintable(applied.errorMessage));
+        const Compositor& comp = f.s.comp;
+        const OutputId id = comp.outputByName("OUT-2");
+        const auto hot = [&]() -> const OutputHot& {
+            return *comp.outputs().hot(id);
+        };
+        QCOMPARE(QSize(hot().pixelWidth, hot().pixelHeight), QSize(1920, 1080));
+        QCOMPARE(hot().fractionalScale, 1.5);
+        QCOMPARE(QPoint(hot().logicalGeometry.x, hot().logicalGeometry.y), QPoint(40, 50));
+        QCOMPARE(hot().transform, 1);
+        QVERIFY(hot().vrrOverride == VrrMode::Fullscreen);
+        QCOMPARE(hot().sdrBrightnessNits, 250.0F);
+        QCOMPARE(comp.primaryOutput(), id);
+
+        // The choice of a display tool ends.
+        QVERIFY(f.s.comp.setOutputAdaptiveSync(id, true));
+        QVERIFY(!call(R"([{"output": "OUT-2", "vrr": "off"}])").isError());
+        QVERIFY(!hot().adaptiveSync);
+        QVERIFY(hot().vrrOverride == VrrMode::Off);
+
+        const OutputId first = comp.outputByName("OUT-1");
+        QVERIFY(!call(R"([{"output": "OUT-2", "mirror": "OUT-1", "vrr": "inherit"}])").isError());
+        QCOMPARE(hot().mirrorOf, first);
+        QVERIFY(!hot().vrrOverride);
+        QVERIFY(!call(R"([{"output": "OUT-2", "position": {"x": 1280, "y": 0}}])").isError());
+        QVERIFY(!hot().mirrorOf.isValid());
+        QCOMPARE(hot().logicalGeometry.x, 1280);
+        QVERIFY(!call(R"([{"output": "OUT-2", "enabled": false}])").isError());
+        QVERIFY(!hot().enabled);
+        // One goes on while the other one goes off.
+        QVERIFY(!call(R"([{"output": "OUT-1", "enabled": false}, {"output": "OUT-2", "enabled": true}])").isError());
+        QVERIFY(hot().enabled && !comp.outputs().hot(first)->enabled);
+    }
+
+    void aWrongChangeChangesNothing_data()
+    {
+        QTest::addColumn<QByteArray>("change");
+        QTest::addColumn<QString>("code");
+        QTest::addColumn<QString>("field");
+        const auto row = [](const char* name, const char* change, const char* code, const char* field) {
+            QTest::newRow(name) << QByteArray(change) << QString::fromLatin1(code) << QString::fromLatin1(field);
+        };
+        row("no object", "3", "INVALID_ARG", "");
+        row("no output", R"({"scale": 1.5})", "INVALID_ARG", "output");
+        row("unknown output", R"({"output": "none", "scale": 1.5})", "NO_OUTPUT", "output");
+        row("the same output", R"({"output": "OUT-1", "scale": 1.5})", "INVALID_ARG", "output");
+        row("unknown member", R"({"output": "OUT-2", "size": 1.5})", "INVALID_ARG", "size");
+        row("enabled", R"({"output": "OUT-2", "enabled": 1})", "INVALID_ARG", "enabled");
+        row("scale", R"({"output": "OUT-2", "scale": 99})", "INVALID_ARG", "scale");
+        row("scale as text", R"({"output": "OUT-2", "scale": "2"})", "INVALID_ARG", "scale");
+        row("mode", R"({"output": "OUT-2", "mode": {"width": 800}})", "INVALID_ARG", "mode");
+        row("mode with another member", R"({"output": "OUT-2", "mode": {"width": 800, "height": 600, "refresh": 60}})",
+            "INVALID_ARG", "mode");
+        row("mode of an output that goes off",
+            R"({"output": "OUT-2", "enabled": false, "mode": {"width": 800, "height": 600}})", "NOT_SUPPORTED", "mode");
+        row("position", R"({"output": "OUT-2", "position": {"x": 1.5, "y": 0}})", "INVALID_ARG", "position");
+        row("position of a mirror", R"({"output": "OUT-2", "mirror": "OUT-1", "position": {"x": 1, "y": 0}})",
+            "INVALID_ARG", "position");
+        row("transform", R"({"output": "OUT-2", "transform": "1"})", "INVALID_ARG", "transform");
+        row("vrr", R"({"output": "OUT-2", "vrr": "always"})", "INVALID_ARG", "vrr");
+        row("hdr", R"({"output": "OUT-2", "hdr": true})", "NOT_SUPPORTED", "hdr");
+        row("sdrBrightness", R"({"output": "OUT-2", "sdrBrightness": 1})", "INVALID_ARG", "sdrBrightness");
+        row("mirror of nothing", R"({"output": "OUT-2", "mirror": "none"})", "INVALID_ARG", "mirror");
+        row("mirror of itself", R"({"output": "OUT-2", "mirror": "OUT-2"})", "INVALID_ARG", "mirror");
+        row("primary", R"({"output": "OUT-2", "primary": false})", "INVALID_ARG", "primary");
+        row("primary that goes off", R"({"output": "OUT-2", "primary": true, "enabled": false})", "INVALID_ARG",
+            "primary");
+    }
+    void aWrongChangeChangesNothing()
+    {
+        QFETCH(const QByteArray, change);
+        QFETCH(const QString, code);
+        QFETCH(const QString, field);
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        const auto list = [&f]() {
+            return f.call(QStringLiteral("outputs"), QStringLiteral("list")).result;
+        };
+        const QJsonValue before = list();
+        const QJsonArray changes =
+            QJsonDocument::fromJson(R"([{"output": "OUT-1", "scale": 2, "position": {"x": 9, "y": 9}}, )" + change
+                                    + "]")
+                .array();
+        QCOMPARE(changes.size(), 2);
+        const auto reply = f.call(QStringLiteral("outputs"), QStringLiteral("configure"), {QJsonValue(changes)});
+        QCOMPARE(reply.errorCode, code);
+        QCOMPARE(reply.errorDetail.value(QStringLiteral("field")).toString(), field);
+        QVERIFY(!reply.errorMessage.isEmpty());
+        QCOMPARE(list(), before);
+        QCOMPARE(f.call(QStringLiteral("outputs"), QStringLiteral("confirm")).errorCode,
+                 QStringLiteral("NOTHING_TO_CONFIRM"));
+    }
+
+    void changesOfOutputsLeaveAPicture()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/false, /*outputs=*/2));
+        auto* const backend = dynamic_cast<LockTest::PresentingMockBackend*>(f.s.comp.backend());
+        QVERIFY(backend);
+        const QString outputs = QStringLiteral("outputs");
+        const auto configure = [&f](const QByteArray& changes, int revertAfter) {
+            return f.call(QStringLiteral("outputs"), QStringLiteral("configure"),
+                          {QJsonDocument::fromJson(changes).array(), false, false, revertAfter});
+        };
+        const auto isOn = [&f](const char* name) {
+            return f.s.comp.outputs().hot(f.s.comp.outputByName(name))->enabled;
+        };
+        const QByteArray allOff = R"([{"output": "OUT-1", "enabled": false}, {"output": "OUT-2", "enabled": false}])";
+        QCOMPARE(configure(allOff, 0).errorCode, QStringLiteral("INVALID_ARG"));
+        QVERIFY(!configure(R"([{"output": "OUT-2", "mirror": "OUT-1"}])", 0).isError());
+        QVERIFY(!configure(R"([{"output": "OUT-2", "mirror": ""}])", 0).isError());
+        QVERIFY(isOn("OUT-1") && isOn("OUT-2"));
+
+        const QByteArray mode = R"([{"output": "OUT-2", "mode": {"width": 1920, "height": 1080}}])";
+        QVERIFY(!f.call(outputs, QStringLiteral("configure"), {QJsonDocument::fromJson(mode).array(), true}).isError());
+        QVERIFY(!backend->lastWasCommit);
+        // The hardware checks no mode for a dark output.
+        QVERIFY(!f.call(outputs, QStringLiteral("setPower"), {false, QStringLiteral("OUT-2")}).isError());
+        QCOMPARE(configure(mode, 0).errorCode, QStringLiteral("NOT_SUPPORTED"));
+        QVERIFY(!configure(R"([{"output": "OUT-2", "mode": {"width": 1280, "height": 720}}])", 0).isError());
+        QVERIFY(!f.call(outputs, QStringLiteral("setPower"), {true}).isError());
+        backend->acceptsConfigurations = false;
+        const auto refused = configure(mode, 0);
+        QCOMPARE(refused.errorCode, QStringLiteral("NOT_SUPPORTED"));
+        QCOMPARE(refused.errorDetail.value(QStringLiteral("output")).toString(), QStringLiteral("OUT-2"));
+        QCOMPARE(refused.errorDetail.value(QStringLiteral("field")).toString(), QStringLiteral("mode"));
+        backend->acceptsConfigurations = true;
+        backend->sessionActive = false;
+        QCOMPARE(configure(mode, 0).errorCode, QStringLiteral("UNAVAILABLE"));
+        backend->sessionActive = true;
+
+        // The output that was on before goes away, so the present one stays on.
+        QVERIFY(!configure(R"([{"output": "OUT-2", "enabled": false}])", 0).isError());
+        QVERIFY(!configure(R"([{"output": "OUT-1", "enabled": false}, {"output": "OUT-2", "enabled": true}])", 1)
+                     .isError());
+        QVERIFY(f.s.comp.removeOutput(f.s.comp.outputByName("OUT-1")));
+        QTest::qWait(1200);
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).errorCode, QStringLiteral("NOTHING_TO_CONFIRM"));
+        QVERIFY(isOn("OUT-2"));
+    }
+
+    void onlyACustomModeGoesAway()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const QString outputs = QStringLiteral("outputs");
+        const QString remove = QStringLiteral("removeCustomMode");
+        const QJsonArray mode{QStringLiteral("OUT-1"), 1234, 778, 60000};
+        const auto modes = [&]() {
+            return f.call(outputs, QStringLiteral("list")).result.toArray().first()[QStringLiteral("modes")].toArray();
+        };
+        const QJsonArray before = modes();
+        QVERIFY(!before.isEmpty());
+        const QJsonObject own = before.first().toObject();
+        QCOMPARE(own.value(QStringLiteral("custom")), QJsonValue(false));
+        QCOMPARE(f.call(outputs, remove,
+                        {QStringLiteral("OUT-1"), own.value(QStringLiteral("width")),
+                         own.value(QStringLiteral("height")), own.value(QStringLiteral("refreshMilliHz"))})
+                     .errorCode,
+                 QStringLiteral("NOT_SUPPORTED"));
+        QCOMPARE(f.call(outputs, QStringLiteral("addCustomMode"), mode).result, QJsonValue(true));
+        QCOMPARE(modes().size(), before.size() + 1);
+        QCOMPARE(modes().last()[QStringLiteral("custom")], QJsonValue(true));
+
+        QVERIFY(!f.call(outputs, QStringLiteral("setMode"), mode).isError());
+        QCOMPARE(f.call(outputs, remove, mode).errorCode, QStringLiteral("NOT_SUPPORTED"));
+        // The output can go back to the mode while nobody confirmed the other one.
+        const QJsonObject other{
+            {QStringLiteral("output"), QStringLiteral("OUT-1")},
+            {QStringLiteral("mode"), QJsonObject{{QStringLiteral("width"), 1920}, {QStringLiteral("height"), 1080}}}};
+        QVERIFY(!f.call(outputs, QStringLiteral("configure"), {QJsonValue(QJsonArray{other})}).isError());
+        QCOMPARE(f.call(outputs, remove, mode).errorCode, QStringLiteral("NOT_SUPPORTED"));
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).result, QJsonValue(true));
+        QCOMPARE(f.call(outputs, remove, mode).result, QJsonValue(true));
+        QCOMPARE(modes(), before);
+    }
+
+    void thePartsOfTheShellAreListed()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        const QString outputs = QStringLiteral("outputs");
+        const QString layers = QStringLiteral("layers");
+        QCOMPARE(f.call(outputs, layers).result, QJsonValue(QJsonArray()));
+        // The geometry is relative to the output, wherever that is.
+        for (const auto& [name, x] : {std::pair{"OUT-1", 300}, std::pair{"OUT-2", 2000}}) {
+            QVERIFY(f.s.comp.setOutputPosition(f.s.comp.outputByName(name), x, 70));
+        }
+        LockTest::Panel panel(f.s.oldClient, 40);
+        f.s.pump();
+        const QJsonArray all = f.call(outputs, layers).result.toArray();
+        QCOMPARE(all.size(), 1);
+        QJsonObject found = all.first().toObject();
+        const QString output = found.take(QStringLiteral("output")).toString();
+        const QJsonObject geometry = found.take(QStringLiteral("geometry")).toObject();
+        QCOMPARE(geometry.value(QStringLiteral("x")), QJsonValue(0));
+        QCOMPARE(geometry.value(QStringLiteral("y")), QJsonValue(0));
+        QCOMPARE(geometry.value(QStringLiteral("width")), QJsonValue(1280));
+        QCOMPARE(geometry.value(QStringLiteral("height")), QJsonValue(40));
+        QCOMPARE(found,
+                 (QJsonObject{{QStringLiteral("layer"), QStringLiteral("top")},
+                              {QStringLiteral("namespace"), QStringLiteral("panel")},
+                              {QStringLiteral("exclusiveZone"), 40},
+                              {QStringLiteral("keyboard"), QStringLiteral("none")}}));
+        QCOMPARE(f.call(outputs, layers, {output}).result.toArray(), all);
+        const QString other = output == QLatin1String("OUT-1") ? QStringLiteral("OUT-2") : QStringLiteral("OUT-1");
+        QCOMPARE(f.call(outputs, layers, {other}).result, QJsonValue(QJsonArray()));
     }
 
     void eachActivationTokenIsNew()

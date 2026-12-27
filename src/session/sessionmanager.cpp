@@ -460,9 +460,7 @@ void SessionManager::onIdleDpmsTriggered(void* userData)
         return;
     }
     self->m_dpmsOffByIdle = true;
-    for (const OutputId oid : self->m_compositor->outputs().ids()) {
-        (void)self->m_compositor->setOutputPowerMode(oid, false);
-    }
+    self->m_compositor->turnOutputsOffByIdle();
 }
 
 void SessionManager::onIdleDpmsResumed(void* userData)
@@ -472,7 +470,7 @@ void SessionManager::onIdleDpmsResumed(void* userData)
         return;
     }
     self->m_dpmsOffByIdle = false;
-    self->m_compositor->turnAllOutputsOn();
+    self->m_compositor->turnOutputsOnAfterIdle();
 }
 
 void SessionManager::syncIdleWatchers()
@@ -508,7 +506,7 @@ void SessionManager::syncIdleWatchers()
             &SessionManager::onIdleDpmsTriggered, &SessionManager::onIdleDpmsResumed);
     if (m_options.idleDpmsTimeoutSec <= 0 && m_dpmsOffByIdle) {
         m_dpmsOffByIdle = false;
-        m_compositor->turnAllOutputsOn();
+        m_compositor->turnOutputsOnAfterIdle();
     }
     // A watcher that went away can have been idle.
     syncIdleState();
@@ -1113,7 +1111,7 @@ void SessionManager::removeScreenSaverThrottlesForOwner(const QString& ownerServ
 void SessionManager::simulateUserActivity()
 {
     if (m_compositor) {
-        m_compositor->notifyUserActivity();
+        m_compositor->notifyUserActivity(UserActivity::Other);
     }
 }
 
