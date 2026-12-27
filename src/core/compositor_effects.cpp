@@ -254,6 +254,7 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
         || m_effectsConfig.blurContrast != clamped.blurContrast
         || m_effectsConfig.blurSaturation != clamped.blurSaturation;
     m_effectsConfig = clamped;
+    notifyStateChanged(StatePart::Effects);
 
     if (!m_effectsConfig.wobblyEnabled && !m_heldMoveAnimationEnabled) {
         for (const WobblyMesh& mesh : m_wobblyMeshes) {
@@ -7001,6 +7002,10 @@ void Compositor::setActiveProjectName(std::string_view projectName)
     const std::string next = projectName.empty() ? std::string{} : normalizeScratchpadName(projectName);
     if (!projectName.empty() && next.empty()) {
         return;
+    }
+    if (m_activeProjectSession != projectName) {
+        m_activeProjectSession = projectName;
+        notifyStateChanged(StatePart::ActiveProject);
     }
     if (m_activeProjectName == next) {
         return;

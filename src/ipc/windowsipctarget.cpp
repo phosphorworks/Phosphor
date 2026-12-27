@@ -44,15 +44,33 @@ WindowsIpcTarget::WindowsIpcTarget(Compositor* compositor, PlacementController* 
     : QObject(parent)
     , IpcTargetContext(compositor, placement)
     , m_router(router)
+    , m_stacking(
+          this,
+          [this]() {
+              return describeStacking();
+          },
+          [this](const QVariantMap&, const QVariantMap& order) {
+              Q_EMIT stackingChanged(order);
+              if (m_router) {
+                  m_router->broadcastEvent(QStringLiteral("windows"), QStringLiteral("stackingChanged"),
+                                           QJsonArray{QJsonObject::fromVariantMap(order)});
+              }
+          })
 {
     if (m_compositor) {
+        m_compositor->setStateObserver(StatePart::StackingOrder,
+                                       {this, [](void* userData) {
+                                            static_cast<WindowsIpcTarget*>(userData)->m_stacking.check();
+                                        }});
         m_compositor->setSessionUnlockObserver(SessionUnlockObserver{this, &WindowsIpcTarget::handleUnlocked});
     }
     if (m_placement) {
         QObject::connect(m_placement, &PlacementController::viewOpened, this, [this](ViewId id) {
             broadcastViewEvent(QStringLiteral("windowOpened"), id);
+            m_stacking.check();
         });
         QObject::connect(m_placement, &PlacementController::viewClosed, this, [this](ViewId id) {
+            m_stacking.check();
             QString stableId;
             if (m_compositor) {
                 if (const ViewCold* const vc = m_compositor->views().cold(id)) {
@@ -121,7 +139,23 @@ WindowsIpcTarget::~WindowsIpcTarget()
 {
     if (m_compositor) {
         m_compositor->setSessionUnlockObserver(SessionUnlockObserver{});
+        m_compositor->setStateObserver(StatePart::StackingOrder, {});
     }
+}
+
+QVariantMap WindowsIpcTarget::describeStacking() const
+{
+    QStringList ids;
+    if (m_compositor) {
+        for (const ViewId id : m_compositor->stackingOrder()) {
+            const ViewHot* const vh = m_compositor->views().hot(id);
+            const ViewCold* const vc = m_compositor->views().cold(id);
+            if (vh && vc && vh->mapped) {
+                ids.append(toQString(vc->stableId));
+            }
+        }
+    }
+    return {{QStringLiteral("windowIds"), ids}};
 }
 
 void WindowsIpcTarget::handleUnlocked(void* userData)

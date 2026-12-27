@@ -294,9 +294,14 @@
             ],
             "signals": [
                 {
-                    "description": "The magnifier, a color filter or the reduced motion changed.",
+                    "description": "The magnifier, a color filter or the reduced motion changed. A center that follows the pointer and the input method give no event.",
                     "name": "changed",
                     "params": [
+                        {
+                            "description": "The state, as accessibility.status gives it.",
+                            "name": "status",
+                            "type": "object"
+                        }
                     ],
                     "query": "status"
                 }
@@ -1932,6 +1937,30 @@
                         }
                     ],
                     "query": "overviewState"
+                },
+                {
+                    "description": "The settings of the animations, the blur, the shadows or the wobbly windows changed.",
+                    "name": "statusChanged",
+                    "params": [
+                        {
+                            "description": "The state, as effects.status gives it.",
+                            "name": "status",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "status"
+                },
+                {
+                    "description": "The window rules were loaded again, or the effect packs changed.",
+                    "name": "reloaded",
+                    "params": [
+                        {
+                            "description": "The state, as effects.status gives it.",
+                            "name": "status",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "status"
                 }
             ],
             "target": "effects"
@@ -2148,7 +2177,7 @@
             ],
             "signals": [
                 {
-                    "description": "A function of this target changed the keyboard layout.",
+                    "description": "Another keyboard layout is active: after a call, a key binding, a key of the layout, or a change to a window with a layout of its own.",
                     "name": "layoutChanged",
                     "params": [
                         {
@@ -2158,6 +2187,42 @@
                         }
                     ],
                     "query": "status"
+                },
+                {
+                    "description": "A setting that input.status gives changed: the list of the keyboard layouts, the cursor theme, size or hardware policy, middleClickPaste or focusStealingPrevention. The other fields give no event.",
+                    "name": "statusChanged",
+                    "params": [
+                        {
+                            "description": "The state, as input.status gives it.",
+                            "name": "status",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "status"
+                },
+                {
+                    "description": "An input device came.",
+                    "name": "deviceAdded",
+                    "params": [
+                        {
+                            "description": "The device, as input.devices gives it.",
+                            "name": "device",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "devices"
+                },
+                {
+                    "description": "An input device went away.",
+                    "name": "deviceRemoved",
+                    "params": [
+                        {
+                            "description": "id (the sysname that the device had) and name.",
+                            "name": "device",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "devices"
                 }
             ],
             "target": "input"
@@ -2715,6 +2780,11 @@
                             {
                                 "description": "The output is on.",
                                 "name": "enabled",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "A fullscreen window covers the output.",
+                                "name": "fullscreen",
                                 "type": "boolean"
                             },
                             {
@@ -3469,9 +3539,9 @@
                     "name": "outputRemoved",
                     "params": [
                         {
-                            "description": "The ID that the output had.",
-                            "name": "outputId",
-                            "type": "string"
+                            "description": "id and name that the output had.",
+                            "name": "output",
+                            "type": "object"
                         }
                     ],
                     "query": "list"
@@ -6045,6 +6115,24 @@
                         "description": "True.",
                         "type": "boolean"
                     }
+                },
+                {
+                    "description": "Gives the project session that was saved or restored last.",
+                    "lockClass": "allowed",
+                    "name": "activeProject",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "The project session.",
+                        "fields": [
+                            {
+                                "description": "The name. Empty: this session saved or restored none. It stays after session.deleteProjectSession.",
+                                "name": "name",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
+                    }
                 }
             ],
             "signals": [
@@ -6105,6 +6193,30 @@
                             "type": "object"
                         }
                     ]
+                },
+                {
+                    "description": "A project session was deleted.",
+                    "name": "projectSessionDeleted",
+                    "params": [
+                        {
+                            "description": "name, the name that it had.",
+                            "name": "project",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "listProjectSessions"
+                },
+                {
+                    "description": "Another project session was saved or restored.",
+                    "name": "activeProjectChanged",
+                    "params": [
+                        {
+                            "description": "The project session, as session.activeProject gives it.",
+                            "name": "project",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "activeProject"
                 },
                 {
                     "description": "An app rang the bell.",
@@ -9450,6 +9562,18 @@
                         }
                     ],
                     "query": "listScratchpads"
+                },
+                {
+                    "description": "The windows have another order, or a window came or went.",
+                    "name": "stackingChanged",
+                    "params": [
+                        {
+                            "description": "windowIds, the stableId of each window from the lowest to the highest.",
+                            "name": "order",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "list"
                 }
             ],
             "target": "windows"
@@ -9534,7 +9658,7 @@
                     "params": [
                     ],
                     "returns": {
-                        "description": "The settings.",
+                        "description": "The settings. While the session is locked, the private fields are absent.",
                         "fields": [
                             {
                                 "description": "global: all outputs change together. per-output: each has its own.",
@@ -9560,6 +9684,18 @@
                                 "description": "The names from the configuration.",
                                 "name": "names",
                                 "type": "array"
+                            },
+                            {
+                                "description": "The tags that workspaces.setTagPrivate hides.",
+                                "name": "privateTags",
+                                "private": true,
+                                "type": "array"
+                            },
+                            {
+                                "description": "How screen capture hides a private window: omit, blur or blackout.",
+                                "name": "redactionMode",
+                                "private": true,
+                                "type": "string"
                             }
                         ],
                         "type": "object"
@@ -10437,7 +10573,7 @@
                     "query": "list"
                 },
                 {
-                    "description": "A workspace came, went or changed, also its layout mode. The event also comes when the active or the private tags change, and workspaces.listTags gives the tags.",
+                    "description": "A workspace came, went or changed, also its layout mode. The event also comes when the active or the private tags change. tagsChanged and settingsChanged have their data.",
                     "name": "workspacesUpdated",
                     "params": [
                         {
@@ -10459,6 +10595,30 @@
                         }
                     ],
                     "query": "liveSnapshot"
+                },
+                {
+                    "description": "A new tag came, or other tags are active.",
+                    "name": "tagsChanged",
+                    "params": [
+                        {
+                            "description": "The tags, as workspaces.listTags gives them for no output.",
+                            "name": "tags",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "listTags"
+                },
+                {
+                    "description": "The settings of the workspaces, the private tags or the redaction mode changed. A change while the session is locked gives the event again after the unlock, with the private fields.",
+                    "name": "settingsChanged",
+                    "params": [
+                        {
+                            "description": "The settings, as workspaces.settings gives them.",
+                            "name": "settings",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "settings"
                 }
             ],
             "target": "workspaces"

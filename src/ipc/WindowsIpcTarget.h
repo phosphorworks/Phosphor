@@ -4,6 +4,7 @@
 #pragma once
 
 #include <ipc/IpcTargetContext.h>
+#include <ipc/StateEvent.h>
 
 #include <core/Handle.h>
 
@@ -104,14 +105,18 @@ Q_SIGNALS:
     void tabGroupsChanged(const QVariantList& groups);
     void portalsChanged(const QVariantList& portals);
     void scratchpadsChanged(const QVariantList& scratchpads);
+    /// `windowIds`: the stableId of each window, from the lowest to the highest.
+    void stackingChanged(const QVariantMap& order);
 
 private:
     [[nodiscard]] TabGroupId resolveGroup(const QString& groupOrWindowId) const;
     [[nodiscard]] QVariantMap describeView(ViewId id, bool withPrivateFields) const;
+    [[nodiscard]] QVariantMap describeStacking() const;
     static void handleUnlocked(void* userData);
     void broadcastViewEvent(const QString& signalName, ViewId id);
 
     PhosphorIpc::IpcRouter* m_router = nullptr;
+    StateEvent m_stacking;
 };
 
 } // namespace Phosphor

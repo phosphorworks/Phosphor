@@ -24,8 +24,24 @@ SessionIpcTarget::SessionIpcTarget(Compositor* compositor, SessionManager* sessi
     , IpcTargetContext(compositor)
     , m_session(session)
     , m_router(router)
+    , m_activeProject(
+          this,
+          [this]() {
+              return describeActiveProject();
+          },
+          [this](const QVariantMap&, const QVariantMap& project) {
+              Q_EMIT activeProjectChanged(project);
+              if (m_router) {
+                  m_router->broadcastEvent(QStringLiteral("session"), QStringLiteral("activeProjectChanged"),
+                                           QJsonArray{QJsonObject::fromVariantMap(project)});
+              }
+          })
 {
     if (m_compositor) {
+        m_compositor->setStateObserver(StatePart::ActiveProject,
+                                       {this, [](void* userData) {
+                                            static_cast<SessionIpcTarget*>(userData)->m_activeProject.check();
+                                        }});
         SystemBellObserver obs;
         obs.userData = this;
         obs.onSystemBell = &SessionIpcTarget::handleSystemBell;
@@ -52,6 +68,7 @@ SessionIpcTarget::~SessionIpcTarget()
 {
     if (m_compositor) {
         m_compositor->setSystemBellObserver(SystemBellObserver{});
+        m_compositor->setStateObserver(StatePart::ActiveProject, {});
         m_compositor->imageCopyCapture().setObserver(nullptr, nullptr);
     }
 }
@@ -289,7 +306,24 @@ bool SessionIpcTarget::deleteProjectSession(const QString& name)
         sendErrorReply(error);
         return false;
     }
+    const QVariantMap project{{QStringLiteral("name"), name}};
+    Q_EMIT projectSessionDeleted(project);
+    if (m_router) {
+        m_router->broadcastEvent(QStringLiteral("session"), QStringLiteral("projectSessionDeleted"),
+                                 QJsonArray{QJsonObject::fromVariantMap(project)});
+    }
     return true;
+}
+
+QVariantMap SessionIpcTarget::describeActiveProject() const
+{
+    const std::string_view name = m_compositor ? m_compositor->activeProjectSession() : std::string_view();
+    return {{QStringLiteral("name"), QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size()))}};
+}
+
+QVariantMap SessionIpcTarget::activeProject()
+{
+    return requireCompositor() ? describeActiveProject() : QVariantMap{};
 }
 
 } // namespace Phosphor

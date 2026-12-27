@@ -279,6 +279,20 @@ struct Fixture
         });
     }
 
+    /// The first argument of each event @p name since the last call. An answer comes after the events of the turns
+    /// before it.
+    QJsonArray take(const char* name)
+    {
+        (void)call(QStringLiteral("session"), QStringLiteral("status"));
+        QJsonArray found;
+        for (const Event& event : std::exchange(events, {})) {
+            if (event.name == QLatin1StringView(name)) {
+                found.append(event.args.first());
+            }
+        }
+        return found;
+    }
+
     [[nodiscard]] QString stableId() const
     {
         return QString::fromStdString(s.comp.views().cold(s.oldView)->stableId);
@@ -647,6 +661,7 @@ private Q_SLOTS:
             {"workspaces.liveSnapshot"},
             {"session.saveProjectSession", {pad}},
             {"session.restoreProjectSession", {pad}, {QStringLiteral("error")}},
+            {"session.activeProject"},
             {"test.dump"},
             {"test.setDebugMode", {QStringLiteral("none")}},
         };
@@ -928,12 +943,13 @@ private Q_SLOTS:
     {
         const QSet<QString> allowedTargets{QStringLiteral("accessibility"), QStringLiteral("input"),
                                            QStringLiteral("shortcuts"), QStringLiteral("test")};
-        const QSet<QString> allowed{QStringLiteral("binds.actions"),       QStringLiteral("binds.submap"),
-                                    QStringLiteral("session.lock"),        QStringLiteral("session.status"),
-                                    QStringLiteral("session.inhibitIdle"), QStringLiteral("session.releaseIdle"),
-                                    QStringLiteral("outputs.list"),        QStringLiteral("effects.status"),
-                                    QStringLiteral("effects.packs"),       QStringLiteral("effects.overviewState"),
-                                    QStringLiteral("plugins.status"),      QStringLiteral("plugins.list")};
+        const QSet<QString> allowed{QStringLiteral("binds.actions"),         QStringLiteral("binds.submap"),
+                                    QStringLiteral("session.lock"),          QStringLiteral("session.status"),
+                                    QStringLiteral("session.inhibitIdle"),   QStringLiteral("session.releaseIdle"),
+                                    QStringLiteral("session.activeProject"), QStringLiteral("outputs.list"),
+                                    QStringLiteral("effects.status"),        QStringLiteral("effects.packs"),
+                                    QStringLiteral("effects.overviewState"), QStringLiteral("plugins.status"),
+                                    QStringLiteral("plugins.list")};
         // With an empty name and with false, the last two do their allowed part. An empty action is a wrong one.
         const QSet<QString> reduced{QStringLiteral("windows.list"),        QStringLiteral("windows.get"),
                                     QStringLiteral("windows.active"),      QStringLiteral("windows.listGroups"),
@@ -1601,6 +1617,404 @@ private Q_SLOTS:
         QCOMPARE(status().value(QStringLiteral("layoutName")),
                  status().value(QStringLiteral("layouts")).toArray().at(1));
         QTRY_COMPARE(std::ranges::count(f.events, QStringLiteral("input.layoutChanged"), &Fixture::Event::name), 3);
+    }
+
+    void eachChangeOfTheLayoutGivesAnEvent()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        Compositor& comp = f.s.comp;
+        QVERIFY(f.s.openNew());
+        QVERIFY(f.subscribe(QStringLiteral("input"), QStringLiteral("layoutChanged")));
+        QVERIFY(f.subscribe(QStringLiteral("input"), QStringLiteral("statusChanged")));
+        KeyboardConfig keyboard = comp.input().keyboardConfig();
+        keyboard.layout = "us,de";
+        keyboard.perWindowLayout = true;
+        QVERIFY(comp.setKeyboardConfig(keyboard));
+        // The active layout is the same one, but there is a second one now.
+        const QJsonArray settings = f.take("input.statusChanged");
+        QCOMPARE(settings.size(), 1);
+        QCOMPARE(settings.first().toObject().value(QStringLiteral("layoutCount")).toInt(), 2);
+        QVERIFY(settings.first().toObject().contains(QStringLiteral("layoutName")));
+
+        const auto indexes = [&f]() {
+            QJsonArray all;
+            for (const QJsonValue& layout : f.take("input.layoutChanged")) {
+                all.append(layout.toObject().value(QStringLiteral("index")));
+            }
+            return all;
+        };
+        comp.focusView(f.s.oldView);
+        QCOMPARE(indexes(), QJsonArray());
+        QVERIFY(!f.call(QStringLiteral("input"), QStringLiteral("setLayoutGroup"), {1}).isError());
+        QCOMPARE(indexes(), QJsonArray{1});
+        QVERIFY(!f.call(QStringLiteral("binds"), QStringLiteral("run"), {QStringLiteral("layout-next")}).isError());
+        QCOMPARE(indexes(), QJsonArray{0});
+        QVERIFY(!f.call(QStringLiteral("binds"), QStringLiteral("run"), {QStringLiteral("layout-next")}).isError());
+        QCOMPARE(indexes(), QJsonArray{1});
+        // The other window has the first layout.
+        comp.focusView(f.s.newView);
+        QCOMPARE(indexes(), QJsonArray{0});
+        comp.focusView(f.s.oldView);
+        QCOMPARE(indexes(), QJsonArray{1});
+        // Both changes come in one turn, and the end is the start.
+        comp.focusView(f.s.newView);
+        comp.focusView(f.s.oldView);
+        QCOMPARE(indexes(), QJsonArray());
+
+        // Another keymap with the same index has another name.
+        QVERIFY(comp.setKeyboardLayout(0));
+        QCOMPARE(indexes(), QJsonArray{0});
+        keyboard.layout = "fr";
+        QVERIFY(comp.setKeyboardConfig(keyboard));
+        const QJsonArray french = f.take("input.layoutChanged");
+        QCOMPARE(french.size(), 1);
+        QCOMPARE(french.first().toObject().value(QStringLiteral("name")).toString(), QStringLiteral("French"));
+    }
+
+    void aCursorOrFocusSettingGivesAnEvent()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.subscribe(QStringLiteral("input"), QStringLiteral("statusChanged")));
+        CursorConfig cursor = f.s.comp.input().cursorConfig();
+        cursor.size = 48;
+        f.s.comp.setCursorConfig(cursor);
+        FocusConfig focus = f.s.comp.input().focusConfig();
+        focus.middleClickPaste = !focus.middleClickPaste;
+        f.s.comp.setFocusConfig(focus);
+        const QJsonArray changed = f.take("input.statusChanged");
+        QCOMPARE(changed.size(), 1);
+        QCOMPARE(changed.first().toObject().value(QStringLiteral("cursorSize")).toInt(), 48);
+        QCOMPARE(changed.first().toObject().value(QStringLiteral("middleClickPaste")).toBool(), focus.middleClickPaste);
+        QCOMPARE(changed.first().toObject().keys(),
+                 f.call(QStringLiteral("input"), QStringLiteral("status")).result.toObject().keys());
+        f.s.comp.setFocusConfig(focus);
+        QCOMPARE(f.take("input.statusChanged"), QJsonArray());
+    }
+
+    void anInputDeviceComesAndGoes()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/false));
+        auto* const backend = dynamic_cast<LockTest::PresentingMockBackend*>(f.s.comp.backend());
+        QVERIFY(backend);
+        const QString input = QStringLiteral("input");
+        QVERIFY(f.subscribe(input, QStringLiteral("deviceAdded")));
+        QVERIFY(f.subscribe(input, QStringLiteral("deviceRemoved")));
+        const auto setDevices = [&](const std::vector<InputDeviceInfo>& devices) {
+            backend->inputDevices = devices;
+            f.s.comp.notifyStateChanged(StatePart::InputDevices);
+            (void)f.call(input, QStringLiteral("devices"));
+        };
+        const InputDeviceInfo mouse{.sysname = "event3", .name = "Mouse", .type = "mouse", .hasPointer = true};
+        const InputDeviceInfo board{.sysname = "event4", .name = "Keyboard", .type = "keyboard", .hasKeyboard = true};
+        setDevices({mouse, board});
+        QCOMPARE(f.events.size(), 2);
+        const QJsonArray listed = f.call(input, QStringLiteral("devices")).result.toArray();
+        QCOMPARE(f.take("input.deviceAdded"), listed);
+
+        setDevices({board});
+        QCOMPARE(f.events.size(), 1);
+        QCOMPARE(f.take("input.deviceRemoved"),
+                 (QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("event3")},
+                                         {QStringLiteral("name"), QStringLiteral("Mouse")}}}));
+        setDevices({board});
+        QCOMPARE(f.events.size(), 0);
+
+        // Another device has the name in the kernel that the keyboard had.
+        InputDeviceInfo pen = mouse;
+        pen.sysname = board.sysname;
+        setDevices({pen});
+        QCOMPARE(f.events.size(), 2);
+        QCOMPARE(f.events.at(0).name, QStringLiteral("input.deviceRemoved"));
+        QCOMPARE(f.events.at(1).name, QStringLiteral("input.deviceAdded"));
+    }
+
+    void aChangeOfTheTagsGivesAnEvent()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const QString workspaces = QStringLiteral("workspaces");
+        const char* const changed = "workspaces.tagsChanged";
+        QVERIFY(f.subscribe(workspaces, QStringLiteral("tagsChanged")));
+        const auto listed = [&]() {
+            return QJsonArray{f.call(workspaces, QStringLiteral("listTags")).result};
+        };
+        const auto call = [&](const char* function, const QJsonArray& args) {
+            return !f.call(workspaces, QString::fromLatin1(function), args).isError();
+        };
+        QVERIFY(call("setActiveTags", {QJsonArray{QStringLiteral("mail")}}));
+        const QJsonArray first = f.take(changed);
+        QCOMPARE(first, listed());
+        QCOMPARE(first.first().toObject().value(QStringLiteral("activeTags")).toArray(),
+                 QJsonArray{QStringLiteral("mail")});
+        QVERIFY(call("setActiveTags", {QJsonArray{QStringLiteral("mail")}}));
+        QCOMPARE(f.take(changed), QJsonArray());
+        QVERIFY(call("toggleActiveTag", {QStringLiteral("news")}));
+        QCOMPARE(f.take(changed), listed());
+        QVERIFY(call("clearActiveTags", {}));
+        QCOMPARE(f.take(changed), listed());
+        // A change of the workspace ends the view of the tags.
+        for (const char* const mode : {"global", "per-output"}) {
+            QVERIFY(call("setMode", {QString::fromLatin1(mode)}));
+            QVERIFY(call("setActiveTags", {QJsonArray{QStringLiteral("mail")}, f.outputName()}));
+            (void)f.take(changed);
+            QVERIFY(!f.call(QStringLiteral("binds"), QStringLiteral("run"), {QStringLiteral("workspace 1")}).isError());
+            const QJsonArray ended = f.take(changed);
+            QCOMPARE(ended, listed());
+            QCOMPARE(ended.first()
+                         .toObject()
+                         .value(QStringLiteral("perOutputActiveTags"))
+                         .toObject()
+                         .value(f.outputName())
+                         .toArray(),
+                     QJsonArray());
+        }
+        QVERIFY(call("setMode", {QStringLiteral("global")}));
+        (void)f.take(changed);
+        // A window brings a new tag.
+        QVERIFY(f.s.comp.addViewTag(f.s.oldView, "chat"));
+        QCOMPARE(f.take(changed), listed());
+        // The list has a part for each output.
+        const OutputId added = f.s.comp.addOutput(OutputSpec{.name = "OUT-9", .width = 800, .height = 600, .x = 1280});
+        QVERIFY(added.isValid());
+        QCOMPARE(f.take(changed), listed());
+        QVERIFY(f.s.comp.removeOutput(added));
+        QCOMPARE(f.take(changed), listed());
+    }
+
+    void aChangeOfTheWorkspaceSettingsGivesAnEvent()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const QString workspaces = QStringLiteral("workspaces");
+        const QString privateTags = QStringLiteral("privateTags");
+        const QString redactionMode = QStringLiteral("redactionMode");
+        const char* const changed = "workspaces.settingsChanged";
+        QVERIFY(f.subscribe(workspaces, QStringLiteral("settingsChanged")));
+        const auto settings = [&]() {
+            return QJsonArray{f.call(workspaces, QStringLiteral("settings")).result};
+        };
+        QVERIFY(!f.call(workspaces, QStringLiteral("setMode"), {QStringLiteral("per-output")}).isError());
+        QCOMPARE(f.take(changed), settings());
+        QVERIFY(!f.call(workspaces, QStringLiteral("setMode"), {QStringLiteral("per-output")}).isError());
+        QCOMPARE(f.take(changed), QJsonArray());
+        QVERIFY(!f.call(workspaces, QStringLiteral("setTagPrivate"), {QStringLiteral("bank"), true}).isError());
+        const QJsonArray tagged = f.take(changed);
+        QCOMPARE(tagged, settings());
+        QCOMPARE(tagged.first().toObject().value(privateTags).toArray(), QJsonArray{QStringLiteral("bank")});
+        QVERIFY(!f.call(workspaces, QStringLiteral("setPrivacyRedactionMode"), {QStringLiteral("omit")}).isError());
+        QCOMPARE(f.take(changed).first().toObject().value(redactionMode).toString(), QStringLiteral("omit"));
+
+        // Which tags are private does not go out behind the lock.
+        {
+            LockScreen unchanged;
+            QVERIFY(unchanged.lock(f.s.comp));
+            unchanged.unlock(f.s.comp);
+            QVERIFY(!f.s.comp.isSessionLocked());
+            QCOMPARE(f.take(changed), QJsonArray());
+        }
+        LockScreen lock;
+        QVERIFY(lock.lock(f.s.comp));
+        QVERIFY(f.s.comp.setTagPrivate("doctor", true));
+        for (const QJsonArray& all : {f.take(changed), settings()}) {
+            QCOMPARE(all.size(), 1);
+            QVERIFY(!all.first().toObject().contains(privateTags));
+            QVERIFY(!all.first().toObject().contains(redactionMode));
+            QVERIFY(all.first().toObject().contains(QStringLiteral("mode")));
+        }
+        lock.unlock(f.s.comp);
+        QVERIFY(!f.s.comp.isSessionLocked());
+        const QJsonArray after = f.take(changed);
+        QCOMPARE(after, settings());
+        QCOMPARE(after.first().toObject().value(privateTags).toArray().size(), 2);
+    }
+
+    void aChangeOfTheEffectsGivesAnEvent()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const QString effects = QStringLiteral("effects");
+        QVERIFY(f.subscribe(effects, QStringLiteral("statusChanged")));
+        QVERIFY(f.subscribe(effects, QStringLiteral("reloaded")));
+        const EffectsConfig before = f.s.comp.effectsConfig();
+        const auto run = [&](const char* function, const QJsonArray& args) {
+            return !f.call(effects, QString::fromLatin1(function), args).isError();
+        };
+        QVERIFY(run("setBlur", {!before.blurEnabled, 17}));
+        QVERIFY(run("setWobbly", {!before.wobblyEnabled}));
+        const QJsonArray changed = f.take("effects.statusChanged");
+        QCOMPARE(changed.size(), 2);
+        QCOMPARE(changed.at(0).toObject().value(QStringLiteral("blurRadiusPx")).toInt(), 17);
+        QCOMPARE(changed.at(1).toObject().value(QStringLiteral("wobblyEnabled")).toBool(), !before.wobblyEnabled);
+        QCOMPARE(changed.at(1).toObject().keys(), f.call(effects, QStringLiteral("status")).result.toObject().keys());
+        QVERIFY(run("setWobbly", {!before.wobblyEnabled}));
+        QCOMPARE(f.take("effects.statusChanged"), QJsonArray());
+
+        // Several reloads in one turn give one event, also when no value changed.
+        f.placement->reloadWindowRules();
+        f.placement->reloadWindowRules();
+        const QJsonArray reloaded = f.take("effects.reloaded");
+        QCOMPARE(reloaded.size(), 1);
+        QCOMPARE(reloaded.first().toObject().value(QStringLiteral("ruleCount")).toInt(-1),
+                 f.placement->loadedRuleCount());
+        QVERIFY(run("reloadRules", {}));
+        QCOMPARE(f.take("effects.reloaded").size(), 1);
+    }
+
+    void aChangeOfTheMagnifierHasItsState()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const QString accessibility = QStringLiteral("accessibility");
+        QVERIFY(f.subscribe(accessibility, QStringLiteral("changed")));
+        // Both in one turn.
+        f.s.comp.setZoomFactor(2.0F);
+        f.s.comp.setInvertColors(true);
+        const QJsonArray changed = f.take("accessibility.changed");
+        QCOMPARE(changed.size(), 1);
+        QCOMPARE(changed, QJsonArray{f.call(accessibility, QStringLiteral("status")).result});
+        QCOMPARE(changed.first().toObject().value(QStringLiteral("zoom")).toDouble(), 2.0);
+        QVERIFY(changed.first().toObject().value(QStringLiteral("invertColors")).toBool());
+    }
+
+    void aCenterThatFollowsThePointerGivesNoEvent()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.subscribe(QStringLiteral("accessibility"), QStringLiteral("changed")));
+        f.s.comp.setZoomFactor(2.0F);
+        for (const bool follows : {true, false}) {
+            f.s.comp.setZoomFollowPointer(follows);
+            f.s.comp.setZoomCenter(0.5F, 0.5F);
+            (void)f.take("accessibility.changed");
+            f.s.comp.setZoomCenter(0.25F, 0.25F);
+            QCOMPARE(f.take("accessibility.changed").size(), follows ? 0 : 1);
+        }
+        // Nothing follows the pointer while the magnifier is off.
+        f.s.comp.setZoomFollowPointer(true);
+        f.s.comp.setZoomFactor(1.0F);
+        (void)f.take("accessibility.changed");
+        f.s.comp.setZoomCenter(0.75F, 0.75F);
+        QCOMPARE(f.take("accessibility.changed").size(), 1);
+    }
+
+    void theActiveProjectGivesItsEvents()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const QString session = QStringLiteral("session");
+        for (const char* const event : {"activeProjectChanged", "projectSessionDeleted"}) {
+            QVERIFY(f.subscribe(session, QString::fromLatin1(event)));
+        }
+        const auto active = [&]() {
+            return f.call(session, QStringLiteral("activeProject")).result.toObject();
+        };
+        const auto run = [&](const char* function, const char* name) {
+            return !f.call(session, QString::fromLatin1(function), {QString::fromLatin1(name)}).isError();
+        };
+        const auto project = [](const char* name) {
+            return QJsonObject{{QStringLiteral("name"), QString::fromLatin1(name)}};
+        };
+        QCOMPARE(active(), project(""));
+        QVERIFY(run("saveProjectSession", "work"));
+        QCOMPARE(f.take("session.activeProjectChanged"), QJsonArray{project("work")});
+        QVERIFY(run("saveProjectSession", "work"));
+        QCOMPARE(f.take("session.activeProjectChanged"), QJsonArray());
+        QVERIFY(run("saveProjectSession", "play"));
+        QCOMPARE(f.take("session.activeProjectChanged"), QJsonArray{project("play")});
+        QVERIFY(run("restoreProjectSession", "work"));
+        QCOMPARE(f.take("session.activeProjectChanged"), QJsonArray{project("work")});
+        // Capital letters make another project session.
+        QVERIFY(run("saveProjectSession", "Work"));
+        QCOMPARE(f.take("session.activeProjectChanged"), QJsonArray{project("Work")});
+        QCOMPARE(active(), project("Work"));
+        QVERIFY(run("restoreProjectSession", "work"));
+        QCOMPARE(f.take("session.activeProjectChanged"), QJsonArray{project("work")});
+        QVERIFY(run("deleteProjectSession", "work"));
+        QCOMPARE(f.events.size(), 1);
+        QCOMPARE(f.take("session.projectSessionDeleted"), QJsonArray{project("work")});
+        QCOMPARE(active(), project("work"));
+        QVERIFY(!run("deleteProjectSession", "work"));
+        QCOMPARE(f.take("session.projectSessionDeleted"), QJsonArray());
+    }
+
+    void theOrderOfTheWindowsGivesAnEvent()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        const char* const changed = "windows.stackingChanged";
+        QVERIFY(f.subscribe(QStringLiteral("windows"), QStringLiteral("stackingChanged")));
+        const QString old = f.stableId();
+        const auto order = [](const QStringList& ids) {
+            return QJsonArray{QJsonObject{{QStringLiteral("windowIds"), QJsonArray::fromStringList(ids)}}};
+        };
+        QVERIFY(f.s.openNew());
+        const QString opened = QString::fromStdString(f.s.comp.views().cold(f.s.newView)->stableId);
+        const QJsonArray two = f.take(changed);
+        QVERIFY(!two.isEmpty());
+        QCOMPARE(QJsonArray{two.last()}, order({old, opened}));
+        const auto raise = [&](const QString& window) {
+            return !f.call(QStringLiteral("windows"), QStringLiteral("raise"), {window}).isError();
+        };
+        QVERIFY(raise(old));
+        QCOMPARE(f.take(changed), order({opened, old}));
+        QVERIFY(raise(old));
+        QCOMPARE(f.take(changed), QJsonArray());
+        f.s.newWindow.reset();
+        f.s.pump();
+        QCOMPARE(f.take(changed), order({old}));
+    }
+
+    void anOutputTellsItsFullscreenWindow()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        const QString outputs = QStringLiteral("outputs");
+        QVERIFY(f.subscribe(outputs, QStringLiteral("outputChanged")));
+        const auto fullscreen = [&]() {
+            QJsonArray all;
+            for (const QJsonValue& output : f.call(outputs, QStringLiteral("list")).result.toArray()) {
+                all.append(output.toObject().value(QStringLiteral("fullscreen")));
+            }
+            return all;
+        };
+        // The outputs whose last event has the value.
+        const auto told = [&](bool value) {
+            QStringList names;
+            f.s.pump();
+            f.s.comp.applyCommits();
+            for (const QJsonValue& output : f.take("outputs.outputChanged")) {
+                if (output.toObject().value(QStringLiteral("fullscreen")).toBool() == value) {
+                    names.append(output.toObject().value(QStringLiteral("name")).toString());
+                }
+            }
+            names.removeDuplicates();
+            return names;
+        };
+        QCOMPARE(fullscreen(), (QJsonArray{false, false}));
+        (void)told(false);
+        QVERIFY(f.s.comp.setViewFullscreen(f.s.oldView, true));
+        QCOMPARE(told(true), QStringList{QStringLiteral("OUT-1")});
+        QCOMPARE(fullscreen(), (QJsonArray{true, false}));
+        QCOMPARE(told(true), QStringList());
+        // Another workspace shows, and the window stays fullscreen.
+        QVERIFY(!f.call(QStringLiteral("binds"), QStringLiteral("run"), {QStringLiteral("workspace 2")}).isError());
+        QCOMPARE(told(false), QStringList{QStringLiteral("OUT-1")});
+        QCOMPARE(fullscreen(), (QJsonArray{false, false}));
+    }
+
+    void anOutputThatGoesAwayHasItsName()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.subscribe(QStringLiteral("outputs"), QStringLiteral("outputRemoved")));
+        const OutputId added = f.s.comp.addOutput(OutputSpec{.name = "OUT-9", .width = 800, .height = 600, .x = 1280});
+        QVERIFY(f.s.comp.removeOutput(added));
+        QCOMPARE(f.take("outputs.outputRemoved"),
+                 (QJsonArray{QJsonObject{{QStringLiteral("id"), QString::number(added.raw)},
+                                         {QStringLiteral("name"), QStringLiteral("OUT-9")}}}));
     }
 
     void anIdleHoldStopsTheIdleTime()
@@ -2787,7 +3201,7 @@ private Q_SLOTS:
                 sent.insert(QStringLiteral("windows.") + match.captured(1));
             }
         }
-        QVERIFY(sent.size() >= 24);
+        QVERIFY(sent.size() >= 36);
         for (const QString& event : std::as_const(sent)) {
             const QObject* const target = f.targets.value(event.section(QLatin1Char('.'), 0, 0));
             QVERIFY2(target, qPrintable(event));

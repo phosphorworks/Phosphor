@@ -8,6 +8,7 @@
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QJsonArray>
+#include <QJsonObject>
 
 #include <cmath>
 
@@ -17,6 +18,26 @@ AccessibilityIpcTarget::AccessibilityIpcTarget(Compositor* compositor, PhosphorI
     : QObject(parent)
     , IpcTargetContext(compositor)
     , m_router(router)
+    , m_changed(
+          this,
+          [this]() {
+              QVariantMap state = describeFilters();
+              if (state.value(QStringLiteral("followPointer")).toBool()
+                  && m_compositor->accessibilityState().isZoomed()) {
+                  // Each motion of the pointer can move it.
+                  state.remove(QStringLiteral("centerX"));
+                  state.remove(QStringLiteral("centerY"));
+              }
+              return state;
+          },
+          [this](const QVariantMap&, const QVariantMap&) {
+              const QVariantMap now = status();
+              Q_EMIT changed(now);
+              if (m_router) {
+                  m_router->broadcastEvent(QStringLiteral("accessibility"), QStringLiteral("changed"),
+                                           QJsonArray{QJsonObject::fromVariantMap(now)});
+              }
+          })
 {
     if (m_compositor) {
         AccessibilityObserver obs;
@@ -35,20 +56,13 @@ AccessibilityIpcTarget::~AccessibilityIpcTarget()
 
 void AccessibilityIpcTarget::handleAccessibilityChanged(void* userData, const AccessibilityState& /*state*/)
 {
-    auto* self = static_cast<AccessibilityIpcTarget*>(userData);
-    if (!self) {
-        return;
-    }
-    Q_EMIT self->changed();
-    if (self->m_router) {
-        self->m_router->broadcastEvent(QStringLiteral("accessibility"), QStringLiteral("changed"), QJsonArray{});
-    }
+    static_cast<AccessibilityIpcTarget*>(userData)->m_changed.check();
 }
 
-QVariantMap AccessibilityIpcTarget::status()
+QVariantMap AccessibilityIpcTarget::describeFilters() const
 {
     QVariantMap out;
-    if (!requireCompositor()) {
+    if (!m_compositor) {
         return out;
     }
     const AccessibilityState& st = m_compositor->accessibilityState();
@@ -62,6 +76,15 @@ QVariantMap AccessibilityIpcTarget::status()
     out.insert(QStringLiteral("grayscale"), st.grayscale);
     out.insert(QStringLiteral("reducedMotion"), st.reducedMotion);
     out.insert(QStringLiteral("activePostPass"), st.hasPostPass());
+    return out;
+}
+
+QVariantMap AccessibilityIpcTarget::status()
+{
+    if (!requireCompositor()) {
+        return {};
+    }
+    QVariantMap out = describeFilters();
     out.insert(QStringLiteral("inputMethodBound"), m_compositor->textInputMethod().hasActiveInputMethod());
     out.insert(QStringLiteral("inputMethodActive"), m_compositor->textInputMethod().isInputMethodActive());
     out.insert(QStringLiteral("inputPopupCount"), static_cast<int>(m_compositor->textInputMethod().popupCount()));

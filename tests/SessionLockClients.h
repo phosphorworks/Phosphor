@@ -86,6 +86,12 @@ public:
         return acceptsConfigurations;
     }
 
+    [[nodiscard]] std::vector<InputDeviceInfo> listInputDevices() const override
+    {
+        return inputDevices;
+    }
+
+    std::vector<InputDeviceInfo> inputDevices;
     std::vector<std::vector<OutputConfigProposal>> configurations;
     bool acceptsConfigurations = true;
     /// False while another virtual terminal is active.

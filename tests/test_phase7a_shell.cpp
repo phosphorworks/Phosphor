@@ -1611,6 +1611,8 @@ private Q_SLOTS:
         QCOMPARE(addedSpy.count(), 1);
         QVERIFY(comp.removeOutput(out2Id));
         QCOMPARE(removedSpy.count(), 1);
+        QCOMPARE(removedSpy.first().first().toMap().value(QStringLiteral("name")).toString(),
+                 QStringLiteral("HDMI-A-1"));
 
         router.unregisterTarget(QStringLiteral("outputs"), &outputsTarget);
         placement.stop();

@@ -1191,7 +1191,9 @@ void Phase13cInputMethodZoomTest::testConfigAndAccessibilityIpc()
     QVERIFY(target.setZoomTracking(QStringLiteral("proportional")));
     QVERIFY(target.setFollowPointer(true));
     QVERIFY(target.setZoomCenter(0.25, 0.75));
-    QVERIFY(changedSpy.count() >= 5);
+    // One event for all changes of this turn.
+    QTRY_COMPARE(changedSpy.count(), 1);
+    QCOMPARE(changedSpy.first().first().toMap(), target.status());
 
     // Invalid IPC inputs return false.
     QVERIFY(!target.setZoom(0.5));

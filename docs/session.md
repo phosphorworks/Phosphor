@@ -199,7 +199,7 @@ workspace uses and snapping are disabled.
 
 | Verb | Description |
 | --- | --- |
-| `workspaces.settings` | The settings that apply now: `mode`, `dynamic`, `count`, `wrap` and `names`. |
+| `workspaces.settings` | The settings that apply now: `mode`, `dynamic`, `count`, `wrap`, `names`, `privateTags` and `redactionMode`. |
 | `workspaces.create` | Create a workspace. Without a name and with dynamic workspaces, it gives the empty one at the end of the row. |
 | `workspaces.rename` | Give a workspace a name until the session ends. An empty name takes the name away. |
 | `workspaces.setPinned` | Keep a workspace when it is empty, or stop that. |
@@ -333,6 +333,25 @@ The answer has `changed`, which is false when there was nothing to change. `quit
 its second argument `confirm`. An action of a plugin runs with `plugins.invoke`, and `binds.run` cannot start a
 program.
 
+### Events of the state
+
+These events tell each change of a state, also one from a key binding, the configuration or a window. Several changes in
+one turn of the event loop give one event. A change that ends at the state that the last event told gives none.
+
+| Event | What changed |
+| --- | --- |
+| `input.layoutChanged` | The active keyboard layout |
+| `input.statusChanged` | The list of the layouts, or a setting of the cursor or the focus that `input.status` gives |
+| `input.deviceAdded`, `input.deviceRemoved` | The input devices |
+| `workspaces.tagsChanged`, `workspaces.settingsChanged` | The tags, or the settings of the workspaces |
+| `effects.statusChanged` | The settings of the effects |
+| `accessibility.changed` | The magnifier, a color filter or the reduced motion |
+| `session.activeProjectChanged` | The project session that was saved or restored last |
+| `windows.stackingChanged` | The order of the windows |
+
+`effects.reloaded` comes after each reload of the window rules or the effect packs, also when no value changed. The
+field `fullscreen` of an output tells that a fullscreen window covers it, and `outputs.outputChanged` tells a change.
+
 ### Placement
 
 The targets `placement`, `screens`, `desktops`, `strip`, `layouts`, `assignments`, `rules`, `settings` and `overlay` are
@@ -355,7 +374,7 @@ The schema of each target (`phosphorctl schema TARGET`) gives the lock class of 
 
 | Class | What the function does | Functions |
 | --- | --- | --- |
-| `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `binds.actions`, `session.lock`, `session.status`, `session.inhibitIdle`, `session.releaseIdle`, `outputs.list`, `effects.status`, `effects.packs`, `effects.overviewState`, `plugins.status`, `plugins.list` |
+| `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `binds.actions`, `session.lock`, `session.status`, `session.inhibitIdle`, `session.releaseIdle`, `session.activeProject`, `outputs.list`, `effects.status`, `effects.packs`, `effects.overviewState`, `plugins.status`, `plugins.list` |
 | `reduced` | An answer leaves out the private fields, if it has any. An action does only the allowed part | `session.inhibitors`, `session.captures`, `windows.list`, `windows.get`, `windows.listGroups`, `windows.listPortals`, `windows.listScratchpads`, `workspaces.list`, `workspaces.settings`, `workspaces.listTags`, `workspaces.liveSnapshot`, `binds.setSubmap` (only the empty name), `binds.run` (only the actions with `allowedWhenLocked` in `binds.actions`), `effects.setOverview` (only `false`) |
 | `refused` | Nothing. The error is `SESSION_LOCKED` | All others |
 
@@ -365,6 +384,8 @@ no title of a window and no setting with a path.
 
 While the session is locked, the answers and events of `windows` and `workspaces` have no `title`, `windowTag` or
 `windowDescription`. After the unlock, `windows.windowMetadataChanged` comes for each mapped window.
+`workspaces.settings` has no `privateTags` and no `redactionMode` then. When these settings change while the session is
+locked, `workspaces.settingsChanged` comes again after the unlock.
 `session.inhibitors` has no `reason`. `session.systemBell` never has the title of the window. With `--test-mode`, the
 `test` target works also while the session is locked, and `test.dump` then leaves out the same fields.
 

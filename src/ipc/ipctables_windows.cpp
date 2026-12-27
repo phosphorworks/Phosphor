@@ -338,6 +338,9 @@ namespace {
             event("scratchpadsChanged", "A scratchpad changed.",
                   {argument("scratchpads", "The scratchpads, as windows.listScratchpads gives them.")},
                   "listScratchpads"),
+            event("stackingChanged", "The windows have another order, or a window came or went.",
+                  {argument("order", "windowIds, the stableId of each window from the lowest to the highest.")},
+                  "list"),
         },
     };
 }
@@ -374,12 +377,15 @@ namespace {
         function("list", Reduced, "Gives each workspace, in the order of the row.", {},
                  result("The workspaces.", workspaceFields())),
         function("settings", Reduced, "Gives the settings of the workspaces that apply now.", {},
-                 result("The settings.",
+                 result("The settings. While the session is locked, the private fields are absent.",
                         {field("mode", "string", "global: all outputs change together. per-output: each has its own."),
                          field("dynamic", "boolean", "Workspaces come and go with their windows."),
                          field("count", "integer", "The number of workspaces that are always there."),
                          field("wrap", "boolean", "The first workspace comes after the last one."),
-                         field("names", "array", "The names from the configuration.")})),
+                         field("names", "array", "The names from the configuration."),
+                         privateField("privateTags", "array", "The tags that workspaces.setTagPrivate hides."),
+                         privateField("redactionMode", "string",
+                                      "How screen capture hides a private window: omit, blur or blackout.")})),
         function("setMode", Refused, "Sets if all outputs change their workspace together.",
                  {choice("mode", "global: they change together. per-output: each output has its own workspaces.",
                          {"global", "per-output"})},
@@ -527,8 +533,14 @@ namespace {
                   {argument("output", "The name of the output.")}, "liveSnapshot"),
             event("workspacesUpdated",
                   "A workspace came, went or changed, also its layout mode. The event also comes when the active or "
-                  "the private tags change, and workspaces.listTags gives the tags.",
+                  "the private tags change. tagsChanged and settingsChanged have their data.",
                   {argument("workspaces", "The workspaces, as workspaces.list gives them.")}, "list"),
+            event("tagsChanged", "A new tag came, or other tags are active.",
+                  {argument("tags", "The tags, as workspaces.listTags gives them for no output.")}, "listTags"),
+            event("settingsChanged",
+                  "The settings of the workspaces, the private tags or the redaction mode changed. A change while the "
+                  "session is locked gives the event again after the unlock, with the private fields.",
+                  {argument("settings", "The settings, as workspaces.settings gives them.")}, "settings"),
         },
     };
 }

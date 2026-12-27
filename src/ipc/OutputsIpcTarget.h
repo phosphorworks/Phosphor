@@ -4,6 +4,7 @@
 #pragma once
 
 #include <ipc/IpcTargetContext.h>
+#include <ipc/StateEvent.h>
 
 #include <core/Handle.h>
 
@@ -59,7 +60,8 @@ public:
 Q_SIGNALS:
     void outputAdded(const QVariantMap& output);
     void outputChanged(const QVariantMap& output);
-    void outputRemoved(const QString& outputId);
+    /// The `id` and the `name` that the output had.
+    void outputRemoved(const QVariantMap& output);
 
 private:
     /// The caller chose something for @p id, so no configuration that the hardware refused before may replace it.
@@ -70,10 +72,13 @@ private:
     [[nodiscard]] QVariantMap describeOutput(OutputId id) const;
     void emitOutputChanged(OutputId id);
     void broadcastAllOutputsChanged();
+    /// The ID of each output that shows a fullscreen window, with true.
+    [[nodiscard]] QVariantMap fullscreenOutputs() const;
     static void handleDisplayPolicyChanged(void* userData);
     [[nodiscard]] static bool parseTransform(const QString& transform, std::int32_t& outTransform);
 
     PhosphorIpc::IpcRouter* m_router = nullptr;
+    StateEvent m_fullscreen;
 };
 
 } // namespace Phosphor

@@ -32,7 +32,41 @@ WorkspacesIpcTarget::WorkspacesIpcTarget(Compositor* compositor, PlacementContro
     : QObject(parent)
     , IpcTargetContext(compositor, placement)
     , m_router(router)
+    , m_tags(
+          this,
+          [this]() {
+              return describeTags({});
+          },
+          [this](const QVariantMap&, const QVariantMap& tags) {
+              Q_EMIT tagsChanged(tags);
+              if (m_router) {
+                  m_router->broadcastEvent(QStringLiteral("workspaces"), QStringLiteral("tagsChanged"),
+                                           QJsonArray{QJsonObject::fromVariantMap(tags)});
+              }
+          })
+    , m_settings(
+          this,
+          [this]() {
+              return describeSettings(!m_compositor || !m_compositor->isSessionLocked());
+          },
+          [this](const QVariantMap&, const QVariantMap& settings) {
+              Q_EMIT settingsChanged(settings);
+              if (m_router) {
+                  m_router->broadcastEvent(QStringLiteral("workspaces"), QStringLiteral("settingsChanged"),
+                                           QJsonArray{QJsonObject::fromVariantMap(settings)});
+              }
+          })
 {
+    if (m_compositor) {
+        m_compositor->setStateObserver(StatePart::Tags,
+                                       {this, [](void* userData) {
+                                            static_cast<WorkspacesIpcTarget*>(userData)->m_tags.check();
+                                        }});
+        m_compositor->setStateObserver(StatePart::WorkspaceSettings,
+                                       {this, [](void* userData) {
+                                            static_cast<WorkspacesIpcTarget*>(userData)->m_settings.check();
+                                        }});
+    }
     if (m_placement) {
         QObject::connect(m_placement, &PlacementController::workspaceChanged, this, [this](WorkspaceId active) {
             const QVariantMap desc = describeWorkspace(active);
@@ -59,6 +93,12 @@ WorkspacesIpcTarget::WorkspacesIpcTarget(Compositor* compositor, PlacementContro
                                          QJsonArray{output});
             }
         });
+        // The tags have a list for each output.
+        const auto checkTags = [this]() {
+            m_tags.check();
+        };
+        QObject::connect(m_placement, &PlacementController::outputAdded, this, checkTags);
+        QObject::connect(m_placement, &PlacementController::outputRemoved, this, checkTags);
         // One change of the mode can give several signals, and a reader needs the last state only.
         const auto broadcastSoon = [this, broadcastAll]() {
             if (std::exchange(m_broadcastQueued, true)) {
@@ -74,6 +114,14 @@ WorkspacesIpcTarget::WorkspacesIpcTarget(Compositor* compositor, PlacementContro
         };
         QObject::connect(m_placement, &PlacementController::workspaceLayoutModeChanged, this, broadcastSoon);
         QObject::connect(m_placement, &PlacementController::runningLayoutModesChanged, this, broadcastSoon);
+    }
+}
+
+WorkspacesIpcTarget::~WorkspacesIpcTarget()
+{
+    if (m_compositor) {
+        m_compositor->setStateObserver(StatePart::Tags, {});
+        m_compositor->setStateObserver(StatePart::WorkspaceSettings, {});
     }
 }
 
@@ -155,9 +203,13 @@ QVariantList WorkspacesIpcTarget::describeAll() const
 
 QVariantMap WorkspacesIpcTarget::settings()
 {
-    // It has no private field, so a reduced answer is the whole one.
-    (void)isReduced();
-    if (!requireCompositor()) {
+    const bool reduced = isReduced();
+    return requireCompositor() ? describeSettings(!reduced) : QVariantMap{};
+}
+
+QVariantMap WorkspacesIpcTarget::describeSettings(bool withPrivateFields) const
+{
+    if (!m_compositor) {
         return {};
     }
     const WorkspaceConfig& cfg = m_compositor->workspaceConfig();
@@ -165,7 +217,7 @@ QVariantMap WorkspacesIpcTarget::settings()
     for (const std::string& name : cfg.names) {
         names.append(toQString(name));
     }
-    return QVariantMap{
+    QVariantMap out{
         {QStringLiteral("mode"),
          cfg.mode == WorkspaceSwitchMode::PerOutput ? QStringLiteral("per-output") : QStringLiteral("global")},
         {QStringLiteral("dynamic"), cfg.dynamic},
@@ -173,6 +225,16 @@ QVariantMap WorkspacesIpcTarget::settings()
         {QStringLiteral("wrap"), cfg.wrap},
         {QStringLiteral("names"), names},
     };
+    if (withPrivateFields) {
+        QStringList privateTags;
+        for (const std::string& tag : m_compositor->privateTags()) {
+            privateTags.append(toQString(tag));
+        }
+        out.insert(QStringLiteral("privateTags"), privateTags);
+        out.insert(QStringLiteral("redactionMode"),
+                   toQString(privacyRedactionModeName(m_compositor->privacyRedactionMode())));
+    }
+    return out;
 }
 
 bool WorkspacesIpcTarget::setMode(const QString& mode)
@@ -402,7 +464,14 @@ QVariantMap WorkspacesIpcTarget::listTags(const QString& output)
     if (!found) {
         return {};
     }
-    const OutputId oid = *found;
+    return describeTags(*found);
+}
+
+QVariantMap WorkspacesIpcTarget::describeTags(OutputId oid) const
+{
+    if (!m_compositor) {
+        return {};
+    }
     QStringList allTags;
     for (const std::string& t : m_compositor->allKnownTags()) {
         allTags.append(toQString(t));

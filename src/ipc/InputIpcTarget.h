@@ -4,6 +4,7 @@
 #pragma once
 
 #include <ipc/IpcTargetContext.h>
+#include <ipc/StateEvent.h>
 
 #include <QObject>
 #include <QStringList>
@@ -33,7 +34,7 @@ class InputIpcTarget final : public QObject, protected IpcTargetContext
 public:
     explicit InputIpcTarget(Compositor* compositor, PhosphorIpc::IpcRouter* router = nullptr,
                             QObject* parent = nullptr);
-    ~InputIpcTarget() override = default;
+    ~InputIpcTarget() override;
 
     Q_INVOKABLE QVariantList devices();
     Q_INVOKABLE QStringList cursorThemes();
@@ -43,14 +44,27 @@ public:
     Q_INVOKABLE QVariantMap previousLayout();
 
 Q_SIGNALS:
-    /// The `index` and the `name` of the keyboard layout that a function of this target set.
+    /// The `index` and the `name` of the active keyboard layout, for each way of change.
     void layoutChanged(const QVariantMap& layout);
+    /// All of status(). The layout, the pointer and a cursor that hides are no reason for it.
+    void statusChanged(const QVariantMap& status);
+    void deviceAdded(const QVariantMap& device);
+    /// The `id`, which is the `sysname` that the device had, and the `name`.
+    void deviceRemoved(const QVariantMap& device);
 
 private:
     QVariantMap stepLayout(int step);
-    void tellLayout();
+    [[nodiscard]] QVariantMap describeLayout() const;
+    /// The part of status() whose changes statusChanged() tells.
+    [[nodiscard]] QVariantMap describeSettings() const;
+    /// Each device by its sysname.
+    [[nodiscard]] QVariantMap describeDevices() const;
+    void tellDevices(const QVariantMap& before, const QVariantMap& now);
 
     PhosphorIpc::IpcRouter* m_router = nullptr;
+    StateEvent m_layout;
+    StateEvent m_settings;
+    StateEvent m_devices;
 };
 
 } // namespace Phosphor
