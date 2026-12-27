@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <utility>
 
 namespace Phosphor {
 
@@ -74,6 +75,10 @@ void WlOutputManager::destroy()
         }
     }
     m_outputs.clear();
+    for (wl_global* const global : m_withdrawnGlobals) {
+        wl_global_destroy(global);
+    }
+    m_withdrawnGlobals.clear();
     if (m_xdgOutputManagerGlobal) {
         wl_global_destroy(m_xdgOutputManagerGlobal);
         m_xdgOutputManagerGlobal = nullptr;
@@ -160,9 +165,16 @@ void WlOutputManager::unpublishOutput(OutputId outputId)
     for (wl_resource* res : it->second->xdgOutputResources) {
         wl_resource_set_user_data(res, nullptr);
     }
-    if (it->second->global) {
-        wl_global_destroy(it->second->global);
-        it->second->global = nullptr;
+    if (wl_global* const global = std::exchange(it->second->global, nullptr)) {
+        // A client can bind the global before it reads that the output is gone. libwayland ends a client that binds a
+        // destroyed global, and for Xwayland that ends every X11 window. So the global stays, and no client sees it.
+        wl_global_set_user_data(global, nullptr);
+        wl_global_remove(global);
+        m_withdrawnGlobals.push_back(global);
+        if (m_withdrawnGlobals.size() > MaxWithdrawnGlobals) {
+            wl_global_destroy(m_withdrawnGlobals.front());
+            m_withdrawnGlobals.pop_front();
+        }
     }
     m_outputs.erase(it);
 }
@@ -306,9 +318,6 @@ void WlOutputManager::sendXdgOutputInfo(Compositor& compositor, OutputId outputI
 void WlOutputManager::bindWlOutput(wl_client* client, void* data, std::uint32_t version, std::uint32_t id)
 {
     auto* binding = static_cast<OutputBindingData*>(data);
-    if (!binding || !binding->manager || !binding->manager->m_compositor) {
-        return;
-    }
     wl_resource* const res = wl_resource_create(client, &wl_output_interface, static_cast<int>(version), id);
     if (!res) {
         wl_client_post_no_memory(client);
@@ -322,6 +331,10 @@ void WlOutputManager::bindWlOutput(wl_client* client, void* data, std::uint32_t 
             }
         }
     });
+    if (!binding || !binding->manager || !binding->manager->m_compositor) {
+        // The output is gone (see unpublishOutput). The client has its object, and reads the removal next.
+        return;
+    }
     binding->wlOutputResources.push_back(res);
     const double xwScale = binding->manager->scaleForClient(client);
     sendWlOutputInfo(*binding->manager->m_compositor, binding->outputId, res, /*isInitial=*/true, /*sendDone=*/true,
