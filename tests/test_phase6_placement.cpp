@@ -2497,6 +2497,80 @@ private Q_SLOTS:
         QCOMPARE(f.comp.viewFrameGeometry(view), place);
     }
 
+    /// A monitor goes away and comes back, and the window stays on the other monitor. The user snaps it on the monitor
+    /// again and maximizes it. The monitor goes away a second time. The window did not change since then, so it gets
+    /// its zone again.
+    void testWindowKeepsItsZoneOverASecondAbsence_data()
+    {
+        QTest::addColumn<bool>("isMaximized");
+        QTest::newRow("in its zone") << false;
+        QTest::newRow("maximized") << true;
+    }
+    void testWindowKeepsItsZoneOverASecondAbsence()
+    {
+        QFETCH(const bool, isMaximized);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-secondabsence")));
+        const QString screen = QStringLiteral("OUT-2");
+        const OutputSpec spec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0};
+        OutputId monitor = f.comp.addOutput(spec);
+        QVERIFY(monitor.isValid());
+        const auto isSettled = [&f] {
+            return !f.placement->screenChangeHandler()->isScreenChangeInProgress();
+        };
+        const auto layout = f.watchLastLayout();
+        const QString zone = f.assignColumns(screen);
+        QVERIFY(!zone.isEmpty());
+        QTRY_VERIFY(!layout->isEmpty() && isSettled());
+        QVERIFY(f.open(0, "app.secondabsence", 300, 200));
+        const ViewId view = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(view, true);
+        auto* const tracker = f.placement->runtime()->windowTracker();
+        const QString id = f.placement->canonicalIdForView(view);
+        RectI place;
+        const auto snapOnMonitor = [&] {
+            QVERIFY(f.comp.moveViewToOutput(view, monitor));
+            QVERIFY(f.settle());
+            tracker->snapEngine()->commitSnap(id, zone, screen);
+            place = f.zoneFrame(zone, screen);
+            QVERIFY(f.comp.setViewGeometry(view, f.comp.frameToContentGeometry(view, place)));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.isViewTiled(view));
+        };
+        const auto unplug = [&] {
+            QVERIFY(f.comp.removeOutput(monitor));
+            QTRY_VERIFY(isSettled());
+            QVERIFY(f.settle());
+        };
+        const auto plugIn = [&] {
+            monitor = f.comp.addOutput(spec);
+            QVERIFY(monitor.isValid());
+            QTRY_VERIFY(isSettled());
+            QVERIFY(f.settle());
+        };
+        snapOnMonitor();
+        unplug();
+        const OutputId other = f.comp.views().hot(view)->output;
+        // The user moves the window, so the compositor does not bring it back.
+        QVERIFY(f.comp.moveViewToOutput(view, other));
+        plugIn();
+        QCOMPARE(f.comp.views().hot(view)->output, other);
+        snapOnMonitor();
+        if (isMaximized) {
+            QVERIFY(f.comp.setViewMaximized(view, true));
+            QVERIFY(f.settle());
+        }
+        unplug();
+        QCOMPARE(f.comp.views().hot(view)->output, other);
+        plugIn();
+        QCOMPARE(f.comp.views().hot(view)->output, monitor);
+        QCOMPARE(tracker->getZoneForWindow(id), zone);
+        QVERIFY(!tracker->isWindowFloating(id));
+        QVERIFY(f.comp.setViewMaximized(view, false));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.viewFrameGeometry(view), place);
+    }
+
     void testPurposeOfAPlaceForAMaximizedWindow_data()
     {
         QTest::addColumn<bool>("grouped");
@@ -17610,6 +17684,151 @@ private Q_SLOTS:
         QVERIFY(!f.comp.isViewMaximized(shown));
         QVERIFY(!strip->isMaximizedToEdges(id));
         QVERIFY(sizeNow(shown) != area);
+    }
+
+    void testPlacesOfAnOutputThatIsOff_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<QString>("what");
+        for (const char* const mode : {"snapping", "tiling", "scrolling"}) {
+            for (const char* const what : {"in its place", "maximized", "fullscreen", "maximized while off", "floating",
+                                           "sent to the other", "removed while off", "removed while off, maximized"}) {
+                QTest::addRow("%s, %s", mode, what) << QString::fromLatin1(mode) << QString::fromLatin1(what);
+            }
+        }
+        QTest::newRow("snapping, off before with no place") << "snapping" << "off before with no place";
+        QTest::newRow("snapping, off with no place, then removed") << "snapping" << "off with no place, then removed";
+    }
+
+    /// The user turns an output off and on again. Its windows have their zones, tiles and floats as before.
+    void testPlacesOfAnOutputThatIsOff()
+    {
+        QFETCH(const QString, mode);
+        QFETCH(const QString, what);
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-outputoff")));
+        const auto isSettled = [&f] {
+            return !f.placement->screenChangeHandler()->isScreenChangeInProgress();
+        };
+        QTRY_VERIFY(isSettled());
+        const QString name = QStringLiteral("OUT-2");
+        auto* const runtime = f.placement->runtime();
+        QString zone;
+        if (mode == QLatin1String("snapping")) {
+            zone = f.assignColumns(name);
+        } else {
+            const bool scrolls = mode == QLatin1String("scrolling");
+            runtime->layoutService()->setAssignmentEntry(name, 1, QString(), scrolls ? 2 : 1, QString(),
+                                                         scrolls ? QString() : QStringLiteral("p6-test-split"));
+            runtime->layoutService()->applyAssignmentChanges();
+        }
+        QVERIFY(f.settle());
+        const OutputId first = f.comp.outputByName("OUT-1");
+        OutputId second = f.comp.outputByName("OUT-2");
+        std::array<ViewId, 2> views;
+        for (int i = 0; i < 2; ++i) {
+            QVERIFY(f.open(i, i == 0 ? "app.off0" : "app.off1", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            QVERIFY(f.comp.moveViewToOutput(views[i], second));
+            QVERIFY(f.settle());
+        }
+        const ViewId window = views[0];
+        const bool isRemovedLater = what == QLatin1String("off with no place, then removed");
+        if (isRemovedLater || what == QLatin1String("off before with no place")) {
+            // The state of the first time must not count for the second.
+            (void)f.comp.setViewMaximized(window, !isRemovedLater);
+            for (const bool isOn : {false, true}) {
+                QVERIFY(f.comp.setOutputEnabled(second, isOn));
+                QVERIFY(f.settle());
+                QTRY_VERIFY(isSettled());
+            }
+            (void)f.comp.setViewMaximized(window, false);
+            QVERIFY(f.settle());
+        }
+        if (!zone.isEmpty()) {
+            QVERIFY(f.snapTo(window, zone, name));
+        }
+        if (what == QLatin1String("floating")) {
+            QVERIFY(f.comp.setViewFloating(window, true));
+            QVERIFY(f.settle());
+        }
+        const auto zoneNow = [&] {
+            return runtime->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(window));
+        };
+        if (mode == QLatin1String("tiling") && what != QLatin1String("floating")) {
+            // The first layout of two tiles takes some frames.
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(window) && f.comp.isViewTiled(views[1])
+                        && f.comp.viewFrameGeometry(window).intersected(f.comp.viewFrameGeometry(views[1])).isEmpty());
+        }
+        const QString zoneBefore = zoneNow();
+        const RectI frame = f.comp.viewFrameGeometry(window);
+        const RectI otherFrame = f.comp.viewFrameGeometry(views[1]);
+        const bool isTiled = f.comp.isViewTiled(window);
+        QCOMPARE(isTiled, what != QLatin1String("floating"));
+        if (isRemovedLater || what == QLatin1String("maximized")) {
+            QVERIFY(f.comp.setViewMaximized(window, true));
+        } else if (what == QLatin1String("fullscreen")) {
+            QVERIFY(f.comp.setViewFullscreen(window, true));
+        }
+        QVERIFY(f.settle());
+
+        QVERIFY(isRemovedLater ? f.comp.removeOutput(second) : f.comp.setOutputEnabled(second, false));
+        QVERIFY(f.settle());
+        QTRY_VERIFY(isSettled());
+        const bool isRemoved = what.startsWith(QLatin1String("removed while off"));
+        const bool isSent = what == QLatin1String("sent to the other");
+        if (isSent) {
+            QVERIFY(f.comp.moveViewToOutput(window, first));
+        } else if (what == QLatin1String("maximized while off")
+                   || what == QLatin1String("removed while off, maximized")) {
+            QVERIFY(f.comp.setViewMaximized(window, true));
+        }
+        if (isRemoved) {
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.removeOutput(second));
+            QVERIFY(f.settle());
+            QTRY_VERIFY(isSettled());
+            QCOMPARE(f.comp.views().hot(window)->output, first);
+        }
+        QVERIFY(f.settle());
+        const RectI sentFrame = f.comp.viewFrameGeometry(window);
+        if (isRemoved || isRemovedLater) {
+            second = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+            QVERIFY(second.isValid());
+        } else {
+            QVERIFY(f.comp.setOutputEnabled(second, true));
+        }
+        QVERIFY(f.settle());
+        QTRY_VERIFY(isSettled());
+        QVERIFY(f.settle());
+
+        if (isSent) {
+            QCOMPARE(f.comp.views().hot(window)->output, first);
+            QVERIFY(!f.comp.views().hot(window)->floating);
+            QCOMPARE(f.comp.viewFrameGeometry(window), sentFrame);
+            QCOMPARE(zoneNow(), QString());
+            return;
+        }
+        (void)f.comp.setViewMaximized(window, false);
+        (void)f.comp.setViewFullscreen(window, false);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(window)->output, second);
+        QCOMPARE(f.comp.views().hot(window)->floating, what == QLatin1String("floating"));
+        if (what == QLatin1String("maximized while off")) {
+            return; // The user changed the window, so its place can end.
+        }
+        QCOMPARE(zoneNow(), zoneBefore);
+        QCOMPARE(f.comp.isViewTiled(window), isTiled);
+        QCOMPARE(f.comp.viewFrameGeometry(window), frame);
+        const RectI otherNow = f.comp.viewFrameGeometry(views[1]);
+        if (mode == QLatin1String("scrolling")) {
+            // The strip can scroll when its output returns. The columns keep their order and size.
+            QCOMPARE(QSize(otherNow.width, otherNow.height), QSize(otherFrame.width, otherFrame.height));
+            QVERIFY(isTiled ? otherNow.x > frame.x : f.comp.isViewTiled(views[1]));
+            return;
+        }
+        QCOMPARE(otherNow, otherFrame);
     }
 
     /// A rule names an output or a part of it. A window that has a place of its own keeps it there.

@@ -521,6 +521,10 @@ private:
     void handleOutputAdded(OutputId id, const OutputHot& hot, const OutputCold& cold);
     void handleOutputUpdated(OutputId id, const OutputHot& hot, const OutputCold& cold);
     void handleOutputAboutToBeRemoved(OutputId id);
+    /// The output of @p screenId is there, but off.
+    [[nodiscard]] bool isOutputOff(const QString& screenId) const;
+    /// Records the state of the windows on an output that goes away or off, so they get their places back with it.
+    void capturePlacesOnOutput(OutputId id);
     void handleOutputRemoved(OutputId id);
     void handleOutputWorkAreaChanged(OutputId id, const OutputHot& hot, const OutputCold& cold);
     [[nodiscard]] RectI handleViewOpening(ViewId id);
@@ -1023,6 +1027,8 @@ private:
     std::unordered_map<std::uint64_t, QSet<QString>> m_givenOff;
     /// The output of each workspace while each output has workspaces of its own
     std::unordered_map<std::uint64_t, OutputId> m_outputOfWorkspace;
+    /// The identifiers of the outputs that went off. The screen source and the name do not give them at the removal.
+    std::unordered_map<std::uint64_t, QString> m_screensThatAreOff;
     std::unordered_set<std::uint64_t> m_outputsWithModes; ///< The outputs that were on when the modes were applied
     bool m_engineFileReload{true}; ///< See setEngineFileReloadEnabled()
     bool m_engineFileMessagesHeld{false}; ///< See setEngineFileMessagesHeld()
