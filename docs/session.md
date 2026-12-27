@@ -259,7 +259,7 @@ When `config.json` omits `binds`, Phosphor installs these default session keybin
 | `Super+d` | `lambentctl call dashboard.toggle` |
 | `Super+l` | `lambentctl call lock.lock` |
 | `Super+c` | `lambentctl call panels.toggle quick-settings` |
-| `Super+Shift+e` | `lambentctl call panels.toggle power` |
+| `Super+Escape` | `lambentctl call panels.toggle power` |
 | `Super+slash` | `lambentctl call cheatsheet.toggle` |
 | `Super+1` to `Super+9` | Show the workspace with that number |
 | `Super+Shift+1` to `Super+Shift+9` | Move the window to that workspace |

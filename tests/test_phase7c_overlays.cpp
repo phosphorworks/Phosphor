@@ -1830,6 +1830,20 @@ private Q_SLOTS:
         }
         QVERIFY(engineKeys > 0);
 
+        std::uint32_t powerMods = 0;
+        std::uint32_t powerKeysym = 0;
+        QVERIFY(parseKeyCombo("Super+Escape", powerMods, powerKeysym));
+        const auto powerIt = owners.find({powerMods, powerKeysym});
+        QVERIFY(powerIt != owners.end());
+        QCOMPARE(powerIt->second, std::string("default-power"));
+
+        std::uint32_t editorMods = 0;
+        std::uint32_t editorKeysym = 0;
+        QVERIFY(parseKeyCombo("Meta+Shift+E", editorMods, editorKeysym));
+        const auto editorIt = owners.find({editorMods, editorKeysym});
+        QVERIFY(editorIt != owners.end());
+        QCOMPARE(editorIt->second, std::string("open_editor"));
+
         // A key that the user gives to the engine goes before a default bind, also after a reload of the
         // configuration. A key in the configuration of the user goes before both.
         const auto owner = [&comp](std::string_view id) {

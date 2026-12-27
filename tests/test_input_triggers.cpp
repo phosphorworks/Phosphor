@@ -1298,6 +1298,7 @@ void TestInputTriggers::defaultSessionKeybindsAndConfigOverride()
                           QStringLiteral("quick-settings")}));
 
     const QVariantMap powerBind = findBindById(listed, QStringLiteral("default-power"));
+    QCOMPARE(powerBind.value(QStringLiteral("combo")).toString(), QStringLiteral("Super+Escape"));
     QCOMPARE(powerBind.value(QStringLiteral("command")).toStringList(),
              (QStringList{QStringLiteral("lambentctl"), QStringLiteral("call"), QStringLiteral("panels.toggle"),
                           QStringLiteral("power")}));
