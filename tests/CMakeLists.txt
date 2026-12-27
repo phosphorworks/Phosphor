@@ -11,6 +11,19 @@ find_package(Qt6 6.11.0 REQUIRED COMPONENTS Test)
 # The root CMakeLists.txt checks the isolation of every test.
 include("${PHOSPHOR_LIBS_CMAKE_DIR}/PhosphorTestIsolation.cmake")
 
+# With the address sanitizer, the tests and the programs that they start keep
+# the Vulkan driver of Mesa loaded, or each one that uses the GPU reports a leak
+# in it. See keep_vulkan_driver.c for the reason.
+set(PHOSPHOR_TEST_KEEPS_DRIVER OFF)
+if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=[a-z,-]*address")
+    set(PHOSPHOR_TEST_KEEPS_DRIVER ON)
+    add_library(phosphor_test_keep_vulkan_driver SHARED keep_vulkan_driver.c)
+    # Programs without the sanitizer load it too, for example a shell.
+    target_compile_options(phosphor_test_keep_vulkan_driver PRIVATE -fno-sanitize=all)
+    target_link_options(phosphor_test_keep_vulkan_driver PRIVATE -fno-sanitize=all)
+    target_link_libraries(phosphor_test_keep_vulkan_driver PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
 function(phosphor_configure_test_properties target)
     phosphor_apply_command_test_isolation(${target})
     set(test_runtime_dir "${CMAKE_BINARY_DIR}/test-xdg/${target}/runtime")
@@ -20,6 +33,17 @@ function(phosphor_configure_test_properties target)
         TIMEOUT 60
         ENVIRONMENT_MODIFICATION "WAYLAND_DISPLAY=unset:;DBUS_SESSION_BUS_ADDRESS=unset:;AT_SPI_BUS_ADDRESS=unset:;QT_LINUX_ACCESSIBILITY_ALWAYS_ON=unset:;QT_QPA_PLATFORM=unset:;DISPLAY=unset:;PHOSPHOR_SOCKET=unset:;PHOSPHOR_PLACEMENT_SOCKET=unset:;LAMBENT_SOCKET=unset:;PHOSPHOR_VULKAN_VALIDATION=unset:;PHOSPHOR_VKMS_DEVICE=unset:;XDG_VTNR=unset:;SEATD_SOCK=unset:;LIBSEAT_BACKEND=unset:;XKB_DEFAULT_RULES=unset:;XKB_DEFAULT_MODEL=unset:;XKB_DEFAULT_LAYOUT=unset:;XKB_DEFAULT_VARIANT=unset:;XKB_DEFAULT_OPTIONS=unset:;XCURSOR_THEME=unset:;XCURSOR_SIZE=unset:;XCURSOR_PATH=unset:"
     )
+    if(PHOSPHOR_TEST_KEEPS_DRIVER)
+        # The sanitizer accepts no library before its own without the option.
+        set_property(TEST ${target} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+            "LD_PRELOAD=path_list_prepend:$<TARGET_FILE:phosphor_test_keep_vulkan_driver>"
+            "ASAN_OPTIONS=path_list_append:verify_asan_link_order=0")
+        # The entries of one program are the name of the program, a dot and the part.
+        string(REGEX REPLACE "\\..*$" "" program "${target}")
+        if(TARGET ${program})
+            add_dependencies(${program} phosphor_test_keep_vulkan_driver)
+        endif()
+    endif()
 endfunction()
 
 function(phosphor_add_test target source)
