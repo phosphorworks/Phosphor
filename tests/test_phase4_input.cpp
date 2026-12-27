@@ -761,6 +761,7 @@ struct MockHostWithSeat
     wl_display* display = nullptr;
     std::string socketName;
     int wakeFd = -1;
+    wl_event_source* wakeSource = nullptr;
     std::atomic<bool> running{false};
     std::thread thread;
 
@@ -1125,7 +1126,7 @@ struct MockHostWithSeat
         wl_global_create(display, &xdg_wm_base_interface, 6, this, bindWm);
         wl_global_create(display, &wl_seat_interface, 9, this, bindSeat);
         wakeFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        wl_event_loop_add_fd(wl_display_get_event_loop(display), wakeFd, WL_EVENT_READABLE, onWake, this);
+        wakeSource = wl_event_loop_add_fd(wl_display_get_event_loop(display), wakeFd, WL_EVENT_READABLE, onWake, this);
         running.store(true, std::memory_order_release);
         thread = std::thread([this]() {
             wl_event_loop* loop = wl_display_get_event_loop(display);
@@ -1157,6 +1158,10 @@ struct MockHostWithSeat
         }
         if (thread.joinable()) {
             thread.join();
+        }
+        if (wakeSource) {
+            wl_event_source_remove(wakeSource);
+            wakeSource = nullptr;
         }
         if (display) {
             wl_display_destroy(display);

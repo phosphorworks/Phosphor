@@ -169,6 +169,17 @@ struct SimpleClient
     wl_pointer* pointer = nullptr;
     wl_keyboard* keyboard = nullptr;
 
+    /// The objects of one window.
+    struct Window
+    {
+        wl_surface* surface = nullptr;
+        xdg_surface* xdgSurf = nullptr;
+        xdg_toplevel* toplevel = nullptr;
+        wl_buffer* buffer = nullptr;
+    };
+    /// The windows that mapToplevel() mapped before the last one. They stay open.
+    std::vector<Window> earlierWindows;
+
     wl_surface* surface = nullptr;
     xdg_surface* xdgSurf = nullptr;
     xdg_toplevel* toplevel = nullptr;
@@ -188,24 +199,33 @@ struct SimpleClient
         disconnect();
     }
 
+    /// The next window gets new objects, and the last one stays open.
+    void keepWindow()
+    {
+        earlierWindows.push_back({.surface = std::exchange(surface, nullptr),
+                                  .xdgSurf = std::exchange(xdgSurf, nullptr),
+                                  .toplevel = std::exchange(toplevel, nullptr),
+                                  .buffer = std::exchange(buffer, nullptr)});
+    }
+
     void disconnect()
     {
-        if (buffer) {
-            wl_buffer_destroy(buffer);
-            buffer = nullptr;
+        keepWindow();
+        for (const Window& window : earlierWindows) {
+            if (window.buffer) {
+                wl_buffer_destroy(window.buffer);
+            }
+            if (window.toplevel) {
+                xdg_toplevel_destroy(window.toplevel);
+            }
+            if (window.xdgSurf) {
+                xdg_surface_destroy(window.xdgSurf);
+            }
+            if (window.surface) {
+                wl_surface_destroy(window.surface);
+            }
         }
-        if (toplevel) {
-            xdg_toplevel_destroy(toplevel);
-            toplevel = nullptr;
-        }
-        if (xdgSurf) {
-            xdg_surface_destroy(xdgSurf);
-            xdgSurf = nullptr;
-        }
-        if (surface) {
-            wl_surface_destroy(surface);
-            surface = nullptr;
-        }
+        earlierWindows.clear();
         if (pointer) {
             wl_pointer_destroy(pointer);
             pointer = nullptr;
@@ -440,6 +460,9 @@ inline void pump(Compositor& comp, const std::vector<SimpleClient*>& clients, in
 {
     if (!c.compositor || !c.wmBase) {
         return false;
+    }
+    if (c.surface) {
+        c.keepWindow();
     }
     c.surface = wl_compositor_create_surface(c.compositor);
     c.xdgSurf = xdg_wm_base_get_xdg_surface(c.wmBase, c.surface);
