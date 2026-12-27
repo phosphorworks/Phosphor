@@ -12173,10 +12173,9 @@ private Q_SLOTS:
                  fallbackForeign);
         QCOMPARE(bareWinTarget.get(compositeFallback).value(QStringLiteral("foreignToplevelId")).toString(),
                  fallbackForeign);
-        WorkspacesIpcTarget bareWsTarget(&comp, nullptr, nullptr);
-        QVERIFY(bareWsTarget.moveWindow(fallbackForeign, QStringLiteral("2")));
+        QVERIFY(bareWinTarget.moveToWorkspace(fallbackForeign, QStringLiteral("2")));
         QCOMPARE(comp.views().hot(fallbackView)->workspace, ws2);
-        QVERIFY(bareWsTarget.moveWindow(compositeFallback, QStringLiteral("1")));
+        QVERIFY(bareWinTarget.moveToWorkspace(compositeFallback, QStringLiteral("1")));
         QCOMPARE(comp.views().hot(fallbackView)->workspace, ws1);
 
         comp.destroyXwaylandView(fallbackView);

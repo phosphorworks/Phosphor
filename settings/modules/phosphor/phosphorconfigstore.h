@@ -30,9 +30,9 @@ class PhosphorIpcBridge;
  *
  * Operates through the shared PhosphorConfig::JsonBackend so unreadable or
  * malformed files are never clobbered, concurrent edits merge cleanly, and
- * unrelated sections stay intact. Schedules a coalesced `config.reload` or
- * `binds.reload` IPC call when a live compositor is connected, and flushes any
- * pending reload synchronously on teardown if needed.
+ * unrelated sections stay intact. Schedules a coalesced `config.reload` IPC
+ * call when a live compositor is connected, and flushes any pending reload
+ * synchronously on teardown if needed.
  */
 class PhosphorConfigStore final : public QObject
 {
@@ -84,7 +84,7 @@ public:
     /// Used by validated config import so a valid backup can recover a corrupt config.json.
     bool replaceRootDirect(const QJsonObject& root, const QString& sectionLabel, QString& errorOut);
 
-    void scheduleReload(bool bindsOnly = false);
+    void scheduleReload();
     /// Also tell the placement engine to read its files after each save of @p application, and after an action that
     /// writes them at once. Its pages are in the same application and write files of their own, which Phosphor does not
     /// watch while `configWatchReload` is false.
@@ -100,7 +100,6 @@ private:
     PhosphorConfig::JsonBackend* m_backend = nullptr;
     QPointer<PhosphorIpcBridge> m_ipc;
     bool m_configReloadPending = false;
-    bool m_bindsReloadPending = false;
     int m_placementReloadsPending = 0;
 };
 

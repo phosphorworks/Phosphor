@@ -404,7 +404,7 @@ void EffectsPageController::apply()
         m_ipc->call(QStringLiteral("effects"), QStringLiteral("setBlur"),
                     {m_saved.blurEnabled, m_saved.blurRadiusPx, m_saved.blurStrength}, {});
         m_ipc->call(QStringLiteral("effects"), QStringLiteral("setWobbly"), {m_saved.wobblyEnabled}, {});
-        m_store->scheduleReload(false);
+        m_store->scheduleReload();
     }
 
     Q_EMIT applyResult(true, QString());

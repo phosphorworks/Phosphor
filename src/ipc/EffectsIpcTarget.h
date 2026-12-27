@@ -24,8 +24,8 @@ class PlacementController;
  * @brief IPC target registered under "effects" (workspace#6 Phase 12).
  *
  * Exposes live controls for workspace overview, wobbly windows, backdrop blur,
- * animations, window shading, tab groups, shader-pack inspection, and per-window
- * rule/effects status, and broadcasts overviewChanged and tabGroupsChanged events.
+ * animations, shader-pack inspection, and per-window rule/effects status, and
+ * broadcasts overviewChanged events. The setters change only the running state.
  */
 class EffectsIpcTarget final : public QObject, protected IpcTargetContext
 {
@@ -48,19 +48,12 @@ public:
     Q_INVOKABLE bool setWobbly(bool enabled);
     Q_INVOKABLE bool setAnimations(bool enabled);
     Q_INVOKABLE bool setBlur(bool enabled, int radiusPx = -1, double strength = -1.0);
-    Q_INVOKABLE bool shadeWindow(const QString& windowId, bool shaded);
-    Q_INVOKABLE QString groupWindows(const QString& firstWindowId, const QString& secondWindowId);
-    Q_INVOKABLE bool ungroupWindow(const QString& windowId);
-    Q_INVOKABLE bool activateTab(const QString& windowId);
-    Q_INVOKABLE QVariantList listTabGroups();
 
 Q_SIGNALS:
     void overviewChanged(bool active);
-    void tabGroupsChanged();
 
 private:
     static void handleOverviewChanged(void* userData, bool active);
-    static void handleTabGroupsChanged(void* userData);
 
     PhosphorIpc::IpcRouter* m_router = nullptr;
 };

@@ -33,5 +33,5 @@ if [[ -n "${PHOSPHOR_SOCKET:-}" ]]; then
 fi
 
 exec "${PHOSPHORCTL_BIN}" "${ARGS[@]}" call test.capture \
-    --arg "outputName=${OUTPUT_NAME}" \
+    --arg "output=${OUTPUT_NAME}" \
     --arg "pngPath=${PNG_PATH}"

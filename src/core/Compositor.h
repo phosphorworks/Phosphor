@@ -1077,7 +1077,6 @@ struct EffectsObserver
 {
     void* userData = nullptr;
     void (*onOverviewChanged)(void* userData, bool active) = nullptr;
-    void (*onTabGroupsChanged)(void* userData) = nullptr;
 };
 
 /// Plain function-pointer GPU snapshot hooks owned by Renderer (no QObject in core).

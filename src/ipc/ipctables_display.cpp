@@ -66,7 +66,6 @@ namespace {
     const auto window = [] {
         return argument("windowId", "The ID of a window, or active for the window with the focus.");
     };
-    const IpcErrorInfo noGroup = error(IpcErrorCode::NoTabGroup, "The window is not in a tab group.");
     return {
         QStringLiteral("effects"),
         {
@@ -150,34 +149,16 @@ namespace {
                      {argument("enabled", "True: it wobbles.")}, result("True."), {}, Temporary),
             function("setAnimations", Refused, "Turns the animations on or off.",
                      {argument("enabled", "True turns them on.")}, result("True."),
-                     {notSupported("The test mode keeps the animations off.")}, Saved),
+                     {notSupported("The test mode keeps the animations off.")}, Temporary),
             function("setBlur", Refused, "Sets the blur behind transparent windows.",
                      {argument("enabled", "True turns it on."),
                       number("radiusPx", "The radius from 0 to 64. -1 keeps the present one.", -1, 64, "px", -1),
                       number("strength", "The strength from 0 to 1. -1 keeps the present one.", -1, 1, "", -1)},
                      result("True."), {invalidArgument()}, Temporary),
-            function("shadeWindow", Refused, "Rolls a window up to its title bar, or down again.",
-                     {window(), argument("shaded", "True rolls it up.")}, result("True."),
-                     {noWindow(), notSupported("The window cannot roll up now.")}),
-            function("groupWindows", Refused, "Puts two windows into one tab group.",
-                     {argument("firstWindowId", "The ID of the window whose group takes the other one, or active."),
-                      argument("secondWindowId", "The ID of the other window, or active.")},
-                     result("The ID of the group, as effects.listTabGroups gives it."),
-                     {noWindow(), notSupported("The two IDs are one window, or a window cannot be in a group.")}),
-            function("ungroupWindow", Refused, "Takes a window out of its tab group.", {window()}, result("True."),
-                     {noWindow(), noGroup}),
-            function("activateTab", Refused, "Shows the tab of a window.", {window()}, result("True."),
-                     {noWindow(), noGroup}),
-            function("listTabGroups", Refused, "Gives each tab group. windows.listGroups gives more.", {},
-                     result("The groups.",
-                            {field("id", "string"),
-                             field("activeWindowId", "string", "The stableId of the window that shows."),
-                             field("windows", "array", "The stableId of each window.")})),
         },
         {
             event("overviewChanged", "The overview opened or closed.",
                   {argument("active", "True: the overview is open.")}, "overviewState"),
-            event("tabGroupsChanged", "A tab group changed.", {}, "listTabGroups"),
         },
     };
 }
@@ -263,7 +244,7 @@ namespace {
 [[nodiscard]] Table outputsTable()
 {
     const auto output = [] {
-        return argument("name", "The name of an output, such as DP-1, or its ID.");
+        return argument("output", "The name of an output, such as DP-1, or its ID.");
     };
     // The configuration file has the values that last. A new start of Phosphor, or a reload of the file, applies them.
     const auto setter = [&output](const char* name, const char* description, const QList<IpcArgumentInfo>& arguments,
@@ -318,14 +299,14 @@ namespace {
             setter("setMirror", "Shows the picture of another output on an output.",
                    {argument("sourceName", "The name of the other output. An empty name ends the mirror.")},
                    {notSupported("The other output cannot be the source.")}),
-            setter("setOutputVrr", "Sets when one output changes its refresh rate (VRR).",
+            setter("setVrr", "Sets when one output changes its refresh rate (VRR).",
                    {choice("mode", "As outputs.setVrrMode. inherit takes the mode of all outputs.",
                            {"inherit", "off", "fullscreen", "on", "on-demand"})},
                    {invalidArgument(), notSupported("The change failed.")}),
-            setter("setOutputDirectScanout", "Sets if a fullscreen window can go to one output directly.",
+            setter("setDirectScanout", "Sets if a fullscreen window can go to one output directly.",
                    {override("inherit takes the value of the configuration.")},
                    {invalidArgument(), notSupported("The change failed.")}),
-            setter("setOutputVfr",
+            setter("setVfr",
                    "Sets if one output lets Phosphor draw nothing while nothing changes. Phosphor stops only when each "
                    "output lets it.",
                    {override("inherit takes the value of the configuration.")},
@@ -356,7 +337,7 @@ namespace {
 [[nodiscard]] Table testTable()
 {
     const auto output = [](const char* description) {
-        return argument("outputName", description, QString());
+        return argument("output", description, QString());
     };
     const IpcErrorInfo noRenderer = error(PhosphorIpc::ErrorCode::Unavailable, "There is no renderer.");
     return {
@@ -392,7 +373,7 @@ namespace {
                             {field("ok", "boolean"), field("renderedOutputs", "integer", "The number of outputs.")}),
                      {noRenderer}),
             function("recordStart", Allowed, "Writes each frame of an output to a file as raw RGBA.",
-                     {argument("outputName", "The name of the output. An empty name is the first one that is on."),
+                     {argument("output", "The name of the output. An empty name is the first one that is on."),
                       argument("path", "The absolute path of a file or a FIFO.")},
                      result("The format of the frames.",
                             {field("ok", "boolean"), field("output", "string"), field("path", "string"),

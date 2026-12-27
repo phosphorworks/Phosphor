@@ -266,7 +266,7 @@ void AccessibilityPageController::apply()
         m_ipc->call(QStringLiteral("accessibility"), QStringLiteral("setInvertColors"), {m_saved.invertColors}, {});
         m_ipc->call(QStringLiteral("accessibility"), QStringLiteral("setGrayscale"), {m_saved.grayscale}, {});
         m_ipc->call(QStringLiteral("accessibility"), QStringLiteral("setReducedMotion"), {m_saved.reducedMotion}, {});
-        m_store->scheduleReload(false);
+        m_store->scheduleReload();
     }
 
     Q_EMIT applyResult(true, QString());

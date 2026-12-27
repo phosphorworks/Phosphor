@@ -38,17 +38,6 @@ namespace {
         QStringLiteral("binds"),
         {
             function("list", Refused, "Gives each bind.", {}, result("The binds.", bindFields())),
-            function("reload", Refused,
-                     "Reads the configuration file again and gives the binds. config.reload also runs the reload "
-                     "commands and reads the files of the placement engine.",
-                     {},
-                     result("The state after the change.",
-                            {field("ok", "boolean", "The file has no error."),
-                             field("usingDefaults", "boolean", "The default values apply."),
-                             field("lastError", "string", "The error of the file."),
-                             field("count", "integer", "The number of binds."),
-                             field("binds", "array", "The binds, as binds.list gives them.")}),
-                     {invalidConfig()}),
             function("submap", Allowed, "Gives the active submap.", {},
                      result("The name of the submap. Empty: no submap is active.")),
             // Only back to no submap.
@@ -226,7 +215,9 @@ namespace {
     return {
         QStringLiteral("session"),
         {
-            function("quit", Refused, "Ends Phosphor. All apps of the session close.", {}, result("True.")),
+            function("quit", Refused, "Ends Phosphor. All apps of the session close.",
+                     {argument("confirm", "It must be true, because all apps close.", false)}, result("True."),
+                     {error(PhosphorIpc::ErrorCode::NotConfirmed, "confirm is not true.")}),
             function("lock", Allowed, "Locks the session. When the lock screen ended with an error, it starts again.",
                      {}, result("True."),
                      {error(PhosphorIpc::ErrorCode::CallFailed, "The lock command did not start.")}),

@@ -60,8 +60,8 @@ Inspect or change per-output HDR settings at runtime through `phosphorctl`:
 
 ```sh
 phosphorctl call outputs.list
-phosphorctl call outputs.setHdr --arg name=DP-1 --arg enabled=true
-phosphorctl call outputs.setSdrBrightness --arg name=DP-1 --arg nits=240
+phosphorctl call outputs.setHdr --arg output=DP-1 --arg enabled=true
+phosphorctl call outputs.setSdrBrightness --arg output=DP-1 --arg nits=240
 ```
 
 [phosphorctl.md](phosphorctl.md) lists each function and event of the target with its arguments and errors.

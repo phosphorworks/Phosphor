@@ -103,6 +103,8 @@ QVariantMap ConfigIpcTarget::reload()
     // Unsaved edits (a setter within the save delay) stay.
     if (m_placement && m_placement->runtime()) {
         m_placement->runtime()->reloadChangedFiles();
+        // A change from effects.setAnimations ends here, as the changes of the other effect setters do in applyTo().
+        m_placement->applyAnimationSetting();
     }
     emitReloaded(ok);
     if (m_onReloaded) {
@@ -122,6 +124,7 @@ bool ConfigIpcTarget::reloadEngine()
         return fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("The placement engine does not run"));
     }
     m_placement->runtime()->reloadChangedFiles();
+    m_placement->applyAnimationSetting();
     return true;
 }
 

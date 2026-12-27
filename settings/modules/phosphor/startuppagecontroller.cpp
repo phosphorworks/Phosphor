@@ -350,7 +350,7 @@ void StartupPageController::apply()
         m_isReset = false;
         updateDirty();
     }
-    m_store->scheduleReload(false);
+    m_store->scheduleReload();
     Q_EMIT applyResult(true, QString());
 }
 

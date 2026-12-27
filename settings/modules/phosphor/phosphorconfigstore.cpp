@@ -205,36 +205,11 @@ bool PhosphorConfigStore::replaceRootDirect(const QJsonObject& root, const QStri
     return true;
 }
 
-void PhosphorConfigStore::scheduleReload(bool bindsOnly)
+void PhosphorConfigStore::scheduleReload()
 {
     if (!m_ipc || !m_ipc->isConnected()) {
         return;
     }
-    if (bindsOnly) {
-        if (m_bindsReloadPending || m_configReloadPending) {
-            return;
-        }
-        m_bindsReloadPending = true;
-        QTimer::singleShot(0, this, [this] {
-            if (!m_bindsReloadPending) {
-                return;
-            }
-            m_bindsReloadPending = false;
-            if (m_configReloadPending || !m_ipc || !m_ipc->isConnected()) {
-                return;
-            }
-            const QPointer<PhosphorConfigStore> guard(this);
-            m_ipc->call(QStringLiteral("binds"), QStringLiteral("reload"), {}, [guard](const PhosphorIpc::IpcReply& r) {
-                if (guard && r.isError()) {
-                    qCWarning(lcPhosphorControlModule) << "binds.reload failed:" << r.errorCode << r.errorMessage;
-                }
-            });
-        });
-        return;
-    }
-
-    // A full config.reload supersedes any pending binds.reload.
-    m_bindsReloadPending = false;
     if (m_configReloadPending) {
         return;
     }
@@ -292,24 +267,20 @@ void PhosphorConfigStore::reloadAfterWritesOf(PhosphorControl::ApplicationContro
 
 bool PhosphorConfigStore::hasPendingReload() const noexcept
 {
-    return m_configReloadPending || m_bindsReloadPending || m_placementReloadsPending > 0;
+    return m_configReloadPending || m_placementReloadsPending > 0;
 }
 
 void PhosphorConfigStore::flushPendingReloadsBlocking()
 {
     const bool needConfig = m_configReloadPending;
-    const bool needBinds = m_bindsReloadPending && !needConfig;
     const bool needPlacement = m_placementReloadsPending > 0 && !needConfig;
     m_configReloadPending = false;
-    m_bindsReloadPending = false;
     m_placementReloadsPending = 0;
     if (!m_ipc || !m_ipc->isConnected()) {
         return;
     }
     if (needConfig) {
         (void)m_ipc->callBlocking(QStringLiteral("config"), QStringLiteral("reload"));
-    } else if (needBinds) {
-        (void)m_ipc->callBlocking(QStringLiteral("binds"), QStringLiteral("reload"));
     }
     if (needPlacement) {
         (void)m_ipc->callBlocking(QStringLiteral("config"), QStringLiteral("reloadEngine"));

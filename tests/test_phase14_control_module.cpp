@@ -1825,7 +1825,7 @@ private Q_SLOTS:
         OutputsIpcTarget outputsTarget(&comp, nullptr, &router);
         ConfigIpcTarget configTarget(&configMgr, &comp, nullptr, &sessionMgr, &router);
         configTarget.setPluginHost(&pluginHost);
-        BindsIpcTarget bindsTarget(&comp, &configMgr, nullptr, &sessionMgr, &router);
+        BindsIpcTarget bindsTarget(&comp, &router);
         EffectsIpcTarget effectsTarget(&comp, &router);
         AccessibilityIpcTarget a11yTarget(&comp, &router);
         InputIpcTarget inputTarget(&comp, &router);
@@ -1932,10 +1932,15 @@ private Q_SLOTS:
         QTRY_COMPARE_WITH_TIMEOUT(comp.effectsConfig().wobblyEnabled, true, 2000);
         QTRY_COMPARE_WITH_TIMEOUT(comp.effectsConfig().blurRadiusPx, std::uint16_t{24}, 2000);
 
-        // Binds apply writes config and triggers binds.reload live; submap IPC round-trips.
+        // Binds apply writes config and triggers config.reload live; submap IPC round-trips.
         QVERIFY(bindsCtrl.addBind(QStringLiteral("Super+T"), QStringLiteral("afterglow")));
         bindsCtrl.apply();
-        QTRY_VERIFY_WITH_TIMEOUT(bindsCtrl.liveBinds().size() >= 1, 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            std::ranges::contains(bindsCtrl.liveBinds(), QStringList{QStringLiteral("afterglow")},
+                                  [](const QVariant& bind) {
+                                      return bind.toMap().value(QStringLiteral("command")).toStringList();
+                                  }),
+            2000);
 
         comp.input().setActiveSubmap("resize");
         QTRY_COMPARE_WITH_TIMEOUT(bindsCtrl.activeSubmap(), QStringLiteral("resize"), 2000);

@@ -2028,11 +2028,10 @@ void TestPhase2Gpu::ipcTestModeAndPhosphorctl()
 
         const QString pngPath = m_runtimeDir->path() + QStringLiteral("/capture.png");
         QByteArray capOut;
-        const int capRc =
-            runCtl({QStringLiteral("--socket"), ipcSock, QStringLiteral("call"), QStringLiteral("test.capture"),
-                    QStringLiteral("--arg"), QStringLiteral("outputName="), QStringLiteral("--arg"),
-                    QStringLiteral("pngPath=") + pngPath},
-                   capOut);
+        const int capRc = runCtl({QStringLiteral("--socket"), ipcSock, QStringLiteral("call"),
+                                  QStringLiteral("test.capture"), QStringLiteral("--arg"), QStringLiteral("output="),
+                                  QStringLiteral("--arg"), QStringLiteral("pngPath=") + pngPath},
+                                 capOut);
         QVERIFY2(capRc == 0,
                  qPrintable(QStringLiteral("test.capture rc=%1 out=%2 compositorState=%3 stderr=%4")
                                 .arg(capRc)

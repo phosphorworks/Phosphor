@@ -28,7 +28,6 @@ EffectsIpcTarget::EffectsIpcTarget(Compositor* compositor, PhosphorIpc::IpcRoute
         EffectsObserver obs;
         obs.userData = this;
         obs.onOverviewChanged = &EffectsIpcTarget::handleOverviewChanged;
-        obs.onTabGroupsChanged = &EffectsIpcTarget::handleTabGroupsChanged;
         m_compositor->setEffectsObserver(obs);
     }
 }
@@ -55,18 +54,6 @@ void EffectsIpcTarget::handleOverviewChanged(void* userData, bool active)
     if (self->m_router) {
         self->m_router->broadcastEvent(QStringLiteral("effects"), QStringLiteral("overviewChanged"),
                                        QJsonArray{active});
-    }
-}
-
-void EffectsIpcTarget::handleTabGroupsChanged(void* userData)
-{
-    auto* self = static_cast<EffectsIpcTarget*>(userData);
-    if (!self) {
-        return;
-    }
-    Q_EMIT self->tabGroupsChanged();
-    if (self->m_router) {
-        self->m_router->broadcastEvent(QStringLiteral("effects"), QStringLiteral("tabGroupsChanged"), QJsonArray{});
     }
 }
 
@@ -201,6 +188,7 @@ bool EffectsIpcTarget::reloadRules()
         return false;
     }
     m_placement->reloadWindowRules();
+    m_placement->applyAnimationSetting();
     m_placement->syncFacetSettingsToEffects();
     return true;
 }
@@ -301,8 +289,8 @@ bool EffectsIpcTarget::setAnimations(bool enabled)
              QStringLiteral("Test mode keeps animations off. Start Phosphor with --animations to allow them"));
         return false;
     }
-    // The placement settings own the switch, so a change made here also shows on the settings page.
-    if (m_placement && m_placement->setAnimationsEnabled(enabled)) {
+    if (m_placement) {
+        m_placement->setAnimationsRunning(enabled);
         return true;
     }
     EffectsConfig cfg = m_compositor->effectsConfig();
@@ -337,95 +325,6 @@ bool EffectsIpcTarget::setBlur(bool enabled, int radiusPx, double strength)
     }
     m_compositor->setEffectsConfig(cfg);
     return true;
-}
-
-bool EffectsIpcTarget::shadeWindow(const QString& windowId, bool shaded)
-{
-    const ViewId vid = requireView(windowId);
-    if (!vid.isValid()) {
-        return false;
-    }
-    if (!m_compositor->setViewShaded(vid, shaded)) {
-        return fail(PhosphorIpc::ErrorCode::NotSupported,
-                    QStringLiteral("Window cannot be shaded in its current state"));
-    }
-    return true;
-}
-
-QString EffectsIpcTarget::groupWindows(const QString& firstWindowId, const QString& secondWindowId)
-{
-    const ViewId first = requireView(firstWindowId);
-    if (!first.isValid()) {
-        return {};
-    }
-    const ViewId second = requireView(secondWindowId);
-    if (!second.isValid()) {
-        return {};
-    }
-    if (first == second || !m_compositor->views().hot(first)->mapped || !m_compositor->views().hot(second)->mapped) {
-        fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Grouping requires two distinct mapped window ids"));
-        return {};
-    }
-    const TabGroupId gid = m_compositor->createTabGroup(first);
-    if (!gid.isValid() || !m_compositor->addViewToTabGroup(gid, second)) {
-        fail(PhosphorIpc::ErrorCode::NotSupported, QStringLiteral("Failed to add window to tab group"));
-        return {};
-    }
-    return QStringLiteral("tab-group-%1").arg(gid.index());
-}
-
-bool EffectsIpcTarget::ungroupWindow(const QString& windowId)
-{
-    const ViewId vid = requireView(windowId);
-    if (!vid.isValid()) {
-        return false;
-    }
-    if (!m_compositor->removeViewFromTabGroup(vid)) {
-        return fail(IpcErrorCode::NoTabGroup, QStringLiteral("Window is not in a tab group: %1").arg(windowId));
-    }
-    return true;
-}
-
-bool EffectsIpcTarget::activateTab(const QString& windowId)
-{
-    const ViewId vid = requireView(windowId);
-    if (!vid.isValid()) {
-        return false;
-    }
-    const TabGroupId gid = m_compositor->views().hot(vid)->tabGroup;
-    if (!gid.isValid() || !m_compositor->activateTabInGroup(gid, vid)) {
-        return fail(IpcErrorCode::NoTabGroup, QStringLiteral("Window is not in a tab group: %1").arg(windowId));
-    }
-    return true;
-}
-
-QVariantList EffectsIpcTarget::listTabGroups()
-{
-    QVariantList groups;
-    if (!requireCompositor()) {
-        return groups;
-    }
-    for (const TabGroupId gid : m_compositor->tabGroups().ids()) {
-        const TabGroupHot* const gh = m_compositor->tabGroups().hot(gid);
-        const TabGroupCold* const gc = m_compositor->tabGroups().cold(gid);
-        if (!gh || !gc) {
-            continue;
-        }
-        QVariantMap item;
-        item.insert(QStringLiteral("id"), QStringLiteral("tab-group-%1").arg(gid.index()));
-        if (const ViewCold* const avc = m_compositor->views().cold(gh->activeView)) {
-            item.insert(QStringLiteral("activeWindowId"), QString::fromStdString(avc->stableId));
-        }
-        QStringList members;
-        for (const ViewId vid : gc->views) {
-            if (const ViewCold* const vc = m_compositor->views().cold(vid)) {
-                members.append(QString::fromStdString(vc->stableId));
-            }
-        }
-        item.insert(QStringLiteral("windows"), members);
-        groups.append(item);
-    }
-    return groups;
 }
 
 } // namespace Phosphor

@@ -23,6 +23,7 @@
 #include "OverlayTestClients.h"
 
 #include <PhosphorEngineRuntime/Settings.h>
+#include <PhosphorEngineRuntime/SettingsService.h>
 #include <PhosphorIpc/IpcClient.h>
 #include <PhosphorIpc/IpcRouter.h>
 #include <QLocalServer>
@@ -1367,7 +1368,7 @@ private Q_SLOTS:
         opts.renderer = &renderer;
         PlacementController controller(&comp, opts);
         QVERIFY(controller.start());
-        QVERIFY(controller.setAnimationsEnabled(false));
+        QVERIFY(controller.runtime()->settingsService()->setSetting(QStringLiteral("animationsEnabled"), false));
         auto stopController = qScopeGuard([&]() {
             controller.stop();
         });
@@ -1707,7 +1708,7 @@ private Q_SLOTS:
         opts.renderer = &renderer;
         PlacementController controller(&comp, opts);
         QVERIFY(controller.start());
-        QVERIFY(controller.setAnimationsEnabled(false));
+        QVERIFY(controller.runtime()->settingsService()->setSetting(QStringLiteral("animationsEnabled"), false));
         auto stopController = qScopeGuard([&]() {
             controller.stop();
         });

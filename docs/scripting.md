@@ -127,7 +127,7 @@ Add a `"plugins"` object to `$XDG_CONFIG_HOME/phosphor/config.json`:
 | `timeoutMs` | integer (ms) | `100` | Per-hook CPU time limit in milliseconds, clamped to `10` to `5000` ms. |
 | `memoryCapMiB` | integer (MiB) | `16` | Per-plugin VM heap limit in MiB, clamped to `1` to `256` MiB. |
 
-Wrong-type values log a warning and keep defaults. Out-of-range numeric values clamp to the limits below. Running `config.reload` or `binds.reload` reapplies the `"plugins"` section when the configuration parses cleanly and leaves running plugins untouched if parsing fails.
+Wrong-type values log a warning and keep defaults. Out-of-range numeric values clamp to the limits below. Running `config.reload` reapplies the `"plugins"` section when the configuration parses cleanly and leaves running plugins untouched if parsing fails.
 
 ## IPC commands
 

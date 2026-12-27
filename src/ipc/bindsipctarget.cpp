@@ -3,11 +3,7 @@
 
 #include <ipc/BindsIpcTarget.h>
 
-#include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
-#include <scripting/PluginHost.h>
-#include <session/SessionManager.h>
-#include <xwayland/XwaylandManager.h>
 
 #include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
@@ -124,13 +120,9 @@ namespace {
 
 } // namespace
 
-BindsIpcTarget::BindsIpcTarget(Compositor* compositor, PhosphorConfigManager* config, XwaylandManager* xwayland,
-                               SessionManager* session, PhosphorIpc::IpcRouter* router, QObject* parent)
+BindsIpcTarget::BindsIpcTarget(Compositor* compositor, PhosphorIpc::IpcRouter* router, QObject* parent)
     : QObject(parent)
     , IpcTargetContext(compositor)
-    , m_config(config)
-    , m_xwayland(xwayland)
-    , m_session(session)
     , m_router(router)
 {
     if (m_compositor) {
@@ -199,16 +191,6 @@ bool BindsIpcTarget::setSubmap(const QString& name)
     return true;
 }
 
-void BindsIpcTarget::setOnReloadedCallback(std::function<void(bool)> callback)
-{
-    m_onReloaded = std::move(callback);
-}
-
-void BindsIpcTarget::setPluginHost(PluginHost* pluginHost)
-{
-    m_pluginHost = pluginHost;
-}
-
 QVariantList BindsIpcTarget::list()
 {
     QVariantList result;
@@ -231,36 +213,6 @@ void BindsIpcTarget::emitReloaded()
         m_router->broadcastEvent(QStringLiteral("binds"), QStringLiteral("reloaded"),
                                  QJsonArray{QJsonArray::fromVariantList(current)});
     }
-}
-
-QVariantMap BindsIpcTarget::reload()
-{
-    if (!m_compositor || !m_config) {
-        fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Binds reload is unavailable"));
-        return {};
-    }
-    const bool ok = m_config->reload();
-    m_config->applyTo(*m_compositor, m_xwayland, m_session);
-    if (ok && m_pluginHost) {
-        m_pluginHost->applyConfig(m_config->data().plugins);
-    }
-    emitReloaded();
-    if (m_onReloaded) {
-        m_onReloaded(ok);
-    }
-    if (!ok) {
-        fail(IpcErrorCode::InvalidConfig, m_config->lastError(),
-             QJsonObject{{QStringLiteral("configPath"), m_config->configPath()},
-                         {QStringLiteral("usingDefaults"), m_config->usingDefaults()}});
-    }
-    const QVariantList current = list();
-    QVariantMap result;
-    result.insert(QStringLiteral("ok"), ok);
-    result.insert(QStringLiteral("usingDefaults"), m_config->usingDefaults());
-    result.insert(QStringLiteral("lastError"), m_config->lastError());
-    result.insert(QStringLiteral("count"), static_cast<int>(current.size()));
-    result.insert(QStringLiteral("binds"), current);
-    return result;
 }
 
 } // namespace Phosphor

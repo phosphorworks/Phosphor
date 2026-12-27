@@ -319,7 +319,7 @@ cmake --build build --target phosphorctl_page
 Each function that fails sends an error with a code and a reason. `phosphorctl` then exits with an error status.
 `INVALID_ARG` names the argument in its detail. A function that gets the value that is already set succeeds.
 `windows.focusDirection` and `workspaces.activateDirection` answer `{"changed": false}` at the end of the row.
-`config.reload` and `binds.reload` of a file with an error send `INVALID_CONFIG` with the diagnostics.
+`config.reload` of a file with an error sends `INVALID_CONFIG` with the diagnostics.
 `binds.setSubmap` takes a submap that a bind has. An empty name goes back to no submap.
 
 ### Placement
@@ -357,10 +357,10 @@ While the session is locked, the answers and events of `windows` and `workspaces
 `session.inhibitors` has no `reason`. `session.systemBell` never has the title of the window. With `--test-mode`, the
 `test` target works also while the session is locked, and `test.dump` then leaves out the same fields.
 
-Call `config.reload` or `binds.reload` to reload the JSON file live. Both targets broadcast their `reloaded` event after
-reapplying the active configuration. `config.reload` also reads the files of the placement engine again: its settings,
-rules, layouts, templates and tiling scripts. `config.reloadEngine` reads only those. An engine setting that changed in the
-last 500 ms and is not saved yet keeps its new value.
+Call `config.reload` to reload the JSON file live. The targets `config` and `binds` broadcast their `reloaded` event
+after Phosphor applies the configuration again. `config.reload` also reads the files of the placement engine again: its
+settings, rules, layouts, templates and tiling scripts. `config.reloadEngine` reads only those. An engine setting that
+changed in the last 500 ms and is not saved yet keeps its new value.
 
 Phosphor watches the JSON file and those files. It reloads a file after a change, unless `configWatchReload` is
 `false`. It does not do this while the session is locked, and reads the changed files after the unlock. A save in the
@@ -380,8 +380,8 @@ The `version` field of `session.status` is the version of the running compositor
 [capture-and-display.md](capture-and-display.md#test-recording)). Test mode also changes three defaults, so that a
 test does not depend on animation timing or on how long it runs, and does not touch the user's desktop:
 
-- Without a config file, test mode keeps window animations off, also after `config.reload` and placement setting
-  changes. Pass `--animations` to keep them on.
+- Without a config file, test mode keeps the animations of windows and overlays off, also after `config.reload` and
+  placement setting changes. Pass `--animations` to keep them on.
 - Test mode turns the idle lock and idle DPMS timers off. A timer stays off unless the config file sets its key,
   `session.idleLockTimeoutSec` or `session.idleDpmsTimeoutSec`. A headless test session has no input that can wake
   it. With the normal defaults, it locks after 5 minutes and its outputs stay black after 10 minutes. The Session

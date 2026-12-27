@@ -31,6 +31,7 @@
 #include <PhosphorEngineRuntime/IIdleSource.h>
 #include <PhosphorEngineRuntime/LayoutService.h>
 #include <PhosphorEngineRuntime/OverlayControlService.h>
+#include <PhosphorEngineRuntime/OverlayService.h>
 #include <PhosphorEngineRuntime/RuleService.h>
 #include <PhosphorEngineRuntime/ScreenModeRouter.h>
 #include <PhosphorEngineRuntime/ScrollingService.h>
@@ -1060,6 +1061,7 @@ bool PlacementController::start()
 
     initEffectsRuntime();
     connectRuntimeSignals();
+    applyAnimationSetting();
     syncFacetSettingsToEffects();
     reloadWindowRules();
 
@@ -1909,13 +1911,8 @@ void PlacementController::connectRuntimeSignals()
                 m_snapAssistHandler->setEnabled(m_runtime->settings()->snapAssistEnabled());
             }
         });
-        QObject::connect(settings, &PhosphorEngineRuntime::Settings::animationsEnabledChanged, this, [this]() {
-            if (m_compositor && m_runtime && m_runtime->settings()) {
-                EffectsConfig fx = m_compositor->effectsConfig();
-                fx.animationsEnabled = m_runtime->settings()->animationsEnabled();
-                m_compositor->setEffectsConfig(fx);
-            }
-        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::animationsEnabledChanged, this,
+                         &PlacementController::applyAnimationSetting);
         QObject::connect(settings, &PhosphorEngineRuntime::Settings::shaderProfileTreeChanged, this, [this]() {
             syncShaderAndMotionTreesFromSettings();
         });
@@ -2355,20 +2352,28 @@ void PlacementController::syncGestureConfigFromSettings()
     m_gestureMachine.setConfig(cfg);
 }
 
-bool PlacementController::setAnimationsEnabled(bool enabled)
+void PlacementController::applyAnimationSetting()
 {
-    // The service also saves the change. A write to the settings object alone is lost at the next reload.
-    auto* const service = m_runtime ? m_runtime->settingsService() : nullptr;
-    return service && service->setSetting(QStringLiteral("animationsEnabled"), enabled);
+    if (m_runtime && m_runtime->settings()) {
+        setAnimationsRunning(m_runtime->settings()->animationsEnabled());
+    }
+}
+
+void PlacementController::setAnimationsRunning(bool enabled)
+{
+    if (m_compositor) {
+        EffectsConfig fx = m_compositor->effectsConfig();
+        fx.animationsEnabled = enabled;
+        m_compositor->setEffectsConfig(fx);
+    }
+    if (auto* const overlays = m_runtime ? m_runtime->overlayService() : nullptr) {
+        // Test mode can keep the animations off.
+        overlays->setAnimationsEnabled(enabled && !(m_compositor && m_compositor->animationsForcedOff()));
+    }
 }
 
 void PlacementController::syncFacetSettingsToEffects()
 {
-    if (m_compositor && m_runtime && m_runtime->settings()) {
-        EffectsConfig fx = m_compositor->effectsConfig();
-        fx.animationsEnabled = m_runtime->settings()->animationsEnabled();
-        m_compositor->setEffectsConfig(fx);
-    }
     syncShaderAndMotionTreesFromSettings();
     syncDecorationTreeFromSettings();
     syncDecorationPolicyFromSettings();

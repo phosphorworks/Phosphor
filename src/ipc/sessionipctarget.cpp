@@ -91,8 +91,13 @@ void SessionIpcTarget::setProjectSessionDirectory(const QString& directory)
     m_projectSessions.setBaseDirectory(directory);
 }
 
-bool SessionIpcTarget::quit()
+bool SessionIpcTarget::quit(bool confirm)
 {
+    if (!confirm) {
+        fail(PhosphorIpc::ErrorCode::NotConfirmed,
+             QStringLiteral("This closes all apps of the session. Give confirm=true to do it"));
+        return false;
+    }
     if (m_session) {
         return m_session->requestQuit();
     }

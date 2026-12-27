@@ -88,7 +88,7 @@ cleanup() {
     fi
     if [[ "${RECORDING}" == 1 ]]; then
         RECORDING=0
-        STOP_JSON="$("${CTL[@]}" call test.recordStop --arg "outputName=${OUTPUT_NAME}" 2>&1)" || status=1
+        STOP_JSON="$("${CTL[@]}" call test.recordStop --arg "output=${OUTPUT_NAME}" 2>&1)" || status=1
         printf '%s\n' "${STOP_JSON}"
         if ! grep -q '"ok": true' <<<"${STOP_JSON}"; then
             status=1
@@ -129,7 +129,7 @@ trap 'PENDING_STATUS=130' INT
 trap 'PENDING_STATUS=143' TERM
 START_JSON="$(
     trap '' INT TERM
-    "${CTL[@]}" call test.recordStart --arg "outputName=${OUTPUT_NAME}" --arg "path=${STREAM_PATH}"
+    "${CTL[@]}" call test.recordStart --arg "output=${OUTPUT_NAME}" --arg "path=${STREAM_PATH}"
 )"
 RECORDING=1
 trap 'exit 130' INT

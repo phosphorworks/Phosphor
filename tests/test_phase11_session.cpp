@@ -1830,12 +1830,9 @@ private Q_SLOTS:
         PhosphorIpc::IpcRouter router;
         SessionIpcTarget sessionTarget(&comp, &sessionMgr, &router);
         ConfigIpcTarget configTarget(&cfgMgr, &comp, nullptr, &sessionMgr, &router);
-        BindsIpcTarget bindsTarget(&comp, &cfgMgr, nullptr, &sessionMgr, &router);
+        BindsIpcTarget bindsTarget(&comp, &router);
         configTarget.setOnReloadedCallback([&bindsTarget]() {
             bindsTarget.emitReloaded();
-        });
-        bindsTarget.setOnReloadedCallback([&configTarget](bool ok) {
-            configTarget.emitReloaded(ok);
         });
 
         QVERIFY(router.registerTarget(QStringLiteral("session"), &sessionTarget));
@@ -1881,11 +1878,6 @@ private Q_SLOTS:
         QCOMPARE(comp.decorationStyle().titleBarHeight, 40);
         QCOMPARE(router.invoke(QStringLiteral("binds"), QStringLiteral("list"), {}).toList().size(), 3);
 
-        // Invoke binds.reload directly too.
-        const QVariantMap bindsReloadRes = router.invoke(QStringLiteral("binds"), QStringLiteral("reload"), {}).toMap();
-        QVERIFY(bindsReloadRes.value(QStringLiteral("ok")).toBool());
-        QCOMPARE(bindsReloadRes.value(QStringLiteral("count")).toInt(), 3);
-
         // Invoke session.status, session.lock, session.quit, and lock state broadcast.
         const QVariantMap status = router.invoke(QStringLiteral("session"), QStringLiteral("status"), {}).toMap();
         QVERIFY(status.value(QStringLiteral("running")).toBool());
@@ -1898,7 +1890,10 @@ private Q_SLOTS:
                  QString::fromStdString(comp.display().socketName()));
 
         comp.setSessionLocked(true);
-        QVERIFY(router.invoke(QStringLiteral("session"), QStringLiteral("quit"), {}).toBool());
+        // Without confirm, no app closes.
+        (void)router.invoke(QStringLiteral("session"), QStringLiteral("quit"), {});
+        QCOMPARE(quitCalls, 0);
+        QVERIFY(router.invoke(QStringLiteral("session"), QStringLiteral("quit"), {true}).toBool());
         QCOMPARE(quitCalls, 1);
 
         // Verify subscriber received all three distinct events (subscriptionId 1=config.reloaded,
@@ -2591,7 +2586,7 @@ private Q_SLOTS:
 
         cfg3.applyTo(comp, nullptr, &mgr);
 
-        BindsIpcTarget bindsTarget(&comp, &cfg3, nullptr, &mgr, nullptr);
+        BindsIpcTarget bindsTarget(&comp, nullptr);
         const QVariantList listed = bindsTarget.list();
         QVERIFY(listed.size() >= 5);
         bool sawWheel = false;
@@ -3028,9 +3023,9 @@ private Q_SLOTS:
         // An HDR minimum above the maximum is rejected by IPC.
         QVERIFY(!outTarget.setColorManagement(QStringLiteral("HDMI-A-1"), 50.0, 10.0, true));
 
-        QVERIFY(outTarget.setOutputVrr(QStringLiteral("DP-1"), QStringLiteral("inherit")));
+        QVERIFY(outTarget.setVrr(QStringLiteral("DP-1"), QStringLiteral("inherit")));
         QVERIFY(!comp.outputs().hot(out1)->vrrOverride.has_value());
-        QVERIFY(outTarget.setOutputDirectScanout(QStringLiteral("DP-1"), QStringLiteral("on")));
+        QVERIFY(outTarget.setDirectScanout(QStringLiteral("DP-1"), QStringLiteral("on")));
         QVERIFY(comp.outputs().hot(out1)->directScanoutOverride.has_value()
                 && *comp.outputs().hot(out1)->directScanoutOverride);
         QVERIFY(outTarget.setColorManagement(QStringLiteral("HDMI-A-1"), 0.1, 600.0, false));
@@ -3182,18 +3177,18 @@ private Q_SLOTS:
         QVERIFY(!bundledEnv.contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
         QCOMPARE(bundledEnv.value(QStringLiteral("PHOSPHOR_FIXED_FONT_SIZE")), QStringLiteral("12"));
 
-        // 2. Per-output VFR override + OutputsIpcTarget::setOutputVfr.
+        // 2. Per-output VFR override + OutputsIpcTarget::setVfr.
         const OutputId o1 = comp.outputByName("DP-1");
         const OutputId o2 = comp.outputByName("DP-2");
         QVERIFY(o1.isValid() && o2.isValid());
         // DP-1 has vfrIdle: false -> idle VFR must be disallowed while DP-1 is enabled.
         QVERIFY(!comp.isIdleVfrAllowed());
         OutputsIpcTarget outIpc(&comp, nullptr, nullptr);
-        QVERIFY(outIpc.setOutputVfr(QStringLiteral("DP-1"), QStringLiteral("inherit")));
+        QVERIFY(outIpc.setVfr(QStringLiteral("DP-1"), QStringLiteral("inherit")));
         QVERIFY(comp.isIdleVfrAllowed());
-        QVERIFY(outIpc.setOutputVfr(QStringLiteral("DP-2"), QStringLiteral("off")));
+        QVERIFY(outIpc.setVfr(QStringLiteral("DP-2"), QStringLiteral("off")));
         QVERIFY(!comp.isIdleVfrAllowed());
-        QVERIFY(outIpc.setOutputVfr(QStringLiteral("DP-2"), QStringLiteral("on")));
+        QVERIFY(outIpc.setVfr(QStringLiteral("DP-2"), QStringLiteral("on")));
         QVERIFY(comp.isIdleVfrAllowed());
 
         // 3. Per-output nightLight gating gamma LUT updates and generation.

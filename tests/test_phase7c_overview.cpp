@@ -15,6 +15,7 @@
 #include "OverlayTestClients.h"
 
 #include <PhosphorEngineRuntime/Settings.h>
+#include <PhosphorEngineRuntime/SettingsService.h>
 #include <PhosphorZones/ScrollingTemplate.h>
 #include <QElapsedTimer>
 #include <QColor>
@@ -101,7 +102,7 @@ private Q_SLOTS:
         opts.renderer = &renderer;
         PlacementController controller(&comp, opts);
         QVERIFY(controller.start());
-        QVERIFY(controller.setAnimationsEnabled(true));
+        QVERIFY(controller.runtime()->settingsService()->setSetting(QStringLiteral("animationsEnabled"), true));
         auto stopController = qScopeGuard([&]() {
             controller.stop();
         });
@@ -444,7 +445,7 @@ private Q_SLOTS:
         opts.renderer = &renderer;
         PlacementController controller(&comp, opts);
         QVERIFY(controller.start());
-        QVERIFY(controller.setAnimationsEnabled(false));
+        QVERIFY(controller.runtime()->settingsService()->setSetting(QStringLiteral("animationsEnabled"), false));
         auto stopController = qScopeGuard([&]() {
             controller.stop();
         });
@@ -1547,7 +1548,7 @@ private Q_SLOTS:
         opts.renderer = &renderer;
         PlacementController controller(&comp, opts);
         QVERIFY(controller.start());
-        QVERIFY(controller.setAnimationsEnabled(true));
+        QVERIFY(controller.runtime()->settingsService()->setSetting(QStringLiteral("animationsEnabled"), true));
         auto stopController = qScopeGuard([&]() {
             controller.stop();
         });

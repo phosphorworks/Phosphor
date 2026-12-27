@@ -203,7 +203,7 @@ struct Fixture
         add<PluginsIpcTarget>("plugins", plugins.get(), &router);
         add<SessionIpcTarget>("session", comp, session.get(), &router);
         add<ConfigIpcTarget>("config", config.get(), comp, nullptr, nullptr, &router);
-        add<BindsIpcTarget>("binds", comp, config.get(), nullptr, nullptr, &router);
+        add<BindsIpcTarget>("binds", comp, &router);
         add<EffectsIpcTarget>("effects", comp, &router);
         static_cast<EffectsIpcTarget*>(targets.value(QStringLiteral("effects")))->setPlacementController(pc);
         add<AccessibilityIpcTarget>("accessibility", comp, &router);
@@ -503,7 +503,7 @@ private Q_SLOTS:
                     const PhosphorIpc::IpcArgumentInfo& argument = row.arguments.at(i);
                     if (argument.name == QLatin1String("windowId")) {
                         args[i] = f.stableId();
-                    } else if (it.key() == QLatin1String("outputs") && argument.name == QLatin1String("name")) {
+                    } else if (it.key() == QLatin1String("outputs") && argument.name == QLatin1String("output")) {
                         args[i] = f.outputName();
                     } else if (argument.name == QLatin1String("name")) {
                         args[i] = QStringLiteral("notes");
@@ -598,7 +598,6 @@ private Q_SLOTS:
         const std::vector<Row> rows{
             {"accessibility.status"},
             {"binds.list"},
-            {"binds.reload"},
             {"config.list", {}, {QStringLiteral("engineConfigPath")}, true},
             {"config.reload", {}, {QStringLiteral("engineConfigPath")}, true},
             {"config.validate", {QString()}},
@@ -622,7 +621,6 @@ private Q_SLOTS:
             {"windows.get", {win}},
             {"windows.focusDirection", {QStringLiteral("left")}},
             {"windows.listGroups"},
-            {"effects.listTabGroups"},
             {"windows.createPortal", {win, 0, 0, 0, 0}},
             {"windows.listPortals"},
             {"windows.listScratchpads"},
@@ -1019,12 +1017,11 @@ private Q_SLOTS:
 
         for (const char* const function :
              {"windows.get", "windows.focus", "windows.close", "windows.createGroup", "windows.removeFromGroup",
-              "windows.togglePortal", "effects.windowEffects", "effects.ungroupWindow", "effects.activateTab",
-              "placement.toggleFloating"}) {
+              "windows.togglePortal", "effects.windowEffects", "placement.toggleFloating"}) {
             row(function, {none}, "NO_WINDOW");
         }
         for (const char* const function : {"windows.setFloating", "windows.setFullscreen", "windows.setMaximized",
-                                           "windows.setPrivate", "workspaces.setWindowSticky", "effects.shadeWindow"}) {
+                                           "windows.setPrivate", "windows.setSticky", "windows.setShaded"}) {
             row(function, {none, true}, "NO_WINDOW");
         }
         for (const char* const function : {"windows.addTag", "windows.removeTag"}) {
@@ -1034,17 +1031,11 @@ private Q_SLOTS:
         row("windows.addToGroup", {win, none}, "NO_WINDOW");
         row("windows.activateTab", {win, none}, "NO_WINDOW");
         row("windows.bindScratchpad", {QStringLiteral("notes"), none, QString(), QString()}, "NO_WINDOW");
-        row("windows.moveToWorkspace", {none, ws}, "NO_WINDOW");
-        row("windows.moveToWorkspace", {win, none}, "NO_WORKSPACE");
         row("windows.moveToOutput", {none, out}, "NO_WINDOW");
         row("windows.moveToOutput", {win, none}, "NO_OUTPUT");
         row("windows.focusDirection", {QStringLiteral("sideways")}, "INVALID_ARG", "direction");
         row("windows.cycleTab", {none, 1}, "NO_TAB_GROUP");
         row("windows.removeFromGroup", {win}, "NO_TAB_GROUP");
-        row("effects.ungroupWindow", {win}, "NO_TAB_GROUP");
-        row("effects.activateTab", {win}, "NO_TAB_GROUP");
-        row("effects.groupWindows", {win, none}, "NO_WINDOW");
-        row("effects.groupWindows", {win, win}, "NOT_SUPPORTED");
         row("windows.addTag", {win, QString()}, "INVALID_ARG", "tag");
         row("windows.removePortal", {none}, "NO_PORTAL");
         row("windows.setPortalGeometry", {none, 0, 0, 10, 10}, "NO_PORTAL");
@@ -1064,13 +1055,14 @@ private Q_SLOTS:
         row("workspaces.activateDirection", {QStringLiteral("sideways"), QString(), false}, "INVALID_ARG", "direction");
         row("workspaces.activateDirection", {QStringLiteral("left"), none, false}, "NO_OUTPUT");
         row("workspaces.createOnOutput", {QStringLiteral("x"), none}, "NO_OUTPUT");
-        for (const char* const function : {"workspaces.moveWindow", "workspaces.pinWindow", "workspaces.unpinWindow"}) {
+        for (const char* const function :
+             {"windows.moveToWorkspace", "windows.pinToWorkspace", "windows.unpinFromWorkspace"}) {
             row(function, {none, ws}, "NO_WINDOW");
             row(function, {win, none}, "NO_WORKSPACE");
         }
-        row("workspaces.unpinWindow", {win, ws}, "NOT_SUPPORTED");
-        row("workspaces.setWindowWorkspaces", {win, QJsonArray{none}}, "NO_WORKSPACE");
-        row("workspaces.setWindowWorkspaces", {win, QJsonArray{}}, "INVALID_ARG", "workspaces");
+        row("windows.unpinFromWorkspace", {win, ws}, "NOT_SUPPORTED");
+        row("windows.setWorkspaces", {win, QJsonArray{none}}, "NO_WORKSPACE");
+        row("windows.setWorkspaces", {win, QJsonArray{}}, "INVALID_ARG", "workspaces");
         row("workspaces.setMode", {none}, "INVALID_ARG", "mode");
         row("workspaces.setLayoutMode", {ws, none, QString()}, "INVALID_ARG", "mode");
         row("workspaces.listTags", {none}, "NO_OUTPUT");
@@ -1095,9 +1087,9 @@ private Q_SLOTS:
         row("outputs.setHdr", {out, true}, "NOT_SUPPORTED");
         row("outputs.setSdrBrightness", {out, 1.0}, "INVALID_ARG", "nits");
         row("outputs.setMirror", {out, none}, "NO_OUTPUT");
-        row("outputs.setOutputVrr", {out, none}, "INVALID_ARG", "mode");
-        row("outputs.setOutputDirectScanout", {out, none}, "INVALID_ARG", "mode");
-        row("outputs.setOutputVfr", {out, none}, "INVALID_ARG", "mode");
+        row("outputs.setVrr", {out, none}, "INVALID_ARG", "mode");
+        row("outputs.setDirectScanout", {out, none}, "INVALID_ARG", "mode");
+        row("outputs.setVfr", {out, none}, "INVALID_ARG", "mode");
         row("outputs.setColorManagement", {out, -1.0, 100.0, false}, "INVALID_ARG", "hdrMinLuminance");
         row("outputs.addCustomMode", {out, 1, 600, 60000}, "INVALID_ARG", "width");
 
@@ -1107,6 +1099,8 @@ private Q_SLOTS:
             "INVALID_ARG", "edges");
         row("placement.resizeStep", {none, QJsonArray{QStringLiteral("left")}, 10, 0}, "NO_WINDOW");
 
+        row("session.quit", {}, "NOT_CONFIRMED");
+        row("session.quit", {false}, "NOT_CONFIRMED");
         row("config.reloadEngine", {}, "UNAVAILABLE");
 
         row("effects.setBlur", {true, 65, 0.5}, "INVALID_ARG", "radiusPx");
@@ -1294,8 +1288,8 @@ private Q_SLOTS:
             QVERIFY2(!id.isEmpty(), "a window has no ID of this form");
             for (const auto& [target, function, args] :
                  {std::tuple{"windows", "get", QJsonArray{id}}, std::tuple{"effects", "windowEffects", QJsonArray{id}},
-                  std::tuple{"effects", "shadeWindow", QJsonArray{id, false}},
-                  std::tuple{"workspaces", "setWindowSticky", QJsonArray{id, false}},
+                  std::tuple{"windows", "setShaded", QJsonArray{id, false}},
+                  std::tuple{"windows", "setSticky", QJsonArray{id, false}},
                   std::tuple{"windows", "moveToOutput",
                              QJsonArray{id, QString::number(f.s.comp.outputs().ids().front().raw)}}}) {
                 const auto reply = f.call(QString::fromLatin1(target), QString::fromLatin1(function), args);
@@ -1325,9 +1319,8 @@ private Q_SLOTS:
             {"workspaces", "setPinned", {one, true}},
             {"workspaces", "activate", {one}},
             {"workspaces", "activateOnOutput", {one, out}},
-            {"workspaces", "moveWindow", {id, one}},
-            {"workspaces", "pinWindow", {id, one}},
-            {"workspaces", "setWindowSticky", {id, true}},
+            {"windows", "pinToWorkspace", {id, one}},
+            {"windows", "setSticky", {id, true}},
             {"outputs", "setMode", {out, 1920, 1080, 60000}},
             {"outputs", "setScale", {out, 1.25}},
             {"outputs", "setTransform", {out, QStringLiteral("flipped-90")}},
@@ -1431,7 +1424,7 @@ private Q_SLOTS:
             return QString::fromStdString(comp.workspaces().cold(id)->uuid);
         };
         const QString workspaces = QStringLiteral("workspaces");
-        QCOMPARE(f.call(workspaces, QStringLiteral("setWindowWorkspaces"),
+        QCOMPARE(f.call(QStringLiteral("windows"), QStringLiteral("setWorkspaces"),
                         {f.stableId(), QJsonArray{idOf(first), idOf(second)}})
                      .errorCode,
                  QStringLiteral("NOT_SUPPORTED"));
@@ -1470,13 +1463,11 @@ private Q_SLOTS:
         Fixture f;
         QVERIFY(f.init());
         QVERIFY(f.writeConfig("{ not json"));
-        for (const char* const target : {"config", "binds"}) {
-            const auto reply = f.call(QString::fromLatin1(target), QStringLiteral("reload"));
-            QCOMPARE(reply.errorCode, QStringLiteral("INVALID_CONFIG"));
-            QVERIFY(!reply.errorMessage.isEmpty());
-            QCOMPARE(reply.errorDetail.value(QStringLiteral("configPath")).toString(), f.configPath());
-            QCOMPARE(reply.errorDetail.value(QStringLiteral("usingDefaults")).toBool(true), false);
-        }
+        const auto reply = f.call(QStringLiteral("config"), QStringLiteral("reload"));
+        QCOMPARE(reply.errorCode, QStringLiteral("INVALID_CONFIG"));
+        QVERIFY(!reply.errorMessage.isEmpty());
+        QCOMPARE(reply.errorDetail.value(QStringLiteral("configPath")).toString(), f.configPath());
+        QCOMPARE(reply.errorDetail.value(QStringLiteral("usingDefaults")).toBool(true), false);
     }
 
     void noTitleGoesOutWhileLocked_data()

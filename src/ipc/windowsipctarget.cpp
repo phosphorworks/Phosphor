@@ -373,19 +373,92 @@ bool WindowsIpcTarget::moveToWorkspace(const QString& windowId, const QString& w
     return true;
 }
 
-bool WindowsIpcTarget::moveToOutput(const QString& windowId, const QString& outputName)
+bool WindowsIpcTarget::pinToWorkspace(const QString& windowId, const QString& workspace)
 {
     const ViewId vid = requireView(windowId);
     if (!vid.isValid()) {
         return false;
     }
-    const OutputId oid = requireOutput(outputName);
+    const WorkspaceId wid = requireWorkspace(workspace);
+    if (!wid.isValid()) {
+        return false;
+    }
+    if (!m_compositor->pinViewToWorkspace(vid, wid)) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("Workspace '%1' is on another output than window '%2'").arg(workspace, windowId));
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::unpinFromWorkspace(const QString& windowId, const QString& workspace)
+{
+    const ViewId vid = requireView(windowId);
+    if (!vid.isValid()) {
+        return false;
+    }
+    const WorkspaceId wid = requireWorkspace(workspace);
+    if (!wid.isValid()) {
+        return false;
+    }
+    if (!m_compositor->unpinViewFromWorkspace(vid, wid)) {
+        fail(PhosphorIpc::ErrorCode::NotSupported,
+             QStringLiteral("Cannot unpin window '%1' from its only workspace").arg(windowId));
+        return false;
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::setWorkspaces(const QString& windowId, const QStringList& workspaces)
+{
+    const ViewId vid = requireView(windowId);
+    if (!vid.isValid()) {
+        return false;
+    }
+    std::vector<WorkspaceId> resolved;
+    resolved.reserve(static_cast<std::size_t>(workspaces.size()));
+    for (const QString& wsStr : workspaces) {
+        const WorkspaceId wid = requireWorkspace(wsStr);
+        if (!wid.isValid()) {
+            return false;
+        }
+        resolved.push_back(wid);
+    }
+    if (resolved.empty()) {
+        return failArgument(QLatin1StringView("workspaces"), QStringLiteral("A window needs at least one workspace"));
+    }
+    if (!m_compositor->setViewWorkspaces(vid, resolved)) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("A window cannot be on workspaces of different outputs"));
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::setSticky(const QString& windowId, bool sticky)
+{
+    const ViewId vid = requireView(windowId);
+    if (!vid.isValid()) {
+        return false;
+    }
+    if (!m_compositor->setViewSticky(vid, sticky)) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("Cannot change the sticky state of window: %1").arg(windowId));
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::moveToOutput(const QString& windowId, const QString& output)
+{
+    const ViewId vid = requireView(windowId);
+    if (!vid.isValid()) {
+        return false;
+    }
+    const OutputId oid = requireOutput(output);
     if (!oid.isValid()) {
         return false;
     }
     if (!m_compositor->moveViewToOutput(vid, oid)) {
         return fail(PhosphorIpc::ErrorCode::NotSupported,
-                    QStringLiteral("Cannot move window '%1' to output '%2'").arg(windowId, outputName));
+                    QStringLiteral("Cannot move window '%1' to output '%2'").arg(windowId, output));
     }
     return true;
 }
@@ -434,6 +507,19 @@ bool WindowsIpcTarget::setMaximized(const QString& windowId, bool maximized)
     if (!m_compositor->setViewMaximized(vid, maximized)) {
         return fail(PhosphorIpc::ErrorCode::NotSupported,
                     QStringLiteral("Cannot change the maximized state of window: %1").arg(windowId));
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::setShaded(const QString& windowId, bool shaded)
+{
+    const ViewId vid = requireView(windowId);
+    if (!vid.isValid()) {
+        return false;
+    }
+    if (!m_compositor->setViewShaded(vid, shaded)) {
+        return fail(PhosphorIpc::ErrorCode::NotSupported,
+                    QStringLiteral("Window cannot be shaded in its current state"));
     }
     return true;
 }

@@ -976,50 +976,6 @@
                     }
                 },
                 {
-                    "description": "Reads the configuration file again and gives the binds. config.reload also runs the reload commands and reads the files of the placement engine.",
-                    "errors": [
-                        {
-                            "code": "INVALID_CONFIG",
-                            "description": "The file has an error. The detail has the diagnostics."
-                        }
-                    ],
-                    "lockClass": "refused",
-                    "name": "reload",
-                    "params": [
-                    ],
-                    "returns": {
-                        "description": "The state after the change.",
-                        "fields": [
-                            {
-                                "description": "The file has no error.",
-                                "name": "ok",
-                                "type": "boolean"
-                            },
-                            {
-                                "description": "The default values apply.",
-                                "name": "usingDefaults",
-                                "type": "boolean"
-                            },
-                            {
-                                "description": "The error of the file.",
-                                "name": "lastError",
-                                "type": "string"
-                            },
-                            {
-                                "description": "The number of binds.",
-                                "name": "count",
-                                "type": "integer"
-                            },
-                            {
-                                "description": "The binds, as binds.list gives them.",
-                                "name": "binds",
-                                "type": "array"
-                            }
-                        ],
-                        "type": "object"
-                    }
-                },
-                {
                     "description": "Gives the active submap.",
                     "lockClass": "allowed",
                     "name": "submap",
@@ -1796,7 +1752,7 @@
                 },
                 {
                     "description": "Turns the animations on or off.",
-                    "effect": "saved",
+                    "effect": "temporary",
                     "errors": [
                         {
                             "code": "NOT_SUPPORTED",
@@ -1858,147 +1814,6 @@
                         "description": "True.",
                         "type": "boolean"
                     }
-                },
-                {
-                    "description": "Rolls a window up to its title bar, or down again.",
-                    "errors": [
-                        {
-                            "code": "NO_WINDOW",
-                            "description": "There is no such window, or no window is active."
-                        },
-                        {
-                            "code": "NOT_SUPPORTED",
-                            "description": "The window cannot roll up now."
-                        }
-                    ],
-                    "lockClass": "refused",
-                    "name": "shadeWindow",
-                    "params": [
-                        {
-                            "description": "The ID of a window, or active for the window with the focus.",
-                            "name": "windowId",
-                            "type": "string"
-                        },
-                        {
-                            "description": "True rolls it up.",
-                            "name": "shaded",
-                            "type": "boolean"
-                        }
-                    ],
-                    "returns": {
-                        "description": "True.",
-                        "type": "boolean"
-                    }
-                },
-                {
-                    "description": "Puts two windows into one tab group.",
-                    "errors": [
-                        {
-                            "code": "NO_WINDOW",
-                            "description": "There is no such window, or no window is active."
-                        },
-                        {
-                            "code": "NOT_SUPPORTED",
-                            "description": "The two IDs are one window, or a window cannot be in a group."
-                        }
-                    ],
-                    "lockClass": "refused",
-                    "name": "groupWindows",
-                    "params": [
-                        {
-                            "description": "The ID of the window whose group takes the other one, or active.",
-                            "name": "firstWindowId",
-                            "type": "string"
-                        },
-                        {
-                            "description": "The ID of the other window, or active.",
-                            "name": "secondWindowId",
-                            "type": "string"
-                        }
-                    ],
-                    "returns": {
-                        "description": "The ID of the group, as effects.listTabGroups gives it.",
-                        "type": "string"
-                    }
-                },
-                {
-                    "description": "Takes a window out of its tab group.",
-                    "errors": [
-                        {
-                            "code": "NO_WINDOW",
-                            "description": "There is no such window, or no window is active."
-                        },
-                        {
-                            "code": "NO_TAB_GROUP",
-                            "description": "The window is not in a tab group."
-                        }
-                    ],
-                    "lockClass": "refused",
-                    "name": "ungroupWindow",
-                    "params": [
-                        {
-                            "description": "The ID of a window, or active for the window with the focus.",
-                            "name": "windowId",
-                            "type": "string"
-                        }
-                    ],
-                    "returns": {
-                        "description": "True.",
-                        "type": "boolean"
-                    }
-                },
-                {
-                    "description": "Shows the tab of a window.",
-                    "errors": [
-                        {
-                            "code": "NO_WINDOW",
-                            "description": "There is no such window, or no window is active."
-                        },
-                        {
-                            "code": "NO_TAB_GROUP",
-                            "description": "The window is not in a tab group."
-                        }
-                    ],
-                    "lockClass": "refused",
-                    "name": "activateTab",
-                    "params": [
-                        {
-                            "description": "The ID of a window, or active for the window with the focus.",
-                            "name": "windowId",
-                            "type": "string"
-                        }
-                    ],
-                    "returns": {
-                        "description": "True.",
-                        "type": "boolean"
-                    }
-                },
-                {
-                    "description": "Gives each tab group. windows.listGroups gives more.",
-                    "lockClass": "refused",
-                    "name": "listTabGroups",
-                    "params": [
-                    ],
-                    "returns": {
-                        "description": "The groups.",
-                        "fields": [
-                            {
-                                "name": "id",
-                                "type": "string"
-                            },
-                            {
-                                "description": "The stableId of the window that shows.",
-                                "name": "activeWindowId",
-                                "type": "string"
-                            },
-                            {
-                                "description": "The stableId of each window.",
-                                "name": "windows",
-                                "type": "array"
-                            }
-                        ],
-                        "type": "array"
-                    }
                 }
             ],
             "signals": [
@@ -2013,13 +1828,6 @@
                         }
                     ],
                     "query": "overviewState"
-                },
-                {
-                    "description": "A tab group changed.",
-                    "name": "tabGroupsChanged",
-                    "params": [
-                    ],
-                    "query": "listTabGroups"
                 }
             ],
             "target": "effects"
@@ -2887,7 +2695,7 @@
                     "params": [
                         {
                             "description": "The name of an output, such as DP-1, or its ID.",
-                            "name": "name",
+                            "name": "output",
                             "type": "string"
                         },
                         {
@@ -2943,7 +2751,7 @@
                     "params": [
                         {
                             "description": "The name of an output, such as DP-1, or its ID.",
-                            "name": "name",
+                            "name": "output",
                             "type": "string"
                         },
                         {
@@ -2981,7 +2789,7 @@
                     "params": [
                         {
                             "description": "The name of an output, such as DP-1, or its ID.",
-                            "name": "name",
+                            "name": "output",
                             "type": "string"
                         },
                         {
@@ -3023,7 +2831,7 @@
                     "params": [
                         {
                             "description": "The name of an output, such as DP-1, or its ID.",
-                            "name": "name",
+                            "name": "output",
                             "type": "string"
                         },
                         {
@@ -3066,7 +2874,7 @@
                     "params": [
                         {
                             "description": "The name of an output, such as DP-1, or its ID.",
-                            "name": "name",
+                            "name": "output",
                             "type": "string"
                         },
                         {
@@ -3144,7 +2952,7 @@
                     "params": [
                         {
                             "description": "The name of an output, such as DP-1, or its ID.",
-                            "name": "name",
+                            "name": "output",
                             "type": "string"
                         },
                         {
@@ -3180,7 +2988,7 @@
                     "params": [
                         {
                             "description": "The name of an output, such as DP-1, or its ID.",
-                            "name": "name",
+                            "name": "output",
                             "type": "string"
                         },
                         {
@@ -3215,7 +3023,7 @@
                     "params": [
                         {
                             "description": "The name of an output, such as DP-1, or its ID.",
-                            "name": "name",
+                            "name": "output",
                             "type": "string"
                         }
                     ],
@@ -3242,7 +3050,7 @@
                     "params": [
                         {
                             "description": "The name of an output, such as DP-1, or its ID.",
-                            "name": "name",
+                            "name": "output",
                             "type": "string"
                         },
                         {
@@ -3274,11 +3082,11 @@
                         }
                     ],
                     "lockClass": "refused",
-                    "name": "setOutputVrr",
+                    "name": "setVrr",
                     "params": [
                         {
                             "description": "The name of an output, such as DP-1, or its ID.",
-                            "name": "name",
+                            "name": "output",
                             "type": "string"
                         },
                         {
@@ -3317,11 +3125,11 @@
                         }
                     ],
                     "lockClass": "refused",
-                    "name": "setOutputDirectScanout",
+                    "name": "setDirectScanout",
                     "params": [
                         {
                             "description": "The name of an output, such as DP-1, or its ID.",
-                            "name": "name",
+                            "name": "output",
                             "type": "string"
                         },
                         {
@@ -3358,11 +3166,11 @@
                         }
                     ],
                     "lockClass": "refused",
-                    "name": "setOutputVfr",
+                    "name": "setVfr",
                     "params": [
                         {
                             "description": "The name of an output, such as DP-1, or its ID.",
-                            "name": "name",
+                            "name": "output",
                             "type": "string"
                         },
                         {
@@ -3403,7 +3211,7 @@
                     "params": [
                         {
                             "description": "The name of an output, such as DP-1, or its ID.",
-                            "name": "name",
+                            "name": "output",
                             "type": "string"
                         },
                         {
@@ -3455,7 +3263,7 @@
                     "params": [
                         {
                             "description": "The name of an output, such as DP-1, or its ID.",
-                            "name": "name",
+                            "name": "output",
                             "type": "string"
                         },
                         {
@@ -5657,9 +5465,22 @@
             "functions": [
                 {
                     "description": "Ends Phosphor. All apps of the session close.",
+                    "errors": [
+                        {
+                            "code": "NOT_CONFIRMED",
+                            "description": "confirm is not true."
+                        }
+                    ],
                     "lockClass": "refused",
                     "name": "quit",
                     "params": [
+                        {
+                            "default": false,
+                            "description": "It must be true, because all apps close.",
+                            "name": "confirm",
+                            "optional": true,
+                            "type": "boolean"
+                        }
                     ],
                     "returns": {
                         "description": "True.",
@@ -7768,8 +7589,151 @@
                         },
                         {
                             "description": "The name of the output, such as DP-1, or its ID.",
-                            "name": "outputName",
+                            "name": "output",
                             "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "True.",
+                        "type": "boolean"
+                    }
+                },
+                {
+                    "description": "Shows a window on one more workspace.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window, or no window is active."
+                        },
+                        {
+                            "code": "NO_WORKSPACE",
+                            "description": "There is no such workspace."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "The workspace is on a different output."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "pinToWorkspace",
+                    "params": [
+                        {
+                            "description": "The ID of a window, or active for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The number, the name or the UUID of a workspace.",
+                            "name": "workspace",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "True.",
+                        "type": "boolean"
+                    }
+                },
+                {
+                    "description": "Takes a window away from one of its workspaces.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window, or no window is active."
+                        },
+                        {
+                            "code": "NO_WORKSPACE",
+                            "description": "There is no such workspace."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "The window needs at least one workspace."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "unpinFromWorkspace",
+                    "params": [
+                        {
+                            "description": "The ID of a window, or active for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The number, the name or the UUID of a workspace.",
+                            "name": "workspace",
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "True.",
+                        "type": "boolean"
+                    }
+                },
+                {
+                    "description": "Sets all workspaces of a window.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window, or no window is active."
+                        },
+                        {
+                            "code": "NO_WORKSPACE",
+                            "description": "There is no such workspace."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The list is empty."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "The workspaces are on different outputs."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "setWorkspaces",
+                    "params": [
+                        {
+                            "description": "The ID of a window, or active for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "The numbers, names or UUIDs of the workspaces.",
+                            "items": {
+                                "type": "string"
+                            },
+                            "name": "workspaces",
+                            "type": "array"
+                        }
+                    ],
+                    "returns": {
+                        "description": "True.",
+                        "type": "boolean"
+                    }
+                },
+                {
+                    "description": "Shows a window on each workspace, or ends that.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window, or no window is active."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "The window cannot change."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "setSticky",
+                    "params": [
+                        {
+                            "description": "The ID of a window, or active for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "True shows it on each workspace.",
+                            "name": "sticky",
+                            "type": "boolean"
                         }
                     ],
                     "returns": {
@@ -7862,6 +7826,37 @@
                         {
                             "description": "True: the window fills the area.",
                             "name": "maximized",
+                            "type": "boolean"
+                        }
+                    ],
+                    "returns": {
+                        "description": "True.",
+                        "type": "boolean"
+                    }
+                },
+                {
+                    "description": "Rolls a window up to its title bar, or down again.",
+                    "errors": [
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "There is no such window, or no window is active."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "The window cannot roll up now."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "setShaded",
+                    "params": [
+                        {
+                            "description": "The ID of a window, or active for the window with the focus.",
+                            "name": "windowId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "True rolls it up.",
+                            "name": "shaded",
                             "type": "boolean"
                         }
                     ],
@@ -9261,184 +9256,6 @@
                             "description": "The number, the name or the UUID of a workspace.",
                             "name": "workspace",
                             "type": "string"
-                        }
-                    ],
-                    "returns": {
-                        "description": "True.",
-                        "type": "boolean"
-                    }
-                },
-                {
-                    "description": "Moves a window to a workspace, as windows.moveToWorkspace.",
-                    "errors": [
-                        {
-                            "code": "NO_WINDOW",
-                            "description": "There is no such window, or no window is active."
-                        },
-                        {
-                            "code": "NO_WORKSPACE",
-                            "description": "There is no such workspace."
-                        },
-                        {
-                            "code": "NOT_SUPPORTED",
-                            "description": "The window cannot move there."
-                        }
-                    ],
-                    "lockClass": "refused",
-                    "name": "moveWindow",
-                    "params": [
-                        {
-                            "description": "The ID of a window, or active for the window with the focus.",
-                            "name": "windowId",
-                            "type": "string"
-                        },
-                        {
-                            "description": "The number, the name or the UUID of a workspace.",
-                            "name": "workspace",
-                            "type": "string"
-                        }
-                    ],
-                    "returns": {
-                        "description": "True.",
-                        "type": "boolean"
-                    }
-                },
-                {
-                    "description": "Shows a window on one more workspace.",
-                    "errors": [
-                        {
-                            "code": "NO_WINDOW",
-                            "description": "There is no such window, or no window is active."
-                        },
-                        {
-                            "code": "NO_WORKSPACE",
-                            "description": "There is no such workspace."
-                        },
-                        {
-                            "code": "NOT_SUPPORTED",
-                            "description": "The workspace is on a different output."
-                        }
-                    ],
-                    "lockClass": "refused",
-                    "name": "pinWindow",
-                    "params": [
-                        {
-                            "description": "The ID of a window, or active for the window with the focus.",
-                            "name": "windowId",
-                            "type": "string"
-                        },
-                        {
-                            "description": "The number, the name or the UUID of a workspace.",
-                            "name": "workspace",
-                            "type": "string"
-                        }
-                    ],
-                    "returns": {
-                        "description": "True.",
-                        "type": "boolean"
-                    }
-                },
-                {
-                    "description": "Takes a window away from one of its workspaces.",
-                    "errors": [
-                        {
-                            "code": "NO_WINDOW",
-                            "description": "There is no such window, or no window is active."
-                        },
-                        {
-                            "code": "NO_WORKSPACE",
-                            "description": "There is no such workspace."
-                        },
-                        {
-                            "code": "NOT_SUPPORTED",
-                            "description": "The window needs at least one workspace."
-                        }
-                    ],
-                    "lockClass": "refused",
-                    "name": "unpinWindow",
-                    "params": [
-                        {
-                            "description": "The ID of a window, or active for the window with the focus.",
-                            "name": "windowId",
-                            "type": "string"
-                        },
-                        {
-                            "description": "The number, the name or the UUID of a workspace.",
-                            "name": "workspace",
-                            "type": "string"
-                        }
-                    ],
-                    "returns": {
-                        "description": "True.",
-                        "type": "boolean"
-                    }
-                },
-                {
-                    "description": "Sets all workspaces of a window.",
-                    "errors": [
-                        {
-                            "code": "NO_WINDOW",
-                            "description": "There is no such window, or no window is active."
-                        },
-                        {
-                            "code": "NO_WORKSPACE",
-                            "description": "There is no such workspace."
-                        },
-                        {
-                            "code": "INVALID_ARG",
-                            "description": "The list is empty."
-                        },
-                        {
-                            "code": "NOT_SUPPORTED",
-                            "description": "The workspaces are on different outputs."
-                        }
-                    ],
-                    "lockClass": "refused",
-                    "name": "setWindowWorkspaces",
-                    "params": [
-                        {
-                            "description": "The ID of a window, or active for the window with the focus.",
-                            "name": "windowId",
-                            "type": "string"
-                        },
-                        {
-                            "description": "The numbers, names or UUIDs of the workspaces.",
-                            "items": {
-                                "type": "string"
-                            },
-                            "name": "workspaces",
-                            "type": "array"
-                        }
-                    ],
-                    "returns": {
-                        "description": "True.",
-                        "type": "boolean"
-                    }
-                },
-                {
-                    "description": "Shows a window on each workspace, or ends that.",
-                    "errors": [
-                        {
-                            "code": "NO_WINDOW",
-                            "description": "There is no such window, or no window is active."
-                        },
-                        {
-                            "code": "NOT_SUPPORTED",
-                            "description": "The window cannot change."
-                        }
-                    ],
-                    "lockClass": "refused",
-                    "name": "setWindowSticky",
-                    "params": [
-                        {
-                            "description": "The ID of a window, or active for the window with the focus.",
-                            "name": "windowId",
-                            "type": "string"
-                        },
-                        {
-                            "description": "True shows it on each workspace.",
-                            "name": "sticky",
-                            "type": "boolean"
                         }
                     ],
                     "returns": {

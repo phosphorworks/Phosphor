@@ -48,8 +48,8 @@ Phosphor excludes views with active non-opaque transformers from opaque occlusio
 
 ## Tab groups and window shading
 
-- **Window shading**: The title bar action `shade` (or a call of `effects.shadeWindow`) collapses the client body to zero height. The title bar, window buttons, and border stay interactive.
-- **Tab groups**: Grouping two or more mapped windows (`effects.groupWindows`) shares one geometry rectangle and shows only the active tab. Removing tabs until one window remains dissolves the group automatically.
+- **Window shading**: The title bar action `shade` (or a call of `windows.setShaded`) collapses the client body to zero height. The title bar, window buttons, and border stay interactive.
+- **Tab groups**: Grouping two or more mapped windows (`windows.addToGroup`) shares one geometry rectangle and shows only the active tab. Removing tabs until one window remains dissolves the group automatically.
 
 ## Workspace streams
 
@@ -132,13 +132,14 @@ Drive effects at runtime through `phosphorctl` on the `effects` target:
 phosphorctl effects status
 phosphorctl effects toggleOverview
 phosphorctl effects setBlur true --arg radiusPx=12
-phosphorctl effects groupWindows ID1 ID2
 ```
 
 [phosphorctl.md](phosphorctl.md) lists each function and event of the target with its arguments and errors.
 
-`effects.setAnimations` writes the animation switch of the placement settings, which owns it. Test mode without a config
-file and without `--animations` refuses `enabled=true`.
+`effects.setWobbly`, `effects.setBlur` and `effects.setAnimations` change only the running state. Their changes end at
+the next `config.reload`. The placement settings own the animation switch, so `config.reloadEngine` and
+`effects.reloadRules` also end a change of it. Test mode without a config file and without `--animations` refuses
+`enabled=true` for `effects.setAnimations`.
 
 Each window argument takes the same forms as in the `windows` target:
 
