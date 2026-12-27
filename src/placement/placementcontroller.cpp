@@ -814,6 +814,7 @@ PlacementController::PlacementController(Compositor* compositor, PlacementContro
     , m_host(compositor, this)
     , m_appearanceEvaluator(m_ruleSet)
     , m_verdictEvaluator(m_ruleSet)
+    , m_openingEvaluator(m_ruleSet)
     , m_decorationExclusionEvaluator(m_decorationExclusionRules)
 {
     const auto readModesAgain = [this]() {
@@ -863,6 +864,7 @@ bool PlacementController::start()
     m_appearanceEvaluator.useEvaluatorScope(
         PhosphorEngineRules::evaluatorScope(PhosphorEngineRules::Scope::Appearance));
     m_verdictEvaluator.useEvaluatorScope(PhosphorEngineRules::evaluatorScope(PhosphorEngineRules::Scope::Verdict));
+    m_openingEvaluator.useEvaluatorScope(PhosphorEngineRules::evaluatorScope(PhosphorEngineRules::Scope::Placement));
     m_decorationExclusionEvaluator.setTerminalActionScope({
         QString(PhosphorEngineRules::ActionType::Exclude),
         QString(PhosphorEngineRules::ActionType::ExcludeDecorations),
@@ -1212,6 +1214,7 @@ void PlacementController::stop()
     m_decorationExclusionRules.clear();
     m_appearanceEvaluator.clearCache();
     m_verdictEvaluator.clearCache();
+    m_openingEvaluator.clearCache();
     m_decorationExclusionEvaluator.clearCache();
     if (m_tilingHandler) {
         m_tilingHandler->clear();
@@ -1747,8 +1750,8 @@ void PlacementController::connectRuntimeSignals()
                     return;
                 }
                 const ViewId vid = m_compositor->shownTabFor(resolveViewByWindowId(windowId));
-                if (!vid.isValid()) {
-                    return;
+                if (!vid.isValid() || (m_openingView == vid && isDialogOrChild(vid))) {
+                    return; // The rules do not take a dialog away from its parent.
                 }
                 WorkspaceId ws;
                 if (desktop > 0) {
@@ -1786,6 +1789,16 @@ void PlacementController::connectRuntimeSignals()
                     (void)m_compositor->moveViewToWorkspace(vid, ws);
                 }
             });
+
+        // The engine has workspaces with names only where it manages them. Here the compositor does.
+        wt->setWorkspaceRouteResolver([this](const QString& entryId, const QString& name, const QString& windowId,
+                                             bool /*moveOutput*/, QString* ownerScreen) {
+            const PhosphorRules::RuleAction route{
+                QString(PhosphorEngineRules::ActionType::RouteToWorkspace),
+                {{QString(PhosphorEngineRules::ActionParam::TargetWorkspaceId), entryId},
+                 {QString(PhosphorEngineRules::ActionParam::TargetWorkspaceName), name}}};
+            return routeToWorkspace(windowId, route, ownerScreen);
+        });
 
         QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::windowFloatingChanged, this,
                          [this, wt](const QString& windowId, bool isFloating, const QString& /*screenId*/) {
@@ -2309,6 +2322,7 @@ void PlacementController::reloadWindowRules()
     (void)m_decorationExclusionRules.setRules(decSlice.rules());
     m_appearanceEvaluator.clearCache();
     m_verdictEvaluator.clearCache();
+    m_openingEvaluator.clearCache();
     m_decorationExclusionEvaluator.clearCache();
     reevaluateAllWindowRules();
 }
@@ -4715,7 +4729,7 @@ void PlacementController::handleOutputRemoved(OutputId id)
     Q_EMIT outputRemoved(id);
 }
 
-bool PlacementController::isLeftOutOfZones(ViewId id) const
+bool PlacementController::isDialogOrChild(ViewId id) const
 {
     const ViewHot* const vh = m_compositor->views().hot(id);
     if (!vh) {
@@ -4724,10 +4738,19 @@ bool PlacementController::isLeftOutOfZones(ViewId id) const
     const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(vh->toplevel);
     const bool hasParent =
         tl && (m_compositor->xdgToplevels().alive(tl->parent) || m_compositor->xdgToplevels().alive(tl->foreignParent));
+    return hasParent || vh->isSecondaryXwayland || m_compositor->isEffectiveDialog(vh->toplevel);
+}
+
+bool PlacementController::isLeftOutOfZones(ViewId id) const
+{
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    if (!vh) {
+        return true;
+    }
     // A layer that a window rule gives does not count.
     const auto ownLayer = m_preRuleLayers.constFind(id.raw);
     const bool isKeptAbove = ownLayer != m_preRuleLayers.cend() ? ownLayer->keepAbove : vh->keepAbove;
-    return isKeptAbove || hasParent || vh->isSecondaryXwayland || m_compositor->isEffectiveDialog(vh->toplevel);
+    return isKeptAbove || isDialogOrChild(id);
 }
 
 bool PlacementController::canAskForPlace(ViewId id) const
@@ -4742,6 +4765,223 @@ bool PlacementController::canAskForPlace(ViewId id) const
         && !isLeftOutOfZones(id) && !m_compositor->isViewFullscreen(id) && !m_compositor->isRuleShieldedView(id);
 }
 
+PhosphorRules::ResolvedActions PlacementController::rulesForOpening(ViewId id) const
+{
+    PhosphorRules::WindowQuery query = buildWindowQuery(id);
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    const auto* const layouts = m_runtime->layoutManager();
+    query.screenId = engineScreenForView(id);
+    if (vh && layouts && !query.screenId.isEmpty()) {
+        const auto position =
+            static_cast<int>(m_compositor->workspacePosition(m_compositor->activeWorkspaceForOutput(vh->output)));
+        query.registeredValues.insert(PhosphorEngineRules::MatchField::ActiveLayout,
+                                      layouts->assignmentIdForScreen(query.screenId, position, QString()));
+        layouts->stampScreenShape(query, query.screenId);
+    }
+    if (const auto* const settings = m_runtime->settings()) {
+        query.colorScheme = settings->colorSchemeToken();
+    }
+    // The other facts of the window are those of publishViewMetadata(). The engine knows no more when it opens.
+    if (query.appId && query.appId->isEmpty()) {
+        query.appId.reset();
+    }
+    query.desktopFile = query.appId;
+    query.windowClass.reset();
+    query.captionNormal.reset();
+    query.hasDecoration.reset();
+    // A window has no size before its first frame, and its title can come later. The engine then knows none.
+    if (query.width <= 0) {
+        query.width.reset();
+    }
+    if (query.height <= 0) {
+        query.height.reset();
+    }
+    if (query.title && query.title->isEmpty()) {
+        query.title.reset();
+    }
+    if (vh) {
+        query.keepAbove = vh->keepAbove;
+        query.keepBelow = vh->keepBelow;
+        query.virtualDesktop = std::max(1, static_cast<int>(m_compositor->workspacePosition(vh->workspace)));
+    }
+    // The engine takes no route from a rule that names a fact it does not have when the window opens.
+    using PhosphorEngineRules::MatchField::IsFloating;
+    using PhosphorEngineRules::MatchField::IsSnapped;
+    using PhosphorEngineRules::MatchField::IsTiled;
+    static const QSet<PhosphorRules::Field> unknown{PhosphorEngineRules::MatchField::Mode,
+                                                    PhosphorEngineRules::MatchField::TiledWindowCount};
+    using PhosphorRules::Field;
+    QSet<Field> unknownWhenNegated{Field::WindowClass, IsFloating, IsSnapped, PhosphorEngineRules::MatchField::Zone,
+                                   IsTiled};
+    const auto refuseWithout = [&unknownWhenNegated](bool isKnown, Field field) {
+        if (!isKnown) {
+            unknownWhenNegated.insert(field);
+        }
+    };
+    refuseWithout(!query.colorScheme.isEmpty(), Field::ColorScheme);
+    refuseWithout(!query.screenOrientation.isEmpty(), Field::ScreenOrientation);
+    refuseWithout(!query.screenAspectRatio.isEmpty(), Field::ScreenAspectRatio);
+    refuseWithout(query.screenWidth.has_value(), Field::ScreenWidth);
+    refuseWithout(query.screenHeight.has_value(), Field::ScreenHeight);
+    return m_openingEvaluator.resolveFiltered(query, [&unknownWhenNegated](const PhosphorRules::Rule& rule) {
+        return !rule.match.referencesAnyField(unknown) && !rule.match.negatesAnyField(unknownWhenNegated);
+    });
+}
+
+QString PlacementController::screenOfScreenRule(const PhosphorRules::ResolvedActions& rules) const
+{
+    const auto route = rules.slot(QString(PhosphorEngineRules::ActionSlot::RouteScreen));
+    const QString named = route
+        ? route->params.value(QString(PhosphorEngineRules::ActionParam::TargetScreenId)).toString().trimmed()
+        : QString();
+    const OutputId output = outputIdForScreenId(named);
+    if (!output.isValid()) {
+        return {};
+    }
+    const QString whole = screenIdForOutput(output);
+    const QString part = PhosphorIdentity::VirtualScreenId::onOutput(named, whole);
+    return partsOf(output).contains(part) ? part : whole;
+}
+
+bool PlacementController::isOnScreen(const QString& current, const QString& screenId)
+{
+    return current == screenId
+        || (!PhosphorIdentity::VirtualScreenId::isVirtual(screenId)
+            && PhosphorIdentity::VirtualScreenId::samePhysical(current, screenId));
+}
+
+RectI PlacementController::carriedFrame(const RectI& frame, const QString& from, const QString& to) const
+{
+    const auto areaOf = [this](const QString& screenId) {
+        if (PhosphorIdentity::VirtualScreenId::isVirtual(screenId)) {
+            return m_runtime->screenManager()->screenAvailableGeometry(screenId);
+        }
+        const OutputHot* const output = m_compositor->outputs().hot(outputIdForScreenId(screenId));
+        const RectI area = output ? output->workArea() : RectI{};
+        return QRect(area.x, area.y, area.width, area.height);
+    };
+    const QRect source = areaOf(from);
+    const QRect target = areaOf(to);
+    if (frame.isEmpty() || source.isEmpty() || target.isEmpty()) {
+        return {};
+    }
+    const QRect carried = PhosphorEngine::GeometryUtils::carryRectOntoArea(
+        QRect(frame.x, frame.y, frame.width, frame.height), source, target);
+    return RectI{carried.x(), carried.y(), carried.width(), carried.height()};
+}
+
+WorkspaceId PlacementController::workspaceOfRoute(ViewId id, const PhosphorRules::RuleAction& route)
+{
+    const auto param = [&](QLatin1StringView key) {
+        return route.params.value(QString(key)).toString().trimmed();
+    };
+    const QString uuid = param(PhosphorEngineRules::ActionParam::TargetWorkspaceId);
+    if (const WorkspaceId known = m_compositor->workspaceByUuid(uuid.toStdString()); known.isValid()) {
+        return known;
+    }
+    const QString name = param(PhosphorEngineRules::ActionParam::TargetWorkspaceName);
+    std::vector<WorkspaceId> found;
+    for (const WorkspaceId workspace : m_compositor->orderedWorkspaces()) {
+        const WorkspaceCold* const wc = m_compositor->workspaces().cold(workspace);
+        if (wc && !name.isEmpty() && utf8ToQString(wc->name).trimmed() == name) {
+            found.push_back(workspace);
+        }
+    }
+    if (found.size() > 1) {
+        const ViewHot* const vh = m_compositor->views().hot(id);
+        for (const OutputId output :
+             {outputIdForScreenId(screenOfScreenRule(rulesForOpening(id))), vh ? vh->output : OutputId{}}) {
+            const auto there = std::ranges::find_if(found, [&](WorkspaceId workspace) {
+                return output.isValid() && m_compositor->workspaces().hot(workspace)->output == output;
+            });
+            if (there != found.end()) {
+                return *there;
+            }
+        }
+    }
+    return found.empty() ? WorkspaceId{} : found.front();
+}
+
+QString PlacementController::screenOfRules(ViewId id)
+{
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    const PhosphorRules::ResolvedActions rules = rulesForOpening(id);
+    const QString screenId = screenOfScreenRule(rules);
+    const auto named = rules.slot(QString(PhosphorEngineRules::ActionSlot::RouteWorkspace));
+    // A window on every workspace goes to none, so the output of the rule counts.
+    if (!vh || screenId.isEmpty() || !named || vh->sticky
+        || m_compositor->workspaceSwitchMode() != WorkspaceSwitchMode::PerOutput) {
+        return screenId;
+    }
+    const WorkspaceHot* const wh = m_compositor->workspaces().hot(workspaceOfRoute(id, *named));
+    const bool isPartThere =
+        wh && PhosphorIdentity::VirtualScreenId::isVirtual(screenId) && outputIdForScreenId(screenId) == wh->output;
+    return !wh || isPartThere ? screenId : QString();
+}
+
+int PlacementController::routeToWorkspace(const QString& windowId, const PhosphorRules::RuleAction& route,
+                                          QString* screenId)
+{
+    const ViewId id = resolveViewByWindowId(windowId);
+    const ViewHot* const vh = m_compositor ? m_compositor->views().hot(id) : nullptr;
+    const WorkspaceId workspace =
+        vh && !m_compositor->isRuleShieldedView(id) ? workspaceOfRoute(id, route) : WorkspaceId{};
+    if (!workspace.isValid()) {
+        return 0;
+    }
+    if (isDialogOrChild(id)) {
+        return -1; // It stays with its parent, and no other route counts.
+    }
+    const int position = static_cast<int>(m_compositor->workspacePosition(workspace));
+    if (vh->sticky) {
+        return position; // The window is on each workspace already.
+    }
+    // The caller moves the window to the output of a rule.
+    QString ruled = screenOfRules(id);
+    if (ruled.isEmpty() && m_compositor->workspaceSwitchMode() == WorkspaceSwitchMode::PerOutput) {
+        ruled = screenIdForOutput(m_compositor->workspaces().hot(workspace)->output);
+    }
+    if (!ruled.isEmpty() && screenId) {
+        *screenId = ruled;
+    }
+    (void)m_compositor->moveViewToWorkspace(m_compositor->shownTabFor(id), workspace);
+    return position;
+}
+
+void PlacementController::routeByRules(ViewId id)
+{
+    const ViewCold* const vc = m_compositor->views().cold(id);
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    const QString screenId = engineScreenForView(id);
+    if (!vh || !vc || vc->appId.empty() || vh->tabGroup.isValid() || screenId.isEmpty() || isDialogOrChild(id)
+        || m_compositor->isRuleShieldedView(id)) {
+        return;
+    }
+    const QString windowId = canonicalIdForView(id);
+    const QString ruled = screenOfRules(id);
+    const RectI frame = m_compositor->viewFrameGeometry(id);
+    // The window keeps its place on the whole output, or in the part when the rule names one.
+    const QString source =
+        PhosphorIdentity::VirtualScreenId::isVirtual(ruled) ? screenId : screenIdForOutput(vh->output);
+    (void)m_runtime->windowTracker()->applyOpenDesktopRouting(windowId, screenId);
+    m_runtime->windowTracker()->clearOpenWorkspaceRoute(windowId);
+    const OutputId output = outputIdForScreenId(ruled);
+    const ViewHot* const live = m_compositor->views().hot(id);
+    if (!live || !output.isValid() || isOnScreen(screenId, ruled)) {
+        return; // A window that is there already keeps its place.
+    }
+    const bool isInState = m_compositor->isViewFullscreen(id) || m_compositor->isViewMaximized(id);
+    if (live->output != output) {
+        // The engine hears of the window when it opens there, and not of a move.
+        m_pendingEngineScreen.insert(id.raw, screenIdForOutput(output));
+        (void)m_compositor->moveViewToOutput(id, output);
+        m_pendingEngineScreen.remove(id.raw);
+    }
+    if (const RectI carried = isInState ? RectI{} : carriedFrame(frame, source, ruled); !carried.isEmpty()) {
+        (void)m_compositor->placeOpeningView(id, m_compositor->frameToContentGeometry(id, carried));
+    }
+}
+
 PlacementController::OpeningPlace PlacementController::askForPlace(ViewId id)
 {
     using PhosphorEngine::WindowPlacement;
@@ -4751,26 +4991,43 @@ PlacementController::OpeningPlace PlacementController::askForPlace(ViewId id)
     const QString screenId = engineScreenForView(id);
     const OutputId outputBefore = vh->output;
     const bool isMaximized = m_compositor->isViewMaximized(id);
-    OpeningPlace place{.view = id};
+    OpeningPlace place{.view = id, .workspaceBefore = vh->workspace};
     int x = 0;
     int y = 0;
     int width = 0;
     int height = 0;
     bool shouldSnap = false;
     const QScopedValueRollback<OpeningPlace*> guard(m_askedPlace, &place);
-    const auto carriedTo = [&](OutputId target) {
-        const RectI own = m_compositor->viewFrameGeometry(id);
-        const OutputHot* const from = m_compositor->outputs().hot(outputBefore);
-        const OutputHot* const to = m_compositor->outputs().hot(target);
-        if (own.isEmpty() || !from || !to) {
-            return RectI{};
+    // A rule can ask for the workspace of the window, so the rules answer before the engine moves it.
+    const RectI frameBefore = m_compositor->viewFrameGeometry(id);
+    const PhosphorRules::ResolvedActions rules = rulesForOpening(id);
+    const QString ruledScreen = screenOfRules(id);
+    const auto named = rules.slot(QString(PhosphorEngineRules::ActionSlot::RouteWorkspace));
+    const bool hasNamedWorkspace = named && workspaceOfRoute(id, *named).isValid();
+    const auto takeScreenOfRules = [&] {
+        const OutputId output = outputIdForScreenId(ruledScreen);
+        if (!output.isValid() || isOnScreen(screenId, ruledScreen)) {
+            return;
         }
-        const auto toQRect = [](const RectI& rect) {
-            return QRect(rect.x, rect.y, rect.width, rect.height);
-        };
-        const QRect carried = PhosphorEngine::GeometryUtils::carryRectOntoArea(toQRect(own), toQRect(from->workArea()),
-                                                                               toQRect(to->workArea()));
-        return RectI{carried.x(), carried.y(), carried.width(), carried.height()};
+        place.output = output;
+        const bool isPart = PhosphorIdentity::VirtualScreenId::isVirtual(ruledScreen);
+        const RectI& saved = place.frame;
+        const bool isSaved = place.isFloating && place.hasRecordOfFloat && !saved.isEmpty();
+        const bool isThere = isSaved && !place.isSizeOnly && m_compositor->outputForFrame(saved) == output
+            && (!isPart
+                || m_runtime->screenManager()->virtualScreenAt(
+                       QRect(saved.x, saved.y, saved.width, saved.height).center(), screenIdForOutput(output))
+                    == ruledScreen);
+        if (!isThere) {
+            RectI own = frameBefore;
+            if (isSaved) {
+                own.width = saved.width;
+                own.height = saved.height;
+            }
+            place.frame = carriedFrame(own, isPart ? screenId : screenIdForOutput(outputBefore), ruledScreen);
+        }
+        place.isSizeOnly = false;
+        place.isOnlyOutput = isMaximized && !place.frame.isEmpty();
     };
     if (const auto* const snap = windows->snapEngine(); snap && snap->isWindowExcluded(windowId, screenId)) {
         // The engine gives the record of the app to a window before it looks at the size. So a splash that is too small
@@ -4778,16 +5035,7 @@ PlacementController::OpeningPlace PlacementController::askForPlace(ViewId id)
         (void)windows->applyOpenDesktopRouting(windowId, screenId);
         windows->clearOpenWorkspaceRoute(windowId);
         // The route of the engine makes a tile of each window where the other output tiles, also of this one.
-        if (const auto route = m_verdictEvaluator.resolve(buildWindowQuery(id))
-                                   .slot(QString(PhosphorEngineRules::ActionSlot::RouteScreen))) {
-            const OutputId target = outputIdForScreenId(
-                route->params.value(QString(PhosphorEngineRules::ActionParam::TargetScreenId)).toString().trimmed());
-            if (target.isValid() && target != outputBefore) {
-                place.output = target;
-                place.frame = carriedTo(target);
-                place.isOnlyOutput = isMaximized && !place.frame.isEmpty();
-            }
-        }
+        takeScreenOfRules();
         return place;
     }
     auto& records = windows->service()->placementStore();
@@ -4813,11 +5061,23 @@ PlacementController::OpeningPlace PlacementController::askForPlace(ViewId id)
     // The frame of now is the one of the state. The client chooses its size when the window leaves it.
     place.isOnlyOutput = isMaximized && place.hasOwnSize && !place.frame.isEmpty();
     if (place.hasOwnSize && !isMaximized && !place.frame.isEmpty()) {
-        // The engine carries a window to the output of a rule with the size of an earlier window of the app.
-        if (const RectI carried = carriedTo(place.output); !carried.isEmpty()) {
+        // The engine carries a window to the output of a rule with the size of an earlier window of the app. It gives
+        // no part of the output.
+        const bool isPartOfRule = PhosphorIdentity::VirtualScreenId::isVirtual(ruledScreen)
+            && outputIdForScreenId(ruledScreen) == place.output;
+        const QString from = isPartOfRule ? screenId : screenIdForOutput(outputBefore);
+        const QString to = isPartOfRule ? ruledScreen : screenIdForOutput(place.output);
+        if (const RectI carried =
+                isPartOfRule && isOnScreen(screenId, ruledScreen) ? frameBefore : carriedFrame(frameBefore, from, to);
+            !carried.isEmpty()) {
             place.frame = carried;
         }
     }
+    if (hasNamedWorkspace) {
+        // The engine gives no output beside a workspace with a name, and here such a workspace can show on all of them.
+        takeScreenOfRules();
+    }
+    // Unlike for a route, a rule for a float can name the mode.
     if (place.isFloating && !place.hasRecordOfFloat
         && !m_verdictEvaluator.resolve(buildWindowQuery(id)).slot(QString(PhosphorEngineRules::ActionSlot::Float))) {
         // The engine has only zones and floats, so a window without a zone is a float for it. Here such a window is
@@ -4853,9 +5113,8 @@ RectI PlacementController::handleViewOpening(ViewId id)
         // A window of a fixed size can be a splash that the engine leaves out for its size. The map knows the size.
         return {};
     }
-    const PhosphorRules::ResolvedActions rules = m_verdictEvaluator.resolve(buildWindowQuery(id));
-    if (rules.slot(QString(PhosphorEngineRules::ActionSlot::OpenFullscreen))
-        || rules.slot(QString(PhosphorEngineRules::ActionSlot::RouteScreen))) {
+    if (m_verdictEvaluator.resolve(buildWindowQuery(id)).slot(QString(PhosphorEngineRules::ActionSlot::OpenFullscreen))
+        || rulesForOpening(id).slot(QString(PhosphorEngineRules::ActionSlot::RouteScreen))) {
         // The map asks. Then the window has its state, and the engine knows the frame that goes to the other output.
         return {};
     }
@@ -4924,6 +5183,11 @@ void PlacementController::giveBackPlace(const OpeningPlace& place)
 
 PlacementController::OpeningPlace PlacementController::refreshedPlace(OpeningPlace place)
 {
+    if (const ViewHot* const vh = m_compositor->views().hot(place.view);
+        vh && vh->workspace != place.workspaceBefore && isDialogOrChild(place.view)) {
+        // The client gave the window a parent after its first configure. A dialog stays with its parent.
+        (void)m_compositor->moveViewToWorkspace(place.view, place.workspaceBefore);
+    }
     if (place.isZone) {
         auto* const windows = m_runtime->windowTracker();
         const QString windowId = canonicalIdForView(place.view);
@@ -5065,6 +5329,8 @@ void PlacementController::handleViewMapped(ViewId id)
         if (isAsked || canAskForPlace(id)) {
             storeOwnFrame(id);
             takeOpeningPlace(isAsked ? refreshedPlace(m_openingPlaces.take(id.raw)) : askForPlace(id));
+        } else {
+            routeByRules(id);
         }
         // The place can send a configure, and a client that is gone takes its view with it.
         const ViewHot* const vh = m_compositor->views().hot(id);

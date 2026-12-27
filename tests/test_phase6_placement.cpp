@@ -14974,6 +14974,11 @@ private Q_SLOTS:
                                        "rule screen, a small window",
                                        "rule screen that tiles, a small window",
                                        "rule screen, maximized",
+                                       "rule screen, fullscreen",
+                                       "rule desktop, fullscreen",
+                                       "rule desktop, X11 above",
+                                       "rule desktop, X11 dialog",
+                                       "rule name, X11 dialog",
                                        "rule float",
                                        "last zone",
                                        "empty zone of a layout",
@@ -15062,8 +15067,10 @@ private Q_SLOTS:
         } else if (what == QStringLiteral("rule zone")) {
             QVERIFY(rule(Action::SnapToZone, {{QString(Param::Zones), QJsonArray{2}}}));
             wantsZone = true;
-        } else if (what == QStringLiteral("rule desktop")) {
+        } else if (what.startsWith(QStringLiteral("rule desktop"))) {
             QVERIFY(rule(Action::RouteToDesktop, {{QString(Param::TargetDesktop), 2}}));
+        } else if (what.startsWith(QStringLiteral("rule name"))) {
+            QVERIFY(rule(Action::RouteToWorkspace, {{QString(Param::TargetWorkspaceName), QStringLiteral("second")}}));
         } else if (what.startsWith(QStringLiteral("rule screen"))) {
             if (what.endsWith(QStringLiteral("larger window"))) {
                 QVERIFY(f.open(0, "app.new", 300, 200));
@@ -15162,7 +15169,8 @@ private Q_SLOTS:
             QVERIFY2(!runtime->autotileEngine()->heldKeyForWindow(idOf(vid)), qPrintable(got));
         }
         QVERIFY2((workspace == second)
-                     == (what == QStringLiteral("rule desktop") || what == QStringLiteral("rule zone and desktop")),
+                     == ((what.startsWith(QStringLiteral("rule desktop")) && !what.endsWith(QStringLiteral("dialog")))
+                         || what == QStringLiteral("rule zone and desktop")),
                  qPrintable(got));
         QVERIFY2((output == f.comp.outputByName("OUT-2")) == what.startsWith(QStringLiteral("rule screen")),
                  qPrintable(got));
@@ -15174,6 +15182,10 @@ private Q_SLOTS:
             QCOMPARE(f.windows[1].lastConfigureWidth, 0);
             return;
         }
+        if (what.endsWith(QStringLiteral("fullscreen"))) {
+            QVERIFY(f.comp.isViewFullscreen(vid));
+            return;
+        }
         if (isSnapping && what.startsWith(QStringLiteral("rule screen"))) {
             QCOMPARE(QSize(vh->geometry.width, vh->geometry.height), own);
             QVERIFY(isOnTiling || !f.comp.isViewTiled(vid));
@@ -15183,6 +15195,507 @@ private Q_SLOTS:
         }
         QVERIFY2(isFloating == (what == QStringLiteral("rule float") || what == QStringLiteral("return as a float")),
                  qPrintable(got));
+    }
+
+    /// A window rule names a workspace, and a new window goes there. The workspace in view stays.
+    void testARuleSendsANewWindowToAWorkspaceByItsName_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<QString>("what");
+        for (const char* const mode : {"snapping", "tiling", "scrolling"}) {
+            for (const char* const what : {"name",
+                                           "renamed, by its id",
+                                           "unknown name",
+                                           "unknown name beside a number",
+                                           "name beside a number",
+                                           "name, fullscreen",
+                                           "name, maximized",
+                                           "name, a small window",
+                                           "name beside an output",
+                                           "name beside an output, a small window",
+                                           "name beside an output, fullscreen",
+                                           "per output",
+                                           "per output, a small window",
+                                           "per output, fullscreen",
+                                           "per output, beside another output",
+                                           "per output, the name is on both",
+                                           "per output, on both beside another output",
+                                           "per output, sticky beside another output",
+                                           "name, a rule floats it",
+                                           "name, floating",
+                                           "name, minimized",
+                                           "per output, floating",
+                                           "name, from the session of its client"}) {
+                QTest::addRow("%s, %s", mode, what) << QString::fromLatin1(mode) << QString::fromLatin1(what);
+            }
+        }
+        QTest::addRow("snapping, name beside an output, a float comes back")
+            << QStringLiteral("snapping") << QStringLiteral("name beside an output, a float comes back");
+        QTest::addRow("snapping, name and zone") << QStringLiteral("snapping") << QStringLiteral("name and zone");
+        QTest::addRow("snapping, per output, and zone")
+            << QStringLiteral("snapping") << QStringLiteral("per output, and zone");
+    }
+    void testARuleSendsANewWindowToAWorkspaceByItsName()
+    {
+        QFETCH(const QString, mode);
+        QFETCH(const QString, what);
+        namespace Action = PhosphorEngineRules::ActionType;
+        namespace Param = PhosphorEngineRules::ActionParam;
+        const bool isFloating = what.endsWith(QStringLiteral("floats it"))
+            || what.endsWith(QStringLiteral("comes back")) || what.endsWith(QStringLiteral(", floating"));
+        const bool isMinimized = what.endsWith(QStringLiteral("minimized"));
+        const bool isSticky = what.contains(QStringLiteral("sticky"));
+        const bool isSnapping = mode == QStringLiteral("snapping");
+        const bool isPerOutput = what.startsWith(QStringLiteral("per output"));
+        const bool hasZone = what.endsWith(QStringLiteral("and zone"));
+        const bool isFullscreen = what.endsWith(QStringLiteral("fullscreen"));
+        const bool isMaximized = what.endsWith(QStringLiteral("maximized"));
+        const bool isSmall = what.endsWith(QStringLiteral("a small window"));
+        const bool isBesideOutput = what.startsWith(QStringLiteral("name beside an output"));
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-namedrule")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        auto* const windows = f.placement->runtime()->windowTracker();
+        const OutputId first = f.comp.outputByName("OUT-1");
+        const OutputId second = f.comp.outputByName("OUT-2");
+        if (isPerOutput) {
+            f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+            QVERIFY(f.settle());
+        }
+        const WorkspaceId home = f.comp.activeWorkspaceForOutput(first);
+        const WorkspaceId numbered = f.comp.createWorkspace("numbered", first);
+        const WorkspaceId mail = f.comp.createWorkspace("mail", isPerOutput ? second : first);
+        WorkspaceId target = mail;
+        if (what.contains(QStringLiteral("on both beside"))) {
+            QVERIFY(f.comp.createWorkspace("mail", first).isValid()); // The output of the rule has the other one.
+        } else if (what.endsWith(QStringLiteral("on both"))) {
+            target = f.comp.createWorkspace("mail", first);
+        } else if (what.startsWith(QStringLiteral("unknown name"))) {
+            target = what.endsWith(QStringLiteral("number")) ? numbered : home;
+        }
+        QVERIFY(home.isValid() && numbered.isValid() && mail.isValid() && target.isValid());
+        const OutputId targetOutput = f.comp.workspaces().hot(target)->output.isValid()
+            ? f.comp.workspaces().hot(target)->output
+            : (isBesideOutput ? second : first);
+        const QString targetScreen = targetOutput == second ? QStringLiteral("OUT-2") : QStringLiteral("OUT-1");
+        for (const WorkspaceId workspace : {home, target}) {
+            if (isSnapping) {
+                for (const char* const screen : {"OUT-1", "OUT-2"}) {
+                    f.assignColumns(QString::fromLatin1(screen), static_cast<int>(f.comp.workspacePosition(workspace)));
+                }
+            } else {
+                QVERIFY(mode == QStringLiteral("scrolling")
+                            ? f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll)
+                            : f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+            }
+        }
+        QVERIFY(f.settle());
+        f.comp.injectPointerMotionAbsolute(1, 600, 400);
+        QVERIFY(f.open(0, "app.neighbor", 300, 200));
+        const ViewId neighbor = f.comp.stackingOrder().back();
+        QCOMPARE(f.comp.views().hot(neighbor)->workspace, home);
+
+        QJsonObject named{{QString(Param::TargetWorkspaceName), QStringLiteral("mail")}};
+        if (what.startsWith(QStringLiteral("unknown name"))) {
+            named[QString(Param::TargetWorkspaceName)] = QStringLiteral("nowhere");
+        } else if (what.startsWith(QStringLiteral("renamed"))) {
+            named[QString(Param::TargetWorkspaceId)] = QString::fromStdString(f.comp.workspaces().cold(mail)->uuid);
+            QVERIFY(f.comp.setWorkspaceName(mail, "letters"));
+            QVERIFY(f.comp.setWorkspaceName(numbered, "mail"));
+        }
+        QVERIFY(f.setRule("app.new", QString(Action::RouteToWorkspace), named));
+        if (what.endsWith(QStringLiteral("a number"))) {
+            QVERIFY(f.setRule("app.new", QString(Action::RouteToDesktop),
+                              {{QString(Param::TargetDesktop), static_cast<int>(f.comp.workspacePosition(numbered))}}));
+        }
+        if (isBesideOutput || what.endsWith(QStringLiteral("beside another output"))) {
+            QVERIFY(
+                f.setRule("app.new", QString(Action::RouteToScreen),
+                          {{QString(Param::TargetScreenId),
+                            what == QStringLiteral("per output, beside another output") ? QStringLiteral("OUT-1")
+                                                                                        : QStringLiteral("OUT-2")}}));
+        }
+        if (hasZone) {
+            QVERIFY(f.setRule("app.new", QString(Action::SnapToZone), {{QString(Param::Zones), QJsonArray{2}}}));
+        }
+
+        if (what.endsWith(QStringLiteral("floats it"))) {
+            QVERIFY(f.setRule("app.new", QString(Action::Float), {}));
+        }
+        const RectI saved{1300, 200, 340, 260};
+        if (what.endsWith(QStringLiteral("comes back"))) {
+            QVERIFY(f.open(2, "app.new", 300, 200));
+            QVERIFY(f.comp.activateWorkspace(target, targetOutput));
+            QVERIFY(f.settle());
+            const ViewId before = f.comp.stackingOrder().back();
+            QCOMPARE(f.comp.views().hot(before)->workspace, target);
+            f.floatWindow(before);
+            QVERIFY(f.settle());
+            QVERIFY(f.moveWindowTo(before, saved));
+            f.windows[2].destroy();
+            f.client.pump(f.comp);
+            QVERIFY(f.comp.activateWorkspace(home, first));
+            QVERIFY(f.settle());
+        }
+
+        const RectI besideBefore = f.comp.viewFrameGeometry(neighbor);
+        const QSize own = isSmall ? QSize(180, 120) : QSize(300, 200);
+        const bool isFloatingBefore = what.endsWith(QStringLiteral(", floating"));
+        if (isSticky || isFloatingBefore || isMinimized || what.endsWith(QStringLiteral("of its client"))) {
+            TestToplevel& w = f.windows[1];
+            QVERIFY(w.createUnmapped(f.client, f.comp, "", "New"));
+            const ViewId unmapped = f.comp.views().ids().back();
+            if (isSticky) {
+                QVERIFY(f.comp.setViewSticky(unmapped, true));
+            } else if (isFloatingBefore || isMinimized) {
+                f.comp.views().hot(unmapped)->floating = isFloatingBefore;
+                f.comp.views().hot(unmapped)->minimized = isMinimized;
+            } else {
+                ViewHot* const vh = f.comp.views().hot(unmapped);
+                vh->geometry = RectI{500, 300, own.width(), own.height()};
+                vh->pendingGeometry = vh->geometry;
+                vh->hasExplicitGeometry = true;
+                vh->hasRestoredFreePlace = true;
+            }
+            xdg_toplevel_set_app_id(w.toplevel, "app.new");
+            QVERIFY(w.commitSize(f.client, f.comp, own.width(), own.height(), w.lastConfigureSerial));
+        } else {
+            QVERIFY(f.windows[1].create(f.client, f.comp, "app.new", "New", own.width(), own.height(),
+                                        [&](xdg_toplevel* toplevel) {
+                                            if (isFullscreen) {
+                                                xdg_toplevel_set_fullscreen(toplevel, nullptr);
+                                            } else if (isMaximized) {
+                                                xdg_toplevel_set_maximized(toplevel);
+                                            }
+                                        }));
+        }
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        ViewId vid;
+        for (const ViewId id : f.comp.views().ids()) {
+            if (f.comp.views().cold(id)->appId == "app.new") {
+                vid = id;
+            }
+        }
+        QVERIFY(vid.isValid());
+        const QString windowId = f.placement->canonicalIdForView(vid);
+        const auto now = [&] {
+            const ViewHot* const hot = f.comp.views().hot(vid);
+            const RectI rect = f.comp.viewFrameGeometry(vid);
+            return QStringLiteral("workspace %1, output %2, tiled %3, floating %4, zone %5, frame %6 %7 %8 %9")
+                .arg(QString::fromStdString(f.comp.workspaces().cold(hot->workspace)->name))
+                .arg(hot->output == second ? 2 : 1)
+                .arg(f.comp.isViewTiled(vid))
+                .arg(hot->floating)
+                .arg(windows->getZoneForWindow(windowId).isEmpty() ? QStringLiteral("none") : QStringLiteral("yes"))
+                .arg(rect.x)
+                .arg(rect.y)
+                .arg(rect.width)
+                .arg(rect.height);
+        };
+        const QString got = now();
+        if (isSticky) {
+            // It is on each workspace already, so the rule for the output is the one that counts.
+            QVERIFY2(f.comp.views().hot(vid)->sticky && f.comp.views().hot(vid)->output == second, qPrintable(got));
+            return;
+        }
+        QVERIFY2(f.comp.views().hot(vid)->workspace == target, qPrintable(got));
+        QVERIFY2(f.comp.views().hot(vid)->output == targetOutput, qPrintable(got));
+        const RectI area = f.comp.outputs().hot(targetOutput)->logicalGeometry;
+        const RectI frame = f.comp.viewFrameGeometry(vid);
+        QVERIFY2(frame.x >= area.x && frame.y >= area.y && frame.x + frame.width <= area.x + area.width
+                     && frame.y + frame.height <= area.y + area.height,
+                 qPrintable(got));
+        // A tiling engine hears of the window when the workspace shows, and floats it then.
+        QVERIFY2(f.comp.views().hot(vid)->floating == isFloating || !isSnapping, qPrintable(got));
+        QCOMPARE(windows->getZoneForWindow(windowId).isEmpty(), !hasZone);
+        QCOMPARE(f.comp.isViewFullscreen(vid), isFullscreen);
+        QCOMPARE(f.comp.isViewMaximized(vid), isMaximized);
+        QCOMPARE(f.comp.views().hot(vid)->minimized, isMinimized);
+        if (what.endsWith(QStringLiteral("comes back"))) {
+            QCOMPARE(frame, saved);
+        } else if (isSnapping && !hasZone && !isMaximized && !isFullscreen) {
+            QCOMPARE(QSize(f.comp.views().hot(vid)->geometry.width, f.comp.views().hot(vid)->geometry.height), own);
+        }
+
+        // Nothing changes in view, and the keyboard stays with a window that shows.
+        QCOMPARE(f.comp.activeWorkspaceForOutput(first), home);
+        if (target != home) {
+            // No engine keeps a place for the window where it opened.
+            QCOMPARE(f.comp.viewFrameGeometry(neighbor), besideBefore);
+        }
+        QVERIFY(f.comp.activeWorkspaceForOutput(targetOutput) != target || target == home);
+        if (target != home) {
+            QCOMPARE(f.comp.activeView(), neighbor);
+        }
+
+        // The workspace shows, and the window is there. It has a tile where the workspace tiles.
+        QVERIFY(f.comp.activateWorkspace(target, targetOutput));
+        QVERIFY(f.settle());
+        QVERIFY2(f.comp.isViewVisibleOnActiveWorkspace(vid) || isMinimized, qPrintable(now()));
+        QVERIFY2(f.comp.views().hot(vid)->workspace == target && f.comp.views().hot(vid)->output == targetOutput,
+                 qPrintable(now()));
+        QVERIFY2(f.comp.views().hot(vid)->floating == isFloating, qPrintable(now()));
+        if (hasZone) {
+            const QString zone = windows->getZoneForWindow(windowId);
+            QCOMPARE(f.comp.viewFrameGeometry(vid), f.zoneFrame(zone, targetScreen));
+        }
+        if (!isSnapping && !isFullscreen && !isMaximized && !isSmall && !isFloating && !isMinimized) {
+            QVERIFY2(f.comp.isViewTiled(vid), qPrintable(now()));
+            QVERIFY2(f.comp.viewFrameGeometry(vid).width > own.width(), qPrintable(now()));
+        }
+    }
+
+    /// A rule sends a fullscreen window to a workspace. The user moves it to another output, and it stays there when it
+    /// leaves fullscreen.
+    void testARuleDoesNotTakeAMovedWindowBack()
+    {
+        namespace Action = PhosphorEngineRules::ActionType;
+        namespace Param = PhosphorEngineRules::ActionParam;
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-rulemoved")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        QVERIFY(f.settle());
+        const OutputId first = f.comp.outputByName("OUT-1");
+        const OutputId second = f.comp.outputByName("OUT-2");
+        const WorkspaceId home = f.comp.activeWorkspaceForOutput(first);
+        const WorkspaceId mail = f.comp.createWorkspace("mail", second);
+        for (const WorkspaceId workspace : {home, mail}) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.setRule("app.new", QString(Action::RouteToWorkspace),
+                          {{QString(Param::TargetWorkspaceName), QStringLiteral("mail")}}));
+        f.comp.injectPointerMotionAbsolute(1, 600, 400);
+        QVERIFY(f.windows[1].create(f.client, f.comp, "app.new", "New", 300, 200, [&](xdg_toplevel* toplevel) {
+            xdg_toplevel_set_fullscreen(toplevel, nullptr);
+        }));
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        const ViewId vid = f.comp.views().ids().back();
+        QCOMPARE(f.comp.views().hot(vid)->workspace, mail);
+        QVERIFY(f.comp.moveViewToWorkspace(vid, home));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output, first);
+        QVERIFY(f.comp.setViewFullscreen(vid, false));
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->output, first);
+        QCOMPARE(f.comp.views().hot(vid)->workspace, home);
+        QVERIFY(f.comp.isViewTiled(vid));
+    }
+
+    /// A rule names an output or a part of it. A window that has a place of its own keeps it there.
+    void testARuleForAnOutputKeepsThePlaceOfTheWindow_data()
+    {
+        QTest::addColumn<QString>("what");
+        for (const char* const what : {"restored there",
+                                       "restored on another output",
+                                       "restored, beside a name",
+                                       "a part",
+                                       "a part, beside a name",
+                                       "the other part, beside a name",
+                                       "a part, beside a name and a zone",
+                                       "restored, a part",
+                                       "for a wide screen, fullscreen",
+                                       "for the color scheme, fullscreen",
+                                       "for another color scheme, fullscreen",
+                                       "for a window class, fullscreen",
+                                       "for its desktop file",
+                                       "for no tiny window",
+                                       "for a title without a word, fullscreen",
+                                       "for its desktop file, fullscreen",
+                                       "for its caption, fullscreen",
+                                       "for no narrow screen, fullscreen",
+                                       "for a window that a rule leaves out, fullscreen",
+                                       "an output that is not there, fullscreen"}) {
+            QTest::newRow(what) << QString::fromLatin1(what);
+        }
+    }
+    void testARuleForAnOutputKeepsThePlaceOfTheWindow()
+    {
+        QFETCH(const QString, what);
+        namespace Action = PhosphorEngineRules::ActionType;
+        namespace Param = PhosphorEngineRules::ActionParam;
+        const bool isRestored = what.startsWith(QStringLiteral("restored"));
+        const bool isThere = what == QStringLiteral("restored there");
+        const bool isPart = what.contains(QStringLiteral("part"));
+        const bool isFromPart = what.startsWith(QStringLiteral("the other part"));
+        const bool hasZone = what.endsWith(QStringLiteral("a zone"));
+        const bool isFullscreen = what.endsWith(QStringLiteral("fullscreen"));
+        const bool isGone = what.startsWith(QStringLiteral("an output that is not there"));
+        const bool isLeftOut = what.startsWith(QStringLiteral("for a window that a rule leaves out"));
+        // The engine knows no window class, no caption without additions and no width of the screen in pixels. It
+        // takes no route from such a rule for any window.
+        const bool isElsewhere = isLeftOut || what.startsWith(QStringLiteral("for another color scheme"))
+            || what.startsWith(QStringLiteral("for a window class"))
+            || what.startsWith(QStringLiteral("for its caption"))
+            || what.startsWith(QStringLiteral("for no narrow screen"))
+            || what.startsWith(QStringLiteral("for a title"));
+        const bool stays = isGone || isElsewhere;
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-ruleplace")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        const OutputId first = f.comp.outputByName("OUT-1");
+        const OutputId second = f.comp.outputByName("OUT-2");
+        const WorkspaceId home = f.comp.activeWorkspace();
+        const WorkspaceId mail = f.comp.createWorkspace("mail", first);
+        const QString output = QStringLiteral("OUT-2");
+        const QString part = PhosphorIdentity::VirtualScreenId::make(output, 1);
+        if (isPart) {
+            PhosphorScreens::VirtualScreenConfig config{output, {}};
+            for (int i = 0; i < 2; ++i) {
+                config.screens.append({PhosphorIdentity::VirtualScreenId::make(output, i), output, QString::number(i),
+                                       QRectF(i / 2.0, 0, 0.5, 1), i});
+            }
+            QVERIFY(f.placement->runtime()->screenManager()->setVirtualScreenConfig(output, config));
+            QVERIFY(f.settle());
+        }
+        const QString screen = isPart ? part : isGone ? QStringLiteral("OUT-9") : output;
+        const QJsonObject screenParams{{QString(Param::TargetScreenId), screen}};
+        if (what.startsWith(QStringLiteral("for "))) {
+            using PhosphorRules::MatchExpression;
+            const auto leaf = [](PhosphorRules::Field field, const QString& value) {
+                return MatchExpression::makeLeaf(field, PhosphorRules::Operator::Equals, value);
+            };
+            const QString scheme = f.placement->runtime()->settings()->colorSchemeToken();
+            QVERIFY(!scheme.isEmpty());
+            const MatchExpression isOfScheme = leaf(PhosphorRules::Field::ColorScheme, scheme);
+            const MatchExpression isApp = leaf(PhosphorRules::Field::AppId, QStringLiteral("app.new"));
+            const MatchExpression isNarrow =
+                MatchExpression::makeLeaf(PhosphorRules::Field::ScreenWidth, PhosphorRules::Operator::Equals, 640);
+            const QHash<QString, MatchExpression> facts{
+                {QStringLiteral("for a wide screen"),
+                 leaf(PhosphorRules::Field::ScreenOrientation, QStringLiteral("landscape"))},
+                {QStringLiteral("for the color scheme"), isOfScheme},
+                {QStringLiteral("for another color scheme"), MatchExpression::makeNone({isOfScheme})},
+                {QStringLiteral("for a window class"),
+                 leaf(PhosphorRules::Field::WindowClass, QStringLiteral("app.new"))},
+                {QStringLiteral("for its desktop file"),
+                 leaf(PhosphorRules::Field::DesktopFile, QStringLiteral("app.new"))},
+                {QStringLiteral("for its caption"), leaf(PhosphorRules::Field::CaptionNormal, QStringLiteral("New"))},
+                {QStringLiteral("for no narrow screen"), MatchExpression::makeNone({isNarrow})},
+                {QStringLiteral("for no tiny window"),
+                 MatchExpression::makeNone(
+                     {MatchExpression::makeLeaf(PhosphorRules::Field::Width, PhosphorRules::Operator::LessThan, 100),
+                      MatchExpression::makeLeaf(PhosphorRules::Field::Height, PhosphorRules::Operator::LessThan,
+                                                100)})},
+                {QStringLiteral("for a title without a word"),
+                 MatchExpression::makeLeaf(PhosphorRules::Field::Title, PhosphorRules::Operator::Regex,
+                                           QStringLiteral("^(?!.*Preferences).*$"))},
+                {QStringLiteral("for a window that a rule leaves out"), isApp},
+            };
+            const auto known = facts.constFind(what.section(QLatin1Char(','), 0, 0));
+            QVERIFY(known != facts.cend());
+            const auto add = [&f](const PhosphorRules::Rule& rule) {
+                return f.placement->runtime()->ruleService()->addRule(
+                    QString::fromUtf8(QJsonDocument(rule.toJson()).toJson(QJsonDocument::Compact)));
+            };
+            if (isLeftOut) {
+                PhosphorRules::Rule exclusion;
+                exclusion.id = QUuid::createUuid();
+                exclusion.name = what;
+                exclusion.priority = 100;
+                exclusion.match = isApp;
+                exclusion.actions = {PhosphorRules::RuleAction{QString(Action::ExcludePlacement), {}}};
+                QVERIFY(add(exclusion));
+            }
+            PhosphorRules::Rule rule;
+            rule.id = QUuid::createUuid();
+            rule.name = what;
+            rule.match = MatchExpression::makeAll({isApp, *known});
+            rule.actions = {PhosphorRules::RuleAction{QString(Action::RouteToScreen), screenParams}};
+            QVERIFY(add(rule));
+            QVERIFY(f.settle());
+        } else {
+            QVERIFY(f.setRule("app.new", QString(Action::RouteToScreen), screenParams));
+        }
+        const bool hasName = what.contains(QStringLiteral("a name"));
+        if (hasName) {
+            QVERIFY(f.setRule("app.new", QString(Action::RouteToWorkspace),
+                              {{QString(Param::TargetWorkspaceName), QStringLiteral("mail")}}));
+        }
+        QString zone;
+        if (hasZone) {
+            const int position = static_cast<int>(f.comp.workspacePosition(mail));
+            for (int i = 0; i < 2; ++i) {
+                zone = f.assignColumns(PhosphorIdentity::VirtualScreenId::make(output, i), position, 1);
+            }
+            QVERIFY(f.setRule("app.new", QString(Action::SnapToZone), {{QString(Param::Zones), QJsonArray{2}}}));
+        }
+        QVERIFY(f.settle());
+        if (isFromPart) {
+            // A new window opens on the output of the active window.
+            QVERIFY(f.open(2, "app.stays", 300, 200));
+            const ViewId stays = f.comp.stackingOrder().back();
+            QVERIFY(f.comp.moveViewToOutput(stays, second));
+            QVERIFY(f.moveWindowTo(stays, RectI{1220, 200, 300, 200}));
+            f.comp.injectPointerMotionAbsolute(1, 1350, 300);
+        } else {
+            f.comp.injectPointerMotionAbsolute(1, 200, 400);
+        }
+        TestToplevel& w = f.windows[1];
+        const RectI own{isThere ? 1500 : 300, 140, 320, 240};
+        if (isRestored) {
+            QVERIFY(w.createUnmapped(f.client, f.comp, "", "New"));
+            const ViewId unmapped = f.comp.views().ids().back();
+            QVERIFY(f.comp.moveViewToOutput(unmapped, isThere ? second : first));
+            ViewHot* const vh = f.comp.views().hot(unmapped);
+            vh->geometry = own;
+            vh->pendingGeometry = own;
+            vh->hasExplicitGeometry = true;
+            vh->hasRestoredFreePlace = true;
+            xdg_toplevel_set_app_id(w.toplevel, "app.new");
+            QVERIFY(w.commitSize(f.client, f.comp, own.width, own.height, w.lastConfigureSerial));
+        } else {
+            const char* const title = what.startsWith(QStringLiteral("for a title")) ? "" : "New";
+            // The client of a fullscreen window that stays draws the size of its output.
+            const RectI drawn = stays ? f.comp.outputs().hot(first)->logicalGeometry : own;
+            QVERIFY(
+                w.create(f.client, f.comp, "app.new", title, drawn.width, drawn.height, [&](xdg_toplevel* toplevel) {
+                    if (isFullscreen) {
+                        xdg_toplevel_set_fullscreen(toplevel, nullptr);
+                    }
+                }));
+        }
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        const ViewId vid = f.comp.views().ids().back();
+        QCOMPARE(QString::fromStdString(f.comp.views().cold(vid)->appId), QStringLiteral("app.new"));
+        const RectI now = f.comp.views().hot(vid)->geometry;
+        const QByteArray got =
+            QStringLiteral("%1 %2 %3 %4").arg(now.x).arg(now.y).arg(now.width).arg(now.height).toUtf8();
+        QCOMPARE(f.comp.views().hot(vid)->workspace, hasName ? mail : home);
+        QCOMPARE(f.comp.views().hot(vid)->output, stays ? first : second);
+        if (isFullscreen) {
+            QVERIFY(f.comp.isViewFullscreen(vid));
+            QCOMPARE(now, f.comp.outputs().hot(stays ? first : second)->logicalGeometry);
+        } else if (hasZone) {
+            QVERIFY(f.comp.activateWorkspace(mail, second));
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.viewFrameGeometry(vid), f.zoneFrame(zone, part));
+        } else if (isPart) {
+            const RectI& area = f.comp.outputs().hot(second)->logicalGeometry;
+            QVERIFY2(now.x >= area.x + area.width / 2 && now.x + now.width <= area.x + area.width, got.constData());
+            QCOMPARE(QSize(now.width, now.height), QSize(own.width, own.height));
+        } else {
+            // The corner keeps its place on the output. A new window has the first corner of the work area.
+            const RectI origin = f.comp.outputs().hot(first)->workArea();
+            const RectI& before = isRestored ? own : origin;
+            const auto carried = [&](int from, int RectI::* start, int RectI::* length) {
+                const RectI source = f.comp.outputs().hot(first)->workArea();
+                const RectI target = f.comp.outputs().hot(second)->workArea();
+                return target.*start + double(from - source.*start) / (source.*length) * (target.*length);
+            };
+            const double x = isThere ? own.x : carried(before.x, &RectI::x, &RectI::width);
+            const double y = isThere ? own.y : carried(before.y, &RectI::y, &RectI::height);
+            QVERIFY2(std::abs(now.x - x) <= 1 && std::abs(now.y - y) <= 1, got.constData());
+            QCOMPARE(QSize(now.width, now.height), QSize(own.width, own.height));
+        }
     }
 
     /// A window comes back to its zone after a close and after a restart. It never shows at another place, and it keeps
@@ -15441,6 +15954,7 @@ private Q_SLOTS:
         QTest::newRow("the gap") << QStringLiteral("gap");
         QTest::newRow("the output goes") << QStringLiteral("output");
         QTest::newRow("a parent") << QStringLiteral("parent");
+        QTest::newRow("a parent, and a rule for a workspace") << QStringLiteral("parent and rule");
         QTest::newRow("fullscreen") << QStringLiteral("fullscreen");
         QTest::newRow("maximized") << QStringLiteral("maximized");
         QTest::newRow("a restored session") << QStringLiteral("restored");
@@ -15558,8 +16072,23 @@ private Q_SLOTS:
             QVERIFY(givesThePlace());
             return;
         }
-        if (change == QStringLiteral("parent")) {
+        const bool hasParent = change.startsWith(QStringLiteral("parent"));
+        const WorkspaceId home = f.comp.activeWorkspace();
+        if (hasParent) {
             QVERIFY(f.open(2, "app.parent", 300, 200));
+        }
+        if (change == QStringLiteral("parent and rule")) {
+            const WorkspaceId mail = f.comp.createWorkspace("mail");
+            QVERIFY(f.setRule("app.changes", QString(PhosphorEngineRules::ActionType::RouteToWorkspace),
+                              {{QString(PhosphorEngineRules::ActionParam::TargetWorkspaceName),
+                                QString::fromStdString(f.comp.workspaces().cold(mail)->name)}}));
+            QVERIFY(w.createUnmapped(f.client, f.comp, "app.changes", "Changes"));
+            QCOMPARE(f.comp.views().hot(f.comp.views().ids().back())->workspace, mail);
+            xdg_toplevel_set_parent(w.toplevel, f.windows[2].toplevel);
+            QVERIFY(w.commitSize(f.client, f.comp, 300, 200, w.lastConfigureSerial));
+            QCOMPARE(f.comp.views().hot(f.comp.views().ids().back())->workspace, home);
+            QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(f.comp.views().ids().back()));
+            return;
         }
         QVERIFY(w.createUnmapped(f.client, f.comp, "app.changes", "Changes"));
         QVERIFY(w.initialConfigureWidth > 0);
