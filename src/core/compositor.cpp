@@ -1791,15 +1791,19 @@ void Compositor::applyStoredEntries(std::span<const StoredOutputEntry> entries)
     syncOutputsAdaptiveSync();
 }
 
-void Compositor::attachDragIconNode(NodeId nodeId)
+void Compositor::attachDragIconNode(SurfaceId surfaceId)
 {
-    if (!nodeId.isValid() || !m_layerOverlay.isValid()) {
+    const SurfaceHot* const hot = m_surfaces.hot(surfaceId);
+    if (!hot || !hot->containerNode.isValid() || !m_layerOverlay.isValid()) {
         return;
     }
+    const NodeId nodeId = hot->containerNode;
     m_scene.reparent(nodeId, m_layerOverlay);
     m_scene.setPosition(nodeId, static_cast<std::int32_t>(std::floor(m_input.pointerX())),
                         static_cast<std::int32_t>(std::floor(m_input.pointerY())));
     m_scene.setEnabled(nodeId, true);
+    // A commit from before the start had no role yet, so it left the content hidden.
+    m_scene.setEnabled(hot->contentNode, hot->committed.mapped);
     damageAllOutputs();
 }
 

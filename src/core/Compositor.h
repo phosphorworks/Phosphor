@@ -3502,7 +3502,7 @@ public:
         return m_wlrGammaControl;
     }
 
-    void attachDragIconNode(NodeId nodeId);
+    void attachDragIconNode(SurfaceId surfaceId);
 
     /// Scene root node for a layer-shell layer (0=Background, 1=Bottom, 2=Top, 3=Overlay).
     [[nodiscard]] NodeId layerRoot(std::uint32_t layer) const noexcept

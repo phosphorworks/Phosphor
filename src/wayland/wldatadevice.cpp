@@ -1629,12 +1629,7 @@ void WlDataDeviceGlobal::wlDeviceStartDrag(wl_client* client, wl_resource* resou
     self->m_drag.iconSurface = iconId;
     self->m_drag.serial = serial;
 
-    if (iconId.isValid()) {
-        if (const SurfaceHot* const curIconSh = comp.surfaces().hot(iconId);
-            curIconSh && curIconSh->containerNode.isValid()) {
-            comp.attachDragIconNode(curIconSh->containerNode);
-        }
-    }
+    comp.attachDragIconNode(iconId);
 
     self->onPointerMotion(0, comp.input().pointerX(), comp.input().pointerY());
 }
