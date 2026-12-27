@@ -29,6 +29,8 @@ struct OutputChange
     std::optional<std::int32_t> transform;
     /// An inner value of nothing takes the VRR mode of all outputs.
     std::optional<std::optional<VrrMode>> vrr;
+    /// The adaptive sync that a display tool can set. With it, a new VRR mode does not end that adaptive sync.
+    std::optional<bool> adaptiveSync;
     std::optional<bool> hdr;
     std::optional<float> sdrBrightnessNits;
     /// The output that this one mirrors. An invalid one ends the mirror.
@@ -44,6 +46,10 @@ struct OutputChangeOptions
     bool waitsForConfirm = false;
     /// Keep the changes for the present set of monitors, after the confirmation if one is necessary.
     bool save = false;
+    /// The changes take the place of those that wait for a confirmation, so these are not saved.
+    bool replacesUnconfirmed = false;
+    /// An output that refuses its new HDR state keeps the rest of the changes, as with the configuration file.
+    bool isHdrOptional = false;
 };
 
 /// Why a list of changes does not apply. No output changed then.

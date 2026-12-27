@@ -156,6 +156,7 @@ struct Fixture
         router.stop();
         placementRouter.stop();
         owned.clear();
+        s.comp.setOutputConfigurationObserver(OutputConfigurationObserver{});
         session.reset();
         plugins.reset();
         if (placement) {
@@ -173,6 +174,36 @@ struct Fixture
     {
         QFile file(configPath());
         return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(json) == json.size();
+    }
+
+    [[nodiscard]] QJsonObject fileContent() const
+    {
+        QFile file(configPath());
+        return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+    }
+
+    /// Display profiles for OUT-1 and OUT-2. dock also has two other monitors.
+    bool setProfiles()
+    {
+        QJsonObject content = fileContent();
+        content.insert(
+            QStringLiteral("outputs"),
+            QJsonDocument::fromJson(R"([{"name": "OUT-1", "scale": 1}, {"name": "OUT-2", "scale": 1}])").array());
+        content.insert(QStringLiteral("displayProfiles"),
+                       QJsonDocument::fromJson(R"([
+            {"name": "desk", "outputs": [
+                {"name": "OUT-1", "scale": 1.5, "x": 0, "y": 0},
+                {"name": "OUT-2", "scale": 1.25, "x": -1024, "y": 30, "primary": true, "nightLight": false}]},
+            {"name": "alone", "outputs": [{"name": "OUT-1", "sdrBrightnessNits": 300}, {"name": "OUT-2", "enabled": false}]},
+            {"name": "dock", "comment": "work", "outputs": [
+                {"name": "OUT-1", "scale": 2, "note": "left"}, {"name": "OUT-2", "nightLight": false},
+                {"name": "HDMI-9"}, {"make": "ACME", "model": "Panel"}]},
+            {"name": "one", "outputs": [{"name": "OUT-1"}]},
+            {"name": "off", "outputs": [{"name": "OUT-1", "enabled": false}, {"name": "OUT-2", "enabled": false}]}
+            ])")
+                           .array());
+        return writeConfig(QJsonDocument(content).toJson())
+            && !call(QStringLiteral("config"), QStringLiteral("reload")).isError();
     }
 
     template<typename Target, typename... Args>
@@ -195,6 +226,15 @@ struct Fixture
         if (!config->reload()) {
             return false;
         }
+        // As in the program: the entries of the configuration win over the kept values.
+        s.comp.setOutputConfigurationObserver(OutputConfigurationObserver{
+            .userData = this,
+            .onStoredEntry =
+                [](void* data, OutputId id, StoredOutputEntry& entry) {
+                    auto* const self = static_cast<Fixture*>(data);
+                    self->config->applyToStoredOutput(self->s.comp, id, entry);
+                },
+        });
         config->applyTo(s.comp, nullptr, nullptr);
         PlacementControllerOptions options;
         options.enableInProcessOverlays = false;
@@ -212,6 +252,8 @@ struct Fixture
         add<PluginsIpcTarget>("plugins", plugins.get(), &router);
         add<SessionIpcTarget>("session", comp, session.get(), &router);
         add<ConfigIpcTarget>("config", config.get(), comp, nullptr, nullptr, &router);
+        static_cast<OutputsIpcTarget*>(targets.value(QStringLiteral("outputs")))
+            ->setConfig(static_cast<ConfigIpcTarget*>(targets.value(QStringLiteral("config"))));
         add<BindsIpcTarget>("binds", comp, &router);
         add<EffectsIpcTarget>("effects", comp, &router);
         static_cast<EffectsIpcTarget*>(targets.value(QStringLiteral("effects")))->setPlacementController(pc);
@@ -651,6 +693,8 @@ private Q_SLOTS:
             {"outputs.list"},
             {"outputs.configure",
              {QJsonArray{QJsonObject{{QStringLiteral("output"), f.outputName()}}}, false, false, 0}},
+            {"outputs.profiles"},
+            {"outputs.applyProfile", {QStringLiteral("notes"), 0}},
             {"plugins.status"},
             {"plugins.reload"},
             {"shortcuts.bind", {sid, QJsonArray{shortcut}}},
@@ -679,6 +723,7 @@ private Q_SLOTS:
             {"test.setDebugMode", {QStringLiteral("none")}},
         };
         QVERIFY(!f.call(QStringLiteral("shortcuts"), QStringLiteral("createSession"), {sid, QString()}).isError());
+        QVERIFY(!f.call(QStringLiteral("outputs"), QStringLiteral("saveProfile"), {pad}).isError());
         QVERIFY(!f.call(QStringLiteral("windows"), QStringLiteral("createGroup"), {win}).isError());
         QVERIFY(!f.call(QStringLiteral("windows"), QStringLiteral("bindScratchpad"),
                         {pad, win, QStringLiteral("global"), QString()})
@@ -1166,6 +1211,9 @@ private Q_SLOTS:
         row("outputs.configure", {noChange, false, false, -1}, "INVALID_ARG", "revertAfter");
         // The fixture has no file for the state.
         row("outputs.configure", {noChange, false, true}, "NOT_SUPPORTED");
+        row("outputs.applyProfile", {none}, "NO_PROFILE");
+        row("outputs.applyProfile", {QString(), -1}, "INVALID_ARG", "revertAfter");
+        row("outputs.saveProfile", {QString()}, "INVALID_ARG", "name");
 
         row("placement.retile", {none}, "NO_SCREEN");
         row("placement.resizeStep", {win, QJsonArray{QStringLiteral("middle")}, 10, 0}, "INVALID_ARG", "edges");
@@ -2575,6 +2623,461 @@ private Q_SLOTS:
         LockScreen lock;
         QVERIFY(lock.lock(f.s.comp));
         QCOMPARE(f.call(outputs, QStringLiteral("confirm")).errorCode, QStringLiteral("SESSION_LOCKED"));
+        QTRY_COMPARE(f.s.comp.outputs().hot(f.s.comp.outputByName("OUT-1"))->fractionalScale, 1.0);
+    }
+
+    void aDisplayProfileNeedsAConfirmation()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        QVERIFY(f.setProfiles());
+        const Compositor& comp = f.s.comp;
+        const auto hot = [&comp](const char* name) -> const OutputHot& {
+            return *comp.outputs().hot(comp.outputByName(name));
+        };
+        const auto apply = [&f](const char* name, int revertAfter) {
+            return f.call(QStringLiteral("outputs"), QStringLiteral("applyProfile"),
+                          {QString::fromLatin1(name), revertAfter});
+        };
+        const auto list = [&f]() {
+            return f.call(QStringLiteral("outputs"), QStringLiteral("list")).result;
+        };
+        const auto states = [&f]() {
+            QStringList found;
+            for (const QJsonValue& profile :
+                 f.call(QStringLiteral("outputs"), QStringLiteral("profiles")).result.toArray()) {
+                found.append(profile[QStringLiteral("name")].toString()
+                             + (profile[QStringLiteral("active")].toBool() ? QStringLiteral(" active") : QString())
+                             + (profile[QStringLiteral("matches")].toBool() ? QStringLiteral(" matches") : QString()));
+            }
+            return found;
+        };
+        const auto names = [&f]() {
+            QStringList found;
+            for (const QJsonValue& event : f.take("outputs.profileChanged")) {
+                found.append(event[QStringLiteral("name")].toString());
+            }
+            return found;
+        };
+        QVERIFY(f.subscribe(QStringLiteral("outputs"), QStringLiteral("profileChanged")));
+        QVERIFY(f.subscribe(QStringLiteral("outputs"), QStringLiteral("configurationReverted")));
+        QCOMPARE(states(),
+                 (QStringList{QStringLiteral("desk matches"), QStringLiteral("alone matches"), QStringLiteral("dock"),
+                              QStringLiteral("one"), QStringLiteral("off matches")}));
+        const QJsonValue before = list();
+        const QJsonObject file = f.fileContent();
+
+        // The time ends.
+        const auto applied = apply("desk", 1);
+        QVERIFY2(!applied.isError(), qPrintable(applied.errorMessage));
+        QCOMPARE(applied.result.toObject(),
+                 (QJsonObject{{QStringLiteral("revertsInSeconds"), 1}, {QStringLiteral("missing"), QJsonArray()}}));
+        QCOMPARE(hot("OUT-1").fractionalScale, 1.5);
+        QCOMPARE(hot("OUT-2").fractionalScale, 1.25);
+        QCOMPARE(QPoint(hot("OUT-2").logicalGeometry.x, hot("OUT-2").logicalGeometry.y), QPoint(-1024, 30));
+        QCOMPARE(comp.primaryOutput(), comp.outputByName("OUT-2"));
+        QCOMPARE(states().first(), QStringLiteral("desk matches"));
+        QTRY_VERIFY(
+            std::ranges::contains(f.events, QStringLiteral("outputs.configurationReverted"), &Fixture::Event::name));
+        QCOMPARE(names(), QStringList());
+        QCOMPARE(list(), before);
+        QCOMPARE(f.fileContent(), file);
+        QCOMPARE(f.call(QStringLiteral("outputs"), QStringLiteral("confirm")).errorCode,
+                 QStringLiteral("NOTHING_TO_CONFIRM"));
+
+        // The confirmation comes in time. The file gets the name and nothing else.
+        QVERIFY(!apply("desk", 1).isError());
+        QCOMPARE(f.call(QStringLiteral("outputs"), QStringLiteral("confirm")).result, QJsonValue(true));
+        QCOMPARE(names(), QStringList{QStringLiteral("desk")});
+        QTest::qWait(1200);
+        QCOMPARE(hot("OUT-1").fractionalScale, 1.5);
+        QVERIFY(!hot("OUT-2").nightLightEnabled);
+        QCOMPARE(states().first(), QStringLiteral("desk active matches"));
+        QJsonObject expected = file;
+        expected.insert(QStringLiteral("activeDisplayProfile"), QStringLiteral("desk"));
+        QCOMPARE(f.fileContent(), expected);
+
+        // A second profile before the confirmation: the time goes back to the state before both.
+        const QJsonValue desk = list();
+        QVERIFY(!apply("dock", 60).isError());
+        QVERIFY(!apply("alone", 1).isError());
+        QVERIFY(!hot("OUT-2").enabled);
+        QCOMPARE(comp.primaryOutput(), comp.outputByName("OUT-1"));
+        QTRY_VERIFY(hot("OUT-2").enabled);
+        QCOMPARE(list(), desk);
+
+        // Without a time, it is saved at once. An empty name is the normal list.
+        const auto normal = apply("", 0);
+        QVERIFY2(!normal.isError(), qPrintable(normal.errorMessage));
+        QCOMPARE(names(), QStringList{QString()});
+        QCOMPARE(hot("OUT-1").fractionalScale, 1.0);
+        QCOMPARE(f.fileContent(), file);
+        QCOMPARE(f.call(QStringLiteral("outputs"), QStringLiteral("confirm")).errorCode,
+                 QStringLiteral("NOTHING_TO_CONFIRM"));
+
+        // The other ways to change the profile give the event too.
+        QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("set"),
+                        {QStringLiteral("activeDisplayProfile"), QStringLiteral("alone")})
+                     .isError());
+        QCOMPARE(names(), QStringList{QStringLiteral("alone")});
+        QVERIFY(f.writeConfig(QJsonDocument(expected).toJson()));
+        QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("reload")).isError());
+        QCOMPARE(names(), QStringList{QStringLiteral("desk")});
+        QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("reload")).isError());
+        QCOMPARE(names(), QStringList());
+    }
+
+    void aProfileWithAMissingMonitorApplies()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        QVERIFY(f.setProfiles());
+        const auto applied =
+            f.call(QStringLiteral("outputs"), QStringLiteral("applyProfile"), {QStringLiteral("dock"), 60});
+        QVERIFY2(!applied.isError(), qPrintable(applied.errorMessage));
+        QCOMPARE(applied.result[QStringLiteral("missing")],
+                 QJsonValue(QJsonArray{QStringLiteral("HDMI-9"), QStringLiteral("ACME Panel")}));
+        QCOMPARE(f.s.comp.outputs().hot(f.s.comp.outputByName("OUT-1"))->fractionalScale, 2.0);
+        QCOMPARE(f.call(QStringLiteral("outputs"), QStringLiteral("confirm")).result, QJsonValue(true));
+        QCOMPARE(f.fileContent().value(QStringLiteral("activeDisplayProfile")), QJsonValue(QStringLiteral("dock")));
+    }
+
+    void aProfileThatCannotApplyChangesNothing()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        QVERIFY(f.setProfiles());
+        const QString outputs = QStringLiteral("outputs");
+        const QString applyProfile = QStringLiteral("applyProfile");
+        const auto list = [&]() {
+            return f.call(outputs, QStringLiteral("list")).result;
+        };
+        const QJsonValue before = list();
+        const QJsonObject file = f.fileContent();
+        for (const auto& [name, code] :
+             {std::pair{"none", "NO_PROFILE"}, std::pair{"off", "INVALID_ARG"}, std::pair{"one", "INVALID_ARG"}}) {
+            const auto reply = f.call(outputs, applyProfile, {QString::fromLatin1(name)});
+            QCOMPARE(reply.errorCode, QString::fromLatin1(code));
+            QVERIFY(!reply.errorMessage.isEmpty());
+            QCOMPARE(list(), before);
+        }
+        QCOMPARE(f.call(outputs, applyProfile, {QStringLiteral("desk"), 3601}).errorCode,
+                 QStringLiteral("INVALID_ARG"));
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).errorCode, QStringLiteral("NOTHING_TO_CONFIRM"));
+
+        // The file has a mistake, so nothing can be saved.
+        QVERIFY(f.writeConfig("{"));
+        QCOMPARE(f.call(outputs, applyProfile, {QStringLiteral("desk"), 0}).errorCode,
+                 QStringLiteral("INVALID_CONFIG"));
+        QCOMPARE(list(), before);
+        QVERIFY(!f.call(outputs, applyProfile, {QStringLiteral("desk"), 1}).isError());
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).errorCode, QStringLiteral("INVALID_CONFIG"));
+        QTRY_COMPARE(list(), before);
+        QVERIFY(f.writeConfig(QJsonDocument(file).toJson()));
+
+        // A monitor goes before the confirmation.
+        QVERIFY(!f.call(outputs, applyProfile, {QStringLiteral("desk"), 1}).isError());
+        QVERIFY(f.s.comp.removeOutput(f.s.comp.outputByName("OUT-2")));
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).errorCode, QStringLiteral("UNAVAILABLE"));
+        QTRY_COMPARE(f.s.comp.outputs().hot(f.s.comp.outputByName("OUT-1"))->fractionalScale, 1.0);
+        QCOMPARE(f.fileContent(), file);
+
+        f.config->setSkipFileLoad(true);
+        QCOMPARE(f.call(outputs, applyProfile, {QString()}).errorCode, QStringLiteral("NOT_SUPPORTED"));
+        QCOMPARE(f.call(outputs, QStringLiteral("saveProfile"), {QStringLiteral("new")}).errorCode,
+                 QStringLiteral("NOT_SUPPORTED"));
+    }
+
+    void aLaterChangeTakesThePlaceOfAProfile()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        QVERIFY(f.setProfiles());
+        const QString outputs = QStringLiteral("outputs");
+        const QString applyProfile = QStringLiteral("applyProfile");
+        const auto scale = [&f]() {
+            return f.s.comp.outputs().hot(f.s.comp.outputByName("OUT-1"))->fractionalScale;
+        };
+        const QJsonObject file = f.fileContent();
+        // The picture that the user confirms stays, so the profile does not become active.
+        const QJsonArray change{
+            QJsonObject{{QStringLiteral("output"), QStringLiteral("OUT-1")}, {QStringLiteral("scale"), 1.75}}};
+        QVERIFY(!f.call(outputs, applyProfile, {QStringLiteral("desk"), 60}).isError());
+        QVERIFY(!f.call(outputs, QStringLiteral("configure"), {QJsonValue(change), true}).isError());
+        QVERIFY(!f.call(outputs, QStringLiteral("configure"), {QJsonValue(change)}).isError());
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).result, QJsonValue(true));
+        QCOMPARE(scale(), 1.75);
+        QCOMPARE(f.fileContent(), file);
+
+        // The configuration wins over a profile that waits. The new profile starts from the state before the wait, so
+        // the monitor that the old one turned off comes on, and its brightness goes.
+        const auto choose = [&f](const char* name) {
+            return !f.call(QStringLiteral("config"), QStringLiteral("set"),
+                           {QStringLiteral("activeDisplayProfile"), QString::fromLatin1(name)})
+                        .isError();
+        };
+        const OutputHot& second = *f.s.comp.outputs().hot(f.s.comp.outputByName("OUT-2"));
+        QVERIFY(choose("alone"));
+        QVERIFY(!second.enabled);
+        QCOMPARE(f.s.comp.outputs().hot(f.s.comp.outputByName("OUT-1"))->sdrBrightnessNits, 300.0F);
+        QVERIFY(!f.call(outputs, applyProfile, {QStringLiteral("desk"), 60}).isError());
+        QVERIFY(second.enabled);
+        QVERIFY(choose("dock"));
+        QVERIFY(second.enabled);
+        QVERIFY(f.s.comp.outputs().hot(f.s.comp.outputByName("OUT-1"))->sdrBrightnessNits != 300.0F);
+        QCOMPARE(scale(), 2.0);
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).errorCode, QStringLiteral("NOTHING_TO_CONFIRM"));
+
+        // The same choice needs no confirmation, and no monitor goes back in between.
+        QVERIFY(f.subscribe(outputs, QStringLiteral("configurationReverted")));
+        QVERIFY(!f.call(outputs, applyProfile, {QStringLiteral("desk"), 60}).isError());
+        QVERIFY(choose("desk"));
+        QCOMPARE(scale(), 1.5);
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).errorCode, QStringLiteral("NOTHING_TO_CONFIRM"));
+        QCOMPARE(f.take("outputs.configurationReverted"), QJsonArray());
+
+        // A reload applies the file, also when it changes nothing or has a mistake. The profile no longer waits then.
+        const QByteArray good = QJsonDocument(f.fileContent()).toJson();
+        for (const QByteArray& content : {good, QByteArrayLiteral("{")}) {
+            QVERIFY(!f.call(outputs, applyProfile, {QStringLiteral("dock"), 60}).isError());
+            QCOMPARE(scale(), 2.0);
+            QVERIFY(f.writeConfig(content));
+            QCOMPARE(f.call(QStringLiteral("config"), QStringLiteral("reload")).isError(), content != good);
+            QCOMPARE(scale(), 1.5);
+            QCOMPARE(f.take("outputs.configurationReverted").size(), 1);
+            QCOMPARE(f.call(outputs, QStringLiteral("confirm")).errorCode, QStringLiteral("NOTHING_TO_CONFIRM"));
+        }
+        QVERIFY(f.writeConfig(good));
+        QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("reload")).isError());
+
+        // A setting for something else and a new profile do not end the wait.
+        QVERIFY(!f.call(outputs, applyProfile, {QStringLiteral("dock"), 60}).isError());
+        QVERIFY(
+            !f.call(QStringLiteral("config"), QStringLiteral("set"), {QStringLiteral("cursor.size"), 32}).isError());
+        QVERIFY(!f.call(outputs, QStringLiteral("saveProfile"), {QStringLiteral("extra")}).isError());
+        QCOMPARE(scale(), 2.0);
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).result, QJsonValue(true));
+        QVERIFY(choose("desk"));
+
+        // The profile that waits goes away.
+        QVERIFY(!f.call(outputs, applyProfile, {QStringLiteral("alone"), 60}).isError());
+        QJsonArray others = f.fileContent().value(QStringLiteral("displayProfiles")).toArray();
+        others.removeAt(1);
+        QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("set"),
+                        {QStringLiteral("displayProfiles"), QJsonValue(others)})
+                     .isError());
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).errorCode, QStringLiteral("NOTHING_TO_CONFIRM"));
+        QVERIFY(second.enabled);
+        QCOMPARE(scale(), 1.5);
+        QCOMPARE(f.fileContent().value(QStringLiteral("activeDisplayProfile")), QJsonValue(QStringLiteral("desk")));
+    }
+
+    void aProfileGoesBackAfterAnotherVirtualTerminal()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/false, /*outputs=*/2));
+        QVERIFY(f.setProfiles());
+        auto* const backend = dynamic_cast<LockTest::PresentingMockBackend*>(f.s.comp.backend());
+        QVERIFY(backend);
+        const QString outputs = QStringLiteral("outputs");
+        const auto hot = [&f](const char* name) -> const OutputHot& {
+            return *f.s.comp.outputs().hot(f.s.comp.outputByName(name));
+        };
+        // No entry names what the profile changes, so only the return can bring it back.
+        QJsonObject content = f.fileContent();
+        content.remove(outputs);
+        QVERIFY(f.writeConfig(QJsonDocument(content).toJson()));
+        QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("reload")).isError());
+        const float nits = hot("OUT-1").sdrBrightnessNits;
+        QVERIFY(!f.call(outputs, QStringLiteral("applyProfile"), {QStringLiteral("alone"), 60}).isError());
+        QVERIFY(!hot("OUT-2").enabled);
+
+        backend->sessionActive = false;
+        content.insert(outputs, QJsonDocument::fromJson(R"([{"name": "OUT-1", "scale": 1.25}])").array());
+        QVERIFY(f.writeConfig(QJsonDocument(content).toJson()));
+        QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("reload")).isError());
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).errorCode, QStringLiteral("NOTHING_TO_CONFIRM"));
+
+        backend->sessionActive = true;
+        f.s.comp.applyDueOutputConfigurations();
+        QVERIFY(hot("OUT-2").enabled);
+        QCOMPARE(hot("OUT-1").fractionalScale, 1.25);
+        QCOMPARE(hot("OUT-1").sdrBrightnessNits, nits);
+        QCOMPARE(f.call(outputs, QStringLiteral("confirm")).errorCode, QStringLiteral("NOTHING_TO_CONFIRM"));
+    }
+
+    /// The confirmation applies the configuration, and the picture must not change then.
+    void theConfirmationOfAProfileChangesNoPicture()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        QVERIFY(f.s.comp.setOutputConfigPath(f.dir.filePath(QStringLiteral("outputs.json")).toStdString()));
+        const QString outputs = QStringLiteral("outputs");
+        // The kept values: OUT-2 mirrors OUT-1, with a brightness of its own.
+        const QJsonArray kept = QJsonDocument::fromJson(R"([{"output": "OUT-1", "scale": 1.75, "transform": "90"},
+            {"output": "OUT-2", "mirror": "OUT-1", "sdrBrightness": 220}])")
+                                    .array();
+        QVERIFY(!f.call(outputs, QStringLiteral("configure"), {QJsonValue(kept), false, true, 0}).isError());
+        QJsonObject content = f.fileContent();
+        content.insert(QStringLiteral("displayProfiles"),
+                       QJsonDocument::fromJson(R"([
+            {"name": "swap", "outputs": [{"name": "OUT-1", "mirrorOf": "OUT-2"}, {"name": "OUT-2"}]},
+            {"name": "off", "outputs": [{"name": "OUT-1", "enabled": false}, {"name": "OUT-2", "x": 5, "y": 6}]},
+            {"name": "kept", "outputs": [{"name": "OUT-1"}, {"name": "OUT-2", "vrr": "on"}]},
+            {"name": "two", "outputs": [{"name": "OUT-1", "primary": true, "x": 0, "y": 0},
+                                        {"name": "OUT-2", "primary": true, "x": 2000, "y": 0}]}
+            ])")
+                           .array());
+        QVERIFY(f.writeConfig(QJsonDocument(content).toJson()));
+        QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("reload")).isError());
+        const auto list = [&]() {
+            return f.call(outputs, QStringLiteral("list")).result;
+        };
+        for (const char* const name : {"swap", "off", "kept", "two", "", "off", "two", "swap", ""}) {
+            const auto applied = f.call(outputs, QStringLiteral("applyProfile"), {QString::fromLatin1(name), 60});
+            QVERIFY2(!applied.isError(), qPrintable(QString::fromLatin1(name) + applied.errorMessage));
+            const QJsonValue before = list();
+            QCOMPARE(f.call(outputs, QStringLiteral("confirm")).result, QJsonValue(true));
+            const QJsonValue after = list();
+            for (const int i : {0, 1}) {
+                const QJsonObject now = after[i].toObject();
+                const QJsonObject old = before[i].toObject();
+                for (const QString& key : old.keys()) {
+                    QVERIFY2(now.value(key) == old.value(key),
+                             qPrintable(QStringLiteral("%1: %2").arg(QLatin1StringView(name), key)));
+                }
+            }
+        }
+    }
+
+    void aSavedProfileTellsTheMonitorsApart()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        const QString outputs = QStringLiteral("outputs");
+        for (const OutputId id : f.s.comp.outputs().ids()) {
+            OutputCold& cold = *f.s.comp.outputs().cold(id);
+            cold.make = "ACME";
+            cold.model = "Panel";
+            cold.serial = "1";
+        }
+        // The link to the source stays, but the output has a place of its own.
+        QVERIFY(!f.call(outputs, QStringLiteral("setMirror"), {QStringLiteral("OUT-2"), QStringLiteral("OUT-1")})
+                     .isError());
+        QVERIFY(!f.call(outputs, QStringLiteral("setPosition"), {QStringLiteral("OUT-2"), 2560, 7}).isError());
+        QVERIFY(!f.call(outputs, QStringLiteral("setSdrBrightness"), {QStringLiteral("OUT-2"), 300}).isError());
+        QVERIFY(!f.call(outputs, QStringLiteral("saveProfile"), {QStringLiteral("twins")}).isError());
+        QCOMPARE(f.call(outputs, QStringLiteral("profiles")).result.toArray().first()[QStringLiteral("matches")],
+                 QJsonValue(true));
+        const QJsonObject second = f.fileContent()
+                                       .value(QStringLiteral("displayProfiles"))
+                                       .toArray()
+                                       .first()[QStringLiteral("outputs")]
+                                       .toArray()
+                                       .last()
+                                       .toObject();
+        QCOMPARE(second.value(QStringLiteral("name")), QJsonValue(QStringLiteral("OUT-2")));
+        QCOMPARE(second.value(QStringLiteral("x")), QJsonValue(2560));
+        QCOMPARE(second.value(QStringLiteral("sdrBrightnessNits")), QJsonValue(300));
+        QVERIFY(!second.contains(QStringLiteral("mirrorOf")));
+        QVERIFY(!second.contains(QStringLiteral("serial")));
+
+        // The active profile cannot take a state that can still go back.
+        QVERIFY(!f.call(outputs, QStringLiteral("applyProfile"), {QStringLiteral("twins"), 0}).isError());
+        const QJsonArray change{
+            QJsonObject{{QStringLiteral("output"), QStringLiteral("OUT-1")}, {QStringLiteral("scale"), 1.75}}};
+        QVERIFY(!f.call(outputs, QStringLiteral("configure"), {QJsonValue(change)}).isError());
+        QCOMPARE(f.call(outputs, QStringLiteral("saveProfile"), {QStringLiteral("twins"), true}).errorCode,
+                 QStringLiteral("UNAVAILABLE"));
+        QVERIFY(!f.call(outputs, QStringLiteral("confirm")).isError());
+        QVERIFY(!f.call(outputs, QStringLiteral("saveProfile"), {QStringLiteral("twins"), true}).isError());
+    }
+
+    void thePresentOutputsBecomeAProfile()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        QVERIFY(f.setProfiles());
+        const QString outputs = QStringLiteral("outputs");
+        const QString saveProfile = QStringLiteral("saveProfile");
+        const auto profile = [&f](const char* name) {
+            for (const QJsonValue& entry : f.fileContent().value(QStringLiteral("displayProfiles")).toArray()) {
+                if (entry[QStringLiteral("name")] == QLatin1StringView(name)) {
+                    return entry.toObject();
+                }
+            }
+            return QJsonObject();
+        };
+        const QJsonObject file = f.fileContent();
+        QVERIFY(f.subscribe(outputs, QStringLiteral("profileChanged")));
+        for (const QString& name : {QString(), QStringLiteral(" "), QString(65, QLatin1Char('a')),
+                                    QStringLiteral("dock"), QStringLiteral(" dock ")}) {
+            const auto reply = f.call(outputs, saveProfile, {name});
+            QCOMPARE(reply.errorCode, QStringLiteral("INVALID_ARG"));
+            QCOMPARE(reply.errorDetail.value(QStringLiteral("argument")).toString(), QStringLiteral("name"));
+        }
+        QCOMPARE(f.fileContent(), file);
+
+        const QJsonArray changes = QJsonDocument::fromJson(R"([{"output": "OUT-1", "scale": 1.5, "transform": "90"},
+            {"output": "OUT-2", "mirror": "OUT-1", "vrr": "fullscreen"}])")
+                                       .array();
+        QVERIFY(!f.call(outputs, QStringLiteral("configure"), {QJsonValue(changes), false, false, 0}).isError());
+        QCOMPARE(f.call(outputs, saveProfile, {QStringLiteral("new")}).result, QJsonValue(true));
+        const QJsonArray saved = profile("new").value(QStringLiteral("outputs")).toArray();
+        QCOMPARE(saved.size(), 2);
+        QCOMPARE(saved[0][QStringLiteral("name")], QJsonValue(QStringLiteral("OUT-1")));
+        QCOMPARE(saved[0][QStringLiteral("scale")], QJsonValue(1.5));
+        QCOMPARE(saved[0][QStringLiteral("transform")], QJsonValue(QStringLiteral("90")));
+        QCOMPARE(saved[0][QStringLiteral("enabled")], QJsonValue(true));
+        QCOMPARE(saved[1][QStringLiteral("mirrorOf")], QJsonValue(QStringLiteral("OUT-1")));
+        QCOMPARE(saved[1][QStringLiteral("vrr")], QJsonValue(QStringLiteral("fullscreen")));
+        QVERIFY(saved[1][QStringLiteral("x")].isUndefined());
+        // It is not the active one, and the rest of the file stays.
+        QVERIFY(!f.fileContent().contains(QStringLiteral("activeDisplayProfile")));
+        QCOMPARE(profile("desk"),
+                 f.fileContent().value(QStringLiteral("displayProfiles")).toArray().first().toObject());
+        QCOMPARE(f.fileContent().value(QStringLiteral("outputs")), file.value(QStringLiteral("outputs")));
+
+        // The entries of monitors that are not connected go. A key that Phosphor does not know stays.
+        QCOMPARE(f.call(outputs, saveProfile, {QStringLiteral("dock"), true}).result, QJsonValue(true));
+        const QJsonObject dock = profile("dock");
+        const QJsonArray entries = dock.value(QStringLiteral("outputs")).toArray();
+        QCOMPARE(entries.size(), 2);
+        QCOMPARE(entries[0][QStringLiteral("scale")], QJsonValue(1.5));
+        QCOMPARE(entries[0][QStringLiteral("note")], QJsonValue(QStringLiteral("left")));
+        QVERIFY(entries[1][QStringLiteral("nightLight")].isUndefined());
+        QCOMPARE(dock.value(QStringLiteral("comment")), QJsonValue(QStringLiteral("work")));
+        QCOMPARE(f.take("outputs.profileChanged"), QJsonArray());
+
+        // The profile gives the same state again.
+        const QJsonValue before = f.call(outputs, QStringLiteral("list")).result;
+        QVERIFY(!f.call(outputs, QStringLiteral("applyProfile"), {QStringLiteral("alone"), 0}).isError());
+        QVERIFY(!f.call(outputs, QStringLiteral("applyProfile"), {QStringLiteral("new"), 0}).isError());
+        QCOMPARE(f.call(outputs, QStringLiteral("list")).result, before);
+
+        // A list with a mistake stays as the user wrote it.
+        QJsonObject faulty = f.fileContent();
+        faulty.insert(QStringLiteral("displayProfiles"), QStringLiteral("none"));
+        QVERIFY(f.writeConfig(QJsonDocument(faulty).toJson()));
+        QCOMPARE(f.call(outputs, saveProfile, {QStringLiteral("other")}).errorCode, QStringLiteral("INVALID_CONFIG"));
+        QCOMPARE(f.fileContent(), faulty);
+    }
+
+    void aLockedSessionHasNoDisplayProfiles()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        QVERIFY(f.setProfiles());
+        QVERIFY(
+            !f.call(QStringLiteral("outputs"), QStringLiteral("applyProfile"), {QStringLiteral("desk"), 1}).isError());
+        LockScreen lock;
+        QVERIFY(lock.lock(f.s.comp));
+        for (const auto& [function, args] :
+             {std::pair{"profiles", QJsonArray()}, std::pair{"applyProfile", QJsonArray{QStringLiteral("alone")}},
+              std::pair{"saveProfile", QJsonArray{QStringLiteral("new")}}, std::pair{"confirm", QJsonArray()}}) {
+            QCOMPARE(f.call(QStringLiteral("outputs"), QString::fromLatin1(function), args).errorCode,
+                     QStringLiteral("SESSION_LOCKED"));
+        }
         QTRY_COMPARE(f.s.comp.outputs().hot(f.s.comp.outputByName("OUT-1"))->fractionalScale, 1.0);
     }
 

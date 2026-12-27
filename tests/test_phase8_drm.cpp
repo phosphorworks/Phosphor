@@ -9,6 +9,7 @@
 #include <config/ConfigKeys.h>
 #include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
+#include <ipc/ConfigIpcTarget.h>
 #include <ipc/OutputsIpcTarget.h>
 
 #include "ext-session-lock-v1-client-protocol.h"
@@ -1052,6 +1053,7 @@ private Q_SLOTS:
     void testHdrOfAnEntryComesAfterTheOutputGoesOn();
     void testARefusalOfHdrKeepsNoOutputDark_data();
     void testARefusalOfHdrKeepsNoOutputDark();
+    void testARefusalOfHdrKeepsTheProfile();
     void testTheRuleAppliesWhenTheStoredModeIsRefused();
     void testEachSetOfMonitorsHasItsOwnValues();
     void testAnEntryOfTheUserWinsOverAStoredValue();
@@ -4317,6 +4319,38 @@ void Phase8DrmTest::testARefusalOfHdrKeepsNoOutputDark()
     QVERIFY(outputs.setEnabled(hdmi, true));
     QVERIFY(hasHdr());
     QVERIFY(rig.onConnector(11)->hdrEnabled);
+}
+
+void Phase8DrmTest::testARefusalOfHdrKeepsTheProfile()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    HotplugRig rig;
+    useTwoMonitors(rig);
+    for (KmsConnectorInfo& connector : rig.kms->connectors) {
+        connector.hdrCapable = true;
+        connector.hdrSupportsPq = true;
+        connector.props.hdrOutputMetadata = 1005;
+    }
+    QVERIFY(rig.start(R"({"name": "HDMI-A-1", "enabled": false})", "{}"));
+    rig.config->applyTo(rig.comp, nullptr, nullptr);
+    QVERIFY(!rig.onConnector(11)->enabled);
+    OutputsIpcTarget outputs(&rig.comp, nullptr, nullptr);
+    ConfigIpcTarget config(rig.config.get(), &rig.comp, nullptr, nullptr, nullptr);
+    outputs.setConfig(&config);
+    const QJsonArray profiles =
+        QJsonDocument::fromJson(
+            R"([{"name": "both", "outputs": [{"name": "DP-1"}, {"name": "HDMI-A-1", "enabled": true, "hdr": true}]}])")
+            .array();
+    QVERIFY(config.save(QStringLiteral("displayProfiles"), profiles));
+
+    rig.kms->refusesHdr = true;
+    QVERIFY(!outputs.applyProfile(QStringLiteral("both"), 60).isEmpty());
+    QVERIFY(rig.onConnector(11)->enabled);
+    QVERIFY(!rig.onConnector(11)->hdrEnabled);
+    QVERIFY(outputs.confirm());
+    QVERIFY(rig.onConnector(11)->enabled);
+    QCOMPARE(rig.config->activeProfileName(), QStringLiteral("both"));
 }
 
 void Phase8DrmTest::testTheRuleAppliesWhenTheStoredModeIsRefused()

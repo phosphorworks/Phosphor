@@ -2198,7 +2198,7 @@ The value is temporary. While the session is locked, the call fails.
 phosphorctl outputs confirm
 ```
 
-Keeps the changes of outputs.configure.
+Keeps the changes of outputs.configure or outputs.applyProfile.
 
 Result: boolean. True.
 
@@ -2206,9 +2206,89 @@ Result: boolean. True.
 | --- | --- |
 | `NOTHING_TO_CONFIRM` | No change waits for it. |
 | `UNAVAILABLE` | The monitors changed after the call, so the file does not keep the changes. |
-| `WRITE_FAILED` | The changes apply, but are not in the file. |
+| `WRITE_FAILED` | The changes apply, but are not in the file. A display profile goes back instead. |
+| `INVALID_CONFIG` | The configuration file has a mistake, so it cannot keep the display profile. |
 
 The value is temporary. While the session is locked, the call fails.
+
+#### outputs.profiles
+
+```text
+phosphorctl outputs profiles
+```
+
+Gives each display profile of the configuration.
+
+Result: array. The display profiles.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `name` | string | The name of the profile. |
+| `active` | boolean | The outputs use this profile. |
+| `matches` | boolean | Each connected monitor has an entry in the profile, and each entry has its monitor. |
+
+| Error | Meaning |
+| --- | --- |
+| `UNAVAILABLE` | There is no configuration. |
+
+While the session is locked, the call fails.
+
+#### outputs.applyProfile
+
+```text
+phosphorctl outputs applyProfile <name> [revertAfter]
+```
+
+Changes the outputs to a display profile in one step. The old state comes back unless outputs.confirm comes in time. The confirmation makes the profile the active one in the configuration file. A second call starts the time again, and a call of outputs.configure takes the place of the profile. config.set with activeDisplayProfile also changes the profile, but it saves at once, the old state does not come back, and its answer does not name the monitors that are not connected.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `name` | string | The name of the profile. Empty: the outputs of the configuration without a profile. |
+| `revertAfter` | integer in s; from 0 to 3600; default 15 | The time to confirm. 0: the profile is saved at once. |
+
+Result: object. What happened.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `revertsInSeconds` | integer in s | The time to confirm. 0: no confirmation is necessary. |
+| `missing` | array | The monitors of the profile that are not connected. The others have their values. |
+
+| Error | Meaning |
+| --- | --- |
+| `NO_PROFILE` | There is no profile with this name. |
+| `INVALID_ARG` | The profile has no entry for a connected monitor, turns every connected monitor off, or has values that do not work together. Nothing changed. |
+| `NOT_SUPPORTED` | The monitor or the hardware cannot do it, or this session uses no configuration file. |
+| `UNAVAILABLE` | Another virtual terminal is active, so the outputs cannot change. |
+| `INVALID_CONFIG` | Without a time: the configuration file has a mistake. The old state is back. |
+| `WRITE_FAILED` | Without a time: the file cannot change. The old state is back. |
+
+The value is saved. While the session is locked, the call fails.
+
+#### outputs.saveProfile
+
+```text
+phosphorctl outputs saveProfile <name> [replace]
+```
+
+Saves the present state of the connected monitors as a display profile. The profile does not become the active one. outputs.applyProfile does that.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `name` | string | The name of the profile, with 1 to 64 characters. |
+| `replace` | boolean; default false | True replaces a profile that has this name. This removes the entries of monitors that are not connected, also those that you wrote. |
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `INVALID_ARG` | The name is not possible, or a profile has it already. |
+| `NO_OUTPUT` | There is no such output. |
+| `NOT_SUPPORTED` | This session uses no configuration file. |
+| `INVALID_CONFIG` | The configuration file has a mistake. It did not change. |
+| `WRITE_FAILED` | The file cannot change. |
+| `UNAVAILABLE` | There is no configuration, or a change waits for outputs.confirm and this is the active profile. |
+
+The value is saved. While the session is locked, the call fails.
 
 #### outputs.outputAdded
 
@@ -2258,13 +2338,27 @@ This is an event. With `--initial`, the state comes from `outputs.list`.
 phosphorctl subscribe outputs.configurationReverted
 ```
 
-Nobody confirmed the changes of outputs.configure, so the old state is back.
+Nobody confirmed the changes of outputs.configure or outputs.applyProfile, so the old state is back.
 
 | Argument | Value | Description |
 | --- | --- | --- |
 | `state` | object | outputs has the name of each output that changed. |
 
 This is an event. With `--initial`, the state comes from `outputs.list`.
+
+#### outputs.profileChanged
+
+```text
+phosphorctl subscribe outputs.profileChanged
+```
+
+Another display profile is the active one. This event does not come before the confirmation.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `profile` | object | name is the name of the profile, or empty without a profile. |
+
+This is an event. With `--initial`, the state comes from `outputs.profiles`.
 
 ### overlay
 

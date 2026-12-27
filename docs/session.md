@@ -127,6 +127,18 @@ keeps changes only when `XDG_STATE_HOME` is explicitly set.
   primary monitor from these calls. When a monitor comes or goes before the confirmation, Phosphor keeps nothing.
 - Without `outputs.confirm`, the old state comes back after `revertAfter` seconds. A later choice of the user or of a
   display tool stays. While another virtual terminal is active, the old state comes back when Phosphor is active again.
+- `outputs.applyProfile` changes all monitors to an entry of `displayProfiles` in the same way. `outputs.confirm` then
+  saves only `activeDisplayProfile`. The kept values do not change, and they fill what the profile does not set. The
+  settings for the night light, direct scanout, `vfrIdle` and the HDR luminance change with the confirmation. The place
+  that `display.newOutputFallback` gives a monitor without an entry also comes then. An error of the confirmation saves
+  nothing, and the old state comes back.
+- `outputs.configure` before the confirmation takes the place of the profile, so the profile does not become active.
+  Another setter does not, and the confirmation can give the monitor the values of the profile again.
+- A reload of the configuration ends the wait for a profile, and the configuration counts. The same happens when its
+  active profile or the entries of the outputs change, or when the profile that waits goes away.
+- `outputs.saveProfile` saves the present state as a profile, also changes that wait for a confirmation. It does not
+  make the profile the active one, unless `activeDisplayProfile` already has this name. With `replace`, the entries of monitors that are not connected go away, also those
+  that you wrote.
 - `outputs.setEnabled` and `outputs.configure` never turn the last monitor off. When the last monitor with a picture
   goes off or away, the monitors that `outputs.setPower` made dark come on.
 - While the session is locked, input always turns dark monitors on, also after `outputs.setPower` with `wake=false`. The

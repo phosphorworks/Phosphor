@@ -1970,6 +1970,17 @@ public:
     /// Go back to the state before the changes that wait for a confirmation. What the user changed since then stays.
     /// While another virtual terminal is active, this waits until the session is active again.
     void revertOutputChanges();
+    [[nodiscard]] bool hasUnconfirmedOutputChanges() const noexcept
+    {
+        return m_unconfirmedOutputs.has_value();
+    }
+    /// The state of each output without the changes that nobody confirmed. One output is always on.
+    [[nodiscard]] std::vector<OutputState> revertedOutputStates() const;
+    [[nodiscard]] OutputId revertedPrimary() const;
+    /// End a stored mirror link in each circle of links, so that the links of the host can apply.
+    void openMirrorCircles(std::vector<StoredOutputEntry>& entries) const;
+    /// The same monitors on the same connectors have the same key.
+    [[nodiscard]] std::string currentMonitorSetKey() const;
     /// A display tool gave each output its mode, place, scale, transform and adaptive sync, so these do not go back.
     void acceptOutputEntries();
     /// What the store has for @p id in the present set of monitors, under the configuration of the host.
@@ -4085,12 +4096,9 @@ private:
     WlrOutputPowerGlobal m_wlrOutputPower;
     WlrGammaControlGlobal m_wlrGammaControl;
     XwaylandShellGlobal m_xwaylandShell;
-    [[nodiscard]] std::string currentMonitorSetKey() const;
     [[nodiscard]] std::optional<StoredOutputEntry> currentOutputEntry(OutputId id) const;
     /// Let the host replace its values in @p entries, and keep one output on.
     void applyHostToStoredEntries(std::vector<StoredOutputEntry>& entries) const;
-    /// End a stored mirror link in each circle of links, so that the links of the host can apply.
-    void openMirrorCircles(std::vector<StoredOutputEntry>& entries) const;
     /// Ask the hardware for @p entries. The outputs that have their values already are left out.
     [[nodiscard]] bool commitStoredEntries(std::span<const StoredOutputEntry> entries, bool commit = true);
     /// Give the outputs the values of @p entries, which the hardware has already.
@@ -4105,9 +4113,6 @@ private:
     [[nodiscard]] bool commitOutputStates(std::span<const OutputState> states, bool commit);
     /// Give the outputs the states that the hardware has already. The result is the outputs that refused HDR.
     std::vector<OutputId> takeOutputStates(std::span<const OutputState> states);
-    /// The state of each output without the changes that nobody confirmed. One output is always on.
-    [[nodiscard]] std::vector<OutputState> revertedOutputStates() const;
-    [[nodiscard]] OutputId revertedPrimary() const;
     /// Go to @p target as far as the hardware allows it. The result is what the outputs have then.
     [[nodiscard]] std::vector<OutputState> restoreOutputStates(std::vector<OutputState> target);
     /// VRR, HDR, SDR brightness and the primary output of @p entries

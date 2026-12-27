@@ -2396,6 +2396,23 @@ ConfigSetting PhosphorConfigManager::setting(const ConfigKey& key) const
                 !m_temporary.contains(path) && m_loadedContent && !configValue(*m_loadedContent, key).isUndefined()};
 }
 
+std::expected<QJsonObject, ConfigChangeError> PhosphorConfigManager::readFile(PhosphorConfig::JsonBackend& file) const
+{
+    using Kind = ConfigChangeError::Kind;
+    if (m_skipFileLoad) {
+        return std::unexpected(
+            ConfigChangeError{.kind = Kind::NoFile, .reason = QStringLiteral("This session uses no settings file")});
+    }
+    const QString problem = file.reload();
+    if (file.loadFailed()) {
+        return std::unexpected(ConfigChangeError{
+            .kind = Kind::FaultyFile,
+            .reason = QStringLiteral("%1 has a mistake: %2")
+                          .arg(m_configPath, problem.isEmpty() ? QStringLiteral("it is empty") : problem)});
+    }
+    return file.jsonRootSnapshot();
+}
+
 std::expected<void, ConfigChangeError>
 PhosphorConfigManager::changeSetting(const ConfigKey& key, const QJsonValue& value, bool persists,
                                      const std::optional<KeyboardConfig>& keyboardInUse)
@@ -2425,17 +2442,12 @@ PhosphorConfigManager::changeSetting(const ConfigKey& key, const QJsonValue& val
     QJsonObject before;
     QJsonObject after;
     if (persists) {
-        if (m_skipFileLoad) {
-            return refused(Kind::NoFile, QStringLiteral("This session uses no settings file"));
-        }
         file.emplace(m_configPath, PhosphorConfig::JsonBackend::Load::Deferred);
-        const QString problem = file->reload();
-        if (file->loadFailed()) {
-            return refused(Kind::FaultyFile,
-                           QStringLiteral("%1 has a mistake: %2")
-                               .arg(m_configPath, problem.isEmpty() ? QStringLiteral("it is empty") : problem));
+        const auto inFile = readFile(*file);
+        if (!inFile) {
+            return std::unexpected(inFile.error());
         }
-        before = file->jsonRootSnapshot();
+        before = *inFile;
         const auto edited = withConfigValue(before, key, value);
         if (!edited) {
             return refused(Kind::FaultyFile, QStringLiteral("%1 has a mistake: %2").arg(m_configPath, edited.error()));
@@ -2508,16 +2520,40 @@ PhosphorConfigManager::changeSetting(const ConfigKey& key, const QJsonValue& val
     return {};
 }
 
-const OutputConfigEntry* PhosphorConfigManager::outputEntryFor(const Compositor& compositor, OutputId outputId) const
+namespace {
+
+[[nodiscard]] const OutputConfigEntry* entryOf(const std::vector<OutputConfigEntry>& entries,
+                                               const Compositor& compositor, OutputId outputId)
 {
     const OutputCold* const oc = compositor.outputs().cold(outputId);
-    if (!oc) {
-        return nullptr;
+    return oc ? findMatchingOutputEntry(entries, QString::fromStdString(oc->name), QString::fromStdString(oc->make),
+                                        QString::fromStdString(oc->model), QString::fromStdString(oc->serial))
+              : nullptr;
+}
+
+/// The names of the monitors in @p entries that are not connected
+[[nodiscard]] QStringList missingMonitors(const std::vector<OutputConfigEntry>& entries, const Compositor& compositor)
+{
+    std::vector<const OutputConfigEntry*> found;
+    for (const OutputId id : compositor.outputs().ids()) {
+        found.push_back(entryOf(entries, compositor, id));
     }
-    const DisplayProfileConfig* const profile = activeProfile();
-    return findMatchingOutputEntry(profile ? profile->outputs : m_data.outputs, QString::fromStdString(oc->name),
-                                   QString::fromStdString(oc->make), QString::fromStdString(oc->model),
-                                   QString::fromStdString(oc->serial));
+    QStringList missing;
+    for (const OutputConfigEntry& entry : entries) {
+        if (!std::ranges::contains(found, &entry)) {
+            missing.append(entry.name.isEmpty()
+                               ? QStringList{entry.make, entry.model, entry.serial}.join(QLatin1Char(' ')).simplified()
+                               : entry.name);
+        }
+    }
+    return missing;
+}
+
+} // namespace
+
+const OutputConfigEntry* PhosphorConfigManager::outputEntryFor(const Compositor& compositor, OutputId outputId) const
+{
+    return entryOf(outputEntries(), compositor, outputId);
 }
 
 const DisplayProfileConfig* PhosphorConfigManager::activeProfile() const
@@ -2528,6 +2564,304 @@ const DisplayProfileConfig* PhosphorConfigManager::activeProfile() const
     const auto profile =
         std::ranges::find(m_data.displayProfiles, m_data.activeDisplayProfile, &DisplayProfileConfig::name);
     return profile != m_data.displayProfiles.end() ? &*profile : nullptr;
+}
+
+QString PhosphorConfigManager::activeProfileName() const
+{
+    const DisplayProfileConfig* const profile = activeProfile();
+    return profile ? profile->name : QString();
+}
+
+const std::vector<OutputConfigEntry>& PhosphorConfigManager::outputEntries() const
+{
+    const DisplayProfileConfig* const profile = activeProfile();
+    return profile ? profile->outputs : m_data.outputs;
+}
+
+std::vector<DisplayProfileState> PhosphorConfigManager::displayProfileStates(const Compositor& compositor) const
+{
+    std::vector<DisplayProfileState> states;
+    for (const DisplayProfileConfig& profile : m_data.displayProfiles) {
+        if (std::ranges::contains(states, profile.name, &DisplayProfileState::name)) {
+            continue;
+        }
+        const bool hasEachMonitor = std::ranges::all_of(compositor.outputs().ids(), [&](OutputId id) {
+            return entryOf(profile.outputs, compositor, id) != nullptr;
+        });
+        states.push_back({.name = profile.name,
+                          .isActive = &profile == activeProfile(),
+                          .matches = hasEachMonitor && missingMonitors(profile.outputs, compositor).isEmpty()});
+    }
+    return states;
+}
+
+std::expected<DisplayProfileChanges, DisplayProfileProblem>
+PhosphorConfigManager::displayProfileChanges(Compositor& compositor, const QString& name) const
+{
+    using Kind = DisplayProfileProblem::Kind;
+    PhosphorConfigManager wanted = *this;
+    wanted.m_data.activeDisplayProfile = name;
+    const DisplayProfileConfig* const profile = wanted.activeProfile();
+    if (!name.isEmpty() && !profile) {
+        return std::unexpected(
+            DisplayProfileProblem{Kind::NoProfile, QStringLiteral("There is no display profile \"%1\"").arg(name)});
+    }
+    for (const OutputId id : compositor.outputs().ids()) {
+        if (profile && !wanted.outputEntryFor(compositor, id)) {
+            return std::unexpected(
+                DisplayProfileProblem{Kind::DoesNotFit,
+                                      QStringLiteral("The display profile \"%1\" has no entry for %2")
+                                          .arg(name, QString::fromStdString(compositor.outputs().cold(id)->name))});
+        }
+    }
+    if (wanted.outputToKeepOn(compositor).isValid()) {
+        return std::unexpected(DisplayProfileProblem{
+            Kind::DoesNotFit,
+            (profile ? QStringLiteral("The display profile \"%1\" turns every connected monitor off").arg(name)
+                     : QStringLiteral("The list of outputs turns every connected monitor off"))});
+    }
+
+    struct Target
+    {
+        OutputState present;
+        StoredOutputEntry entry;
+        const OutputConfigEntry* before = nullptr;
+        const OutputConfigEntry* after = nullptr;
+    };
+    std::vector<Target> targets;
+    const StoredOutputProfile* const store =
+        compositor.outputConfigStore().findProfile(compositor.currentMonitorSetKey());
+    const NewOutputFallbackConfig& fallback = m_data.newOutputFallback;
+    for (OutputState& present : compositor.revertedOutputStates()) {
+        const OutputId id = present.output;
+        Target& target = targets.emplace_back(Target{.present = std::move(present),
+                                                     .entry = {},
+                                                     .before = outputEntryFor(compositor, id),
+                                                     .after = wanted.outputEntryFor(compositor, id)});
+        const StoredOutputEntry& now = target.present.entry;
+        StoredOutputEntry& entry = target.entry;
+        entry = now;
+        const auto stored = store ? std::ranges::find(store->outputs, now.name, &StoredOutputEntry::name)
+                                  : std::vector<StoredOutputEntry>::const_iterator{};
+        if (store && stored != store->outputs.end()) {
+            entry = *stored;
+            entry.scale = entry.scale > 0.0 ? entry.scale : now.scale;
+            entry.transform = entry.transform >= 0 ? entry.transform : now.transform;
+        } else {
+            // What the entry from before did ends with it.
+            entry.enabled = now.enabled || (target.before && !target.before->enabled.value_or(true));
+            if (target.after || (target.before && !target.before->mirrorOf.isEmpty())) {
+                entry.mirrorOf.clear();
+            }
+            if (!target.after) {
+                entry.scale = fallback.scale.value_or(entry.scale);
+                entry.transform = fallback.transform.value_or(entry.transform);
+            }
+        }
+        if (!entry.hasPosition) {
+            const RectI& geometry = compositor.outputs().hot(id)->logicalGeometry;
+            entry.x = now.hasPosition ? now.x : geometry.x;
+            entry.y = now.hasPosition ? now.y : geometry.y;
+        }
+        wanted.applyToStoredOutput(compositor, id, entry);
+    }
+    if (std::ranges::none_of(targets, [](const Target& target) {
+            return target.entry.enabled;
+        })) {
+        // The stored values turn the last one off. It comes on, as after a change of the file.
+        for (Target& target : targets) {
+            target.entry.enabled = !target.after || target.after->enabled.value_or(true);
+        }
+    }
+
+    std::vector<StoredOutputEntry> entries;
+    for (const Target& target : targets) {
+        entries.push_back(target.entry);
+    }
+    compositor.openMirrorCircles(entries);
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        targets[i].entry = std::move(entries[i]);
+    }
+
+    // The role goes to an entry first, then to a stored value. The present one keeps it otherwise.
+    OutputId primary;
+    const auto choosePrimary = [&](const auto& isChosen) {
+        for (const Target& target : targets) {
+            if (!primary.isValid() && target.entry.enabled && isChosen(target)) {
+                primary = target.present.output;
+            }
+        }
+    };
+    for (const Target& target : targets) {
+        if (target.entry.enabled && target.after && target.after->primary.value_or(false)) {
+            primary = target.present.output; // The last one, as after a change of the file
+        }
+    }
+    choosePrimary([](const Target& target) {
+        return target.entry.primary;
+    });
+    choosePrimary([present = compositor.revertedPrimary()](const Target& target) {
+        return target.present.output == present;
+    });
+    choosePrimary([](const Target&) {
+        return true;
+    });
+
+    DisplayProfileChanges result;
+    result.missing = profile ? missingMonitors(profile->outputs, compositor) : QStringList();
+    for (const Target& target : targets) {
+        const OutputId id = target.present.output;
+        const StoredOutputEntry& entry = target.entry;
+        OutputChange& change = result.changes.emplace_back();
+        change.output = id;
+        change.enabled = entry.enabled;
+        change.scale = entry.scale;
+        change.transform = entry.transform;
+        change.primary = id == primary;
+        if (const OutputId source = compositor.outputByName(entry.mirrorOf);
+            entry.enabled && source.isValid() && source != id) {
+            change.mirrorOf = source;
+        } else {
+            change.position = std::pair{entry.x, entry.y};
+        }
+        const bool hasEntry = target.before || target.after;
+        change.vrr = entry.vrr.value_or(hasEntry ? std::nullopt : target.present.vrr);
+        change.adaptiveSync = entry.adaptiveSync;
+        const bool hadBrightness = target.before && target.before->sdrBrightnessNits;
+        change.sdrBrightnessNits = entry.sdrBrightnessNits.value_or(
+            hadBrightness ? static_cast<float>(m_data.sdrBrightnessNits) : target.present.sdrBrightnessNits);
+        if (entry.enabled) {
+            // An output that is off can have neither a new mode nor HDR.
+            change.mode = compositor.outputModeFor(id, entry.width, entry.height, entry.refreshMilliHz);
+            const bool hadHdr = (target.before ? target.before->hdr : fallback.hdr).has_value();
+            change.hdr = entry.hdr.value_or(hadHdr ? m_data.hdr : target.present.hdr)
+                && compositor.outputs().hot(id)->hdrCapable;
+        }
+    }
+    return result;
+}
+
+namespace {
+
+/// @p entry with the present state of one output. The keys that Phosphor does not know stay. @p globalSdrNits is the
+/// SDR brightness of an output without a value of its own.
+[[nodiscard]] QJsonObject withOutputState(QJsonObject entry, const Compositor& compositor, OutputId id,
+                                          double globalSdrNits)
+{
+    const OutputHot& hot = *compositor.outputs().hot(id);
+    const OutputCold& cold = *compositor.outputs().cold(id);
+    // An undefined value takes the key out.
+    const auto put = [&entry](const char* key, bool hasValue, const QJsonValue& value) {
+        entry.insert(QLatin1StringView(key), hasValue ? value : QJsonValue(QJsonValue::Undefined));
+    };
+    const auto putText = [&put](const char* key, const std::string& text) {
+        put(key, !text.empty(), QString::fromStdString(text));
+    };
+    putText("name", cold.name);
+    putText("make", cold.make);
+    putText("model", cold.model);
+    // Some monitors of one model all report the same serial number. Then the connector tells them apart.
+    const bool isSerialShared = std::ranges::any_of(compositor.outputs().ids(), [&](OutputId other) {
+        const OutputCold& twin = *compositor.outputs().cold(other);
+        return other != id && twin.make == cold.make && twin.model == cold.model && twin.serial == cold.serial;
+    });
+    putText("serial", isSerialShared ? std::string() : cold.serial);
+    put("enabled", true, hot.enabled);
+    put("primary", hot.primary, true);
+    // An output with a place of its own can still have the link.
+    const OutputCold* const source =
+        compositor.followsMirrorSource(id) ? compositor.outputs().cold(hot.mirrorOf) : nullptr;
+    putText("mirrorOf", source ? source->name : std::string());
+    const bool hasSize = hot.pixelWidth > 0 && hot.pixelHeight > 0;
+    put("width", hasSize, hot.pixelWidth);
+    put("height", hasSize, hot.pixelHeight);
+    put("refreshMilliHz", hasSize && hot.refreshMilliHz > 0, hot.refreshMilliHz);
+    put("x", !source, hot.logicalGeometry.x);
+    put("y", !source, hot.logicalGeometry.y);
+    put("scale", true, hot.fractionalScale);
+    put("transform", true, outputTransformName(hot.transform));
+    // Adaptive sync of a display tool wins over each mode, and the profile has no other key for it.
+    const VrrMode vrr = hot.adaptiveSync ? VrrMode::On : hot.vrrOverride.value_or(VrrMode::Off);
+    put("vrr", hot.adaptiveSync || hot.vrrOverride.has_value(), QString::fromLatin1(vrrModeName(vrr)));
+    put("directScanout", hot.directScanoutOverride.has_value(), hot.directScanoutOverride.value_or(false));
+    put("vfrIdle", hot.vfrIdleOverride.has_value(), hot.vfrIdleOverride.value_or(false));
+    put("hdr", hot.hdrCapable, hot.hdrEnabled);
+    const double nits = withoutFloatNoise(static_cast<double>(hot.sdrBrightnessNits));
+    put("sdrBrightnessNits", hot.hdrCapable || std::abs(nits - globalSdrNits) > 0.01, nits);
+    // Without these, the values that the monitor reports count.
+    put("hdrMinLuminance", hot.hdrMinLuminanceNits != cold.edidHdrMinLuminanceNits,
+        withoutFloatNoise(static_cast<double>(hot.hdrMinLuminanceNits)));
+    put("hdrMaxLuminance", hot.hdrMaxLuminanceNits != cold.edidHdrMaxLuminanceNits,
+        withoutFloatNoise(static_cast<double>(hot.hdrMaxLuminanceNits)));
+    put("nightLight", !hot.nightLightEnabled, false);
+    QJsonArray customModes;
+    for (const OutputModeInfo& mode : cold.modes) {
+        if (mode.isCustom) {
+            customModes.append(QJsonObject{{QStringLiteral("width"), mode.width},
+                                           {QStringLiteral("height"), mode.height},
+                                           {QStringLiteral("refreshMilliHz"), mode.refreshMilliHz}});
+        }
+    }
+    put("customModes", !customModes.isEmpty(), customModes);
+    return entry;
+}
+
+} // namespace
+
+std::expected<QJsonArray, ConfigChangeError>
+PhosphorConfigManager::displayProfilesWith(const Compositor& compositor, const QString& name, bool replace) const
+{
+    using Kind = ConfigChangeError::Kind;
+    // The file can have entries with a mistake, which the configuration in use does not have.
+    PhosphorConfig::JsonBackend file(m_configPath, PhosphorConfig::JsonBackend::Load::Deferred);
+    const auto content = readFile(file);
+    if (!content) {
+        return std::unexpected(content.error());
+    }
+    const QJsonValue written = content->value(QLatin1StringView("displayProfiles"));
+    if (!written.isUndefined() && !written.isArray()) {
+        return std::unexpected(ConfigChangeError{
+            .kind = Kind::FaultyFile,
+            .reason = QStringLiteral("%1 has a mistake: displayProfiles must be a list").arg(m_configPath)});
+    }
+    QJsonArray profiles = written.toArray();
+    const auto existing = std::ranges::find_if(std::as_const(profiles), [&name](const QJsonValue& profile) {
+        return profile.toObject().value(QLatin1StringView("name")).toString().trimmed() == name;
+    });
+    const qsizetype index = existing - profiles.cbegin();
+    const bool exists = index < profiles.size();
+    if (exists && !replace) {
+        return std::unexpected(ConfigChangeError{
+            .kind = Kind::WrongValue,
+            .reason = QStringLiteral("There is a display profile \"%1\". Call with replace to change it").arg(name)});
+    }
+
+    QJsonObject profile = exists ? profiles.at(index).toObject() : QJsonObject{{QStringLiteral("name"), name}};
+    const QJsonArray oldEntries = profile.value(QLatin1StringView("outputs")).toArray();
+    std::vector<OutputConfigEntry> identities;
+    for (const QJsonValue& entry : oldEntries) {
+        const auto text = [&entry](const char* key) {
+            return entry.toObject().value(QLatin1StringView(key)).toString().trimmed();
+        };
+        OutputConfigEntry& identity = identities.emplace_back();
+        identity.name = text("name");
+        identity.make = text("make");
+        identity.model = text("model");
+        identity.serial = text("serial");
+    }
+    QJsonArray entries;
+    for (const OutputId id : compositor.outputs().ids()) {
+        const OutputConfigEntry* const old = entryOf(identities, compositor, id);
+        entries.append(withOutputState(old ? oldEntries.at(old - identities.data()).toObject() : QJsonObject(),
+                                       compositor, id, m_data.sdrBrightnessNits));
+    }
+    profile.insert(QStringLiteral("outputs"), entries);
+    if (exists) {
+        profiles.replace(index, profile);
+    } else {
+        profiles.append(profile);
+    }
+    return profiles;
 }
 
 OutputId PhosphorConfigManager::outputToKeepOn(const Compositor& compositor) const

@@ -41,6 +41,11 @@ void ConfigIpcTarget::setOnSettingChangedCallback(std::function<void(const QStri
     m_onSettingChanged = std::move(callback);
 }
 
+void ConfigIpcTarget::setBeforeApplyCallback(std::function<void(bool appliesOutputs)> callback)
+{
+    m_beforeApply = std::move(callback);
+}
+
 void ConfigIpcTarget::setPluginHost(PluginHost* pluginHost)
 {
     m_pluginHost = pluginHost;
@@ -124,20 +129,48 @@ bool ConfigIpcTarget::unset(const QString& path, bool persist)
 
 bool ConfigIpcTarget::change(const ConfigKey& key, const QJsonValue& value, bool persists)
 {
+    const auto done = applyChange(key, value, persists);
+    if (!done && done.error().kind == ConfigChangeError::Kind::WrongValue) {
+        return failArgument(value.isUndefined() ? QLatin1StringView("path") : QLatin1StringView("value"),
+                            done.error().reason);
+    }
+    return done || fail(errorCodeOf(done.error()), done.error().reason);
+}
+
+const char* ConfigIpcTarget::errorCodeOf(const ConfigChangeError& error)
+{
+    switch (error.kind) {
+    case ConfigChangeError::Kind::WrongValue:
+        return PhosphorIpc::ErrorCode::InvalidArg;
+    case ConfigChangeError::Kind::FaultyFile:
+        return IpcErrorCode::InvalidConfig;
+    case ConfigChangeError::Kind::NoFile:
+        return PhosphorIpc::ErrorCode::NotSupported;
+    case ConfigChangeError::Kind::NotWritten:
+        break;
+    }
+    return PhosphorIpc::ErrorCode::WriteFailed;
+}
+
+std::expected<void, ConfigChangeError> ConfigIpcTarget::save(const QString& path, const QJsonValue& value)
+{
+    const auto key = findConfigKey(path);
+    if (!key) {
+        return std::unexpected(ConfigChangeError{.kind = ConfigChangeError::Kind::WrongValue, .reason = key.error()});
+    }
+    return applyChange(**key, value, /*persists=*/true);
+}
+
+std::expected<void, ConfigChangeError> ConfigIpcTarget::applyChange(const ConfigKey& key, const QJsonValue& value,
+                                                                    bool persists)
+{
     const PhosphorConfigManager before = *m_config;
-    if (const auto done = m_config->changeSetting(key, value, persists, m_compositor->input().keyboardConfig());
-        !done) {
-        switch (done.error().kind) {
-        case ConfigChangeError::Kind::WrongValue:
-            return failArgument(value.isUndefined() ? QLatin1StringView("path") : QLatin1StringView("value"),
-                                done.error().reason);
-        case ConfigChangeError::Kind::FaultyFile:
-            return fail(IpcErrorCode::InvalidConfig, done.error().reason);
-        case ConfigChangeError::Kind::NoFile:
-            return fail(PhosphorIpc::ErrorCode::NotSupported, done.error().reason);
-        case ConfigChangeError::Kind::NotWritten:
-            return fail(PhosphorIpc::ErrorCode::WriteFailed, done.error().reason);
-        }
+    if (auto done = m_config->changeSetting(key, value, persists, m_compositor->input().keyboardConfig()); !done) {
+        return done;
+    }
+    if (m_beforeApply) {
+        m_beforeApply(m_config->activeProfileName() != before.activeProfileName()
+                      || m_config->outputEntries() != before.outputEntries());
     }
     const QString path(key.path);
     m_config->applySetting(path, before, *m_compositor, m_xwayland, m_session);
@@ -148,7 +181,7 @@ bool ConfigIpcTarget::change(const ConfigKey& key, const QJsonValue& value, bool
         m_onSettingChanged(path);
     }
     tellChanges(before.settingValues());
-    return true;
+    return {};
 }
 
 void ConfigIpcTarget::tellChanges(const QMap<QString, QJsonValue>& before)
@@ -192,6 +225,9 @@ QVariantMap ConfigIpcTarget::reload()
     }
     const QMap<QString, QJsonValue> before = m_config->settingValues();
     const bool ok = m_config->reload();
+    if (m_beforeApply) {
+        m_beforeApply(/*appliesOutputs=*/true); // Also when the file has a mistake
+    }
     m_config->applyTo(*m_compositor, m_xwayland, m_session);
     if (ok && m_pluginHost) {
         m_pluginHost->applyConfig(m_config->data().plugins);

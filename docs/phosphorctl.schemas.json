@@ -4425,7 +4425,7 @@
                     }
                 },
                 {
-                    "description": "Keeps the changes of outputs.configure.",
+                    "description": "Keeps the changes of outputs.configure or outputs.applyProfile.",
                     "effect": "temporary",
                     "errors": [
                         {
@@ -4438,12 +4438,166 @@
                         },
                         {
                             "code": "WRITE_FAILED",
-                            "description": "The changes apply, but are not in the file."
+                            "description": "The changes apply, but are not in the file. A display profile goes back instead."
+                        },
+                        {
+                            "code": "INVALID_CONFIG",
+                            "description": "The configuration file has a mistake, so it cannot keep the display profile."
                         }
                     ],
                     "lockClass": "refused",
                     "name": "confirm",
                     "params": [
+                    ],
+                    "returns": {
+                        "description": "True.",
+                        "type": "boolean"
+                    }
+                },
+                {
+                    "description": "Gives each display profile of the configuration.",
+                    "errors": [
+                        {
+                            "code": "UNAVAILABLE",
+                            "description": "There is no configuration."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "profiles",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "The display profiles.",
+                        "fields": [
+                            {
+                                "description": "The name of the profile.",
+                                "name": "name",
+                                "type": "string"
+                            },
+                            {
+                                "description": "The outputs use this profile.",
+                                "name": "active",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Each connected monitor has an entry in the profile, and each entry has its monitor.",
+                                "name": "matches",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "array"
+                    }
+                },
+                {
+                    "description": "Changes the outputs to a display profile in one step. The old state comes back unless outputs.confirm comes in time. The confirmation makes the profile the active one in the configuration file. A second call starts the time again, and a call of outputs.configure takes the place of the profile. config.set with activeDisplayProfile also changes the profile, but it saves at once, the old state does not come back, and its answer does not name the monitors that are not connected.",
+                    "effect": "saved",
+                    "errors": [
+                        {
+                            "code": "NO_PROFILE",
+                            "description": "There is no profile with this name."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The profile has no entry for a connected monitor, turns every connected monitor off, or has values that do not work together. Nothing changed."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "The monitor or the hardware cannot do it, or this session uses no configuration file."
+                        },
+                        {
+                            "code": "UNAVAILABLE",
+                            "description": "Another virtual terminal is active, so the outputs cannot change."
+                        },
+                        {
+                            "code": "INVALID_CONFIG",
+                            "description": "Without a time: the configuration file has a mistake. The old state is back."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "Without a time: the file cannot change. The old state is back."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "applyProfile",
+                    "params": [
+                        {
+                            "description": "The name of the profile. Empty: the outputs of the configuration without a profile.",
+                            "name": "name",
+                            "type": "string"
+                        },
+                        {
+                            "default": 15,
+                            "description": "The time to confirm. 0: the profile is saved at once.",
+                            "maximum": 3600,
+                            "minimum": 0,
+                            "name": "revertAfter",
+                            "optional": true,
+                            "type": "integer",
+                            "unit": "s"
+                        }
+                    ],
+                    "returns": {
+                        "description": "What happened.",
+                        "fields": [
+                            {
+                                "description": "The time to confirm. 0: no confirmation is necessary.",
+                                "name": "revertsInSeconds",
+                                "type": "integer",
+                                "unit": "s"
+                            },
+                            {
+                                "description": "The monitors of the profile that are not connected. The others have their values.",
+                                "name": "missing",
+                                "type": "array"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Saves the present state of the connected monitors as a display profile. The profile does not become the active one. outputs.applyProfile does that.",
+                    "effect": "saved",
+                    "errors": [
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The name is not possible, or a profile has it already."
+                        },
+                        {
+                            "code": "NO_OUTPUT",
+                            "description": "There is no such output."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "This session uses no configuration file."
+                        },
+                        {
+                            "code": "INVALID_CONFIG",
+                            "description": "The configuration file has a mistake. It did not change."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file cannot change."
+                        },
+                        {
+                            "code": "UNAVAILABLE",
+                            "description": "There is no configuration, or a change waits for outputs.confirm and this is the active profile."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "saveProfile",
+                    "params": [
+                        {
+                            "description": "The name of the profile, with 1 to 64 characters.",
+                            "name": "name",
+                            "type": "string"
+                        },
+                        {
+                            "default": false,
+                            "description": "True replaces a profile that has this name. This removes the entries of monitors that are not connected, also those that you wrote.",
+                            "name": "replace",
+                            "optional": true,
+                            "type": "boolean"
+                        }
                     ],
                     "returns": {
                         "description": "True.",
@@ -4489,7 +4643,7 @@
                     "query": "list"
                 },
                 {
-                    "description": "Nobody confirmed the changes of outputs.configure, so the old state is back.",
+                    "description": "Nobody confirmed the changes of outputs.configure or outputs.applyProfile, so the old state is back.",
                     "name": "configurationReverted",
                     "params": [
                         {
@@ -4499,6 +4653,18 @@
                         }
                     ],
                     "query": "list"
+                },
+                {
+                    "description": "Another display profile is the active one. This event does not come before the confirmation.",
+                    "name": "profileChanged",
+                    "params": [
+                        {
+                            "description": "name is the name of the profile, or empty without a profile.",
+                            "name": "profile",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "profiles"
                 }
             ],
             "target": "outputs"
