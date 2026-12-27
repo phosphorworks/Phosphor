@@ -273,7 +273,12 @@ private:
         std::mutex mutex;
         InProcessOverlayManager* manager = nullptr;
         QThread* mainThread = nullptr;
+        /// The pictures that still exist. A closed window keeps its own until the event loop deletes it, and the image
+        /// cache of QML can keep some too.
+        std::vector<QRhiTexture*> pictures;
     };
+    /// Frees the GPU memory of each picture while its device still exists. The objects stay, empty.
+    void releasePictures();
 
     /// Gives the interface font and the fixed-width font of the compositor to Phosphor.Design in each
     /// overlay engine. It runs on every frame tick and does work only after a change. The compositor

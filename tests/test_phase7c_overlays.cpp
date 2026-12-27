@@ -1570,6 +1570,115 @@ private Q_SLOTS:
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
     }
 
+    void testPicturesEndWithTheirDevice_data()
+    {
+        QTest::addColumn<bool>("reset");
+        QTest::newRow("the device resets") << true;
+        QTest::newRow("the program ends") << false;
+    }
+
+    /// A closed switcher keeps its pictures until the event loop deletes its window. Their GPU memory goes before the
+    /// device does.
+    void testPicturesEndWithTheirDevice()
+    {
+        QFETCH(const bool, reset);
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        // The error count of the device starts again after a reset, so the messages count here.
+        static int errors;
+        static QtMessageHandler previous;
+        errors = 0;
+        previous = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext& context, const QString& text) {
+            errors += text.contains(QLatin1String("Vulkan validation ERROR")) ? 1 : 0;
+            previous(type, context, text);
+        });
+        const auto endHandler = qScopeGuard([] {
+            qInstallMessageHandler(previous);
+        });
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true)) {
+            QSKIP("Vulkan unavailable in test environment");
+        }
+        if (!gpu.capabilities().validationEnabled) {
+            QSKIP("No Vulkan validation layers");
+        }
+        auto shutdownGpu = qScopeGuard([&]() {
+            gpu.shutdown();
+        });
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        auto shutdownRenderer = qScopeGuard([&]() {
+            renderer.shutdown();
+        });
+        QpaSyncObserverCtx obsCtx{&renderer};
+        Compositor comp;
+        comp.setObserver(CompositorObserver{
+            &obsCtx,
+            &syncQpaOutputAdded,
+            &syncQpaOutputUpdated,
+            &syncQpaOutputRemoved,
+            &syncQpaSurfaceDestroyed,
+        });
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(
+            std::vector<OutputSpec>{OutputSpec{.name = "HEADLESS-1", .width = 1280, .height = 720}})));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+        PlacementControllerOptions opts;
+        opts.appDirectoryName = QStringLiteral("test-phosphor-p7c-pictures");
+        opts.gpuDevice = &gpu;
+        opts.renderer = &renderer;
+        PlacementController controller(&comp, opts);
+        QVERIFY(controller.start());
+        QVERIFY(controller.setAnimationsEnabled(false));
+        auto stopController = qScopeGuard([&]() {
+            controller.stop();
+        });
+        SimpleClient client;
+        QVERIFY(client.connect(comp.display().socketName()));
+        pump(comp, {&client});
+        QVERIFY(mapToplevel(comp, client, 640, 480, 0xFFFF0000u, "first"));
+        SimpleClient other;
+        QVERIFY(other.connect(comp.display().socketName()));
+        pump(comp, {&other});
+        QVERIFY(mapToplevel(comp, other, 640, 480, 0xFF0000FFu, "second"));
+
+        std::uint32_t now = 16;
+        const auto frames = [&](int count) {
+            for (int i = 0; i < count; ++i) {
+                (void)renderer.renderFrame(comp, now, /*forceRenderAll=*/true);
+                QCoreApplication::processEvents();
+                now += 16;
+            }
+        };
+        const auto showSwitcher = [&] {
+            comp.injectKey(now, 56 /* Alt */, true);
+            comp.executeBindAction("switch-windows");
+            QTRY_VERIFY(controller.switcherView()->model());
+            frames(2);
+            QVERIFY(!controller.switcherView()->model()->windows()[0].picture.isEmpty());
+        };
+        frames(2);
+        showSwitcher();
+        if (reset) {
+            QVERIFY(renderer.recoverFromDeviceLoss(comp));
+            comp.injectKey(now, 56, false);
+            QCOMPARE(errors, 0);
+            // The new device has pictures of its own.
+            showSwitcher();
+        }
+        stopController.dismiss();
+        controller.stop();
+        shutdownComp.dismiss();
+        comp.shutdown();
+        shutdownRenderer.dismiss();
+        renderer.shutdown();
+        shutdownGpu.dismiss();
+        gpu.shutdown();
+        QCOMPARE(errors, 0);
+    }
+
     /// The list keeps its rows when a window closes, and a new title does not move the selection.
     void testSwitcherModel()
     {

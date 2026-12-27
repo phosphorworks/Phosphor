@@ -297,7 +297,8 @@ public:
 
     QSGTexture* createTexture(QQuickWindow* window) const override
     {
-        if (!window || !m_texture) {
+        // The picture is empty when its device is gone (releasePictures).
+        if (!window || !m_texture || m_texture->nativeTexture().object == 0) {
             return nullptr;
         }
         return new BorrowedRhiSGTexture(m_texture);
@@ -773,6 +774,7 @@ void InProcessOverlayManager::onBeforeDeviceReset()
         m_thumbnailStore->clear();
     }
     QCoreApplication::sendPostedEvents(this, QEvent::MetaCall);
+    releasePictures();
 }
 
 void InProcessOverlayManager::onAfterDeviceReset(bool recovered)
@@ -1323,6 +1325,14 @@ void InProcessOverlayManager::releaseEntryGpuResources(OverlayEntry& entry)
     }
     entry.pixelSize = {};
     entry.renderTargetDpr = 1.0;
+}
+
+void InProcessOverlayManager::releasePictures()
+{
+    const std::lock_guard<std::mutex> lock(m_retireCtx->mutex);
+    for (QRhiTexture* const picture : m_retireCtx->pictures) {
+        picture->destroy();
+    }
 }
 
 void InProcessOverlayManager::retireThumbnailTexture(std::unique_ptr<QRhiTexture> texture)
@@ -2062,6 +2072,7 @@ bool InProcessOverlayManager::importThumbnailTexture(
         }
         std::unique_lock<std::mutex> lock(ctx->mutex);
         if (!ctx->manager) {
+            std::erase(ctx->pictures, rawTex);
             lock.unlock();
             delete rawTex;
             return;
@@ -2069,11 +2080,13 @@ bool InProcessOverlayManager::importThumbnailTexture(
         if (QThread::currentThread() != ctx->mainThread) {
             InProcessOverlayManager* target = ctx->manager;
             // Keep ctx->mutex locked across invokeMethod so shutdown() cannot
-            // destroy target while Qt queues the meta-call event.
+            // destroy target while Qt queues the meta-call event. The picture stays in the list until the call runs,
+            // so that a device that ends before it frees the picture too.
             QMetaObject::invokeMethod(
                 target,
                 [ctx, rawTex]() {
                     std::unique_lock<std::mutex> innerLock(ctx->mutex);
+                    std::erase(ctx->pictures, rawTex);
                     if (ctx->manager) {
                         InProcessOverlayManager* mgr = ctx->manager;
                         innerLock.unlock();
@@ -2086,10 +2099,15 @@ bool InProcessOverlayManager::importThumbnailTexture(
                 Qt::QueuedConnection);
         } else {
             InProcessOverlayManager* mgr = ctx->manager;
+            std::erase(ctx->pictures, rawTex);
             lock.unlock();
             mgr->retireThumbnailTexture(std::unique_ptr<QRhiTexture>(rawTex));
         }
     };
+    {
+        const std::lock_guard<std::mutex> lock(ctx->mutex);
+        ctx->pictures.push_back(copyRaw.get());
+    }
     std::shared_ptr<QRhiTexture> sharedTex(copyRaw.release(), std::move(deleter));
     const std::uint64_t rev = m_thumbnailStore->nextRevision();
     const QString encoded = QString::fromUtf8(QUrl::toPercentEncoding(compositorHandle));
