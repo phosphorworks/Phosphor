@@ -170,7 +170,7 @@ SettingsFlickable {
 
                 SettingsRow {
                     title: PhosphorI18n.i18n("Live file-watcher reload")
-                    description: PhosphorI18n.i18n("Reload config.json automatically when external tools edit it.")
+                    description: PhosphorI18n.i18n("Apply changes of the settings files at once. When this is off, changes apply at the next reload.")
                     searchAnchor: "configWatchReload"
 
                     SettingsSwitch {

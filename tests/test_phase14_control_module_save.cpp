@@ -21,23 +21,22 @@ class TestPhase14ControlModuleSave final : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
-    /// The pages of the placement engine write files of their own. A save and an action that writes at once tell the
-    /// engine to read them, because Phosphor does not watch them while `configWatchReload` is false.
-    void aWriteReloadsThePlacementFiles()
+    /// Phosphor follows the files, so the pages of the app send no reload.
+    void aWriteSendsNoReload()
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const QString socketPath = dir.filePath(QStringLiteral("phosphor.sock"));
         const QList<std::pair<const char*, QByteArray>> variables{{"PHOSPHOR_CONTROL_SOCKET", socketPath.toUtf8()},
                                                                   {"XDG_CONFIG_HOME", dir.path().toUtf8()}};
-        QList<QByteArray> before;
+        QList<QByteArray> oldValues;
         for (const auto& [name, value] : variables) {
-            before.append(qgetenv(name));
+            oldValues.append(qgetenv(name));
             qputenv(name, value);
         }
         const auto environmentGuard = qScopeGuard([&]() {
             for (qsizetype i = 0; i < variables.size(); ++i) {
-                qputenv(variables.at(i).first, before.at(i));
+                qputenv(variables.at(i).first, oldValues.at(i));
             }
         });
         QLocalServer server;
@@ -68,12 +67,12 @@ private Q_SLOTS:
         QString error;
         QVERIFY2(host.loadModule(host.moduleIds().constFirst(), &error), qPrintable(error));
         QTRY_VERIFY(received.contains("lockedChanged"));
-        QVERIFY(!received.contains("\"reloadEngine\""));
+        const qsizetype before = received.size();
         Q_EMIT app.applyAllComplete(true, {});
-        QTRY_COMPARE(received.count("\"reloadEngine\""), 1);
         // An import and other actions of the pages write at once and not with a save.
         app.notifyFilesWritten();
-        QTRY_COMPARE(received.count("\"reloadEngine\""), 2);
+        QTest::qWait(300);
+        QCOMPARE(received.mid(before), QByteArray());
     }
 };
 

@@ -505,31 +505,6 @@ bool OutputsIpcTarget::setEnabled(const QString& output, bool enabled)
     return keepChoice(oid);
 }
 
-bool OutputsIpcTarget::setVrrMode(const QString& mode)
-{
-    if (!requireCompositor()) {
-        return false;
-    }
-    const QByteArray utf8 = mode.toUtf8();
-    VrrMode parsed = VrrMode::Off;
-    if (!parseVrrMode(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())), parsed)) {
-        failArgument(QLatin1StringView("mode"),
-                     QStringLiteral("VRR mode must be off, fullscreen, on, or on-demand: %1").arg(mode));
-        return false;
-    }
-    m_compositor->setVrrMode(parsed);
-    return true;
-}
-
-bool OutputsIpcTarget::setAllowTearing(bool allow)
-{
-    if (!requireCompositor()) {
-        return false;
-    }
-    m_compositor->setAllowTearing(allow);
-    return true;
-}
-
 bool OutputsIpcTarget::setHdr(const QString& output, bool enabled)
 {
     const OutputId oid = requireOutput(output);

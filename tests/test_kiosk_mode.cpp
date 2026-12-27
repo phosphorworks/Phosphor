@@ -445,13 +445,13 @@ void TestKioskMode::testKioskIpcAllowlist()
 
     QVERIFY(isKioskAllowedFunction(u"outputs", u"list", false));
     for (const QString& fn :
-         {QStringLiteral("setMode"),          QStringLiteral("setScale"),         QStringLiteral("setTransform"),
-          QStringLiteral("setPosition"),      QStringLiteral("setEnabled"),       QStringLiteral("setVrrMode"),
-          QStringLiteral("setAllowTearing"),  QStringLiteral("setHdr"),           QStringLiteral("setSdrBrightness"),
-          QStringLiteral("setPrimary"),       QStringLiteral("setMirror"),        QStringLiteral("setVrr"),
-          QStringLiteral("setDirectScanout"), QStringLiteral("setVfr"),           QStringLiteral("setColorManagement"),
-          QStringLiteral("addCustomMode"),    QStringLiteral("removeCustomMode"), QStringLiteral("setPower"),
-          QStringLiteral("configure"),        QStringLiteral("confirm"),          QStringLiteral("layers")}) {
+         {QStringLiteral("setMode"), QStringLiteral("setScale"), QStringLiteral("setTransform"),
+          QStringLiteral("setPosition"), QStringLiteral("setEnabled"), QStringLiteral("setHdr"),
+          QStringLiteral("setSdrBrightness"), QStringLiteral("setPrimary"), QStringLiteral("setMirror"),
+          QStringLiteral("setVrr"), QStringLiteral("setDirectScanout"), QStringLiteral("setVfr"),
+          QStringLiteral("setColorManagement"), QStringLiteral("addCustomMode"), QStringLiteral("removeCustomMode"),
+          QStringLiteral("setPower"), QStringLiteral("configure"), QStringLiteral("confirm"),
+          QStringLiteral("layers")}) {
         QVERIFY2(!isKioskAllowedFunction(u"outputs", fn, false), qPrintable(fn));
         QVERIFY2(!isKioskAllowedFunction(u"outputs", fn, true), qPrintable(fn));
     }

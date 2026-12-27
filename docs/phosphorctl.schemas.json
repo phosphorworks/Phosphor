@@ -3834,52 +3834,6 @@
                     }
                 },
                 {
-                    "description": "Sets when the outputs change their refresh rate (VRR). An output with a mode of its own keeps it. When a display tool turns adaptive sync on for an output, it stays on in each mode.",
-                    "effect": "temporary",
-                    "errors": [
-                        {
-                            "code": "INVALID_ARG",
-                            "description": "A value is not possible."
-                        }
-                    ],
-                    "lockClass": "refused",
-                    "name": "setVrrMode",
-                    "params": [
-                        {
-                            "description": "off is never, on is always, fullscreen and on-demand only while a fullscreen window shows.",
-                            "enum": [
-                                "off",
-                                "fullscreen",
-                                "on",
-                                "on-demand"
-                            ],
-                            "name": "mode",
-                            "type": "string"
-                        }
-                    ],
-                    "returns": {
-                        "description": "True.",
-                        "type": "boolean"
-                    }
-                },
-                {
-                    "description": "Sets if a fullscreen app can show a frame before the output is ready.",
-                    "effect": "temporary",
-                    "lockClass": "refused",
-                    "name": "setAllowTearing",
-                    "params": [
-                        {
-                            "description": "True: it can.",
-                            "name": "allow",
-                            "type": "boolean"
-                        }
-                    ],
-                    "returns": {
-                        "description": "True.",
-                        "type": "boolean"
-                    }
-                },
-                {
                     "description": "Turns HDR on or off.",
                     "effect": "temporary",
                     "errors": [
@@ -4035,7 +3989,7 @@
                             "type": "string"
                         },
                         {
-                            "description": "As outputs.setVrrMode. inherit takes the mode of all outputs.",
+                            "description": "off is never, on is always, fullscreen and on-demand only while a fullscreen window shows. inherit takes the setting display.vrr.",
                             "enum": [
                                 "inherit",
                                 "off",

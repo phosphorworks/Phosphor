@@ -187,6 +187,32 @@ private Q_SLOTS:
         QVERIFY(config.changeSetting(variant, QStringLiteral("neo"), false));
     }
 
+    void onlyAGoodFileTurnsTheWatchOnAgain()
+    {
+        ConfigFile file;
+        QVERIFY(file.save(R"({"configWatchReload": false})"));
+        PhosphorConfigManager config(file.path);
+        QVERIFY(config.reload());
+        QVERIFY(!config.fileTurnsWatchOn());
+        for (const char* const text :
+             {"", "{ not json", R"({"configWatchReload": true)", R"({"configWatchReload": "yes"})",
+              R"({"configWatchReload": false, "cursor": {"size": 40}})"}) {
+            QVERIFY(file.save(text));
+            QVERIFY2(!config.fileTurnsWatchOn(), text);
+        }
+        QVERIFY(QFile::remove(file.path));
+        QVERIFY(!config.fileTurnsWatchOn());
+        for (const char* const text : {R"({"configWatchReload": true})", "{}"}) {
+            QVERIFY(file.save(text));
+            QVERIFY2(config.fileTurnsWatchOn(), text);
+        }
+        // The file had it on before, and a temporary value turned it off.
+        QVERIFY(config.reload());
+        QVERIFY(config.changeSetting(**findConfigKey(QStringLiteral("configWatchReload")), false, false));
+        QVERIFY(file.save(R"({"cursor": {"size": 40}})"));
+        QVERIFY(!config.fileTurnsWatchOn());
+    }
+
     void aBadFileDoesNotEndATemporaryValue()
     {
         ConfigFile file;

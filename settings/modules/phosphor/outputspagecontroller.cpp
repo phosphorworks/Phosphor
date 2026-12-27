@@ -757,18 +757,6 @@ void OutputsPageController::apply()
     m_saved = loadFromStore(reloaded, err) ? reloaded : m_staged;
     setStaged(m_saved);
 
-    if (isIpcConnected()) {
-        const QPointer<OutputsPageController> guard(this);
-        m_ipc->call(QStringLiteral("outputs"), QStringLiteral("setVrrMode"), {m_saved.vrrMode},
-                    [guard](const PhosphorIpc::IpcReply&) {
-                        if (guard) {
-                            guard->refreshOutputs();
-                        }
-                    });
-        m_ipc->call(QStringLiteral("outputs"), QStringLiteral("setAllowTearing"), {m_saved.allowTearing}, {});
-        m_store->scheduleReload();
-    }
-
     Q_EMIT applyResult(true, QString());
 }
 

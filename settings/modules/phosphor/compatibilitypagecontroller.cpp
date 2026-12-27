@@ -326,7 +326,6 @@ bool CompatibilityPageController::importConfigFromFile(const QString& sourcePath
     if (changed) {
         Q_EMIT stateChanged();
     }
-    m_store->scheduleReload();
     Q_EMIT ioActionFinished(true, QCoreApplication::translate("phosphor", "Imported configuration."));
     return true;
 }
@@ -400,7 +399,6 @@ void CompatibilityPageController::apply()
 
     m_saved = m_staged;
     updateDirty();
-    m_store->scheduleReload();
     Q_EMIT applyResult(true, QString());
 }
 

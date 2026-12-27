@@ -25,11 +25,13 @@ enum class ConfigWatchLock : unsigned char {
     Locked,
 };
 
-/// What the watcher asks and calls. All four functions are necessary.
+/// What the watcher asks and calls. All five functions are necessary.
 struct ConfigFileWatcherHooks
 {
     /// The value of configWatchReload.
     std::function<bool()> enabled;
+    /// While configWatchReload is off: the changed file turns it on again (PhosphorConfigManager::fileTurnsWatchOn()).
+    std::function<bool()> turnsOn;
     std::function<ConfigWatchLock()> lock;
     /// The fingerprint that the last load took before it read the file (PhosphorConfigManager::loadedFingerprint()).
     std::function<ConfigFileFingerprint()> loaded;
@@ -42,7 +44,8 @@ struct ConfigFileWatcherHooks
  *
  * It watches the file, its symlink chain, and its ancestor directories through `WatchedFileSet`. It reloads
  * ReloadDelay after the last change, and only when the fingerprint of the file differs from the loaded one. It never
- * reloads while the session is locked. After the unlock, it compares the fingerprints again.
+ * reloads while the session is locked. After the unlock, it compares the fingerprints again. While configWatchReload is
+ * off, it reloads only a file that turns it on again.
  *
  * It keeps no fingerprint of its own. A write during a load, or between the first load and the constructor, gives a
  * file that differs from the loaded fingerprint, and so one more reload.

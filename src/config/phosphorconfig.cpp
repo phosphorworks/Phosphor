@@ -284,6 +284,24 @@ PhosphorConfigData PhosphorConfigManager::initialData() const
     return data;
 }
 
+bool PhosphorConfigManager::fileTurnsWatchOn() const
+{
+    if (m_skipFileLoad) {
+        return false;
+    }
+    const ConfigKey& key = **findConfigKey(QStringLiteral("configWatchReload"));
+    const auto isOn = [&key](const QJsonObject& root) {
+        return configValue(root, key).toBool(PhosphorConfigData{}.configWatchReload);
+    };
+    // A temporary value can also turn it off. The file says nothing new then. A file that is not there says nothing.
+    if (isOn(m_checked.root) || !QFileInfo::exists(m_configPath)) {
+        return false;
+    }
+    PhosphorConfig::JsonBackend file(m_configPath, PhosphorConfig::JsonBackend::Load::Deferred);
+    const QString problem = file.reload();
+    return problem.isEmpty() && !file.loadFailed() && isOn(check(file.jsonRootSnapshot()).root);
+}
+
 bool PhosphorConfigManager::reload()
 {
     const auto useDefaults = [this] {

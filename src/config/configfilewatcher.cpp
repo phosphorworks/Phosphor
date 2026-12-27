@@ -101,7 +101,8 @@ void ConfigFileWatcher::scheduleReloadIfChanged()
 
 bool ConfigFileWatcher::isReloadNeeded() const
 {
-    return !m_stopped && m_hooks.enabled() && ConfigFileFingerprint::read(m_path) != m_hooks.loaded();
+    return !m_stopped && ConfigFileFingerprint::read(m_path) != m_hooks.loaded()
+        && (m_hooks.enabled() || m_hooks.turnsOn());
 }
 
 } // namespace Phosphor

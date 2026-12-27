@@ -49,8 +49,6 @@ public:
     Q_INVOKABLE bool setTransform(const QString& output, const QString& transform);
     Q_INVOKABLE bool setPosition(const QString& output, int x, int y);
     Q_INVOKABLE bool setEnabled(const QString& output, bool enabled);
-    Q_INVOKABLE bool setVrrMode(const QString& mode);
-    Q_INVOKABLE bool setAllowTearing(bool allow);
     Q_INVOKABLE bool setHdr(const QString& output, bool enabled);
     Q_INVOKABLE bool setSdrBrightness(const QString& output, double nits);
     Q_INVOKABLE bool setPrimary(const QString& output);

@@ -460,9 +460,10 @@ settings, rules, layouts, templates and tiling scripts. `config.reloadEngine` re
 changed in the last 500 ms and is not saved yet keeps its new value.
 
 Phosphor watches the JSON file and those files. It reloads a file after a change, unless `configWatchReload` is
-`false`. It does not do this while the session is locked, and reads the changed files after the unlock. A save in the
-settings app applies also when `configWatchReload` is `false`. So does an action that writes at once, for example the
-restore of the defaults.
+`false`. It does not do this while the session is locked, and reads the changed files after the unlock. The settings app
+only writes the files, so its saves follow the same rule: they apply at once, or with the next reload when
+`configWatchReload` is `false`. A change of the JSON file that sets `configWatchReload` back to `true` applies the whole
+file without a reload.
 
 When a `reload-config` bind with `allowWhenLocked` runs in a locked session, the `startup.execOnReload` commands run once
 after the unlock.

@@ -1876,42 +1876,6 @@ Result: boolean. True.
 
 The value is temporary. While the session is locked, the call fails.
 
-#### outputs.setVrrMode
-
-```text
-phosphorctl outputs setVrrMode <mode>
-```
-
-Sets when the outputs change their refresh rate (VRR). An output with a mode of its own keeps it. When a display tool turns adaptive sync on for an output, it stays on in each mode.
-
-| Argument | Value | Description |
-| --- | --- | --- |
-| `mode` | string; one of: off, fullscreen, on, on-demand | off is never, on is always, fullscreen and on-demand only while a fullscreen window shows. |
-
-Result: boolean. True.
-
-| Error | Meaning |
-| --- | --- |
-| `INVALID_ARG` | A value is not possible. |
-
-The value is temporary. While the session is locked, the call fails.
-
-#### outputs.setAllowTearing
-
-```text
-phosphorctl outputs setAllowTearing <allow>
-```
-
-Sets if a fullscreen app can show a frame before the output is ready.
-
-| Argument | Value | Description |
-| --- | --- | --- |
-| `allow` | boolean | True: it can. |
-
-Result: boolean. True.
-
-The value is temporary. While the session is locked, the call fails.
-
 #### outputs.setHdr
 
 ```text
@@ -2011,7 +1975,7 @@ Sets when one output changes its refresh rate (VRR).
 | Argument | Value | Description |
 | --- | --- | --- |
 | `output` | string | The name of an output, such as DP-1, or its ID. |
-| `mode` | string; one of: inherit, off, fullscreen, on, on-demand | As outputs.setVrrMode. inherit takes the mode of all outputs. |
+| `mode` | string; one of: inherit, off, fullscreen, on, on-demand | off is never, on is always, fullscreen and on-demand only while a fullscreen window shows. inherit takes the setting display.vrr. |
 
 Result: boolean. True.
 

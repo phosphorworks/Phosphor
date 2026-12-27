@@ -604,6 +604,7 @@ private Q_SLOTS:
     void configReloadEndsATemporaryChange();
     void configChangeWhileLockedAppliesAfterUnlock();
     void engineFilesFollowTheRulesOfTheConfigFile();
+    void aFileThatTurnsTheWatchOnAppliesAsAWhole();
     void storedMonitorValuesApplyAtTheStart();
     void programsReportTheProjectVersion();
     void recorderRepeatsFramesOnTheGrid();
@@ -998,9 +999,11 @@ void TestTestMode::engineFilesFollowTheRulesOfTheConfigFile()
     QCOMPARE(phosphor.call(QStringLiteral("config.reloadEngine")).exitCode, 0);
     QVERIFY(tiles());
 
-    // The switch itself applies with a reload, and then the watch works.
+    // The switch itself applies without a reload, and then the watch works.
     QVERIFY(writeWatch(true));
-    QCOMPARE(phosphor.call(QStringLiteral("config.reload")).exitCode, 0);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        phosphor.call(QStringLiteral("config.diagnostics")).object.value(QStringLiteral("configWatchReload")).toBool(),
+        10000);
     QVERIFY(writeTiling(false));
     QTRY_VERIFY_WITH_TIMEOUT(!tiles(), 10000);
 
@@ -1011,6 +1014,47 @@ void TestTestMode::engineFilesFollowTheRulesOfTheConfigFile()
     QVERIFY(staysOff());
     QVERIFY(client.unlock());
     QTRY_VERIFY_WITH_TIMEOUT(tiles(), 10000);
+}
+
+void TestTestMode::aFileThatTurnsTheWatchOnAppliesAsAWhole()
+{
+    PhosphorProcess phosphor;
+    QVERIFY(phosphor.isValid());
+    const QString configDir = phosphor.configHome() + QStringLiteral("/phosphor");
+    QVERIFY(QDir().mkpath(configDir));
+    const auto write = [&configDir](const QByteArray& text) {
+        QSaveFile file(configDir + QStringLiteral("/config.json"));
+        return file.open(QIODevice::WriteOnly) && file.write(text) == text.size() && file.commit();
+    };
+    const auto height = [&phosphor]() {
+        return phosphor.call(QStringLiteral("config.list"))
+            .object.value(QStringLiteral("decorations"))
+            .toObject()
+            .value(QStringLiteral("titleBarHeight"))
+            .toInt();
+    };
+    // The height stays for longer than the delay of a reload.
+    const auto staysAt = [&height](int expected) {
+        QTest::qWait(1000);
+        return height() == expected;
+    };
+    QVERIFY(write(R"({"configWatchReload": false, "decorations": {"titleBarHeight": 32}})"));
+    QVERIFY2(phosphor.start({QStringLiteral("--null-rhi")}), phosphor.readStderr().constData());
+    QCOMPARE(height(), 32);
+
+    // While it is off, a save of another setting applies only with a reload.
+    QVERIFY(write(R"({"configWatchReload": false, "decorations": {"titleBarHeight": 34}})"));
+    QVERIFY(staysAt(32));
+    QCOMPARE(phosphor.call(QStringLiteral("config.reload")).exitCode, 0);
+    QCOMPARE(height(), 34);
+
+    // A file with a syntax mistake waits until it is good. Then all of it applies.
+    QVERIFY(write(R"({"configWatchReload": true, "decorations": {"titleBarHeight": 36})"));
+    QVERIFY(staysAt(34));
+    QVERIFY(write(R"({"configWatchReload": true, "decorations": {"titleBarHeight": 36}})"));
+    QTRY_COMPARE_WITH_TIMEOUT(height(), 36, 10000);
+    QVERIFY(write(R"({"configWatchReload": true, "decorations": {"titleBarHeight": 38}})"));
+    QTRY_COMPARE_WITH_TIMEOUT(height(), 38, 10000);
 }
 
 void TestTestMode::configChangeWhileLockedAppliesAfterUnlock()

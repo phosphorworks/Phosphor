@@ -258,17 +258,6 @@ void AccessibilityPageController::apply()
     m_saved = m_staged;
     updateDirty();
 
-    if (isIpcConnected()) {
-        m_ipc->call(QStringLiteral("accessibility"), QStringLiteral("setZoom"), {m_saved.zoomFactor}, {});
-        m_ipc->call(QStringLiteral("accessibility"), QStringLiteral("setZoomStep"), {m_saved.zoomStep}, {});
-        m_ipc->call(QStringLiteral("accessibility"), QStringLiteral("setZoomTracking"), {m_saved.zoomTracking}, {});
-        m_ipc->call(QStringLiteral("accessibility"), QStringLiteral("setFollowPointer"), {m_saved.followPointer}, {});
-        m_ipc->call(QStringLiteral("accessibility"), QStringLiteral("setInvertColors"), {m_saved.invertColors}, {});
-        m_ipc->call(QStringLiteral("accessibility"), QStringLiteral("setGrayscale"), {m_saved.grayscale}, {});
-        m_ipc->call(QStringLiteral("accessibility"), QStringLiteral("setReducedMotion"), {m_saved.reducedMotion}, {});
-        m_store->scheduleReload();
-    }
-
     Q_EMIT applyResult(true, QString());
 }
 
