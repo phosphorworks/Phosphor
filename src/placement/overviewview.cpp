@@ -386,7 +386,19 @@ void OverviewModel::runAction(const QString& action)
         view.isValid() && view != m_compositor->activeView()) {
         m_compositor->focusView(view);
     }
-    m_placement->runPlacementAction(action, m_output);
+    if (action == QLatin1String("edit-layout")) {
+        if (m_placement->runPlacementAction(action, m_output, m_state.part)) {
+            setRefusal({});
+            m_compositor->setWorkspaceOverview(false);
+        } else {
+            const QString text = tr("Mullion is missing or cannot start");
+            m_refusedAt = placeOf(m_state);
+            setRefusal(text);
+            Q_EMIT refused(text);
+        }
+        return;
+    }
+    m_placement->runPlacementAction(action, m_output, m_state.part);
 }
 
 void OverviewModel::measureChip(const QString& text, qreal width)

@@ -1177,6 +1177,8 @@ struct ModeFixture
     bool hasSecondOutput = false;
     QString sessionPath;
     int dragStepMs = 0; ///< The time between two movements of a drag. The controller reports one only after some time
+    PhosphorApps::ProcessLauncher editorLauncher = {};
+    PhosphorApps::ExecutableResolver editorExecutableResolver = {};
 
     ~ModeFixture()
     {
@@ -1196,6 +1198,8 @@ struct ModeFixture
         }
         PlacementControllerOptions opts;
         opts.appDirectoryName = appDirectoryName;
+        opts.editorLauncher = editorLauncher;
+        opts.editorExecutableResolver = editorExecutableResolver;
         const QString directory = env.dir.path() + QStringLiteral("/config/phosphor-works/") + appDirectoryName;
         sessionPath = directory + QStringLiteral("/session.json");
         if (!session.isEmpty()) {
@@ -12397,7 +12401,19 @@ private Q_SLOTS:
     /// The engine refuses the settings that nothing applies here, and takes the others.
     void testEngineHasNoSettingWithoutAnEffect()
     {
+        QString launchedProgram;
+        QStringList launchedArgs;
+        int launchCount = 0;
         ModeFixture f;
+        f.editorLauncher = [&](const QString& program, const QStringList& args, const QProcessEnvironment&) {
+            launchedProgram = program;
+            launchedArgs = args;
+            ++launchCount;
+            return true;
+        };
+        f.editorExecutableResolver = []() {
+            return QStringLiteral("/usr/bin/mullion");
+        };
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-unapplied")));
         auto* const service = f.placement->runtime()->settingsService();
         QVERIFY(service != nullptr);
@@ -12405,12 +12421,25 @@ private Q_SLOTS:
         for (const char* const name :
              {"showWindowBorder", "windowBorderWidth", "windowBorderColorActiveRaw", "hideWindowTitleBars",
               "windowOpacity", "windowTintColorRaw", "focusFadeDuration", "decorationMinimumWindowWidth",
-              "animationMinimumWindowWidth", "openEditorShortcut", "workspaceFocusUpShortcut",
+              "animationMinimumWindowWidth", "openSettingsShortcut", "workspaceFocusUpShortcut",
               "workspaceMoveToMonitorRightShortcut", "workspaceFocusSlot1Shortcut", "workspaceMoveSlot9Shortcut"}) {
             QVERIFY2(!keys.contains(QLatin1String(name)), name);
         }
+        QVERIFY(keys.contains(QLatin1String("openEditorShortcut")));
         QVERIFY(!service->setSetting(QStringLiteral("windowBorderWidth"), 9));
         QVERIFY(service->setSetting(QStringLiteral("innerGap"), 9));
+
+        // Pressing the openEditorShortcut invokes IHostApps::openEditor via PhosphorApps.
+        QVERIFY(service->setSetting(QStringLiteral("openEditorShortcut"), QStringLiteral("Meta+Shift+E")));
+        f.comp.injectKey(10, KEY_LEFTMETA, true);
+        f.comp.injectKey(11, KEY_LEFTSHIFT, true);
+        f.comp.injectKey(12, KEY_E, true);
+        f.comp.injectKey(13, KEY_E, false);
+        f.comp.injectKey(14, KEY_LEFTSHIFT, false);
+        f.comp.injectKey(15, KEY_LEFTMETA, false);
+        QCOMPARE(launchCount, 1);
+        QCOMPARE(launchedProgram, QStringLiteral("/usr/bin/mullion"));
+        QVERIFY(launchedArgs.contains(QStringLiteral("--screen")));
     }
 
     /// The workspaces of the compositor come and go, so a window rule keeps the number that the user gave. With a fixed

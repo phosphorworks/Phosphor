@@ -16,7 +16,7 @@ namespace Phosphor {
 struct OverviewMeasures
 {
     std::int32_t modesWidth = 257; ///< The control with the placement modes
-    std::int32_t actionsWidth = 336; ///< The longest row of actions beside it
+    std::int32_t actionsWidth = 404; ///< The longest row of actions beside it
     std::int32_t controlsHeight = 30;
 
     [[nodiscard]] bool operator==(const OverviewMeasures&) const noexcept = default;

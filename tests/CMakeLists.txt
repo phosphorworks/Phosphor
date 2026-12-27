@@ -45,6 +45,8 @@ phosphor_add_test(test_config_file_watcher test_config_file_watcher.cpp)
 target_link_libraries(test_config_file_watcher PRIVATE phosphor_session)
 phosphor_add_test(test_config_mistakes test_config_mistakes.cpp)
 target_link_libraries(test_config_mistakes PRIVATE phosphor_session)
+phosphor_add_test(test_phosphor_apps test_phosphor_apps.cpp)
+target_link_libraries(test_phosphor_apps PRIVATE phosphor_placement phosphor_session)
 
 set(XDG_OUTPUT_CLIENT_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/xdg-output-unstable-v1-client-protocol.h")
 

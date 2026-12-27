@@ -67,6 +67,7 @@
 #include <PhosphorZones/Layout.h>
 #include <PhosphorZones/LayoutRegistry.h>
 #include <PhosphorZones/LayoutUtils.h>
+#include <PhosphorZones/ScrollingTemplate.h>
 #include <PhosphorZones/Zone.h>
 
 #include "xdg-shell-server-protocol.h"
@@ -107,13 +108,13 @@ namespace {
 Q_LOGGING_CATEGORY(lcPhosphorPlacement, "phosphor.placement")
 
 /// The shortcuts of the engine that nothing handles here. The compositor owns the workspaces and their keys, and it
-/// has no layout editor and no settings program of the engine to open.
+/// has no settings program of the engine to open.
 QSet<QString> unhandledShortcuts()
 {
     using namespace PhosphorEngineRuntime::ShortcutIds;
     QSet<QString> ids;
     for (const char* const id :
-         {kIdOpenEditor, kIdOpenSettings, kIdWorkspaceFocusUp, kIdWorkspaceFocusDown, kIdWorkspaceMoveWindowUp,
+         {kIdOpenSettings, kIdWorkspaceFocusUp, kIdWorkspaceFocusDown, kIdWorkspaceMoveWindowUp,
           kIdWorkspaceMoveWindowDown, kIdWorkspaceMoveColumnUp, kIdWorkspaceMoveColumnDown, kIdWorkspaceReorderUp,
           kIdWorkspaceReorderDown, kIdWorkspaceMoveToMonitorLeft, kIdWorkspaceMoveToMonitorRight}) {
         ids.insert(QString::fromLatin1(id));
@@ -123,7 +124,7 @@ QSet<QString> unhandledShortcuts()
 
 /// The settings of the engine that nothing applies here. The compositor draws the borders, the title bars and the
 /// opacity of windows from its own configuration, it owns the workspaces, and it animates each window. No program here
-/// opens the editor or the settings of the engine.
+/// opens the settings of the engine.
 QStringList unappliedSettings()
 {
     QStringList names{
@@ -151,7 +152,6 @@ QStringList unappliedSettings()
         QStringLiteral("animationExcludeNotificationsAndOsd"),
         QStringLiteral("animationMinimumWindowWidth"),
         QStringLiteral("animationMinimumWindowHeight"),
-        QStringLiteral("openEditorShortcut"),
         QStringLiteral("openSettingsShortcut"),
     };
     for (const QLatin1String verb :
@@ -941,8 +941,14 @@ bool PlacementController::start()
                      &PlacementController::engineFileMistake);
     m_workspaceHost = std::make_unique<CompositorWorkspaceHost>(m_compositor);
     m_runtime->setWorkspaceHost(m_workspaceHost.get());
+    m_hostApps = std::make_unique<PhosphorApps>(m_options.childProcessEnvironment, m_options.editorLauncher,
+                                                m_options.editorExecutableResolver);
+    m_runtime->setHostApps(m_hostApps.get());
     if (!m_runtime->init()) {
+        m_runtime->setHostApps(nullptr);
         m_runtime.reset();
+        m_hostApps.reset();
+        m_workspaceHost.reset();
         PhosphorAnimation::QtQuickClockManager::setDefaultManager(nullptr);
         if (m_overlayManager) {
             m_overlayManager->shutdown();
@@ -1296,10 +1302,12 @@ void PlacementController::stop()
     }
     if (m_runtime) {
         m_runtime->stop();
+        m_runtime->setHostApps(nullptr);
         m_runtime->setShellCheatsheet(nullptr);
         m_runtime.reset();
         m_shellCheatsheet.reset();
         m_shellMessage.reset();
+        m_hostApps.reset();
         m_workspaceHost.reset();
     }
     PhosphorAnimation::QtQuickClockManager::setDefaultManager(nullptr);
@@ -7610,9 +7618,55 @@ bool PlacementController::setWorkspacePlacementDisabled(const QStringList& scree
     return true;
 }
 
-bool PlacementController::runPlacementAction(const QString& action, OutputId output)
+bool PlacementController::runPlacementAction(const QString& action, OutputId output, const QString& part)
 {
-    auto* const shortcuts = m_running && m_runtime ? m_runtime->shortcutManager() : nullptr;
+    if (!m_running || !m_runtime || !m_compositor) {
+        return false;
+    }
+    if (action == QLatin1String("edit-layout")) {
+        auto* const layoutService = m_runtime->layoutService();
+        const OutputHot* const oh = output.isValid() ? m_compositor->outputs().hot(output) : nullptr;
+        if (!layoutService || !oh || !oh->enabled) {
+            return false;
+        }
+        const WorkspaceId activeWs = m_compositor->activeWorkspaceForOutput(output);
+        QString screenId;
+        if (!part.isEmpty() && partsOf(output).contains(part)) {
+            screenId = part;
+        } else if (activeWs.isValid()) {
+            screenId = partInUse(activeWs, output);
+        }
+        if (screenId.isEmpty()) {
+            screenId = screenIdForOutput(output);
+        }
+        if (screenId.isEmpty()) {
+            return layoutService->openEditor();
+        }
+        const auto* const layoutManager = m_runtime->layoutManager();
+        const int desktop = activeWs.isValid() ? static_cast<int>(m_compositor->workspacePosition(activeWs)) : 0;
+        const WorkspaceLayoutMode mode =
+            activeWs.isValid() ? runningLayoutMode(activeWs, screenId) : WorkspaceLayoutMode::Default;
+        if (mode == WorkspaceLayoutMode::Scroll) {
+            if (layoutManager && desktop > 0) {
+                const PhosphorZones::ScrollingTemplate templ =
+                    layoutManager->scrollingTemplateForContext(screenId, desktop, {});
+                if (templ.isValid()) {
+                    return layoutService->openEditorForScrollingTemplate(templ.id.toString());
+                }
+            }
+            return layoutService->openEditorForScrollingTemplate(QString());
+        }
+        if (mode == WorkspaceLayoutMode::Snap && layoutManager) {
+            const PhosphorZones::Layout* const layout = desktop > 0
+                ? layoutManager->layoutForScreen(screenId, desktop, {})
+                : layoutManager->resolveLayoutForScreen(screenId);
+            if (layout) {
+                return layoutService->openEditorForLayoutOnScreen(layout->id().toString(), screenId);
+            }
+        }
+        return layoutService->openEditorForScreen(screenId);
+    }
+    auto* const shortcuts = m_runtime->shortcutManager();
     if (!shortcuts) {
         return false;
     }

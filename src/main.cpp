@@ -819,6 +819,9 @@ int main(int argc, char* argv[])
     Phosphor::PlacementControllerOptions placementOpts;
     placementOpts.gpuDevice = &gpuDevice;
     placementOpts.renderer = &renderer;
+    placementOpts.childProcessEnvironment = [&sessionManager]() {
+        return sessionManager.childProcessEnvironment();
+    };
     Phosphor::PlacementController placementController(&compositor, placementOpts);
     std::unique_ptr<Phosphor::DesktopNotifier> notifier;
     if (!testMode || parser.isSet(sessionBusOption)) {
