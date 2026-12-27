@@ -5,13 +5,9 @@
 
 #include "jsonedit.h"
 
-#include "phosphoripcbridge.h"
-#include "phosphormodulelogging.h"
-
 #include <config/ConfigKeys.h>
 
 #include <PhosphorConfig/JsonBackend.h>
-#include <PhosphorControl/ApplicationController.h>
 
 #include <QCoreApplication>
 #include <QDir>
@@ -19,26 +15,22 @@
 #include <QJsonDocument>
 #include <QSaveFile>
 #include <QStandardPaths>
-#include <QTimer>
 
 #include <algorithm>
 
 namespace Phosphor::ControlModule {
 
-PhosphorConfigStore::PhosphorConfigStore(PhosphorConfig::JsonBackend* sharedBackend, PhosphorIpcBridge* ipc,
-                                         QObject* parent)
+PhosphorConfigStore::PhosphorConfigStore(PhosphorConfig::JsonBackend* sharedBackend, QObject* parent)
     : QObject(parent)
     , m_backend(sharedBackend)
-    , m_ipc(ipc)
 {
 }
 
-PhosphorConfigStore::PhosphorConfigStore(QString configPath, PhosphorIpcBridge* ipc, QObject* parent)
+PhosphorConfigStore::PhosphorConfigStore(QString configPath, QObject* parent)
     : QObject(parent)
     , m_ownedBackend(std::make_unique<PhosphorConfig::JsonBackend>(configPath.isEmpty() ? defaultConfigPath()
                                                                                         : std::move(configPath)))
     , m_backend(m_ownedBackend.get())
-    , m_ipc(ipc)
 {
 }
 
@@ -203,88 +195,6 @@ bool PhosphorConfigStore::replaceRootDirect(const QJsonObject& root, const QStri
     }
     Q_EMIT fileWritten(sectionLabel);
     return true;
-}
-
-void PhosphorConfigStore::scheduleReload()
-{
-    if (!m_ipc || !m_ipc->isConnected()) {
-        return;
-    }
-    if (m_configReloadPending) {
-        return;
-    }
-    m_configReloadPending = true;
-    QTimer::singleShot(0, this, [this] {
-        if (!m_configReloadPending) {
-            return;
-        }
-        m_configReloadPending = false;
-        if (!m_ipc || !m_ipc->isConnected()) {
-            return;
-        }
-        const QPointer<PhosphorConfigStore> guard(this);
-        m_ipc->call(QStringLiteral("config"), QStringLiteral("reload"), {}, [guard](const PhosphorIpc::IpcReply& r) {
-            if (guard && r.isError()) {
-                qCWarning(lcPhosphorControlModule) << "config.reload failed:" << r.errorCode << r.errorMessage;
-            }
-        });
-    });
-}
-
-void PhosphorConfigStore::reloadAfterWritesOf(PhosphorControl::ApplicationController* application)
-{
-    if (!application) {
-        return;
-    }
-    const auto reload = [this] {
-        if (!m_ipc || !m_ipc->isConnected()) {
-            return;
-        }
-        ++m_placementReloadsPending;
-        const QPointer<PhosphorConfigStore> guard(this);
-        m_ipc->call(QStringLiteral("config"), QStringLiteral("reloadEngine"), {},
-                    [guard](const PhosphorIpc::IpcReply& r) {
-                        // The blocking flush sets the count to 0 before the answers are here.
-                        if (guard && guard->m_placementReloadsPending > 0) {
-                            --guard->m_placementReloadsPending;
-                        }
-                        if (r.isError()) {
-                            qCWarning(lcPhosphorControlModule)
-                                << "config.reloadEngine failed:" << r.errorCode << r.errorMessage;
-                        }
-                    });
-    };
-    // Also when one page could not save, because the other ones did.
-    connect(application, &PhosphorControl::ApplicationController::applyAllComplete, this, reload);
-    // Some actions write at once and not with a save, for example an import. A page can also tell of its files during a
-    // save, and the end of the save reloads them then.
-    connect(application, &PhosphorControl::ApplicationController::filesWritten, this, [application, reload] {
-        if (!application->isApplying()) {
-            reload();
-        }
-    });
-}
-
-bool PhosphorConfigStore::hasPendingReload() const noexcept
-{
-    return m_configReloadPending || m_placementReloadsPending > 0;
-}
-
-void PhosphorConfigStore::flushPendingReloadsBlocking()
-{
-    const bool needConfig = m_configReloadPending;
-    const bool needPlacement = m_placementReloadsPending > 0 && !needConfig;
-    m_configReloadPending = false;
-    m_placementReloadsPending = 0;
-    if (!m_ipc || !m_ipc->isConnected()) {
-        return;
-    }
-    if (needConfig) {
-        (void)m_ipc->callBlocking(QStringLiteral("config"), QStringLiteral("reload"));
-    }
-    if (needPlacement) {
-        (void)m_ipc->callBlocking(QStringLiteral("config"), QStringLiteral("reloadEngine"));
-    }
 }
 
 } // namespace Phosphor::ControlModule

@@ -21,6 +21,7 @@
 #include <xwaylandpagecontroller.h>
 
 #include <backend/HeadlessBackend.h>
+#include <config/ConfigFileWatcher.h>
 #include <config/ConfigKeys.h>
 #include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
@@ -35,9 +36,6 @@
 #include <scripting/PluginHost.h>
 #include <session/SessionManager.h>
 
-#include <PhosphorControl/ApplicationController.h>
-#include <PhosphorControl/StagingDomain.h>
-#include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QDir>
@@ -52,67 +50,39 @@
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
-#include <QThread>
 
 #include <algorithm>
-#include <atomic>
+#include <memory>
+#include <utility>
 
 using namespace Phosphor;
 using namespace Phosphor::ControlModule;
 
-/// Counts the calls of config.reloadEngine and of config.reload.
-class EngineReloads final : public QObject
+/// Phosphor follows its file, as in the real program.
+std::unique_ptr<ConfigFileWatcher> follow(PhosphorConfigManager& manager, ConfigIpcTarget& target)
 {
-    Q_OBJECT
-
-public:
-    Q_INVOKABLE bool reloadEngine()
-    {
-        ++count;
-        return true;
-    }
-    Q_INVOKABLE bool reload()
-    {
-        ++fullReloads;
-        return true;
-    }
-
-    int count = 0;
-    int fullReloads = 0;
-};
-
-/// A page that tells of its files during a save, as the page of the rules does.
-class PageThatWritesInASave final : public PhosphorControl::StagingDomain
-{
-    Q_OBJECT
-
-public:
-    explicit PageThatWritesInASave(PhosphorControl::ApplicationController* application)
-        : m_application(application)
-    {
-    }
-
-    [[nodiscard]] bool isDirty() const override
-    {
-        return m_dirty;
-    }
-
-    void apply() override
-    {
-        m_dirty = false;
-        m_application->notifyFilesWritten();
-        Q_EMIT dirtyChanged();
-        Q_EMIT applyResult(true, {});
-    }
-
-    void discard() override
-    {
-    }
-
-private:
-    PhosphorControl::ApplicationController* m_application;
-    bool m_dirty = true;
-};
+    ConfigFileWatcherHooks hooks;
+    hooks.enabled = [&manager]() {
+        return manager.data().configWatchReload;
+    };
+    hooks.turnsOn = [&manager]() {
+        return manager.fileTurnsWatchOn();
+    };
+    hooks.lock = []() {
+        return ConfigWatchLock::Unlocked;
+    };
+    hooks.loaded = [&manager]() {
+        return manager.loadedFingerprint();
+    };
+    hooks.reload = [&target]() {
+        (void)target.reload();
+    };
+    auto watcher = std::make_unique<ConfigFileWatcher>(manager.configPath(), std::move(hooks));
+    target.setOnReloadedCallback([watcher = watcher.get()]() {
+        watcher->onLoaded();
+    });
+    return watcher;
+}
 
 class TestPhase14ControlModule final : public QObject
 {
@@ -125,7 +95,7 @@ private Q_SLOTS:
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")), nullptr);
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
         QString error;
         const auto write = [&](const QByteArray& json) {
             const QJsonDocument document = QJsonDocument::fromJson(json);
@@ -250,7 +220,7 @@ private Q_SLOTS:
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")), nullptr);
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
         QString error;
         const auto write = [&](const QByteArray& json) {
             const QJsonDocument document = QJsonDocument::fromJson(json);
@@ -392,7 +362,7 @@ private Q_SLOTS:
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")), nullptr);
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
         QString error;
         const auto parsed = [](const QByteArray& text) {
             return QJsonDocument::fromJson(text).object();
@@ -502,7 +472,7 @@ private Q_SLOTS:
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")), nullptr);
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
         QString error;
         const QJsonValue values[] = {1, 1.4, QStringLiteral("Flipped-90"), QStringLiteral("3"), 8, true};
         QJsonArray outputs;
@@ -524,7 +494,7 @@ private Q_SLOTS:
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")), nullptr);
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
         QString error;
         QVERIFY(store.replaceRootDirect(
             QJsonDocument::fromJson(R"({"binds": [{"combo": "Super+Foo", "action": "close"}], "own": 1})").object(),
@@ -541,63 +511,101 @@ private Q_SLOTS:
         QVERIFY(messages.contains(QStringLiteral("Unknown setting.")));
     }
 
-    /// The app sends a reload again when it closes before the answer. With two reloads at the same time, the answer to
-    /// the first one says nothing of the second one.
-    void aReloadWaitsForItsOwnAnswer()
+    void aSavedPageSendsNothing()
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const QString socketPath = dir.filePath(QStringLiteral("phosphor.sock"));
         QLocalServer server;
         QVERIFY2(server.listen(socketPath), qPrintable(server.errorString()));
-        QLocalSocket* peer = nullptr;
         QByteArray received;
-        connect(&server, &QLocalServer::newConnection, &server, [&server, &peer, &received] {
-            peer = server.nextPendingConnection();
-            connect(peer, &QLocalSocket::readyRead, peer, [&peer, &received] {
+        connect(&server, &QLocalServer::newConnection, &server, [&server, &received] {
+            QLocalSocket* const peer = server.nextPendingConnection();
+            connect(peer, &QLocalSocket::readyRead, peer, [peer, &received] {
                 received += peer->readAll();
             });
         });
-        const auto idsOfCalls = [&received](const QString& target) {
-            QList<qint64> ids;
-            for (const QByteArray& line : received.split('\n')) {
-                const QJsonObject request = QJsonDocument::fromJson(line).object();
-                if (request.value(QLatin1String(PhosphorIpc::Field::Fn)).toString() == QLatin1String("reloadEngine")
-                    && request.value(QLatin1String(PhosphorIpc::Field::Target)).toString() == target) {
-                    ids.append(request.value(QLatin1String(PhosphorIpc::Field::Id)).toInteger());
-                }
-            }
-            return ids;
-        };
-        const auto answer = [&peer](qint64 id) {
-            peer->write(PhosphorIpc::writeLine(PhosphorIpc::buildReply(id, true)));
-        };
-
         PhosphorIpcBridge ipc(socketPath);
-        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")), &ipc);
-        PhosphorControl::ApplicationController app;
-        store.reloadAfterWritesOf(&app);
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        OutputsPageController outputs(QStringLiteral("phosphor:outputs"), &store, &ipc);
+        EffectsPageController effects(QStringLiteral("phosphor:effects"), &store, &ipc);
+        AccessibilityPageController accessibility(QStringLiteral("phosphor:accessibility"), &store, &ipc);
+        CursorPageController cursor(QStringLiteral("phosphor:cursor"), &store, &ipc);
         ipc.start();
         QTRY_VERIFY(ipc.isConnected());
-        Q_EMIT app.applyAllComplete(true, {});
-        app.notifyFilesWritten();
-        // Its answer comes after the first one, and shows that the first one is here.
-        bool isMarkerHere = false;
-        ipc.call(QStringLiteral("marker"), QStringLiteral("reloadEngine"), {},
-                 [&isMarkerHere](const PhosphorIpc::IpcReply&) {
-                     isMarkerHere = true;
-                 });
-        QTRY_COMPARE(idsOfCalls(QStringLiteral("marker")).size(), 1);
-        const QList<qint64> reloads = idsOfCalls(QStringLiteral("config"));
-        QCOMPARE(reloads.size(), 2);
+        QTRY_VERIFY(!received.isEmpty());
+        QTest::qWait(300); // The pages ask for the state after the connection.
+        received.clear();
 
-        answer(reloads.at(0));
-        answer(idsOfCalls(QStringLiteral("marker")).constFirst());
-        QTRY_VERIFY(isMarkerHere);
-        QVERIFY(store.hasPendingReload());
-        answer(reloads.at(1));
-        QTRY_VERIFY(!store.hasPendingReload());
+        outputs.setVrrMode(QStringLiteral("on"));
+        outputs.setAllowTearing(true);
+        effects.setBlurRadiusPx(24);
+        effects.setWobblyEnabled(true);
+        accessibility.setZoomFactor(2.0);
+        accessibility.setGrayscale(true);
+        cursor.setSize(40);
+        for (PhosphorControl::PageController* const page :
+             std::initializer_list<PhosphorControl::PageController*>{&outputs, &effects, &accessibility, &cursor}) {
+            QVERIFY(page->isDirty());
+            page->apply();
+            QVERIFY(!page->isDirty());
+        }
+        QTest::qWait(300);
+        QCOMPARE(received, QByteArray());
         ipc.stop();
+    }
+
+    /// A page and another program change different settings at the same time.
+    void aSaveKeepsWhatAnotherProgramSets()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString configPath = dir.filePath(QStringLiteral("config.json"));
+        const QString socketPath = dir.filePath(QStringLiteral("phosphor.sock"));
+        {
+            QFile file(configPath);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write(R"({"own": 1})");
+        }
+        // The path of a Wayland socket is short, and the folder of the test run can be deep.
+        const QByteArray runtime = qgetenv("XDG_RUNTIME_DIR");
+        qputenv("XDG_RUNTIME_DIR", dir.path().toUtf8());
+        const auto restore = qScopeGuard([&runtime] {
+            qputenv("XDG_RUNTIME_DIR", runtime);
+        });
+        Compositor compositor;
+        QVERIFY(compositor.init(std::make_unique<HeadlessBackend>()));
+        PhosphorConfigManager manager(configPath);
+        QVERIFY(manager.reload());
+        PhosphorIpc::IpcRouter router;
+        ConfigIpcTarget target(&manager, &compositor, nullptr, nullptr, &router);
+        QVERIFY(router.registerTarget(QStringLiteral("config"), &target));
+        QVERIFY(router.start(socketPath));
+        const std::unique_ptr<ConfigFileWatcher> watcher = follow(manager, target);
+        PhosphorIpcBridge ipc(socketPath);
+        PhosphorConfigStore store(configPath);
+        CursorPageController cursor(QStringLiteral("phosphor:cursor"), &store, &ipc);
+        ipc.start();
+        QTRY_VERIFY(ipc.isConnected());
+
+        cursor.setSize(40);
+        QVERIFY(target.set(QStringLiteral("effects.blurRadiusPx"), 7));
+        cursor.apply();
+        QVERIFY(target.set(QStringLiteral("effects.wobblyEnabled"), true));
+        QTRY_COMPARE(compositor.input().cursorConfig().size, 40);
+        QCOMPARE(compositor.effectsConfig().blurRadiusPx, std::uint16_t{7});
+        QVERIFY(compositor.effectsConfig().wobblyEnabled);
+        QJsonObject root;
+        QString error;
+        QVERIFY(store.readRoot(root, error));
+        QCOMPARE(root.value(QLatin1String("own")).toInt(), 1);
+        QCOMPARE(root.value(QLatin1String("cursor")).toObject().value(QLatin1String("size")).toInt(), 40);
+        const QJsonObject effects = root.value(QLatin1String("effects")).toObject();
+        QCOMPARE(effects.value(QLatin1String("blurRadiusPx")).toInt(), 7);
+        QCOMPARE(effects.value(QLatin1String("wobblyEnabled")).toBool(), true);
+        ipc.stop();
+        router.stop();
+        router.unregisterTarget(QStringLiteral("config"), &target);
     }
 
     void testConfigStorePreservesUnrelatedSections()
@@ -615,7 +623,7 @@ private Q_SLOTS:
             f.write(QJsonDocument(root).toJson());
         }
 
-        PhosphorConfigStore store(cfgPath, nullptr);
+        PhosphorConfigStore store(cfgPath);
         QString err;
         QVERIFY(store.writeSectionObject(QStringLiteral("input"),
                                          QJsonObject{{QStringLiteral("focusPolicy"), QStringLiteral("sloppy")}}, err));
@@ -640,7 +648,7 @@ private Q_SLOTS:
             f.write(broken);
         }
 
-        PhosphorConfigStore store(cfgPath, nullptr);
+        PhosphorConfigStore store(cfgPath);
         QJsonObject root;
         QString err;
         QVERIFY(!store.readRoot(root, err));
@@ -673,7 +681,7 @@ private Q_SLOTS:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const QString cfgPath = dir.filePath(QStringLiteral("config.json"));
-        PhosphorConfigStore store(cfgPath, nullptr);
+        PhosphorConfigStore store(cfgPath);
 
         // Outputs defaults & bounds match compositor ColorState / OutputsIpcTarget.
         OutputsPageController outputs(QStringLiteral("phosphor:outputs"), &store, nullptr);
@@ -849,7 +857,7 @@ private Q_SLOTS:
             QCOMPARE(aliasMgr.data().inputDevices.tablet.rotationDegrees, 0);
             QCOMPARE(aliasMgr.data().inputDevices.overrides.size(), std::size_t{0});
 
-            PhosphorConfigStore aliasStore(aliasCfg, nullptr);
+            PhosphorConfigStore aliasStore(aliasCfg);
             InputPageController aliasCtrl(QStringLiteral("phosphor:input"), &aliasStore);
             QCOMPARE(aliasCtrl.tabletRotationDegrees(), 0);
             QCOMPARE(aliasCtrl.deviceOverrides().size(), 0);
@@ -1210,7 +1218,7 @@ private Q_SLOTS:
             QTemporaryDir defDir;
             QVERIFY(defDir.isValid());
             const QString defCfgPath = defDir.filePath(QStringLiteral("binds-defaults-roundtrip.json"));
-            PhosphorConfigStore defStore(defCfgPath, nullptr);
+            PhosphorConfigStore defStore(defCfgPath);
             BindsPageController defBinds(QStringLiteral("phosphor:binds"), &defStore, nullptr);
             QCOMPARE(defBinds.useDefaultBinds(), true);
             QVERIFY(defBinds.addBind(QStringLiteral("Super+T"), QStringLiteral("afterglow")));
@@ -1256,7 +1264,7 @@ private Q_SLOTS:
             QJsonArray entries = wrongEntries;
             entries.append(QJsonObject{{QLatin1String("combo"), QStringLiteral("Super+E")},
                                        {QLatin1String("action"), QStringLiteral("close")}});
-            PhosphorConfigStore wrongStore(path, nullptr);
+            PhosphorConfigStore wrongStore(path);
             QString error;
             QVERIFY(wrongStore.mutateRoot(
                 [&entries](QJsonObject& root) {
@@ -1284,7 +1292,7 @@ private Q_SLOTS:
         {
             QTemporaryDir wrongDir;
             QVERIFY(wrongDir.isValid());
-            PhosphorConfigStore wrongStore(wrongDir.filePath(QStringLiteral("config.json")), nullptr);
+            PhosphorConfigStore wrongStore(wrongDir.filePath(QStringLiteral("config.json")));
             QString error;
             QVERIFY(wrongStore.mutateRoot(
                 [](QJsonObject& root) {
@@ -1332,7 +1340,7 @@ private Q_SLOTS:
             })json");
             f.close();
 
-            PhosphorConfigStore disStore(disCfgPath, nullptr);
+            PhosphorConfigStore disStore(disCfgPath);
             BindsPageController disBinds(QStringLiteral("phosphor:binds"), &disStore, nullptr);
             QCOMPARE(disBinds.useDefaultBinds(), true);
             QCOMPARE(disBinds.binds().size(), 0);
@@ -1660,7 +1668,7 @@ private Q_SLOTS:
         {
             QTemporaryDir sparseDir;
             QVERIFY(sparseDir.isValid());
-            PhosphorConfigStore sparseStore(sparseDir.filePath(QStringLiteral("config.json")), nullptr);
+            PhosphorConfigStore sparseStore(sparseDir.filePath(QStringLiteral("config.json")));
             DecorationsPageController sparseDeco(QStringLiteral("phosphor:decorations"), &sparseStore);
             sparseDeco.setBorderPack(QStringLiteral("neon-border"));
             sparseDeco.apply();
@@ -1676,7 +1684,7 @@ private Q_SLOTS:
         {
             QTemporaryDir outDir;
             QVERIFY(outDir.isValid());
-            PhosphorConfigStore outStore(outDir.filePath(QStringLiteral("config.json")), nullptr);
+            PhosphorConfigStore outStore(outDir.filePath(QStringLiteral("config.json")));
             QString err2;
             QJsonObject seeded;
             seeded.insert(QLatin1String("name"), QStringLiteral("DP-1"));
@@ -1715,7 +1723,7 @@ private Q_SLOTS:
             QTemporaryDir t2cDir;
             QVERIFY(t2cDir.isValid());
             const QString t2cPath = t2cDir.filePath(QStringLiteral("config.json"));
-            PhosphorConfigStore t2cStore(t2cPath, nullptr);
+            PhosphorConfigStore t2cStore(t2cPath);
 
             // Seed unknown keys in gestures, startup, privacy, render to verify preservation.
             {
@@ -1880,6 +1888,7 @@ private Q_SLOTS:
         OutputsIpcTarget outputsTarget(&comp, nullptr, &router);
         ConfigIpcTarget configTarget(&configMgr, &comp, nullptr, &sessionMgr, &router);
         configTarget.setPluginHost(&pluginHost);
+        const std::unique_ptr<ConfigFileWatcher> watcher = follow(configMgr, configTarget);
         BindsIpcTarget bindsTarget(&comp, &router);
         EffectsIpcTarget effectsTarget(&comp, &router);
         AccessibilityIpcTarget a11yTarget(&comp, &router);
@@ -1897,7 +1906,7 @@ private Q_SLOTS:
         QVERIFY(router.start(sockPath));
 
         PhosphorIpcBridge ipc(sockPath);
-        PhosphorConfigStore store(cfgPath, &ipc);
+        PhosphorConfigStore store(cfgPath);
         OutputsPageController outputsCtrl(QStringLiteral("phosphor:outputs"), &store, &ipc);
         EffectsPageController effectsCtrl(QStringLiteral("phosphor:effects"), &store, &ipc);
         BindsPageController bindsCtrl(QStringLiteral("phosphor:binds"), &store, &ipc);
@@ -1964,14 +1973,14 @@ private Q_SLOTS:
         QTRY_VERIFY_WITH_TIMEOUT(std::abs(a11yCtrl.liveZoomFactor() - 1.0) < 1e-3, 2000);
         QVERIFY(!a11yCtrl.isDirty());
 
-        // Session live apply pushes idle timeouts to SessionManager via config.reload.
+        // Session live apply pushes idle timeouts to SessionManager .
         sessionCtrl.setIdleLockTimeoutSec(120);
         sessionCtrl.setIdleDpmsTimeoutSec(240);
         sessionCtrl.apply();
         QTRY_COMPARE_WITH_TIMEOUT(sessionMgr.idleLockTimeoutSec(), 120, 2000);
         QTRY_COMPARE_WITH_TIMEOUT(sessionMgr.idleDpmsTimeoutSec(), 240, 2000);
 
-        // Plugins live apply pushes timeout and memory cap to PluginHost via config.reload.
+        // Plugins live apply pushes timeout and memory cap to PluginHost.
         pluginsCtrl.setTimeoutMs(300);
         pluginsCtrl.setMemoryCapMiB(48);
         pluginsCtrl.apply();
@@ -1987,7 +1996,7 @@ private Q_SLOTS:
         QTRY_COMPARE_WITH_TIMEOUT(comp.effectsConfig().wobblyEnabled, true, 2000);
         QTRY_COMPARE_WITH_TIMEOUT(comp.effectsConfig().blurRadiusPx, std::uint16_t{24}, 2000);
 
-        // Binds apply writes config and triggers config.reload live; submap IPC round-trips.
+        // Binds apply live; submap IPC round-trips.
         QVERIFY(bindsCtrl.addBind(QStringLiteral("Super+T"), QStringLiteral("afterglow")));
         bindsCtrl.apply();
         QTRY_VERIFY_WITH_TIMEOUT(
@@ -2002,24 +2011,7 @@ private Q_SLOTS:
         bindsCtrl.resetActiveSubmap();
         QTRY_COMPARE_WITH_TIMEOUT(bindsCtrl.activeSubmap(), QString(), 2000);
 
-        // Blocking call wire-protocol round-trip (valid call succeeds, error frame returns false).
-        {
-            std::atomic<bool> done{false};
-            bool okValid = false;
-            bool okInvalid = true;
-            std::unique_ptr<QThread> worker(QThread::create([&]() {
-                okValid = ipc.callBlocking(QStringLiteral("config"), QStringLiteral("reload"), {}, 2000);
-                okInvalid = ipc.callBlocking(QStringLiteral("config"), QStringLiteral("noSuchMethod"), {}, 2000);
-                done.store(true);
-            }));
-            worker->start();
-            QTRY_VERIFY_WITH_TIMEOUT(done.load(), 3000);
-            worker->wait();
-            QVERIFY(okValid);
-            QVERIFY(!okInvalid);
-        }
-
-        // InputIpcTarget live query (status, devices, cursorThemes) + CursorPageController live reload.
+        // InputIpcTarget live query (status, devices, cursorThemes) + CursorPageController live apply.
         {
             CursorPageController liveCursor(QStringLiteral("phosphor:cursor"), &store, &ipc);
             liveCursor.setTheme(QStringLiteral("TestCursor"));
@@ -2037,37 +2029,6 @@ private Q_SLOTS:
             QCOMPARE(inputStatus.value(QStringLiteral("cursorSize")).toInt(), 40);
             QVERIFY(router.invoke(QStringLiteral("input"), QStringLiteral("devices"), {}).isValid());
             QVERIFY(router.invoke(QStringLiteral("input"), QStringLiteral("cursorThemes"), {}).isValid());
-        }
-
-        // The pages of the placement engine write files of their own. A save tells the engine to read them, and it does
-        // not reload Phosphor, which would run the commands of startup.execOnReload.
-        {
-            EngineReloads placement;
-            router.unregisterTarget(QStringLiteral("config"), &configTarget);
-            QVERIFY(router.registerTarget(QStringLiteral("config"), &placement));
-            PhosphorControl::ApplicationController app;
-            store.reloadAfterWritesOf(&app);
-            QTRY_VERIFY_WITH_TIMEOUT(!store.hasPendingReload(), 2000);
-            Q_EMIT app.applyAllComplete(true, {});
-            QVERIFY(store.hasPendingReload());
-            QTRY_VERIFY_WITH_TIMEOUT(!store.hasPendingReload(), 2000);
-            QCOMPARE(placement.count, 1);
-            Q_EMIT app.applyAllComplete(false, {QStringLiteral("One page failed")});
-            QTRY_VERIFY_WITH_TIMEOUT(!store.hasPendingReload(), 2000);
-            QCOMPARE(placement.count, 2);
-            // An action that writes at once.
-            app.notifyFilesWritten();
-            QTRY_VERIFY_WITH_TIMEOUT(!store.hasPendingReload(), 2000);
-            QCOMPARE(placement.count, 3);
-            // One reload for a save, also when a page tells of its files.
-            PageThatWritesInASave page(&app);
-            QVERIFY(app.registerDomain(&page));
-            app.applyAllAsync();
-            QTRY_VERIFY_WITH_TIMEOUT(!app.isApplying() && !store.hasPendingReload(), 2000);
-            QCOMPARE(placement.count, 4);
-            QCOMPARE(placement.fullReloads, 0);
-            router.unregisterTarget(QStringLiteral("config"), &placement);
-            QVERIFY(router.registerTarget(QStringLiteral("config"), &configTarget));
         }
 
         // CompatibilityPageController live validation via config.validate IPC.
@@ -2117,7 +2078,7 @@ private Q_SLOTS:
             mf.write(R"json({"id": "aurora-svg", "name": "Aurora SVG", "description": "Glow frame"})json");
         }
 
-        PhosphorConfigStore store(cfgPath, nullptr);
+        PhosphorConfigStore store(cfgPath);
 
         // 1. OutputsPageController: display profiles, new-output fallback, on-demand VRR, extended saved output fields.
         {
@@ -2257,7 +2218,7 @@ private Q_SLOTS:
             });
 
             const QString sparseCfgPath = dir.filePath(QStringLiteral("sparse-phosphor.json"));
-            PhosphorConfigStore sparseStore(sparseCfgPath, nullptr);
+            PhosphorConfigStore sparseStore(sparseCfgPath);
             DecorationsPageController sparseDeco(QStringLiteral("phosphor:decorations"), &sparseStore);
             sparseDeco.setCompact(true);
             sparseDeco.apply();
@@ -2299,7 +2260,7 @@ private Q_SLOTS:
                 QVERIFY(ef.open(QIODevice::WriteOnly | QIODevice::Truncate));
                 ef.write(R"json({ "decorations": { "borderPack": "border" } })json");
             }
-            PhosphorConfigStore explicitBorderStore(explicitBorderCfgPath, nullptr);
+            PhosphorConfigStore explicitBorderStore(explicitBorderCfgPath);
             DecorationsPageController explicitBorderDeco(QStringLiteral("phosphor:decorations"), &explicitBorderStore);
             explicitBorderDeco.setCompact(true);
             explicitBorderDeco.apply();
@@ -2318,7 +2279,7 @@ private Q_SLOTS:
                 QVERIFY(nf.open(QIODevice::WriteOnly | QIODevice::Truncate));
                 nf.write(R"json({ "decorations": { "decorationTheme": "Phosphor" } })json");
             }
-            PhosphorConfigStore normStore(normCfgPath, nullptr);
+            PhosphorConfigStore normStore(normCfgPath);
             DecorationsPageController normDeco(QStringLiteral("phosphor:decorations"), &normStore);
             QCOMPARE(normDeco.decorationTheme(), QString());
             QVERIFY(!normDeco.isDirty());
@@ -2353,7 +2314,7 @@ private Q_SLOTS:
                 "display": {"newOutputFallback": {"placement": "diagonal"}}
             })json");
             bf.close();
-            PhosphorConfigStore badStore(badPath, nullptr);
+            PhosphorConfigStore badStore(badPath);
             CompatibilityPageController badCompat(QStringLiteral("phosphor:compatibility"), &badStore, nullptr);
             badCompat.validateConfig();
             QCOMPARE(badCompat.validationValid(), false);
@@ -2371,7 +2332,7 @@ private Q_SLOTS:
                 }
             })json");
             ff.close();
-            PhosphorConfigStore fbStore(fbPath, nullptr);
+            PhosphorConfigStore fbStore(fbPath);
             OutputsPageController fbCtrl(QStringLiteral("phosphor:outputs"), &fbStore, nullptr);
             fbCtrl.resetToDefaults();
             QVERIFY(fbCtrl.isDirty());
@@ -2397,7 +2358,7 @@ private Q_SLOTS:
                 return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(text) == text.size();
             };
             QVERIFY(write(R"json({"focus": {"mode": "click"}})json"));
-            PhosphorConfigStore emptied(path, nullptr);
+            PhosphorConfigStore emptied(path);
             QJsonObject root;
             QString err;
             QVERIFY(emptied.readRoot(root, err));
@@ -2413,7 +2374,7 @@ private Q_SLOTS:
             QVERIFY(ff.open(QIODevice::WriteOnly | QIODevice::Truncate));
             ff.write(R"json({"display": {"newOutputFallback": {"placement": "right", "scale": 2}}})json");
             ff.close();
-            PhosphorConfigStore fbStore(fbPath, nullptr);
+            PhosphorConfigStore fbStore(fbPath);
             OutputsPageController fbCtrl(QStringLiteral("phosphor:outputs"), &fbStore, nullptr);
             const auto fallback = [&fbStore] {
                 QJsonObject root;
@@ -2443,7 +2404,7 @@ private Q_SLOTS:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const QString cfgPath = dir.filePath(QStringLiteral("config.json"));
-        PhosphorConfigStore store(cfgPath, nullptr);
+        PhosphorConfigStore store(cfgPath);
 
         // 1. AppearancePageController (Fonts and icons) staging, persistence, discard, reset.
         AppearancePageController appCtrl(QStringLiteral("phosphor:appearance"), &store);

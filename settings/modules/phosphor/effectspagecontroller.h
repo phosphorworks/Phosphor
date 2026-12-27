@@ -16,9 +16,8 @@ class PhosphorIpcBridge;
 /**
  * Controller for the Compositor Effects page (`phosphor:effects`).
  *
- * Stages the `effects` section of config.json, pushes live updates via
- * `effects.setBlur`, `effects.setWobbly`, and
- * `config.reload`, and reads live shader-pack counts via `effects.status`.
+ * Stages the `effects` section of config.json, and reads live shader-pack
+ * counts via `effects.status`.
  */
 class EffectsPageController final : public PhosphorControl::PageController
 {

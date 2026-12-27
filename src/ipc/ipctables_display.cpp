@@ -314,17 +314,6 @@ namespace {
                    "Turns an output on or off. Its windows go to another output. outputs.setPower only makes it dark.",
                    {argument("enabled", "True turns it on.")},
                    {notSupported("The hardware refused the change, or no other output is on."), terminal()}),
-            function(
-                "setVrrMode", Refused,
-                "Sets when the outputs change their refresh rate (VRR). An output with a mode of its own keeps it. "
-                "When a display tool turns adaptive sync on for an output, it stays on in each mode.",
-                {choice("mode",
-                        "off is never, on is always, fullscreen and on-demand only while a fullscreen window shows.",
-                        {"off", "fullscreen", "on", "on-demand"})},
-                result("True."), {invalidArgument()}, Temporary),
-            function("setAllowTearing", Refused,
-                     "Sets if a fullscreen app can show a frame before the output is ready.",
-                     {argument("allow", "True: it can.")}, result("True."), {}, Temporary),
             setter("setHdr", "Turns HDR on or off.", {argument("enabled", "True turns it on.")},
                    {notSupported("The output has no HDR, or the change failed.")}),
             setter("setSdrBrightness", "Sets the brightness of normal content in HDR.",
@@ -336,7 +325,9 @@ namespace {
                    {argument("sourceName", "The name of the other output. An empty name ends the mirror.")},
                    {notSupported("The other output cannot be the source.")}),
             setter("setVrr", "Sets when one output changes its refresh rate (VRR).",
-                   {choice("mode", "As outputs.setVrrMode. inherit takes the mode of all outputs.",
+                   {choice("mode",
+                           "off is never, on is always, fullscreen and on-demand only while a fullscreen window shows. "
+                           "inherit takes the setting display.vrr.",
                            {"inherit", "off", "fullscreen", "on", "on-demand"})},
                    {invalidArgument(), notSupported("The change failed.")}),
             setter("setDirectScanout", "Sets if a fullscreen window can go to one output directly.",

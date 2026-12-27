@@ -291,6 +291,9 @@ public:
     {
         return m_loadedFingerprint;
     }
+    /// The file has configWatchReload on now, and had it off at the last load. False for a file that is
+    /// missing or has a syntax mistake.
+    [[nodiscard]] bool fileTurnsWatchOn() const;
 
     [[nodiscard]] const PhosphorConfigData& data() const noexcept
     {

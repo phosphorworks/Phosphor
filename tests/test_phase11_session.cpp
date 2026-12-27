@@ -2156,6 +2156,9 @@ private Q_SLOTS:
         hooks.enabled = []() {
             return true;
         };
+        hooks.turnsOn = []() {
+            return false;
+        };
         hooks.lock = []() {
             return ConfigWatchLock::Unlocked;
         };

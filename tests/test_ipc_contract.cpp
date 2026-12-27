@@ -1145,7 +1145,6 @@ private Q_SLOTS:
         row("outputs.setPosition", {none, 0, 0}, "NO_OUTPUT");
         row("outputs.setEnabled", {none, true}, "NO_OUTPUT");
         row("outputs.setPrimary", {none}, "NO_OUTPUT");
-        row("outputs.setVrrMode", {none}, "INVALID_ARG", "mode");
         row("outputs.setHdr", {none, true}, "NO_OUTPUT");
         row("outputs.setHdr", {out, true}, "NOT_SUPPORTED");
         row("outputs.setSdrBrightness", {out, 1.0}, "INVALID_ARG", "nits");

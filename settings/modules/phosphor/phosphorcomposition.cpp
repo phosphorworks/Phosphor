@@ -146,8 +146,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     }
 
     m_ipc = new PhosphorIpcBridge(QString(), this);
-    m_store = new PhosphorConfigStore(json, m_ipc, this);
-    m_store->reloadAfterWritesOf(m_app);
+    m_store = new PhosphorConfigStore(json, this);
     m_connectionNotice = new PhosphorControl::Notice(this);
 
     m_outputs = new OutputsPageController(context.pageId(outputsPageId()), m_store, m_ipc, this);
@@ -207,9 +206,6 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
 
 PhosphorComposition::~PhosphorComposition()
 {
-    if (m_store && m_store->hasPendingReload()) {
-        m_store->flushPendingReloadsBlocking();
-    }
     if (m_ipc) {
         m_ipc->disconnect(this);
     }

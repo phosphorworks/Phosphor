@@ -33,6 +33,7 @@ struct Fixture
     QTemporaryDir dir;
     QString path = dir.filePath(QStringLiteral("phosphor/config.json"));
     bool enabled = true;
+    bool turnsOn = false;
     ConfigWatchLock lock = ConfigWatchLock::Unlocked;
     int reloads = 0;
     int reloadsWhileLocked = 0;
@@ -57,6 +58,9 @@ struct Fixture
         ConfigFileWatcherHooks hooks;
         hooks.enabled = [this]() {
             return enabled;
+        };
+        hooks.turnsOn = [this]() {
+            return turnsOn;
         };
         hooks.lock = [this]() {
             return lock;
@@ -106,6 +110,7 @@ private Q_SLOTS:
     void unlockWithoutChangeDoesNotReload();
     void loadWhileLockedCountsAsLoaded();
     void disabledWatchDoesNotReloadAfterUnlock();
+    void aFileThatTurnsTheWatchOnReloads();
     void stopEndsTheReloads();
     void writeDuringALoadReloadsOnceMore();
     void writeDuringALoadWhileLockedReloadsAfterUnlock();
@@ -279,6 +284,25 @@ void TestConfigFileWatcher::disabledWatchDoesNotReloadAfterUnlock()
     m_f->setLocked(false);
     QTest::qWait(kSettleMs);
     QCOMPARE(m_f->reloads, 0);
+}
+
+void TestConfigFileWatcher::aFileThatTurnsTheWatchOnReloads()
+{
+    m_f->enabled = false;
+    QVERIFY(m_f->change());
+    QTest::qWait(kSettleMs);
+    QCOMPARE(m_f->reloads, 0);
+    m_f->turnsOn = true;
+    QVERIFY(m_f->change());
+    QTRY_COMPARE(m_f->reloads, 1);
+    // Not while the session is locked.
+    m_f->setLocked(true);
+    QVERIFY(m_f->change());
+    QTest::qWait(kSettleMs);
+    QCOMPARE(m_f->reloads, 1);
+    m_f->setLocked(false);
+    QTRY_COMPARE(m_f->reloads, 2);
+    QCOMPARE(m_f->reloadsWhileLocked, 0);
 }
 
 void TestConfigFileWatcher::stopEndsTheReloads()

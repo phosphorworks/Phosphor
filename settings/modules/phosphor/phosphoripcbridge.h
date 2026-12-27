@@ -41,10 +41,6 @@ public:
     using ReplyCallback = PhosphorIpc::IpcClient::Callback;
     void call(const QString& target, const QString& method, const QJsonArray& args = {}, ReplyCallback callback = {});
 
-    /// Send one short blocking IPC call on a dedicated local socket, used during
-    /// teardown so a pending config reload is not dropped when the host exits.
-    bool callBlocking(const QString& target, const QString& method, const QJsonArray& args = {}, int timeoutMs = 1000);
-
 Q_SIGNALS:
     void connectedChanged();
     void eventReceived(const QString& target, const QString& signalName, const QJsonArray& args);

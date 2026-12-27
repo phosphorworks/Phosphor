@@ -1004,6 +1004,9 @@ int main(int argc, char* argv[])
         configWatcherHooks.enabled = [&configManager]() {
             return configManager.data().configWatchReload;
         };
+        configWatcherHooks.turnsOn = [&configManager]() {
+            return configManager.fileTurnsWatchOn();
+        };
         const auto watchLock = [&compositor]() {
             if (!compositor.isSessionLocked()) {
                 return Phosphor::ConfigWatchLock::Unlocked;

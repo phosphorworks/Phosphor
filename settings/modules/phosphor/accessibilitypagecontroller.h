@@ -18,7 +18,7 @@ class PhosphorIpcBridge;
  *
  * Stages the `accessibility` section of config.json (`zoom`, `zoomStep`,
  * `zoomTracking`, `followPointer`, `invertColors`, `grayscale`, `reducedMotion`)
- * and applies changes live via `AccessibilityIpcTarget` and `config.reload`.
+ * and shows the live zoom of `AccessibilityIpcTarget`.
  */
 class AccessibilityPageController final : public PhosphorControl::PageController
 {

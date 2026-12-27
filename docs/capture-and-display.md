@@ -81,12 +81,13 @@ Inspect and update display settings at run time with `phosphorctl`:
 
 ```sh
 phosphorctl call outputs.list
-phosphorctl call outputs.setVrrMode --arg mode=fullscreen
-phosphorctl call outputs.setAllowTearing --arg allow=true
+phosphorctl call config.set display.vrr fullscreen
+phosphorctl call config.set display.allowTearing true
 phosphorctl call outputs.setPower --arg on=false
 ```
 
-[phosphorctl.md](phosphorctl.md) lists each function and event of the target with its arguments and errors.
+`config.set` also saves the value. With `false` as the last argument, the value is temporary.
+[phosphorctl.md](phosphorctl.md) lists each function and event of these targets with its arguments and errors.
 
 ## Test recording
 

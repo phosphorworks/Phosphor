@@ -6,7 +6,6 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QObject>
-#include <QPointer>
 #include <QString>
 
 #include <functional>
@@ -16,13 +15,7 @@ namespace PhosphorConfig {
 class JsonBackend;
 }
 
-namespace PhosphorControl {
-class ApplicationController;
-}
-
 namespace Phosphor::ControlModule {
-
-class PhosphorIpcBridge;
 
 /**
  * Shared reader and atomic writer for Phosphor's JSON configuration file
@@ -30,17 +23,16 @@ class PhosphorIpcBridge;
  *
  * Operates through the shared PhosphorConfig::JsonBackend so unreadable or
  * malformed files are never clobbered, concurrent edits merge cleanly, and
- * unrelated sections stay intact. Schedules a coalesced `config.reload` IPC
- * call when a live compositor is connected, and flushes any pending reload
- * synchronously on teardown if needed.
+ * unrelated sections stay intact. It sends nothing after a save, because a
+ * running Phosphor follows the file.
  */
 class PhosphorConfigStore final : public QObject
 {
     Q_OBJECT
 
 public:
-    PhosphorConfigStore(PhosphorConfig::JsonBackend* sharedBackend, PhosphorIpcBridge* ipc, QObject* parent = nullptr);
-    PhosphorConfigStore(QString configPath, PhosphorIpcBridge* ipc, QObject* parent = nullptr);
+    PhosphorConfigStore(PhosphorConfig::JsonBackend* sharedBackend, QObject* parent = nullptr);
+    PhosphorConfigStore(QString configPath, QObject* parent = nullptr);
     ~PhosphorConfigStore() override;
 
     [[nodiscard]] static QString defaultConfigPath();
@@ -84,23 +76,12 @@ public:
     /// Used by validated config import so a valid backup can recover a corrupt config.json.
     bool replaceRootDirect(const QJsonObject& root, const QString& sectionLabel, QString& errorOut);
 
-    void scheduleReload();
-    /// Also tell the placement engine to read its files after each save of @p application, and after an action that
-    /// writes them at once. Its pages are in the same application and write files of their own, which Phosphor does not
-    /// watch while `configWatchReload` is false.
-    void reloadAfterWritesOf(PhosphorControl::ApplicationController* application);
-    [[nodiscard]] bool hasPendingReload() const noexcept;
-    void flushPendingReloadsBlocking();
-
 Q_SIGNALS:
     void fileWritten(const QString& section);
 
 private:
     std::unique_ptr<PhosphorConfig::JsonBackend> m_ownedBackend;
     PhosphorConfig::JsonBackend* m_backend = nullptr;
-    QPointer<PhosphorIpcBridge> m_ipc;
-    bool m_configReloadPending = false;
-    int m_placementReloadsPending = 0;
 };
 
 } // namespace Phosphor::ControlModule

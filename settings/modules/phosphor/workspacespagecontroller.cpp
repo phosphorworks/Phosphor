@@ -181,7 +181,6 @@ void WorkspacesPageController::apply()
     }
     m_saved = m_staged;
     updateDirty();
-    m_store->scheduleReload();
     Q_EMIT applyResult(true, QString());
 }
 

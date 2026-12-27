@@ -9,11 +9,7 @@
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QCoreApplication>
-#include <QElapsedTimer>
 #include <QFileInfo>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QLocalSocket>
 #include <QPointer>
 
 namespace Phosphor::ControlModule {
@@ -135,62 +131,6 @@ void PhosphorIpcBridge::call(const QString& target, const QString& method, const
         return;
     }
     (void)m_client.call(target, method, args, std::move(callback));
-}
-
-bool PhosphorIpcBridge::callBlocking(const QString& target, const QString& method, const QJsonArray& args,
-                                     int timeoutMs)
-{
-    if (m_socketPath.isEmpty() || !QFileInfo::exists(m_socketPath) || timeoutMs <= 0) {
-        return false;
-    }
-    QElapsedTimer deadline;
-    deadline.start();
-    const auto remainingMs = [&deadline, timeoutMs]() -> int {
-        const qint64 left = static_cast<qint64>(timeoutMs) - deadline.elapsed();
-        return left > 0 ? static_cast<int>(left) : 0;
-    };
-
-    QLocalSocket sock;
-    sock.connectToServer(m_socketPath);
-    if (!sock.waitForConnected(remainingMs())) {
-        return false;
-    }
-
-    QJsonObject req;
-    req.insert(QLatin1String(PhosphorIpc::Field::Id), 1);
-    req.insert(QLatin1String(PhosphorIpc::Field::Type), QLatin1String(PhosphorIpc::RequestType::Call));
-    req.insert(QLatin1String(PhosphorIpc::Field::Target), target);
-    req.insert(QLatin1String(PhosphorIpc::Field::Fn), method);
-    req.insert(QLatin1String(PhosphorIpc::Field::Args), args);
-    const QByteArray line = PhosphorIpc::writeLine(req);
-    if (line.size() > PhosphorIpc::MaxRequestLineBytes || sock.write(line) != line.size()) {
-        return false;
-    }
-    while (sock.bytesToWrite() > 0) {
-        const int waitMs = remainingMs();
-        if (waitMs <= 0 || !sock.waitForBytesWritten(waitMs)) {
-            return false;
-        }
-    }
-
-    while (!sock.canReadLine()) {
-        if (sock.bytesAvailable() > PhosphorIpc::MaxRequestLineBytes) {
-            return false;
-        }
-        const int waitMs = remainingMs();
-        if (waitMs <= 0 || !sock.waitForReadyRead(waitMs)) {
-            return false;
-        }
-    }
-    const QByteArray replyBytes = sock.readLine(PhosphorIpc::MaxRequestLineBytes + 1);
-    sock.disconnectFromServer();
-    if (!replyBytes.endsWith('\n')) {
-        return false;
-    }
-    const QJsonDocument doc = QJsonDocument::fromJson(replyBytes);
-    return doc.isObject()
-        && doc.object().value(QLatin1String(PhosphorIpc::Field::Type)).toString()
-        == QLatin1String(PhosphorIpc::ResponseType::Reply);
 }
 
 void PhosphorIpcBridge::attemptConnect()
