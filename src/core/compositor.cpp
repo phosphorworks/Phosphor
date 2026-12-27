@@ -6739,7 +6739,8 @@ bool Compositor::filterGlobal(const wl_client* client, const wl_global* global, 
         return self->m_xwaylandShell.isClientAllowed(client);
     }
     if (self->m_wlSyncObj.isGlobal(global)) {
-        return self->m_renderCompat.explicitSync;
+        // libwayland ends a client that binds a global which the filter hides from it since the announcement.
+        return self->m_renderCompat.explicitSync || self->m_display.keepsExplicitSync(const_cast<wl_client*>(client));
     }
     if (self->m_wlSeat.isPrivilegedGlobal(global) || self->m_textInputMethod.isPrivilegedGlobal(global)
         || self->m_extSessionLock.isPrivilegedGlobal(global) || self->m_wlSecurityContext.isPrivilegedGlobal(global)
@@ -7161,6 +7162,9 @@ void Compositor::setRenderCompatibilityConfig(const RenderCompatibilityConfig& c
 {
     if (m_renderCompat == config) {
         return;
+    }
+    if (m_renderCompat.explicitSync && !config.explicitSync) {
+        m_display.keepExplicitSyncOfClients();
     }
     m_renderCompat = config;
     damageAllOutputs();
