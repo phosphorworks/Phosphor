@@ -2725,7 +2725,9 @@ private Q_SLOTS:
         const QProcessEnvironment env2c = startupMgr.childProcessEnvironment();
         QCOMPARE(env2c.value(QStringLiteral("MY_CUSTOM_FLAG")), QStringLiteral("42"));
         QCOMPARE(env2c.value(QStringLiteral("WAYLAND_DISPLAY")), QStringLiteral("wayland-test-2c"));
-        QVERIFY(!env2c.contains(QStringLiteral("LD_PRELOAD")));
+        // The value of the config never gets through. A build with the address sanitizer has one of its own
+        // (keep_vulkan_driver.c).
+        QCOMPARE(env2c.value(QStringLiteral("LD_PRELOAD")), qEnvironmentVariable("LD_PRELOAD"));
         QVERIFY(!isValidEnvironmentName(QStringLiteral("LD_PRELOAD")));
         QVERIFY(!isValidEnvironmentName(QStringLiteral("DISPLAY")));
         QVERIFY(!isValidEnvironmentName(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET")));
