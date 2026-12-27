@@ -998,8 +998,8 @@ QQuickWindow* InProcessOverlayManager::createOverlayWindow(const PhosphorLayer::
     QObject::connect(rc, &QQuickRenderControl::renderRequested, this, markDirty);
     QObject::connect(rc, &QQuickRenderControl::sceneChanged, this, markDirty);
 
-    QObject::connect(win, &QWindow::visibleChanged, this, [this, win](bool visible) {
-        onWindowVisibilityChanged(win, visible);
+    QObject::connect(win, &QWindow::visibleChanged, this, [this, entryId](bool visible) {
+        onWindowVisibilityChanged(entryId, visible);
     });
     QObject::connect(win, &QWindow::widthChanged, this, [this, wPtr = QPointer<QQuickWindow>(win)](int) {
         if (OverlayEntry* e = findEntry(wPtr.data()); e && e->attached && !e->inGeometrySync) {
@@ -1567,12 +1567,13 @@ void InProcessOverlayManager::renderPendingOverlays(std::uint32_t timestampMs)
     resetFlag();
 }
 
-void InProcessOverlayManager::onWindowVisibilityChanged(QQuickWindow* win, bool visible)
+void InProcessOverlayManager::onWindowVisibilityChanged(std::uint64_t entryId, bool visible)
 {
-    OverlayEntry* entry = findEntry(win);
+    OverlayEntry* entry = findEntryById(entryId);
     if (!entry) {
         return;
     }
+    entry->visible = visible;
     if (visible) {
         if (entry->attached) {
             recomputeEntryGeometry(*entry);
@@ -1653,7 +1654,7 @@ InProcessOverlayManager::OverlayEntry* InProcessOverlayManager::exclusiveKeyboar
     OverlayEntry* best = nullptr;
     for (auto& ePtr : m_entries) {
         OverlayEntry* e = ePtr.get();
-        if (!e || !e->attached || !e->window || !e->window->isVisible()) {
+        if (!e || !e->attached || !e->visible) {
             continue;
         }
         if (e->keyboard != PhosphorLayer::KeyboardInteractivity::Exclusive) {
@@ -1672,7 +1673,7 @@ const InProcessOverlayManager::OverlayEntry* InProcessOverlayManager::exclusiveK
     const OverlayEntry* best = nullptr;
     for (const auto& ePtr : m_entries) {
         const OverlayEntry* e = ePtr.get();
-        if (!e || !e->attached || !e->window || !e->window->isVisible()) {
+        if (!e || !e->attached || !e->visible) {
             continue;
         }
         if (e->keyboard != PhosphorLayer::KeyboardInteractivity::Exclusive) {
@@ -1724,7 +1725,7 @@ InProcessOverlayManager::OverlayEntry* InProcessOverlayManager::hitTestInteracti
     OverlayEntry* best = nullptr;
     for (auto& ePtr : m_entries) {
         OverlayEntry* e = ePtr.get();
-        if (!e || !e->attached || !e->window || !e->window->isVisible()) {
+        if (!e || !e->attached || !e->visible || !e->window) {
             continue;
         }
         if (e->window->flags().testFlag(Qt::WindowTransparentForInput)) {
@@ -1748,7 +1749,7 @@ InProcessOverlayManager::OverlayEntry* InProcessOverlayManager::hitTestInteracti
 
 void InProcessOverlayManager::sendLeaveToHoveredOverlay()
 {
-    QPointer<QQuickWindow> prev = m_hoveredWindow;
+    const QPointer<QWindow> prev = m_hoveredWindow;
     m_hoveredWindow.clear();
     m_hoveredEntryId = 0;
     if (prev) {

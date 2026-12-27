@@ -1570,6 +1570,78 @@ private Q_SLOTS:
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
     }
 
+    /// The destructor of QWindow hides a visible window. An overlay that is only a QWindow by then gives up the pointer
+    /// and the keyboard. The address sanitizer build checks that nothing uses it as a QQuickWindow.
+    void testAVisibleOverlayIsDestroyed()
+    {
+        Compositor comp;
+        QpaSyncObserverCtx obsCtx{nullptr};
+        comp.setObserver(CompositorObserver{
+            &obsCtx,
+            &syncQpaOutputAdded,
+            &syncQpaOutputUpdated,
+            &syncQpaOutputRemoved,
+            &syncQpaSurfaceDestroyed,
+        });
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(
+            std::vector<OutputSpec>{OutputSpec{.name = "HEADLESS-1", .width = 640, .height = 480}})));
+        const auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+        InProcessOverlayManager manager(&comp, nullptr, nullptr);
+        manager.start();
+        const auto shutdownManager = qScopeGuard([&]() {
+            manager.shutdown();
+        });
+        const auto transport = manager.createTransport();
+        PhosphorLayer::WindowCreateArgs create;
+        for (QScreen* const screen : QGuiApplication::screens()) {
+            if (screen->name() == QLatin1String("HEADLESS-1")) {
+                create.screen = screen;
+            }
+        }
+        QVERIFY(create.screen != nullptr);
+        create.layer = PhosphorLayer::Layer::Overlay;
+        create.scope = QStringLiteral("test-destroyed-overlay");
+        PhosphorLayer::TransportAttachArgs attach;
+        attach.screen = create.screen;
+        attach.layer = create.layer;
+        attach.scope = create.scope;
+        attach.anchors = PhosphorLayer::Anchor::Top | PhosphorLayer::Anchor::Left;
+        attach.keyboard = PhosphorLayer::KeyboardInteractivity::Exclusive;
+
+        std::unique_ptr<QQuickWindow> win(transport->createWindow(create));
+        QVERIFY(win != nullptr);
+        const auto handle = transport->attach(win.get(), attach);
+        QVERIFY(handle != nullptr);
+        handle->setDesiredSize(QSize(200, 120));
+        QVERIFY(!manager.hasExclusiveKeyboardOverlay());
+        win->show();
+        QVERIFY(manager.hasExclusiveKeyboardOverlay());
+        QCOMPARE(manager.exclusiveKeyboardWindow(), win.get());
+        // The enter and leave events of the pointer.
+        struct Crossings : QObject
+        {
+            int enters = 0;
+            int leaves = 0;
+            bool eventFilter(QObject*, QEvent* event) override
+            {
+                enters += event->type() == QEvent::Enter ? 1 : 0;
+                leaves += event->type() == QEvent::Leave ? 1 : 0;
+                return false;
+            }
+        } crossings;
+        win->installEventFilter(&crossings);
+        comp.injectPointerMotionAbsolute(16, 50, 50);
+        QCOMPARE(crossings.enters, 1);
+
+        win.reset();
+        QCOMPARE(crossings.leaves, 1);
+        QCOMPARE(manager.overlayWindowCount(), std::size_t{0});
+        QVERIFY(!manager.hasExclusiveKeyboardOverlay());
+        comp.injectPointerMotionAbsolute(32, 60, 60);
+    }
+
     void testPicturesEndWithTheirDevice_data()
     {
         QTest::addColumn<bool>("reset");

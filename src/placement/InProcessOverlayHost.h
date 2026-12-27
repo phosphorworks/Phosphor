@@ -217,6 +217,9 @@ private:
 
         bool attached = false;
         bool configured = false;
+        /// Whether the window is visible, from its own signal. ~QWindow hides the window, and nothing may use it as a
+        /// QQuickWindow then.
+        bool visible = false;
         bool renderControlInitialized = false;
         bool dirty = true;
         bool hasPresentedFrame = false;
@@ -251,7 +254,7 @@ private:
     void onAfterDeviceReset(bool recovered);
     void retireThumbnailTexture(std::unique_ptr<QRhiTexture> texture);
     [[nodiscard]] bool ensureEntryRenderTarget(OverlayEntry& entry, const QSize& desiredPixelSize);
-    void onWindowVisibilityChanged(QQuickWindow* win, bool visible);
+    void onWindowVisibilityChanged(std::uint64_t entryId, bool visible);
     void onWindowDestroyed(std::uint64_t entryId);
     void syncExclusiveKeyboardTarget();
 
@@ -300,7 +303,8 @@ private:
 
     std::vector<std::unique_ptr<OverlayEntry>> m_entries;
     BlurParams m_backdropBlur; ///< The blur of the last frame
-    QPointer<QQuickWindow> m_hoveredWindow;
+    /// A QWindow, because it also gets its leave event when ~QWindow hides it.
+    QPointer<QWindow> m_hoveredWindow;
     QPointer<QQuickWindow> m_grabbedWindow;
     std::uint64_t m_hoveredEntryId = 0;
     std::uint64_t m_grabbedEntryId = 0;
