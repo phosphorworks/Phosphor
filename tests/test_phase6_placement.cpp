@@ -15264,6 +15264,63 @@ private Q_SLOTS:
         QCOMPARE(f.comp.viewFrameGeometry(other), frame);
     }
 
+    /// Two windows open while the screen tiles or scrolls, and they never had a zone. When the screen snaps, each one
+    /// goes to a free zone, but only when new windows get a free zone by themselves.
+    void testAWindowThatComesFromTilingGetsAFreeZone_data()
+    {
+        QTest::addColumn<bool>("isScrolling");
+        QTest::addColumn<bool>("fillsZones");
+        QTest::newRow("tiling, automatic zones") << false << true;
+        QTest::newRow("tiling, no automatic zones") << false << false;
+        QTest::newRow("scrolling, automatic zones") << true << true;
+        QTest::newRow("scrolling, no automatic zones") << true << false;
+    }
+    void testAWindowThatComesFromTilingGetsAFreeZone()
+    {
+        QFETCH(const bool, isScrolling);
+        QFETCH(const bool, fillsZones);
+        using Mode = PhosphorZones::AssignmentEntry::Mode;
+        const QString screen = QStringLiteral("OUT-1");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-freezone")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        auto* const runtime = f.placement->runtime();
+        auto* const windows = runtime->windowTracker();
+        runtime->settings()->setAutoAssignAllLayouts(fillsZones);
+        QVERIFY(!f.assignColumns(screen).isEmpty());
+        QVERIFY(f.settle());
+        const auto choose = [&](Mode mode, const QString& layoutId = {}) {
+            return runtime->layoutService()
+                       ->chooseMode(screen, 1, QString(), static_cast<int>(mode), layoutId)
+                       .has_value()
+                && f.settle();
+        };
+        QVERIFY(isScrolling ? choose(Mode::Scrolling) : choose(Mode::Autotile, QStringLiteral("p6-test-split")));
+        QVERIFY(f.open(0, "app.one", 300, 200));
+        const ViewId one = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.two", 300, 200));
+        const ViewId two = f.comp.stackingOrder().back();
+        QVERIFY(one != two);
+        QVERIFY(f.comp.isViewTiled(one) && f.comp.isViewTiled(two));
+
+        QVERIFY(choose(Mode::Snapping));
+        const auto zoneOf = [&](ViewId view) {
+            return windows->getZoneForWindow(f.placement->canonicalIdForView(view));
+        };
+        if (!fillsZones) {
+            QTest::qWait(100);
+            QVERIFY(f.settle());
+            QCOMPARE(zoneOf(one), QString());
+            QCOMPARE(zoneOf(two), QString());
+            return;
+        }
+        QTRY_VERIFY(!zoneOf(one).isEmpty() && !zoneOf(two).isEmpty());
+        QVERIFY(zoneOf(one) != zoneOf(two));
+        for (const ViewId view : {one, two}) {
+            QTRY_VERIFY(f.settle() && f.comp.viewFrameGeometry(view) == f.zoneFrame(zoneOf(view)));
+        }
+    }
+
     /// What the engine decides for a new window in a workspace that snaps, or that tiles.
     void testANewWindowGetsThePlaceOfTheEngine_data()
     {
