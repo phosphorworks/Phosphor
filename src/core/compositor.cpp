@@ -165,6 +165,9 @@ Compositor::Compositor()
     m_views.reserve(64);
     initSceneLayers();
     m_input.setActionRunner(&Compositor::handleBindAction, this);
+    m_input.keymap().setLayoutObserver(this, [](void* userData) {
+        static_cast<Compositor*>(userData)->notifyStateChanged(StatePart::KeyboardLayout);
+    });
     m_globalShortcuts.setConflictChecker(
         [](void* userData, std::uint32_t mods, std::uint32_t keysym) -> bool {
             const auto* const self = static_cast<const Compositor*>(userData);
@@ -318,6 +321,7 @@ void Compositor::shutdown()
     m_portalMirrors.clear();
     m_scratchpads.clear();
     m_activeProjectName.clear();
+    m_activeProjectSession.clear();
     m_overviewDrag = OverviewDragState{};
     m_hoveredSsdView = ViewId{};
     m_hoveredSsdButton = SsdButton::None;
@@ -331,6 +335,8 @@ void Compositor::shutdown()
     m_imageCaptureHooks = ImageCaptureHooks{};
     m_displayPolicyObserver = DisplayPolicyObserver{};
     m_accessibilityObserver = AccessibilityObserver{};
+    m_stateObservers.fill({});
+    m_fullscreenOutputBits = 0;
     m_systemBellObserver = SystemBellObserver{};
     m_extImageCopyCapture.setObserver(nullptr, nullptr);
     m_sessionUnlockObserver = SessionUnlockObserver{};
@@ -530,6 +536,7 @@ void Compositor::shutdown()
     m_nextPortalMirrorId = 1;
     m_scratchpads.clear();
     m_activeProjectName.clear();
+    m_activeProjectSession.clear();
     m_overviewDrag = OverviewDragState{};
     m_renderCompat = RenderCompatibilityConfig{};
     m_windowBehavior = WindowBehaviorConfig{};
@@ -1872,6 +1879,7 @@ bool Compositor::removeOutput(OutputId id)
         m_outputDamageRings[bitIndex] = OutputDamageRing{};
         m_outputSchedulers[bitIndex] = OutputFrameScheduler{};
         m_usedOutputBits &= ~bit;
+        m_fullscreenOutputBits &= ~bit;
     }
 
     for (const SurfaceId sid : m_surfaces.ids()) {
@@ -5498,12 +5506,14 @@ void Compositor::stackNewView(ViewId id)
     m_raiseOrder.push_back(id);
     m_stackingOrder.push_back(id);
     restackViews();
+    notifyStateChanged(StatePart::StackingOrder);
 }
 
 void Compositor::unstackView(ViewId id)
 {
     std::erase(m_raiseOrder, id);
     std::erase(m_stackingOrder, id);
+    notifyStateChanged(StatePart::StackingOrder);
 }
 
 ViewId Compositor::parentViewOf(ViewId id) const noexcept
@@ -5700,6 +5710,20 @@ void Compositor::restackViews()
         const auto from = std::ranges::find(m_stackingOrder, id);
         std::rotate(from, from + 1, at + 1);
     }
+    notifyStateChanged(StatePart::StackingOrder);
+}
+
+void Compositor::syncFullscreenOutputs()
+{
+    std::uint64_t bits = 0;
+    for (const OutputId id : m_outputs.ids()) {
+        if (const OutputHot* const oh = m_outputs.hot(id); oh->bitIndex < 64 && fullscreenViewCoversOutput(id)) {
+            bits |= std::uint64_t{1} << oh->bitIndex;
+        }
+    }
+    if (std::exchange(m_fullscreenOutputBits, bits) != bits) {
+        notifyStateChanged(StatePart::FullscreenOutputs);
+    }
 }
 
 void Compositor::flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOutput)
@@ -5823,6 +5847,7 @@ void Compositor::applyCommits()
     // A panel that hides again after the overview is no motion of the pointer.
     syncTopLayerFullscreenVisibility(/*mayMoveFocus=*/!m_focusWaitsForPointer);
     syncReactivePopups();
+    syncFullscreenOutputs();
     if (m_scene.isDirty()) {
         damageAllOutputs();
     }
@@ -6597,6 +6622,7 @@ bool Compositor::setKeyboardConfig(const KeyboardConfig& config)
     const XkbModifierWireState mods = m_input.keymap().wireState();
     m_wlSeat.sendModifiers(mods);
     (void)m_textInputMethod.forwardModifiersToGrab(mods);
+    notifyStateChanged(StatePart::Input);
     return true;
 }
 
@@ -6616,6 +6642,7 @@ void Compositor::setFocusConfig(const FocusConfig& config)
         m_pendingFfmClearFocus = false;
         m_pendingFfmDeadlineNs = 0;
     }
+    notifyStateChanged(StatePart::Input);
 }
 
 void Compositor::setCursorConfig(const CursorConfig& config)
@@ -6657,6 +6684,7 @@ void Compositor::setCursorConfig(const CursorConfig& config)
         notifyCursorChanged();
         syncBackendHardwareCursor();
     }
+    notifyStateChanged(StatePart::Input);
 }
 
 void Compositor::setGestureConfig(const GestureConfig& config)
@@ -6785,6 +6813,7 @@ bool Compositor::setTagPrivate(std::string_view tag, bool isPrivate)
     }
     m_privateTagMask = next;
     m_extImageCopyCapture.onScreencastPolicyChanged();
+    notifyStateChanged(StatePart::WorkspaceSettings);
     if (m_placementObserver.onWorkspacesUpdated) {
         m_placementObserver.onWorkspacesUpdated(m_placementObserver.userData);
     }
@@ -6820,6 +6849,7 @@ void Compositor::setPrivacyRedactionMode(PrivacyRedactionMode mode)
     }
     m_privacyRedactionMode = mode;
     m_extImageCopyCapture.onScreencastPolicyChanged();
+    notifyStateChanged(StatePart::WorkspaceSettings);
 }
 
 bool Compositor::hasBlockedTabSwitch() const noexcept
@@ -11538,6 +11568,9 @@ void Compositor::setWorkspaceConfig(const WorkspaceConfig& config)
         }
         m_isMovingViewsForOutput = wasMoving;
     }
+    notifyStateChanged(StatePart::WorkspaceSettings);
+    // The outputs can get other active tags with the mode.
+    notifyStateChanged(StatePart::Tags);
 }
 
 void Compositor::setWorkspaceSwitchMode(WorkspaceSwitchMode mode)
@@ -12204,6 +12237,9 @@ bool Compositor::activateWorkspace(WorkspaceId id, OutputId targetOutput)
             }
         }
     }
+    if (hadActiveTagView) {
+        notifyStateChanged(StatePart::Tags);
+    }
 
     std::int32_t prevIndex = static_cast<std::int32_t>(target->index);
     if (WorkspaceHot* const prev = m_workspaces.hot(prevWs)) {
@@ -12793,11 +12829,13 @@ std::optional<std::uint8_t> Compositor::internTagBit(std::string_view normalized
     }
     const auto bit = static_cast<std::uint8_t>(m_tagRegistry.size());
     m_tagRegistry.emplace_back(normalized.data(), normalized.size());
+    notifyStateChanged(StatePart::Tags);
     return bit;
 }
 
 void Compositor::syncAllViewVisibilitiesAfterTagChange()
 {
+    notifyStateChanged(StatePart::Tags);
     if (m_interactiveGrab.kind != InteractiveGrabKind::None
         && !isViewVisibleOnActiveWorkspace(m_interactiveGrab.view)) {
         endInteractiveGrab(/*cancelled=*/true);
@@ -19046,6 +19084,9 @@ void Compositor::setSessionLocked(bool locked)
         if (m_sessionObserver.onSessionLockedChanged) {
             m_sessionObserver.onSessionLockedChanged(m_sessionObserver.userData, false);
         }
+    }
+    if (!m_sessionLocked) {
+        notifyStateChanged(StatePart::WorkspaceSettings);
     }
     // An observer above can lock the session again.
     if (!m_sessionLocked && !locked && m_sessionUnlockObserver.onUnlocked) {

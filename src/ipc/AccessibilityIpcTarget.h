@@ -4,6 +4,7 @@
 #pragma once
 
 #include <ipc/IpcTargetContext.h>
+#include <ipc/StateEvent.h>
 
 #include <core/AccessibilityState.h>
 
@@ -47,12 +48,15 @@ public:
     Q_INVOKABLE bool setReducedMotion(bool enabled);
 
 Q_SIGNALS:
-    void changed();
+    void changed(const QVariantMap& status);
 
 private:
+    /// All of status() but the input method.
+    [[nodiscard]] QVariantMap describeFilters() const;
     static void handleAccessibilityChanged(void* userData, const AccessibilityState& state);
 
     PhosphorIpc::IpcRouter* m_router = nullptr;
+    StateEvent m_changed;
 };
 
 } // namespace Phosphor

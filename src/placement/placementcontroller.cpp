@@ -2178,6 +2178,15 @@ void PlacementController::initEffectsRuntime()
         m_pointerController->addPackSearchPaths(ptrDirs, PhosphorFsLoader::LiveReload::Off);
     }
     m_pointerController->attach(*m_compositor, *m_options.renderer);
+
+    // Only a later change of the packs is a reload.
+    QObject::connect(&m_animationController->registry(),
+                     &PhosphorAnimationShaders::AnimationShaderRegistry::effectsChanged, this,
+                     &PlacementController::effectsReloaded);
+    QObject::connect(&m_surfaceController->registry(), &PhosphorSurfaceShaders::SurfaceShaderRegistry::effectsChanged,
+                     this, &PlacementController::effectsReloaded);
+    QObject::connect(&m_pointerController->registry(), &PhosphorPointerShaders::PointerShaderRegistry::effectsChanged,
+                     this, &PlacementController::effectsReloaded);
 }
 
 void PlacementController::shutdownEffectsRuntime()
@@ -2410,6 +2419,7 @@ void PlacementController::reloadWindowRules()
     m_openingEvaluator.clearCache();
     m_decorationExclusionEvaluator.clearCache();
     reevaluateAllWindowRules();
+    Q_EMIT effectsReloaded();
 }
 
 PhosphorRules::WindowQuery PlacementController::buildWindowQuery(ViewId id) const
@@ -5324,6 +5334,8 @@ void PlacementController::handleOutputWorkAreaChanged(OutputId id, const OutputH
 
 void PlacementController::handleOutputAboutToBeRemoved(OutputId id)
 {
+    const OutputCold* const cold = m_compositor ? m_compositor->outputs().cold(id) : nullptr;
+    m_leavingOutputName = cold ? utf8ToQString(cold->name) : QString();
     if (id == m_gestureOutput) {
         cancelActiveTouchpadGesture();
     }
@@ -5358,7 +5370,7 @@ void PlacementController::handleOutputRemoved(OutputId id)
     }
     m_host.notifyOutputRemoved(id);
     m_outputNameTexts.erase(id);
-    Q_EMIT outputRemoved(id);
+    Q_EMIT outputRemoved(id, std::exchange(m_leavingOutputName, {}));
 }
 
 bool PlacementController::isDialogOrChild(ViewId id) const

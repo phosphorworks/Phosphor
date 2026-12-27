@@ -1127,6 +1127,7 @@ void LibinputManager::onDeviceAdded(struct libinput_device* dev)
     if (std::find(m_devices.begin(), m_devices.end(), dev) == m_devices.end()) {
         libinput_device_ref(dev);
         m_devices.push_back(dev);
+        m_compositor->notifyStateChanged(StatePart::InputDevices);
     }
     applyConfigToDevice(dev);
 
@@ -1232,6 +1233,9 @@ void LibinputManager::onDeviceRemoved(struct libinput_device* dev)
     if (const auto it = std::find(m_devices.begin(), m_devices.end(), dev); it != m_devices.end()) {
         libinput_device_unref(*it);
         m_devices.erase(it);
+        if (m_compositor) {
+            m_compositor->notifyStateChanged(StatePart::InputDevices);
+        }
     }
 }
 

@@ -56,7 +56,10 @@ namespace {
                    {argument("enabled", "True: Phosphor shows less motion.")}),
         },
         {
-            event("changed", "The magnifier, a color filter or the reduced motion changed.", {}, "status"),
+            event("changed",
+                  "The magnifier, a color filter or the reduced motion changed. A center that follows the pointer and "
+                  "the input method give no event.",
+                  {argument("status", "The state, as accessibility.status gives it.")}, "status"),
         },
     };
 }
@@ -159,6 +162,11 @@ namespace {
         {
             event("overviewChanged", "The overview opened or closed.",
                   {argument("active", "True: the overview is open.")}, "overviewState"),
+            event("statusChanged",
+                  "The settings of the animations, the blur, the shadows or the wobbly windows changed.",
+                  {argument("status", "The state, as effects.status gives it.")}, "status"),
+            event("reloaded", "The window rules were loaded again, or the effect packs changed.",
+                  {argument("status", "The state, as effects.status gives it.")}, "status"),
         },
     };
 }
@@ -202,8 +210,19 @@ namespace {
                      Temporary),
         },
         {
-            event("layoutChanged", "A function of this target changed the keyboard layout.",
-                  {argument("layout", "index and name of the layout.")}, "status"),
+            event(
+                "layoutChanged",
+                "Another keyboard layout is active: after a call, a key binding, a key of the layout, or a change to a "
+                "window with a layout of its own.",
+                {argument("layout", "index and name of the layout.")}, "status"),
+            event("statusChanged",
+                  "A setting that input.status gives changed: the list of the keyboard layouts, the cursor theme, size "
+                  "or hardware policy, middleClickPaste or focusStealingPrevention. The other fields give no event.",
+                  {argument("status", "The state, as input.status gives it.")}, "status"),
+            event("deviceAdded", "An input device came.",
+                  {argument("device", "The device, as input.devices gives it.")}, "devices"),
+            event("deviceRemoved", "An input device went away.",
+                  {argument("device", "id (the sysname that the device had) and name.")}, "devices"),
         },
     };
 }
@@ -228,6 +247,7 @@ namespace {
             field("wlScale", "integer", "The scale for apps that take only whole numbers."),
             field("transform", "string", "The rotation, as outputs.setTransform takes it."),
             field("enabled", "boolean", "The output is on."),
+            field("fullscreen", "boolean", "A fullscreen window covers the output."),
             field("primary", "boolean"),
             field("mirrorOf", "string", "The name of the output that this one shows. Empty: it is no mirror."),
             field("vrrCapable", "boolean", "The output can change its refresh rate (VRR)."),
@@ -334,7 +354,7 @@ namespace {
                   "list"),
             event("outputChanged", "An output changed.", {argument("output", "The output, as outputs.list gives it.")},
                   "list"),
-            event("outputRemoved", "An output went away.", {argument("outputId", "The ID that the output had.")},
+            event("outputRemoved", "An output went away.", {argument("output", "id and name that the output had.")},
                   "list"),
         },
     };

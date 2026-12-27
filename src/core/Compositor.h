@@ -1356,6 +1356,27 @@ struct DisplayPolicyObserver
     void (*onDisplayPolicyChanged)(void* userData) = nullptr;
 };
 
+/// A part of the state whose changes the IPC targets tell. Each part has one observer.
+enum class StatePart : std::uint8_t {
+    KeyboardLayout, ///< The active layout, or its name
+    Input, ///< The keyboard layouts, the cursor theme and the settings of the focus
+    InputDevices,
+    Tags, ///< The known tags and the active ones
+    WorkspaceSettings, ///< Also the private tags and the redaction mode. The end of a lock counts too.
+    Effects, ///< EffectsConfig
+    ActiveProject,
+    StackingOrder,
+    FullscreenOutputs, ///< The outputs that show a fullscreen window
+};
+inline constexpr std::size_t kStatePartCount = 9;
+
+/// Plain function-pointer observer for one part of the state (no QObject in core). The part can be the same as before.
+struct StateObserver
+{
+    void* userData = nullptr;
+    void (*onChanged)(void* userData) = nullptr;
+};
+
 struct AccessibilityObserver
 {
     void* userData = nullptr;
@@ -1447,6 +1468,17 @@ public:
     void setSystemBellObserver(const SystemBellObserver& observer) noexcept
     {
         m_systemBellObserver = observer;
+    }
+
+    void setStateObserver(StatePart part, const StateObserver& observer) noexcept
+    {
+        m_stateObservers[static_cast<std::size_t>(part)] = observer;
+    }
+    void notifyStateChanged(StatePart part) const
+    {
+        if (const StateObserver& observer = m_stateObservers[static_cast<std::size_t>(part)]; observer.onChanged) {
+            observer.onChanged(observer.userData);
+        }
     }
 
     void setEffectsObserver(const EffectsObserver& observer) noexcept
@@ -2395,6 +2427,12 @@ public:
     [[nodiscard]] bool outputHasFullscreenView(OutputId outputId) const noexcept;
     /// A fullscreen window covers the output now, also while the output sleeps.
     [[nodiscard]] bool fullscreenViewCoversOutput(OutputId outputId) const noexcept;
+    /// fullscreenViewCoversOutput() at the last commit. Each change of it notifies StatePart::FullscreenOutputs.
+    [[nodiscard]] bool showedFullscreenView(OutputId outputId) const noexcept
+    {
+        const OutputHot* const oh = m_outputs.hot(outputId);
+        return oh && oh->bitIndex < 64 && (m_fullscreenOutputBits & (std::uint64_t{1} << oh->bitIndex)) != 0;
+    }
     [[nodiscard]] ViewSizeHints effectiveViewSizeHints(ViewId viewId) const noexcept;
 
     /// The client or a plugin chooses the next geometry. It is the own one of a view without a place, also when the
@@ -2795,6 +2833,11 @@ public:
     }
     [[nodiscard]] std::string_view scratchpadNameForView(ViewId viewId) const noexcept;
     void setActiveProjectName(std::string_view projectName);
+    /// The name as setActiveProjectName() got it. activeProjectName() is the key of the scratchpads, in small letters.
+    [[nodiscard]] std::string_view activeProjectSession() const noexcept
+    {
+        return m_activeProjectSession;
+    }
     [[nodiscard]] std::string_view activeProjectName() const noexcept
     {
         return m_activeProjectName;
@@ -3819,6 +3862,7 @@ private:
     /// A window covers all others when it becomes fullscreen, and when it goes to another output or workspace. A window
     /// that leaves the place where it opened is no longer new.
     void syncNewViews();
+    void syncFullscreenOutputs();
     /// Puts the windows that are new for the fullscreen window of @p id behind it in the raise order again, when a
     /// program raised it. They stay in front when another window gets the focus.
     void keepNewViewsRaised(ViewId id);
@@ -3988,6 +4032,8 @@ private:
     ImageCaptureHooks m_imageCaptureHooks;
     DisplayPolicyObserver m_displayPolicyObserver;
     AccessibilityObserver m_accessibilityObserver;
+    std::array<StateObserver, kStatePartCount> m_stateObservers{};
+    std::uint64_t m_fullscreenOutputBits = 0; ///< The outputs of the last StatePart::FullscreenOutputs
     ScriptingObserver m_scriptingObserver;
     BindActionHooks m_bindActionHooks;
     AccessibilityState m_accessibility{};
@@ -4265,6 +4311,7 @@ private:
     std::uint64_t m_nextPortalMirrorId = 1;
     std::vector<ScratchpadEntry> m_scratchpads;
     std::string m_activeProjectName;
+    std::string m_activeProjectSession;
     [[nodiscard]] ScratchpadEntry* resolveScratchpadMutable(std::string_view normalizedName) noexcept;
     [[nodiscard]] bool isScratchpadActivelyShown(ViewId viewId) const noexcept;
     [[nodiscard]] RectI computeScratchpadDropdownGeometry(const ScratchpadEntry& entry,

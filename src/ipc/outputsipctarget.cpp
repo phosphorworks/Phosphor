@@ -56,12 +56,28 @@ OutputsIpcTarget::OutputsIpcTarget(Compositor* compositor, PlacementController* 
     : QObject(parent)
     , IpcTargetContext(compositor, placement)
     , m_router(router)
+    , m_fullscreen(
+          this,
+          [this]() {
+              return fullscreenOutputs();
+          },
+          [this](const QVariantMap& before, const QVariantMap& now) {
+              for (const OutputId id : m_compositor->outputs().ids()) {
+                  if (const QString key = QString::number(id.raw); before.contains(key) != now.contains(key)) {
+                      emitOutputChanged(id);
+                  }
+              }
+          })
 {
     if (m_compositor) {
         DisplayPolicyObserver obs;
         obs.userData = this;
         obs.onDisplayPolicyChanged = &OutputsIpcTarget::handleDisplayPolicyChanged;
         m_compositor->setDisplayPolicyObserver(obs);
+        m_compositor->setStateObserver(StatePart::FullscreenOutputs,
+                                       {this, [](void* userData) {
+                                            static_cast<OutputsIpcTarget*>(userData)->m_fullscreen.check();
+                                        }});
     }
     if (m_placement) {
         QObject::connect(m_placement, &PlacementController::outputAdded, this, [this](OutputId id) {
@@ -78,13 +94,16 @@ OutputsIpcTarget::OutputsIpcTarget(Compositor* compositor, PlacementController* 
         QObject::connect(m_placement, &PlacementController::outputChanged, this, [this](OutputId id) {
             emitOutputChanged(id);
         });
-        QObject::connect(m_placement, &PlacementController::outputRemoved, this, [this](OutputId id) {
-            const QString idStr = QString::number(id.raw);
-            Q_EMIT outputRemoved(idStr);
-            if (m_router) {
-                m_router->broadcastEvent(QStringLiteral("outputs"), QStringLiteral("outputRemoved"), QJsonArray{idStr});
-            }
-        });
+        QObject::connect(m_placement, &PlacementController::outputRemoved, this,
+                         [this](OutputId id, const QString& name) {
+                             const QVariantMap output{{QStringLiteral("id"), QString::number(id.raw)},
+                                                      {QStringLiteral("name"), name}};
+                             Q_EMIT outputRemoved(output);
+                             if (m_router) {
+                                 m_router->broadcastEvent(QStringLiteral("outputs"), QStringLiteral("outputRemoved"),
+                                                          QJsonArray{QJsonObject::fromVariantMap(output)});
+                             }
+                         });
     }
 }
 
@@ -92,6 +111,7 @@ OutputsIpcTarget::~OutputsIpcTarget()
 {
     if (m_compositor) {
         m_compositor->setDisplayPolicyObserver(DisplayPolicyObserver{});
+        m_compositor->setStateObserver(StatePart::FullscreenOutputs, {});
     }
 }
 
@@ -116,6 +136,20 @@ void OutputsIpcTarget::broadcastAllOutputsChanged()
     for (const OutputId oid : m_compositor->outputs().ids()) {
         emitOutputChanged(oid);
     }
+}
+
+QVariantMap OutputsIpcTarget::fullscreenOutputs() const
+{
+    QVariantMap out;
+    if (!m_compositor) {
+        return out;
+    }
+    for (const OutputId id : m_compositor->outputs().ids()) {
+        if (m_compositor->showedFullscreenView(id)) {
+            out.insert(QString::number(id.raw), true);
+        }
+    }
+    return out;
 }
 
 void OutputsIpcTarget::handleDisplayPolicyChanged(void* userData)
@@ -181,6 +215,7 @@ QVariantMap OutputsIpcTarget::describeOutput(OutputId id) const
         {QStringLiteral("wlScale"), oh->wlScale},
         {QStringLiteral("transform"), transformToString(oh->transform)},
         {QStringLiteral("enabled"), oh->enabled},
+        {QStringLiteral("fullscreen"), m_compositor->showedFullscreenView(id)},
         {QStringLiteral("primary"), oh->primary},
         {QStringLiteral("mirrorOf"), mirrorSourceName},
         {QStringLiteral("vrrCapable"), vrrCapable},

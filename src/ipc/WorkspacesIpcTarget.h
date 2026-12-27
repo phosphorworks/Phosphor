@@ -4,6 +4,7 @@
 #pragma once
 
 #include <ipc/IpcTargetContext.h>
+#include <ipc/StateEvent.h>
 
 #include <core/Handle.h>
 
@@ -28,7 +29,7 @@ enum class WorkspaceLayoutMode : std::uint8_t;
  *
  * Exposes workspace listing, per-output creation and activation, removal,
  * steps along the row, layout modes and tags. Broadcasts workspaceChanged,
- * workspacesUpdated and activeOutputChanged events.
+ * workspacesUpdated, activeOutputChanged, tagsChanged and settingsChanged events.
  */
 class WorkspacesIpcTarget final : public QObject, protected IpcTargetContext
 {
@@ -37,10 +38,11 @@ class WorkspacesIpcTarget final : public QObject, protected IpcTargetContext
 public:
     WorkspacesIpcTarget(Compositor* compositor, PlacementController* placement, PhosphorIpc::IpcRouter* router,
                         QObject* parent = nullptr);
-    ~WorkspacesIpcTarget() override = default;
+    ~WorkspacesIpcTarget() override;
 
     Q_INVOKABLE QVariantList list();
-    /// The workspace settings that apply now: mode, dynamic, count, wrap and names.
+    /// The workspace settings that apply now: mode, dynamic, count, wrap and names. While the session is not locked,
+    /// also privateTags and redactionMode.
     Q_INVOKABLE QVariantMap settings();
     Q_INVOKABLE bool setMode(const QString& mode);
     /// Name a workspace until the session ends. An empty name takes the name away. A dynamic workspace with a name
@@ -79,17 +81,25 @@ Q_SIGNALS:
     /// The pointer went to @p output while no window is active. This does not tell that another window is active, or
     /// that the active window moved to another output.
     void activeOutputChanged(const QString& output);
+    /// The answer of listTags() for no output.
+    void tagsChanged(const QVariantMap& tags);
+    /// The answer of settings().
+    void settingsChanged(const QVariantMap& settings);
 
 private:
     /// Every workspace, also for an event, which must not ask isReduced().
     [[nodiscard]] QVariantList describeAll() const;
     [[nodiscard]] QVariantMap describeWorkspace(WorkspaceId id) const;
     [[nodiscard]] QString activeOutputName() const;
+    [[nodiscard]] QVariantMap describeTags(OutputId output) const;
+    [[nodiscard]] QVariantMap describeSettings(bool withPrivateFields) const;
     /// The mode that places the windows of the workspace, also when the workspace has no mode of its own.
     [[nodiscard]] WorkspaceLayoutMode runningLayoutMode(WorkspaceId id) const;
 
     bool m_broadcastQueued = false;
     PhosphorIpc::IpcRouter* m_router = nullptr;
+    StateEvent m_tags;
+    StateEvent m_settings;
 };
 
 } // namespace Phosphor

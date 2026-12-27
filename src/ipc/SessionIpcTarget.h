@@ -4,6 +4,7 @@
 #pragma once
 
 #include <ipc/IpcTargetContext.h>
+#include <ipc/StateEvent.h>
 
 #include <config/ProjectSessionStore.h>
 
@@ -28,7 +29,7 @@ struct SystemBellEvent;
  *
  * Exposes session.quit, session.lock, session.status, the holds of the idle time (inhibitIdle, releaseIdle,
  * inhibitors, workspace#203), the captures of the screen (captures), and atomic named project
- * session management (saveProjectSession, restoreProjectSession,
+ * session management (saveProjectSession, restoreProjectSession, activeProject,
  * listProjectSessions, deleteProjectSession), and broadcasts session events
  * including system bell notifications (workspace#188).
  */
@@ -58,6 +59,8 @@ public:
     Q_INVOKABLE QVariantMap restoreProjectSession(const QString& name);
     Q_INVOKABLE QStringList listProjectSessions();
     Q_INVOKABLE bool deleteProjectSession(const QString& name);
+    /// The `name` of the project session that was saved or restored last. Empty: there is none.
+    Q_INVOKABLE QVariantMap activeProject();
 
 Q_SIGNALS:
     void lockedChanged(bool locked);
@@ -65,16 +68,20 @@ Q_SIGNALS:
     void capturesChanged(const QVariantMap& state);
     void projectSessionSaved(const QVariantMap& summary);
     void projectSessionRestored(const QVariantMap& result);
+    void projectSessionDeleted(const QVariantMap& project);
+    void activeProjectChanged(const QVariantMap& project);
     void systemBell(const QVariantMap& event);
 
 private:
     void tellIdleState();
+    [[nodiscard]] QVariantMap describeActiveProject() const;
     static void handleCapturesChanged(void* userData);
     static void handleSystemBell(void* userData, const SystemBellEvent& event);
 
     SessionManager* m_session = nullptr;
     PhosphorIpc::IpcRouter* m_router = nullptr;
     ProjectSessionStore m_projectSessions;
+    StateEvent m_activeProject;
 };
 
 } // namespace Phosphor

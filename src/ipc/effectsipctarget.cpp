@@ -14,8 +14,10 @@
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QJsonArray>
+#include <QJsonObject>
 
 #include <algorithm>
+#include <utility>
 
 namespace Phosphor {
 
@@ -23,12 +25,29 @@ EffectsIpcTarget::EffectsIpcTarget(Compositor* compositor, PhosphorIpc::IpcRoute
     : QObject(parent)
     , IpcTargetContext(compositor)
     , m_router(router)
+    , m_settings(
+          this,
+          [this]() {
+              return describeSettings();
+          },
+          [this](const QVariantMap&, const QVariantMap&) {
+              const QVariantMap now = status();
+              Q_EMIT statusChanged(now);
+              if (m_router) {
+                  m_router->broadcastEvent(QStringLiteral("effects"), QStringLiteral("statusChanged"),
+                                           QJsonArray{QJsonObject::fromVariantMap(now)});
+              }
+          })
 {
     if (m_compositor) {
         EffectsObserver obs;
         obs.userData = this;
         obs.onOverviewChanged = &EffectsIpcTarget::handleOverviewChanged;
         m_compositor->setEffectsObserver(obs);
+        m_compositor->setStateObserver(StatePart::Effects,
+                                       {this, [](void* userData) {
+                                            static_cast<EffectsIpcTarget*>(userData)->m_settings.check();
+                                        }});
     }
 }
 
@@ -36,12 +55,39 @@ EffectsIpcTarget::~EffectsIpcTarget()
 {
     if (m_compositor) {
         m_compositor->setEffectsObserver(EffectsObserver{});
+        m_compositor->setStateObserver(StatePart::Effects, {});
     }
 }
 
-void EffectsIpcTarget::setPlacementController(PlacementController* placement) noexcept
+void EffectsIpcTarget::setPlacementController(PlacementController* placement)
 {
+    if (m_placement) {
+        m_placement->disconnect(this);
+    }
     m_placement = placement;
+    if (m_placement) {
+        QObject::connect(m_placement, &PlacementController::effectsReloaded, this, &EffectsIpcTarget::tellReloadedSoon);
+    }
+}
+
+void EffectsIpcTarget::tellReloadedSoon()
+{
+    // One reload can apply the rules several times, and a reader needs the last state only.
+    if (std::exchange(m_reloadedQueued, true)) {
+        return;
+    }
+    QMetaObject::invokeMethod(
+        this,
+        [this]() {
+            m_reloadedQueued = false;
+            const QVariantMap now = status();
+            Q_EMIT reloaded(now);
+            if (m_router) {
+                m_router->broadcastEvent(QStringLiteral("effects"), QStringLiteral("reloaded"),
+                                         QJsonArray{QJsonObject::fromVariantMap(now)});
+            }
+        },
+        Qt::QueuedConnection);
 }
 
 void EffectsIpcTarget::handleOverviewChanged(void* userData, bool active)
@@ -57,10 +103,10 @@ void EffectsIpcTarget::handleOverviewChanged(void* userData, bool active)
     }
 }
 
-QVariantMap EffectsIpcTarget::status()
+QVariantMap EffectsIpcTarget::describeSettings() const
 {
     QVariantMap out;
-    if (!requireCompositor()) {
+    if (!m_compositor) {
         return out;
     }
     const EffectsConfig& cfg = m_compositor->effectsConfig();
@@ -79,6 +125,15 @@ QVariantMap EffectsIpcTarget::status()
     out.insert(QStringLiteral("layoutTransitionMs"), static_cast<int>(cfg.layoutTransitionMs));
     out.insert(QStringLiteral("workspaceSwitchMs"), static_cast<int>(cfg.workspaceSwitchMs));
     out.insert(QStringLiteral("windowAnimMs"), static_cast<int>(cfg.windowAnimMs));
+    return out;
+}
+
+QVariantMap EffectsIpcTarget::status()
+{
+    if (!requireCompositor()) {
+        return {};
+    }
+    QVariantMap out = describeSettings();
     const WorkspaceStreamState& ws = m_compositor->workspaceStream();
     out.insert(QStringLiteral("overviewActive"), m_compositor->isWorkspaceOverview());
     out.insert(QStringLiteral("overviewProgress"), static_cast<double>(ws.overviewProgress));

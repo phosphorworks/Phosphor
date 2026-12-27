@@ -520,6 +520,13 @@ public:
     [[nodiscard]] bool setKeymapFromString(std::string_view keymapText);
     void shutdown();
 
+    /// @p onChanged runs when another layout is active, for each way of change, and after each new keymap.
+    void setLayoutObserver(void* userData, void (*onChanged)(void* userData)) noexcept
+    {
+        m_layoutObserverData = userData;
+        m_onLayoutChanged = onChanged;
+    }
+
     [[nodiscard]] bool isValid() const noexcept
     {
         return m_keymap != nullptr && m_state != nullptr && m_keymapFd >= 0 && m_keymapSize > 0;
@@ -574,6 +581,7 @@ private:
     bool installKeymap(xkb_keymap* keymap);
     void refreshModifierIndices() noexcept;
     bool refreshWireState() noexcept;
+    void notifyLayoutChanged() const;
     void closeKeymapFd() noexcept;
 
     xkb_context* m_context = nullptr;
@@ -588,6 +596,9 @@ private:
     std::uint32_t m_superIdx = 0xFFFFFFFFu;
     std::uint32_t m_numLockIdx = 0xFFFFFFFFu;
     XkbModifierWireState m_wireState{};
+
+    void* m_layoutObserverData = nullptr;
+    void (*m_onLayoutChanged)(void* userData) = nullptr;
 };
 
 /// Active pointer cursor state (client surface or wp_cursor_shape_v1 shape).

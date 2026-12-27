@@ -292,7 +292,11 @@ The value is temporary. The function also works while the session is locked.
 phosphorctl subscribe accessibility.changed
 ```
 
-The magnifier, a color filter or the reduced motion changed.
+The magnifier, a color filter or the reduced motion changed. A center that follows the pointer and the input method give no event.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `status` | object | The state, as accessibility.status gives it. |
 
 This is an event. With `--initial`, the state comes from `accessibility.status`.
 
@@ -1150,6 +1154,34 @@ The overview opened or closed.
 
 This is an event. With `--initial`, the state comes from `effects.overviewState`.
 
+#### effects.statusChanged
+
+```text
+phosphorctl subscribe effects.statusChanged
+```
+
+The settings of the animations, the blur, the shadows or the wobbly windows changed.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `status` | object | The state, as effects.status gives it. |
+
+This is an event. With `--initial`, the state comes from `effects.status`.
+
+#### effects.reloaded
+
+```text
+phosphorctl subscribe effects.reloaded
+```
+
+The window rules were loaded again, or the effect packs changed.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `status` | object | The state, as effects.status gives it. |
+
+This is an event. With `--initial`, the state comes from `effects.status`.
+
 ### input
 
 #### input.devices
@@ -1275,13 +1307,55 @@ The value is temporary. The function also works while the session is locked.
 phosphorctl subscribe input.layoutChanged
 ```
 
-A function of this target changed the keyboard layout.
+Another keyboard layout is active: after a call, a key binding, a key of the layout, or a change to a window with a layout of its own.
 
 | Argument | Value | Description |
 | --- | --- | --- |
 | `layout` | object | index and name of the layout. |
 
 This is an event. With `--initial`, the state comes from `input.status`.
+
+#### input.statusChanged
+
+```text
+phosphorctl subscribe input.statusChanged
+```
+
+A setting that input.status gives changed: the list of the keyboard layouts, the cursor theme, size or hardware policy, middleClickPaste or focusStealingPrevention. The other fields give no event.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `status` | object | The state, as input.status gives it. |
+
+This is an event. With `--initial`, the state comes from `input.status`.
+
+#### input.deviceAdded
+
+```text
+phosphorctl subscribe input.deviceAdded
+```
+
+An input device came.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `device` | object | The device, as input.devices gives it. |
+
+This is an event. With `--initial`, the state comes from `input.devices`.
+
+#### input.deviceRemoved
+
+```text
+phosphorctl subscribe input.deviceRemoved
+```
+
+An input device went away.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `device` | object | id (the sysname that the device had) and name. |
+
+This is an event. With `--initial`, the state comes from `input.devices`.
 
 ### layouts
 
@@ -1573,6 +1647,7 @@ Result: array. The outputs.
 | `wlScale` | integer | The scale for apps that take only whole numbers. |
 | `transform` | string | The rotation, as outputs.setTransform takes it. |
 | `enabled` | boolean | The output is on. |
+| `fullscreen` | boolean | A fullscreen window covers the output. |
 | `primary` | boolean |  |
 | `mirrorOf` | string | The name of the output that this one shows. Empty: it is no mirror. |
 | `vrrCapable` | boolean | The output can change its refresh rate (VRR). |
@@ -1993,7 +2068,7 @@ An output went away.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `outputId` | string | The ID that the output had. |
+| `output` | object | id and name that the output had. |
 
 This is an event. With `--initial`, the state comes from `outputs.list`.
 
@@ -3422,6 +3497,22 @@ Result: boolean. True.
 
 While the session is locked, the call fails.
 
+#### session.activeProject
+
+```text
+phosphorctl session activeProject
+```
+
+Gives the project session that was saved or restored last.
+
+Result: object. The project session.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `name` | string | The name. Empty: this session saved or restored none. It stays after session.deleteProjectSession. |
+
+The function also works while the session is locked.
+
 #### session.lockedChanged
 
 ```text
@@ -3491,6 +3582,34 @@ The windows went into the places of a project session.
 | `result` | object | The result of session.restoreProjectSession. |
 
 This is an event.
+
+#### session.projectSessionDeleted
+
+```text
+phosphorctl subscribe session.projectSessionDeleted
+```
+
+A project session was deleted.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `project` | object | name, the name that it had. |
+
+This is an event. With `--initial`, the state comes from `session.listProjectSessions`.
+
+#### session.activeProjectChanged
+
+```text
+phosphorctl subscribe session.activeProjectChanged
+```
+
+Another project session was saved or restored.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `project` | object | The project session, as session.activeProject gives it. |
+
+This is an event. With `--initial`, the state comes from `session.activeProject`.
 
 #### session.systemBell
 
@@ -5389,6 +5508,20 @@ A scratchpad changed.
 
 This is an event. With `--initial`, the state comes from `windows.listScratchpads`.
 
+#### windows.stackingChanged
+
+```text
+phosphorctl subscribe windows.stackingChanged
+```
+
+The windows have another order, or a window came or went.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `order` | object | windowIds, the stableId of each window from the lowest to the highest. |
+
+This is an event. With `--initial`, the state comes from `windows.list`.
+
 ### workspaces
 
 #### workspaces.list
@@ -5426,7 +5559,7 @@ phosphorctl workspaces settings
 
 Gives the settings of the workspaces that apply now.
 
-Result: object. The settings.
+Result: object. The settings. While the session is locked, the private fields are absent.
 
 | Field | Value | Description |
 | --- | --- | --- |
@@ -5435,6 +5568,8 @@ Result: object. The settings.
 | `count` | integer | The number of workspaces that are always there. |
 | `wrap` | boolean | The first workspace comes after the last one. |
 | `names` | array | The names from the configuration. |
+| `privateTags` | array; not in a reduced answer | The tags that workspaces.setTagPrivate hides. |
+| `redactionMode` | string; not in a reduced answer | How screen capture hides a private window: omit, blur or blackout. |
 
 While the session is locked, the function does less.
 
@@ -5964,7 +6099,7 @@ This is an event. With `--initial`, the state comes from `workspaces.list`.
 phosphorctl subscribe workspaces.workspacesUpdated
 ```
 
-A workspace came, went or changed, also its layout mode. The event also comes when the active or the private tags change, and workspaces.listTags gives the tags.
+A workspace came, went or changed, also its layout mode. The event also comes when the active or the private tags change. tagsChanged and settingsChanged have their data.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -5985,6 +6120,34 @@ The pointer went to another output while no window is active. windows.windowFocu
 | `output` | string | The name of the output. |
 
 This is an event. With `--initial`, the state comes from `workspaces.liveSnapshot`.
+
+#### workspaces.tagsChanged
+
+```text
+phosphorctl subscribe workspaces.tagsChanged
+```
+
+A new tag came, or other tags are active.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `tags` | object | The tags, as workspaces.listTags gives them for no output. |
+
+This is an event. With `--initial`, the state comes from `workspaces.listTags`.
+
+#### workspaces.settingsChanged
+
+```text
+phosphorctl subscribe workspaces.settingsChanged
+```
+
+The settings of the workspaces, the private tags or the redaction mode changed. A change while the session is locked gives the event again after the unlock, with the private fields.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `settings` | object | The settings, as workspaces.settings gives them. |
+
+This is an event. With `--initial`, the state comes from `workspaces.settings`.
 
 ## Exit codes
 

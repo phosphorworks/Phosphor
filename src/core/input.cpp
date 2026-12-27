@@ -207,6 +207,7 @@ bool XkbKeymapState::installKeymap(xkb_keymap* keymap)
     m_keymapSize = static_cast<std::uint32_t>(byteSize);
     refreshModifierIndices();
     (void)refreshWireState();
+    notifyLayoutChanged();
     return true;
 }
 
@@ -234,8 +235,19 @@ bool XkbKeymapState::refreshWireState() noexcept
         xkb_state_serialize_layout(m_state, XKB_STATE_LAYOUT_EFFECTIVE),
     };
     const bool changed = !(next == m_wireState);
+    const bool layoutChanged = next.group != m_wireState.group;
     m_wireState = next;
+    if (layoutChanged) {
+        notifyLayoutChanged();
+    }
     return changed;
+}
+
+void XkbKeymapState::notifyLayoutChanged() const
+{
+    if (m_onLayoutChanged) {
+        m_onLayoutChanged(m_layoutObserverData);
+    }
 }
 
 bool XkbKeymapState::updateKey(std::uint32_t evdevKeycode, bool pressed) noexcept

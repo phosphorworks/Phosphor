@@ -453,9 +453,12 @@ Q_SIGNALS:
     void engineFileMistake(const QString& message);
     void portalsChanged();
     void scratchpadsChanged();
+    /// The window rules were loaded again, or the effect packs changed.
+    void effectsReloaded();
     void outputAdded(Phosphor::OutputId id);
     void outputChanged(Phosphor::OutputId id);
-    void outputRemoved(Phosphor::OutputId id);
+    /// @p name is the name that the output had. The compositor does not have it any more.
+    void outputRemoved(Phosphor::OutputId id, const QString& name);
 
 private:
     static void cbOutputAdded(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold);
@@ -1178,6 +1181,8 @@ private:
     /// workspaces or the outputs clears it.
     mutable QHash<std::uint64_t, QHash<QString, WorkspaceLayoutMode>> m_layoutModes;
     mutable std::unordered_map<OutputId, IdText> m_outputNameTexts;
+    /// From handleOutputAboutToBeRemoved() to handleOutputRemoved()
+    QString m_leavingOutputName;
     mutable std::uint64_t m_idTextConversions = 0;
 };
 

@@ -890,6 +890,8 @@ add_library(phosphor_ipc_targets STATIC
     src/ipc/ipctables_windows.cpp
     src/ipc/IpcTargetContext.h
     src/ipc/ipctargetcontext.cpp
+    src/ipc/StateEvent.h
+    src/ipc/stateevent.cpp
     src/ipc/AccessibilityIpcTarget.h
     src/ipc/accessibilityipctarget.cpp
     src/ipc/InputIpcTarget.h

@@ -328,6 +328,11 @@ namespace {
                      result("True."),
                      {error(PhosphorIpc::ErrorCode::CallFailed,
                             "There is no such project session, or its file cannot be deleted.")}),
+            function("activeProject", Allowed, "Gives the project session that was saved or restored last.", {},
+                     result("The project session.",
+                            {field("name", "string",
+                                   "The name. Empty: this session saved or restored none. It stays after "
+                                   "session.deleteProjectSession.")})),
         },
         {
             event("lockedChanged", "The session locked or unlocked.",
@@ -343,6 +348,10 @@ namespace {
                   {argument("summary", "The result of session.saveProjectSession.")}),
             event("projectSessionRestored", "The windows went into the places of a project session.",
                   {argument("result", "The result of session.restoreProjectSession.")}),
+            event("projectSessionDeleted", "A project session was deleted.",
+                  {argument("project", "name, the name that it had.")}, "listProjectSessions"),
+            event("activeProjectChanged", "Another project session was saved or restored.",
+                  {argument("project", "The project session, as session.activeProject gives it.")}, "activeProject"),
             event("systemBell", "An app rang the bell.",
                   {argument("event", "windowId (the stableId of the window), appId, output and timestampMs.")}),
         },
