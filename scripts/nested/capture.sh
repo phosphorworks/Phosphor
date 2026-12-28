@@ -32,6 +32,6 @@ if [[ -n "${PHOSPHOR_SOCKET:-}" ]]; then
     ARGS+=("--socket" "${PHOSPHOR_SOCKET}")
 fi
 
-exec "${PHOSPHORCTL_BIN}" "${ARGS[@]}" call test.capture \
+exec "${PHOSPHORCTL_BIN}" "${ARGS[@]}" call test.capture --timeout 60 \
     --arg "output=${OUTPUT_NAME}" \
     --arg "pngPath=${PNG_PATH}"

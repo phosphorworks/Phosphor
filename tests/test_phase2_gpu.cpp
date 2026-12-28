@@ -7,6 +7,7 @@
 #include <gpu/Renderer.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
+#include "ProcessLimits.h"
 #include "cursor-shape-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 #include <wayland-client.h>
@@ -471,7 +472,8 @@ QStringList readCompleteStdoutLines(QProcess& proc, int count, int timeoutMs)
     QStringList lines;
     QElapsedTimer deadline;
     deadline.start();
-    while (lines.size() < count && deadline.elapsed() < timeoutMs) {
+    while (lines.size() < count && deadline.elapsed() < timeoutMs
+           && (proc.state() != QProcess::NotRunning || proc.bytesAvailable() > 0)) {
         if (proc.waitForReadyRead(200) || proc.bytesAvailable() > 0) {
             buffer.append(proc.readAllStandardOutput());
             int nl = -1;
@@ -1966,7 +1968,7 @@ void TestPhase2Gpu::ipcTestModeAndPhosphorctl()
     auto stopProcess = [](QProcess& proc) {
         if (proc.state() != QProcess::NotRunning) {
             proc.terminate();
-            if (!proc.waitForFinished(5000)) {
+            if (!proc.waitForFinished(ProcessLimits::kAnswerMs)) {
                 proc.kill();
                 proc.waitForFinished(2000);
             }
@@ -1983,13 +1985,21 @@ void TestPhase2Gpu::ipcTestModeAndPhosphorctl()
     auto runCtl = [&](const QStringList& args, QByteArray& outStdout) -> int {
         QProcess ctl;
         ctl.setProcessEnvironment(env);
-        ctl.start(QStringLiteral(PHOSPHORCTL_BINARY_PATH), args);
-        if (!ctl.waitForFinished(10000)) {
+        ctl.start(QStringLiteral(PHOSPHORCTL_BINARY_PATH), ProcessLimits::withCallLimit(args));
+        if (!ctl.waitForFinished(ProcessLimits::kCtlMs)) {
             ctl.kill();
             return -1;
         }
         outStdout = ctl.readAllStandardOutput();
         return ctl.exitCode();
+    };
+    // The list subcommand has a fixed limit of 2 seconds.
+    auto listTargets = [&](const QString& socket, QByteArray& outStdout) {
+        return QTest::qWaitFor(
+            [&]() {
+                return runCtl({QStringLiteral("--socket"), socket, QStringLiteral("list")}, outStdout) == 0;
+            },
+            ProcessLimits::kAnswerMs);
     };
 
     // 1. Start phosphor WITH --test-mode and verify phosphorctl list / test.dump / test.capture.
@@ -2002,16 +2012,16 @@ void TestPhase2Gpu::ipcTestModeAndPhosphorctl()
         compositorProc.start(QStringLiteral(PHOSPHOR_BINARY_PATH),
                              {QStringLiteral("--test-mode"), QStringLiteral("--output"), QStringLiteral("160x120"),
                               QStringLiteral("--print-socket"), QStringLiteral("--print-ipc-socket")});
-        QVERIFY2(compositorProc.waitForStarted(5000), qPrintable(compositorProc.errorString()));
+        QVERIFY2(compositorProc.waitForStarted(ProcessLimits::kAnswerMs), qPrintable(compositorProc.errorString()));
 
-        const QStringList lines = readCompleteStdoutLines(compositorProc, 2, 10000);
+        const QStringList lines = readCompleteStdoutLines(compositorProc, 2, ProcessLimits::kAnswerMs);
         QVERIFY2(lines.size() >= 2,
                  qPrintable(QStringLiteral("stderr: ") + QString::fromUtf8(compositorProc.readAllStandardError())));
         const QString ipcSock = lines[1];
         QVERIFY(!ipcSock.isEmpty());
 
         QByteArray listOut;
-        QCOMPARE(runCtl({QStringLiteral("--socket"), ipcSock, QStringLiteral("list")}, listOut), 0);
+        QVERIFY(listTargets(ipcSock, listOut));
         QVERIFY2(listOut.contains("test"), listOut.constData());
 
         QByteArray dumpOut;
@@ -2059,8 +2069,8 @@ void TestPhase2Gpu::ipcTestModeAndPhosphorctl()
         }
         validatedProc.setProcessEnvironment(validatedEnv);
         validatedProc.start(QStringLiteral(PHOSPHOR_BINARY_PATH), validatedArgs);
-        QVERIFY2(validatedProc.waitForStarted(5000), qPrintable(validatedProc.errorString()));
-        const QStringList lines = readCompleteStdoutLines(validatedProc, 2, 10000);
+        QVERIFY2(validatedProc.waitForStarted(ProcessLimits::kAnswerMs), qPrintable(validatedProc.errorString()));
+        const QStringList lines = readCompleteStdoutLines(validatedProc, 2, ProcessLimits::kAnswerMs);
         QVERIFY2(lines.size() >= 2,
                  qPrintable(QStringLiteral("stderr: ") + QString::fromUtf8(validatedProc.readAllStandardError())));
         QByteArray dumpOut;
@@ -2083,12 +2093,12 @@ void TestPhase2Gpu::ipcTestModeAndPhosphorctl()
         normalProc.start(QStringLiteral(PHOSPHOR_BINARY_PATH),
                          {QStringLiteral("--output"), QStringLiteral("64x64"), QStringLiteral("--print-socket"),
                           QStringLiteral("--print-ipc-socket")});
-        QVERIFY(normalProc.waitForStarted(5000));
+        QVERIFY(normalProc.waitForStarted(ProcessLimits::kAnswerMs));
 
-        const QStringList normalLines = readCompleteStdoutLines(normalProc, 2, 10000);
+        const QStringList normalLines = readCompleteStdoutLines(normalProc, 2, ProcessLimits::kAnswerMs);
         QVERIFY(normalLines.size() >= 2);
         QByteArray normalListOut;
-        QCOMPARE(runCtl({QStringLiteral("--socket"), normalLines[1], QStringLiteral("list")}, normalListOut), 0);
+        QVERIFY(listTargets(normalLines[1], normalListOut));
         QVERIFY2(!normalListOut.contains("test"), normalListOut.constData());
     }
 }

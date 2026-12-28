@@ -21,4 +21,4 @@ if [[ -n "${PHOSPHOR_SOCKET:-}" ]]; then
     ARGS+=("--socket" "${PHOSPHOR_SOCKET}")
 fi
 
-exec "${PHOSPHORCTL_BIN}" "${ARGS[@]}" call test.dump
+exec "${PHOSPHORCTL_BIN}" "${ARGS[@]}" call test.dump --timeout 60

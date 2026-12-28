@@ -46,6 +46,13 @@ function(phosphor_configure_test_properties target)
     endif()
 endfunction()
 
+# The limits of a test that starts phosphor. Each start and each answer is late when the driver of the GPU is busy with
+# another program (see ProcessLimits.h). The second limit is the one that Qt Test has for each test function.
+function(phosphor_allow_late_answers target)
+    set_tests_properties(${target} PROPERTIES TIMEOUT 900)
+    set_property(TEST ${target} APPEND PROPERTY ENVIRONMENT "QTEST_FUNCTION_TIMEOUT=840000")
+endfunction()
+
 # Shares the test functions of a program between PARTS entries of ctest, because one time limit is too short for all of
 # them on a CI machine. REGEX finds the lines of the functions in the source file of the program.
 function(phosphor_add_split_test program parts regex)
@@ -212,6 +219,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_wayland_protocols COMMAND test_wayland_protocols)
 phosphor_configure_test_properties(test_wayland_protocols)
+phosphor_allow_late_answers(test_wayland_protocols)
 
 add_executable(test_phase2_gpu
     test_phase2_gpu.cpp
@@ -238,6 +246,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_phase2_gpu COMMAND test_phase2_gpu)
 phosphor_configure_test_properties(test_phase2_gpu)
+phosphor_allow_late_answers(test_phase2_gpu)
 
 add_executable(test_phase3_nested
     test_phase3_nested.cpp
@@ -266,7 +275,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_phase3_nested COMMAND test_phase3_nested)
 phosphor_configure_test_properties(test_phase3_nested)
-set_tests_properties(test_phase3_nested PROPERTIES TIMEOUT 180)
+phosphor_allow_late_answers(test_phase3_nested)
 # scripts/nested/record.sh encodes with ffmpeg and starts it with setsid and setpriv (util-linux). When CMake finds
 # them, the test fails without them, so that a CI job cannot skip the record.sh cases without a trace.
 find_program(PHOSPHOR_TEST_FFMPEG ffmpeg)
@@ -2402,7 +2411,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_kiosk_mode COMMAND test_kiosk_mode)
 phosphor_configure_test_properties(test_kiosk_mode)
-set_tests_properties(test_kiosk_mode PROPERTIES TIMEOUT 120)
+phosphor_allow_late_answers(test_kiosk_mode)
 set_property(TEST test_kiosk_mode APPEND PROPERTY ENVIRONMENT "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1")
 set_property(TEST test_kiosk_mode APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QT_QPA_PLATFORMTHEME=unset:"

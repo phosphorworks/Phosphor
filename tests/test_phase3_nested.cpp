@@ -9,6 +9,7 @@
 #include <gpu/Renderer.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
+#include "ProcessLimits.h"
 #include "cursor-shape-v1-client-protocol.h"
 #include "pointer-constraints-unstable-v1-client-protocol.h"
 #include "presentation-time-client-protocol.h"
@@ -116,7 +117,8 @@ QStringList readCompleteStdoutLines(QProcess& proc, int count, int timeoutMs)
     QStringList lines;
     QElapsedTimer deadline;
     deadline.start();
-    while (lines.size() < count && deadline.elapsed() < timeoutMs) {
+    while (lines.size() < count && deadline.elapsed() < timeoutMs
+           && (proc.state() != QProcess::NotRunning || proc.bytesAvailable() > 0)) {
         if (proc.waitForReadyRead(200) || proc.bytesAvailable() > 0) {
             buffer.append(proc.readAllStandardOutput());
             int nl = -1;
@@ -136,7 +138,7 @@ void stopProcess(QProcess& proc)
 {
     if (proc.state() != QProcess::NotRunning) {
         proc.terminate();
-        if (!proc.waitForFinished(5000)) {
+        if (!proc.waitForFinished(ProcessLimits::kAnswerMs)) {
             proc.kill();
             proc.waitForFinished(2000);
         }
@@ -567,13 +569,14 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
                      {QStringLiteral("--backend=wayland"), QStringLiteral("--output"), QStringLiteral("200x160"),
                       QStringLiteral("--test-mode"), QStringLiteral("--vulkan-validation"),
                       QStringLiteral("--print-socket"), QStringLiteral("--print-ipc-socket")});
-    QVERIFY2(nestedProc.waitForStarted(5000), qPrintable(nestedProc.errorString()));
+    QVERIFY2(nestedProc.waitForStarted(ProcessLimits::kAnswerMs), qPrintable(nestedProc.errorString()));
 
     QByteArray stdoutBuf;
     QStringList nestedLines;
     QElapsedTimer deadline;
     deadline.start();
-    while (nestedLines.size() < 2 && deadline.elapsed() < 10000) {
+    while (nestedLines.size() < 2 && deadline.elapsed() < ProcessLimits::kAnswerMs
+           && nestedProc.state() != QProcess::NotRunning) {
         hostComp.display().dispatchPending(5);
         (void)hostRenderer.renderFrame(hostComp, static_cast<std::uint32_t>(hostClock.elapsed()));
         if (nestedProc.waitForReadyRead(10) || nestedProc.bytesAvailable() > 0) {
@@ -614,10 +617,10 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
             stopProcess(ctl);
         });
         ctl.setProcessEnvironment(env);
-        ctl.start(QStringLiteral(PHOSPHORCTL_BINARY_PATH), args);
+        ctl.start(QStringLiteral(PHOSPHORCTL_BINARY_PATH), ProcessLimits::withCallLimit(args));
         QElapsedTimer waitT;
         waitT.start();
-        while (ctl.state() != QProcess::NotRunning && waitT.elapsed() < 10000) {
+        while (ctl.state() != QProcess::NotRunning && waitT.elapsed() < ProcessLimits::kCtlMs) {
             if (hostStepClock.elapsed() >= hostPeriodMs) {
                 hostStepClock.restart();
                 hostComp.display().dispatchPending(5);
@@ -648,7 +651,7 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
     bool sawGreenOnHost = false;
     QImage hostImg;
     // Sample at (60, 80) to stay well inside the 120x100 green inner client below the 42 px SSD titlebar.
-    while (deadline.elapsed() < 5000 && !sawGreenOnHost) {
+    while (deadline.elapsed() < ProcessLimits::kAnswerMs && !sawGreenOnHost) {
         pumpHost(20);
         if (hostRenderer.captureOutput(hostComp, hostOutId, hostImg) && hostImg.width() == 320
             && hostImg.height() == 240) {
@@ -792,7 +795,7 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
     hostComp.display().flushClients();
     bool sameSizeAcked = false;
     deadline.restart();
-    while (deadline.elapsed() < 3000 && !sameSizeAcked) {
+    while (deadline.elapsed() < ProcessLimits::kAnswerMs && !sameSizeAcked) {
         pumpHost(20);
         if (const XdgSurfaceHot* xsh = hostComp.xdgSurfaces().hot(hostXdgSurfId)) {
             if (xsh->lastAckedSerial == sameSizeSerial) {
@@ -810,7 +813,7 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
     QByteArray lastDumpOut;
     int lastDumpRc = 0;
     deadline.restart();
-    while (deadline.elapsed() < 5000 && !resizedObserved) {
+    while (deadline.elapsed() < ProcessLimits::kAnswerMs && !resizedObserved) {
         pumpHost(30);
         QByteArray dumpOut;
         lastDumpRc = runCtl(
@@ -842,7 +845,7 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
     hostComp.display().flushClients();
 
     deadline.restart();
-    while (nestedProc.state() != QProcess::NotRunning && deadline.elapsed() < 5000) {
+    while (nestedProc.state() != QProcess::NotRunning && deadline.elapsed() < ProcessLimits::kAnswerMs) {
         hostComp.display().dispatchPending(5);
         nestedProc.waitForFinished(20);
     }
@@ -871,9 +874,9 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
                          {QStringLiteral("--backend=headless"), QStringLiteral("--test-mode"),
                           QStringLiteral("--vulkan-validation"), QStringLiteral("--output"), QStringLiteral("144x96"),
                           QStringLiteral("--print-socket"), QStringLiteral("--print-ipc-socket")});
-    QVERIFY2(compositorProc.waitForStarted(5000), qPrintable(compositorProc.errorString()));
+    QVERIFY2(compositorProc.waitForStarted(ProcessLimits::kAnswerMs), qPrintable(compositorProc.errorString()));
 
-    const QStringList lines = readCompleteStdoutLines(compositorProc, 2, 10000);
+    const QStringList lines = readCompleteStdoutLines(compositorProc, 2, ProcessLimits::kAnswerMs);
     QVERIFY2(lines.size() >= 2,
              qPrintable(QStringLiteral("stderr: ") + QString::fromUtf8(compositorProc.readAllStandardError())));
 
@@ -892,7 +895,7 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
     });
     dumpProc.setProcessEnvironment(scriptEnv);
     dumpProc.start(QStringLiteral(PHOSPHOR_NESTED_SCRIPTS_DIR "/dump-windows.sh"));
-    QVERIFY2(dumpProc.waitForFinished(10000), qPrintable(dumpProc.errorString()));
+    QVERIFY2(dumpProc.waitForFinished(ProcessLimits::kScriptMs), qPrintable(dumpProc.errorString()));
     QCOMPARE(dumpProc.exitStatus(), QProcess::NormalExit);
     QCOMPARE(dumpProc.exitCode(), 0);
     const QJsonDocument dumpDoc = QJsonDocument::fromJson(dumpProc.readAllStandardOutput());
@@ -907,7 +910,7 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
     capProc.setProcessEnvironment(scriptEnv);
     capProc.setWorkingDirectory(m_runtimeDir->path());
     capProc.start(QStringLiteral(PHOSPHOR_NESTED_SCRIPTS_DIR "/capture.sh"), {QStringLiteral("harness-capture.png")});
-    QVERIFY2(capProc.waitForFinished(10000), qPrintable(capProc.errorString()));
+    QVERIFY2(capProc.waitForFinished(ProcessLimits::kScriptMs), qPrintable(capProc.errorString()));
     QCOMPARE(capProc.exitStatus(), QProcess::NormalExit);
     QVERIFY2(capProc.exitCode() == 0,
              qPrintable(QStringLiteral("capture.sh rc=%1 err=%2 compositorState=%3 stderr=%4")
@@ -937,7 +940,7 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
             ::setpgid(0, 0);
         });
         proc.start(QStringLiteral(PHOSPHOR_NESTED_SCRIPTS_DIR "/record.sh"), args);
-        if (proc.waitForStarted(5000)) {
+        if (proc.waitForStarted(ProcessLimits::kAnswerMs)) {
             recordGroups.push_back(static_cast<pid_t>(proc.processId()));
         }
     };
@@ -961,9 +964,10 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
         QProcess ctl;
         ctl.setProcessEnvironment(scriptEnv);
         ctl.start(QStringLiteral(PHOSPHORCTL_BINARY_PATH),
-                  {QStringLiteral("--socket"), scriptEnv.value(QStringLiteral("PHOSPHOR_SOCKET")),
-                   QStringLiteral("call"), QStringLiteral("test.recordStop")});
-        ctl.waitForFinished(10000);
+                  ProcessLimits::withCallLimit({QStringLiteral("--socket"),
+                                                scriptEnv.value(QStringLiteral("PHOSPHOR_SOCKET")),
+                                                QStringLiteral("call"), QStringLiteral("test.recordStop")}));
+        ctl.waitForFinished(ProcessLimits::kCtlMs);
         // A recording that ended with an error fails the call too.
         return !ctl.readAllStandardError().contains("No single recording");
     };
@@ -1003,7 +1007,7 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
     const auto findChild = [](qint64 parentPid, const QByteArray& name) -> qint64 {
         QElapsedTimer timer;
         timer.start();
-        while (timer.elapsed() < 10000) {
+        while (timer.elapsed() < ProcessLimits::kAnswerMs) {
             QFile children(QStringLiteral("/proc/%1/task/%1/children").arg(parentPid));
             if (children.open(QIODevice::ReadOnly)) {
                 for (const QByteArray& child : children.readAll().split(' ')) {
@@ -1048,7 +1052,7 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
         QVERIFY2(sleepPid > 0, "record.sh started no sleep");
         QVERIFY2(holdsMarker(scriptPid) == true, "record.sh did not inherit the marker, so the check tests nothing");
         QVERIFY2(holdsMarker(sleepPid) == false, "the sleep of record.sh inherited a descriptor of the caller");
-        QVERIFY2(hasEnded(rawProc, 10000),
+        QVERIFY2(hasEnded(rawProc, ProcessLimits::kScriptMs),
                  (QByteArrayLiteral("record.sh did not finish: ") + outputOf(rawProc)).constData());
         QVERIFY2(rawProc.exitCode() == 0, outputOf(rawProc).constData());
         QVERIFY(!groupLeft(static_cast<pid_t>(scriptPid)));
@@ -1066,12 +1070,13 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
     // A signal stops the recording at once.
     {
         QProcess termProc;
-        startRecord(termProc, {QStringLiteral("harness-term.rgba"), QStringLiteral("30")});
+        // The time to record is longer than all waits here, so only the signal can end the script in time.
+        startRecord(termProc, {QStringLiteral("harness-term.rgba"), QStringLiteral("300")});
         const auto termGroup = static_cast<pid_t>(termProc.processId());
         const QString termPath = m_runtimeDir->path() + QStringLiteral("/harness-term.rgba");
-        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(termPath).size() > 0, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(termPath).size() > 0, ProcessLimits::kAnswerMs);
         termProc.terminate();
-        QVERIFY2(hasEnded(termProc, 10000),
+        QVERIFY2(hasEnded(termProc, ProcessLimits::kScriptMs),
                  (QByteArrayLiteral("record.sh did not stop after SIGTERM: ") + outputOf(termProc)).constData());
         QVERIFY2(termProc.exitCode() == 143, outputOf(termProc).constData());
         QVERIFY(!groupLeft(termGroup));
@@ -1107,9 +1112,9 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
         QProcess intProc;
         startRecord(intProc, {QStringLiteral("harness-int.rgba"), QStringLiteral("30")}, slowEnv);
         const auto intGroup = static_cast<pid_t>(intProc.processId());
-        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(slowStarted), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(slowStarted), ProcessLimits::kAnswerMs);
         ::kill(-intGroup, SIGINT);
-        QVERIFY2(hasEnded(intProc, 10000),
+        QVERIFY2(hasEnded(intProc, ProcessLimits::kScriptMs),
                  (QByteArrayLiteral("record.sh did not stop after SIGINT: ") + outputOf(intProc)).constData());
         QVERIFY2(intProc.exitCode() == 130, outputOf(intProc).constData());
         QVERIFY(!groupLeft(intGroup));
@@ -1139,7 +1144,7 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
     });
     QVERIFY2(holdsMarker(scriptPid) == true, "record.sh did not inherit the marker, so the check tests nothing");
     QVERIFY2(holdsMarker(ffmpegPid) == false, "ffmpeg inherited a descriptor of the caller");
-    QVERIFY2(hasEnded(ffProc, 40000),
+    QVERIFY2(hasEnded(ffProc, ProcessLimits::kScriptMs),
              (QByteArrayLiteral("record.sh with ffmpeg did not finish: ") + outputOf(ffProc)).constData());
     QVERIFY2(ffProc.exitCode() == 0, outputOf(ffProc).constData());
     QVERIFY(!groupLeft(static_cast<pid_t>(scriptPid)));
@@ -1174,7 +1179,7 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
         });
         QVERIFY2(!hasEnded(lateProc, 2000), outputOf(lateProc).constData());
         QVERIFY(allowFfmpeg());
-        QVERIFY2(hasEnded(lateProc, 40000),
+        QVERIFY2(hasEnded(lateProc, ProcessLimits::kScriptMs),
                  (QByteArrayLiteral("record.sh with a late ffmpeg did not finish: ") + outputOf(lateProc)).constData());
         QVERIFY2(lateProc.exitCode() == 0, outputOf(lateProc).constData());
         QVERIFY(QFileInfo(m_runtimeDir->path() + QStringLiteral("/harness-late.mp4")).size() > 0);
@@ -1198,11 +1203,13 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
         ::kill(-earlyGroup, SIGINT);
         // The recording stops while it has no reader. Only after that, ffmpeg opens the FIFO.
         QTRY_VERIFY2_WITH_TIMEOUT(outputOf(earlyProc).contains("no reader opened the FIFO"),
-                                  outputOf(earlyProc).constData(), 20000);
+                                  outputOf(earlyProc).constData(), ProcessLimits::kAnswerMs);
+        // The signal ended the script, and not its own limit for a stream that does not start.
+        QVERIFY2(!outputOf(earlyProc).contains("the stream did not start"), outputOf(earlyProc).constData());
         QVERIFY(allowFfmpeg());
         QElapsedTimer earlyTimer;
         earlyTimer.start();
-        QVERIFY2(hasEnded(earlyProc, 40000),
+        QVERIFY2(hasEnded(earlyProc, ProcessLimits::kScriptMs),
                  (QByteArrayLiteral("record.sh did not stop after SIGINT: ") + outputOf(earlyProc)).constData());
         QVERIFY2(earlyTimer.elapsed() < 25000, "record.sh waited for the ffmpeg kill");
         QVERIFY2(earlyProc.exitCode() == 1, outputOf(earlyProc).constData());
@@ -1229,7 +1236,7 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
         ::kill(-intGroup, SIGINT);
         QTest::qWait(50);
         ::kill(-intGroup, SIGINT);
-        QVERIFY2(hasEnded(intProc, 40000),
+        QVERIFY2(hasEnded(intProc, ProcessLimits::kScriptMs),
                  (QByteArrayLiteral("record.sh did not stop after SIGINT: ") + outputOf(intProc)).constData());
         QVERIFY2(intProc.exitCode() == 130, outputOf(intProc).constData());
         QVERIFY(!groupLeft(intGroup));
@@ -1240,11 +1247,17 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
     }
 
     // A run of 0 seconds stops as soon as ffmpeg opens the FIFO, maybe before the first frame.
-    QElapsedTimer zeroTimer;
-    zeroTimer.start();
-    QVERIFY(runRecord({QStringLiteral("harness-zero.mp4"), QStringLiteral("0")}, 40000) >= 0);
-    QVERIFY2(zeroTimer.elapsed() < 25000, "record.sh waited for the ffmpeg kill");
-    QVERIFY(!recordingLeft());
+    {
+        QProcess zeroProc;
+        startRecord(zeroProc, {QStringLiteral("harness-zero.mp4"), QStringLiteral("0")});
+        const auto zeroGroup = static_cast<pid_t>(zeroProc.processId());
+        QVERIFY2(hasEnded(zeroProc, ProcessLimits::kScriptMs),
+                 (QByteArrayLiteral("record.sh with 0 seconds did not finish: ") + outputOf(zeroProc)).constData());
+        QCOMPARE(zeroProc.exitStatus(), QProcess::NormalExit);
+        QVERIFY2(!outputOf(zeroProc).contains("ffmpeg did not finish"), outputOf(zeroProc).constData());
+        QVERIFY(!groupLeft(zeroGroup));
+        QVERIFY(!recordingLeft());
+    }
 
     // A SIGKILL to the process group skips the cleanup. ffmpeg is in a session of its own, but it gets SIGTERM when
     // the script dies. It then closes the FIFO, and the compositor ends the recording by itself.
@@ -1280,9 +1293,10 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
         QProcess ctl;
         ctl.setProcessEnvironment(scriptEnv);
         ctl.start(QStringLiteral(PHOSPHORCTL_BINARY_PATH),
-                  {QStringLiteral("--socket"), scriptEnv.value(QStringLiteral("PHOSPHOR_SOCKET")),
-                   QStringLiteral("call"), QStringLiteral("test.recordStop")});
-        QVERIFY(ctl.waitForFinished(10000));
+                  ProcessLimits::withCallLimit({QStringLiteral("--socket"),
+                                                scriptEnv.value(QStringLiteral("PHOSPHOR_SOCKET")),
+                                                QStringLiteral("call"), QStringLiteral("test.recordStop")}));
+        QVERIFY(ctl.waitForFinished(ProcessLimits::kCtlMs));
         const QByteArray stopError = ctl.readAllStandardError();
         QVERIFY(ctl.exitCode() != 0);
         QVERIFY2(!stopError.isEmpty() && !stopError.contains("No single recording"), stopError.constData());
@@ -1528,7 +1542,7 @@ struct PacedClient
             [](void*, wl_registry*, std::uint32_t) { },
         };
         wl_registry_add_listener(registry, &kRegistry, this);
-        if (!pumpUntil(5000, [this]() {
+        if (!pumpUntil(ProcessLimits::kAnswerMs, [this]() {
                 return compositor && shm && wmBase && presentation;
             })) {
             return false;
@@ -1571,7 +1585,7 @@ struct PacedClient
         };
         xdg_toplevel_add_listener(toplevel, &kToplevel, this);
         wl_surface_commit(surface);
-        if (!pumpUntil(5000, [this]() {
+        if (!pumpUntil(ProcessLimits::kAnswerMs, [this]() {
                 return configured;
             })) {
             return false;
@@ -1640,8 +1654,8 @@ void TestPhase3Nested::headlessFrameClockRunsAtTheOutputRefreshRate()
     compositorProc.start(QStringLiteral(PHOSPHOR_BINARY_PATH),
                          {QStringLiteral("--backend=headless"), QStringLiteral("--no-xwayland"),
                           QStringLiteral("--output"), QStringLiteral("320x240"), QStringLiteral("--print-socket")});
-    QVERIFY2(compositorProc.waitForStarted(5000), qPrintable(compositorProc.errorString()));
-    const QStringList lines = readCompleteStdoutLines(compositorProc, 1, 10000);
+    QVERIFY2(compositorProc.waitForStarted(ProcessLimits::kAnswerMs), qPrintable(compositorProc.errorString()));
+    const QStringList lines = readCompleteStdoutLines(compositorProc, 1, ProcessLimits::kAnswerMs);
     QVERIFY2(lines.size() >= 1,
              qPrintable(QStringLiteral("stderr: ") + QString::fromUtf8(compositorProc.readAllStandardError())));
 
@@ -1650,7 +1664,7 @@ void TestPhase3Nested::headlessFrameClockRunsAtTheOutputRefreshRate()
 
     // 150 frames at 60 Hz take 2.5 s. The old 16 ms interval timer ran them in 2.4 s, off the vblank grid.
     constexpr std::size_t kFrames = 150;
-    QVERIFY2(client.pumpUntil(15000,
+    QVERIFY2(client.pumpUntil(ProcessLimits::kAnswerMs,
                               [&client]() {
                                   return client.presented.size() >= kFrames;
                               }),

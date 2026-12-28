@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "ProcessLimits.h"
+
 #include <backend/HeadlessBackend.h>
 #include <core/Compositor.h>
 
@@ -1306,20 +1308,20 @@ private Q_SLOTS:
         auto stopProcess = qScopeGuard([&]() {
             if (server.state() != QProcess::NotRunning) {
                 server.terminate();
-                if (!server.waitForFinished(3000)) {
+                if (!server.waitForFinished(ProcessLimits::kAnswerMs)) {
                     server.kill();
                     server.waitForFinished(2000);
                 }
             }
         });
-        QVERIFY2(server.waitForStarted(5000), "phosphor binary failed to start");
+        QVERIFY2(server.waitForStarted(ProcessLimits::kAnswerMs), "phosphor binary failed to start");
 
         QElapsedTimer deadline;
         deadline.start();
         // Software Vulkan (lavapipe) renders an initial frame on both large
-        // headless outputs before printing the Wayland socket, so allow extra
-        // startup time under parallel CI test load.
-        while (!server.canReadLine() && server.state() != QProcess::NotRunning && deadline.elapsed() < 20000) {
+        // headless outputs before printing the Wayland socket.
+        while (!server.canReadLine() && server.state() != QProcess::NotRunning
+               && deadline.elapsed() < ProcessLimits::kAnswerMs) {
             server.waitForReadyRead(200);
         }
         const QByteArray serverStderr = server.readAllStandardError();
@@ -1337,7 +1339,7 @@ private Q_SLOTS:
         infoEnv.insert(QStringLiteral("WAYLAND_DISPLAY"), socketName);
         info.setProcessEnvironment(infoEnv);
         info.start(waylandInfoBin);
-        QVERIFY2(info.waitForFinished(10000), "wayland-info timed out");
+        QVERIFY2(info.waitForFinished(ProcessLimits::kAnswerMs), "wayland-info timed out");
         const QString output = QString::fromUtf8(info.readAllStandardOutput());
         QCOMPARE(info.exitStatus(), QProcess::NormalExit);
         QCOMPARE(info.exitCode(), 0);
