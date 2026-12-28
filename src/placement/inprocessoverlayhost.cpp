@@ -1998,9 +1998,12 @@ void InProcessOverlayManager::syncOverlayFonts()
         return;
     }
     const AppearanceConfig& appearance = m_compositor->appearanceConfig();
-    if (m_interfaceFontSource != m_compositor->interfaceFont() || m_fixedWidthFontSource != appearance.fixedWidthFont) {
+    const float textScale = m_compositor->decorationStyle().textScale;
+    if (m_interfaceFontSource != m_compositor->interfaceFont() || m_fixedWidthFontSource != appearance.fixedWidthFont
+        || m_textScaleSource != textScale) {
         m_interfaceFontSource = m_compositor->interfaceFont();
         m_fixedWidthFontSource = appearance.fixedWidthFont;
+        m_textScaleSource = textScale;
         m_fontsSyncedTo = 0;
     }
     if (m_fontsSyncedTo == m_fontMetrics.size()) {
@@ -2011,9 +2014,12 @@ void InProcessOverlayManager::syncOverlayFonts()
     std::erase_if(m_fontMetrics, [](const QPointer<QObject>& metrics) {
         return metrics.isNull();
     });
+    // The shell publishes a percentage. A float of it can be a little less, and half a pixel would then round down.
+    const double textScaleOfTheUser = std::round(m_textScaleSource * 100.0) / 100.0;
     for (const QPointer<QObject>& metrics : m_fontMetrics) {
         metrics->setProperty("uiFont", uiFont);
         metrics->setProperty("monoFont", monoFont);
+        metrics->setProperty("textScale", textScaleOfTheUser);
     }
     m_fontsSyncedTo = m_fontMetrics.size();
 }

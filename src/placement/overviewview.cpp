@@ -406,14 +406,18 @@ void OverviewModel::measureChip(const QString& text, qreal width)
     Q_EMIT chipMeasured(text, static_cast<int>(std::ceil(width)));
 }
 
-void OverviewModel::measureControls(qreal modesWidth, qreal actionsWidth, qreal height)
+void OverviewModel::measureControls(qreal modesWidth, qreal actionsWidth, qreal height, qreal messageHeight,
+                                    qreal nameHeight)
 {
     const auto whole = [](qreal length) {
         return static_cast<std::int32_t>(std::ceil(length));
     };
     if (modesWidth > 0.0 && height > 0.0) {
-        m_compositor->setOverviewMeasures(
-            {.modesWidth = whole(modesWidth), .actionsWidth = whole(actionsWidth), .controlsHeight = whole(height)});
+        m_compositor->setOverviewMeasures({.modesWidth = whole(modesWidth),
+                                           .actionsWidth = whole(actionsWidth),
+                                           .controlsHeight = whole(height),
+                                           .messageHeight = whole(messageHeight),
+                                           .nameHeight = whole(nameHeight)});
     }
 }
 
@@ -665,6 +669,25 @@ void OverviewView::prepare()
     }
 }
 
+void OverviewView::forgetOldChipWidths()
+{
+    const float textScale = m_compositor->decorationStyle().textScale;
+    if (m_chipFont == m_compositor->interfaceFont() && m_chipTextScale == textScale) {
+        return;
+    }
+    m_chipFont = m_compositor->interfaceFont();
+    m_chipTextScale = textScale;
+    std::erase_if(m_chipWidths, [this](const auto& chip) {
+        const QString text = QString::fromStdString(chip.first);
+        return std::ranges::none_of(m_screens, [&text](const std::unique_ptr<Screen>& screen) {
+            return std::ranges::any_of(screen->model->chips(), [&text](const QVariant& shown) {
+                return shown.toMap().value(QStringLiteral("text")).toString() == text;
+            });
+        });
+    });
+    m_compositor->setOverviewChipWidths(m_chipWidths);
+}
+
 void OverviewView::sync()
 {
     const bool shown =
@@ -697,6 +720,7 @@ void OverviewView::sync()
     }
     makeEngine();
     syncMotion();
+    forgetOldChipWidths();
     syncPlacement();
     for (const OutputId output : m_compositor->outputs().ids()) {
         const OutputHot* const oh = m_compositor->outputs().hot(output);

@@ -307,8 +307,8 @@ OverviewSections Compositor::overviewSections(OutputId outputId) const
     // The chips: the project, then the tags. A chip that does not fit goes, so each one can be read.
     const auto chipWidth = [this](const std::string& text) {
         const auto it = m_overviewChipWidths.find(text);
-        const std::int32_t width =
-            it != m_overviewChipWidths.end() ? it->second : static_cast<std::int32_t>(text.size()) * 7 + 32;
+        // A chip tells its width only while it shows, so one with no width yet counts as the smallest chip.
+        const std::int32_t width = it != m_overviewChipWidths.end() ? it->second : kChipHeight;
         return std::clamp<std::int32_t>(width, kChipHeight, kChipMaxWidth);
     };
     std::int32_t chipsWidth = 0;

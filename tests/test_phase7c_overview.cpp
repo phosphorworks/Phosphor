@@ -224,6 +224,26 @@ private Q_SLOTS:
         QVERIFY(!comp.isOverviewAnimating());
         QCOMPARE(spoken.size(), 1);
 
+        // The chips and the names of the small workspaces follow the text size, and the layout makes room for the
+        // names. Four cards share the height, so a taller name makes the picture smaller.
+        const auto nameRoom = [&] {
+            const OverviewLayout layout = comp.overviewSections(first).layout;
+            const double shape = static_cast<double>(layout.area.height) / layout.area.width;
+            const int picture = qRound((layout.card.width - 2 * kOverviewCardPadding) * shape);
+            return layout.card.height - 2 * kOverviewCardPadding - kOverviewNameGap - picture;
+        };
+        QCOMPARE(nameRoom(), 14);
+        comp.setInterfaceTextScale(1.15f);
+        frames(3);
+        QVERIFY(chipWidth() > measured);
+        QCOMPARE(nameRoom(), 16);
+        comp.setInterfaceTextScale(1.0f);
+        frames(3);
+        QCOMPARE(chipWidth(), measured);
+        QCOMPARE(nameRoom(), 14);
+        // Nothing is new for a screen reader.
+        QCOMPARE(spoken.size(), 1);
+
         // The names of both tabs are there one time.
         comp.views().hot(behind)->urgent = true;
         frames(1);
@@ -398,6 +418,113 @@ private Q_SLOTS:
         comp.setWorkspaceOverview(false);
         frames(2);
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void testOverviewShowsATagAgain_data()
+    {
+        QTest::addColumn<char>("letterOfTags");
+        QTest::newRow("wide letters") << 'm';
+        QTest::newRow("narrow letters") << 'i';
+    }
+
+    /// A tag that has no room at a larger text size shows again at the old one.
+    void testOverviewShowsATagAgain()
+    {
+        QFETCH(const char, letterOfTags);
+        QTest::failOnWarning(QRegularExpression(QStringLiteral("qrc:/phosphor/overview/")));
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true)) {
+            QSKIP("Vulkan unavailable in test environment");
+        }
+        auto shutdownGpu = qScopeGuard([&]() {
+            gpu.shutdown();
+        });
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        auto shutdownRenderer = qScopeGuard([&]() {
+            renderer.shutdown();
+        });
+
+        OutputSpec outSpec;
+        outSpec.name = "HEADLESS-1";
+        outSpec.width = 1280;
+        outSpec.height = 720;
+        QpaSyncObserverCtx obsCtx{&renderer};
+        Compositor comp;
+        comp.setObserver(CompositorObserver{
+            &obsCtx,
+            &syncQpaOutputAdded,
+            &syncQpaOutputUpdated,
+            &syncQpaOutputRemoved,
+            &syncQpaSurfaceDestroyed,
+        });
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{outSpec})));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+
+        PlacementControllerOptions opts;
+        opts.appDirectoryName = QStringLiteral("test-phosphor-p7c");
+        opts.gpuDevice = &gpu;
+        opts.renderer = &renderer;
+        PlacementController controller(&comp, opts);
+        QVERIFY(controller.start());
+        QVERIFY(controller.runtime()->settingsService()->setSetting(QStringLiteral("animationsEnabled"), false));
+        auto stopController = qScopeGuard([&]() {
+            controller.stop();
+        });
+
+        SimpleClient client;
+        QVERIFY(client.connect(comp.display().socketName()));
+        pump(comp, {&client});
+        QVERIFY(mapToplevel(comp, client, 640, 480, 0xFF334455u, "bg-app"));
+        const ViewId window = comp.views().ids().front();
+        std::uint32_t now = 16;
+        const auto frames = [&](int count) {
+            for (int i = 0; i < count; ++i) {
+                (void)renderNextFrame(gpu, renderer, comp, now);
+                QCoreApplication::processEvents();
+                now += 16;
+            }
+        };
+        comp.setWorkspaceOverview(true);
+        frames(5);
+        OverviewModel* const model = controller.overviewView()->model(comp.outputs().ids().front());
+        QVERIFY(model != nullptr);
+        const auto widthOf = [model](qsizetype chip) {
+            return model->chips().at(chip).toMap().value(QStringLiteral("width")).toReal();
+        };
+        // The tags fill the row up to about one letter. They are in the order of their names.
+        constexpr int kTags = 9;
+        qreal room = 1280.0 - 2 * 24.0 + 6.0;
+        qreal letter = 0.0;
+        for (int i = 0; i < kTags; ++i) {
+            int letters = 8 + 2 * i;
+            if (i >= 2) {
+                letters = 8 + static_cast<int>(std::floor((room / (kTags - i) - 6.0 - widthOf(0)) / letter));
+            }
+            QVERIFY(letters > 0);
+            QVERIFY(comp.addViewTag(window,
+                                    std::string(1, static_cast<char>('b' + i))
+                                        + std::string(static_cast<std::size_t>(letters), letterOfTags)));
+            frames(5);
+            QCOMPARE(model->chips().size(), i + 1);
+            room -= widthOf(i) + 6.0;
+            if (i == 1) {
+                letter = (widthOf(1) - widthOf(0)) / 2.0;
+                QVERIFY(letter > 1.0);
+            }
+        }
+
+        comp.setInterfaceTextScale(1.15f);
+        frames(5);
+        QVERIFY(model->chips().size() < kTags);
+        comp.setInterfaceTextScale(1.0f);
+        frames(5);
+        QCOMPARE(model->chips().size(), kTags);
     }
 
     /// The overview shows the names of the user, the chips and the controls, and they work with the pointer and

@@ -16,7 +16,6 @@ constexpr std::int32_t kGapLoose = 12;
 constexpr std::int32_t kGapSection = 24;
 constexpr std::int32_t kPageMargin = 24;
 constexpr std::int32_t kWindowCardHeight = 48; // a card of a window in no zone
-constexpr std::int32_t kMessageHeight = 60; // two lines of text
 constexpr std::int32_t kTrackLength = 200;
 constexpr std::int32_t kTrackWidth = 4;
 constexpr std::int32_t kPeek = 24; // the part of the next card that shows
@@ -57,8 +56,8 @@ OverviewLayout computeOverviewLayout(const RectI& output, const RectI& work, std
     const double shape = std::max(0.2, static_cast<double>(area.height) / area.width);
     out.upright = shape > 1.0;
     out.area = area;
-    const auto heightOf = [shape](std::int32_t width) {
-        return round((width - 2 * kOverviewCardPadding) * shape) + kOverviewNameGap + kOverviewNameHeight
+    const auto heightOf = [shape, &measures](std::int32_t width) {
+        return round((width - 2 * kOverviewCardPadding) * shape) + kOverviewNameGap + measures.nameHeight
             + 2 * kOverviewCardPadding;
     };
 
@@ -78,8 +77,9 @@ OverviewLayout computeOverviewLayout(const RectI& output, const RectI& work, std
     out.controls =
         RectI{area.x + (out.messageBeside ? (area.width - measures.modesWidth) / 2 : (area.width - controlsWidth) / 2),
               area.bottom() - kPageMargin - measures.controlsHeight, controlsWidth, measures.controlsHeight};
-    const std::int32_t bottom = (out.messageBeside ? out.controls.y + (measures.controlsHeight - kMessageHeight) / 2
-                                                   : out.controls.y - kGapLoose - kMessageHeight)
+    const std::int32_t bottom =
+        (out.messageBeside ? out.controls.y + (measures.controlsHeight - measures.messageHeight) / 2
+                           : out.controls.y - kGapLoose - measures.messageHeight)
         - kGapLoose;
 
     constexpr std::int32_t slot = kGap + kWindowCardHeight;

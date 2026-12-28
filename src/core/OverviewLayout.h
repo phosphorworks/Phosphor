@@ -18,6 +18,8 @@ struct OverviewMeasures
     std::int32_t modesWidth = 257; ///< The control with the placement modes
     std::int32_t actionsWidth = 404; ///< The longest row of actions beside it
     std::int32_t controlsHeight = 30;
+    std::int32_t messageHeight = 60; ///< The message of a refused mode, with two lines of text
+    std::int32_t nameHeight = 14; ///< The line below the picture of a small card, with its name or its number
 
     [[nodiscard]] bool operator==(const OverviewMeasures&) const noexcept = default;
 };
@@ -90,8 +92,7 @@ inline constexpr std::int32_t kOverviewMessageWidth = 320;
 /// The space from the edge of the large card to its picture, and from the edge of a small card.
 inline constexpr std::int32_t kOverviewLargePadding = 8;
 inline constexpr std::int32_t kOverviewCardPadding = 6;
-/// The line below the picture of a small card, with its name or its number, and the space above the line.
-inline constexpr std::int32_t kOverviewNameHeight = 14;
+/// The space above the name of a small card.
 inline constexpr std::int32_t kOverviewNameGap = 4;
 /// The title of a window in the large workspace, and the row of its tabs below it.
 inline constexpr std::int32_t kOverviewTitleHeight = 36;

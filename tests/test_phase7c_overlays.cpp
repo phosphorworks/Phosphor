@@ -1105,13 +1105,29 @@ private Q_SLOTS:
         manager.configureOverlayQmlEngine(first);
         QCOMPARE(fonts(first), (QStringList{jetBrainsMono, jetBrainsMono}));
 
-        // An engine that starts later has the same fonts.
+        const auto textScale = [](QQmlEngine& engine) {
+            return engine.singletonInstance<QObject*>("Phosphor.Design", "Metrics")->property("textScale").toReal();
+        };
+        QCOMPARE(textScale(first), 1.0);
+
+        // An engine that starts later has the same fonts and the same text size.
+        comp.setInterfaceTextScale(1.15f);
         comp.setInterfaceFont({});
         appearance.fixedWidthFont = "Manrope";
         comp.setAppearanceConfig(appearance);
         QQmlEngine second;
         manager.configureOverlayQmlEngine(second);
         manager.renderPendingOverlays(1000);
+        QCOMPARE(textScale(first), 1.15);
+        QCOMPARE(textScale(second), 1.15);
+        // The text size alone also reaches them.
+        comp.setInterfaceTextScale(0.9f);
+        manager.renderPendingOverlays(1008);
+        QCOMPARE(textScale(first), 0.9);
+        QCOMPARE(textScale(second), 0.9);
+        // 13.5 pixels round up, as in the shell.
+        const QObject* const metrics = first.singletonInstance<QObject*>("Phosphor.Design", "Metrics");
+        QCOMPARE(metrics->property("textHeading").toInt(), 14);
         QCOMPARE(fonts(first), (QStringList{manrope, manrope}));
         QCOMPARE(fonts(second), (QStringList{manrope, manrope}));
 

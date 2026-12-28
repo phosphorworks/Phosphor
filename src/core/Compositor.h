@@ -2598,7 +2598,7 @@ public:
     {
         return m_interfaceFont;
     }
-    /// The text size of the title bars, which the shell publishes. 1 is the size of the design.
+    /// The text size of the title bars and the overlays, which the shell publishes. 1 is the size of the design.
     void setInterfaceTextScale(float scale);
     // Draws each title bar again, for a change that no setting holds, such as a new font in the font database.
     void redrawTitlebars();

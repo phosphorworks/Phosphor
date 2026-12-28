@@ -1699,6 +1699,10 @@ void TestPhase14Workspaces::overviewLayoutFits()
     const OverviewLayout narrow = computeOverviewLayout({0, 0, 900, 1400}, {0, 0, 900, 1400}, 3, 0);
     QVERIFY(!narrow.messageBeside);
     QVERIFY(narrow.controls.y - narrow.column.bottom() > 60);
+    const OverviewLayout largeText =
+        computeOverviewLayout({0, 0, 900, 1400}, {0, 0, 900, 1400}, 3, 0, OverviewMeasures{.messageHeight = 66});
+    // With a space below the column, above the message and below it.
+    QVERIFY(largeText.controls.y - largeText.column.bottom() >= 66 + 3 * 12);
     for (const Screen& screen : screens) {
         std::optional<OverviewLayout> before;
         for (std::size_t count = 1; count <= 24; ++count) {
@@ -1732,6 +1736,15 @@ void TestPhase14Workspaces::overviewLayoutFits()
                     QVERIFY(i + 1 == count || layout.cardRect(i + 1, offset).intersects(layout.column));
                 }
             }
+        }
+        // The line of the name follows the text size, and the picture of a card keeps the shape of the work area.
+        for (const std::int32_t name : {13, 14, 16}) {
+            const OverviewLayout layout =
+                computeOverviewLayout(screen.output, screen.work, 3, 22, OverviewMeasures{.nameHeight = name});
+            const std::int32_t width = layout.card.width - 2 * kOverviewCardPadding;
+            const std::int32_t height = layout.card.height - 2 * kOverviewCardPadding - kOverviewNameGap - name;
+            QVERIFY(std::abs(width * screen.work.height / screen.work.width - height) <= 1);
+            QCOMPARE(layout.column.intersected(screen.work), layout.column);
         }
         QVERIFY(before->maxOffset() > 0);
         QVERIFY(!before->columnTrack.isEmpty());
