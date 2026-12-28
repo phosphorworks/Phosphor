@@ -969,6 +969,13 @@ private:
     void handleWindowScreenCrossing(ViewId id, const QString& prevScreen, const QString& currentScreen);
     /// Sends the tiled states to the clients whose views the tiling handler tiled or untiled.
     void syncTiledStates();
+    /// A layout of the strip on @p screenId says if the column of @p id is maximized, and the window takes that state.
+    /// False when the strip has not heard of the state of the window, which giveMaximizeToStrip() then tells.
+    [[nodiscard]] bool takeMaximizeOfStrip(ViewId id, const QString& screenId, bool maximized);
+    /// Maximizes the column of @p id on a scrolling screen, or ends that, as the window has it now. The strip is the
+    /// one that decides. When it refuses, the window goes back to the state of the strip.
+    /// @p stateOfStrip is the state in the last layout, when the caller has it. False when no strip lays it out now.
+    bool giveMaximizeToStrip(ViewId id, std::optional<bool> stateOfStrip = {});
     void syncLiveViewScreens();
     /// Takes the place of each window that waits for its rule as it is now. The outputs moved it, not the user.
     void syncWaitingRules();
@@ -1123,6 +1130,18 @@ private:
     QSet<std::uint64_t> m_minimizedViews;
     /// Views that are maximized. A view that leaves the set takes the tile that the layout has for it now.
     QSet<std::uint64_t> m_maximizedViews;
+    struct StripMaximize
+    {
+        ViewId view; ///< The window, or the tab that showed. Invalid when it left the state and no strip has heard it
+        QString screenId; ///< The screen of the strip. Empty while no strip lays the window out
+        bool operator==(const StripMaximize&) const = default;
+    };
+    /// The maximized columns, by their window or by the first tab of their group
+    QHash<std::uint64_t, StripMaximize> m_maximizedByStrip;
+    /// The number of the last layout of each screen. A layout can cause the next one before it ends.
+    QHash<QString, std::uint64_t> m_tileBatches;
+    std::uint64_t m_lastTileBatch = 0;
+    bool m_applyingStripMaximize = false; ///< The strip changes the state of a window now
     bool m_applyingEngineFloat = false;
     ViewId m_crossingFloat; ///< A float that goes to another screen now, and that no engine ends with that
     bool m_isDropEnding = false; ///< A float now comes from the drop of a window, and no user asked for it
