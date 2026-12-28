@@ -47,6 +47,9 @@ jobs:
         test -x result/bin/phosphorctl || { echo "::error::the package installed no phosphorctl binary"; exit 1; }
         test -e result/share/wayland-sessions/phosphor.desktop || { echo "::error::the package installed no wayland session desktop file"; exit 1; }
         test -d result/share/phosphor-works/shaders/animations || { echo "::error::the package installed no animation shader packs"; exit 1; }
+        test -f result/lib/qt-6/plugins/phosphor-works/control/phosphor.so || { echo "::error::the package installed no phosphor.so control module"; exit 1; }
+        test ! -e result/lib/qt-6/plugins/phosphor-works/control/placement.so || { echo "::error::the package must not ship placement.so"; exit 1; }
+        test -s result/share/phosphor-works/phosphor/facet-abi.txt || { echo "::error::the package installed no facet-abi.txt manifest"; exit 1; }
         grep -a -q -E '/nix/store/[a-z0-9]{32}-phosphor-libs-[0-9a-f]{40}/lib' result/bin/.phosphor-wrapped \
           || { echo "::error::phosphor loads no library of a phosphor-libs derivation"; exit 1; }
         result/bin/phosphor --version
