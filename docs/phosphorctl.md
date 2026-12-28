@@ -2465,7 +2465,7 @@ Result: array. One entry for each window.
 | `windowId` | string | The ID for each argument `windowId`. |
 | `appId` | string | The ID of the app. |
 | `desktopFile` | string | The name of the desktop file of the app. |
-| `title` | string | Empty while the session is locked. |
+| `title` | string; not in a reduced answer | The title. An event while the session is locked has an empty one. |
 | `screen` | string | The ID of its screen. With the state `waiting`, the ID of a monitor that is off. |
 | `desktop` | integer | The number of its desktop, from 1. 0 is every desktop. |
 | `desktops` | array | Only for a window on some of the desktops: all of their numbers. |
@@ -2500,7 +2500,7 @@ Result: object. The window.
 | `windowId` | string | The ID for each argument `windowId`. |
 | `appId` | string | The ID of the app. |
 | `desktopFile` | string | The name of the desktop file of the app. |
-| `title` | string | Empty while the session is locked. |
+| `title` | string; not in a reduced answer | The title. An event while the session is locked has an empty one. |
 | `screen` | string | The ID of its screen. With the state `waiting`, the ID of a monitor that is off. |
 | `desktop` | integer | The number of its desktop, from 1. 0 is every desktop. |
 | `desktops` | array | Only for a window on some of the desktops: all of their numbers. |
