@@ -2095,6 +2095,7 @@ void PlacementController::connectRuntimeSignals()
                          [this](const QString& windowId, const QString& /*zoneId*/) {
                              queueZoneFrames();
                              if (const ViewId vid = resolveViewByWindowId(windowId); vid.isValid()) {
+                                 endFloatInZone(vid);
                                  evaluateWindowRules(vid, /*isInitialOpen=*/false);
                              }
                          });
@@ -3954,6 +3955,26 @@ void PlacementController::takeFloatOfWorkspace(ViewId id)
         if (!enginePlaceFor(id).isTiling()) {
             giveKeptZoneItsFrame(id);
         }
+    }
+}
+
+void PlacementController::endFloatInZone(ViewId id)
+{
+    auto* const windows = m_compositor && m_runtime ? m_runtime->windowTracker() : nullptr;
+    const ViewHot* const vh = windows ? m_compositor->views().hot(id) : nullptr;
+    const ViewId shown = m_compositor ? m_compositor->shownTabFor(id) : id;
+    const ViewHot* const shownHot = vh ? m_compositor->views().hot(shown) : nullptr;
+    const auto refused = m_refusedFloats.constFind(tileHolderFor(id).raw);
+    if (!shownHot || !vh->floating || (refused != m_refusedFloats.cend() && !refused->waits)) {
+        return; // The engine still has to hear of the last choice of the user.
+    }
+    if (isOnSeveralWorkspaces(id)
+        && !m_compositor->isViewOnWorkspace(shown, m_compositor->activeWorkspaceForOutput(shownHot->output))) {
+        return; // The zone is that of a workspace that does not show.
+    }
+    const QString windowId = engineWindowIdForView(id);
+    if (!windows->isWindowFloating(windowId) && !windows->getZoneForWindow(windowId).isEmpty()) {
+        applyEngineFloatingState(id, /*isFloating=*/false);
     }
 }
 
