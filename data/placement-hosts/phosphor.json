@@ -4,5 +4,6 @@
     "SocketRole": "phosphor-placement",
     "Backend": "json",
     "ConfigPath": "$XDG_CONFIG_HOME/phosphor-works/phosphor/config.json",
+    "ConfigVersion": 1,
     "Desktops": ["Phosphor"]
 }
