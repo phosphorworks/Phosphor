@@ -17010,13 +17010,195 @@ private Q_SLOTS:
         QCOMPARE(sizeNow(window), column);
     }
 
+    /// The strip ends the state of a column while a fullscreen tab shows, and another tab had that state before. The
+    /// fullscreen tab does not bring it back.
+    void testFullscreenTabFollowsItsColumnAfterAnotherTab()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-othertab")));
+        QVERIFY(f.useMode(QStringLiteral("scrolling")));
+        const QString name = QStringLiteral("OUT-1");
+        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(f.placement->runtime()->scrollEngine());
+        QVERIFY(strip);
+        QVERIFY(f.open(0, "app.othertab0", 300, 200));
+        const ViewId first = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.othertab1", 300, 200));
+        const ViewId second = f.comp.stackingOrder().back();
+        const QString id = f.placement->canonicalIdForView(first);
+        const TabGroupId group = f.comp.createTabGroup(first);
+        QVERIFY(f.comp.addViewToTabGroup(group, second));
+        QVERIFY(f.comp.activateTabInGroup(group, second));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewMaximized(second, true));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewFullscreen(second, true));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateTabInGroup(group, first));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewMaximized(first, true));
+        QVERIFY(f.settle());
+        QVERIFY(strip->isInColumnMaximizedToEdges(id));
+        QVERIFY(f.comp.activateTabInGroup(group, second));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewFullscreen(second));
+        QVERIFY(f.comp.isViewMaximized(second));
+
+        QVERIFY(strip->toggleMaximizeToEdges(name, id));
+        QVERIFY(f.settle());
+        QVERIFY(!strip->isInColumnMaximizedToEdges(id));
+        QVERIFY(f.comp.setViewFullscreen(second, false));
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewMaximized(second));
+        QVERIFY(!strip->isInColumnMaximizedToEdges(id));
+    }
+
+    /// The session of the client restores a maximized window in the right part, and a rule names the left part. The
+    /// window has its column in the left part from the start. A new title does not move it there later.
+    void testRestoredMaximizedWindowOpensInThePartOfItsRule()
+    {
+        SplitFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-restoredpart"), 0.5));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.settle());
+        QVERIFY(f.setRule("app.part", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                          {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), f.left}}));
+        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(f.placement->runtime()->scrollEngine());
+        QVERIFY(strip);
+        TestToplevel& w = f.windows[0];
+        QVERIFY(w.createUnmapped(f.client, f.comp, "", "Part"));
+        const ViewId vid = f.comp.views().ids().back();
+        ViewHot* const vh = f.comp.views().hot(vid);
+        vh->geometry = RectI{800, 200, 300, 200};
+        vh->pendingGeometry = vh->geometry;
+        vh->hasExplicitGeometry = true;
+        vh->hasRestoredFreePlace = true;
+        QVERIFY(f.comp.setViewMaximized(vid, true));
+        xdg_toplevel_set_app_id(w.toplevel, "app.part");
+        QVERIFY(w.commitSize(f.client, f.comp, 300, 200, w.lastConfigureSerial));
+        QTest::qWait(100);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewMaximized(vid));
+        const QString id = f.placement->canonicalIdForView(vid);
+        QCOMPARE(strip->screenForTrackedWindow(id), f.left);
+        QVERIFY(strip->isMaximizedToEdges(id));
+        const RectI frame = f.comp.viewFrameGeometry(vid);
+
+        xdg_toplevel_set_title(w.toplevel, "Another title");
+        wl_surface_commit(w.surface);
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        QCOMPARE(strip->screenForTrackedWindow(id), f.left);
+        QCOMPARE(f.comp.viewFrameGeometry(vid), frame);
+    }
+
+    /// A window opens maximized on a strip, and its app ID comes late. A rule for the app still counts, because the
+    /// engine opens the window only then.
+    void testRuleForALateAppIdFloatsAMaximizedWindow_data()
+    {
+        QTest::addColumn<bool>("isX11");
+        QTest::addColumn<bool>("hasOther");
+        QTest::newRow("Wayland") << false << false;
+        QTest::newRow("X11") << true << false;
+        QTest::newRow("another window comes back before the app ID") << false << true;
+    }
+    void testRuleForALateAppIdFloatsAMaximizedWindow()
+    {
+        QFETCH(const bool, isX11);
+        QFETCH(const bool, hasOther);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-latefloat")));
+        QVERIFY(f.useMode(QStringLiteral("scrolling")));
+        ViewId other;
+        if (hasOther) {
+            QVERIFY(f.open(1, "app.other", 300, 200));
+            other = f.comp.views().ids().back();
+            QVERIFY(f.comp.setViewMinimized(other, true));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(f.setRule("app.late", QString(PhosphorEngineRules::ActionType::Float), {}));
+        ViewId window;
+        if (isX11) {
+            window = f.openX11("", [&f](ViewId view) {
+                (void)f.comp.setViewMaximized(view, true);
+            });
+        } else {
+            QVERIFY(f.windows[0].create(f.client, f.comp, "", "Late", 300, 200, [](xdg_toplevel* toplevel) {
+                xdg_toplevel_set_maximized(toplevel);
+            }));
+            window = f.comp.views().ids().back();
+        }
+        QVERIFY(window.isValid());
+        QVERIFY(f.settle());
+        if (hasOther) {
+            QVERIFY(f.comp.setViewMinimized(other, false));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(!f.comp.isViewTiled(window));
+        if (isX11) {
+            f.comp.updateXwaylandViewMetadata(window, "Late", "app.late", ViewSizeHints{});
+        } else {
+            xdg_toplevel_set_app_id(f.windows[0].toplevel, "app.late");
+            wl_surface_commit(f.windows[0].surface);
+            f.client.pump(f.comp);
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewMaximized(window, false));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.views().hot(window)->floating);
+        QVERIFY(!f.comp.isViewTiled(window));
+    }
+
+    /// A fullscreen tab shares its column with another window, and the strip maximizes the column. A change of another
+    /// tab group does not end that.
+    void testFullscreenTabKeepsItsColumnMaximized()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-fulltab")));
+        QVERIFY(f.useMode(QStringLiteral("scrolling")));
+        const QString name = QStringLiteral("OUT-1");
+        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(f.placement->runtime()->scrollEngine());
+        QVERIFY(strip);
+        std::array<ViewId, 4> views;
+        const std::array<const char*, 4> apps{"app.fulltab0", "app.fulltab1", "app.fulltab2", "app.fulltab3"};
+        const auto open = [&](std::size_t i) {
+            const bool isOpen = f.open(i, apps[i], 300, 200);
+            views[i] = f.comp.stackingOrder().back();
+            return isOpen;
+        };
+        QVERIFY(open(0) && open(1));
+        f.comp.focusView(views[0]);
+        strip->consumeWindowIntoColumn(name);
+        QVERIFY(f.settle());
+        QVERIFY(open(2) && open(3));
+        const TabGroupId group = f.comp.createTabGroup(views[1]);
+        QVERIFY(f.comp.addViewToTabGroup(group, views[2]));
+        QVERIFY(f.comp.activateTabInGroup(group, views[1]));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewFullscreen(views[1], true));
+        QVERIFY(f.settle());
+        f.comp.focusView(views[0]);
+        QVERIFY(f.settle());
+        QVERIFY(strip->toggleMaximizeToEdges(name, QString()));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewMaximized(views[0]));
+
+        QVERIFY(f.comp.createTabGroup(views[3]).isValid());
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewMaximized(views[0]));
+        QVERIFY(f.comp.setViewFullscreen(views[1], false));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewMaximized(views[0]));
+        QVERIFY(f.comp.isViewMaximized(views[1]));
+    }
+
     void testStripHearsLaterOfTheMaximizedState_data()
     {
         QTest::addColumn<QString>("what");
         for (const char* const what :
              {"it floats", "it is minimized", "another mode shows", "another tab shows in a float", "a tab in a float",
               "it is fullscreen", "it opens maximized", "it opens maximized, late app ID",
-              "it shares a maximized column", "it shares a hidden column"}) {
+              "it opens maximized, no app ID", "it is from X11 and opens maximized, no app ID",
+              "it shares a maximized column", "it shares a hidden column", "it shares a column, fullscreen"}) {
             QTest::newRow(what) << QString::fromLatin1(what);
         }
     }
@@ -17025,8 +17207,9 @@ private Q_SLOTS:
     void testStripHearsLaterOfTheMaximizedState()
     {
         QFETCH(const QString, what);
-        const bool opensMaximized = what.startsWith(QLatin1String("it opens maximized"));
+        const bool opensMaximized = what.contains(QLatin1String("opens maximized"));
         const bool isLate = what.endsWith(QLatin1String("late app ID"));
+        const bool isNameless = what.endsWith(QLatin1String("no app ID"));
         const bool isShared = what.startsWith(QLatin1String("it shares"));
         const bool isGroup = what.contains(QLatin1String("tab"));
         const bool floats = isGroup || what == QLatin1String("it floats");
@@ -17045,12 +17228,23 @@ private Q_SLOTS:
         const ViewId other = f.comp.stackingOrder().back();
         const QSize column = sizeNow(other);
         QVERIFY(column != area);
-        QVERIFY(f.windows[1].create(f.client, f.comp, isLate ? "" : "app.laterstrip1", "Later", 300, 200,
-                                    [opensMaximized](xdg_toplevel* toplevel) {
-                                        if (opensMaximized) {
-                                            xdg_toplevel_set_maximized(toplevel);
-                                        }
-                                    }));
+        if (isLate) {
+            // Without such a rule, the window does not wait for its app ID.
+            QVERIFY(f.setRule("app.elsewhere", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                              {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), name}}));
+        }
+        if (what.contains(QLatin1String("X11"))) {
+            QVERIFY(f.openX11("", [&f](ViewId view) {
+                         (void)f.comp.setViewMaximized(view, true);
+                     }).isValid());
+        } else {
+            QVERIFY(f.windows[1].create(f.client, f.comp, isLate || isNameless ? "" : "app.laterstrip1", "Later", 300,
+                                        200, [opensMaximized](xdg_toplevel* toplevel) {
+                                            if (opensMaximized) {
+                                                xdg_toplevel_set_maximized(toplevel);
+                                            }
+                                        }));
+        }
         QVERIFY(f.settle());
         const ViewId window = f.comp.stackingOrder().back();
         QVERIFY(window != other);
@@ -17091,7 +17285,17 @@ private Q_SLOTS:
                 QVERIFY(f.settle());
                 QVERIFY(f.comp.setViewMaximized(other, false));
             }
+            const bool isCovered = what == QLatin1String("it shares a column, fullscreen");
+            if (isCovered) {
+                QVERIFY(f.comp.setViewFullscreen(window, true));
+                QVERIFY(f.settle());
+                QVERIFY(strip->toggleMaximizeToEdges(name, id));
+                QVERIFY(f.settle());
+            }
             QVERIFY(f.comp.setViewMaximized(window, false));
+            if (isCovered) {
+                QVERIFY(f.comp.setViewFullscreen(window, false));
+            }
             if (isHidden) {
                 QVERIFY(f.settle());
                 QVERIFY(f.comp.activateWorkspace(strips));
