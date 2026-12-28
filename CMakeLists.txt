@@ -757,6 +757,7 @@ target_link_libraries(phosphor_placement
         PhosphorEngine::PhosphorEngine
         PhosphorEngineRules::PhosphorEngineRules
         PhosphorEngineRuntime::PhosphorEngineRuntime
+        PhosphorFsLoader::PhosphorFsLoader
         PhosphorIdentity::PhosphorIdentity
         PhosphorPlacementIpcHost::PhosphorPlacementIpcHost
         PhosphorProtocol::PhosphorProtocol
