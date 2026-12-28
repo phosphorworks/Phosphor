@@ -20,7 +20,8 @@ struct IpcReply;
 namespace Phosphor {
 
 /// Asks the shell to show the shortcuts, over its IPC socket. The engine shows its own sheet only when no shell runs or
-/// when the shell refuses. When the answer is lost after the shell got the request, no second sheet opens.
+/// when the shell cannot show one. While the session is locked or a dialog of the shell is open, no sheet opens. When
+/// the answer is lost after the shell got the request, no second sheet opens.
 class ShellCheatsheet final : public QObject, public PhosphorEngineRuntime::IShellCheatsheet
 {
 public:
