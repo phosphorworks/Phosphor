@@ -471,6 +471,7 @@ private:
     static void cbViewUnmapped(void* userData, ViewId id);
     static void cbViewDestroyed(void* userData, ViewId id);
     static void cbViewGeometryChanged(void* userData, ViewId id, const RectI& geometry);
+    static void cbLayoutEndedByOrder(void* userData, ViewId id);
     static void cbViewFocusChanged(void* userData, ViewId id);
     static void cbOverviewZone(void* userData, ViewId view, OutputId output, WorkspaceId workspace,
                                const OverviewZone& zone);
@@ -535,6 +536,8 @@ private:
     void forgetClosedWindows(ViewId opening = {});
     void handleViewDestroyed(ViewId id);
     void handleViewGeometryChanged(ViewId id, const RectI& geometry);
+    /// The window stays on its output, and the engine can have its place on the output of the ended layout.
+    void handleLayoutEndedByOrder(ViewId id);
     void handleViewFocusChanged(ViewId id);
     void handleViewMetadataChanged(ViewId id);
     void handleViewStateChanged(ViewId id);

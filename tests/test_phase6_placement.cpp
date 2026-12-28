@@ -28781,6 +28781,109 @@ return plugin
         QCOMPARE(place(), QRect(300, 220, 640, 420));
     }
 
+    void testOrderEndsAMoveOfTheEngine_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<QString>("kind");
+        for (const char* const mode : {"snapping", "tiling", "scrolling"}) {
+            for (const char* const kind : {"window", "group", "maximized", "outputs change"}) {
+                QTest::addRow("%s, %s", mode, kind) << QString::fromLatin1(mode) << QString::fromLatin1(kind);
+            }
+        }
+    }
+
+    /// The engine takes a window to the other output, and its client did not answer yet. The user sends the window to
+    /// the output where it still is. The window stays there, and the engine has its place there too. In a tab group,
+    /// the engine knows the first tab, which is hidden. A lone tile and a maximized window keep their geometry.
+    void testOrderEndsAMoveOfTheEngine()
+    {
+        QFETCH(const QString, mode);
+        QFETCH(const QString, kind);
+        const bool isGroup = kind == QLatin1String("group");
+        const bool isMaximized = kind == QLatin1String("maximized");
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-endedmove")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        auto* const runtime = f.placement->runtime();
+        const std::array<QString, 2> names{QStringLiteral("OUT-1"), QStringLiteral("OUT-2")};
+        std::array<QString, 2> zones;
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            if (mode == QLatin1String("snapping")) {
+                zones[i] = f.assignColumns(names[i]);
+            } else {
+                const bool scrolls = mode == QLatin1String("scrolling");
+                runtime->layoutService()->setAssignmentEntry(names[i], 1, QString(), scrolls ? 2 : 1, QString(),
+                                                             scrolls ? QString() : QStringLiteral("p6-test-split"));
+            }
+        }
+        runtime->layoutService()->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        const OutputId first = f.comp.outputByName("OUT-1");
+        const OutputId second = f.comp.outputByName("OUT-2");
+        QVERIFY(f.open(0, "app.endedmove", 300, 200));
+        const ViewId holder = f.comp.stackingOrder().back();
+        ViewId window = holder;
+        QCOMPARE(f.comp.views().hot(holder)->output, first);
+        auto* const tracker = runtime->windowTracker();
+        const QString id = f.placement->canonicalIdForView(holder);
+        if (mode == QLatin1String("snapping")) {
+            QVERIFY(f.snapTo(holder, zones[0]));
+        }
+        if (isGroup) {
+            const TabGroupId group = f.comp.createTabGroup(holder);
+            QVERIFY(f.open(1, "app.endedmove1", 300, 200));
+            window = f.comp.stackingOrder().back();
+            QVERIFY(f.comp.addViewToTabGroup(group, window));
+            QVERIFY(f.comp.activateTabInGroup(group, window));
+            QVERIFY(f.settle());
+        }
+        if (isMaximized) {
+            QVERIFY(f.comp.setViewMaximized(window, true));
+            QVERIFY(f.settle());
+        }
+        QCOMPARE(f.placement->enginePlaceFor(window).screenId, names[0]);
+
+        const auto isSettled = [&f] {
+            return !f.placement->screenChangeHandler()->isScreenChangeInProgress();
+        };
+        if (kind == QLatin1String("outputs change")) {
+            QVERIFY(f.comp.addOutput(OutputSpec{"OUT-3", 800, 600, 60000, 3600, 0, 1.0}).isValid());
+        }
+        if (mode == QLatin1String("snapping")) {
+            tracker->snapEngine()->commitSnap(id, zones[1], names[1]);
+            const QRect place = tracker->zoneGeometryRect(zones[1], names[1]);
+            Q_EMIT tracker->applyGeometryRequested(id, place.x(), place.y(), place.width(), place.height(), zones[1],
+                                                   names[1], false, 0);
+        } else if (mode == QLatin1String("tiling")) {
+            runtime->autotileEngine()->swapFocusedInDirection(QStringLiteral("right"), {id, names[0]});
+        } else {
+            runtime->scrollEngine()->moveFocusedInDirection(QStringLiteral("right"), {id, names[0]});
+        }
+        QCoreApplication::processEvents();
+        QCOMPARE(f.placement->enginePlaceFor(window).screenId, names[1]);
+        const LayoutTransactionEntry* const waiting = f.comp.layoutTransactions().entryFor(window);
+        QVERIFY(waiting);
+        QCOMPARE(waiting->output, second);
+        QCOMPARE(f.comp.views().hot(window)->output, first);
+
+        QCOMPARE(isSettled(), kind != QLatin1String("outputs change"));
+        QVERIFY(f.comp.moveViewToOutput(window, first));
+        QVERIFY(f.settle() && QTest::qWaitFor(isSettled) && f.settle());
+        QCOMPARE(f.comp.views().hot(window)->output, first);
+        QCOMPARE(f.placement->enginePlaceFor(window).screenId, names[0]);
+        QCOMPARE(tracker->getZoneForWindow(id), QString());
+        QVERIFY(!f.comp.views().hot(window)->floating);
+        QCOMPARE(f.comp.isViewMaximized(window), isMaximized);
+        if (mode != QLatin1String("snapping") && !isMaximized) {
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(window));
+        }
+        // The next real move to that output counts.
+        QVERIFY(f.comp.moveViewToOutput(window, second));
+        QVERIFY(f.settle());
+        QCOMPARE(f.placement->enginePlaceFor(window).screenId, names[1]);
+    }
+
     /// The engine moves a maximized window to another output: it is maximized there, and its tile is there too.
     void testMaximizedWindowFollowsTheEngine_data()
     {

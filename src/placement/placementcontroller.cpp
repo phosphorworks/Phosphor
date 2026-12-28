@@ -1084,6 +1084,7 @@ bool PlacementController::start()
         .onViewUnmapped = &PlacementController::cbViewUnmapped,
         .onViewDestroyed = &PlacementController::cbViewDestroyed,
         .onViewGeometryChanged = &PlacementController::cbViewGeometryChanged,
+        .onLayoutEndedByOrder = &PlacementController::cbLayoutEndedByOrder,
         .onViewFocusChanged = &PlacementController::cbViewFocusChanged,
         .onOverviewZone = &PlacementController::cbOverviewZone,
         .onActiveOutputChanged = &PlacementController::cbActiveOutputChanged,
@@ -5051,6 +5052,11 @@ void PlacementController::cbViewGeometryChanged(void* userData, ViewId id, const
     static_cast<PlacementController*>(userData)->handleViewGeometryChanged(id, geometry);
 }
 
+void PlacementController::cbLayoutEndedByOrder(void* userData, ViewId id)
+{
+    static_cast<PlacementController*>(userData)->handleLayoutEndedByOrder(id);
+}
+
 void PlacementController::cbViewFocusChanged(void* userData, ViewId id)
 {
     static_cast<PlacementController*>(userData)->handleViewFocusChanged(id);
@@ -6480,6 +6486,22 @@ void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geom
         evaluateWindowRules(id, /*isInitialOpen=*/false);
     }
     Q_EMIT viewGeometryChanged(id);
+}
+
+void PlacementController::handleLayoutEndedByOrder(ViewId id)
+{
+    const QString pendingEngine = m_pendingEngineScreen.take(id.raw);
+    const QString currentScreen = screenIdForView(id);
+    if (!m_runtime || !m_liveViews.contains(id.raw) || pendingEngine.isEmpty() || currentScreen.isEmpty()
+        || pendingEngine == currentScreen) {
+        return;
+    }
+    // The engine has the window on the other screen already, so for the engine it comes back. This does not wait while
+    // the outputs change: the window did not leave its screen, and a crossing that waits would look like one that did.
+    if (!m_dragTracker || m_dragTracker->draggedWindow() != PhosphorHost::toWindowId(id)) {
+        handleWindowScreenCrossing(id, pendingEngine, currentScreen);
+    }
+    evaluateWindowRules(id, /*isInitialOpen=*/false);
 }
 
 void PlacementController::handleViewFocusChanged(ViewId id)
