@@ -207,6 +207,12 @@ Q_LOGGING_CATEGORY(lcPhosphorRenderer, "phosphor.gpu.renderer")
     return rect.intersected(RectI{0, 0, width, height});
 }
 
+/// The part of @p area that the draw can change. See QuadDrawItem::cropPixels.
+[[nodiscard]] RectI croppedTo(const QuadDrawItem& item, const RectI& area) noexcept
+{
+    return item.cropPixels.isEmpty() ? area : area.intersected(item.cropPixels);
+}
+
 [[nodiscard]] QRhiScissor toRhiScissor(const RectI& topLeftRect, std::int32_t rtHeight) noexcept
 {
     // Qt RHI scissor coordinates use bottom-left origin; QRhiVulkan converts to top-left.
@@ -2692,7 +2698,7 @@ void Renderer::emitDraw(QRhiCommandBuffer* cb, QRhiRenderPassDescriptor* rpDesc,
                         std::int32_t rtHeight, const PreparedDraw& draw, QRhiShaderResourceBindings* overrideSrb,
                         const RectI& scissorTopLeft)
 {
-    const RectI clipped = clampToTarget(scissorTopLeft, rtWidth, rtHeight);
+    const RectI clipped = clampToTarget(croppedTo(*draw.item, scissorTopLeft), rtWidth, rtHeight);
     if (clipped.isEmpty()) {
         return;
     }
@@ -3947,7 +3953,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 if (pd.isCustomShader) {
                     (void)m_customShaders.emitCustomDraw(pd.planDrawIndex, cb, rt->renderTarget.get(),
                                                          rt->renderPassDesc.get(), off.pixelWidth, off.pixelHeight,
-                                                         fullScissor);
+                                                         croppedTo(*pd.item, fullScissor));
                     continue;
                 }
                 QRhiShaderResourceBindings* overrideSrb = pd.offscreenSrc ? srbForOffscreen(pd.offscreenSrc) : nullptr;
@@ -4139,7 +4145,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 if (pd.isCustomShader) {
                     for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
                         if (m_customShaders.emitCustomDraw(pd.planDrawIndex, cb, activeSceneRt, activeSceneRpDesc,
-                                                           out.pixelWidth, out.pixelHeight, out.renderDamagePx[r])) {
+                                                           out.pixelWidth, out.pixelHeight,
+                                                           croppedTo(*pd.item, out.renderDamagePx[r]))) {
                             ++m_stats.drawsSubmitted;
                         }
                     }

@@ -21,6 +21,7 @@ struct FlattenFrame
     RectI clipRect;
     bool frontDone = false; ///< The node, or one around it, has had its turn for NodeFlags::InFrontOfLayer.
     bool isEndOfLayer = false; ///< No node: all others of the layer are done.
+    RectI crop = {};
 };
 
 [[nodiscard]] bool isRenderableKind(NodeKind kind) noexcept
@@ -376,6 +377,29 @@ bool Scene::setFrontAboveNextLayer(NodeId id)
     return true;
 }
 
+bool Scene::setCrop(NodeId id, const RectI& crop)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (h->crop != crop) {
+        h->crop = crop;
+        m_dirty = true;
+    }
+    return true;
+}
+
+RectI Scene::cropOf(NodeId node) const noexcept
+{
+    for (const NodeHot* h = m_nodes.hot(node); h; h = m_nodes.hot(h->parent)) {
+        if (!h->crop.isEmpty() || hasNodeFlag(h->flags, NodeFlags::InFrontOfLayer)) {
+            return h->crop;
+        }
+    }
+    return {};
+}
+
 bool Scene::setEnabled(NodeId id, bool enabled)
 {
     NodeHot* const h = m_nodes.hot(id);
@@ -616,7 +640,8 @@ bool Scene::setBlurParams(NodeId id, const BlurParams& params)
     return true;
 }
 
-void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vector<DrawListEntry>& out) const
+void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vector<DrawListEntry>& out,
+                    const RectI& crop) const
 {
     PHOSPHOR_ZONE_SCOPED_N("Scene::flatten");
     out.clear();
@@ -629,12 +654,14 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
     std::pmr::vector<FlattenFrame> stack(out.get_allocator().resource());
     stack.reserve(std::clamp<std::size_t>(m_nodes.size(), 64, 2048));
     stack.push_back(FlattenFrame{subtreeRoot, 0, 0, 1.0f, false, RectI{}});
+    stack.back().crop = crop;
     // The nodes with InFrontOfLayer that wait for the end of their layer, or of the subtree.
     std::pmr::vector<FlattenFrame> front(out.get_allocator().resource());
     const auto takeFront = [&stack, &front] {
         for (; !front.empty(); front.pop_back()) {
             stack.push_back(front.back());
             stack.back().frontDone = true;
+            stack.back().crop = RectI{};
         }
     };
 
@@ -672,8 +699,10 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
         const std::int32_t gy = frame.offsetY + h->localGeometry.y;
         const RectI globalGeom{gx, gy, h->localGeometry.width, h->localGeometry.height};
         const float combinedOpacity = frame.opacity * h->opacity;
+        const RectI shownIn = h->crop.isEmpty() || frame.node == subtreeRoot ? frame.crop : h->crop;
+        const bool isCroppedAway = !shownIn.isEmpty() && !clipBounds.isEmpty() && !shownIn.intersects(clipBounds);
 
-        if (isRenderableKind(h->kind)) {
+        if (isRenderableKind(h->kind) && !isCroppedAway) {
             RectI clippedGeom = globalGeom;
             std::array<float, 4> srcUv{0.0f, 0.0f, 1.0f, 1.0f};
             if (frame.hasClip) {
@@ -696,6 +725,9 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
                 entry.ghost = h->ghost;
                 entry.externalTextureId = h->externalTextureId;
                 entry.globalGeometry = clippedGeom;
+                if (clipBounds.isEmpty() || shownIn.intersected(clipBounds) != clipBounds) {
+                    entry.crop = shownIn;
+                }
                 if (!h->cutoutLocalGeometry.isEmpty()) {
                     entry.cutoutGlobalGeometry = h->cutoutLocalGeometry.translated(gx, gy);
                     entry.cutoutCornerRadii = h->cutoutCornerRadii;
@@ -729,7 +761,8 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
         NodeId child = h->lastChild;
         while (child.isValid()) {
             const NodeHot* const ch = m_nodes.hot(child);
-            stack.push_back(FlattenFrame{child, gx, gy, combinedOpacity, childHasClip, childClip, frame.frontDone});
+            stack.push_back(FlattenFrame{child, gx, gy, combinedOpacity, childHasClip, childClip, frame.frontDone,
+                                         /*isEndOfLayer=*/false, shownIn});
             child = ch ? ch->prevSibling : NodeId{};
         }
     }

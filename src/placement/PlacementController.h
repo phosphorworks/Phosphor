@@ -277,6 +277,15 @@ public:
     /// on the screen where it, or the tab that shows for it, is. With @p on, the answer is for the time when that
     /// workspace of its output shows. A window on all workspaces can have another place there.
     [[nodiscard]] EnginePlace enginePlaceFor(ViewId id, WorkspaceId on = {}) const;
+    /// The area of the screen that has the column of @p id, when the strip crops its columns at the screen edge.
+    [[nodiscard]] RectI cropFor(ViewId id) const;
+    struct StripCrop
+    {
+        RectI area;
+        OutputId output; ///< The output of the strip
+    };
+    /// The areas of the screens with such a strip. Empty when no column can be over another screen.
+    [[nodiscard]] const QHash<QString, StripCrop>& stripCrops() const;
 
     /// The layout decides the place of @p id, also when it is a tile that is minimized now.
     [[nodiscard]] bool isPlacedByLayout(ViewId id) const;
@@ -487,6 +496,7 @@ private:
     static void cbViewFloatChosen(void* userData, ViewId id, bool isFloating);
     static void cbViewSizeHintsChanged(void* userData, ViewId id);
     static bool cbIsViewManagedByPlacement(void* userData, ViewId id);
+    static RectI cbViewCrop(void* userData, ViewId id);
     static bool cbViewMoveResizeStarted(void* userData, ViewId id, bool isResize, std::uint32_t edges,
                                         const RectI& startGeometry);
     static void cbViewMoveResizeUpdated(void* userData, ViewId id, bool isResize, std::uint32_t edges, double pointerX,
@@ -1109,6 +1119,8 @@ private:
     /// engines last heard of it, so reportMinSizeIfChanged sends only a real change.
     QHash<std::uint64_t, QSize> m_reportedMinSizes;
     QHash<std::uint64_t, QString> m_pendingEngineScreen;
+    /// See stripCrops(). Without a value until it is asked.
+    mutable std::optional<QHash<QString, StripCrop>> m_stripCrops;
     QSet<std::uint64_t> m_floatingViews;
     /// A float of the user, or its end, that the engine did not take. It counts for this workspace in this mode only.
     struct WantedFloat

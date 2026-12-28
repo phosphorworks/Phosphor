@@ -281,13 +281,18 @@ void collectRedactedPhysicalRectsForOutput(Compositor& comp, const OutputHot& oh
         }
     };
 
+    const auto addCroppedRect = [&](const RectI& rect, const RectI& crop) {
+        addLogicalRect(crop.isEmpty() ? rect : rect.intersected(crop));
+    };
+
     for (const ViewId vid : comp.views().ids()) {
         const ViewHot* const vh = comp.views().hot(vid);
         if (!vh || !vh->mapped || !comp.isViewVisibleOnActiveWorkspace(vid) || !comp.isViewBlockedFromScreencast(vid)) {
             continue;
         }
         // The client draws past its frame (shadows), so redact everything it shows.
-        addLogicalRect(comp.viewVisualBounds(vid, vh->geometry).united(comp.viewFrameGeometry(vid)));
+        addCroppedRect(comp.viewVisualBounds(vid, vh->geometry).united(comp.viewFrameGeometry(vid)),
+                       comp.viewCrop(vid));
     }
     for (const PortalMirror& pm : comp.portalMirrors()) {
         if (comp.isViewBlockedFromScreencast(pm.sourceView)) {
@@ -297,7 +302,8 @@ void collectRedactedPhysicalRectsForOutput(Compositor& comp, const OutputHot& oh
     for (const GhostId gid : comp.ghosts().ids()) {
         const GhostHot* const gh = comp.ghosts().hot(gid);
         if (gh && gh->active && gh->blockedFromScreencast) {
-            addLogicalRect(!gh->canvasRect.isEmpty() ? gh->canvasRect : gh->frameRect);
+            addCroppedRect(!gh->canvasRect.isEmpty() ? gh->canvasRect : gh->frameRect,
+                           comp.scene().cropOf(gh->sceneNode));
         }
     }
     auto isNodeEffectivelyEnabled = [&](NodeId node) noexcept -> bool {
@@ -333,7 +339,7 @@ void collectRedactedPhysicalRectsForOutput(Compositor& comp, const OutputHot& oh
             }
             RectI barRect;
             if (comp.computeTabIndicatorLayout(gid, barRect, tabSegments)) {
-                addLogicalRect(barRect);
+                addCroppedRect(barRect, comp.viewCrop(comp.tabGroups().hot(gid)->activeView));
             }
         }
     }
@@ -347,7 +353,7 @@ void collectRedactedPhysicalRectsForOutput(Compositor& comp, const OutputHot& oh
             continue;
         }
         if (comp.isDrawEntryBlockedFromScreencast(ViewId{}, subH->surface)) {
-            addLogicalRect(comp.scene().globalGeometry(sh->contentNode));
+            addCroppedRect(comp.scene().globalGeometry(sh->contentNode), comp.scene().cropOf(sh->contentNode));
         }
     }
     for (const XdgPopupId pid : comp.xdgPopups().ids()) {

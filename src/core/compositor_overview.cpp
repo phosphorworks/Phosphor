@@ -224,7 +224,7 @@ void Compositor::overviewWindows(OutputId outputId, WorkspaceId workspace, std::
             }
         }
         // The outputs can share a workspace, and each one shows its own windows.
-        if (!window.onStrip && !window.frame.intersects(oh->logicalGeometry)) {
+        if (!window.onStrip && (!window.frame.intersects(oh->logicalGeometry) || !isViewShownOn(vid, *oh))) {
             continue;
         }
         if (snapping != m_overviewZones.end() && std::ranges::contains(snapping->loose, vid)) {

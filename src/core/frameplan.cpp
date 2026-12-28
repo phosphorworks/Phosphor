@@ -175,7 +175,7 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
             continue;
         }
         const DrawListEntry& e = drawList[i];
-        if (!sawCandidate && isPureBlackOpaqueBackgroundEntry(compositor, e, visInfo[i])) {
+        if (!sawCandidate && e.crop.isEmpty() && isPureBlackOpaqueBackgroundEntry(compositor, e, visInfo[i])) {
             if (!allowBlackElision && !edgesAlignToIntegerPixels(e.globalGeometry, outputBounds, oh->fractionalScale)) {
                 return plan;
             }
@@ -217,8 +217,10 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
         return plan;
     }
     const DrawVisibilityInfo& candVis = visInfo[candidateIdx];
+    // A plane shows its whole buffer.
     if (cand.kind != NodeKind::Surface || !cand.surface.isValid() || !candVis.fullyOpaque || cand.opacity < 0.999f
-        || !isZeroCorners(cand.cornerRadii) || (cand.view.isValid() && compositor.viewHasNonOpaqueEffect(cand.view))) {
+        || !cand.crop.isEmpty() || !isZeroCorners(cand.cornerRadii)
+        || (cand.view.isValid() && compositor.viewHasNonOpaqueEffect(cand.view))) {
         return plan;
     }
 
@@ -387,7 +389,7 @@ OverlayPlanePlan queryOverlayPlane(const Compositor& compositor, OutputId output
                 continue;
             }
             const DrawListEntry& e = drawList[i];
-            if (e.kind != NodeKind::Surface || !e.surface.isValid() || e.opacity < 0.999f
+            if (e.kind != NodeKind::Surface || !e.surface.isValid() || e.opacity < 0.999f || !e.crop.isEmpty()
                 || !isZeroCorners(e.cornerRadii) || (e.view.isValid() && compositor.viewHasNonOpaqueEffect(e.view))) {
                 continue;
             }
@@ -912,8 +914,13 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     auto nextIndicator = tabIndicators.cbegin();
     const auto appendIndicatorsBelow = [&](std::size_t entry) {
         for (; nextIndicator != tabIndicators.cend() && nextIndicator->index == entry; ++nextIndicator) {
+            const std::size_t first = outPlan.draws.size();
             compositor.appendTabIndicatorDraws(*oh, oh->fractionalScale, nextIndicator->group, 0, 0, outPlan.draws,
                                                /*blurredBelow=*/true);
+            const RectI crop = compositor.viewCrop(compositor.tabGroups().hot(nextIndicator->group)->activeView);
+            for (std::size_t d = first; !crop.isEmpty() && d < outPlan.draws.size(); ++d) {
+                outPlan.draws[d].cropPixels = logicalToOutputPixelsUnclamped(crop, outputBounds, oh->fractionalScale);
+            }
         }
         if (entry == firstAbove) {
             compositor.appendTabDropTargetDraw(*oh, 0, 0, outPlan.draws);
@@ -1070,6 +1077,9 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         item.node = e.node;
         item.surface = e.surface;
         item.dstPixels = dstPx;
+        if (!e.crop.isEmpty()) {
+            item.cropPixels = toOutputPx(e.crop);
+        }
         item.srcUv = e.srcUv;
         item.opacity = e.opacity;
         item.opaque = visInfo[i].fullyOpaque;

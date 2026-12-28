@@ -2257,8 +2257,18 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
     std::pmr::vector<QuadDrawItem> rebuiltDraws(outputPlan.draws.get_allocator());
     rebuiltDraws.reserve(outputPlan.draws.size() + groups.size() * 2u);
     std::pmr::vector<bool> groupEmitted(groups.size(), false, frameMemory);
+    // The draws in place of a window have the crop of the window.
+    std::size_t firstOfGroup = 0;
+    RectI cropOfGroup;
+    const auto endGroup = [&] {
+        for (std::size_t i = firstOfGroup; !cropOfGroup.isEmpty() && i < rebuiltDraws.size(); ++i) {
+            rebuiltDraws[i].cropPixels = cropOfGroup;
+        }
+        cropOfGroup = RectI{};
+    };
 
     for (std::size_t drawIdx = 0; drawIdx < outputPlan.draws.size(); ++drawIdx) {
+        endGroup();
         const std::int32_t gIdx = drawToGroup[drawIdx];
         if (gIdx < 0) {
             rebuiltDraws.push_back(outputPlan.draws[drawIdx]);
@@ -2270,6 +2280,8 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             continue;
         }
         groupEmitted[gi] = true;
+        firstOfGroup = rebuiltDraws.size();
+        cropOfGroup = outputPlan.draws[drawIdx].cropPixels;
 
         const ViewDrawGroup& grp = groups[gi];
         const ViewHot* const vh = compositor.views().hot(grp.viewId);
@@ -2659,6 +2671,9 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                         copy.cutoutPixels.x -= grp.canvasPx.x;
                         copy.cutoutPixels.y -= grp.canvasPx.y;
                     }
+                    if (!copy.cropPixels.isEmpty()) {
+                        copy.cropPixels = copy.cropPixels.translated(-grp.canvasPx.x, -grp.canvasPx.y);
+                    }
                     if (isCustomShaderDrawOp(copy.op) && copy.customShaderIndex >= 0
                         && static_cast<std::size_t>(copy.customShaderIndex) < outputPlan.customShaderDraws.size()) {
                         CustomShaderDrawData cdCopy =
@@ -2802,6 +2817,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         ++m_augmentedChainCount;
     }
 
+    endGroup();
     outputPlan.draws = std::move(rebuiltDraws);
 }
 

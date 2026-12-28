@@ -512,6 +512,8 @@ private Q_SLOTS:
     void multiRectAndLiveLayerBackdropBlur();
     void stackedLiveBlursTakeTheDamageOfTheOnesBelow();
     void aPartialRepaintOfStackedBlursMatchesAFullOne();
+    void aCropCutsTheWindowInsideTheOutput_data();
+    void aCropCutsTheWindowInsideTheOutput();
     void theStaticBlurCacheServesASmallerRadius();
     void sessionLockCancelsOverviewAndHidesWorkspaces();
     void tabGroupReassignMultiOutputFractionalAndClamp();
@@ -1885,6 +1887,106 @@ void Phase12EffectsTest::stackedLiveBlursTakeTheDamageOfTheOnesBelow()
     comp.shutdown();
 }
 
+void Phase12EffectsTest::aCropCutsTheWindowInsideTheOutput_data()
+{
+    QTest::addColumn<double>("scale");
+    QTest::newRow("scale 1") << 1.0;
+    QTest::newRow("scale 1.5") << 1.5;
+}
+
+/// The strip of a part of the screen scrolls a window over the part beside it. The window, its title bar and its shadow
+/// end at the border between the parts, and a picture of the window alone has all of it.
+void Phase12EffectsTest::aCropCutsTheWindowInsideTheOutput()
+{
+    QFETCH(const double, scale);
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+    Compositor comp;
+    OutputSpec spec = makeOutputSpec(384, 384);
+    spec.scale = scale;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec})));
+    const OutputId outId = comp.outputs().ids().front();
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    const auto cleanup = qScopeGuard([&]() {
+        comp.setPlacementObserver(PlacementObserver{});
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 384, 384);
+    comp.setBackgroundColor({0.0f, 0.0f, 1.0f, 1.0f});
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel win;
+    QVERIFY(win.map(client, comp, 160, 120, 0xFFFF0000u, /*requestSsd=*/true));
+    const ViewId view = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(view, RectI{50, 70, 160, 120}, /*interactive=*/false));
+    pumpWayland(client.display, comp, 6);
+
+    const RectI area = comp.outputs().hot(outId)->logicalGeometry;
+    const std::int32_t border = 128;
+    RectI crop{border, area.y, area.width - border, area.height};
+    comp.setPlacementObserver(PlacementObserver{
+        .userData = &crop,
+        .viewCrop =
+            [](void* data, ViewId) {
+                return *static_cast<const RectI*>(data);
+            },
+    });
+    std::uint32_t ts = 16;
+    const auto picture = [&](QImage& image) {
+        comp.applyCommits();
+        ts += 16;
+        return QTest::qWaitFor([&] {
+                   return renderer.renderFrame(comp, ts, true) == 1;
+               })
+            && renderer.captureOutput(comp, outId, image);
+    };
+    const auto borderPx = static_cast<int>(std::lround(border * scale));
+    const auto isBackground = [](const QColor& color) {
+        return color.red() <= 1 && color.green() <= 1 && color.blue() >= 254;
+    };
+    const auto changedBesideTheBorder = [&](const QImage& image) {
+        int changed = 0;
+        for (int y = 0; y < image.height(); ++y) {
+            for (int x = 0; x < borderPx; ++x) {
+                changed += isBackground(image.pixelColor(x, y)) ? 0 : 1;
+            }
+        }
+        return changed;
+    };
+    QImage cropped;
+    QVERIFY(picture(cropped));
+    QCOMPARE(changedBesideTheBorder(cropped), 0);
+    const auto insideY = static_cast<int>(std::lround(130 * scale));
+    const QColor inside = cropped.pixelColor(borderPx, insideY);
+    QVERIFY2(inside.red() > 250 && inside.blue() < 5, qPrintable(inside.name()));
+
+    // The other side of the border is the same as without a crop.
+    crop = RectI{};
+    QImage whole;
+    QVERIFY(picture(whole));
+    QVERIFY(changedBesideTheBorder(whole) > 1000);
+    QCOMPARE(cropped.copy(borderPx, 0, 384 - borderPx, 384), whole.copy(borderPx, 0, 384 - borderPx, 384));
+
+    crop = RectI{border, area.y, area.width - border, area.height};
+    comp.applyCommits();
+    FrameArena arena;
+    auto entries = arena.makeVector<DrawListEntry>(16);
+    comp.scene().flatten(comp.views().hot(view)->viewRootNode, area, entries);
+    QVERIFY(!entries.empty());
+    QVERIFY(std::ranges::all_of(entries, [](const DrawListEntry& entry) {
+        return entry.crop.isEmpty();
+    }));
+}
+
 /// The upper blur samples the lower one around the damage, so the lower one must be there with its own blur.
 void Phase12EffectsTest::aPartialRepaintOfStackedBlursMatchesAFullOne()
 {
@@ -3103,6 +3205,37 @@ void Phase12EffectsTest::minimizeUnminimizeAndIconRect()
     QCOMPARE(comp.ghostCount(), std::size_t{0});
     QVERIFY(comp.setViewMinimized(vid, false));
     (void)comp.advanceEffects(comp.currentMonotonicNs() + 500'000'000ULL);
+
+    // 2c. The ghost has the crop of its window. It has the area of the output only for an icon outside that crop.
+    RectI crop{0, 0, 160, 240};
+    const auto endOfCrop = qScopeGuard([&] {
+        comp.setPlacementObserver(PlacementObserver{});
+    });
+    comp.setPlacementObserver(PlacementObserver{
+        .userData = &crop,
+        .viewCrop =
+            [](void* data, ViewId) {
+                return *static_cast<const RectI*>(data);
+            },
+    });
+    comp.applyCommits();
+    const auto ghostCrop = [&] {
+        return comp.ghosts().size() == 1
+            ? comp.scene().cropOf(comp.ghosts().hot(comp.ghosts().ids().front())->sceneNode)
+            : RectI{};
+    };
+    QVERIFY(comp.setViewMinimized(vid, true));
+    QCOMPARE(ghostCrop(), crop);
+    QVERIFY(comp.setViewMinimized(vid, false));
+    (void)comp.advanceEffects(comp.currentMonotonicNs() + 500'000'000ULL);
+    QVERIFY(comp.setViewIconGeometry(vid, RectI{200, 224, 36, 12}));
+    comp.applyCommits();
+    QVERIFY(comp.setViewMinimized(vid, true));
+    QCOMPARE(ghostCrop(), comp.outputs().hot(outId)->logicalGeometry);
+    QVERIFY(comp.setViewMinimized(vid, false));
+    (void)comp.advanceEffects(comp.currentMonotonicNs() + 500'000'000ULL);
+    comp.setPlacementObserver(PlacementObserver{});
+    comp.applyCommits();
 
     // 3. Minimizing again and destroying mid-leg cancels the minimize ghost cleanly without double-spawning.
     QVERIFY(comp.setViewMinimized(vid, true));

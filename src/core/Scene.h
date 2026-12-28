@@ -79,6 +79,7 @@ struct NodeHot
     /// The rect that ClipChildren clips the children to, in the coordinates of this node. Empty means the bounds
     /// of the node.
     RectI childClipLocalGeometry;
+    RectI crop; ///< See Scene::setCrop()
     std::array<float, 4> colorRgba{1.0f, 1.0f, 1.0f, 1.0f};
     float opacity = 1.0f;
     float shadowSoftness = 0.0f;
@@ -108,6 +109,7 @@ struct DrawListEntry
     std::uint64_t externalTextureId = 0;
     RectI globalGeometry;
     RectI cutoutGlobalGeometry;
+    RectI crop; ///< See Scene::setCrop(). Empty when the crop cuts nothing from the bounds that flatten() got.
     std::array<float, 4> srcUv{0.0f, 0.0f, 1.0f, 1.0f};
     std::array<float, 4> colorRgba{1.0f, 1.0f, 1.0f, 1.0f};
     float opacity = 1.0f;
@@ -170,6 +172,12 @@ public:
     bool setClipChildren(NodeId id, bool clip);
     /// Clips the children to @p localClip, in the coordinates of the node.
     bool setClipChildrenRect(NodeId id, const RectI& localClip);
+    /// Shows the node and its descendants only inside @p crop, in the coordinates of the root. The crop does not move
+    /// with the node, and an empty one is none. Unlike ClipChildren it comes after the transforms and it changes no
+    /// size, so it cuts no corner or shadow into a new shape. It does not count for a descendant with InFrontOfLayer.
+    bool setCrop(NodeId id, const RectI& crop);
+    /// The crop that counts for @p node, from the node itself or one around it.
+    [[nodiscard]] RectI cropOf(NodeId node) const noexcept;
     /// The global rect that a node with ClipChildren clips its children to, for the node at (@p gx, @p gy).
     [[nodiscard]] static RectI childClipRect(const NodeHot& h, std::int32_t gx, std::int32_t gy) noexcept
     {
@@ -230,8 +238,13 @@ public:
      *
      * If @p clipBounds is non-empty, only leaf renderable entries whose global
      * geometry intersects @p clipBounds are emitted.
+     *
+     * A crop of @p subtreeRoot or of a node around it does not count, so the
+     * picture of one window has all of it. @p crop takes the place of such a crop,
+     * in the coordinates of @p clipBounds.
      */
-    void flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vector<DrawListEntry>& out) const;
+    void flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vector<DrawListEntry>& out,
+                 const RectI& crop = {}) const;
 
     /// Convenience helper flattening from the scene root.
     void flattenAll(std::pmr::vector<DrawListEntry>& out) const

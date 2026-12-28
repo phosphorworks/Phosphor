@@ -391,6 +391,8 @@ struct QuadDrawItem
     RectI dstPixels;
     /// Optional inner rounded-rect cutout in output framebuffer pixels (empty = none).
     RectI cutoutPixels;
+    /// The draw changes only the pixels in here (empty = no limit). See Scene::setCrop().
+    RectI cropPixels;
     /// Normalized source UV rectangle (u0, v0, u1, v1).
     std::array<float, 4> srcUv{0.0f, 0.0f, 1.0f, 1.0f};
     /// Premultiplied RGBA color (for SolidRect / cursor / debug tint).

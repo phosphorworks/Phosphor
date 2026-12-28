@@ -17512,6 +17512,267 @@ private Q_SLOTS:
         }
     }
 
+    void testStripCropsItsColumnsAtTheScreenEdge_data()
+    {
+        QTest::addColumn<QString>("what");
+        for (const char* const what :
+             {"column", "maximized", "setting", "move", "float", "fullscreen", "menu", "tabs", "title bar",
+              "outputs and damage", "split screen", "sent away", "sent to a strip"}) {
+            QTest::newRow(what) << QString::fromLatin1(what);
+        }
+    }
+
+    /// A strip scrolls a column over the screen beside it. No part of the column shows there, and the window that is
+    /// below it there gets the pointer. A window that is no column for now shows wherever it is, and so do the menus.
+    void testStripCropsItsColumnsAtTheScreenEdge()
+    {
+        QFETCH(const QString, what);
+        const bool isSplit = what == QLatin1String("split screen");
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-cropcolumn")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        auto* const runtime = f.placement->runtime();
+        const QString output = QStringLiteral("OUT-2");
+        QString name = output;
+        if (isSplit) {
+            PhosphorScreens::VirtualScreenConfig config{output, {}};
+            for (int i = 0; i < 2; ++i) {
+                config.screens.append({PhosphorIdentity::VirtualScreenId::make(output, i), output, QString::number(i),
+                                       QRectF(i / 2.0, 0, 0.5, 1), i});
+            }
+            QVERIFY(runtime->screenManager()->setVirtualScreenConfig(output, config));
+            name = PhosphorIdentity::VirtualScreenId::make(output, 1);
+            // A part is taller than wide, and its strip would not go to the part beside it.
+            runtime->settings()->setScrollingStripAxis(1); // Horizontal.
+        }
+        runtime->layoutService()->setAssignmentEntry(name, 1, QString(), 2, QString(), QString());
+        runtime->layoutService()->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        const OutputId first = f.comp.outputByName("OUT-1");
+        const OutputId second = f.comp.outputByName("OUT-2");
+        const RectI secondArea = f.comp.outputs().hot(second)->logicalGeometry;
+        // The screen beside that of the strip.
+        const RectI beside = isSplit ? RectI{secondArea.x, secondArea.y, secondArea.width / 2, secondArea.height}
+                                     : f.comp.outputs().hot(first)->logicalGeometry;
+        QVERIFY(f.open(4, "app.below", 300, 200));
+        const ViewId below = f.comp.stackingOrder().back();
+        f.floatWindow(below);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewGeometry(below, RectI{beside.right() - 400, 60, 390, 600}));
+        QVERIFY(f.settle());
+
+        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(runtime->scrollEngine());
+        QVERIFY(strip);
+        QVERIFY(f.setRule("app.crop", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                          {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), name}}));
+        std::array<ViewId, 4> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.crop", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            f.comp.focusView(views[i]);
+            runtime->scrollingService()->setColumnWidthProportion(name, 0.75);
+            QVERIFY(f.settle());
+            QCOMPARE(strip->screenForTrackedWindow(f.placement->canonicalIdForView(views[i])), name);
+        }
+        const ViewId window = views[0];
+        TabGroupId group;
+        if (what == QLatin1String("tabs")) {
+            group = f.comp.createTabGroup(window);
+            QVERIFY(f.comp.addViewToTabGroup(group, views[1]));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.activateTabInGroup(group, window));
+            QVERIFY(f.settle());
+        } else if (what == QLatin1String("title bar")) {
+            f.comp.setViewServerDecorations(window, true);
+            QVERIFY(f.settle());
+        }
+        f.comp.focusView(window);
+        QVERIFY(f.settle());
+        if (what == QLatin1String("maximized")) {
+            QVERIFY(f.comp.setViewMaximized(window, true));
+            QVERIFY(f.settle());
+        }
+        const auto partBeside = [&] {
+            return f.comp.viewFrameGeometry(window).intersected(beside);
+        };
+        for (std::size_t i = group.isValid() ? 2 : 1; i < views.size() && partBeside().isEmpty(); ++i) {
+            f.comp.focusView(views[i]);
+            QVERIFY(f.settle());
+        }
+        f.comp.raiseView(window);
+        f.comp.applyCommits();
+        const RectI part = partBeside();
+        QVERIFY(part.width > 40);
+        const NodeId root = f.comp.views().hot(window)->viewRootNode;
+        const double x = part.right() - 20.0;
+        const double y = 300.0;
+
+        // The parts of the window, with its decorations and menus, that the picture of an area has.
+        const auto drawsIn = [&](const RectI& area) {
+            f.comp.applyCommits();
+            FrameArena arena;
+            auto entries = arena.makeVector<DrawListEntry>(64);
+            f.comp.scene().flatten(f.comp.scene().root(), area, entries);
+            return std::ranges::count_if(entries, [&](const DrawListEntry& entry) {
+                return f.comp.scene().isAncestor(root, entry.node);
+            });
+        };
+        const auto viewAt = [&](double atX, double atY) {
+            double localX = 0.0;
+            double localY = 0.0;
+            ViewId hit;
+            (void)f.comp.surfaceAt(atX, atY, localX, localY, &hit);
+            return hit;
+        };
+        const auto isCropped = [&] {
+            return drawsIn(beside) == 0 && viewAt(x, y) == below;
+        };
+        const auto showsBeside = [&] {
+            return drawsIn(beside) > 0 && viewAt(x, y) == window;
+        };
+        QVERIFY(isCropped());
+        QVERIFY(drawsIn(isSplit ? beside.translated(beside.width, 0) : secondArea) > 0);
+        QCOMPARE(f.comp.views().hot(window)->output, second);
+
+        // The press goes to the window below too.
+        f.comp.injectPointerMotionAbsolute(100, x, y);
+        QCOMPARE(f.comp.input().pointerFocus(), f.comp.views().hot(below)->surface);
+
+        if (what == QLatin1String("setting")) {
+            runtime->settings()->setScrollingCropStraddlers(false);
+            // The engine makes the column narrower, so no part of it is over the edge.
+            QTRY_VERIFY(f.settle() && partBeside().isEmpty() && viewAt(x, y) == below);
+            QVERIFY(drawsIn(secondArea) > 0);
+            runtime->settings()->setScrollingCropStraddlers(true);
+            QTRY_VERIFY(f.settle() && !partBeside().isEmpty() && isCropped());
+        } else if (what == QLatin1String("sent away")) {
+            // The engine hears of the order when the outputs are stable. The window shows in the meantime too.
+            QVERIFY(f.comp.addOutput(OutputSpec{"OUT-3", 800, 600, 60000, 2200, 0, 1.0}).isValid());
+            QVERIFY(f.comp.moveViewToOutput(window, first));
+            QVERIFY(f.placement->screenChangeHandler()->isScreenChangeInProgress());
+            QCOMPARE(f.placement->enginePlaceFor(window).screenId, name);
+            QCOMPARE(f.comp.views().hot(window)->output, first);
+            QVERIFY(drawsIn(beside) > 0);
+        } else if (what == QLatin1String("sent to a strip")) {
+            runtime->layoutService()->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), 2, QString(),
+                                                         QString());
+            runtime->layoutService()->applyAssignmentChanges();
+            QVERIFY(f.settle());
+            QVERIFY(isCropped());
+            // The window is on the other output at once, and the layout there still waits for the client.
+            QVERIFY(f.comp.moveViewToOutput(window, first));
+            QCoreApplication::processEvents();
+            QVERIFY(f.comp.layoutTransactions().entryFor(window) != nullptr);
+            QCOMPARE(f.comp.views().hot(window)->output, first);
+            QVERIFY(drawsIn(beside) > 0);
+            QVERIFY(f.settle());
+            QVERIFY(drawsIn(beside) > 0);
+        } else if (what == QLatin1String("move")) {
+            QVERIFY(f.comp.beginInteractiveMove(window));
+            QVERIFY(showsBeside());
+            f.comp.endInteractiveGrab(/*cancelled=*/true);
+            QVERIFY(f.settle());
+            QVERIFY(isCropped());
+        } else if (what == QLatin1String("float")) {
+            f.floatWindow(window);
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.setViewGeometry(window, RectI{beside.right() - 200, 60, 400, 600}));
+            QVERIFY(f.settle());
+            f.comp.raiseView(window);
+            QVERIFY(showsBeside());
+        } else if (what == QLatin1String("fullscreen")) {
+            QVERIFY(f.comp.setViewFullscreen(window, true, /*forceConfigure=*/false, first));
+            QVERIFY(f.settle());
+            QVERIFY(showsBeside());
+        } else if (what == QLatin1String("menu")) {
+            const RectI frame = f.comp.viewFrameGeometry(window);
+            xdg_positioner* const positioner = xdg_wm_base_create_positioner(f.client.wmBase);
+            xdg_positioner_set_size(positioner, 60, 40);
+            xdg_positioner_set_anchor_rect(positioner, part.right() - 80 - frame.x, 200, 1, 1);
+            xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+            xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+            wl_surface* const surface = wl_compositor_create_surface(f.client.compositor);
+            xdg_surface* const xdg = xdg_wm_base_get_xdg_surface(f.client.wmBase, surface);
+            xdg_popup* const popup = xdg_surface_get_popup(xdg, f.windows[0].xdgSurf, positioner);
+            xdg_positioner_destroy(positioner);
+            std::uint32_t serial = 0;
+            static const xdg_surface_listener kSurfaceListener = {
+                .configure =
+                    [](void* data, xdg_surface*, std::uint32_t value) {
+                        *static_cast<std::uint32_t*>(data) = value;
+                    },
+            };
+            static const xdg_popup_listener kPopupListener = {
+                .configure = [](void*, xdg_popup*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) { },
+                .popup_done = [](void*, xdg_popup*) { },
+                .repositioned = [](void*, xdg_popup*, std::uint32_t) { },
+            };
+            xdg_surface_add_listener(xdg, &kSurfaceListener, &serial);
+            xdg_popup_add_listener(popup, &kPopupListener, nullptr);
+            wl_surface_commit(surface);
+            f.client.pump(f.comp);
+            QVERIFY(serial != 0);
+            TestShmBuffer buffer;
+            QVERIFY(buffer.create(f.client.shm, 60, 40));
+            xdg_surface_ack_configure(xdg, serial);
+            wl_surface_attach(surface, buffer.buffer, 0, 0);
+            wl_surface_commit(surface);
+            f.client.pump(f.comp);
+            QCOMPARE(drawsIn(beside), 1);
+            double localX = 0.0;
+            double localY = 0.0;
+            ViewId hit;
+            const SurfaceId menu = f.comp.surfaceAt(part.right() - 60.0, frame.y + 220.0, localX, localY, &hit);
+            QCOMPARE(hit, window);
+            QVERIFY(menu.isValid() && menu != f.comp.views().hot(window)->surface);
+            QCOMPARE(viewAt(part.right() - 60.0, frame.y + 300.0), below);
+            xdg_popup_destroy(popup);
+            xdg_surface_destroy(xdg);
+            wl_surface_destroy(surface);
+            f.client.pump(f.comp);
+        } else if (group.isValid()) {
+            RectI bar;
+            std::vector<RectI> segments;
+            QVERIFY(f.comp.computeTabIndicatorLayout(group, bar, segments));
+            const RectI shown = bar.intersected(beside);
+            QVERIFY(!shown.isEmpty());
+            TabGroupId hitGroup;
+            ViewId hitTab;
+            QVERIFY(!f.comp.hitTestTabIndicator(shown.x + shown.width / 2.0, shown.y + shown.height / 2.0, hitGroup,
+                                                hitTab));
+            FrameArena arena;
+            const auto entries = arena.makeVector<DrawListEntry>(0);
+            QVERIFY(f.comp.tabIndicatorPlaces(*f.comp.outputs().hot(first), entries).empty());
+            // The bar shows only where it is on the screen of the strip.
+            QCOMPARE(f.comp.tabIndicatorPlaces(*f.comp.outputs().hot(second), entries).size(),
+                     bar.intersects(secondArea) ? 1u : 0u);
+        } else if (what == QLatin1String("title bar")) {
+            ViewId hit;
+            const RectI frame = f.comp.viewFrameGeometry(window);
+            const RectI content = f.comp.views().hot(window)->geometry;
+            QVERIFY(content.y > frame.y);
+            const double barY = (frame.y + content.y) / 2.0;
+            QVERIFY(f.comp.hitTestDecoration(x, barY, hit) == DecorationHitPart::None || hit != window);
+            QVERIFY(f.comp.hitTestDecoration(secondArea.x + 10.0, barY, hit) != DecorationHitPart::None);
+            QCOMPARE(hit, window);
+        } else if (what == QLatin1String("outputs and damage")) {
+            f.comp.runVisibilityAndDamage();
+            const SurfaceId surface = f.comp.views().hot(window)->surface;
+            QCOMPARE(f.comp.surfaces().hot(surface)->committed.activeOutputsMask,
+                     std::uint64_t{1} << f.comp.outputs().hot(second)->bitIndex);
+            f.comp.outputDamageRing(first)->commitFrame(1);
+            f.comp.outputDamageRing(second)->commitFrame(1);
+            TestToplevel& client = f.windows[0];
+            wl_surface_attach(client.surface, client.shmBuf.buffer, 0, 0);
+            wl_surface_damage_buffer(client.surface, 0, 0, client.shmBuf.width, client.shmBuf.height);
+            wl_surface_commit(client.surface);
+            f.client.pump(f.comp);
+            QVERIFY(!f.comp.outputDamageRing(first)->hasCurrentDamage());
+            QVERIFY(f.comp.outputDamageRing(second)->hasCurrentDamage());
+        }
+    }
+
     void testStripHearsLaterOfTheMaximizedState_data()
     {
         QTest::addColumn<QString>("what");

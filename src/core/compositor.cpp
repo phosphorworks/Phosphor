@@ -4112,21 +4112,22 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 ? blurReachLogical(blurParams(m_effectsConfig), 1.0)
                 : 0;
             const RectI newGlobalRect = m_scene.globalGeometry(sh->contentNode);
+            const RectI crop = m_scene.cropOf(sh->contentNode);
             if (!wasMapped || oldGlobalRect != newGlobalRect || snapshot.scaleChanged || snapshot.transformChanged
                 || snapshot.opaqueRegionChanged || snapshot.alphaMultiplierChanged || snapshot.viewportSourceChanged
                 || snapshot.viewportDestChanged || snapshot.blurRegionChanged) {
                 if (!oldGlobalRect.isEmpty()) {
-                    damageGlobalRect(oldGlobalRect.outset(blurReach));
+                    damageCroppedRect(oldGlobalRect.outset(blurReach), crop);
                 }
                 if (!newGlobalRect.isEmpty()) {
-                    damageGlobalRect(newGlobalRect.outset(blurReach));
+                    damageCroppedRect(newGlobalRect.outset(blurReach), crop);
                 }
                 sc->committedRegions.accumulatedDamage.clear();
             } else if (!sc->committedRegions.accumulatedDamage.isEmpty()) {
                 for (const RectI& r : sc->committedRegions.accumulatedDamage.rects()) {
                     const RectI globalDmg = r.translated(newGlobalRect.x, newGlobalRect.y).intersected(newGlobalRect);
                     if (!globalDmg.isEmpty()) {
-                        damageGlobalRect(globalDmg.outset(blurReach));
+                        damageCroppedRect(globalDmg.outset(blurReach), crop);
                     }
                 }
                 sc->committedRegions.accumulatedDamage.clear();
@@ -4354,7 +4355,10 @@ void Compositor::updateSurfacePrimaryOutput(SurfaceId surfaceId)
         return;
     }
 
-    const RectI surfRect = m_scene.globalGeometry(sh->contentNode);
+    RectI surfRect = m_scene.globalGeometry(sh->contentNode);
+    if (const RectI crop = m_scene.cropOf(sh->contentNode); !crop.isEmpty()) {
+        surfRect = surfRect.intersected(crop);
+    }
     const auto& outIds = m_outputs.ids();
 
     std::int64_t totalOverlap = 0;
@@ -4609,12 +4613,20 @@ void Compositor::markSurfaceShmUploaded(SurfaceId surfaceId)
 
 void Compositor::damageGlobalRect(const RectI& globalLogicalRect) noexcept
 {
+    damageCroppedRect(globalLogicalRect, RectI{});
+}
+
+void Compositor::damageCroppedRect(const RectI& globalLogicalRect, const RectI& crop) noexcept
+{
     if (globalLogicalRect.isEmpty()) {
         return;
     }
     for (const OutputId oid : m_outputs.ids()) {
         const OutputHot* const oh = m_outputs.hot(oid);
         if (!oh || !oh->enabled || oh->bitIndex >= 64) {
+            continue;
+        }
+        if (!crop.isEmpty() && !crop.intersects(oh->logicalGeometry)) {
             continue;
         }
         const RectI hit = globalLogicalRect.intersected(oh->logicalGeometry);
@@ -5918,6 +5930,31 @@ void Compositor::syncFullscreenOutputs()
     }
 }
 
+void Compositor::syncViewCrops()
+{
+    for (const ViewId id : m_views.ids()) {
+        const ViewHot* const vh = m_views.hot(id);
+        if (!vh || !vh->mapped || !vh->viewRootNode.isValid()) {
+            continue;
+        }
+        RectI crop;
+        if (m_placementObserver.viewCrop && !vh->floating && !vh->interactiveMoving && !vh->interactiveResizing
+            && !isViewFullscreen(id)) {
+            if (m_layoutTransactions.entryFor(id)) {
+                // The view is still at the place from before the layout, and the crop belongs to that place. After an
+                // order it can be on another output already, where the old crop would hide it.
+                const OutputHot* const oh = m_outputs.hot(vh->output);
+                if (oh && isViewShownOn(id, *oh)) {
+                    continue;
+                }
+            } else {
+                crop = m_placementObserver.viewCrop(m_placementObserver.userData, id);
+            }
+        }
+        m_scene.setCrop(vh->viewRootNode, crop);
+    }
+}
+
 void Compositor::flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOutput)
 {
     if (!onlyOutput.isValid()) {
@@ -6043,6 +6080,7 @@ void Compositor::applyCommits()
     syncTopLayerFullscreenVisibility(/*mayMoveFocus=*/!m_focusWaitsForPointer);
     syncReactivePopups();
     syncFullscreenOutputs();
+    syncViewCrops();
     if (m_scene.isDirty()) {
         damageAllOutputs();
     }
@@ -7637,6 +7675,16 @@ void Compositor::setRaiseOnFocus(bool enabled) noexcept
     m_input.setRaiseOnFocus(enabled);
 }
 
+namespace {
+
+[[nodiscard]] bool containsPoint(const RectI& rect, double x, double y) noexcept
+{
+    return x >= static_cast<double>(rect.x) && y >= static_cast<double>(rect.y)
+        && x < static_cast<double>(rect.right64()) && y < static_cast<double>(rect.bottom64());
+}
+
+} // namespace
+
 SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, std::int64_t originY, double globalX,
                                          double globalY, double screenX, double screenY, ViewId currentView,
                                          std::uint32_t depth, double& outLocalX, double& outLocalY, ViewId* outView,
@@ -7681,6 +7729,13 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
         if (!inverseTransformViewPoint(nh->view, globalX, globalY, testX, testY, /*includeWobbly=*/false)) {
             return {};
         }
+    }
+    if (!nh->crop.isEmpty() && !containsPoint(nh->crop, screenX, screenY)) {
+        // Only the menus of the window show here.
+        if (part == HitPart::BehindFront) {
+            return {};
+        }
+        part = HitPart::Front;
     }
     if (hasNodeFlag(nh->flags, NodeFlags::ClipChildren)) {
         const RectI clip = Scene::childClipRect(*nh, gx, gy);
@@ -7949,9 +8004,30 @@ void Compositor::warpPointerToView(ViewId viewId)
         const auto curPx = static_cast<std::int32_t>(std::lround(m_input.pointerX()));
         const auto curPy = static_cast<std::int32_t>(std::lround(m_input.pointerY()));
         const RectI frameGeom = viewFrameGeometry(viewId);
-        if (!vh->geometry.contains(curPx, curPy) && !frameGeom.contains(curPx, curPy)) {
-            double cx = static_cast<double>(vh->geometry.x) + static_cast<double>(vh->geometry.width) * 0.5;
-            double cy = static_cast<double>(vh->geometry.y) + static_cast<double>(vh->geometry.height) * 0.5;
+        const RectI crop = viewCrop(viewId);
+        const RectI shown = crop.isEmpty() ? vh->geometry : vh->geometry.intersected(crop);
+        const auto isOnView = [&] {
+            const double x = m_input.pointerX();
+            const double y = m_input.pointerY();
+            if ((vh->geometry.contains(curPx, curPy) || frameGeom.contains(curPx, curPy))
+                && isViewShownAt(viewId, x, y)) {
+                return true;
+            }
+            // A menu has no crop.
+            double localX = 0.0;
+            double localY = 0.0;
+            ViewId under;
+            return !crop.isEmpty() && surfaceAt(x, y, localX, localY, &under).isValid() && under == viewId;
+        };
+        if (!isOnView()) {
+            const RectI& target = shown.isEmpty() ? vh->geometry : shown;
+            double cx = static_cast<double>(target.x) + static_cast<double>(target.width) * 0.5;
+            double cy = static_cast<double>(target.y) + static_cast<double>(target.height) * 0.5;
+            if (shown.isEmpty()) {
+                // The strip scrolls the column in after this, so the pointer goes to the screen of the strip.
+                cx = std::clamp(cx, static_cast<double>(crop.x), static_cast<double>(crop.right() - 1));
+                cy = std::clamp(cy, static_cast<double>(crop.y), static_cast<double>(crop.bottom() - 1));
+            }
             clampPointerToOutputs(cx, cy);
             putPointerAt(cx, cy);
             syncSoftwareCursorPosition();
@@ -14663,6 +14739,12 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
                 const GhostId gid = m_ghosts.emplace(std::move(hot), std::move(cold));
                 m_scene.setView(ghostNode, ViewId{}); // Non-interactive
                 m_scene.setGhost(ghostNode, gid);
+                // The icon can be in another part of the output.
+                const RectI crop = viewCrop(viewId);
+                const OutputHot* const oh = m_outputs.hot(vh->output);
+                const bool leavesCrop =
+                    !crop.isEmpty() && !iconRect.isEmpty() && iconRect.intersected(crop) != iconRect;
+                m_scene.setCrop(ghostNode, leavesCrop && oh ? oh->logicalGeometry : crop);
                 m_scene.setExternalTextureId(ghostNode, cap.textureId);
                 m_scene.setGeometry(ghostNode, cap.canvasRect);
                 m_scene.setOpacity(ghostNode, viewBaseOpacity);
@@ -15576,6 +15658,25 @@ OutputId Compositor::ownTileOutput(ViewId viewId) const noexcept
     return tileOutput(viewId, vh->fullscreenHomeOutput.isValid() ? vh->fullscreenHomeOutput : vh->output);
 }
 
+RectI Compositor::viewCrop(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    const NodeHot* const root = vh ? m_scene.hot(vh->viewRootNode) : nullptr;
+    return root ? root->crop : RectI{};
+}
+
+bool Compositor::isViewShownAt(ViewId viewId, double globalX, double globalY) const noexcept
+{
+    const RectI crop = viewCrop(viewId);
+    return crop.isEmpty() || containsPoint(crop, globalX, globalY);
+}
+
+bool Compositor::isViewShownOn(ViewId viewId, const OutputHot& oh) const noexcept
+{
+    const RectI crop = viewCrop(viewId);
+    return crop.isEmpty() || crop.intersects(oh.logicalGeometry);
+}
+
 bool Compositor::hasIntegratedSsdTabStrip(ViewId viewId) const noexcept
 {
     const ViewHot* const vh = m_views.hot(viewId);
@@ -16183,6 +16284,9 @@ DecorationHitPart Compositor::hitTestDecoration(double globalX, double globalY, 
         const ViewHot* const vh = m_views.hot(vid);
         if (!vh || !vh->serverDecorations || vh->noBorder || isViewFullscreen(vid)
             || !isViewVisibleOnActiveWorkspace(vid) || vh->geometry.width <= 0 || vh->geometry.height <= 0) {
+            continue;
+        }
+        if (!isViewShownAt(vid, globalX, globalY)) {
             continue;
         }
         double testX = globalX;
@@ -21914,7 +22018,7 @@ bool Compositor::shouldAllowAsyncFlip(OutputId outputId, SurfaceId directScanout
         if (!vh || !isViewVisibleOnActiveWorkspace(vid) || !vh->surface.isValid()) {
             continue;
         }
-        if (!vh->geometry.intersects(oh->logicalGeometry)) {
+        if (!vh->geometry.intersects(oh->logicalGeometry) || !isViewShownOn(vid, *oh)) {
             continue;
         }
         if (!isViewFullscreen(vid)) {

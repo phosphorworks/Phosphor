@@ -2922,6 +2922,39 @@ void TestPhase9ScanoutInput::focusKeyboardAndCursorPoliciesRuntime()
     QVERIFY(std::abs(comp.input().pointerX() - 900.0) < 1.5);
     QVERIFY(std::abs(comp.input().pointerY() - 250.0) < 1.5);
 
+    // A crop leaves the columns 700 to 800 of v2, so the center of that part is the target.
+    comp.focusView(v1);
+    RectI crop{0, 0, 800, 1080};
+    const auto endOfCrop = qScopeGuard([&] {
+        comp.setPlacementObserver(PlacementObserver{});
+    });
+    comp.setPlacementObserver(PlacementObserver{
+        .userData = &crop,
+        .viewCrop =
+            [](void* data, ViewId) {
+                return *static_cast<const RectI*>(data);
+            },
+    });
+    comp.applyCommits();
+    comp.input().setPointerPosition(900.0, 250.0);
+    comp.focusView(v2);
+    QVERIFY(std::abs(comp.input().pointerX() - 750.0) < 1.5);
+    // A pointer just before the edge is on the window.
+    comp.focusView(v1);
+    comp.input().setPointerPosition(799.6, 250.0);
+    comp.focusView(v2);
+    QCOMPARE(comp.input().pointerX(), 799.6);
+    // No part of v2 shows, as before a strip scrolls to it. The pointer goes to the screen of the strip.
+    comp.focusView(v1);
+    crop = RectI{0, 0, 600, 1080};
+    comp.applyCommits();
+    comp.input().setPointerPosition(10.0, 10.0);
+    comp.focusView(v2);
+    QCOMPARE(comp.input().pointerX(), 599.0);
+    QVERIFY(std::abs(comp.input().pointerY() - 250.0) < 1.5);
+    comp.setPlacementObserver(PlacementObserver{});
+    comp.applyCommits();
+
     // Clicking inside v1's SSD titlebar must NOT warp pointer to window center.
     const RectI v1Frame = comp.viewFrameGeometry(v1);
     const double titleClickX = static_cast<double>(v1Frame.x + 20);

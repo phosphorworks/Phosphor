@@ -56,6 +56,9 @@ constexpr float kOverviewDesktopAlpha = 0.94f;
     item.node = e.node;
     item.surface = e.surface;
     item.dstPixels = dstPx;
+    if (!e.crop.isEmpty()) {
+        item.cropPixels = logicalToOutputPixelsUnclamped(e.crop, outputBounds, effScale);
+    }
     item.srcUv = e.srcUv;
     item.opacity = e.opacity;
     item.analyticShadow = analyticShadows;
@@ -622,6 +625,7 @@ GhostId Compositor::spawnCloseGhostIfEligible(ViewId viewId)
     const GhostId gid = m_ghosts.emplace(std::move(hot), std::move(cold));
     m_scene.setView(ghostNode, ViewId{}); // Non-interactive
     m_scene.setGhost(ghostNode, gid);
+    m_scene.setCrop(ghostNode, viewCrop(viewId));
     m_scene.setExternalTextureId(ghostNode, cap.textureId);
     m_scene.setGeometry(ghostNode, cap.canvasRect);
     m_scene.setOpacity(ghostNode, initialOpacity);
@@ -3324,7 +3328,7 @@ ViewId Compositor::findTabDropTarget(ViewId draggedView, double globalX, double 
             continue;
         }
         const ViewHot* const cvh = m_views.hot(cand);
-        if (!cvh || !cvh->mapped || cvh->minimized) {
+        if (!cvh || !cvh->mapped || cvh->minimized || !isViewShownAt(cand, globalX, globalY)) {
             continue;
         }
         if (draggedGroup.isValid() && cvh->tabGroup == draggedGroup) {
@@ -4306,6 +4310,9 @@ bool Compositor::hitTestIntegratedTabStrip(double globalX, double globalY, TabGr
             || vh->geometry.height <= 0) {
             continue;
         }
+        if (!isViewShownAt(vid, globalX, globalY)) {
+            continue;
+        }
         double testX = globalX;
         double testY = globalY;
         if (hasActiveViewTransformers(vid)) {
@@ -4427,7 +4434,7 @@ bool Compositor::hitTestTabIndicator(double globalX, double globalY, TabGroupId&
         }
         const TabGroupHot* const gh = m_tabGroups.hot(vh->tabGroup);
         const TabGroupCold* const gc = m_tabGroups.cold(vh->tabGroup);
-        if (!gh || !gc || gh->activeView != *it) {
+        if (!gh || !gc || gh->activeView != *it || !isViewShownAt(*it, globalX, globalY)) {
             continue;
         }
         RectI barRect;
@@ -4460,7 +4467,7 @@ bool Compositor::tabIndicatorLayoutOn(const OutputHot& oh, TabGroupId gid, std::
     // SSD views render their tabs integrated inside the titlebar (no stacked second tab bar).
     if (!gh || !gc || gc->views.size() < 2 || hasIntegratedSsdTabStrip(gh->activeView)
         || (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(gh->activeView))
-        || !computeTabIndicatorLayout(gid, outBar, outSegments, anyWorkspace)) {
+        || !isViewShownOn(gh->activeView, oh) || !computeTabIndicatorLayout(gid, outBar, outSegments, anyWorkspace)) {
         return false;
     }
     outBar = outBar.translated(shiftX, shiftY);
@@ -4579,6 +4586,7 @@ void Compositor::appendTabChipBlurs(const OutputHot& oh, TabGroupId group,
         entry.globalGeometry = segments[s];
         entry.blur = blurParams(m_effectsConfig);
         entry.cornerRadii.fill(m_tabIndicatorConfig.chipRadiusPx);
+        entry.crop = viewCrop(m_tabGroups.hot(group)->activeView);
         outEntries.push_back(entry);
     }
 }
@@ -4697,7 +4705,8 @@ void Compositor::appendTabIndicatorDraws(const OutputHot& oh, double scale, TabG
 
 void Compositor::appendWindowDraws(const OutputHot& oh, double scale, const ViewHot& window, std::int32_t shiftX,
                                    std::int32_t shiftY, std::pmr::vector<DrawListEntry>& scratch,
-                                   std::pmr::vector<QuadDrawItem>& outDraws, const OverviewMove& move) const
+                                   std::pmr::vector<QuadDrawItem>& outDraws, const OverviewMove& move,
+                                   bool cropped) const
 {
     const NodeHot* const rootHot = m_scene.hot(window.viewRootNode);
     if (!rootHot) {
@@ -4708,21 +4717,26 @@ void Compositor::appendWindowDraws(const OutputHot& oh, double scale, const View
     // Content above the output can go down into it.
     RectI localClip = oh.logicalGeometry.translated(move.scrollX - vx, move.scrollY - vy - move.lowered);
     localClip.height += move.lowered;
+    const RectI crop = cropped && !rootHot->crop.isEmpty() ? rootHot->crop.translated(-vx, -vy) : RectI{};
     const std::int32_t scrollPxX = overviewPixel(move.scrollX, 0, scale);
     const std::int32_t scrollPxY = overviewPixel(move.scrollY, 0, scale);
     // The tab indicator is above the window and below its popups, as in a frame on the screen.
     bool indicatorPending = true;
     const auto appendIndicator = [&] {
         if (std::exchange(indicatorPending, false)) {
+            const std::size_t first = outDraws.size();
             appendTabIndicatorDraws(oh, scale, window.tabGroup, shiftX, shiftY, outDraws,
                                     /*blurredBelow=*/false, move);
+            for (std::size_t i = first; !crop.isEmpty() && i < outDraws.size(); ++i) {
+                outDraws[i].cropPixels = logicalToOutputPixelsUnclamped(rootHot->crop, oh.logicalGeometry, scale);
+            }
         }
     };
     NodeId child = rootHot->firstChild;
     while (child.isValid()) {
         const NodeHot* const ch = m_scene.hot(child);
         if (ch && ch->kind != NodeKind::Blur && ch->kind != NodeKind::Snapshot) {
-            m_scene.flatten(child, localClip, scratch);
+            m_scene.flatten(child, localClip, scratch, crop);
             for (DrawListEntry& de : scratch) {
                 if (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(de.view, de.surface, de.ghost)) {
                     continue;
@@ -4733,6 +4747,9 @@ void Compositor::appendWindowDraws(const OutputHot& oh, double scale, const View
                 de.globalGeometry = de.globalGeometry.translated(vx, vy);
                 if (!de.cutoutGlobalGeometry.isEmpty()) {
                     de.cutoutGlobalGeometry = de.cutoutGlobalGeometry.translated(vx, vy);
+                }
+                if (!de.crop.isEmpty()) {
+                    de.crop = de.crop.translated(vx, vy);
                 }
                 de.opacity *= rootHot->opacity;
                 const std::size_t next = outDraws.size();
@@ -4768,7 +4785,7 @@ void Compositor::appendTabDropTargetDraw(const OutputHot& oh, std::int32_t shift
             const std::int32_t bandH = std::min(targetFrame.height, std::max<std::int32_t>(ins.top, 36));
             const RectI bandLogical =
                 RectI{targetFrame.x, targetFrame.y, targetFrame.width, bandH}.translated(shiftX, shiftY);
-            if (bandLogical.intersects(oh.logicalGeometry)) {
+            if (bandLogical.intersects(oh.logicalGeometry) && isViewShownOn(m_interactiveGrab.tabDropTarget, oh)) {
                 const RectI bandPx =
                     logicalToOutputPixels(bandLogical, oh.logicalGeometry, oh.pixelWidth, oh.pixelHeight, effScale,
                                           /*expandForFractionalFilter=*/false);
@@ -4777,6 +4794,9 @@ void Compositor::appendTabDropTargetDraw(const OutputHot& oh, std::int32_t shift
                     QuadDrawItem dropOverlay;
                     dropOverlay.op = DrawOpKind::SolidRect;
                     dropOverlay.dstPixels = bandPx;
+                    if (const RectI crop = viewCrop(m_interactiveGrab.tabDropTarget); !crop.isEmpty()) {
+                        dropOverlay.cropPixels = logicalToOutputPixelsUnclamped(crop, oh.logicalGeometry, effScale);
+                    }
                     dropOverlay.colorRgba = {m_decorationStyle.accentColor[0] * alpha,
                                              m_decorationStyle.accentColor[1] * alpha,
                                              m_decorationStyle.accentColor[2] * alpha, alpha};
@@ -5704,7 +5724,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                         .translated(-overviewPixel(stripX, 0, effScale), -overviewPixel(stripY, 0, effScale));
                 const std::size_t first = offPass.draws.size();
                 appendWindowDraws(*oh, effScale, *m_views.hot(window.view), window.shiftX, window.shiftY, childScratch,
-                                  offPass.draws, OverviewMove{stripX, stripY, lowered});
+                                  offPass.draws, OverviewMove{stripX, stripY, lowered}, /*cropped=*/false);
                 lowerOverviewContent(*oh, effScale, window, framePx, first, offPass.draws);
                 roundOverviewCorners(*oh, framePx, first, offPass.draws);
                 appendOverviewWindowEdge(*oh, effScale, window.view, window.view == overview->selectedView, framePx,
