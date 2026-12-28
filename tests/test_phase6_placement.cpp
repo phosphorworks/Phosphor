@@ -17191,6 +17191,253 @@ private Q_SLOTS:
         QVERIFY(f.comp.isViewMaximized(views[1]));
     }
 
+    void testScrolledColumnStaysOnItsOutput_data()
+    {
+        QTest::addColumn<QString>("what");
+        for (const char* const what :
+             {"output", "maximized, output", "maximized, end", "move", "maximized, move", "cancelled move",
+              "fullscreen", "fullscreen, focus", "client size", "tab", "tab indicator"}) {
+            QTest::newRow(what) << QString::fromLatin1(what);
+        }
+    }
+
+    /// The strip scrolls a column over the output beside it. The window still belongs to the output of its strip,
+    /// whatever changes there, until the user sends it to another output.
+    void testScrolledColumnStaysOnItsOutput()
+    {
+        QFETCH(const QString, what);
+        const bool isMaximized = what.startsWith(QLatin1String("maximized"));
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-scrolledoutput")));
+        const auto isSettled = [&f] {
+            return !f.placement->screenChangeHandler()->isScreenChangeInProgress();
+        };
+        QTRY_VERIFY(isSettled());
+        const QString name = QStringLiteral("OUT-2");
+        auto* const runtime = f.placement->runtime();
+        runtime->layoutService()->setAssignmentEntry(name, 1, QString(), 2, QString(), QString());
+        runtime->layoutService()->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        const OutputId first = f.comp.outputByName("OUT-1");
+        const OutputId second = f.comp.outputByName("OUT-2");
+        std::array<ViewId, 4> views;
+        const std::array<const char*, 4> apps{"app.scrolled0", "app.scrolled1", "app.scrolled2", "app.scrolled3"};
+        for (std::size_t i = 0; i < apps.size(); ++i) {
+            QVERIFY(f.open(i, apps[i], 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            QVERIFY(f.comp.moveViewToOutput(views[i], second));
+            QVERIFY(f.settle());
+            // Less than half of a column shows beside the next one.
+            f.comp.focusView(views[i]);
+            runtime->scrollingService()->setColumnWidthProportion(name, 0.75);
+            QVERIFY(f.settle());
+            for (std::size_t opened = 0; opened <= i; ++opened) {
+                QCOMPARE(f.comp.views().hot(views[opened])->output, second);
+            }
+        }
+        TabGroupId group;
+        if (what.startsWith(QLatin1String("tab"))) {
+            group = f.comp.createTabGroup(views[0]);
+            QVERIFY(f.comp.addViewToTabGroup(group, views[1]));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.activateTabInGroup(group, views[0]));
+            QVERIFY(f.settle());
+        }
+        const ViewId window = views[0];
+        f.comp.focusView(window);
+        QVERIFY(f.settle());
+        if (isMaximized) {
+            QVERIFY(f.comp.setViewMaximized(window, true));
+            QVERIFY(f.settle());
+        }
+        // The last window gets the focus step by step, until the first one is over the other output.
+        const RectI firstArea = f.comp.outputs().hot(first)->logicalGeometry;
+        const auto isOverTheFirst = [&] {
+            const RectI frame = f.comp.viewFrameGeometry(window);
+            return frame.intersected(firstArea).width > frame.width / 2;
+        };
+        const auto scrollAway = [&] {
+            for (std::size_t i = group.isValid() ? 2 : 1; i < views.size() && !isOverTheFirst(); ++i) {
+                f.comp.focusView(views[i]);
+                if (!f.settle()) {
+                    return false;
+                }
+            }
+            return isOverTheFirst();
+        };
+        QVERIFY(scrollAway());
+        const auto outputOf = [&f](ViewId view) {
+            return f.comp.views().hot(view)->output;
+        };
+        QCOMPARE(outputOf(window), second);
+
+        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(runtime->scrollEngine());
+        QVERIFY(strip);
+        const QString id = f.placement->canonicalIdForView(window);
+        QCOMPARE(strip->screenForTrackedWindow(id), name);
+        ViewId shown = window;
+        if (what.endsWith(QLatin1String("output"))) {
+            QVERIFY(f.comp.setOutputEnabled(second, false));
+            QVERIFY(f.settle());
+            QTRY_VERIFY(isSettled());
+            QVERIFY(f.comp.setOutputEnabled(second, true));
+            QVERIFY(f.settle());
+            QTRY_VERIFY(isSettled());
+            QVERIFY(f.settle());
+            QVERIFY(scrollAway());
+            QCOMPARE(f.comp.isViewMaximized(window), isMaximized);
+        } else if (what == QLatin1String("maximized, end")) {
+            QVERIFY(f.comp.setViewMaximized(window, false));
+        } else if (what == QLatin1String("cancelled move")) {
+            const RectI frame = f.comp.viewFrameGeometry(window).intersected(firstArea);
+            const double x = frame.x + frame.width / 2.0;
+            const double y = frame.y + frame.height / 2.0;
+            f.comp.injectPointerMotionAbsolute(100, x, y);
+            f.comp.injectPointerButton(101, BTN_LEFT, true);
+            QVERIFY(f.comp.beginInteractiveMove(window, BTN_LEFT));
+            f.comp.injectPointerMotionAbsolute(110, x - 60.0, y + 40.0);
+            f.comp.injectPointerMotionAbsolute(120, x - 90.0, y + 60.0);
+            f.comp.endInteractiveGrab(/*cancelled=*/true);
+            f.comp.injectPointerButton(130, BTN_LEFT, false);
+            QCOMPARE(outputOf(window), second);
+        } else if (what.endsWith(QLatin1String("move"))) {
+            QVERIFY(f.comp.moveViewToOutput(window, first));
+            QVERIFY(f.settle());
+            QCOMPARE(outputOf(window), first);
+            QVERIFY(strip->screenForTrackedWindow(id) != name);
+            return;
+        } else if (what.startsWith(QLatin1String("fullscreen"))) {
+            const RectI area = f.comp.outputs().hot(second)->logicalGeometry;
+            QVERIFY(f.comp.setViewFullscreen(window, true));
+            QVERIFY(f.settle());
+            QCOMPARE(outputOf(window), second);
+            QCOMPARE(f.comp.views().hot(window)->geometry, area);
+            if (what.endsWith(QLatin1String("focus"))) {
+                for (const ViewId other : {views[1], views[3]}) {
+                    f.comp.focusView(other);
+                    QVERIFY(f.settle());
+                    QCOMPARE(outputOf(window), second);
+                    QCOMPARE(f.comp.views().hot(window)->geometry, area);
+                }
+            }
+            QVERIFY(f.comp.setViewFullscreen(window, false));
+        } else if (what == QLatin1String("client size")) {
+            // The client draws less than the part that the other output has.
+            const RectI size = f.comp.views().hot(window)->geometry;
+            const std::int32_t width = f.comp.viewFrameGeometry(window).intersected(firstArea).width - 40;
+            QVERIFY(width > 0);
+            QVERIFY(f.windows[0].commitSize(f.client, f.comp, width, size.height, f.windows[0].lastConfigureSerial));
+            f.comp.applyCommits();
+        } else if (what == QLatin1String("tab")) {
+            shown = views[1];
+            QVERIFY(f.comp.activateTabInGroup(group, shown));
+        } else if (what == QLatin1String("tab indicator")) {
+            auto config = f.comp.tabIndicatorConfig();
+            config.barGapPx += 9;
+            f.comp.setTabIndicatorConfig(config);
+        }
+        QVERIFY(f.settle());
+        QCOMPARE(outputOf(shown), second);
+        QCOMPARE(strip->screenForTrackedWindow(id), name);
+        if (!f.comp.isViewMaximized(shown)) {
+            QVERIFY(f.comp.isViewTiled(shown));
+        }
+    }
+
+    void testResizeOfTileEndsOnItsOutput_data()
+    {
+        QTest::addColumn<QString>("what");
+        for (const char* const what :
+             {"goes to the other output", "goes to the other output, pointer moves", "goes to the other output, cancel",
+              "becomes a tile there", "becomes fullscreen there"}) {
+            QTest::newRow(what) << QString::fromLatin1(what);
+        }
+    }
+
+    /// A window comes to another output just before or during a resize that the engine does not take. It is on that
+    /// output when the resize ends.
+    void testResizeOfTileEndsOnItsOutput()
+    {
+        QFETCH(const QString, what);
+        const bool goes = what.startsWith(QLatin1String("goes"));
+        const bool becomesTile = what == QLatin1String("becomes a tile there");
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-resizeoutput")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        auto* const runtime = f.placement->runtime();
+        for (const QString& name : {QStringLiteral("OUT-1"), QStringLiteral("OUT-2")}) {
+            runtime->layoutService()->setAssignmentEntry(name, 1, QString(), 2, QString(), QString());
+        }
+        runtime->layoutService()->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        const OutputId first = f.comp.outputByName("OUT-1");
+        const OutputId second = f.comp.outputByName("OUT-2");
+        const RectI secondArea = f.comp.outputs().hot(second)->logicalGeometry;
+        QVERIFY(f.open(0, "app.resizeoutput", 300, 200));
+        const ViewId window = f.comp.stackingOrder().back();
+        QCOMPARE(f.comp.views().hot(window)->output, first);
+        const QString id = f.placement->canonicalIdForView(window);
+        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(runtime->scrollEngine());
+        QVERIFY(strip);
+        QCOMPARE(strip->screenForTrackedWindow(id), QStringLiteral("OUT-1"));
+
+        std::uint32_t edges = XDG_TOPLEVEL_RESIZE_EDGE_TOP;
+        double x = 300.0;
+        double y = 5.0;
+        if (goes) {
+            // The client has not answered the new size yet.
+            strip->moveFocusedInDirection(QStringLiteral("right"), {id, QStringLiteral("OUT-1")});
+            QCoreApplication::processEvents();
+            QCOMPARE(strip->screenForTrackedWindow(id), QStringLiteral("OUT-2"));
+            const LayoutTransactionEntry* const waiting = f.comp.layoutTransactions().entryFor(window);
+            QVERIFY(waiting);
+            QCOMPARE(waiting->output, second);
+            QCOMPARE(f.comp.views().hot(window)->output, first);
+        } else if (becomesTile) {
+            f.floatWindow(window);
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.views().hot(window)->floating);
+            QVERIFY(f.comp.setViewGeometry(window, RectI{900, 200, 280, 300}));
+            QVERIFY(f.settle());
+            edges = XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+            x = 1179.0;
+            y = 300.0;
+        }
+        f.comp.injectPointerMotionAbsolute(100, x, y);
+        f.comp.injectPointerButton(101, BTN_LEFT, true);
+        QVERIFY(f.comp.beginInteractiveResize(window, edges, BTN_LEFT));
+        QVERIFY(!f.comp.interactiveGrab().handledByPlacement);
+        if (what.endsWith(QLatin1String("pointer moves"))) {
+            f.comp.injectPointerMotionAbsolute(110, x, y + 40.0);
+        } else if (becomesTile) {
+            f.comp.injectPointerMotionAbsolute(110, x + 700.0, y);
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.views().hot(window)->output, second);
+            f.comp.focusView(window);
+            (void)f.comp.executeBindAction("toggle-floating");
+            QCoreApplication::processEvents();
+            QVERIFY(!f.comp.views().hot(window)->floating);
+            QCOMPARE(strip->screenForTrackedWindow(id), QStringLiteral("OUT-2"));
+        } else if (!goes) {
+            QVERIFY(f.comp.setViewFullscreen(window, true, /*forceConfigure=*/false, second));
+            QCOMPARE(f.comp.views().hot(window)->output, second);
+        }
+        f.comp.endInteractiveGrab(/*cancelled=*/what.endsWith(QLatin1String("cancel")));
+        f.comp.injectPointerButton(130, BTN_LEFT, false);
+        QCOMPARE(f.comp.views().hot(window)->output, second);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(window)->output, second);
+        const RectI frame = f.comp.viewFrameGeometry(window);
+        QVERIFY(frame.intersected(secondArea).width > frame.width / 2);
+        if (goes || becomesTile) {
+            QCOMPARE(strip->screenForTrackedWindow(id), QStringLiteral("OUT-2"));
+        } else {
+            QCOMPARE(frame, secondArea);
+        }
+    }
+
     void testStripHearsLaterOfTheMaximizedState_data()
     {
         QTest::addColumn<QString>("what");

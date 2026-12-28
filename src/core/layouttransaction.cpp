@@ -460,7 +460,7 @@ void LayoutTransactionManager::applyEntry(Compositor& compositor, LayoutTransact
     }
     const bool cropLateClient = timedOut && (!entry.committed || stillExternallyLocked);
     compositor.applyTransactionViewGeometry(entry.view, entry.targetGeometry, cropLateClient, entry.configureSerial,
-                                            entry.placeFrame);
+                                            entry.placeFrame, entry.output);
     endEntry(compositor, entry, /*keepPending=*/true);
 }
 

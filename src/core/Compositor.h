@@ -2514,8 +2514,9 @@ public:
     /// The client or a plugin chooses the next geometry. It is the own one of a view without a place, also when the
     /// view had the geometry of a tile until now.
     void noteChosenGeometry(ViewId viewId);
+    /// The view goes to @p layoutOutput. When it is invalid or off, the output with the most of @p geometry counts.
     bool setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive = false, bool forceConfigure = false,
-                         bool skipAnimation = false);
+                         bool skipAnimation = false, OutputId layoutOutput = {});
     bool setViewFloating(ViewId viewId, bool floating);
     bool setViewMaximized(ViewId viewId, bool maximized, bool forceConfigure = false);
     bool setViewFullscreen(ViewId viewId, bool fullscreen, bool forceConfigure = false, OutputId targetOutput = {});
@@ -2681,6 +2682,12 @@ public:
     [[nodiscard]] bool isViewTiled(ViewId viewId) const noexcept;
     /// True when the view has a place in a tiling or scrolling layout, also while it is maximized or fullscreen.
     [[nodiscard]] bool hasTiledPlace(ViewId viewId) const noexcept;
+    /// @p layoutOutput when it is on and its layout places the view, or an invalid id. The frame of such a view does
+    /// not tell its output: a strip scrolls a column over the output beside it.
+    [[nodiscard]] OutputId tileOutput(ViewId viewId, OutputId layoutOutput) const noexcept;
+    /// tileOutput() for the place that the view has: that of the layout that it waits for, or else its own. A tile that
+    /// is fullscreen on another output has its place on the output from before.
+    [[nodiscard]] OutputId ownTileOutput(ViewId viewId) const noexcept;
     /// True when the content of the view fits the border of a tile, for a tile or a zone.
     [[nodiscard]] bool hasTileFrame(ViewId viewId) const noexcept;
     /// Gives the view the frame of a zone, or takes it away. The outer frame stays, and the content makes room for the
@@ -3297,8 +3304,11 @@ public:
     /// Start an atomic multi-window layout transaction. Returns 0 if no live views were targeted.
     std::uint64_t beginLayoutTransaction(std::span<const LayoutTransactionTarget> targets,
                                          std::uint64_t timeoutNs = LayoutTransactionManager::kDefaultTimeoutNs);
+    /// @p layoutOutput is the output whose layout gives the target. It counts for a tile. For another view, the output
+    /// with the most of the target counts.
     void applyTransactionViewGeometry(ViewId viewId, const RectI& targetRect, bool cropLateClient,
-                                      std::uint32_t expectedSerial = 0, const RectI& placeFrame = {});
+                                      std::uint32_t expectedSerial = 0, const RectI& placeFrame = {},
+                                      OutputId layoutOutput = {});
     /// Crop the content of @p viewId to its current geometry until a layout transaction applies
     /// its target (a commit of an old target was released early).
     void cropViewUntilLayoutCompletes(ViewId viewId);
@@ -3311,7 +3321,7 @@ public:
     /// and give the view @p geometry with a configure. A commit that the transaction held shows
     /// the old target, which can be larger than @p geometry. An XWayland view then crops its
     /// content to @p geometry until a commit fits. Returns what setViewGeometry() returns.
-    bool releaseViewFromLayoutTransaction(ViewId viewId, const RectI& geometry);
+    bool releaseViewFromLayoutTransaction(ViewId viewId, const RectI& geometry, OutputId layoutOutput = {});
     void drainUnlockedCommits();
 
     [[nodiscard]] LayoutTransactionManager& layoutTransactions() noexcept
@@ -3866,9 +3876,10 @@ private:
     /// Sets the output of a view to the output with the most of its frame, and moves it to the workspaces of that
     /// output when it changed.
     void syncViewOutputToFrame(ViewId viewId);
-    /// syncViewOutputToFrame() for a frame that the client sized. A tiled, maximized or fullscreen view keeps its
-    /// output while a part of its frame is on it.
-    void syncViewOutputToClientFrame(ViewId viewId);
+    /// syncViewOutputToFrame() for a frame that the client sized, or also moved when @p moved is true. A tiled,
+    /// maximized or fullscreen view keeps its output while a part of its frame is on it. A tile that did not move
+    /// always does.
+    void syncViewOutputToClientFrame(ViewId viewId, bool moved);
     /// Reconciles the workspaces of a view whose output changed from @p prevOutput to its frame's output.
     void finishViewOutputChange(ViewId viewId, OutputId prevOutput);
     /// The first step of finishViewOutputChange(): moves the view to the workspaces of its new output. Returns
