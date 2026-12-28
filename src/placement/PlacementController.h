@@ -534,6 +534,8 @@ private:
     void handleOutputAboutToBeRemoved(OutputId id);
     /// The output of @p screenId is there, but off.
     [[nodiscard]] bool isOutputOff(const QString& screenId) const;
+    /// The screen of the window @p windowId while its output is off, else an empty text
+    [[nodiscard]] QString waitingScreenOf(const QString& windowId) const;
     /// Records the state of the windows on an output that goes away or off, so they get their places back with it.
     void capturePlacesOnOutput(OutputId id);
     void handleOutputRemoved(OutputId id);

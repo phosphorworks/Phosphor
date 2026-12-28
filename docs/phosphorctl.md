@@ -2452,7 +2452,7 @@ The function also works while the session is locked.
 phosphorctl placement windows [filter]
 ```
 
-The windows that the engine places, and the free ones on a desktop with zones.
+The windows that the engine places, the free ones on a desktop with zones, and the ones that wait for a monitor that is off.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -2466,10 +2466,10 @@ Result: array. One entry for each window.
 | `appId` | string | The ID of the app. |
 | `desktopFile` | string | The name of the desktop file of the app. |
 | `title` | string | Empty while the session is locked. |
-| `screen` | string | The ID of its screen. |
+| `screen` | string | The ID of its screen. With the state `waiting`, the ID of a monitor that is off. |
 | `desktop` | integer | The number of its desktop, from 1. 0 is every desktop. |
 | `desktops` | array | Only for a window on some of the desktops: all of their numbers. |
-| `state` | string | `snapped`, `tiled`, `floating`, or `free` for a window in no zone. |
+| `state` | string | `snapped`, `tiled`, `floating`, `free` for a window in no zone, or `waiting` on a monitor that is off. |
 | `zones` | array | The IDs of its zones. |
 | `geometry` | object | x, y, width and height, as the compositor reported them last. |
 | `floating` | boolean | Whether it floats. |
@@ -2501,10 +2501,10 @@ Result: object. The window.
 | `appId` | string | The ID of the app. |
 | `desktopFile` | string | The name of the desktop file of the app. |
 | `title` | string | Empty while the session is locked. |
-| `screen` | string | The ID of its screen. |
+| `screen` | string | The ID of its screen. With the state `waiting`, the ID of a monitor that is off. |
 | `desktop` | integer | The number of its desktop, from 1. 0 is every desktop. |
 | `desktops` | array | Only for a window on some of the desktops: all of their numbers. |
-| `state` | string | `snapped`, `tiled`, `floating`, or `free` for a window in no zone. |
+| `state` | string | `snapped`, `tiled`, `floating`, `free` for a window in no zone, or `waiting` on a monitor that is off. |
 | `zones` | array | The IDs of its zones. |
 | `geometry` | object | x, y, width and height, as the compositor reported them last. |
 | `floating` | boolean | Whether it floats. |

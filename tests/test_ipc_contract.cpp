@@ -4312,6 +4312,170 @@ private Q_SLOTS:
                  QStringLiteral("tiling"));
     }
 
+    void aWindowWaitsForItsOutputThatIsOff_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<QString>("state");
+        QTest::addColumn<bool>("isSent");
+        for (const bool isSent : {false, true}) {
+            const char* const end = isSent ? "sent to the other output" : "on again";
+            QTest::addRow("no zone, %s", end) << QStringLiteral("snapping") << QStringLiteral("free") << isSent;
+            QTest::addRow("zone, %s", end) << QStringLiteral("snapping") << QStringLiteral("snapped") << isSent;
+            QTest::addRow("tiling, %s", end) << QStringLiteral("tiling") << QStringLiteral("tiled") << isSent;
+            QTest::addRow("scrolling, %s", end) << QStringLiteral("scrolling") << QStringLiteral("tiled") << isSent;
+        }
+    }
+
+    /// The answer and the events name the output that is off. They tell the place as soon as the window has one again.
+    void aWindowWaitsForItsOutputThatIsOff()
+    {
+        QFETCH(const QString, mode);
+        QFETCH(const QString, state);
+        QFETCH(const bool, isSent);
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        Compositor& comp = f.s.comp;
+        f.placement->runtime()->settings()->setAutotileEnabled(true);
+        f.placement->runtime()->settings()->setScrollingEnabled(true);
+        const QString placement = QStringLiteral("placement");
+        const QString off = QStringLiteral("OUT-2");
+        const QString stateKey = QStringLiteral("state");
+        const QString screenKey = QStringLiteral("screen");
+        for (const QString& screen : {QStringLiteral("OUT-1"), off}) {
+            const QJsonObject change{{screenKey, screen}, {QStringLiteral("mode"), mode}};
+            const auto applied = f.call(QStringLiteral("assignments"), QStringLiteral("apply"),
+                                        QJsonArray{QJsonValue(QJsonArray{change})});
+            QVERIFY2(!applied.isError(), qPrintable(applied.errorMessage));
+        }
+        if (mode == QLatin1String("snapping")) {
+            auto* const layouts = f.placement->runtime()->layoutService();
+            const QString layout = layouts->createLayout(QStringLiteral("Two"), QStringLiteral("columns"));
+            layouts->setAssignmentEntry(off, 1, QString(), 0, layout, QString());
+            layouts->applyAssignmentChanges();
+        }
+        const OutputId first = comp.outputByName("OUT-1");
+        const OutputId second = comp.outputByName("OUT-2");
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(comp.moveViewToOutput(f.s.oldView, second));
+        const auto window = [&] {
+            f.s.pump();
+            const QJsonArray all = f.call(placement, QStringLiteral("windows")).result.toArray();
+            return all.size() == 1 ? all.first().toObject() : QJsonObject();
+        };
+        QTRY_COMPARE(window().value(screenKey).toString(), off);
+        if (state == QLatin1String("snapped")) {
+            const auto moved =
+                f.call(placement, QStringLiteral("moveToZone"), {window().value(QStringLiteral("windowId")), 1, off});
+            QVERIFY2(!moved.isError(), qPrintable(moved.errorMessage));
+        }
+        QTRY_COMPARE(window().value(stateKey).toString(), state);
+        const QJsonValue zones = window().value(QStringLiteral("zones"));
+        QVERIFY(f.subscribe(placement, QStringLiteral("windowsChanged")));
+        // What a client knows that reads only the events.
+        const auto told = [&] {
+            f.s.pump();
+            QJsonObject last;
+            for (const auto& event : std::as_const(f.events)) {
+                const QJsonArray changed = event.args.first().toObject().value(QStringLiteral("changed")).toArray();
+                for (const QJsonValue& entry : changed) {
+                    last = entry.toObject();
+                }
+            }
+            return last;
+        };
+
+        QVERIFY(comp.setOutputEnabled(second, false));
+        QTRY_COMPARE(told().value(stateKey).toString(), QStringLiteral("waiting"));
+        QCOMPARE(told().value(screenKey).toString(), off);
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QCOMPARE(window().value(stateKey).toString(), QStringLiteral("waiting"));
+        QCOMPARE(window().value(screenKey).toString(), off);
+        QCOMPARE(window().value(QStringLiteral("zones")).toArray(), QJsonArray());
+        QCOMPARE(comp.views().hot(f.s.oldView)->output, second);
+
+        QVERIFY(isSent ? comp.moveViewToOutput(f.s.oldView, first) : comp.setOutputEnabled(second, true));
+        const QString screenAfter = isSent ? QStringLiteral("OUT-1") : off;
+        QTRY_COMPARE(told().value(screenKey).toString(), screenAfter);
+        const QString stateAfter = isSent && state == QLatin1String("snapped") ? QStringLiteral("free") : state;
+        QTRY_COMPARE(told().value(stateKey).toString(), stateAfter);
+        QCOMPARE(window().value(screenKey).toString(), screenAfter);
+        QCOMPARE(window().value(stateKey).toString(), stateAfter);
+        if (!isSent) {
+            QCOMPARE(window().value(QStringLiteral("zones")), zones);
+        }
+    }
+
+    /// The engine knows a group by its first tab, and a hidden tab does not follow the group to another output.
+    void aTabGroupWaitsWithItsShownTab()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        Compositor& comp = f.s.comp;
+        const OutputId first = comp.outputByName("OUT-1");
+        const OutputId second = comp.outputByName("OUT-2");
+        f.s.newWindow = std::make_unique<Window>(f.s.newClient, "new");
+        f.s.newView = f.s.map(f.s.newClient, *f.s.newWindow);
+        QVERIFY(f.s.newView.isValid());
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        const TabGroupId group = comp.createTabGroup(f.s.oldView);
+        QVERIFY(comp.addViewToTabGroup(group, f.s.newView));
+        QVERIFY(comp.activateTabInGroup(group, f.s.newView));
+        const auto states = [&] {
+            f.s.pump();
+            QStringList all;
+            const QJsonArray windows = f.call(QStringLiteral("placement"), QStringLiteral("windows")).result.toArray();
+            for (const QJsonValue& window : windows) {
+                all.append(window[QLatin1StringView("state")].toString() + QLatin1Char(' ')
+                           + window[QLatin1StringView("screen")].toString());
+            }
+            return all;
+        };
+        const QStringList waits{QStringLiteral("waiting OUT-2")};
+        QVERIFY(comp.moveViewToOutput(f.s.newView, second));
+        f.s.pump();
+        QVERIFY(comp.setOutputEnabled(second, false));
+        QTRY_COMPARE(states(), waits);
+        QVERIFY(comp.moveViewToOutput(f.s.newView, first));
+        QTRY_VERIFY(states().size() == 1 && states().first().endsWith(QLatin1String(" OUT-1")));
+        QVERIFY(!states().first().startsWith(QLatin1String("waiting")));
+    }
+
+    /// The other output covers the window already, so the window does not move when its own output goes away.
+    void aWindowLeavesAnUnpluggedOutputThatWasOff()
+    {
+        Fixture f;
+        QVERIFY(f.init(/*confirmsLock=*/true, /*outputs=*/2));
+        Compositor& comp = f.s.comp;
+        const OutputId first = comp.outputByName("OUT-1");
+        const OutputId second = comp.outputByName("OUT-2");
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QVERIFY(comp.moveViewToOutput(f.s.oldView, second));
+        QVERIFY(f.subscribe(QStringLiteral("placement"), QStringLiteral("windowsChanged")));
+        const auto told = [&] {
+            f.s.pump();
+            QString last;
+            for (const auto& event : std::as_const(f.events)) {
+                const QJsonArray changed = event.args.first().toObject().value(QStringLiteral("changed")).toArray();
+                for (const QJsonValue& window : changed) {
+                    last = window[QLatin1StringView("state")].toString() + QLatin1Char(' ')
+                        + window[QLatin1StringView("screen")].toString();
+                }
+            }
+            return last;
+        };
+        QVERIFY(comp.setOutputEnabled(second, false));
+        QTRY_COMPARE(told(), QStringLiteral("waiting OUT-2"));
+        // The primary output stays, so nothing of it changes when the other one goes.
+        QVERIFY(comp.setOutputPosition(first, 1280, 0));
+        f.s.pump();
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        QTest::qWait(50);
+        const RectI frame = comp.viewFrameGeometry(f.s.oldView);
+        QVERIFY(comp.removeOutput(second));
+        QTRY_COMPARE(told(), QStringLiteral("free OUT-1"));
+        QCOMPARE(comp.viewFrameGeometry(f.s.oldView), frame);
+    }
+
     /// The compositor is in the same process, so its answers do not wait for another program.
     void theCompositorAnswersThePlacementTargets()
     {
