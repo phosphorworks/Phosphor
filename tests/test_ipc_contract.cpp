@@ -26,6 +26,7 @@
 #include <session/SessionManager.h>
 
 #include <PhosphorEngineRuntime/ConfigDefaults.h>
+#include <PhosphorEngineRuntime/ConfigMigrationHost.h>
 #include <PhosphorEngineRuntime/EngineRuntime.h>
 #include <PhosphorEngineRuntime/RuleService.h>
 #include <PhosphorEngineRuntime/Settings.h>
@@ -837,6 +838,8 @@ private Q_SLOTS:
         QCOMPARE(host->id, QStringLiteral("phosphor"));
         QCOMPARE(host->socketRole, QString(PhosphorPlacementIpc::SocketRole));
         QCOMPARE(host->busName, QString());
+        // Phosphor installs no migration host, so its settings file has this version.
+        QCOMPARE(host->configVersion, std::optional(PhosphorEngineRuntime::configSchemaVersion()));
     }
 
     void theProgramTalksToTheSocket()
