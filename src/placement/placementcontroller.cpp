@@ -43,6 +43,7 @@
 #include <PhosphorEngineRuntime/ShortcutManagerIds.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
+#include <PhosphorFsLoader/FileLock.h>
 #include <PhosphorIdentity/VirtualScreenId.h>
 #include <PhosphorIdentity/WindowId.h>
 #include <PhosphorIpc/IpcRouter.h>
@@ -93,6 +94,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <linux/input-event-codes.h>
@@ -970,6 +972,10 @@ bool PlacementController::start()
     m_shellMessage =
         std::make_unique<ShellMessage>(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent")));
     m_runtime->start();
+    // The compositor must not stand still while another program holds the lock of a file. The engine saves the change
+    // later.
+    PhosphorFsLoader::FileLock::setDefaultTimeout(std::chrono::milliseconds(100));
+    m_runtime->setSaveRetryInterval(std::chrono::seconds(1));
     // Without a delay: the compositor changes this state itself, so each change is meant.
     m_runtime->windowTracker()->setMinimizeFloatPolicy(/*enabled=*/true, /*minimizeDebounceMs=*/0,
                                                        /*unminimizeGraceMs=*/0);
@@ -1313,6 +1319,9 @@ void PlacementController::stop()
         m_transport.reset();
     }
     if (m_runtime) {
+        // There is no later try after this one.
+        PhosphorFsLoader::FileLock::setDefaultTimeout(
+            std::chrono::milliseconds(PhosphorFsLoader::FileLock::DefaultTimeoutMs));
         m_runtime->stop();
         m_runtime->setHostApps(nullptr);
         m_runtime->setShellCheatsheet(nullptr);

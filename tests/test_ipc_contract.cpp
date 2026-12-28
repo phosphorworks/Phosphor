@@ -25,6 +25,7 @@
 #include <session/IdleHolds.h>
 #include <session/SessionManager.h>
 
+#include <PhosphorEngineRuntime/ConfigDefaults.h>
 #include <PhosphorEngineRuntime/EngineRuntime.h>
 #include <PhosphorEngineRuntime/RuleService.h>
 #include <PhosphorEngineRuntime/Settings.h>
@@ -45,6 +46,8 @@
 #include <PhosphorRules/Rule.h>
 #include <PhosphorRules/RuleSet.h>
 #include <PhosphorScreens/VirtualScreen.h>
+#include <PhosphorZones/Layout.h>
+#include <PhosphorZones/LayoutRegistry.h>
 
 #include <QDir>
 #include <QElapsedTimer>
@@ -4410,6 +4413,65 @@ private Q_SLOTS:
                                                 WorkspaceLayoutMode::Off));
         QTRY_COMPARE(modes().value(parts.at(1)), off);
         QVERIFY(modes().value(parts.at(0)) != off);
+    }
+
+    /// Another program holds the lock of a file for longer than the limit. The compositor does not stand still, and the
+    /// change reaches the file by itself when the lock is free.
+    void aFileInUseGetsTheChangeLater_data()
+    {
+        QTest::addColumn<QString>("kind");
+        QTest::newRow("rules") << QStringLiteral("rules");
+        QTest::newRow("layout") << QStringLiteral("layout");
+        QTest::newRow("settings") << QStringLiteral("settings");
+    }
+    void aFileInUseGetsTheChangeLater()
+    {
+        QFETCH(const QString, kind);
+        namespace Runtime = PhosphorEngineRuntime;
+        Fixture f;
+        QVERIFY(f.init());
+        Runtime::EngineRuntime* const runtime = f.placement->runtime();
+        PhosphorZones::LayoutRegistry* const registry = runtime->layoutManager();
+        PhosphorZones::Layout* const layout = registry->addSavedLayout(
+            std::unique_ptr<PhosphorZones::Layout>(PhosphorZones::Layout::createColumnsLayout(2)));
+        QVERIFY(layout && QFile::exists(layout->sourcePath()));
+
+        const QString path = kind == QLatin1String("rules") ? Runtime::ConfigDefaults::rulesFilePath()
+            : kind == QLatin1String("layout")               ? layout->sourcePath()
+                                                            : Runtime::ConfigDefaults::configFilePath();
+        const auto text = [&path] {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        QFile lock(path + QStringLiteral(".lock"));
+        QVERIFY(lock.open(QIODevice::ReadWrite));
+        QCOMPARE(::flock(lock.handle(), LOCK_EX | LOCK_NB), 0);
+
+        QElapsedTimer timer;
+        timer.start();
+        QByteArray expected = "written later";
+        if (kind == QLatin1String("rules")) {
+            PhosphorRules::Rule rule;
+            rule.id = QUuid::createUuid();
+            rule.name = QString::fromUtf8(expected);
+            rule.match = PhosphorRules::MatchExpression::makeLeaf(
+                PhosphorRules::Field::AppId, PhosphorRules::Operator::Equals, QStringLiteral("old"));
+            rule.actions = {PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetOpacity),
+                                                      QJsonObject{{PhosphorEngineRules::ActionParam::Value, 0.5}}}};
+            QVERIFY(!runtime->ruleService()->addRule(
+                QString::fromUtf8(QJsonDocument(rule.toJson()).toJson(QJsonDocument::Compact))));
+        } else if (kind == QLatin1String("layout")) {
+            layout->setName(QString::fromUtf8(expected));
+        } else {
+            runtime->settings()->setScreenLocked(QStringLiteral("written later"), true);
+            (void)runtime->settings()->save();
+        }
+        const qint64 standstill = timer.elapsed();
+        QVERIFY2(standstill < 1000, qPrintable(QString::number(standstill)));
+        QVERIFY(!text().contains(expected));
+        QVERIFY(lock.remove());
+        lock.close();
+        QTRY_VERIFY(text().contains(expected));
     }
 
     /// The sockets refuse these requests in a locked session. The compositor itself also gives no titles and shows no
