@@ -24,7 +24,9 @@
 
 #include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/SettingsService.h>
+#include <PhosphorIpc/IpcCallContext.h>
 #include <PhosphorIpc/IpcClient.h>
+#include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -134,19 +136,21 @@ QQuickItem* findCheatsheetContent(QQuickItem* item)
 } // namespace
 
 /// The part of the shell that shows the shortcuts.
-class ShellFixture final : public QObject
+class ShellFixture final : public QObject, protected PhosphorIpc::IpcCallContext
 {
     Q_OBJECT
 
 public:
-    Q_INVOKABLE bool toggleForScreen(const QString& screenName)
+    Q_INVOKABLE void toggle(const QString& output)
     {
-        screens.append(screenName);
-        return result;
+        screens.append(output);
+        if (!error.isEmpty()) {
+            sendErrorReply(error, QStringLiteral("The shell did not do this."));
+        }
     }
 
     QStringList screens;
-    bool result = true;
+    QString error;
 };
 
 class TestPhase7cOverlays : public QObject
@@ -1944,7 +1948,25 @@ private Q_SLOTS:
         QVERIFY(shell.start(path));
         QCOMPARE(ask(), QStringLiteral("shell"));
         QCOMPARE(target.screens, QStringList{QStringLiteral("DP-1")});
-        target.result = false;
+        const auto refuse = [&](const char* code, int wait = 5000) {
+            target.error = QString::fromLatin1(code);
+            return ask(wait);
+        };
+        // The shell is there, and no sheet may cover its lock or its dialog.
+        QCOMPARE(refuse(PhosphorIpc::ErrorCode::SessionLocked), QStringLiteral("shell"));
+        QCOMPARE(refuse(PhosphorIpc::ErrorCode::DialogOpen), QStringLiteral("shell"));
+        // The shell cannot show the sheet.
+        QCOMPARE(refuse(PhosphorIpc::ErrorCode::NoOutput), QStringLiteral("screen-id"));
+        QCOMPARE(refuse(PhosphorIpc::ErrorCode::Unavailable), QStringLiteral("screen-id"));
+        QCOMPARE(refuse(PhosphorIpc::ErrorCode::CallFailed), QStringLiteral("screen-id"));
+        QCOMPARE(refuse(PhosphorIpc::ErrorCode::NotSupported), QStringLiteral("screen-id"));
+        // The call can have run.
+        QCOMPARE(refuse(PhosphorIpc::ErrorCode::CallAbandoned, 500), QString());
+
+        // A shell that does not know the function, and one that does not know the target.
+        QObject other;
+        shell.unregisterTarget(QStringLiteral("cheatsheet"));
+        QVERIFY(shell.registerTarget(QStringLiteral("cheatsheet"), &other));
         QCOMPARE(ask(), QStringLiteral("screen-id"));
         shell.unregisterTarget(QStringLiteral("cheatsheet"));
         QCOMPARE(ask(), QStringLiteral("screen-id"));
@@ -2003,8 +2025,9 @@ private Q_SLOTS:
         const auto refuse = [&] {
             const QJsonObject request = QJsonDocument::fromJson(lastRequest).object();
             const QJsonObject reply{{QStringLiteral("id"), request.value(QLatin1String("id"))},
-                                    {QStringLiteral("type"), QStringLiteral("reply")},
-                                    {QStringLiteral("result"), false}};
+                                    {QStringLiteral("type"), QStringLiteral("error")},
+                                    {QStringLiteral("code"), QStringLiteral("UNAVAILABLE")},
+                                    {QStringLiteral("message"), QStringLiteral("The shell shows no surfaces now.")}};
             last->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
             last->flush();
         };

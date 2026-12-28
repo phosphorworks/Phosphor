@@ -307,7 +307,7 @@ did not reach a function of Lambent. After another error or a timeout they do no
 made already.
 
 The placement engine adds its own keys, which the placement settings change. Its key for the shortcuts opens the
-cheatsheet of Lambent, and the sheet of the engine only when Lambent does not run.
+cheatsheet of Lambent. The sheet of the engine opens only when Lambent does not run or cannot show its own.
 
 When two binds have the same key, the first one in this order runs: a bind of your configuration, a key of the
 placement settings, a default bind.
