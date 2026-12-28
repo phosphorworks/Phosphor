@@ -11,9 +11,9 @@ namespace Phosphor {
 class Compositor;
 
 /// Gives the colors of a Phosphor.Design `Theme` to the parts that the compositor draws: the title bars, the borders
-/// and the overview. It also gives the font of the shell to the title bars and the overlays. It does so at once and
-/// after each change of the theme, and the theme follows the appearance that the shell publishes. The object belongs to
-/// the theme.
+/// and the overview. It also gives the font of the shell to the title bars and the overlays, and the text size of the
+/// shell to the title bars. It does so at once and after each change of the theme, and the theme follows the appearance
+/// that the shell publishes. The object belongs to the theme.
 class ThemeDecorations final : public QObject
 {
     Q_OBJECT
@@ -23,6 +23,7 @@ public:
 
 private Q_SLOTS:
     void applyFont();
+    void applyTextScale();
 
 private:
     void apply();

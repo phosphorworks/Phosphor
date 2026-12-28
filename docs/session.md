@@ -588,6 +588,9 @@ The built-in `phosphor` chrome preset matches the Phosphor Window Chrome specifi
   badges.
 - Tabbed SSD windows render an integrated tab strip inside the single title bar. Each tab supports active accents, inline
   close buttons, urgent dots, and overflow chips.
+- The titles have the font and the text size that the shell publishes. The height of the title bar does not follow the
+  text size. A larger text stops at three fifths of the height of its bar, tab or chip. The count of the hidden tabs
+  stops at three fifths of the height of a tab, and at the width of its chip.
 
 When `decorations.borderPack`, `decorations.shadowPack`, `decorations.surfacePackPaths`, or
 `decorations.packParameters` are set, `SurfacePackTheme` resolves those surface packs over the `phosphor` preset.

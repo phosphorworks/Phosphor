@@ -61,6 +61,13 @@ ThemeDecorations::ThemeDecorations(QObject* theme, Compositor* compositor)
         connect(qGuiApp, &QGuiApplication::fontDatabaseChanged, this, &ThemeDecorations::applyFont);
         applyFont();
     }
+
+    const QMetaProperty textScale = meta->property(meta->indexOfProperty("desktopTextScale"));
+    if (textScale.hasNotifySignal()) {
+        connect(theme, textScale.notifySignal(), this,
+                metaObject()->method(metaObject()->indexOfSlot("applyTextScale()")));
+        applyTextScale();
+    }
 }
 
 void ThemeDecorations::applyFont()
@@ -68,6 +75,13 @@ void ThemeDecorations::applyFont()
     const QString family = parent()->property("desktopFont").toString();
     const bool usable = !family.isEmpty() && PhosphorDesign::isInterfaceFont(family, QLocale());
     m_compositor->setInterfaceFont(usable ? family.toStdString() : std::string());
+}
+
+void ThemeDecorations::applyTextScale()
+{
+    // In percent. It is 0 when no shell tells a text size.
+    const int percent = parent()->property("desktopTextScale").toInt();
+    m_compositor->setInterfaceTextScale(percent > 0 ? static_cast<float>(percent) / 100.0f : 1.0f);
 }
 
 void ThemeDecorations::apply()
