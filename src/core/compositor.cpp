@@ -15115,6 +15115,19 @@ bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
     }
     const RectI area = oh->workArea();
     RectI target = moveStateToOutput(viewId, prevOutput, outputId);
+    if (prevOutput == outputId && vh->mapped && target.isEmpty()) {
+        // A waiting layout can take the view away. A free view that lies outside the output comes back to it.
+        bool staysThere = false;
+        if (const LayoutTransactionEntry* const entry = m_layoutTransactions.entryFor(viewId)) {
+            const OutputId ofTile = tileOutput(viewId, entry->output);
+            staysThere = (ofTile.isValid() ? ofTile : outputForFrame(entry->targetGeometry)) == outputId;
+        } else {
+            staysThere = hasTiledPlace(viewId) || viewFrameGeometry(viewId).intersects(oh->logicalGeometry);
+        }
+        if (staysThere) {
+            return true; // The view keeps its tile, its zone or its free place.
+        }
+    }
     const bool clientChooses = target.isEmpty() && hasNoSizeYet(*vh);
     if (target.isEmpty()) {
         const ExclusiveInsets insets = viewDecorationInsets(viewId);
