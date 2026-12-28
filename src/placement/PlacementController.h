@@ -85,12 +85,18 @@ struct PlacementControllerOptions
     QStringList extraPointerPackPaths;
     QStringList extraCurvePaths;
 
-    /// Builds the environment for host applications that EngineRuntime launches (such as Mullion).
+    /// Builds the environment for host applications that EngineRuntime launches (such as Mullion and Facet).
     PhosphorApps::EnvironmentProvider childProcessEnvironment = {};
-    /// Optional override for launching the layout editor (for tests).
+    /// Optional override for launching host applications (for tests).
     PhosphorApps::ProcessLauncher editorLauncher = {};
     /// Optional override for locating the layout editor executable (for tests).
     PhosphorApps::ExecutableResolver editorExecutableResolver = {};
+    /// Optional override for locating the settings executable (for tests).
+    PhosphorApps::ExecutableResolver settingsExecutableResolver = {};
+    /// Optional override for creating an XDG activation token when launching settings (for tests).
+    PhosphorApps::ActivationTokenProvider activationTokenProvider = {};
+    /// Optional override for revoking an XDG activation token when launching settings fails (for tests).
+    PhosphorApps::ActivationTokenRevoker activationTokenRevoker = {};
 };
 
 /// "appId|stableId" (or the stable id alone when there is no app id), built once for a pair of ids.

@@ -122,6 +122,14 @@ std::string XdgActivationGlobal::createTokenForCommand(std::string appId)
     return m_compositor ? issueToken(std::move(appId), SurfaceId{}, /*byUserAction=*/true, nullptr) : std::string();
 }
 
+void XdgActivationGlobal::revokeToken(const std::string_view token)
+{
+    if (token.empty()) {
+        return;
+    }
+    m_tokens.erase(std::string(token));
+}
+
 void XdgActivationGlobal::bind(wl_client* client, void* data, std::uint32_t version, std::uint32_t id)
 {
     auto* self = static_cast<XdgActivationGlobal*>(data);

@@ -20,35 +20,73 @@ namespace {
 
 Q_LOGGING_CATEGORY(lcPhosphorApps, "phosphor.apps")
 
-} // namespace
+constexpr QLatin1StringView kFacetAppId("org.phosphor_works.Facet");
 
-PhosphorApps::PhosphorApps(EnvironmentProvider environmentProvider, ProcessLauncher launcher,
-                           ExecutableResolver executableResolver)
-    : m_environmentProvider(std::move(environmentProvider))
-    , m_launcher(std::move(launcher))
-    , m_executableResolver(std::move(executableResolver))
+[[nodiscard]] QString findExecutable(const QString& binaryName, const QString& applicationDir)
 {
-}
-
-bool PhosphorApps::openSettings()
-{
-    return false;
-}
-
-QString PhosphorApps::findEditorExecutable(const QString& applicationDir)
-{
-    const QString fromPath = QStandardPaths::findExecutable(QStringLiteral("mullion"));
+    const QString fromPath = QStandardPaths::findExecutable(binaryName);
     if (!fromPath.isEmpty()) {
         return fromPath;
     }
     const QString dir = applicationDir.isEmpty() ? QCoreApplication::applicationDirPath() : applicationDir;
     if (!dir.isEmpty()) {
-        const QFileInfo local(QDir(dir).filePath(QStringLiteral("mullion")));
+        const QFileInfo local(QDir(dir).filePath(binaryName));
         if (local.isFile() && local.isExecutable()) {
             return local.filePath();
         }
     }
     return {};
+}
+
+} // namespace
+
+PhosphorApps::PhosphorApps(EnvironmentProvider environmentProvider, ProcessLauncher launcher,
+                           ExecutableResolver executableResolver, ExecutableResolver settingsExecutableResolver,
+                           ActivationTokenProvider activationTokenProvider,
+                           ActivationTokenRevoker activationTokenRevoker)
+    : m_environmentProvider(std::move(environmentProvider))
+    , m_launcher(std::move(launcher))
+    , m_executableResolver(std::move(executableResolver))
+    , m_settingsExecutableResolver(std::move(settingsExecutableResolver))
+    , m_activationTokenProvider(std::move(activationTokenProvider))
+    , m_activationTokenRevoker(std::move(activationTokenRevoker))
+{
+}
+
+bool PhosphorApps::openSettings()
+{
+    const QString program = m_settingsExecutableResolver ? m_settingsExecutableResolver() : findSettingsExecutable();
+    if (program.isEmpty()) {
+        qCWarning(lcPhosphorApps)
+            << "Cannot open settings because the facet executable is missing. Install the facet package.";
+        return false;
+    }
+    const QStringList arguments{QStringLiteral("--module"), QStringLiteral("phosphor")};
+    QProcessEnvironment env = buildChildEnvironment();
+    QString token;
+    if (m_activationTokenProvider) {
+        token = m_activationTokenProvider(QString(kFacetAppId));
+        if (!token.isEmpty()) {
+            env.insert(QStringLiteral("XDG_ACTIVATION_TOKEN"), token);
+        }
+    }
+    if (!launchDetached(program, arguments, env, QLatin1StringView("settings"))) {
+        if (!token.isEmpty() && m_activationTokenRevoker) {
+            m_activationTokenRevoker(token);
+        }
+        return false;
+    }
+    return true;
+}
+
+QString PhosphorApps::findSettingsExecutable(const QString& applicationDir)
+{
+    return findExecutable(QStringLiteral("facet"), applicationDir);
+}
+
+QString PhosphorApps::findEditorExecutable(const QString& applicationDir)
+{
+    return findExecutable(QStringLiteral("mullion"), applicationDir);
 }
 
 QStringList PhosphorApps::buildEditorArguments(const EditorRequest& request)
@@ -76,21 +114,16 @@ QProcessEnvironment PhosphorApps::buildChildEnvironment() const
     if (env.value(QStringLiteral("QT_QPA_PLATFORM")) == QLatin1String("phosphor")) {
         env.remove(QStringLiteral("QT_QPA_PLATFORM"));
     }
+    env.remove(QStringLiteral("XDG_ACTIVATION_TOKEN"));
     return env;
 }
 
-bool PhosphorApps::openEditor(const EditorRequest& request)
+bool PhosphorApps::launchDetached(const QString& program, const QStringList& arguments, const QProcessEnvironment& env,
+                                  const QLatin1StringView label) const
 {
-    const QString program = m_executableResolver ? m_executableResolver() : findEditorExecutable();
-    if (program.isEmpty()) {
-        qCWarning(lcPhosphorApps) << "Cannot open layout editor because the mullion executable is missing";
-        return false;
-    }
-    const QStringList arguments = buildEditorArguments(request);
-    const QProcessEnvironment env = buildChildEnvironment();
     if (m_launcher) {
         if (!m_launcher(program, arguments, env)) {
-            qCWarning(lcPhosphorApps) << "Cannot start layout editor" << program << arguments;
+            qCWarning(lcPhosphorApps) << "Cannot start" << label << program << arguments;
             return false;
         }
         return true;
@@ -106,10 +139,22 @@ bool PhosphorApps::openEditor(const EditorRequest& request)
         std::signal(SIGPIPE, SIG_DFL);
     });
     if (!process.startDetached()) {
-        qCWarning(lcPhosphorApps) << "Cannot start layout editor" << program << arguments;
+        qCWarning(lcPhosphorApps) << "Cannot start" << label << program << arguments;
         return false;
     }
     return true;
+}
+
+bool PhosphorApps::openEditor(const EditorRequest& request)
+{
+    const QString program = m_executableResolver ? m_executableResolver() : findEditorExecutable();
+    if (program.isEmpty()) {
+        qCWarning(lcPhosphorApps) << "Cannot open layout editor because the mullion executable is missing";
+        return false;
+    }
+    const QStringList arguments = buildEditorArguments(request);
+    const QProcessEnvironment env = buildChildEnvironment();
+    return launchDetached(program, arguments, env, QLatin1StringView("layout editor"));
 }
 
 } // namespace Phosphor

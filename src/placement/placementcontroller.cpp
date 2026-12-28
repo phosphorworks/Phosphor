@@ -111,24 +111,22 @@ namespace {
 
 Q_LOGGING_CATEGORY(lcPhosphorPlacement, "phosphor.placement")
 
-/// The shortcuts of the engine that nothing handles here. The compositor owns the workspaces and their keys, and it
-/// has no settings program of the engine to open.
+/// The shortcuts of the engine that nothing handles here. The compositor owns the workspaces and their keys.
 QSet<QString> unhandledShortcuts()
 {
     using namespace PhosphorEngineRuntime::ShortcutIds;
     QSet<QString> ids;
     for (const char* const id :
-         {kIdOpenSettings, kIdWorkspaceFocusUp, kIdWorkspaceFocusDown, kIdWorkspaceMoveWindowUp,
-          kIdWorkspaceMoveWindowDown, kIdWorkspaceMoveColumnUp, kIdWorkspaceMoveColumnDown, kIdWorkspaceReorderUp,
-          kIdWorkspaceReorderDown, kIdWorkspaceMoveToMonitorLeft, kIdWorkspaceMoveToMonitorRight}) {
+         {kIdWorkspaceFocusUp, kIdWorkspaceFocusDown, kIdWorkspaceMoveWindowUp, kIdWorkspaceMoveWindowDown,
+          kIdWorkspaceMoveColumnUp, kIdWorkspaceMoveColumnDown, kIdWorkspaceReorderUp, kIdWorkspaceReorderDown,
+          kIdWorkspaceMoveToMonitorLeft, kIdWorkspaceMoveToMonitorRight}) {
         ids.insert(QString::fromLatin1(id));
     }
     return ids;
 }
 
-/// The settings of the engine that nothing applies here. The compositor draws the borders, the title bars and the
-/// opacity of windows from its own configuration, it owns the workspaces, and it animates each window. No program here
-/// opens the settings of the engine.
+/// The settings of the engine that nothing applies here. The compositor draws the borders, the title bars, and the
+/// opacity of windows from its own configuration. It owns the workspaces and animates each window.
 QStringList unappliedSettings()
 {
     QStringList names{
@@ -156,7 +154,6 @@ QStringList unappliedSettings()
         QStringLiteral("animationExcludeNotificationsAndOsd"),
         QStringLiteral("animationMinimumWindowWidth"),
         QStringLiteral("animationMinimumWindowHeight"),
-        QStringLiteral("openSettingsShortcut"),
     };
     for (const QLatin1String verb :
          {QLatin1String("FocusUp"), QLatin1String("FocusDown"), QLatin1String("MoveWindowUp"),
@@ -945,8 +942,21 @@ bool PlacementController::start()
                      &PlacementController::engineFileMistake);
     m_workspaceHost = std::make_unique<CompositorWorkspaceHost>(m_compositor);
     m_runtime->setWorkspaceHost(m_workspaceHost.get());
-    m_hostApps = std::make_unique<PhosphorApps>(m_options.childProcessEnvironment, m_options.editorLauncher,
-                                                m_options.editorExecutableResolver);
+    PhosphorApps::ActivationTokenProvider tokenProvider = m_options.activationTokenProvider;
+    PhosphorApps::ActivationTokenRevoker tokenRevoker = m_options.activationTokenRevoker;
+    if (!tokenProvider && comp) {
+        tokenProvider = [comp](const QString& appId) {
+            return QString::fromStdString(comp->xdgActivation().createTokenForCommand(appId.toStdString()));
+        };
+        if (!tokenRevoker) {
+            tokenRevoker = [comp](const QString& token) {
+                comp->xdgActivation().revokeToken(token.toStdString());
+            };
+        }
+    }
+    m_hostApps = std::make_unique<PhosphorApps>(
+        m_options.childProcessEnvironment, m_options.editorLauncher, m_options.editorExecutableResolver,
+        m_options.settingsExecutableResolver, std::move(tokenProvider), std::move(tokenRevoker));
     m_runtime->setHostApps(m_hostApps.get());
     if (!m_runtime->init()) {
         m_runtime->setHostApps(nullptr);

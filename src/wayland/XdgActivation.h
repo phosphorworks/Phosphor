@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace Phosphor {
@@ -41,6 +42,9 @@ public:
 
     /// Makes a token for a command of the user, which has no input event and so no serial. It counts as a user action.
     [[nodiscard]] std::string createTokenForCommand(std::string appId);
+
+    /// Removes a pending activation token when launching the target command fails.
+    void revokeToken(std::string_view token);
 
     [[nodiscard]] std::size_t activeTokenCount() const noexcept
     {

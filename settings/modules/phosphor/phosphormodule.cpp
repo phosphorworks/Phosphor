@@ -4,6 +4,7 @@
 #include "phosphormodule.h"
 
 #include "phosphorcomposition.h"
+#include "phosphorplacementhost.h"
 
 #include <PhosphorControl/ApplicationController.h>
 #include <PhosphorControl/ModuleContext.h>
@@ -20,6 +21,14 @@ PhosphorModule::PhosphorModule(QObject* parent)
 }
 
 PhosphorModule::~PhosphorModule() = default;
+
+void PhosphorModule::prepare(PhosphorControl::ModulePrepareContext& context)
+{
+    Q_UNUSED(context);
+    if (!m_placementHostInstalled && preparePlacementHost()) {
+        m_placementHostInstalled = true;
+    }
+}
 
 void PhosphorModule::registerInto(PhosphorControl::ModuleContext& context)
 {

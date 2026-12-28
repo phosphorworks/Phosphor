@@ -1184,6 +1184,7 @@ struct ModeFixture
     int dragStepMs = 0; ///< The time between two movements of a drag. The controller reports one only after some time
     PhosphorApps::ProcessLauncher editorLauncher = {};
     PhosphorApps::ExecutableResolver editorExecutableResolver = {};
+    PhosphorApps::ExecutableResolver settingsExecutableResolver = {};
 
     ~ModeFixture()
     {
@@ -1205,6 +1206,7 @@ struct ModeFixture
         opts.appDirectoryName = appDirectoryName;
         opts.editorLauncher = editorLauncher;
         opts.editorExecutableResolver = editorExecutableResolver;
+        opts.settingsExecutableResolver = settingsExecutableResolver;
         const QString directory = env.dir.path() + QStringLiteral("/config/phosphor-works/") + appDirectoryName;
         sessionPath = directory + QStringLiteral("/session.json");
         if (!session.isEmpty()) {
@@ -12637,16 +12639,22 @@ private Q_SLOTS:
     {
         QString launchedProgram;
         QStringList launchedArgs;
+        QProcessEnvironment launchedEnv;
         int launchCount = 0;
+        bool launchShouldSucceed = true;
         ModeFixture f;
-        f.editorLauncher = [&](const QString& program, const QStringList& args, const QProcessEnvironment&) {
+        f.editorLauncher = [&](const QString& program, const QStringList& args, const QProcessEnvironment& env) {
             launchedProgram = program;
             launchedArgs = args;
+            launchedEnv = env;
             ++launchCount;
-            return true;
+            return launchShouldSucceed;
         };
         f.editorExecutableResolver = []() {
             return QStringLiteral("/usr/bin/mullion");
+        };
+        f.settingsExecutableResolver = []() {
+            return QStringLiteral("/usr/bin/facet");
         };
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-unapplied")));
         auto* const service = f.placement->runtime()->settingsService();
@@ -12655,11 +12663,12 @@ private Q_SLOTS:
         for (const char* const name :
              {"showWindowBorder", "windowBorderWidth", "windowBorderColorActiveRaw", "hideWindowTitleBars",
               "windowOpacity", "windowTintColorRaw", "focusFadeDuration", "decorationMinimumWindowWidth",
-              "animationMinimumWindowWidth", "openSettingsShortcut", "workspaceFocusUpShortcut",
-              "workspaceMoveToMonitorRightShortcut", "workspaceFocusSlot1Shortcut", "workspaceMoveSlot9Shortcut"}) {
+              "animationMinimumWindowWidth", "workspaceFocusUpShortcut", "workspaceMoveToMonitorRightShortcut",
+              "workspaceFocusSlot1Shortcut", "workspaceMoveSlot9Shortcut"}) {
             QVERIFY2(!keys.contains(QLatin1String(name)), name);
         }
         QVERIFY(keys.contains(QLatin1String("openEditorShortcut")));
+        QVERIFY(keys.contains(QLatin1String("openSettingsShortcut")));
         QVERIFY(!service->setSetting(QStringLiteral("windowBorderWidth"), 9));
         QVERIFY(service->setSetting(QStringLiteral("innerGap"), 9));
 
@@ -12674,6 +12683,33 @@ private Q_SLOTS:
         QCOMPARE(launchCount, 1);
         QCOMPARE(launchedProgram, QStringLiteral("/usr/bin/mullion"));
         QVERIFY(launchedArgs.contains(QStringLiteral("--screen")));
+
+        // Pressing openSettingsShortcut invokes IHostApps::openSettings via PhosphorApps with an XDG activation token.
+        QVERIFY(service->setSetting(QStringLiteral("openSettingsShortcut"), QStringLiteral("Meta+Shift+P")));
+        const std::size_t tokensBefore = f.comp.xdgActivation().activeTokenCount();
+        f.comp.injectKey(20, KEY_LEFTMETA, true);
+        f.comp.injectKey(21, KEY_LEFTSHIFT, true);
+        f.comp.injectKey(22, KEY_P, true);
+        f.comp.injectKey(23, KEY_P, false);
+        f.comp.injectKey(24, KEY_LEFTSHIFT, false);
+        f.comp.injectKey(25, KEY_LEFTMETA, false);
+        QCOMPARE(launchCount, 2);
+        QCOMPARE(launchedProgram, QStringLiteral("/usr/bin/facet"));
+        QCOMPARE(launchedArgs, (QStringList{QStringLiteral("--module"), QStringLiteral("phosphor")}));
+        QVERIFY(!launchedEnv.value(QStringLiteral("XDG_ACTIVATION_TOKEN")).isEmpty());
+        QCOMPARE(f.comp.xdgActivation().activeTokenCount(), tokensBefore + 1);
+
+        // Failed launch revokes the minted activation token so activeTokenCount() stays unchanged.
+        const std::size_t tokensBeforeFailure = f.comp.xdgActivation().activeTokenCount();
+        launchShouldSucceed = false;
+        f.comp.injectKey(30, KEY_LEFTMETA, true);
+        f.comp.injectKey(31, KEY_LEFTSHIFT, true);
+        f.comp.injectKey(32, KEY_P, true);
+        f.comp.injectKey(33, KEY_P, false);
+        f.comp.injectKey(34, KEY_LEFTSHIFT, false);
+        f.comp.injectKey(35, KEY_LEFTMETA, false);
+        QCOMPARE(launchCount, 3);
+        QCOMPARE(f.comp.xdgActivation().activeTokenCount(), tokensBeforeFailure);
     }
 
     /// The workspaces of the compositor come and go, so a window rule keeps the number that the user gave. With a fixed

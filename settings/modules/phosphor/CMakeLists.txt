@@ -90,6 +90,8 @@ add_library(phosphor_control_module_core STATIC
     phosphoripcbridge.cpp
     phosphoripcbridge.h
     phosphormodulelogging.h
+    phosphorplacementhost.cpp
+    phosphorplacementhost.h
     pluginspagecontroller.cpp
     pluginspagecontroller.h
     sessionpagecontroller.cpp
@@ -109,6 +111,7 @@ target_link_libraries(phosphor_control_module_core
     PUBLIC
         PhosphorConfig::PhosphorConfig
         PhosphorControl::PhosphorControl
+        PhosphorEngineRuntime::PhosphorEngineRuntime
         PhosphorIpc::PhosphorIpc
         Qt6::Core
     PRIVATE

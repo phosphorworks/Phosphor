@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QFile>
 #include <QProcessEnvironment>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -40,10 +41,154 @@ class TestPhosphorApps : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
-    void testOpenSettingsReturnsFalse()
+    void testOpenSettingsLaunchesFacetWithActivationToken()
     {
-        PhosphorApps apps;
+        QString launchedProgram;
+        QStringList launchedArgs;
+        QProcessEnvironment launchedEnv;
+        QString requestedAppId;
+        QStringList revokedTokens;
+        QString tokenToReturn = QStringLiteral("token-facet-123");
+        bool shouldSucceed = true;
+        QProcessEnvironment baseEnv;
+        baseEnv.insert(QStringLiteral("XDG_ACTIVATION_TOKEN"), QStringLiteral("stale-inherited-token"));
+        PhosphorApps apps(
+            [&baseEnv]() {
+                return baseEnv;
+            },
+            [&](const QString& program, const QStringList& args, const QProcessEnvironment& env) {
+                launchedProgram = program;
+                launchedArgs = args;
+                launchedEnv = env;
+                return shouldSucceed;
+            },
+            []() {
+                return QStringLiteral("/usr/bin/mullion");
+            },
+            []() {
+                return QStringLiteral("/usr/bin/facet");
+            },
+            [&](const QString& appId) {
+                requestedAppId = appId;
+                return tokenToReturn;
+            },
+            [&](const QString& token) {
+                revokedTokens.append(token);
+            });
+
+        // Fresh token replaces any stale inherited XDG_ACTIVATION_TOKEN.
+        QVERIFY(apps.openSettings());
+        QCOMPARE(launchedProgram, QStringLiteral("/usr/bin/facet"));
+        QCOMPARE(launchedArgs, (QStringList{QStringLiteral("--module"), QStringLiteral("phosphor")}));
+        QCOMPARE(requestedAppId, QStringLiteral("org.phosphor_works.Facet"));
+        QCOMPARE(launchedEnv.value(QStringLiteral("XDG_ACTIVATION_TOKEN")), QStringLiteral("token-facet-123"));
+        QVERIFY(revokedTokens.isEmpty());
+
+        // Stale inherited XDG_ACTIVATION_TOKEN is also scrubbed from openEditor().
+        QVERIFY(apps.openEditor(EditorRequest{}));
+        QVERIFY(!launchedEnv.contains(QStringLiteral("XDG_ACTIVATION_TOKEN")));
+
+        // Empty activation token scrubs stale inherited XDG_ACTIVATION_TOKEN.
+        tokenToReturn.clear();
+        QVERIFY(apps.openSettings());
+        QVERIFY(!launchedEnv.contains(QStringLiteral("XDG_ACTIVATION_TOKEN")));
+        QVERIFY(revokedTokens.isEmpty());
+
+        // Launcher failure propagates false and revokes the minted token.
+        tokenToReturn = QStringLiteral("token-failed-launch");
+        shouldSucceed = false;
         QVERIFY(!apps.openSettings());
+        QCOMPARE(revokedTokens, QStringList{QStringLiteral("token-failed-launch")});
+
+        // Launcher failure with empty token does not invoke revoker.
+        tokenToReturn.clear();
+        QVERIFY(!apps.openSettings());
+        QCOMPARE(revokedTokens, QStringList{QStringLiteral("token-failed-launch")});
+    }
+
+    void testOpenSettingsMissingBinaryWarnsAndSkipsToken()
+    {
+        int launches = 0;
+        int tokenCalls = 0;
+        PhosphorApps apps(
+            {},
+            [&](const QString&, const QStringList&, const QProcessEnvironment&) {
+                ++launches;
+                return true;
+            },
+            {},
+            []() {
+                return QString();
+            },
+            [&](const QString&) {
+                ++tokenCalls;
+                return QStringLiteral("unused-token");
+            });
+
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("facet")));
+        QVERIFY(!apps.openSettings());
+        QCOMPARE(launches, 0);
+        QCOMPARE(tokenCalls, 0);
+    }
+
+    void testFindSettingsExecutableDynamicDiscovery()
+    {
+        QTemporaryDir pathDir;
+        QTemporaryDir appDir;
+        QVERIFY(pathDir.isValid());
+        QVERIFY(appDir.isValid());
+
+        const bool hadPath = qEnvironmentVariableIsSet("PATH");
+        const QByteArray oldPath = qgetenv("PATH");
+        const auto restorePath = qScopeGuard([hadPath, oldPath]() {
+            if (hadPath) {
+                qputenv("PATH", oldPath);
+            } else {
+                qunsetenv("PATH");
+            }
+        });
+        qputenv("PATH", pathDir.path().toUtf8());
+
+        const auto resolveInAppDir = [&appDir]() {
+            return PhosphorApps::findSettingsExecutable(appDir.path());
+        };
+        QCOMPARE(resolveInAppDir(), QString());
+
+        int launches = 0;
+        QString lastProgram;
+        QStringList lastArgs;
+        PhosphorApps apps(
+            {},
+            [&](const QString& program, const QStringList& args, const QProcessEnvironment&) {
+                ++launches;
+                lastProgram = program;
+                lastArgs = args;
+                return true;
+            },
+            {}, resolveInAppDir);
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("facet")));
+        QVERIFY(!apps.openSettings());
+        QCOMPARE(launches, 0);
+
+        // Ignore a non-executable file on PATH and a directory named "facet" in appDir.
+        const QString pathStub = QDir(pathDir.path()).filePath(QStringLiteral("facet"));
+        QVERIFY(writeStubFile(pathStub, /*executable=*/false));
+        QVERIFY(QDir(appDir.path()).mkdir(QStringLiteral("facet")));
+        QCOMPARE(resolveInAppDir(), QString());
+
+        // Fall back to an executable in applicationDir.
+        QVERIFY(QDir(appDir.path()).rmdir(QStringLiteral("facet")));
+        const QString appStub = QDir(appDir.path()).filePath(QStringLiteral("facet"));
+        QVERIFY(writeStubFile(appStub, /*executable=*/true));
+        QCOMPARE(resolveInAppDir(), appStub);
+
+        // Once Facet appears on PATH, PATH wins and the existing PhosphorApps instance picks it up immediately.
+        QVERIFY(writeStubFile(pathStub, /*executable=*/true));
+        QCOMPARE(resolveInAppDir(), pathStub);
+        QVERIFY(apps.openSettings());
+        QCOMPARE(launches, 1);
+        QCOMPARE(lastProgram, pathStub);
+        QCOMPARE(lastArgs, (QStringList{QStringLiteral("--module"), QStringLiteral("phosphor")}));
     }
 
     void testBuildEditorArguments()
