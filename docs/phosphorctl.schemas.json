@@ -4864,8 +4864,9 @@
                                 "type": "string"
                             },
                             {
-                                "description": "Empty while the session is locked.",
+                                "description": "The title. An event while the session is locked has an empty one.",
                                 "name": "title",
+                                "private": true,
                                 "type": "string"
                             },
                             {
@@ -4948,8 +4949,9 @@
                                 "type": "string"
                             },
                             {
-                                "description": "Empty while the session is locked.",
+                                "description": "The title. An event while the session is locked has an empty one.",
                                 "name": "title",
+                                "private": true,
                                 "type": "string"
                             },
                             {
