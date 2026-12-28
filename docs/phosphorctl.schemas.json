@@ -981,7 +981,7 @@
                     }
                 },
                 {
-                    "description": "Gives each action that a bind can have. The actions of plugins are not in it.",
+                    "description": "Gives each action that a bind can have. The actions of plugins are not in it. No event tells another answer, because it belongs to the version of Phosphor.",
                     "lockClass": "allowed",
                     "name": "actions",
                     "params": [
@@ -1189,7 +1189,7 @@
                     }
                 },
                 {
-                    "description": "Gives one setting of the configuration.",
+                    "description": "Gives one setting of the configuration. The event changed names the settings with another value. No event tells another default or saved alone.",
                     "errors": [
                         {
                             "code": "INVALID_ARG",
@@ -1958,7 +1958,7 @@
                     }
                 },
                 {
-                    "description": "Examines a configuration file. Nothing changes.",
+                    "description": "Examines a configuration file. Nothing changes. The event reloaded tells that Phosphor read the file of the session again, and the event changed tells most changes by config.set and config.unset. No event tells a change of another file, because Phosphor reads it only for this call.",
                     "lockClass": "refused",
                     "name": "validate",
                     "params": [
@@ -1998,7 +1998,7 @@
                     }
                 },
                 {
-                    "description": "Gives the JSON Schema of the configuration file.",
+                    "description": "Gives the JSON Schema of the configuration file. No event tells another answer, because it belongs to the version of Phosphor.",
                     "lockClass": "refused",
                     "name": "schema",
                     "params": [
@@ -2009,7 +2009,7 @@
                     }
                 },
                 {
-                    "description": "Gives the state of the configuration file and of the renderer.",
+                    "description": "Gives the state of the configuration file and of the renderer. The event reloaded tells that Phosphor read the file again, and changed names the settings with another value. No event tells another change, such as the end of lastError after config.set.",
                     "lockClass": "refused",
                     "name": "diagnostics",
                     "params": [
@@ -2352,7 +2352,7 @@
                     }
                 },
                 {
-                    "description": "Gives the IDs of the shader packs and the motion curves.",
+                    "description": "Gives the IDs of the shader packs and the motion curves. The event reloaded tells that the packs changed.",
                     "lockClass": "allowed",
                     "name": "packs",
                     "params": [
@@ -2385,7 +2385,7 @@
                     }
                 },
                 {
-                    "description": "Gives what the rules and effects do with a window.",
+                    "description": "Gives what the rules and effects do with a window. The event windows.windowStateChanged tells another opacity, scrollFactor, keepAbove, keepBelow or noBorder, and the event reloaded tells that the rules were loaded again. No event tells another one of the other fields alone, because Phosphor has no signal for them.",
                     "errors": [
                         {
                             "code": "NO_WINDOW",
@@ -2752,7 +2752,7 @@
                     }
                 },
                 {
-                    "description": "Gives the names of the installed cursor themes.",
+                    "description": "Gives the names of the installed cursor themes. No event tells another answer, because Phosphor reads the folders only for this call.",
                     "lockClass": "allowed",
                     "name": "cursorThemes",
                     "params": [
@@ -4294,7 +4294,7 @@
                     }
                 },
                 {
-                    "description": "Gives each surface of a panel, a wallpaper or another part of the shell.",
+                    "description": "Gives each surface of a panel, a wallpaper or another part of the shell. The event outputChanged tells that they leave other space for the windows. No event tells another change, because Phosphor has no signal for these surfaces.",
                     "errors": [
                         {
                             "code": "NO_OUTPUT",
@@ -5958,13 +5958,25 @@
                                 "description": "The plugins, as plugins.list gives them.",
                                 "name": "plugins",
                                 "type": "array"
+                            },
+                            {
+                                "description": "The file of the plugin.",
+                                "name": "plugins.path",
+                                "private": true,
+                                "type": "string"
+                            },
+                            {
+                                "description": "The last error of the script. It can name the file.",
+                                "name": "plugins.lastError",
+                                "private": true,
+                                "type": "string"
                             }
                         ],
                         "type": "object"
                     }
                 },
                 {
-                    "description": "Gives each plugin.",
+                    "description": "Gives each plugin. The event changed tells that one came, went, started, stopped or was read again. No event tells another lastError or another number alone, because a call of the plugin can change them each time.",
                     "lockClass": "reduced",
                     "name": "list",
                     "params": [
@@ -6101,6 +6113,18 @@
                                 "description": "The plugins, as plugins.list gives them.",
                                 "name": "plugins",
                                 "type": "array"
+                            },
+                            {
+                                "description": "The file of the plugin.",
+                                "name": "plugins.path",
+                                "private": true,
+                                "type": "string"
+                            },
+                            {
+                                "description": "The last error of the script. It can name the file.",
+                                "name": "plugins.lastError",
+                                "private": true,
+                                "type": "string"
                             }
                         ],
                         "type": "object"
@@ -7048,7 +7072,7 @@
                     }
                 },
                 {
-                    "description": "Gives everything that stops the idle time now.",
+                    "description": "Gives everything that stops the idle time now. The event idleChanged tells that the number changed.",
                     "lockClass": "reduced",
                     "name": "inhibitors",
                     "params": [
@@ -7749,7 +7773,7 @@
                     }
                 },
                 {
-                    "description": "Gives the shortcuts of a session.",
+                    "description": "Gives the shortcuts of a session. The event shortcutsChanged tells that they changed.",
                     "errors": [
                         {
                             "code": "NO_SHORTCUT_SESSION",
@@ -7800,7 +7824,7 @@
                     }
                 },
                 {
-                    "description": "Gives each shortcut session.",
+                    "description": "Gives each shortcut session. The event shortcutsChanged tells that the shortcuts of one changed. No event tells that a session came or went, because Phosphor has no signal for it.",
                     "lockClass": "allowed",
                     "name": "sessions",
                     "params": [
@@ -8691,7 +8715,7 @@
                     }
                 },
                 {
-                    "description": "Gives one window.",
+                    "description": "Gives one window. The event windowStateChanged and the other events of the windows have its ID.",
                     "errors": [
                         {
                             "code": "NO_WINDOW",
@@ -8971,7 +8995,7 @@
                     }
                 },
                 {
-                    "description": "Gives the window with the focus.",
+                    "description": "Gives the window with the focus. The event windowFocused tells that it is another one.",
                     "lockClass": "reduced",
                     "name": "active",
                     "params": [
@@ -11381,7 +11405,7 @@
                     }
                 },
                 {
-                    "description": "Gives the layout mode of a workspace.",
+                    "description": "Gives the layout mode of a workspace. The event workspacesUpdated also tells another mode.",
                     "errors": [
                         {
                             "code": "NO_WORKSPACE",
@@ -11632,7 +11656,7 @@
                     }
                 },
                 {
-                    "description": "Gives the tags that workspaces.setTagPrivate hides.",
+                    "description": "Gives the tags that workspaces.setTagPrivate hides. The event settingsChanged also tells other ones.",
                     "lockClass": "refused",
                     "name": "privateTags",
                     "params": [
@@ -11674,7 +11698,7 @@
                     }
                 },
                 {
-                    "description": "Gives how screen capture hides a private window.",
+                    "description": "Gives how screen capture hides a private window. The event settingsChanged also tells another mode.",
                     "lockClass": "refused",
                     "name": "privacyRedactionMode",
                     "params": [
@@ -11729,6 +11753,24 @@
                                 "description": "The windows, with a part of the fields of windows.list.",
                                 "name": "windows",
                                 "type": "array"
+                            },
+                            {
+                                "description": "The title.",
+                                "name": "windows.title",
+                                "private": true,
+                                "type": "string"
+                            },
+                            {
+                                "description": "The tag that the app gave the window.",
+                                "name": "windows.windowTag",
+                                "private": true,
+                                "type": "string"
+                            },
+                            {
+                                "description": "The description that the app gave the window.",
+                                "name": "windows.windowDescription",
+                                "private": true,
+                                "type": "string"
                             },
                             {
                                 "description": "The tab groups, as windows.listGroups without their places.",
