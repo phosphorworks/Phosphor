@@ -17831,6 +17831,92 @@ private Q_SLOTS:
         QCOMPARE(otherNow, otherFrame);
     }
 
+    void testWindowSentToItsOwnOutputStays_data()
+    {
+        QTest::addColumn<QString>("place");
+        for (const char* const place :
+             {"zone", "tile", "column", "column past the edge", "float", "maximized", "layout elsewhere"}) {
+            QTest::newRow(place) << QString::fromLatin1(place);
+        }
+    }
+
+    /// A window that is on the output already keeps its place there. Otherwise it lies over the other windows.
+    void testWindowSentToItsOwnOutputStays()
+    {
+        QFETCH(const QString, place);
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-ownoutput")));
+        QTRY_VERIFY(!f.placement->screenChangeHandler()->isScreenChangeInProgress());
+        const QString name = QStringLiteral("OUT-2");
+        auto* const runtime = f.placement->runtime();
+        const bool isColumn = place.startsWith(QLatin1String("column"));
+        QString zone;
+        if (isColumn || place == QLatin1String("tile")) {
+            runtime->layoutService()->setAssignmentEntry(name, 1, QString(), isColumn ? 2 : 1, QString(),
+                                                         isColumn ? QString() : QStringLiteral("p6-test-split"));
+            runtime->layoutService()->applyAssignmentChanges();
+        } else {
+            zone = f.assignColumns(name);
+        }
+        QVERIFY(f.settle());
+        const OutputId second = f.comp.outputByName("OUT-2");
+        std::array<ViewId, 3> views;
+        const std::array<const char*, 3> apps{"app.own0", "app.own1", "app.own2"};
+        for (std::size_t i = 0; i < apps.size(); ++i) {
+            QVERIFY(f.open(i, apps[i], 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            QVERIFY(f.comp.moveViewToOutput(views[i], second));
+            QVERIFY(f.settle());
+        }
+        // The last column is in view. The first one is not, and the engine keeps it outside the output.
+        const ViewId window = place == QLatin1String("column") ? views[2] : views[0];
+        if (place == QLatin1String("zone")) {
+            QVERIFY(f.snapTo(window, zone, name));
+        } else if (place == QLatin1String("float")) {
+            QVERIFY(f.comp.setViewGeometry(window, RectI{1230, 40, 300, 200}));
+        } else if (place == QLatin1String("maximized")) {
+            QVERIFY(f.comp.setViewMaximized(window, true));
+        } else if (place == QLatin1String("column past the edge")) {
+            QVERIFY(!f.comp.viewFrameGeometry(window).intersects(f.comp.outputs().hot(second)->logicalGeometry));
+        }
+        QVERIFY(f.settle());
+        const RectI frame = f.comp.viewFrameGeometry(window);
+        const bool isTiled = f.comp.isViewTiled(window);
+        if (place == QLatin1String("layout elsewhere")) {
+            // A layout takes the window to the other output, and its client did not answer yet. The order ends that.
+            const LayoutTransactionTarget target{window, RectI{100, 100, 500, 400}};
+            QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
+            QCOMPARE(f.comp.views().hot(window)->output, second);
+            QVERIFY(f.comp.moveViewToOutput(window, second));
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.views().hot(window)->output, second);
+            return;
+        }
+
+        QVERIFY(f.comp.moveViewToOutput(window, second));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(window)->output, second);
+        QCOMPARE(f.comp.viewFrameGeometry(window), frame);
+        QCOMPARE(f.comp.isViewTiled(window), isTiled);
+        QCOMPARE(f.comp.isViewMaximized(window), place == QLatin1String("maximized"));
+    }
+
+    /// The client of an X11 window moves it outside all outputs. The order brings it back.
+    void testWindowOutsideTheOutputsComesBackToItsOwn()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-outside")));
+        const ViewId window = f.openX11("app.outside");
+        QVERIFY(f.settle());
+        const OutputId output = f.comp.views().hot(window)->output;
+        f.comp.updateXwaylandViewGeometryFromClient(window, RectI{-5000, -5000, 300, 200});
+        QCOMPARE(f.comp.views().hot(window)->output, output);
+        QVERIFY(f.comp.moveViewToOutput(window, output));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.viewFrameGeometry(window).intersects(f.comp.outputs().hot(output)->logicalGeometry));
+    }
+
     /// A rule names an output or a part of it. A window that has a place of its own keeps it there.
     void testARuleForAnOutputKeepsThePlaceOfTheWindow_data()
     {
