@@ -189,6 +189,11 @@ stdenv.mkDerivation {
     patchShebangs scripts/nested
   '';
 
+  # placement.so ships from Facet (phosphor-placement-settings), not Phosphor.
+  postInstall = ''
+    rm -f "$out/${qt6.qtbase.qtPluginPrefix}/phosphor-works/control/placement.so"
+  '';
+
   doCheck = withTests;
 
   preCheck = ''

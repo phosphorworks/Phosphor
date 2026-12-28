@@ -1093,6 +1093,13 @@ endif()
 install(DIRECTORY data/placement-hosts/
     DESTINATION "${CMAKE_INSTALL_DATADIR}/phosphor-works/placement-hosts"
     FILES_MATCHING PATTERN "*.json")
+if(PROJECT_IS_TOP_LEVEL)
+    phosphor_install_abi_manifest(
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/${PHOSPHOR_SUITE_DIRECTORY_NAME}/phosphor"
+        FOR phosphor_control_module
+        FILENAME facet-abi.txt
+    )
+endif()
 install(FILES data/session/phosphor.desktop
     DESTINATION "${CMAKE_INSTALL_DATADIR}/wayland-sessions")
 if(DEFINED KDE_INSTALL_SYSTEMDUSERUNITDIR AND NOT "${KDE_INSTALL_SYSTEMDUSERUNITDIR}" STREQUAL "")
