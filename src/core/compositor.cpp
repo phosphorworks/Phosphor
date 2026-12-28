@@ -4018,7 +4018,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     // The client changed the size of its frame, which can move most of it to another output.
                     // Placement hears of the change with the new output.
                     if (vh->geometry.width != prevGeom.width || vh->geometry.height != prevGeom.height) {
-                        syncViewOutputToClientFrame(tl->view);
+                        syncViewOutputToClientFrame(tl->view, /*moved=*/false);
                     }
                     if (const ViewHot* const changed = m_views.hot(tl->view);
                         changed && m_placementObserver.onViewGeometryChanged) {
@@ -4275,12 +4275,12 @@ void Compositor::syncViewOutputToFrame(ViewId viewId)
     finishViewOutputChange(viewId, prevOutput);
 }
 
-void Compositor::syncViewOutputToClientFrame(ViewId viewId)
+void Compositor::syncViewOutputToClientFrame(ViewId viewId, bool moved)
 {
     // Placement keeps a tile on the output of its tile, and a maximized or fullscreen view stays on the output of its
     // state, while a part of the frame is on that output. A client that moves its frame off that output moves the view.
     const ViewHot* const vh = m_views.hot(viewId);
-    if (!vh) {
+    if (!vh || (!moved && tileOutput(viewId, vh->output).isValid())) {
         return;
     }
     if (hasTiledPlace(viewId) || isViewMaximized(viewId) || isViewFullscreen(viewId)) {
@@ -13780,7 +13780,7 @@ void Compositor::noteChosenGeometry(ViewId viewId)
 }
 
 bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive, bool forceConfigure,
-                                 bool skipAnimation)
+                                 bool skipAnimation, OutputId layoutOutput)
 {
     ViewHot* const vh = m_views.hot(viewId);
     if (!vh || geometry.width <= 0 || geometry.height <= 0) {
@@ -13818,8 +13818,10 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
     const OutputId prevOutput = vh->output;
     bool wsChanged = false;
     if (vh->surface.isValid()) {
-        if (const OutputId frameOutput = outputForFrame(geometry); frameOutput.isValid()) {
-            vh->output = frameOutput;
+        const OutputHot* const layoutOh = m_outputs.hot(layoutOutput);
+        const OutputId nextOutput = layoutOh && layoutOh->enabled ? layoutOutput : outputForFrame(geometry);
+        if (nextOutput.isValid()) {
+            vh->output = nextOutput;
         }
         wsChanged = reconcileViewOutputWorkspaces(viewId, prevOutput);
     }
@@ -13970,11 +13972,14 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
         }
         return true;
     }
+    // A tile goes back to the output of its layout, also when its column is over another one.
+    const OutputId placeOutput = ownTileOutput(viewId);
+    OutputId targetLayoutOutput;
     // A layout that waits for the client already gave the view a new place.
     const RectI waiting = takeWaitingPlace(viewId);
     storePlace(viewId, waiting);
     if (!waiting.isEmpty()) {
-        keepGrabLayout(viewId, waiting, outputForFrame(waiting), {});
+        keepGrabLayout(viewId, waiting, placeOutput.isValid() ? placeOutput : outputForFrame(waiting), {});
     }
     if (tl) {
         tl->maximized = maximized;
@@ -14017,7 +14022,9 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
         }
     } else if (!vh->preMaximizedGeometry.isEmpty()) {
         target = vh->preMaximizedGeometry;
-        if (const OutputHot* const oh = m_outputs.hot(enabledOutputAt(target, vh->output))) {
+        targetLayoutOutput = placeOutput;
+        const OutputId clampOutput = placeOutput.isValid() ? placeOutput : enabledOutputAt(target, vh->output);
+        if (const OutputHot* const oh = m_outputs.hot(clampOutput)) {
             const RectI area = oh->workArea();
             target = clampContentGeometryToUsableArea(viewId, target, area);
         }
@@ -14035,7 +14042,7 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
     } else {
         if (!target.isEmpty() && (target != vh->geometry || target != vh->pendingGeometry)) {
             // A layout that still waits for the client must not apply its target over the new state.
-            (void)releaseViewFromLayoutTransaction(viewId, target);
+            (void)releaseViewFromLayoutTransaction(viewId, target, targetLayoutOutput);
         } else if (tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
             (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
         }
@@ -14084,6 +14091,9 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
         }
         return true;
     }
+    // A tile goes back to the output of its layout, also when its column is over another one.
+    const OutputId placeOutput = ownTileOutput(viewId);
+    OutputId targetLayoutOutput;
     if (fullscreen && vh->shaded) {
         (void)setViewShaded(viewId, false);
     }
@@ -14091,7 +14101,7 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
     const RectI waiting = takeWaitingPlace(viewId);
     storePlace(viewId, waiting);
     if (!waiting.isEmpty()) {
-        keepGrabLayout(viewId, waiting, outputForFrame(waiting), {});
+        keepGrabLayout(viewId, waiting, placeOutput.isValid() ? placeOutput : outputForFrame(waiting), {});
     }
     bool workspaceChanged = false;
     if (fullscreen) {
@@ -14115,9 +14125,9 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
         // A layout can have given the view a place on the output that it leaves.
         RectI& place = vh->preMaximizedGeometry;
         const OutputHot* const homeOh = m_outputs.hot(vh->output);
-        if (const OutputId placeOutput = enabledOutputAt(place, leftOutput);
-            homeOh && vh->output != leftOutput && !place.isEmpty() && placeOutput != vh->output) {
-            place = rectOnOutput(place, m_outputs.hot(placeOutput), *homeOh);
+        if (const OutputId storedOn = enabledOutputAt(place, leftOutput);
+            homeOh && vh->output != leftOutput && !place.isEmpty() && storedOn != vh->output) {
+            place = rectOnOutput(place, m_outputs.hot(storedOn), *homeOh);
         }
     }
     // The geometry to go back to: that from before maximize, and none while the client chooses its size after
@@ -14172,7 +14182,8 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
         clientChoosesSize = tl != nullptr && vh->geometryIsState;
     } else {
         target = vh->preFullscreenGeometry;
-        const OutputId clampOutput = enabledOutputAt(target, vh->output);
+        targetLayoutOutput = placeOutput;
+        const OutputId clampOutput = placeOutput.isValid() ? placeOutput : enabledOutputAt(target, vh->output);
         if (const OutputHot* const oh = m_outputs.hot(clampOutput)) {
             const RectI area = oh->workArea();
             if (!area.isEmpty()) {
@@ -14189,7 +14200,7 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
     } else {
         if (!target.isEmpty() && (target != vh->geometry || target != vh->pendingGeometry)) {
             // A layout that still waits for the client must not apply its target over the new state.
-            (void)releaseViewFromLayoutTransaction(viewId, target);
+            (void)releaseViewFromLayoutTransaction(viewId, target, targetLayoutOutput);
         } else if (tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
             (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
         }
@@ -15494,6 +15505,24 @@ bool Compositor::hasTiledPlace(ViewId viewId) const noexcept
     return false;
 }
 
+OutputId Compositor::tileOutput(ViewId viewId, OutputId layoutOutput) const noexcept
+{
+    const OutputHot* const oh = m_outputs.hot(layoutOutput);
+    return oh && oh->enabled && hasTiledPlace(viewId) ? layoutOutput : OutputId{};
+}
+
+OutputId Compositor::ownTileOutput(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return {};
+    }
+    if (const LayoutTransactionEntry* const entry = m_layoutTransactions.entryFor(viewId)) {
+        return tileOutput(viewId, entry->output);
+    }
+    return tileOutput(viewId, vh->fullscreenHomeOutput.isValid() ? vh->fullscreenHomeOutput : vh->output);
+}
+
 bool Compositor::hasIntegratedSsdTabStrip(ViewId viewId) const noexcept
 {
     const ViewHot* const vh = m_views.hot(viewId);
@@ -16433,7 +16462,7 @@ void Compositor::updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI
     }
     // The surface goes away at the unmap, and the client can move its window to another output after that.
     if (vh->surface.isValid()) {
-        syncViewOutputToClientFrame(viewId);
+        syncViewOutputToClientFrame(viewId, geometry.x != oldGeom.x || geometry.y != oldGeom.y);
     } else {
         syncViewOutputToFrame(viewId);
     }
@@ -16774,12 +16803,16 @@ void Compositor::dispatchInteractiveResizeGeometry(const RectI& geometry)
     m_interactiveGrab.hasPendingResizeGeometry = false;
     m_interactiveGrab.inFlightResizeTxId = 0;
     // The resize belongs to the output of the view, as layoutWaitsFor() judges it, also when an edge leaves that
-    // output.
+    // output. It replaces a layout that takes a tile to another output.
     const ViewHot* const grabbed = m_views.hot(grabbedView);
+    const LayoutTransactionEntry* const waiting = m_layoutTransactions.entryFor(grabbedView);
+    const OutputId ofTile = waiting ? tileOutput(grabbedView, waiting->output) : OutputId{};
     const LayoutTransactionTarget target{.view = grabbedView,
                                          .targetGeometry = geometry,
                                          .resizing = true,
-                                         .output = grabbed ? grabbed->output : OutputId{}};
+                                         .output = ofTile.isValid() ? ofTile
+                                             : grabbed              ? grabbed->output
+                                                                    : OutputId{}};
     const std::uint64_t txId = beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1),
                                                       LayoutTransactionManager::kInteractiveResizeTimeoutNs);
     if (txId != 0 && m_interactiveGrab.kind == InteractiveGrabKind::Resize && !m_interactiveGrab.handledByPlacement
@@ -17136,7 +17169,7 @@ void Compositor::refreshTreeWindowGeometry(SurfaceId surfaceId)
     // A subsurface can leave while its client disconnects or the compositor shuts down. Placement hears of the
     // frame only from a live compositor.
     if (frameChanged && !m_shuttingDown) {
-        syncViewOutputToClientFrame(viewId);
+        syncViewOutputToClientFrame(viewId, /*moved=*/false);
     }
     if (frameChanged && !m_shuttingDown && m_placementObserver.onViewGeometryChanged) {
         if (const ViewHot* const changed = m_views.hot(viewId)) {
@@ -17278,14 +17311,15 @@ void Compositor::cropViewUntilLayoutCompletes(ViewId viewId)
     setViewContentClipped(*vh, true);
 }
 
-bool Compositor::releaseViewFromLayoutTransaction(ViewId viewId, const RectI& geometry)
+bool Compositor::releaseViewFromLayoutTransaction(ViewId viewId, const RectI& geometry, OutputId layoutOutput)
 {
     if (const LayoutTransactionEntry* const entry = m_layoutTransactions.entryFor(viewId);
         entry && entry->isXwayland && entry->lockedCommit.isValid()) {
         cropViewUntilLayoutCompletes(viewId);
     }
     m_layoutTransactions.removeView(*this, viewId);
-    const bool changed = setViewGeometry(viewId, geometry, /*interactive=*/false, /*forceConfigure=*/true);
+    const bool changed = setViewGeometry(viewId, geometry, /*interactive=*/false, /*forceConfigure=*/true,
+                                         /*skipAnimation=*/false, layoutOutput);
     // Observers of the geometry can change the view slots, so the view is read again. The crop
     // clips to the new geometry, or ends when the committed content fits it.
     if (ViewHot* const vh = m_views.hot(viewId)) {
@@ -17426,7 +17460,11 @@ void Compositor::placeFullscreenView(const LayoutTransactionTarget& target)
     if (!vh || !vh->mapped) {
         return;
     }
-    if (const OutputId output = outputForFrame(target.targetGeometry); output.isValid() && output != vh->output) {
+    OutputId output = outputForFrame(target.targetGeometry);
+    if (const OutputId ofTile = tileOutput(target.view, target.output); output.isValid() && ofTile.isValid()) {
+        output = ofTile;
+    }
+    if (output.isValid() && output != vh->output) {
         (void)moveStateToOutput(target.view, vh->output, output);
         (void)setViewFullscreen(target.view, true, /*forceConfigure=*/false, output);
         // The layout moved the view, so the new output is its own.
@@ -17438,22 +17476,24 @@ void Compositor::placeFullscreenView(const LayoutTransactionTarget& target)
         keepTabFrameSize(target.view, target.placeFrame);
         storePlace(target.view, placeGeometry(target.view, target.placeFrame));
     }
-    keepGrabLayout(target.view, ownGeometry(target.view), outputForFrame(target.targetGeometry), {});
+    keepGrabLayout(target.view, ownGeometry(target.view), output, {});
     if (const ViewHot* const placed = m_views.hot(target.view); placed && placed->toplevel.isValid()) {
         m_xdgSessionManagement.onToplevelStateChanged(placed->toplevel, /*persistNow=*/true);
     }
 }
 
 void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& targetRect, bool cropLateClient,
-                                              std::uint32_t expectedSerial, const RectI& placeFrame)
+                                              std::uint32_t expectedSerial, const RectI& placeFrame,
+                                              OutputId layoutOutput)
 {
     ViewHot* const vh = m_views.hot(viewId);
     if (!vh) {
         return;
     }
+    const OutputId ofTile = tileOutput(viewId, layoutOutput);
+    const OutputId targetOutput = ofTile.isValid() ? ofTile : outputForFrame(targetRect);
     // The places that a maximized or fullscreen view goes back to follow it to the output of the target.
-    if (const OutputId targetOutput = outputForFrame(targetRect);
-        targetOutput.isValid() && targetOutput != vh->output) {
+    if (targetOutput.isValid() && targetOutput != vh->output) {
         (void)moveStateToOutput(viewId, vh->output, targetOutput);
     }
     const RectI oldGeom = vh->geometry;
@@ -17483,7 +17523,10 @@ void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& target
     const OutputId prevOutput = vh->output;
     if (vh->surface.isValid()) {
         syncSurfaceTreeMoved(vh->surface);
-        syncViewOutputToFrame(viewId);
+        if (targetOutput.isValid()) {
+            vh->output = targetOutput;
+        }
+        finishViewOutputChange(viewId, prevOutput);
     }
     if (!placeFrame.isEmpty()) {
         // The view goes back to that place, and its tab group has it. The border depends on the output, so this is
@@ -17668,13 +17711,13 @@ bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std:
     // The end of the resize replaces the target of an open layout, so the resize starts from it.
     const LayoutTransactionEntry* const layout = m_layoutTransactions.entryFor(viewId);
     m_interactiveGrab.startGeometry = layout ? layout->targetGeometry : requestedGeometry(viewId);
+    m_interactiveGrab.startOutput = layout && layout->output.isValid() ? layout->output : vh->output;
     m_interactiveGrab.startPlace = ownGeometry(viewId);
     keepGrabTabInsets();
     // A tab in an open layout has the place that the layout gives it.
     (void)takeWaitingPlace(viewId);
     m_interactiveGrab.startTabWidth = vh->tabWidth;
     m_interactiveGrab.startTabHeight = vh->tabHeight;
-    m_interactiveGrab.startOutput = vh->output;
     m_interactiveGrab.startedMaximized = isViewMaximized(viewId);
     m_interactiveGrab.startedFullscreen = isViewFullscreen(viewId);
     m_interactiveGrab.lastRequestedGeometry = m_interactiveGrab.startGeometry;
@@ -18269,7 +18312,9 @@ RectI Compositor::settleGrabGeometry(const InteractiveGrabState& grab, bool canc
         // An X11 window gets no other configure when the layout completes, so it must not get the old size here.
         const RectI target = waiting->targetGeometry;
         storePlace(grab.view, grab.startPlace);
-        if (const OutputId output = outputForFrame(target); output.isValid() && output != vh->output) {
+        const OutputId ofTile = tileOutput(grab.view, waiting->output);
+        if (const OutputId output = ofTile.isValid() ? ofTile : outputForFrame(target);
+            output.isValid() && output != vh->output) {
             (void)moveStateToOutput(grab.view, vh->output, output);
         }
         storePlace(grab.view, takeWaitingPlace(grab.view));
@@ -18425,10 +18470,17 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
                     (void)m_xdgShell.sendToplevelStateConfigure(vh->toplevel);
                 }
             } else if (!grab.handledByPlacement) {
+                // The place of the start belongs to its output. The area of a state is that of the output that the view
+                // is on. All other places belong to the output that the tile has now.
+                const bool isInState = isViewMaximized(grab.view) || isViewFullscreen(grab.view);
+                const OutputId home = cancelled ? tileOutput(grab.view, grab.startOutput)
+                    : isInState                 ? OutputId{}
+                                                : ownTileOutput(grab.view);
                 const RectI finalRect = settleGrabGeometry(grab, cancelled);
                 // The view takes finalRect at once, so the cancel sends it nothing first.
                 m_layoutTransactions.cancelView(*this, grab.view);
-                (void)setViewGeometry(grab.view, finalRect, /*interactive=*/false, /*forceConfigure=*/true);
+                (void)setViewGeometry(grab.view, finalRect, /*interactive=*/false, /*forceConfigure=*/true,
+                                      /*skipAnimation=*/false, home);
                 // The cancel cropped the view at its old geometry. The client can have drawn
                 // finalRect already, and then no commit follows to end the crop. Observers of
                 // the geometry can change the view slots, so the view is read again.
@@ -18449,7 +18501,13 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
                 finalRect.width = vh->geometry.width;
                 finalRect.height = vh->geometry.height;
             }
-            (void)setViewGeometry(grab.view, finalRect, /*interactive=*/false);
+            // A cancelled move gives a tile back to the output of its layout. settleGrabGeometry() gives an X11 window
+            // the target of a layout that waits.
+            const LayoutTransactionEntry* const waiting =
+                vh->isXwayland ? m_layoutTransactions.entryFor(grab.view) : nullptr;
+            const OutputId home = waiting ? waiting->output : grab.startOutput;
+            (void)setViewGeometry(grab.view, finalRect, /*interactive=*/false, /*forceConfigure=*/false,
+                                  /*skipAnimation=*/false, cancelled ? tileOutput(grab.view, home) : OutputId{});
         }
     }
 

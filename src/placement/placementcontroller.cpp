@@ -3446,8 +3446,11 @@ void PlacementController::reportMinSizeIfChanged(ViewId id)
 void PlacementController::recordEngineMoveTargets(const std::vector<LayoutTransactionTarget>& targets)
 {
     for (const LayoutTransactionTarget& target : targets) {
-        const QString dest = screenIdAtRect(target.targetGeometry);
-        const std::uint64_t moved = m_compositor->shownTabFor(target.view).raw;
+        const ViewId shown = m_compositor->shownTabFor(target.view);
+        const std::uint64_t moved = shown.raw;
+        // A scrolled column can lie over another output, and it stays on the output of its strip.
+        const OutputId ofTile = m_compositor->tileOutput(shown, target.output);
+        const QString dest = ofTile.isValid() ? screenIdForOutput(ofTile) : screenIdAtRect(target.targetGeometry);
         if (!dest.isEmpty() && dest != m_viewLastScreen.value(moved)) {
             m_pendingEngineScreen.insert(moved, dest);
         } else {

@@ -2557,7 +2557,8 @@ void Compositor::placeShownTab(ViewId viewId, RectI groupGeometry, OutputId grou
         target = limitTabContent(viewId, target);
     }
     if (!target.isEmpty() && vh->geometry != target) {
-        (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true, skipAnimation);
+        (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true, skipAnimation,
+                              tileOutput(viewId, output));
     } else {
         settleXwaylandTab(viewId, target);
     }
@@ -2601,6 +2602,7 @@ bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
     bool groupFloating = vh->floating;
     bool groupFloatsWithoutChoice = vh->floatsWithoutChoice;
     bool groupHasTileGeometry = vh->hasTileGeometry;
+    const OutputId groupOutput = ownTileOutput(gh->activeView);
     if (const ViewHot* const activeVh = gh->activeView.isValid() ? m_views.hot(gh->activeView) : nullptr) {
         groupFloating = activeVh->floating;
         groupFloatsWithoutChoice = activeVh->floatsWithoutChoice;
@@ -2609,7 +2611,8 @@ bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
         vh->hasTileGeometry = vh->hasTileGeometry || groupHasTileGeometry;
     }
     if (!groupGeom.isEmpty() && vh->geometry != groupGeom) {
-        (void)setViewGeometry(viewId, groupGeom, /*interactive=*/false, /*forceConfigure=*/true);
+        (void)setViewGeometry(viewId, groupGeom, /*interactive=*/false, /*forceConfigure=*/true,
+                              /*skipAnimation=*/false, groupOutput);
     }
 
     gh = m_tabGroups.hot(groupId);
@@ -3244,7 +3247,8 @@ void Compositor::fitTabToFrame(ViewId viewId, const TabFrames& frames, bool skip
         if (inState) {
             storePlace(viewId, place);
         } else if (const RectI target = limitTabContent(viewId, place); !target.isEmpty() && vh->geometry != target) {
-            (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true, skipAnimation);
+            (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true, skipAnimation,
+                                  ownTileOutput(viewId));
         } else {
             settleXwaylandTab(viewId, target);
         }
