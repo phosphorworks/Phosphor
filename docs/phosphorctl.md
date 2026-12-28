@@ -330,7 +330,7 @@ The function also works while the session is locked.
 phosphorctl assignments states
 ```
 
-The live assignment state of each effective screen on its active desktop.
+The live assignment state of each effective screen on its active desktop. The event changed tells another assignment or algorithm in effect. Another layout of a mode that does not run there, or a mode that the user turns on or off, brings the event rules.changed or settings.changed. The events desktops.changed, layouts.changed and placement.windowsChanged tell another desktop, name or number of windows.
 
 Result: array. One ScreenStateInfo entry for each effective screen.
 
@@ -364,7 +364,7 @@ The function also works while the session is locked.
 phosphorctl assignments resolve [screen] [desktop] [activity]
 ```
 
-What places the windows of a screen.
+What places the windows of a screen. The event changed tells another answer in the current activity. No event tells that an empty `screen` is another one, because placement.focusChanged tells only another window.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -1485,7 +1485,7 @@ The function also works while the session is locked.
 phosphorctl layouts get <id>
 ```
 
-One layout with everything that its file has. For an algorithm, it is the preview with the saved settings.
+One layout with everything that its file has. For an algorithm, it is the preview with the saved settings. The event changed has the ID of a layout that changed. For an algorithm, another number of windows in the settings brings the event settings.changed.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -2487,7 +2487,7 @@ While the session is locked, the function does less.
 phosphorctl placement window <windowId>
 ```
 
-One window.
+One window. The event windowsChanged tells its changes, but not one of only the geometry. For `active`, the event focusChanged tells another window.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -2522,7 +2522,7 @@ While the session is locked, the function does less.
 phosphorctl placement zones [screen]
 ```
 
-The zones of a screen on the desktop that it shows. New gaps or a new free area send no event.
+The zones of a screen on the desktop that it shows. The event windowsChanged tells other windows in them. Other zones bring the event assignments.changed, layouts.changed, desktops.changed or settings.changed. Another free area brings the event screens.changed, and other gaps bring the event settings.changed, layouts.changed or rules.changed. No event comes when the gaps of only one monitor change, because settings.changed has only the settings that settings.get gives. Ask again after such a change. No event tells that an empty `screen` is another one, because placement.focusChanged tells only another window.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -3288,7 +3288,7 @@ The function also works while the session is locked.
 phosphorctl rules list
 ```
 
-The rules in their order. A match can hold the title of a window.
+The rules in their order. A match can hold the title of a window. The event changed tells another answer.
 
 Result: array. One entry for each rule.
 
@@ -3310,7 +3310,7 @@ While the session is locked, the call fails.
 phosphorctl rules get <id>
 ```
 
-One rule.
+One rule. The event changed has the ID of a rule that changed.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -3465,7 +3465,7 @@ The function also works while the session is locked.
 phosphorctl screens get <screen>
 ```
 
-One monitor, or one part of a monitor.
+One monitor, or one part of a monitor. The event changed has the ID of a monitor that changed. No event tells that an empty `screen` is another one, because placement.focusChanged tells only another window.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -3957,7 +3957,7 @@ While the session is locked, the function does less.
 phosphorctl settings schema [keys]
 ```
 
-What each setting takes.
+What each setting takes. No event tells another answer, because it stays the same while the program runs.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -4055,7 +4055,7 @@ The function also works while the session is locked.
 phosphorctl settings runningWindows
 ```
 
-The windows that the compositor has, to choose one for a rule.
+The windows that the compositor has, to choose one for a rule. No event tells another answer, because the program asks the compositor only for this call.
 
 Result: array. One entry for each window.
 
