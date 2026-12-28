@@ -26378,6 +26378,166 @@ return plugin
         QCOMPARE(f.comp.viewFrameGeometry(vid), zone);
     }
 
+    /// A window on every workspace has a zone on one workspace, and the user floats it on the other one. Each workspace
+    /// shows its own state when it comes into view, in the compositor and in the engine.
+    void testEachWorkspaceShowsItsOwnFloat_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::addColumn<bool>("isFloatFirst");
+        for (const auto& [name, mode] :
+             {std::pair("snaps", WorkspaceLayoutMode::Snap), std::pair("scrolls", WorkspaceLayoutMode::Scroll),
+              std::pair("tiles", WorkspaceLayoutMode::Autotile)}) {
+            QTest::addRow("the other one %s", name) << static_cast<int>(mode) << false;
+            QTest::addRow("the other one %s, the float comes first", name) << static_cast<int>(mode) << true;
+        }
+    }
+    void testEachWorkspaceShowsItsOwnFloat()
+    {
+        QFETCH(const int, mode);
+        QFETCH(const bool, isFloatFirst);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-ownfloat")));
+        QVERIFY(f.useMode(QStringLiteral("snapping")));
+        QVERIFY(f.open(0, "app.ownfloat", 300, 200));
+        const ViewId vid = f.comp.stackingOrder().back();
+        const WorkspaceId zoned = f.comp.activeWorkspace();
+        const WorkspaceId other = f.comp.createWorkspace("second");
+        const auto otherMode = static_cast<WorkspaceLayoutMode>(mode);
+        if (otherMode != WorkspaceLayoutMode::Snap) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(other, otherMode,
+                                                  otherMode == WorkspaceLayoutMode::Autotile ? "p6-test-split" : ""));
+        }
+        auto* const windows = f.placement->runtime()->windowTracker();
+        const QString id = f.placement->canonicalIdForView(vid);
+        const auto show = [&f](WorkspaceId workspace) {
+            QVERIFY(f.comp.activateWorkspace(workspace));
+            QVERIFY(f.settle());
+        };
+        const auto floatThere = [&] {
+            show(other);
+            QVERIFY(f.comp.setViewFloating(vid, true));
+            QVERIFY(f.settle());
+        };
+        if (isFloatFirst) {
+            QVERIFY(f.comp.setViewSticky(vid, true));
+            floatThere();
+            const RectI before = f.comp.viewFrameGeometry(vid);
+            show(zoned);
+            // The window has no place here, so it stays where it is.
+            QCOMPARE(f.comp.viewFrameGeometry(vid), before);
+        }
+        QVERIFY(f.snapToFirstZone(vid));
+        const RectI place = f.comp.viewFrameGeometry(vid);
+        if (!isFloatFirst) {
+            QVERIFY(f.comp.setViewSticky(vid, true));
+            floatThere();
+        }
+        for (int round = 0; round < 2; ++round) {
+            show(zoned);
+            QVERIFY(!f.comp.views().hot(vid)->floating);
+            QVERIFY(f.comp.isViewTiled(vid));
+            QVERIFY(!windows->isWindowFloating(id));
+            QVERIFY(!windows->getZoneForWindow(id).isEmpty());
+            QCOMPARE(f.comp.viewFrameGeometry(vid), place);
+            show(other);
+            QVERIFY(f.comp.views().hot(vid)->floating);
+            QVERIFY(!f.comp.isViewTiled(vid));
+            QVERIFY(windows->isWindowFloating(id));
+        }
+    }
+
+    /// The user floats a hidden window whose workspaces tile and snap. The float that waits for the workspace that
+    /// tiles does not hold back a zone on the one that snaps.
+    void testAZoneEndsAFloatThatWaitsForAnotherWorkspace_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::addRow("tiles") << static_cast<int>(WorkspaceLayoutMode::Autotile);
+        QTest::addRow("scrolls") << static_cast<int>(WorkspaceLayoutMode::Scroll);
+    }
+    void testAZoneEndsAFloatThatWaitsForAnotherWorkspace()
+    {
+        QFETCH(const int, mode);
+        const auto otherMode = static_cast<WorkspaceLayoutMode>(mode);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-waitingfloat")));
+        QVERIFY(f.useMode(QStringLiteral("snapping")));
+        QVERIFY(f.open(0, "app.waitingfloat", 300, 200));
+        const ViewId vid = f.comp.stackingOrder().back();
+        const WorkspaceId snaps = f.comp.createWorkspace("snaps");
+        const WorkspaceId other = f.comp.createWorkspace("other");
+        QVERIFY(f.comp.setWorkspaceLayoutMode(other, otherMode,
+                                              otherMode == WorkspaceLayoutMode::Autotile ? "p6-test-split" : ""));
+        const auto show = [&f](WorkspaceId workspace) {
+            QVERIFY(f.comp.activateWorkspace(workspace));
+            QVERIFY(f.settle());
+        };
+        QVERIFY(f.comp.setViewWorkspaces(vid, std::array<WorkspaceId, 2>{other, snaps}));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(vid)->workspace, other);
+        QVERIFY(!f.comp.isViewVisibleOnActiveWorkspace(vid));
+        QVERIFY(f.comp.setViewFloating(vid, true));
+        QVERIFY(f.settle());
+        show(snaps);
+        QVERIFY(f.comp.views().hot(vid)->floating);
+        QVERIFY(f.snapToFirstZone(vid));
+        QVERIFY(!f.comp.views().hot(vid)->floating);
+        QVERIFY(f.comp.isViewTiled(vid));
+        show(other);
+        QVERIFY(f.comp.views().hot(vid)->floating);
+        show(snaps);
+        QVERIFY(!f.comp.views().hot(vid)->floating);
+        QVERIFY(f.comp.isViewTiled(vid));
+    }
+
+    /// Snapping does not know a float from the session of the client. The float stays on each workspace until the
+    /// window gets a zone.
+    void testAFloatOfTheClientSessionEndsOnlyInAZone_data()
+    {
+        QTest::addColumn<bool>("isOnAll");
+        QTest::addColumn<bool>("isMinimized");
+        QTest::addRow("on one workspace") << false << false;
+        QTest::addRow("on all workspaces") << true << false;
+        QTest::addRow("on one workspace, minimized") << false << true;
+        QTest::addRow("on all workspaces, minimized") << true << true;
+    }
+    void testAFloatOfTheClientSessionEndsOnlyInAZone()
+    {
+        QFETCH(const bool, isOnAll);
+        QFETCH(const bool, isMinimized);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-sessionfloat")));
+        QVERIFY(f.useMode(QStringLiteral("snapping")));
+        const QString zone = f.assignColumns(QStringLiteral("OUT-1"));
+        QVERIFY(!zone.isEmpty());
+        const ViewId window = f.openX11("app.session", [&f](ViewId view) {
+            (void)f.comp.setViewFloating(view, true);
+        });
+        QVERIFY(window.isValid());
+        QVERIFY(f.settle());
+        auto* const windows = f.placement->runtime()->windowTracker();
+        const QString id = f.placement->canonicalIdForView(window);
+        QVERIFY(!windows->isWindowFloating(id));
+        const RectI before = f.comp.viewFrameGeometry(window);
+        QVERIFY(f.comp.setViewSticky(window, isOnAll));
+        const WorkspaceId home = f.comp.activeWorkspace();
+        const WorkspaceId other = f.comp.createWorkspace("second");
+        for (const WorkspaceId workspace : {other, home}) {
+            QVERIFY(f.comp.activateWorkspace(workspace));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.views().hot(window)->floating);
+            QCOMPARE(f.comp.viewFrameGeometry(window), before);
+        }
+        QVERIFY(f.comp.setViewMinimized(window, isMinimized));
+        QVERIFY(f.settle());
+        f.placement->runtime()->snapService()->moveWindowToZone(id, zone);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setViewMinimized(window, false));
+        QVERIFY(f.settle());
+        QCOMPARE(windows->getZoneForWindow(id), zone);
+        QVERIFY(!f.comp.views().hot(window)->floating);
+        QVERIFY(f.comp.isViewTiled(window));
+    }
+
     /// The user drags a window out of its zone, and tiling starts while the window is not mapped. A window of the last
     /// session gives it no frame.
     void testAWindowThatMapsAfterTheStartOfTilingGetsATile()

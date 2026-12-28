@@ -836,6 +836,9 @@ private:
     /// Gives a window the zone that waits in its record for the workspace of now. No engine told of the end of its
     /// float, so none gives it the zone.
     void takeZoneOfRecord(ViewId id);
+    /// Ends the float of a window that got a zone. The engine tells no end of a float that it does not know: that of
+    /// another workspace, or one from the session of the client.
+    void endFloatInZone(ViewId id);
     /// Whether the engine still has to hear of the float. A float in a tiling mode ends when the workspace snaps.
     [[nodiscard]] bool isRefusedFloat(ViewId id) const;
     /// True when the window @p id shows and the engine has it without a float.
