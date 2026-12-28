@@ -105,13 +105,21 @@ namespace {
                         field("surfacePackCount", "integer", "The number of packs for windows."),
                         field("pausedSurfaceViews", "integer", "The number of windows whose pack does not move now."),
                         field("pointerPackCount", "integer", "The number of packs for the pointer.")})),
-            function("packs", Allowed, "Gives the IDs of the shader packs and the motion curves.", {},
+            function("packs", Allowed,
+                     "Gives the IDs of the shader packs and the motion curves. The event reloaded tells that the packs "
+                     "changed.",
+                     {},
                      result("The IDs.",
                             {field("animation", "array", "The packs for animations."),
                              field("surface", "array", "The packs for windows."),
                              field("pointer", "array", "The packs for the pointer."),
                              field("curves", "array", "The motion curves.")})),
-            function("windowEffects", Refused, "Gives what the rules and effects do with a window.", {window()},
+            function("windowEffects", Refused,
+                     "Gives what the rules and effects do with a window. The event windows.windowStateChanged tells "
+                     "another opacity, scrollFactor, keepAbove, keepBelow or noBorder, and the event reloaded tells "
+                     "that the rules were loaded again. No event tells another one of the other fields alone, because "
+                     "Phosphor has no signal for them.",
+                     {window()},
                      result("The state of the window. surfacePath and viewTimePaused need the placement engine.",
                             {field("opacity", "number", "From 0 to 1."),
                              field("scrollFactor", "number", "The factor of the scroll speed."),
@@ -186,8 +194,10 @@ namespace {
                         field("settings", "object",
                               "The settings that count for the device, with their names in the configuration. An "
                               "entry of input.devices wins over the settings of the type.")})),
-            function("cursorThemes", Allowed, "Gives the names of the installed cursor themes.", {},
-                     result("The names.")),
+            function("cursorThemes", Allowed,
+                     "Gives the names of the installed cursor themes. No event tells another answer, because Phosphor "
+                     "reads the folders only for this call.",
+                     {}, result("The names.")),
             function("status", Allowed, "Gives the state of the keyboard, the pointer and the cursor.", {},
                      result("The state.",
                             {field("layoutIndex", "integer", "The active keyboard layout, from 0."),
@@ -369,7 +379,10 @@ namespace {
                           true)},
                 result("True."), {noOutput(), notSupported("The output is off, or the hardware refused.")}, Temporary),
             function(
-                "layers", Allowed, "Gives each surface of a panel, a wallpaper or another part of the shell.",
+                "layers", Allowed,
+                "Gives each surface of a panel, a wallpaper or another part of the shell. The event outputChanged "
+                "tells that they leave other space for the windows. No event tells another change, because Phosphor "
+                "has no signal for these surfaces.",
                 {argument("output", "The name of an output, such as DP-1, or its ID. Empty: all outputs.", QString())},
                 result("The surfaces.",
                        {field("output", "string", "The name of the output."),
@@ -514,6 +527,10 @@ namespace {
                      result("The state. While the session is locked, no window has its title, tag or description.",
                             {field("socket", "string", "The name of the Wayland socket."), field("debugMode", "string"),
                              field("outputs", "array"), field("views", "array", "The windows."),
+                             privateField("views.title", "string", "The title."),
+                             privateField("views.windowTag", "string", "The tag that the app gave the window."),
+                             privateField("views.windowDescription", "string",
+                                          "The description that the app gave the window."),
                              field("surfaces", "array"), field("stats", "object", "The counters of the renderer."),
                              field("gpuMemory", "object"), field("vulkan", "boolean", "The renderer uses Vulkan."),
                              field("validation", "boolean", "The validation layers are active."),

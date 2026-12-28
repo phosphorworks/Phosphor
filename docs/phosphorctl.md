@@ -604,7 +604,7 @@ While the session is locked, the call fails.
 phosphorctl binds actions
 ```
 
-Gives each action that a bind can have. The actions of plugins are not in it.
+Gives each action that a bind can have. The actions of plugins are not in it. No event tells another answer, because it belongs to the version of Phosphor.
 
 Result: array. The actions.
 
@@ -739,7 +739,7 @@ While the session is locked, the call fails.
 phosphorctl config get <path>
 ```
 
-Gives one setting of the configuration.
+Gives one setting of the configuration. The event changed names the settings with another value. No event tells another default or saved alone.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -852,7 +852,7 @@ While the session is locked, the call fails.
 phosphorctl config validate [path]
 ```
 
-Examines a configuration file. Nothing changes.
+Examines a configuration file. Nothing changes. The event reloaded tells that Phosphor read the file of the session again, and the event changed tells most changes by config.set and config.unset. No event tells a change of another file, because Phosphor reads it only for this call.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -875,7 +875,7 @@ While the session is locked, the call fails.
 phosphorctl config schema
 ```
 
-Gives the JSON Schema of the configuration file.
+Gives the JSON Schema of the configuration file. No event tells another answer, because it belongs to the version of Phosphor.
 
 Result: object. The JSON Schema.
 
@@ -887,7 +887,7 @@ While the session is locked, the call fails.
 phosphorctl config diagnostics
 ```
 
-Gives the state of the configuration file and of the renderer.
+Gives the state of the configuration file and of the renderer. The event reloaded tells that Phosphor read the file again, and changed names the settings with another value. No event tells another change, such as the end of lastError after config.set.
 
 Result: object. The state.
 
@@ -1053,7 +1053,7 @@ The function also works while the session is locked.
 phosphorctl effects packs
 ```
 
-Gives the IDs of the shader packs and the motion curves.
+Gives the IDs of the shader packs and the motion curves. The event reloaded tells that the packs changed.
 
 Result: object. The IDs.
 
@@ -1072,7 +1072,7 @@ The function also works while the session is locked.
 phosphorctl effects windowEffects <windowId>
 ```
 
-Gives what the rules and effects do with a window.
+Gives what the rules and effects do with a window. The event windows.windowStateChanged tells another opacity, scrollFactor, keepAbove, keepBelow or noBorder, and the event reloaded tells that the rules were loaded again. No event tells another one of the other fields alone, because Phosphor has no signal for them.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -1303,7 +1303,7 @@ The function also works while the session is locked.
 phosphorctl input cursorThemes
 ```
 
-Gives the names of the installed cursor themes.
+Gives the names of the installed cursor themes. No event tells another answer, because Phosphor reads the folders only for this call.
 
 Result: array of string. The names.
 
@@ -2137,7 +2137,7 @@ The value is temporary. The function also works while the session is locked.
 phosphorctl outputs layers [output]
 ```
 
-Gives each surface of a panel, a wallpaper or another part of the shell.
+Gives each surface of a panel, a wallpaper or another part of the shell. The event outputChanged tells that they leave other space for the windows. No event tells another change, because Phosphor has no signal for these surfaces.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -3115,6 +3115,8 @@ Result: object. The state.
 | `enabledCount` | integer | The number of plugins that run. |
 | `paths` | array; not in a reduced answer | The folders of the plugins. |
 | `plugins` | array | The plugins, as plugins.list gives them. |
+| `plugins.path` | string; not in a reduced answer | The file of the plugin. |
+| `plugins.lastError` | string; not in a reduced answer | The last error of the script. It can name the file. |
 
 While the session is locked, the function does less.
 
@@ -3124,7 +3126,7 @@ While the session is locked, the function does less.
 phosphorctl plugins list
 ```
 
-Gives each plugin.
+Gives each plugin. The event changed tells that one came, went, started, stopped or was read again. No event tells another lastError or another number alone, because a call of the plugin can change them each time.
 
 Result: array. The plugins.
 
@@ -3168,6 +3170,8 @@ Result: object. The state after the change.
 | `enabledCount` | integer | The number of plugins that run. |
 | `paths` | array; not in a reduced answer | The folders of the plugins. |
 | `plugins` | array | The plugins, as plugins.list gives them. |
+| `plugins.path` | string; not in a reduced answer | The file of the plugin. |
+| `plugins.lastError` | string; not in a reduced answer | The last error of the script. It can name the file. |
 
 While the session is locked, the call fails.
 
@@ -3665,7 +3669,7 @@ The function also works while the session is locked.
 phosphorctl session inhibitors
 ```
 
-Gives everything that stops the idle time now.
+Gives everything that stops the idle time now. The event idleChanged tells that the number changed.
 
 Result: array. The inhibitors.
 
@@ -4177,7 +4181,7 @@ The function also works while the session is locked.
 phosphorctl shortcuts list <sessionId>
 ```
 
-Gives the shortcuts of a session.
+Gives the shortcuts of a session. The event shortcutsChanged tells that they changed.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -4206,7 +4210,7 @@ The function also works while the session is locked.
 phosphorctl shortcuts sessions
 ```
 
-Gives each shortcut session.
+Gives each shortcut session. The event shortcutsChanged tells that the shortcuts of one changed. No event tells that a session came or went, because Phosphor has no signal for it.
 
 Result: array. The sessions.
 
@@ -4658,7 +4662,7 @@ While the session is locked, the function does less.
 phosphorctl windows get <windowId>
 ```
 
-Gives one window.
+Gives one window. The event windowStateChanged and the other events of the windows have its ID.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -4731,7 +4735,7 @@ While the session is locked, the function does less.
 phosphorctl windows active
 ```
 
-Gives the window with the focus.
+Gives the window with the focus. The event windowFocused tells that it is another one.
 
 Result: object. The window, or an empty object when no window has the focus. While the session is locked, the private fields are absent.
 
@@ -6161,7 +6165,7 @@ The value is saved. While the session is locked, the call fails.
 phosphorctl workspaces layoutMode <workspace>
 ```
 
-Gives the layout mode of a workspace.
+Gives the layout mode of a workspace. The event workspacesUpdated also tells another mode.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -6323,7 +6327,7 @@ The value is temporary. While the session is locked, the call fails.
 phosphorctl workspaces privateTags
 ```
 
-Gives the tags that workspaces.setTagPrivate hides.
+Gives the tags that workspaces.setTagPrivate hides. The event settingsChanged also tells other ones.
 
 Result: array of string. The tags.
 
@@ -6355,7 +6359,7 @@ The value is temporary. While the session is locked, the call fails.
 phosphorctl workspaces privacyRedactionMode
 ```
 
-Gives how screen capture hides a private window.
+Gives how screen capture hides a private window. The event settingsChanged also tells another mode.
 
 Result: object. The mode.
 
@@ -6383,6 +6387,9 @@ Result: object. The state. While the session is locked, no window has its title,
 | `workspaces` | array | The workspaces, as workspaces.list gives them. |
 | `tags` | object | The tags, as workspaces.listTags gives them. |
 | `windows` | array | The windows, with a part of the fields of windows.list. |
+| `windows.title` | string; not in a reduced answer | The title. |
+| `windows.windowTag` | string; not in a reduced answer | The tag that the app gave the window. |
+| `windows.windowDescription` | string; not in a reduced answer | The description that the app gave the window. |
 | `tabGroups` | array | The tab groups, as windows.listGroups without their places. |
 | `portals` | array | The portals, as windows.listPortals gives them. |
 | `scratchpads` | array | The scratchpads, as windows.listScratchpads gives them. |

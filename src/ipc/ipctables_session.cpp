@@ -40,7 +40,10 @@ namespace {
         {
             function("list", Refused, "Gives each bind.", {}, result("The binds.", bindFields())),
             function(
-                "actions", Allowed, "Gives each action that a bind can have. The actions of plugins are not in it.", {},
+                "actions", Allowed,
+                "Gives each action that a bind can have. The actions of plugins are not in it. No event tells another "
+                "answer, because it belongs to the version of Phosphor.",
+                {},
                 result("The actions.",
                        {field("name", "string", "The first word of the action in a bind and in binds.run."),
                         field("arguments", "array",
@@ -127,7 +130,10 @@ namespace {
         {
             function("list", Refused, "Gives the configuration that applies now.", {},
                      result("Each section of the configuration, and these fields.", configFields())),
-            function("get", Refused, "Gives one setting of the configuration.", {setting()},
+            function("get", Refused,
+                     "Gives one setting of the configuration. The event changed names the settings with another "
+                     "value. No event tells another default or saved alone.",
+                     {setting()},
                      result("The setting. A setting with no value has null.",
                             {field("value", "",
                                    "The value that the configuration gives. A change by another function is not in it, "
@@ -161,16 +167,26 @@ namespace {
                      "Reads only the changed files of the placement engine: settings, rules, layouts and scripts.", {},
                      result("True."),
                      {error(PhosphorIpc::ErrorCode::Unavailable, "The placement engine does not run.")}),
-            function("validate", Refused, "Examines a configuration file. Nothing changes.",
+            function("validate", Refused,
+                     "Examines a configuration file. Nothing changes. The event reloaded tells that Phosphor read the "
+                     "file of the session again, and the event changed tells most changes by config.set and "
+                     "config.unset. No event tells a change of another file, because Phosphor reads it only for this "
+                     "call.",
                      {argument("path", "The file. An empty path is the file of the session.", QString())},
                      result("The findings.",
                             {field("valid", "boolean", "The file has no error."),
                              field("path", "string", "The file that Phosphor examined."),
                              field("errors", "array", "The errors, each with path, severity and message."),
                              field("warnings", "array", "The warnings, in the same form.")})),
-            function("schema", Refused, "Gives the JSON Schema of the configuration file.", {},
-                     result("The JSON Schema.")),
-            function("diagnostics", Refused, "Gives the state of the configuration file and of the renderer.", {},
+            function("schema", Refused,
+                     "Gives the JSON Schema of the configuration file. No event tells another answer, because it "
+                     "belongs to the version of Phosphor.",
+                     {}, result("The JSON Schema.")),
+            function("diagnostics", Refused,
+                     "Gives the state of the configuration file and of the renderer. The event reloaded tells "
+                     "that Phosphor read the file again, and changed names the settings with another value. No event "
+                     "tells another change, such as the end of lastError after config.set.",
+                     {},
                      result("The state.",
                             configFields()
                                 + QList<IpcResultField>{field("configWatchReload", "boolean",
@@ -224,7 +240,9 @@ namespace {
             field("pluginCount", "integer", "The number of plugins."),
             field("enabledCount", "integer", "The number of plugins that run."),
             privateField("paths", "array", "The folders of the plugins."),
-            field("plugins", "array", "The plugins, as plugins.list gives them.")};
+            field("plugins", "array", "The plugins, as plugins.list gives them."),
+            privateField("plugins.path", "string", "The file of the plugin."),
+            privateField("plugins.lastError", "string", "The last error of the script. It can name the file.")};
 }
 
 [[nodiscard]] Table pluginsTable()
@@ -243,7 +261,12 @@ namespace {
         {
             function("status", Reduced, "Gives the state of all plugins and their limits.", {},
                      result("The state.", pluginStatusFields())),
-            function("list", Reduced, "Gives each plugin.", {}, result("The plugins.", pluginFields())),
+            function(
+                "list", Reduced,
+                "Gives each plugin. The event changed tells that one came, went, started, stopped or was read "
+                "again. No event tells another lastError or another number alone, because a call of the plugin can "
+                "change them each time.",
+                {}, result("The plugins.", pluginFields())),
             function("reload", Refused, "Reads all plugins again.", {},
                      result("The state after the change.", pluginStatusFields())),
             function("enable", Refused, "Starts a plugin.", {plugin()}, result("True."),
@@ -357,14 +380,17 @@ namespace {
             function("releaseIdle", Allowed, "Ends a hold of session.inhibitIdle. Other apps end their own inhibitors.",
                      {argument("id", "The ID that session.inhibitIdle gave.")}, result("True."),
                      {error(IpcErrorCode::NoIdleHold, "There is no such hold, or it ended.")}),
-            function("inhibitors", Reduced, "Gives everything that stops the idle time now.", {},
-                     result("The inhibitors.",
-                            {field("id", "string"),
-                             field("app", "string", "The app or the program. Empty: Phosphor does not know it."),
-                             field("kind", "string",
-                                   "command for session.inhibitIdle, dbus for org.freedesktop.ScreenSaver, or wayland "
-                                   "for a visible window."),
-                             privateField("reason", "string", "The reason. Empty: the app gave none.")})),
+            function(
+                "inhibitors", Reduced,
+                "Gives everything that stops the idle time now. The event idleChanged tells that the number changed.",
+                {},
+                result("The inhibitors.",
+                       {field("id", "string"),
+                        field("app", "string", "The app or the program. Empty: Phosphor does not know it."),
+                        field("kind", "string",
+                              "command for session.inhibitIdle, dbus for org.freedesktop.ScreenSaver, or wayland "
+                              "for a visible window."),
+                        privateField("reason", "string", "The reason. Empty: the app gave none.")})),
             function("captures", Reduced,
                      "Gives each open capture of an output or a window. The previews of the shell are captures too.",
                      {},
@@ -456,10 +482,14 @@ namespace {
                                "At most 128 objects, each with id, and also description and preferredTrigger.")},
                      result("The shortcuts.", shortcutFields()),
                      {noSession, invalidArgument("An entry is not possible, or two have the same ID.")}),
-            function("list", Allowed, "Gives the shortcuts of a session.", {session()},
-                     result("The shortcuts.", shortcutFields()),
+            function("list", Allowed,
+                     "Gives the shortcuts of a session. The event shortcutsChanged tells that they changed.",
+                     {session()}, result("The shortcuts.", shortcutFields()),
                      {noSession, invalidArgument("The ID is not possible.")}),
-            function("sessions", Allowed, "Gives each shortcut session.", {},
+            function("sessions", Allowed,
+                     "Gives each shortcut session. The event shortcutsChanged tells that the shortcuts of one changed. "
+                     "No event tells that a session came or went, because Phosphor has no signal for it.",
+                     {},
                      result("The sessions.",
                             {field("sessionId", "string"), field("appId", "string"),
                              field("shortcutCount", "integer", "The number of shortcuts."),

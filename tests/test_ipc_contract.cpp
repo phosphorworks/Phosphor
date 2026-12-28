@@ -90,6 +90,43 @@ using namespace Phosphor::LockTest;
 
 namespace Phosphor::IpcContractTest {
 
+/// The names of the members of an answer, with a dot before those of an inner object. A list has those of its entries.
+QSet<QString> pathsOf(const QJsonValue& value, const QString& prefix = {})
+{
+    QSet<QString> paths;
+    if (value.isArray()) {
+        const QJsonArray entries = value.toArray();
+        for (const QJsonValue& entry : entries) {
+            paths.unite(pathsOf(entry, prefix));
+        }
+        return paths;
+    }
+    const QJsonObject object = value.toObject();
+    for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+        const QString path = prefix + it.key();
+        paths.insert(path);
+        paths.unite(pathsOf(it.value(), path + QLatin1Char('.')));
+    }
+    return paths;
+}
+
+/// The value at the first place that has @p path, as pathsOf() gives it.
+QJsonValue valueAt(const QJsonValue& value, const QString& path)
+{
+    if (value.isArray()) {
+        const QJsonArray entries = value.toArray();
+        for (const QJsonValue& entry : entries) {
+            if (const QJsonValue found = valueAt(entry, path); !found.isUndefined()) {
+                return found;
+            }
+        }
+        return QJsonValue::Undefined;
+    }
+    const qsizetype dot = path.indexOf(QLatin1Char('.'));
+    const QJsonValue member = value.toObject().value(dot < 0 ? path : path.first(dot));
+    return dot < 0 ? member : valueAt(member, path.sliced(dot + 1));
+}
+
 /// Settings and state in a directory of the test, so that no run sees those of the user or of another run.
 class ScopedHome
 {
@@ -517,6 +554,8 @@ inline QProcessEnvironment shellEnvironment(const Fixture& fixture)
 
 using Ctl = IpcContractTest::Ctl;
 using Fixture = IpcContractTest::Fixture;
+using IpcContractTest::pathsOf;
+using IpcContractTest::valueAt;
 
 class TestIpcContract : public QObject
 {
@@ -704,7 +743,9 @@ private Q_SLOTS:
             {"outputs.profiles"},
             {"outputs.applyProfile", {QStringLiteral("notes"), 0}},
             {"plugins.status"},
-            {"plugins.reload"},
+            {"plugins.list"},
+            // It drops the plugin of the test, which has no file.
+            {"plugins.reload", {}, {QStringLiteral("plugins.path"), QStringLiteral("plugins.lastError")}},
             {"shortcuts.bind", {sid, QJsonArray{shortcut}}},
             {"shortcuts.list", {sid}},
             {"shortcuts.sessions"},
@@ -740,12 +781,13 @@ private Q_SLOTS:
                         {pad, win, QStringLiteral("global"), QString()})
                      .isError());
         QStringList wrong;
-        // Without a renderer, a plugin or an input device, these give an error or an empty list. For session.status,
-        // see the end of the test.
+        QVERIFY(f.plugins->loadPluginSource(QStringLiteral("notes"), QByteArrayLiteral("return { id = \"notes\" }")));
+        // Without a renderer, an action of a plugin or an input device, these give an error or an empty list. For
+        // session.status, see the end of the test.
         QSet<QString> checked{QStringLiteral("test.capture"), QStringLiteral("test.renderNow"),
                               QStringLiteral("test.recordStart"), QStringLiteral("test.recordStop"),
-                              QStringLiteral("plugins.list"), QStringLiteral("plugins.invoke"),
-                              QStringLiteral("input.devices"), QStringLiteral("session.status"),
+                              QStringLiteral("plugins.invoke"), QStringLiteral("input.devices"),
+                              QStringLiteral("session.status"),
                               // It needs a panel: thePartsOfTheShellAreListed() has it.
                               QStringLiteral("outputs.layers"),
                               // They need a session manager: anIdleHoldStopsTheIdleTime() has them.
@@ -766,9 +808,16 @@ private Q_SLOTS:
             }
             const QJsonObject answer = objectOf(reply.result);
             const QStringList keys = answer.keys();
-            const QSet<QString> found(keys.cbegin(), keys.cend());
+            QSet<QString> found(keys.cbegin(), keys.cend());
+            // The table can name a member of an inner object or of the entries of an inner list.
+            const QSet<QString> inner = pathsOf(reply.result);
+            for (const QString& path : std::as_const(described)) {
+                if (path.contains(QLatin1Char('.')) && inner.contains(path)) {
+                    found.insert(path);
+                }
+            }
             for (const PhosphorIpc::IpcResultField& field : info->result.fields) {
-                if (found.contains(field.name) && !typeFits(field.type, answer.value(field.name))) {
+                if (found.contains(field.name) && !typeFits(field.type, valueAt(reply.result, field.name))) {
                     wrong.append(QStringLiteral("%1: %2 is no %3").arg(name, field.name, field.type));
                 }
             }
@@ -806,6 +855,113 @@ private Q_SLOTS:
         found.sort();
         described.sort();
         QCOMPARE(described, found);
+    }
+
+    /// A client that reads the table knows which fields wait for the unlock.
+    void theTablesMarkWhatALockedAnswerLeavesOut()
+    {
+        Fixture f;
+        f.session = std::make_unique<SessionManager>(&f.s.comp);
+        QVERIFY(f.init());
+        QVERIFY(f.session->start());
+        QVERIFY(!f.call(QStringLiteral("session"), QStringLiteral("inhibitIdle"), {QStringLiteral("Film"), 0, false})
+                     .isError());
+        QVERIFY(f.plugins->loadPluginSource(QStringLiteral("notes"), QByteArrayLiteral("return { id = \"notes\" }")));
+        const QString win = f.stableId();
+        const QString windows = QStringLiteral("windows");
+        QVERIFY(!f.call(windows, QStringLiteral("createGroup"), {win}).isError());
+        QVERIFY(!f.call(windows, QStringLiteral("createPortal"), {win, 0, 0, 0, 0}).isError());
+        QVERIFY(!f.call(windows, QStringLiteral("bindScratchpad"),
+                        {QStringLiteral("notes"), win, QStringLiteral("global"), QString()})
+                     .isError());
+        // It needs a client: capturesAreListed() of test_phase13a_capture_vrr_tearing has it.
+        const QStringList empty{QStringLiteral("session.captures")};
+        struct Query
+        {
+            QString target;
+            PhosphorIpc::IpcFunctionInfo info;
+            QSet<QString> open;
+        };
+        const auto ask = [&f, &win](const Query& query) {
+            const bool isOfWindow = query.target == QLatin1String("windows") && query.info.name == QLatin1String("get");
+            return pathsOf(f.call(query.target, query.info.name, isOfWindow ? QJsonArray{win} : QJsonArray()).result);
+        };
+        std::vector<Query> queries;
+        for (auto it = f.targets.cbegin(); it != f.targets.cend(); ++it) {
+            for (const PhosphorIpc::IpcFunctionInfo& info : f.router.functionInfo(it.key())) {
+                const QString name = it.key() + QLatin1Char('.') + info.name;
+                if (info.lockClass == PhosphorIpc::IpcLockClass::Reduced && !empty.contains(name)
+                    && info.description.startsWith(QLatin1String("Gives "))) {
+                    Query query{.target = it.key(), .info = info, .open = {}};
+                    query.open = ask(query);
+                    QVERIFY2(!query.open.isEmpty(), qPrintable(name));
+                    queries.push_back(std::move(query));
+                }
+            }
+        }
+        QVERIFY(queries.size() > 5);
+        LockScreen lock;
+        QVERIFY(lock.lock(f.s.comp));
+        QStringList wrong;
+        for (const Query& query : queries) {
+            QSet<QString> marked;
+            for (const PhosphorIpc::IpcResultField& field : query.info.result.fields) {
+                if (field.isPrivate) {
+                    marked.insert(field.name);
+                }
+            }
+            const QSet<QString> leftOut = query.open - ask(query);
+            if (leftOut != marked) {
+                const auto text = [](const QSet<QString>& names) {
+                    return QStringList(names.values()).join(QLatin1Char(' '));
+                };
+                wrong.append(QStringLiteral("%1.%2 leaves out: %3, marked: %4")
+                                 .arg(query.target, query.info.name, text(leftOut), text(marked)));
+            }
+        }
+        lock.unlock(f.s.comp);
+        QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(QLatin1Char('\n'))));
+    }
+
+    /// A client that keeps an answer needs to know when it is another one. The event of the query tells it, or the
+    /// description names another event or the reason why there is none.
+    void eachQueryHasAnEventOrTellsWhyNot()
+    {
+        Fixture f;
+        QVERIFY(f.init());
+        // They change something, and their description starts as that of a query.
+        const QStringList actions{QStringLiteral("windows.addTag"), QStringLiteral("windows.focusDirection")};
+        QStringList silent;
+        int queries = 0;
+        for (auto it = f.targets.cbegin(); it != f.targets.cend(); ++it) {
+            if (it.key() == QLatin1String("test")) {
+                continue; // Only a test session has it.
+            }
+            QSet<QString> told;
+            // A description names an event of its target, or of another one with the name of that target.
+            QStringList events{QStringLiteral("No event"), QStringLiteral("event windows.windowStateChanged")};
+            for (const PhosphorIpc::IpcEventInfo& event : f.router.eventInfo(it.key())) {
+                told.insert(event.query);
+                events.append(QStringLiteral("event ") + event.name);
+            }
+            for (const PhosphorIpc::IpcFunctionInfo& info : f.router.functionInfo(it.key())) {
+                const QString name = it.key() + QLatin1Char('.') + info.name;
+                const bool isQuery = info.description.startsWith(QLatin1String("Gives "))
+                    || info.description.startsWith(QLatin1String("Examines "));
+                if (!isQuery || info.effect || actions.contains(name)) {
+                    continue;
+                }
+                ++queries;
+                const bool isExplained = std::ranges::any_of(events, [&info](const QString& event) {
+                    return info.description.contains(event);
+                });
+                if (!told.contains(info.name) && !isExplained) {
+                    silent.append(name);
+                }
+            }
+        }
+        QCOMPARE(silent, QStringList{});
+        QVERIFY(queries > 30);
     }
 
     /// docs/phosphorctl.md and the man page come from this file. After a change of a function, build this test, run it
