@@ -1453,24 +1453,14 @@ void PlacementController::connectRuntimeSignals()
                              }
                              std::vector<LayoutTransactionTarget> targets;
                              targets.reserve(static_cast<std::size_t>(plan.tiles.size()));
-                             struct NotHeard
-                             {
-                                 ViewId view;
-                                 QString screenId;
-                                 bool isInStrip;
-                             };
-                             std::vector<NotHeard> notHeardByStrip;
-                             const std::uint64_t layout = ++m_lastTileBatch;
-                             for (const auto& tile : plan.tiles) {
-                                 m_tileBatches.insert(tile.screenId, layout);
-                             }
+                             std::vector<ViewId> notHeardByStrip;
                              for (const auto& tile : plan.tiles) {
                                  const ViewId vid = PhosphorHost::toViewId(tile.windowId);
                                  if (!m_compositor->views().hot(vid)) {
                                      continue;
                                  }
                                  if (!takeMaximizeOfStrip(vid, tile.screenId, tile.maximizedToEdges)) {
-                                     notHeardByStrip.emplace_back(vid, tile.screenId, tile.maximizedToEdges);
+                                     notHeardByStrip.push_back(vid);
                                  }
                                  if (!self || !m_running || !m_compositor) {
                                      return;
@@ -1535,13 +1525,9 @@ void PlacementController::connectRuntimeSignals()
                                  recordEngineMoveTargets(targets);
                                  (void)m_compositor->beginLayoutTransaction(targets);
                              }
-                             // Each call can give the strip a new layout, so this comes after the present one. A new
-                             // layout of a screen has the states of all its windows.
-                             for (const NotHeard& news : notHeardByStrip) {
-                                 if (m_tileBatches.value(news.screenId) != layout) {
-                                     continue;
-                                 }
-                                 (void)giveMaximizeToStrip(news.view, news.isInStrip);
+                             // Each call can give the strip a new layout, so this comes after the present one.
+                             for (const ViewId vid : notHeardByStrip) {
+                                 (void)giveMaximizeToStrip(vid);
                                  if (!self || !m_running || !m_compositor) {
                                      return;
                                  }
@@ -4297,7 +4283,7 @@ bool PlacementController::takeMaximizeOfStrip(ViewId id, const QString& screenId
     return true;
 }
 
-bool PlacementController::giveMaximizeToStrip(ViewId id, std::optional<bool> stateOfStrip)
+bool PlacementController::giveMaximizeToStrip(ViewId id)
 {
     auto* const strip =
         m_runtime ? qobject_cast<PhosphorScrollEngine::ScrollEngine*>(m_runtime->scrollEngine()) : nullptr;
@@ -4310,10 +4296,7 @@ bool PlacementController::giveMaximizeToStrip(ViewId id, std::optional<bool> sta
     }
     const std::uint64_t holder = tileHolderFor(id).raw;
     const bool maximized = m_compositor->isViewMaximized(id);
-    // The engine tells only of a window that has its column alone. The last layout tells of the others.
-    const auto known = m_maximizedByStrip.constFind(holder);
-    const bool isInStrip = stateOfStrip.value_or(
-        strip->isMaximizedToEdges(windowId) || (known != m_maximizedByStrip.cend() && known->screenId == screenId));
+    const bool isInStrip = strip->isInColumnMaximizedToEdges(windowId);
     // The answer comes with the next layout, and a fullscreen window gets none. So the record has the state before.
     if (maximized) {
         m_maximizedByStrip.insert(holder, StripMaximize{id, screenId});
@@ -4323,12 +4306,7 @@ bool PlacementController::giveMaximizeToStrip(ViewId id, std::optional<bool> sta
     if (isInStrip == maximized) {
         return true;
     }
-    bool isTaken = strip->toggleMaximizeToEdges(screenId, windowId);
-    if (isTaken && strip->isMaximizedToEdges(windowId) != maximized) {
-        // The strip changed the column while the window was fullscreen, and no layout told of it.
-        isTaken = strip->toggleMaximizeToEdges(screenId, windowId);
-    }
-    if (!isTaken) {
+    if (!strip->toggleMaximizeToEdges(screenId, windowId)) {
         if (isInStrip) {
             m_maximizedByStrip.insert(holder, StripMaximize{id, screenId});
         } else {
@@ -5586,6 +5564,31 @@ QString PlacementController::screenOfScreenRule(const PhosphorRules::ResolvedAct
     return partsOf(output).contains(part) ? part : whole;
 }
 
+bool PlacementController::waitsForAppId(ViewId id) const
+{
+    const ViewCold* const vc = m_compositor->views().cold(id);
+    if (!vc || !vc->appId.empty()) {
+        return false;
+    }
+    using PhosphorRules::Field;
+    namespace Action = PhosphorEngineRules::ActionType;
+    static const QSet<Field> names{Field::AppId, Field::DesktopFile};
+    // The engine takes these only when it opens the window.
+    static const QSet<QString> openActions{QString(Action::RouteToScreen),    QString(Action::RouteToDesktop),
+                                           QString(Action::RouteToWorkspace), QString(Action::Float),
+                                           QString(Action::Exclude),          QString(Action::ExcludePlacement),
+                                           QString(Action::OpenColumnWidth),  QString(Action::OpenColumnPlacement),
+                                           QString(Action::OpenWindowHeight), QString(Action::OpenTabbed),
+                                           QString(Action::OpenTabGroup),     QString(Action::OpenMaximized),
+                                           QString(Action::OpenFocused)};
+    return std::ranges::any_of(m_ruleSet.rules(), [](const PhosphorRules::Rule& rule) {
+        return rule.enabled && rule.match.referencesAnyField(names)
+            && std::ranges::any_of(rule.actions, [](const PhosphorRules::RuleAction& action) {
+                   return openActions.contains(action.type);
+               });
+    });
+}
+
 bool PlacementController::isOnScreen(const QString& current, const QString& screenId)
 {
     return current == screenId
@@ -6163,10 +6166,9 @@ void PlacementController::handleViewMapped(ViewId id)
         // The place can send a configure, and a client that is gone takes its view with it.
         const ViewHot* const vh = m_compositor->views().hot(id);
         const ViewCold* const vc = m_compositor->views().cold(id);
-        // A maximized window has a column on a strip. Its rules count at the first tile, so that one needs the app ID.
+        // A maximized window has a column on a strip. The rules count at its first tile, which can wait for the app ID.
         const bool isKeptOut = m_compositor->isViewMaximized(id)
-            && (!vc || vc->appId.empty() || !m_tilingHandler
-                || !m_tilingHandler->isScrollingScreen(engineScreenForView(id)));
+            && (waitsForAppId(id) || !m_tilingHandler || !m_tilingHandler->isScrollingScreen(engineScreenForView(id)));
         if (vh && vc && !vh->floating && !vh->minimized && !isKeptOut && !m_compositor->isViewFullscreen(id)) {
             const bool isEffectiveDialog = m_compositor->isEffectiveDialog(vh->toplevel);
             const QString canonicalId = canonicalIdForView(*vc);
@@ -7392,6 +7394,9 @@ void PlacementController::announceOpenWindows(const QSet<QString>& screens, cons
         if (screenId.isEmpty() || !screens.contains(screenId) || !m_tilingHandler->isManagedScreen(screenId)) {
             continue;
         }
+        if (scrollingScreens.contains(screenId) && m_compositor->isViewMaximized(vid) && waitsForAppId(vid)) {
+            continue; // As in handleViewMapped()
+        }
         const QString canonicalId = canonicalIdForView(*vc);
         // The tiled marks can come from the engine that had the screen before, so ask the one that has it now.
         const auto* const owner =
@@ -7753,9 +7758,20 @@ void PlacementController::handleTabGroupsChanged()
             stripHolders.insert(raw);
         }
         for (const std::uint64_t raw : std::as_const(stripHolders)) {
-            if (m_liveViews.contains(raw)) {
-                (void)giveMaximizeToStrip(m_compositor->shownTabFor(ViewId{raw}));
+            if (!m_liveViews.contains(raw)) {
+                continue;
             }
+            const ViewId shown = m_compositor->shownTabFor(ViewId{raw});
+            // A fullscreen tab gets no layout, so it can have missed a change of its column. The next layout after the
+            // fullscreen state has it. When the states agree, the strip only hears which tab shows.
+            const auto* const strip =
+                m_runtime ? qobject_cast<PhosphorScrollEngine::ScrollEngine*>(m_runtime->scrollEngine()) : nullptr;
+            if (strip && m_compositor->isViewFullscreen(shown)
+                && strip->isInColumnMaximizedToEdges(engineWindowIdForView(shown))
+                    != m_compositor->isViewMaximized(shown)) {
+                continue;
+            }
+            (void)giveMaximizeToStrip(shown);
         }
         // The tab that showed before can have kept its group out of the layout, also when it left the group.
         const auto keptOut = [this](std::uint64_t raw) {
