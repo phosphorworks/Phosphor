@@ -1190,6 +1190,9 @@ struct PlacementObserver
     void (*onViewUnmapped)(void* userData, ViewId id) = nullptr;
     void (*onViewDestroyed)(void* userData, ViewId id) = nullptr;
     void (*onViewGeometryChanged)(void* userData, ViewId id, const RectI& geometry) = nullptr;
+    /// An order for the output that the view is on ended a layout that waited for the client. The view stays there,
+    /// also when its geometry is the same as before.
+    void (*onLayoutEndedByOrder)(void* userData, ViewId id) = nullptr;
     void (*onViewFocusChanged)(void* userData, ViewId id) = nullptr;
     /// The user puts @p view in @p zone of @p workspace in the overview.
     void (*onOverviewZone)(void* userData, ViewId view, OutputId output, WorkspaceId workspace,

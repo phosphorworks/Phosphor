@@ -15144,7 +15144,11 @@ bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
     if (clientChooses) {
         fitAtMapOnChosenOutput(*vh);
     }
+    const bool endsLayout = !clientChooses && prevOutput == outputId && m_layoutTransactions.entryFor(viewId);
     const bool ok = clientChooses || setGeometryOnNewOutput(viewId, target);
+    if (ok && endsLayout && m_placementObserver.onLayoutEndedByOrder) {
+        m_placementObserver.onLayoutEndedByOrder(m_placementObserver.userData, viewId);
+    }
     if (ok && prevOutput != outputId) {
         syncViewVisibility(viewId);
         if (const ViewHot* const curVh = m_views.hot(viewId); curVh && curVh->output == outputId) {
