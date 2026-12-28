@@ -39,6 +39,9 @@ enum class NodeFlags : std::uint16_t {
     /// flatten() gives the node and its descendants after all others of the child of the root that they are in. Such a
     /// node inside another one stays in it.
     InFrontOfLayer = 1u << 3,
+    /// For a child of the root: its nodes with InFrontOfLayer come after the next layer too. A flatten() of this layer
+    /// alone leaves them out.
+    FrontAboveNextLayer = 1u << 4,
 };
 
 [[nodiscard]] constexpr NodeFlags operator|(NodeFlags a, NodeFlags b) noexcept
@@ -151,6 +154,10 @@ public:
     bool setEnabled(NodeId id, bool enabled);
     /// See NodeFlags::InFrontOfLayer.
     bool setInFrontOfLayer(NodeId id, bool inFront);
+    /// True if @p id or a node around it has NodeFlags::InFrontOfLayer.
+    [[nodiscard]] bool isInFrontOfLayer(NodeId id) const noexcept;
+    /// See NodeFlags::FrontAboveNextLayer.
+    bool setFrontAboveNextLayer(NodeId id);
     bool setSurface(NodeId id, SurfaceId surface);
     bool setView(NodeId id, ViewId view);
     bool setGhost(NodeId id, GhostId ghost);

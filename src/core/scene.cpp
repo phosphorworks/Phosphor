@@ -356,6 +356,26 @@ bool Scene::setInFrontOfLayer(NodeId id, bool inFront)
     return true;
 }
 
+bool Scene::isInFrontOfLayer(NodeId id) const noexcept
+{
+    const NodeHot* h = m_nodes.hot(id);
+    while (h && !hasNodeFlag(h->flags, NodeFlags::InFrontOfLayer)) {
+        h = m_nodes.hot(h->parent);
+    }
+    return h != nullptr;
+}
+
+bool Scene::setFrontAboveNextLayer(NodeId id)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    h->flags = h->flags | NodeFlags::FrontAboveNextLayer;
+    m_dirty = true;
+    return true;
+}
+
 bool Scene::setEnabled(NodeId id, bool enabled)
 {
     NodeHot* const h = m_nodes.hot(id);
@@ -620,6 +640,9 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
 
     while (!stack.empty() || !front.empty()) {
         if (stack.empty()) {
+            if (hasNodeFlag(m_nodes.hot(subtreeRoot)->flags, NodeFlags::FrontAboveNextLayer)) {
+                break;
+            }
             takeFront();
         }
         const FlattenFrame frame = stack.back();
@@ -638,7 +661,8 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
             continue;
         }
         // A container of a surface is a Layer node too, but only the children of the root are layers of the screen.
-        if (h->kind == NodeKind::Layer && h->parent == m_root) {
+        if (h->kind == NodeKind::Layer && h->parent == m_root
+            && !hasNodeFlag(h->flags, NodeFlags::FrontAboveNextLayer)) {
             FlattenFrame end;
             end.isEndOfLayer = true;
             stack.push_back(end);

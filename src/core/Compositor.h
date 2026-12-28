@@ -3917,6 +3917,13 @@ private:
     /// Hide each top-layer surface on an output that a fullscreen view covers, and show it again after.
     /// @p mayMoveFocus as in updatePointerFocusAt().
     void syncTopLayerFullscreenVisibility(bool mayMoveFocus = true);
+    /// Puts a menu of a background or bottom layer surface in front of the windows, but not on an output with a
+    /// fullscreen window. True if the menu changed its place.
+    bool syncDesktopMenu(XdgPopupId popupId);
+    /// True for a node of a menu that syncDesktopMenu() put in front of the windows.
+    [[nodiscard]] bool isDesktopMenuNode(NodeId node) const noexcept;
+    /// Puts the desktop menus on @p oh below the entries @p above, for a frame that draws each layer by itself.
+    void insertDesktopMenus(const OutputHot& oh, std::pmr::vector<DrawListEntry>& above) const;
     void focusLockSurface();
     void retireSessionLockSurfaces();
     void updateInteractiveGrabMotion(double globalX, double globalY);

@@ -297,8 +297,9 @@ private:
             lockManager = static_cast<ext_session_lock_manager_v1*>(
                 wl_registry_bind(reg, name, &ext_session_lock_manager_v1_interface, 1));
         } else if (iface == zwlr_layer_shell_v1_interface.name) {
-            layerShell =
-                static_cast<zwlr_layer_shell_v1*>(wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, 1));
+            // Version 4 has the keyboard on demand.
+            layerShell = static_cast<zwlr_layer_shell_v1*>(
+                wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, std::min<std::uint32_t>(version, 4)));
         } else if (iface == wl_data_device_manager_interface.name) {
             dataManager =
                 static_cast<wl_data_device_manager*>(wl_registry_bind(reg, name, &wl_data_device_manager_interface, 1));
@@ -613,20 +614,20 @@ class Panel
 {
 public:
     explicit Panel(Client& client, std::int32_t exclusiveZone = 0, std::int32_t width = 1280, std::int32_t height = 40,
-                   std::uint32_t anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, wl_output* output = nullptr)
+                   std::uint32_t anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, wl_output* output = nullptr,
+                   std::uint32_t layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP)
         : m_client(client)
         , m_width(width)
         , m_height(height)
         , m_surface(wl_compositor_create_surface(client.compositor))
-        , m_layer(zwlr_layer_shell_v1_get_layer_surface(client.layerShell, m_surface, output,
-                                                        ZWLR_LAYER_SHELL_V1_LAYER_TOP, "panel"))
+        , m_layer(zwlr_layer_shell_v1_get_layer_surface(client.layerShell, m_surface, output, layer, "panel"))
     {
         wl_surface_set_user_data(m_surface, &m_name);
         static const zwlr_layer_surface_v1_listener kListener = {
             .configure =
-                [](void* d, zwlr_layer_surface_v1* layer, std::uint32_t serial, std::uint32_t, std::uint32_t) {
+                [](void* d, zwlr_layer_surface_v1* configured, std::uint32_t serial, std::uint32_t, std::uint32_t) {
                     auto* const self = static_cast<Panel*>(d);
-                    zwlr_layer_surface_v1_ack_configure(layer, serial);
+                    zwlr_layer_surface_v1_ack_configure(configured, serial);
                     if (!self->m_buffer) {
                         self->m_buffer = self->m_client.createBuffer(self->m_width, self->m_height);
                     }
@@ -649,6 +650,20 @@ public:
     void adopt(xdg_popup* popup)
     {
         zwlr_layer_surface_v1_get_popup(m_layer, popup);
+    }
+
+    void setLayer(std::uint32_t layer)
+    {
+        zwlr_layer_surface_v1_set_layer(m_layer, layer);
+        wl_surface_commit(m_surface);
+    }
+
+    /// A click gives the keyboard to the surface.
+    void takeKeyboardOnDemand()
+    {
+        zwlr_layer_surface_v1_set_keyboard_interactivity(m_layer,
+                                                         ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
+        wl_surface_commit(m_surface);
     }
 
     ~Panel()

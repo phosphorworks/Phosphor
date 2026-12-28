@@ -3,6 +3,7 @@
 
 #include "SessionLockClients.h"
 
+#include <core/FramePlan.h>
 #include <core/PopupPlacement.h>
 
 namespace Phosphor {
@@ -70,7 +71,9 @@ public:
                 static_cast<Popup*>(d)->place = RectI{x, y, w, h};
                 static_cast<Popup*>(d)->log.append(QStringLiteral("popup"));
             };
-            l.popup_done = [](void*, xdg_popup*) { };
+            l.popup_done = [](void* d, xdg_popup*) {
+                ++static_cast<Popup*>(d)->dismissals;
+            };
             l.repositioned = [](void* d, xdg_popup*, std::uint32_t token) {
                 static_cast<Popup*>(d)->log.append(QStringLiteral("repositioned %1").arg(token));
             };
@@ -145,6 +148,8 @@ public:
     /// False for a client that is slow. The test calls answer() for it.
     bool answers = true;
     std::vector<std::uint32_t> serials;
+    /// How often the compositor asked the client to close the menu. The client here does not obey.
+    int dismissals = 0;
 
 private:
     xdg_positioner* create(const XdgPositionerHot& rules)
@@ -192,6 +197,61 @@ RectI onScreen(const Compositor& comp, std::size_t index = 0)
         }
     }
     return {};
+}
+
+/// The wallpaper or the desktop icons: a surface that fills a screen of @p width x @p height, below the windows.
+struct Desktop : Panel
+{
+    explicit Desktop(Client& client, std::uint32_t layer = ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND,
+                     wl_output* output = nullptr, std::int32_t width = 1280, std::int32_t height = 720)
+        : Panel(client, /*exclusiveZone=*/-1, width, height, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, output, layer)
+    {
+    }
+};
+
+/// "layer 0" for a surface of the background, "window", "lock", or "menu 0" for the first menu that opened.
+QString nameOf(const Compositor& comp, SurfaceId surface)
+{
+    const SurfaceHot* const sh = comp.surfaces().hot(surface);
+    if (!sh) {
+        return QStringLiteral("nothing");
+    }
+    if (const LayerSurfaceHot* const layer = comp.layerSurfaces().hot(sh->layerSurface)) {
+        return QStringLiteral("layer %1").arg(layer->layer);
+    }
+    if (sh->role == SurfaceRole::XdgPopup) {
+        int index = 0;
+        for (const SurfaceId id : comp.surfaces().ids()) {
+            if (id == surface) {
+                break;
+            }
+            index += comp.surfaces().hot(id)->role == SurfaceRole::XdgPopup ? 1 : 0;
+        }
+        return QStringLiteral("menu %1").arg(index);
+    }
+    return sh->role == SurfaceRole::SessionLock ? QStringLiteral("lock") : QStringLiteral("window");
+}
+
+/// The surfaces on the screens from the back to the front.
+QString drawn(const Compositor& comp)
+{
+    std::pmr::vector<DrawListEntry> entries;
+    comp.scene().flattenAll(entries);
+    QStringList names;
+    for (const DrawListEntry& entry : entries) {
+        if (entry.kind == NodeKind::Surface) {
+            names.append(nameOf(comp, entry.surface));
+        }
+    }
+    return names.join(QStringLiteral(", "));
+}
+
+/// The surface that gets the input at this place.
+QString under(const Compositor& comp, double x, double y)
+{
+    double localX = 0.0;
+    double localY = 0.0;
+    return nameOf(comp, comp.surfaceAt(x, y, localX, localY));
 }
 
 } // namespace
@@ -554,6 +614,414 @@ private Q_SLOTS:
         Popup other(s.oldClient, s.oldWindow->xdgSurface(), menuBelow({150, 100, 40, 20}, 200, 300, slides));
         other.show(s.comp);
         QCOMPARE(onScreen(s.comp, 1), (RectI{1080, 420, 200, 300}));
+    }
+
+    void aMenuOfTheDesktopIsInFrontOfTheWindows_data()
+    {
+        QTest::addColumn<unsigned>("layer");
+        QTest::addColumn<bool>("floating");
+        QTest::newRow("background, floating") << unsigned(ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND) << true;
+        QTest::newRow("background, tiled") << unsigned(ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND) << false;
+        QTest::newRow("bottom, floating") << unsigned(ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM) << true;
+        QTest::newRow("bottom, tiled") << unsigned(ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM) << false;
+    }
+    void aMenuOfTheDesktopIsInFrontOfTheWindows()
+    {
+        QFETCH(unsigned, layer);
+        QFETCH(bool, floating);
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.comp.setViewFloating(s.oldView, floating));
+        QVERIFY(s.comp.setViewGeometry(s.oldView, RectI{100, 60, 300, 200}));
+        Desktop desktop(s.newClient, layer);
+        Panel top(s.newClient);
+        Panel overlay(s.newClient, 0, 160, 720, ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, nullptr,
+                      ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY);
+        s.pump();
+        s.pump();
+        // It is at (150, 21), and the inner menu at (300, 82).
+        Popup menu(s.newClient, nullptr, menuBelow({150, 20, 1, 1}, 200, 100, 0));
+        desktop.adopt(menu.popup());
+        menu.show(s.comp);
+        Popup inner(s.newClient, menu.xdgSurface(), menuBelow({150, 60, 1, 1}, 200, 100, 0));
+        inner.show(s.comp);
+        QCOMPARE(drawn(s.comp), QStringLiteral("layer %1, window, menu 0, menu 1, layer 2, layer 3").arg(layer));
+        QCOMPARE(under(s.comp, 200.0, 80.0), QStringLiteral("menu 0"));
+        QCOMPARE(under(s.comp, 340.0, 100.0), QStringLiteral("menu 1"));
+        QCOMPARE(under(s.comp, 380.0, 240.0), QStringLiteral("window"));
+        QCOMPARE(under(s.comp, 800.0, 600.0), QStringLiteral("layer %1").arg(layer));
+        QCOMPARE(under(s.comp, 200.0, 30.0), QStringLiteral("layer 2"));
+        QCOMPARE(under(s.comp, 155.0, 80.0), QStringLiteral("layer 3"));
+    }
+
+    /// The title bar is a part of the compositor, so the menu must win there too.
+    void aMenuOfTheDesktopIsInFrontOfATitleBar()
+    {
+        Session s;
+        QVERIFY(s.init());
+        (void)s.comp.setViewServerDecorations(s.oldView, true);
+        QVERIFY(s.comp.views().hot(s.oldView)->serverDecorations);
+        QVERIFY(s.comp.setViewGeometry(s.oldView, RectI{100, 200, 300, 200}));
+        Desktop desktop(s.newClient);
+        s.pump();
+        ViewId decorated;
+        QVERIFY(s.comp.hitTestDecoration(200.0, 190.0, decorated) != DecorationHitPart::None);
+        Popup menu(s.newClient, nullptr, menuBelow({150, 150, 1, 1}, 200, 100, 0));
+        desktop.adopt(menu.popup());
+        menu.show(s.comp);
+        s.clearLogs();
+        s.comp.injectPointerMotionAbsolute(2, 200.0, 190.0);
+        s.comp.injectPointerButton(3, BTN_LEFT, true);
+        s.comp.injectPointerButton(3, BTN_LEFT, false);
+        s.pump();
+        QCOMPARE(s.newClient.events.filter(QStringLiteral("enter menu")).size(), 1);
+        QCOMPARE(s.newClient.events.count(QStringLiteral("button")), 2);
+    }
+
+    void menusOfAPanelAndOfAWindowKeepTheirPlace()
+    {
+        Session s;
+        QVERIFY(s.init());
+        Panel first(s.newClient);
+        s.pump();
+        Panel second(s.newClient, 0, 160, 720, ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+        s.pump();
+        s.pump();
+        Popup ofPanel(s.newClient, nullptr, menuBelow({100, 20, 1, 1}, 200, 100, 0));
+        first.adopt(ofPanel.popup());
+        ofPanel.show(s.comp);
+        Popup ofWindow(s.oldClient, s.oldWindow->xdgSurface(), menuBelow({20, 0, 1, 1}, 200, 150, 0));
+        ofWindow.show(s.comp);
+        // The menu of the first panel stays below the second panel.
+        QCOMPARE(drawn(s.comp), QStringLiteral("window, menu 1, layer 2, menu 0, layer 2"));
+        QCOMPARE(under(s.comp, 130.0, 110.0), QStringLiteral("layer 2"));
+        QCOMPARE(under(s.comp, 200.0, 110.0), QStringLiteral("menu 0"));
+        QCOMPARE(under(s.comp, 200.0, 200.0), QStringLiteral("menu 1"));
+    }
+
+    void aMenuOfTheDesktopIsNotOnTheLockScreen()
+    {
+        Session s;
+        QVERIFY(s.init());
+        Desktop desktop(s.newClient);
+        s.pump();
+        Popup menu(s.newClient, nullptr, menuBelow({150, 130, 1, 1}, 200, 100, 0));
+        desktop.adopt(menu.popup());
+        menu.show(s.comp);
+        QCOMPARE(under(s.comp, 200.0, 180.0), QStringLiteral("menu 0"));
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        Popup late(s.newClient, nullptr, menuBelow({500, 130, 1, 1}, 200, 100, 0));
+        desktop.adopt(late.popup());
+        late.show(s.comp);
+        QCOMPARE(drawn(s.comp), QStringLiteral("lock"));
+        s.clearLogs();
+        for (const double x : {200.0, 550.0}) {
+            QCOMPARE(under(s.comp, x, 180.0), QStringLiteral("lock"));
+            s.comp.injectPointerMotionAbsolute(2, x, 180.0);
+            s.comp.injectPointerButton(3, BTN_LEFT, true);
+            s.comp.injectPointerButton(3, BTN_LEFT, false);
+        }
+        s.type(KEY_A);
+        s.pump();
+        QCOMPARE(s.newClient.events, QStringList{});
+        lock.unlock(s.comp);
+        menu.settle(s.comp);
+        QCOMPARE(drawn(s.comp), QStringLiteral("layer 0, window, menu 0, menu 1"));
+    }
+
+    void aFullscreenWindowCoversTheMenusOfTheDesktop()
+    {
+        Session s;
+        QVERIFY(s.init(/*outputCount=*/2));
+        Desktop desktop(s.newClient, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, s.newClient.outputs[0]);
+        Desktop other(s.newClient, ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM, s.newClient.outputs[1]);
+        s.pump();
+        Popup menu(s.newClient, nullptr, menuBelow({150, 130, 1, 1}, 200, 100, 0));
+        desktop.adopt(menu.popup());
+        menu.show(s.comp);
+        Popup onOther(s.newClient, nullptr, menuBelow({150, 130, 1, 1}, 200, 100, 0));
+        other.adopt(onOther.popup());
+        onOther.show(s.comp);
+        QCOMPARE(drawn(s.comp), QStringLiteral("layer 0, layer 1, window, menu 0, menu 1"));
+        s.comp.injectPointerMotionAbsolute(2, 200.0, 180.0);
+        s.pump();
+
+        QVERIFY(s.comp.setViewFullscreen(s.oldView, true));
+        s.oldClient.pump(s.comp);
+        s.oldWindow->show(1280, 720);
+        s.clearLogs();
+        menu.settle(s.comp);
+        s.pump();
+        QCOMPARE(s.comp.activeView(), s.oldView);
+        QCOMPARE(drawn(s.comp), QStringLiteral("layer 0, menu 0, layer 1, window, menu 1"));
+        QCOMPARE(under(s.comp, 200.0, 180.0), QStringLiteral("window"));
+        QCOMPARE(menu.dismissals, 1);
+        QCOMPARE(onOther.dismissals, 0);
+        s.clearLogs();
+        s.comp.injectPointerMotionAbsolute(3, 210.0, 180.0);
+        s.pump();
+        QCOMPARE(s.newClient.events, QStringList{});
+        QCOMPARE(s.oldClient.events, QStringList{QStringLiteral("motion")});
+
+        // Also a menu that opens now stays behind the window.
+        Popup late(s.newClient, nullptr, menuBelow({500, 130, 1, 1}, 200, 100, 0));
+        desktop.adopt(late.popup());
+        late.show(s.comp);
+        QCOMPARE(under(s.comp, 550.0, 180.0), QStringLiteral("window"));
+
+        QVERIFY(s.comp.setViewFullscreen(s.oldView, false));
+        s.oldClient.pump(s.comp);
+        s.oldWindow->show(300, 200);
+        s.pump();
+        late.settle(s.comp);
+        QCOMPARE(under(s.comp, 550.0, 180.0), QStringLiteral("menu 2"));
+        QCOMPARE(under(s.comp, 200.0, 180.0), QStringLiteral("menu 0"));
+    }
+
+    void aMenuOfTheDesktopStaysOnItsScreen()
+    {
+        Session s;
+        QVERIFY(s.init(/*outputCount=*/2));
+        QVERIFY(s.comp.setOutputScale(s.comp.outputByName("OUT-2"), 1.25));
+        // The second screen is at (1280, 0) and has 1024x576.
+        QVERIFY(s.comp.setViewGeometry(s.oldView, RectI{1980, 370, 300, 200}));
+        Desktop desktop(s.newClient, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, s.newClient.outputs[1], 1024, 576);
+        s.pump();
+        s.pump();
+        const struct
+        {
+            RectI button;
+            std::uint32_t adjustments;
+            RectI expected;
+        } menus[] = {{{710, 380, 10, 10}, FlipX | FlipY, {1990, 390, 200, 100}},
+                     {{1000, 560, 10, 10}, FlipX | FlipY, {2090, 460, 200, 100}},
+                     {{1000, 560, 10, 10}, SlideX | SlideY, {2104, 476, 200, 100}}};
+        for (const auto& [button, adjustments, expected] : menus) {
+            Popup menu(s.newClient, nullptr, menuBelow(button, 200, 100, adjustments));
+            desktop.adopt(menu.popup());
+            menu.show(s.comp);
+            QCOMPARE(onScreen(s.comp), expected);
+            QCOMPARE(under(s.comp, expected.x + 50, expected.y + 50), QStringLiteral("menu 0"));
+        }
+    }
+
+    void theDesktopKeepsTheKeyboardAfterItsMenu()
+    {
+        Session s;
+        QVERIFY(s.init());
+        Desktop desktop(s.newClient);
+        desktop.takeKeyboardOnDemand();
+        s.pump();
+        const auto click = [&](double x, double y) {
+            s.comp.injectPointerMotionAbsolute(2, x, y);
+            s.comp.injectPointerButton(3, BTN_LEFT, true);
+            s.comp.injectPointerButton(3, BTN_LEFT, false);
+            s.pump();
+        };
+        click(800.0, 600.0);
+        QVERIFY(s.newClient.events.contains(QStringLiteral("keyboard enter panel")));
+        {
+            // The menu is over the window.
+            Popup menu(s.newClient, nullptr, menuBelow({150, 130, 1, 1}, 200, 100, 0), /*grabs=*/true);
+            desktop.adopt(menu.popup());
+            menu.show(s.comp);
+            click(200.0, 180.0);
+        }
+        s.pump();
+        s.comp.applyCommits();
+        s.clearLogs();
+        s.type(KEY_A);
+        s.pump();
+        QCOMPARE(s.newClient.events.filter(QStringLiteral("key ")).size(), 2);
+        QCOMPARE(s.oldClient.events.filter(QStringLiteral("key ")).size(), 0);
+    }
+
+    void aMenuFollowsTheLayerOfItsSurface()
+    {
+        Session s;
+        QVERIFY(s.init());
+        const std::size_t before = s.comp.scene().nodeCount();
+        {
+            auto desktop = std::make_unique<Desktop>(s.newClient);
+            s.pump();
+            Popup menu(s.newClient, nullptr, menuBelow({150, 130, 1, 1}, 200, 100, 0));
+            desktop->adopt(menu.popup());
+            menu.show(s.comp);
+            Popup inner(s.newClient, menu.xdgSurface(), menuBelow({150, 60, 1, 1}, 200, 100, 0));
+            inner.show(s.comp);
+            QCOMPARE(drawn(s.comp), QStringLiteral("layer 0, window, menu 0, menu 1"));
+            desktop->setLayer(ZWLR_LAYER_SHELL_V1_LAYER_TOP);
+            menu.settle(s.comp);
+            // As a menu of a panel, it is below a panel that is in front of its own one.
+            Panel panel(s.newClient, 0, 1280, 160);
+            s.pump();
+            QCOMPARE(drawn(s.comp), QStringLiteral("window, layer 2, menu 0, menu 1, layer 2"));
+            QCOMPARE(under(s.comp, 200.0, 150.0), QStringLiteral("layer 2"));
+            desktop->setLayer(ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM);
+            menu.settle(s.comp);
+            QCOMPARE(drawn(s.comp), QStringLiteral("layer 1, window, menu 0, menu 1, layer 2"));
+            QCOMPARE(under(s.comp, 200.0, 180.0), QStringLiteral("menu 0"));
+
+            desktop.reset();
+            menu.settle(s.comp);
+            QCOMPARE(menu.dismissals, 1);
+            QCOMPARE(drawn(s.comp), QStringLiteral("window, layer 2"));
+            QCOMPARE(under(s.comp, 200.0, 180.0), QStringLiteral("window"));
+        }
+        s.pump();
+        QCOMPARE(s.comp.scene().nodeCount(), before);
+    }
+
+    /// A commit of the menu is no change of the desktop, so the glass above the desktop does not draw again for it.
+    void theGlassShowsNoMenuOfTheDesktop()
+    {
+        Session s;
+        QVERIFY(s.init());
+        Desktop desktop(s.newClient);
+        s.pump();
+        s.comp.applyCommits();
+        Popup menu(s.newClient, nullptr, menuBelow({150, 130, 1, 1}, 200, 100, 0));
+        desktop.adopt(menu.popup());
+        const std::uint64_t revision = s.comp.staticBackdropRevision();
+        menu.show(s.comp);
+        FrameArena arena;
+        std::pmr::vector<QuadDrawItem> backdrop(arena.resource());
+        s.comp.buildStaticBackdropDraws(s.comp.outputByName("OUT-1"), arena, backdrop);
+        QCOMPARE(backdrop.size(), std::size_t{1});
+        QCOMPARE(nameOf(s.comp, backdrop.front().surface), QStringLiteral("layer 0"));
+        QCOMPARE(s.comp.staticBackdropRevision(), revision);
+    }
+
+    /// A menu behind a fullscreen window is in the picture for the glass, so the picture is new when the menu closes.
+    void theGlassForgetsAMenuThatClosesBehindAFullscreenWindow_data()
+    {
+        QTest::addColumn<bool>("opensBefore");
+        QTest::addColumn<bool>("submenu");
+        QTest::newRow("open before") << true << false;
+        QTest::newRow("open before, submenu") << true << true;
+        QTest::newRow("opens behind") << false << false;
+        QTest::newRow("opens behind, submenu") << false << true;
+    }
+    void theGlassForgetsAMenuThatClosesBehindAFullscreenWindow()
+    {
+        QFETCH(bool, opensBefore);
+        QFETCH(bool, submenu);
+        Session s;
+        QVERIFY(s.init());
+        Desktop desktop(s.newClient);
+        s.pump();
+        std::vector<std::unique_ptr<Popup>> menus;
+        const auto open = [&] {
+            const XdgPositionerHot rules = menuBelow({150, 60, 1, 1}, 200, 100, 0);
+            menus.push_back(std::make_unique<Popup>(s.newClient, nullptr, rules));
+            desktop.adopt(menus.back()->popup());
+            menus.back()->show(s.comp);
+            if (submenu) {
+                menus.push_back(std::make_unique<Popup>(s.newClient, menus.front()->xdgSurface(), rules));
+                menus.back()->show(s.comp);
+            }
+        };
+        if (opensBefore) {
+            open();
+        }
+        QVERIFY(s.comp.setViewFullscreen(s.oldView, true));
+        s.oldClient.pump(s.comp);
+        s.oldWindow->show(1280, 720);
+        s.pump();
+        s.comp.applyCommits();
+        if (!opensBefore) {
+            open();
+        }
+        const auto drawsForGlass = [&] {
+            FrameArena arena;
+            std::pmr::vector<QuadDrawItem> backdrop(arena.resource());
+            s.comp.buildStaticBackdropDraws(s.comp.outputByName("OUT-1"), arena, backdrop);
+            return backdrop.size();
+        };
+        while (!menus.empty()) {
+            QCOMPARE(drawsForGlass(), menus.size() + 1);
+            const std::uint64_t revision = s.comp.staticBackdropRevision();
+            menus.pop_back();
+            s.pump();
+            QCOMPARE(drawsForGlass(), menus.size() + 1);
+            QVERIFY(s.comp.staticBackdropRevision() != revision);
+        }
+    }
+
+    /// Such a frame draws pictures of the desktop and of the windows, and the menu above them.
+    void anAnimationKeepsTheMenuOfTheDesktopInFront_data()
+    {
+        QTest::addColumn<QString>("frame");
+        QTest::addColumn<int>("inFrame");
+        QTest::newRow("peek") << QStringLiteral("peek") << 1;
+        QTest::newRow("scroll") << QStringLiteral("scroll") << 1;
+        QTest::newRow("slide") << QStringLiteral("slide") << 1;
+        // The overview takes the input of the desktop, so it shows no menu of it.
+        QTest::newRow("overview") << QStringLiteral("overview") << 0;
+    }
+    void anAnimationKeepsTheMenuOfTheDesktopInFront()
+    {
+        QFETCH(QString, frame);
+        QFETCH(int, inFrame);
+        Session s;
+        QVERIFY(s.init());
+        Compositor& comp = s.comp;
+        const OutputId output = comp.outputByName("OUT-1");
+        Desktop desktop(s.newClient);
+        Panel panel(s.newClient);
+        s.pump();
+        Popup menu(s.newClient, nullptr, menuBelow({150, 130, 1, 1}, 200, 100, 0));
+        desktop.adopt(menu.popup());
+        menu.show(comp);
+
+        auto buildPlan = &Compositor::buildWorkspaceStreamPlan;
+        if (frame == QLatin1String("peek")) {
+            comp.setDesktopPeek(true);
+            buildPlan = &Compositor::buildDesktopPeekPlan;
+        } else if (frame == QLatin1String("scroll")) {
+            StripScrollState scroll;
+            scroll.output = output;
+            scroll.offsetLogicalPx = 20.0;
+            scroll.active = true;
+            comp.setOutputStripScrollState(output, scroll);
+            buildPlan = &Compositor::buildStripScrollPlan;
+        } else if (frame == QLatin1String("slide")) {
+            EffectsConfig effects = comp.effectsConfig();
+            effects.animationsEnabled = true;
+            effects.workspaceSwitchMs = 100;
+            comp.setEffectsConfig(effects);
+            QVERIFY(comp.activateWorkspace(comp.createWorkspace("next")));
+            QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::SwitchSlide);
+        } else {
+            comp.setWorkspaceOverview(true);
+        }
+
+        FrameArena arena;
+        FramePlan plan(arena.resource());
+        (comp.*buildPlan)(output, arena, plan);
+        const auto menusIn = [&](const auto& draws) {
+            return static_cast<int>(std::ranges::count_if(draws, [&](const QuadDrawItem& item) {
+                return nameOf(comp, item.surface) == QStringLiteral("menu 0");
+            }));
+        };
+        QCOMPARE(plan.outputPasses.size(), std::size_t{1});
+        QCOMPARE(menusIn(plan.outputPasses.front().draws), inFrame);
+        // From the back to the front: the pictures and the windows, the menu, and the panel.
+        QStringList order;
+        for (const QuadDrawItem& item : plan.outputPasses.front().draws) {
+            const QString name =
+                item.op == DrawOpKind::OffscreenTexture ? QStringLiteral("window") : nameOf(comp, item.surface);
+            if (name != QStringLiteral("nothing") && (order.isEmpty() || order.last() != name)) {
+                order.append(name);
+            }
+        }
+        if (inFrame == 1) {
+            QCOMPARE(order.join(u','), QStringLiteral("window,menu 0,layer 2"));
+        }
+        for (const OffscreenPassPlan& pass : plan.offscreenPasses) {
+            QCOMPARE(menusIn(pass.draws), 0);
+        }
     }
 };
 
