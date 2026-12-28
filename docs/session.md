@@ -444,7 +444,7 @@ finds no syntax mistake.
 - A wrong value gives an error with the reason, and nothing changes.
 - A faulty file gives the error `INVALID_CONFIG`, and Phosphor does not write over it. This is a file with a syntax
   mistake, an empty file, or one where a section of the path is no object. A temporary change does not need the file.
-- When another program uses the file for more than 5 seconds, the change gives `WRITE_FAILED`, and nothing changes.
+- When another program uses the file for more than 100 ms, the change gives `WRITE_FAILED`, and nothing changes.
 - A change leaves what other functions set for other settings, for example the zoom from `accessibility.setZoom`.
   `config.get` does not give such a value.
 - `display.hdr` and `display.sdrBrightnessNits` go to each output. A value in its `outputs` entry wins, and

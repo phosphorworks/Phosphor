@@ -22,6 +22,7 @@
 #include <QStandardPaths>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <initializer_list>
 #include <limits>
@@ -2500,9 +2501,14 @@ PhosphorConfigManager::changeSetting(const ConfigKey& key, const QJsonValue& val
     if (persists) {
         if (after != before) {
             file->replaceRoot(after);
+            // The compositor must not stand still while another program saves the file.
+            file->setLockTimeout(std::chrono::milliseconds(100));
             if (!file->commit()) {
                 file->clearDirty(); // It would try again when it goes away.
-                return refused(Kind::NotWritten, QStringLiteral("Phosphor could not write %1").arg(m_configPath));
+                return refused(Kind::NotWritten,
+                               file->lockTimedOut()
+                                   ? QStringLiteral("Another program uses %1 now. Try again").arg(m_configPath)
+                                   : QStringLiteral("Phosphor could not write %1").arg(m_configPath));
             }
         }
         next.m_hasLoadedValidConfig = next.m_hasLoadedValidConfig || next.m_loadedContent;

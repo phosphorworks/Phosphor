@@ -47,6 +47,7 @@
 #include <PhosphorScreens/VirtualScreen.h>
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QGuiApplication>
 #include <QHash>
@@ -73,6 +74,7 @@
 #include <csignal>
 #include <fcntl.h>
 #include <pty.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -4114,6 +4116,19 @@ private Q_SLOTS:
         }
 
         QVERIFY(f.writeConfig("{}"));
+        QFile lock(f.configPath() + QStringLiteral(".lock"));
+        QVERIFY(lock.open(QIODevice::ReadWrite));
+        QCOMPARE(::flock(lock.handle(), LOCK_EX | LOCK_NB), 0);
+        QElapsedTimer timer;
+        timer.start();
+        const auto busy =
+            f.call(config, QStringLiteral("set"), {QStringLiteral("display.vrr"), QStringLiteral("on"), true});
+        QVERIFY2(timer.elapsed() < 2000, qPrintable(QString::number(timer.elapsed())));
+        QCOMPARE(busy.errorCode, QStringLiteral("WRITE_FAILED"));
+        QVERIFY2(busy.errorMessage.contains(QStringLiteral("Another program")), qPrintable(busy.errorMessage));
+        QVERIFY(stays("{}"));
+        QVERIFY(lock.remove());
+
         if (::geteuid() == 0) {
             return; // Root can write to a folder that is read-only.
         }
