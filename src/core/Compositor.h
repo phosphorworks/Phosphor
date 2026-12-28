@@ -2273,14 +2273,19 @@ public:
     /// Focus the nearest visible window in @p direction from the active view.
     /// Returns false when no candidate exists in that direction (boundary).
     bool focusViewInDirection(WorkspaceDirection direction);
-    /// Focus the window that had the focus before the active one. False when no other window can take it.
+    /// Focus the window that had the focus before the active one, or the active one when a layer surface has the
+    /// keyboard. False when no such window can take it.
     bool focusLastView();
+    /// Gives the keyboard to the topmost background or bottom layer surface of activeOutput() that takes it, or back to
+    /// the last used window when the desktop has it. False when nothing changes, as below a fullscreen window.
+    bool focusDesktop();
     /// The window of @p workspace on @p output that had the focus last, or an invalid id.
     [[nodiscard]] ViewId lastFocusedView(WorkspaceId workspace, OutputId output) const;
     /// Selects the next (@p step 1) or the previous (-1) window in the order of the last use, and starts the switch
     /// when none runs. The list has the windows of the workspaces that the outputs show, as the focus history does,
     /// and the minimized ones. With @p sameApp it has only the windows of the app that has the focus. Without a held
-    /// modifier, the selected window gets the focus immediately.
+    /// modifier, the selected window gets the focus immediately. The steps start at the active window. From the
+    /// desktop, the first step goes to it.
     bool stepWindowSwitch(int step, bool sameApp = false);
     /// Selects @p view, when it is in the list. endWindowSwitch() gives it the focus.
     void selectWindowSwitch(ViewId view);
@@ -3924,6 +3929,14 @@ private:
     void syncLockBackdrops();
     [[nodiscard]] NodeId layerRootNode(std::uint32_t layer) const noexcept;
     [[nodiscard]] SurfaceId exclusiveLayerKeyboardTarget() const noexcept;
+    /// Gives the keyboard to a layer surface, as a click on it does. False when it takes none or may not have it.
+    bool focusLayerSurface(SurfaceId surface);
+    /// True when a layer surface has the keyboard and a window can take it, so not with an exclusive one.
+    [[nodiscard]] bool layerGivesKeyboardBack() const noexcept;
+    /// True when a background or bottom layer surface has the keyboard.
+    [[nodiscard]] bool desktopHasKeyboard() const noexcept;
+    /// True when that surface is on an output that a fullscreen view covers.
+    [[nodiscard]] bool isDesktopWithKeyboardCovered() const noexcept;
     void updateLayerKeyboardFocus();
     /// Hide each top-layer surface on an output that a fullscreen view covers, and show it again after.
     /// @p mayMoveFocus as in updatePointerFocusAt().
@@ -4498,6 +4511,7 @@ private:
     bool m_pendingFfmClearFocus = false;
     std::uint64_t m_pendingFfmDeadlineNs = 0;
     bool m_pendingFfmByMotion = false; ///< See applyDeferredFocusTarget()
+    ViewId m_pointerView; ///< The window below the pointer, with its frame, at the last updatePointerFocusAt()
     bool m_userActs = false; ///< See UserAct
     double m_ffmScrollAccum = 0.0;
     std::uint64_t m_lastScrollNs = 0;

@@ -57,6 +57,8 @@ constexpr std::array kActions{
                    false},
     BindActionInfo{"focus-prev", Verb::FocusPrev, kNone, QT_TRANSLATE_NOOP("phosphor", "Focus previous window"), false,
                    false},
+    BindActionInfo{"focus-desktop", Verb::FocusDesktop, kNone, QT_TRANSLATE_NOOP("phosphor", "Focus desktop"), false,
+                   false},
     BindActionInfo{"overview", Verb::Overview, kNone, QT_TRANSLATE_NOOP("phosphor", "Toggle overview"), false, false},
     BindActionInfo{"layout-mode-next", Verb::LayoutModeNext, kNone,
                    QT_TRANSLATE_NOOP("phosphor", "Cycle workspace layout mode"), false, false},
