@@ -422,14 +422,17 @@ private Q_SLOTS:
 
     void testOverviewShowsATagAgain_data()
     {
+        QTest::addColumn<QByteArray>("font");
         QTest::addColumn<char>("letterOfTags");
-        QTest::newRow("wide letters") << 'm';
-        QTest::newRow("narrow letters") << 'i';
+        QTest::newRow("wide letters") << QByteArray() << 'm';
+        QTest::newRow("narrow letters") << QByteArray() << 'i';
+        QTest::newRow("a font with other widths") << QByteArray("JetBrains Mono") << 'i';
     }
 
     /// A tag that has no room at a larger text size shows again at the old one.
     void testOverviewShowsATagAgain()
     {
+        QFETCH(const QByteArray, font);
         QFETCH(const char, letterOfTags);
         QTest::failOnWarning(QRegularExpression(QStringLiteral("qrc:/phosphor/overview/")));
         ScopedTestEnv env;
@@ -490,33 +493,51 @@ private Q_SLOTS:
                 now += 16;
             }
         };
+        comp.setInterfaceFont(font.toStdString());
         comp.setWorkspaceOverview(true);
         frames(5);
         OverviewModel* const model = controller.overviewView()->model(comp.outputs().ids().front());
         QVERIFY(model != nullptr);
-        const auto widthOf = [model](qsizetype chip) {
-            return model->chips().at(chip).toMap().value(QStringLiteral("width")).toReal();
-        };
-        // The tags fill the row up to about one letter. They are in the order of their names.
+        // The tags fill the row up to about one letter. A tag that the compositor knows stays, so each one counts.
         constexpr int kTags = 9;
         qreal room = 1280.0 - 2 * 24.0 + 6.0;
-        qreal letter = 0.0;
-        for (int i = 0; i < kTags; ++i) {
-            int letters = 8 + 2 * i;
-            if (i >= 2) {
-                letters = 8 + static_cast<int>(std::floor((room / (kTags - i) - 6.0 - widthOf(0)) / letter));
+        int tags = 0;
+        const auto text = [letterOfTags](int letters) {
+            return std::string(static_cast<std::size_t>(letters), letterOfTags);
+        };
+        // Shows one more tag and returns the width of its chip, or 0 when it does not show.
+        const auto widthOfNew = [&](const std::string& tag) {
+            qreal width = 0.0;
+            if (comp.addViewTag(window, tag)) {
+                frames(5);
+                const QVariantList chips = model->chips();
+                for (const QVariant& chip : chips) {
+                    if (chips.size() == tags + 1
+                        && chip.toMap().value(QStringLiteral("text")).toString().toStdString() == tag) {
+                        width = chip.toMap().value(QStringLiteral("width")).toReal();
+                    }
+                }
             }
-            QVERIFY(letters > 0);
-            QVERIFY(comp.addViewTag(window,
-                                    std::string(1, static_cast<char>('b' + i))
-                                        + std::string(static_cast<std::size_t>(letters), letterOfTags)));
-            frames(5);
-            QCOMPARE(model->chips().size(), i + 1);
-            room -= widthOf(i) + 6.0;
-            if (i == 1) {
-                letter = (widthOf(1) - widthOf(0)) / 2.0;
-                QVERIFY(letter > 1.0);
-            }
+            ++tags;
+            room -= width + 6.0;
+            return width;
+        };
+        // The width of a chip is a whole number, so a few letters tell the width of one letter badly. The first and the
+        // third tag have many letters between them. They give a width that is not less than the real one, with each
+        // font.
+        constexpr int kFew = 4;
+        const qreal few = widthOfNew("b" + text(kFew));
+        const qreal more = widthOfNew("b" + text(2 * kFew));
+        QVERIFY(few > 0.0 && more > few);
+        const int many = 2 * kFew + std::max(1, static_cast<int>((140.0 - more) / ((more - few + 1.0) / kFew)));
+        const qreal letter = (widthOfNew("b" + text(many)) - few + 1.0) / (many - kFew);
+        QVERIFY(letter > 1.0);
+        while (tags < kTags) {
+            // The last tag has the letters of the measured ones in another order, so its width is known best.
+            const qreal width = room / (kTags - tags) - 6.0;
+            const std::string letters = text(kFew + static_cast<int>(std::floor((width - 1.0 - few) / letter)));
+            const std::string tag = tags == kTags - 1 ? letters + "b" : static_cast<char>('b' + tags) + letters;
+            QVERIFY2(widthOfNew(tag) > 0.0, tag.c_str());
         }
 
         comp.setInterfaceTextScale(1.15f);
