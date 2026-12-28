@@ -1256,6 +1256,7 @@ void PlacementController::stop()
     m_recordsOfLastSession.clear();
     m_usedRecord.clear();
     m_maximizedViews.clear();
+    m_maximizedByStrip.clear();
     m_preRuleLayers.clear();
     for (const std::uint64_t raw : std::as_const(m_ruledBorders)) {
         if (ViewHot* const vh = m_compositor ? m_compositor->views().hot(ViewId{raw}) : nullptr) {
@@ -1452,8 +1453,28 @@ void PlacementController::connectRuntimeSignals()
                              }
                              std::vector<LayoutTransactionTarget> targets;
                              targets.reserve(static_cast<std::size_t>(plan.tiles.size()));
+                             struct NotHeard
+                             {
+                                 ViewId view;
+                                 QString screenId;
+                                 bool isInStrip;
+                             };
+                             std::vector<NotHeard> notHeardByStrip;
+                             const std::uint64_t layout = ++m_lastTileBatch;
+                             for (const auto& tile : plan.tiles) {
+                                 m_tileBatches.insert(tile.screenId, layout);
+                             }
                              for (const auto& tile : plan.tiles) {
                                  const ViewId vid = PhosphorHost::toViewId(tile.windowId);
+                                 if (!m_compositor->views().hot(vid)) {
+                                     continue;
+                                 }
+                                 if (!takeMaximizeOfStrip(vid, tile.screenId, tile.maximizedToEdges)) {
+                                     notHeardByStrip.emplace_back(vid, tile.screenId, tile.maximizedToEdges);
+                                 }
+                                 if (!self || !m_running || !m_compositor) {
+                                     return;
+                                 }
                                  const ViewHot* const vh = m_compositor->views().hot(vid);
                                  if (!vh) {
                                      continue;
@@ -1513,6 +1534,17 @@ void PlacementController::connectRuntimeSignals()
                              if (!targets.empty()) {
                                  recordEngineMoveTargets(targets);
                                  (void)m_compositor->beginLayoutTransaction(targets);
+                             }
+                             // Each call can give the strip a new layout, so this comes after the present one. A new
+                             // layout of a screen has the states of all its windows.
+                             for (const NotHeard& news : notHeardByStrip) {
+                                 if (m_tileBatches.value(news.screenId) != layout) {
+                                     continue;
+                                 }
+                                 (void)giveMaximizeToStrip(news.view, news.isInStrip);
+                                 if (!self || !m_running || !m_compositor) {
+                                     return;
+                                 }
                              }
                              for (const auto& fl : plan.floats) {
                                  if (fl.windowId.isValid()) {
@@ -4183,6 +4215,8 @@ void PlacementController::applyHiddenTiles(const PhosphorProtocol::TileRequestLi
         if (vh->interactiveMoving || vh->interactiveResizing) {
             continue;
         }
+        // A state that the strip does not know yet comes to it when the workspace shows.
+        (void)takeMaximizeOfStrip(shown, request.screenId, request.maximizedToEdges);
         targets.push_back(layoutTarget(named, RectI{request.x, request.y, request.width, request.height},
                                        request.screenId, /*resizing=*/false));
     }
@@ -4226,6 +4260,84 @@ void PlacementController::syncTiledStates()
     if (m_compositor) {
         m_compositor->syncAllViewTiledStates();
     }
+    // A window that leaves the strip keeps its state, and a strip that takes it hears of the state then. The strip can
+    // also keep the state for the window, so the record still tells which tab had it.
+    for (auto it = m_maximizedByStrip.begin(); it != m_maximizedByStrip.end(); ++it) {
+        if (!m_tilingHandler || !m_tilingHandler->isWindowTiled(canonicalIdForView(ViewId{it.key()}))) {
+            it->screenId.clear();
+        }
+    }
+}
+
+bool PlacementController::takeMaximizeOfStrip(ViewId id, const QString& screenId, bool maximized)
+{
+    if (!m_tilingHandler || !m_tilingHandler->isScrollingScreen(screenId)) {
+        return true;
+    }
+    const std::uint64_t holder = tileHolderFor(id).raw;
+    const StripMaximize given{id, screenId};
+    const auto known = m_maximizedByStrip.constFind(holder);
+    const bool isKnown = known != m_maximizedByStrip.cend();
+    const bool isMaximized = m_compositor->isViewMaximized(id);
+    // The strip has not heard of this state: the window came maximized, it left the state while no strip had it, or
+    // another tab of its group shows now.
+    const bool isNews = maximized ? isKnown && known->view != id : !isKnown || *known != given;
+    if (isMaximized != maximized && isNews) {
+        return false;
+    }
+    if (maximized) {
+        m_maximizedByStrip.insert(holder, given);
+    } else {
+        m_maximizedByStrip.remove(holder);
+    }
+    if (isMaximized != maximized) {
+        const QScopedValueRollback<bool> guard(m_applyingStripMaximize, true);
+        (void)m_compositor->setViewMaximized(id, maximized);
+    }
+    return true;
+}
+
+bool PlacementController::giveMaximizeToStrip(ViewId id, std::optional<bool> stateOfStrip)
+{
+    auto* const strip =
+        m_runtime ? qobject_cast<PhosphorScrollEngine::ScrollEngine*>(m_runtime->scrollEngine()) : nullptr;
+    const QString windowId = engineWindowIdForView(id);
+    // A column that scrolled away can lie over another output, so the strip tells where it is.
+    const QString screenId = strip ? strip->screenForTrackedWindow(windowId) : QString();
+    if (!strip || !m_compositor || m_compositor->shownTabFor(id) != id || !m_tilingHandler
+        || !m_tilingHandler->isScrollingScreen(screenId) || !m_tilingHandler->isWindowTiled(windowId)) {
+        return false;
+    }
+    const std::uint64_t holder = tileHolderFor(id).raw;
+    const bool maximized = m_compositor->isViewMaximized(id);
+    // The engine tells only of a window that has its column alone. The last layout tells of the others.
+    const auto known = m_maximizedByStrip.constFind(holder);
+    const bool isInStrip = stateOfStrip.value_or(
+        strip->isMaximizedToEdges(windowId) || (known != m_maximizedByStrip.cend() && known->screenId == screenId));
+    // The answer comes with the next layout, and a fullscreen window gets none. So the record has the state before.
+    if (maximized) {
+        m_maximizedByStrip.insert(holder, StripMaximize{id, screenId});
+    } else {
+        m_maximizedByStrip.remove(holder);
+    }
+    if (isInStrip == maximized) {
+        return true;
+    }
+    bool isTaken = strip->toggleMaximizeToEdges(screenId, windowId);
+    if (isTaken && strip->isMaximizedToEdges(windowId) != maximized) {
+        // The strip changed the column while the window was fullscreen, and no layout told of it.
+        isTaken = strip->toggleMaximizeToEdges(screenId, windowId);
+    }
+    if (!isTaken) {
+        if (isInStrip) {
+            m_maximizedByStrip.insert(holder, StripMaximize{id, screenId});
+        } else {
+            m_maximizedByStrip.remove(holder);
+        }
+        const QScopedValueRollback<bool> guard(m_applyingStripMaximize, true);
+        (void)m_compositor->setViewMaximized(id, isInStrip);
+    }
+    return true;
 }
 
 void PlacementController::floatOnScreen(ViewId id, const QString& screenId)
@@ -6051,8 +6163,11 @@ void PlacementController::handleViewMapped(ViewId id)
         // The place can send a configure, and a client that is gone takes its view with it.
         const ViewHot* const vh = m_compositor->views().hot(id);
         const ViewCold* const vc = m_compositor->views().cold(id);
-        if (vh && vc && !vh->floating && !vh->minimized && !m_compositor->isViewMaximized(id)
-            && !m_compositor->isViewFullscreen(id)) {
+        // A maximized window has a column on a strip. Its rules count at the first tile, so that one needs the app ID.
+        const bool isKeptOut = m_compositor->isViewMaximized(id)
+            && (!vc || vc->appId.empty() || !m_tilingHandler
+                || !m_tilingHandler->isScrollingScreen(engineScreenForView(id)));
+        if (vh && vc && !vh->floating && !vh->minimized && !isKeptOut && !m_compositor->isViewFullscreen(id)) {
             const bool isEffectiveDialog = m_compositor->isEffectiveDialog(vh->toplevel);
             const QString canonicalId = canonicalIdForView(*vc);
             const QString screenId = engineScreenForView(id);
@@ -6162,6 +6277,7 @@ void PlacementController::handleViewUnmapped(ViewId id)
     m_fullscreenViews.remove(id.raw);
     m_minimizedViews.remove(id.raw);
     m_maximizedViews.remove(id.raw);
+    m_maximizedByStrip.remove(id.raw);
     if (const auto layer = m_preRuleLayers.constFind(id.raw);
         layer != m_preRuleLayers.cend() && m_compositor && m_compositor->views().alive(id)) {
         // The rules apply again at the next map. Without them, the window has the layer from before.
@@ -6353,6 +6469,13 @@ void PlacementController::handleViewMetadataChanged(ViewId id)
     if (m_liveViews.contains(id.raw)) {
         publishViewMetadata(id);
         evaluateWindowRules(id, /*isInitialOpen=*/false);
+        const ViewCold* const vc = m_compositor ? m_compositor->views().cold(id) : nullptr;
+        const QString screenId = engineScreenForView(id);
+        if (vc && !vc->appId.empty() && m_waitingRules.contains(id.raw) && m_compositor->isViewMaximized(id)
+            && !m_compositor->isViewFullscreen(id) && m_tilingHandler && m_tilingHandler->isScrollingScreen(screenId)) {
+            // The window opened maximized without an app ID. Its rule can count now, with its first tile.
+            announceOpenWindows({screenId}, {id.raw});
+        }
     }
     m_host.notifyWindowChanged(id, PhosphorCompositor::WindowChangeFlags::Caption);
     Q_EMIT viewMetadataChanged(id);
@@ -6503,6 +6626,16 @@ void PlacementController::handleViewStateChanged(ViewId id)
                 m_maximizedViews.insert(id.raw);
             } else {
                 m_maximizedViews.remove(id.raw);
+            }
+            // First, because another layout of the strip would bring the old state back.
+            if (!m_applyingStripMaximize && !giveMaximizeToStrip(id) && !maximized && m_compositor) {
+                // A strip can keep the state for a window that it does not lay out now. It hears later that it ended.
+                const std::uint64_t holder = tileHolderFor(id).raw;
+                if (m_compositor->shownTabFor(id) == id || m_maximizedByStrip.value(holder).view == id) {
+                    m_maximizedByStrip.insert(holder, StripMaximize{});
+                }
+            }
+            if (!maximized && !m_applyingStripMaximize) {
                 // The layout can have changed while the window kept the maximized area.
                 restorePlaces({engineScreenForView(id)});
             }
@@ -7612,6 +7745,16 @@ void PlacementController::handleTabGroupsChanged()
             const bool fullscreen = m_compositor->isViewFullscreen(m_compositor->shownTabFor(holder));
             if (m_tilingHandler && m_tilingHandler->isFullscreenHeld(canonicalIdForView(holder)) != fullscreen) {
                 setEngineFullscreenHold(holder, fullscreen);
+            }
+        }
+        // The strip has the state of the tab that shows, also when only one tab is left.
+        QSet<std::uint64_t> stripHolders = groups;
+        for (const std::uint64_t raw : previousHolders) {
+            stripHolders.insert(raw);
+        }
+        for (const std::uint64_t raw : std::as_const(stripHolders)) {
+            if (m_liveViews.contains(raw)) {
+                (void)giveMaximizeToStrip(m_compositor->shownTabFor(ViewId{raw}));
             }
         }
         // The tab that showed before can have kept its group out of the layout, also when it left the group.

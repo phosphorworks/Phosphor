@@ -16759,6 +16759,16 @@ private Q_SLOTS:
         const auto setState = [&](bool on) {
             return isMaximized ? f.comp.setViewMaximized(vid, on) : f.comp.setViewFullscreen(vid, on);
         };
+        if (isMaximized && mode == QStringLiteral("scrolling")) {
+            // It is a part of the strip from the start.
+            auto* const strip =
+                qobject_cast<PhosphorScrollEngine::ScrollEngine*>(f.placement->runtime()->scrollEngine());
+            QVERIFY(strip);
+            const QString id = f.placement->canonicalIdForView(vid);
+            QCOMPARE(strip->screenForTrackedWindow(id), ruled);
+            QVERIFY(strip->isMaximizedToEdges(id));
+            QVERIFY(f.comp.isViewMaximized(vid));
+        }
         QVERIFY(setState(false));
         QTest::qWait(100);
         QVERIFY(f.settle());
@@ -16907,6 +16917,248 @@ private Q_SLOTS:
         QCOMPARE(f.comp.views().hot(vid)->output, f.comp.outputByName("OUT-2"));
         QVERIFY(f.comp.isViewTiled(vid));
         QCOMPARE(f.comp.viewFrameGeometry(vid), place);
+    }
+
+    void testMaximizedWindowFillsAStrip_data()
+    {
+        QTest::addColumn<QString>("what");
+        for (const char* const what : {"the other gets the focus", "another opens", "the other is resized",
+                                       "its output comes back", "the engine maximizes", "it shares a column"}) {
+            QTest::newRow(what) << QString::fromLatin1(what);
+        }
+    }
+
+    /// The column of a maximized window fills the output and scrolls with the strip. The strip and the window have one
+    /// state, also when the strip gets a new layout.
+    void testMaximizedWindowFillsAStrip()
+    {
+        QFETCH(const QString, what);
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-maxstrip")));
+        const auto isSettled = [&f] {
+            return !f.placement->screenChangeHandler()->isScreenChangeInProgress();
+        };
+        QTRY_VERIFY(isSettled());
+        const QString name = QStringLiteral("OUT-2");
+        auto* const runtime = f.placement->runtime();
+        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(runtime->scrollEngine());
+        QVERIFY(strip);
+        runtime->layoutService()->setAssignmentEntry(name, 1, QString(), 2, QString(), QString());
+        runtime->layoutService()->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        const OutputId second = f.comp.outputByName("OUT-2");
+        std::array<ViewId, 2> views;
+        for (int i = 0; i < 2; ++i) {
+            QVERIFY(f.open(i, i == 0 ? "app.maxstrip0" : "app.maxstrip1", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            QVERIFY(f.comp.moveViewToOutput(views[i], second));
+            QVERIFY(f.settle());
+        }
+        const ViewId window = views[0];
+        const QString id = f.placement->canonicalIdForView(window);
+        const auto sizeNow = [&f](ViewId view) {
+            const RectI frame = f.comp.viewFrameGeometry(view);
+            return QSize(frame.width, frame.height);
+        };
+        const QSize area(1000, 700);
+        f.comp.focusView(window);
+        QVERIFY(f.settle());
+        const QSize column = sizeNow(window);
+        QVERIFY(column != area);
+        if (what == QLatin1String("it shares a column")) {
+            strip->consumeWindowIntoColumn(name);
+            QVERIFY(f.settle());
+            QVERIFY(sizeNow(views[1]).height() < column.height());
+            f.comp.focusView(window);
+            QVERIFY(f.settle());
+        }
+        if (what == QLatin1String("the engine maximizes")) {
+            QVERIFY(strip->toggleMaximizeToEdges(name, id));
+        } else {
+            QVERIFY(f.comp.setViewMaximized(window, true));
+        }
+        QVERIFY(f.settle());
+        if (what == QLatin1String("the other gets the focus")) {
+            f.comp.focusView(views[1]);
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.viewFrameGeometry(window).intersected(f.comp.viewFrameGeometry(views[1])).isEmpty());
+        } else if (what == QLatin1String("another opens")) {
+            QVERIFY(f.open(2, "app.maxstrip2", 300, 200));
+            QVERIFY(f.comp.moveViewToOutput(f.comp.stackingOrder().back(), second));
+        } else if (what == QLatin1String("the other is resized")) {
+            f.comp.focusView(views[1]);
+            runtime->scrollingService()->setColumnWidthProportion(name, 0.3);
+        } else if (what == QLatin1String("its output comes back")) {
+            QVERIFY(f.comp.removeOutput(second));
+            QVERIFY(f.settle());
+            QTRY_VERIFY(isSettled());
+            QVERIFY(f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0}).isValid());
+            QVERIFY(f.settle());
+            QTRY_VERIFY(isSettled());
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewMaximized(window));
+        QVERIFY(!f.comp.isViewMaximized(views[1]));
+        QCOMPARE(sizeNow(window), area);
+        QVERIFY(strip->isMaximizedToEdges(id));
+
+        QVERIFY(f.comp.setViewMaximized(window, false));
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewMaximized(window));
+        QVERIFY(!strip->isMaximizedToEdges(id));
+        QCOMPARE(sizeNow(window), column);
+    }
+
+    void testStripHearsLaterOfTheMaximizedState_data()
+    {
+        QTest::addColumn<QString>("what");
+        for (const char* const what :
+             {"it floats", "it is minimized", "another mode shows", "another tab shows in a float", "a tab in a float",
+              "it is fullscreen", "it opens maximized", "it opens maximized, late app ID",
+              "it shares a maximized column", "it shares a hidden column"}) {
+            QTest::newRow(what) << QString::fromLatin1(what);
+        }
+    }
+
+    /// The maximized state of a window changes while the strip cannot hear of it. The strip follows the window later.
+    void testStripHearsLaterOfTheMaximizedState()
+    {
+        QFETCH(const QString, what);
+        const bool opensMaximized = what.startsWith(QLatin1String("it opens maximized"));
+        const bool isLate = what.endsWith(QLatin1String("late app ID"));
+        const bool isShared = what.startsWith(QLatin1String("it shares"));
+        const bool isGroup = what.contains(QLatin1String("tab"));
+        const bool floats = isGroup || what == QLatin1String("it floats");
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-laterstrip")));
+        QVERIFY(f.useMode(QStringLiteral("scrolling")));
+        const QString name = QStringLiteral("OUT-1");
+        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(f.placement->runtime()->scrollEngine());
+        QVERIFY(strip);
+        const QSize area(1200, 800);
+        const auto sizeNow = [&f](ViewId view) {
+            const RectI frame = f.comp.viewFrameGeometry(view);
+            return QSize(frame.width, frame.height);
+        };
+        QVERIFY(f.open(0, "app.laterstrip0", 300, 200));
+        const ViewId other = f.comp.stackingOrder().back();
+        const QSize column = sizeNow(other);
+        QVERIFY(column != area);
+        QVERIFY(f.windows[1].create(f.client, f.comp, isLate ? "" : "app.laterstrip1", "Later", 300, 200,
+                                    [opensMaximized](xdg_toplevel* toplevel) {
+                                        if (opensMaximized) {
+                                            xdg_toplevel_set_maximized(toplevel);
+                                        }
+                                    }));
+        QVERIFY(f.settle());
+        const ViewId window = f.comp.stackingOrder().back();
+        QVERIFY(window != other);
+        if (isLate) {
+            xdg_toplevel_set_app_id(f.windows[1].toplevel, "app.laterstrip1");
+            wl_surface_commit(f.windows[1].surface);
+            f.client.pump(f.comp);
+        }
+        const QString id = f.placement->canonicalIdForView(window);
+        f.comp.focusView(window);
+        QVERIFY(f.settle());
+        if (opensMaximized) {
+            QVERIFY(f.comp.isViewMaximized(window));
+            QVERIFY(strip->isMaximizedToEdges(id));
+            QCOMPARE(sizeNow(window), area);
+            QVERIFY(f.comp.setViewMaximized(window, false));
+            QVERIFY(f.settle());
+            QVERIFY(!f.comp.isViewMaximized(window));
+            QVERIFY(!strip->isMaximizedToEdges(id));
+            QCOMPARE(sizeNow(window), column);
+            return;
+        }
+        if (isShared) {
+            f.comp.focusView(other);
+            strip->consumeWindowIntoColumn(name);
+            QVERIFY(f.settle());
+            f.comp.focusView(window);
+            QVERIFY(f.settle());
+            QVERIFY(sizeNow(window).height() < column.height());
+            QVERIFY(strip->toggleMaximizeToEdges(name, QString()));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.isViewMaximized(window));
+            QVERIFY(f.comp.isViewMaximized(other));
+            const WorkspaceId strips = f.comp.activeWorkspace();
+            const bool isHidden = what == QLatin1String("it shares a hidden column");
+            if (isHidden) {
+                QVERIFY(f.comp.activateWorkspace(f.comp.createWorkspace("Other")));
+                QVERIFY(f.settle());
+                QVERIFY(f.comp.setViewMaximized(other, false));
+            }
+            QVERIFY(f.comp.setViewMaximized(window, false));
+            if (isHidden) {
+                QVERIFY(f.settle());
+                QVERIFY(f.comp.activateWorkspace(strips));
+            }
+            QVERIFY(f.settle());
+            QVERIFY(!f.comp.isViewMaximized(window));
+            QVERIFY(!f.comp.isViewMaximized(other));
+            // Both are still in one column.
+            for (const ViewId view : {window, other}) {
+                QCOMPARE(sizeNow(view).width(), column.width());
+                QVERIFY(sizeNow(view).height() < column.height());
+            }
+            return;
+        }
+        TabGroupId group;
+        ViewId tab;
+        if (isGroup) {
+            QVERIFY(f.open(2, "app.laterstrip2", 300, 200));
+            tab = f.comp.stackingOrder().back();
+            group = f.comp.createTabGroup(window);
+            QVERIFY(f.comp.addViewToTabGroup(group, tab));
+            QVERIFY(f.comp.activateTabInGroup(group, window));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(f.comp.setViewMaximized(window, true));
+        QVERIFY(f.settle());
+        QVERIFY(strip->isMaximizedToEdges(id));
+
+        const WorkspaceId home = f.comp.activeWorkspace();
+        const bool isFullscreen = what == QLatin1String("it is fullscreen");
+        const bool isHidden = what == QLatin1String("another mode shows");
+        const auto hide = [&](bool on) {
+            if (floats) {
+                return f.comp.setViewFloating(window, on);
+            }
+            if (isFullscreen) {
+                return f.comp.setViewFullscreen(window, on);
+            }
+            return isHidden ? f.comp.activateWorkspace(on ? f.comp.createWorkspace("Other") : home)
+                            : f.comp.setViewMinimized(window, on);
+        };
+        QVERIFY(hide(true));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.isViewMaximized(window));
+        if (isFullscreen) {
+            // The strip ends the state too, and no layout tells of a fullscreen window.
+            QVERIFY(strip->toggleMaximizeToEdges(name, id));
+            QVERIFY(f.settle());
+        }
+        ViewId shown = window;
+        if (what == QLatin1String("another tab shows in a float")) {
+            QVERIFY(f.comp.activateTabInGroup(group, tab));
+            shown = tab;
+        } else if (isGroup) {
+            QVERIFY(f.comp.activateTabInGroup(group, tab));
+            QVERIFY(f.comp.setViewMaximized(window, false));
+            QVERIFY(f.comp.activateTabInGroup(group, window));
+        } else {
+            QVERIFY(f.comp.setViewMaximized(window, false));
+        }
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewMaximized(shown));
+        QVERIFY(hide(false));
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewMaximized(shown));
+        QVERIFY(!strip->isMaximizedToEdges(id));
+        QVERIFY(sizeNow(shown) != area);
     }
 
     /// A rule names an output or a part of it. A window that has a place of its own keeps it there.
@@ -26370,7 +26622,7 @@ return plugin
         QVERIFY(now.x >= 1200);
     }
 
-    /// A strip gives a maximized window with a border its column. The window has the frame of the column later.
+    /// A strip gives a maximized window with a border its column. The window has that frame again later.
     void testMaximizedWindowOnAStripKeepsItsFrame()
     {
         ModeFixture f;
@@ -26382,16 +26634,13 @@ return plugin
         f.comp.setViewServerDecorations(a, true);
         QVERIFY(f.settle());
         QVERIFY(f.comp.isViewTiled(a));
+        f.placement->runtime()->scrollingService()->reapplyWindowGeometry(
+            QString::fromStdString(f.comp.views().cold(a)->stableId));
+        QVERIFY(f.settle());
+        const RectI column = f.comp.viewFrameGeometry(a);
         QVERIFY(f.comp.setViewMaximized(a, true));
         QVERIFY(f.settle());
-        const RectI column{50, 60, 520, 440};
-        const LayoutTransactionTarget target{.view = a,
-                                             .targetGeometry = f.comp.frameToContentGeometry(a, column),
-                                             .placeFrame = column};
-        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1),
-                                              std::uint64_t{5'000'000'000})
-                != 0);
-        QVERIFY(f.settle());
+        QVERIFY(f.comp.viewFrameGeometry(a) != column);
         QVERIFY(f.comp.setViewMaximized(a, false));
         QVERIFY(f.settle());
         QCOMPARE(f.comp.viewFrameGeometry(a), column);
@@ -26708,16 +26957,9 @@ return plugin
         QCOMPARE(f.comp.views().hot(c)->geometry, now);
     }
 
-    /// A cancelled move gives a maximized column of a strip its column back, not the area of the output.
-    void testCancelledMoveOfAMaximizedColumn_data()
-    {
-        QTest::addColumn<bool>("hasColumn");
-        QTest::newRow("the size of the column") << true;
-        QTest::newRow("the maximized area") << false;
-    }
+    /// A cancelled move gives a maximized column of a strip the area of the output back.
     void testCancelledMoveOfAMaximizedColumn()
     {
-        QFETCH(bool, hasColumn);
         ModeFixture f;
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-maxcolumn")));
         QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll, ""));
@@ -26728,14 +26970,11 @@ return plugin
         f.comp.focusView(a);
         QVERIFY(f.comp.setViewMaximized(a, true));
         QVERIFY(f.settle());
-        if (hasColumn) {
-            // The next layout of the strip gives the window its column.
-            f.placement->runtime()->scrollingService()->reapplyWindowGeometry(
-                QString::fromStdString(f.comp.views().cold(a)->stableId));
-            QVERIFY(f.settle());
-        }
+        f.placement->runtime()->scrollingService()->reapplyWindowGeometry(
+            QString::fromStdString(f.comp.views().cold(a)->stableId));
+        QVERIFY(f.settle());
         const RectI place = f.comp.views().hot(a)->geometry;
-        QCOMPARE(place != (RectI{0, 0, 1200, 800}), hasColumn);
+        QCOMPARE(place, (RectI{0, 0, 1200, 800}));
         f.comp.injectPointerMotionAbsolute(100, 300.0, 300.0);
         f.comp.injectPointerButton(101, BTN_LEFT, true);
         QVERIFY(f.comp.beginInteractiveMove(a, BTN_LEFT));
