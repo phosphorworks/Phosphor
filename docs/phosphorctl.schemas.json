@@ -4826,7 +4826,7 @@
                     }
                 },
                 {
-                    "description": "The windows that the engine places, and the free ones on a desktop with zones.",
+                    "description": "The windows that the engine places, the free ones on a desktop with zones, and the ones that wait for a monitor that is off.",
                     "errors": [
                         {
                             "code": "INVALID_ARG",
@@ -4867,7 +4867,7 @@
                                 "type": "string"
                             },
                             {
-                                "description": "The ID of its screen.",
+                                "description": "The ID of its screen. With the state `waiting`, the ID of a monitor that is off.",
                                 "name": "screen",
                                 "type": "string"
                             },
@@ -4882,7 +4882,7 @@
                                 "type": "array"
                             },
                             {
-                                "description": "`snapped`, `tiled`, `floating`, or `free` for a window in no zone.",
+                                "description": "`snapped`, `tiled`, `floating`, `free` for a window in no zone, or `waiting` on a monitor that is off.",
                                 "name": "state",
                                 "type": "string"
                             },
@@ -4951,7 +4951,7 @@
                                 "type": "string"
                             },
                             {
-                                "description": "The ID of its screen.",
+                                "description": "The ID of its screen. With the state `waiting`, the ID of a monitor that is off.",
                                 "name": "screen",
                                 "type": "string"
                             },
@@ -4966,7 +4966,7 @@
                                 "type": "array"
                             },
                             {
-                                "description": "`snapped`, `tiled`, `floating`, or `free` for a window in no zone.",
+                                "description": "`snapped`, `tiled`, `floating`, `free` for a window in no zone, or `waiting` on a monitor that is off.",
                                 "name": "state",
                                 "type": "string"
                             },

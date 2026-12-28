@@ -979,6 +979,9 @@ bool PlacementController::start()
     // Without a delay: the compositor changes this state itself, so each change is meant.
     m_runtime->windowTracker()->setMinimizeFloatPolicy(/*enabled=*/true, /*minimizeDebounceMs=*/0,
                                                        /*unminimizeGraceMs=*/0);
+    m_runtime->windowTracker()->setWaitingScreenResolver([this](const QString& windowId) {
+        return waitingScreenOf(windowId);
+    });
     noteRecordsOfLastSession();
 
     m_host.setCanonicalIdResolver([this](ViewId vid) {
@@ -4442,6 +4445,21 @@ bool PlacementController::isOutputOff(const QString& screenId) const
     });
 }
 
+QString PlacementController::waitingScreenOf(const QString& windowId) const
+{
+    if (!m_compositor) {
+        return {};
+    }
+    // A hidden tab does not follow its group.
+    const ViewHot* const vh = m_compositor->views().hot(m_compositor->shownTabFor(resolveViewByWindowId(windowId)));
+    const OutputHot* const output = vh ? m_compositor->outputs().hot(vh->output) : nullptr;
+    if (!output || output->enabled) {
+        return {};
+    }
+    const auto known = m_screensThatAreOff.find(vh->output.raw);
+    return known != m_screensThatAreOff.end() ? known->second : screenIdForOutput(vh->output);
+}
+
 void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& prevScreen, const QString& currentScreen)
 {
     if (!m_compositor || !id.isValid() || prevScreen.isEmpty() || currentScreen.isEmpty()
@@ -5577,6 +5595,10 @@ void PlacementController::handleOutputRemoved(OutputId id)
     }
     syncLiveViewScreens();
     reevaluateAllWindowRules(); // The windows have their new output already.
+    if (m_runtime) {
+        // The engine knows no change of the screens when the output was off.
+        Q_EMIT m_runtime->windowTracker()->waitingWindowsChanged();
+    }
     if (m_overlayManager) {
         m_overlayManager->onOutputRemoved(id);
     }
