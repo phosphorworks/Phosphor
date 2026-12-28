@@ -385,8 +385,10 @@ public:
     Q_INVOKABLE void dismiss();
     Q_INVOKABLE void runAction(const QString& action);
     Q_INVOKABLE void measureChip(const QString& text, qreal width);
-    /// Tells the size of the mode control and of the longest row of actions.
-    Q_INVOKABLE void measureControls(qreal modesWidth, qreal actionsWidth, qreal height);
+    /// Tells the size of the mode control and of the longest row of actions, the height of the message of a refused
+    /// mode and the height of the name of a workspace.
+    Q_INVOKABLE void measureControls(qreal modesWidth, qreal actionsWidth, qreal height, qreal messageHeight,
+                                     qreal nameHeight);
     /// Returns false when the workspace cannot have @p name, and the field stays.
     Q_INVOKABLE bool finishRename(const QString& name);
     Q_INVOKABLE void cancelRename();
@@ -497,6 +499,9 @@ private:
     void openPart(Screen& screen, OverlayPart& part, const QString& file, bool interactive, bool keyboard,
                   QVariantMap properties = {});
     static void closeScreen(Screen& screen);
+    /// Forgets the width of each chip that does not show, after a change of the font or the text size. Only a chip that
+    /// shows measures itself again.
+    void forgetOldChipWidths();
     /// Gives the reduced motion of the compositor to the springs of the design system.
     void syncMotion();
 
@@ -510,6 +515,8 @@ private:
     mutable QSet<QString> m_appsWithoutFile;
     std::vector<std::unique_ptr<Screen>> m_screens;
     std::unordered_map<std::string, std::int32_t> m_chipWidths;
+    std::string m_chipFont; ///< The font and the text size of m_chipWidths
+    float m_chipTextScale = 1.0f;
     bool m_isStateOld = false; ///< A chip width or a mark is newer than the state of the models
 };
 

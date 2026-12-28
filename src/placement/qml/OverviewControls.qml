@@ -33,6 +33,10 @@ FocusScope {
 
     readonly property bool _isRefused: overview.refusal !== ""
     readonly property real _rowWidth: mode.implicitWidth + Metrics.gapSection + _actionsWidth
+    // The message of a refused mode with two lines of text.
+    readonly property int _messageHeight: 2 * Metrics.lineBody + 2 * Metrics.space12
+    // Of the small workspaces.
+    readonly property int _nameHeight: Metrics.lineCaption
     readonly property real _rowHeight: Math.max(mode.implicitHeight, Metrics.controlHeight)
     // The top left corner of the controls. The compositor puts it at the same place with a message and without one.
     readonly property point controlsAt: {
@@ -45,7 +49,7 @@ FocusScope {
 
     // The compositor places the large workspace above the controls, so it asks for their size.
     function _measure() {
-        overview.measureControls(mode.implicitWidth, _actionsWidth, _rowHeight);
+        overview.measureControls(mode.implicitWidth, _actionsWidth, _rowHeight, _messageHeight, _nameHeight);
     }
 
     function _takeFocus() {
@@ -64,6 +68,8 @@ FocusScope {
         (overview.controlsFocused ? mode : idle).forceActiveFocus(Qt.TabFocusReason)
     on_RowWidthChanged: _measure()
     on_RowHeightChanged: _measure()
+    on_MessageHeightChanged: _measure()
+    on_NameHeightChanged: _measure()
     Component.onCompleted: _measure()
     Keys.onPressed: event => event.accepted = overview.passKey(event.key, event.modifiers)
 

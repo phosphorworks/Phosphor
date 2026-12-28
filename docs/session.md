@@ -592,6 +592,8 @@ The built-in `phosphor` chrome preset matches the Phosphor Window Chrome specifi
 - The titles have the font and the text size that the shell publishes. The height of the title bar does not follow the
   text size. A larger text stops at three fifths of the height of its bar, tab or chip. The count of the hidden tabs
   stops at three fifths of the height of a tab, and at the width of its chip.
+- The overview, the window switcher and the other overlays of the compositor use the same font and text size. In the
+  overview, the room for the name of a small workspace follows the text size.
 
 When `decorations.borderPack`, `decorations.shadowPack`, `decorations.surfacePackPaths`, or
 `decorations.packParameters` are set, `SurfacePackTheme` resolves those surface packs over the `phosphor` preset.

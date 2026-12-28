@@ -283,7 +283,7 @@ private:
     /// Frees the GPU memory of each picture while its device still exists. The objects stay, empty.
     void releasePictures();
 
-    /// Gives the interface font and the fixed-width font of the compositor to Phosphor.Design in each
+    /// Gives the fonts and the text size of the compositor to Phosphor.Design in each
     /// overlay engine. It runs on every frame tick and does work only after a change. The compositor
     /// damages the outputs then, so a change always has a frame.
     void syncOverlayFonts();
@@ -293,6 +293,7 @@ private:
     std::size_t m_fontsSyncedTo = 0;
     std::string m_interfaceFontSource;
     std::string m_fixedWidthFontSource;
+    float m_textScaleSource = 1.0f;
 
     Compositor* m_compositor = nullptr;
     GpuDevice* m_gpuDevice = nullptr;
