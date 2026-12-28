@@ -2614,13 +2614,13 @@ private Q_SLOTS:
         QSignalSpy submapSpy(&bindsTarget, &BindsIpcTarget::submapChanged);
         QVERIFY(bindsTarget.setSubmap(QStringLiteral("resize")));
         QCOMPARE(submapSpy.count(), 1);
-        QCOMPARE(bindsTarget.submap(), QStringLiteral("resize"));
+        QCOMPARE(bindsTarget.submap().value(QStringLiteral("name")).toString(), QStringLiteral("resize"));
         QVERIFY(!bindsTarget.setSubmap(QStringLiteral("bad space")));
         QVERIFY(!bindsTarget.setSubmap(QStringLiteral("no-bind-has-it")));
         QVERIFY(!bindsTarget.setSubmap(QString::fromUtf8("résumé")));
-        QCOMPARE(bindsTarget.submap(), QStringLiteral("resize"));
+        QCOMPARE(bindsTarget.submap().value(QStringLiteral("name")).toString(), QStringLiteral("resize"));
         QVERIFY(bindsTarget.setSubmap(QStringLiteral("reset")));
-        QCOMPARE(bindsTarget.submap(), QString());
+        QCOMPARE(bindsTarget.submap().value(QStringLiteral("name")).toString(), QString());
 
         // Tier 2C: gestures, startup, privacy, render config + SessionManager env/startup + config validate/schema.
         // Regression: nested/non-full-session SessionManager (enableAutostart=false, enableStartupCommands=false)

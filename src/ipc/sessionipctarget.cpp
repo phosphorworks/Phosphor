@@ -15,6 +15,7 @@
 #include <QPointer>
 
 #include <chrono>
+#include <utility>
 
 namespace Phosphor {
 
@@ -47,15 +48,10 @@ SessionIpcTarget::SessionIpcTarget(Compositor* compositor, SessionManager* sessi
         obs.onSystemBell = &SessionIpcTarget::handleSystemBell;
         m_compositor->setSystemBellObserver(obs);
         m_compositor->imageCopyCapture().setObserver(this, &SessionIpcTarget::handleCapturesChanged);
+        m_compositor->addSessionUnlockObserver(SessionUnlockObserver{this, &SessionIpcTarget::handleUnlocked});
     }
     if (m_session) {
-        QObject::connect(m_session, &SessionManager::lockedChanged, this, [this](bool locked) {
-            Q_EMIT lockedChanged(locked);
-            if (m_router) {
-                m_router->broadcastEvent(QStringLiteral("session"), QStringLiteral("lockedChanged"),
-                                         QJsonArray{locked});
-            }
-        });
+        QObject::connect(m_session, &SessionManager::lockedChanged, this, &SessionIpcTarget::tellLocked);
         QObject::connect(m_session, &SessionManager::idleStateChanged, this, &SessionIpcTarget::tellIdleState);
         if (m_router) {
             QObject::connect(m_router, &PhosphorIpc::IpcRouter::connectionClosed, m_session,
@@ -70,6 +66,28 @@ SessionIpcTarget::~SessionIpcTarget()
         m_compositor->setSystemBellObserver(SystemBellObserver{});
         m_compositor->setStateObserver(StatePart::ActiveProject, {});
         m_compositor->imageCopyCapture().setObserver(nullptr, nullptr);
+        m_compositor->removeSessionUnlockObserver(this);
+    }
+}
+
+void SessionIpcTarget::handleUnlocked(void* userData)
+{
+    auto* const self = static_cast<SessionIpcTarget*>(userData);
+    // The session manager tells nothing of a lock that ended before the outputs showed it.
+    if (self->m_leftOutStatus) {
+        self->tellLocked(false);
+    }
+    if (std::exchange(self->m_leftOutReason, false)) {
+        self->tellIdleState();
+    }
+}
+
+void SessionIpcTarget::tellLocked(bool locked)
+{
+    m_leftOutStatus = m_leftOutStatus && locked;
+    Q_EMIT lockedChanged(locked);
+    if (m_router) {
+        m_router->broadcastEvent(QStringLiteral("session"), QStringLiteral("lockedChanged"), QJsonArray{locked});
     }
 }
 
@@ -137,9 +155,16 @@ bool SessionIpcTarget::lock()
 
 QVariantMap SessionIpcTarget::status()
 {
+    const bool reduced = isReduced();
     QVariantMap status;
     if (m_session) {
         status = m_session->statusMap();
+        if (reduced) {
+            // They have paths. lockedChanged tells the clients to ask again after the unlock.
+            m_leftOutStatus = true;
+            status.remove(QStringLiteral("ipcSocketPath"));
+            status.remove(QStringLiteral("lockCommand"));
+        }
     } else {
         status.insert(QStringLiteral("running"), m_compositor != nullptr);
         status.insert(QStringLiteral("locked"), m_compositor ? m_compositor->isSessionLocked() : false);
@@ -209,6 +234,8 @@ QVariantList SessionIpcTarget::inhibitors()
                           {QStringLiteral("kind"), inhibitor.kind}};
         if (hasReason) {
             entry.insert(QStringLiteral("reason"), inhibitor.reason);
+        } else {
+            m_leftOutReason = m_leftOutReason || !inhibitor.reason.isEmpty();
         }
         list.append(entry);
     }
@@ -250,6 +277,14 @@ QVariantList SessionIpcTarget::captures()
     return list;
 }
 
+bool SessionIpcTarget::failProjectSession(const QString& name, const char* fallback, const QString& message)
+{
+    if (!ProjectSessionStore::isValidSessionName(name)) {
+        return failArgument(QLatin1StringView("name"), message);
+    }
+    return fail(m_projectSessions.isMissing(name) ? IpcErrorCode::NoProjectSession : fallback, message);
+}
+
 QVariantMap SessionIpcTarget::saveProjectSession(const QString& name)
 {
     if (!requireCompositor()) {
@@ -258,16 +293,24 @@ QVariantMap SessionIpcTarget::saveProjectSession(const QString& name)
     QString error;
     QVariantMap summary;
     if (!m_projectSessions.saveSession(*m_compositor, name, &error, &summary)) {
-        sendErrorReply(error);
+        // A new name has no file yet, so only the name itself can be wrong.
+        if (ProjectSessionStore::isValidSessionName(name)) {
+            fail(PhosphorIpc::ErrorCode::WriteFailed, error);
+        } else {
+            failArgument(QLatin1StringView("name"), error);
+        }
         return {};
     }
     const QByteArray nameUtf8 = name.toUtf8();
     m_compositor->setActiveProjectName(
         std::string_view(nameUtf8.constData(), static_cast<std::size_t>(nameUtf8.size())));
-    Q_EMIT projectSessionSaved(summary);
+    // The caller gets the path of the file. The event goes to each program that listens.
+    QVariantMap told = summary;
+    told.remove(QStringLiteral("path"));
+    Q_EMIT projectSessionSaved(told);
     if (m_router) {
         m_router->broadcastEvent(QStringLiteral("session"), QStringLiteral("projectSessionSaved"),
-                                 QJsonArray{QJsonObject::fromVariantMap(summary)});
+                                 QJsonArray{QJsonObject::fromVariantMap(told)});
     }
     return summary;
 }
@@ -279,7 +322,7 @@ QVariantMap SessionIpcTarget::restoreProjectSession(const QString& name)
     }
     const ProjectSessionRestoreResult res = m_projectSessions.restoreSession(*m_compositor, name);
     if (!res.ok) {
-        sendErrorReply(res.error);
+        failProjectSession(name, IpcErrorCode::InvalidProjectSession, res.error);
         return {};
     }
     const QByteArray nameUtf8 = name.toUtf8();
@@ -303,8 +346,7 @@ bool SessionIpcTarget::deleteProjectSession(const QString& name)
 {
     QString error;
     if (!m_projectSessions.deleteSession(name, &error)) {
-        sendErrorReply(error);
-        return false;
+        return failProjectSession(name, PhosphorIpc::ErrorCode::WriteFailed, error);
     }
     const QVariantMap project{{QStringLiteral("name"), name}};
     Q_EMIT projectSessionDeleted(project);

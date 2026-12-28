@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <PhosphorIpc/IpcCallContext.h>
+#include <ipc/IpcTargetContext.h>
 
 #include <QObject>
 #include <QPointer>
@@ -23,15 +23,16 @@ class PluginHost;
  * @brief IPC target registered under "plugins" (Phase 13d).
  *
  * Exposes live inspection, reload, enable/disable, and custom action
- * invocation for sandboxed Luau compositor plugins.
+ * invocation for sandboxed Luau compositor plugins. While the session is locked, and in the event, there is no path
+ * of a file and no error text of a script.
  */
-class PluginsIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
+class PluginsIpcTarget final : public QObject, protected IpcTargetContext
 {
     Q_OBJECT
 
 public:
     PluginsIpcTarget(PluginHost* host, PhosphorIpc::IpcRouter* router, QObject* parent = nullptr);
-    ~PluginsIpcTarget() override = default;
+    ~PluginsIpcTarget() override;
 
     Q_INVOKABLE QVariantMap status();
     Q_INVOKABLE QVariantList list();
@@ -44,10 +45,14 @@ Q_SIGNALS:
     void changed();
 
 private:
+    [[nodiscard]] bool requireHost();
     void broadcastChanged();
+    static void handleUnlocked(void* userData);
 
     QPointer<PluginHost> m_host;
     QPointer<PhosphorIpc::IpcRouter> m_router;
+    /// An answer behind the lock had no private fields, so the clients ask again after the unlock.
+    bool m_leftOut = false;
 };
 
 } // namespace Phosphor

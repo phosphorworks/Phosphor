@@ -53,9 +53,20 @@ struct PluginInfo
     [[nodiscard]] QVariantMap toVariantMap() const;
 };
 
+/// Why an action of a plugin did not run.
+enum class PluginInvokeFailure : std::uint8_t {
+    Call, ///< The script had an error, or it took too long.
+    PluginsOff, ///< The configuration turns all plugins off.
+    UnknownPlugin,
+    PluginOff,
+    BadActionName,
+    NoActions, ///< The plugin has no onAction.
+};
+
 struct PluginInvokeResult
 {
     bool ok = false;
+    PluginInvokeFailure failure = PluginInvokeFailure::Call; ///< Only when ok is false
     int appliedActions = 0;
     int rejectedActions = 0;
     QString error;
@@ -97,6 +108,11 @@ public:
 
     /// Apply configuration and reload plugins from configured directories.
     void applyConfig(const PluginsConfig& config);
+    [[nodiscard]] Compositor* compositor() const noexcept
+    {
+        return m_compositor;
+    }
+
     [[nodiscard]] const PluginsConfig& config() const noexcept
     {
         return m_config;

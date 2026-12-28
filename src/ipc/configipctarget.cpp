@@ -208,8 +208,8 @@ void ConfigIpcTarget::emitReloaded(bool ok)
     if (!m_config) {
         return;
     }
-    QVariantMap payload = stateMap();
-    payload.insert(QStringLiteral("ok"), ok);
+    // The event also goes out behind the lock, so it has no path and no text of the file. config.list has the rest.
+    const QVariantMap payload{{QStringLiteral("ok"), ok}, {QStringLiteral("usingDefaults"), m_config->usingDefaults()}};
     Q_EMIT reloaded(payload);
     if (m_router) {
         m_router->broadcastEvent(QStringLiteral("config"), QStringLiteral("reloaded"),

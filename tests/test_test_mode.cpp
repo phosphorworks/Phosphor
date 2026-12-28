@@ -35,6 +35,7 @@
 #include "ext-session-lock-v1-client-protocol.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -600,6 +601,7 @@ private Q_SLOTS:
     void quitAnswersItsCaller();
     void thePlacementSocketIsForItsDisplay();
     void anotherHolderKeepsThePlacementSocket();
+    void theLockHoldsOnBothSockets();
     void configReloadReloadsTheEngineSettings();
     void configReloadEndsATemporaryChange();
     void configChangeWhileLockedAppliesAfterUnlock();
@@ -884,6 +886,34 @@ void TestTestMode::thePlacementSocketIsForItsDisplay()
     QCOMPARE(phosphor.placementSocketOfAProgram(), socket);
     phosphor.stop();
     QVERIFY(!QFileInfo::exists(socket));
+}
+
+/// main.cpp gives each router its access check. The tests of the contract make their own routers.
+void TestTestMode::theLockHoldsOnBothSockets()
+{
+    PhosphorProcess phosphor;
+    QVERIFY(phosphor.isValid());
+    QVERIFY2(phosphor.start({}), phosphor.readStderr().constData());
+    const std::array calls{
+        std::pair{phosphor.ipcSocketPath(), QStringLiteral("config.list")},
+        std::pair{phosphor.ipcSocketPath(), QStringLiteral("settings.runningWindows")},
+        std::pair{phosphor.placementSocketPath(), QStringLiteral("settings.runningWindows")},
+    };
+    const auto isRefused = [&phosphor](const std::pair<QString, QString>& call) {
+        return phosphor.callOn(call.first, call.second).stderrText.contains("SESSION_LOCKED");
+    };
+    for (const auto& call : calls) {
+        QVERIFY2(!isRefused(call), qPrintable(call.second));
+    }
+    LockClient locker(phosphor.waylandSocketPath());
+    QVERIFY(locker.lock());
+    for (const auto& call : calls) {
+        QVERIFY2(isRefused(call), qPrintable(call.first + QLatin1Char(' ') + call.second));
+    }
+    QVERIFY(locker.unlock());
+    for (const auto& call : calls) {
+        QVERIFY2(!isRefused(call), qPrintable(call.second));
+    }
 }
 
 void TestTestMode::anotherHolderKeepsThePlacementSocket()

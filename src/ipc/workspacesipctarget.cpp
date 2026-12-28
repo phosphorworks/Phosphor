@@ -588,12 +588,12 @@ bool WorkspacesIpcTarget::setPrivacyRedactionMode(const QString& mode)
     return true;
 }
 
-QString WorkspacesIpcTarget::privacyRedactionMode()
+QVariantMap WorkspacesIpcTarget::privacyRedactionMode()
 {
     if (!m_compositor) {
         return {};
     }
-    return toQString(privacyRedactionModeName(m_compositor->privacyRedactionMode()));
+    return {{QStringLiteral("mode"), toQString(privacyRedactionModeName(m_compositor->privacyRedactionMode()))}};
 }
 
 QVariantMap WorkspacesIpcTarget::liveSnapshot()

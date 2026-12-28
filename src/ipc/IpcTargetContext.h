@@ -36,6 +36,10 @@ inline constexpr auto NothingToConfirm = "NOTHING_TO_CONFIRM";
 inline constexpr auto NoProfile = "NO_PROFILE";
 /// The configuration file has an error. The detail has the diagnostics.
 inline constexpr auto InvalidConfig = "INVALID_CONFIG";
+inline constexpr auto NoPlugin = "NO_PLUGIN";
+inline constexpr auto NoProjectSession = "NO_PROJECT_SESSION";
+/// The file of the project session has an error, or Phosphor cannot read it.
+inline constexpr auto InvalidProjectSession = "INVALID_PROJECT_SESSION";
 } // namespace IpcErrorCode
 
 /**

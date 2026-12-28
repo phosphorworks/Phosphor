@@ -74,6 +74,10 @@ Q_SIGNALS:
 
 private:
     void tellIdleState();
+    void tellLocked(bool locked);
+    static void handleUnlocked(void* userData);
+    /// Fails the call for @p name. @p fallback is the code when the name is good and its file is there.
+    bool failProjectSession(const QString& name, const char* fallback, const QString& message);
     [[nodiscard]] QVariantMap describeActiveProject() const;
     static void handleCapturesChanged(void* userData);
     static void handleSystemBell(void* userData, const SystemBellEvent& event);
@@ -82,6 +86,10 @@ private:
     PhosphorIpc::IpcRouter* m_router = nullptr;
     ProjectSessionStore m_projectSessions;
     StateEvent m_activeProject;
+    /// An answer behind the lock had no reason, so the clients ask again after the unlock.
+    bool m_leftOutReason = false;
+    /// An answer of status() had no private fields, and lockedChanged did not tell of an unlock since.
+    bool m_leftOutStatus = false;
 };
 
 } // namespace Phosphor

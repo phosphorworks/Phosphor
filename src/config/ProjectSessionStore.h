@@ -53,6 +53,9 @@ public:
                                    QVariantMap* outSummary = nullptr) const;
     [[nodiscard]] ProjectSessionRestoreResult restoreSession(Compositor& compositor, const QString& name) const;
     [[nodiscard]] QStringList listSessions() const;
+    /// Whether there is nothing with the name of this session. False when something is there that is no session file,
+    /// and when the folder does not let Phosphor look.
+    [[nodiscard]] bool isMissing(const QString& name) const;
     [[nodiscard]] bool deleteSession(const QString& name, QString* outError = nullptr) const;
 
 private:

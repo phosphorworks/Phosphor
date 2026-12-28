@@ -659,7 +659,11 @@ phosphorctl binds submap
 
 Gives the active submap.
 
-Result: string. The name of the submap. Empty: no submap is active.
+Result: object. The submap.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `name` | string | The name of the submap. Empty: no submap is active. |
 
 The function also works while the session is locked.
 
@@ -690,11 +694,7 @@ The value is temporary. While the session is locked, the function does less.
 phosphorctl subscribe binds.reloaded
 ```
 
-The binds changed with the configuration.
-
-| Argument | Value | Description |
-| --- | --- | --- |
-| `binds` | array | The binds, as binds.list gives them. |
+The binds changed with the configuration. binds.list gives them.
 
 This is an event. With `--initial`, the state comes from `binds.list`.
 
@@ -915,7 +915,7 @@ Phosphor read the configuration file again.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `state` | object | The configuration, as config.list gives it, and ok. |
+| `state` | object | ok is true when the file has no error. usingDefaults is as config.list gives it. |
 
 This is an event. With `--initial`, the state comes from `config.list`.
 
@@ -1945,7 +1945,7 @@ The value is temporary. While the session is locked, the call fails.
 #### outputs.setMirror
 
 ```text
-phosphorctl outputs setMirror <output> <sourceName>
+phosphorctl outputs setMirror <output> <sourceOutput>
 ```
 
 Shows the picture of another output on an output.
@@ -1953,7 +1953,7 @@ Shows the picture of another output on an output.
 | Argument | Value | Description |
 | --- | --- | --- |
 | `output` | string | The name of an output, such as DP-1, or its ID. |
-| `sourceName` | string | The name of the other output. An empty name ends the mirror. |
+| `sourceOutput` | string | The name of the other output. An empty name ends the mirror. |
 
 Result: boolean. True.
 
@@ -3113,10 +3113,10 @@ Result: object. The state.
 | `memoryCapMiB` | integer in MiB | The memory that one plugin can use. |
 | `pluginCount` | integer | The number of plugins. |
 | `enabledCount` | integer | The number of plugins that run. |
-| `paths` | array | The folders of the plugins. |
+| `paths` | array; not in a reduced answer | The folders of the plugins. |
 | `plugins` | array | The plugins, as plugins.list gives them. |
 
-The function also works while the session is locked.
+While the session is locked, the function does less.
 
 #### plugins.list
 
@@ -3135,7 +3135,7 @@ Result: array. The plugins.
 | `version` | string |  |
 | `description` | string |  |
 | `author` | string |  |
-| `path` | string | The file of the plugin. |
+| `path` | string; not in a reduced answer | The file of the plugin. |
 | `hooks` | array | The hooks that the plugin has. |
 | `enabled` | boolean | The plugin runs. |
 | `autoDisabled` | boolean | Phosphor stopped the plugin after too many timeouts, or because it used too much memory. |
@@ -3143,11 +3143,11 @@ Result: array. The plugins.
 | `errorCount` | integer | The number of errors. |
 | `timeoutCount` | integer | The number of timeouts. |
 | `rejectedActionCount` | integer | The number of actions that Phosphor refused. |
-| `lastError` | string |  |
+| `lastError` | string; not in a reduced answer | The last error of the script. It can name the file. |
 | `memoryUsedBytes` | integer in bytes | The memory of the plugin. |
 | `peakMemoryBytes` | integer in bytes | The most memory that the plugin used. |
 
-The function also works while the session is locked.
+While the session is locked, the function does less.
 
 #### plugins.reload
 
@@ -3166,7 +3166,7 @@ Result: object. The state after the change.
 | `memoryCapMiB` | integer in MiB | The memory that one plugin can use. |
 | `pluginCount` | integer | The number of plugins. |
 | `enabledCount` | integer | The number of plugins that run. |
-| `paths` | array | The folders of the plugins. |
+| `paths` | array; not in a reduced answer | The folders of the plugins. |
 | `plugins` | array | The plugins, as plugins.list gives them. |
 
 While the session is locked, the call fails.
@@ -3187,7 +3187,9 @@ Result: boolean. True.
 
 | Error | Meaning |
 | --- | --- |
-| `CALL_FAILED` | There is no such plugin, the configuration turns plugins off, or the start failed. |
+| `NO_PLUGIN` | There is no such plugin. |
+| `UNAVAILABLE` | The configuration turns all plugins off. |
+| `CALL_FAILED` | The plugin had an error at its start. |
 
 The value is temporary. While the session is locked, the call fails.
 
@@ -3207,7 +3209,7 @@ Result: boolean. True.
 
 | Error | Meaning |
 | --- | --- |
-| `CALL_FAILED` | There is no such plugin. |
+| `NO_PLUGIN` | There is no such plugin. |
 
 The value is temporary. While the session is locked, the call fails.
 
@@ -3237,7 +3239,11 @@ Result: object. What the action did.
 
 | Error | Meaning |
 | --- | --- |
-| `CALL_FAILED` | There is no such plugin or action, the plugin or all plugins are off, or the action had an error. |
+| `NO_PLUGIN` | There is no such plugin. |
+| `UNAVAILABLE` | The configuration turns all plugins off. |
+| `NOT_SUPPORTED` | The plugin is off, or it has no actions. |
+| `INVALID_ARG` | The name of the action is empty or too long. |
+| `CALL_FAILED` | The action had an error or took too long. |
 
 While the session is locked, the call fails.
 
@@ -3247,7 +3253,7 @@ While the session is locked, the call fails.
 phosphorctl subscribe plugins.changed
 ```
 
-A plugin came, went, started, stopped or was read again. It also comes when Phosphor stops a plugin after an error.
+A plugin came, went, started, stopped or was read again. It also comes when Phosphor stops a plugin after an error, and after an unlock when an answer left something out.
 
 This is an event. With `--initial`, the state comes from `plugins.status`.
 
@@ -3588,10 +3594,10 @@ Result: object. The state.
 | `running` | boolean |  |
 | `locked` | boolean | The session is locked. |
 | `waylandDisplay` | string | The name of the Wayland socket. |
-| `ipcSocketPath` | string | The path of the socket of phosphorctl. |
+| `ipcSocketPath` | string; not in a reduced answer | The path of the socket of phosphorctl. |
 | `x11Display` | string | The X11 display. Empty: XWayland does not run. |
 | `currentDesktop` | string | The value of XDG_CURRENT_DESKTOP. |
-| `lockCommand` | array | The lock screen and its arguments. |
+| `lockCommand` | array; not in a reduced answer | The lock screen and its arguments. |
 | `lockBeforeSleep` | boolean | The session locks before the computer sleeps. |
 | `idleLockTimeoutSec` | integer in s | The idle time before the lock. 0: never. |
 | `idleDpmsTimeoutSec` | integer in s | The idle time before the outputs turn off. 0: never. |
@@ -3604,7 +3610,7 @@ Result: object. The state.
 | `idleInhibitorCount` | integer | The number of entries that session.inhibitors gives. |
 | `version` | string | The version of the running Phosphor. |
 
-The function also works while the session is locked.
+While the session is locked, the function does less.
 
 #### session.inhibitIdle
 
@@ -3718,7 +3724,8 @@ Result: object. What was saved.
 
 | Error | Meaning |
 | --- | --- |
-| `CALL_FAILED` | The name is not possible, or the file was not saved. |
+| `INVALID_ARG` | The name is not possible. |
+| `WRITE_FAILED` | The file was not saved. |
 
 While the session is locked, the call fails.
 
@@ -3749,7 +3756,9 @@ Result: object. What came back.
 
 | Error | Meaning |
 | --- | --- |
-| `CALL_FAILED` | There is no such project session, or its file has an error. |
+| `INVALID_ARG` | The name is not possible. |
+| `NO_PROJECT_SESSION` | There is no such project session. |
+| `INVALID_PROJECT_SESSION` | The file of the project session has an error, or Phosphor cannot read it. |
 
 While the session is locked, the call fails.
 
@@ -3781,7 +3790,9 @@ Result: boolean. True.
 
 | Error | Meaning |
 | --- | --- |
-| `CALL_FAILED` | There is no such project session, or its file cannot be deleted. |
+| `INVALID_ARG` | The name is not possible. |
+| `NO_PROJECT_SESSION` | There is no such project session. |
+| `WRITE_FAILED` | The file was not deleted. |
 
 While the session is locked, the call fails.
 
@@ -3807,7 +3818,7 @@ The function also works while the session is locked.
 phosphorctl subscribe session.lockedChanged
 ```
 
-The session locked or unlocked.
+The session locked or unlocked. After a lock that ended before the outputs showed it, it comes only when session.status left something out.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -3821,7 +3832,7 @@ This is an event. With `--initial`, the state comes from `session.status`.
 phosphorctl subscribe session.idleChanged
 ```
 
-The session became idle or active, or the number of inhibitors changed.
+The session became idle or active, or the number of inhibitors changed. It also comes after an unlock when session.inhibitors left out a reason.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -3853,7 +3864,7 @@ A project session was saved.
 
 | Argument | Value | Description |
 | --- | --- | --- |
-| `summary` | object | The result of session.saveProjectSession. |
+| `summary` | object | The result of session.saveProjectSession, without path. |
 
 This is an event.
 
@@ -4836,7 +4847,11 @@ Makes a token for the Wayland protocol xdg-activation. With it, an app can give 
 | --- | --- | --- |
 | `appId` | string; default "" | The ID of the app that gets the token. |
 
-Result: string. The token. It counts one time, for 30 seconds.
+Result: object. The token.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `token` | string | It counts one time, for 30 seconds. |
 
 While the session is locked, the call fails.
 
@@ -5235,7 +5250,11 @@ Makes a tab group with one window. For a window in a group, it gives this group.
 | --- | --- | --- |
 | `windowId` | string | The ID of a window, or active for the window with the focus. |
 
-Result: string. The ID of the group.
+Result: object. The group.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `id` | string | The ID of the group, such as group:1. |
 
 | Error | Meaning |
 | --- | --- |
@@ -6338,7 +6357,11 @@ phosphorctl workspaces privacyRedactionMode
 
 Gives how screen capture hides a private window.
 
-Result: string. omit, blur or blackout.
+Result: object. The mode.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `mode` | string | omit, blur or blackout. |
 
 While the session is locked, the call fails.
 

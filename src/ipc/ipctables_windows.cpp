@@ -131,7 +131,7 @@ namespace {
                  "Makes a token for the Wayland protocol xdg-activation. With it, an app can give the focus to its own "
                  "window. Use it for a command of the user, because a command has no input event.",
                  {argument("appId", "The ID of the app that gets the token.", QString())},
-                 result("The token. It counts one time, for 30 seconds.")),
+                 result("The token.", {field("token", "string", "It counts one time, for 30 seconds.")})),
         function("close", Refused, "Asks a window to close. Its app can ask the user first.", {window()},
                  result("True."), {noWindow()}),
         function("moveToWorkspace", Refused, "Moves a window to a workspace.", {window(), workspace()}, result("True."),
@@ -224,7 +224,8 @@ namespace {
                          field("width", "integer", "", "px"), field("height", "integer", "", "px")})),
         function("createGroup", Refused,
                  "Makes a tab group with one window. For a window in a group, it gives this group.", {window()},
-                 result("The ID of the group."), {noWindow(), notSupported("The window cannot be in a group.")}),
+                 result("The group.", {field("id", "string", "The ID of the group, such as group:1.")}),
+                 {noWindow(), notSupported("The window cannot be in a group.")}),
         function("addToGroup", Refused, "Puts a window into a tab group.",
                  {argument("groupOrWindowId",
                            "The ID of a tab group, or of a window. A window with no group gets a new one."),
@@ -499,7 +500,7 @@ namespace {
                          {"omit", "blur", "blackout"})},
                  result("True."), {invalidArgument()}, Temporary),
         function("privacyRedactionMode", Refused, "Gives how screen capture hides a private window.", {},
-                 result("omit, blur or blackout.")),
+                 result("The mode.", {field("mode", "string", "omit, blur or blackout.")})),
         // A shell that starts again behind the lock needs its workspaces.
         function("liveSnapshot", Reduced, "Gives in one answer all that a shell shows.", {},
                  result("The state. While the session is locked, no window has its title, tag or description.",

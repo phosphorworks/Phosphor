@@ -463,10 +463,10 @@ void BindsPageController::refreshActiveSubmap()
     m_ipc->call(QStringLiteral("binds"), QStringLiteral("submap"), {},
                 [guard, gen](const PhosphorIpc::IpcReply& reply) {
                     if (!guard || guard->m_ipc.isNull() || !guard->m_ipc->isConnected()
-                        || gen != guard->m_activeSubmapGen || reply.isError() || !reply.result.isString()) {
+                        || gen != guard->m_activeSubmapGen || reply.isError() || !reply.result.isObject()) {
                         return;
                     }
-                    const QString nextSubmap = reply.result.toString();
+                    const QString nextSubmap = reply.result.toObject().value(QLatin1String("name")).toString();
                     if (guard->m_activeSubmap != nextSubmap) {
                         guard->m_activeSubmap = nextSubmap;
                         Q_EMIT guard->activeSubmapChanged();

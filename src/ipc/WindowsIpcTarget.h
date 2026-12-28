@@ -53,7 +53,7 @@ public:
     /// The answer has `changed`, which is false when no window is in that direction.
     Q_INVOKABLE QVariantMap focusDirection(const QString& direction);
     /// A shell gives the token to an app that a command activates. The app then gives the focus to its own window.
-    Q_INVOKABLE QString createActivationToken(const QString& appId = {});
+    Q_INVOKABLE QVariantMap createActivationToken(const QString& appId = {});
     Q_INVOKABLE bool close(const QString& windowId);
     Q_INVOKABLE bool moveToWorkspace(const QString& windowId, const QString& workspace);
     Q_INVOKABLE bool moveToOutput(const QString& windowId, const QString& output);
@@ -72,7 +72,7 @@ public:
     /// Each value wins over the window rules until the window closes. A null gives the property back to the rules.
     Q_INVOKABLE bool setProperties(const QString& windowId, const QVariantMap& properties);
     Q_INVOKABLE QVariantList listGroups();
-    Q_INVOKABLE QString createGroup(const QString& windowId);
+    Q_INVOKABLE QVariantMap createGroup(const QString& windowId);
     Q_INVOKABLE bool addToGroup(const QString& groupOrWindowId, const QString& windowId);
     Q_INVOKABLE bool removeFromGroup(const QString& windowId);
     Q_INVOKABLE bool activateTab(const QString& groupOrWindowId, const QString& windowId = {});

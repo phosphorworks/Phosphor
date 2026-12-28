@@ -593,8 +593,10 @@ ProjectSessionRestoreResult ProjectSessionStore::restoreSession(Compositor& comp
     if (fd < 0) {
         if (errno == ELOOP) {
             res.error = QStringLiteral("Refusing to read symlinked project session file");
-        } else {
+        } else if (errno == ENOENT) {
             res.error = QStringLiteral("Project session not found: %1").arg(name);
+        } else {
+            res.error = QStringLiteral("Failed to open project session: %1").arg(name);
         }
         return res;
     }
@@ -1093,6 +1095,13 @@ QStringList ProjectSessionStore::listSessions() const
     return out;
 }
 
+bool ProjectSessionStore::isMissing(const QString& name) const
+{
+    const QString path = sessionFilePath(name);
+    struct stat st{};
+    return !path.isEmpty() && ::lstat(QFile::encodeName(path).constData(), &st) != 0 && errno == ENOENT;
+}
+
 bool ProjectSessionStore::deleteSession(const QString& name, QString* outError) const
 {
     if (sessionFilePath(name, outError).isEmpty()) {
@@ -1110,8 +1119,11 @@ bool ProjectSessionStore::deleteSession(const QString& name, QString* outError) 
     const QByteArray fileName = QFile::encodeName(name + QStringLiteral(".json"));
     struct stat st{};
     if (::fstatat(dirFd, fileName.constData(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        const bool isMissing = errno == ENOENT;
         if (outError) {
-            *outError = QStringLiteral("Project session not found: %1").arg(name);
+            *outError = (isMissing ? QStringLiteral("Project session not found: %1")
+                                   : QStringLiteral("Failed to open project session: %1"))
+                            .arg(name);
         }
         return false;
     }

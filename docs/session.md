@@ -401,8 +401,8 @@ The schema of each target (`phosphorctl schema TARGET`) gives the lock class of 
 
 | Class | What the function does | Functions |
 | --- | --- | --- |
-| `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `binds.actions`, `session.lock`, `session.status`, `session.inhibitIdle`, `session.releaseIdle`, `session.activeProject`, `outputs.list`, `outputs.setPower`, `outputs.layers`, `effects.status`, `effects.packs`, `effects.overviewState`, `plugins.status`, `plugins.list` |
-| `reduced` | An answer leaves out the private fields, if it has any. An action does only the allowed part | `session.inhibitors`, `session.captures`, `windows.list`, `windows.get`, `windows.listGroups`, `windows.listPortals`, `windows.listScratchpads`, `workspaces.list`, `workspaces.settings`, `workspaces.listTags`, `workspaces.liveSnapshot`, `binds.setSubmap` (only the empty name), `binds.run` (only the actions with `allowedWhenLocked` in `binds.actions`), `effects.setOverview` (only `false`) |
+| `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `binds.actions`, `session.lock`, `session.inhibitIdle`, `session.releaseIdle`, `session.activeProject`, `outputs.list`, `outputs.setPower`, `outputs.layers`, `effects.status`, `effects.packs`, `effects.overviewState` |
+| `reduced` | An answer leaves out the private fields, if it has any. An action does only the allowed part | `session.status`, `session.inhibitors`, `session.captures`, `windows.list`, `windows.get`, `windows.listGroups`, `windows.listPortals`, `windows.listScratchpads`, `workspaces.list`, `workspaces.settings`, `workspaces.listTags`, `workspaces.liveSnapshot`, `plugins.status`, `plugins.list`, `binds.setSubmap` (only the empty name), `binds.run` (only the actions with `allowedWhenLocked` in `binds.actions`), `effects.setOverview` (only `false`) |
 | `refused` | Nothing. The error is `SESSION_LOCKED` | All others |
 
 The table does not have the targets of the placement engine. Their queries work while the session is locked, except
@@ -413,8 +413,16 @@ While the session is locked, the answers and events of `windows` and `workspaces
 `windowDescription`. After the unlock, `windows.windowMetadataChanged` comes for each mapped window.
 `workspaces.settings` has no `privateTags` and no `redactionMode` then. When these settings change while the session is
 locked, `workspaces.settingsChanged` comes again after the unlock.
-`session.inhibitors` has no `reason`. `session.systemBell` never has the title of the window. With `--test-mode`, the
-`test` target works also while the session is locked, and `test.dump` then leaves out the same fields.
+`session.inhibitors` has no `reason`. When it left one out, `session.idleChanged` comes after the unlock.
+`session.systemBell` never has the title of the window. With `--test-mode`, the `test` target works also while the
+session is locked, and `test.dump` then leaves out the same fields.
+
+While the session is locked, no answer has the path of a file, except those of the `test` target. `session.status` has
+no `ipcSocketPath` and no `lockCommand`. `plugins.status` has no `paths`, and no plugin has its `path` or `lastError`.
+When an answer left something out, `session.lockedChanged` or `plugins.changed` comes after the unlock.
+
+An event never has the path of a file. The functions give it, such as `config.list` after `config.reloaded` and
+`binds.list` after `binds.reloaded`.
 
 The `version` field of `session.status` is the version of the running compositor. After an update, it can differ from
 `phosphorctl --version` until the next login.
