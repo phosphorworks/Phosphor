@@ -546,11 +546,12 @@ private:
     wl_buffer* m_buffer = nullptr;
 };
 
-/// A menu of 200x100 whose top left corner is at (@p x, @p y) in its parent, a window or a menu.
+/// A menu of 200x100 whose top left corner is at (@p x, @p y) in its parent, a window or a menu. Without a @p parent,
+/// it is a menu of @p layer.
 class Menu
 {
 public:
-    Menu(Client& client, xdg_surface* parent, std::int32_t x, std::int32_t y)
+    Menu(Client& client, xdg_surface* parent, std::int32_t x, std::int32_t y, zwlr_layer_surface_v1* layer = nullptr)
         : surface(wl_compositor_create_surface(client.compositor))
         , m_buffer(client.createBuffer(200, 100))
         , m_xdgSurface(xdg_wm_base_get_xdg_surface(client.wmBase, surface))
@@ -576,11 +577,16 @@ public:
         static const xdg_popup_listener kPopup = []() {
             xdg_popup_listener l{};
             l.configure = [](void*, xdg_popup*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) { };
-            l.popup_done = [](void*, xdg_popup*) { };
+            l.popup_done = [](void* d, xdg_popup*) {
+                static_cast<Menu*>(d)->dismissed = true;
+            };
             l.repositioned = [](void*, xdg_popup*, std::uint32_t) { };
             return l;
         }();
         xdg_popup_add_listener(m_popup, &kPopup, this);
+        if (layer) {
+            zwlr_layer_surface_v1_get_popup(layer, m_popup);
+        }
         wl_surface_commit(surface);
     }
 
@@ -601,6 +607,7 @@ public:
     }
 
     wl_surface* surface = nullptr;
+    bool dismissed = false;
 
 private:
     std::string m_name = "menu";
@@ -652,6 +659,11 @@ public:
         zwlr_layer_surface_v1_get_popup(m_layer, popup);
     }
 
+    [[nodiscard]] zwlr_layer_surface_v1* layerSurface() const
+    {
+        return m_layer;
+    }
+
     void setLayer(std::uint32_t layer)
     {
         zwlr_layer_surface_v1_set_layer(m_layer, layer);
@@ -661,8 +673,12 @@ public:
     /// A click gives the keyboard to the surface.
     void takeKeyboardOnDemand()
     {
-        zwlr_layer_surface_v1_set_keyboard_interactivity(m_layer,
-                                                         ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
+        setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
+    }
+
+    void setKeyboard(std::uint32_t interactivity)
+    {
+        zwlr_layer_surface_v1_set_keyboard_interactivity(m_layer, interactivity);
         wl_surface_commit(m_surface);
     }
 

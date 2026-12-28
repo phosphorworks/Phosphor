@@ -221,6 +221,7 @@ std::vector<ConfigBindEntry> PhosphorConfigManager::defaultSessionBinds()
     addDefault("default-switch-app-windows-prev", "Alt+Shift+Above_Tab", "switch-app-windows-prev", {}, BindFlagRepeat);
     addDefault("default-focus-next", "Super+Tab", "focus-next", {});
     addDefault("default-focus-prev", "Super+Shift+Tab", "focus-prev", {});
+    addDefault("default-focus-desktop", "Super+Shift+D", "focus-desktop", {});
     addDefault("default-terminal", "Super+Return", {},
                {"sh", "-c",
                 "if command -v xdg-terminal-exec >/dev/null; then exec xdg-terminal-exec; else exec afterglow; fi"});

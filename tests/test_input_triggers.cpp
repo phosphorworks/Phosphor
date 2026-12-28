@@ -431,6 +431,7 @@ private Q_SLOTS:
     void touchpadSwipeAndPinchGestures();
     void hotCornersMultiOutputHysteresisAndSuppression();
     void defaultSessionKeybindsAndConfigOverride();
+    void shiftTellsTheKeyOfTheDesktopFromTheKeyOfTheDashboard();
     void mediaKeysChangeTheValueOnce_data();
     void mediaKeysChangeTheValueOnce();
 };
@@ -1226,6 +1227,45 @@ void TestInputTriggers::mediaKeysChangeTheValueOnce()
     QFile changes(dir.filePath(QStringLiteral("changes")));
     const QString made = changes.open(QIODevice::ReadOnly) ? QString::fromUtf8(changes.readAll()).trimmed() : QString();
     QCOMPARE(made, changedBy);
+}
+
+void TestInputTriggers::shiftTellsTheKeyOfTheDesktopFromTheKeyOfTheDashboard()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{OutputSpec{.name = "OUT-1"}}),
+                      "phosphor-input-triggers-desktop"));
+    const auto compGuard = qScopeGuard([&comp]() {
+        comp.shutdown();
+    });
+    PhosphorConfigManager config(env.dir.filePath(QStringLiteral("missing.json")));
+    QVERIFY(config.reload());
+    config.applyTo(comp);
+
+    std::vector<std::string> ran;
+    comp.input().setCommandRunner(
+        [](void* data, const std::vector<std::string>& command) {
+            static_cast<std::vector<std::string>*>(data)->push_back(command.back());
+        },
+        &ran);
+    comp.input().setActionRunner(
+        [](void* data, std::string_view action) {
+            static_cast<std::vector<std::string>*>(data)->emplace_back(action);
+        },
+        &ran);
+    const auto tapD = [&comp]() {
+        comp.injectKey(1, KEY_D, true);
+        comp.injectKey(1, KEY_D, false);
+    };
+    comp.injectKey(1, KEY_LEFTMETA, true);
+    tapD();
+    QCOMPARE(ran, (std::vector<std::string>{"dashboard.toggle"}));
+    comp.injectKey(1, KEY_LEFTSHIFT, true);
+    tapD();
+    comp.injectKey(1, KEY_LEFTSHIFT, false);
+    comp.injectKey(1, KEY_LEFTMETA, false);
+    QCOMPARE(ran, (std::vector<std::string>{"dashboard.toggle", "focus-desktop"}));
 }
 
 void TestInputTriggers::defaultSessionKeybindsAndConfigOverride()

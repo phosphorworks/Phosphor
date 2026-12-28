@@ -1052,6 +1052,7 @@ private Q_SLOTS:
             QStringLiteral("Switch windows of the app backward = switch-app-windows-prev"),
             QStringLiteral("Focus next window = focus-next"),
             QStringLiteral("Focus previous window = focus-prev"),
+            QStringLiteral("Focus desktop = focus-desktop"),
             QStringLiteral("Toggle overview = overview"),
             QStringLiteral("Cycle workspace layout mode = layout-mode-next"),
             QStringLiteral("Create window tab group = tab-group-create"),

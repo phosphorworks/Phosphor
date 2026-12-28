@@ -32,6 +32,7 @@ enum class BindActionVerb : std::uint8_t {
     SwitchAppWindowsPrev,
     FocusNext,
     FocusPrev,
+    FocusDesktop,
     Overview,
     LayoutModeNext,
     LayoutMode,

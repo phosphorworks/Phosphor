@@ -550,6 +550,7 @@ void Compositor::shutdown()
     resetGestureAndEdgeState();
     m_lastPointerActivityNs = 0;
     m_lastUserInputNs = 0;
+    m_pointerView = ViewId{};
     m_pendingFfmView = ViewId{};
     m_pendingFfmClearFocus = false;
     m_pendingFfmDeadlineNs = 0;
@@ -8218,8 +8219,9 @@ bool Compositor::focusLastView()
     if (m_sessionLocked) {
         return false;
     }
-    const auto it = std::find_if(m_focusHistory.cbegin(), m_focusHistory.cend(), [this](ViewId id) {
-        return id != activeView() && canTakeFocus(id);
+    const bool fromLayer = layerGivesKeyboardBack();
+    const auto it = std::find_if(m_focusHistory.cbegin(), m_focusHistory.cend(), [this, fromLayer](ViewId id) {
+        return (fromLayer || id != activeView()) && canTakeFocus(id);
     });
     if (it == m_focusHistory.cend()) {
         return false;
@@ -8228,6 +8230,37 @@ bool Compositor::focusLastView()
     raiseView(target);
     focusView(target);
     return true;
+}
+
+bool Compositor::focusDesktop()
+{
+    // The overview has the keyboard for itself.
+    if (m_sessionLocked || m_workspaceStream.overviewActive) {
+        return false;
+    }
+    if (desktopHasKeyboard()) {
+        return focusLastView();
+    }
+    const OutputId output = activeOutput();
+    if (fullscreenViewCoversOutput(output)) {
+        return false;
+    }
+    // The order of hitTestNodeReverse(), so that a click gives the keyboard to the same surface.
+    for (const NodeId layer : {m_layerBottom, m_layerBackground}) {
+        const NodeHot* const root = m_scene.hot(layer);
+        for (NodeId child = root ? root->lastChild : NodeId{}; child.isValid();
+             child = m_scene.hot(child)->prevSibling) {
+            for (const LayerSurfaceId id : m_layerSurfaces.ids()) {
+                const LayerSurfaceHot* const lh = m_layerSurfaces.hot(id);
+                const SurfaceHot* const sh = m_surfaces.hot(lh->surface);
+                if (lh->output == output && sh && sh->containerNode == child && sh->committed.mapped
+                    && focusLayerSurface(lh->surface)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 bool Compositor::canSwitchTo(ViewId viewId) const
@@ -8291,8 +8324,9 @@ bool Compositor::stepWindowSwitch(int step, bool sameApp)
         run.output = defaultWorkspaceOutput();
         run.heldMods = m_input.keymap().activeModifiers() & ~static_cast<std::uint32_t>(ModShift);
         m_windowSwitch = std::move(run);
-        // The steps start at the active window. Without one, the first step selects the last used window.
-        if (m_windowSwitch.views.front() != activeView()) {
+        // The steps start at the active window. Without one, or from the desktop, the first step selects the last used
+        // window.
+        if (m_windowSwitch.views.front() != activeView() || desktopHasKeyboard()) {
             m_windowSwitch.current = step > 0 ? m_windowSwitch.views.size() - 1 : 0;
         }
     }
@@ -8402,7 +8436,7 @@ bool Compositor::focusAdjacentView(int step)
     });
     const auto count = static_cast<std::ptrdiff_t>(order.size());
     const auto current = std::find(order.cbegin(), order.cend(), activeView());
-    if (count == 0 || (count == 1 && current != order.cend())) {
+    if (count == 0 || (count == 1 && current != order.cend() && !layerGivesKeyboardBack())) {
         return false;
     }
     // Without an active window, the first step gives the first or the last window.
@@ -8522,7 +8556,10 @@ bool Compositor::focusViewInDirection(WorkspaceDirection direction)
     }
 
     if (!best.isValid()) {
-        return false;
+        if (!layerGivesKeyboardBack()) {
+            return false;
+        }
+        best = current;
     }
     raiseView(best);
     focusView(best);
@@ -9176,6 +9213,7 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
         }
     }
 
+    const bool entersView = std::exchange(m_pointerView, focusTargetView) != focusTargetView;
     const SurfaceId prevFocus = m_input.pointerFocus();
 
     if (hitSurf != prevFocus) {
@@ -9217,7 +9255,11 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
             bool clearFocus = false;
             ViewId targetView;
             if (focusTargetView.isValid()) {
-                if (m_input.activeView() != focusTargetView) {
+                // The active window can be without the keyboard. It gets it back when the pointer comes from the
+                // desktop or a panel, but not for a motion inside the window.
+                if (m_input.activeView() != focusTargetView
+                    || (((sendMotion && entersView) || m_pendingFfmView == focusTargetView)
+                        && layerGivesKeyboardBack())) {
                     wantChange = true;
                     targetView = focusTargetView;
                 }
@@ -9262,10 +9304,17 @@ void Compositor::applyDeferredFocusTarget(ViewId target, bool clearFocus, bool b
     m_inPointerFocusUpdate = true;
     const UserAct userActs(*this, byMotion);
     if (clearFocus) {
-        if (m_input.activeView().isValid()) {
+        // A surface below the pointer that has the keyboard keeps it, as the desktop after a click on it. Its menus are
+        // parts of it.
+        const SurfaceHot* const keyboard = m_surfaces.hot(m_input.keyboardFocus());
+        const SurfaceHot* const pointer = m_surfaces.hot(m_input.pointerFocus());
+        const bool keepsKeyboard =
+            keyboard && pointer && m_scene.isAncestor(keyboard->containerNode, pointer->containerNode);
+        if (m_input.activeView().isValid() && !keepsKeyboard) {
             focusView(ViewId{});
         }
-    } else if (target.isValid() && m_views.alive(target) && m_input.activeView() != target) {
+    } else if (target.isValid() && m_views.alive(target)
+               && (m_input.activeView() != target || (byMotion && layerGivesKeyboardBack()))) {
         focusView(target);
         if (m_input.raiseOnFocus()) {
             raiseView(target);
@@ -9774,18 +9823,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                         m_wlSeat.setPointerFocus(layerSurf, layerLx, layerLy);
                     }
                     setCompositorCursorShape(0);
-                    if (const SurfaceHot* const sh = m_surfaces.hot(layerSurf);
-                        sh && sh->role == SurfaceRole::LayerSurface) {
-                        const SurfaceId exclusiveLayer = exclusiveLayerKeyboardTarget();
-                        if (!hasExclusiveOverlayKeyboard()
-                            && (!exclusiveLayer.isValid() || exclusiveLayer == layerSurf)) {
-                            if (const LayerSurfaceHot* const lh = m_layerSurfaces.hot(sh->layerSurface); lh
-                                && !lh->closed
-                                && lh->keyboardInteractivity != ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {
-                                m_wlSeat.setKeyboardFocus(layerSurf);
-                            }
-                        }
-                    }
+                    (void)focusLayerSurface(layerSurf);
                     m_wlSeat.sendPointerButton(timeMs, button, true);
                     return;
                 }
@@ -10111,14 +10149,8 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
             m_inPointerFocusUpdate = true;
             focusView(hitView);
             m_inPointerFocusUpdate = prevInPointerUpdate;
-        } else if (const SurfaceHot* const sh = m_surfaces.hot(hitSurf); sh && sh->role == SurfaceRole::LayerSurface) {
-            const SurfaceId exclusiveLayer = exclusiveLayerKeyboardTarget();
-            if (!hasExclusiveOverlayKeyboard() && (!exclusiveLayer.isValid() || exclusiveLayer == hitSurf)) {
-                if (const LayerSurfaceHot* const lh = m_layerSurfaces.hot(sh->layerSurface); lh && !lh->closed
-                    && lh->keyboardInteractivity != ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {
-                    m_wlSeat.setKeyboardFocus(hitSurf);
-                }
-            }
+        } else {
+            (void)focusLayerSurface(hitSurf);
         }
     }
     m_wlSeat.sendPointerButton(timeMs, button, pressed);
@@ -11023,8 +11055,10 @@ std::expected<bool, BindActionError> Compositor::runBindAction(const ParsedBindA
         return shownState() != before;
     };
     const auto switchesWindow = [this, view](int step, bool isSameApp) {
+        const SurfaceId keyboard = m_input.keyboardFocus();
         // The switch stays open while the user holds a modifier. Without one, it ends at once.
-        return stepWindowSwitch(step, isSameApp) && (windowSwitch().active || activeView() != view);
+        return stepWindowSwitch(step, isSameApp)
+            && (windowSwitch().active || activeView() != view || m_input.keyboardFocus() != keyboard);
     };
     const auto changesTags = [this](auto&& change) -> std::expected<bool, BindActionError> {
         const ShownState before = shownState();
@@ -11089,6 +11123,8 @@ std::expected<bool, BindActionError> Compositor::runBindAction(const ParsedBindA
         return focusAdjacentView(1);
     case BindActionVerb::FocusPrev:
         return focusAdjacentView(-1);
+    case BindActionVerb::FocusDesktop:
+        return focusDesktop();
     case BindActionVerb::SwitchWindows:
         return switchesWindow(1, false);
     case BindActionVerb::SwitchWindowsPrev:
@@ -19549,11 +19585,14 @@ void Compositor::syncTopLayerFullscreenVisibility(bool mayMoveFocus)
             m_wlSeat.onSurfaceUnmapped(ptr);
         }
     }
-    if (changed && !m_sessionLocked) {
+    // The view covers the desktop too, so the keys of the user must not go there.
+    const bool coversKeyboard = canHide && isDesktopWithKeyboardCovered();
+    if ((changed || coversKeyboard) && !m_sessionLocked) {
         updateLayerKeyboardFocus();
-        // The surface under a pointer that does not move changed. Pick it again.
-        if (m_interactiveGrab.kind == InteractiveGrabKind::None) {
-            updatePointerAfterGrabOrUnlock(0, mayMoveFocus);
+        // The surface under a pointer that does not move changed. Pick it again. It does not take the keyboard that the
+        // desktop gave back.
+        if (changed && m_interactiveGrab.kind == InteractiveGrabKind::None) {
+            updatePointerAfterGrabOrUnlock(0, mayMoveFocus && !coversKeyboard);
         }
     }
 }
@@ -19613,6 +19652,46 @@ SurfaceId Compositor::exclusiveLayerKeyboardTarget() const noexcept
     return {};
 }
 
+bool Compositor::focusLayerSurface(SurfaceId surface)
+{
+    const SurfaceHot* const sh = m_surfaces.hot(surface);
+    const LayerSurfaceHot* const lh = sh ? m_layerSurfaces.hot(sh->layerSurface) : nullptr;
+    if (!lh || lh->closed || lh->keyboardInteractivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE
+        || hasExclusiveOverlayKeyboard()) {
+        return false;
+    }
+    if (const SurfaceId exclusive = exclusiveLayerKeyboardTarget(); exclusive.isValid() && exclusive != surface) {
+        return false;
+    }
+    m_wlSeat.setKeyboardFocus(surface);
+    // A window that waits for the focus must not take it back.
+    m_pendingFfmView = ViewId{};
+    m_pendingFfmClearFocus = false;
+    m_pendingFfmDeadlineNs = 0;
+    return true;
+}
+
+bool Compositor::layerGivesKeyboardBack() const noexcept
+{
+    const SurfaceHot* const sh = m_surfaces.hot(m_input.keyboardFocus());
+    return sh && sh->role == SurfaceRole::LayerSurface && !exclusiveLayerKeyboardTarget().isValid();
+}
+
+bool Compositor::desktopHasKeyboard() const noexcept
+{
+    const SurfaceHot* const sh = m_surfaces.hot(m_input.keyboardFocus());
+    return sh
+        && (m_scene.isAncestor(m_layerBackground, sh->containerNode)
+            || m_scene.isAncestor(m_layerBottom, sh->containerNode));
+}
+
+bool Compositor::isDesktopWithKeyboardCovered() const noexcept
+{
+    const SurfaceHot* const sh = m_surfaces.hot(m_input.keyboardFocus());
+    const LayerSurfaceHot* const lh = sh ? m_layerSurfaces.hot(sh->layerSurface) : nullptr;
+    return lh && desktopHasKeyboard() && fullscreenViewCoversOutput(lh->output);
+}
+
 void Compositor::updateLayerKeyboardFocus()
 {
     if (m_sessionLocked) {
@@ -19631,7 +19710,7 @@ void Compositor::updateLayerKeyboardFocus()
         return;
     }
 
-    // Preserve focus on a mapped ON_DEMAND layer surface across unrelated layer commits.
+    // Preserve focus on a mapped layer surface that takes the keyboard across unrelated layer commits.
     // Restore focus to the active visible view only when focus is empty or held by an
     // unmapped/closed/NONE layer surface.
     const SurfaceId curFocus = m_input.keyboardFocus();
@@ -19639,9 +19718,10 @@ void Compositor::updateLayerKeyboardFocus()
     bool shouldRestoreViewFocus = !curFocus.isValid();
     if (curHot && curHot->role == SurfaceRole::LayerSurface) {
         const LayerSurfaceHot* const curLayer = m_layerSurfaces.hot(curHot->layerSurface);
-        const bool keepOnDemand = curHot->committed.mapped && curLayer != nullptr && !curLayer->closed
-            && curLayer->keyboardInteractivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND;
-        shouldRestoreViewFocus = !keepOnDemand;
+        const bool keepsKeyboard = curHot->committed.mapped && curLayer != nullptr && !curLayer->closed
+            && curLayer->keyboardInteractivity != ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE
+            && !isDesktopWithKeyboardCovered();
+        shouldRestoreViewFocus = !keepsKeyboard;
     }
     if (shouldRestoreViewFocus) {
         const ViewId av = m_input.activeView();
@@ -20288,6 +20368,7 @@ void Compositor::refreshPointerOverOverlay(bool mayMoveFocus)
 
 void Compositor::enterPointerOverOverlay(std::uint32_t timeMs)
 {
+    m_pointerView = ViewId{};
     m_pendingFfmView = ViewId{};
     m_pendingFfmClearFocus = false;
     m_pendingFfmDeadlineNs = 0;
