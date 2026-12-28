@@ -5,6 +5,8 @@
 // config.reload of the placement engine's settings file, the read of a config file that changed while the session was
 // locked, and the raw frame recording of test.recordStart. The process cases start the phosphor binary.
 
+#include "ProcessLimits.h"
+
 #include <core/OutputConfigStore.h>
 #include <gpu/OutputRecorder.h>
 #include <session/TestSessionBus.h>
@@ -59,11 +61,6 @@ const QString kPlacementService = QStringLiteral("org.phosphor_works.Placement")
 
 const QString kFaultyEngineFileMessage =
     QStringLiteral("Mistake in a settings file | config.json, line 2: a comma is missing. Using the defaults.");
-
-// The longest wait for phosphor or phosphorctl. Phosphor waits on its main thread when the driver of the GPU is busy
-// with another program, and this can take many seconds. No case tests how fast an answer comes, so only a hang ends a
-// wait.
-constexpr int kLimitMs = 60000;
 
 constexpr char kNeedsPrivateBus[] =
     "This case needs the private session bus that ctest gives it. CMake finds dbus-run-session through PATH at "
@@ -161,7 +158,7 @@ public:
                 [&path] {
                     return QFileInfo::exists(path);
                 },
-                kLimitMs)) {
+                ProcessLimits::kAnswerMs)) {
             return std::nullopt;
         }
         QFile file(path);
@@ -229,14 +226,15 @@ public:
         args.append(extraArgs);
         m_proc.setProcessEnvironment(m_env);
         m_proc.start(QStringLiteral(PHOSPHOR_BINARY_PATH), args);
-        if (!m_proc.waitForStarted(kLimitMs)) {
+        if (!m_proc.waitForStarted(ProcessLimits::kAnswerMs)) {
             return false;
         }
         QByteArray buffer;
         QStringList lines;
         QElapsedTimer deadline;
         deadline.start();
-        while (lines.size() < 2 && deadline.elapsed() < kLimitMs && m_proc.state() == QProcess::Running) {
+        while (lines.size() < 2 && deadline.elapsed() < ProcessLimits::kAnswerMs
+               && m_proc.state() == QProcess::Running) {
             if (m_proc.waitForReadyRead(200) || m_proc.bytesAvailable() > 0) {
                 buffer.append(m_proc.readAllStandardOutput());
                 qsizetype nl = -1;
@@ -263,7 +261,7 @@ public:
     {
         m_proc.setProcessEnvironment(m_env);
         m_proc.start(QStringLiteral(PHOSPHOR_BINARY_PATH), args);
-        if (!m_proc.waitForFinished(kLimitMs)) {
+        if (!m_proc.waitForFinished(ProcessLimits::kAnswerMs)) {
             stop();
             return -1;
         }
@@ -284,18 +282,15 @@ public:
 
     CallResult callOn(const QString& socket, const QString& function, const QStringList& args = {})
     {
-        QStringList ctlArgs{QStringLiteral("--socket"),  socket,
-                            QStringLiteral("call"),      function,
-                            QStringLiteral("--timeout"), QString::number(kLimitMs / 1000)};
+        QStringList ctlArgs{QStringLiteral("--socket"), socket, QStringLiteral("call"), function};
         for (const QString& arg : args) {
             ctlArgs << QStringLiteral("--arg") << arg;
         }
         QProcess ctl;
         ctl.setProcessEnvironment(m_env);
-        ctl.start(QStringLiteral(PHOSPHORCTL_BINARY_PATH), ctlArgs);
+        ctl.start(QStringLiteral(PHOSPHORCTL_BINARY_PATH), ProcessLimits::withCallLimit(ctlArgs));
         CallResult result;
-        // Longer than its own limit, so that phosphorctl tells what went wrong.
-        if (!ctl.waitForFinished(kLimitMs + 10000)) {
+        if (!ctl.waitForFinished(ProcessLimits::kCtlMs)) {
             ctl.kill();
             ctl.waitForFinished(2000);
             return result;
@@ -323,13 +318,13 @@ public:
             [this, &text] {
                 return readStderr().contains(text);
             },
-            kLimitMs);
+            ProcessLimits::kAnswerMs);
     }
 
     /// True when phosphor ends on its own.
     bool waitForExit()
     {
-        return m_proc.state() == QProcess::NotRunning || m_proc.waitForFinished(kLimitMs);
+        return m_proc.state() == QProcess::NotRunning || m_proc.waitForFinished(ProcessLimits::kAnswerMs);
     }
 
     /// Ends phosphor. A process that start() began must end with status 0, so a crash at the exit fails the test.
@@ -337,7 +332,7 @@ public:
     {
         if (m_proc.state() != QProcess::NotRunning) {
             m_proc.terminate();
-            if (!m_proc.waitForFinished(kLimitMs)) {
+            if (!m_proc.waitForFinished(ProcessLimits::kAnswerMs)) {
                 m_proc.kill();
                 m_proc.waitForFinished(2000);
             }
@@ -780,7 +775,7 @@ void TestTestMode::aScreenReaderNeedsTheSessionBusSwitch()
         phosphor.usePrivateBus(address);
         QVERIFY2(phosphor.start({QStringLiteral("--session-bus")}), phosphor.readStderr().constData());
         // Phosphor asks on this bus whether a screen reader runs.
-        QTRY_VERIFY_WITH_TIMEOUT(fake.statusCalls > 0, kLimitMs);
+        QTRY_VERIFY_WITH_TIMEOUT(fake.statusCalls > 0, ProcessLimits::kAnswerMs);
         QVERIFY(engineRuns(phosphor));
         QVERIFY(!placementServiceRegistered());
     }
@@ -810,7 +805,7 @@ void TestTestMode::notificationsNeedTheSessionBusSwitch()
         QVERIFY(phosphor.writeFaultyEngineFile());
         phosphor.usePrivateBus(address);
         QVERIFY2(phosphor.start({QStringLiteral("--session-bus")}), phosphor.readStderr().constData());
-        QTRY_COMPARE_WITH_TIMEOUT(server.shown, QStringList{kFaultyEngineFileMessage}, kLimitMs);
+        QTRY_COMPARE_WITH_TIMEOUT(server.shown, QStringList{kFaultyEngineFileMessage}, ProcessLimits::kAnswerMs);
     }
 }
 
@@ -836,7 +831,7 @@ void TestTestMode::aNotificationWaitsForTheUnlock()
     QTest::qWait(1000);
     QCOMPARE(server.shown, QStringList());
     QVERIFY(locker.unlock());
-    QTRY_COMPARE_WITH_TIMEOUT(server.shown, QStringList{kFaultyEngineFileMessage}, kLimitMs);
+    QTRY_COMPARE_WITH_TIMEOUT(server.shown, QStringList{kFaultyEngineFileMessage}, ProcessLimits::kAnswerMs);
 }
 
 void TestTestMode::animationsStayOnWithTheSwitch()
@@ -1044,9 +1039,9 @@ void TestTestMode::engineFilesFollowTheRulesOfTheConfigFile()
     QVERIFY(writeWatch(true));
     QTRY_VERIFY_WITH_TIMEOUT(
         phosphor.call(QStringLiteral("config.diagnostics")).object.value(QStringLiteral("configWatchReload")).toBool(),
-        kLimitMs);
+        ProcessLimits::kAnswerMs);
     QVERIFY(writeTiling(false));
-    QTRY_VERIFY_WITH_TIMEOUT(!tiles(), kLimitMs);
+    QTRY_VERIFY_WITH_TIMEOUT(!tiles(), ProcessLimits::kAnswerMs);
 
     // A locked session keeps its windows, and the unlock applies the change.
     LockClient client(phosphor.waylandSocketPath());
@@ -1054,7 +1049,7 @@ void TestTestMode::engineFilesFollowTheRulesOfTheConfigFile()
     QVERIFY(writeTiling(true));
     QVERIFY(staysOff());
     QVERIFY(client.unlock());
-    QTRY_VERIFY_WITH_TIMEOUT(tiles(), kLimitMs);
+    QTRY_VERIFY_WITH_TIMEOUT(tiles(), ProcessLimits::kAnswerMs);
 }
 
 void TestTestMode::aFileThatTurnsTheWatchOnAppliesAsAWhole()
@@ -1093,9 +1088,9 @@ void TestTestMode::aFileThatTurnsTheWatchOnAppliesAsAWhole()
     QVERIFY(write(R"({"configWatchReload": true, "decorations": {"titleBarHeight": 36})"));
     QVERIFY(staysAt(34));
     QVERIFY(write(R"({"configWatchReload": true, "decorations": {"titleBarHeight": 36}})"));
-    QTRY_COMPARE_WITH_TIMEOUT(height(), 36, kLimitMs);
+    QTRY_COMPARE_WITH_TIMEOUT(height(), 36, ProcessLimits::kAnswerMs);
     QVERIFY(write(R"({"configWatchReload": true, "decorations": {"titleBarHeight": 38}})"));
-    QTRY_COMPARE_WITH_TIMEOUT(height(), 38, kLimitMs);
+    QTRY_COMPARE_WITH_TIMEOUT(height(), 38, ProcessLimits::kAnswerMs);
 }
 
 void TestTestMode::configChangeWhileLockedAppliesAfterUnlock()
@@ -1131,7 +1126,7 @@ void TestTestMode::configChangeWhileLockedAppliesAfterUnlock()
     events.start(QStringLiteral(PHOSPHORCTL_BINARY_PATH),
                  {QStringLiteral("--socket"), phosphor.ipcSocketPath(), QStringLiteral("subscribe"),
                   QStringLiteral("config.reloaded")});
-    QVERIFY(events.waitForStarted(kLimitMs));
+    QVERIFY(events.waitForStarted(ProcessLimits::kAnswerMs));
     const auto stopEvents = qScopeGuard([&events]() {
         events.kill();
         events.waitForFinished(2000);
@@ -1141,10 +1136,10 @@ void TestTestMode::configChangeWhileLockedAppliesAfterUnlock()
         (void)phosphor.call(QStringLiteral("config.reload"));
         return events.waitForReadyRead(200);
     };
-    QTRY_VERIFY_WITH_TIMEOUT(reloadGivesAnEvent(), kLimitMs);
+    QTRY_VERIFY_WITH_TIMEOUT(reloadGivesAnEvent(), ProcessLimits::kAnswerMs);
     // While unlocked, the watcher applies a change.
     QVERIFY(writeConfig(40));
-    QTRY_COMPARE_WITH_TIMEOUT(titleBarHeight(), 40, kLimitMs);
+    QTRY_COMPARE_WITH_TIMEOUT(titleBarHeight(), 40, ProcessLimits::kAnswerMs);
 
     LockClient locker(phosphor.waylandSocketPath());
     QVERIFY(locker.lock());
@@ -1163,8 +1158,8 @@ void TestTestMode::configChangeWhileLockedAppliesAfterUnlock()
 
     QVERIFY(locker.unlock());
     QVERIFY(!isLocked());
-    QTRY_COMPARE_WITH_TIMEOUT(titleBarHeight(), 44, kLimitMs);
-    QTRY_VERIFY_WITH_TIMEOUT(events.bytesAvailable() > 0, kLimitMs);
+    QTRY_COMPARE_WITH_TIMEOUT(titleBarHeight(), 44, ProcessLimits::kAnswerMs);
+    QTRY_VERIFY_WITH_TIMEOUT(events.bytesAvailable() > 0, ProcessLimits::kAnswerMs);
 }
 
 void TestTestMode::storedMonitorValuesApplyAtTheStart()
@@ -1212,7 +1207,7 @@ void TestTestMode::programsReportTheProjectVersion()
         env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
         process.setProcessEnvironment(env);
         process.start(program, {QStringLiteral("--version")});
-        QVERIFY2(process.waitForFinished(kLimitMs), qPrintable(program));
+        QVERIFY2(process.waitForFinished(ProcessLimits::kAnswerMs), qPrintable(program));
         QCOMPARE(process.exitCode(), 0);
         const QString output = QString::fromUtf8(process.readAllStandardOutput()).trimmed();
         QVERIFY2(output.endsWith(QLatin1Char(' ') + version), qPrintable(output));
@@ -1485,7 +1480,7 @@ void TestTestMode::recordStartStreamsTheOutput()
         const QString before = std::exchange(settledHash, captureHash());
         return !settledHash.isEmpty() && settledHash == before;
     };
-    QVERIFY2(QTest::qWaitFor(settles, kLimitMs), "the screen did not settle");
+    QVERIFY2(QTest::qWaitFor(settles, ProcessLimits::kAnswerMs), "the screen did not settle");
 
     const CallResult relative =
         phosphor.call(QStringLiteral("test.recordStart"), {QStringLiteral("output="), QStringLiteral("path=out.rgba")});
@@ -1510,7 +1505,7 @@ void TestTestMode::recordStartStreamsTheOutput()
     QVERIFY2(again.stderrText.contains("recording already"), again.stderrText.constData());
 
     // The first frame can be late, so the stream is between these two times long.
-    QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path).size() > 0, kLimitMs);
+    QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path).size() > 0, ProcessLimits::kAnswerMs);
     QElapsedTimer sinceFirstFrame;
     sinceFirstFrame.start();
     QTest::qWait(500);
@@ -1584,8 +1579,8 @@ void TestTestMode::recordingEndsOnErrorsAndModeChanges()
                                 {QStringLiteral("output=HEADLESS-1"), QStringLiteral("path=") + path});
         return started.object.value(QStringLiteral("ok")).toBool();
     };
-    QVERIFY2(QTest::qWaitFor(starts, kLimitMs), started.stderrText.constData());
-    QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path).size() > 0, kLimitMs);
+    QVERIFY2(QTest::qWaitFor(starts, ProcessLimits::kAnswerMs), started.stderrText.constData());
+    QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path).size() > 0, ProcessLimits::kAnswerMs);
     QCOMPARE(phosphor
                  .call(QStringLiteral("outputs.setMode"),
                        {QStringLiteral("output=HEADLESS-1"), QStringLiteral("width=200"), QStringLiteral("height=150"),

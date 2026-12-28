@@ -1893,9 +1893,7 @@ else()
     add_test(NAME test_test_mode COMMAND test_test_mode)
 endif()
 phosphor_configure_test_properties(test_test_mode)
-# The program starts phosphor many times, and each start and each answer is late when the driver of the GPU is busy with
-# another program. A hang ends at the limit of its own case.
-set_tests_properties(test_test_mode PROPERTIES TIMEOUT 900)
+phosphor_allow_late_answers(test_test_mode)
 set_property(TEST test_test_mode APPEND PROPERTY ENVIRONMENT "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1")
 if(test_test_mode_private_bus)
     # The test trusts DBUS_SESSION_BUS_ADDRESS only with this mark. Outside ctest, the bus may be the user's own.
