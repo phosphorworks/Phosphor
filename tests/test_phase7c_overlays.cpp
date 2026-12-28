@@ -1124,7 +1124,8 @@ private Q_SLOTS:
         QCOMPARE(fonts(second), (QStringList{manrope, jetBrainsMono}));
     }
 
-    /// The font that the shell publishes applies at the start and after each change. One that is not
+    /// The font that the shell publishes, and its text size for the title bars, apply at the start and after each
+    /// change. A font that is not
     /// usable, or none, gives way to the bundled font.
     void testTheOverlaysFollowTheFontOfTheShell()
     {
@@ -1162,13 +1163,21 @@ private Q_SLOTS:
 
         // The stand-in for a Theme that follows a shell.
         QQmlComponent component(&engine);
-        component.setData("import QtQml\nQtObject { property string desktopFont: \"JetBrains Mono\" }", QUrl());
+        component.setData(
+            "import QtQml\nQtObject { property string desktopFont: \"JetBrains Mono\"; property int "
+            "desktopTextScale: 115 }",
+            QUrl());
         const std::unique_ptr<QObject> theme(component.create());
         QVERIFY2(theme, qPrintable(component.errorString()));
         QCOMPARE(overlayFont(), manrope);
         new ThemeDecorations(theme.get(), &comp);
         QCOMPARE(comp.interfaceFont(), std::string("JetBrains Mono"));
         QCOMPARE(overlayFont(), jetBrainsMono);
+        QCOMPARE(comp.decorationStyle().textScale, 1.15f);
+        const std::uint64_t sizeRevision = comp.decorationStyle().themeRevision;
+        theme->setProperty("desktopTextScale", 90);
+        QCOMPARE(comp.decorationStyle().textScale, 0.9f);
+        QVERIFY(comp.decorationStyle().themeRevision > sizeRevision);
 
         // A change of the shell draws the title bars again.
         const std::uint64_t revision = comp.decorationStyle().themeRevision;
@@ -1182,6 +1191,8 @@ private Q_SLOTS:
         // The shell ends.
         theme->setProperty("desktopFont", QString());
         QCOMPARE(overlayFont(), manrope);
+        theme->setProperty("desktopTextScale", 0);
+        QCOMPARE(comp.decorationStyle().textScale, 1.0f);
     }
 
     /// A QML Timer is a pause animation. It keeps its time when another

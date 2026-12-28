@@ -19,6 +19,7 @@
 #include <QImage>
 #include <QScopeGuard>
 #include <QTemporaryDir>
+#include <QTransform>
 #include <QVariantMap>
 #include <QtPlugin>
 #include <QtTest>
@@ -38,6 +39,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
@@ -746,6 +748,33 @@ void Phase12SurfaceDecorationsTest::designLanguageSsdTitlebarChromeAndInteractio
     rig.comp.setInterfaceFont({});
     QCOMPARE(titleBar(35), ownFont);
 
+    // The title has the text size of the shell, also after new settings and colors. The bar keeps its height.
+    const std::int32_t barHeight = rig.comp.decorationStyle().resolvedTitleBarHeight();
+    const DecorationStyle configured = rig.comp.decorationStyle();
+    rig.comp.setInterfaceTextScale(1.15f);
+    const QImage larger = titleBar(36);
+    const std::uint64_t rasters = rig.surfaceCtrl.chromeCache().titlebarRasterizeCount();
+    QCOMPARE(titleBar(36), larger);
+    rig.comp.setInterfaceTextScale(1.15f);
+    QCOMPARE(titleBar(36), larger);
+    QCOMPARE(rig.surfaceCtrl.chromeCache().titlebarRasterizeCount(), rasters);
+    QVERIFY(!larger.isNull());
+    QVERIFY(larger != ownFont);
+    rig.comp.setDecorationStyle(configured);
+    QCOMPARE(rig.comp.decorationStyle().textScale, 1.15f);
+    QCOMPARE(titleBar(37), larger);
+    DecorationPalette palette = rig.comp.decorationPalette();
+    const DecorationPalette ownPalette = palette;
+    palette.danger = {1.0f, 0.0f, 0.0f, 1.0f};
+    rig.comp.setDecorationPalette(palette);
+    QCOMPARE(rig.comp.decorationStyle().textScale, 1.15f);
+    QCOMPARE(titleBar(38), larger);
+    QCOMPARE(rig.comp.decorationStyle().resolvedTitleBarHeight(), barHeight);
+    rig.comp.setDecorationPalette(ownPalette);
+    rig.comp.setInterfaceTextScale(0.0f);
+    QCOMPARE(rig.comp.decorationStyle().textScale, 1.0f);
+    QCOMPARE(titleBar(39), ownFont);
+
     // Verify 160 ms focus fade launch on focus loss when animations are enabled.
     EffectsConfig fx = rig.comp.effectsConfig();
     fx.animationsEnabled = true;
@@ -890,6 +919,114 @@ void Phase12SurfaceDecorationsTest::phosphorWindowChromeUrgentButtonsAndIntegrat
         QCOMPARE(narrowTwoStrip.tabs.size(), std::size_t{1});
         QCOMPARE(narrowTwoStrip.overflowCount, 1);
         QCOMPARE(narrowTwoStrip.tabs[0].tabIndex, std::size_t{1});
+    }
+
+    // 1b. The titles, the tabs and the chips follow the text size. The sizes are whole px, as in the design.
+    {
+        const auto styleAt = [&](float scale) {
+            DecorationStyle style = defaultStyle;
+            style.textScale = scale;
+            return style;
+        };
+        const std::array<std::pair<float, std::array<int, 2>>, 3> sizes{
+            {{0.9f, {11, 10}}, {1.0f, {12, 11}}, {1.15f, {14, 13}}}};
+        for (const auto& [scale, px] : sizes) {
+            QCOMPARE(styleAt(scale).textPx(12, 36), px[0]);
+            QCOMPARE(styleAt(scale).textPx(11, 36), px[1]);
+        }
+        // Another shell can publish up to 300 percent. The text then stops at the size that its box holds.
+        const std::array<std::pair<int, int>, 5> boxes{{{36, 21}, {30, 18}, {28, 16}, {24, 14}, {0, 12}}};
+        for (const auto& [box, px] : boxes) {
+            QCOMPARE(styleAt(3.0f).textPx(12, box), px);
+        }
+
+        // Each function draws one text in a picture whose box has this size across the text.
+        const auto title = [&](float scale, const QString& text, int box) {
+            return SsdChromeCache::rasterizeTitlebar(360, box, 1.0, text, {}, 1.0f, SsdButton::None, SsdButton::None,
+                                                     true, styleAt(scale));
+        };
+        const auto tabAt = [&](std::size_t index, float scale, const QString& text, int box) {
+            SsdTitlebarState state;
+            state.tabs.resize(2);
+            state.tabs[index].title = text;
+            return SsdChromeCache::rasterizeTitlebar(360, box, 1.0, {}, {}, 1.0f, SsdButton::None, SsdButton::None,
+                                                     true, styleAt(scale), nullptr, {}, &state);
+        };
+        const auto currentTab = [&](float scale, const QString& text, int box) {
+            return tabAt(0, scale, text, box);
+        };
+        const auto otherTab = [&](float scale, const QString& text, int box) {
+            return tabAt(1, scale, text, box);
+        };
+        const auto topChip = [&](float scale, const QString& text, int box) {
+            const RectI rect{0, 0, 200, box};
+            return SsdChromeCache::rasterizeTabChips(rect, {rect}, {text}, 0, {false}, 1.0,
+                                                     TabIndicatorConfig{.edge = TabIndicatorEdge::Top}, styleAt(scale));
+        };
+        // Turned, so that a row is across the text here too.
+        const auto leftChip = [&](float scale, const QString& text, int box) {
+            const RectI rect{0, 0, box, 200};
+            return SsdChromeCache::rasterizeTabChips(rect, {rect}, {text}, 0, {false}, 1.0,
+                                                     TabIndicatorConfig{.edge = TabIndicatorEdge::Left}, styleAt(scale))
+                .transformed(QTransform().rotate(90));
+        };
+        const auto textRows = [](auto draw, float scale, int box) {
+            const QImage with = draw(scale, QStringLiteral("\u00C5\u00C7gjpqy|"), box);
+            const QImage without = draw(scale, QString(), box);
+            int rows = 0;
+            for (int y = 0; y < with.height(); ++y) {
+                rows += with.copy(0, y, with.width(), 1) != without.copy(0, y, without.width(), 1) ? 1 : 0;
+            }
+            return rows;
+        };
+        constexpr int kMuchSpace = 80;
+        const auto check = [&](const char* name, auto draw, std::initializer_list<int> heights, int margin) {
+            const int ownRows = textRows(draw, 1.0f, kMuchSpace);
+            const int largeRows = textRows(draw, 1.15f, kMuchSpace);
+            QVERIFY2(largeRows > ownRows, name);
+            for (const int height : heights) {
+                // At the largest text size of the shell, no text is cut: it has as many rows as with much more space.
+                QVERIFY2(textRows(draw, 1.15f, height) == largeRows, name);
+                // Without the limit, the text fills its box.
+                const int limited = textRows(draw, 3.0f, height);
+                QVERIFY2(limited >= largeRows && limited <= height - margin, name);
+            }
+        };
+        constexpr int kBar = DecorationStyle::kDefaultTitleBarHeight;
+        constexpr int kCompactBar = DecorationStyle::kCompactTitleBarHeight;
+        constexpr int kChip = TabIndicatorConfig{}.chipThicknessPx;
+        check("title", title, {kBar, kCompactBar}, 4);
+        check("current tab", currentTab, {kBar, kCompactBar}, 10);
+        check("other tab", otherTab, {kBar, kCompactBar}, 10);
+        check("chip at the top", topChip, {kChip}, 4);
+        check("chip at the left", leftChip, {kChip}, 4);
+
+        // The count of the tabs that do not fit is the only text of these pictures. The first bar gives its chip less
+        // width than the second. A count that is wider than its chip touches the first or the last column of the chip.
+        const auto count = [&](int width, float scale) {
+            SsdTitlebarState many;
+            many.tabs.resize(30);
+            return SsdChromeCache::rasterizeTitlebar(width, 36, 1.0, {}, {}, 1.0f, SsdButton::None, SsdButton::None,
+                                                     true, styleAt(scale), nullptr, {}, &many);
+        };
+        std::array<int, 2> chipWidths{};
+        for (std::size_t i = 0; i < chipWidths.size(); ++i) {
+            const int width = i == 0 ? 160 : 200;
+            const RectI chipRect = computeSsdTitlebarTabStripLayout(width, 36, 30, 0, styleAt(1.0f)).overflowChipRect;
+            chipWidths[i] = chipRect.width;
+            const QImage small = count(width, 0.5f);
+            for (const float scale : {1.0f, 1.15f, 3.0f}) {
+                const QImage picture = count(width, scale);
+                QVERIFY(picture != small);
+                for (const int x : {chipRect.x, chipRect.x + chipRect.width - 1}) {
+                    QVERIFY2(picture.copy(x, 0, 1, 36) == small.copy(x, 0, 1, 36),
+                             qPrintable(QStringLiteral("bar %1, scale %2, column %3").arg(width).arg(scale).arg(x)));
+                }
+            }
+        }
+        QVERIFY(chipWidths[0] < chipWidths[1]);
+        QVERIFY(count(200, 1.0f) != count(200, 1.15f));
+        QVERIFY(count(200, 1.15f) != count(200, 3.0f));
     }
 
     // 2. Urgent titlebar renders calm danger wash, danger hairline rim, and 6 px danger dot (no text badges).

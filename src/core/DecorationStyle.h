@@ -677,6 +677,10 @@ struct DecorationStyle
     std::array<float, 4> maximizeButtonColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 1.0f}; // #94A3B8 quiet
     std::array<float, 4> minimizeButtonColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 1.0f}; // #94A3B8 quiet
 
+    /// The text size of the shell, 1 for the size of the design (Compositor::setInterfaceTextScale). The height of the
+    /// title bar does not follow it.
+    float textScale = 1.0f;
+
     bool shadowEnabled = true; ///< Enabled for floating windows, and suppressed on tiled and maximized frames
     std::int32_t shadowRadius = 16;
     std::int32_t shadowOffsetX = 0;
@@ -741,6 +745,14 @@ struct DecorationStyle
         DecorationStyle s{};
         s.compact = compactMode;
         return s;
+    }
+
+    /// The size of a text that has @p designPx in the design, as whole px like the sizes of Phosphor.Design. A larger
+    /// text stops at three fifths of @p boxPx, so that a line fits into its box: the title bar, a tab or a chip.
+    [[nodiscard]] std::int32_t textPx(std::int32_t designPx, std::int32_t boxPx) const noexcept
+    {
+        const auto scaled = static_cast<std::int32_t>(std::lround(static_cast<float>(designPx) * textScale));
+        return std::clamp<std::int32_t>(scaled, 1, std::max(designPx, boxPx * 3 / 5));
     }
 
     [[nodiscard]] constexpr std::int32_t resolvedTitleBarHeight() const noexcept

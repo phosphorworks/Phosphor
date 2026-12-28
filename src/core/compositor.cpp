@@ -15158,6 +15158,7 @@ void Compositor::setDecorationStyle(const DecorationStyle& style)
     const std::int32_t prevTbH = m_decorationStyle.resolvedTitleBarHeight();
     const std::int32_t prevBw = m_decorationStyle.borderWidth;
     const std::uint64_t nextThemeRev = m_decorationStyle.themeRevision + 1;
+    const float textScale = m_decorationStyle.textScale;
     const std::vector<ViewId> viewIds = m_views.ids();
     struct ViewDecorationSnapshot
     {
@@ -15181,6 +15182,7 @@ void Compositor::setDecorationStyle(const DecorationStyle& style)
     m_configuredDecorationStyle = style;
     m_decorationStyle = style.withPalette(m_decorationPalette);
     m_decorationStyle.chipColor = chipColor();
+    m_decorationStyle.textScale = textScale;
     m_decorationStyle.titleBarHeight = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
     m_decorationStyle.borderWidth = std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
     m_decorationStyle.inactiveBorderWidth = std::clamp<std::int32_t>(m_decorationStyle.inactiveBorderWidth, 0, 32);
@@ -15278,6 +15280,16 @@ void Compositor::setInterfaceFont(const std::string& family)
     }
     m_interfaceFont = family;
     // The overlays take the font in the next frame.
+    redrawTitlebars();
+}
+
+void Compositor::setInterfaceTextScale(float scale)
+{
+    const float next = std::isfinite(scale) && scale > 0.0f ? std::clamp(scale, 0.5f, 3.0f) : 1.0f;
+    if (m_decorationStyle.textScale == next) {
+        return;
+    }
+    m_decorationStyle.textScale = next;
     redrawTitlebars();
 }
 

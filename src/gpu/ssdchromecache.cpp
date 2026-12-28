@@ -467,9 +467,16 @@ void drawIntegratedTabStrip(QPainter& p, std::int32_t logicalWidth, std::int32_t
         p.setBrush(fieldCol);
         p.setPen(QPen(lineCol, 1.0));
         p.drawRoundedRect(chipRect.adjusted(0.5, 0.5, -0.5, -0.5), tabRadius, tabRadius);
-        p.setFont(captionFont);
+        // The chip of a narrow strip has less width, so a large count gets the largest size that fits.
+        const QString count = QStringLiteral("+%1").arg(layout.overflowCount);
+        QFont countFont = captionFont;
+        while (countFont.pixelSize() > 1
+               && QFontMetricsF(countFont).horizontalAdvance(count) > chipRect.width() - 2.0) {
+            countFont.setPixelSize(countFont.pixelSize() - 1);
+        }
+        p.setFont(countFont);
         p.setPen(mutedCol);
-        p.drawText(chipRect, Qt::AlignCenter | Qt::TextSingleLine, QStringLiteral("+%1").arg(layout.overflowCount));
+        p.drawText(chipRect, Qt::AlignCenter | Qt::TextSingleLine, count);
     }
 
     p.restore();
@@ -751,11 +758,14 @@ QImage SsdChromeCache::rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t
                               clampedFocus, isCompactBar, isDark, st.maximized, st.pinned, st.shaded, style, themePack);
     }
 
-    const QFont strongFont = resolveUiFont(12, UiTextWeight::Strong, preferredFontFamily);
-    if (st.tabs.size() >= 2) {
+    const bool hasTabs = st.tabs.size() >= 2;
+    // The strip of the tabs has a space of 3 px above and below.
+    const std::int32_t textBox = hasTabs ? logicalHeight - 6 : logicalHeight;
+    const QFont strongFont = resolveUiFont(style.textPx(12, textBox), UiTextWeight::Strong, preferredFontFamily);
+    if (hasTabs) {
         // Integrated TabStrip replaces single-window title when a column holds multiple tabbed windows.
-        const QFont bodyFont = resolveUiFont(12, UiTextWeight::Body, preferredFontFamily);
-        const QFont captionFont = resolveUiFont(11, UiTextWeight::Strong, preferredFontFamily);
+        const QFont bodyFont = resolveUiFont(style.textPx(12, textBox), UiTextWeight::Body, preferredFontFamily);
+        const QFont captionFont = resolveUiFont(style.textPx(11, textBox), UiTextWeight::Strong, preferredFontFamily);
         drawIntegratedTabStrip(p, logicalWidth, logicalHeight, clampedFocus, isCompactBar, isDark, style, st,
                                strongFont, bodyFont, captionFont);
     } else {
@@ -795,7 +805,8 @@ QImage SsdChromeCache::rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t
             }
             const qreal titleLeft = hasLeadingMark ? (curX + (drewIcon ? 10.0 : 4.0)) : curX;
 
-            // 12 px strong elided title: full Theme.text on focus, 65% Theme.muted when unfocused.
+            // Strong elided title, 12 px at the text size of the design: full Theme.text on focus, 65% Theme.muted when
+            // unfocused.
             const qreal availW = titleRight - titleLeft;
             if (!title.isEmpty() && availW > 8.0) {
                 const qreal titleOpacity = static_cast<qreal>(DecorationStyle::kUnfocusedTitleOpacity)
@@ -917,7 +928,8 @@ QImage SsdChromeCache::rasterizeTabChips(const RectI& barRectLogical, const std:
 
     const bool vertical = (config.edge == TabIndicatorEdge::Left);
     const qreal radius = static_cast<qreal>(config.chipRadiusPx);
-    const QFont chipFont = resolveUiFont(12, UiTextWeight::Strong, preferredFontFamily);
+    const QFont chipFont = resolveUiFont(style.textPx(12, vertical ? barRectLogical.width : barRectLogical.height),
+                                         UiTextWeight::Strong, preferredFontFamily);
     const QFontMetricsF fm(chipFont);
 
     const QColor accentCol = colorFromRgba(style.accentColor);
