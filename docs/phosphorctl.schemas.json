@@ -1091,8 +1091,15 @@
                     "params": [
                     ],
                     "returns": {
-                        "description": "The name of the submap. Empty: no submap is active.",
-                        "type": "string"
+                        "description": "The submap.",
+                        "fields": [
+                            {
+                                "description": "The name of the submap. Empty: no submap is active.",
+                                "name": "name",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
                     }
                 },
                 {
@@ -1125,14 +1132,9 @@
             ],
             "signals": [
                 {
-                    "description": "The binds changed with the configuration.",
+                    "description": "The binds changed with the configuration. binds.list gives them.",
                     "name": "reloaded",
                     "params": [
-                        {
-                            "description": "The binds, as binds.list gives them.",
-                            "name": "binds",
-                            "type": "array"
-                        }
                     ],
                     "query": "list"
                 },
@@ -2071,7 +2073,7 @@
                     "name": "reloaded",
                     "params": [
                         {
-                            "description": "The configuration, as config.list gives it, and ok.",
+                            "description": "ok is true when the file has no error. usingDefaults is as config.list gives it.",
                             "name": "state",
                             "type": "object"
                         }
@@ -3954,7 +3956,7 @@
                         },
                         {
                             "description": "The name of the other output. An empty name ends the mirror.",
-                            "name": "sourceName",
+                            "name": "sourceOutput",
                             "type": "string"
                         }
                     ],
@@ -5910,7 +5912,7 @@
             "functions": [
                 {
                     "description": "Gives the state of all plugins and their limits.",
-                    "lockClass": "allowed",
+                    "lockClass": "reduced",
                     "name": "status",
                     "params": [
                     ],
@@ -5947,6 +5949,7 @@
                             {
                                 "description": "The folders of the plugins.",
                                 "name": "paths",
+                                "private": true,
                                 "type": "array"
                             },
                             {
@@ -5960,7 +5963,7 @@
                 },
                 {
                     "description": "Gives each plugin.",
-                    "lockClass": "allowed",
+                    "lockClass": "reduced",
                     "name": "list",
                     "params": [
                     ],
@@ -5990,6 +5993,7 @@
                             {
                                 "description": "The file of the plugin.",
                                 "name": "path",
+                                "private": true,
                                 "type": "string"
                             },
                             {
@@ -6028,7 +6032,9 @@
                                 "type": "integer"
                             },
                             {
+                                "description": "The last error of the script. It can name the file.",
                                 "name": "lastError",
+                                "private": true,
                                 "type": "string"
                             },
                             {
@@ -6086,6 +6092,7 @@
                             {
                                 "description": "The folders of the plugins.",
                                 "name": "paths",
+                                "private": true,
                                 "type": "array"
                             },
                             {
@@ -6102,8 +6109,16 @@
                     "effect": "temporary",
                     "errors": [
                         {
+                            "code": "NO_PLUGIN",
+                            "description": "There is no such plugin."
+                        },
+                        {
+                            "code": "UNAVAILABLE",
+                            "description": "The configuration turns all plugins off."
+                        },
+                        {
                             "code": "CALL_FAILED",
-                            "description": "There is no such plugin, the configuration turns plugins off, or the start failed."
+                            "description": "The plugin had an error at its start."
                         }
                     ],
                     "lockClass": "refused",
@@ -6125,7 +6140,7 @@
                     "effect": "temporary",
                     "errors": [
                         {
-                            "code": "CALL_FAILED",
+                            "code": "NO_PLUGIN",
                             "description": "There is no such plugin."
                         }
                     ],
@@ -6147,8 +6162,24 @@
                     "description": "Runs an action of a plugin.",
                     "errors": [
                         {
+                            "code": "NO_PLUGIN",
+                            "description": "There is no such plugin."
+                        },
+                        {
+                            "code": "UNAVAILABLE",
+                            "description": "The configuration turns all plugins off."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "The plugin is off, or it has no actions."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "The name of the action is empty or too long."
+                        },
+                        {
                             "code": "CALL_FAILED",
-                            "description": "There is no such plugin or action, the plugin or all plugins are off, or the action had an error."
+                            "description": "The action had an error or took too long."
                         }
                     ],
                     "lockClass": "refused",
@@ -6206,7 +6237,7 @@
             ],
             "signals": [
                 {
-                    "description": "A plugin came, went, started, stopped or was read again. It also comes when Phosphor stops a plugin after an error.",
+                    "description": "A plugin came, went, started, stopped or was read again. It also comes when Phosphor stops a plugin after an error, and after an unlock when an answer left something out.",
                     "name": "changed",
                     "params": [
                     ],
@@ -6838,7 +6869,7 @@
                 },
                 {
                     "description": "Gives the state of the session.",
-                    "lockClass": "allowed",
+                    "lockClass": "reduced",
                     "name": "status",
                     "params": [
                     ],
@@ -6862,6 +6893,7 @@
                             {
                                 "description": "The path of the socket of phosphorctl.",
                                 "name": "ipcSocketPath",
+                                "private": true,
                                 "type": "string"
                             },
                             {
@@ -6877,6 +6909,7 @@
                             {
                                 "description": "The lock screen and its arguments.",
                                 "name": "lockCommand",
+                                "private": true,
                                 "type": "array"
                             },
                             {
@@ -7086,8 +7119,12 @@
                     "description": "Saves the workspaces, windows and tab groups under a name.",
                     "errors": [
                         {
-                            "code": "CALL_FAILED",
-                            "description": "The name is not possible, or the file was not saved."
+                            "code": "INVALID_ARG",
+                            "description": "The name is not possible."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file was not saved."
                         }
                     ],
                     "lockClass": "refused",
@@ -7143,8 +7180,16 @@
                     "description": "Puts the open windows back into the places of a project session. It starts no app.",
                     "errors": [
                         {
-                            "code": "CALL_FAILED",
-                            "description": "There is no such project session, or its file has an error."
+                            "code": "INVALID_ARG",
+                            "description": "The name is not possible."
+                        },
+                        {
+                            "code": "NO_PROJECT_SESSION",
+                            "description": "There is no such project session."
+                        },
+                        {
+                            "code": "INVALID_PROJECT_SESSION",
+                            "description": "The file of the project session has an error, or Phosphor cannot read it."
                         }
                     ],
                     "lockClass": "refused",
@@ -7218,8 +7263,16 @@
                     "description": "Deletes a project session. The windows stay.",
                     "errors": [
                         {
-                            "code": "CALL_FAILED",
-                            "description": "There is no such project session, or its file cannot be deleted."
+                            "code": "INVALID_ARG",
+                            "description": "The name is not possible."
+                        },
+                        {
+                            "code": "NO_PROJECT_SESSION",
+                            "description": "There is no such project session."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The file was not deleted."
                         }
                     ],
                     "lockClass": "refused",
@@ -7257,7 +7310,7 @@
             ],
             "signals": [
                 {
-                    "description": "The session locked or unlocked.",
+                    "description": "The session locked or unlocked. After a lock that ended before the outputs showed it, it comes only when session.status left something out.",
                     "name": "lockedChanged",
                     "params": [
                         {
@@ -7269,7 +7322,7 @@
                     "query": "status"
                 },
                 {
-                    "description": "The session became idle or active, or the number of inhibitors changed.",
+                    "description": "The session became idle or active, or the number of inhibitors changed. It also comes after an unlock when session.inhibitors left out a reason.",
                     "name": "idleChanged",
                     "params": [
                         {
@@ -7297,7 +7350,7 @@
                     "name": "projectSessionSaved",
                     "params": [
                         {
-                            "description": "The result of session.saveProjectSession.",
+                            "description": "The result of session.saveProjectSession, without path.",
                             "name": "summary",
                             "type": "object"
                         }
@@ -9259,8 +9312,15 @@
                         }
                     ],
                     "returns": {
-                        "description": "The token. It counts one time, for 30 seconds.",
-                        "type": "string"
+                        "description": "The token.",
+                        "fields": [
+                            {
+                                "description": "It counts one time, for 30 seconds.",
+                                "name": "token",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
                     }
                 },
                 {
@@ -9883,8 +9943,15 @@
                         }
                     ],
                     "returns": {
-                        "description": "The ID of the group.",
-                        "type": "string"
+                        "description": "The group.",
+                        "fields": [
+                            {
+                                "description": "The ID of the group, such as group:1.",
+                                "name": "id",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
                     }
                 },
                 {
@@ -11611,8 +11678,15 @@
                     "params": [
                     ],
                     "returns": {
-                        "description": "omit, blur or blackout.",
-                        "type": "string"
+                        "description": "The mode.",
+                        "fields": [
+                            {
+                                "description": "omit, blur or blackout.",
+                                "name": "mode",
+                                "type": "string"
+                            }
+                        ],
+                        "type": "object"
                     }
                 },
                 {

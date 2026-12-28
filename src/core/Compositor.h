@@ -1475,9 +1475,16 @@ public:
         m_sessionObserver = observer;
     }
 
-    void setSessionUnlockObserver(const SessionUnlockObserver& observer) noexcept
+    void addSessionUnlockObserver(const SessionUnlockObserver& observer)
     {
-        m_sessionUnlockObserver = observer;
+        m_sessionUnlockObservers.push_back(observer);
+    }
+    /// Removes each observer with this user data.
+    void removeSessionUnlockObserver(const void* userData)
+    {
+        std::erase_if(m_sessionUnlockObservers, [userData](const SessionUnlockObserver& observer) {
+            return observer.userData == userData;
+        });
     }
 
     void setOutputConfigurationObserver(const OutputConfigurationObserver& observer) noexcept
@@ -4271,7 +4278,7 @@ private:
     CompositorObserver m_observer{};
     SessionObserver m_sessionObserver{};
     SystemBellObserver m_systemBellObserver{};
-    SessionUnlockObserver m_sessionUnlockObserver{};
+    std::vector<SessionUnlockObserver> m_sessionUnlockObservers;
     OutputConfigurationObserver m_outputConfigurationObserver{};
     std::vector<OutputId> m_dueOutputConfigurations;
     bool m_storedOutputConfigDue = false;

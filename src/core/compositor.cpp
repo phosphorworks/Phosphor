@@ -339,7 +339,7 @@ void Compositor::shutdown()
     m_fullscreenOutputBits = 0;
     m_systemBellObserver = SystemBellObserver{};
     m_extImageCopyCapture.setObserver(nullptr, nullptr);
-    m_sessionUnlockObserver = SessionUnlockObserver{};
+    m_sessionUnlockObservers.clear();
     m_outputConfigurationObserver = OutputConfigurationObserver{};
     m_dueOutputConfigurations.clear();
     m_unconfirmedOutputs.reset();
@@ -19559,9 +19559,10 @@ void Compositor::setSessionLocked(bool locked)
     if (!m_sessionLocked) {
         notifyStateChanged(StatePart::WorkspaceSettings);
     }
-    // An observer above can lock the session again.
-    if (!m_sessionLocked && !locked && m_sessionUnlockObserver.onUnlocked) {
-        m_sessionUnlockObserver.onUnlocked(m_sessionUnlockObserver.userData);
+    // An observer can lock the session again, above or in the loop, and it can add or remove observers.
+    for (std::size_t i = 0; !locked && !m_sessionLocked && i < m_sessionUnlockObservers.size(); ++i) {
+        const SessionUnlockObserver observer = m_sessionUnlockObservers[i];
+        observer.onUnlocked(observer.userData);
     }
 }
 

@@ -51,6 +51,7 @@
 #include <PhosphorZones/LayoutRegistry.h>
 
 #include <QDir>
+#include <QFileInfo>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QGuiApplication>
@@ -679,6 +680,7 @@ private Q_SLOTS:
             {"accessibility.status"},
             {"binds.list"},
             {"binds.actions"},
+            {"binds.submap"},
             {"binds.run", {QStringLiteral("zoom-reset")}},
             {"config.list", {}, {QStringLiteral("engineConfigPath")}, true},
             {"config.reload", {}, {QStringLiteral("engineConfigPath")}, true},
@@ -709,6 +711,8 @@ private Q_SLOTS:
             {"windows.list"},
             {"windows.get", {win}},
             {"windows.active"},
+            {"windows.createActivationToken", {pad}},
+            {"windows.createGroup", {win}},
             {"windows.focusDirection", {QStringLiteral("left")}},
             {"windows.listGroups"},
             {"windows.createPortal", {win, 0, 0, 0, 0}},
@@ -716,6 +720,7 @@ private Q_SLOTS:
             {"windows.listScratchpads"},
             {"workspaces.list"},
             {"workspaces.settings"},
+            {"workspaces.privacyRedactionMode"},
             {"workspaces.activateDirection", {QStringLiteral("left"), QString(), false}},
             {"workspaces.create", {QStringLiteral("mail")}},
             {"workspaces.createOnOutput", {QStringLiteral("news"), f.outputName()}},
@@ -1010,14 +1015,12 @@ private Q_SLOTS:
     {
         const QSet<QString> allowedTargets{QStringLiteral("accessibility"), QStringLiteral("input"),
                                            QStringLiteral("shortcuts"), QStringLiteral("test")};
-        const QSet<QString> allowed{QStringLiteral("binds.actions"),         QStringLiteral("binds.submap"),
-                                    QStringLiteral("session.lock"),          QStringLiteral("session.status"),
-                                    QStringLiteral("session.inhibitIdle"),   QStringLiteral("session.releaseIdle"),
-                                    QStringLiteral("session.activeProject"), QStringLiteral("outputs.list"),
-                                    QStringLiteral("outputs.setPower"),      QStringLiteral("outputs.layers"),
-                                    QStringLiteral("effects.status"),        QStringLiteral("effects.packs"),
-                                    QStringLiteral("effects.overviewState"), QStringLiteral("plugins.status"),
-                                    QStringLiteral("plugins.list")};
+        const QSet<QString> allowed{QStringLiteral("binds.actions"),       QStringLiteral("binds.submap"),
+                                    QStringLiteral("session.lock"),        QStringLiteral("session.inhibitIdle"),
+                                    QStringLiteral("session.releaseIdle"), QStringLiteral("session.activeProject"),
+                                    QStringLiteral("outputs.list"),        QStringLiteral("outputs.setPower"),
+                                    QStringLiteral("outputs.layers"),      QStringLiteral("effects.status"),
+                                    QStringLiteral("effects.packs"),       QStringLiteral("effects.overviewState")};
         // With an empty name and with false, the last two do their allowed part. An empty action is a wrong one.
         const QSet<QString> reduced{QStringLiteral("windows.list"),        QStringLiteral("windows.get"),
                                     QStringLiteral("windows.active"),      QStringLiteral("windows.listGroups"),
@@ -1026,7 +1029,8 @@ private Q_SLOTS:
                                     QStringLiteral("workspaces.listTags"), QStringLiteral("workspaces.liveSnapshot"),
                                     QStringLiteral("session.inhibitors"),  QStringLiteral("session.captures"),
                                     QStringLiteral("binds.run"),           QStringLiteral("binds.setSubmap"),
-                                    QStringLiteral("effects.setOverview")};
+                                    QStringLiteral("effects.setOverview"), QStringLiteral("session.status"),
+                                    QStringLiteral("plugins.status"),      QStringLiteral("plugins.list")};
         Fixture f;
         QVERIFY(f.init());
         LockScreen lock;
@@ -1278,7 +1282,7 @@ private Q_SLOTS:
         row("session.releaseIdle", {none}, "NO_IDLE_HOLD");
         row("shortcuts.closeSession", {none}, "NO_SHORTCUT_SESSION");
         row("shortcuts.closeSession", {QString()}, "INVALID_ARG", "sessionId");
-        row("plugins.enable", {none}, "CALL_FAILED");
+        row("plugins.enable", {none}, "NO_PLUGIN");
         row("test.capture", {QString(), QString()}, "UNAVAILABLE");
         QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(QLatin1Char('\n'))));
         QVERIFY(rows > 100);
@@ -2291,6 +2295,295 @@ private Q_SLOTS:
         QVERIFY(!locked.contains(reason));
         lock.unlock(f.s.comp);
         QCOMPARE(first().value(reason).toString(), QStringLiteral("Letter to my doctor"));
+    }
+
+    /// The unlock tells the clients to ask again, but only when an answer left out a reason.
+    void theUnlockTellsOfTheReasons_data()
+    {
+        QTest::addColumn<bool>("confirmsLock");
+        QTest::newRow("a lock that the outputs show") << true;
+        // SessionManager::lockedChanged() does not come for this one.
+        QTest::newRow("a lock that ends before the outputs show it") << false;
+    }
+    void theUnlockTellsOfTheReasons()
+    {
+        QFETCH(const bool, confirmsLock);
+        const QString session = QStringLiteral("session");
+        const char* const changed = "session.idleChanged";
+        Fixture f;
+        f.session = std::make_unique<SessionManager>(&f.s.comp);
+        QVERIFY(f.init(confirmsLock));
+        QVERIFY(f.session->start());
+        QVERIFY(f.subscribe(session, QStringLiteral("idleChanged")));
+        QVERIFY(!f.call(session, QStringLiteral("inhibitIdle"), {QStringLiteral("a film"), 0, false}).isError());
+        QCOMPARE(f.take(changed).size(), 1);
+        for (const bool asks : {false, true, false}) {
+            LockScreen lock;
+            QVERIFY(lock.lock(f.s.comp));
+            if (asks) {
+                QCOMPARE(f.call(session, QStringLiteral("inhibitors")).result.toArray().size(), 1);
+            }
+            QCOMPARE(f.take(changed), QJsonArray());
+            if (confirmsLock) {
+                lock.unlock(f.s.comp);
+            } else {
+                lock.giveUp(f.s.comp);
+            }
+            QVERIFY(!f.s.comp.isSessionLocked());
+            const QJsonArray events = f.take(changed);
+            QCOMPARE(events.size(), asks ? 1 : 0);
+            QVERIFY(!asks || events.first().toObject().value(QStringLiteral("inhibitorCount")).toInt() == 1);
+        }
+    }
+
+    void noPathGoesOutWhileLocked_data()
+    {
+        theUnlockTellsOfTheReasons_data();
+    }
+    /// Each event always, and each answer while the session is locked.
+    void noPathGoesOutWhileLocked()
+    {
+        QFETCH(const bool, confirmsLock);
+        const QString plugins = QStringLiteral("plugins");
+        Fixture f;
+        SessionManagerOptions options;
+        options.ipcSocketPath = f.dir.filePath(QStringLiteral("ipc.sock"));
+        options.lockCommand = {f.dir.filePath(QStringLiteral("lock"))};
+        f.session = std::make_unique<SessionManager>(&f.s.comp, options);
+        QVERIFY(f.init(confirmsLock));
+        static_cast<ConfigIpcTarget*>(f.targets.value(QStringLiteral("config")))
+            ->setPlacementController(f.placement.get());
+        const auto endLock = [&](LockScreen& lock) {
+            if (confirmsLock) {
+                lock.unlock(f.s.comp);
+            } else {
+                lock.giveUp(f.s.comp);
+            }
+        };
+        QVERIFY(f.session->start());
+        QVERIFY(f.plugins->loadPluginSource(
+            QStringLiteral("notes"),
+            QByteArrayLiteral("return { id = \"notes\", onAction = function() error(\"no\") end }"),
+            f.dir.filePath(QStringLiteral("notes.luau"))));
+        for (auto target = f.targets.cbegin(); target != f.targets.cend(); ++target) {
+            for (const PhosphorIpc::IpcEventInfo& event : f.router.eventInfo(target.key())) {
+                QVERIFY(f.subscribe(target.key(), event.name));
+            }
+        }
+        const auto hasPath = [&f](const QJsonValue& value) {
+            const QByteArray json = QJsonDocument(QJsonArray{value}).toJson();
+            return json.contains(f.dir.path().toUtf8()) || json.contains("\"/");
+        };
+        QStringList wrong;
+        const auto checkEvents = [&](const QStringList& expected) {
+            (void)f.call(QStringLiteral("session"), QStringLiteral("status"));
+            QStringList missing = expected;
+            for (const auto& event : std::exchange(f.events, {})) {
+                missing.removeAll(event.name);
+                if (hasPath(QJsonValue(event.args))) {
+                    wrong.append(event.name);
+                }
+            }
+            for (const QString& name : std::as_const(missing)) {
+                wrong.append(name + QStringLiteral(" did not come"));
+            }
+        };
+
+        // Before the lock, the answers have the paths.
+        QCOMPARE(f.call(plugins, QStringLiteral("invoke"), {QStringLiteral("notes"), QStringLiteral("go")}).errorCode,
+                 QStringLiteral("CALL_FAILED"));
+        QVERIFY(hasPath(f.call(plugins, QStringLiteral("list")).result));
+        QVERIFY(hasPath(f.call(plugins, QStringLiteral("status")).result));
+        QVERIFY(hasPath(f.call(QStringLiteral("session"), QStringLiteral("status")).result));
+        QVERIFY(!f.call(plugins, QStringLiteral("disable"), {QStringLiteral("notes")}).isError());
+        const PhosphorIpc::IpcReply saved =
+            f.call(QStringLiteral("session"), QStringLiteral("saveProjectSession"), {QStringLiteral("work")});
+        QVERIFY(hasPath(saved.result));
+        QVERIFY(f.writeConfig(R"({"binds": [{"id": "mail", "combo": "Super+m", "command": ["/usr/bin/true"]}]})"));
+        QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("reload")).isError());
+        QVERIFY(hasPath(f.call(QStringLiteral("binds"), QStringLiteral("list")).result));
+        static_cast<BindsIpcTarget*>(f.targets.value(QStringLiteral("binds")))->emitReloaded(); // As main.cpp does
+        QVERIFY(f.writeConfig("{ broken"));
+        QCOMPARE(f.call(QStringLiteral("config"), QStringLiteral("reload")).errorCode,
+                 QStringLiteral("INVALID_CONFIG"));
+        checkEvents({QStringLiteral("plugins.changed"), QStringLiteral("session.projectSessionSaved"),
+                     QStringLiteral("config.reloaded"), QStringLiteral("binds.reloaded")});
+
+        LockScreen lock;
+        QVERIFY(lock.lock(f.s.comp));
+        int answers = 0;
+        for (auto target = f.targets.cbegin(); target != f.targets.cend(); ++target) {
+            for (const PhosphorIpc::IpcFunctionInfo& info : f.router.functionInfo(target.key())) {
+                if (info.lockClass == PhosphorIpc::IpcLockClass::Refused || info.result.fields.isEmpty()
+                    || target.key() == QLatin1String("test")) {
+                    continue;
+                }
+                const PhosphorIpc::IpcReply reply =
+                    f.call(target.key(), info.name, f.functionsOf(target.key()).value(info.name));
+                ++answers;
+                if (hasPath(reply.result)) {
+                    wrong.append(target.key() + QLatin1Char('.') + info.name);
+                }
+            }
+        }
+        QVERIFY(answers > 20);
+        checkEvents({});
+        endLock(lock);
+        checkEvents({QStringLiteral("plugins.changed")});
+        QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(QLatin1Char('\n'))));
+        QVERIFY(hasPath(f.call(plugins, QStringLiteral("status")).result));
+
+        // No answer left something out behind this lock.
+        LockScreen second;
+        QVERIFY(second.lock(f.s.comp));
+        endLock(second);
+        QCOMPARE(f.take("plugins.changed"), QJsonArray());
+    }
+
+    /// SessionManager::lockedChanged() does not come for a lock that ends before the outputs show it.
+    void theUnlockTellsOfTheStatus()
+    {
+        const QString session = QStringLiteral("session");
+        Fixture f;
+        f.session = std::make_unique<SessionManager>(&f.s.comp);
+        QVERIFY(f.init(/*confirmsLock=*/false));
+        QVERIFY(f.session->start());
+        QVERIFY(f.subscribe(session, QStringLiteral("lockedChanged")));
+        for (const bool asks : {false, true}) {
+            LockScreen lock;
+            QVERIFY(lock.lock(f.s.comp));
+            if (asks) {
+                const QJsonObject status = f.call(session, QStringLiteral("status")).result.toObject();
+                QVERIFY(status.value(QStringLiteral("locked")).toBool());
+                QVERIFY(!status.contains(QStringLiteral("lockCommand")));
+            }
+            lock.giveUp(f.s.comp);
+            QVERIFY(!f.s.comp.isSessionLocked());
+            QCOMPARE(f.take("session.lockedChanged"), asks ? QJsonArray{false} : QJsonArray());
+        }
+    }
+
+    void aListIsOneArgumentOfItsEvent()
+    {
+        const QString windows = QStringLiteral("windows");
+        Fixture f;
+        QVERIFY(f.init());
+        const QString win = f.stableId();
+        for (const char* const event : {"tabGroupsChanged", "portalsChanged", "scratchpadsChanged"}) {
+            QVERIFY(f.subscribe(windows, QString::fromLatin1(event)));
+        }
+        QVERIFY(f.subscribe(QStringLiteral("workspaces"), QStringLiteral("workspacesUpdated")));
+        QVERIFY(!f.call(QStringLiteral("workspaces"), QStringLiteral("create"), {QStringLiteral("mail")}).isError());
+        QVERIFY(!f.call(windows, QStringLiteral("createGroup"), {win}).isError());
+        QVERIFY(!f.call(windows, QStringLiteral("createPortal"), {win, 0, 0, 0, 0}).isError());
+        QVERIFY(!f.call(windows, QStringLiteral("bindScratchpad"),
+                        {QStringLiteral("notes"), win, QStringLiteral("global"), QString()})
+                     .isError());
+        (void)f.call(QStringLiteral("session"), QStringLiteral("status"));
+        QSet<QString> seen;
+        for (const auto& event : std::as_const(f.events)) {
+            QVERIFY2(event.args.size() == 1 && event.args.first().isArray(), qPrintable(event.name));
+            seen.insert(event.name);
+        }
+        QCOMPARE(seen.size(), 4);
+    }
+
+    void aPluginCallTellsWhyItFailed()
+    {
+        const QString plugins = QStringLiteral("plugins");
+        Fixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.plugins->loadPluginSource(
+            QStringLiteral("notes"),
+            QByteArrayLiteral("return { id = \"notes\", onAction = function() error(\"no\") end }")));
+        QVERIFY(f.plugins->loadPluginSource(QStringLiteral("quiet"), QByteArrayLiteral("return { id = \"quiet\" }")));
+        const auto infos = f.router.functionInfo(plugins);
+        const auto code = [&](const char* function, const QJsonArray& args) {
+            const QString name = QString::fromLatin1(function);
+            const PhosphorIpc::IpcReply reply = f.call(plugins, name, args);
+            const auto info = std::ranges::find(infos, name, &PhosphorIpc::IpcFunctionInfo::name);
+            const bool isDescribed = info != infos.cend()
+                && std::ranges::contains(info->errors, reply.errorCode, &PhosphorIpc::IpcErrorInfo::code);
+            return (isDescribed && !reply.errorMessage.isEmpty() ? QString() : QStringLiteral("no row for "))
+                + reply.errorCode + reply.errorDetail.value(QStringLiteral("argument")).toString();
+        };
+        const QString notes = QStringLiteral("notes");
+        const QString go = QStringLiteral("go");
+        const QString none = QStringLiteral("none");
+        QCOMPARE(code("enable", {none}), QStringLiteral("NO_PLUGIN"));
+        QCOMPARE(code("disable", {none}), QStringLiteral("NO_PLUGIN"));
+        QCOMPARE(code("invoke", {none, go}), QStringLiteral("NO_PLUGIN"));
+        QCOMPARE(code("invoke", {notes, QString()}), QStringLiteral("INVALID_ARGactionName"));
+        QCOMPARE(code("invoke", {QStringLiteral("quiet"), go}), QStringLiteral("NOT_SUPPORTED"));
+        QCOMPARE(code("invoke", {notes, go}), QStringLiteral("CALL_FAILED"));
+        QVERIFY(!f.call(plugins, QStringLiteral("disable"), {notes}).isError());
+        QCOMPARE(code("invoke", {notes, go}), QStringLiteral("NOT_SUPPORTED"));
+        PluginsConfig off = f.plugins->config();
+        off.enabled = false;
+        f.plugins->applyConfig(off);
+        QVERIFY(f.plugins->hasPlugin(notes) || f.plugins->loadPluginSource(notes, QByteArrayLiteral("return {}")));
+        QCOMPARE(code("enable", {notes}), QStringLiteral("UNAVAILABLE"));
+        QCOMPARE(code("invoke", {notes, go}), QStringLiteral("UNAVAILABLE"));
+    }
+
+    void aProjectSessionCallTellsWhyItFailed()
+    {
+        const QString session = QStringLiteral("session");
+        Fixture f;
+        QVERIFY(f.init());
+        const auto infos = f.router.functionInfo(session);
+        const auto code = [&](const char* function, const QString& project) {
+            const QString name = QString::fromLatin1(function);
+            const PhosphorIpc::IpcReply reply = f.call(session, name, {project});
+            const auto info = std::ranges::find(infos, name, &PhosphorIpc::IpcFunctionInfo::name);
+            const bool isDescribed = info != infos.cend()
+                && std::ranges::contains(info->errors, reply.errorCode, &PhosphorIpc::IpcErrorInfo::code);
+            return (isDescribed && !reply.errorMessage.isEmpty() ? QString() : QStringLiteral("no row for "))
+                + reply.errorCode + reply.errorDetail.value(QStringLiteral("argument")).toString();
+        };
+        const QString work = QStringLiteral("work");
+        // The first session makes the folder.
+        QCOMPARE(code("restoreProjectSession", work), QStringLiteral("NO_PROJECT_SESSION"));
+        QCOMPARE(code("deleteProjectSession", work), QStringLiteral("NO_PROJECT_SESSION"));
+        const PhosphorIpc::IpcReply saved = f.call(session, QStringLiteral("saveProjectSession"), {work});
+        QVERIFY(!saved.isError());
+        for (const char* const function : {"saveProjectSession", "restoreProjectSession", "deleteProjectSession"}) {
+            QCOMPARE(code(function, QStringLiteral("../work")), QStringLiteral("INVALID_ARGname"));
+        }
+        QCOMPARE(code("restoreProjectSession", QStringLiteral("none")), QStringLiteral("NO_PROJECT_SESSION"));
+        QCOMPARE(code("deleteProjectSession", QStringLiteral("none")), QStringLiteral("NO_PROJECT_SESSION"));
+
+        QFile file(saved.result.toObject().value(QStringLiteral("path")).toString());
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write("{ broken") > 0);
+        file.close();
+        QCOMPARE(code("restoreProjectSession", work), QStringLiteral("INVALID_PROJECT_SESSION"));
+        // Phosphor does not follow a link, so something is there that it cannot read or delete.
+        QVERIFY(QFile::link(file.fileName(), QFileInfo(file).path() + QStringLiteral("/link.json")));
+        QCOMPARE(code("restoreProjectSession", QStringLiteral("link")), QStringLiteral("INVALID_PROJECT_SESSION"));
+        QCOMPARE(code("deleteProjectSession", QStringLiteral("link")), QStringLiteral("WRITE_FAILED"));
+
+        // No file can be at the place of a folder.
+        const QString blocked = QStringLiteral("blocked");
+        QVERIFY(QFileInfo(file).dir().mkpath(blocked + QStringLiteral(".json")));
+        QCOMPARE(code("saveProjectSession", blocked), QStringLiteral("WRITE_FAILED"));
+        QCOMPARE(code("restoreProjectSession", blocked), QStringLiteral("INVALID_PROJECT_SESSION"));
+        QCOMPARE(code("deleteProjectSession", blocked), QStringLiteral("WRITE_FAILED"));
+
+        if (::geteuid() == 0) {
+            return; // The rights of a file or a folder do not stop root.
+        }
+        QVERIFY(file.setPermissions(QFileDevice::Permissions()));
+        const PhosphorIpc::IpcReply unreadable = f.call(session, QStringLiteral("restoreProjectSession"), {work});
+        QCOMPARE(unreadable.errorCode, QStringLiteral("INVALID_PROJECT_SESSION"));
+        QVERIFY2(!unreadable.errorMessage.contains(QLatin1String("not found")), qPrintable(unreadable.errorMessage));
+        const QString folder = QFileInfo(file).path();
+        QVERIFY(QFile::setPermissions(folder, QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+        const QString onSave = code("saveProjectSession", work);
+        const QString onDelete = code("deleteProjectSession", work);
+        QVERIFY(
+            QFile::setPermissions(folder, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        QCOMPARE(onSave, QStringLiteral("WRITE_FAILED"));
+        QCOMPARE(onDelete, QStringLiteral("WRITE_FAILED"));
     }
 
     /// Each target takes each form of the ID.
@@ -3315,7 +3608,10 @@ private Q_SLOTS:
         Fixture f;
         QVERIFY(f.init());
         const auto token = [&f](const QJsonArray& args) {
-            return f.call(QStringLiteral("windows"), QStringLiteral("createActivationToken"), args).result.toString();
+            return f.call(QStringLiteral("windows"), QStringLiteral("createActivationToken"), args)
+                .result.toObject()
+                .value(QStringLiteral("token"))
+                .toString();
         };
         const QString first = token({QStringLiteral("app.chat")});
         const QString second = token({});

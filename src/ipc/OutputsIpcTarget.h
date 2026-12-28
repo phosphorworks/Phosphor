@@ -61,7 +61,7 @@ public:
     Q_INVOKABLE bool setHdr(const QString& output, bool enabled);
     Q_INVOKABLE bool setSdrBrightness(const QString& output, double nits);
     Q_INVOKABLE bool setPrimary(const QString& output);
-    Q_INVOKABLE bool setMirror(const QString& output, const QString& sourceName);
+    Q_INVOKABLE bool setMirror(const QString& output, const QString& sourceOutput);
     Q_INVOKABLE bool setVrr(const QString& output, const QString& mode);
     Q_INVOKABLE bool setDirectScanout(const QString& output, const QString& mode);
     Q_INVOKABLE bool setVfr(const QString& output, const QString& mode);

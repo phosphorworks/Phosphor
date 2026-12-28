@@ -69,7 +69,7 @@ public:
     Q_INVOKABLE bool setTagPrivate(const QString& tag, bool isPrivate);
     Q_INVOKABLE QStringList privateTags();
     Q_INVOKABLE bool setPrivacyRedactionMode(const QString& mode);
-    Q_INVOKABLE QString privacyRedactionMode();
+    Q_INVOKABLE QVariantMap privacyRedactionMode();
     /// The state that a shell shows: the workspaces, tags, windows, tab groups, portals and scratchpads,
     /// `fullscreenOutputs`, the names of the outputs that show a fullscreen window now, and `activeOutput`, the
     /// output of the active window, or the one below the pointer.

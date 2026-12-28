@@ -322,7 +322,7 @@ namespace {
             setter("setPrimary", "Makes an output the primary one.", {},
                    {notSupported("The output cannot be the primary one.")}),
             setter("setMirror", "Shows the picture of another output on an output.",
-                   {argument("sourceName", "The name of the other output. An empty name ends the mirror.")},
+                   {argument("sourceOutput", "The name of the other output. An empty name ends the mirror.")},
                    {notSupported("The other output cannot be the source.")}),
             setter("setVrr", "Sets when one output changes its refresh rate (VRR).",
                    {choice("mode",

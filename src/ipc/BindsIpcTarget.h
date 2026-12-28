@@ -36,14 +36,15 @@ public:
     Q_INVOKABLE QVariantList list();
     Q_INVOKABLE QVariantList actions();
     Q_INVOKABLE QVariantMap run(const QString& action, bool confirm = false);
-    Q_INVOKABLE QString submap();
+    Q_INVOKABLE QVariantMap submap();
     Q_INVOKABLE bool setSubmap(const QString& name);
 
-    /// Broadcasts binds.reloaded with the binds, after a reload of the configuration.
+    /// Broadcasts binds.reloaded after a reload of the configuration. It has no binds, because their commands have
+    /// paths of files, and the event also goes out while the session is locked.
     void emitReloaded();
 
 Q_SIGNALS:
-    void reloaded(const QVariantList& binds);
+    void reloaded();
     void submapChanged(const QString& submap);
 
 private:

@@ -3626,7 +3626,7 @@ void TestPhase14Workspaces::universalWindowGroupsDragMergeAndTearOff()
     const QString s1 = QString::number(v1.raw);
     const QString s2 = QString::number(v2.raw);
     const QString s3 = QString::number(v3.raw);
-    const QString ipcGid = winIpc.createGroup(s1);
+    const QString ipcGid = winIpc.createGroup(s1).value(QStringLiteral("id")).toString();
     QVERIFY(ipcGid.startsWith(QStringLiteral("group:")));
     QVERIFY(winIpc.addToGroup(ipcGid, s2));
     QVERIFY(winIpc.addToGroup(ipcGid, s3));
@@ -4606,11 +4606,11 @@ void TestPhase14Workspaces::perWindowAndPerTagCapturePrivacyRedaction()
 
     // Redaction mode IPC validation.
     QVERIFY(wsIpc.setPrivacyRedactionMode(QStringLiteral("omit")));
-    QCOMPARE(wsIpc.privacyRedactionMode(), QStringLiteral("omit"));
+    QCOMPARE(wsIpc.privacyRedactionMode().value(QStringLiteral("mode")).toString(), QStringLiteral("omit"));
     QVERIFY(wsIpc.setPrivacyRedactionMode(QStringLiteral("blur")));
-    QCOMPARE(wsIpc.privacyRedactionMode(), QStringLiteral("blur"));
+    QCOMPARE(wsIpc.privacyRedactionMode().value(QStringLiteral("mode")).toString(), QStringLiteral("blur"));
     QVERIFY(!wsIpc.setPrivacyRedactionMode(QStringLiteral("invalid")));
-    QCOMPARE(wsIpc.privacyRedactionMode(), QStringLiteral("blur"));
+    QCOMPARE(wsIpc.privacyRedactionMode().value(QStringLiteral("mode")).toString(), QStringLiteral("blur"));
 
     // Create a PiP portal mirroring vSecret. Omit pass must omit vSecret, its subsurface, vTagged,
     // and the secret PiP portal while keeping vPublic visible underneath.

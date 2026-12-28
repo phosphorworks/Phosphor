@@ -62,7 +62,7 @@ WindowsIpcTarget::WindowsIpcTarget(Compositor* compositor, PlacementController* 
                                        {this, [](void* userData) {
                                             static_cast<WindowsIpcTarget*>(userData)->m_stacking.check();
                                         }});
-        m_compositor->setSessionUnlockObserver(SessionUnlockObserver{this, &WindowsIpcTarget::handleUnlocked});
+        m_compositor->addSessionUnlockObserver(SessionUnlockObserver{this, &WindowsIpcTarget::handleUnlocked});
     }
     if (m_placement) {
         QObject::connect(m_placement, &PlacementController::viewOpened, this, [this](ViewId id) {
@@ -138,7 +138,7 @@ WindowsIpcTarget::WindowsIpcTarget(Compositor* compositor, PlacementController* 
 WindowsIpcTarget::~WindowsIpcTarget()
 {
     if (m_compositor) {
-        m_compositor->setSessionUnlockObserver(SessionUnlockObserver{});
+        m_compositor->removeSessionUnlockObserver(this);
         m_compositor->setStateObserver(StatePart::StackingOrder, {});
     }
 }
@@ -395,12 +395,13 @@ bool WindowsIpcTarget::focus(const QString& windowId)
     return true;
 }
 
-QString WindowsIpcTarget::createActivationToken(const QString& appId)
+QVariantMap WindowsIpcTarget::createActivationToken(const QString& appId)
 {
     if (!requireCompositor()) {
         return {};
     }
-    return QString::fromStdString(m_compositor->xdgActivation().createTokenForCommand(appId.toStdString()));
+    return {{QStringLiteral("token"),
+             QString::fromStdString(m_compositor->xdgActivation().createTokenForCommand(appId.toStdString()))}};
 }
 
 QVariantMap WindowsIpcTarget::focusDirection(const QString& direction)
@@ -846,7 +847,7 @@ QVariantList WindowsIpcTarget::listGroups()
     return result;
 }
 
-QString WindowsIpcTarget::createGroup(const QString& windowId)
+QVariantMap WindowsIpcTarget::createGroup(const QString& windowId)
 {
     const ViewId vid = requireView(windowId);
     if (!vid.isValid()) {
@@ -858,7 +859,7 @@ QString WindowsIpcTarget::createGroup(const QString& windowId)
              QStringLiteral("Cannot create tab group for window: %1").arg(windowId));
         return {};
     }
-    return QStringLiteral("group:%1").arg(gid.raw);
+    return {{QStringLiteral("id"), QStringLiteral("group:%1").arg(gid.raw)}};
 }
 
 bool WindowsIpcTarget::addToGroup(const QString& groupOrWindowId, const QString& windowId)

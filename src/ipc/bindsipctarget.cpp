@@ -179,12 +179,12 @@ void BindsIpcTarget::handleSubmapChanged(void* userData, std::string_view submap
     }
 }
 
-QString BindsIpcTarget::submap()
+QVariantMap BindsIpcTarget::submap()
 {
     if (!requireCompositor()) {
         return {};
     }
-    return QString::fromStdString(m_compositor->input().activeSubmap());
+    return {{QStringLiteral("name"), QString::fromStdString(m_compositor->input().activeSubmap())}};
 }
 
 bool BindsIpcTarget::setSubmap(const QString& name)
@@ -328,11 +328,9 @@ QVariantList BindsIpcTarget::list()
 
 void BindsIpcTarget::emitReloaded()
 {
-    const QVariantList current = list();
-    Q_EMIT reloaded(current);
+    Q_EMIT reloaded();
     if (m_router) {
-        m_router->broadcastEvent(QStringLiteral("binds"), QStringLiteral("reloaded"),
-                                 QJsonArray{QJsonArray::fromVariantList(current)});
+        m_router->broadcastEvent(QStringLiteral("binds"), QStringLiteral("reloaded"), {});
     }
 }
 

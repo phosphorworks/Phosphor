@@ -737,23 +737,28 @@ PluginInvokeResult PluginHost::invokeAction(const QString& pluginId, const QStri
 {
     PluginInvokeResult out;
     if (!m_config.enabled) {
+        out.failure = PluginInvokeFailure::PluginsOff;
         out.error = QStringLiteral("Plugin execution is disabled");
         return out;
     }
     const std::shared_ptr<LoadedPlugin> plugin = findPlugin(pluginId);
     if (!plugin) {
+        out.failure = PluginInvokeFailure::UnknownPlugin;
         out.error = QStringLiteral("Unknown plugin: %1").arg(pluginId);
         return out;
     }
     if (!plugin->info.enabled) {
+        out.failure = PluginInvokeFailure::PluginOff;
         out.error = QStringLiteral("Plugin is disabled: %1").arg(pluginId);
         return out;
     }
     if (actionName.isEmpty() || actionName.size() > kMaxMetaStringLen) {
+        out.failure = PluginInvokeFailure::BadActionName;
         out.error = QStringLiteral("Invalid action name");
         return out;
     }
     if (!plugin->engine || !plugin->engine->hasFunction(plugin->moduleHandle, QStringLiteral("onAction"))) {
+        out.failure = PluginInvokeFailure::NoActions;
         out.error = QStringLiteral("Plugin does not define onAction: %1").arg(pluginId);
         return out;
     }

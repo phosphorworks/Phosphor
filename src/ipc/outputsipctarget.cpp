@@ -579,17 +579,18 @@ bool OutputsIpcTarget::setPrimary(const QString& output)
     return keepChoice(oid);
 }
 
-bool OutputsIpcTarget::setMirror(const QString& output, const QString& sourceName)
+bool OutputsIpcTarget::setMirror(const QString& output, const QString& sourceOutput)
 {
     const OutputId oid = requireOutput(output);
     if (!oid.isValid()) {
         return false;
     }
     OutputId srcId;
-    if (!sourceName.trimmed().isEmpty()) {
-        srcId = resolveOutput(sourceName.trimmed());
+    if (!sourceOutput.trimmed().isEmpty()) {
+        srcId = resolveOutput(sourceOutput.trimmed());
         if (!srcId.isValid()) {
-            fail(PhosphorIpc::ErrorCode::NoOutput, QStringLiteral("Unknown mirror source output: %1").arg(sourceName));
+            fail(PhosphorIpc::ErrorCode::NoOutput,
+                 QStringLiteral("Unknown mirror source output: %1").arg(sourceOutput));
             return false;
         }
     }
@@ -597,7 +598,7 @@ bool OutputsIpcTarget::setMirror(const QString& output, const QString& sourceNam
     const OutputId prevMirror = before ? before->mirrorOf : OutputId{};
     if (!m_compositor->setOutputMirror(oid, srcId)) {
         fail(PhosphorIpc::ErrorCode::NotSupported,
-             QStringLiteral("Cannot mirror output %1 to %2").arg(output, sourceName));
+             QStringLiteral("Cannot mirror output %1 to %2").arg(output, sourceOutput));
         return false;
     }
     if (!m_placement) {

@@ -70,7 +70,8 @@ namespace {
                  error(PhosphorIpc::ErrorCode::CallFailed,
                        "The action did not work, such as a layout mode that was not saved.")}),
             function("submap", Allowed, "Gives the active submap.", {},
-                     result("The name of the submap. Empty: no submap is active.")),
+                     result("The submap.",
+                            {field("name", "string", "The name of the submap. Empty: no submap is active.")})),
             // Only back to no submap.
             function("setSubmap", Reduced,
                      "Changes to a submap of the binds. While the session is locked, only the empty name works.",
@@ -81,8 +82,7 @@ namespace {
                      Temporary),
         },
         {
-            event("reloaded", "The binds changed with the configuration.",
-                  {argument("binds", "The binds, as binds.list gives them.")}, "list"),
+            event("reloaded", "The binds changed with the configuration. binds.list gives them.", {}, "list"),
             event("submapChanged", "Another submap is active, or none.",
                   {argument("submap", "The name of the submap. Empty: no submap is active.")}, "submap"),
         },
@@ -187,8 +187,10 @@ namespace {
         {
             event("changed", "Settings have another value, after a call or a reload of the configuration.",
                   {argument("paths", "The paths of the settings. config.get gives the value.")}, "list"),
-            event("reloaded", "Phosphor read the configuration file again.",
-                  {argument("state", "The configuration, as config.list gives it, and ok.")}, "list"),
+            event(
+                "reloaded", "Phosphor read the configuration file again.",
+                {argument("state", "ok is true when the file has no error. usingDefaults is as config.list gives it.")},
+                "list"),
         },
     };
 }
@@ -200,7 +202,7 @@ namespace {
             field("version", "string"),
             field("description", "string"),
             field("author", "string"),
-            field("path", "string", "The file of the plugin."),
+            privateField("path", "string", "The file of the plugin."),
             field("hooks", "array", "The hooks that the plugin has."),
             field("enabled", "boolean", "The plugin runs."),
             field("autoDisabled", "boolean",
@@ -209,7 +211,7 @@ namespace {
             field("errorCount", "integer", "The number of errors."),
             field("timeoutCount", "integer", "The number of timeouts."),
             field("rejectedActionCount", "integer", "The number of actions that Phosphor refused."),
-            field("lastError", "string"),
+            privateField("lastError", "string", "The last error of the script. It can name the file."),
             field("memoryUsedBytes", "integer", "The memory of the plugin.", "bytes"),
             field("peakMemoryBytes", "integer", "The most memory that the plugin used.", "bytes")};
 }
@@ -221,7 +223,7 @@ namespace {
             field("memoryCapMiB", "integer", "The memory that one plugin can use.", "MiB"),
             field("pluginCount", "integer", "The number of plugins."),
             field("enabledCount", "integer", "The number of plugins that run."),
-            field("paths", "array", "The folders of the plugins."),
+            privateField("paths", "array", "The folders of the plugins."),
             field("plugins", "array", "The plugins, as plugins.list gives them.")};
 }
 
@@ -230,20 +232,25 @@ namespace {
     const auto plugin = [] {
         return argument("pluginId", "The ID of a plugin.");
     };
+    const auto noPlugin = [] {
+        return error(IpcErrorCode::NoPlugin, "There is no such plugin.");
+    };
+    const auto pluginsOff = [] {
+        return error(PhosphorIpc::ErrorCode::Unavailable, "The configuration turns all plugins off.");
+    };
     return {
         QStringLiteral("plugins"),
         {
-            function("status", Allowed, "Gives the state of all plugins and their limits.", {},
+            function("status", Reduced, "Gives the state of all plugins and their limits.", {},
                      result("The state.", pluginStatusFields())),
-            function("list", Allowed, "Gives each plugin.", {}, result("The plugins.", pluginFields())),
+            function("list", Reduced, "Gives each plugin.", {}, result("The plugins.", pluginFields())),
             function("reload", Refused, "Reads all plugins again.", {},
                      result("The state after the change.", pluginStatusFields())),
             function("enable", Refused, "Starts a plugin.", {plugin()}, result("True."),
-                     {error(PhosphorIpc::ErrorCode::CallFailed,
-                            "There is no such plugin, the configuration turns plugins off, or the start failed.")},
+                     {noPlugin(), pluginsOff(),
+                      error(PhosphorIpc::ErrorCode::CallFailed, "The plugin had an error at its start.")},
                      Temporary),
-            function("disable", Refused, "Stops a plugin.", {plugin()}, result("True."),
-                     {error(PhosphorIpc::ErrorCode::CallFailed, "There is no such plugin.")}, Temporary),
+            function("disable", Refused, "Stops a plugin.", {plugin()}, result("True."), {noPlugin()}, Temporary),
             function(
                 "invoke", Refused, "Runs an action of a plugin.",
                 {plugin(), argument("actionName", "The name of the action."),
@@ -257,15 +264,17 @@ namespace {
                      {.name = QStringLiteral("result"),
                       .description = QStringLiteral(
                           "The value that the action returned. The field is absent when the action returned none.")}}),
-                {error(PhosphorIpc::ErrorCode::CallFailed,
-                       "There is no such plugin or action, the plugin or all plugins are off, or the action had an "
-                       "error.")}),
+                {noPlugin(), pluginsOff(), notSupported("The plugin is off, or it has no actions."),
+                 invalidArgument("The name of the action is empty or too long."),
+                 error(PhosphorIpc::ErrorCode::CallFailed, "The action had an error or took too long.")}),
         },
         {
             event("changed",
                   "A plugin came, went, started, stopped or was read again. It also comes when Phosphor stops a plugin "
-                  "after an error.",
-                  {argument("status", "The state, as plugins.status gives it.")}, "status"),
+                  "after an error, and after an unlock when an answer left something out.",
+                  {argument("status",
+                            "The state, as plugins.status gives it, but always without paths, path and lastError.")},
+                  "status"),
         },
     };
 }
@@ -274,6 +283,12 @@ namespace {
 {
     const auto project = [] {
         return argument("name", "The name of a project session.");
+    };
+    const auto badName = [] {
+        return invalidArgument("The name is not possible.");
+    };
+    const auto noProject = [] {
+        return error(IpcErrorCode::NoProjectSession, "There is no such project session.");
     };
     const QList<IpcResultField> saved{field("ok", "boolean"),
                                       field("name", "string"),
@@ -301,14 +316,14 @@ namespace {
                      {}, result("True."),
                      {error(PhosphorIpc::ErrorCode::CallFailed, "The lock command did not start.")}),
             function(
-                "status", Allowed, "Gives the state of the session.", {},
+                "status", Reduced, "Gives the state of the session.", {},
                 result("The state.",
                        {field("running", "boolean"), field("locked", "boolean", "The session is locked."),
                         field("waylandDisplay", "string", "The name of the Wayland socket."),
-                        field("ipcSocketPath", "string", "The path of the socket of phosphorctl."),
+                        privateField("ipcSocketPath", "string", "The path of the socket of phosphorctl."),
                         field("x11Display", "string", "The X11 display. Empty: XWayland does not run."),
                         field("currentDesktop", "string", "The value of XDG_CURRENT_DESKTOP."),
-                        field("lockCommand", "array", "The lock screen and its arguments."),
+                        privateField("lockCommand", "array", "The lock screen and its arguments."),
                         field("lockBeforeSleep", "boolean", "The session locks before the computer sleeps."),
                         field("idleLockTimeoutSec", "integer", "The idle time before the lock. 0: never.", "s"),
                         field("idleDpmsTimeoutSec", "integer", "The idle time before the outputs turn off. 0: never.",
@@ -362,21 +377,20 @@ namespace {
                              field("output", "string",
                                    "The output, or the one that the window is on. Empty: there is none."),
                              field("windowId", "string", "The stableId of the window. Empty for an output.")})),
-            function(
-                "saveProjectSession", Refused, "Saves the workspaces, windows and tab groups under a name.",
-                {project()}, result("What was saved.", saved),
-                {error(PhosphorIpc::ErrorCode::CallFailed, "The name is not possible, or the file was not saved.")}),
+            function("saveProjectSession", Refused, "Saves the workspaces, windows and tab groups under a name.",
+                     {project()}, result("What was saved.", saved),
+                     {badName(), error(PhosphorIpc::ErrorCode::WriteFailed, "The file was not saved.")}),
             function("restoreProjectSession", Refused,
                      "Puts the open windows back into the places of a project session. It starts no app.", {project()},
                      result("What came back.", restored),
-                     {error(PhosphorIpc::ErrorCode::CallFailed,
-                            "There is no such project session, or its file has an error.")}),
+                     {badName(), noProject(),
+                      error(IpcErrorCode::InvalidProjectSession,
+                            "The file of the project session has an error, or Phosphor cannot read it.")}),
             function("listProjectSessions", Refused, "Gives the names of the project sessions.", {},
                      result("The names.")),
             function("deleteProjectSession", Refused, "Deletes a project session. The windows stay.", {project()},
                      result("True."),
-                     {error(PhosphorIpc::ErrorCode::CallFailed,
-                            "There is no such project session, or its file cannot be deleted.")}),
+                     {badName(), noProject(), error(PhosphorIpc::ErrorCode::WriteFailed, "The file was not deleted.")}),
             function("activeProject", Allowed, "Gives the project session that was saved or restored last.", {},
                      result("The project session.",
                             {field("name", "string",
@@ -384,9 +398,13 @@ namespace {
                                    "session.deleteProjectSession.")})),
         },
         {
-            event("lockedChanged", "The session locked or unlocked.",
+            event("lockedChanged",
+                  "The session locked or unlocked. After a lock that ended before the outputs showed it, it comes only "
+                  "when session.status left something out.",
                   {argument("locked", "True: the session is locked.")}, "status"),
-            event("idleChanged", "The session became idle or active, or the number of inhibitors changed.",
+            event("idleChanged",
+                  "The session became idle or active, or the number of inhibitors changed. It also comes after an "
+                  "unlock when session.inhibitors left out a reason.",
                   {argument("state",
                             "idle, inhibited and inhibitorCount. They are idle, idleInhibited and idleInhibitorCount "
                             "of session.status.")},
@@ -394,7 +412,7 @@ namespace {
             event("capturesChanged", "A capture started or ended.",
                   {argument("state", "count, the number of entries of session.captures.")}, "captures"),
             event("projectSessionSaved", "A project session was saved.",
-                  {argument("summary", "The result of session.saveProjectSession.")}),
+                  {argument("summary", "The result of session.saveProjectSession, without path.")}),
             event("projectSessionRestored", "The windows went into the places of a project session.",
                   {argument("result", "The result of session.restoreProjectSession.")}),
             event("projectSessionDeleted", "A project session was deleted.",
