@@ -3754,7 +3754,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             isShadedView = vh->shaded;
         }
     }
-    if (!staticBackdropTouched && sh->containerNode.isValid()
+    if (!staticBackdropTouched && sh->containerNode.isValid() && !m_scene.isInFrontOfLayer(sh->containerNode)
         && (m_scene.isAncestor(m_layerBackground, sh->containerNode)
             || m_scene.isAncestor(m_layerBottom, sh->containerNode))) {
         staticBackdropTouched = true;
@@ -5638,6 +5638,12 @@ void Compositor::destroyXdgPopup(XdgPopupId id)
         m_wlSeat.onSurfaceUnmapped(pop->surface);
         if (sh->role == SurfaceRole::XdgPopup) {
             sh->role = SurfaceRole::None;
+        }
+        // Behind a fullscreen window, a menu of the desktop is in the cached picture of the desktop.
+        if (sh->committed.mapped && !m_scene.isInFrontOfLayer(sh->containerNode)
+            && (m_scene.isAncestor(m_layerBackground, sh->containerNode)
+                || m_scene.isAncestor(m_layerBottom, sh->containerNode))) {
+            markStaticBackdropDirty();
         }
         sh->committed.mapped = false;
         m_scene.setEnabled(sh->containerNode, false);
@@ -7701,10 +7707,21 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
         return {};
     };
     if (nodeId == m_layerWindows && m_xdgPopups.size() > 0) {
-        // The order of Scene::flatten(): the menus of all windows are in front of the windows.
+        // The order of Scene::flatten(): the menus of all windows are in front of the windows, and those of the
+        // desktop are between them.
         if (const SurfaceId hit = hitChildren(HitPart::Front); hit.isValid()) {
             return hit;
         }
+        for (const NodeId desktop : {m_layerBottom, m_layerBackground}) {
+            if (const SurfaceId hit =
+                    hitTestNodeReverse(desktop, originX, originY, globalX, globalY, screenX, screenY, currentView,
+                                       depth, outLocalX, outLocalY, outView, excludeView, HitPart::Front);
+                hit.isValid()) {
+                return hit;
+            }
+        }
+        part = HitPart::BehindFront;
+    } else if ((nodeId == m_layerBottom || nodeId == m_layerBackground) && part == HitPart::All) {
         part = HitPart::BehindFront;
     }
     if (const SurfaceId hit = hitChildren(part); hit.isValid()) {
@@ -8943,7 +8960,8 @@ bool Compositor::isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView,
     if (!hitSh) {
         return false;
     }
-    if (hitSh->role == SurfaceRole::SessionLock || hitSh->role == SurfaceRole::InputPopup) {
+    if (hitSh->role == SurfaceRole::SessionLock || hitSh->role == SurfaceRole::InputPopup
+        || isDesktopMenuNode(hitSh->containerNode)) {
         return true;
     }
     if (hitSh->role == SurfaceRole::LayerSurface) {
@@ -18811,6 +18829,8 @@ void Compositor::initSceneLayers()
     m_layerTop = m_scene.createNode(NodeKind::Layer, m_scene.root(), "layer-top");
     m_layerOverlay = m_scene.createNode(NodeKind::Layer, m_scene.root(), "layer-overlay");
     m_layerLock = m_scene.createNode(NodeKind::Layer, m_scene.root(), "layer-lock");
+    m_scene.setFrontAboveNextLayer(m_layerBackground);
+    m_scene.setFrontAboveNextLayer(m_layerBottom);
     m_lockBackdropContainer = m_scene.createNode(NodeKind::Layer, m_layerLock, "lock-backdrop-container");
     m_scene.setEnabled(m_layerLock, m_sessionLocked);
 }
@@ -19147,6 +19167,7 @@ bool Compositor::attachPopupToLayerSurface(XdgPopupId popupId, LayerSurfaceId la
         return false;
     }
     pop->parentLayerSurface = layerId;
+    (void)syncDesktopMenu(popupId);
     syncXdgPopupPosition(popupId);
     return true;
 }
@@ -19420,6 +19441,9 @@ void Compositor::syncTopLayerFullscreenVisibility(bool mayMoveFocus)
         return (fullscreenOutputs & bit) != 0;
     };
     bool changed = false;
+    for (const XdgPopupId popId : m_xdgPopups.ids()) {
+        changed = syncDesktopMenu(popId) || changed;
+    }
     for (const LayerSurfaceId lsid : m_layerSurfaces.ids()) {
         LayerSurfaceHot* const lh = m_layerSurfaces.hot(lsid);
         if (!lh || lh->closed) {
@@ -19474,6 +19498,39 @@ void Compositor::syncTopLayerFullscreenVisibility(bool mayMoveFocus)
             updatePointerAfterGrabOrUnlock(0, mayMoveFocus);
         }
     }
+}
+
+bool Compositor::syncDesktopMenu(XdgPopupId popupId)
+{
+    const XdgPopupHot* const pop = m_xdgPopups.hot(popupId);
+    const LayerSurfaceHot* const lh = pop ? m_layerSurfaces.hot(pop->parentLayerSurface) : nullptr;
+    const SurfaceHot* const sh = lh ? m_surfaces.hot(pop->surface) : nullptr;
+    if (!sh) {
+        return false;
+    }
+    const bool ofDesktop =
+        lh->layer == ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND || lh->layer == ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+    // A fullscreen window covers the desktop, and so its menus.
+    const bool inFront = ofDesktop && !outputHasFullscreenView(lh->output);
+    if (inFront == m_scene.isInFrontOfLayer(sh->containerNode)) {
+        return false;
+    }
+    m_scene.setInFrontOfLayer(sh->containerNode, inFront);
+    if (sh->committed.mapped) {
+        markStaticBackdropDirty();
+    }
+    if (ofDesktop && !inFront) {
+        // Dismiss it, so that the client does not keep a menu that nobody sees.
+        m_xdgShell.sendPopupDone(popupId);
+        m_wlSeat.onSurfaceUnmapped(pop->surface);
+    }
+    return true;
+}
+
+bool Compositor::isDesktopMenuNode(NodeId node) const noexcept
+{
+    return m_scene.isInFrontOfLayer(node)
+        && (m_scene.isAncestor(m_layerBackground, node) || m_scene.isAncestor(m_layerBottom, node));
 }
 
 SurfaceId Compositor::exclusiveLayerKeyboardTarget() const noexcept

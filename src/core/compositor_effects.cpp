@@ -4463,6 +4463,19 @@ bool Compositor::tabIndicatorLayoutOn(const OutputHot& oh, TabGroupId gid, std::
     return outBar.intersects(oh.logicalGeometry);
 }
 
+void Compositor::insertDesktopMenus(const OutputHot& oh, std::pmr::vector<DrawListEntry>& above) const
+{
+    if (m_xdgPopups.size() == 0) {
+        return;
+    }
+    std::pmr::vector<DrawListEntry> menus(above.get_allocator());
+    m_scene.flatten(m_scene.root(), oh.logicalGeometry, menus);
+    std::erase_if(menus, [this](const DrawListEntry& entry) {
+        return !isDesktopMenuNode(entry.node);
+    });
+    above.insert(above.begin(), menus.begin(), menus.end());
+}
+
 std::size_t Compositor::firstEntryAboveWindows(const std::pmr::vector<DrawListEntry>& drawList) const noexcept
 {
     const auto above = std::ranges::find_if(drawList, [this](const DrawListEntry& entry) {
@@ -5733,6 +5746,9 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
     if (m_layerTop.isValid()) {
         m_scene.flatten(m_layerTop, oh->logicalGeometry, topEntries);
     }
+    if (!isWorkspaceOverviewShown()) {
+        insertDesktopMenus(*oh, topEntries);
+    }
     if (m_layerOverlay.isValid()) {
         m_scene.flatten(m_layerOverlay, oh->logicalGeometry, ovEntries);
     }
@@ -6328,6 +6344,7 @@ void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, Fram
     if (m_layerTop.isValid()) {
         m_scene.flatten(m_layerTop, oh->logicalGeometry, topEntries);
     }
+    insertDesktopMenus(*oh, topEntries);
     if (m_layerOverlay.isValid()) {
         m_scene.flatten(m_layerOverlay, oh->logicalGeometry, ovEntries);
     }
@@ -6481,6 +6498,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
     if (m_layerTop.isValid()) {
         m_scene.flatten(m_layerTop, oh->logicalGeometry, topEntries);
     }
+    insertDesktopMenus(*oh, topEntries);
     if (m_layerOverlay.isValid()) {
         m_scene.flatten(m_layerOverlay, oh->logicalGeometry, ovEntries);
     }
