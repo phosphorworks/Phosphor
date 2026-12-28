@@ -19,16 +19,19 @@ class PhosphorComposition;
  * from the `control` seam. Exposes Phosphor compositor settings pages for
  * Outputs, Input, Binds, Decorations, Compositor Effects, and About.
  */
-class PhosphorModule final : public QObject, public PhosphorControl::IControlModule
+class PhosphorModule final : public QObject,
+                             public PhosphorControl::IControlModule,
+                             public PhosphorControl::IControlModulePrepare
 {
     Q_OBJECT
     Q_PLUGIN_METADATA(IID PhosphorControlModule_iid FILE "module_metadata.json")
-    Q_INTERFACES(PhosphorControl::IControlModule)
+    Q_INTERFACES(PhosphorControl::IControlModule PhosphorControl::IControlModulePrepare)
 
 public:
     explicit PhosphorModule(QObject* parent = nullptr);
     ~PhosphorModule() override;
 
+    void prepare(PhosphorControl::ModulePrepareContext& context) override;
     void registerInto(PhosphorControl::ModuleContext& context) override;
 
 private:
@@ -41,6 +44,7 @@ private:
     void dropRefused();
     void dropApplication(const PhosphorComposition* composition, QObject* application);
 
+    bool m_placementHostInstalled = false;
     std::vector<Entry> m_compositions;
 };
 

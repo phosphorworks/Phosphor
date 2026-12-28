@@ -3,6 +3,8 @@
     "ApiVersion": 1,
     "Name": "Phosphor",
     "Icon": "preferences-desktop-display",
+    "Prepare": true,
+    "PrepareOrder": 10,
     "Pages": [
         {
             "Id": "outputs",
