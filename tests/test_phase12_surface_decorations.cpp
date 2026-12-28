@@ -1311,6 +1311,31 @@ void Phase12SurfaceDecorationsTest::singlePackAndPaddedOuterCanvasAndFrozenClose
     QVERIFY(rig.renderer.renderFrame(rig.comp, 32, /*forceRenderAll=*/true) >= 1u);
     QVERIFY(rig.surfaceCtrl.staticCompositeCacheHits() > hitsBefore);
 
+    // The crop of the window cuts its border and its glow too.
+    RectI crop{260, 0, 380, 480};
+    const auto endOfCrop = qScopeGuard([&] {
+        rig.comp.setPlacementObserver(PlacementObserver{});
+    });
+    rig.comp.setPlacementObserver(PlacementObserver{
+        .userData = &crop,
+        .viewCrop =
+            [](void* data, ViewId) {
+                return *static_cast<const RectI*>(data);
+            },
+    });
+    rig.comp.applyCommits();
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 48, /*forceRenderAll=*/true) >= 1u);
+    QImage croppedImg;
+    QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, croppedImg));
+    int leftOfCrop = 0;
+    for (int y = 120; y < 360; ++y) {
+        for (int x = 160; x < 260; ++x) {
+            leftOfCrop += croppedImg.pixelColor(x, y) == bgRef ? 0 : 1;
+        }
+    }
+    QCOMPARE(leftOfCrop, 0);
+    QCOMPARE(croppedImg.copy(260, 0, 380, 480), img.copy(260, 0, 380, 480));
+
     // Enable animations and close the view: verify close ghost carries frozen padded decorated snapshot!
     EffectsConfig fx = rig.comp.effectsConfig();
     fx.animationsEnabled = true;
@@ -1321,6 +1346,8 @@ void Phase12SurfaceDecorationsTest::singlePackAndPaddedOuterCanvasAndFrozenClose
     const GhostHot* const ghost = rig.comp.ghosts().hot(ghostId);
     QVERIFY(ghost != nullptr);
     QVERIFY(ghost->snapshotTextureId != 0);
+    QCOMPARE(rig.comp.scene().cropOf(ghost->sceneNode), crop);
+    rig.comp.setPlacementObserver(PlacementObserver{});
     // Padded canvas must be 24 px larger on each side than frameRect (width + 48, height + 48).
     QVERIFY2(ghost->canvasRect.width >= ghost->frameRect.width + 48,
              qPrintable(QStringLiteral("Ghost canvas width=%1 frame width=%2")
@@ -1466,6 +1493,35 @@ void Phase12SurfaceDecorationsTest::dualKawaseBackdropBlurTiledStaticAndFloating
                        .arg(floatCenter.green())
                        .arg(floatCenter.blue())
                        .arg(floatCenter.alpha())));
+
+    // 3. The live backdrop has nothing of the part that the crop of the window below cuts off, its glow included.
+    QVERIFY(rig.waitForPackBaked(QStringLiteral("glow")));
+    PhosphorSurfaceShaders::DecorationProfile glowProf;
+    glowProf.chain = QStringList{QStringLiteral("glow")};
+    tree.setOverride(QStringLiteral("window.tiled"), glowProf);
+    rig.surfaceCtrl.setDecorationTree(tree);
+    struct Crop
+    {
+        ViewId view;
+        RectI area;
+    } crop{greenVid, RectI{470, 0, 170, 480}};
+    const auto endOfCrop = qScopeGuard([&] {
+        rig.comp.setPlacementObserver(PlacementObserver{});
+    });
+    rig.comp.setPlacementObserver(PlacementObserver{
+        .userData = &crop,
+        .viewCrop =
+            [](void* data, ViewId id) {
+                const Crop& c = *static_cast<const Crop*>(data);
+                return id == c.view ? c.area : RectI{};
+            },
+    });
+    rig.comp.applyCommits();
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 48, /*forceRenderAll=*/true) >= 1u);
+    QImage imgCropped;
+    QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, imgCropped));
+    const QColor besideCrop = imgCropped.pixelColor(370, 210);
+    QVERIFY2(besideCrop.blue() > besideCrop.green() + 60, qPrintable(besideCrop.name()));
 }
 
 void Phase12SurfaceDecorationsTest::multiPackChainAndLeadingStaticPrefixCacheAndPausedTime()

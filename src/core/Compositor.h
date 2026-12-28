@@ -1212,6 +1212,9 @@ struct PlacementObserver
     void (*onViewSizeHintsChanged)(void* userData, ViewId id) = nullptr;
     /// Returns true if the placement controller owns the view's geometry (tiled or scrolling).
     bool (*isViewManagedByPlacement)(void* userData, ViewId id) = nullptr;
+    /// Returns the part of the screen that shows the view, or an empty rect when it shows wherever it is. A strip
+    /// scrolls its columns over the edge of its screen.
+    RectI (*viewCrop)(void* userData, ViewId id) = nullptr;
     /// Returns true if the placement controller takes ownership of the resize session.
     bool (*onViewMoveResizeStarted)(void* userData, ViewId id, bool isResize, std::uint32_t edges,
                                     const RectI& startGeometry) = nullptr;
@@ -1842,6 +1845,9 @@ public:
 
     // ── Damage, cursor, debug mode, and background ───────────────────────
     void damageGlobalRect(const RectI& globalLogicalRect) noexcept;
+    /// The same for a picture with @p crop. An output that shows no part of the crop gets no damage. See
+    /// Scene::setCrop().
+    void damageCroppedRect(const RectI& globalLogicalRect, const RectI& crop) noexcept;
     void damageAllOutputs() noexcept;
     void invalidateOutputBuffers(OutputId outputId) noexcept;
 
@@ -2696,6 +2702,13 @@ public:
     /// tileOutput() for the place that the view has: that of the layout that it waits for, or else its own. A tile that
     /// is fullscreen on another output has its place on the output from before.
     [[nodiscard]] OutputId ownTileOutput(ViewId viewId) const noexcept;
+    /// The part of the screen that shows @p viewId with its decorations. Its menus are not cropped. Empty means that it
+    /// shows wherever it is.
+    [[nodiscard]] RectI viewCrop(ViewId viewId) const noexcept;
+    /// False when the crop of the view takes it away from this point.
+    [[nodiscard]] bool isViewShownAt(ViewId viewId, double globalX, double globalY) const noexcept;
+    /// False when the crop of the view takes it away from the whole output.
+    [[nodiscard]] bool isViewShownOn(ViewId viewId, const OutputHot& oh) const noexcept;
     /// True when the content of the view fits the border of a tile, for a tile or a zone.
     [[nodiscard]] bool hasTileFrame(ViewId viewId) const noexcept;
     /// Gives the view the frame of a zone, or takes it away. The outer frame stays, and the content makes room for the
@@ -2716,10 +2729,12 @@ public:
                                  bool blurredBelow = false, const OverviewMove& move = {}) const;
     /// Emit @p window with its popups and the indicator of its tabs into an offscreen pass, shifted by (@p shiftX,
     /// @p shiftY). @p scratch keeps its memory for the next window. The scroll of @p move moves the picture of the
-    /// window by whole pixels, so that a scroll changes no size.
+    /// window by whole pixels, so that a scroll changes no size. Without @p cropped the pass gets all of a window with
+    /// a crop, for a picture that moves the windows to other places.
     void appendWindowDraws(const OutputHot& oh, double scale, const ViewHot& window, std::int32_t shiftX,
                            std::int32_t shiftY, std::pmr::vector<DrawListEntry>& scratch,
-                           std::pmr::vector<QuadDrawItem>& outDraws, const OverviewMove& move = {}) const;
+                           std::pmr::vector<QuadDrawItem>& outDraws, const OverviewMove& move = {},
+                           bool cropped = true) const;
     /// The band of the window that takes the dragged window as a tab.
     void appendTabDropTargetDraw(const OutputHot& oh, std::int32_t shiftX, std::int32_t shiftY,
                                  std::pmr::vector<QuadDrawItem>& outDraws) const;
@@ -3985,6 +4000,8 @@ private:
     /// that leaves the place where it opened is no longer new.
     void syncNewViews();
     void syncFullscreenOutputs();
+    /// Gives the views the crops of placement. A view in a move or a resize and a fullscreen view have none.
+    void syncViewCrops();
     /// Puts the windows that are new for the fullscreen window of @p id behind it in the raise order again, when a
     /// program raised it. They stay in front when another window gets the focus.
     void keepNewViewsRaised(ViewId id);

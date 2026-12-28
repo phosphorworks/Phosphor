@@ -175,6 +175,14 @@ wl_client* WlSeatGlobal::surfaceClient(SurfaceId surfaceId) const noexcept
     return res ? wl_resource_get_client(res) : nullptr;
 }
 
+RectI WlSeatGlobal::shownSurfaceRect(SurfaceId surfaceId) const noexcept
+{
+    const RectI rect = surfaceGlobalRect(surfaceId);
+    const SurfaceHot* const sh = m_compositor ? m_compositor->surfaces().hot(surfaceId) : nullptr;
+    const RectI crop = sh ? m_compositor->scene().cropOf(sh->contentNode) : RectI{};
+    return crop.isEmpty() ? rect : rect.intersected(crop);
+}
+
 RectI WlSeatGlobal::surfaceGlobalRect(SurfaceId surfaceId) const noexcept
 {
     if (!m_compositor || !surfaceId.isValid()) {
@@ -834,6 +842,12 @@ bool WlSeatGlobal::constraintContainsPointer(const ConstraintBinding& c, double 
         || ly >= static_cast<double>(surfRect.height)) {
         return false;
     }
+    const RectI shownRect = shownSurfaceRect(c.surface);
+    if (globalX < static_cast<double>(shownRect.x) || globalY < static_cast<double>(shownRect.y)
+        || globalX >= static_cast<double>(shownRect.right64())
+        || globalY >= static_cast<double>(shownRect.bottom64())) {
+        return false;
+    }
     if (!c.hasRegion) {
         return true;
     }
@@ -863,7 +877,8 @@ bool WlSeatGlobal::clampConfinedPointer(double& globalX, double& globalY) const 
         return false;
     }
     const RectI surfRect = surfaceGlobalRect(m_activeConstraint->surface);
-    if (surfRect.isEmpty()) {
+    const RectI shownRect = shownSurfaceRect(m_activeConstraint->surface);
+    if (shownRect.isEmpty()) {
         return false;
     }
 
@@ -889,7 +904,7 @@ bool WlSeatGlobal::clampConfinedPointer(double& globalX, double& globalY) const 
             const std::int32_t ry2 = static_cast<std::int32_t>(std::ceil(static_cast<double>(r.bottom64()) / scale));
             const RectI regGlobal{surfRect.x + rx, surfRect.y + ry, std::max<std::int32_t>(0, rx2 - rx),
                                   std::max<std::int32_t>(0, ry2 - ry)};
-            const RectI clipped = surfRect.intersected(regGlobal);
+            const RectI clipped = shownRect.intersected(regGlobal);
             if (clipped.isEmpty()) {
                 continue;
             }
@@ -917,10 +932,10 @@ bool WlSeatGlobal::clampConfinedPointer(double& globalX, double& globalY) const 
         return true;
     }
 
-    const double minX = static_cast<double>(surfRect.x);
-    const double minY = static_cast<double>(surfRect.y);
-    const double maxX = static_cast<double>(surfRect.right() - 1);
-    const double maxY = static_cast<double>(surfRect.bottom() - 1);
+    const double minX = static_cast<double>(shownRect.x);
+    const double minY = static_cast<double>(shownRect.y);
+    const double maxX = static_cast<double>(shownRect.right() - 1);
+    const double maxY = static_cast<double>(shownRect.bottom() - 1);
     globalX = std::clamp(globalX, minX, std::max(minX, maxX));
     globalY = std::clamp(globalY, minY, std::max(minY, maxY));
     return true;
@@ -957,22 +972,23 @@ void WlSeatGlobal::deactivateConstraint(ConstraintBinding& c, bool sendEvent, bo
     if (applyCursorHint && c.isLock && c.hasCursorHint && std::isfinite(c.cursorHintX) && std::isfinite(c.cursorHintY)
         && m_compositor) {
         const RectI surfRect = surfaceGlobalRect(c.surface);
-        if (!surfRect.isEmpty()) {
+        const RectI shownRect = shownSurfaceRect(c.surface);
+        if (!shownRect.isEmpty()) {
             double scale = 1.0;
             if (const SurfaceHot* const sh = m_compositor->surfaces().hot(c.surface);
                 sh && sh->role == SurfaceRole::XwaylandSurface && sh->committed.xwaylandScale > 1.0001) {
                 scale = sh->committed.xwaylandScale;
             }
-            const double minX = static_cast<double>(surfRect.x);
-            const double minY = static_cast<double>(surfRect.y);
-            const double maxX = static_cast<double>(surfRect.right() - 1);
-            const double maxY = static_cast<double>(surfRect.bottom() - 1);
-            const double gx = std::clamp(minX + (c.cursorHintX / scale), minX, std::max(minX, maxX));
-            const double gy = std::clamp(minY + (c.cursorHintY / scale), minY, std::max(minY, maxY));
+            const double minX = static_cast<double>(shownRect.x);
+            const double minY = static_cast<double>(shownRect.y);
+            const double maxX = static_cast<double>(shownRect.right() - 1);
+            const double maxY = static_cast<double>(shownRect.bottom() - 1);
+            const double gx = std::clamp(surfRect.x + (c.cursorHintX / scale), minX, std::max(minX, maxX));
+            const double gy = std::clamp(surfRect.y + (c.cursorHintY / scale), minY, std::max(minY, maxY));
             m_compositor->putPointerAt(gx, gy);
             m_compositor->syncSoftwareCursorPosition();
             if (sendHintMotion && m_compositor->input().pointerFocus() == c.surface) {
-                sendPointerWarp(gx - minX, gy - minY);
+                sendPointerWarp(gx - surfRect.x, gy - surfRect.y);
             }
         }
     }

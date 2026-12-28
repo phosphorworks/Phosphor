@@ -1402,6 +1402,8 @@ private Q_SLOTS:
     void extImageCopyCaptureProtocolErrorsAndSandboxDenied();
     void extImageCopyCaptureSessionLockPrivacy();
     void extImageCopyCapturePerWindowAndPerTagRedaction();
+    void redactionCoversTheShownPartOfACroppedWindow_data();
+    void redactionCoversTheShownPartOfACroppedWindow();
     void extImageCopyCaptureDmabufConstraintsAndMockDispatch();
     void extImageCopyCaptureDmabufVulkanEndToEnd();
     void wpTearingControlAndDrmAsyncVrr();
@@ -2631,6 +2633,23 @@ void Phase13aCaptureVrrTearingTest::wpTearingControlAndDrmAsyncVrr()
         QVERIFY(comp.setViewGeometry(dialogVid, RectI{100, 100, 400, 300}));
         comp.raiseView(dialogVid);
         QVERIFY(!comp.shouldAllowAsyncFlip(outId));
+        // A crop that leaves no part of the window on this output.
+        RectI crop{1920, 0, 1920, 1080};
+        const auto endOfCrop = qScopeGuard([&] {
+            comp.setPlacementObserver(PlacementObserver{});
+        });
+        comp.setPlacementObserver(PlacementObserver{
+            .userData = &crop,
+            .viewCrop =
+                [](void* data, ViewId) {
+                    return *static_cast<const RectI*>(data);
+                },
+        });
+        comp.applyCommits();
+        QVERIFY(comp.shouldAllowAsyncFlip(outId));
+        comp.setPlacementObserver(PlacementObserver{});
+        comp.applyCommits();
+        QVERIFY(!comp.shouldAllowAsyncFlip(outId));
         dialog.destroy();
         pump(comp, {&client});
     }
@@ -2836,6 +2855,103 @@ void Phase13aCaptureVrrTearingTest::displayConfigAndOutputsIpcVrrTearing()
     QCOMPARE(comp.vrrMode(), VrrMode::Fullscreen);
     QVERIFY(comp.allowTearing());
     QVERIFY(changedSpy.count() >= 4);
+}
+
+void Phase13aCaptureVrrTearingTest::redactionCoversTheShownPartOfACroppedWindow_data()
+{
+    QTest::addColumn<double>("scale");
+    QTest::newRow("scale 1") << 1.0;
+    QTest::newRow("scale 1.5, edge between two pixels") << 1.5;
+}
+
+/// A capture has no pixel of a private window, and the part that the crop cuts off is not black.
+void Phase13aCaptureVrrTearingTest::redactionCoversTheShownPartOfACroppedWindow()
+{
+#ifndef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+    QSKIP("ext-image-copy-capture-v1 XML not available in wayland-protocols");
+#else
+    QFETCH(const double, scale);
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+    Compositor comp;
+    comp.setDecorationMode(DecorationMode::ClientSide);
+    comp.setBackgroundColor({0.0f, 0.0f, 1.0f, 1.0f});
+    OutputSpec spec = makeOutputSpec(320, 240);
+    spec.scale = scale;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec})));
+    const OutputId outId = comp.outputs().ids().front();
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        comp.shutdown();
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    const std::int32_t edge = 101;
+    RectI crop{edge, 0, 320 - edge, 240};
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    const auto cleanup = qScopeGuard([&]() {
+        comp.setPlacementObserver(PlacementObserver{});
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 320, 240);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName()));
+    pump(comp, {&client});
+    ToplevelWindow win;
+    QVERIFY(win.mapSolid(client, comp, 120, 90, 0xFFFF0000u, "Private", "org.example.Secret"));
+    const ViewId view = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(view, RectI{40, 30, 120, 90}));
+    QVERIFY(comp.setViewPrivate(view, true));
+    comp.setPlacementObserver(PlacementObserver{
+        .userData = &crop,
+        .viewCrop =
+            [](void* data, ViewId) {
+                return *static_cast<const RectI*>(data);
+            },
+    });
+    comp.applyCommits();
+    comp.setPrivacyRedactionMode(PrivacyRedactionMode::Blackout);
+    QVERIFY(renderer.renderFrame(comp, 100, true) >= 1u);
+
+    ext_image_capture_source_v1* const src =
+        ext_output_image_capture_source_manager_v1_create_source(client.outputCaptureMgr, client.output);
+    const auto srcGuard = qScopeGuard([&]() {
+        ext_image_capture_source_v1_destroy(src);
+    });
+    CaptureSessionState sess;
+    sess.attach(ext_image_copy_capture_manager_v1_create_session(client.copyCaptureMgr, src, 0));
+    pump(comp, {&client});
+    QCOMPARE(sess.doneCount, 1);
+    ShmBuffer buf;
+    QVERIFY(buf.create(client.shm, 320, 240, 0xFFFFFFFFu, WL_SHM_FORMAT_ARGB8888));
+    CaptureFrameState frame;
+    frame.attach(ext_image_copy_capture_session_v1_create_frame(sess.session));
+    ext_image_copy_capture_frame_v1_attach_buffer(frame.frame, buf.buffer);
+    ext_image_copy_capture_frame_v1_damage_buffer(frame.frame, 0, 0, 320, 240);
+    ext_image_copy_capture_frame_v1_capture(frame.frame);
+    pump(comp, {&client});
+    comp.damageAllOutputs();
+    QVERIFY(renderer.renderFrame(comp, 116, true) >= 1u);
+    pump(comp, {&client});
+    QVERIFY(frame.ready && !frame.failed);
+    frame.destroy();
+
+    for (std::int32_t y = 0; y < 240; ++y) {
+        for (std::int32_t x = 0; x < 320; ++x) {
+            const std::uint32_t pixel = buf.pixelAt(x, y);
+            QVERIFY2(((pixel >> 16) & 0xFFu) < 8u, qPrintable(QStringLiteral("private pixel at %1,%2").arg(x).arg(y)));
+        }
+    }
+    const auto edgePx = static_cast<std::int32_t>(std::floor(edge * scale));
+    const auto rowPx = static_cast<std::int32_t>(std::lround(75 * scale));
+    QCOMPARE(buf.pixelAt(edgePx + 1, rowPx), 0xFF000000u);
+    QVERIFY((buf.pixelAt(edgePx - 1, rowPx) & 0xFFu) > 240u);
+#endif
 }
 
 void Phase13aCaptureVrrTearingTest::extImageCopyCapturePerWindowAndPerTagRedaction()

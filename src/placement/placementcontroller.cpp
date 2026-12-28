@@ -1093,6 +1093,7 @@ bool PlacementController::start()
         .onViewFloatChosen = &PlacementController::cbViewFloatChosen,
         .onViewSizeHintsChanged = &PlacementController::cbViewSizeHintsChanged,
         .isViewManagedByPlacement = &PlacementController::cbIsViewManagedByPlacement,
+        .viewCrop = &PlacementController::cbViewCrop,
         .onViewMoveResizeStarted = &PlacementController::cbViewMoveResizeStarted,
         .onViewMoveResizeUpdated = &PlacementController::cbViewMoveResizeUpdated,
         .onViewMoveResizeFinished = &PlacementController::cbViewMoveResizeFinished,
@@ -1132,21 +1133,26 @@ bool PlacementController::start()
     syncInitialOutputsAndViews();
     m_running = true;
     m_layoutModes.clear();
+    m_stripCrops.reset();
     m_parts.clear();
     if (auto* const screens = m_runtime->screenManager()) {
         QObject::connect(screens, &PhosphorScreens::ScreenManager::virtualScreensChanged, this,
                          [this](const QString& screenId) {
+                             m_stripCrops.reset();
                              if (!m_parts.contains(screenId)) {
                                  m_parts.insert(screenId, {}); // It had no split before this change.
                              }
                              handleSplitChanged(screenId);
                              reevaluateAllWindowRules();
                          });
-        QObject::connect(screens, &PhosphorScreens::ScreenManager::virtualScreenRegionsChanged, this,
-                         &PlacementController::reevaluateAllWindowRules);
+        QObject::connect(screens, &PhosphorScreens::ScreenManager::virtualScreenRegionsChanged, this, [this] {
+            m_stripCrops.reset();
+            reevaluateAllWindowRules();
+        });
         // The engine moves the lists to the new name of the monitor.
         QObject::connect(screens, &PhosphorScreens::ScreenManager::screenIdentifierChanged, this,
                          [this, screens](const QString& oldId, const QString& newId) {
+                             m_stripCrops.reset();
                              const auto rename = [&](QHash<QString, PhosphorZones::AssignmentEntry>& entries) {
                                  if (entries.contains(oldId)) {
                                      entries.insert(newId, entries.take(oldId));
@@ -1197,6 +1203,7 @@ void PlacementController::stop()
     m_running = false;
     m_forgotClosedWindows = false;
     m_layoutModes.clear();
+    m_stripCrops.reset();
     m_tileHolders.clear();
     m_pendingGestureConfig.reset();
     cancelActiveTouchpadGesture();
@@ -1688,6 +1695,8 @@ void PlacementController::connectRuntimeSignals()
             });
         QObject::connect(scrolling, &PhosphorEngineRuntime::ScrollingService::scrollEffectBehaviourChanged, this,
                          [this](const QVariantMap& /*behaviour*/) {
+                             m_stripCrops.reset();
+                             m_compositor->damageAllOutputs();
                              if (m_gesturePhase != GesturePhase::Idle
                                  && m_gestureMode == PhosphorEngine::TouchpadGestures::PlacementMode::Scroll
                                  && scrollAxisVerticalForScreen(m_gestureScreenId) != m_gestureStripVertical) {
@@ -3284,6 +3293,55 @@ bool PlacementController::isViewManagedByPlacement(ViewId id) const
 {
     const ViewHot* const vh = m_compositor ? m_compositor->views().hot(id) : nullptr;
     return vh && !vh->floating && enginePlaceFor(id).isTiling();
+}
+
+RectI PlacementController::cropFor(ViewId id) const
+{
+    const QHash<QString, StripCrop>& crops = stripCrops();
+    if (crops.isEmpty()) {
+        return {};
+    }
+    const EnginePlace place = enginePlaceFor(id);
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    // While the outputs change, the engine hears later that the user sent the window to another output. It shows there.
+    const StripCrop crop =
+        place.mode == WorkspaceLayoutMode::Scroll && place.isHeld ? crops.value(place.screenId) : StripCrop{};
+    return vh && vh->output == crop.output ? crop.area : RectI{};
+}
+
+const QHash<QString, PlacementController::StripCrop>& PlacementController::stripCrops() const
+{
+    if (m_stripCrops) {
+        return *m_stripCrops;
+    }
+    QHash<QString, StripCrop>& crops = m_stripCrops.emplace();
+    const auto* const scrolling = m_runtime ? m_runtime->scrollingService() : nullptr;
+    const auto* const screens = m_runtime ? m_runtime->screenManager() : nullptr;
+    if (!m_running || !m_compositor || !scrolling || !screens) {
+        return crops;
+    }
+    const auto& outputs = m_compositor->outputs();
+    const auto isOn = [&outputs](OutputId id) {
+        return outputs.hot(id)->enabled;
+    };
+    const bool hasNeighbor = std::ranges::count_if(outputs.ids(), isOn) > 1;
+    const QStringList cropping = scrolling->scrollEffectBehaviour()
+                                     .value(PhosphorEngineRuntime::ScrollingService::cropStraddlersKey())
+                                     .toStringList();
+    for (const QString& screenId : cropping) {
+        const OutputId output = outputIdForScreenId(screenId);
+        const OutputHot* const oh = outputs.hot(output);
+        if (!oh || !oh->enabled) {
+            continue;
+        }
+        if (PhosphorIdentity::VirtualScreenId::isVirtual(screenId)) {
+            const QRect part = screens->screenGeometry(screenId);
+            crops.insert(screenId, {RectI{part.x(), part.y(), part.width(), part.height()}, output});
+        } else if (hasNeighbor) {
+            crops.insert(screenId, {oh->logicalGeometry, output});
+        }
+    }
+    return crops;
 }
 
 bool PlacementController::isPlacedByZone(ViewId id) const
@@ -5098,6 +5156,11 @@ bool PlacementController::cbIsViewManagedByPlacement(void* userData, ViewId id)
     return static_cast<PlacementController*>(userData)->isViewManagedByPlacement(id);
 }
 
+RectI PlacementController::cbViewCrop(void* userData, ViewId id)
+{
+    return static_cast<PlacementController*>(userData)->cropFor(id);
+}
+
 bool PlacementController::cbViewMoveResizeStarted(void* userData, ViewId id, bool isResize, std::uint32_t edges,
                                                   const RectI& startGeometry)
 {
@@ -5353,6 +5416,7 @@ void PlacementController::reportPixelSize(const OutputHot& hot, const OutputCold
 void PlacementController::handleOutputAdded(OutputId id, const OutputHot& hot, const OutputCold& cold)
 {
     m_layoutModes.clear();
+    m_stripCrops.reset();
     reportPixelSize(hot, cold);
     if (m_screenSource) {
         m_screenSource->onOutputAdded(id, hot, cold);
@@ -5381,6 +5445,7 @@ void PlacementController::handleOutputAdded(OutputId id, const OutputHot& hot, c
 void PlacementController::handleOutputUpdated(OutputId id, const OutputHot& hot, const OutputCold& cold)
 {
     m_layoutModes.clear();
+    m_stripCrops.reset();
     if (!hot.enabled) {
         if (id == m_gestureOutput) {
             cancelActiveTouchpadGesture();
@@ -5505,6 +5570,7 @@ void PlacementController::capturePlacesOnOutput(OutputId id)
 void PlacementController::handleOutputRemoved(OutputId id)
 {
     m_layoutModes.clear();
+    m_stripCrops.reset();
     m_outputsWithModes.erase(id.raw);
     if (m_screenSource) {
         m_screenSource->onOutputRemoved(id);

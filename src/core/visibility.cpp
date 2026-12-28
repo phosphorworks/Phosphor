@@ -226,7 +226,8 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
                 }
             }
         }
-        const RectI clippedGeom = entryGeom.intersected(outputBounds);
+        const RectI shownIn = entry.crop.isEmpty() ? outputBounds : outputBounds.intersected(entry.crop);
+        const RectI clippedGeom = entryGeom.intersected(shownIn);
         const bool keepZeroOpacityForShader = (entry.kind == NodeKind::Surface && entry.view.isValid()
                                                && (compositor.activeTransform2DForView(entry.view) != nullptr
                                                    || compositor.activeLayoutCrossfadeForView(entry.view) != nullptr));
@@ -259,7 +260,7 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
         info.visible = true;
         info.visibleArea = visibleRegion.totalArea();
 
-        buildEntryOpaqueRegion(compositor, entry, outputBounds, entryOpaque);
+        buildEntryOpaqueRegion(compositor, entry, shownIn, entryOpaque);
         if (!entryOpaque.isEmpty()) {
             bool allOpaque = true;
             for (std::size_t v = 0; v < visibleRegion.size(); ++v) {

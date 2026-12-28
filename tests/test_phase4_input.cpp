@@ -1185,6 +1185,7 @@ private Q_SLOTS:
     void virtualKeyboardTypesTextIntoClient();
     void virtualPointerAndFocusModels();
     void pointerConstraintsRelativePointerAndCursorShape();
+    void constraintsKeepThePointerOnTheShownPart();
     void shortcutsBackendUserBindsInhibitAndConfigReload();
     void nestedHostSeatForwardsInput();
 
@@ -1332,6 +1333,84 @@ void TestPhase4Input::virtualPointerAndFocusModels()
     vinput.pump(comp);
     clientB.pump(comp);
     QCOMPARE(comp.input().activeView(), viewB);
+}
+
+/// The pointer of a confined window and the place that a lock asks for stay on the part of the window that shows.
+void TestPhase4Input::constraintsKeepThePointerOnTheShownPart()
+{
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{"HEADLESS-1", 800, 600, 60000, 0, 0, 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    RectI crop{0, 0, 120, 600};
+    const auto guard = qScopeGuard([&]() {
+        comp.setPlacementObserver(PlacementObserver{});
+        comp.shutdown();
+    });
+    InputTestClient client;
+    QVERIFY(client.connectAndMap(comp.display().socketName(), comp, 200, 200));
+    const ViewId view = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(view, RectI{0, 0, 200, 200}));
+    comp.setPlacementObserver(PlacementObserver{
+        .userData = &crop,
+        .viewCrop =
+            [](void* data, ViewId) {
+                return *static_cast<const RectI*>(data);
+            },
+    });
+    comp.applyCommits();
+    comp.injectPointerMotionAbsolute(10, 50.0, 50.0);
+    comp.injectPointerFrame();
+    client.pump(comp);
+    QVERIFY(client.pointerEntered);
+
+    client.confinedPtr = zwp_pointer_constraints_v1_confine_pointer(
+        client.constraints, client.surface, client.pointer, nullptr, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+    zwp_confined_pointer_v1_add_listener(client.confinedPtr, &InputTestClient::kConfineListener, &client);
+    client.pump(comp);
+    QCOMPARE(client.confinedCount, 1);
+    comp.injectPointerMotionRelative(20, 100.0, 0.0);
+    client.pump(comp);
+    QCOMPARE(comp.input().pointerX(), 119.0);
+
+    // A region of the client that the edge cuts.
+    wl_region* const region = wl_compositor_create_region(client.compositor);
+    wl_region_add(region, 40, 0, 140, 200);
+    zwp_confined_pointer_v1_set_region(client.confinedPtr, region);
+    wl_region_destroy(region);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+    comp.injectPointerMotionRelative(30, -30.0, 0.0);
+    comp.injectPointerMotionRelative(40, 100.0, 0.0);
+    client.pump(comp);
+    QCOMPARE(comp.input().pointerX(), 119.0);
+    zwp_confined_pointer_v1_destroy(client.confinedPtr);
+    client.confinedPtr = nullptr;
+
+    // The column scrolled, and the pointer is over the part that does not show.
+    crop.width = 100;
+    comp.applyCommits();
+    client.lockedPtr = zwp_pointer_constraints_v1_lock_pointer(client.constraints, client.surface, client.pointer,
+                                                               nullptr, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+    zwp_locked_pointer_v1_add_listener(client.lockedPtr, &InputTestClient::kLockListener, &client);
+    client.pump(comp);
+    QCOMPARE(client.lockedCount, 0);
+    zwp_locked_pointer_v1_destroy(client.lockedPtr);
+    crop.width = 120;
+    comp.applyCommits();
+
+    client.lockedPtr = zwp_pointer_constraints_v1_lock_pointer(client.constraints, client.surface, client.pointer,
+                                                               nullptr, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+    zwp_locked_pointer_v1_add_listener(client.lockedPtr, &InputTestClient::kLockListener, &client);
+    client.pump(comp);
+    QCOMPARE(client.lockedCount, 1);
+    zwp_locked_pointer_v1_set_cursor_position_hint(client.lockedPtr, wl_fixed_from_int(180), wl_fixed_from_int(58));
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+    zwp_locked_pointer_v1_destroy(client.lockedPtr);
+    client.lockedPtr = nullptr;
+    client.pump(comp);
+    QCOMPARE(comp.input().pointerX(), 119.0);
+    QCOMPARE(comp.input().pointerY(), 58.0);
 }
 
 void TestPhase4Input::pointerConstraintsRelativePointerAndCursorShape()

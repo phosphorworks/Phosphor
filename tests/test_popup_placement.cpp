@@ -654,6 +654,47 @@ private Q_SLOTS:
         QCOMPARE(under(s.comp, 155.0, 80.0), QStringLiteral("layer 3"));
     }
 
+    /// A menu of the desktop over the part of a window that a crop cuts off.
+    void theCropOfAWindowDoesNotCutAMenuOfTheDesktop()
+    {
+        RectI crop{300, 0, 980, 720};
+        Session s;
+        QVERIFY(s.init());
+        const auto endOfCrop = qScopeGuard([&] {
+            s.comp.setPlacementObserver(PlacementObserver{});
+        });
+        QVERIFY(s.comp.setViewGeometry(s.oldView, RectI{100, 60, 300, 200}));
+        s.comp.setPlacementObserver(PlacementObserver{
+            .userData = &crop,
+            .viewCrop =
+                [](void* data, ViewId) {
+                    return *static_cast<const RectI*>(data);
+                },
+        });
+        Desktop desktop(s.newClient);
+        s.pump();
+        s.pump();
+        // It is at (150, 21), and the edge of the crop goes through it.
+        Popup menu(s.newClient, nullptr, menuBelow({150, 20, 1, 1}, 200, 100, 0));
+        desktop.adopt(menu.popup());
+        menu.show(s.comp);
+        s.comp.applyCommits();
+        std::pmr::vector<DrawListEntry> entries;
+        s.comp.scene().flatten(s.comp.scene().root(), RectI{0, 0, 1280, 720}, entries);
+        QStringList names;
+        for (const DrawListEntry& entry : entries) {
+            if (entry.kind == NodeKind::Surface) {
+                names.append(nameOf(s.comp, entry.surface));
+                QCOMPARE(entry.crop, names.last() == QLatin1String("window") ? crop : RectI{});
+            }
+        }
+        QCOMPARE(names.join(QStringLiteral(", ")), QStringLiteral("layer 0, window, menu 0"));
+        QCOMPARE(under(s.comp, 200.0, 80.0), QStringLiteral("menu 0"));
+        QCOMPARE(under(s.comp, 320.0, 80.0), QStringLiteral("menu 0"));
+        QCOMPARE(under(s.comp, 200.0, 200.0), QStringLiteral("layer 0"));
+        QCOMPARE(under(s.comp, 350.0, 200.0), QStringLiteral("window"));
+    }
+
     /// The title bar is a part of the compositor, so the menu must win there too.
     void aMenuOfTheDesktopIsInFrontOfATitleBar()
     {

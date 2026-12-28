@@ -186,6 +186,8 @@ private:
     [[nodiscard]] wl_client* surfaceClient(SurfaceId surfaceId) const noexcept;
     [[nodiscard]] wl_resource* surfaceResource(SurfaceId surfaceId) const noexcept;
     [[nodiscard]] RectI surfaceGlobalRect(SurfaceId surfaceId) const noexcept;
+    /// The part of surfaceGlobalRect() that a crop leaves. See Scene::setCrop().
+    [[nodiscard]] RectI shownSurfaceRect(SurfaceId surfaceId) const noexcept;
 
     // Bind handlers
     static void bindSeat(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
