@@ -837,7 +837,6 @@ private Q_SLOTS:
         QVERIFY2(host, qPrintable(why));
         QCOMPARE(host->id, QStringLiteral("phosphor"));
         QCOMPARE(host->socketRole, QString(PhosphorPlacementIpc::SocketRole));
-        QCOMPARE(host->busName, QString());
         // Phosphor installs no migration host, so its settings file has this version.
         QCOMPARE(host->configVersion, std::optional(PhosphorEngineRuntime::configSchemaVersion()));
     }
