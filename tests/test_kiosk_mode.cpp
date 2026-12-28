@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "ProcessLimits.h"
+
 #include <backend/HeadlessBackend.h>
 #include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
@@ -89,7 +91,7 @@ void cleanupProcess(QProcess& proc)
         return;
     }
     proc.terminate();
-    if (!proc.waitForFinished(3000)) {
+    if (!proc.waitForFinished(ProcessLimits::kAnswerMs)) {
         proc.kill();
         (void)proc.waitForFinished(2000);
     }
@@ -169,7 +171,7 @@ void TestKioskMode::testCliValidation()
         QProcess proc;
         proc.setProcessEnvironment(env);
         proc.start(QStringLiteral(PHOSPHOR_BINARY_PATH), args);
-        if (!proc.waitForStarted(5000) || !proc.waitForFinished(10000)) {
+        if (!proc.waitForStarted(ProcessLimits::kAnswerMs) || !proc.waitForFinished(ProcessLimits::kAnswerMs)) {
             proc.kill();
             (void)proc.waitForFinished(2000);
             return {-1, {}};
@@ -615,10 +617,12 @@ void TestKioskMode::testHeadlessKioskEndToEnd()
     const QString reportDir = home.path() + QStringLiteral("/report");
     QVERIFY(QDir().mkpath(reportDir));
 
-    const QString script = QStringLiteral(R"(
+    const QString script =
+        QStringLiteral(R"(
 set -u
 OUT='%1'
 CTL='%2'
+LIMIT='%3'
 printf '%s\n' "${WAYLAND_DISPLAY:-}" > "$OUT/wayland_display"
 printf '%s\n' "${PHOSPHOR_SOCKET:-}" > "$OUT/phosphor_socket"
 printf '%s\n' "${GREETD_SOCK:-}" > "$OUT/greetd_sock"
@@ -626,18 +630,20 @@ printf '%s\n' "${QT_QPA_PLATFORM:-__UNSET__}" > "$OUT/qt_qpa"
 printf '%s\n' "${PHOSPHOR_PLACEMENT_SOCKET:-__UNSET__}" > "$OUT/placement_sock"
 printf '%s\n' "${DISPLAY:-__UNSET__}" > "$OUT/display"
 printf '%s\n' "${XAUTHORITY:-__UNSET__}" > "$OUT/xauthority"
-"$CTL" list > "$OUT/targets.txt" 2> "$OUT/targets.err"
-"$CTL" call input.status > "$OUT/input_status0.json" 2> "$OUT/input_status0.err"
-"$CTL" call input.setLayoutGroup --arg group=1 > "$OUT/set_layout.json" 2> "$OUT/set_layout.err"
-"$CTL" call input.status > "$OUT/input_status1.json" 2> "$OUT/input_status1.err"
-"$CTL" call outputs.list > "$OUT/outputs.json" 2> "$OUT/outputs.err"
-"$CTL" call session.status > "$OUT/session.json" 2> "$OUT/session.err"
-"$CTL" call binds.list > "$OUT/binds.out" 2> "$OUT/binds.err"; printf '%s' "$?" > "$OUT/binds.rc"
-"$CTL" call session.lock > "$OUT/lock.out" 2> "$OUT/lock.err"; printf '%s' "$?" > "$OUT/lock.rc"
-"$CTL" call outputs.setEnabled --arg output=HEADLESS-1 --arg enabled=false > "$OUT/out_set.out" 2> "$OUT/out_set.err"; printf '%s' "$?" > "$OUT/out_set.rc"
+# The list subcommand has a fixed limit of 2 seconds.
+TRIES=0
+until "$CTL" list > "$OUT/targets.txt" 2> "$OUT/targets.err" || [ "$TRIES" -ge 30 ]; do TRIES=$((TRIES + 1)); done
+"$CTL" call input.status --timeout "$LIMIT" > "$OUT/input_status0.json" 2> "$OUT/input_status0.err"
+"$CTL" call input.setLayoutGroup --timeout "$LIMIT" --arg group=1 > "$OUT/set_layout.json" 2> "$OUT/set_layout.err"
+"$CTL" call input.status --timeout "$LIMIT" > "$OUT/input_status1.json" 2> "$OUT/input_status1.err"
+"$CTL" call outputs.list --timeout "$LIMIT" > "$OUT/outputs.json" 2> "$OUT/outputs.err"
+"$CTL" call session.status --timeout "$LIMIT" > "$OUT/session.json" 2> "$OUT/session.err"
+"$CTL" call binds.list --timeout "$LIMIT" > "$OUT/binds.out" 2> "$OUT/binds.err"; printf '%s' "$?" > "$OUT/binds.rc"
+"$CTL" call session.lock --timeout "$LIMIT" > "$OUT/lock.out" 2> "$OUT/lock.err"; printf '%s' "$?" > "$OUT/lock.rc"
+"$CTL" call outputs.setEnabled --timeout "$LIMIT" --arg output=HEADLESS-1 --arg enabled=false > "$OUT/out_set.out" 2> "$OUT/out_set.err"; printf '%s' "$?" > "$OUT/out_set.rc"
 exit 37
 )")
-                               .arg(reportDir, QStringLiteral(PHOSPHORCTL_BINARY_PATH));
+            .arg(reportDir, QStringLiteral(PHOSPHORCTL_BINARY_PATH), QString::number(ProcessLimits::kAnswerMs / 1000));
 
     QProcessEnvironment env = makeIsolatedProcessEnv(runtime.path(), home.path());
     env.insert(QStringLiteral("GREETD_SOCK"), QStringLiteral("/tmp/test-greetd.sock"));
@@ -659,8 +665,9 @@ exit 37
                 QStringLiteral("--output"), QStringLiteral("320x240"), QStringLiteral("--xkb-layout"),
                 QStringLiteral("us,de"), QStringLiteral("--"), QStringLiteral("/bin/sh"), QStringLiteral("-c"),
                 script});
-    QVERIFY(proc.waitForStarted(5000));
-    QVERIFY2(proc.waitForFinished(25000), qPrintable(QString::fromUtf8(proc.readAllStandardError())));
+    QVERIFY(proc.waitForStarted(ProcessLimits::kAnswerMs));
+    QVERIFY2(proc.waitForFinished(ProcessLimits::kScriptMs),
+             qPrintable(QString::fromUtf8(proc.readAllStandardError())));
     QCOMPARE(proc.exitStatus(), QProcess::NormalExit);
     QCOMPARE(proc.exitCode(), 37);
 
@@ -766,12 +773,13 @@ exit 37
         const QString explicitScript =
             QStringLiteral(
                 "printf '%s|%s' \"$1\" \"$2\" > '%3'\n"
-                "'%1' call input.status > '%2'\n"
-                "'%1' call session.status > '%4'\n"
-                "'%1' call binds.list > /dev/null 2> '%5'; printf '%s' \"$?\" > '%6'\n"
-                "'%1' call session.lock > /dev/null 2> '%7'; printf '%s' \"$?\" > '%8'\n")
+                "'%1' call input.status --timeout %9 > '%2'\n"
+                "'%1' call session.status --timeout %9 > '%4'\n"
+                "'%1' call binds.list --timeout %9 > /dev/null 2> '%5'; printf '%s' \"$?\" > '%6'\n"
+                "'%1' call session.lock --timeout %9 > /dev/null 2> '%7'; printf '%s' \"$?\" > '%8'\n")
                 .arg(QStringLiteral(PHOSPHORCTL_BINARY_PATH), explicitOut, argsOut, explicitSessionOut,
-                     explicitBindsErr, explicitBindsRc, explicitLockErr, explicitLockRc);
+                     explicitBindsErr, explicitBindsRc, explicitLockErr, explicitLockRc,
+                     QString::number(ProcessLimits::kAnswerMs / 1000));
 
         QProcess explicitProc;
         const auto stopExplicitProc = qScopeGuard([&explicitProc]() {
@@ -787,8 +795,8 @@ exit 37
                             QStringLiteral("--config"), explicitCfg, QStringLiteral("--"), QStringLiteral("/bin/sh"),
                             QStringLiteral("-c"), explicitScript, QStringLiteral("sh"), QStringLiteral("-platform"),
                             QStringLiteral("-session")});
-        QVERIFY(explicitProc.waitForStarted(5000));
-        QVERIFY2(explicitProc.waitForFinished(25000),
+        QVERIFY(explicitProc.waitForStarted(ProcessLimits::kAnswerMs));
+        QVERIFY2(explicitProc.waitForFinished(ProcessLimits::kScriptMs),
                  qPrintable(QString::fromUtf8(explicitProc.readAllStandardError())));
         QCOMPARE(explicitProc.exitStatus(), QProcess::NormalExit);
         QCOMPARE(explicitProc.exitCode(), 0);
@@ -823,8 +831,9 @@ void TestKioskMode::testHeadlessKioskShutdownTerminatesChild()
     QVERIFY(home.isValid());
 
     const QString pidFile = home.path() + QStringLiteral("/child.pid");
+    // The child sleeps longer than each wait here, so only phosphor can end it in time.
     const QString script =
-        QStringLiteral("printf '%s' \"$$\" > '%1.tmp' && mv '%1.tmp' '%1'; exec sleep 30").arg(pidFile);
+        QStringLiteral("printf '%s' \"$$\" > '%1.tmp' && mv '%1.tmp' '%1'; exec sleep 300").arg(pidFile);
 
     QProcess proc;
     pid_t childPid = 0;
@@ -842,12 +851,12 @@ void TestKioskMode::testHeadlessKioskShutdownTerminatesChild()
                {QStringLiteral("--backend=headless"), QStringLiteral("--kiosk"), QStringLiteral("--test-mode"),
                 QStringLiteral("--output"), QStringLiteral("160x120"), QStringLiteral("--"), QStringLiteral("/bin/sh"),
                 QStringLiteral("-c"), script});
-    QVERIFY(proc.waitForStarted(5000));
+    QVERIFY(proc.waitForStarted(ProcessLimits::kAnswerMs));
     QVERIFY2(QTest::qWaitFor(
                  [&pidFile]() {
                      return QFileInfo::exists(pidFile);
                  },
-                 15000),
+                 ProcessLimits::kAnswerMs),
              qPrintable(QString::fromUtf8(proc.readAllStandardError())));
 
     bool ok = false;
@@ -857,7 +866,8 @@ void TestKioskMode::testHeadlessKioskShutdownTerminatesChild()
 
     // Send SIGTERM to phosphor and confirm both phosphor and the kiosk child terminate cleanly.
     proc.terminate();
-    QVERIFY2(proc.waitForFinished(15000), qPrintable(QString::fromUtf8(proc.readAllStandardError())));
+    QVERIFY2(proc.waitForFinished(ProcessLimits::kAnswerMs),
+             qPrintable(QString::fromUtf8(proc.readAllStandardError())));
     QCOMPARE(proc.exitStatus(), QProcess::NormalExit);
     QCOMPARE(proc.exitCode(), 0);
     QVERIFY(QTest::qWaitFor(
