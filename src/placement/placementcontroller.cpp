@@ -3601,6 +3601,66 @@ void PlacementController::recordEngineMoveTargets(const std::vector<LayoutTransa
     }
 }
 
+QString PlacementController::takePendingEngineScreen(ViewId id, const QString& currentScreen,
+                                                     const QHash<std::uint64_t, std::uint64_t>* extraHolders)
+{
+    const QString own = m_pendingEngineScreen.take(id.raw);
+    if (!own.isEmpty() && own == currentScreen) {
+        return own;
+    }
+    if (!m_compositor || currentScreen.isEmpty()) {
+        return own;
+    }
+    const auto matchPeer = [&](ViewId peer) -> QString {
+        if (!peer.isValid() || peer == id) {
+            return {};
+        }
+        const auto it = m_pendingEngineScreen.find(peer.raw);
+        if (it == m_pendingEngineScreen.end() || *it != currentScreen) {
+            return {};
+        }
+        const QString dest = *it;
+        if (!m_compositor->layoutTransactions().entryFor(peer)) {
+            m_pendingEngineScreen.erase(it);
+        }
+        return dest;
+    };
+    if (const ViewHot* const vh = m_compositor->views().hot(id)) {
+        if (const TabGroupCold* const group = m_compositor->tabGroups().cold(vh->tabGroup)) {
+            for (const ViewId member : group->views) {
+                if (const QString dest = matchPeer(member); !dest.isEmpty()) {
+                    return dest;
+                }
+            }
+        }
+    }
+    const auto searchHolders = [&](const QHash<std::uint64_t, std::uint64_t>& holders) -> QString {
+        const std::uint64_t priorHolderRaw = holders.value(id.raw, id.raw);
+        if (const QString dest = matchPeer(ViewId{priorHolderRaw}); !dest.isEmpty()) {
+            return dest;
+        }
+        for (auto it = holders.cbegin(); it != holders.cend(); ++it) {
+            if (it.value() == priorHolderRaw) {
+                if (const QString dest = matchPeer(ViewId{it.key()}); !dest.isEmpty()) {
+                    return dest;
+                }
+            }
+        }
+        return {};
+    };
+    // Before onTabGroupsChanged runs (e.g. during removeViewFromTabGroup() or 2-tab dissolution), m_tileHolders still
+    // records the prior group membership.
+    if (const QString dest = searchHolders(m_tileHolders); !dest.isEmpty()) {
+        return dest;
+    }
+    if (extraHolders) {
+        if (const QString dest = searchHolders(*extraHolders); !dest.isEmpty()) {
+            return dest;
+        }
+    }
+    return own;
+}
+
 RectI PlacementController::restatedFrame(ViewId view, const RectI& frame, OutputId output) const
 {
     const OutputHot* const hot = m_compositor->isViewMaximized(view) ? m_compositor->outputs().hot(output) : nullptr;
@@ -6652,7 +6712,7 @@ void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geom
         updateWaitingRules(id);
     }
     if (screenChanged) {
-        const QString pendingEngine = m_pendingEngineScreen.take(id.raw);
+        const QString pendingEngine = takePendingEngineScreen(id, currentScreen);
         if (pendingEngine == currentScreen) {
             // Engine-initiated layout transaction already accounts for the destination screen.
         } else if (m_screenChangeHandler && m_screenChangeHandler->isScreenChangeInProgress()) {
@@ -8008,6 +8068,61 @@ void PlacementController::handleTabGroupsChanged()
         QSet<std::uint64_t> stripHolders = groups;
         for (const std::uint64_t raw : previousHolders) {
             stripHolders.insert(raw);
+        }
+        QSet<std::uint64_t> screenSyncViews = stripHolders;
+        for (auto it = previousHolders.cbegin(); it != previousHolders.cend(); ++it) {
+            if (!m_tileHolders.contains(it.key())) {
+                screenSyncViews.insert(it.key());
+            }
+        }
+        for (const std::uint64_t raw : std::as_const(screenSyncViews)) {
+            if (!m_liveViews.contains(raw)) {
+                continue;
+            }
+            const ViewId shown = m_compositor->shownTabFor(ViewId{raw});
+            if (!m_liveViews.contains(shown.raw)) {
+                continue;
+            }
+            const QString currentScreen = screenIdForView(shown);
+            if (currentScreen.isEmpty()) {
+                continue;
+            }
+            const QString prevScreen = m_viewLastScreen.value(shown.raw);
+            const bool isNewScreen = (currentScreen != prevScreen);
+            const bool screenChanged = isNewScreen && !prevScreen.isEmpty();
+            if (isNewScreen) {
+                m_viewLastScreen.insert(shown.raw, currentScreen);
+            }
+            if (screenChanged) {
+                m_host.notifyWindowChanged(shown, PhosphorCompositor::WindowChangeFlags::Output);
+            }
+            if (isNewScreen) {
+                updateWaitingRules(shown);
+            }
+            if (screenChanged) {
+                const QString pendingEngine = takePendingEngineScreen(shown, currentScreen, &previousHolders);
+                if (pendingEngine == currentScreen) {
+                    // Engine-initiated layout transaction already accounts for the destination screen.
+                } else if (m_screenChangeHandler && m_screenChangeHandler->isScreenChangeInProgress()) {
+                    m_screenChangeHandler->deferCrossing(PhosphorHost::toWindowId(shown), prevScreen);
+                } else if (!m_dragTracker || m_dragTracker->draggedWindow() != PhosphorHost::toWindowId(shown)) {
+                    handleWindowScreenCrossing(shown, prevScreen, currentScreen);
+                }
+            }
+            if (m_compositor && m_liveViews.contains(shown.raw)
+                && (screenChanged || m_ruleScreens.value(shown.raw) != engineScreenForView(shown))) {
+                evaluateWindowRules(shown, /*isInitialOpen=*/false);
+            }
+            const ViewHot* const shownVh = m_compositor->views().hot(shown);
+            if (const TabGroupCold* const group =
+                    shownVh ? m_compositor->tabGroups().cold(shownVh->tabGroup) : nullptr) {
+                for (const ViewId member : group->views) {
+                    if (member == shown || m_compositor->layoutTransactions().entryFor(member)) {
+                        continue;
+                    }
+                    m_pendingEngineScreen.remove(member.raw);
+                }
+            }
         }
         for (const std::uint64_t raw : std::as_const(stripHolders)) {
             if (!m_liveViews.contains(raw)) {

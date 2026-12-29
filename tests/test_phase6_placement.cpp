@@ -25,6 +25,7 @@
 #include <PhosphorEngineRuntime/ScrollingService.h>
 #include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/SettingsService.h>
+#include <PhosphorEngineRuntime/ShortcutManager.h>
 #include <PhosphorEngineRuntime/SnapService.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
@@ -30882,6 +30883,692 @@ return plugin
             QCOMPARE(vh->geometry.x, frame.x);
             QCOMPARE(vh->geometry.width, frame.width);
         }
+    }
+
+    /// A tab group moves from OUT-1 to OUT-2 by shortcut, and the user activates another tab before the first client
+    /// answers its configure. The newly shown tab gets OUT-2 and its matching workspace, stays visible, and keeps
+    /// focus.
+    void testTabShownWhileGroupMovesToOutput_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<bool>("perOutput");
+        QTest::addColumn<bool>("hiddenOnTarget");
+        for (const char* const mode : {"snapping", "tiling", "scrolling"}) {
+            const QString name = QString::fromLatin1(mode);
+            QTest::newRow((name + QStringLiteral(", shared workspaces")).toLatin1().constData())
+                << name << false << false;
+            QTest::newRow((name + QStringLiteral(", per-output workspaces")).toLatin1().constData())
+                << name << true << false;
+            QTest::newRow((name + QStringLiteral(", per-output, hidden tab already on target")).toLatin1().constData())
+                << name << true << true;
+        }
+    }
+    void testTabShownWhileGroupMovesToOutput()
+    {
+        QFETCH(const QString, mode);
+        QFETCH(const bool, perOutput);
+        QFETCH(const bool, hiddenOnTarget);
+
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tabmoveout")));
+        if (perOutput) {
+            f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        }
+        QVERIFY(f.settle());
+
+        const OutputId outA = f.comp.outputByName("OUT-1");
+        const OutputId outB = f.comp.outputByName("OUT-2");
+        QVERIFY(outA.isValid() && outB.isValid() && outA != outB);
+        const WorkspaceId wsA = f.comp.activeWorkspaceForOutput(outA);
+        const WorkspaceId wsB = f.comp.activeWorkspaceForOutput(outB);
+        QVERIFY(wsA.isValid() && wsB.isValid());
+        if (perOutput) {
+            QVERIFY(wsA != wsB);
+        } else {
+            QCOMPARE(wsA, wsB);
+        }
+        const int desktopA = static_cast<int>(f.comp.workspacePosition(wsA));
+        const int desktopB = static_cast<int>(f.comp.workspacePosition(wsB));
+        QVERIFY(desktopA > 0 && desktopB > 0);
+
+        auto* const layouts = f.placement->runtime()->layoutService();
+        QString rightZoneA;
+        QString leftZoneB;
+        const auto assignLastColumn = [&](const QString& screen, int desktop, bool wantLast) -> QString {
+            const QString layoutId = layouts->createLayout(QStringLiteral("TwoColumns"), QStringLiteral("columns"));
+            layouts->setAssignmentEntry(screen, desktop, QString(), 0, layoutId, QString());
+            layouts->applyAssignmentChanges();
+            const QJsonArray zones = QJsonDocument::fromJson(layouts->getLayout(layoutId).toUtf8())
+                                         .object()
+                                         .value(QLatin1String("zones"))
+                                         .toArray();
+            if (zones.isEmpty()) {
+                return {};
+            }
+            return (wantLast ? zones.last() : zones.first()).toObject().value(QLatin1String("id")).toString();
+        };
+        if (mode == QLatin1String("snapping")) {
+            rightZoneA = assignLastColumn(QStringLiteral("OUT-1"), desktopA, /*wantLast=*/true);
+            leftZoneB = assignLastColumn(QStringLiteral("OUT-2"), desktopB, /*wantLast=*/false);
+            QVERIFY(!rightZoneA.isEmpty() && !leftZoneB.isEmpty());
+        } else if (mode == QLatin1String("tiling")) {
+            layouts->setAssignmentEntry(QStringLiteral("OUT-1"), desktopA, QString(), 1, QString(),
+                                        QStringLiteral("p6-test-split"));
+            layouts->setAssignmentEntry(QStringLiteral("OUT-2"), desktopB, QString(), 1, QString(),
+                                        QStringLiteral("p6-test-split"));
+            layouts->applyAssignmentChanges();
+        } else {
+            layouts->setAssignmentEntry(QStringLiteral("OUT-1"), desktopA, QString(), 2, QString(), QString());
+            layouts->setAssignmentEntry(QStringLiteral("OUT-2"), desktopB, QString(), 2, QString(), QString());
+            layouts->applyAssignmentChanges();
+        }
+        QVERIFY(f.settle());
+
+        QVERIFY(f.open(0, "app.tabmove.a", 400, 300));
+        const ViewId tab0 = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.tabmove.b", 400, 300));
+        const ViewId tab1 = f.comp.stackingOrder().back();
+        QVERIFY(tab0 != tab1);
+
+        const TabGroupId group = f.comp.createTabGroup(tab0);
+        QVERIFY(group.isValid());
+        QVERIFY(f.comp.addViewToTabGroup(group, tab1));
+        QVERIFY(f.comp.activateTabInGroup(group, tab0));
+        f.comp.focusView(tab0);
+        QVERIFY(f.settle());
+
+        if (mode == QLatin1String("snapping")) {
+            QVERIFY(f.snapTo(tab0, rightZoneA, QStringLiteral("OUT-1")));
+            QVERIFY(f.settle());
+        }
+
+        if (hiddenOnTarget) {
+            // Put tab1 on OUT-2 while active, then return the group to OUT-1 with tab0 active so hidden tab1 stays
+            // assigned to OUT-2 and its active workspace.
+            QVERIFY(f.comp.activateTabInGroup(group, tab1));
+            QVERIFY(f.settle());
+            if (mode == QLatin1String("snapping")) {
+                QVERIFY(f.snapTo(tab1, leftZoneB, QStringLiteral("OUT-2")));
+            } else {
+                Q_EMIT f.placement->runtime()->shortcutManager()->moveWindowRequested(
+                    PhosphorEngineRuntime::NavigationDirection::Right);
+                QVERIFY(f.settle());
+            }
+            QCOMPARE(f.comp.views().hot(tab1)->output, outB);
+            QCOMPARE(f.comp.views().hot(tab1)->workspace, wsB);
+
+            QVERIFY(f.comp.activateTabInGroup(group, tab0));
+            QVERIFY(f.settle());
+            if (mode == QLatin1String("snapping")) {
+                QVERIFY(f.snapTo(tab0, rightZoneA, QStringLiteral("OUT-1")));
+            } else {
+                Q_EMIT f.placement->runtime()->shortcutManager()->moveWindowRequested(
+                    PhosphorEngineRuntime::NavigationDirection::Left);
+                QVERIFY(f.settle());
+            }
+            QCOMPARE(f.comp.views().hot(tab0)->output, outA);
+            QCOMPARE(f.comp.views().hot(tab0)->workspace, wsA);
+            QCOMPARE(f.comp.views().hot(tab1)->output, outB);
+            QCOMPARE(f.comp.views().hot(tab1)->workspace, wsB);
+        }
+
+        f.comp.focusView(tab0);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(tab0)->output, outA);
+        QCOMPARE(f.comp.views().hot(tab0)->workspace, wsA);
+        QCOMPARE(f.comp.activeView(), tab0);
+
+        // Send the group from OUT-1 to OUT-2 by shortcut, and pump events without answering tab0's configure so the
+        // layout transaction stays open and waiting.
+        Q_EMIT f.placement->runtime()->shortcutManager()->moveWindowRequested(
+            PhosphorEngineRuntime::NavigationDirection::Right);
+        QCoreApplication::processEvents();
+        f.client.pump(f.comp);
+
+        const LayoutTransactionEntry* const waiting = f.comp.layoutTransactions().entryFor(tab0);
+        QVERIFY(waiting != nullptr);
+        QCOMPARE(waiting->output, outB);
+        QCOMPARE(f.comp.views().hot(tab0)->output, outA);
+        const RectI expectedFrame = waiting->placeFrame;
+        QVERIFY(!expectedFrame.isEmpty());
+
+        // Switch to the other tab before tab0's client acks its configure.
+        QVERIFY(f.comp.activateTabInGroup(group, tab1));
+        const ViewHot* const shownImmediate = f.comp.views().hot(tab1);
+        QVERIFY(shownImmediate != nullptr);
+        QCOMPARE(shownImmediate->output, outB);
+        QCOMPARE(shownImmediate->workspace, wsB);
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(tab1));
+        QCOMPARE(f.comp.activeView(), tab1);
+        QCOMPARE(f.comp.viewFrameGeometry(tab1), expectedFrame);
+
+        // Settling after the switch keeps tab1 on OUT-2 with its workspace, visibility, focus, and placement intact.
+        QVERIFY(f.settle());
+        const ViewHot* const shownSettled = f.comp.views().hot(tab1);
+        QVERIFY(shownSettled != nullptr);
+        QCOMPARE(shownSettled->output, outB);
+        QCOMPARE(shownSettled->workspace, wsB);
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(tab1));
+        QCOMPARE(f.comp.activeView(), tab1);
+        QCOMPARE(f.comp.viewFrameGeometry(tab1), expectedFrame);
+        if (mode == QLatin1String("snapping")) {
+            QCOMPARE(f.placement->runtime()->windowTracker()->service()->screenForWindow(
+                         f.placement->canonicalIdForView(tab0)),
+                     QStringLiteral("OUT-2"));
+            QVERIFY(!f.placement->runtime()
+                         ->windowTracker()
+                         ->getZoneForWindow(f.placement->canonicalIdForView(tab0))
+                         .isEmpty());
+        } else if (mode == QLatin1String("tiling")) {
+            QCOMPARE(
+                f.placement->runtime()->autotileEngine()->heldScreenForWindow(f.placement->canonicalIdForView(tab0)),
+                QStringLiteral("OUT-2"));
+        } else {
+            QCOMPARE(f.placement->runtime()->scrollEngine()->heldScreenForWindow(f.placement->canonicalIdForView(tab0)),
+                     QStringLiteral("OUT-2"));
+        }
+    }
+
+    /// A hidden tab whose geometry already equals the target frame on OUT-2 still receives OUT-2 and its matching
+    /// workspace when activated before the active tab's layout transaction completes, clears any stale OUT-1 crop
+    /// before updating surface outputs, and updates engine screen tracking.
+    void testShownTabWithUnchangedGeometryGetsNewOutput_data()
+    {
+        QTest::addColumn<bool>("perOutput");
+        QTest::addColumn<bool>("scrolling");
+        QTest::newRow("shared workspaces, snapping") << false << false;
+        QTest::newRow("per-output workspaces, snapping") << true << false;
+        QTest::newRow("shared workspaces, scrolling") << false << true;
+        QTest::newRow("per-output workspaces, scrolling") << true << true;
+    }
+    void testShownTabWithUnchangedGeometryGetsNewOutput()
+    {
+        QFETCH(const bool, perOutput);
+        QFETCH(const bool, scrolling);
+
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tabsamegeom")));
+        if (perOutput) {
+            f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        }
+        QVERIFY(f.settle());
+
+        const OutputId outA = f.comp.outputByName("OUT-1");
+        const OutputId outB = f.comp.outputByName("OUT-2");
+        QVERIFY(outA.isValid() && outB.isValid() && outA != outB);
+        const WorkspaceId wsA = f.comp.activeWorkspaceForOutput(outA);
+        const WorkspaceId wsB = f.comp.activeWorkspaceForOutput(outB);
+        QVERIFY(wsA.isValid() && wsB.isValid());
+        if (perOutput) {
+            QVERIFY(wsA != wsB);
+        }
+
+        if (scrolling) {
+            f.placement->runtime()->settings()->setScrollingCropStraddlers(true);
+            auto* const layouts = f.placement->runtime()->layoutService();
+            layouts->setAssignmentEntry(QStringLiteral("OUT-1"), static_cast<int>(f.comp.workspacePosition(wsA)),
+                                        QString(), 2, QString(), QString());
+            layouts->setAssignmentEntry(QStringLiteral("OUT-2"), static_cast<int>(f.comp.workspacePosition(wsB)),
+                                        QString(), 2, QString(), QString());
+            layouts->applyAssignmentChanges();
+            QVERIFY(f.settle());
+        }
+
+        QVERIFY(f.open(0, "app.samegeom.a", 400, 300));
+        const ViewId tab0 = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.samegeom.b", 400, 300));
+        const ViewId tab1 = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(tab0, false);
+        f.comp.setViewServerDecorations(tab1, false);
+        const TabGroupId group = f.comp.createTabGroup(tab0);
+        QVERIFY(group.isValid());
+        QVERIFY(f.comp.addViewToTabGroup(group, tab1));
+        QVERIFY(f.comp.activateTabInGroup(group, tab0));
+        f.comp.focusView(tab0);
+        QVERIFY(f.settle());
+
+        const RectI frameOnB{1260, 40, 500, 520};
+        const RectI contentOnB = f.comp.placeGeometry(tab1, frameOnB);
+        QVERIFY(!contentOnB.isEmpty());
+        const RectI tab0ContentOnB = f.comp.placeGeometry(tab0, frameOnB);
+        QVERIFY(tab0ContentOnB != f.comp.views().hot(tab0)->geometry);
+
+        // Pre-position hidden tab1 so its geometry already matches contentOnB while its output is still OUT-1.
+        QVERIFY(f.comp.setViewGeometry(tab1, contentOnB, /*interactive=*/false, /*forceConfigure=*/false,
+                                       /*skipAnimation=*/true, outA));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(tab1)->geometry, contentOnB);
+        QCOMPARE(f.comp.views().hot(tab1)->output, outA);
+        QCOMPARE(f.comp.views().hot(tab1)->workspace, wsA);
+        QCOMPARE(f.comp.views().hot(tab0)->output, outA);
+        QCOMPARE(f.comp.views().hot(tab0)->workspace, wsA);
+        if (scrolling) {
+            QCOMPARE(f.comp.viewCrop(tab1), f.comp.outputs().hot(outA)->logicalGeometry);
+        }
+
+        // Open a waiting layout transaction that moves tab0 to frameOnB on OUT-2, without acking tab0's configure.
+        const LayoutTransactionTarget target{
+            .view = tab0,
+            .targetGeometry = tab0ContentOnB,
+            .resizing = false,
+            .placeFrame = frameOnB,
+            .output = outB,
+        };
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1),
+                                              std::uint64_t{5'000'000'000})
+                != 0);
+        QVERIFY(f.comp.layoutTransactions().entryFor(tab0) != nullptr);
+        QCOMPARE(f.comp.views().hot(tab0)->output, outA);
+
+        // Activate tab1 while tab1->geometry already equals contentOnB.
+        QVERIFY(f.comp.activateTabInGroup(group, tab1));
+        const ViewHot* const shown = f.comp.views().hot(tab1);
+        QVERIFY(shown != nullptr);
+        QCOMPARE(shown->output, outB);
+        QCOMPARE(shown->workspace, wsB);
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(tab1));
+        QCOMPARE(f.comp.activeView(), tab1);
+        const SurfaceHot* const shownSurface = f.comp.surfaces().hot(shown->surface);
+        QVERIFY(shownSurface != nullptr);
+        const std::uint64_t outBBit = std::uint64_t{1} << f.comp.outputs().hot(outB)->bitIndex;
+        QCOMPARE(shownSurface->committed.primaryOutput, outB);
+        QVERIFY((shownSurface->committed.activeOutputsMask & outBBit) != 0);
+
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(tab1)->output, outB);
+        QCOMPARE(f.comp.views().hot(tab1)->workspace, wsB);
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(tab1));
+        QCOMPARE(f.comp.activeView(), tab1);
+        const SurfaceHot* const settledSurface = f.comp.surfaces().hot(f.comp.views().hot(tab1)->surface);
+        QVERIFY(settledSurface != nullptr);
+        QCOMPARE(settledSurface->committed.primaryOutput, outB);
+        QVERIFY((settledSurface->committed.activeOutputsMask & outBBit) != 0);
+        if (scrolling) {
+            QCOMPARE(f.placement->runtime()->scrollEngine()->heldScreenForWindow(f.placement->canonicalIdForView(tab0)),
+                     QStringLiteral("OUT-2"));
+        }
+    }
+
+    /// Removing the active tab while a cross-output layout transaction is waiting moves the newly shown tab to OUT-2,
+    /// updates group workspace in a 3-tab group, and triggers no spurious screen crossing.
+    void testRemoveActiveTabDuringCrossOutputTransaction_data()
+    {
+        QTest::addColumn<int>("tabCount");
+        QTest::addColumn<bool>("unchangedGeometry");
+        QTest::newRow("2-tab dissolve") << 2 << false;
+        QTest::newRow("2-tab dissolve, unchanged geometry") << 2 << true;
+        QTest::newRow("3-tab active removal") << 3 << false;
+    }
+    void testRemoveActiveTabDuringCrossOutputTransaction()
+    {
+        QFETCH(const int, tabCount);
+        QFETCH(const bool, unchangedGeometry);
+
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-removetabtx")));
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        QVERIFY(f.settle());
+
+        const OutputId outA = f.comp.outputByName("OUT-1");
+        const OutputId outB = f.comp.outputByName("OUT-2");
+        QVERIFY(outA.isValid() && outB.isValid() && outA != outB);
+        const WorkspaceId wsA = f.comp.activeWorkspaceForOutput(outA);
+        const WorkspaceId wsB = f.comp.activeWorkspaceForOutput(outB);
+        QVERIFY(wsA.isValid() && wsB.isValid() && wsA != wsB);
+
+        auto* const layouts = f.placement->runtime()->layoutService();
+        layouts->setAssignmentEntry(QStringLiteral("OUT-1"), static_cast<int>(f.comp.workspacePosition(wsA)), QString(),
+                                    2, QString(), QString());
+        layouts->setAssignmentEntry(QStringLiteral("OUT-2"), static_cast<int>(f.comp.workspacePosition(wsB)), QString(),
+                                    2, QString(), QString());
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.settle());
+
+        QVERIFY(f.open(0, "app.remtab.a", 400, 300));
+        const ViewId tab0 = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.remtab.b", 400, 300));
+        const ViewId tab1 = f.comp.stackingOrder().back();
+        ViewId tab2;
+        if (tabCount == 3) {
+            QVERIFY(f.open(2, "app.remtab.c", 400, 300));
+            tab2 = f.comp.stackingOrder().back();
+        }
+
+        const TabGroupId group = f.comp.createTabGroup(tab0);
+        QVERIFY(group.isValid());
+        QVERIFY(f.comp.addViewToTabGroup(group, tab1));
+        if (tabCount == 3) {
+            QVERIFY(f.comp.addViewToTabGroup(group, tab2));
+        }
+        QVERIFY(f.comp.activateTabInGroup(group, tab0));
+        f.comp.focusView(tab0);
+        QVERIFY(f.settle());
+
+        // Move the group from OUT-1 to OUT-2 by shortcut without acking tab0's configure.
+        Q_EMIT f.placement->runtime()->shortcutManager()->moveWindowRequested(
+            PhosphorEngineRuntime::NavigationDirection::Right);
+        QCoreApplication::processEvents();
+        f.client.pump(f.comp);
+
+        const LayoutTransactionEntry* const waiting = f.comp.layoutTransactions().entryFor(tab0);
+        QVERIFY(waiting != nullptr);
+        QCOMPARE(waiting->output, outB);
+        QCOMPARE(f.comp.views().hot(tab0)->output, outA);
+        QCOMPARE(f.placement->runtime()->scrollEngine()->heldScreenForWindow(f.placement->canonicalIdForView(tab0)),
+                 QStringLiteral("OUT-2"));
+
+        if (unchangedGeometry) {
+            // Keep tab1 on OUT-1 with CSD (zero frame insets once ungrouped) at the destination frame geometry so
+            // removeViewFromTabGroup() moves tab1 to OUT-2 without changing its geometry (taking the
+            // !willMoveGeometry branch of placeShownTab() and exercising handleTabGroupsChanged() +
+            // previousHolders in takePendingEngineScreen()).
+            f.comp.setViewServerDecorations(tab1, false);
+            const RectI destGeom = waiting->placeFrame;
+            QVERIFY(!destGeom.isEmpty());
+            QVERIFY(f.comp.setViewGeometry(tab1, destGeom, /*interactive=*/false, /*forceConfigure=*/false,
+                                           /*skipAnimation=*/true, outA));
+            QCOMPARE(f.comp.views().hot(tab1)->output, outA);
+            QCOMPARE(f.comp.views().hot(tab1)->geometry, destGeom);
+        }
+
+        int tab1GeomChanges = 0;
+        const QMetaObject::Connection geomConn = QObject::connect(
+            f.placement.get(), &PlacementController::viewGeometryChanged, f.placement.get(), [&](ViewId changedId) {
+                if (changedId == tab1) {
+                    ++tab1GeomChanges;
+                }
+            });
+
+        // Remove the active tab while its cross-output transaction is still waiting.
+        QVERIFY(f.comp.removeViewFromTabGroup(tab0));
+        QObject::disconnect(geomConn);
+        if (unchangedGeometry) {
+            QCOMPARE(tab1GeomChanges, 0);
+        }
+        QCOMPARE(f.comp.views().hot(tab1)->output, outB);
+        QCOMPARE(f.comp.views().hot(tab1)->workspace, wsB);
+        QVERIFY(f.comp.layoutTransactions().entryFor(tab0) != nullptr);
+        QCOMPARE(f.comp.layoutTransactions().entryFor(tab0)->output, outB);
+        if (tabCount == 3) {
+            const TabGroupHot* const gh = f.comp.tabGroups().hot(group);
+            QVERIFY(gh != nullptr);
+            QCOMPARE(gh->activeView, tab1);
+            QCOMPARE(gh->workspace, wsB);
+        } else {
+            QVERIFY(!f.comp.views().hot(tab1)->tabGroup.isValid());
+        }
+
+        // Settling completes tab0's transaction cleanly on OUT-2 with no spurious crossing.
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(tab0)->output, outB);
+        QCOMPARE(f.comp.views().hot(tab0)->workspace, wsB);
+        QCOMPARE(f.comp.views().hot(tab1)->output, outB);
+        QCOMPARE(f.comp.views().hot(tab1)->workspace, wsB);
+        QCOMPARE(f.placement->runtime()->scrollEngine()->heldScreenForWindow(f.placement->canonicalIdForView(tab0)),
+                 QStringLiteral("OUT-2"));
+        QCOMPARE(f.placement->runtime()->scrollEngine()->heldScreenForWindow(f.placement->canonicalIdForView(tab1)),
+                 QStringLiteral("OUT-2"));
+        if (tabCount == 3) {
+            const TabGroupHot* const gh = f.comp.tabGroups().hot(group);
+            QVERIFY(gh != nullptr);
+            QCOMPARE(gh->workspace, wsB);
+        }
+    }
+
+    /// A waiting layout transaction targeting a disabled or removed output does not pull a newly shown tab onto a dead
+    /// output; tabFrames() and tabPlace() agree and keep the tab on a live enabled output.
+    void testWaitingTransactionOnDisabledOrRemovedOutputStaysOnLiveOutput_data()
+    {
+        QTest::addColumn<bool>("removeOutput");
+        QTest::addColumn<bool>("unackedGeometryConfigure");
+        QTest::newRow("disabled target output") << false << false;
+        QTest::newRow("removed target output") << true << false;
+        QTest::newRow("disabled target output, unacked setViewGeometry") << false << true;
+        QTest::newRow("removed target output, unacked setViewGeometry") << true << true;
+    }
+    void testWaitingTransactionOnDisabledOrRemovedOutputStaysOnLiveOutput()
+    {
+        QFETCH(const bool, removeOutput);
+        QFETCH(const bool, unackedGeometryConfigure);
+
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-deadtarget")));
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        QVERIFY(f.settle());
+
+        const OutputId outA = f.comp.outputByName("OUT-1");
+        const OutputId outB = f.comp.outputByName("OUT-2");
+        QVERIFY(outA.isValid() && outB.isValid() && outA != outB);
+        const WorkspaceId wsA = f.comp.activeWorkspaceForOutput(outA);
+        const WorkspaceId wsB = f.comp.activeWorkspaceForOutput(outB);
+        QVERIFY(wsA.isValid() && wsB.isValid() && wsA != wsB);
+
+        auto* const layouts = f.placement->runtime()->layoutService();
+        layouts->setAssignmentEntry(QStringLiteral("OUT-1"), static_cast<int>(f.comp.workspacePosition(wsA)), QString(),
+                                    2, QString(), QString());
+        layouts->setAssignmentEntry(QStringLiteral("OUT-2"), static_cast<int>(f.comp.workspacePosition(wsB)), QString(),
+                                    2, QString(), QString());
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.settle());
+
+        QVERIFY(f.open(0, "app.deadtarget.a", 400, 300));
+        const ViewId tab0 = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.deadtarget.b", 400, 300));
+        const ViewId tab1 = f.comp.stackingOrder().back();
+        const TabGroupId group = f.comp.createTabGroup(tab0);
+        QVERIFY(group.isValid());
+        QVERIFY(f.comp.addViewToTabGroup(group, tab1));
+        QVERIFY(f.comp.activateTabInGroup(group, tab0));
+        f.comp.focusView(tab0);
+        QVERIFY(f.settle());
+
+        if (unackedGeometryConfigure) {
+            RectI resizedOnA = f.comp.views().hot(tab0)->geometry;
+            resizedOnA.width = std::max(100, resizedOnA.width - 20);
+            QVERIFY(f.comp.setViewGeometry(tab0, resizedOnA));
+            QVERIFY(f.comp.views().hot(tab0)->geometryConfigureSerial != 0);
+        }
+
+        const RectI frameOnA = f.comp.viewFrameGeometry(tab0);
+        const RectI frameOnB{1260, 40, 500, 520};
+        const RectI contentOnB = f.comp.placeGeometry(tab0, frameOnB);
+        QVERIFY(!contentOnB.isEmpty());
+
+        const LayoutTransactionTarget target{
+            .view = tab0,
+            .targetGeometry = contentOnB,
+            .resizing = false,
+            .placeFrame = frameOnB,
+            .output = outB,
+        };
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1),
+                                              std::uint64_t{5'000'000'000})
+                != 0);
+        QVERIFY(f.comp.layoutTransactions().entryFor(tab0) != nullptr);
+
+        if (removeOutput) {
+            QVERIFY(f.comp.removeOutput(outB));
+        } else {
+            QVERIFY(f.comp.setOutputEnabled(outB, false));
+        }
+        QVERIFY(f.comp.layoutTransactions().entryFor(tab0) != nullptr);
+
+        QVERIFY(f.comp.activateTabInGroup(group, tab1));
+        const ViewHot* const shown = f.comp.views().hot(tab1);
+        QVERIFY(shown != nullptr);
+        QCOMPARE(shown->output, outA);
+        QCOMPARE(shown->workspace, wsA);
+        QCOMPARE(f.comp.viewFrameGeometry(tab1), frameOnA);
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(tab1));
+
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(tab1)->output, outA);
+        QCOMPARE(f.comp.views().hot(tab1)->workspace, wsA);
+        QVERIFY(f.comp.viewFrameGeometry(tab1).intersects(f.comp.outputs().hot(outA)->logicalGeometry));
+    }
+
+    /// Switching to a hidden tab while the active tab is fullscreen on another output resolves the hidden tab's output
+    /// and workspace from fullscreenHomeOutput so the per-output workspace invariant holds.
+    void testCrossOutputFullscreenActiveTabSwitchResolvesHomeWorkspace()
+    {
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-fshome")));
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        QVERIFY(f.settle());
+
+        const OutputId outA = f.comp.outputByName("OUT-1");
+        const OutputId outB = f.comp.outputByName("OUT-2");
+        QVERIFY(outA.isValid() && outB.isValid() && outA != outB);
+        const WorkspaceId wsA = f.comp.activeWorkspaceForOutput(outA);
+        const WorkspaceId wsB = f.comp.activeWorkspaceForOutput(outB);
+        QVERIFY(wsA.isValid() && wsB.isValid() && wsA != wsB);
+
+        QVERIFY(f.open(0, "app.fshome.a", 400, 300));
+        const ViewId tab0 = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.fshome.b", 400, 300));
+        const ViewId tab1 = f.comp.stackingOrder().back();
+        const TabGroupId group = f.comp.createTabGroup(tab0);
+        QVERIFY(group.isValid());
+        QVERIFY(f.comp.addViewToTabGroup(group, tab1));
+        QVERIFY(f.comp.activateTabInGroup(group, tab0));
+        f.comp.focusView(tab0);
+        QVERIFY(f.settle());
+
+        QVERIFY(f.comp.setViewFullscreen(tab0, true, /*forceConfigure=*/false, outB));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(tab0)->output, outB);
+        QCOMPARE(f.comp.views().hot(tab0)->fullscreenHomeOutput, outA);
+
+        QVERIFY(f.comp.activateTabInGroup(group, tab1));
+        const ViewHot* const shown = f.comp.views().hot(tab1);
+        QVERIFY(shown != nullptr);
+        QCOMPARE(shown->output, outA);
+        QCOMPARE(shown->workspace, wsA);
+        QCOMPARE(f.comp.workspaces().hot(shown->workspace)->output, shown->output);
+        QCOMPARE(f.comp.tabGroups().hot(group)->workspace, wsA);
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(tab1));
+
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(tab1)->output, outA);
+        QCOMPARE(f.comp.views().hot(tab1)->workspace, wsA);
+        QCOMPARE(f.comp.workspaces().hot(f.comp.views().hot(tab1)->workspace)->output,
+                 f.comp.views().hot(tab1)->output);
+        QCOMPARE(f.comp.tabGroups().hot(group)->workspace, wsA);
+    }
+
+    /// Cancelling the previous active tab's layout transaction on tab switch clears XDG_TOPLEVEL_STATE_RESIZING,
+    /// drains any unlocked commit, and lets a multi-window transaction complete for remaining committed peers.
+    void testTabSwitchCancelsResizingAndCompletesMultiWindowTransaction_data()
+    {
+        QTest::addColumn<bool>("tab0CommittedFirst");
+        QTest::newRow("peer committed, tab0 uncommitted") << false;
+        QTest::newRow("tab0 committed and locked, peer uncommitted") << true;
+    }
+    void testTabSwitchCancelsResizingAndCompletesMultiWindowTransaction()
+    {
+        QFETCH(const bool, tab0CommittedFirst);
+
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-multitx")));
+        QVERIFY(f.settle());
+
+        const OutputId outA = f.comp.outputByName("OUT-1");
+        const OutputId outB = f.comp.outputByName("OUT-2");
+        QVERIFY(outA.isValid() && outB.isValid() && outA != outB);
+
+        QVERIFY(f.open(0, "app.multitx.a", 400, 300));
+        const ViewId tab0 = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.multitx.b", 400, 300));
+        const ViewId tab1 = f.comp.stackingOrder().back();
+        QVERIFY(f.open(2, "app.multitx.other", 360, 260));
+        const ViewId other = f.comp.stackingOrder().back();
+
+        const TabGroupId group = f.comp.createTabGroup(tab0);
+        QVERIFY(group.isValid());
+        QVERIFY(f.comp.addViewToTabGroup(group, tab1));
+        QVERIFY(f.comp.activateTabInGroup(group, tab0));
+        f.comp.focusView(tab0);
+        QVERIFY(f.settle());
+
+        const RectI tab0Before = f.comp.views().hot(tab0)->geometry;
+        const RectI tab0FrameOnB{1260, 40, 520, 420};
+        const RectI tab0Target = f.comp.placeGeometry(tab0, tab0FrameOnB);
+        const RectI otherTarget{80, 120, 480, 340};
+        QVERIFY(tab0Target != tab0Before);
+        QVERIFY(otherTarget != f.comp.views().hot(other)->geometry);
+
+        const std::array<LayoutTransactionTarget, 2> targets{{
+            LayoutTransactionTarget{
+                .view = tab0,
+                .targetGeometry = tab0Target,
+                .resizing = true,
+                .placeFrame = tab0FrameOnB,
+                .output = outB,
+            },
+            LayoutTransactionTarget{
+                .view = other,
+                .targetGeometry = otherTarget,
+                .resizing = false,
+                .placeFrame = otherTarget,
+                .output = outA,
+            },
+        }};
+        QVERIFY(f.comp.beginLayoutTransaction(targets, std::uint64_t{5'000'000'000}) != 0);
+        f.client.pump(f.comp);
+        QVERIFY(f.windows[0].lastConfigureResizing);
+        QVERIFY(f.comp.layoutTransactions().entryFor(tab0) != nullptr);
+        QVERIFY(f.comp.layoutTransactions().entryFor(other) != nullptr);
+
+        if (tab0CommittedFirst) {
+            QVERIFY(f.windows[0].commitSize(f.client, f.comp, tab0Target.width, tab0Target.height,
+                                            f.windows[0].lastConfigureSerial));
+            const LayoutTransactionEntry* const e0 = f.comp.layoutTransactions().entryFor(tab0);
+            QVERIFY(e0 != nullptr && e0->committed && e0->lockedCommit.isValid());
+            QVERIFY(f.comp.commitQueues().pendingCount(f.comp.views().hot(tab0)->surface) > 0);
+        } else {
+            QVERIFY(f.windows[2].commitSize(f.client, f.comp, otherTarget.width, otherTarget.height,
+                                            f.windows[2].lastConfigureSerial));
+            const LayoutTransactionEntry* const eOther = f.comp.layoutTransactions().entryFor(other);
+            QVERIFY(eOther != nullptr && eOther->committed && eOther->lockedCommit.isValid());
+            QVERIFY(f.comp.views().hot(other)->geometry != otherTarget);
+        }
+
+        // Switching to tab1 cancels tab0 with getsTarget=false, clearing RESIZING, restoring tab0's size, and
+        // draining/completing without overwriting tab0's geometry.
+        QVERIFY(f.comp.activateTabInGroup(group, tab1));
+        QVERIFY(f.comp.layoutTransactions().entryFor(tab0) == nullptr);
+        QCOMPARE(f.comp.views().hot(tab1)->output, outB);
+        QCOMPARE(f.comp.views().hot(tab0)->geometry, tab0Before);
+
+        if (tab0CommittedFirst) {
+            // tab0's unlocked commit drained immediately on cancelView(..., false), while other remains waiting.
+            QCOMPARE(f.comp.commitQueues().pendingCount(f.comp.views().hot(tab0)->surface), std::size_t{0});
+            QVERIFY(f.comp.layoutTransactions().entryFor(other) != nullptr);
+            QVERIFY(f.comp.views().hot(tab0)->croppedLateClient);
+        } else {
+            // Removing tab0 let tryCompleteLayoutTransaction() complete other's committed entry immediately.
+            QVERIFY(!f.comp.layoutTransactions().hasActiveTransaction());
+            QCOMPARE(f.comp.views().hot(other)->geometry, otherTarget);
+            QVERIFY(f.comp.views().hot(tab0)->croppedLateClient);
+        }
+
+        f.client.pump(f.comp);
+        QVERIFY(!f.windows[0].lastConfigureResizing);
+        QCOMPARE(f.windows[0].lastConfigureWidth, tab0Before.width);
+        QCOMPARE(f.windows[0].lastConfigureHeight, tab0Before.height);
+        QCOMPARE(f.comp.views().hot(tab0)->geometry, tab0Before);
+
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(tab0)->geometry, tab0Before);
+        QVERIFY(!f.comp.views().hot(tab0)->croppedLateClient);
+        QCOMPARE(f.comp.views().hot(other)->geometry, otherTarget);
+        QVERIFY(!f.comp.layoutTransactions().hasActiveTransaction());
     }
 };
 
