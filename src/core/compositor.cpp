@@ -2799,11 +2799,63 @@ bool Compositor::commitSurface(SurfaceId id)
     return true;
 }
 
-void Compositor::applyCommitsForSurface(SurfaceId surfaceId)
+void Compositor::applyCommitsBeforeRole(SurfaceId surfaceId)
 {
-    m_commitQueues.drainReadyForSurface(surfaceId, [this](SurfaceId sid, SurfaceStateSnapshot&& ready) {
+    if (m_commitQueues.pendingCount(surfaceId) == 0) {
+        return;
+    }
+    // The surface is not visible without a role, so no commit needs to wait for its fence, its frame or its time. In
+    // the new role, a frame of the old one would be a frame before the first configure.
+    m_wlFifo.forgetBlockedCommits(surfaceId);
+    m_commitQueues.applyAllForSurface(surfaceId, [this](SurfaceId sid, SurfaceStateSnapshot&& ready) {
         applyCommittedSnapshot(sid, std::move(ready));
     });
+    drainCommits();
+}
+
+void Compositor::resetXdgSurfaceBeforeRole(XdgSurfaceId id)
+{
+    XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(id);
+    XdgSurfaceCold* const xdgc = m_xdgSurfaces.cold(id);
+    if (!xdg || !xdgc) {
+        return;
+    }
+    // The xdg_surface can have had another role object before, whose end unmapped it.
+    applyCommitsBeforeRole(xdg->surface);
+    if (SurfaceHot* const sh = m_surfaces.hot(xdg->surface)) {
+        // A frame that applied after the end of that role does not map the new one.
+        sh->committed.mapped = false;
+    }
+    if (SurfaceCold* const sc = m_surfaces.cold(xdg->surface)) {
+        sc->pending.xdgState.hasAckedSerial = false;
+    }
+    xdg->configured = false;
+    xdg->initialConfigureSent = false;
+    xdg->queuedResets = 0;
+    xdgc->configureSerials.reset();
+}
+
+bool Compositor::hasAttachedBuffer(SurfaceId surface) const noexcept
+{
+    const SurfaceHot* const sh = m_surfaces.hot(surface);
+    const SurfaceCold* const sc = m_surfaces.cold(surface);
+    if (!sh || !sc) {
+        return false;
+    }
+    if (sc->pending.bufferAttached && sc->pending.buffer.isValid()) {
+        return true;
+    }
+    const SurfaceStateSnapshot* const waiting = m_commitQueues.newestAttach(surface);
+    return waiting ? waiting->buffer.isValid() : sh->committed.mapped || sh->committed.buffer.isValid();
+}
+
+bool Compositor::isMappedAfterCommits(SurfaceId surface) const noexcept
+{
+    if (const SurfaceStateSnapshot* const waiting = m_commitQueues.newestAttach(surface)) {
+        return waiting->buffer.isValid();
+    }
+    const SurfaceHot* const sh = m_surfaces.hot(surface);
+    return sh && sh->committed.mapped;
 }
 
 void Compositor::drainCommits()
@@ -3184,7 +3236,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         discardUnsignaledRelease();
     }
 
-    if (!isNullBufferUnmap
+    // A buffer that stays after the end of a role does not map the next role of the xdg_surface.
+    const bool keepsUnmapped = xdg && !snapshot.bufferAttached && !sh->committed.mapped;
+    if (!isNullBufferUnmap && !keepsUnmapped
         && (snapshot.bufferAttached || snapshot.scaleChanged || snapshot.transformChanged
             || snapshot.viewportSourceChanged || snapshot.viewportDestChanged || xwaylandScaleChanged)) {
         std::int32_t bufW = 0;
@@ -3569,8 +3623,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             }
         }
 
-        // Send initial preferred output hints and initial configure on the first empty commit after role creation.
-        if (!xdg->initialConfigureSent && !sh->committed.mapped && !isNullBufferUnmap) {
+        // Send initial preferred output hints and initial configure on the first empty commit after role creation. When
+        // another null buffer waits, the first empty commit after that one gets them.
+        if (!xdg->initialConfigureSent && !sh->committed.mapped && !isNullBufferUnmap && xdg->queuedResets == 0) {
             bool sessionRestored = false;
             const RectI restoredGeom = xdg->toplevel.isValid()
                 ? m_xdgSessionManagement.applyPendingRestore(xdg->toplevel, sessionRestored)
@@ -5356,13 +5411,10 @@ void Compositor::destroyXdgPositioner(XdgPositionerId id)
 XdgSurfaceId Compositor::createXdgSurface(SurfaceId surface, wl_resource* resource)
 {
     SurfaceHot* const sh = m_surfaces.hot(surface);
-    const SurfaceCold* const sc = m_surfaces.cold(surface);
-    if (!sh || !sc || sh->xdgSurface.isValid() || sh->role != SurfaceRole::None) {
+    if (!sh || sh->xdgSurface.isValid() || sh->role != SurfaceRole::None || hasAttachedBuffer(surface)) {
         return {};
     }
-    if (sh->committed.buffer.isValid() || (sc->pending.bufferAttached && sc->pending.buffer.isValid())) {
-        return {};
-    }
+    applyCommitsBeforeRole(surface);
     XdgSurfaceHot hot;
     hot.surface = surface;
     XdgSurfaceCold cold;
@@ -5394,6 +5446,7 @@ XdgToplevelId Compositor::createXdgToplevel(XdgSurfaceId xdgSurface, wl_resource
     if (!sh || sh->role != SurfaceRole::None) {
         return {};
     }
+    resetXdgSurfaceBeforeRole(xdgSurface);
 
     const NodeId viewRoot = m_scene.createNode(NodeKind::ViewRoot, m_layerWindows, "view");
     m_scene.setEnabled(viewRoot, false);
@@ -5611,6 +5664,7 @@ XdgPopupId Compositor::createXdgPopup(XdgSurfaceId xdgSurface, XdgSurfaceId pare
     if (!sh || sh->role != SurfaceRole::None) {
         return {};
     }
+    resetXdgSurfaceBeforeRole(xdgSurface);
 
     if (parentXdgSurface.isValid()) {
         const XdgSurfaceHot* const parentXdg = m_xdgSurfaces.hot(parentXdgSurface);
@@ -14100,9 +14154,9 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
     }
     // While a mapped client chooses its size after a state, the geometry is still that of the state, not its own.
     // An unmapped view has its own geometry or none.
-    const RectI ownGeometry = !waiting.isEmpty()         ? waiting
-        : vh->mapped && vh->fitAfterConfigureSerial != 0 ? RectI{}
-                                                         : requestedGeometry(viewId);
+    const RectI ownGeometry = !waiting.isEmpty() ? waiting
+        : vh->mapped && vh->waitsForClientSize() ? RectI{}
+                                                 : requestedGeometry(viewId);
     // The new state decides the size. letClientChooseSize() sets the serial again when the client chooses.
     vh->fitAfterConfigureSerial = 0;
     if (prevMax && !maximized) {
@@ -14253,7 +14307,7 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
         if (fullscreen && !prevFs) {
             vh->preMaximizedGeometry = ownGeometry;
         }
-    } else if (waiting.isEmpty() && vh->mapped && vh->fitAfterConfigureSerial != 0) {
+    } else if (waiting.isEmpty() && vh->mapped && vh->waitsForClientSize()) {
         ownGeometry = {};
     }
     if (tl) {
@@ -14515,7 +14569,7 @@ void Compositor::letClientChooseSize(ViewHot& vh)
     }
     const XdgToplevelHot* const tl = m_xdgToplevels.hot(vh.toplevel);
     const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
-    if (!xdg || !xdg->initialConfigureSent) {
+    if (!xdg || !xdg->initialConfigureSent || xdg->queuedResets > 0) {
         // The initial configure sends the 0x0 and sets the fit.
         vh.fitAfterConfigureSerial = 0;
         vh.fitAtInitialConfigure = true;
@@ -18269,7 +18323,7 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
             if (m_interactiveGrab.clientChooses && !isViewMaximized(m_interactiveGrab.view)
                 && !isViewFullscreen(m_interactiveGrab.view)) {
                 // The state ended and the client chooses its size. The resize waits, and goes on from that size.
-                if (vh->fitAfterConfigureSerial == 0) {
+                if (!vh->waitsForClientSize()) {
                     restartResizeGrab(m_interactiveGrab.view);
                 }
                 return;
@@ -18434,7 +18488,7 @@ void Compositor::restartResizeGrab(ViewId viewId)
         return;
     }
     grab.restarted = true;
-    grab.clientChooses = vh->fitAfterConfigureSerial != 0;
+    grab.clientChooses = vh->waitsForClientSize();
     grab.startPointerX = m_input.pointerX();
     grab.startPointerY = m_input.pointerY();
     grab.startGeometry = vh->geometry;
@@ -18620,7 +18674,7 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
                 if (resizedTl) {
                     resizedTl->resizing = false;
                 }
-                if (keepsClientSize && vh->fitAfterConfigureSerial != 0) {
+                if (keepsClientSize && vh->waitsForClientSize()) {
                     m_layoutTransactions.removeView(*this, grab.view);
                     letClientChooseSize(*vh);
                 } else if (resizedTl) {
@@ -19106,6 +19160,7 @@ LayerSurfaceId Compositor::createLayerSurface(SurfaceId surface, OutputId output
     if (!sh || sh->role != SurfaceRole::None || sh->layerSurface.isValid()) {
         return {};
     }
+    applyCommitsBeforeRole(surface);
 
     LayerSurfaceHot hot;
     hot.surface = surface;
@@ -19393,6 +19448,7 @@ SessionLockSurfaceId Compositor::createSessionLockSurface(SurfaceId surface, Out
     if (!sh || sh->role != SurfaceRole::None || sh->lockSurface.isValid()) {
         return {};
     }
+    applyCommitsBeforeRole(surface);
 
     SessionLockSurfaceHot hot;
     hot.surface = surface;

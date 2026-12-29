@@ -2497,7 +2497,7 @@ RectI Compositor::ownGeometry(ViewId viewId) const noexcept
     if (isViewMaximized(viewId)) {
         return vh->preMaximizedGeometry;
     }
-    if (vh->fitAfterConfigureSerial != 0) {
+    if (vh->waitsForClientSize()) {
         // The geometry is still that of the state that the view left, also when the view closes now.
         return {};
     }

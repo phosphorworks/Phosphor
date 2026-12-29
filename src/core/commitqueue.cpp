@@ -133,6 +133,28 @@ std::size_t CommitQueueManager::pendingCount(SurfaceId surface) const noexcept
     return it == m_queues.end() ? 0 : it->second.size();
 }
 
+const SurfaceStateSnapshot* CommitQueueManager::newestAttach(SurfaceId surface) const noexcept
+{
+    const auto it = m_queues.find(surface);
+    if (it == m_queues.end()) {
+        return nullptr;
+    }
+    const auto commit = std::ranges::find_if(it->second.rbegin(), it->second.rend(), [](const QueuedCommit& entry) {
+        return entry.state.bufferAttached;
+    });
+    return commit == it->second.rend() ? nullptr : &commit->state;
+}
+
+std::size_t CommitQueueManager::applyAllForSurface(SurfaceId surface, const ApplyCallback& onApply)
+{
+    if (const auto it = m_queues.find(surface); it != m_queues.end()) {
+        for (QueuedCommit& entry : it->second) {
+            entry.cachedStateLocks = 0;
+        }
+    }
+    return drainReadyForSurface(surface, onApply);
+}
+
 std::size_t CommitQueueManager::drainReadyForSurface(SurfaceId surface, const ApplyCallback& onApply)
 {
     std::size_t applied = 0;
