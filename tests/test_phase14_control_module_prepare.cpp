@@ -8,11 +8,15 @@
 #include <PhosphorControl/ModuleHost.h>
 #include <PhosphorEngineRuntime/PlacementSettingsHost.h>
 #include <PhosphorIpc/IpcRouter.h>
+#include <PhosphorPlacementControlCore/PlacementHostResolver.h>
 
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QScopeGuard>
@@ -67,7 +71,7 @@ bool stageModuleAndDescriptors(const QTemporaryDir& dir, QString& modulesPathOut
     const QString hostsDir = dataHomeOut + QStringLiteral("/phosphor-works/placement-hosts");
     if (!writeHostDescriptorFile(
             hostsDir, QStringLiteral("phosphor.json"),
-            R"({"Id":"phosphor","Name":"Phosphor","SocketRole":"phosphor-placement","Backend":"json","ConfigPath":"$XDG_CONFIG_HOME/phosphor-works/phosphor/config.json","ConfigVersion":1,"Desktops":["Phosphor"]})")) {
+            R"({"Id":"phosphor","Name":"Phosphor","SocketRole":"phosphor-placement","Backend":"json","ConfigPath":"$XDG_CONFIG_HOME/phosphor-works/phosphor/config.json","ConfigVersion":1,"Desktops":["Phosphor"],"Capabilities":["compositor-outputs","external-window-decorations","virtual-screens"]})")) {
         return false;
     }
     if (!writeHostDescriptorFile(
@@ -261,6 +265,38 @@ private:
     }
 
 private Q_SLOTS:
+    void testShippedHostDescriptorCapabilities()
+    {
+        QFile file(QStringLiteral(PHOSPHOR_PLACEMENT_HOST_FILE));
+        QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(file.errorString()));
+        QJsonParseError parseError;
+        const QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &parseError);
+        QCOMPARE(parseError.error, QJsonParseError::NoError);
+        QVERIFY(doc.isObject());
+
+        QString why;
+        const std::optional<PhosphorConfig::HostDescriptor> descriptor =
+            PhosphorConfig::HostDescriptor::parse(doc.object(), &why);
+        QVERIFY2(descriptor.has_value(), qPrintable(why));
+        QCOMPARE(descriptor->id, QStringLiteral("phosphor"));
+        QCOMPARE(descriptor->desktops, QStringList{QStringLiteral("Phosphor")});
+        QCOMPARE(descriptor->capabilities,
+                 (QStringList{QStringLiteral("compositor-outputs"), QStringLiteral("external-window-decorations"),
+                              QStringLiteral("virtual-screens")}));
+
+        namespace HostCapability = PhosphorPlacementControlCore::HostCapability;
+        const PhosphorPlacementControlCore::ResolvedPlacementHost resolved =
+            PhosphorPlacementControlCore::resolvePlacementHost({*descriptor}, std::nullopt, 0,
+                                                               {QStringLiteral("Phosphor")}, false);
+        QVERIFY(resolved.isValid());
+        QCOMPARE(resolved.hostId(), QStringLiteral("phosphor"));
+        QVERIFY(resolved.hasCapability(HostCapability::CompositorOutputs));
+        QVERIFY(resolved.hasCapability(HostCapability::ExternalWindowDecorations));
+        QVERIFY(resolved.hasCapability(HostCapability::VirtualScreens));
+        QVERIFY(!resolved.hasCapability(HostCapability::DynamicWorkspaces));
+        QVERIFY(!resolved.hasCapability(HostCapability::KWinEffects));
+    }
+
     void testPhosphorPlacementSettingsHostDefaults()
     {
         const PhosphorEngineRuntime::PlacementSettingsHost host = phosphorPlacementSettingsHost();
