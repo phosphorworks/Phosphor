@@ -2766,7 +2766,7 @@
                     }
                 },
                 {
-                    "description": "Gives the state of the keyboard, the pointer and the cursor.",
+                    "description": "Gives the state of the keyboard, the pointer, the cursor and touch screens.",
                     "lockClass": "allowed",
                     "name": "status",
                     "params": [
@@ -2837,6 +2837,26 @@
                                 "description": "none, low, medium, high or extreme.",
                                 "name": "focusStealingPrevention",
                                 "type": "string"
+                            },
+                            {
+                                "description": "True when a touch screen or virtual touch device is active.",
+                                "name": "hasTouch",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The number of connected touch devices.",
+                                "name": "touchDeviceCount",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "The number of active touch points.",
+                                "name": "activeTouchPoints",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "outputName, hasCalibrationMatrix and calibrationMatrix (when set) of input.touch.",
+                                "name": "touch",
+                                "type": "object"
                             }
                         ],
                         "type": "object"
@@ -2919,7 +2939,7 @@
                     "query": "status"
                 },
                 {
-                    "description": "A setting that input.status gives changed: the list of the keyboard layouts, the cursor theme, size or hardware policy, middleClickPaste or focusStealingPrevention. The other fields give no event.",
+                    "description": "A setting or touch state in input.status changed. This covers keyboard layouts, cursor theme, size, hardware policy, middleClickPaste, focusStealingPrevention, touch, hasTouch and touchDeviceCount. The other fields give no event.",
                     "name": "statusChanged",
                     "params": [
                         {

@@ -135,6 +135,8 @@ private:
     std::vector<struct libinput_device*> m_devices;
     std::unordered_map<struct libinput_device*, std::uint32_t> m_deviceToTabletId;
     std::unordered_map<struct libinput_device*, std::uint32_t> m_deviceToPadId;
+    std::unordered_map<struct libinput_device*, std::uint32_t> m_deviceToTouchId;
+    std::unordered_set<struct libinput_device*> m_touchCalibrationApplied;
     std::unordered_map<struct libinput_device_group*, std::uint32_t> m_groupToTabletId;
     std::unordered_map<struct libinput_device*, std::unordered_map<std::uint32_t, PadControlLoc>> m_padRingMap;
     std::unordered_map<struct libinput_device*, std::unordered_map<std::uint32_t, PadControlLoc>> m_padStripMap;
@@ -142,6 +144,7 @@ private:
     std::uint32_t m_nextTabletId = 1;
     std::uint32_t m_nextToolId = 1;
     std::uint32_t m_nextPadId = 1;
+    std::uint32_t m_nextTouchId = 1;
     bool m_suspended = false;
 };
 

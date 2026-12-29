@@ -183,8 +183,8 @@ only when it is still in the file. A message that already waits for a server als
 | `session` | `lockCommand`, `lockBeforeSleep`, `idleLockTimeoutSec`, `idleDpmsTimeoutSec` | `["lambentctl", "call", "lock.lock"]`, `true`, 300 s, 600 s (0 and 0 in `--test-mode` and `--kiosk`) |
 
 The settings pages have no control for `decorations.packParameters`, `gestures.pinchThreshold`,
-`gestures.hotCornerCooldownMs`, `layerRules` and the `calibrationMatrix` of a tablet or a touchscreen. Set these keys in
-the file. The settings pages keep them.
+`gestures.hotCornerCooldownMs`, `layerRules` and the `calibrationMatrix` of a tablet or a touch screen. Set these keys
+in the file. The settings pages keep them.
 
 Explicit CLI flags override loaded configuration values at startup. `SessionManager` enforces `idleLockTimeoutSec`
 and `idleDpmsTimeoutSec` through internal `ExtIdleGlobal` watchers (0 disables a timer), and `config.list` and
@@ -368,7 +368,7 @@ one turn of the event loop give one event. A change that ends at the state that 
 | Event | What changed |
 | --- | --- |
 | `input.layoutChanged` | The active keyboard layout |
-| `input.statusChanged` | The list of the layouts, or a setting of the cursor or the focus that `input.status` gives |
+| `input.statusChanged` | The list of the layouts, a setting of the cursor, the focus or touch, or the touch capability and device count |
 | `input.deviceAdded`, `input.deviceRemoved` | The input devices |
 | `workspaces.tagsChanged`, `workspaces.settingsChanged` | The tags, or the settings of the workspaces |
 | `effects.statusChanged` | The settings of the effects |
@@ -467,8 +467,11 @@ finds no syntax mistake.
   apply at the next start of Phosphor. `render.explicitSync` applies to programs that start after the change.
 - `display.newOutputFallback` applies to the next new output and to an output whose entry goes away. At the next reload,
   it applies to each output without an entry.
-- Phosphor does not support touch screens yet, so `input.touch` has no effect. The `outputName` of an entry in
-  `input.devices` has none either. For tablets, `input.tablet.outputName` counts.
+- `input.touch.outputName` maps touch screens to a named output. `input.touch.calibrationMatrix` sets a 6-number
+  calibration matrix for touch screens. An `input.devices` entry can set `outputName` and `calibrationMatrix` for a
+  matching touch screen or drawing tablet. A matching device entry wins over `input.touch` and `input.tablet`. When no
+  output name matches, a touch screen uses the output that libinput reports, else the focused, primary, or first
+  enabled output.
 
 `config.changed` gives the paths of the settings that got another value, also after a reload. `input.devices` gives the
 settings that count for each device in `settings`.
@@ -491,9 +494,10 @@ after the unlock.
 
 ## Test mode
 
-`--test-mode` registers the `test` IPC target for test harnesses: `test.capture`, `test.dump`, `test.setDebugMode`,
-`test.renderNow`, and the recording calls `test.recordStart` and `test.recordStop` (see
-[capture-and-display.md](capture-and-display.md#test-recording)). Test mode also changes three defaults, so that a
+`--test-mode` registers the `test` IPC target with `test.capture`, `test.dump`, `test.setDebugMode`, `test.renderNow`,
+`test.recordStart`, and `test.recordStop` (see [capture-and-display.md](capture-and-display.md#test-recording)). It
+also exposes virtual touch calls: `test.touchDown`, `test.touchMotion`, `test.touchUp`, `test.touchFrame`, and
+`test.touchCancel`. Test mode also changes three defaults, so that a
 test does not depend on animation timing or on how long it runs, and does not touch the user's desktop:
 
 - Without a config file, test mode keeps the animations of windows and overlays off, also after `config.reload` and
@@ -646,6 +650,7 @@ loads an optional SVG decoration theme pack.
 | Saved toplevels per session | 128 toplevels | Evicts the oldest inactive toplevel when full, or returns `no_memory` if all slots are active |
 | Session ID and toplevel name length | 1024 UTF-8 bytes | Rejects invalid UTF-8, control bytes, empty strings, or oversized strings with a protocol error |
 | Session store file size (`sessions.json`) | 4 MiB | Evicts oldest inactive entries before saving and rejects larger, symlink, or non-regular files on load |
+| Active simultaneous touch points | 32 points | Ignores additional touch down events until an active contact releases or cancels |
 
 ## Troubleshooting
 

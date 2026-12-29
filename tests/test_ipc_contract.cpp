@@ -773,6 +773,11 @@ private Q_SLOTS:
             {"session.activeProject"},
             {"test.dump"},
             {"test.setDebugMode", {QStringLiteral("none")}},
+            {"test.touchDown", {0, 100.0, 100.0, f.outputName(), false}},
+            {"test.touchMotion", {0, 120.0, 120.0, f.outputName(), false}},
+            {"test.touchFrame"},
+            {"test.touchUp", {0, true}},
+            {"test.touchCancel"},
         };
         QVERIFY(!f.call(QStringLiteral("shortcuts"), QStringLiteral("createSession"), {sid, QString()}).isError());
         QVERIFY(!f.call(QStringLiteral("outputs"), QStringLiteral("saveProfile"), {pad}).isError());
@@ -1433,6 +1438,8 @@ private Q_SLOTS:
         row("accessibility.setZoom", {-1.0}, "INVALID_ARG", "factor");
         row("accessibility.setZoomTracking", {none}, "INVALID_ARG", "mode");
         row("session.lock", {}, "UNAVAILABLE");
+        row("test.touchDown", {0, 10.0, 20.0, none, true}, "NO_OUTPUT");
+        row("test.touchMotion", {0, 10.0, 20.0, none, true}, "NO_OUTPUT");
         row("session.inhibitIdle", {QStringLiteral(" "), 0, false}, "INVALID_ARG", "reason");
         row("session.inhibitIdle", {QStringLiteral("a film"), -1, false}, "INVALID_ARG", "minutes");
         row("session.releaseIdle", {none}, "NO_IDLE_HOLD");
@@ -1954,6 +1961,24 @@ private Q_SLOTS:
                  f.call(QStringLiteral("input"), QStringLiteral("status")).result.toObject().keys());
         f.s.comp.setFocusConfig(focus);
         QCOMPARE(f.take("input.statusChanged"), QJsonArray());
+
+        InputDeviceConfigs devCfg = f.s.comp.input().inputDeviceConfigs();
+        devCfg.touch.outputName = "OUT-1";
+        f.s.comp.setInputDeviceConfigs(devCfg);
+        const QJsonArray touchChanged = f.take("input.statusChanged");
+        QCOMPARE(touchChanged.size(), 1);
+        QCOMPARE(touchChanged.first()
+                     .toObject()
+                     .value(QStringLiteral("touch"))
+                     .toObject()
+                     .value(QStringLiteral("outputName"))
+                     .toString(),
+                 QStringLiteral("OUT-1"));
+        f.s.comp.setVirtualTouchConnected(true);
+        const QJsonArray capChanged = f.take("input.statusChanged");
+        QCOMPARE(capChanged.size(), 1);
+        QCOMPARE(capChanged.first().toObject().value(QStringLiteral("hasTouch")).toBool(), true);
+        QCOMPARE(capChanged.first().toObject().value(QStringLiteral("touchDeviceCount")).toInt(), 1);
     }
 
     void anInputDeviceComesAndGoes()

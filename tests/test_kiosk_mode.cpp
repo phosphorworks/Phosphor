@@ -470,9 +470,10 @@ void TestKioskMode::testKioskIpcAllowlist()
         QVERIFY2(!isKioskAllowedFunction(u"session", fn, true), qPrintable(fn));
     }
 
-    for (const QString& fn :
-         {QStringLiteral("capture"), QStringLiteral("dump"), QStringLiteral("setDebugMode"),
-          QStringLiteral("renderNow"), QStringLiteral("recordStart"), QStringLiteral("recordStop")}) {
+    for (const QString& fn : {QStringLiteral("capture"), QStringLiteral("dump"), QStringLiteral("setDebugMode"),
+                              QStringLiteral("renderNow"), QStringLiteral("recordStart"), QStringLiteral("recordStop"),
+                              QStringLiteral("touchDown"), QStringLiteral("touchMotion"), QStringLiteral("touchUp"),
+                              QStringLiteral("touchFrame"), QStringLiteral("touchCancel")}) {
         QVERIFY2(!isKioskAllowedFunction(u"test", fn, false), qPrintable(fn));
         QVERIFY2(isKioskAllowedFunction(u"test", fn, true), qPrintable(fn));
     }

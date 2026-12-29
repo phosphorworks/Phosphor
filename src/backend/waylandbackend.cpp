@@ -237,6 +237,16 @@ struct WaylandBackendListeners
         .repeat_info = &WaylandBackend::onKeyboardRepeatInfo,
     };
 
+    static constexpr wl_touch_listener kTouchListener = {
+        .down = &WaylandBackend::onTouchDown,
+        .up = &WaylandBackend::onTouchUp,
+        .motion = &WaylandBackend::onTouchMotion,
+        .frame = &WaylandBackend::onTouchFrame,
+        .cancel = &WaylandBackend::onTouchCancel,
+        .shape = &WaylandBackend::onTouchShape,
+        .orientation = &WaylandBackend::onTouchOrientation,
+    };
+
     static constexpr zwp_keyboard_shortcuts_inhibitor_v1_listener kShortcutsInhibitorListener = {
         .active = &WaylandBackend::onShortcutsInhibitorActive,
         .inactive = &WaylandBackend::onShortcutsInhibitorInactive,
@@ -562,6 +572,7 @@ void WaylandBackend::destroyHostSeat()
         }
         m_hostKeyboard = nullptr;
     }
+    destroyHostTouch();
     if (m_hostSeat) {
         if (wl_seat_get_version(m_hostSeat) >= WL_SEAT_RELEASE_SINCE_VERSION) {
             wl_seat_release(m_hostSeat);
@@ -582,6 +593,23 @@ void WaylandBackend::destroyHostSeat()
     resetHostCursorCache();
     if (hadSoftwareCursor && m_compositor) {
         m_compositor->damageAllOutputs();
+    }
+}
+
+void WaylandBackend::destroyHostTouch()
+{
+    m_hostTouchPoints.clear();
+    if (m_hostTouch) {
+        if (wl_touch_get_version(m_hostTouch) >= WL_TOUCH_RELEASE_SINCE_VERSION) {
+            wl_touch_release(m_hostTouch);
+        } else {
+            wl_touch_destroy(m_hostTouch);
+        }
+        m_hostTouch = nullptr;
+    }
+    if (!m_stopping && m_compositor) {
+        m_compositor->setHostTouchCapability(false);
+        m_compositor->display().flushClients();
     }
 }
 
@@ -1873,6 +1901,16 @@ void WaylandBackend::destroyHostWindow(HostOutputWindow& win)
         releaseHostPressedKeys();
         m_keyboardWindow = nullptr;
     }
+    const bool hadWinTouches = std::ranges::any_of(m_hostTouchPoints, [&win](const HostTouchPoint& pt) {
+        return pt.window == &win;
+    });
+    if (hadWinTouches) {
+        m_hostTouchPoints.clear();
+        if (!m_stopping && m_compositor) {
+            m_compositor->cancelTouchesForDevice(0);
+            m_compositor->display().flushClients();
+        }
+    }
     destroyHostShortcutsInhibitor(win);
 
     for (auto& rec : win.activeFeedbacks) {
@@ -2454,6 +2492,7 @@ void WaylandBackend::onSeatCapabilities(void* data, wl_seat* seat, std::uint32_t
     }
     const bool hasPointer = (caps & WL_SEAT_CAPABILITY_POINTER) != 0;
     const bool hasKeyboard = (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0;
+    const bool hasTouch = (caps & WL_SEAT_CAPABILITY_TOUCH) != 0;
 
     if (hasPointer && !self->m_hostPointer) {
         self->m_hostPointer = wl_seat_get_pointer(seat);
@@ -2500,9 +2539,120 @@ void WaylandBackend::onSeatCapabilities(void* data, wl_seat* seat, std::uint32_t
         self->m_hostKeyboard = nullptr;
         self->m_keyboardWindow = nullptr;
     }
+
+    if (hasTouch && !self->m_hostTouch) {
+        self->m_hostTouch = wl_seat_get_touch(seat);
+        if (self->m_hostTouch) {
+            wl_touch_add_listener(self->m_hostTouch, &WaylandBackendListeners::kTouchListener, self);
+            if (!self->m_stopping && self->m_compositor) {
+                self->m_compositor->setHostTouchCapability(true);
+                self->m_compositor->display().flushClients();
+            }
+        }
+    } else if (!hasTouch && self->m_hostTouch) {
+        self->destroyHostTouch();
+    }
 }
 
 void WaylandBackend::onSeatName(void* /*data*/, wl_seat* /*seat*/, const char* /*name*/)
+{
+}
+
+void WaylandBackend::onTouchDown(void* data, wl_touch* /*touch*/, std::uint32_t serial, std::uint32_t time,
+                                 wl_surface* surface, std::int32_t id, std::int32_t x, std::int32_t y)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    HostOutputWindow* const win = self->findWindowBySurface(surface);
+    if (!win) {
+        return;
+    }
+    self->m_lastInputSerial = serial;
+    const auto it = std::ranges::find_if(self->m_hostTouchPoints, [id](const HostTouchPoint& pt) {
+        return pt.id == id;
+    });
+    if (it != self->m_hostTouchPoints.end()) {
+        it->window = win;
+    } else {
+        self->m_hostTouchPoints.push_back(HostTouchPoint{.id = id, .window = win});
+    }
+    double ox = 0.0;
+    double oy = 0.0;
+    if (const OutputHot* const oh = self->m_compositor->outputs().hot(win->outputId)) {
+        ox = static_cast<double>(oh->logicalGeometry.x);
+        oy = static_cast<double>(oh->logicalGeometry.y);
+    }
+    self->m_compositor->injectTouchDownGlobal(time, id, ox + wl_fixed_to_double(x), oy + wl_fixed_to_double(y),
+                                              win->outputId, /*touchDeviceId=*/0);
+}
+
+void WaylandBackend::onTouchUp(void* data, wl_touch* /*touch*/, std::uint32_t /*serial*/, std::uint32_t time,
+                               std::int32_t id)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    const std::size_t removed = std::erase_if(self->m_hostTouchPoints, [id](const HostTouchPoint& pt) {
+        return pt.id == id;
+    });
+    if (removed > 0) {
+        self->m_compositor->injectTouchUp(time, id);
+    }
+}
+
+void WaylandBackend::onTouchMotion(void* data, wl_touch* /*touch*/, std::uint32_t time, std::int32_t id, std::int32_t x,
+                                   std::int32_t y)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    const auto it = std::ranges::find_if(self->m_hostTouchPoints, [id](const HostTouchPoint& pt) {
+        return pt.id == id;
+    });
+    if (it == self->m_hostTouchPoints.end() || !it->window) {
+        return;
+    }
+    double ox = 0.0;
+    double oy = 0.0;
+    if (const OutputHot* const oh = self->m_compositor->outputs().hot(it->window->outputId)) {
+        ox = static_cast<double>(oh->logicalGeometry.x);
+        oy = static_cast<double>(oh->logicalGeometry.y);
+    }
+    self->m_compositor->injectTouchMotionGlobal(time, id, ox + wl_fixed_to_double(x), oy + wl_fixed_to_double(y));
+}
+
+void WaylandBackend::onTouchFrame(void* data, wl_touch* /*touch*/)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    self->m_compositor->injectTouchFrame();
+    self->m_compositor->display().flushClients();
+}
+
+void WaylandBackend::onTouchCancel(void* data, wl_touch* /*touch*/)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    self->m_hostTouchPoints.clear();
+    self->m_compositor->cancelTouchesForDevice(0);
+    self->m_compositor->display().flushClients();
+}
+
+void WaylandBackend::onTouchShape(void* /*data*/, wl_touch* /*touch*/, std::int32_t /*id*/, std::int32_t /*major*/,
+                                  std::int32_t /*minor*/)
+{
+}
+
+void WaylandBackend::onTouchOrientation(void* /*data*/, wl_touch* /*touch*/, std::int32_t /*id*/,
+                                        std::int32_t /*orientation*/)
 {
 }
 

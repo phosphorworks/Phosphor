@@ -16,6 +16,7 @@
 #include <QJsonObject>
 #include <QVariantList>
 
+#include <cmath>
 #include <optional>
 #include <utility>
 
@@ -349,6 +350,149 @@ QVariantMap TestIpcTarget::renderNow()
     result.insert(QStringLiteral("ok"), true);
     result.insert(QStringLiteral("renderedOutputs"), static_cast<int>(rendered));
     return result;
+}
+
+QVariantMap TestIpcTarget::touchDown(int touchId, double x, double y, const QString& output, bool sendFrame)
+{
+    if (!requireCompositor()) {
+        return {};
+    }
+    if (touchId < 0) {
+        failArgument(QLatin1StringView("touchId"), QStringLiteral("Touch ID must be 0 or greater"));
+        return {};
+    }
+    if (!std::isfinite(x)) {
+        failArgument(QLatin1StringView("x"), QStringLiteral("Touch X coordinate must be finite"));
+        return {};
+    }
+    if (!std::isfinite(y)) {
+        failArgument(QLatin1StringView("y"), QStringLiteral("Touch Y coordinate must be finite"));
+        return {};
+    }
+    OutputId targetId;
+    double gx = x;
+    double gy = y;
+    if (!output.isEmpty()) {
+        QString resolvedName;
+        targetId = findOutput(output, &resolvedName);
+        if (!targetId.isValid()) {
+            fail(PhosphorIpc::ErrorCode::NoOutput, QStringLiteral("Output not found: %1").arg(output));
+            return {};
+        }
+        if (const OutputHot* const oh = m_compositor->outputs().hot(targetId)) {
+            gx = static_cast<double>(oh->logicalGeometry.x) + x;
+            gy = static_cast<double>(oh->logicalGeometry.y) + y;
+        }
+    }
+    if (!m_compositor->hasTouchCapability()) {
+        m_compositor->setVirtualTouchConnected(true);
+    }
+    const std::uint32_t ts =
+        m_clockMsFn ? m_clockMsFn() : static_cast<std::uint32_t>(m_compositor->currentMonotonicNs() / 1'000'000ULL);
+    m_compositor->injectTouchDownGlobal(ts, touchId, gx, gy, targetId, Compositor::kDefaultVirtualTouchDeviceId);
+    if (sendFrame) {
+        m_compositor->injectTouchFrame();
+    }
+    m_compositor->display().flushClients();
+    return {
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("touchId"), touchId},
+        {QStringLiteral("activeTouchPoints"), static_cast<int>(m_compositor->activeTouchPointCount())},
+    };
+}
+
+QVariantMap TestIpcTarget::touchMotion(int touchId, double x, double y, const QString& output, bool sendFrame)
+{
+    if (!requireCompositor()) {
+        return {};
+    }
+    if (touchId < 0) {
+        failArgument(QLatin1StringView("touchId"), QStringLiteral("Touch ID must be 0 or greater"));
+        return {};
+    }
+    if (!std::isfinite(x)) {
+        failArgument(QLatin1StringView("x"), QStringLiteral("Touch X coordinate must be finite"));
+        return {};
+    }
+    if (!std::isfinite(y)) {
+        failArgument(QLatin1StringView("y"), QStringLiteral("Touch Y coordinate must be finite"));
+        return {};
+    }
+    double gx = x;
+    double gy = y;
+    if (!output.isEmpty()) {
+        QString resolvedName;
+        const OutputId targetId = findOutput(output, &resolvedName);
+        if (!targetId.isValid()) {
+            fail(PhosphorIpc::ErrorCode::NoOutput, QStringLiteral("Output not found: %1").arg(output));
+            return {};
+        }
+        if (const OutputHot* const oh = m_compositor->outputs().hot(targetId)) {
+            gx = static_cast<double>(oh->logicalGeometry.x) + x;
+            gy = static_cast<double>(oh->logicalGeometry.y) + y;
+        }
+    }
+    const std::uint32_t ts =
+        m_clockMsFn ? m_clockMsFn() : static_cast<std::uint32_t>(m_compositor->currentMonotonicNs() / 1'000'000ULL);
+    m_compositor->injectTouchMotionGlobal(ts, touchId, gx, gy);
+    if (sendFrame) {
+        m_compositor->injectTouchFrame();
+    }
+    m_compositor->display().flushClients();
+    return {
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("touchId"), touchId},
+        {QStringLiteral("activeTouchPoints"), static_cast<int>(m_compositor->activeTouchPointCount())},
+    };
+}
+
+QVariantMap TestIpcTarget::touchUp(int touchId, bool sendFrame)
+{
+    if (!requireCompositor()) {
+        return {};
+    }
+    if (touchId < 0) {
+        failArgument(QLatin1StringView("touchId"), QStringLiteral("Touch ID must be 0 or greater"));
+        return {};
+    }
+    const std::uint32_t ts =
+        m_clockMsFn ? m_clockMsFn() : static_cast<std::uint32_t>(m_compositor->currentMonotonicNs() / 1'000'000ULL);
+    m_compositor->injectTouchUp(ts, touchId);
+    if (sendFrame) {
+        m_compositor->injectTouchFrame();
+    }
+    m_compositor->display().flushClients();
+    return {
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("touchId"), touchId},
+        {QStringLiteral("activeTouchPoints"), static_cast<int>(m_compositor->activeTouchPointCount())},
+    };
+}
+
+QVariantMap TestIpcTarget::touchFrame()
+{
+    if (!requireCompositor()) {
+        return {};
+    }
+    m_compositor->injectTouchFrame();
+    m_compositor->display().flushClients();
+    return {
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("activeTouchPoints"), static_cast<int>(m_compositor->activeTouchPointCount())},
+    };
+}
+
+QVariantMap TestIpcTarget::touchCancel()
+{
+    if (!requireCompositor()) {
+        return {};
+    }
+    m_compositor->injectTouchCancel();
+    m_compositor->display().flushClients();
+    return {
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("activeTouchPoints"), static_cast<int>(m_compositor->activeTouchPointCount())},
+    };
 }
 
 } // namespace Phosphor

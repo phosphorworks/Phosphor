@@ -166,6 +166,9 @@ void LibinputManager::stop()
         for (const auto& [_, tabId] : m_deviceToTabletId) {
             m_compositor->removeTabletDevice(tabId);
         }
+        for (const auto& [_, touchId] : m_deviceToTouchId) {
+            m_compositor->removeTouchDevice(touchId);
+        }
     }
     for (auto& [tool, _] : m_toolToId) {
         if (tool) {
@@ -175,6 +178,8 @@ void LibinputManager::stop()
     m_toolToId.clear();
     m_deviceToPadId.clear();
     m_deviceToTabletId.clear();
+    m_deviceToTouchId.clear();
+    m_touchCalibrationApplied.clear();
     m_groupToTabletId.clear();
     m_deviceScrollFactor.clear();
     m_padRingMap.clear();
@@ -627,6 +632,64 @@ void LibinputManager::handleEvent(struct libinput_event* ev)
                                            libinput_event_tablet_pad_get_time(p));
         break;
     }
+    case LIBINPUT_EVENT_TOUCH_DOWN: {
+        struct libinput_event_touch* const t = libinput_event_get_touch_event(ev);
+        struct libinput_device* const dev = libinput_event_get_device(ev);
+        const std::int32_t slot = libinput_event_touch_get_seat_slot(t);
+        if (slot < 0) {
+            break;
+        }
+        const auto touchIt = m_deviceToTouchId.find(dev);
+        const std::uint32_t deviceId = (touchIt != m_deviceToTouchId.end()) ? touchIt->second : 0u;
+        const bool alreadyCalibrated = dev && m_touchCalibrationApplied.contains(dev);
+        const double nx = libinput_event_touch_get_x_transformed(t, 1);
+        const double ny = libinput_event_touch_get_y_transformed(t, 1);
+        const std::uint32_t timeMs = libinput_event_touch_get_time(t);
+        m_compositor->injectTouchDown(timeMs, slot, nx, ny, deviceId, alreadyCalibrated);
+        break;
+    }
+    case LIBINPUT_EVENT_TOUCH_MOTION: {
+        struct libinput_event_touch* const t = libinput_event_get_touch_event(ev);
+        struct libinput_device* const dev = libinput_event_get_device(ev);
+        const std::int32_t slot = libinput_event_touch_get_seat_slot(t);
+        if (slot < 0) {
+            break;
+        }
+        const auto touchIt = m_deviceToTouchId.find(dev);
+        const std::uint32_t deviceId = (touchIt != m_deviceToTouchId.end()) ? touchIt->second : 0u;
+        const bool alreadyCalibrated = dev && m_touchCalibrationApplied.contains(dev);
+        const double nx = libinput_event_touch_get_x_transformed(t, 1);
+        const double ny = libinput_event_touch_get_y_transformed(t, 1);
+        const std::uint32_t timeMs = libinput_event_touch_get_time(t);
+        m_compositor->injectTouchMotion(timeMs, slot, nx, ny, deviceId, alreadyCalibrated);
+        break;
+    }
+    case LIBINPUT_EVENT_TOUCH_UP: {
+        struct libinput_event_touch* const t = libinput_event_get_touch_event(ev);
+        const std::int32_t slot = libinput_event_touch_get_seat_slot(t);
+        if (slot < 0) {
+            break;
+        }
+        const std::uint32_t timeMs = libinput_event_touch_get_time(t);
+        m_compositor->injectTouchUp(timeMs, slot);
+        break;
+    }
+    case LIBINPUT_EVENT_TOUCH_CANCEL: {
+        struct libinput_device* const dev = libinput_event_get_device(ev);
+        const auto touchIt = dev ? m_deviceToTouchId.find(dev) : m_deviceToTouchId.end();
+        const std::uint32_t deviceId = (touchIt != m_deviceToTouchId.end()) ? touchIt->second : 0u;
+        if (deviceId != 0) {
+            m_compositor->notifyUserActivity(UserActivity::Other);
+            m_compositor->cancelTouchesForDevice(deviceId);
+        } else {
+            m_compositor->injectTouchCancel();
+        }
+        break;
+    }
+    case LIBINPUT_EVENT_TOUCH_FRAME: {
+        m_compositor->injectTouchFrame();
+        break;
+    }
     default:
         break;
     }
@@ -928,22 +991,29 @@ void LibinputManager::applyConfigToDevice(struct libinput_device* dev)
                                                                 : LIBINPUT_CONFIG_SCROLL_BUTTON_LOCK_DISABLED);
         applySendEvents(*settings.sendEventsMode);
     } else if (isTouch) {
-        if (libinput_device_config_calibration_has_matrix(dev) != 0) {
-            const bool matrixValid = m_deviceConfigs.touch.hasCalibrationMatrix
-                && std::all_of(m_deviceConfigs.touch.calibrationMatrix.begin(),
-                               m_deviceConfigs.touch.calibrationMatrix.end(), [](float v) {
-                                   return std::isfinite(v);
-                               });
-            if (matrixValid) {
-                (void)libinput_device_config_calibration_set_matrix(dev,
-                                                                    m_deviceConfigs.touch.calibrationMatrix.data());
-            } else {
-                float defaultMat[6]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
-                (void)libinput_device_config_calibration_get_default_matrix(dev, defaultMat);
-                (void)libinput_device_config_calibration_set_matrix(dev, defaultMat);
-            }
-        }
         applySendEvents(*settings.sendEventsMode);
+    }
+
+    m_touchCalibrationApplied.erase(dev);
+    if (!isTablet && libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TOUCH) != 0
+        && libinput_device_config_calibration_has_matrix(dev) != 0) {
+        const std::optional<std::array<float, 6>> touchMat = isTouch
+            ? settings.calibrationMatrix
+            : inputDeviceSettings(m_deviceConfigs, "touch", devName, vendorId, productId).calibrationMatrix;
+        const bool matrixValid = touchMat.has_value() && std::all_of(touchMat->begin(), touchMat->end(), [](float v) {
+                                     return std::isfinite(v);
+                                 });
+        enum libinput_config_status calibStatus = LIBINPUT_CONFIG_STATUS_UNSUPPORTED;
+        if (matrixValid) {
+            calibStatus = libinput_device_config_calibration_set_matrix(dev, touchMat->data());
+        } else {
+            float defaultMat[6]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+            (void)libinput_device_config_calibration_get_default_matrix(dev, defaultMat);
+            calibStatus = libinput_device_config_calibration_set_matrix(dev, defaultMat);
+        }
+        if (calibStatus == LIBINPUT_CONFIG_STATUS_SUCCESS) {
+            m_touchCalibrationApplied.insert(dev);
+        }
     }
 
     // Left-handed mode, send-events, and calibration matrix for drawing tablets.
@@ -951,6 +1021,10 @@ void LibinputManager::applyConfigToDevice(struct libinput_device* dev)
     if (isTablet) {
         TabletConfig tabCfg = m_deviceConfigs.tablet;
         tabCfg.leftHanded = *settings.leftHanded;
+        if (settings.calibrationMatrix.has_value()) {
+            tabCfg.hasCalibrationMatrix = true;
+            tabCfg.calibrationMatrix = *settings.calibrationMatrix;
+        }
         applySendEvents(*settings.sendEventsMode);
         const bool hasLeftHanded = libinput_device_config_left_handed_is_available(dev) != 0;
         if (hasLeftHanded) {
@@ -962,7 +1036,10 @@ void LibinputManager::applyConfigToDevice(struct libinput_device* dev)
                 matrixCfg.leftHanded = false;
             }
             const std::array<float, 6> matrix = computeTabletCalibrationMatrix(matrixCfg);
-            (void)libinput_device_config_calibration_set_matrix(dev, matrix.data());
+            if (libinput_device_config_calibration_set_matrix(dev, matrix.data()) == LIBINPUT_CONFIG_STATUS_SUCCESS
+                && libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TOUCH) != 0) {
+                m_touchCalibrationApplied.insert(dev);
+            }
         }
     }
 
@@ -1052,6 +1129,19 @@ void LibinputManager::onDeviceAdded(struct libinput_device* dev)
         m_deviceToPadId[dev] = pad.id;
         m_compositor->addTabletPad(pad);
     }
+
+    if (libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TOUCH) != 0 && !m_deviceToTouchId.contains(dev)) {
+        TouchDeviceInfo info;
+        info.id = m_nextTouchId++;
+        info.sysname = sysname ? sysname : "";
+        info.name = name ? name : "Touchscreen";
+        const char* const outputName = libinput_device_get_output_name(dev);
+        info.udevOutputName = outputName ? outputName : "";
+        info.vendorId = libinput_device_get_id_vendor(dev);
+        info.productId = libinput_device_get_id_product(dev);
+        m_deviceToTouchId[dev] = info.id;
+        m_compositor->addTouchDevice(info);
+    }
 }
 
 void LibinputManager::onDeviceRemoved(struct libinput_device* dev)
@@ -1060,8 +1150,15 @@ void LibinputManager::onDeviceRemoved(struct libinput_device* dev)
         return;
     }
     m_deviceScrollFactor.erase(dev);
+    m_touchCalibrationApplied.erase(dev);
     m_padRingMap.erase(dev);
     m_padStripMap.erase(dev);
+    if (const auto touchIt = m_deviceToTouchId.find(dev); touchIt != m_deviceToTouchId.end()) {
+        if (m_compositor) {
+            m_compositor->removeTouchDevice(touchIt->second);
+        }
+        m_deviceToTouchId.erase(touchIt);
+    }
     if (const auto padIt = m_deviceToPadId.find(dev); padIt != m_deviceToPadId.end()) {
         if (m_compositor) {
             m_compositor->removeTabletPad(padIt->second);

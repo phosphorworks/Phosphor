@@ -27,6 +27,7 @@ struct wl_seat;
 struct wl_shm;
 struct wl_shm_pool;
 struct wl_surface;
+struct wl_touch;
 struct xdg_wm_base;
 struct xdg_surface;
 struct xdg_toplevel;
@@ -246,6 +247,7 @@ private:
     [[nodiscard]] const HostOutputWindow* findWindow(OutputId outputId) const noexcept;
     [[nodiscard]] HostOutputWindow* findWindowBySurface(wl_surface* surface) noexcept;
     void destroyHostSeat();
+    void destroyHostTouch();
     void attachHostCursorShapeDevice();
     void attachHostShortcutsInhibitor(HostOutputWindow& win);
     void destroyHostShortcutsInhibitor(HostOutputWindow& win);
@@ -336,6 +338,15 @@ private:
     static void onKeyboardModifiers(void* data, wl_keyboard* kb, std::uint32_t serial, std::uint32_t depressed,
                                     std::uint32_t latched, std::uint32_t locked, std::uint32_t group);
     static void onKeyboardRepeatInfo(void* data, wl_keyboard* kb, std::int32_t rate, std::int32_t delay);
+    static void onTouchDown(void* data, wl_touch* touch, std::uint32_t serial, std::uint32_t time, wl_surface* surface,
+                            std::int32_t id, std::int32_t x, std::int32_t y);
+    static void onTouchUp(void* data, wl_touch* touch, std::uint32_t serial, std::uint32_t time, std::int32_t id);
+    static void onTouchMotion(void* data, wl_touch* touch, std::uint32_t time, std::int32_t id, std::int32_t x,
+                              std::int32_t y);
+    static void onTouchFrame(void* data, wl_touch* touch);
+    static void onTouchCancel(void* data, wl_touch* touch);
+    static void onTouchShape(void* data, wl_touch* touch, std::int32_t id, std::int32_t major, std::int32_t minor);
+    static void onTouchOrientation(void* data, wl_touch* touch, std::int32_t id, std::int32_t orientation);
     static void onShortcutsInhibitorActive(void* data, zwp_keyboard_shortcuts_inhibitor_v1* inhibitor);
     static void onShortcutsInhibitorInactive(void* data, zwp_keyboard_shortcuts_inhibitor_v1* inhibitor);
     static void onRelativePointerMotion(void* data, zwp_relative_pointer_v1* relPtr, std::uint32_t utimeHi,
@@ -384,6 +395,13 @@ private:
     wl_seat* m_hostSeat = nullptr;
     wl_pointer* m_hostPointer = nullptr;
     wl_keyboard* m_hostKeyboard = nullptr;
+    wl_touch* m_hostTouch = nullptr;
+    struct HostTouchPoint
+    {
+        std::int32_t id = -1;
+        HostOutputWindow* window = nullptr;
+    };
+    std::vector<HostTouchPoint> m_hostTouchPoints;
     wp_cursor_shape_manager_v1* m_hostCursorShapeMgr = nullptr;
     wp_cursor_shape_device_v1* m_hostCursorShapeDevice = nullptr;
     zwp_keyboard_shortcuts_inhibit_manager_v1* m_shortcutsInhibitMgr = nullptr;
