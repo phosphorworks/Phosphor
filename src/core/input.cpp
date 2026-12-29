@@ -1225,10 +1225,19 @@ InputDeviceOverride inputDeviceSettings(const InputDeviceConfigs& configs, std::
         settings.sendEventsMode = SendEventsMode::Enabled;
     } else if (type == "touch") {
         settings.sendEventsMode = SendEventsMode::Enabled;
+        settings.outputName = configs.touch.outputName;
+        if (configs.touch.hasCalibrationMatrix) {
+            settings.calibrationMatrix = configs.touch.calibrationMatrix;
+        }
     } else if (type == "tablet") {
         settings.leftHanded = configs.tablet.leftHanded;
         settings.sendEventsMode = SendEventsMode::Enabled;
+        settings.outputName = configs.tablet.outputName;
+        if (configs.tablet.hasCalibrationMatrix) {
+            settings.calibrationMatrix = configs.tablet.calibrationMatrix;
+        }
     }
+    const bool supportsCalibration = (type == "touch" || type == "tablet");
     for (const InputDeviceOverride& rule : configs.overrides) {
         if (!matchInputDeviceOverride(rule, deviceName, vendorId, productId)) {
             continue;
@@ -1240,9 +1249,54 @@ InputDeviceOverride inputDeviceSettings(const InputDeviceConfigs& configs, std::
              &InputDeviceOverride::leftHanded, &InputDeviceOverride::middleEmulation,
              &InputDeviceOverride::scrollFactor, &InputDeviceOverride::scrollMethod, &InputDeviceOverride::scrollButton,
              &InputDeviceOverride::scrollButtonLock, &InputDeviceOverride::tapToClick,
-             &InputDeviceOverride::disableWhileTyping, &InputDeviceOverride::sendEventsMode);
+             &InputDeviceOverride::disableWhileTyping, &InputDeviceOverride::sendEventsMode,
+             &InputDeviceOverride::outputName);
+        if (supportsCalibration && rule.calibrationMatrix.has_value()) {
+            settings.calibrationMatrix = rule.calibrationMatrix;
+        }
     }
     return settings;
+}
+
+ResolvedTouchTabletSettingsView resolveTouchTabletSettings(const InputDeviceConfigs& configs, std::string_view type,
+                                                           std::string_view deviceName, std::uint32_t vendorId,
+                                                           std::uint32_t productId) noexcept
+{
+    ResolvedTouchTabletSettingsView view{};
+    const bool isTouch = (type == "touch");
+    const bool isTablet = (type == "tablet");
+    if (!isTouch && !isTablet) {
+        return view;
+    }
+
+    if (isTouch) {
+        view.outputName = configs.touch.outputName;
+        if (configs.touch.hasCalibrationMatrix) {
+            view.calibrationMatrix = configs.touch.calibrationMatrix;
+        }
+    } else {
+        view.outputName = configs.tablet.outputName;
+        view.leftHanded = configs.tablet.leftHanded;
+        if (configs.tablet.hasCalibrationMatrix) {
+            view.calibrationMatrix = configs.tablet.calibrationMatrix;
+        }
+    }
+
+    for (const InputDeviceOverride& rule : configs.overrides) {
+        if (!matchInputDeviceOverride(rule, deviceName, vendorId, productId)) {
+            continue;
+        }
+        if (rule.outputName.has_value()) {
+            view.outputName = *rule.outputName;
+        }
+        if (rule.calibrationMatrix.has_value()) {
+            view.calibrationMatrix = rule.calibrationMatrix;
+        }
+        if (isTablet && rule.leftHanded.has_value()) {
+            view.leftHanded = *rule.leftHanded;
+        }
+    }
+    return view;
 }
 
 float mapTabletPressure(const TabletConfig& config, float rawPressure) noexcept
@@ -1310,6 +1364,74 @@ void mapTabletNormalizedToGlobal(const TabletConfig& config, double normX, doubl
 
     const double u = std::clamp((mx - rx) / rw, 0.0, 1.0);
     const double v = std::clamp((my - ry) / rh, 0.0, 1.0);
+
+    if (targetBounds.isEmpty()) {
+        outGlobalX = u;
+        outGlobalY = v;
+        return;
+    }
+    outGlobalX = static_cast<double>(targetBounds.x) + u * static_cast<double>(targetBounds.width);
+    outGlobalY = static_cast<double>(targetBounds.y) + v * static_cast<double>(targetBounds.height);
+}
+
+void mapTouchNormalizedToGlobal(const std::optional<std::array<float, 6>>& calibrationMatrix, double normX,
+                                double normY, std::int32_t outputTransform, const RectI& targetBounds,
+                                double& outGlobalX, double& outGlobalY) noexcept
+{
+    const double cx = std::isfinite(normX) ? std::clamp(normX, 0.0, 1.0) : 0.0;
+    const double cy = std::isfinite(normY) ? std::clamp(normY, 0.0, 1.0) : 0.0;
+
+    double mx = cx;
+    double my = cy;
+    if (calibrationMatrix.has_value()) {
+        const auto& m = *calibrationMatrix;
+        const bool allFinite = std::all_of(m.begin(), m.end(), [](float coeff) {
+            return std::isfinite(coeff);
+        });
+        if (allFinite) {
+            mx = static_cast<double>(m[0]) * cx + static_cast<double>(m[1]) * cy + static_cast<double>(m[2]);
+            my = static_cast<double>(m[3]) * cx + static_cast<double>(m[4]) * cy + static_cast<double>(m[5]);
+            mx = std::isfinite(mx) ? std::clamp(mx, 0.0, 1.0) : 0.0;
+            my = std::isfinite(my) ? std::clamp(my, 0.0, 1.0) : 0.0;
+        }
+    }
+
+    // Invert the output's wl_output_transform (physical panel space -> logical output space).
+    double u = mx;
+    double v = my;
+    switch (outputTransform) {
+    case 1: // WL_OUTPUT_TRANSFORM_90
+        u = 1.0 - my;
+        v = mx;
+        break;
+    case 2: // WL_OUTPUT_TRANSFORM_180
+        u = 1.0 - mx;
+        v = 1.0 - my;
+        break;
+    case 3: // WL_OUTPUT_TRANSFORM_270
+        u = my;
+        v = 1.0 - mx;
+        break;
+    case 4: // WL_OUTPUT_TRANSFORM_FLIPPED
+        u = 1.0 - mx;
+        v = my;
+        break;
+    case 5: // WL_OUTPUT_TRANSFORM_FLIPPED_90
+        u = my;
+        v = mx;
+        break;
+    case 6: // WL_OUTPUT_TRANSFORM_FLIPPED_180
+        u = mx;
+        v = 1.0 - my;
+        break;
+    case 7: // WL_OUTPUT_TRANSFORM_FLIPPED_270
+        u = 1.0 - my;
+        v = 1.0 - mx;
+        break;
+    case 0: // WL_OUTPUT_TRANSFORM_NORMAL
+    default:
+        break;
+    }
 
     if (targetBounds.isEmpty()) {
         outGlobalX = u;
@@ -1389,6 +1511,14 @@ void InputManager::setInputDeviceConfigs(const InputDeviceConfigs& configs)
         }
         if (ov.scrollButton.has_value()) {
             ov.scrollButton = std::min<std::uint32_t>(*ov.scrollButton, 767u);
+        }
+        if (ov.calibrationMatrix.has_value()) {
+            const bool allFinite = std::all_of(ov.calibrationMatrix->begin(), ov.calibrationMatrix->end(), [](float v) {
+                return std::isfinite(v);
+            });
+            if (!allFinite) {
+                ov.calibrationMatrix.reset();
+            }
         }
     }
     m_deviceConfigs = std::move(sanitized);

@@ -1315,7 +1315,7 @@ The function also works while the session is locked.
 phosphorctl input status
 ```
 
-Gives the state of the keyboard, the pointer and the cursor.
+Gives the state of the keyboard, the pointer, the cursor and touch screens.
 
 Result: object. The state.
 
@@ -1334,6 +1334,10 @@ Result: object. The state.
 | `cursorHardwarePolicy` | string | auto or software. |
 | `middleClickPaste` | boolean | The middle button pastes the selection. |
 | `focusStealingPrevention` | string | none, low, medium, high or extreme. |
+| `hasTouch` | boolean | True when a touch screen or virtual touch device is active. |
+| `touchDeviceCount` | integer | The number of connected touch devices. |
+| `activeTouchPoints` | integer | The number of active touch points. |
+| `touch` | object | outputName, hasCalibrationMatrix and calibrationMatrix (when set) of input.touch. |
 
 The function also works while the session is locked.
 
@@ -1409,7 +1413,7 @@ This is an event. With `--initial`, the state comes from `input.status`.
 phosphorctl subscribe input.statusChanged
 ```
 
-A setting that input.status gives changed: the list of the keyboard layouts, the cursor theme, size or hardware policy, middleClickPaste or focusStealingPrevention. The other fields give no event.
+A setting or touch state in input.status changed. This covers keyboard layouts, cursor theme, size, hardware policy, middleClickPaste, focusStealingPrevention, touch, hasTouch and touchDeviceCount. The other fields give no event.
 
 | Argument | Value | Description |
 | --- | --- | --- |

@@ -323,6 +323,12 @@ void Compositor::shutdown()
     m_activeProjectName.clear();
     m_activeProjectSession.clear();
     m_overviewDrag = OverviewDragState{};
+    m_overviewTouch = OverviewTouchState{};
+    m_activeTouchPoints.fill(ActiveTouchPoint{});
+    m_activeTouchCount = 0;
+    m_touchDevices.clear();
+    m_hostTouchCapable = false;
+    m_tabletDevices.clear();
     m_hoveredSsdView = ViewId{};
     m_hoveredSsdButton = SsdButton::None;
     m_hoveredTabView = ViewId{};
@@ -543,6 +549,13 @@ void Compositor::shutdown()
     m_activeProjectName.clear();
     m_activeProjectSession.clear();
     m_overviewDrag = OverviewDragState{};
+    m_overviewTouch = OverviewTouchState{};
+    m_activeTouchPoints.fill(ActiveTouchPoint{});
+    m_activeTouchCount = 0;
+    m_touchDevices.clear();
+    m_hostTouchCapable = false;
+    m_tabletDevices.clear();
+    m_hoveredSsdView = ViewId{};
     m_renderCompat = RenderCompatibilityConfig{};
     m_windowBehavior = WindowBehaviorConfig{};
     m_appearanceConfig = AppearanceConfig{};
@@ -6489,6 +6502,7 @@ void Compositor::releaseAllPressedInput(std::uint32_t timeMs)
     m_pendingDndEdgeDeadlineNs = 0;
     m_wlTabletV2.releaseAllProximityAndPadFocus(timeMs);
     cancelOverviewDrag();
+    cancelActiveTouches(/*cancelTouchGrabs=*/true);
     if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
         endInteractiveGrab(/*cancelled=*/true);
     }
@@ -9618,7 +9632,7 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
     if (m_pointerObserver.onPointerMotion) {
         m_pointerObserver.onPointerMotion(m_pointerObserver.userData, timeMs, globalX, globalY);
     }
-    if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
+    if (m_interactiveGrab.kind != InteractiveGrabKind::None && !m_interactiveGrab.isTouchGrab) {
         updateInteractiveGrabMotion(globalX, globalY);
         return;
     }
@@ -9693,7 +9707,7 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
     if (m_pointerObserver.onPointerMotion) {
         m_pointerObserver.onPointerMotion(m_pointerObserver.userData, timeMs, nextX, nextY);
     }
-    if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
+    if (m_interactiveGrab.kind != InteractiveGrabKind::None && !m_interactiveGrab.isTouchGrab) {
         updateInteractiveGrabMotion(nextX, nextY);
         return;
     }
@@ -9768,7 +9782,8 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
             } else if (m_overviewDrag.active && m_input.pressedButtons().empty()) {
                 cancelOverviewDrag();
                 updatePointerAfterGrabOrUnlock(timeMs);
-            } else if (m_interactiveGrab.kind != InteractiveGrabKind::None && m_input.pressedButtons().empty()) {
+            } else if (m_interactiveGrab.kind != InteractiveGrabKind::None && !m_interactiveGrab.isTouchGrab
+                       && m_input.pressedButtons().empty()) {
                 endInteractiveGrab(/*cancelled=*/false, /*restorePointerFocus=*/false);
                 updatePointerAfterGrabOrUnlock(timeMs);
             }
@@ -9889,7 +9904,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
             return;
         }
     }
-    if (!pressed && m_interactiveGrab.kind != InteractiveGrabKind::None) {
+    if (!pressed && m_interactiveGrab.kind != InteractiveGrabKind::None && !m_interactiveGrab.isTouchGrab) {
         if (m_interactiveGrab.triggerButton == 0 || m_interactiveGrab.triggerButton == button
             || m_input.pressedButtons().empty()) {
             endInteractiveGrab(/*cancelled=*/false, /*restorePointerFocus=*/false);
@@ -13017,13 +13032,20 @@ void Compositor::syncViewVisibility(ViewId viewId)
         }
         minimizeRetained = tabActive && wsActive;
     }
-    const bool visible = isViewVisibleOnActiveWorkspace(viewId) || minimizeRetained;
+    const bool interactive = isViewVisibleOnActiveWorkspace(viewId);
+    const bool visible = interactive || minimizeRetained;
+    const SurfaceId viewSurface = vh->surface;
     m_scene.setEnabled(vh->viewRootNode, visible);
-    if (vh->surface.isValid()) {
-        if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface)) {
+    if (viewSurface.isValid()) {
+        if (const SurfaceHot* const sh = m_surfaces.hot(viewSurface)) {
             const bool showContent = !vh->shaded && sh->committed.mapped;
             m_scene.setEnabled(sh->containerNode, showContent);
             m_scene.setEnabled(sh->contentNode, showContent);
+        }
+        if (!interactive) {
+            onTouchSurfaceUnmapped(viewSurface, /*includeSsd=*/true);
+        } else if (vh->shaded) {
+            onTouchSurfaceUnmapped(viewSurface, /*includeSsd=*/false);
         }
     }
     syncViewDecorations(viewId);
@@ -14696,6 +14718,9 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
                 m_overviewDrag.hoverView = {};
                 damageAllOutputs();
             }
+        }
+        if (m_overviewTouch.active && (m_overviewTouch.view == viewId || m_overviewTouch.tab == viewId)) {
+            m_overviewTouch = OverviewTouchState{};
         }
     }
 
@@ -17770,15 +17795,61 @@ void Compositor::requestInteractiveMove(XdgToplevelId toplevelId, wl_client* cli
     if (!tl || !tl->view.isValid()) {
         return;
     }
+    const ViewId viewId = tl->view;
     std::uint32_t triggerButton = 0;
-    if (!m_wlSeat.matchesLastButtonPress(client, serial, &triggerButton)) {
+    if (m_wlSeat.matchesLastButtonPress(client, serial, &triggerButton)) {
+        const auto& pressed = m_input.pressedButtons();
+        if (std::find(pressed.begin(), pressed.end(), triggerButton) != pressed.end()) {
+            (void)beginInteractiveMove(viewId, triggerButton);
+            return;
+        }
+    }
+    if (!client || serial == 0) {
         return;
     }
-    const auto& pressed = m_input.pressedButtons();
-    if (std::find(pressed.begin(), pressed.end(), triggerButton) == pressed.end()) {
+    ActiveTouchPoint* matchedPt = nullptr;
+    for (ActiveTouchPoint& pt : m_activeTouchPoints) {
+        if (!pt.active || pt.kind != TouchTargetKind::ClientSurface || pt.downSerial != serial) {
+            continue;
+        }
+        if (m_wlSeat.clientForSurface(pt.surface) != client) {
+            continue;
+        }
+        if (pt.view != viewId) {
+            continue;
+        }
+        matchedPt = &pt;
+        break;
+    }
+    if (!matchedPt) {
         return;
     }
-    (void)beginInteractiveMove(tl->view, triggerButton);
+    const std::int32_t touchId = matchedPt->id;
+    const double startX = matchedPt->globalX;
+    const double startY = matchedPt->globalY;
+    if (!beginInteractiveMoveInternal(viewId, /*triggerButton=*/0, startX, startY, /*isTouchGrab=*/true, touchId)) {
+        return;
+    }
+    if (!matchedPt->active || matchedPt->id != touchId) {
+        endInteractiveGrab(/*cancelled=*/true, /*restorePointerFocus=*/false);
+        return;
+    }
+    for (ActiveTouchPoint& pt : m_activeTouchPoints) {
+        if (!pt.active || &pt == matchedPt || pt.kind != TouchTargetKind::ClientSurface) {
+            continue;
+        }
+        if (m_wlSeat.clientForSurface(pt.surface) == client) {
+            pt.kind = TouchTargetKind::None;
+            pt.surface = SurfaceId{};
+            pt.view = ViewId{};
+            pt.downSerial = 0;
+        }
+    }
+    matchedPt->kind = TouchTargetKind::SsdTitleBar;
+    matchedPt->view = viewId;
+    matchedPt->surface = SurfaceId{};
+    matchedPt->downSerial = 0;
+    m_wlSeat.sendTouchCancelToClient(client);
 }
 
 void Compositor::requestInteractiveResize(XdgToplevelId toplevelId, wl_client* client, std::uint32_t serial,
@@ -17793,18 +17864,72 @@ void Compositor::requestInteractiveResize(XdgToplevelId toplevelId, wl_client* c
         || (edges & kVerticalBoth) == kVerticalBoth || (edges & kHorizontalBoth) == kHorizontalBoth) {
         return;
     }
+    const ViewId viewId = tl->view;
     std::uint32_t triggerButton = 0;
-    if (!m_wlSeat.matchesLastButtonPress(client, serial, &triggerButton)) {
+    if (m_wlSeat.matchesLastButtonPress(client, serial, &triggerButton)) {
+        const auto& pressed = m_input.pressedButtons();
+        if (std::find(pressed.begin(), pressed.end(), triggerButton) != pressed.end()) {
+            (void)beginInteractiveResize(viewId, edges, triggerButton);
+            return;
+        }
+    }
+    if (!client || serial == 0) {
         return;
     }
-    const auto& pressed = m_input.pressedButtons();
-    if (std::find(pressed.begin(), pressed.end(), triggerButton) == pressed.end()) {
+    ActiveTouchPoint* matchedPt = nullptr;
+    for (ActiveTouchPoint& pt : m_activeTouchPoints) {
+        if (!pt.active || pt.kind != TouchTargetKind::ClientSurface || pt.downSerial != serial) {
+            continue;
+        }
+        if (m_wlSeat.clientForSurface(pt.surface) != client) {
+            continue;
+        }
+        if (pt.view != viewId) {
+            continue;
+        }
+        matchedPt = &pt;
+        break;
+    }
+    if (!matchedPt) {
         return;
     }
-    (void)beginInteractiveResize(tl->view, edges, triggerButton);
+    const std::int32_t touchId = matchedPt->id;
+    const double startX = matchedPt->globalX;
+    const double startY = matchedPt->globalY;
+    if (!beginInteractiveResizeInternal(viewId, edges, /*triggerButton=*/0, startX, startY, /*isTouchGrab=*/true,
+                                        touchId)) {
+        return;
+    }
+    if (!matchedPt->active || matchedPt->id != touchId) {
+        endInteractiveGrab(/*cancelled=*/true, /*restorePointerFocus=*/false);
+        return;
+    }
+    for (ActiveTouchPoint& pt : m_activeTouchPoints) {
+        if (!pt.active || &pt == matchedPt || pt.kind != TouchTargetKind::ClientSurface) {
+            continue;
+        }
+        if (m_wlSeat.clientForSurface(pt.surface) == client) {
+            pt.kind = TouchTargetKind::None;
+            pt.surface = SurfaceId{};
+            pt.view = ViewId{};
+            pt.downSerial = 0;
+        }
+    }
+    matchedPt->kind = TouchTargetKind::SsdResize;
+    matchedPt->view = viewId;
+    matchedPt->surface = SurfaceId{};
+    matchedPt->downSerial = 0;
+    m_wlSeat.sendTouchCancelToClient(client);
 }
 
 bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton)
+{
+    return beginInteractiveMoveInternal(viewId, triggerButton, m_input.pointerX(), m_input.pointerY(),
+                                        /*isTouchGrab=*/false, /*touchId=*/-1);
+}
+
+bool Compositor::beginInteractiveMoveInternal(ViewId viewId, std::uint32_t triggerButton, double startX, double startY,
+                                              bool isTouchGrab, std::int32_t touchId)
 {
     if (m_sessionLocked || !isViewVisibleOnActiveWorkspace(viewId)) {
         return false;
@@ -17833,15 +17958,19 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
     vh->interactiveResizing = false;
     vh->resizeEdges = 0;
     cancelLayoutCrossfade(viewId);
-    beginWobblyGrabIfEnabled(viewId, m_input.pointerX(), m_input.pointerY());
-    beginHeldMove(viewId, m_input.pointerX(), m_input.pointerY());
+    beginWobblyGrabIfEnabled(viewId, startX, startY);
+    beginHeldMove(viewId, startX, startY);
 
     m_interactiveGrab = InteractiveGrabState{};
     m_interactiveGrab.kind = InteractiveGrabKind::Move;
     m_interactiveGrab.view = viewId;
     m_interactiveGrab.triggerButton = triggerButton;
-    m_interactiveGrab.startPointerX = m_input.pointerX();
-    m_interactiveGrab.startPointerY = m_input.pointerY();
+    m_interactiveGrab.startPointerX = startX;
+    m_interactiveGrab.startPointerY = startY;
+    m_interactiveGrab.isTouchGrab = isTouchGrab;
+    m_interactiveGrab.touchId = touchId;
+    m_interactiveGrab.currentTouchX = startX;
+    m_interactiveGrab.currentTouchY = startY;
     // An open layout did not move the view yet, and the view moves from where the user sees it.
     m_interactiveGrab.startedInLayout = m_layoutTransactions.entryFor(viewId) != nullptr;
     m_interactiveGrab.startGeometry = m_interactiveGrab.startedInLayout ? vh->geometry : requestedGeometry(viewId);
@@ -17855,13 +17984,22 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
     m_interactiveGrab.startedMaximized = isViewMaximized(viewId);
     m_interactiveGrab.startedFullscreen = isViewFullscreen(viewId);
 
-    // Revoke client and overlay pointer focus while the compositor owns the interactive grab.
-    clearOverlayPointerFocus();
-    cancelActivePointerGestures(0);
-    m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
-    setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING);
+    if (!isTouchGrab) {
+        // Revoke client and overlay pointer focus while the compositor owns the interactive grab.
+        clearOverlayPointerFocus();
+        cancelActivePointerGestures(0);
+        m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+        setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING);
+    }
     raiseView(viewId);
-    focusView(viewId);
+    {
+        const bool prevInPointerUpdate = m_inPointerFocusUpdate;
+        if (isTouchGrab) {
+            m_inPointerFocusUpdate = true;
+        }
+        focusView(viewId);
+        m_inPointerFocusUpdate = prevInPointerUpdate;
+    }
 
     vh = m_views.hot(viewId);
     if (!vh || m_interactiveGrab.kind != InteractiveGrabKind::Move || m_interactiveGrab.view != viewId) {
@@ -17875,6 +18013,13 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
 }
 
 bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std::uint32_t triggerButton)
+{
+    return beginInteractiveResizeInternal(viewId, edges, triggerButton, m_input.pointerX(), m_input.pointerY(),
+                                          /*isTouchGrab=*/false, /*touchId=*/-1);
+}
+
+bool Compositor::beginInteractiveResizeInternal(ViewId viewId, std::uint32_t edges, std::uint32_t triggerButton,
+                                                double startX, double startY, bool isTouchGrab, std::int32_t touchId)
 {
     constexpr std::uint32_t kAllEdges = XDG_TOPLEVEL_RESIZE_EDGE_TOP | XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM
         | XDG_TOPLEVEL_RESIZE_EDGE_LEFT | XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
@@ -17917,8 +18062,12 @@ bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std:
     m_interactiveGrab.view = viewId;
     m_interactiveGrab.edges = edges;
     m_interactiveGrab.triggerButton = triggerButton;
-    m_interactiveGrab.startPointerX = m_input.pointerX();
-    m_interactiveGrab.startPointerY = m_input.pointerY();
+    m_interactiveGrab.startPointerX = startX;
+    m_interactiveGrab.startPointerY = startY;
+    m_interactiveGrab.isTouchGrab = isTouchGrab;
+    m_interactiveGrab.touchId = touchId;
+    m_interactiveGrab.currentTouchX = startX;
+    m_interactiveGrab.currentTouchY = startY;
     // The end of the resize replaces the target of an open layout, so the resize starts from it.
     const LayoutTransactionEntry* const layout = m_layoutTransactions.entryFor(viewId);
     m_interactiveGrab.startGeometry = layout ? layout->targetGeometry : requestedGeometry(viewId);
@@ -17933,13 +18082,22 @@ bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std:
     m_interactiveGrab.startedFullscreen = isViewFullscreen(viewId);
     m_interactiveGrab.lastRequestedGeometry = m_interactiveGrab.startGeometry;
 
-    // Revoke client and overlay pointer focus while the compositor owns the interactive grab.
-    clearOverlayPointerFocus();
-    cancelActivePointerGestures(0);
-    m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
-    setCompositorCursorShape(cursorShapeForResizeEdges(edges));
+    if (!isTouchGrab) {
+        // Revoke client and overlay pointer focus while the compositor owns the interactive grab.
+        clearOverlayPointerFocus();
+        cancelActivePointerGestures(0);
+        m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+        setCompositorCursorShape(cursorShapeForResizeEdges(edges));
+    }
     raiseView(viewId);
-    focusView(viewId);
+    {
+        const bool prevInPointerUpdate = m_inPointerFocusUpdate;
+        if (isTouchGrab) {
+            m_inPointerFocusUpdate = true;
+        }
+        focusView(viewId);
+        m_inPointerFocusUpdate = prevInPointerUpdate;
+    }
 
     vh = m_views.hot(viewId);
     if (!vh || m_interactiveGrab.kind != InteractiveGrabKind::Resize || m_interactiveGrab.view != viewId) {
@@ -18063,6 +18221,10 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
 {
     if (m_interactiveGrab.kind == InteractiveGrabKind::None) {
         return;
+    }
+    if (m_interactiveGrab.isTouchGrab) {
+        m_interactiveGrab.currentTouchX = globalX;
+        m_interactiveGrab.currentTouchY = globalY;
     }
     if (m_interactiveGrab.kind == InteractiveGrabKind::PortalMove
         || m_interactiveGrab.kind == InteractiveGrabKind::PortalResize) {
@@ -18489,8 +18651,8 @@ void Compositor::restartResizeGrab(ViewId viewId)
     }
     grab.restarted = true;
     grab.clientChooses = vh->waitsForClientSize();
-    grab.startPointerX = m_input.pointerX();
-    grab.startPointerY = m_input.pointerY();
+    grab.startPointerX = grab.isTouchGrab ? grab.currentTouchX : m_input.pointerX();
+    grab.startPointerY = grab.isTouchGrab ? grab.currentTouchY : m_input.pointerY();
     grab.startGeometry = vh->geometry;
     grab.lastRequestedGeometry = vh->geometry;
     grab.hasPendingResizeGeometry = false;
@@ -18580,7 +18742,7 @@ RectI Compositor::settleGrabGeometry(const InteractiveGrabState& grab, bool canc
     return area.isEmpty() ? grab.startGeometry : area;
 }
 
-void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
+void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus, std::uint32_t eventTimeMs)
 {
     if (m_interactiveGrab.kind == InteractiveGrabKind::None) {
         return;
@@ -18646,9 +18808,11 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
 
     const bool isResize = (grab.kind == InteractiveGrabKind::Resize);
     // A move can end at the point where it began.
-    const bool pointerMoved = isResize ? std::lround(m_input.pointerX() - grab.startPointerX) != 0
-            || std::lround(m_input.pointerY() - grab.startPointerY) != 0
-                                       : grab.moved;
+    const double endX = grab.isTouchGrab ? grab.currentTouchX : m_input.pointerX();
+    const double endY = grab.isTouchGrab ? grab.currentTouchY : m_input.pointerY();
+    const bool pointerMoved = isResize
+        ? std::lround(endX - grab.startPointerX) != 0 || std::lround(endY - grab.startPointerY) != 0
+        : grab.moved;
     const ViewHot* const grabbed = m_views.hot(grab.view);
     const OutputHot* const grabOutput = grabbed ? m_outputs.hot(grabbed->output) : nullptr;
     // An output that goes off during the grab shows no place that the user can choose.
@@ -18759,7 +18923,9 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
         if (m_sessionLocked) {
             setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
         } else if (restorePointerFocus) {
-            updatePointerAfterGrabOrUnlock(0);
+            updatePointerAfterGrabOrUnlock(eventTimeMs);
+        } else if (grab.isTouchGrab) {
+            updatePointerAfterGrabOrUnlock(eventTimeMs, /*mayMoveFocus=*/false);
         }
     }
 }
@@ -19562,10 +19728,12 @@ void Compositor::setSessionLocked(bool locked)
         syncLockBackdrops();
         m_scene.setEnabled(m_layerLock, true);
         cancelActivePointerGestures(0);
+        cancelActiveTouches();
         m_wlTabletV2.releaseAllProximityAndPadFocus(0);
         m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
         focusLockSurface();
     } else {
+        cancelActiveTouches();
         m_scene.setEnabled(m_layerLock, false);
         retireSessionLockSurfaces();
         m_scene.setEnabled(m_layerBackground, true);
@@ -20443,6 +20611,7 @@ void Compositor::setInputDeviceConfigs(const InputDeviceConfigs& config)
     if (m_backend) {
         m_backend->applyInputDeviceConfig(m_input.inputDeviceConfigs());
     }
+    notifyStateChanged(StatePart::Input);
 }
 
 void Compositor::setTouchpadConfig(const TouchpadConfig& config)
@@ -21166,11 +21335,15 @@ void Compositor::forwardPointerSwipeEndToClients(std::uint32_t timeMs, bool canc
 
 void Compositor::addTabletDevice(const TabletDeviceInfo& info)
 {
+    if (info.id != 0) {
+        m_tabletDevices[info.id] = info;
+    }
     m_wlTabletV2.addTablet(info);
 }
 
 void Compositor::removeTabletDevice(std::uint32_t tabletId)
 {
+    m_tabletDevices.erase(tabletId);
     m_wlTabletV2.removeTablet(tabletId);
 }
 
@@ -21198,11 +21371,19 @@ void Compositor::removeTabletPad(std::uint32_t padId)
     m_wlTabletV2.removePad(padId);
 }
 
-RectI Compositor::resolveTabletTargetBounds() const noexcept
+RectI Compositor::resolveTabletTargetBounds(std::uint32_t tabletId) const noexcept
 {
-    const TabletConfig& cfg = m_input.tabletConfig();
-    if (!cfg.outputName.empty()) {
-        const OutputId targetOut = outputByName(cfg.outputName);
+    const InputDeviceConfigs& cfgs = m_input.inputDeviceConfigs();
+    std::string_view effectiveOutput = cfgs.tablet.outputName;
+    if (tabletId != 0) {
+        if (const auto it = m_tabletDevices.find(tabletId); it != m_tabletDevices.end()) {
+            const ResolvedTouchTabletSettingsView resolved =
+                resolveTouchTabletSettings(cfgs, "tablet", it->second.name, it->second.vendorId, it->second.productId);
+            effectiveOutput = resolved.outputName;
+        }
+    }
+    if (!effectiveOutput.empty()) {
+        const OutputId targetOut = outputByName(effectiveOutput);
         if (const OutputHot* const oh = targetOut.isValid() ? m_outputs.hot(targetOut) : nullptr;
             oh && oh->enabled && !oh->logicalGeometry.isEmpty()) {
             return oh->logicalGeometry;
@@ -21237,6 +21418,41 @@ RectI Compositor::resolveTabletTargetBounds() const noexcept
     return RectI::fromEdges(minX, minY, maxX, maxY);
 }
 
+TabletConfig Compositor::resolveTabletMapConfig(std::uint32_t tabletId, bool alreadyCalibrated,
+                                                bool libinputLeftHandedApplied) const noexcept
+{
+    const InputDeviceConfigs& cfgs = m_input.inputDeviceConfigs();
+    TabletConfig mapCfg;
+    mapCfg.leftHanded = cfgs.tablet.leftHanded;
+    mapCfg.rotationDegrees = cfgs.tablet.rotationDegrees;
+    mapCfg.hasCalibrationMatrix = cfgs.tablet.hasCalibrationMatrix;
+    mapCfg.calibrationMatrix = cfgs.tablet.calibrationMatrix;
+    mapCfg.regionX = cfgs.tablet.regionX;
+    mapCfg.regionY = cfgs.tablet.regionY;
+    mapCfg.regionW = cfgs.tablet.regionW;
+    mapCfg.regionH = cfgs.tablet.regionH;
+    if (alreadyCalibrated) {
+        mapCfg.hasCalibrationMatrix = true;
+        mapCfg.calibrationMatrix = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    } else {
+        if (tabletId != 0) {
+            if (const auto it = m_tabletDevices.find(tabletId); it != m_tabletDevices.end()) {
+                const ResolvedTouchTabletSettingsView resolved = resolveTouchTabletSettings(
+                    cfgs, "tablet", it->second.name, it->second.vendorId, it->second.productId);
+                mapCfg.leftHanded = resolved.leftHanded;
+                if (resolved.calibrationMatrix.has_value()) {
+                    mapCfg.hasCalibrationMatrix = true;
+                    mapCfg.calibrationMatrix = *resolved.calibrationMatrix;
+                }
+            }
+        }
+        if (libinputLeftHandedApplied) {
+            mapCfg.leftHanded = false;
+        }
+    }
+    return mapCfg;
+}
+
 void Compositor::syncTabletPadsFocusForTablet(std::uint32_t tabletId, SurfaceId surfaceId)
 {
     for (const auto& [padId, linkedTablet] : m_padToTabletId) {
@@ -21263,14 +21479,8 @@ void Compositor::injectTabletToolProximity(std::uint32_t toolId, std::uint32_t t
         if (!std::isfinite(normX) || !std::isfinite(normY)) {
             return;
         }
-        const RectI targetBounds = resolveTabletTargetBounds();
-        TabletConfig mapCfg = m_input.tabletConfig();
-        if (alreadyCalibrated) {
-            mapCfg.hasCalibrationMatrix = true;
-            mapCfg.calibrationMatrix = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
-        } else if (libinputLeftHandedApplied) {
-            mapCfg.leftHanded = false;
-        }
+        const RectI targetBounds = resolveTabletTargetBounds(tabletId);
+        const TabletConfig mapCfg = resolveTabletMapConfig(tabletId, alreadyCalibrated, libinputLeftHandedApplied);
         mapTabletNormalizedToGlobal(mapCfg, normX, normY, targetBounds, gx, gy);
     }
     if (!std::isfinite(gx) || !std::isfinite(gy)) {
@@ -21314,14 +21524,8 @@ void Compositor::injectTabletToolAxis(std::uint32_t toolId, std::uint32_t tablet
             if (!std::isfinite(ev.normX) || !std::isfinite(ev.normY)) {
                 return;
             }
-            const RectI targetBounds = resolveTabletTargetBounds();
-            TabletConfig mapCfg = m_input.tabletConfig();
-            if (alreadyCalibrated) {
-                mapCfg.hasCalibrationMatrix = true;
-                mapCfg.calibrationMatrix = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
-            } else if (libinputLeftHandedApplied) {
-                mapCfg.leftHanded = false;
-            }
+            const RectI targetBounds = resolveTabletTargetBounds(tabletId);
+            const TabletConfig mapCfg = resolveTabletMapConfig(tabletId, alreadyCalibrated, libinputLeftHandedApplied);
             mapTabletNormalizedToGlobal(mapCfg, ev.normX, ev.normY, targetBounds, gx, gy);
         }
         if (!std::isfinite(gx) || !std::isfinite(gy)) {
@@ -21443,6 +21647,976 @@ void Compositor::injectTabletPadModeSwitch(std::uint32_t padId, std::uint32_t gr
 {
     notifyUserActivity();
     m_wlTabletV2.sendPadModeSwitch(padId, groupIndex, timeMs, mode);
+}
+
+// ── Touch screens & wl_touch routing ─────────────────────────────────────────
+
+void Compositor::syncTouchSeatCapability()
+{
+    m_wlSeat.setHasTouchCapability(hasTouchCapability());
+    notifyStateChanged(StatePart::Input);
+}
+
+bool Compositor::hasTouchCapability() const noexcept
+{
+    return !m_touchDevices.empty() || m_hostTouchCapable;
+}
+
+std::uint32_t Compositor::touchDeviceCount() const noexcept
+{
+    return static_cast<std::uint32_t>(m_touchDevices.size()) + (m_hostTouchCapable ? 1u : 0u);
+}
+
+void Compositor::addTouchDevice(const TouchDeviceInfo& info)
+{
+    if (info.id == 0) {
+        return;
+    }
+    const auto it = std::ranges::find_if(m_touchDevices, [&info](const TouchDeviceInfo& d) {
+        return d.id == info.id;
+    });
+    if (it != m_touchDevices.end()) {
+        *it = info;
+    } else {
+        m_touchDevices.push_back(info);
+    }
+    syncTouchSeatCapability();
+}
+
+void Compositor::removeTouchDevice(std::uint32_t touchDeviceId)
+{
+    if (touchDeviceId == 0) {
+        return;
+    }
+    cancelTouchesForDevice(touchDeviceId);
+    const std::size_t removed = std::erase_if(m_touchDevices, [touchDeviceId](const TouchDeviceInfo& d) {
+        return d.id == touchDeviceId;
+    });
+    if (removed > 0) {
+        syncTouchSeatCapability();
+    }
+}
+
+void Compositor::setVirtualTouchConnected(bool connected)
+{
+    if (connected) {
+        TouchDeviceInfo info;
+        info.id = kDefaultVirtualTouchDeviceId;
+        info.sysname = "virtual-touch0";
+        info.name = "Virtual Touch Screen";
+        info.isVirtual = true;
+        addTouchDevice(info);
+    } else {
+        removeTouchDevice(kDefaultVirtualTouchDeviceId);
+    }
+}
+
+void Compositor::setHostTouchCapability(bool hasTouch)
+{
+    if (m_hostTouchCapable == hasTouch) {
+        return;
+    }
+    m_hostTouchCapable = hasTouch;
+    if (!hasTouch) {
+        cancelTouchesForDevice(0);
+    }
+    syncTouchSeatCapability();
+}
+
+const TouchDeviceInfo* Compositor::findTouchDevice(std::uint32_t touchDeviceId) const noexcept
+{
+    if (touchDeviceId == 0) {
+        return nullptr;
+    }
+    for (const TouchDeviceInfo& d : m_touchDevices) {
+        if (d.id == touchDeviceId) {
+            return &d;
+        }
+    }
+    return nullptr;
+}
+
+OutputId Compositor::resolveTouchOutput(std::uint32_t touchDeviceId) const noexcept
+{
+    auto enabledOutputByName = [this](std::string_view name) noexcept -> OutputId {
+        if (name.empty()) {
+            return {};
+        }
+        const OutputId candidate = outputByName(name);
+        if (const OutputHot* const oh = candidate.isValid() ? m_outputs.hot(candidate) : nullptr;
+            oh && oh->enabled && !oh->logicalGeometry.isEmpty()) {
+            return candidate;
+        }
+        return {};
+    };
+
+    const TouchDeviceInfo* const dev = findTouchDevice(touchDeviceId);
+    const InputDeviceConfigs& cfgs = m_input.inputDeviceConfigs();
+
+    // 1. Per-device input.devices[].outputName override (wins over global input.touch.outputName;
+    //    an explicit empty "" override opts out of global input.touch.outputName).
+    // 2. Global input.touch.outputName (when no per-device override explicitly sets outputName).
+    std::string_view effectiveOutput = cfgs.touch.outputName;
+    if (dev) {
+        const ResolvedTouchTabletSettingsView resolved =
+            resolveTouchTabletSettings(cfgs, "touch", dev->name, dev->vendorId, dev->productId);
+        effectiveOutput = resolved.outputName;
+    }
+    if (const OutputId out = enabledOutputByName(effectiveOutput); out.isValid()) {
+        return out;
+    }
+
+    // 3. Libinput/udev device output name.
+    if (dev && !dev->udevOutputName.empty()) {
+        if (const OutputId out = enabledOutputByName(dev->udevOutputName); out.isValid()) {
+            return out;
+        }
+    }
+
+    // 4. Focused output (active view), else primary enabled output, else first enabled output.
+    if (const ViewId active = m_input.activeView(); active.isValid()) {
+        if (const ViewHot* const vh = m_views.hot(active); vh && vh->output.isValid()) {
+            if (const OutputHot* const oh = m_outputs.hot(vh->output);
+                oh && oh->enabled && !oh->logicalGeometry.isEmpty()) {
+                return vh->output;
+            }
+        }
+    }
+    OutputId firstEnabled;
+    OutputId primaryEnabled;
+    m_outputs.forEach([&](OutputId id, const OutputHot& oh, const OutputCold&) {
+        if (!oh.enabled || oh.logicalGeometry.isEmpty()) {
+            return;
+        }
+        if (!firstEnabled.isValid()) {
+            firstEnabled = id;
+        }
+        if (oh.primary && !primaryEnabled.isValid()) {
+            primaryEnabled = id;
+        }
+    });
+    return primaryEnabled.isValid() ? primaryEnabled : firstEnabled;
+}
+
+bool Compositor::isSessionLockSurfaceTree(SurfaceId surfaceId) const noexcept
+{
+    SurfaceId cur = surfaceId;
+    for (int depth = 0; depth < 64 && cur.isValid(); ++depth) {
+        const SurfaceHot* const sh = m_surfaces.hot(cur);
+        if (!sh) {
+            return false;
+        }
+        if (sh->role == SurfaceRole::SessionLock) {
+            return true;
+        }
+        if (!sh->subsurface.isValid()) {
+            return false;
+        }
+        const SubsurfaceHot* const sub = m_subsurfaces.hot(sh->subsurface);
+        if (!sub || !sub->parentSurface.isValid() || sub->parentSurface == cur) {
+            return false;
+        }
+        cur = sub->parentSurface;
+    }
+    return false;
+}
+
+void Compositor::dismissGrabbedPopupsOutside(SurfaceId hitSurface)
+{
+    const SurfaceHot* const hitSh = hitSurface.isValid() ? m_surfaces.hot(hitSurface) : nullptr;
+    const NodeId hitNode = hitSh ? hitSh->containerNode : NodeId{};
+    std::vector<XdgPopupId> toDismiss;
+    for (const XdgPopupId popId : m_xdgPopups.ids()) {
+        const XdgPopupHot* const pop = m_xdgPopups.hot(popId);
+        if (!pop || !pop->grabbed) {
+            continue;
+        }
+        const SurfaceHot* const popSh = m_surfaces.hot(pop->surface);
+        if (!popSh || !popSh->committed.mapped) {
+            continue;
+        }
+        const bool insidePopup =
+            hitNode.isValid() && (hitNode == popSh->containerNode || m_scene.isAncestor(popSh->containerNode, hitNode));
+        if (!insidePopup) {
+            toDismiss.push_back(popId);
+        }
+    }
+    for (auto it = toDismiss.rbegin(); it != toDismiss.rend(); ++it) {
+        if (XdgPopupHot* const pop = m_xdgPopups.hot(*it)) {
+            const SurfaceId popSurf = pop->surface;
+            pop->grabbed = false;
+            m_xdgShell.sendPopupDone(*it);
+            m_wlSeat.onSurfaceUnmapped(popSurf);
+        }
+    }
+}
+
+void Compositor::cancelActiveTouches(bool cancelTouchGrabs)
+{
+    std::array<wl_client*, MaxActiveTouchPoints> clients{};
+    std::size_t clientCount = 0;
+    bool hasTouchGrab = false;
+
+    for (ActiveTouchPoint& pt : m_activeTouchPoints) {
+        if (!pt.active) {
+            continue;
+        }
+        if (pt.kind == TouchTargetKind::ClientSurface && pt.surface.isValid()) {
+            if (wl_client* const c = m_wlSeat.clientForSurface(pt.surface)) {
+                const bool seen =
+                    std::any_of(clients.begin(), clients.begin() + static_cast<std::ptrdiff_t>(clientCount),
+                                [c](wl_client* existing) {
+                                    return existing == c;
+                                });
+                if (!seen && clientCount < clients.size()) {
+                    clients[clientCount++] = c;
+                }
+            }
+        } else if (pt.kind == TouchTargetKind::SsdButton && pt.view.isValid()) {
+            if (ViewHot* const vh = m_views.hot(pt.view); vh && vh->pressedSsdButton == pt.ssdButton) {
+                vh->pressedSsdButton = SsdButton::None;
+                ++vh->titlebarCacheRevision;
+                if (!vh->ssdBounds.isEmpty()) {
+                    damageGlobalRect(vh->ssdBounds);
+                }
+            }
+        } else if ((pt.kind == TouchTargetKind::SsdTitleBar || pt.kind == TouchTargetKind::SsdResize)
+                   && m_interactiveGrab.kind != InteractiveGrabKind::None && m_interactiveGrab.isTouchGrab
+                   && m_interactiveGrab.touchId == pt.id) {
+            hasTouchGrab = true;
+        }
+        pt = ActiveTouchPoint{};
+    }
+    m_activeTouchCount = 0;
+    m_overviewTouch = OverviewTouchState{};
+
+    if (cancelTouchGrabs && hasTouchGrab && m_interactiveGrab.kind != InteractiveGrabKind::None
+        && m_interactiveGrab.isTouchGrab) {
+        endInteractiveGrab(/*cancelled=*/true, /*restorePointerFocus=*/false);
+    }
+
+    for (std::size_t i = 0; i < clientCount; ++i) {
+        m_wlSeat.sendTouchCancelToClient(clients[i]);
+    }
+}
+
+void Compositor::cancelTouchesForDevice(std::uint32_t touchDeviceId)
+{
+    std::array<wl_client*, MaxActiveTouchPoints> clients{};
+    std::size_t clientCount = 0;
+    bool cancelGrab = false;
+
+    for (ActiveTouchPoint& pt : m_activeTouchPoints) {
+        if (!pt.active || pt.deviceId != touchDeviceId) {
+            continue;
+        }
+        if (pt.kind == TouchTargetKind::ClientSurface && pt.surface.isValid()) {
+            if (wl_client* const c = m_wlSeat.clientForSurface(pt.surface)) {
+                const bool seen =
+                    std::any_of(clients.begin(), clients.begin() + static_cast<std::ptrdiff_t>(clientCount),
+                                [c](wl_client* existing) {
+                                    return existing == c;
+                                });
+                if (!seen && clientCount < clients.size()) {
+                    clients[clientCount++] = c;
+                }
+            }
+        } else if (pt.kind == TouchTargetKind::SsdButton && pt.view.isValid()) {
+            if (ViewHot* const vh = m_views.hot(pt.view); vh && vh->pressedSsdButton == pt.ssdButton) {
+                vh->pressedSsdButton = SsdButton::None;
+                ++vh->titlebarCacheRevision;
+                if (!vh->ssdBounds.isEmpty()) {
+                    damageGlobalRect(vh->ssdBounds);
+                }
+            }
+        } else if ((pt.kind == TouchTargetKind::SsdTitleBar || pt.kind == TouchTargetKind::SsdResize)
+                   && m_interactiveGrab.kind != InteractiveGrabKind::None && m_interactiveGrab.isTouchGrab
+                   && m_interactiveGrab.touchId == pt.id) {
+            cancelGrab = true;
+        } else if (pt.kind == TouchTargetKind::Overview && m_overviewTouch.active && m_overviewTouch.touchId == pt.id) {
+            m_overviewTouch = OverviewTouchState{};
+        }
+        pt = ActiveTouchPoint{};
+        if (m_activeTouchCount > 0) {
+            --m_activeTouchCount;
+        }
+    }
+
+    // wl_touch.cancel cancels all touch points for each affected client per Wayland spec,
+    // so clear any remaining active touch points belonging to those clients too.
+    if (clientCount > 0) {
+        for (ActiveTouchPoint& pt : m_activeTouchPoints) {
+            if (!pt.active || pt.kind != TouchTargetKind::ClientSurface || !pt.surface.isValid()) {
+                continue;
+            }
+            wl_client* const c = m_wlSeat.clientForSurface(pt.surface);
+            const bool affected = c
+                && std::any_of(clients.begin(), clients.begin() + static_cast<std::ptrdiff_t>(clientCount),
+                               [c](wl_client* existing) {
+                                   return existing == c;
+                               });
+            if (affected) {
+                pt = ActiveTouchPoint{};
+                if (m_activeTouchCount > 0) {
+                    --m_activeTouchCount;
+                }
+            }
+        }
+    }
+
+    if (cancelGrab && m_interactiveGrab.kind != InteractiveGrabKind::None && m_interactiveGrab.isTouchGrab) {
+        endInteractiveGrab(/*cancelled=*/true, /*restorePointerFocus=*/false);
+    }
+
+    for (std::size_t i = 0; i < clientCount; ++i) {
+        m_wlSeat.sendTouchCancelToClient(clients[i]);
+    }
+}
+
+void Compositor::onTouchSurfaceUnmapped(SurfaceId surfaceId, bool includeSsd)
+{
+    if (!surfaceId.isValid() || m_activeTouchCount == 0) {
+        return;
+    }
+    const SurfaceHot* const unmappedSh = m_surfaces.hot(surfaceId);
+    const NodeId unmappedNode = unmappedSh ? unmappedSh->containerNode : NodeId{};
+    std::array<wl_client*, MaxActiveTouchPoints> cancelledClients{};
+    std::size_t cancelledClientCount = 0;
+    bool cancelGrab = false;
+
+    auto recordCancelledClient = [&](wl_client* client) noexcept {
+        if (!client) {
+            return;
+        }
+        const bool seen = std::any_of(cancelledClients.begin(),
+                                      cancelledClients.begin() + static_cast<std::ptrdiff_t>(cancelledClientCount),
+                                      [client](wl_client* existing) {
+                                          return existing == client;
+                                      });
+        if (!seen && cancelledClientCount < cancelledClients.size()) {
+            cancelledClients[cancelledClientCount++] = client;
+        }
+    };
+
+    for (ActiveTouchPoint& pt : m_activeTouchPoints) {
+        if (!pt.active) {
+            continue;
+        }
+        if (pt.kind == TouchTargetKind::ClientSurface && pt.surface.isValid()) {
+            bool matches = (pt.surface == surfaceId);
+            if (!matches && unmappedNode.isValid()) {
+                if (const SurfaceHot* const ptSh = m_surfaces.hot(pt.surface); ptSh && ptSh->containerNode.isValid()) {
+                    matches = m_scene.isAncestor(unmappedNode, ptSh->containerNode);
+                }
+            }
+            if (matches) {
+                wl_client* client = m_wlSeat.clientForSurface(pt.surface);
+                if (!client) {
+                    client = m_wlSeat.clientForSurface(surfaceId);
+                }
+                recordCancelledClient(client);
+                pt = ActiveTouchPoint{};
+                if (m_activeTouchCount > 0) {
+                    --m_activeTouchCount;
+                }
+            }
+        } else if (includeSsd
+                   && (pt.kind == TouchTargetKind::SsdButton || pt.kind == TouchTargetKind::SsdTitleBar
+                       || pt.kind == TouchTargetKind::SsdResize)
+                   && pt.view.isValid()) {
+            ViewHot* const vh = m_views.hot(pt.view);
+            if (!vh || vh->surface == surfaceId) {
+                if (pt.kind == TouchTargetKind::SsdButton && vh && vh->pressedSsdButton == pt.ssdButton) {
+                    vh->pressedSsdButton = SsdButton::None;
+                    ++vh->titlebarCacheRevision;
+                    if (!vh->ssdBounds.isEmpty()) {
+                        damageGlobalRect(vh->ssdBounds);
+                    }
+                }
+                if ((pt.kind == TouchTargetKind::SsdTitleBar || pt.kind == TouchTargetKind::SsdResize)
+                    && m_interactiveGrab.kind != InteractiveGrabKind::None && m_interactiveGrab.isTouchGrab
+                    && m_interactiveGrab.touchId == pt.id) {
+                    cancelGrab = true;
+                }
+                pt = ActiveTouchPoint{};
+                if (m_activeTouchCount > 0) {
+                    --m_activeTouchCount;
+                }
+            }
+        }
+    }
+
+    if (cancelledClientCount > 0) {
+        for (ActiveTouchPoint& pt : m_activeTouchPoints) {
+            if (!pt.active || pt.kind != TouchTargetKind::ClientSurface || !pt.surface.isValid()) {
+                continue;
+            }
+            wl_client* const c = m_wlSeat.clientForSurface(pt.surface);
+            const bool affected = c
+                && std::any_of(cancelledClients.begin(),
+                               cancelledClients.begin() + static_cast<std::ptrdiff_t>(cancelledClientCount),
+                               [c](wl_client* existing) {
+                                   return existing == c;
+                               });
+            if (affected) {
+                pt = ActiveTouchPoint{};
+                if (m_activeTouchCount > 0) {
+                    --m_activeTouchCount;
+                }
+            }
+        }
+        for (std::size_t i = 0; i < cancelledClientCount; ++i) {
+            m_wlSeat.sendTouchCancelToClient(cancelledClients[i]);
+        }
+    }
+
+    if (cancelGrab && m_interactiveGrab.kind != InteractiveGrabKind::None && m_interactiveGrab.isTouchGrab) {
+        endInteractiveGrab(/*cancelled=*/true, /*restorePointerFocus=*/false);
+    }
+}
+
+void Compositor::injectTouchDown(std::uint32_t timeMs, std::int32_t touchId, double normX, double normY,
+                                 std::uint32_t touchDeviceId, bool alreadyCalibrated)
+{
+    if (!std::isfinite(normX) || !std::isfinite(normY) || touchId < 0) {
+        return;
+    }
+    const OutputId targetOut = resolveTouchOutput(touchDeviceId);
+    const OutputHot* const oh = targetOut.isValid() ? m_outputs.hot(targetOut) : nullptr;
+    if (!oh || !oh->enabled || oh->logicalGeometry.isEmpty()) {
+        notifyUserActivity(UserActivity::Input);
+        return;
+    }
+
+    std::optional<std::array<float, 6>> calibMatrix;
+    if (!alreadyCalibrated) {
+        const InputDeviceConfigs& cfgs = m_input.inputDeviceConfigs();
+        if (const TouchDeviceInfo* const dev = findTouchDevice(touchDeviceId)) {
+            const ResolvedTouchTabletSettingsView resolved =
+                resolveTouchTabletSettings(cfgs, "touch", dev->name, dev->vendorId, dev->productId);
+            calibMatrix = resolved.calibrationMatrix;
+        } else if (cfgs.touch.hasCalibrationMatrix) {
+            calibMatrix = cfgs.touch.calibrationMatrix;
+        }
+    }
+
+    double gx = 0.0;
+    double gy = 0.0;
+    mapTouchNormalizedToGlobal(calibMatrix, normX, normY, oh->transform, oh->logicalGeometry, gx, gy);
+    injectTouchDownGlobal(timeMs, touchId, gx, gy, targetOut, touchDeviceId);
+}
+
+void Compositor::injectTouchMotion(std::uint32_t timeMs, std::int32_t touchId, double normX, double normY,
+                                   std::uint32_t touchDeviceId, bool alreadyCalibrated)
+{
+    if (!std::isfinite(normX) || !std::isfinite(normY) || touchId < 0) {
+        return;
+    }
+    const ActiveTouchPoint* existing = nullptr;
+    for (const ActiveTouchPoint& pt : m_activeTouchPoints) {
+        if (pt.active && pt.id == touchId) {
+            existing = &pt;
+            break;
+        }
+    }
+    if (!existing) {
+        notifyUserActivity(UserActivity::Input);
+        return;
+    }
+    const std::uint32_t effDevId = touchDeviceId != 0 ? touchDeviceId : existing->deviceId;
+    OutputId targetOut = existing->output;
+    if (const OutputHot* const curOh = targetOut.isValid() ? m_outputs.hot(targetOut) : nullptr;
+        !curOh || !curOh->enabled || curOh->logicalGeometry.isEmpty()) {
+        targetOut = resolveTouchOutput(effDevId);
+    }
+    const OutputHot* const oh = targetOut.isValid() ? m_outputs.hot(targetOut) : nullptr;
+    if (!oh || !oh->enabled || oh->logicalGeometry.isEmpty()) {
+        notifyUserActivity(UserActivity::Input);
+        return;
+    }
+
+    std::optional<std::array<float, 6>> calibMatrix;
+    if (!alreadyCalibrated) {
+        const InputDeviceConfigs& cfgs = m_input.inputDeviceConfigs();
+        if (const TouchDeviceInfo* const dev = findTouchDevice(effDevId)) {
+            const ResolvedTouchTabletSettingsView resolved =
+                resolveTouchTabletSettings(cfgs, "touch", dev->name, dev->vendorId, dev->productId);
+            calibMatrix = resolved.calibrationMatrix;
+        } else if (cfgs.touch.hasCalibrationMatrix) {
+            calibMatrix = cfgs.touch.calibrationMatrix;
+        }
+    }
+
+    double gx = 0.0;
+    double gy = 0.0;
+    mapTouchNormalizedToGlobal(calibMatrix, normX, normY, oh->transform, oh->logicalGeometry, gx, gy);
+    injectTouchMotionGlobal(timeMs, touchId, gx, gy);
+}
+
+void Compositor::injectTouchDownGlobal(std::uint32_t timeMs, std::int32_t touchId, double globalX, double globalY,
+                                       OutputId targetOutput, std::uint32_t touchDeviceId)
+{
+    if (!std::isfinite(globalX) || !std::isfinite(globalY) || touchId < 0) {
+        return;
+    }
+    const UserAct userActs(*this);
+    notifyUserActivity(UserActivity::Input);
+    m_workspaceStream.overviewKeyIsLast = false;
+    m_input.cancelPendingModifierTap();
+
+    // Ignore duplicate down for an already active touch slot.
+    ActiveTouchPoint* freeSlot = nullptr;
+    for (ActiveTouchPoint& pt : m_activeTouchPoints) {
+        if (pt.active && pt.id == touchId) {
+            return;
+        }
+        if (!pt.active && !freeSlot) {
+            freeSlot = &pt;
+        }
+    }
+    if (!freeSlot) {
+        return;
+    }
+
+    if (!targetOutput.isValid()) {
+        const RectI ptRect{static_cast<std::int32_t>(std::floor(globalX)),
+                           static_cast<std::int32_t>(std::floor(globalY)), 1, 1};
+        targetOutput = enabledOutputAt(ptRect, OutputId{});
+    }
+
+    ActiveTouchPoint& pt = *freeSlot;
+    pt = ActiveTouchPoint{};
+    pt.active = true;
+    pt.id = touchId;
+    pt.deviceId = touchDeviceId;
+    pt.output = targetOutput;
+    pt.globalX = globalX;
+    pt.globalY = globalY;
+    pt.startX = globalX;
+    pt.startY = globalY;
+    ++m_activeTouchCount;
+
+    if (m_sessionLocked) {
+        double lx = 0.0;
+        double ly = 0.0;
+        const SurfaceId hitSurf = surfaceAt(globalX, globalY, lx, ly);
+        if (hitSurf.isValid() && isSessionLockSurfaceTree(hitSurf)) {
+            if (const SurfaceHot* const sh = m_surfaces.hot(hitSurf); sh && sh->role == SurfaceRole::SessionLock) {
+                m_wlSeat.setKeyboardFocus(hitSurf);
+            }
+            const std::uint32_t serial = m_wlSeat.sendTouchDown(hitSurf, timeMs, touchId, lx, ly);
+            if (serial != 0) {
+                pt.kind = TouchTargetKind::ClientSurface;
+                pt.surface = hitSurf;
+                pt.localX = lx;
+                pt.localY = ly;
+                pt.downSerial = serial;
+            }
+        }
+        return;
+    }
+
+    if (m_interactiveGrab.kind != InteractiveGrabKind::None || m_wlDataDevice.isDragActive()) {
+        return;
+    }
+
+    if (m_windowSwitch.active) {
+        endWindowSwitch(false);
+    }
+
+    // Workspace overview / 3D overview / cube: never leak touches to underlying client surfaces.
+    if (m_workspaceStream.overviewActive || m_workspaceStream.mode == WorkspaceStreamMode::Overview
+        || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
+        if (m_workspaceStream.overviewActive || m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
+            double layerLx = 0.0;
+            double layerLy = 0.0;
+            const SurfaceId layerSurf = topOrOverlayLayerSurfaceAt(globalX, globalY, layerLx, layerLy);
+            if (layerSurf.isValid()) {
+                (void)focusLayerSurface(layerSurf);
+                if (!pt.active || pt.id != touchId) {
+                    return;
+                }
+                const SurfaceHot* const layerSh = m_surfaces.hot(layerSurf);
+                if (!layerSh || !layerSh->committed.mapped) {
+                    return;
+                }
+                const std::uint32_t serial = m_wlSeat.sendTouchDown(layerSurf, timeMs, touchId, layerLx, layerLy);
+                if (serial != 0) {
+                    pt.kind = TouchTargetKind::ClientSurface;
+                    pt.surface = layerSurf;
+                    pt.localX = layerLx;
+                    pt.localY = layerLy;
+                    pt.downSerial = serial;
+                }
+                return;
+            }
+        }
+        if (m_workspaceStream.overviewActive) {
+            pt.kind = TouchTargetKind::Overview;
+            m_workspaceStream.overviewShowsCursor = false;
+            setOverviewControlsFocus({});
+            damageAllOutputs();
+            if (m_workspaceStream.overviewMenuView.isValid()) {
+                closeOverviewMenu();
+                return;
+            }
+            if (!m_overviewTouch.active) {
+                OverviewHit hit = overviewHitAt(globalX, globalY);
+                m_overviewTouch = OverviewTouchState{};
+                m_overviewTouch.active = true;
+                m_overviewTouch.touchId = touchId;
+                m_overviewTouch.view = hit.view;
+                m_overviewTouch.tab = hit.tab;
+                m_overviewTouch.workspace = hit.workspace;
+                m_overviewTouch.output = hit.output;
+                m_overviewTouch.tag = std::move(hit.tag);
+                m_overviewTouch.startsOnCard = hit.isCard;
+                m_overviewTouch.arrow = hit.arrow;
+                pt.view = hit.view;
+            }
+        }
+        return;
+    }
+
+    double lx = 0.0;
+    double ly = 0.0;
+    ViewId hitView;
+    const SurfaceId hitSurf = surfaceAt(globalX, globalY, lx, ly, &hitView);
+
+    // Dismiss active grabbed XDG popups when touching outside them.
+    dismissGrabbedPopupsOutside(hitSurf);
+
+    // Compositor-drawn SSD title bar, buttons, and resize borders.
+    if (m_interactiveGrab.kind == InteractiveGrabKind::None) {
+        ViewId decView;
+        const DecorationHitPart part = hitTestDecoration(globalX, globalY, decView);
+        const bool decValid = (part != DecorationHitPart::None && decView.isValid()
+                               && !isSurfaceAboveViewDecoration(hitSurf, hitView, decView));
+        if (decValid) {
+            if (const ViewHot* const dvh = m_views.hot(decView)) {
+                m_wlSeat.recordPressFor(dvh->surface);
+            }
+            if (m_input.raiseOnClick()) {
+                raiseView(decView);
+            }
+            {
+                const bool prevInPointerUpdate = m_inPointerFocusUpdate;
+                m_inPointerFocusUpdate = true;
+                focusView(decView);
+                m_inPointerFocusUpdate = prevInPointerUpdate;
+            }
+            if (!pt.active || pt.id != touchId || !isViewVisibleOnActiveWorkspace(decView)) {
+                return;
+            }
+
+            if (const SsdButton btn = ssdButtonForHitPart(part); btn != SsdButton::None) {
+                pt.kind = TouchTargetKind::SsdButton;
+                pt.view = decView;
+                pt.ssdButton = btn;
+                if (ViewHot* const dvh = m_views.hot(decView)) {
+                    dvh->pressedSsdButton = btn;
+                    ++dvh->titlebarCacheRevision;
+                    if (!dvh->ssdBounds.isEmpty()) {
+                        damageGlobalRect(dvh->ssdBounds);
+                    }
+                }
+                return;
+            }
+            if (part == DecorationHitPart::TitleBar) {
+                if (beginInteractiveMoveInternal(decView, /*triggerButton=*/0, globalX, globalY, /*isTouchGrab=*/true,
+                                                 touchId)) {
+                    if (!pt.active || pt.id != touchId) {
+                        endInteractiveGrab(/*cancelled=*/true, /*restorePointerFocus=*/false);
+                        return;
+                    }
+                    pt.kind = TouchTargetKind::SsdTitleBar;
+                    pt.view = decView;
+                }
+                return;
+            }
+            std::uint32_t edges = 0;
+            switch (part) {
+            case DecorationHitPart::ResizeTop:
+                edges = XDG_TOPLEVEL_RESIZE_EDGE_TOP;
+                break;
+            case DecorationHitPart::ResizeBottom:
+                edges = XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
+                break;
+            case DecorationHitPart::ResizeLeft:
+                edges = XDG_TOPLEVEL_RESIZE_EDGE_LEFT;
+                break;
+            case DecorationHitPart::ResizeRight:
+                edges = XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+                break;
+            case DecorationHitPart::ResizeTopLeft:
+                edges = XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT;
+                break;
+            case DecorationHitPart::ResizeTopRight:
+                edges = XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT;
+                break;
+            case DecorationHitPart::ResizeBottomLeft:
+                edges = XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT;
+                break;
+            case DecorationHitPart::ResizeBottomRight:
+                edges = XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT;
+                break;
+            default:
+                break;
+            }
+            if (edges != 0
+                && beginInteractiveResizeInternal(decView, edges, /*triggerButton=*/0, globalX, globalY,
+                                                  /*isTouchGrab=*/true, touchId)) {
+                if (!pt.active || pt.id != touchId) {
+                    endInteractiveGrab(/*cancelled=*/true, /*restorePointerFocus=*/false);
+                    return;
+                }
+                pt.kind = TouchTargetKind::SsdResize;
+                pt.view = decView;
+            }
+            return;
+        }
+    }
+
+    if (!hitSurf.isValid()) {
+        return;
+    }
+
+    // Focus/raise the touched client window or layer surface.
+    if (hitView.isValid()) {
+        if (m_input.raiseOnClick()) {
+            raiseView(hitView);
+        }
+        const bool prevInPointerUpdate = m_inPointerFocusUpdate;
+        m_inPointerFocusUpdate = true;
+        focusView(hitView);
+        m_inPointerFocusUpdate = prevInPointerUpdate;
+    } else {
+        (void)focusLayerSurface(hitSurf);
+    }
+
+    if (!pt.active || pt.id != touchId) {
+        return;
+    }
+    if (m_sessionLocked || m_workspaceStream.overviewActive || m_workspaceStream.mode == WorkspaceStreamMode::Overview
+        || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()
+        || (hitView.isValid() && !isViewVisibleOnActiveWorkspace(hitView))) {
+        return;
+    }
+
+    // Re-check surface validity and local coordinates after focus/raise.
+    const SurfaceHot* const sh = m_surfaces.hot(hitSurf);
+    if (!sh || !sh->committed.mapped) {
+        return;
+    }
+    const RectI surfRect = m_scene.globalGeometry(sh->contentNode);
+    double surfGlobalX = globalX;
+    double surfGlobalY = globalY;
+    const ViewHot* const tvh = hitView.isValid() ? m_views.hot(hitView) : nullptr;
+    const bool isPrimarySurf = (tvh && tvh->surface == hitSurf);
+    if (hitView.isValid()
+        && (hasActiveViewTransformers(hitView) || (isPrimarySurf && activeWobblyForView(hitView) != nullptr))) {
+        double invX = globalX;
+        double invY = globalY;
+        if (inverseTransformViewPoint(hitView, globalX, globalY, invX, invY, /*includeWobbly=*/isPrimarySurf)) {
+            surfGlobalX = invX;
+            surfGlobalY = invY;
+        }
+    }
+    const double finalLx = surfGlobalX - static_cast<double>(surfRect.x);
+    const double finalLy = surfGlobalY - static_cast<double>(surfRect.y);
+
+    const std::uint32_t serial = m_wlSeat.sendTouchDown(hitSurf, timeMs, touchId, finalLx, finalLy);
+    if (serial != 0) {
+        pt.kind = TouchTargetKind::ClientSurface;
+        pt.surface = hitSurf;
+        pt.view = hitView;
+        pt.localX = finalLx;
+        pt.localY = finalLy;
+        pt.downSerial = serial;
+    }
+}
+
+void Compositor::injectTouchMotionGlobal(std::uint32_t timeMs, std::int32_t touchId, double globalX, double globalY)
+{
+    if (!std::isfinite(globalX) || !std::isfinite(globalY) || touchId < 0) {
+        return;
+    }
+    notifyUserActivity(UserActivity::Input);
+
+    ActiveTouchPoint* activePt = nullptr;
+    for (ActiveTouchPoint& pt : m_activeTouchPoints) {
+        if (pt.active && pt.id == touchId) {
+            activePt = &pt;
+            break;
+        }
+    }
+    if (!activePt) {
+        return;
+    }
+    activePt->globalX = globalX;
+    activePt->globalY = globalY;
+
+    switch (activePt->kind) {
+    case TouchTargetKind::ClientSurface: {
+        const SurfaceHot* const sh = activePt->surface.isValid() ? m_surfaces.hot(activePt->surface) : nullptr;
+        if (!sh || !sh->committed.mapped) {
+            return;
+        }
+        const RectI surfRect = m_scene.globalGeometry(sh->contentNode);
+        double surfGlobalX = globalX;
+        double surfGlobalY = globalY;
+        const ViewHot* const tvh = activePt->view.isValid() ? m_views.hot(activePt->view) : nullptr;
+        const bool isPrimarySurf = (tvh && tvh->surface == activePt->surface);
+        if (activePt->view.isValid()
+            && (hasActiveViewTransformers(activePt->view)
+                || (isPrimarySurf && activeWobblyForView(activePt->view) != nullptr))) {
+            double invX = globalX;
+            double invY = globalY;
+            if (inverseTransformViewPoint(activePt->view, globalX, globalY, invX, invY,
+                                          /*includeWobbly=*/isPrimarySurf)) {
+                surfGlobalX = invX;
+                surfGlobalY = invY;
+            }
+        }
+        activePt->localX = surfGlobalX - static_cast<double>(surfRect.x);
+        activePt->localY = surfGlobalY - static_cast<double>(surfRect.y);
+        m_wlSeat.sendTouchMotion(activePt->surface, timeMs, touchId, activePt->localX, activePt->localY);
+        break;
+    }
+    case TouchTargetKind::SsdTitleBar:
+    case TouchTargetKind::SsdResize: {
+        if (m_interactiveGrab.kind != InteractiveGrabKind::None && m_interactiveGrab.isTouchGrab
+            && m_interactiveGrab.touchId == touchId) {
+            updateInteractiveGrabMotion(globalX, globalY);
+        }
+        break;
+    }
+    case TouchTargetKind::SsdButton:
+    case TouchTargetKind::Overview:
+    case TouchTargetKind::None:
+    default:
+        break;
+    }
+}
+
+void Compositor::injectTouchUp(std::uint32_t timeMs, std::int32_t touchId)
+{
+    if (touchId < 0) {
+        return;
+    }
+    const UserAct userActs(*this);
+    notifyUserActivity(UserActivity::Other);
+
+    ActiveTouchPoint* found = nullptr;
+    for (ActiveTouchPoint& pt : m_activeTouchPoints) {
+        if (pt.active && pt.id == touchId) {
+            found = &pt;
+            break;
+        }
+    }
+    if (!found) {
+        return;
+    }
+    const ActiveTouchPoint released = *found;
+    *found = ActiveTouchPoint{};
+    if (m_activeTouchCount > 0) {
+        --m_activeTouchCount;
+    }
+
+    switch (released.kind) {
+    case TouchTargetKind::ClientSurface: {
+        if (released.surface.isValid()) {
+            m_wlSeat.sendTouchUp(released.surface, timeMs, touchId);
+        }
+        break;
+    }
+    case TouchTargetKind::SsdButton: {
+        if (ViewHot* const pvh = released.view.isValid() ? m_views.hot(released.view) : nullptr;
+            pvh && pvh->pressedSsdButton == released.ssdButton) {
+            pvh->pressedSsdButton = SsdButton::None;
+            ++pvh->titlebarCacheRevision;
+            if (!pvh->ssdBounds.isEmpty()) {
+                damageGlobalRect(pvh->ssdBounds);
+            }
+        }
+        if (!m_sessionLocked && released.view.isValid() && released.ssdButton != SsdButton::None) {
+            ViewId relView;
+            const DecorationHitPart relPart = hitTestDecoration(released.globalX, released.globalY, relView);
+            if (relView == released.view && ssdButtonForHitPart(relPart) == released.ssdButton) {
+                if (released.ssdButton == SsdButton::Close) {
+                    closeView(released.view);
+                } else if (released.ssdButton == SsdButton::Maximize) {
+                    (void)setViewMaximized(released.view, !isViewMaximized(released.view));
+                } else if (released.ssdButton == SsdButton::Minimize) {
+                    (void)setViewMinimized(released.view, true);
+                } else if (released.ssdButton == SsdButton::Pin) {
+                    if (const ViewHot* const pvh2 = m_views.hot(released.view)) {
+                        (void)setViewSticky(released.view, !pvh2->sticky);
+                    }
+                } else if (released.ssdButton == SsdButton::Shade) {
+                    if (const ViewHot* const pvh2 = m_views.hot(released.view)) {
+                        (void)setViewShaded(released.view, !pvh2->shaded);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case TouchTargetKind::SsdTitleBar:
+    case TouchTargetKind::SsdResize: {
+        if (m_interactiveGrab.kind != InteractiveGrabKind::None && m_interactiveGrab.isTouchGrab
+            && m_interactiveGrab.touchId == touchId) {
+            endInteractiveGrab(/*cancelled=*/false, /*restorePointerFocus=*/false, timeMs);
+        }
+        break;
+    }
+    case TouchTargetKind::Overview: {
+        if (m_overviewTouch.active && m_overviewTouch.touchId == touchId) {
+            const OverviewTouchState tap = std::move(m_overviewTouch);
+            m_overviewTouch = OverviewTouchState{};
+            if (!m_sessionLocked && m_workspaceStream.overviewActive) {
+                const double dragDist =
+                    std::hypot(released.globalX - released.startX, released.globalY - released.startY);
+                if (dragDist < OverviewDragState::kDragThresholdPx) {
+                    if (!tap.tag.empty()) {
+                        setWorkspaceOverview(false);
+                        (void)toggleActiveTag(tap.tag, tap.output);
+                    } else if (tap.startsOnCard) {
+                        selectOverviewWorkspace(tap.workspace);
+                    } else if (tap.arrow != 0) {
+                        stepOverviewCards(tap.output, tap.arrow);
+                    } else if (tap.workspace.isValid() && m_workspaces.alive(tap.workspace)) {
+                        if (tap.view.isValid()) {
+                            openFromOverview(tap.workspace, tap.output, m_views.alive(tap.tab) ? tap.tab : tap.view);
+                        } else if (const OverviewHit hit = overviewHitAt(released.globalX, released.globalY);
+                                   hit.hasEmptyZone() && hit.workspace == tap.workspace) {
+                            placeInOverviewZone(hit.output, overviewSections(hit.output).selectedView, hit.zone);
+                        } else {
+                            dismissOverview();
+                        }
+                    } else {
+                        dismissOverview();
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case TouchTargetKind::None:
+    default:
+        break;
+    }
+}
+
+void Compositor::injectTouchFrame()
+{
+    m_wlSeat.sendTouchFrame();
+}
+
+void Compositor::injectTouchCancel()
+{
+    notifyUserActivity(UserActivity::Other);
+    cancelActiveTouches(/*cancelTouchGrabs=*/true);
 }
 
 // ── Phase 13a: Tearing Control & Adaptive Sync (VRR) Policy ──────────────────

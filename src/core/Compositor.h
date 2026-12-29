@@ -852,6 +852,54 @@ struct InteractiveGrabState
     std::uint64_t lastResizeTxFrame = 0;
     bool hasPendingResizeGeometry = false;
     bool handledByPlacement = false;
+    bool isTouchGrab = false;
+    std::int32_t touchId = -1;
+    double currentTouchX = 0.0;
+    double currentTouchY = 0.0;
+};
+
+/// Routing target of an active multi-touch contact point.
+enum class TouchTargetKind : std::uint8_t {
+    None = 0,
+    ClientSurface = 1,
+    Overview = 2,
+    SsdButton = 3,
+    SsdTitleBar = 4,
+    SsdResize = 5,
+};
+
+/// DOD flat-table entry for one active touch screen contact.
+struct ActiveTouchPoint
+{
+    std::int32_t id = -1;
+    std::uint32_t deviceId = 0;
+    SurfaceId surface;
+    ViewId view;
+    OutputId output;
+    double globalX = 0.0;
+    double globalY = 0.0;
+    double localX = 0.0;
+    double localY = 0.0;
+    double startX = 0.0;
+    double startY = 0.0;
+    TouchTargetKind kind = TouchTargetKind::None;
+    SsdButton ssdButton = SsdButton::None;
+    std::uint32_t downSerial = 0;
+    bool active = false;
+};
+
+/// Touch tap/selection state tracked while the workspace overview is open.
+struct OverviewTouchState
+{
+    bool active = false;
+    std::int32_t touchId = -1;
+    ViewId view;
+    ViewId tab;
+    WorkspaceId workspace;
+    OutputId output;
+    std::string tag;
+    bool startsOnCard = false;
+    int arrow = 0;
 };
 
 /// Window size hints shared by X11 WM_NORMAL_HINTS and Wayland toplevel constraints.
@@ -2369,7 +2417,7 @@ public:
     void removeTabletTool(std::uint32_t toolId);
     void addTabletPad(const TabletPadInfo& info);
     void removeTabletPad(std::uint32_t padId);
-    [[nodiscard]] RectI resolveTabletTargetBounds() const noexcept;
+    [[nodiscard]] RectI resolveTabletTargetBounds(std::uint32_t tabletId = 0) const noexcept;
     void injectTabletToolProximity(std::uint32_t toolId, std::uint32_t tabletId, bool inProximity, double normX,
                                    double normY, std::uint32_t timeMs, bool alreadyCalibrated = false,
                                    bool libinputLeftHandedApplied = false);
@@ -2384,6 +2432,32 @@ public:
                               std::uint32_t source, double position, bool stop, std::uint32_t timeMs);
     void injectTabletPadModeSwitch(std::uint32_t padId, std::uint32_t groupIndex, std::uint32_t timeMs,
                                    std::uint32_t mode);
+
+    // ── Touch screens & wl_touch routing ─────────────────────────────────
+    static constexpr std::uint32_t kDefaultVirtualTouchDeviceId = 0xFFFFFF00u;
+    void addTouchDevice(const TouchDeviceInfo& info);
+    void removeTouchDevice(std::uint32_t touchDeviceId);
+    void setVirtualTouchConnected(bool connected);
+    void setHostTouchCapability(bool hasTouch);
+    [[nodiscard]] bool hasTouchCapability() const noexcept;
+    [[nodiscard]] std::uint32_t touchDeviceCount() const noexcept;
+    [[nodiscard]] std::uint32_t activeTouchPointCount() const noexcept
+    {
+        return m_activeTouchCount;
+    }
+    [[nodiscard]] OutputId resolveTouchOutput(std::uint32_t touchDeviceId = 0) const noexcept;
+    void injectTouchDown(std::uint32_t timeMs, std::int32_t touchId, double normX, double normY,
+                         std::uint32_t touchDeviceId = 0, bool alreadyCalibrated = false);
+    void injectTouchMotion(std::uint32_t timeMs, std::int32_t touchId, double normX, double normY,
+                           std::uint32_t touchDeviceId = 0, bool alreadyCalibrated = false);
+    void injectTouchDownGlobal(std::uint32_t timeMs, std::int32_t touchId, double globalX, double globalY,
+                               OutputId targetOutput = {}, std::uint32_t touchDeviceId = 0);
+    void injectTouchMotionGlobal(std::uint32_t timeMs, std::int32_t touchId, double globalX, double globalY);
+    void injectTouchUp(std::uint32_t timeMs, std::int32_t touchId);
+    void injectTouchFrame();
+    void injectTouchCancel();
+    void cancelTouchesForDevice(std::uint32_t touchDeviceId);
+    void onTouchSurfaceUnmapped(SurfaceId surfaceId, bool includeSsd = true);
 
     void syncSoftwareCursorPosition() noexcept;
     /// Warp the pointer to a surface-local coordinate requested by @p client via wp_pointer_warp_v1.
@@ -3380,7 +3454,7 @@ public:
                                   std::uint32_t edges);
     bool beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton = 0);
     bool beginInteractiveResize(ViewId viewId, std::uint32_t edges, std::uint32_t triggerButton = 0);
-    void endInteractiveGrab(bool cancelled, bool restorePointerFocus = true);
+    void endInteractiveGrab(bool cancelled, bool restorePointerFocus = true, std::uint32_t eventTimeMs = 0);
     [[nodiscard]] const InteractiveGrabState& interactiveGrab() const noexcept
     {
         return m_interactiveGrab;
@@ -4140,6 +4214,8 @@ private:
     void pinDirectScanoutBuffer(OutputId outputId, BufferId bufferId);
     void pinOverlayBuffer(OutputId outputId, BufferId bufferId);
     void unpinDirectScanoutBuffer(BufferId bufferId);
+    [[nodiscard]] TabletConfig resolveTabletMapConfig(std::uint32_t tabletId, bool alreadyCalibrated,
+                                                      bool libinputLeftHandedApplied) const noexcept;
     void syncTabletPadsFocusForTablet(std::uint32_t tabletId, SurfaceId surfaceId);
     [[nodiscard]] bool backendSupportsDirectScanoutAny() const noexcept;
 
@@ -4290,6 +4366,22 @@ private:
     std::unordered_map<BufferId, std::vector<DeferredScanoutRelease>> m_scanoutDeferredReleases;
     std::unordered_map<BufferId, std::vector<FrameCallbackId>> m_bufferPendingReleaseCallbacks;
     std::unordered_map<std::uint32_t, std::uint32_t> m_padToTabletId;
+    std::unordered_map<std::uint32_t, TabletDeviceInfo> m_tabletDevices;
+    static constexpr std::size_t MaxActiveTouchPoints = 32;
+    std::array<ActiveTouchPoint, MaxActiveTouchPoints> m_activeTouchPoints{};
+    std::uint32_t m_activeTouchCount = 0;
+    std::vector<TouchDeviceInfo> m_touchDevices;
+    bool m_hostTouchCapable = false;
+    OverviewTouchState m_overviewTouch{};
+    void syncTouchSeatCapability();
+    void cancelActiveTouches(bool cancelTouchGrabs = true);
+    [[nodiscard]] const TouchDeviceInfo* findTouchDevice(std::uint32_t touchDeviceId) const noexcept;
+    [[nodiscard]] bool isSessionLockSurfaceTree(SurfaceId surfaceId) const noexcept;
+    void dismissGrabbedPopupsOutside(SurfaceId hitSurface);
+    bool beginInteractiveMoveInternal(ViewId viewId, std::uint32_t triggerButton, double startX, double startY,
+                                      bool isTouchGrab, std::int32_t touchId);
+    bool beginInteractiveResizeInternal(ViewId viewId, std::uint32_t edges, std::uint32_t triggerButton, double startX,
+                                        double startY, bool isTouchGrab, std::int32_t touchId);
     CompositorObserver m_observer{};
     SessionObserver m_sessionObserver{};
     SystemBellObserver m_systemBellObserver{};

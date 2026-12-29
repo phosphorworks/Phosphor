@@ -2331,6 +2331,9 @@ void Compositor::clearViewEffects(ViewId viewId)
             damageAllOutputs();
         }
     }
+    if (m_overviewTouch.active && (m_overviewTouch.view == viewId || m_overviewTouch.tab == viewId)) {
+        m_overviewTouch = OverviewTouchState{};
+    }
     if (m_workspaceStream.overviewHoveredView == viewId) {
         m_workspaceStream.overviewHoveredView = {};
         damageAllOutputs();
@@ -2420,6 +2423,7 @@ bool Compositor::setViewShaded(ViewId viewId, bool shaded)
         }
         syncSurfaceBackgroundBlur(vh->surface);
         if (shaded) {
+            onTouchSurfaceUnmapped(vh->surface, /*includeSsd=*/false);
             updatePointerAfterGrabOrUnlock(0);
         }
     }
@@ -3461,6 +3465,7 @@ void Compositor::resetOverviewState() noexcept
     m_workspaceStream.overviewRenamedOutput = {};
     m_workspaceStream.overviewMenuView = {};
     m_workspaceStream.overviewMenuOutput = {};
+    m_overviewTouch = OverviewTouchState{};
     clearOverviewCursor();
 }
 
@@ -3561,8 +3566,11 @@ void Compositor::setWorkspaceOverview(bool active)
     if (active && m_interactiveGrab.kind != InteractiveGrabKind::None) {
         endInteractiveGrab(/*cancelled=*/true);
     }
-    if (!active) {
+    if (active) {
+        cancelActiveTouches();
+    } else {
         cancelOverviewDrag();
+        m_overviewTouch = OverviewTouchState{};
     }
     resetWorkspaceCubeTracks();
     m_workspaceStream.cubeDragging = false;
@@ -3658,6 +3666,7 @@ void Compositor::beginOverviewInteractiveZoom()
     m_workspaceStream.overviewAnimating = false;
     m_workspaceStream.overviewInteractive = true;
     if (!m_workspaceStream.overviewActive) {
+        cancelActiveTouches();
         const OutputId focusOut = overviewFocusOutput();
         const WorkspaceId curWs = activeWorkspaceForOutput(focusOut);
         m_workspaceStream.overviewOriginalWorkspace = curWs;
@@ -3769,6 +3778,7 @@ void Compositor::setWorkspaceCube(bool active)
     m_workspaceStream.progress = 1.0f;
 
     if (active) {
+        cancelActiveTouches();
         cancelActivePointerGestures(0);
         m_workspaceStream.mode = WorkspaceStreamMode::Cube;
         const OutputId cubeOut = defaultWorkspaceOutput();
@@ -3935,6 +3945,7 @@ void Compositor::setWorkspaceOverview3D(bool active)
     m_workspaceStream.progress = 1.0f;
 
     if (active) {
+        cancelActiveTouches();
         cancelActivePointerGestures(0);
         m_workspaceStream.mode = WorkspaceStreamMode::Overview3D;
         m_workspaceStream.cubeYawDeg = 0.0f;
@@ -5411,6 +5422,7 @@ void Compositor::consumeButtonRelease(std::uint32_t button) noexcept
 
 void Compositor::cancelOverviewDrag() noexcept
 {
+    m_overviewTouch = OverviewTouchState{};
     if (m_overviewDrag.active) {
         const std::uint32_t triggerButton = m_overviewDrag.triggerButton;
         m_overviewDrag = OverviewDragState{};

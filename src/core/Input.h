@@ -237,6 +237,7 @@ struct InputDeviceOverride
     std::optional<bool> disableWhileTyping;
     std::optional<SendEventsMode> sendEventsMode;
     std::optional<std::string> outputName;
+    std::optional<std::array<float, 6>> calibrationMatrix;
 
     [[nodiscard]] bool operator==(const InputDeviceOverride&) const noexcept = default;
 };
@@ -267,6 +268,20 @@ struct InputDeviceInfo
     bool hasTouch = false;
     bool hasTablet = false;
     bool hasGesture = false;
+};
+
+/// Registered touch screen device metadata used for output mapping, calibration, and seat capability.
+struct TouchDeviceInfo
+{
+    std::uint32_t id = 0;
+    std::string sysname;
+    std::string name;
+    std::string udevOutputName; ///< Output name reported by libinput/udev, if any.
+    std::uint32_t vendorId = 0;
+    std::uint32_t productId = 0;
+    bool isVirtual = false;
+
+    [[nodiscard]] bool operator==(const TouchDeviceInfo&) const noexcept = default;
 };
 
 /// Touchpad 3-finger / 4-finger swipe gesture action.
@@ -677,6 +692,21 @@ struct PointerCursorState
                                                       std::string_view deviceName, std::uint32_t vendorId,
                                                       std::uint32_t productId);
 
+/// Zero-allocation resolved settings view for touch screen and drawing tablet hot paths.
+/// Views point into the InputDeviceConfigs passed to resolveTouchTabletSettings().
+struct ResolvedTouchTabletSettingsView
+{
+    std::string_view outputName;
+    std::optional<std::array<float, 6>> calibrationMatrix;
+    bool leftHanded = false;
+};
+
+/// Resolve effective outputName, calibrationMatrix, and leftHanded for a touch screen or drawing tablet
+/// without heap allocation.
+[[nodiscard]] ResolvedTouchTabletSettingsView
+resolveTouchTabletSettings(const InputDeviceConfigs& configs, std::string_view type, std::string_view deviceName,
+                           std::uint32_t vendorId, std::uint32_t productId) noexcept;
+
 /// Apply TabletConfig pressure range and gamma curve to a normalized [0, 1] stylus pressure.
 [[nodiscard]] float mapTabletPressure(const TabletConfig& config, float rawPressure) noexcept;
 
@@ -687,6 +717,13 @@ struct PointerCursorState
 /// calibration into global logical coordinates inside @p targetBounds.
 void mapTabletNormalizedToGlobal(const TabletConfig& config, double normX, double normY, const RectI& targetBounds,
                                  double& outGlobalX, double& outGlobalY) noexcept;
+
+/// Map normalized touch screen coordinates [0.0, 1.0] through an optional 2x3 row-major
+/// calibration matrix and the target output's wl_output_transform (0..7) into global
+/// logical coordinates inside @p targetBounds.
+void mapTouchNormalizedToGlobal(const std::optional<std::array<float, 6>>& calibrationMatrix, double normX,
+                                double normY, std::int32_t outputTransform, const RectI& targetBounds,
+                                double& outGlobalX, double& outGlobalY) noexcept;
 
 /**
  * @brief Qt-free data-oriented seat input manager (workspace#6 Phase 4).

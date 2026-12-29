@@ -118,9 +118,32 @@ namespace {
         out.insert(QStringLiteral("clickMethod"), QString::fromLatin1(clickMethodName(touchpad.clickMethod)));
     } else if (dev.type == "tablet") {
         const TabletConfig& tablet = configs.tablet;
-        out.insert(QStringLiteral("outputName"), QString::fromStdString(tablet.outputName));
+        out.insert(QStringLiteral("outputName"),
+                   QString::fromStdString(settings.outputName.value_or(tablet.outputName)));
         out.insert(QStringLiteral("rotationDegrees"), tablet.rotationDegrees);
         out.insert(QStringLiteral("relativeMode"), tablet.relativeMode);
+        out.insert(QStringLiteral("hasCalibrationMatrix"), settings.calibrationMatrix.has_value());
+        if (settings.calibrationMatrix.has_value()) {
+            QVariantList mat;
+            mat.reserve(6);
+            for (float f : *settings.calibrationMatrix) {
+                mat.append(static_cast<double>(f));
+            }
+            out.insert(QStringLiteral("calibrationMatrix"), mat);
+        }
+    } else if (dev.type == "touch") {
+        const TouchConfig& touch = configs.touch;
+        out.insert(QStringLiteral("outputName"),
+                   QString::fromStdString(settings.outputName.value_or(touch.outputName)));
+        out.insert(QStringLiteral("hasCalibrationMatrix"), settings.calibrationMatrix.has_value());
+        if (settings.calibrationMatrix.has_value()) {
+            QVariantList mat;
+            mat.reserve(6);
+            for (float f : *settings.calibrationMatrix) {
+                mat.append(static_cast<double>(f));
+            }
+            out.insert(QStringLiteral("calibrationMatrix"), mat);
+        }
     }
     return out;
 }
@@ -243,6 +266,18 @@ QVariantMap InputIpcTarget::describeSettings() const
         layouts.append(QString::fromStdString(inp.keymap().layoutName(i)));
     }
     const FocusConfig& foc = inp.focusConfig();
+    const TouchConfig& touchCfg = inp.inputDeviceConfigs().touch;
+    QVariantMap touchSummary;
+    touchSummary.insert(QStringLiteral("outputName"), QString::fromStdString(touchCfg.outputName));
+    touchSummary.insert(QStringLiteral("hasCalibrationMatrix"), touchCfg.hasCalibrationMatrix);
+    if (touchCfg.hasCalibrationMatrix) {
+        QVariantList mat;
+        mat.reserve(6);
+        for (float f : touchCfg.calibrationMatrix) {
+            mat.append(static_cast<double>(f));
+        }
+        touchSummary.insert(QStringLiteral("calibrationMatrix"), mat);
+    }
     return {
         {QStringLiteral("layoutCount"), static_cast<int>(count)},
         {QStringLiteral("layouts"), layouts},
@@ -253,6 +288,9 @@ QVariantMap InputIpcTarget::describeSettings() const
         {QStringLiteral("middleClickPaste"), foc.middleClickPaste},
         {QStringLiteral("focusStealingPrevention"),
          QString::fromLatin1(focusStealingPreventionName(foc.focusStealingPrevention))},
+        {QStringLiteral("touch"), touchSummary},
+        {QStringLiteral("hasTouch"), m_compositor->hasTouchCapability()},
+        {QStringLiteral("touchDeviceCount"), static_cast<int>(m_compositor->touchDeviceCount())},
     };
 }
 
@@ -270,6 +308,7 @@ QVariantMap InputIpcTarget::status()
     out.insert(QStringLiteral("pointerY"), inp.pointerY());
     out.insert(QStringLiteral("cursorHiddenByTyping"), m_compositor->isCursorHiddenByTyping());
     out.insert(QStringLiteral("cursorHiddenByInactivity"), m_compositor->isCursorHiddenByInactivity());
+    out.insert(QStringLiteral("activeTouchPoints"), static_cast<int>(m_compositor->activeTouchPointCount()));
     return out;
 }
 

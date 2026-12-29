@@ -664,8 +664,12 @@ void PhosphorConfigManager::adopt(const QJsonObject& root)
         }
         std::array<float, 6> parsed{};
         for (int i = 0; i < 6; ++i) {
-            const double d = arr.at(i).toDouble(std::numeric_limits<double>::quiet_NaN());
-            if (!std::isfinite(d)) {
+            const QJsonValue item = arr.at(i);
+            if (!item.isDouble()) {
+                return false;
+            }
+            const double d = item.toDouble();
+            if (!std::isfinite(d) || std::abs(d) > static_cast<double>(std::numeric_limits<float>::max())) {
                 return false;
             }
             parsed[static_cast<std::size_t>(i)] = static_cast<float>(d);
@@ -1064,6 +1068,14 @@ void PhosphorConfigManager::adopt(const QJsonObject& root)
                     ov.outputName = val.toString().trimmed().toStdString();
                 } else {
                     qCWarning(lcPhosphorConfig) << "Ignoring mistyped input.devices outputName";
+                }
+            }
+            if (dObj.contains(QLatin1String("calibrationMatrix"))) {
+                std::array<float, 6> mat{};
+                if (parseCalibrationArray(dObj.value(QLatin1String("calibrationMatrix")), mat)) {
+                    ov.calibrationMatrix = mat;
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring invalid input.devices calibrationMatrix";
                 }
             }
             next.inputDevices.overrides.push_back(std::move(ov));
@@ -3948,6 +3960,13 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
             }
             if (ov.outputName.has_value()) {
                 dm.insert(QStringLiteral("outputName"), QString::fromStdString(*ov.outputName));
+            }
+            if (ov.calibrationMatrix.has_value()) {
+                QVariantList mat;
+                for (float f : *ov.calibrationMatrix) {
+                    mat.append(static_cast<double>(f));
+                }
+                dm.insert(QStringLiteral("calibrationMatrix"), mat);
             }
             devList.append(dm);
         }

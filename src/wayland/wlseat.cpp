@@ -147,6 +147,8 @@ void WlSeatGlobal::clearBindings()
     m_seatBindings.clear();
     m_compositor = nullptr;
     m_pointerFrameDirty = false;
+    m_hasTouchCapability = false;
+    m_touchDirtyClients.clear();
     m_hasLastButtonPress = false;
     m_lastButtonSerial = 0;
     m_lastButtonClient = nullptr;
@@ -825,6 +827,188 @@ void WlSeatGlobal::sendPointerFrame()
     }
 }
 
+std::uint32_t WlSeatGlobal::seatCapabilities() const noexcept
+{
+    std::uint32_t caps = WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD;
+    if (m_hasTouchCapability) {
+        caps |= WL_SEAT_CAPABILITY_TOUCH;
+    }
+    return caps;
+}
+
+void WlSeatGlobal::setHasTouchCapability(bool hasTouch)
+{
+    if (m_hasTouchCapability == hasTouch) {
+        return;
+    }
+    m_hasTouchCapability = hasTouch;
+    const std::uint32_t caps = seatCapabilities();
+    for (auto& [res, binding] : m_seatBindings) {
+        if (!binding) {
+            continue;
+        }
+        if (hasTouch) {
+            binding->everAdvertisedTouch = true;
+        }
+        wl_seat_send_capabilities(res, caps);
+    }
+}
+
+void WlSeatGlobal::markTouchClientDirty(wl_client* client)
+{
+    if (!client) {
+        return;
+    }
+    if (!std::ranges::contains(m_touchDirtyClients, client)) {
+        m_touchDirtyClients.push_back(client);
+    }
+}
+
+std::uint32_t WlSeatGlobal::sendTouchDown(SurfaceId surfaceId, std::uint32_t timeMs, std::int32_t touchId,
+                                          double localX, double localY)
+{
+    if (!m_compositor || !surfaceId.isValid()) {
+        return 0;
+    }
+    wl_resource* const surfRes = surfaceResource(surfaceId);
+    if (!surfRes) {
+        return 0;
+    }
+    wl_client* const client = wl_resource_get_client(surfRes);
+    if (!client) {
+        return 0;
+    }
+    double wireX = localX;
+    double wireY = localY;
+    if (const SurfaceHot* const sh = m_compositor->surfaces().hot(surfaceId);
+        sh && sh->committed.xwaylandScale > 1.0001) {
+        wireX *= sh->committed.xwaylandScale;
+        wireY *= sh->committed.xwaylandScale;
+    }
+    const wl_fixed_t fx = wl_fixed_from_double(wireX);
+    const wl_fixed_t fy = wl_fixed_from_double(wireY);
+    const std::uint32_t serial = m_compositor->display().nextSerial();
+    recordInputSerial(client, serial, /*press=*/true);
+    bool delivered = false;
+    for (auto& [res, binding] : m_touchBindings) {
+        if (binding && binding->client == client) {
+            wl_touch_send_down(res, serial, timeMs, surfRes, touchId, fx, fy);
+            delivered = true;
+        }
+    }
+    if (delivered) {
+        markTouchClientDirty(client);
+        return serial;
+    }
+    return 0;
+}
+
+void WlSeatGlobal::sendTouchMotion(SurfaceId surfaceId, std::uint32_t timeMs, std::int32_t touchId, double localX,
+                                   double localY)
+{
+    if (!m_compositor || !surfaceId.isValid()) {
+        return;
+    }
+    wl_client* const client = surfaceClient(surfaceId);
+    if (!client) {
+        return;
+    }
+    double wireX = localX;
+    double wireY = localY;
+    if (const SurfaceHot* const sh = m_compositor->surfaces().hot(surfaceId);
+        sh && sh->committed.xwaylandScale > 1.0001) {
+        wireX *= sh->committed.xwaylandScale;
+        wireY *= sh->committed.xwaylandScale;
+    }
+    const wl_fixed_t fx = wl_fixed_from_double(wireX);
+    const wl_fixed_t fy = wl_fixed_from_double(wireY);
+    bool delivered = false;
+    for (auto& [res, binding] : m_touchBindings) {
+        if (binding && binding->client == client) {
+            wl_touch_send_motion(res, timeMs, touchId, fx, fy);
+            delivered = true;
+        }
+    }
+    if (delivered) {
+        markTouchClientDirty(client);
+    }
+}
+
+std::uint32_t WlSeatGlobal::sendTouchUp(SurfaceId surfaceId, std::uint32_t timeMs, std::int32_t touchId)
+{
+    if (!m_compositor || !surfaceId.isValid()) {
+        return 0;
+    }
+    wl_client* const client = surfaceClient(surfaceId);
+    if (!client) {
+        return 0;
+    }
+    const std::uint32_t serial = m_compositor->display().nextSerial();
+    recordInputSerial(client, serial, /*press=*/false);
+    bool delivered = false;
+    for (auto& [res, binding] : m_touchBindings) {
+        if (binding && binding->client == client) {
+            wl_touch_send_up(res, serial, timeMs, touchId);
+            delivered = true;
+        }
+    }
+    if (delivered) {
+        markTouchClientDirty(client);
+        return serial;
+    }
+    return 0;
+}
+
+void WlSeatGlobal::sendTouchFrame()
+{
+    if (m_touchDirtyClients.empty()) {
+        return;
+    }
+    for (wl_client* const client : m_touchDirtyClients) {
+        if (!client) {
+            continue;
+        }
+        for (auto& [res, binding] : m_touchBindings) {
+            if (binding && binding->client == client) {
+                wl_touch_send_frame(res);
+            }
+        }
+    }
+    m_touchDirtyClients.clear();
+}
+
+void WlSeatGlobal::sendTouchFrame(SurfaceId surfaceId)
+{
+    wl_client* const client = surfaceClient(surfaceId);
+    if (!client) {
+        return;
+    }
+    for (auto& [res, binding] : m_touchBindings) {
+        if (binding && binding->client == client) {
+            wl_touch_send_frame(res);
+        }
+    }
+    std::erase(m_touchDirtyClients, client);
+}
+
+void WlSeatGlobal::sendTouchCancel(SurfaceId surfaceId)
+{
+    sendTouchCancelToClient(surfaceClient(surfaceId));
+}
+
+void WlSeatGlobal::sendTouchCancelToClient(wl_client* client)
+{
+    if (!client) {
+        return;
+    }
+    for (auto& [res, binding] : m_touchBindings) {
+        if (binding && binding->client == client) {
+            wl_touch_send_cancel(res);
+        }
+    }
+    std::erase(m_touchDirtyClients, client);
+}
+
 bool WlSeatGlobal::isPointerLocked() const noexcept
 {
     return m_activeConstraint != nullptr && m_activeConstraint->active && m_activeConstraint->isLock;
@@ -1124,6 +1308,7 @@ void WlSeatGlobal::onSurfaceUnmapped(SurfaceId surfaceId)
     }
     m_compositor->pointerGestures().onSurfaceUnmapped(surfaceId);
     m_compositor->tabletV2().onSurfaceUnmapped(surfaceId);
+    m_compositor->onTouchSurfaceUnmapped(surfaceId);
     if (m_activeConstraint && m_activeConstraint->surface == surfaceId) {
         deactivateConstraint(*m_activeConstraint, /*sendEvent=*/true, /*applyCursorHint=*/true,
                              /*sendHintMotion=*/false);
@@ -1322,9 +1507,47 @@ void WlSeatGlobal::seatGetKeyboard(wl_client* client, wl_resource* resource, std
     }
 }
 
-void WlSeatGlobal::seatGetTouch(wl_client*, wl_resource* resource, std::uint32_t)
+void WlSeatGlobal::seatGetTouch(wl_client* client, wl_resource* resource, std::uint32_t id)
 {
-    wl_resource_post_error(resource, WL_SEAT_ERROR_MISSING_CAPABILITY, "seat does not advertise touch capability");
+    auto* seatBind = static_cast<SeatResourceBinding*>(wl_resource_get_user_data(resource));
+    if (!seatBind || !seatBind->owner) {
+        return;
+    }
+    WlSeatGlobal* const self = seatBind->owner;
+    if (!seatBind->everAdvertisedTouch && !self->m_hasTouchCapability) {
+        wl_resource_post_error(resource, WL_SEAT_ERROR_MISSING_CAPABILITY, "seat does not advertise touch capability");
+        return;
+    }
+    wl_resource* touchRes = wl_resource_create(client, &wl_touch_interface, wl_resource_get_version(resource), id);
+    if (!touchRes) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    auto b = std::make_unique<SeatResourceBinding>();
+    b->owner = self;
+    b->client = client;
+    b->resource = touchRes;
+    SeatResourceBinding* const raw = b.get();
+    self->m_touchBindings.emplace(touchRes, std::move(b));
+
+    static constexpr struct wl_touch_interface kTouchIface = {
+        .release = &WlSeatGlobal::touchRelease,
+    };
+    wl_resource_set_implementation(touchRes, &kTouchIface, raw, [](wl_resource* r) {
+        auto* bind = static_cast<SeatResourceBinding*>(wl_resource_get_user_data(r));
+        if (bind && bind->owner) {
+            wl_client* const c = bind->client;
+            WlSeatGlobal* const owner = bind->owner;
+            owner->m_touchBindings.erase(r);
+            const bool otherTouchForClient =
+                std::any_of(owner->m_touchBindings.begin(), owner->m_touchBindings.end(), [c](const auto& entry) {
+                    return entry.second && entry.second->client == c;
+                });
+            if (!otherTouchForClient) {
+                std::erase(owner->m_touchDirtyClients, c);
+            }
+        }
+    });
 }
 
 void WlSeatGlobal::seatRelease(wl_client*, wl_resource* resource)
@@ -1428,7 +1651,10 @@ void WlSeatGlobal::bindSeat(wl_client* client, void* data, std::uint32_t version
     if (boundVer >= WL_SEAT_NAME_SINCE_VERSION) {
         wl_seat_send_name(res, "seat0");
     }
-    wl_seat_send_capabilities(res, WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
+    if (self->m_hasTouchCapability) {
+        raw->everAdvertisedTouch = true;
+    }
+    wl_seat_send_capabilities(res, self->seatCapabilities());
 }
 
 // ── zwp_relative_pointer_manager_v1 ──────────────────────────────────────────

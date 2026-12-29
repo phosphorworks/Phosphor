@@ -23,6 +23,7 @@
 #include <cmath>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -119,7 +120,13 @@ bool isCornerRadii(const QJsonValue& value)
 
 bool isCalibration(const QJsonValue& value)
 {
-    return value.toArray().size() == 6 && isListOf(value, &QJsonValue::isDouble);
+    return value.toArray().size() == 6 && isListOf(value, [](const QJsonValue& item) {
+               if (!item.isDouble()) {
+                   return false;
+               }
+               const double d = item.toDouble();
+               return std::isfinite(d) && std::abs(d) <= static_cast<double>(std::numeric_limits<float>::max());
+           });
 }
 
 bool isRightAngle(const QJsonValue& value)
@@ -603,6 +610,7 @@ constexpr ConfigKey DeviceKeys[] = {
     boolean("disableWhileTyping"),
     word("sendEventsMode", "enabled, disabled, disabled-on-external-mouse", &isWord<&parseSendEventsMode>),
     text("outputName"),
+    other("calibrationMatrix", "a list of 6 numbers", &isCalibration),
 };
 
 constexpr ConfigKey ProfileKeys[] = {

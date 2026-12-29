@@ -2485,6 +2485,39 @@ set_property(TEST test_kiosk_mode APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "XDG_SESSION_ID=unset:"
 )
 
+add_executable(test_touch_input
+    test_touch_input.cpp
+    "${TEST_IDLE_NOTIFY_CLIENT_HDR}"
+    "${TEST_SESSION_LOCK_CLIENT_HDR}"
+    "${TEST_TEXT_INPUT_V3_CLIENT_HDR}"
+    "${TEST_WLR_FOREIGN_TOPLEVEL_CLIENT_HDR}"
+    "${TEST_WLR_LAYER_SHELL_CLIENT_HDR}"
+    "${TEST_XDG_ACTIVATION_CLIENT_HDR}"
+)
+target_include_directories(test_touch_input
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_touch_input
+    PRIVATE
+        phosphor_core
+        phosphor_ipc_targets
+        phosphor_session
+        phosphor_wayland_backend
+        PhosphorIpc::PhosphorIpc
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Core
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_touch_input PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_touch_input COMMAND test_touch_input)
+phosphor_configure_test_properties(test_touch_input)
+
 # The page has all that the schemas and the text about the program have.
 add_test(NAME test_phosphorctl_page
     COMMAND PhosphorIpc::phosphor-ipc-reference markdown

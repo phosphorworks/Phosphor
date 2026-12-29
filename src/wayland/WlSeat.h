@@ -68,6 +68,25 @@ public:
     void sendPointerAxisValue120(std::uint32_t axis, std::int32_t value120);
     void sendPointerFrame();
 
+    // ── Touch delivery ───────────────────────────────────────────────────
+    void setHasTouchCapability(bool hasTouch);
+    [[nodiscard]] bool hasTouchCapability() const noexcept
+    {
+        return m_hasTouchCapability;
+    }
+    [[nodiscard]] wl_client* clientForSurface(SurfaceId surfaceId) const noexcept
+    {
+        return surfaceClient(surfaceId);
+    }
+    std::uint32_t sendTouchDown(SurfaceId surfaceId, std::uint32_t timeMs, std::int32_t touchId, double localX,
+                                double localY);
+    void sendTouchMotion(SurfaceId surfaceId, std::uint32_t timeMs, std::int32_t touchId, double localX, double localY);
+    std::uint32_t sendTouchUp(SurfaceId surfaceId, std::uint32_t timeMs, std::int32_t touchId);
+    void sendTouchFrame();
+    void sendTouchFrame(SurfaceId surfaceId);
+    void sendTouchCancel(SurfaceId surfaceId);
+    void sendTouchCancelToClient(wl_client* client);
+
     /// Returns true if @p serial matches the last pointer button press sent to @p client.
     [[nodiscard]] bool matchesLastButtonPress(wl_client* client, std::uint32_t serial,
                                               std::uint32_t* outButton = nullptr) const noexcept;
@@ -113,6 +132,7 @@ private:
         wl_resource* resource = nullptr;
         bool hasEnterSerial = false;
         std::uint32_t lastEnterSerial = 0;
+        bool everAdvertisedTouch = false;
     };
 
     struct CursorShapeDeviceBinding
@@ -175,6 +195,8 @@ private:
     void sendKeyboardEnterToClient(wl_client* client, wl_resource* surfaceRes, std::uint32_t serial);
     void sendPointerEnterToClient(wl_client* client, wl_resource* surfaceRes, double localX, double localY,
                                   std::uint32_t serial);
+    [[nodiscard]] std::uint32_t seatCapabilities() const noexcept;
+    void markTouchClientDirty(wl_client* client);
     void recordPointerFocusEnterSerial(wl_client* client, std::uint32_t serial) noexcept;
     void clearPointerFocusEnterSerials() noexcept;
     [[nodiscard]] bool constraintContainsPointer(const ConstraintBinding& c, double globalX,
@@ -295,6 +317,8 @@ private:
 
     ConstraintBinding* m_activeConstraint = nullptr;
     bool m_pointerFrameDirty = false;
+    bool m_hasTouchCapability = false;
+    std::vector<wl_client*> m_touchDirtyClients;
     bool m_hasLastButtonPress = false;
     std::uint32_t m_lastButtonSerial = 0;
     wl_client* m_lastButtonClient = nullptr;
