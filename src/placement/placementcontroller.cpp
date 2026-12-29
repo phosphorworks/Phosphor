@@ -14,6 +14,7 @@
 #include <PhosphorAnimation/PhosphorCurve.h>
 #include <PhosphorCompositor/DecorationDefaults.h>
 #include <PhosphorCompositor/RunningWindowsDecisions.h>
+#include <PhosphorContext/ContextResolver.h>
 #include <PhosphorEngineRules/ActionParams.h>
 #include <PhosphorEngineRules/ActionSlots.h>
 #include <PhosphorEngineRules/ActionTypes.h>
@@ -49,6 +50,9 @@
 #include <PhosphorIpc/IpcRouter.h>
 #include <PhosphorLayer/ILayerShellTransport.h>
 #include <PhosphorPaths/SuiteDirectories.h>
+#include <PhosphorEngine/PlacementModeDescriptor.h>
+#include <PhosphorEngine/PlacementModeRegistry.h>
+#include <PhosphorLayoutApi/ModeId.h>
 #include <PhosphorProtocol/AutotileTypes.h>
 #include <PhosphorProtocol/DragTypes.h>
 #include <PhosphorProtocol/ServiceConstants.h>
@@ -76,6 +80,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -326,6 +331,51 @@ public:
 }
 
 } // namespace
+
+QStringList defaultPlacementHostCapabilities()
+{
+    return {
+        QStringLiteral("zones"),       QStringLiteral("tiling"),   QStringLiteral("scrolling"),
+        QStringLiteral("drag-insert"), QStringLiteral("overview"),
+    };
+}
+
+QString resolvePlacementPluginDir(const QString& applicationDir, const QString& relativeInstalledDir,
+                                  const QString& fallbackInstalledDir)
+{
+    const QString appDir = applicationDir.isEmpty()
+        ? (QCoreApplication::instance() ? QCoreApplication::applicationDirPath() : QString())
+        : applicationDir;
+    const QString relInstalled = relativeInstalledDir.isEmpty()
+#ifdef PHOSPHOR_PLACEMENT_PLUGIN_REL_DIR
+        ? QStringLiteral(PHOSPHOR_PLACEMENT_PLUGIN_REL_DIR)
+#else
+        ? QString()
+#endif
+        : relativeInstalledDir;
+    const QString fallback = fallbackInstalledDir.isEmpty()
+#ifdef PHOSPHOR_PLACEMENT_PLUGIN_DIR
+        ? QStringLiteral(PHOSPHOR_PLACEMENT_PLUGIN_DIR)
+#else
+        ? QString()
+#endif
+        : fallbackInstalledDir;
+
+    if (!appDir.isEmpty()) {
+        const QDir base(QFileInfo(appDir).absoluteFilePath());
+        const QStringList candidates = {
+            relInstalled.isEmpty() ? QString() : QDir::cleanPath(base.filePath(relInstalled)),
+            QDir::cleanPath(base.filePath(QStringLiteral("../plugins/placement-engine"))),
+            QDir::cleanPath(base.filePath(QStringLiteral("plugins/placement-engine"))),
+        };
+        for (const QString& candidate : candidates) {
+            if (!candidate.isEmpty() && QDir(candidate).exists()) {
+                return candidate;
+            }
+        }
+    }
+    return fallback;
+}
 
 /// Native IPhysicalScreenSource fed directly by Phosphor::Compositor outputs.
 class PhosphorPhysicalScreenSource final : public PhosphorScreens::IPhysicalScreenSource
@@ -933,6 +983,12 @@ bool PlacementController::start()
         return std::make_unique<PhosphorIdleSource>(comp);
     };
     platform.publishCurveRegistry = &PhosphorAnimation::PhosphorCurve::setDefaultRegistry;
+    platform.hostCapabilities = m_options.hostCapabilities;
+    platform.pluginSearchDirs = m_options.pluginSearchDirs;
+    platform.appPrivatePluginDir =
+        m_options.appPrivatePluginDir.isEmpty() ? resolvePlacementPluginDir() : m_options.appPrivatePluginDir;
+    platform.discoverModePlugins = m_options.discoverModePlugins;
+    platform.modePlugins = m_options.modePlugins;
     PhosphorAnimation::QtQuickClockManager::setDefaultManager(&m_clockManager);
 
     m_runtime = std::make_unique<PhosphorEngineRuntime::EngineRuntime>(std::move(platform), this);
@@ -1420,6 +1476,10 @@ void PlacementController::connectRuntimeSignals()
     };
     watchLayoutOf(m_runtime->autotileEngine());
     watchLayoutOf(m_runtime->scrollEngine());
+    if (const auto* const registry = m_runtime->modeRegistry()) {
+        QObject::connect(registry, &PhosphorEngine::PlacementModeRegistry::registryChanged, this,
+                         &PlacementController::runningLayoutModesChanged);
+    }
     if (const auto* const layouts = m_runtime->layoutManager()) {
         // A choice for this session changes no rule.
         QObject::connect(layouts, &PhosphorZones::LayoutRegistry::layoutAssigned, this,
@@ -5363,7 +5423,8 @@ bool PlacementController::cbIsWorkspaceLayoutModeSaved(void* userData, Workspace
             return true;
         }
         const auto isOther = [&](const PhosphorZones::AssignmentEntry& entry) {
-            return entry.mode != *engineMode || (!algorithm.isEmpty() && entry.tilingAlgorithm != algorithm);
+            return entry.effectiveModeId() != PhosphorZones::AssignmentEntry::wireStringForMode(*engineMode)
+                || (!algorithm.isEmpty() && entry.tilingAlgorithm != algorithm);
         };
         return isOther(layouts->exactContextEntry(screenId, desktop, QString{}))
             || (isSwitched && isOther(layouts->sessionAssignments().value({screenId, switches.first(), QString{}})));
@@ -8044,14 +8105,14 @@ WorkspaceLayoutMode PlacementController::runningLayoutMode(WorkspaceId workspace
         return wh->layoutMode;
     }
     using Mode = PhosphorZones::AssignmentEntry::Mode;
-    const auto runs = [&](Mode mode, bool isEnabled) {
-        return isEnabled
+    const auto runs = [&](Mode mode) {
+        return m_runtime->modeEnabled(mode)
             && !PhosphorEngineRuntime::isContextDisabled(settings, mode, screenId, static_cast<int>(position),
                                                          QString{});
     };
     switch (layoutManager->modeForScreen(screenId, static_cast<int>(position), QString{})) {
     case Mode::Scrolling:
-        if (runs(Mode::Scrolling, settings->scrollingEnabled())) {
+        if (runs(Mode::Scrolling)) {
             return WorkspaceLayoutMode::Scroll;
         }
         break;
@@ -8060,8 +8121,7 @@ WorkspaceLayoutMode PlacementController::runningLayoutMode(WorkspaceId workspace
             // The user chose no layout. The engine keeps the zones of the windows for later, but it does not snap.
             return WorkspaceLayoutMode::Default;
         }
-        if (runs(Mode::Autotile, settings->autotileEnabled())
-            && tilesContext(*layoutManager, *settings, screenId, position)) {
+        if (runs(Mode::Autotile) && tilesContext(*layoutManager, *settings, screenId, position)) {
             return wh->layoutMode == WorkspaceLayoutMode::Luau ? WorkspaceLayoutMode::Luau
                                                                : WorkspaceLayoutMode::Autotile;
         }
@@ -8070,7 +8130,7 @@ WorkspaceLayoutMode PlacementController::runningLayoutMode(WorkspaceId workspace
         break;
     }
     // The engine snaps where the mode of the workspace is turned off, when the settings allow it there.
-    return runs(Mode::Snapping, settings->snappingEnabled()) ? WorkspaceLayoutMode::Snap : WorkspaceLayoutMode::Default;
+    return runs(Mode::Snapping) ? WorkspaceLayoutMode::Snap : WorkspaceLayoutMode::Default;
 }
 
 bool PlacementController::hasWorkspaceSettings(WorkspaceId workspace) const
@@ -8110,19 +8170,130 @@ bool PlacementController::hasWorkspaceSettings(WorkspaceId workspace) const
 QStringList PlacementController::availableLayoutModes() const
 {
     QStringList modes;
-    if (const auto* const settings = m_running && m_runtime ? m_runtime->settings() : nullptr) {
-        if (settings->snappingEnabled()) {
-            modes.append(QStringLiteral("snapping"));
-        }
-        if (settings->autotileEnabled()) {
-            modes.append(QStringLiteral("tiling"));
-        }
-        if (settings->scrollingEnabled()) {
-            modes.append(QStringLiteral("scrolling"));
+    if (const auto* const registry = m_running && m_runtime ? m_runtime->modeRegistry() : nullptr) {
+        for (const PhosphorEngine::PlacementModeDescriptor& desc : registry->descriptors()) {
+            if (m_runtime->modeEnabledById(desc.id)) {
+                modes.append(desc.id);
+            }
         }
     }
-    modes.append(QStringLiteral("off"));
+    if (!modes.isEmpty()) {
+        modes.append(QStringLiteral("off"));
+    }
     return modes;
+}
+
+bool PlacementController::hasLoadedMode(const QString& modeId) const
+{
+    return m_running && m_runtime && m_runtime->modeRegistry() && m_runtime->modeRegistry()->contains(modeId);
+}
+
+QVariantList PlacementController::overviewModes() const
+{
+    QVariantList result;
+    const auto* const registry = m_running && m_runtime ? m_runtime->modeRegistry() : nullptr;
+    if (!registry) {
+        return result;
+    }
+    const QList<PhosphorEngine::PlacementModeDescriptor> descriptors = registry->descriptors();
+    result.reserve(descriptors.size());
+    for (const PhosphorEngine::PlacementModeDescriptor& desc : descriptors) {
+        QVariantList actions;
+        bool hasEditLayout = false;
+        for (const PhosphorEngine::PlacementModeOverviewAction& action : desc.overviewActions) {
+            if (action.id == QLatin1String("edit-layout")) {
+                hasEditLayout = true;
+            }
+            actions.append(QVariantMap{
+                {QStringLiteral("id"), action.id},
+                {QStringLiteral("icon"), action.icon},
+                {QStringLiteral("label"), action.label},
+            });
+        }
+        const bool supportsEditor = desc.id == PhosphorLayout::ModeId::Snapping
+            || desc.layoutSupport == PhosphorEngine::LayoutSupport::Templates;
+        if (supportsEditor && !hasEditLayout) {
+            actions.append(QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("edit-layout")},
+                {QStringLiteral("icon"), QStringLiteral("edit")},
+                {QStringLiteral("label"), tr("Edit the layout")},
+            });
+        }
+        result.append(QVariantMap{
+            {QStringLiteral("id"), desc.id},
+            {QStringLiteral("name"), desc.name},
+            {QStringLiteral("icon"), desc.icon},
+            {QStringLiteral("enabled"), m_runtime->modeEnabledById(desc.id)},
+            {QStringLiteral("overviewActions"), actions},
+        });
+    }
+    return result;
+}
+
+QString PlacementController::runningModeId(WorkspaceId workspace) const
+{
+    const WorkspaceHot* const wh = m_compositor ? m_compositor->workspaces().hot(workspace) : nullptr;
+    if (!wh) {
+        return {};
+    }
+    return runningModeId(workspace, wh->output.isValid() ? wh->output : m_compositor->primaryOutput());
+}
+
+QString PlacementController::runningModeId(WorkspaceId workspace, OutputId output) const
+{
+    return runningModeId(workspace, screenIdForOutput(output));
+}
+
+QString PlacementController::runningModeId(WorkspaceId workspace, const QString& screenId) const
+{
+    const WorkspaceHot* const wh = m_compositor ? m_compositor->workspaces().hot(workspace) : nullptr;
+    if (!wh || !m_running || !m_runtime) {
+        return {};
+    }
+    const auto* const registry = m_runtime->modeRegistry();
+    if (!registry || registry->isEmpty()) {
+        return {};
+    }
+    const auto* const layoutManager = m_runtime->layoutManager();
+    const std::uint32_t position = m_compositor->workspacePosition(workspace);
+    if (layoutManager && position > 0 && !screenId.isEmpty()) {
+        const QString assignedModeId =
+            layoutManager->assignmentEntryForScreen(screenId, static_cast<int>(position), QString{}).effectiveModeId();
+        const bool isBuiltIn = assignedModeId == PhosphorLayout::ModeId::Snapping
+            || assignedModeId == PhosphorLayout::ModeId::Autotile
+            || assignedModeId == PhosphorLayout::ModeId::Scrolling;
+        if (!assignedModeId.isEmpty() && !isBuiltIn && registry->contains(assignedModeId)
+            && m_runtime->modeEnabledById(assignedModeId) && !isPartOff(workspace, screenId)
+            && wh->layoutMode != WorkspaceLayoutMode::Off) {
+            bool contextDisabled = false;
+            if (const auto* const resolver = m_runtime->contextResolver()) {
+                PhosphorContext::ContextHandle handle =
+                    resolver->handleForPersisted(screenId, static_cast<int>(position), QString{});
+                handle.setModeId(assignedModeId);
+                contextDisabled = resolver->isDisabled(handle);
+            }
+            if (!contextDisabled) {
+                return assignedModeId;
+            }
+        }
+    }
+    switch (runningLayoutMode(workspace, screenId)) {
+    case WorkspaceLayoutMode::Snap:
+        return registry->contains(QString(PhosphorLayout::ModeId::Snapping)) ? QString(PhosphorLayout::ModeId::Snapping)
+                                                                             : QString();
+    case WorkspaceLayoutMode::Autotile:
+    case WorkspaceLayoutMode::Luau:
+        return registry->contains(QString(PhosphorLayout::ModeId::Autotile)) ? QString(PhosphorLayout::ModeId::Autotile)
+                                                                             : QString();
+    case WorkspaceLayoutMode::Scroll:
+        return registry->contains(QString(PhosphorLayout::ModeId::Scrolling))
+            ? QString(PhosphorLayout::ModeId::Scrolling)
+            : QString();
+    case WorkspaceLayoutMode::Default:
+    case WorkspaceLayoutMode::Off:
+        break;
+    }
+    return {};
 }
 
 void PlacementController::setEngineFileReloadEnabled(bool enabled)
@@ -8210,30 +8381,33 @@ bool PlacementController::runPlacementAction(const QString& action, OutputId out
     if (!m_running || !m_runtime || !m_compositor) {
         return false;
     }
+    const WorkspaceId activeWs = output.isValid() ? m_compositor->activeWorkspaceForOutput(output) : WorkspaceId{};
+    const auto resolveTargetScreen = [&]() -> QString {
+        if (!part.isEmpty() && partsOf(output).contains(part)) {
+            return part;
+        }
+        if (activeWs.isValid()) {
+            const QString inUse = partInUse(activeWs, output);
+            if (!inUse.isEmpty()) {
+                return inUse;
+            }
+        }
+        return screenIdForOutput(output);
+    };
     if (action == QLatin1String("edit-layout")) {
         auto* const layoutService = m_runtime->layoutService();
         const OutputHot* const oh = output.isValid() ? m_compositor->outputs().hot(output) : nullptr;
         if (!layoutService || !oh || !oh->enabled) {
             return false;
         }
-        const WorkspaceId activeWs = m_compositor->activeWorkspaceForOutput(output);
-        QString screenId;
-        if (!part.isEmpty() && partsOf(output).contains(part)) {
-            screenId = part;
-        } else if (activeWs.isValid()) {
-            screenId = partInUse(activeWs, output);
-        }
-        if (screenId.isEmpty()) {
-            screenId = screenIdForOutput(output);
-        }
+        const QString screenId = resolveTargetScreen();
         if (screenId.isEmpty()) {
             return layoutService->openEditor();
         }
         const auto* const layoutManager = m_runtime->layoutManager();
         const int desktop = activeWs.isValid() ? static_cast<int>(m_compositor->workspacePosition(activeWs)) : 0;
-        const WorkspaceLayoutMode mode =
-            activeWs.isValid() ? runningLayoutMode(activeWs, screenId) : WorkspaceLayoutMode::Default;
-        if (mode == WorkspaceLayoutMode::Scroll) {
+        const QString activeModeId = activeWs.isValid() ? runningModeId(activeWs, screenId) : QString();
+        if (activeModeId == PhosphorLayout::ModeId::Scrolling) {
             if (layoutManager && desktop > 0) {
                 const PhosphorZones::ScrollingTemplate templ =
                     layoutManager->scrollingTemplateForContext(screenId, desktop, {});
@@ -8243,7 +8417,7 @@ bool PlacementController::runPlacementAction(const QString& action, OutputId out
             }
             return layoutService->openEditorForScrollingTemplate(QString());
         }
-        if (mode == WorkspaceLayoutMode::Snap && layoutManager) {
+        if (activeModeId == PhosphorLayout::ModeId::Snapping && layoutManager) {
             const PhosphorZones::Layout* const layout = desktop > 0
                 ? layoutManager->layoutForScreen(screenId, desktop, {})
                 : layoutManager->resolveLayoutForScreen(screenId);
@@ -8253,6 +8427,31 @@ bool PlacementController::runPlacementAction(const QString& action, OutputId out
         }
         return layoutService->openEditorForScreen(screenId);
     }
+    const QString screenId = resolveTargetScreen();
+    const QString activeModeId = activeWs.isValid() ? runningModeId(activeWs, screenId) : QString();
+
+    const bool isBuiltInAction = (action == QLatin1String("snap-all")
+                                  && (activeModeId.isEmpty() || activeModeId == PhosphorLayout::ModeId::Snapping))
+        || (action == QLatin1String("promote")
+            && (activeModeId.isEmpty() || activeModeId == PhosphorLayout::ModeId::Autotile))
+        || ((action == QLatin1String("expand-column") || action == QLatin1String("equalize-columns"))
+            && (activeModeId.isEmpty() || activeModeId == PhosphorLayout::ModeId::Scrolling))
+        || (action == QLatin1String("retile")
+            && (activeModeId.isEmpty() || activeModeId == PhosphorLayout::ModeId::Autotile
+                || activeModeId == PhosphorLayout::ModeId::Scrolling));
+
+    if (!isBuiltInAction) {
+        if (screenId.isEmpty() || activeModeId.isEmpty()) {
+            return false;
+        }
+        PhosphorEngine::PlacementEngineBase* const eng = m_runtime->engine(activeModeId);
+        if (!eng || !eng->isMasterEnabled()) {
+            return false;
+        }
+        const QVariantMap result = eng->invokeModeAction(action, {{QStringLiteral("screenId"), screenId}});
+        return result.value(QStringLiteral("handled")).toBool();
+    }
+
     auto* const shortcuts = m_runtime->shortcutManager();
     if (!shortcuts) {
         return false;
@@ -8590,11 +8789,22 @@ QVariantList PlacementController::describeParts(WorkspaceId workspace) const
         }
         for (const QString& part : partsOf(oid)) {
             const bool isOff = wh->layoutMode == WorkspaceLayoutMode::Off || isPartOff(workspace, part);
-            const std::string_view mode =
-                workspaceLayoutModeName(isOff ? WorkspaceLayoutMode::Off : runningLayoutMode(workspace, part));
-            described.append(QVariantMap{
-                {QStringLiteral("id"), part},
-                {QStringLiteral("layoutMode"), QString::fromUtf8(mode.data(), static_cast<qsizetype>(mode.size()))}});
+            QString modeName;
+            if (!isOff) {
+                const QString activeModeId = runningModeId(workspace, part);
+                const bool isBuiltIn = activeModeId == PhosphorLayout::ModeId::Snapping
+                    || activeModeId == PhosphorLayout::ModeId::Autotile
+                    || activeModeId == PhosphorLayout::ModeId::Scrolling;
+                if (!activeModeId.isEmpty() && !isBuiltIn) {
+                    modeName = activeModeId;
+                }
+            }
+            if (modeName.isEmpty()) {
+                const std::string_view mode =
+                    workspaceLayoutModeName(isOff ? WorkspaceLayoutMode::Off : runningLayoutMode(workspace, part));
+                modeName = QString::fromUtf8(mode.data(), static_cast<qsizetype>(mode.size()));
+            }
+            described.append(QVariantMap{{QStringLiteral("id"), part}, {QStringLiteral("layoutMode"), modeName}});
         }
     }
     return described;
@@ -8723,20 +8933,11 @@ static WorkspaceLayoutMode workspaceModeOf(PhosphorZones::AssignmentEntry::Mode 
 
 bool PlacementController::isLayoutModeEnabled(WorkspaceLayoutMode mode) const
 {
-    const auto* const settings = m_running && m_runtime ? m_runtime->settings() : nullptr;
     const auto engineMode = engineModeOf(mode);
-    if (!settings || !engineMode) {
+    if (!m_running || !m_runtime || !engineMode) {
         return true;
     }
-    switch (*engineMode) {
-    case PhosphorZones::AssignmentEntry::Snapping:
-        return settings->snappingEnabled();
-    case PhosphorZones::AssignmentEntry::Autotile:
-        return settings->autotileEnabled();
-    case PhosphorZones::AssignmentEntry::Scrolling:
-        return settings->scrollingEnabled();
-    }
-    return true;
+    return m_runtime->modeEnabled(*engineMode);
 }
 
 std::optional<PlacementController::LayoutModeFault>
@@ -8762,9 +8963,31 @@ PlacementController::layoutModeFault(WorkspaceId workspace, const QString& scree
         .virtualDesktop = desktop,
         .activity = {},
         .entry = layouts->assignmentWriteSeed(output, desktop, QString{})};
-    update.entry.mode = *engineMode;
+    update.entry.setModeId(PhosphorZones::AssignmentEntry::wireStringForMode(*engineMode));
     return layouts->modeAfterSaving(update, screenId, {}) == *engineMode ? std::nullopt
                                                                          : std::optional(LayoutModeFault::ModeRule);
+}
+
+static QString layoutModeFaultTextForName(PlacementController::LayoutModeFault fault, const QString& displayName)
+{
+    const auto translated = [](const char* text) {
+        return QCoreApplication::translate("LayoutModeKey", text);
+    };
+    switch (fault) {
+    case PlacementController::LayoutModeFault::ModeOff:
+        return translated(QT_TRANSLATE_NOOP("LayoutModeKey", "%1 is off in the settings")).arg(displayName);
+    case PlacementController::LayoutModeFault::ScreenOff:
+    case PlacementController::LayoutModeFault::ActivityOff: // There are no activities here.
+        return translated(QT_TRANSLATE_NOOP("LayoutModeKey", "%1 is off for this screen")).arg(displayName);
+    case PlacementController::LayoutModeFault::ModeRule:
+        return translated(QT_TRANSLATE_NOOP("LayoutModeKey", "A rule sets the mode"));
+    case PlacementController::LayoutModeFault::NotSaved:
+    case PlacementController::LayoutModeFault::WrongValue:
+        return translated(QT_TRANSLATE_NOOP("LayoutModeKey", "Could not save the mode"));
+    case PlacementController::LayoutModeFault::NoLayout:
+        return translated(QT_TRANSLATE_NOOP("LayoutModeKey", "No layout for this mode"));
+    }
+    return {};
 }
 
 QString PlacementController::layoutModeFaultText(LayoutModeFault fault, WorkspaceLayoutMode mode)
@@ -8772,32 +8995,39 @@ QString PlacementController::layoutModeFaultText(LayoutModeFault fault, Workspac
     const auto translated = [](const char* text) {
         return QCoreApplication::translate("LayoutModeKey", text);
     };
-    const auto withName = [&](const QString& text) {
-        switch (engineModeOf(mode).value_or(PhosphorZones::AssignmentEntry::Snapping)) {
-        case PhosphorZones::AssignmentEntry::Snapping:
-            return text.arg(translated(QT_TRANSLATE_NOOP("LayoutModeKey", "Snapping")));
-        case PhosphorZones::AssignmentEntry::Autotile:
-            return text.arg(translated(QT_TRANSLATE_NOOP("LayoutModeKey", "Tiling")));
-        case PhosphorZones::AssignmentEntry::Scrolling:
-            return text.arg(translated(QT_TRANSLATE_NOOP("LayoutModeKey", "Scrolling")));
-        }
-        return text;
-    };
-    switch (fault) {
-    case LayoutModeFault::ModeOff:
-        return withName(translated(QT_TRANSLATE_NOOP("LayoutModeKey", "%1 is off in the settings")));
-    case LayoutModeFault::ScreenOff:
-    case LayoutModeFault::ActivityOff: // There are no activities here.
-        return withName(translated(QT_TRANSLATE_NOOP("LayoutModeKey", "%1 is off for this screen")));
-    case LayoutModeFault::ModeRule:
-        return translated(QT_TRANSLATE_NOOP("LayoutModeKey", "A rule sets the mode"));
-    case LayoutModeFault::NotSaved:
-    case LayoutModeFault::WrongValue:
-        return translated(QT_TRANSLATE_NOOP("LayoutModeKey", "Could not save the mode"));
-    case LayoutModeFault::NoLayout:
-        return translated(QT_TRANSLATE_NOOP("LayoutModeKey", "No layout for this mode"));
+    QString displayName;
+    switch (engineModeOf(mode).value_or(PhosphorZones::AssignmentEntry::Snapping)) {
+    case PhosphorZones::AssignmentEntry::Snapping:
+        displayName = translated(QT_TRANSLATE_NOOP("LayoutModeKey", "Snapping"));
+        break;
+    case PhosphorZones::AssignmentEntry::Autotile:
+        displayName = translated(QT_TRANSLATE_NOOP("LayoutModeKey", "Tiling"));
+        break;
+    case PhosphorZones::AssignmentEntry::Scrolling:
+        displayName = translated(QT_TRANSLATE_NOOP("LayoutModeKey", "Scrolling"));
+        break;
     }
-    return {};
+    return layoutModeFaultTextForName(fault, displayName);
+}
+
+QString PlacementController::layoutModeFaultTextForModeId(LayoutModeFault fault, const QString& modeId) const
+{
+    if (modeId == PhosphorLayout::ModeId::Snapping) {
+        return layoutModeFaultText(fault, WorkspaceLayoutMode::Snap);
+    }
+    if (modeId == PhosphorLayout::ModeId::Autotile || modeId == QLatin1String("tiling")) {
+        return layoutModeFaultText(fault, WorkspaceLayoutMode::Autotile);
+    }
+    if (modeId == PhosphorLayout::ModeId::Scrolling) {
+        return layoutModeFaultText(fault, WorkspaceLayoutMode::Scroll);
+    }
+    QString displayName = modeId;
+    if (m_runtime && m_runtime->modeRegistry()) {
+        if (const auto desc = m_runtime->modeRegistry()->descriptor(modeId)) {
+            displayName = desc->name;
+        }
+    }
+    return layoutModeFaultTextForName(fault, displayName);
 }
 
 void PlacementController::showLayoutModeFault(LayoutModeFault fault, WorkspaceLayoutMode mode, OutputId output)
@@ -9057,6 +9287,187 @@ PlacementController::chooseLayoutModeOn(WorkspaceId workspace, OutputId output, 
     return {};
 }
 
+std::expected<void, PlacementController::LayoutModeFault>
+PlacementController::applyCustomModeOn(WorkspaceId workspace, const QStringList& places, bool isSinglePart,
+                                       const QString& modeId)
+{
+    if (!m_compositor || !m_running || !m_runtime || !m_runtime->modeRegistry() || !m_runtime->layoutManager()
+        || !m_runtime->layoutService() || !m_runtime->settings()) {
+        return std::unexpected(LayoutModeFault::WrongValue);
+    }
+    if (!m_runtime->modeRegistry()->contains(modeId)) {
+        return std::unexpected(LayoutModeFault::WrongValue);
+    }
+    if (!m_runtime->modeEnabledById(modeId)) {
+        return std::unexpected(LayoutModeFault::ModeOff);
+    }
+    const WorkspaceHot* const wh = m_compositor->workspaces().hot(workspace);
+    const int desktop = static_cast<int>(m_compositor->workspacePosition(workspace));
+    if (!wh || desktop < 1 || places.isEmpty()) {
+        return std::unexpected(LayoutModeFault::WrongValue);
+    }
+    auto* const layouts = m_runtime->layoutManager();
+    layouts->rereadRulesAfterFailure();
+
+    QList<PhosphorZones::LayoutRegistry::AssignmentUpdate> updates;
+    updates.reserve(places.size());
+    for (const QString& place : places) {
+        if (place.isEmpty()) {
+            continue;
+        }
+        PhosphorZones::LayoutRegistry::AssignmentUpdate update;
+        update.screenId = place;
+        update.virtualDesktop = desktop;
+        update.activity = QString{};
+        update.entry = layouts->assignmentWriteSeed(place, desktop, QString{});
+        update.entry.setModeId(modeId);
+        updates.append(std::move(update));
+    }
+    if (updates.isEmpty()) {
+        return std::unexpected(LayoutModeFault::WrongValue);
+    }
+
+    const bool wasOff = wh->layoutMode == WorkspaceLayoutMode::Off || m_offWorkspaces.contains(workspace.raw);
+    QStringList cleared;
+    for (const auto& update : std::as_const(updates)) {
+        cleared.append(update.screenId);
+        if (!isSinglePart && wasOff && !PhosphorIdentity::VirtualScreenId::isVirtual(update.screenId)) {
+            cleared.append(partsOf(outputIdForScreenId(update.screenId)));
+        }
+    }
+    if (wasOff && !isSinglePart) {
+        const QString suffix = QLatin1Char('/') + QString::number(desktop);
+        for (const QString& entry : offEntries()) {
+            const QString screenId = entry.chopped(suffix.size());
+            if (entry.endsWith(suffix) && !outputIdForScreenId(screenId).isValid() && !cleared.contains(screenId)) {
+                cleared.append(screenId);
+            }
+        }
+        if (const auto given = m_givenOff.find(workspace.raw); given != m_givenOff.end()) {
+            std::ranges::copy_if(std::as_const(given->second), std::back_inserter(cleared), [&](const QString& place) {
+                return !cleared.contains(place);
+            });
+        }
+    }
+    const QStringList offToClear = offEntriesOf(cleared, desktop);
+
+    // Save the custom mode assignment and clear disabled entries atomically before updating workspace state.
+    if (offToClear.isEmpty()) {
+        if (!m_runtime->layoutService()->applyAssignmentUpdates(updates, /*sessionOnly=*/false)) {
+            return std::unexpected(LayoutModeFault::NotSaved);
+        }
+    } else {
+        const bool saved =
+            m_runtime->settings()->removeDisabledDesktops(offToClear, [&](const QList<PhosphorRules::Rule>& rules) {
+                return layouts->saveAssignmentEntries(updates, rules);
+            });
+        if (!saved) {
+            return std::unexpected(LayoutModeFault::NotSaved);
+        }
+    }
+
+    WorkspaceHot* const hot = m_compositor->workspaces().hot(workspace);
+    const bool clearedWorkspaceOff = hot && hot->layoutMode == WorkspaceLayoutMode::Off;
+    if (clearedWorkspaceOff) {
+        hot->layoutMode = WorkspaceLayoutMode::Default;
+        if (WorkspaceCold* const cold = m_compositor->workspaces().cold(workspace)) {
+            cold->layoutScriptId.clear();
+        }
+    }
+    if (wasOff && (!isSinglePart || clearedWorkspaceOff)) {
+        m_offWorkspaces.erase(workspace.raw);
+        m_givenOff.erase(workspace.raw);
+    }
+    if (isSinglePart) {
+        if (const auto unsaved = m_unsavedModeWorkspaces.find(workspace.raw);
+            unsaved != m_unsavedModeWorkspaces.end()) {
+            unsaved->second.removeAll(updates.front().screenId);
+        }
+    } else {
+        m_unsavedModeWorkspaces.erase(workspace.raw);
+    }
+
+    if (!offToClear.isEmpty()) {
+        QSet<QString> changedScreens;
+        for (const auto& update : std::as_const(updates)) {
+            changedScreens.insert(update.screenId);
+            if (!PhosphorIdentity::VirtualScreenId::isVirtual(update.screenId)) {
+                for (const QString& partName : partsOf(outputIdForScreenId(update.screenId))) {
+                    changedScreens.insert(partName);
+                }
+            }
+        }
+        layOutAfterOff(workspace, cleared, changedScreens);
+        if (!changedScreens.isEmpty()) {
+            m_runtime->layoutService()->applyAssignmentChangesFor(changedScreens);
+        }
+    }
+    if (clearedWorkspaceOff) {
+        Q_EMIT workspaceLayoutModeChanged(workspace);
+    }
+    Q_EMIT runningLayoutModesChanged();
+    return {};
+}
+
+std::expected<void, PlacementController::LayoutModeFault>
+PlacementController::chooseModeIdOn(WorkspaceId workspace, OutputId output, const QString& part, const QString& modeId)
+{
+    if (!m_compositor) {
+        return std::unexpected(LayoutModeFault::WrongValue);
+    }
+    if (modeId == QLatin1String("off") || modeId.isEmpty()) {
+        return chooseLayoutModeOn(workspace, output, part, WorkspaceLayoutMode::Off);
+    }
+    if (modeId == PhosphorLayout::ModeId::Snapping) {
+        return chooseLayoutModeOn(workspace, output, part, WorkspaceLayoutMode::Snap);
+    }
+    if (modeId == PhosphorLayout::ModeId::Autotile || modeId == QLatin1String("tiling")) {
+        const WorkspaceLayoutMode stored = m_compositor->workspaceLayoutMode(workspace);
+        const WorkspaceLayoutMode next =
+            stored == WorkspaceLayoutMode::Luau ? WorkspaceLayoutMode::Luau : WorkspaceLayoutMode::Autotile;
+        return chooseLayoutModeOn(workspace, output, part, next);
+    }
+    if (modeId == PhosphorLayout::ModeId::Scrolling) {
+        return chooseLayoutModeOn(workspace, output, part, WorkspaceLayoutMode::Scroll);
+    }
+    const bool isPart = partsOf(output).contains(part);
+    const QString place = isPart ? part : screenIdForOutput(output);
+    return applyCustomModeOn(workspace, place.isEmpty() ? QStringList{} : QStringList{place}, isPart, modeId);
+}
+
+std::expected<void, PlacementController::LayoutModeFault>
+PlacementController::chooseWorkspaceModeId(WorkspaceId workspace, const QString& modeId)
+{
+    if (!m_compositor || !workspace.isValid()) {
+        return std::unexpected(LayoutModeFault::WrongValue);
+    }
+    const bool isBuiltIn = modeId == QLatin1String("off") || modeId.isEmpty()
+        || modeId == PhosphorLayout::ModeId::Snapping || modeId == PhosphorLayout::ModeId::Autotile
+        || modeId == QLatin1String("tiling") || modeId == PhosphorLayout::ModeId::Scrolling;
+    const std::vector<OutputId> outputs = outputsOfWorkspace(workspace);
+    if (isBuiltIn) {
+        const OutputId primary = outputs.empty() ? m_compositor->primaryOutput() : outputs.front();
+        if (!primary.isValid()) {
+            return std::unexpected(LayoutModeFault::WrongValue);
+        }
+        return chooseModeIdOn(workspace, primary, QString{}, modeId);
+    }
+    QStringList places;
+    for (const OutputId oid : outputs) {
+        const QString screenId = screenIdForOutput(oid);
+        if (!screenId.isEmpty() && !places.contains(screenId)) {
+            places.append(screenId);
+        }
+    }
+    if (places.isEmpty()) {
+        const OutputId primary = m_compositor->primaryOutput();
+        if (const QString screenId = primary.isValid() ? screenIdForOutput(primary) : QString(); !screenId.isEmpty()) {
+            places.append(screenId);
+        }
+    }
+    return applyCustomModeOn(workspace, places, /*isSinglePart=*/false, modeId);
+}
+
 void PlacementController::handleSplitChanged(const QString& screenId)
 {
     const auto* const screens = m_runtime ? m_runtime->screenManager() : nullptr;
@@ -9237,7 +9648,7 @@ bool PlacementController::isModeOfWorkspace(WorkspaceId workspace, const QString
     const auto* const layouts = m_runtime->layoutManager();
     const int desktop = static_cast<int>(m_compositor->workspacePosition(workspace));
     return entry != given->second.cend() && layouts->hasEnabledAssignment(screenId, desktop, QString{})
-        && layouts->exactContextEntry(screenId, desktop, QString{}).mode == entry->mode;
+        && layouts->exactContextEntry(screenId, desktop, QString{}).effectiveModeId() == entry->effectiveModeId();
 }
 
 bool PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace, ModeChange change, const QStringList& only)
@@ -9503,7 +9914,7 @@ bool PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace, ModeCh
                     layoutManager->exactContextEntry(screenId, desktopNum, QString{});
                 const bool hasMode = isRuleOn
                     && layoutManager->exactContextDeclaresEngineMode(screenId, desktopNum, QString{})
-                    && present.mode == targetMode;
+                    && present.effectiveModeId() == PhosphorZones::AssignmentEntry::wireStringForMode(targetMode);
                 const bool isOwn = hasMode || isModeOfWorkspace(workspace, screenId);
                 const auto given = m_givenModes.find(workspace.raw);
                 // The user can have picked another algorithm for this monitor only.
@@ -9518,7 +9929,7 @@ bool PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace, ModeCh
                 }
             }
             PhosphorZones::AssignmentEntry entry = layoutManager->assignmentWriteSeed(screenId, desktopNum, QString{});
-            entry.mode = targetMode;
+            entry.setModeId(PhosphorZones::AssignmentEntry::wireStringForMode(targetMode));
             if (!algorithm.isEmpty()) {
                 entry.tilingAlgorithm = algorithm;
             }

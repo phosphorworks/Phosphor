@@ -759,6 +759,7 @@ target_link_libraries(phosphor_placement
         PhosphorEngineRuntime::PhosphorEngineRuntime
         PhosphorFsLoader::PhosphorFsLoader
         PhosphorIdentity::PhosphorIdentity
+        PhosphorLayoutApi::PhosphorLayoutApi
         PhosphorPlacementIpcHost::PhosphorPlacementIpcHost
         PhosphorProtocol::PhosphorProtocol
         PhosphorScreens::PhosphorScreens
@@ -787,6 +788,35 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
     )
 endif()
+
+include(GNUInstallDirs)
+
+if(PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_INSTALL_DIR)
+    if(IS_ABSOLUTE "${PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_INSTALL_DIR}")
+        set(_phosphor_plugin_dir_full "${PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_INSTALL_DIR}")
+    else()
+        set(_phosphor_plugin_dir_full "${CMAKE_INSTALL_PREFIX}/${PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_INSTALL_DIR}")
+    endif()
+elseif(PHOSPHOR_COMPOSITOR_EMBEDDED_DEPS)
+    phosphor_embedded_dirs(LIBDIR _phosphor_placement_embed_libdir)
+    if(IS_ABSOLUTE "${_phosphor_placement_embed_libdir}")
+        set(_phosphor_plugin_dir_full "${_phosphor_placement_embed_libdir}/plugins/placement-engine")
+    else()
+        set(_phosphor_plugin_dir_full "${CMAKE_INSTALL_PREFIX}/${_phosphor_placement_embed_libdir}/plugins/placement-engine")
+    endif()
+else()
+    set(_phosphor_plugin_dir_full "${CMAKE_INSTALL_FULL_LIBDIR}/phosphor-works/phosphor/plugins/placement-engine")
+endif()
+file(RELATIVE_PATH PHOSPHOR_PLACEMENT_PLUGIN_REL_DIR "${CMAKE_INSTALL_FULL_BINDIR}" "${_phosphor_plugin_dir_full}")
+target_compile_definitions(phosphor_placement PRIVATE
+    "PHOSPHOR_PLACEMENT_PLUGIN_REL_DIR=\"${PHOSPHOR_PLACEMENT_PLUGIN_REL_DIR}\""
+    "PHOSPHOR_PLACEMENT_PLUGIN_DIR=\"${_phosphor_plugin_dir_full}\""
+)
+foreach(_mode_plugin PhosphorSnapModePlugin PhosphorAutotileModePlugin PhosphorScrollModePlugin)
+    if(TARGET ${_mode_plugin})
+        add_dependencies(phosphor_placement ${_mode_plugin})
+    endif()
+endforeach()
 
 # Rootless XWayland server, X11 WM (EWMH/ICCCM/_NET_WM_SYNC_REQUEST), and
 # CLIPBOARD/PRIMARY/XDND selection bridge (Qt-free, links libxcb, Phase 10).
@@ -992,8 +1022,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_subdirectory(settings/modules/phosphor)
-
-include(GNUInstallDirs)
 
 # The completion scripts. At each Tab, a script asks phosphorctl for the words, and phosphorctl asks the compositor that
 # runs. So the scripts name no function.

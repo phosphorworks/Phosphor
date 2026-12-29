@@ -14,6 +14,9 @@
 
 #include "OverlayTestClients.h"
 
+#include <PhosphorEngine/IPlacementModePlugin.h>
+#include <PhosphorEngine/PlacementEngineBase.h>
+#include <PhosphorEngine/PlacementModeDescriptor.h>
 #include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/SettingsService.h>
 #include <PhosphorZones/ScrollingTemplate.h>
@@ -795,9 +798,9 @@ private Q_SLOTS:
         const std::optional<QPointF> placeBefore = placeOf(QStringLiteral("Snapping"));
         QVERIFY(placeBefore);
         QVERIFY(model->refusal().isEmpty());
-        QVERIFY(pressText(QStringLiteral("Tiling")));
+        QVERIFY(pressText(QStringLiteral("Autotile")));
         QCOMPARE(controller.runningLayoutMode(first), WorkspaceLayoutMode::Autotile);
-        QCOMPARE(model->mode(), QStringLiteral("tiling"));
+        QCOMPARE(model->mode(), QStringLiteral("autotile"));
 
         QVERIFY(model->refusal().isEmpty());
 
@@ -810,7 +813,7 @@ private Q_SLOTS:
         const QString reason = QStringLiteral("Scrolling is off for this screen");
         QVERIFY(setScrollingOff(true));
         QVERIFY(pressText(QStringLiteral("Scrolling")));
-        QCOMPARE(model->mode(), QStringLiteral("tiling"));
+        QCOMPARE(model->mode(), QStringLiteral("autotile"));
         QCOMPARE(model->refusal(), reason);
         QCOMPARE(placeOf(QStringLiteral("Snapping")), placeBefore);
         QVERIFY(pressText(reason));
@@ -863,7 +866,7 @@ private Q_SLOTS:
         tap(KEY_LEFT);
         QCOMPARE(model->mode(), QStringLiteral("snapping"));
         tap(KEY_RIGHT);
-        QCOMPARE(model->mode(), QStringLiteral("tiling"));
+        QCOMPARE(model->mode(), QStringLiteral("autotile"));
         tap(KEY_PAGEDOWN);
         QCOMPARE(model->selected(), 1);
         tap(KEY_PAGEUP);
@@ -933,7 +936,7 @@ private Q_SLOTS:
         }
         QVERIFY(screens->setVirtualScreenConfig(screen, PhosphorScreens::VirtualScreenConfig{screen, {}}));
         frames(2);
-        QCOMPARE(model->mode(), QStringLiteral("tiling"));
+        QCOMPARE(model->mode(), QStringLiteral("autotile"));
 
         // F2 gives the selected workspace a name.
         const auto type = [&](std::uint32_t code) {
@@ -1080,7 +1083,7 @@ private Q_SLOTS:
         QVERIFY(!settings->disabledDesktops(Mode::Autotile).contains(entry));
         QVERIFY(!settings->disabledDesktops(Mode::Autotile).contains(connector));
         QVERIFY(!settings->disabledDesktops(Mode::Snapping).contains(entry));
-        QCOMPARE(model->mode(), QStringLiteral("tiling"));
+        QCOMPARE(model->mode(), QStringLiteral("autotile"));
 
         // An action has no target on an output with no window.
         QVERIFY(controller.runPlacementAction(QStringLiteral("retile"), output));
@@ -1089,10 +1092,22 @@ private Q_SLOTS:
         frames(2);
 
         // An engine that the settings turn off is no choice.
-        QCOMPARE(model->modes().size(), 4);
+        const auto enabledModeIds = [](const QVariantList& entries) {
+            QStringList ids;
+            for (const QVariant& entry : entries) {
+                const QVariantMap map = entry.toMap();
+                if (map.value(QStringLiteral("enabled")).toBool()) {
+                    ids.append(map.value(QStringLiteral("id")).toString());
+                }
+            }
+            return ids;
+        };
+        QCOMPARE(model->modes().size(), 3);
+        QCOMPARE(enabledModeIds(model->modes()),
+                 (QStringList{QStringLiteral("snapping"), QStringLiteral("autotile"), QStringLiteral("scrolling")}));
         controller.runtime()->settings()->setScrollingEnabled(false);
         frames(2);
-        QVERIFY(!model->modes().contains(QStringLiteral("scrolling")));
+        QVERIFY(!enabledModeIds(model->modes()).contains(QStringLiteral("scrolling")));
         QSignalSpy modeSpy(model, &OverviewModel::modeChanged);
         model->pickMode(QStringLiteral("scrolling"));
         QVERIFY2(modeSpy.count() > 0, "the control returns to the mode that runs");
@@ -2186,6 +2201,552 @@ private Q_SLOTS:
         QVERIFY(!comp.isWorkspaceOverview());
         frames(2);
         QCOMPARE(comp.activeWorkspace(), second);
+
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// Overview controls adapt dynamically to loaded mode plugins, handle zero plugins cleanly, and dispatch custom
+    /// plugin overview actions to PlacementEngineBase::invokeModeAction().
+    void testDynamicModePluginsAndModelessOverview()
+    {
+        struct MockActionState
+        {
+            int invokeCount = 0;
+            QString lastActionId;
+            QString lastScreenId;
+        };
+
+        class MockOverviewModeEngine final : public PhosphorEngine::PlacementEngineBase
+        {
+        public:
+            MockOverviewModeEngine(std::shared_ptr<MockActionState> state, QObject* parent = nullptr)
+                : PlacementEngineBase(parent)
+                , m_state(std::move(state))
+            {
+            }
+
+            QString modeId() const override
+            {
+                return QStringLiteral("monocle-mock");
+            }
+            QString engineId() const override
+            {
+                return QStringLiteral("monocle-mock");
+            }
+            bool isEnabled() const noexcept override
+            {
+                return !m_activeScreens.isEmpty();
+            }
+            bool isMasterEnabled() const override
+            {
+                return true;
+            }
+            PhosphorEngine::LayoutSupport layoutSupport() const override
+            {
+                return PhosphorEngine::LayoutSupport::None;
+            }
+            bool isActiveOnScreen(const QString& screenId) const override
+            {
+                return m_activeScreens.contains(screenId);
+            }
+            QSet<QString> activeScreens() const override
+            {
+                return m_activeScreens;
+            }
+            void setActiveScreens(const QSet<QString>& screens) override
+            {
+                m_activeScreens = screens;
+            }
+            bool shouldClaimContext(const PhosphorEngine::ContextClaimQuery& query) const override
+            {
+                return !query.contextDisabled && query.assignedModeId == QLatin1String("monocle-mock");
+            }
+            QVariantMap invokeModeAction(const QString& actionId, const QVariantMap& params) override
+            {
+                if (actionId == QLatin1String("monocle-cycle")) {
+                    ++m_state->invokeCount;
+                    m_state->lastActionId = actionId;
+                    m_state->lastScreenId = params.value(QStringLiteral("screenId")).toString();
+                    return {{QStringLiteral("handled"), true}};
+                }
+                return {{QStringLiteral("handled"), false}};
+            }
+            void windowOpened(const QString&, const QString&, int, int) override
+            {
+            }
+            void windowClosed(const QString&) override
+            {
+            }
+            void windowFocused(const QString&, const QString&) override
+            {
+            }
+            bool isWindowTracked(const QString&) const override
+            {
+                return false;
+            }
+            bool isWindowTiled(const QString&) const override
+            {
+                return false;
+            }
+            QString heldScreenForWindow(const QString&) const override
+            {
+                return {};
+            }
+            QString screenForTrackedWindow(const QString&) const override
+            {
+                return {};
+            }
+            bool isWindowFloating(const QString&) const override
+            {
+                return false;
+            }
+            QStringList floatingWindows() const override
+            {
+                return {};
+            }
+            using PlacementEngineBase::managedWindowOrder;
+            QStringList managedWindowOrder(const QString&) const override
+            {
+                return {};
+            }
+            QString managedFocusedWindow(const QString&) const override
+            {
+                return {};
+            }
+            void toggleWindowFloat(const QString&, const QString&) override
+            {
+            }
+            void setWindowFloat(const QString&, bool, const QString&) override
+            {
+            }
+            void focusInDirection(const QString&, const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void moveFocusedInDirection(const QString&, const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void swapFocusedInDirection(const QString&, const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void moveFocusedToPosition(int, const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void rotateWindows(bool, const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void reapplyLayout(const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void snapAllWindows(const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void cycleFocus(bool, const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void pushToEmptyZone(const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void restoreFocusedWindow(const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void toggleFocusedFloat(const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void saveState() override
+            {
+            }
+            void loadState() override
+            {
+            }
+            PhosphorEngine::IPlacementState* stateForScreen(const QString&) override
+            {
+                return nullptr;
+            }
+            const PhosphorEngine::IPlacementState* stateForScreen(const QString&) const override
+            {
+                return nullptr;
+            }
+
+        private:
+            std::shared_ptr<MockActionState> m_state;
+            QSet<QString> m_activeScreens;
+        };
+
+        class MockOverviewModePlugin final : public PhosphorEngine::IPlacementModePlugin
+        {
+        public:
+            explicit MockOverviewModePlugin(std::shared_ptr<MockActionState> state)
+                : m_state(std::move(state))
+            {
+            }
+
+            PhosphorEngine::PlacementModeDescriptor descriptor() const override
+            {
+                return PhosphorEngine::PlacementModeDescriptor{
+                    .id = QStringLiteral("monocle-mock"),
+                    .apiVersion = PhosphorEngine::PlacementModeDescriptor::CurrentApiVersion,
+                    .name = QStringLiteral("Monocle"),
+                    .description = QStringLiteral("Mock fourth mode for overview verification"),
+                    .icon = QStringLiteral("view-fullscreen"),
+                    .order = 40,
+                    .layoutIdPrefix = QString(),
+                    .supportsLayouts = false,
+                    .layoutSupport = PhosphorEngine::LayoutSupport::None,
+                    .dragModel = PhosphorEngine::PlacementModeDragModel::Passthrough,
+                    .requiresHostCapabilities = {},
+                    .optionalHostCapabilities = {},
+                    .settingsModuleId = QStringLiteral("placement"),
+                    .defaultEnabled = true,
+                    .fallbackEligible = false,
+                    .shortcutScope = QStringLiteral("monocle-mock"),
+                    .overviewActions =
+                        {
+                            PhosphorEngine::PlacementModeOverviewAction{
+                                .id = QStringLiteral("monocle-cycle"),
+                                .icon = QStringLiteral("view-refresh"),
+                                .label = QStringLiteral("Cycle Monocle"),
+                            },
+                        },
+                };
+            }
+
+            std::unique_ptr<PhosphorEngine::PlacementEngineBase>
+            createEngine(const PhosphorEngine::PlacementModeServices&, QObject* parent) const override
+            {
+                return std::make_unique<MockOverviewModeEngine>(m_state, parent);
+            }
+
+        private:
+            std::shared_ptr<MockActionState> m_state;
+        };
+
+        QTest::failOnWarning(QRegularExpression(QStringLiteral("qrc:/phosphor/overview/")));
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true)) {
+            QSKIP("Vulkan unavailable in test environment");
+        }
+        auto shutdownGpu = qScopeGuard([&]() {
+            gpu.shutdown();
+        });
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        auto shutdownRenderer = qScopeGuard([&]() {
+            renderer.shutdown();
+        });
+
+        const auto modeIdsOf = [](const QVariantList& entries) {
+            QStringList ids;
+            for (const QVariant& entry : entries) {
+                ids.append(entry.toMap().value(QStringLiteral("id")).toString());
+            }
+            return ids;
+        };
+
+        struct DynamicScenario
+        {
+            GpuDevice& gpu;
+            Renderer& renderer;
+            ScopedTestEnv env;
+            QpaSyncObserverCtx obsCtx;
+            Compositor comp;
+            OutputId output;
+            std::unique_ptr<PlacementController> controller;
+            OverviewView* view = nullptr;
+            OverviewModel* model = nullptr;
+            std::uint64_t clock = 1'000'000'000;
+            std::uint32_t now = 1000;
+            bool compInitialized = false;
+
+            DynamicScenario(GpuDevice& g, Renderer& r)
+                : gpu(g)
+                , renderer(r)
+                , obsCtx{&r}
+            {
+            }
+
+            DynamicScenario(const DynamicScenario&) = delete;
+            DynamicScenario& operator=(const DynamicScenario&) = delete;
+
+            ~DynamicScenario()
+            {
+                if (compInitialized) {
+                    comp.setWorkspaceOverview(false);
+                    frames(2);
+                }
+                if (controller) {
+                    controller->stop();
+                    controller.reset();
+                }
+                if (compInitialized) {
+                    comp.shutdown();
+                }
+            }
+
+            [[nodiscard]] bool start(const QStringList& pluginSearchDirs,
+                                     const QList<std::shared_ptr<PhosphorEngine::IPlacementModePlugin>>& extraPlugins)
+            {
+                if (!env.dir.isValid()) {
+                    return false;
+                }
+                OutputSpec spec;
+                spec.name = "HEADLESS-1";
+                spec.width = 1280;
+                spec.height = 720;
+                comp.setObserver(CompositorObserver{
+                    &obsCtx,
+                    &syncQpaOutputAdded,
+                    &syncQpaOutputUpdated,
+                    &syncQpaOutputRemoved,
+                    &syncQpaSurfaceDestroyed,
+                });
+                if (!comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}))) {
+                    return false;
+                }
+                compInitialized = true;
+                output = comp.primaryOutput();
+                if (!output.isValid()) {
+                    return false;
+                }
+                comp.setReducedMotion(true);
+
+                PlacementControllerOptions options;
+                options.appDirectoryName = QStringLiteral("test-phosphor-p7c-dynamic");
+                options.enableInProcessOverlays = true;
+                options.enableEffectsRuntime = false;
+                options.gpuDevice = &gpu;
+                options.renderer = &renderer;
+                options.pluginSearchDirs = pluginSearchDirs;
+                options.modePlugins = extraPlugins;
+                controller = std::make_unique<PlacementController>(&comp, options);
+                if (!controller->start()) {
+                    return false;
+                }
+
+                comp.setClockOverrideNs(clock);
+                comp.setWorkspaceOverview(true);
+                frames(3);
+                view = controller->overviewView();
+                if (!view) {
+                    return false;
+                }
+                model = view->model(output);
+                return model != nullptr;
+            }
+
+            void frames(int count)
+            {
+                for (int i = 0; i < count; ++i) {
+                    (void)renderNextFrame(gpu, renderer, comp, now);
+                    QCoreApplication::processEvents();
+                    now += 16;
+                    clock += 16'000'000;
+                    comp.setClockOverrideNs(clock);
+                }
+            }
+
+            void tap(std::uint32_t code)
+            {
+                comp.injectKey(now, code, true);
+                comp.injectKey(now + 1, code, false);
+                frames(3);
+            }
+
+            void tapBacktab()
+            {
+                comp.injectKey(now, KEY_LEFTSHIFT, true);
+                tap(KEY_TAB);
+                comp.injectKey(now, KEY_LEFTSHIFT, false);
+            }
+
+            [[nodiscard]] int nameRoom() const
+            {
+                const OverviewLayout layout = comp.overviewSections(output).layout;
+                const double shape = static_cast<double>(layout.area.height) / layout.area.width;
+                const int picture = qRound((layout.card.width - 2 * kOverviewCardPadding) * shape);
+                return layout.card.height - 2 * kOverviewCardPadding - kOverviewNameGap - picture;
+            }
+
+            [[nodiscard]] std::optional<QPointF> placeOf(const QString& text) const
+            {
+                QQuickItem* found = nullptr;
+                const RectI controls = view->controlsGeometry(output);
+                for (QWindow* const window : QGuiApplication::allWindows()) {
+                    auto* const quick = qobject_cast<QQuickWindow*>(window);
+                    const bool hasControls =
+                        quick && std::ranges::any_of(quick->contentItem()->childItems(), [](const QQuickItem* item) {
+                            return QByteArray(item->metaObject()->className()).startsWith("OverviewControls");
+                        });
+                    if (!hasControls || !quick->isVisible()) {
+                        continue;
+                    }
+                    QList<QQuickItem*> items{quick->contentItem()};
+                    while (!items.isEmpty()) {
+                        QQuickItem* const item = items.takeLast();
+                        if (item->property("text").toString() == text && item->isVisible() && item->isEnabled()
+                            && item->opacity() > 0.0) {
+                            found = item;
+                        }
+                        items.append(item->childItems());
+                    }
+                }
+                if (!found) {
+                    return std::nullopt;
+                }
+                return found->mapToScene(QPointF(found->width() / 2, found->height() / 2))
+                    + QPointF(controls.x, controls.y);
+            }
+
+            [[nodiscard]] bool pressText(const QString& text)
+            {
+                const std::optional<QPointF> place = placeOf(text);
+                if (!place) {
+                    return false;
+                }
+                comp.injectPointerMotionAbsolute(now, place->x(), place->y());
+                comp.injectPointerButton(now, BTN_LEFT, true);
+                comp.injectPointerButton(now + 1, BTN_LEFT, false);
+                frames(2);
+                return true;
+            }
+        };
+
+        const QString buildPluginDir = resolvePlacementPluginDir();
+        QVERIFY2(QDir(buildPluginDir).exists(), qPrintable(buildPluginDir));
+
+        // 1. Omitting scrolling.so hides scrolling from OverviewModel::modes cleanly.
+        {
+            QTemporaryDir partialDir;
+            QVERIFY(partialDir.isValid());
+            for (const QString& pluginFile : {QStringLiteral("snapping.so"), QStringLiteral("autotile.so")}) {
+                const QString src = QDir(buildPluginDir).filePath(pluginFile);
+                QVERIFY2(QFile::exists(src), qPrintable(src));
+                QVERIFY(QFile::copy(src, partialDir.filePath(pluginFile)));
+            }
+            DynamicScenario scenario(gpu, renderer);
+            QVERIFY(scenario.start({partialDir.path()}, {}));
+            QCOMPARE(modeIdsOf(scenario.model->modes()),
+                     (QStringList{QStringLiteral("snapping"), QStringLiteral("autotile")}));
+            scenario.model->pickMode(QStringLiteral("autotile"));
+            scenario.frames(2);
+            QCOMPARE(scenario.model->mode(), QStringLiteral("autotile"));
+            scenario.model->pickMode(QStringLiteral("scrolling"));
+            scenario.frames(2);
+            QVERIFY(scenario.model->mode() != QStringLiteral("scrolling"));
+        }
+
+        // 2. Zero placement mode plugins loaded runs modeless without crash, input trap, or stale text metrics.
+        {
+            QTemporaryDir emptyDir;
+            QVERIFY(emptyDir.isValid());
+            DynamicScenario scenario(gpu, renderer);
+            QVERIFY(scenario.start({emptyDir.path()}, {}));
+            QVERIFY(scenario.model->modes().isEmpty());
+            QVERIFY(scenario.model->mode().isEmpty());
+            QVERIFY(scenario.view->controlsGeometry(scenario.output).isEmpty());
+
+            scenario.tap(KEY_TAB);
+            QVERIFY(!scenario.model->hasControlsFocus());
+
+            // Modeless overview still updates nameRoom() when interfaceTextScale changes.
+            QCOMPARE(scenario.nameRoom(), 14);
+            scenario.comp.setInterfaceTextScale(1.15f);
+            scenario.frames(3);
+            QCOMPARE(scenario.nameRoom(), 16);
+            scenario.comp.setInterfaceTextScale(1.0f);
+            scenario.frames(3);
+            QCOMPARE(scenario.nameRoom(), 14);
+        }
+
+        // 3. A custom fourth mode plugin renders its segment and action button, supports Tab/Backtab traversal, and
+        // round-trips cleanly back to built-in modes and Off.
+        {
+            auto actionState = std::make_shared<MockActionState>();
+            auto mockPlugin = std::make_shared<MockOverviewModePlugin>(actionState);
+            DynamicScenario scenario(gpu, renderer);
+            QVERIFY(scenario.start({}, {mockPlugin}));
+            QCOMPARE(modeIdsOf(scenario.model->modes()),
+                     (QStringList{QStringLiteral("snapping"), QStringLiteral("autotile"), QStringLiteral("scrolling"),
+                                  QStringLiteral("monocle-mock")}));
+            const QVariantMap fourth = scenario.model->modes().last().toMap();
+            QCOMPARE(fourth.value(QStringLiteral("name")).toString(), QStringLiteral("Monocle"));
+            const QVariantList fourthActions = fourth.value(QStringLiteral("overviewActions")).toList();
+            QCOMPARE(fourthActions.size(), 1);
+            QCOMPARE(fourthActions.first().toMap().value(QStringLiteral("id")).toString(),
+                     QStringLiteral("monocle-cycle"));
+
+            // Click rendered "Monocle" segment, then click rendered "Cycle Monocle" button.
+            QVERIFY(scenario.placeOf(QStringLiteral("Monocle")).has_value());
+            QVERIFY(scenario.pressText(QStringLiteral("Monocle")));
+            QCOMPARE(scenario.model->mode(), QStringLiteral("monocle-mock"));
+            QVERIFY(scenario.placeOf(QStringLiteral("Cycle Monocle")).has_value());
+            QVERIFY(scenario.pressText(QStringLiteral("Cycle Monocle")));
+            QCOMPARE(actionState->invokeCount, 1);
+            QCOMPARE(actionState->lastActionId, QStringLiteral("monocle-cycle"));
+            QCOMPARE(actionState->lastScreenId, scenario.controller->screenIdForOutput(scenario.output));
+
+            // Tab enters the mode selector, next Tab moves to "Cycle Monocle", next Tab returns to windows.
+            scenario.tap(KEY_TAB);
+            QVERIFY(scenario.model->hasControlsFocus());
+            scenario.tap(KEY_TAB);
+            QVERIFY(scenario.model->hasControlsFocus());
+            scenario.tap(KEY_TAB);
+            QVERIFY(!scenario.model->hasControlsFocus());
+
+            // Shift+Tab enters from the end ("Cycle Monocle"), previous Shift+Tab goes to mode selector, then out.
+            scenario.tapBacktab();
+            QVERIFY(scenario.model->hasControlsFocus());
+            scenario.tapBacktab();
+            QVERIFY(scenario.model->hasControlsFocus());
+            scenario.tapBacktab();
+            QVERIFY(!scenario.model->hasControlsFocus());
+
+            // Round-trip from monocle-mock back to snapping, autotile, and off, and from off back to monocle-mock.
+            scenario.model->pickMode(QStringLiteral("snapping"));
+            scenario.frames(2);
+            QCOMPARE(scenario.model->mode(), QStringLiteral("snapping"));
+
+            scenario.model->pickMode(QStringLiteral("monocle-mock"));
+            scenario.frames(2);
+            QCOMPARE(scenario.model->mode(), QStringLiteral("monocle-mock"));
+
+            scenario.model->pickMode(QStringLiteral("autotile"));
+            scenario.frames(2);
+            QCOMPARE(scenario.model->mode(), QStringLiteral("autotile"));
+
+            scenario.model->pickMode(QStringLiteral("monocle-mock"));
+            scenario.frames(2);
+            QCOMPARE(scenario.model->mode(), QStringLiteral("monocle-mock"));
+
+            scenario.model->pickMode(QStringLiteral("off"));
+            scenario.frames(2);
+            QCOMPARE(scenario.model->mode(), QStringLiteral("off"));
+
+            scenario.model->pickMode(QStringLiteral("monocle-mock"));
+            scenario.frames(2);
+            QCOMPARE(scenario.model->mode(), QStringLiteral("monocle-mock"));
+        }
+
+        // 4. Disabling all loaded modes in settings while controls are focused releases focus cleanly without trapping
+        // keyboard navigation or leaving an interactive overlay behind.
+        {
+            DynamicScenario scenario(gpu, renderer);
+            QVERIFY(scenario.start({}, {}));
+            scenario.tap(KEY_TAB);
+            QVERIFY(scenario.model->hasControlsFocus());
+
+            auto* const settings = scenario.controller->runtime()->settings();
+            QVERIFY(settings != nullptr);
+            settings->setSnappingEnabled(false);
+            settings->setAutotileEnabled(false);
+            settings->setScrollingEnabled(false);
+            scenario.frames(3);
+
+            QVERIFY(!scenario.model->hasControlsFocus());
+            QVERIFY(scenario.view->controlsGeometry(scenario.output).isEmpty());
+            scenario.tap(KEY_TAB);
+            QVERIFY(!scenario.model->hasControlsFocus());
+        }
 
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
     }

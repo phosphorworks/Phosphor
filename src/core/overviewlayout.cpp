@@ -73,14 +73,18 @@ OverviewLayout computeOverviewLayout(const RectI& output, const RectI& work, std
     // The place is always free, so a message moves nothing.
     out.messageBeside = (area.width - measures.modesWidth) / 2 - kGapSection - kPageMargin
         >= std::max(measures.actionsWidth, kOverviewMessageWidth);
-    const std::int32_t controlsWidth = measures.modesWidth + kGapSection + measures.actionsWidth;
+    const std::int32_t controlsWidth = measures.modesWidth > 0
+        ? measures.modesWidth + (measures.actionsWidth > 0 ? kGapSection + measures.actionsWidth : 0)
+        : 0;
+    const std::int32_t controlsHeight = measures.modesWidth > 0 ? measures.controlsHeight : 0;
     out.controls =
         RectI{area.x + (out.messageBeside ? (area.width - measures.modesWidth) / 2 : (area.width - controlsWidth) / 2),
-              area.bottom() - kPageMargin - measures.controlsHeight, controlsWidth, measures.controlsHeight};
-    const std::int32_t bottom =
-        (out.messageBeside ? out.controls.y + (measures.controlsHeight - measures.messageHeight) / 2
-                           : out.controls.y - kGapLoose - measures.messageHeight)
-        - kGapLoose;
+              area.bottom() - kPageMargin - controlsHeight, controlsWidth, controlsHeight};
+    const std::int32_t bottom = measures.modesWidth > 0
+        ? (out.messageBeside ? out.controls.y + (controlsHeight - measures.messageHeight) / 2
+                             : out.controls.y - kGapLoose - measures.messageHeight)
+            - kGapLoose
+        : area.bottom() - kPageMargin;
 
     constexpr std::int32_t slot = kGap + kWindowCardHeight;
     constexpr std::int32_t padding = 2 * kOverviewLargePadding;

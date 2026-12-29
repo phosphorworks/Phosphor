@@ -3432,6 +3432,334 @@
         {
             "functions": [
                 {
+                    "description": "Loaded placement mode descriptors, fallback mode ID, advertised host capabilities, and rejected plugin diagnostics.",
+                    "lockClass": "reduced",
+                    "name": "list",
+                    "params": [
+                    ],
+                    "returns": {
+                        "description": "Loaded placement modes and host discovery diagnostics.",
+                        "fields": [
+                            {
+                                "description": "Loaded placement mode descriptors ordered by (order, id).",
+                                "name": "modes",
+                                "type": "array"
+                            },
+                            {
+                                "description": "Canonical ID of the fallback mode, or empty when none.",
+                                "name": "fallbackModeId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Host capabilities advertised to mode plugins.",
+                                "name": "hostCapabilities",
+                                "type": "array"
+                            },
+                            {
+                                "description": "Diagnostics for skipped plugin files. The host omits this field while locked.",
+                                "name": "rejectedPlugins",
+                                "private": true,
+                                "type": "array"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Runtime state, presets, and overview actions of a placement mode on a screen.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "An argument is invalid. The detail names the argument."
+                        },
+                        {
+                            "code": "MODE_UNAVAILABLE",
+                            "description": "The requested placement mode is not loaded or is disabled."
+                        }
+                    ],
+                    "lockClass": "allowed",
+                    "name": "state",
+                    "params": [
+                        {
+                            "description": "The screen ID. Empty uses the focused screen.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        },
+                        {
+                            "description": "Canonical mode ID. Empty uses the screen's active mode.",
+                            "name": "modeId",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "Mode state snapshot for the screen.",
+                        "fields": [
+                            {
+                                "description": "Canonical mode ID, or empty when modeless.",
+                                "name": "modeId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Resolved effective screen ID.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Whether this mode currently owns the screen.",
+                                "name": "active",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Whether this mode's global switch is on.",
+                                "name": "enabled",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Structured engine state from queryModeState().",
+                                "name": "state",
+                                "type": "object"
+                            },
+                            {
+                                "description": "Available presets for the screen.",
+                                "name": "presets",
+                                "type": "array"
+                            },
+                            {
+                                "description": "Overview actions declared by the mode.",
+                                "name": "overviewActions",
+                                "type": "array"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Invoke a named action on a placement mode engine.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "An argument is invalid. The detail names the argument."
+                        },
+                        {
+                            "code": "MODE_UNAVAILABLE",
+                            "description": "The requested placement mode is not loaded or is disabled."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine refuses the action. The detail holds `reason` when set."
+                        },
+                        {
+                            "code": "WRONG_MODE",
+                            "description": "The target placement mode is not active on the screen."
+                        },
+                        {
+                            "code": "NO_WINDOW",
+                            "description": "No target window exists for the action."
+                        },
+                        {
+                            "code": "NOT_SUPPORTED",
+                            "description": "The target placement mode does not handle the action."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "invoke",
+                    "params": [
+                        {
+                            "description": "The mode action identifier to invoke.",
+                            "name": "actionId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "Optional JSON object of action parameters.",
+                            "name": "params",
+                            "optional": true,
+                            "type": "object"
+                        },
+                        {
+                            "description": "Canonical mode ID. Empty uses the screen's active mode.",
+                            "name": "modeId",
+                            "optional": true,
+                            "type": "string"
+                        },
+                        {
+                            "description": "The screen ID. Empty uses the focused screen.",
+                            "name": "screen",
+                            "optional": true,
+                            "type": "string"
+                        }
+                    ],
+                    "returns": {
+                        "description": "Structured action result.",
+                        "fields": [
+                            {
+                                "description": "Canonical mode ID that handled the action.",
+                                "name": "modeId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Invoked action identifier.",
+                                "name": "actionId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Resolved effective screen ID, or empty.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "True when the mode engine handled the action.",
+                                "name": "handled",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "Raw result payload returned by invokeModeAction().",
+                                "name": "result",
+                                "type": "object"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                },
+                {
+                    "description": "Assign a screen context to any loaded placement mode by canonical mode ID.",
+                    "errors": [
+                        {
+                            "code": "NO_SCREEN",
+                            "description": "There is no such screen. A split monitor has only its parts."
+                        },
+                        {
+                            "code": "INVALID_ARG",
+                            "description": "An argument is invalid. The detail names the argument."
+                        },
+                        {
+                            "code": "MODE_UNAVAILABLE",
+                            "description": "The requested placement mode is not loaded or is disabled."
+                        },
+                        {
+                            "code": "REFUSED",
+                            "description": "The engine refuses the action. The detail holds `reason` when set."
+                        },
+                        {
+                            "code": "UNAVAILABLE",
+                            "description": "Required placement assignment services are unavailable."
+                        },
+                        {
+                            "code": "WRITE_FAILED",
+                            "description": "The assignment file could not be written."
+                        }
+                    ],
+                    "lockClass": "refused",
+                    "name": "setScreenMode",
+                    "params": [
+                        {
+                            "description": "The screen ID. Empty uses the focused screen.",
+                            "name": "screen",
+                            "type": "string"
+                        },
+                        {
+                            "description": "Canonical mode ID of a loaded placement mode.",
+                            "name": "modeId",
+                            "type": "string"
+                        },
+                        {
+                            "description": "Virtual desktop number. 0 uses the screen's current desktop.",
+                            "minimum": 0,
+                            "name": "desktop",
+                            "optional": true,
+                            "type": "integer"
+                        },
+                        {
+                            "description": "Activity ID. Empty applies to all activities.",
+                            "name": "activity",
+                            "optional": true,
+                            "type": "string"
+                        },
+                        {
+                            "description": "Keep the mode switch in memory for this session only.",
+                            "name": "sessionOnly",
+                            "optional": true,
+                            "type": "boolean"
+                        }
+                    ],
+                    "returns": {
+                        "description": "Applied mode assignment summary.",
+                        "fields": [
+                            {
+                                "description": "Resolved effective screen ID.",
+                                "name": "screen",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Resolved virtual desktop number.",
+                                "name": "desktop",
+                                "type": "integer"
+                            },
+                            {
+                                "description": "Assigned activity ID, or empty when applied to all activities.",
+                                "name": "activity",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Assigned canonical mode ID.",
+                                "name": "modeId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Live active mode ID on the screen after applying.",
+                                "name": "activeModeId",
+                                "type": "string"
+                            },
+                            {
+                                "description": "Whether the assignment was session-only.",
+                                "name": "sessionOnly",
+                                "type": "boolean"
+                            }
+                        ],
+                        "type": "object"
+                    }
+                }
+            ],
+            "signals": [
+                {
+                    "description": "The loaded mode registry, mode enablement, or active screen membership changed.",
+                    "name": "changed",
+                    "params": [
+                        {
+                            "description": "`revision` grows by one with each event.",
+                            "name": "change",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "list"
+                },
+                {
+                    "description": "A screen's active placement mode or mode state changed.",
+                    "name": "stateChanged",
+                    "params": [
+                        {
+                            "description": "`screen` is the screen ID and `modeId` is its active mode.",
+                            "name": "change",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "state"
+                }
+            ],
+            "target": "modes"
+        },
+        {
+            "functions": [
+                {
                     "description": "Gives each output.",
                     "lockClass": "allowed",
                     "name": "list",
@@ -4842,6 +5170,16 @@
                                 "description": "The ID of the window with the focus.",
                                 "name": "focusedWindow",
                                 "type": "string"
+                            },
+                            {
+                                "description": "Summaries of loaded placement modes in descriptor order.",
+                                "name": "modes",
+                                "type": "array"
+                            },
+                            {
+                                "description": "Active placement mode ID keyed by effective screen ID.",
+                                "name": "activeModeByScreen",
+                                "type": "object"
                             }
                         ],
                         "type": "object"
@@ -10861,7 +11199,7 @@
                                 "type": "boolean"
                             },
                             {
-                                "description": "The layout mode that runs: autotile, scroll, snap, luau, default or off.",
+                                "description": "The layout mode that runs: autotile, scroll, snap, luau, default, off, or a loaded placement mode ID.",
                                 "name": "layoutMode",
                                 "type": "string"
                             },
@@ -11233,7 +11571,7 @@
                                 "type": "boolean"
                             },
                             {
-                                "description": "The layout mode that runs: autotile, scroll, snap, luau, default or off.",
+                                "description": "The layout mode that runs: autotile, scroll, snap, luau, default, off, or a loaded placement mode ID.",
                                 "name": "layoutMode",
                                 "type": "string"
                             },
@@ -11324,7 +11662,7 @@
                                 "type": "boolean"
                             },
                             {
-                                "description": "The layout mode that runs: autotile, scroll, snap, luau, default or off.",
+                                "description": "The layout mode that runs: autotile, scroll, snap, luau, default, off, or a loaded placement mode ID.",
                                 "name": "layoutMode",
                                 "type": "string"
                             },
@@ -11386,6 +11724,10 @@
                             "description": "The mode is not possible, or scriptId does not fit the mode."
                         },
                         {
+                            "code": "NOT_SUPPORTED",
+                            "description": "The placement mode is disabled or stopped by a rule."
+                        },
+                        {
                             "code": "WRITE_FAILED",
                             "description": "The placement engine did not save the mode in its rules."
                         }
@@ -11399,15 +11741,7 @@
                             "type": "string"
                         },
                         {
-                            "description": "autotile tiles the windows, scroll puts them into columns, snap uses zones, luau runs a script, off places no window, and default takes the mode of the settings.",
-                            "enum": [
-                                "default",
-                                "off",
-                                "scroll",
-                                "snap",
-                                "autotile",
-                                "luau"
-                            ],
+                            "description": "One of autotile, scroll, snap, luau, off, default, or a loaded placement mode ID from modes.list. default uses the mode from settings.",
                             "name": "mode",
                             "type": "string"
                         },

@@ -19,12 +19,31 @@ FocusScope {
     // The focus ring is outside a control, and the window cuts what is outside of it.
     readonly property int ringRoom: Math.ceil(Metrics.focusOffset)
 
-    readonly property var actions: ({
-            "snapping": [["zones", qsTr("Snap all"), "snap-all"], ["edit", qsTr("Edit the layout"), "edit-layout"]],
-            "tiling": [["sync", qsTr("Arrange again"), "retile"], ["star", qsTr("Make it the main window"), "promote"]],
-            "scrolling": [["fullscreen", qsTr("Fill the column"), "expand-column"], ["scrolling", qsTr("Same width"), "equalize-columns"], ["edit", qsTr("Edit the layout"), "edit-layout"]]
-        })
+    readonly property var _loadedModes: root.overview.modes ?? []
+    readonly property var _enabledModes: _loadedModes.filter(entry => entry && entry.enabled)
+    readonly property var _modeOptions: {
+        const result = [];
+        for (let i = 0; i < _enabledModes.length; ++i) {
+            const entry = _enabledModes[i];
+            result.push({
+                "value": entry.id,
+                "text": entry.name
+            });
+        }
+        if (result.length > 0) {
+            result.push({
+                "value": "off",
+                "text": qsTr("Off")
+            });
+        }
+        return result;
+    }
+    readonly property bool _showControls: _modeOptions.length > 0
+    property int _rowsVersion: 0
     readonly property real _actionsWidth: {
+        void _rowsVersion;
+        if (!_showControls)
+            return 0;
         let widest = 0;
         for (let at = 0; at < rows.count; ++at)
             widest = Math.max(widest, rows.itemAt(at)?.implicitWidth ?? 0);
@@ -32,12 +51,12 @@ FocusScope {
     }
 
     readonly property bool _isRefused: overview.refusal !== ""
-    readonly property real _rowWidth: mode.implicitWidth + Metrics.gapSection + _actionsWidth
+    readonly property real _rowWidth: _showControls ? mode.implicitWidth + (_actionsWidth > 0 ? Metrics.gapSection + _actionsWidth : 0) : 0
     // The message of a refused mode with two lines of text.
     readonly property int _messageHeight: 2 * Metrics.lineBody + 2 * Metrics.space12
     // Of the small workspaces.
     readonly property int _nameHeight: Metrics.lineCaption
-    readonly property real _rowHeight: Math.max(mode.implicitHeight, Metrics.controlHeight)
+    readonly property real _rowHeight: _showControls ? Math.max(mode.implicitHeight, Metrics.controlHeight) : 0
     // The top left corner of the controls. The compositor puts it at the same place with a message and without one.
     readonly property point controlsAt: {
         if (!_isRefused)
@@ -49,10 +68,16 @@ FocusScope {
 
     // The compositor places the large workspace above the controls, so it asks for their size.
     function _measure() {
-        overview.measureControls(mode.implicitWidth, _actionsWidth, _rowHeight, _messageHeight, _nameHeight);
+        if (_showControls && (mode.implicitWidth <= 0 || _rowHeight <= 0))
+            return;
+        overview.measureControls(_showControls ? mode.implicitWidth : 0, _actionsWidth, _rowHeight, _messageHeight, _nameHeight);
     }
 
     function _takeFocus() {
+        if (!_showControls && !_isRefused) {
+            root.overview.leaveControls();
+            return;
+        }
         // A control that has the focus from a press does not take the reason of the key.
         idle.forceActiveFocus();
         const entry = overview.controlsFromEnd ? after : before;
@@ -60,12 +85,36 @@ FocusScope {
     }
 
     opacity: overview.progress
-    implicitWidth: Math.max(controlsAt.x + _rowWidth, _isRefused ? message.x + message.width : 0) + ringRoom
-    implicitHeight: Math.max(controlsAt.y + _rowHeight, _isRefused ? message.y + message.height : 0) + ringRoom
+    implicitWidth: _showControls || _isRefused ? Math.max(controlsAt.x + _rowWidth, _isRefused ? message.x + message.width : 0) + ringRoom : 0
+    implicitHeight: _showControls || _isRefused ? Math.max(controlsAt.y + _rowHeight, _isRefused ? message.y + message.height : 0) + ringRoom : 0
     focus: true
     // The button of the message can have the focus when the message goes.
-    on_IsRefusedChanged: if (!_isRefused && message.activeFocus)
-        (overview.controlsFocused ? mode : idle).forceActiveFocus(Qt.TabFocusReason)
+    on_IsRefusedChanged: {
+        if (!_isRefused && overview.controlsFocused) {
+            if (_showControls) {
+                if (message.activeFocus)
+                    mode.forceActiveFocus(Qt.TabFocusReason);
+            } else {
+                idle.forceActiveFocus();
+                root.overview.leaveControls();
+            }
+        } else if (!_isRefused && message.activeFocus) {
+            idle.forceActiveFocus();
+        }
+    }
+    on_ShowControlsChanged: {
+        if (!_showControls && overview.controlsFocused) {
+            if (_isRefused) {
+                if (!message.activeFocus)
+                    _takeFocus();
+            } else {
+                idle.forceActiveFocus();
+                root.overview.leaveControls();
+            }
+        }
+        _measure();
+    }
+    on_ActionsWidthChanged: _measure()
     on_RowWidthChanged: _measure()
     on_RowHeightChanged: _measure()
     on_MessageHeightChanged: _measure()
@@ -106,7 +155,7 @@ FocusScope {
     Item {
         id: before
 
-        activeFocusOnTab: true
+        activeFocusOnTab: root._showControls || root._isRefused
         onActiveFocusChanged: if (activeFocus)
             root.overview.leaveControls()
     }
@@ -129,7 +178,7 @@ FocusScope {
         y: root.controlsAt.y
         width: root._rowWidth
         height: root._rowHeight
-        enabled: root._isRefused
+        enabled: root._isRefused && root._showControls
     }
 
     FocusScope {
@@ -157,25 +206,11 @@ FocusScope {
 
         x: root.controlsAt.x
         y: root.controlsAt.y + (root._rowHeight - height) / 2
+        visible: root._showControls
+        activeFocusOnTab: root._showControls
         label: qsTr("Placement")
-        options: [
-            {
-                "value": "snapping",
-                "text": qsTr("Snapping")
-            },
-            {
-                "value": "tiling",
-                "text": qsTr("Tiling")
-            },
-            {
-                "value": "scrolling",
-                "text": qsTr("Scrolling")
-            },
-            {
-                "value": "off",
-                "text": qsTr("Off")
-            }
-        ].filter(option => root.overview.modes.includes(option.value))
+        options: root._modeOptions
+        onImplicitWidthChanged: root._measure()
         onPicked: value => root.overview.pickMode(value)
 
         // The control sets its own value on a press, so a binding on `value` would end there.
@@ -189,34 +224,47 @@ FocusScope {
     Repeater {
         id: rows
 
-        model: Object.keys(root.actions)
+        model: root._enabledModes
+        onItemAdded: ++root._rowsVersion
+        onItemRemoved: (index, item) => {
+            if (item && item.activeFocus && root.overview.controlsFocused && root._showControls)
+                mode.forceActiveFocus(Qt.TabFocusReason);
+            ++root._rowsVersion;
+        }
 
         Row {
             id: actionRow
 
-            required property string modelData
+            required property var modelData
+            readonly property string modeId: modelData?.id ?? ""
+            readonly property var modeActions: modelData?.overviewActions ?? []
 
             x: mode.x + mode.implicitWidth + Metrics.gapSection
             y: root.controlsAt.y + (root._rowHeight - height) / 2
+            visible: root._showControls
             // An item with `visible` false gets no width, so the row of a different mode is only transparent.
             opacity: enabled ? 1 : 0
-            enabled: modelData === root.overview.mode
+            enabled: root._showControls && modeId === root.overview.mode
             spacing: Metrics.space4
 
             Repeater {
-                model: root.actions[actionRow.modelData]
+                model: actionRow.modeActions
+                onItemRemoved: (index, item) => {
+                    if (item && item.activeFocus && root.overview.controlsFocused && root._showControls)
+                        mode.forceActiveFocus(Qt.TabFocusReason);
+                }
 
                 PushButton {
                     required property var modelData
 
                     flat: true
-                    icon.name: modelData[0]
-                    text: modelData[1]
-                    onClicked: root.overview.runAction(modelData[2])
+                    icon.name: modelData?.icon ?? ""
+                    text: modelData?.label ?? ""
+                    onClicked: root.overview.runAction(modelData?.id ?? "")
 
                     Accessible.ignored: !actionRow.enabled
                     // The row of a different mode takes the place of this one.
-                    onActiveFocusChanged: if (!activeFocus && !actionRow.enabled && root.overview.controlsFocused)
+                    onActiveFocusChanged: if (!activeFocus && !actionRow.enabled && root.overview.controlsFocused && root._showControls)
                         mode.forceActiveFocus(Qt.TabFocusReason)
                 }
             }
@@ -226,7 +274,7 @@ FocusScope {
     Item {
         id: after
 
-        activeFocusOnTab: true
+        activeFocusOnTab: root._showControls || root._isRefused
         onActiveFocusChanged: if (activeFocus)
             root.overview.leaveControls()
     }

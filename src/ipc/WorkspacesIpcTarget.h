@@ -95,6 +95,8 @@ private:
     [[nodiscard]] QVariantMap describeSettings(bool withPrivateFields) const;
     /// The mode that places the windows of the workspace, also when the workspace has no mode of its own.
     [[nodiscard]] WorkspaceLayoutMode runningLayoutMode(WorkspaceId id) const;
+    /// Wire name of the running layout mode (built-in alias or canonical custom plugin modeId).
+    [[nodiscard]] QString runningLayoutModeName(WorkspaceId id) const;
 
     bool m_broadcastQueued = false;
     PhosphorIpc::IpcRouter* m_router = nullptr;

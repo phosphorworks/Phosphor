@@ -9,6 +9,7 @@
 
 #include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
+#include <PhosphorLayoutApi/ModeId.h>
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -130,6 +131,18 @@ WorkspaceLayoutMode WorkspacesIpcTarget::runningLayoutMode(WorkspaceId id) const
     return m_placement ? m_placement->runningLayoutMode(id) : m_compositor->workspaceLayoutMode(id);
 }
 
+QString WorkspacesIpcTarget::runningLayoutModeName(WorkspaceId id) const
+{
+    if (m_placement) {
+        const QString modeId = m_placement->runningModeId(id);
+        if (!modeId.isEmpty() && modeId != PhosphorLayout::ModeId::Snapping
+            && modeId != PhosphorLayout::ModeId::Autotile && modeId != PhosphorLayout::ModeId::Scrolling) {
+            return modeId;
+        }
+    }
+    return toQString(workspaceLayoutModeName(runningLayoutMode(id)));
+}
+
 QString WorkspacesIpcTarget::activeOutputName() const
 {
     const OutputCold* const cold = m_compositor->outputs().cold(m_compositor->activeOutput());
@@ -175,7 +188,7 @@ QVariantMap WorkspacesIpcTarget::describeWorkspace(WorkspaceId id) const
         {QStringLiteral("index"), static_cast<int>(wh->index)},
         {QStringLiteral("pinned"), wh->pinned},
         {QStringLiteral("active"), wh->active},
-        {QStringLiteral("layoutMode"), toQString(workspaceLayoutModeName(runningLayoutMode(id)))},
+        {QStringLiteral("layoutMode"), runningLayoutModeName(id)},
         {QStringLiteral("parts"), m_placement ? m_placement->describeParts(id) : QVariantList{}},
         {QStringLiteral("layoutScriptId"), toQString(wc->layoutScriptId)},
         {QStringLiteral("windowCount"), windowCount},
@@ -411,7 +424,54 @@ bool WorkspacesIpcTarget::setLayoutMode(const QString& workspace, const QString&
     WorkspaceLayoutMode parsed = WorkspaceLayoutMode::Default;
     if (!parseWorkspaceLayoutMode(std::string_view(modeUtf8.constData(), static_cast<std::size_t>(modeUtf8.size())),
                                   parsed)) {
+        const QString normalizedMode = mode.trimmed();
+        if (m_placement && m_placement->hasLoadedMode(normalizedMode)) {
+            if (!scriptId.isEmpty()) {
+                failArgument(QLatin1StringView("scriptId"),
+                             QStringLiteral("Invalid layout script identifier: %1").arg(scriptId));
+                return false;
+            }
+            const auto chosen = m_placement->chooseWorkspaceModeId(wid, normalizedMode);
+            if (!chosen) {
+                switch (chosen.error()) {
+                case PlacementController::LayoutModeFault::NotSaved:
+                    return fail(PhosphorIpc::ErrorCode::WriteFailed, layoutModeNotSaved());
+                case PlacementController::LayoutModeFault::ModeOff:
+                case PlacementController::LayoutModeFault::ScreenOff:
+                case PlacementController::LayoutModeFault::ActivityOff:
+                case PlacementController::LayoutModeFault::ModeRule:
+                    return fail(PhosphorIpc::ErrorCode::NotSupported,
+                                m_placement->layoutModeFaultTextForModeId(chosen.error(), normalizedMode));
+                case PlacementController::LayoutModeFault::WrongValue:
+                case PlacementController::LayoutModeFault::NoLayout:
+                    return failArgument(QLatin1StringView("mode"),
+                                        m_placement->layoutModeFaultTextForModeId(chosen.error(), normalizedMode));
+                }
+                return fail(PhosphorIpc::ErrorCode::WriteFailed, layoutModeNotSaved());
+            }
+            return true;
+        }
         failArgument(QLatin1StringView("mode"), QStringLiteral("Unknown workspace layout mode: %1").arg(mode));
+        return false;
+    }
+    const auto requiredModeId = [](WorkspaceLayoutMode parsedMode) -> QString {
+        switch (parsedMode) {
+        case WorkspaceLayoutMode::Snap:
+            return QString(PhosphorLayout::ModeId::Snapping);
+        case WorkspaceLayoutMode::Autotile:
+        case WorkspaceLayoutMode::Luau:
+            return QString(PhosphorLayout::ModeId::Autotile);
+        case WorkspaceLayoutMode::Scroll:
+            return QString(PhosphorLayout::ModeId::Scrolling);
+        case WorkspaceLayoutMode::Default:
+        case WorkspaceLayoutMode::Off:
+            break;
+        }
+        return {};
+    };
+    if (const QString needed = requiredModeId(parsed);
+        !needed.isEmpty() && m_placement && m_placement->isRunning() && !m_placement->hasLoadedMode(needed)) {
+        failArgument(QLatin1StringView("mode"), QStringLiteral("Placement mode is not loaded: %1").arg(mode));
         return false;
     }
     const QByteArray scriptUtf8 = scriptId.toUtf8();
@@ -437,7 +497,7 @@ QVariantMap WorkspacesIpcTarget::layoutMode(const QString& workspace)
     return QVariantMap{
         {QStringLiteral("workspace"), static_cast<int>(wh->number)},
         {QStringLiteral("uuid"), toQString(wc->uuid)},
-        {QStringLiteral("mode"), toQString(workspaceLayoutModeName(runningLayoutMode(wid)))},
+        {QStringLiteral("mode"), runningLayoutModeName(wid)},
         {QStringLiteral("parts"), m_placement ? m_placement->describeParts(wid) : QVariantList{}},
         {QStringLiteral("assignedMode"), toQString(workspaceLayoutModeName(wh->layoutMode))},
         {QStringLiteral("scriptId"), toQString(wc->layoutScriptId)},

@@ -97,10 +97,12 @@ class OverviewModel final : public QObject
     Q_PROPERTY(bool controlsFocused READ hasControlsFocus NOTIFY controlsFocusChanged)
     /// The keyboard came to the controls from their end, with Shift+Tab.
     Q_PROPERTY(bool controlsFromEnd READ isControlsFromEnd NOTIFY controlsFocusChanged)
-    /// "snapping", "tiling", "scrolling" or "off", for the selected workspace.
+    /// Canonical modeId running on the selected workspace ("snapping", "autotile", "scrolling", custom plugin id),
+    /// "off" when placement is off with modes loaded, or empty when no placement mode plugins are loaded.
     Q_PROPERTY(QString mode READ mode NOTIFY modeChanged)
-    /// The modes that can run: the engines that the settings turn on, and "off".
-    Q_PROPERTY(QStringList modes READ modes NOTIFY modesChanged)
+    /// Ordered loaded placement modes from PlacementModeRegistry:
+    /// [{ id, name, icon, enabled, overviewActions: [{ id, icon, label }] }].
+    Q_PROPERTY(QVariantList modes READ modes NOTIFY modesChanged)
     /// Reason why a chosen mode or action does not run, or empty.
     Q_PROPERTY(QString refusal READ refusal NOTIFY refusalChanged)
     /// The place of that message is beside the controls, and not above them.
@@ -170,7 +172,7 @@ public:
         bool isControlsFromEnd = false;
         QString mode;
         QString part; ///< The part of a split output that the mode is for
-        QStringList modes;
+        QVariantList modes;
         QString renamedText;
         WorkspaceId selectedId;
         ViewId selectedView;
@@ -331,7 +333,7 @@ public:
     {
         return m_state.part;
     }
-    [[nodiscard]] QStringList modes() const
+    [[nodiscard]] QVariantList modes() const
     {
         return m_state.modes;
     }
@@ -339,6 +341,7 @@ public:
     {
         return m_refusal;
     }
+    [[nodiscard]] bool hasRefusalFor(const State& next) const;
     [[nodiscard]] bool isMessageBeside() const
     {
         return m_state.isMessageBeside;

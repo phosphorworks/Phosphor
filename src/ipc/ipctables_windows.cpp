@@ -361,7 +361,8 @@ namespace {
         field("index", "integer", "The place in the row."),
         field("pinned", "boolean", "The workspace stays when it is empty."),
         field("active", "boolean"),
-        field("layoutMode", "string", "The layout mode that runs: autotile, scroll, snap, luau, default or off."),
+        field("layoutMode", "string",
+              "The layout mode that runs: autotile, scroll, snap, luau, default, off, or a loaded placement mode ID."),
         field("parts", "array", "Each part of the outputs with id and layoutMode."),
         field("layoutScriptId", "string", "The tiling algorithm for autotile, the layout script for luau, or empty."),
         field("windowCount", "integer", "The number of windows.")};
@@ -453,16 +454,17 @@ namespace {
             "autotile needs an algorithm. workspaces.layoutMode gives the mode that runs on the main screen of the "
             "workspace and on each part.",
             {workspaceOrActive(false),
-             choice("mode",
-                    "autotile tiles the windows, scroll puts them into columns, snap uses zones, luau runs a script, "
-                    "off places no window, and default takes the mode of the settings.",
-                    {"default", "off", "scroll", "snap", "autotile", "luau"}),
+             argument("mode",
+                      "One of autotile, scroll, snap, luau, off, default, or a loaded placement mode ID from "
+                      "modes.list. default uses the mode from settings."),
              argument("scriptId",
                       "The tiling algorithm for autotile, or the layout script for luau. Leave it empty for the other "
                       "modes.",
                       QString())},
             result("True."),
-            {noWorkspace(), invalidArgument("The mode is not possible, or scriptId does not fit the mode."), notSaved},
+            {noWorkspace(), invalidArgument("The mode is not possible, or scriptId does not fit the mode."),
+             error(PhosphorIpc::ErrorCode::NotSupported, "The placement mode is disabled or stopped by a rule."),
+             notSaved},
             Saved),
         function(
             "layoutMode", Refused,
