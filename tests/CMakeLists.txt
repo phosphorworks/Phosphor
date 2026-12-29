@@ -1410,11 +1410,13 @@ target_link_libraries(test_phase14_control_module_prepare
         PhosphorControl::PhosphorControl
         PhosphorEngineRuntime::PhosphorEngineRuntime
         PhosphorIpc::PhosphorIpc
+        PhosphorPlacementControlCore::PhosphorPlacementControlCore
         Qt6::Test
 )
 target_compile_definitions(test_phase14_control_module_prepare
     PRIVATE
         PHOSPHOR_CONTROL_MODULE_PATH="$<TARGET_FILE:phosphor_control_module>"
+        PHOSPHOR_PLACEMENT_HOST_FILE="${PROJECT_SOURCE_DIR}/data/placement-hosts/phosphor.json"
 )
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(test_phase14_control_module_prepare PRIVATE

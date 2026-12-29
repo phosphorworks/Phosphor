@@ -1019,6 +1019,14 @@ private Q_SLOTS:
         QCOMPARE(host->socketRole, QString(PhosphorPlacementIpc::SocketRole));
         // Phosphor installs no migration host, so its settings file has this version.
         QCOMPARE(host->configVersion, std::optional(PhosphorEngineRuntime::configSchemaVersion()));
+        QCOMPARE(host->capabilities,
+                 (QStringList{QStringLiteral("compositor-outputs"), QStringLiteral("external-window-decorations"),
+                              QStringLiteral("virtual-screens")}));
+        QVERIFY(host->hasCapability(QStringLiteral("compositor-outputs")));
+        QVERIFY(host->hasCapability(QStringLiteral("external-window-decorations")));
+        QVERIFY(host->hasCapability(QStringLiteral("virtual-screens")));
+        QVERIFY(!host->hasCapability(QStringLiteral("dynamic-workspaces")));
+        QVERIFY(!host->hasCapability(QStringLiteral("kwin-effects")));
     }
 
     void theProgramTalksToTheSocket()
