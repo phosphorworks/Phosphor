@@ -68,11 +68,11 @@ let
   depsArchives = linkFarm "phosphor-deps-archives" [
     phosphorLibsArchive
     {
-      name = "phosphor-engine-libs-66df7a74efeaffcf8e63e337572baf4364ba43d5.tar.gz";
+      name = "phosphor-engine-libs-317cba76a12bffe190ceee27256c7af9f9cfa808.tar.gz";
       path = fetchurl {
-        url = "https://github.com/phosphorworks/phosphor-engine-libs/archive/66df7a74efeaffcf8e63e337572baf4364ba43d5.tar.gz";
-        # sha256 2dd0946994a83654f35ac88988bcc74adb69748854ba2120bdc5754f2dc3d2a5
-        hash = "sha256-LdCUaZSoNlTzWsiJiLzHSttpdIhUuiEgvcV1Ty3D0qU=";
+        url = "https://github.com/phosphorworks/phosphor-engine-libs/archive/317cba76a12bffe190ceee27256c7af9f9cfa808.tar.gz";
+        # sha256 43ba379d09f462961b66a77b42dcfa1d4a79ae05bb02717086f1c7b4fa839cb0
+        hash = "sha256-Q7o3nQn0YpYbZqd7Qtz6HUp5rgW7AnFwhvHHtPqDnLA=";
       };
     }
     {
