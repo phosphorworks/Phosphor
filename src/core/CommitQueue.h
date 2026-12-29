@@ -50,12 +50,18 @@ public:
     [[nodiscard]] bool isHead(CommitId commitId) const noexcept;
     [[nodiscard]] std::size_t pendingCount(SurfaceId surface) const noexcept;
 
+    /// The newest queued commit of @p surface that attaches a buffer or removes it. Null when no queued commit does.
+    [[nodiscard]] const SurfaceStateSnapshot* newestAttach(SurfaceId surface) const noexcept;
+
     /// Apply every head-of-queue commit whose cachedStateLocks == 0, in FIFO order per surface.
     /// Returns the number of commits applied.
     std::size_t drainReady(const ApplyCallback& onApply);
 
     /// Drain ready commits for a single surface.
     std::size_t drainReadyForSurface(SurfaceId surface, const ApplyCallback& onApply);
+
+    /// Apply each queued commit of @p surface in FIFO order, also those that still have locks.
+    std::size_t applyAllForSurface(SurfaceId surface, const ApplyCallback& onApply);
 
     /// Drop all queued commits for a destroyed surface (returns dropped snapshots so the
     /// caller can clean up frame callbacks).

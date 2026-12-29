@@ -38,7 +38,8 @@ public:
     void destroy();
     void clearBindings();
 
-    /// Send zwlr_layer_surface_v1.configure and return its serial.
+    /// Send zwlr_layer_surface_v1.configure and return its serial. It sends nothing and returns 0 while a null buffer
+    /// of the client waits in the queue.
     std::uint32_t sendConfigure(LayerSurfaceId layerId, std::uint32_t width, std::uint32_t height);
 
     /// Send zwlr_layer_surface_v1.closed (for example when the bound output is removed).

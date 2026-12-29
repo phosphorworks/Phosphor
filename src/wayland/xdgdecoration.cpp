@@ -211,12 +211,8 @@ void XdgDecorationGlobal::mgrGetToplevelDecoration(wl_client* client, wl_resourc
         return;
     }
 
-    const SurfaceHot* const sh = self->m_compositor->surfaces().hot(tl->surface);
-    const SurfaceCold* const sc = self->m_compositor->surfaces().cold(tl->surface);
-    const bool hasCommittedOrPendingBuffer = (sh && (sh->committed.mapped || sh->committed.buffer.isValid()))
-        || (sc && sc->pending.bufferAttached && sc->pending.buffer.isValid());
     const int mgrVersion = wl_resource_get_version(resource);
-    if (mgrVersion < 2 && hasCommittedOrPendingBuffer) {
+    if (mgrVersion < 2 && self->m_compositor->hasAttachedBuffer(tl->surface)) {
         wl_resource_post_error(resource, ZXDG_TOPLEVEL_DECORATION_V1_ERROR_UNCONFIGURED_BUFFER,
                                "xdg_toplevel already has a buffer attached or committed");
         return;

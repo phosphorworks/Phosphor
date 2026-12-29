@@ -309,16 +309,14 @@ void ExtSessionLockGlobal::lockGetLockSurface(wl_client* client, wl_resource* re
     ExtSessionLockGlobal* const self = bind->owner;
     const SurfaceId surfId = self->m_compositor->surfaceIdFromResource(surfaceRes);
     const SurfaceHot* const sh = surfId.isValid() ? self->m_compositor->surfaces().hot(surfId) : nullptr;
-    const SurfaceCold* const sc = surfId.isValid() ? self->m_compositor->surfaces().cold(surfId) : nullptr;
-    if (!sh || !sc) {
+    if (!sh) {
         return;
     }
     if (sh->role != SurfaceRole::None) {
         wl_resource_post_error(resource, EXT_SESSION_LOCK_V1_ERROR_ROLE, "wl_surface already has a role");
         return;
     }
-    if (sh->committed.mapped || sh->committed.buffer.isValid()
-        || (sc->pending.bufferAttached && sc->pending.buffer.isValid())) {
+    if (self->m_compositor->hasAttachedBuffer(surfId)) {
         wl_resource_post_error(resource, EXT_SESSION_LOCK_V1_ERROR_ALREADY_CONSTRUCTED,
                                "wl_surface already has a buffer attached or committed");
         return;

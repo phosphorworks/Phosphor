@@ -1001,6 +1001,12 @@ struct ViewHot
     /// Set fitAfterConfigureSerial from the next initial configure when it is 0x0: the view has no geometry of
     /// its own (a remap, or a state that ended before the initial configure).
     bool fitAtInitialConfigure = false;
+    /// The client chooses the next size after a state, and the geometry can still be that of the state. A mapped view
+    /// whose null buffer waits gets its 0x0 with the initial configure of the next map.
+    [[nodiscard]] bool waitsForClientSize() const noexcept
+    {
+        return fitAfterConfigureSerial != 0 || (mapped && fitAtInitialConfigure);
+    }
     /// The geometry is that of a tile or a zone: the view has one now, it had one and nothing moved it since, or it
     /// maps with the geometry of the tile from the last session.
     bool hasTileGeometry = false;
@@ -1787,7 +1793,6 @@ public:
 
     // ── Deterministic per-frame system stages (workspace#32 rule 5) ──────
     void applyCommits();
-    void applyCommitsForSurface(SurfaceId surfaceId);
     void runVisibilityAndDamage();
     void buildOutputPlan(OutputId outputId, std::uint64_t bufferKey, OutputFramePlan& outPlan);
     void commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, std::uint64_t presentTimeNs,
@@ -2393,6 +2398,12 @@ public:
     // ── XDG Shell Entities ───────────────────────────────────────────────
     [[nodiscard]] XdgPositionerId createXdgPositioner(wl_resource* resource);
     void destroyXdgPositioner(XdgPositionerId id);
+
+    /// The client committed a buffer, also when that commit still waits in its queue, or attached one after its last
+    /// commit. A buffer that stays after the end of a role counts.
+    [[nodiscard]] bool hasAttachedBuffer(SurfaceId surface) const noexcept;
+    /// The surface is mapped after the last commit of the client, also when that commit still waits in its queue.
+    [[nodiscard]] bool isMappedAfterCommits(SurfaceId surface) const noexcept;
 
     [[nodiscard]] XdgSurfaceId createXdgSurface(SurfaceId surface, wl_resource* resource);
     void destroyXdgSurface(XdgSurfaceId id);
@@ -3844,6 +3855,10 @@ private:
     void fireReleaseCallbacks(std::vector<FrameCallbackId>& callbacks);
     void flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOutput = {});
     void drainCommits();
+    /// Apply the commits that wait on a surface that has no role and gets one. They belong to the time before the role.
+    void applyCommitsBeforeRole(SurfaceId surfaceId);
+    /// As above for a new role object of an xdg_surface, which needs a configure of its own.
+    void resetXdgSurfaceBeforeRole(XdgSurfaceId id);
     void syncViewVisibility(ViewId viewId);
     void prepareViewStableIdForMap(ViewId viewId);
     /// Asks placement for the geometry of a view before its first configure. Empty when the client chooses.

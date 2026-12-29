@@ -118,6 +118,13 @@ void WlFifoGlobal::unlockNextBlockedIfBarrierClear(SurfaceId surfaceId)
     }
 }
 
+void WlFifoGlobal::forgetBlockedCommits(SurfaceId surfaceId)
+{
+    std::erase_if(m_blockedCommits, [surfaceId](const BlockedCommit& blocked) {
+        return blocked.surface == surfaceId;
+    });
+}
+
 void WlFifoGlobal::releaseBarrierForSurface(SurfaceId surfaceId)
 {
     if (!m_compositor || !surfaceId.isValid()) {

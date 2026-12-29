@@ -198,8 +198,7 @@ void XdgShellGlobal::wmBaseGetXdgSurface(wl_client* client, wl_resource* resourc
             wl_resource_post_error(resource, XDG_WM_BASE_ERROR_ROLE, "wl_surface already has a role or xdg_surface");
             return;
         }
-        const SurfaceCold* const sc = wb->compositor->surfaces().cold(surfId);
-        if (sh->committed.buffer.isValid() || (sc && sc->pending.bufferAttached && sc->pending.buffer.isValid())) {
+        if (wb->compositor->hasAttachedBuffer(surfId)) {
             wl_resource_post_error(resource, XDG_WM_BASE_ERROR_INVALID_SURFACE_STATE,
                                    "wl_surface must not have a buffer attached before xdg_surface creation");
             return;
@@ -610,12 +609,10 @@ void XdgShellGlobal::xdgSurfaceGetPopup(wl_client* client, wl_resource* resource
                     return;
                 }
                 if (XdgPopupHot* p = popb->compositor->xdgPopups().hot(popb->id)) {
-                    if (const SurfaceHot* sh = popb->compositor->surfaces().hot(p->surface)) {
-                        if (sh->committed.mapped) {
-                            wl_resource_post_error(r, XDG_POPUP_ERROR_INVALID_GRAB,
-                                                   "xdg_popup.grab must be called before mapping");
-                            return;
-                        }
+                    if (popb->compositor->isMappedAfterCommits(p->surface)) {
+                        wl_resource_post_error(r, XDG_POPUP_ERROR_INVALID_GRAB,
+                                               "xdg_popup.grab must be called before mapping");
+                        return;
                     }
                     p->grabbed = true;
                 }
@@ -725,6 +722,11 @@ std::uint32_t XdgShellGlobal::sendToplevelConfigure(XdgToplevelId toplevelId, st
     XdgSurfaceHot* const xdg = m_compositor->xdgSurfaces().hot(tl->xdgSurface);
     XdgSurfaceCold* const xdgc = m_compositor->xdgSurfaces().cold(tl->xdgSurface);
     if (!xdg || !xdgc || !xdgc->resource) {
+        return 0;
+    }
+    if (xdg->queuedResets > 0) {
+        // The client sent a null buffer that waits. It would take this configure as the answer to its next initial
+        // commit, and draw too soon. That answer carries the state.
         return 0;
     }
 

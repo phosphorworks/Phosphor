@@ -48,6 +48,9 @@ public:
     /// active CommitQueueManager::drainReadyForSurface loop drains it without re-entrancy.
     void unlockNextBlockedIfBarrierClear(SurfaceId surfaceId);
 
+    /// Forget the blocked commits of @p surfaceId, which applied without their barrier.
+    void forgetBlockedCommits(SurfaceId surfaceId);
+
     /// Clear active FIFO barrier and release any blocked FIFO commit on @p surfaceId.
     void releaseBarrierForSurface(SurfaceId surfaceId);
 

@@ -35,7 +35,8 @@ public:
     void destroy();
     void clearBindings();
 
-    /// Send an xdg_toplevel.configure + xdg_surface.configure pair and return the serial.
+    /// Send an xdg_toplevel.configure + xdg_surface.configure pair and return the serial. It sends nothing and returns
+    /// 0 while a null buffer of the client waits in the queue.
     std::uint32_t sendToplevelConfigure(XdgToplevelId toplevelId, std::int32_t width, std::int32_t height);
     /// Send a configure that changes the states only. While the client has a resize pending, it
     /// repeats the size of the last configure, because the view geometry still holds the old size.

@@ -86,6 +86,10 @@ std::uint32_t WlrLayerShellGlobal::sendConfigure(LayerSurfaceId layerId, std::ui
     if (!lh || !lc || !lc->resource || lh->closed) {
         return 0;
     }
+    if (lh->queuedResets > 0) {
+        // The client sent a null buffer that waits. The answer to its next initial commit carries the size.
+        return 0;
+    }
     const std::uint32_t serial = m_compositor->display().nextSerial();
     lh->lastSentSerial = serial;
     lh->lastSentWidth = width;
@@ -155,16 +159,14 @@ void WlrLayerShellGlobal::shellGetLayerSurface(wl_client* client, wl_resource* r
 
     const SurfaceId surfId = self->m_compositor->surfaceIdFromResource(surfaceRes);
     const SurfaceHot* const sh = surfId.isValid() ? self->m_compositor->surfaces().hot(surfId) : nullptr;
-    const SurfaceCold* const sc = surfId.isValid() ? self->m_compositor->surfaces().cold(surfId) : nullptr;
-    if (!sh || !sc) {
+    if (!sh) {
         return;
     }
     if (sh->role != SurfaceRole::None) {
         wl_resource_post_error(resource, ZWLR_LAYER_SHELL_V1_ERROR_ROLE, "wl_surface already has a role");
         return;
     }
-    if (sh->committed.mapped || sh->committed.buffer.isValid()
-        || (sc->pending.bufferAttached && sc->pending.buffer.isValid())) {
+    if (self->m_compositor->hasAttachedBuffer(surfId)) {
         wl_resource_post_error(resource, ZWLR_LAYER_SHELL_V1_ERROR_ALREADY_CONSTRUCTED,
                                "wl_surface already has a buffer attached");
         return;
