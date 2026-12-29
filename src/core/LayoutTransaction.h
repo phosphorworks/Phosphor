@@ -136,9 +136,10 @@ public:
     /// cropped to its view until a commit fits, because a commit that the cancel releases can
     /// show a larger size.
     void cancel(Compositor& compositor, std::span<const LayoutTransactionTarget> nextTargets = {});
-    /// Cancel the waiting target of @p view alone, as cancel() does. The caller gives the view its new geometry at
-    /// once. The other targets of the transaction go on.
-    void cancelView(Compositor& compositor, ViewId view);
+    /// Cancel the waiting target of @p view alone, as cancel() does. With @p getsTarget, the caller gives the view its
+    /// new geometry at once; without it, the view keeps its current geometry. The other targets of the transaction go
+    /// on.
+    void cancelView(Compositor& compositor, ViewId view, bool getsTarget = true);
 
     /// True while a transaction waits, on any output.
     [[nodiscard]] bool hasActiveTransaction() const noexcept
@@ -192,8 +193,9 @@ private:
                        bool finishes = false);
     /// Give the view of @p entry its target. With @p timedOut, a client that did not draw yet is cropped.
     static void applyEntry(Compositor& compositor, LayoutTransactionEntry& entry, bool timedOut);
-    /// End an entry whose target gets no apply. An X11 view that @p getsTarget keeps its configure.
-    static void cancelEntry(Compositor& compositor, LayoutTransactionEntry& entry, bool getsTarget);
+    /// End an entry whose target gets no apply. An X11 view that @p getsTarget keeps its configure. Returns true when
+    /// a held commit was unlocked.
+    static bool cancelEntry(Compositor& compositor, LayoutTransactionEntry& entry, bool getsTarget);
     /// Send the configure of @p target. Nothing when the view is not mapped or the target is empty.
     static std::optional<LayoutTransactionEntry> openEntry(Compositor& compositor,
                                                            const LayoutTransactionTarget& target);

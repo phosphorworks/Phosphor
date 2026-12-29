@@ -2532,20 +2532,8 @@ void Compositor::placeShownTab(ViewId viewId, RectI groupGeometry, OutputId grou
     }
     // The tab did not move with its group while it was hidden. It takes the workspace first, or the new output gives it
     // the one that shows.
-    const OutputId output = m_outputs.alive(groupOutput) ? groupOutput : vh->output;
-    // The workspaces that the user chose for this tab count, but not those of an output that it leaves.
-    const auto isOnOutput = [this, output](WorkspaceId id) {
-        const WorkspaceHot* const workspace = m_workspaces.hot(id);
-        return workspace && workspace->output == output;
-    };
-    const ViewCold* const vc = m_views.cold(viewId);
-    const bool keepsPins = vh->hasPinnedWorkspaces && vc
-        && (m_workspaceConfig.mode != WorkspaceSwitchMode::PerOutput || isOnOutput(vh->workspace)
-            || std::any_of(vc->pinnedWorkspaces.cbegin(), vc->pinnedWorkspaces.cend(), isOnOutput));
-    const bool workspaceChanged = m_workspaces.alive(groupWorkspace) && !keepsPins && vh->workspace != groupWorkspace;
-    if (workspaceChanged) {
-        vh->workspace = groupWorkspace;
-    }
+    const OutputHot* const groupOh = m_outputs.hot(groupOutput);
+    const OutputId output = groupOh && groupOh->enabled ? groupOutput : vh->output;
     RectI target = moveStateToOutput(viewId, vh->output, output);
     if (target.isEmpty()) {
         target = groupGeometry;
@@ -2559,18 +2547,77 @@ void Compositor::placeShownTab(ViewId viewId, RectI groupGeometry, OutputId grou
         }
     }
     if (target.isEmpty() && vh->output != output) {
-        target = rectOnOutput(vh->geometry, m_outputs.hot(vh->output), *m_outputs.hot(output));
+        if (const OutputHot* const outOh = m_outputs.hot(output)) {
+            target = rectOnOutput(vh->geometry, m_outputs.hot(vh->output), *outOh);
+        }
     }
     if (!isViewMaximized(viewId) && !isViewFullscreen(viewId)) {
         target = limitTabContent(viewId, target);
     }
-    if (!target.isEmpty() && vh->geometry != target) {
-        (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true, skipAnimation,
-                              tileOutput(viewId, output));
+    const bool willMoveGeometry = !target.isEmpty() && vh->geometry != target;
+    OutputId resolvedOutput = tileOutput(viewId, output);
+    if (!resolvedOutput.isValid() && !target.isEmpty()) {
+        resolvedOutput = outputForFrame(target);
+    }
+    if (!resolvedOutput.isValid() && !willMoveGeometry) {
+        resolvedOutput = output;
+    }
+    if (const OutputHot* const resolvedOh = m_outputs.hot(resolvedOutput); !resolvedOh || !resolvedOh->enabled) {
+        resolvedOutput = vh->output;
+    }
+    // The workspaces that the user chose for this tab count, but not those of an output that it leaves.
+    const auto isOnOutput = [this](WorkspaceId id, OutputId out) {
+        const WorkspaceHot* const workspace = m_workspaces.hot(id);
+        return workspace && workspace->output == out;
+    };
+    const ViewCold* const vc = m_views.cold(viewId);
+    const bool keepsPins = vh->hasPinnedWorkspaces && vc
+        && (m_workspaceConfig.mode != WorkspaceSwitchMode::PerOutput || isOnOutput(vh->workspace, resolvedOutput)
+            || std::any_of(vc->pinnedWorkspaces.cbegin(), vc->pinnedWorkspaces.cend(), [&](WorkspaceId id) {
+                   return isOnOutput(id, resolvedOutput);
+               }));
+    const bool groupWsMatchesOutput =
+        m_workspaceConfig.mode != WorkspaceSwitchMode::PerOutput || isOnOutput(groupWorkspace, resolvedOutput);
+    bool workspaceChanged =
+        m_workspaces.alive(groupWorkspace) && groupWsMatchesOutput && !keepsPins && vh->workspace != groupWorkspace;
+    if (workspaceChanged) {
+        vh->workspace = groupWorkspace;
+    }
+    bool stateNotified = false;
+    if (willMoveGeometry) {
+        (void)setViewGeometryImpl(viewId, target, /*interactive=*/false, /*forceConfigure=*/true, skipAnimation,
+                                  tileOutput(viewId, output), &stateNotified);
     } else {
         settleXwaylandTab(viewId, target);
+        const OutputId prevOutput = vh->output;
+        OutputId nextOutput = tileOutput(viewId, output);
+        if (!nextOutput.isValid() && !target.isEmpty()) {
+            nextOutput = outputForFrame(target);
+        }
+        if (!nextOutput.isValid()) {
+            nextOutput = output;
+        }
+        if (const OutputHot* const nextOh = m_outputs.hot(nextOutput);
+            nextOh && nextOh->enabled && nextOutput != prevOutput) {
+            vh->output = nextOutput;
+            const bool outputWsChanged = reconcileViewOutputWorkspaces(viewId, prevOutput);
+            syncViewDecorations(viewId);
+            (void)syncViewCrop(viewId);
+            if (vh->surface.isValid()) {
+                syncSurfaceTreeMoved(vh->surface);
+            }
+            notifyViewOutputChange(viewId, prevOutput, outputWsChanged);
+            stateNotified = outputWsChanged;
+        }
     }
-    if (workspaceChanged && m_placementObserver.onViewStateChanged && m_views.alive(viewId)) {
+    if (const ViewHot* const curVh = m_views.hot(viewId); curVh
+        && m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && !m_suppressWorkspaceReconcile
+        && reconcileViewWorkspacesForOutput(viewId, curVh->output)) {
+        syncViewVisibility(viewId);
+        workspaceChanged = true;
+        stateNotified = false;
+    }
+    if (workspaceChanged && !stateNotified && m_placementObserver.onViewStateChanged && m_views.alive(viewId)) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
     // The place can change while the area of a state stays.
@@ -2728,8 +2775,9 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
     }
     const ViewId shownBefore = gh ? gh->activeView : ViewId{};
     const ViewHot* const shownBeforeVh = m_views.hot(shownBefore);
-    const OutputId placeOutput = shownBeforeVh ? shownBeforeVh->output : OutputId{};
-    const WorkspaceId placeWorkspace = shownBeforeVh ? shownBeforeVh->workspace : WorkspaceId{};
+    const TabPlace shownBeforePlace = tabPlace(shownBefore);
+    const OutputId placeOutput = shownBeforePlace.output;
+    const WorkspaceId placeWorkspace = shownBeforePlace.workspace;
     // The first tab has the zone of the group and takes it along.
     const bool inZone = shownBeforeVh && shownBeforeVh->hasZoneFrame;
     const bool isFirst = gc && !gc->views.empty() && gc->views.front() == viewId;
@@ -2778,9 +2826,9 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
         return true;
     }
 
-    const ViewHot* const shownVh = m_views.hot(gh->activeView);
-    const OutputId groupOutput = shownVh ? shownVh->output : OutputId{};
-    const WorkspaceId groupWorkspace = shownVh ? shownVh->workspace : WorkspaceId{};
+    const TabPlace groupPlace = tabPlace(gh->activeView);
+    const OutputId groupOutput = groupPlace.output;
+    const WorkspaceId groupWorkspace = groupPlace.workspace;
     gc->views.erase(std::remove(gc->views.begin(), gc->views.end(), viewId), gc->views.end());
     gh->tabCount = static_cast<std::uint32_t>(gc->views.size());
 
@@ -2835,6 +2883,9 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
                 const RectI place = placeGeometry(gh->activeView, groupFrame);
                 gh->geometry = place.isEmpty() ? nextVh->geometry : place;
             }
+            if (groupWorkspace.isValid() && m_workspaces.alive(groupWorkspace)) {
+                gh->workspace = groupWorkspace;
+            }
         }
         ++gh->indicatorCacheRevision;
         const ViewId newActive = gh->activeView;
@@ -2843,6 +2894,12 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
             keepTabFrameSize(newActive, groupFrame);
             placeShownTab(newActive, placeGeometry(newActive, groupFrame), groupOutput, groupWorkspace,
                           /*skipAnimation=*/false);
+            if (TabGroupHot* const refreshedGh = m_tabGroups.hot(gid)) {
+                if (const ViewHot* const shownVh = m_views.hot(newActive);
+                    shownVh && shownVh->workspace.isValid() && m_workspaces.alive(shownVh->workspace)) {
+                    refreshedGh->workspace = shownVh->workspace;
+                }
+            }
         }
         if (m_hoveredTabView == viewId) {
             m_hoveredTabView = ViewId{};
@@ -2912,24 +2969,34 @@ bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
     const bool reversedTab = (prevIt != gc->views.end() && nextIt != gc->views.end() && nextIt < prevIt);
     // The tabs can have different insets, so the group keeps its frame and not the geometry of its content.
     const RectI groupFrame = tabFrames(prevActive).place;
+    const TabPlace groupPlace = tabPlace(prevActive);
     if (ViewHot* const nextVh = m_views.hot(viewId); nextVh && !groupFrame.isEmpty()) {
         const ViewHot* const prevVh = m_views.hot(prevActive);
         nextVh->hasZoneFrame = prevVh && prevVh->hasZoneFrame;
     }
     const RectI groupGeom = placeGeometry(viewId, groupFrame);
-    const ViewHot* const shownVh = m_views.hot(prevActive);
-    const OutputId groupOutput = shownVh ? shownVh->output : OutputId{};
-    const WorkspaceId groupWorkspace = shownVh ? shownVh->workspace : WorkspaceId{};
+    const OutputId groupOutput = groupPlace.output;
+    const WorkspaceId groupWorkspace = groupPlace.workspace;
     if (const ViewHot* const nextVh = m_views.hot(viewId)) {
         gh->geometry = groupGeom.isEmpty() ? nextVh->geometry : groupGeom;
+    }
+    if (groupWorkspace.isValid() && m_workspaces.alive(groupWorkspace)) {
+        gh->workspace = groupWorkspace;
     }
     keepTabFrameSize(viewId, groupFrame);
     const std::vector<ViewId> members = gc->views;
     startTabSwitch(prevActive, viewId, reversedTab);
     gh->activeView = viewId;
     ++gh->indicatorCacheRevision;
+    m_layoutTransactions.cancelView(*this, prevActive, /*getsTarget=*/false);
 
     placeShownTab(viewId, groupGeom, groupOutput, groupWorkspace, /*skipAnimation=*/true);
+    if (TabGroupHot* const refreshedGh = m_tabGroups.hot(groupId)) {
+        if (const ViewHot* const shownVh = m_views.hot(viewId);
+            shownVh && shownVh->workspace.isValid() && m_workspaces.alive(shownVh->workspace)) {
+            refreshedGh->workspace = shownVh->workspace;
+        }
+    }
     for (const ViewId member : members) {
         if (m_hoveredTabView == member) {
             m_hoveredTabView = ViewId{};
@@ -2952,6 +3019,7 @@ bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
     if (m_scriptingObserver.onTabGroupChanged && !m_shuttingDown) {
         m_scriptingObserver.onTabGroupChanged(m_scriptingObserver.userData);
     }
+    (void)tryCompleteLayoutTransaction(currentMonotonicNs());
     return true;
 }
 
@@ -3011,11 +3079,29 @@ Compositor::TabFrames Compositor::tabFrames(ViewId viewId) const noexcept
     if (!vh) {
         return {};
     }
+    const LayoutTransactionEntry* const entry = m_layoutTransactions.entryFor(viewId);
+    const bool hasLiveWaitingOutput =
+        entry && (tileOutput(viewId, entry->output).isValid() || outputForFrame(entry->targetGeometry).isValid());
     const TabGroupHot* const group = m_tabGroups.hot(vh->tabGroup);
-    const RectI own = group && group->activeView == viewId ? ownTabGroupGeometry(*group) : ownGeometry(viewId);
+    RectI own;
+    if (entry && !hasLiveWaitingOutput) {
+        // Ignore a waiting layout whose target output is disabled or removed, so tabFrames() agrees with tabPlace().
+        if (isViewFullscreen(viewId)) {
+            own = vh->preFullscreenGeometry;
+        } else if (isViewMaximized(viewId)) {
+            own = vh->preMaximizedGeometry;
+        } else if (!vh->waitsForClientSize()) {
+            own = vh->geometry;
+        }
+        if (own.isEmpty() && group && group->activeView == viewId && vh->geometry.isEmpty()) {
+            own = group->geometry;
+        }
+    } else {
+        own = group && group->activeView == viewId ? ownTabGroupGeometry(*group) : ownGeometry(viewId);
+    }
     TabFrames frames;
     frames.place = tabFrameOf(viewId, own);
-    if (const LayoutTransactionEntry* const entry = m_layoutTransactions.entryFor(viewId)) {
+    if (hasLiveWaitingOutput) {
         if (!entry->placeFrame.isEmpty()) {
             // The target has the limits of the client in it, and the frame has not.
             frames.place = entry->placeFrame;
@@ -3025,6 +3111,39 @@ Compositor::TabFrames Compositor::tabFrames(ViewId viewId) const noexcept
         }
     }
     return frames;
+}
+
+Compositor::TabPlace Compositor::tabPlace(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return {};
+    }
+    const auto liveEnabledOutput = [this](OutputId id) noexcept -> OutputId {
+        const OutputHot* const oh = m_outputs.hot(id);
+        return oh && oh->enabled ? id : OutputId{};
+    };
+    OutputId output = liveEnabledOutput(vh->fullscreenHomeOutput);
+    if (!output.isValid()) {
+        output = liveEnabledOutput(vh->output);
+    }
+    if (const LayoutTransactionEntry* const entry = m_layoutTransactions.entryFor(viewId)) {
+        const OutputId ofTile = tileOutput(viewId, entry->output);
+        const OutputId waitingOutput = ofTile.isValid() ? ofTile : outputForFrame(entry->targetGeometry);
+        if (waitingOutput.isValid()) {
+            output = waitingOutput;
+        }
+    }
+    WorkspaceId workspace = vh->workspace;
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && output.isValid()) {
+        const WorkspaceHot* const wh = m_workspaces.hot(workspace);
+        if (!wh || wh->output != output) {
+            if (const WorkspaceId targetWs = activeWorkspaceForOutput(output); targetWs.isValid()) {
+                workspace = targetWs;
+            }
+        }
+    }
+    return TabPlace{.output = output, .workspace = workspace};
 }
 
 RectI Compositor::ownFrame(ViewId viewId) const noexcept

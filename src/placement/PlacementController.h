@@ -828,6 +828,8 @@ private:
     /// point it sends it.
     [[nodiscard]] QSize minSizeForEngines(ViewId id);
     void recordEngineMoveTargets(const std::vector<LayoutTransactionTarget>& targets);
+    [[nodiscard]] QString takePendingEngineScreen(ViewId id, const QString& currentScreen,
+                                                  const QHash<std::uint64_t, std::uint64_t>* extraHolders = nullptr);
     /// Why the engine gives the frames of a list of windows.
     enum class FrameCause : std::uint8_t {
         /// The user or the engine gives the windows other places.

@@ -5997,28 +5997,41 @@ void Compositor::syncFullscreenOutputs()
     }
 }
 
+bool Compositor::syncViewCrop(ViewId id)
+{
+    const ViewHot* const vh = m_views.hot(id);
+    if (!vh || !vh->mapped || !vh->viewRootNode.isValid()) {
+        return false;
+    }
+    RectI crop;
+    if (m_placementObserver.viewCrop && !vh->floating && !vh->interactiveMoving && !vh->interactiveResizing
+        && !isViewFullscreen(id)) {
+        if (m_layoutTransactions.entryFor(id)) {
+            // The view is still at the place from before the layout, and the crop belongs to that place. After an
+            // order it can be on another output already, where the old crop would hide it.
+            const OutputHot* const oh = m_outputs.hot(vh->output);
+            if (oh && isViewShownOn(id, *oh)) {
+                return false;
+            }
+        } else {
+            crop = m_placementObserver.viewCrop(m_placementObserver.userData, id);
+        }
+    }
+    if (viewCrop(id) == crop) {
+        return false;
+    }
+    m_scene.setCrop(vh->viewRootNode, crop);
+    return true;
+}
+
 void Compositor::syncViewCrops()
 {
     for (const ViewId id : m_views.ids()) {
-        const ViewHot* const vh = m_views.hot(id);
-        if (!vh || !vh->mapped || !vh->viewRootNode.isValid()) {
-            continue;
-        }
-        RectI crop;
-        if (m_placementObserver.viewCrop && !vh->floating && !vh->interactiveMoving && !vh->interactiveResizing
-            && !isViewFullscreen(id)) {
-            if (m_layoutTransactions.entryFor(id)) {
-                // The view is still at the place from before the layout, and the crop belongs to that place. After an
-                // order it can be on another output already, where the old crop would hide it.
-                const OutputHot* const oh = m_outputs.hot(vh->output);
-                if (oh && isViewShownOn(id, *oh)) {
-                    continue;
-                }
-            } else {
-                crop = m_placementObserver.viewCrop(m_placementObserver.userData, id);
+        if (syncViewCrop(id)) {
+            if (const ViewHot* const vh = m_views.hot(id); vh && vh->surface.isValid()) {
+                syncSurfaceTreeMoved(vh->surface);
             }
         }
-        m_scene.setCrop(vh->viewRootNode, crop);
     }
 }
 
@@ -13970,6 +13983,12 @@ void Compositor::noteChosenGeometry(ViewId viewId)
 bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive, bool forceConfigure,
                                  bool skipAnimation, OutputId layoutOutput)
 {
+    return setViewGeometryImpl(viewId, geometry, interactive, forceConfigure, skipAnimation, layoutOutput, nullptr);
+}
+
+bool Compositor::setViewGeometryImpl(ViewId viewId, const RectI& geometry, bool interactive, bool forceConfigure,
+                                     bool skipAnimation, OutputId layoutOutput, bool* outputStateNotified)
+{
     ViewHot* const vh = m_views.hot(viewId);
     if (!vh || geometry.width <= 0 || geometry.height <= 0) {
         return false;
@@ -14056,7 +14075,13 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
     }
 
     if (vh->surface.isValid()) {
+        if (vh->output != prevOutput) {
+            (void)syncViewCrop(viewId);
+        }
         syncSurfaceTreeMoved(vh->surface);
+        if (outputStateNotified) {
+            *outputStateNotified = (vh->output != prevOutput && wsChanged);
+        }
         notifyViewOutputChange(viewId, prevOutput, wsChanged);
     }
 
@@ -17536,14 +17561,14 @@ void Compositor::syncReactivePopups()
     }
 }
 
-void Compositor::cropViewUntilLayoutCompletes(ViewId viewId)
+void Compositor::cropViewUntilLayoutCompletes(ViewId viewId, std::uint32_t expectedSerial)
 {
     ViewHot* const vh = m_views.hot(viewId);
     if (!vh) {
         return;
     }
     vh->croppedLateClient = true;
-    vh->cropExpectedSerial = 0;
+    vh->cropExpectedSerial = expectedSerial;
     setViewContentClipped(*vh, true);
 }
 
@@ -17786,6 +17811,9 @@ void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& target
 
 void Compositor::drainUnlockedCommits()
 {
+    if (m_shuttingDown) {
+        return;
+    }
     drainCommits();
 }
 

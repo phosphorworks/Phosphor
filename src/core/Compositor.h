@@ -1835,6 +1835,10 @@ public:
 
     [[nodiscard]] bool init(std::unique_ptr<IBackend> backend, std::string_view preferredSocket = {});
     void shutdown();
+    [[nodiscard]] bool isShuttingDown() const noexcept
+    {
+        return m_shuttingDown;
+    }
 
     /// Run one deterministic frame pass without GPU rendering (Phase 1 / headless core tests).
     void tickFrame(std::uint32_t timestampMs);
@@ -3425,8 +3429,9 @@ public:
                                       std::uint32_t expectedSerial = 0, const RectI& placeFrame = {},
                                       OutputId layoutOutput = {});
     /// Crop the content of @p viewId to its current geometry until a layout transaction applies
-    /// its target (a commit of an old target was released early).
-    void cropViewUntilLayoutCompletes(ViewId viewId);
+    /// its target (a commit of an old target was released early), or until the client acknowledges
+    /// @p expectedSerial when non-zero.
+    void cropViewUntilLayoutCompletes(ViewId viewId, std::uint32_t expectedSerial = 0);
     /// Send an X11 window its view's geometry again after a layout that configured it was
     /// cancelled, and end the view's crop when the committed content fits that geometry.
     void restoreXwaylandViewAfterCancelledLayout(ViewId viewId);
@@ -4097,6 +4102,7 @@ private:
     void syncNewViews();
     void syncFullscreenOutputs();
     /// Gives the views the crops of placement. A view in a move or a resize and a fullscreen view have none.
+    bool syncViewCrop(ViewId id);
     void syncViewCrops();
     /// Puts the windows that are new for the fullscreen window of @p id behind it in the raise order again, when a
     /// program raised it. They stay in front when another window gets the focus.
@@ -4120,6 +4126,13 @@ private:
         RectI waitingArea; ///< Frame that an open layout gives a maximized tab, or empty
     };
     [[nodiscard]] TabFrames tabFrames(ViewId viewId) const noexcept;
+    /// Output and workspace of a tab, including any waiting layout that moves it to another output.
+    struct TabPlace
+    {
+        OutputId output;
+        WorkspaceId workspace;
+    };
+    [[nodiscard]] TabPlace tabPlace(ViewId viewId) const noexcept;
     /// Frame of the tab @p viewId with the content @p own. It has the size of ViewHot::tabWidth and tabHeight when
     /// @p own belongs to it, and the size from placeFrame() when not.
     [[nodiscard]] RectI tabFrameOf(ViewId viewId, const RectI& own) const noexcept;
@@ -4537,6 +4550,8 @@ private:
     void relocateViewGeometryToOutput(ViewId viewId, OutputId targetOutput);
     /// setViewGeometry() for a view that moves to another output. An open layout of the old output lets the view go.
     bool setGeometryOnNewOutput(ViewId viewId, const RectI& geometry);
+    bool setViewGeometryImpl(ViewId viewId, const RectI& geometry, bool interactive, bool forceConfigure,
+                             bool skipAnimation, OutputId layoutOutput, bool* outputStateNotified = nullptr);
     /// Moves a view, and the places that its states go back to, from an output that is gone to the output it has now.
     /// A place that another output shows stays, unless @p onlyNewOutput.
     void bringViewFromRemovedOutput(ViewId viewId, const RectI& removedGeometry, bool onlyNewOutput);

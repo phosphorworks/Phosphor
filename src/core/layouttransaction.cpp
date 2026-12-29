@@ -88,16 +88,18 @@ OutputId LayoutTransactionManager::outputOf(const Compositor& compositor,
     return vh ? vh->output : OutputId{};
 }
 
-void LayoutTransactionManager::cancelEntry(Compositor& compositor, LayoutTransactionEntry& entry, bool getsTarget)
+bool LayoutTransactionManager::cancelEntry(Compositor& compositor, LayoutTransactionEntry& entry, bool getsTarget)
 {
     // A released commit applies later, when the queue drains, and can show a size that is
     // larger than the view. The crop holds until a commit fits or a layout applies.
     if (entry.isXwayland) {
         compositor.cropViewUntilLayoutCompletes(entry.view);
     }
+    bool unlocked = false;
     if (entry.lockedCommit.isValid()) {
         (void)compositor.commitQueues().unlock(entry.lockedCommit);
         entry.lockedCommit = {};
+        unlocked = true;
     }
     if (entry.resizing) {
         if (XdgToplevelHot* const tl = compositor.xdgToplevels().hot(entry.toplevel)) {
@@ -105,9 +107,30 @@ void LayoutTransactionManager::cancelEntry(Compositor& compositor, LayoutTransac
         }
     }
     endEntry(compositor, entry, /*keepPending=*/false);
-    if (entry.isXwayland && !getsTarget) {
-        compositor.restoreXwaylandViewAfterCancelledLayout(entry.view);
+    if (!getsTarget && !compositor.isShuttingDown()) {
+        if (!entry.isXwayland && (entry.resizing || entry.configureSerial != 0)) {
+            const XdgToplevelHot* const tl = compositor.xdgToplevels().hot(entry.toplevel);
+            const XdgSurfaceHot* const xdg = tl ? compositor.xdgSurfaces().hot(tl->xdgSurface) : nullptr;
+            const ViewHot* const vh = compositor.views().hot(entry.view);
+            if (xdg && xdg->configured && vh && vh->mapped) {
+                if (!vh->geometry.isEmpty()) {
+                    const std::uint32_t serial = compositor.xdgShell().sendToplevelConfigure(
+                        entry.toplevel, vh->geometry.width, vh->geometry.height);
+                    const bool sizeDiffers = entry.targetGeometry.width != vh->geometry.width
+                        || entry.targetGeometry.height != vh->geometry.height;
+                    if (serial != 0 && (unlocked || entry.configureSerial != 0) && sizeDiffers) {
+                        compositor.cropViewUntilLayoutCompletes(entry.view, serial);
+                    }
+                } else {
+                    (void)compositor.xdgShell().sendToplevelStateConfigure(entry.toplevel);
+                }
+            }
+        }
+        if (entry.isXwayland) {
+            compositor.restoreXwaylandViewAfterCancelledLayout(entry.view);
+        }
     }
+    return unlocked;
 }
 
 template<typename Replaced, typename GetsTarget>
@@ -129,17 +152,20 @@ void LayoutTransactionManager::cancelEntries(Compositor& compositor, const Repla
     });
 
     bool applied = false;
+    bool unlocked = false;
     for (LayoutTransactionEntry& entry : cancelled) {
         // Only the last step of a resize counts, and that one gives the place.
         if (finishes && !entry.isResizeStep && !getsTarget(entry.view)) {
             applyEntry(compositor, entry, /*timedOut=*/true);
             applied = true;
         } else {
-            cancelEntry(compositor, entry, getsTarget(entry.view));
+            unlocked = cancelEntry(compositor, entry, getsTarget(entry.view)) || unlocked;
         }
     }
-    if (applied) {
+    if (applied || unlocked) {
         compositor.drainUnlockedCommits();
+    }
+    if (applied) {
         compositor.damageAllOutputs();
     }
 }
@@ -182,17 +208,16 @@ void LayoutTransactionManager::cancel(Compositor& compositor, std::span<const La
     cancelEntries(compositor, replaced, targetedNext, /*finishes=*/!nextTargets.empty());
 }
 
-void LayoutTransactionManager::cancelView(Compositor& compositor, ViewId view)
+void LayoutTransactionManager::cancelView(Compositor& compositor, ViewId view, bool getsTarget)
 {
-    const auto isView = [view](ViewId candidate) {
-        return candidate == view;
-    };
     cancelEntries(
         compositor,
-        [&isView](const LayoutTransactionEntry& entry) {
-            return isView(entry.view);
+        [view](const LayoutTransactionEntry& entry) {
+            return entry.view == view;
         },
-        isView);
+        [view, getsTarget](ViewId candidate) {
+            return getsTarget && candidate == view;
+        });
 }
 
 std::optional<LayoutTransactionEntry> LayoutTransactionManager::openEntry(Compositor& compositor,
@@ -409,13 +434,19 @@ bool LayoutTransactionManager::replaceTarget(Compositor& compositor, const Layou
             if (entry.view != target.view) {
                 continue;
             }
-            cancelEntry(compositor, entry, /*getsTarget=*/true);
+            const bool unlocked = cancelEntry(compositor, entry, /*getsTarget=*/true);
             const std::optional<LayoutTransactionEntry> next = openEntry(compositor, target);
             if (!next) {
+                if (unlocked) {
+                    compositor.drainUnlockedCommits();
+                }
                 return false;
             }
             entry = *next;
             transaction.deadlineNs = std::max(transaction.deadlineNs, deadlineFrom(nowNs, transaction.timeoutNs));
+            if (unlocked) {
+                compositor.drainUnlockedCommits();
+            }
             return true;
         }
     }
