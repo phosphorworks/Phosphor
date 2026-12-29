@@ -7,6 +7,10 @@
 #include <placement/ThemeDecorations.h>
 #include <placement/WindowIconProvider.h>
 
+#include <PhosphorEngine/PlacementModeRegistry.h>
+#include <PhosphorEngineRuntime/EngineRuntime.h>
+#include <PhosphorLayoutApi/ModeId.h>
+
 #include <QLocale>
 #include <QLoggingCategory>
 #include <QQmlComponent>
@@ -33,28 +37,18 @@ Q_LOGGING_CATEGORY(lcPhosphorOverview, "phosphor.overview", QtInfoMsg)
 
 namespace {
 
-QString modeText(WorkspaceLayoutMode mode)
-{
-    switch (mode) {
-    case WorkspaceLayoutMode::Scroll:
-        return QStringLiteral("scrolling");
-    case WorkspaceLayoutMode::Snap:
-        return QStringLiteral("snapping");
-    case WorkspaceLayoutMode::Autotile:
-    case WorkspaceLayoutMode::Luau:
-        return QStringLiteral("tiling");
-    case WorkspaceLayoutMode::Default:
-    case WorkspaceLayoutMode::Off:
-        break;
-    }
-    return QStringLiteral("off");
-}
-
-/// The mode of @p part, or of the whole @p output when it has no parts.
+/// Canonical modeId running on @p part (or @p output when @p part is empty), "off" when placement is off while
+/// modes are loaded, or empty when no placement mode plugins are loaded.
 QString runningMode(const PlacementController& placement, WorkspaceId workspace, OutputId output, const QString& part)
 {
-    return modeText(part.isEmpty() ? placement.runningLayoutMode(workspace, output)
-                                   : placement.runningLayoutMode(workspace, part));
+    const QString modeId =
+        part.isEmpty() ? placement.runningModeId(workspace, output) : placement.runningModeId(workspace, part);
+    if (!modeId.isEmpty()) {
+        return modeId;
+    }
+    const auto* const runtime = placement.runtime();
+    const bool hasModes = runtime && runtime->modeRegistry() && !runtime->modeRegistry()->isEmpty();
+    return hasModes ? QStringLiteral("off") : QString();
 }
 
 // The measures of the title of a window in the large workspace, as in the design language.
@@ -142,6 +136,11 @@ QVariantMap OverviewModel::Bar::toMap() const
             {QStringLiteral("end"), end},
             {QStringLiteral("vertical"), vertical},
             {QStringLiteral("marks"), marks}};
+}
+
+bool OverviewModel::hasRefusalFor(const State& next) const
+{
+    return !m_refusal.isEmpty() && placeOf(next) == m_refusedAt;
 }
 
 void OverviewModel::setState(const State& state)
@@ -315,31 +314,19 @@ void OverviewModel::selectWorkspace(int index)
 
 void OverviewModel::pickMode(const QString& mode)
 {
-    WorkspaceLayoutMode next = WorkspaceLayoutMode::Off;
-    if (mode == QLatin1String("snapping")) {
-        next = WorkspaceLayoutMode::Snap;
-    } else if (mode == QLatin1String("tiling")) {
-        next = WorkspaceLayoutMode::Autotile;
-    } else if (mode == QLatin1String("scrolling")) {
-        next = WorkspaceLayoutMode::Scroll;
-    }
-    // A script of the user is a tiling mode too, and a press on "Tiling" keeps it.
-    const WorkspaceLayoutMode stored = m_compositor->workspaceLayoutMode(m_state.selectedId);
-    if (stored == WorkspaceLayoutMode::Luau && next == WorkspaceLayoutMode::Autotile) {
-        next = stored;
-    }
-    const auto chosen = m_placement->chooseLayoutModeOn(m_state.selectedId, m_output, m_state.part, next);
+    const QString requested = mode == QLatin1String("tiling") ? QString(PhosphorLayout::ModeId::Autotile) : mode;
+    const auto chosen = m_placement->chooseModeIdOn(m_state.selectedId, m_output, m_state.part, requested);
     const QString running = runningMode(*m_placement, m_state.selectedId, m_output, m_state.part);
-    const bool isTiling = next == WorkspaceLayoutMode::Autotile || next == WorkspaceLayoutMode::Luau;
+    const bool isAutotile = requested == PhosphorLayout::ModeId::Autotile;
     QString text;
     if (!chosen) {
-        text = PlacementController::layoutModeFaultText(chosen.error(), next);
-    } else if (isTiling
+        text = m_placement->layoutModeFaultTextForModeId(chosen.error(), requested);
+    } else if (isAutotile
                && m_placement->lacksAlgorithm(m_state.selectedId,
                                               m_state.part.isEmpty() ? m_placement->screenIdForOutput(m_output)
                                                                      : m_state.part)) {
         // The mode is saved, but no window tiles.
-        text = PlacementController::layoutModeFaultText(PlacementController::LayoutModeFault::NoLayout, next);
+        text = m_placement->layoutModeFaultTextForModeId(PlacementController::LayoutModeFault::NoLayout, requested);
     }
     m_refusedAt = {m_state.selectedId, m_state.part, running};
     setRefusal(text);
@@ -347,7 +334,7 @@ void OverviewModel::pickMode(const QString& mode)
         Q_EMIT refused(text);
     }
     // The control shows its own choice after a press. It returns to the mode that runs when the choice does not.
-    if (running != mode) {
+    if (running != requested) {
         Q_EMIT modeChanged();
     }
 }
@@ -412,7 +399,7 @@ void OverviewModel::measureControls(qreal modesWidth, qreal actionsWidth, qreal 
     const auto whole = [](qreal length) {
         return static_cast<std::int32_t>(std::ceil(length));
     };
-    if (modesWidth > 0.0 && height > 0.0) {
+    if (modesWidth >= 0.0 && actionsWidth >= 0.0 && height >= 0.0 && nameHeight > 0.0) {
         m_compositor->setOverviewMeasures({.modesWidth = whole(modesWidth),
                                            .actionsWidth = whole(actionsWidth),
                                            .controlsHeight = whole(height),
@@ -492,7 +479,7 @@ void OverviewModel::leaveControls()
 namespace {
 
 /// A state with one entry of each kind, for the items of OverviewView::prepare().
-OverviewModel::State sampleState(const QStringList& modes)
+OverviewModel::State sampleState(const QVariantList& modes)
 {
     const auto place = [](qreal width, qreal height) {
         return QVariantMap{{QStringLiteral("x"), 0.0},
@@ -507,7 +494,7 @@ OverviewModel::State sampleState(const QStringList& modes)
     state.card = QSizeF(200, 130);
     state.cardStep = 140;
     state.selected = 0;
-    state.mode = QStringLiteral("off");
+    state.mode = modes.isEmpty() ? QString() : QStringLiteral("off");
     state.modes = modes;
 
     QVariantMap chip = place(80, 24);
@@ -661,7 +648,7 @@ void OverviewView::prepare()
     // The first item of each type takes much longer than the next ones: the engine sets the type up, and Qt loads the
     // fonts. One item of each kind does that here.
     OverviewModel model(m_placement, m_compositor, OutputId{});
-    model.setState(sampleState(m_placement->availableLayoutModes()));
+    model.setState(sampleState(m_placement->overviewModes()));
     for (const char* const file : {"OverviewControls.qml", "OverviewLabels.qml"}) {
         QQmlComponent component(m_engine.get(), QUrl(QLatin1String("qrc:/phosphor/overview/") + QLatin1String(file)));
         const std::unique_ptr<QObject> items(component.createWithInitialProperties(
@@ -810,7 +797,11 @@ RectI OverviewView::controlsGeometry(OutputId output) const
     const auto it = std::find_if(m_screens.cbegin(), m_screens.cend(), [output](const std::unique_ptr<Screen>& screen) {
         return screen->output == output;
     });
-    return it == m_screens.cend() ? RectI{} : (*it)->controls.geometry;
+    if (it == m_screens.cend() || !(*it)->controls.window
+        || (*it)->controls.window->flags().testFlag(Qt::WindowTransparentForInput)) {
+        return RectI{};
+    }
+    return (*it)->controls.geometry;
 }
 
 void OverviewView::syncPlacement()
@@ -916,8 +907,8 @@ OverviewModel::State OverviewView::stateFor(OutputId output, const OverviewSecti
     } else {
         state.part = m_placement->partInUse(state.selectedId, output);
     }
+    state.modes = m_placement->overviewModes();
     state.mode = runningMode(*m_placement, state.selectedId, output, state.part);
-    state.modes = m_placement->availableLayoutModes();
 
     const auto addChip = [&state, &bounds](const RectI& rect, const std::string& text, const char* icon, bool active) {
         QVariantMap chip = rectMap(rect, 1.0, bounds.x, bounds.y);
@@ -1278,6 +1269,18 @@ void OverviewView::syncScreen(Screen& screen)
         screen.columnReach = 0;
     }
     state.columnReach = screen.columnReach;
+    const bool hasEnabledMode = std::ranges::any_of(state.modes, [](const QVariant& entry) {
+        return entry.toMap().value(QStringLiteral("enabled")).toBool();
+    });
+    const bool controlsHaveContent = hasEnabledMode || screen.model->hasRefusalFor(state);
+    if (!controlsHaveContent && state.hasControlsFocus) {
+        m_compositor->setOverviewControlsFocus({});
+        state.hasControlsFocus = false;
+        state.isControlsFromEnd = false;
+        const WorkspaceStreamState& stream = m_compositor->workspaceStream();
+        state.hasCursor = state.isKeyOutput && stream.overviewShowsCursor && !stream.overviewControlsOutput.isValid()
+            && state.renamed < 0 && !stream.overviewMenuView.isValid();
+    }
     screen.model->setState(state);
     if (screen.hadFrame || isWhole || state.renamed >= 0 || !state.menu.isEmpty()) {
         openPart(screen, screen.labels, QStringLiteral("OverviewLabels.qml"), false, false);
@@ -1295,9 +1298,16 @@ void OverviewView::syncScreen(Screen& screen)
         // The message of a refused mode is in the same window, so the controls are not always at its corner.
         const QPoint start = screen.controls.item->property("controlsAt").toPoint();
         const RectI& controls = sections.layout.controls;
+        if (screen.controls.window) {
+            const bool wantTransparent = !controlsHaveContent;
+            if (screen.controls.window->flags().testFlag(Qt::WindowTransparentForInput) != wantTransparent) {
+                screen.controls.window->setFlag(Qt::WindowTransparentForInput, wantTransparent);
+                m_compositor->refreshPointerOverOverlay(/*mayMoveFocus=*/false);
+            }
+        }
         screen.controls.place(*m_compositor, screen.output,
                               RectI{controls.x - start.x(), controls.y - start.y(), width, height});
-        screen.controls.setKeyboard(state.hasControlsFocus && state.renamed < 0);
+        screen.controls.setKeyboard(controlsHaveContent && state.hasControlsFocus && state.renamed < 0);
     }
     syncMenu(screen, bounds);
 

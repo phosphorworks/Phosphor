@@ -18,6 +18,7 @@
 #include <PhosphorCompositor/PlacementSnapAssistHandler.h>
 #include <PhosphorCompositor/PlacementSnapHandler.h>
 #include <PhosphorCompositor/PlacementTilingHandler.h>
+#include <PhosphorEngine/IPlacementModePlugin.h>
 #include <PhosphorEngine/InteractiveResize.h>
 #include <PhosphorEngine/TouchpadGestures.h>
 #include <PhosphorEngineRuntime/EnginePlacementTransport.h>
@@ -56,11 +57,32 @@ class PhosphorVirtualDesktopBackend;
 class SwitcherView;
 class Renderer;
 
+/// Placement-engine host capabilities advertised by Phosphor.
+[[nodiscard]] QStringList defaultPlacementHostCapabilities();
+
+/// Resolve the app-private placement-engine plugin directory.
+/// Search order: installed relative dir, build tree `../plugins/placement-engine`,
+/// build tree `plugins/placement-engine`, compiled install prefix fallback.
+[[nodiscard]] QString resolvePlacementPluginDir(const QString& applicationDir = {},
+                                                const QString& relativeInstalledDir = {},
+                                                const QString& fallbackInstalledDir = {});
+
 /// Configuration for embedding EngineRuntime inside Phosphor.
 struct PlacementControllerOptions
 {
     /// App directory name passed to PhosphorPaths::setAppDirectoryName when non-empty.
     QString appDirectoryName = QStringLiteral("phosphor");
+
+    /// Capabilities advertised by this host to placement mode plugins and IPC.
+    QStringList hostCapabilities = defaultPlacementHostCapabilities();
+    /// Optional explicit placement-engine plugin search directories, highest priority first.
+    QStringList pluginSearchDirs = {};
+    /// Optional app-private placement-engine plugin directory. Empty uses resolvePlacementPluginDir().
+    QString appPrivatePluginDir = {};
+    /// Discover and load placement mode .so plugins via PlacementModePluginLoader.
+    bool discoverModePlugins = true;
+    /// Optional explicit placement mode plugin override (for tests).
+    std::optional<QList<std::shared_ptr<PhosphorEngine::IPlacementModePlugin>>> modePlugins = std::nullopt;
 
     /// Optional shared GPU device and compositor renderer for in-process
     /// QQuickRenderControl overlays (workspace#6 Phase 7c). When both are set
@@ -319,11 +341,26 @@ public:
     /// Whether the user has placement settings for the place of @p workspace in the row, for example a layout. The
     /// mode that the workspace itself has does not count.
     [[nodiscard]] bool hasWorkspaceSettings(WorkspaceId workspace) const;
-    /// "snapping", "tiling" and "scrolling" for each engine that the settings turn on, then "off".
+    /// Canonical mode IDs of enabled loaded modes, then "off".
     [[nodiscard]] QStringList availableLayoutModes() const;
+    /// Loaded placement mode descriptors for the overview in registry order:
+    /// [{id, name, icon, enabled, overviewActions: [{id, icon, label}]}].
+    [[nodiscard]] QVariantList overviewModes() const;
+    /// Whether @p modeId is currently loaded in PlacementModeRegistry.
+    [[nodiscard]] bool hasLoadedMode(const QString& modeId) const;
+    /// Canonical modeId running for @p workspace on its primary output, or empty when off/modeless.
+    [[nodiscard]] QString runningModeId(WorkspaceId workspace) const;
+    /// Canonical modeId running for @p workspace on @p output, or empty when off/modeless.
+    [[nodiscard]] QString runningModeId(WorkspaceId workspace, OutputId output) const;
+    /// Canonical modeId running for @p workspace on @p screenId (output or split part), or empty when off/modeless.
+    [[nodiscard]] QString runningModeId(WorkspaceId workspace, const QString& screenId) const;
+    using LayoutModeFault = PhosphorEngineRuntime::LayoutService::ModeChoiceFault;
     /// Gives @p workspace the mode that the user picks, also when it has that mode and the settings turned it off.
     /// False when the engine cannot save it, and then the workspace keeps its old mode.
     bool chooseWorkspaceLayoutMode(WorkspaceId workspace, WorkspaceLayoutMode mode);
+    /// Applies a canonical loaded @p modeId (including non-built-in plugin modes) across all enabled outputs of
+    /// @p workspace in one batch. Returns the fault when the mode cannot be applied or saved.
+    std::expected<void, LayoutModeFault> chooseWorkspaceModeId(WorkspaceId workspace, const QString& modeId);
 
     /// The engine screens of the parts of @p output, or none when the user did not split it.
     [[nodiscard]] QStringList partsOf(OutputId output) const;
@@ -334,15 +371,20 @@ public:
     [[nodiscard]] QString partInUse(WorkspaceId workspace, OutputId output) const;
     /// Whether the user turned off the placement of @p workspace on this one part of an output.
     [[nodiscard]] bool isPartOff(WorkspaceId workspace, const QString& part) const;
-    using LayoutModeFault = PhosphorEngineRuntime::LayoutService::ModeChoiceFault;
     /// chooseWorkspaceLayoutMode() for @p part of @p output, or for the whole output when @p part is empty. "Off" acts
     /// only on the part, and another mode does not turn on the other parts and outputs.
     /// When the place does not get the mode, the result is the reason. Tiling without an algorithm is saved, and
     /// lacksAlgorithm() then tells it for the place. For another part or output of the workspace, the shell shows it.
     std::expected<void, LayoutModeFault> chooseLayoutModeOn(WorkspaceId workspace, OutputId output, const QString& part,
                                                             WorkspaceLayoutMode mode);
+    /// Mode-agnostic counterpart of chooseLayoutModeOn(): accepts "off", canonical loaded modeIds
+    /// ("snapping", "autotile", "scrolling", or any custom loaded plugin modeId), and legacy alias "tiling".
+    std::expected<void, LayoutModeFault> chooseModeIdOn(WorkspaceId workspace, OutputId output, const QString& part,
+                                                        const QString& modeId);
     /// The text for the user about @p fault, the reason why a place does not get @p mode.
     [[nodiscard]] static QString layoutModeFaultText(LayoutModeFault fault, WorkspaceLayoutMode mode);
+    /// Mode-agnostic fault text for @p fault and canonical @p modeId (reads descriptor name from registry).
+    [[nodiscard]] QString layoutModeFaultTextForModeId(LayoutModeFault fault, const QString& modeId) const;
     /// @p screenId, an output or a part of it, has the tiling mode, but it has no algorithm and gets no default one, so
     /// its windows do not tile.
     [[nodiscard]] bool lacksAlgorithm(WorkspaceId workspace, const QString& screenId) const;
@@ -364,9 +406,11 @@ public:
     /// Puts @p view in @p zone of @p workspace on @p output. The windows in that zone get the place that
     /// @p view had: its zones, or no zone.
     void putInZone(ViewId view, OutputId output, WorkspaceId workspace, const OverviewZone& zone);
-    /// Runs one action of the overview on the workspace that @p output shows: "snap-all", "retile", "promote",
-    /// "expand-column", "equalize-columns" or "edit-layout". When @p part names a split-screen part of @p output,
-    /// "edit-layout" targets that part. False for an unknown action, when launch fails, or without a running engine.
+    /// Runs one action of the overview on the workspace that @p output shows: built-in actions ("snap-all", "retile",
+    /// "promote", "expand-column", "equalize-columns", "edit-layout") for their owning built-in modes, or custom
+    /// overview actions dispatched to the active mode engine via PlacementEngineBase::invokeModeAction(). When @p part
+    /// names a split-screen part of @p output, the action targets that part. False for an unknown action, when launch
+    /// fails, or without a running engine.
     bool runPlacementAction(const QString& action, OutputId output, const QString& part = {});
     /// Gives the compositor the animation switch of the placement settings, which own it. This ends a change from
     /// effects.setAnimations.
@@ -693,6 +737,9 @@ private:
     [[nodiscard]] bool hasModeToApply(WorkspaceId workspace) const;
     /// Gives a workspace that moved to another output its mode there.
     void applyModesOfMovedWorkspaces();
+    /// Applies a custom non-built-in placement mode @p modeId across @p places of @p workspace in one atomic write.
+    std::expected<void, LayoutModeFault> applyCustomModeOn(WorkspaceId workspace, const QStringList& places,
+                                                           bool isSinglePart, const QString& modeId);
     /// The screen still has the mode that the workspace gave it. The user can have picked another layout for it.
     [[nodiscard]] bool isModeOfWorkspace(WorkspaceId workspace, const QString& screenId) const;
     bool handlePointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers);

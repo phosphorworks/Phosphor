@@ -97,6 +97,8 @@ struct ScopedTestEnv
             unsetVar("DISPLAY");
             unsetVar("QT_QPA_PLATFORMTHEME");
             unsetVar("QSG_RHI_BACKEND");
+            unsetVar("PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_DIR");
+            unsetVar("PHOSPHOR_WORKS_PLUGIN_PATH");
         }
     }
 

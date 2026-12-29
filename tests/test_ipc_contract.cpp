@@ -35,6 +35,8 @@
 
 #include <PhosphorConfig/HostDirectory.h>
 #include <PhosphorConfig/JsonBackend.h>
+#include <PhosphorEngine/IPlacementModePlugin.h>
+#include <PhosphorEngine/PlacementEngineBase.h>
 #include <PhosphorEngineRules/ActionParams.h>
 #include <PhosphorEngineRules/ActionTypes.h>
 #include <PhosphorIdentity/VirtualScreenId.h>
@@ -137,11 +139,17 @@ public:
             m_old.emplace_back(name, qEnvironmentVariableIsSet(name) ? std::optional(qgetenv(name)) : std::nullopt);
             qputenv(name, path.toUtf8());
         };
+        const auto unset = [this](const char* name) {
+            m_old.emplace_back(name, qEnvironmentVariableIsSet(name) ? std::optional(qgetenv(name)) : std::nullopt);
+            qunsetenv(name);
+        };
         set("HOME", home);
         set("XDG_CONFIG_HOME", home + QStringLiteral("/config"));
         set("XDG_DATA_HOME", home + QStringLiteral("/data"));
         set("XDG_STATE_HOME", home + QStringLiteral("/state"));
         set("XDG_CACHE_HOME", home + QStringLiteral("/cache"));
+        unset("PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_DIR");
+        unset("PHOSPHOR_WORKS_PLUGIN_PATH");
     }
 
     ~ScopedHome()
@@ -174,6 +182,10 @@ struct Fixture
     std::unique_ptr<PluginHost> plugins;
     /// Only a test that needs it makes it, before init().
     std::unique_ptr<SessionManager> session;
+    /// Optional plugin search directories override for dynamic placement mode tests.
+    QStringList placementPluginSearchDirs;
+    /// Optional programmatic placement mode plugins for dynamic placement mode tests.
+    QList<std::shared_ptr<PhosphorEngine::IPlacementModePlugin>> placementModePlugins;
     PhosphorIpc::IpcRouter router;
     PhosphorIpc::IpcRouter placementRouter;
     /// The targets of the compositor, without those of the placement engine
@@ -283,6 +295,8 @@ struct Fixture
         PlacementControllerOptions options;
         options.enableInProcessOverlays = false;
         options.enableEffectsRuntime = false;
+        options.pluginSearchDirs = placementPluginSearchDirs;
+        options.modePlugins = placementModePlugins;
         placement = std::make_unique<PlacementController>(&s.comp, options);
         if (!placement->start()) {
             return false;
@@ -4744,9 +4758,10 @@ private Q_SLOTS:
     {
         Fixture f;
         QVERIFY(f.init());
-        const QStringList shared{QStringLiteral("assignments"), QStringLiteral("desktops"),  QStringLiteral("layouts"),
-                                 QStringLiteral("overlay"),     QStringLiteral("placement"), QStringLiteral("rules"),
-                                 QStringLiteral("screens"),     QStringLiteral("settings"),  QStringLiteral("strip")};
+        const QStringList shared{QStringLiteral("assignments"), QStringLiteral("desktops"), QStringLiteral("layouts"),
+                                 QStringLiteral("modes"),       QStringLiteral("overlay"),  QStringLiteral("placement"),
+                                 QStringLiteral("rules"),       QStringLiteral("screens"),  QStringLiteral("settings"),
+                                 QStringLiteral("strip")};
         // The socket for each client has no target that is only for this compositor.
         QStringList onRole = f.placementRouter.listTargets();
         onRole.sort();
@@ -5262,6 +5277,388 @@ private Q_SLOTS:
         QVERIFY(f.placement->ipcHost()->isSessionLocked());
         lock.unlock(f.s.comp);
         QVERIFY(!f.placement->ipcHost()->isSessionLocked());
+    }
+
+    /// Dynamic placement mode plugins drive placement.status, modes.*, and workspaces.setLayoutMode.
+    void dynamicPlacementModesAndWorkspacesSetLayoutMode()
+    {
+        // Verify plugin directory resolution order: installed relative, build-tree parent/sibling, fallback.
+        {
+            QTemporaryDir tempDir;
+            QVERIFY(tempDir.isValid());
+            const QString appBin = tempDir.filePath(QStringLiteral("prefix/bin"));
+            QVERIFY(QDir().mkpath(appBin));
+            const QString fallbackDir = QStringLiteral("/fallback/placement-engine");
+            const QString relInstalled = QStringLiteral("../lib64/phosphor-works/phosphor/plugins/placement-engine");
+            QCOMPARE(resolvePlacementPluginDir(appBin, relInstalled, fallbackDir), fallbackDir);
+
+            const QString buildSibling = QDir(appBin).filePath(QStringLiteral("plugins/placement-engine"));
+            QVERIFY(QDir().mkpath(buildSibling));
+            QCOMPARE(resolvePlacementPluginDir(appBin, relInstalled, fallbackDir), QDir::cleanPath(buildSibling));
+
+            const QString buildParent = QDir(appBin).filePath(QStringLiteral("../plugins/placement-engine"));
+            QVERIFY(QDir().mkpath(buildParent));
+            QCOMPARE(resolvePlacementPluginDir(appBin, relInstalled, fallbackDir), QDir::cleanPath(buildParent));
+
+            const QString installed = QDir(appBin).filePath(relInstalled);
+            QVERIFY(QDir().mkpath(installed));
+            QCOMPARE(resolvePlacementPluginDir(appBin, relInstalled, fallbackDir), QDir::cleanPath(installed));
+        }
+
+        // Full plugin discovery via default build-tree appPrivatePluginDir.
+        Fixture f;
+        QVERIFY(f.init());
+        const QString resolvedPluginDir = resolvePlacementPluginDir();
+        QVERIFY2(QDir(resolvedPluginDir).exists(), qPrintable(resolvedPluginDir));
+
+        const QJsonObject status = f.call(QStringLiteral("placement"), QStringLiteral("status")).result.toObject();
+        const QJsonArray statusModes = status.value(QStringLiteral("modes")).toArray();
+        QCOMPARE(statusModes.size(), 3);
+        QStringList modeIds;
+        for (const QJsonValue& val : statusModes) {
+            const QJsonObject modeObj = val.toObject();
+            modeIds.append(modeObj.value(QStringLiteral("id")).toString());
+            QVERIFY(!modeObj.value(QStringLiteral("name")).toString().isEmpty());
+            QVERIFY(!modeObj.value(QStringLiteral("icon")).toString().isEmpty());
+            QVERIFY(modeObj.contains(QStringLiteral("enabled")));
+            QVERIFY(modeObj.value(QStringLiteral("activeScreens")).isArray());
+            QVERIFY(!modeObj.value(QStringLiteral("layoutSupport")).toString().isEmpty());
+            QVERIFY(!modeObj.value(QStringLiteral("dragModel")).toString().isEmpty());
+            QVERIFY(!modeObj.value(QStringLiteral("shortcutScope")).toString().isEmpty());
+            QVERIFY(modeObj.value(QStringLiteral("overviewActions")).isArray());
+        }
+        QCOMPARE(modeIds,
+                 (QStringList{QStringLiteral("snapping"), QStringLiteral("autotile"), QStringLiteral("scrolling")}));
+        QVERIFY(status.value(QStringLiteral("activeModeByScreen")).isObject());
+
+        // modes.list advertises Phosphor host capabilities and loaded mode plugins.
+        const QJsonObject modesList = f.call(QStringLiteral("modes"), QStringLiteral("list")).result.toObject();
+        QStringList reportedCaps;
+        const QJsonArray capsArr = modesList.value(QStringLiteral("hostCapabilities")).toArray();
+        for (const QJsonValue& cap : capsArr) {
+            reportedCaps.append(cap.toString());
+        }
+        QStringList expectedCaps = defaultPlacementHostCapabilities();
+        reportedCaps.sort();
+        expectedCaps.sort();
+        QCOMPARE(reportedCaps, expectedCaps);
+        const QJsonArray listModes = modesList.value(QStringLiteral("modes")).toArray();
+        QCOMPARE(listModes.size(), 3);
+        for (const QJsonValue& val : listModes) {
+            QVERIFY(val.toObject().contains(QStringLiteral("order")));
+        }
+
+        // modes.setScreenMode, modes.state, and modes.invoke work over IPC.
+        const QString screenId = f.placement->screenIdForOutput(f.s.comp.primaryOutput());
+        QVERIFY(!screenId.isEmpty());
+        const auto setRes =
+            f.call(QStringLiteral("modes"), QStringLiteral("setScreenMode"), {screenId, QStringLiteral("autotile")});
+        QVERIFY2(!setRes.isError(), qPrintable(setRes.errorMessage));
+        const auto stateRes =
+            f.call(QStringLiteral("modes"), QStringLiteral("state"), {screenId, QStringLiteral("autotile")});
+        QVERIFY2(!stateRes.isError(), qPrintable(stateRes.errorMessage));
+        const auto invokeRes = f.call(QStringLiteral("modes"), QStringLiteral("invoke"),
+                                      {QStringLiteral("retile"), QJsonObject{}, QStringLiteral("autotile"), screenId});
+        QVERIFY2(!invokeRes.isError(), qPrintable(invokeRes.errorMessage));
+
+        // workspaces.setLayoutMode accepts canonical loaded mode IDs and existing aliases.
+        const WorkspaceId ws = f.s.comp.activeWorkspace();
+        QVERIFY(ws.isValid());
+        const QString wsArg = QString::number(f.s.comp.workspaces().hot(ws)->number);
+        for (const QString& validMode :
+             {QStringLiteral("snapping"), QStringLiteral("autotile"), QStringLiteral("scrolling"),
+              QStringLiteral("snap"), QStringLiteral("scroll"), QStringLiteral("off"), QStringLiteral("default")}) {
+            const auto reply =
+                f.call(QStringLiteral("workspaces"), QStringLiteral("setLayoutMode"), {wsArg, validMode});
+            QVERIFY2(!reply.isError(), qPrintable(validMode + QStringLiteral(": ") + reply.errorMessage));
+        }
+        const auto invalidReply = f.call(QStringLiteral("workspaces"), QStringLiteral("setLayoutMode"),
+                                         {wsArg, QStringLiteral("no-such-mode")});
+        QCOMPARE(invalidReply.errorCode, QStringLiteral("INVALID_ARG"));
+
+        // Omitting scrolling.so hides scrolling cleanly from placement.status, modes.list, and
+        // workspaces.setLayoutMode.
+        QTemporaryDir partialPluginDir;
+        QVERIFY(partialPluginDir.isValid());
+        for (const QString& pluginFile : {QStringLiteral("snapping.so"), QStringLiteral("autotile.so")}) {
+            const QString src = QDir(resolvedPluginDir).filePath(pluginFile);
+            QVERIFY2(QFile::exists(src), qPrintable(src));
+            QVERIFY(QFile::copy(src, partialPluginDir.filePath(pluginFile)));
+        }
+
+        Fixture partial;
+        partial.placementPluginSearchDirs = {partialPluginDir.path()};
+        QVERIFY(partial.init());
+        const QJsonArray partialModes = partial.call(QStringLiteral("placement"), QStringLiteral("status"))
+                                            .result.toObject()
+                                            .value(QStringLiteral("modes"))
+                                            .toArray();
+        QStringList partialIds;
+        for (const QJsonValue& val : partialModes) {
+            partialIds.append(val.toObject().value(QStringLiteral("id")).toString());
+        }
+        QCOMPARE(partialIds, (QStringList{QStringLiteral("snapping"), QStringLiteral("autotile")}));
+        QCOMPARE(partial.call(QStringLiteral("modes"), QStringLiteral("list"))
+                     .result.toObject()
+                     .value(QStringLiteral("modes"))
+                     .toArray()
+                     .size(),
+                 2);
+        const WorkspaceId partialWs = partial.s.comp.activeWorkspace();
+        QVERIFY(partialWs.isValid());
+        const QString partialWsArg = QString::number(partial.s.comp.workspaces().hot(partialWs)->number);
+        const auto missingScrollReply = partial.call(QStringLiteral("workspaces"), QStringLiteral("setLayoutMode"),
+                                                     {partialWsArg, QStringLiteral("scrolling")});
+        QCOMPARE(missingScrollReply.errorCode, QStringLiteral("INVALID_ARG"));
+
+        // A 4th custom placement mode round-trips across multi-output workspaces and maps disabled faults to
+        // NOT_SUPPORTED instead of WRITE_FAILED.
+        struct CustomModeState
+        {
+            bool masterEnabled = true;
+        };
+        class MockIpcModeEngine final : public PhosphorEngine::PlacementEngineBase
+        {
+        public:
+            MockIpcModeEngine(std::shared_ptr<CustomModeState> state, QObject* parent = nullptr)
+                : PlacementEngineBase(parent)
+                , m_state(std::move(state))
+            {
+            }
+            QString modeId() const override
+            {
+                return QStringLiteral("monocle-mock");
+            }
+            QString engineId() const override
+            {
+                return QStringLiteral("monocle-mock");
+            }
+            bool isEnabled() const noexcept override
+            {
+                return !m_activeScreens.isEmpty();
+            }
+            bool isMasterEnabled() const override
+            {
+                return m_state->masterEnabled;
+            }
+            PhosphorEngine::LayoutSupport layoutSupport() const override
+            {
+                return PhosphorEngine::LayoutSupport::None;
+            }
+            bool isActiveOnScreen(const QString& screenId) const override
+            {
+                return m_activeScreens.contains(screenId);
+            }
+            QSet<QString> activeScreens() const override
+            {
+                return m_activeScreens;
+            }
+            void setActiveScreens(const QSet<QString>& screens) override
+            {
+                m_activeScreens = screens;
+            }
+            bool shouldClaimContext(const PhosphorEngine::ContextClaimQuery& query) const override
+            {
+                return m_state->masterEnabled && !query.contextDisabled
+                    && query.assignedModeId == QLatin1String("monocle-mock");
+            }
+            void windowOpened(const QString&, const QString&, int, int) override
+            {
+            }
+            void windowClosed(const QString&) override
+            {
+            }
+            void windowFocused(const QString&, const QString&) override
+            {
+            }
+            bool isWindowTracked(const QString&) const override
+            {
+                return false;
+            }
+            bool isWindowTiled(const QString&) const override
+            {
+                return false;
+            }
+            QString heldScreenForWindow(const QString&) const override
+            {
+                return {};
+            }
+            QString screenForTrackedWindow(const QString&) const override
+            {
+                return {};
+            }
+            bool isWindowFloating(const QString&) const override
+            {
+                return false;
+            }
+            QStringList floatingWindows() const override
+            {
+                return {};
+            }
+            using PlacementEngineBase::managedWindowOrder;
+            QStringList managedWindowOrder(const QString&) const override
+            {
+                return {};
+            }
+            QString managedFocusedWindow(const QString&) const override
+            {
+                return {};
+            }
+            void toggleWindowFloat(const QString&, const QString&) override
+            {
+            }
+            void setWindowFloat(const QString&, bool, const QString&) override
+            {
+            }
+            void focusInDirection(const QString&, const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void moveFocusedInDirection(const QString&, const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void swapFocusedInDirection(const QString&, const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void moveFocusedToPosition(int, const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void rotateWindows(bool, const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void reapplyLayout(const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void snapAllWindows(const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void cycleFocus(bool, const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void pushToEmptyZone(const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void restoreFocusedWindow(const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void toggleFocusedFloat(const PhosphorEngine::NavigationContext&) override
+            {
+            }
+            void saveState() override
+            {
+            }
+            void loadState() override
+            {
+            }
+            PhosphorEngine::IPlacementState* stateForScreen(const QString&) override
+            {
+                return nullptr;
+            }
+            const PhosphorEngine::IPlacementState* stateForScreen(const QString&) const override
+            {
+                return nullptr;
+            }
+
+        private:
+            std::shared_ptr<CustomModeState> m_state;
+            QSet<QString> m_activeScreens;
+        };
+        class MockIpcModePlugin final : public PhosphorEngine::IPlacementModePlugin
+        {
+        public:
+            explicit MockIpcModePlugin(std::shared_ptr<CustomModeState> state)
+                : m_state(std::move(state))
+            {
+            }
+            PhosphorEngine::PlacementModeDescriptor descriptor() const override
+            {
+                return PhosphorEngine::PlacementModeDescriptor{
+                    .id = QStringLiteral("monocle-mock"),
+                    .apiVersion = PhosphorEngine::PlacementModeDescriptor::CurrentApiVersion,
+                    .name = QStringLiteral("Monocle"),
+                    .description = QStringLiteral("Mock fourth mode for IPC verification"),
+                    .icon = QStringLiteral("view-fullscreen"),
+                    .order = 40,
+                    .layoutIdPrefix = QString(),
+                    .supportsLayouts = false,
+                    .layoutSupport = PhosphorEngine::LayoutSupport::None,
+                    .dragModel = PhosphorEngine::PlacementModeDragModel::Passthrough,
+                    .requiresHostCapabilities = {},
+                    .optionalHostCapabilities = {},
+                    .settingsModuleId = QStringLiteral("placement"),
+                    .defaultEnabled = true,
+                    .fallbackEligible = false,
+                    .shortcutScope = QStringLiteral("monocle-mock"),
+                    .overviewActions = {},
+                };
+            }
+            std::unique_ptr<PhosphorEngine::PlacementEngineBase>
+            createEngine(const PhosphorEngine::PlacementModeServices&, QObject* parent) const override
+            {
+                return std::make_unique<MockIpcModeEngine>(m_state, parent);
+            }
+
+        private:
+            std::shared_ptr<CustomModeState> m_state;
+        };
+
+        auto customState = std::make_shared<CustomModeState>();
+        Fixture custom;
+        custom.placementModePlugins = {std::make_shared<MockIpcModePlugin>(customState)};
+        QVERIFY(custom.init(/*confirmsLock=*/true, /*outputs=*/2));
+        const WorkspaceId customWs = custom.s.comp.activeWorkspace();
+        QVERIFY(customWs.isValid());
+        const QString customWsArg = QString::number(custom.s.comp.workspaces().hot(customWs)->number);
+
+        // Start in snap, switch to monocle-mock, verify all enabled outputs switched in one batch.
+        QVERIFY(!custom
+                     .call(QStringLiteral("workspaces"), QStringLiteral("setLayoutMode"),
+                           {customWsArg, QStringLiteral("snapping")})
+                     .isError());
+        const auto setCustomReply = custom.call(QStringLiteral("workspaces"), QStringLiteral("setLayoutMode"),
+                                                {customWsArg, QStringLiteral("monocle-mock")});
+        QVERIFY2(!setCustomReply.isError(), qPrintable(setCustomReply.errorMessage));
+        QCOMPARE(custom.call(QStringLiteral("workspaces"), QStringLiteral("layoutMode"), {customWsArg})
+                     .result.toObject()
+                     .value(QStringLiteral("mode"))
+                     .toString(),
+                 QStringLiteral("monocle-mock"));
+        for (const OutputId oid : custom.s.comp.outputs().ids()) {
+            QCOMPARE(custom.placement->runningModeId(customWs, oid), QStringLiteral("monocle-mock"));
+        }
+
+        // Switching from monocle-mock back to snapping (even though workspaceLayoutMode was already Snap) must
+        // overwrite the custom assignment instead of no-oping.
+        const auto backToSnapReply = custom.call(QStringLiteral("workspaces"), QStringLiteral("setLayoutMode"),
+                                                 {customWsArg, QStringLiteral("snapping")});
+        QVERIFY2(!backToSnapReply.isError(), qPrintable(backToSnapReply.errorMessage));
+        QCOMPARE(custom.call(QStringLiteral("workspaces"), QStringLiteral("layoutMode"), {customWsArg})
+                     .result.toObject()
+                     .value(QStringLiteral("mode"))
+                     .toString(),
+                 QStringLiteral("snap"));
+        for (const OutputId oid : custom.s.comp.outputs().ids()) {
+            QCOMPARE(custom.placement->runningModeId(customWs, oid), QStringLiteral("snapping"));
+        }
+
+        // Switch to monocle-mock again and back to default.
+        QVERIFY(!custom
+                     .call(QStringLiteral("workspaces"), QStringLiteral("setLayoutMode"),
+                           {customWsArg, QStringLiteral("monocle-mock")})
+                     .isError());
+        const auto backToDefaultReply = custom.call(QStringLiteral("workspaces"), QStringLiteral("setLayoutMode"),
+                                                    {customWsArg, QStringLiteral("default")});
+        QVERIFY2(!backToDefaultReply.isError(), qPrintable(backToDefaultReply.errorMessage));
+        QVERIFY(custom.call(QStringLiteral("workspaces"), QStringLiteral("layoutMode"), {customWsArg})
+                    .result.toObject()
+                    .value(QStringLiteral("mode"))
+                    .toString()
+                != QStringLiteral("monocle-mock"));
+
+        // Switching to a disabled custom mode returns NOT_SUPPORTED, never WRITE_FAILED.
+        customState->masterEnabled = false;
+        const auto disabledCustomReply = custom.call(QStringLiteral("workspaces"), QStringLiteral("setLayoutMode"),
+                                                     {customWsArg, QStringLiteral("monocle-mock")});
+        QCOMPARE(disabledCustomReply.errorCode, QStringLiteral("NOT_SUPPORTED"));
     }
 
     /// A subscriber finds an event by the declared signal, so a target that sends another name has a hidden event.

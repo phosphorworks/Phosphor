@@ -1707,6 +1707,163 @@ Layouts came, went or changed, or the preview in the summary of an algorithm did
 
 This is an event. With `--initial`, the state comes from `layouts.list`.
 
+### modes
+
+#### modes.list
+
+```text
+phosphorctl modes list
+```
+
+Loaded placement mode descriptors, fallback mode ID, advertised host capabilities, and rejected plugin diagnostics.
+
+Result: object. Loaded placement modes and host discovery diagnostics.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `modes` | array | Loaded placement mode descriptors ordered by (order, id). |
+| `fallbackModeId` | string | Canonical ID of the fallback mode, or empty when none. |
+| `hostCapabilities` | array | Host capabilities advertised to mode plugins. |
+| `rejectedPlugins` | array; not in a reduced answer | Diagnostics for skipped plugin files. The host omits this field while locked. |
+
+While the session is locked, the function does less.
+
+#### modes.state
+
+```text
+phosphorctl modes state [screen] [modeId]
+```
+
+Runtime state, presets, and overview actions of a placement mode on a screen.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `screen` | string; optional | The screen ID. Empty uses the focused screen. |
+| `modeId` | string; optional | Canonical mode ID. Empty uses the screen's active mode. |
+
+Result: object. Mode state snapshot for the screen.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `modeId` | string | Canonical mode ID, or empty when modeless. |
+| `screen` | string | Resolved effective screen ID. |
+| `active` | boolean | Whether this mode currently owns the screen. |
+| `enabled` | boolean | Whether this mode's global switch is on. |
+| `state` | object | Structured engine state from queryModeState(). |
+| `presets` | array | Available presets for the screen. |
+| `overviewActions` | array | Overview actions declared by the mode. |
+
+| Error | Meaning |
+| --- | --- |
+| `NO_SCREEN` | There is no such screen. A split monitor has only its parts. |
+| `INVALID_ARG` | An argument is invalid. The detail names the argument. |
+| `MODE_UNAVAILABLE` | The requested placement mode is not loaded or is disabled. |
+
+The function also works while the session is locked.
+
+#### modes.invoke
+
+```text
+phosphorctl modes invoke <actionId> [params] [modeId] [screen]
+```
+
+Invoke a named action on a placement mode engine.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `actionId` | string | The mode action identifier to invoke. |
+| `params` | object; optional | Optional JSON object of action parameters. |
+| `modeId` | string; optional | Canonical mode ID. Empty uses the screen's active mode. |
+| `screen` | string; optional | The screen ID. Empty uses the focused screen. |
+
+Result: object. Structured action result.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `modeId` | string | Canonical mode ID that handled the action. |
+| `actionId` | string | Invoked action identifier. |
+| `screen` | string | Resolved effective screen ID, or empty. |
+| `handled` | boolean | True when the mode engine handled the action. |
+| `result` | object | Raw result payload returned by invokeModeAction(). |
+
+| Error | Meaning |
+| --- | --- |
+| `NO_SCREEN` | There is no such screen. A split monitor has only its parts. |
+| `INVALID_ARG` | An argument is invalid. The detail names the argument. |
+| `MODE_UNAVAILABLE` | The requested placement mode is not loaded or is disabled. |
+| `REFUSED` | The engine refuses the action. The detail holds `reason` when set. |
+| `WRONG_MODE` | The target placement mode is not active on the screen. |
+| `NO_WINDOW` | No target window exists for the action. |
+| `NOT_SUPPORTED` | The target placement mode does not handle the action. |
+
+While the session is locked, the call fails.
+
+#### modes.setScreenMode
+
+```text
+phosphorctl modes setScreenMode <screen> <modeId> [desktop] [activity] [sessionOnly]
+```
+
+Assign a screen context to any loaded placement mode by canonical mode ID.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `screen` | string | The screen ID. Empty uses the focused screen. |
+| `modeId` | string | Canonical mode ID of a loaded placement mode. |
+| `desktop` | integer; at least 0; optional | Virtual desktop number. 0 uses the screen's current desktop. |
+| `activity` | string; optional | Activity ID. Empty applies to all activities. |
+| `sessionOnly` | boolean; optional | Keep the mode switch in memory for this session only. |
+
+Result: object. Applied mode assignment summary.
+
+| Field | Value | Description |
+| --- | --- | --- |
+| `screen` | string | Resolved effective screen ID. |
+| `desktop` | integer | Resolved virtual desktop number. |
+| `activity` | string | Assigned activity ID, or empty when applied to all activities. |
+| `modeId` | string | Assigned canonical mode ID. |
+| `activeModeId` | string | Live active mode ID on the screen after applying. |
+| `sessionOnly` | boolean | Whether the assignment was session-only. |
+
+| Error | Meaning |
+| --- | --- |
+| `NO_SCREEN` | There is no such screen. A split monitor has only its parts. |
+| `INVALID_ARG` | An argument is invalid. The detail names the argument. |
+| `MODE_UNAVAILABLE` | The requested placement mode is not loaded or is disabled. |
+| `REFUSED` | The engine refuses the action. The detail holds `reason` when set. |
+| `UNAVAILABLE` | Required placement assignment services are unavailable. |
+| `WRITE_FAILED` | The assignment file could not be written. |
+
+While the session is locked, the call fails.
+
+#### modes.changed
+
+```text
+phosphorctl subscribe modes.changed
+```
+
+The loaded mode registry, mode enablement, or active screen membership changed.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `change` | object | `revision` grows by one with each event. |
+
+This is an event. With `--initial`, the state comes from `modes.list`.
+
+#### modes.stateChanged
+
+```text
+phosphorctl subscribe modes.stateChanged
+```
+
+A screen's active placement mode or mode state changed.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `change` | object | `screen` is the screen ID and `modeId` is its active mode. |
+
+This is an event. With `--initial`, the state comes from `modes.state`.
+
 ### outputs
 
 #### outputs.list
@@ -2447,6 +2604,8 @@ Result: object. The state.
 | `scrollingScreens` | array | The IDs of the screens that scroll. |
 | `screens` | array | The IDs of the screens, with the parts of a split monitor. |
 | `focusedWindow` | string | The ID of the window with the focus. |
+| `modes` | array | Summaries of loaded placement modes in descriptor order. |
+| `activeModeByScreen` | object | Active placement mode ID keyed by effective screen ID. |
 
 The function also works while the session is locked.
 
@@ -5859,7 +6018,7 @@ Result: array. The workspaces.
 | `index` | integer | The place in the row. |
 | `pinned` | boolean | The workspace stays when it is empty. |
 | `active` | boolean |  |
-| `layoutMode` | string | The layout mode that runs: autotile, scroll, snap, luau, default or off. |
+| `layoutMode` | string | The layout mode that runs: autotile, scroll, snap, luau, default, off, or a loaded placement mode ID. |
 | `parts` | array | Each part of the outputs with id and layoutMode. |
 | `layoutScriptId` | string | The tiling algorithm for autotile, the layout script for luau, or empty. |
 | `windowCount` | integer | The number of windows. |
@@ -6070,7 +6229,7 @@ Result: object. The workspace.
 | `index` | integer | The place in the row. |
 | `pinned` | boolean | The workspace stays when it is empty. |
 | `active` | boolean |  |
-| `layoutMode` | string | The layout mode that runs: autotile, scroll, snap, luau, default or off. |
+| `layoutMode` | string | The layout mode that runs: autotile, scroll, snap, luau, default, off, or a loaded placement mode ID. |
 | `parts` | array | Each part of the outputs with id and layoutMode. |
 | `layoutScriptId` | string | The tiling algorithm for autotile, the layout script for luau, or empty. |
 | `windowCount` | integer | The number of windows. |
@@ -6106,7 +6265,7 @@ Result: object. The workspace.
 | `index` | integer | The place in the row. |
 | `pinned` | boolean | The workspace stays when it is empty. |
 | `active` | boolean |  |
-| `layoutMode` | string | The layout mode that runs: autotile, scroll, snap, luau, default or off. |
+| `layoutMode` | string | The layout mode that runs: autotile, scroll, snap, luau, default, off, or a loaded placement mode ID. |
 | `parts` | array | Each part of the outputs with id and layoutMode. |
 | `layoutScriptId` | string | The tiling algorithm for autotile, the layout script for luau, or empty. |
 | `windowCount` | integer | The number of windows. |
@@ -6150,7 +6309,7 @@ Sets how a workspace places its windows. The settings or a rule can stop the mod
 | Argument | Value | Description |
 | --- | --- | --- |
 | `workspace` | string | The number, the name or the UUID of a workspace. An empty text is the active workspace. |
-| `mode` | string; one of: default, off, scroll, snap, autotile, luau | autotile tiles the windows, scroll puts them into columns, snap uses zones, luau runs a script, off places no window, and default takes the mode of the settings. |
+| `mode` | string | One of autotile, scroll, snap, luau, off, default, or a loaded placement mode ID from modes.list. default uses the mode from settings. |
 | `scriptId` | string; default "" | The tiling algorithm for autotile, or the layout script for luau. Leave it empty for the other modes. |
 
 Result: boolean. True.
@@ -6159,6 +6318,7 @@ Result: boolean. True.
 | --- | --- |
 | `NO_WORKSPACE` | There is no such workspace. |
 | `INVALID_ARG` | The mode is not possible, or scriptId does not fit the mode. |
+| `NOT_SUPPORTED` | The placement mode is disabled or stopped by a rule. |
 | `WRITE_FAILED` | The placement engine did not save the mode in its rules. |
 
 The value is saved. While the session is locked, the call fails.
