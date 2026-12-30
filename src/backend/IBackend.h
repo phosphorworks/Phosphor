@@ -283,6 +283,18 @@ public:
     {
     }
 
+    /// How the waits for a buffer that the host still held ended.
+    struct HostBufferWaits
+    {
+        std::uint64_t released = 0; ///< The host gave the buffer back.
+        std::uint64_t timedOut = 0; ///< The host kept the buffer until the time limit.
+    };
+
+    [[nodiscard]] virtual HostBufferWaits hostBufferWaits() const noexcept
+    {
+        return {};
+    }
+
     /// Destroy any host-side cached handle (`wl_buffer`) associated with
     /// @p bufferKey when a swapchain slot is recreated or destroyed.
     virtual void retireDmabufBuffer(OutputId /*outputId*/, std::uint64_t /*bufferKey*/)

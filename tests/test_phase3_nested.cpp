@@ -36,7 +36,6 @@
 #include <QtPlugin>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cmath>
 #include <csignal>
@@ -45,7 +44,6 @@
 #include <memory>
 #include <optional>
 #include <poll.h>
-#include <span>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
@@ -609,6 +607,7 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
     // Pump host compositor so nested Phosphor renders innerClient, reads back to host SHM,
     // commits to host xdg_toplevel, and host Phosphor renders that xdg_toplevel.
     int hostPeriodMs = 0;
+    qint64 longestHostGapMs = 0;
     QElapsedTimer hostStepClock;
     hostStepClock.start();
     auto runCtl = [&](const QStringList& args, QByteArray& outStdout) -> int {
@@ -622,12 +621,15 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
         waitT.start();
         while (ctl.state() != QProcess::NotRunning && waitT.elapsed() < ProcessLimits::kCtlMs) {
             if (hostStepClock.elapsed() >= hostPeriodMs) {
-                hostStepClock.restart();
                 hostComp.display().dispatchPending(5);
                 (void)hostRenderer.renderFrame(hostComp, static_cast<std::uint32_t>(hostClock.elapsed()));
+                longestHostGapMs = std::max(longestHostGapMs, hostStepClock.restart());
+                // The wl_buffer.release of the last frame goes out right after its release point, as from a real host.
+                hostComp.display().dispatchPending(5);
             }
             ctl.waitForFinished(10);
         }
+        longestHostGapMs = std::max(longestHostGapMs, hostStepClock.elapsed());
         if (ctl.state() != QProcess::NotRunning) {
             ctl.kill();
             ctl.waitForFinished(2000);
@@ -718,44 +720,94 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
         const QImage captured = QImage(capturePath).convertToFormat(QImage::Format_RGBA8888);
         QCOMPARE(captured.size(), QSize(200, 160));
 
-        // A capture does not wait until the host gives the presented buffer back. The host does that only when it has
-        // the next frame, so each wait would last one second. The second fastest call counts, so a slow machine
-        // passes.
-        const auto timeCaptures = [&](std::span<qint64> callMs) {
-            for (qint64& ms : callMs) {
-                QElapsedTimer captureClock;
-                captureClock.start();
-                QCOMPARE(runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"),
-                                 QStringLiteral("test.capture"), QStringLiteral("--arg"), QStringLiteral("output="),
-                                 QStringLiteral("--arg"), QStringLiteral("pngPath=") + capturePath},
-                                captureOut),
-                         0);
-                ms = captureClock.elapsed();
-                QCOMPARE(QImage(capturePath).convertToFormat(QImage::Format_RGBA8888), captured);
+        // The host gives the presented buffer back only when it has the next frame. A capture that waits for that
+        // buffer always runs into the time limit of the wait. So count how the waits end. The time of a call only shows
+        // how busy the machine is.
+        struct Waits
+        {
+            int released = 0;
+            int timedOut = 0;
+        };
+        const auto readWaits = [&](Waits& waits) {
+            QByteArray dumpOut;
+            QCOMPARE(
+                runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"), QStringLiteral("test.dump")},
+                       dumpOut),
+                0);
+            const QJsonObject counters =
+                QJsonDocument::fromJson(dumpOut).object().value(QStringLiteral("stats")).toObject();
+            QVERIFY(counters.contains(QStringLiteral("hostBufferWaitsReleased")));
+            waits = {.released = counters.value(QStringLiteral("hostBufferWaitsReleased")).toInt(),
+                     .timedOut = counters.value(QStringLiteral("hostBufferWaitsTimedOut")).toInt()};
+        };
+        // One capture, while the host takes a frame each periodMs. It gives the waits, the longest time without a frame
+        // of the host, and the time of the call. The host takes no frame between two captures.
+        constexpr int kStopped = std::numeric_limits<int>::max();
+        qint64 hostGapMs = 0;
+        qint64 callMs = 0;
+        const auto captureOnce = [&](int periodMs, Waits& waits) {
+            Waits before;
+            readWaits(before);
+            hostPeriodMs = periodMs;
+            longestHostGapMs = 0;
+            hostStepClock.restart();
+            QElapsedTimer callClock;
+            callClock.start();
+            QCOMPARE(runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"),
+                             QStringLiteral("test.capture"), QStringLiteral("--arg"), QStringLiteral("output="),
+                             QStringLiteral("--arg"), QStringLiteral("pngPath=") + capturePath},
+                            captureOut),
+                     0);
+            callMs = callClock.elapsed();
+            hostGapMs = longestHostGapMs;
+            hostPeriodMs = kStopped;
+            QCOMPARE(QImage(capturePath).convertToFormat(QImage::Format_RGBA8888), captured);
+            Waits after;
+            readWaits(after);
+            waits = {.released = after.released - before.released, .timedOut = after.timedOut - before.timedOut};
+        };
+        Waits waits;
+
+        // A host that takes each frame costs no time limit. On a busy machine it can miss one, so two good captures are
+        // enough.
+        int good = 0;
+        qint64 freeCallMs = 0;
+        for (deadline.restart();
+             good < 2 && !QTest::currentTestFailed() && deadline.elapsed() < ProcessLimits::kAnswerMs;) {
+            captureOnce(0, waits);
+            if (waits.timedOut == 0) {
+                ++good;
+                freeCallMs = callMs;
             }
-            std::ranges::sort(callMs);
-        };
-        std::array<qint64, 4> callMs{};
-        timeCaptures(callMs);
-        QVERIFY2(callMs[1] < 900, qPrintable(QStringLiteral("%1 ms").arg(callMs[1])));
+        }
+        QCOMPARE(good, 2);
 
-        // A slow host takes no frame for a while, so captures use up all three buffers. Each third capture then waits
-        // for the host, but only until it takes its next frame.
-        hostPeriodMs = 300;
-        std::array<qint64, 9> slowHostMs{};
-        timeCaptures(slowHostMs);
+        // A host with a copy of the frame, or without release points, gives no buffer to wait for.
+        const bool hostHoldsBuffers = dmabufHost && hostComp.syncObj().drmFd() >= 0;
+        if (hostHoldsBuffers) {
+            // The captures use up all three buffers. The next capture waits for the oldest one, and the host gives that
+            // one back when it takes its next frame. The host takes it later than a capture without a wait would end.
+            int released = 0;
+            for (deadline.restart();
+                 released < 4 && !QTest::currentTestFailed() && deadline.elapsed() < ProcessLimits::kAnswerMs;) {
+                captureOnce(int(freeCallMs) + 200, waits);
+                // The time limit is one second. When it ends between two frames of the host, the capture waited for a
+                // buffer that the host does not give back.
+                QVERIFY2(waits.timedOut == 0 || hostGapMs >= 900, qPrintable(QStringLiteral("%1 ms").arg(hostGapMs)));
+                released += waits.released;
+            }
+            QVERIFY(released >= 4);
+        }
 
-        // A host that takes no frame at all costs each capture one wait of a second, not two.
-        hostPeriodMs = 60000;
-        std::array<qint64, 5> stoppedHostMs{};
-        timeCaptures(stoppedHostMs);
+        // A host that takes no frame at all costs a capture one time limit, not two.
+        int timedOut = 0;
+        for (int i = 0; i < 5; ++i) {
+            captureOnce(kStopped, waits);
+            QVERIFY2(waits.timedOut <= 1, qPrintable(QString::number(waits.timedOut)));
+            timedOut += waits.timedOut;
+        }
+        QCOMPARE(timedOut > 0, hostHoldsBuffers);
         hostPeriodMs = 0;
-        // The captures that do not wait show how fast the machine is. Only the time above theirs is a wait.
-        const auto wait = [&callMs](qint64 ms) {
-            return QStringLiteral("%1 ms, without a wait %2 ms").arg(ms).arg(callMs[1]);
-        };
-        QVERIFY2(stoppedHostMs[2] - callMs[1] < 1700, qPrintable(wait(stoppedHostMs[2])));
-        QVERIFY2(slowHostMs[6] - callMs[1] < 900, qPrintable(wait(slowHostMs[6])));
         const qint64 frameBytes = 200 * 160 * 4;
         QFile recording(recordPath);
         QVERIFY(recording.open(QIODevice::ReadOnly));

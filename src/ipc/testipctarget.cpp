@@ -281,6 +281,11 @@ QVariantMap TestIpcTarget::dump()
         statsMap.insert(QStringLiteral("backgroundClearsCulled"), static_cast<qulonglong>(s.backgroundClearsCulled));
         statsMap.insert(QStringLiteral("shmUploads"), static_cast<qulonglong>(s.shmUploads));
     }
+    if (const IBackend* const backend = m_compositor->backend()) {
+        const IBackend::HostBufferWaits waits = backend->hostBufferWaits();
+        statsMap.insert(QStringLiteral("hostBufferWaitsReleased"), static_cast<qulonglong>(waits.released));
+        statsMap.insert(QStringLiteral("hostBufferWaitsTimedOut"), static_cast<qulonglong>(waits.timedOut));
+    }
 
     QVariantMap gpuMemoryMap;
     if (m_renderer) {
