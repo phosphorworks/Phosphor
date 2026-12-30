@@ -1207,54 +1207,58 @@ SettingsFlickable {
                             advancedMode: root.settingsApp.registry.showAdvanced
                             title: PhosphorI18n.i18n("Custom display mode")
                             description: PhosphorI18n.i18n("Append a custom resolution and refresh rate to %1.", outputName)
+                        }
 
-                            RowLayout {
-                                spacing: Kirigami.Units.smallSpacing
+                        Flow {
+                            visible: root.settingsApp.registry.showAdvanced
+                            Layout.fillWidth: true
+                            Layout.leftMargin: Kirigami.Units.largeSpacing
+                            Layout.rightMargin: Kirigami.Units.largeSpacing
+                            spacing: Kirigami.Units.smallSpacing
 
-                                SettingsSpinBox {
-                                    id: customWidthSpin
+                            SettingsSpinBox {
+                                id: customWidthSpin
 
-                                    from: root.controller.minCustomModeWidth
-                                    to: root.controller.maxCustomModeWidth
-                                    value: outputDelegate.pixelWidth > 0 ? outputDelegate.pixelWidth : 1920
-                                    stepSize: 16
-                                    editable: true
-                                    unitText: PhosphorI18n.i18nc("width label", "W")
-                                    accessibleName: PhosphorI18n.i18n("Custom mode width for %1", outputName)
-                                }
+                                from: root.controller.minCustomModeWidth
+                                to: root.controller.maxCustomModeWidth
+                                value: outputDelegate.pixelWidth > 0 ? outputDelegate.pixelWidth : 1920
+                                stepSize: 16
+                                editable: true
+                                unitText: PhosphorI18n.i18nc("width label", "W")
+                                accessibleName: PhosphorI18n.i18n("Custom mode width for %1", outputName)
+                            }
 
-                                SettingsSpinBox {
-                                    id: customHeightSpin
+                            SettingsSpinBox {
+                                id: customHeightSpin
 
-                                    from: root.controller.minCustomModeHeight
-                                    to: root.controller.maxCustomModeHeight
-                                    value: outputDelegate.pixelHeight > 0 ? outputDelegate.pixelHeight : 1080
-                                    stepSize: 16
-                                    editable: true
-                                    unitText: PhosphorI18n.i18nc("height label", "H")
-                                    accessibleName: PhosphorI18n.i18n("Custom mode height for %1", outputName)
-                                }
+                                from: root.controller.minCustomModeHeight
+                                to: root.controller.maxCustomModeHeight
+                                value: outputDelegate.pixelHeight > 0 ? outputDelegate.pixelHeight : 1080
+                                stepSize: 16
+                                editable: true
+                                unitText: PhosphorI18n.i18nc("height label", "H")
+                                accessibleName: PhosphorI18n.i18n("Custom mode height for %1", outputName)
+                            }
 
-                                SettingsSpinBox {
-                                    id: customHzSpin
+                            SettingsSpinBox {
+                                id: customHzSpin
 
-                                    from: root.controller.minCustomModeHz
-                                    to: root.controller.maxCustomModeHz
-                                    value: 60
-                                    stepSize: 1
-                                    editable: true
-                                    unitText: PhosphorI18n.i18nc("hertz unit suffix", "Hz")
-                                    accessibleName: PhosphorI18n.i18n("Custom mode refresh rate for %1", outputName)
-                                }
+                                from: root.controller.minCustomModeHz
+                                to: root.controller.maxCustomModeHz
+                                value: 60
+                                stepSize: 1
+                                editable: true
+                                unitText: PhosphorI18n.i18nc("hertz unit suffix", "Hz")
+                                accessibleName: PhosphorI18n.i18n("Custom mode refresh rate for %1", outputName)
+                            }
 
-                                QQC2.Button {
-                                    text: PhosphorI18n.i18n("Add mode")
-                                    icon.name: "list-add"
-                                    Accessible.name: PhosphorI18n.i18n("Add custom display mode for %1", outputName)
-                                    onClicked: {
-                                        root.holdContentHeight();
-                                        root.controller.addOutputCustomMode(outputName, customWidthSpin.value, customHeightSpin.value, customHzSpin.value * 1000);
-                                    }
+                            QQC2.Button {
+                                text: PhosphorI18n.i18n("Add mode")
+                                icon.name: "list-add"
+                                Accessible.name: PhosphorI18n.i18n("Add custom display mode for %1", outputName)
+                                onClicked: {
+                                    root.holdContentHeight();
+                                    root.controller.addOutputCustomMode(outputName, customWidthSpin.value, customHeightSpin.value, customHzSpin.value * 1000);
                                 }
                             }
                         }

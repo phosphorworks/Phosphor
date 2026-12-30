@@ -74,7 +74,7 @@
             "Name": "Accessibility",
             "Icon": "preferences-desktop-accessibility",
             "Keywords": ["accessibility", "zoom", "magnifier", "invert", "grayscale", "reduced motion"],
-            "Anchors": ["zoomFactor", "zoomStep", "zoomTracking", "followPointer", "invertColors", "grayscale", "reducedMotion"]
+            "Anchors": ["zoomFactor", "resetLiveZoom", "zoomStep", "zoomTracking", "followPointer", "invertColors", "grayscale", "reducedMotion"]
         },
         {
             "Id": "xwayland",
