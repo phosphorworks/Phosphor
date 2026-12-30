@@ -102,6 +102,10 @@ public:
     [[nodiscard]] std::vector<DrmFormatModifier> preferredDmabufFormats(OutputId outputId) const override;
     [[nodiscard]] bool isDmabufBufferBusy(OutputId outputId, std::uint64_t bufferKey) const noexcept override;
     void waitForDmabufRelease(OutputId outputId, std::uint64_t bufferKey) override;
+    [[nodiscard]] HostBufferWaits hostBufferWaits() const noexcept override
+    {
+        return m_hostBufferWaits;
+    }
     void retireDmabufBuffer(OutputId outputId, std::uint64_t bufferKey) override;
     bool presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
                             const OutputDamageRing::DamageList& damagePx, bool allowAsyncFlip = false) override;
@@ -466,6 +470,7 @@ private:
     std::uint64_t m_framesPresented = 0;
     std::uint64_t m_dmabufFramesPresented = 0;
     std::uint64_t m_shmFramesPresented = 0;
+    HostBufferWaits m_hostBufferWaits;
     bool m_stopping = false;
 };
 

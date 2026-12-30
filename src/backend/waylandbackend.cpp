@@ -1189,6 +1189,13 @@ void WaylandBackend::waitForDmabufRelease(OutputId outputId, std::uint64_t buffe
     for (auto& entry : win->dmabufBuffers) {
         if (entry && entry->bufferKey == bufferKey && entry->releasePoint > 0 && entry->releaseSyncobjHandle != 0) {
             std::uint64_t point = entry->releasePoint;
+            if (drmSyncobjTimelineWait(win->drmFd, &entry->releaseSyncobjHandle, &point, 1, /*timeout_nsec=*/0,
+                                       /*flags=*/0, nullptr)
+                == 0) {
+                entry->releasePoint = 0;
+                entry->busy = false;
+                return;
+            }
             struct timespec ts{};
             ::clock_gettime(CLOCK_MONOTONIC, &ts);
             const std::int64_t absTimeoutNs =
@@ -1198,6 +1205,9 @@ void WaylandBackend::waitForDmabufRelease(OutputId outputId, std::uint64_t buffe
                 == 0) {
                 entry->releasePoint = 0;
                 entry->busy = false;
+                ++m_hostBufferWaits.released;
+            } else {
+                ++m_hostBufferWaits.timedOut;
             }
             return;
         }
@@ -2335,7 +2345,11 @@ void WaylandBackend::onDmabufBufferRelease(void* data, wl_buffer* /*buffer*/)
     if (!entry) {
         return;
     }
-    entry->busy = false;
+    // With explicit sync, the release point tells when the host is done. The event can come later, when the buffer
+    // already waits for the point of its next frame.
+    if (entry->releasePoint == 0) {
+        entry->busy = false;
+    }
     if (HostOutputWindow* win = entry->window) {
         if (win->backend && win->backend->m_frameReadyCallback && !win->framePending && win->outputId.isValid()) {
             win->backend->m_frameReadyCallback(win->backend->m_frameReadyUserData, win->outputId);
