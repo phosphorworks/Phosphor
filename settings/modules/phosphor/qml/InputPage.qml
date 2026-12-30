@@ -907,7 +907,7 @@ SettingsFlickable {
                         WideComboBox {
                             id: connectedDeviceCombo
 
-                            Layout.preferredWidth: Kirigami.Units.gridUnit * 14
+                            Layout.preferredWidth: Kirigami.Units.gridUnit * 12
                             Accessible.name: PhosphorI18n.i18n("Connected libinput device")
                             textRole: "name"
                             valueRole: "name"

@@ -35,31 +35,33 @@ SettingsFlickable {
                     description: PhosphorI18n.i18n("Compositor magnification level from 100% to 1600%.")
                     searchAnchor: "zoomFactor"
 
-                    RowLayout {
-                        spacing: Kirigami.Units.smallSpacing
+                    SettingsSlider {
+                        id: zoomFactorSlider
 
-                        SettingsSlider {
-                            id: zoomFactorSlider
+                        from: Math.round(root.controller.minZoomFactor * 100)
+                        to: Math.round(root.controller.maxZoomFactor * 100)
+                        stepSize: 25
+                        tickMarkStepSize: 300
+                        labelWidth: Kirigami.Units.gridUnit * 5
+                        value: Math.round(root.controller.zoomFactor * 100)
+                        accessibleName: PhosphorI18n.i18n("Zoom factor")
+                        onMoved: newValue => root.controller.zoomFactor = newValue / 100.0
+                    }
+                }
 
-                            from: Math.round(root.controller.minZoomFactor * 100)
-                            to: Math.round(root.controller.maxZoomFactor * 100)
-                            stepSize: 25
-                            tickMarkStepSize: 300
-                            labelWidth: Kirigami.Units.gridUnit * 5
-                            value: Math.round(root.controller.zoomFactor * 100)
-                            accessibleName: PhosphorI18n.i18n("Zoom factor")
-                            onMoved: newValue => root.controller.zoomFactor = newValue / 100.0
-                        }
+                SettingsRow {
+                    title: PhosphorI18n.i18n("Live zoom")
+                    description: PhosphorI18n.i18n("Reset active screen magnification to 100%.")
+                    searchAnchor: "resetLiveZoom"
 
-                        QQC2.Button {
-                            text: PhosphorI18n.i18n("Reset live zoom")
-                            icon.name: "zoom-original"
-                            Accessible.name: PhosphorI18n.i18n("Reset live zoom")
-                            enabled: root.controller.ipcConnected && root.controller.liveZoomFactor > 1.001
-                            onClicked: {
-                                root.controller.resetZoomLive();
-                                zoomFactorSlider.slider.forceActiveFocus();
-                            }
+                    QQC2.Button {
+                        text: PhosphorI18n.i18n("Reset live zoom")
+                        icon.name: "zoom-original"
+                        Accessible.name: PhosphorI18n.i18n("Reset live zoom")
+                        enabled: root.controller.ipcConnected && root.controller.liveZoomFactor > 1.001
+                        onClicked: {
+                            root.controller.resetZoomLive();
+                            zoomFactorSlider.slider.forceActiveFocus();
                         }
                     }
                 }
