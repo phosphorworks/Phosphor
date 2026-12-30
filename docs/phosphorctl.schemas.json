@@ -7265,6 +7265,11 @@
                                 "type": "boolean"
                             },
                             {
+                                "description": "Phosphor runs the desktop of this computer. False: it is a window in another session, a test or a kiosk, so a shell must not suspend the computer.",
+                                "name": "fullSession",
+                                "type": "boolean"
+                            },
+                            {
                                 "description": "The session is locked.",
                                 "name": "locked",
                                 "type": "boolean"
@@ -7314,6 +7319,16 @@
                                 "unit": "s"
                             },
                             {
+                                "description": "A program runs the idle times (session.claimIdle), so the two idle times of Phosphor have no effect.",
+                                "name": "idleClaimed",
+                                "type": "boolean"
+                            },
+                            {
+                                "description": "The program that runs the idle times. Empty: Phosphor.",
+                                "name": "idleClaimedBy",
+                                "type": "string"
+                            },
+                            {
                                 "description": "Phosphor can delay sleep to lock the session first.",
                                 "name": "sleepInhibitorHeld",
                                 "type": "boolean"
@@ -7334,7 +7349,7 @@
                                 "type": "integer"
                             },
                             {
-                                "description": "The time before the lock or before the outputs turn off ended, with no input since.",
+                                "description": "The time before the lock or before the outputs turn off ended, with no input since. It does not become true while another program runs the idle times.",
                                 "name": "idle",
                                 "type": "boolean"
                             },
@@ -7423,6 +7438,23 @@
                             "name": "id",
                             "type": "string"
                         }
+                    ],
+                    "returns": {
+                        "description": "True.",
+                        "type": "boolean"
+                    }
+                },
+                {
+                    "description": "Lets a shell run the idle times. Phosphor then does not lock the session or turn the outputs off after a time. The claim ends when the connection that made it closes. The idle times of Phosphor then start again from zero. A phosphorctl call closes its connection at once.",
+                    "errors": [
+                        {
+                            "code": "UNAVAILABLE",
+                            "description": "The session does not run."
+                        }
+                    ],
+                    "lockClass": "allowed",
+                    "name": "claimIdle",
+                    "params": [
                     ],
                     "returns": {
                         "description": "True.",
@@ -7712,6 +7744,18 @@
                         {
                             "description": "idle, inhibited and inhibitorCount. They are idle, idleInhibited and idleInhibitorCount of session.status.",
                             "name": "state",
+                            "type": "object"
+                        }
+                    ],
+                    "query": "status"
+                },
+                {
+                    "description": "A program started to run the idle times, or stopped. The next program with a claim can follow it.",
+                    "name": "idleClaimChanged",
+                    "params": [
+                        {
+                            "description": "claimed and claimedBy. They are idleClaimed and idleClaimedBy of session.status.",
+                            "name": "claim",
                             "type": "object"
                         }
                     ],

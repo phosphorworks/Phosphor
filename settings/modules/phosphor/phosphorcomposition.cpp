@@ -166,6 +166,11 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_compatibility = new CompatibilityPageController(context.pageId(compatibilityPageId()), m_store, m_ipc, this);
     m_about = new AboutPageController(m_aboutScopedId, this);
 
+    // The pages of Lambent show the idle times and the color scheme of the portal.
+    const bool hasShell = context.moduleIds().contains(QLatin1String("lambent"));
+    m_session->setShellHasIdleTimes(hasShell);
+    m_appearance->setPortalColorSchemeInShell(hasShell);
+
     connect(m_ipc, &PhosphorIpcBridge::connectedChanged, this, &PhosphorComposition::refreshConnectionNotice);
     connect(m_store, &PhosphorConfigStore::fileWritten, this, [this](const QString& section) {
         if (section != QLatin1String("import")) {

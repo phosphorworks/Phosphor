@@ -53,6 +53,7 @@ public:
     Q_INVOKABLE QVariantMap status();
     Q_INVOKABLE QVariantMap inhibitIdle(const QString& reason, int minutes = 0, bool untilDisconnect = false);
     Q_INVOKABLE bool releaseIdle(const QString& id);
+    Q_INVOKABLE bool claimIdle();
     Q_INVOKABLE QVariantList inhibitors();
     Q_INVOKABLE QVariantList captures();
     Q_INVOKABLE QVariantMap saveProjectSession(const QString& name);
@@ -65,6 +66,7 @@ public:
 Q_SIGNALS:
     void lockedChanged(bool locked);
     void idleChanged(const QVariantMap& state);
+    void idleClaimChanged(const QVariantMap& claim);
     void capturesChanged(const QVariantMap& state);
     void projectSessionSaved(const QVariantMap& summary);
     void projectSessionRestored(const QVariantMap& result);
@@ -74,6 +76,7 @@ Q_SIGNALS:
 
 private:
     void tellIdleState();
+    void tellIdleClaim();
     void tellLocked(bool locked);
     static void handleUnlocked(void* userData);
     /// Fails the call for @p name. @p fallback is the code when the name is good and its file is there.

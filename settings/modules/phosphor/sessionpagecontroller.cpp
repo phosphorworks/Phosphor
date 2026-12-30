@@ -223,7 +223,22 @@ void SessionPageController::discard()
 
 void SessionPageController::resetToDefaults()
 {
-    setStaged(SessionState{});
+    SessionState defaults;
+    if (idleTimesInShell()) {
+        defaults.idleLockTimeoutSec = m_staged.idleLockTimeoutSec;
+        defaults.idleDpmsTimeoutSec = m_staged.idleDpmsTimeoutSec;
+    }
+    setStaged(defaults);
+}
+
+bool SessionPageController::idleTimesInShell() const
+{
+    return m_shellHasIdleTimes && m_liveStatus.value(QLatin1String("idleClaimed")).toBool();
+}
+
+void SessionPageController::setShellHasIdleTimes(bool hasIdleTimes) noexcept
+{
+    m_shellHasIdleTimes = hasIdleTimes;
 }
 
 bool SessionPageController::loadFromStore(SessionState& outState, QString& errorOut) const

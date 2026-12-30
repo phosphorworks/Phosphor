@@ -53,9 +53,12 @@ SessionIpcTarget::SessionIpcTarget(Compositor* compositor, SessionManager* sessi
     if (m_session) {
         QObject::connect(m_session, &SessionManager::lockedChanged, this, &SessionIpcTarget::tellLocked);
         QObject::connect(m_session, &SessionManager::idleStateChanged, this, &SessionIpcTarget::tellIdleState);
+        QObject::connect(m_session, &SessionManager::idleClaimChanged, this, &SessionIpcTarget::tellIdleClaim);
         if (m_router) {
             QObject::connect(m_router, &PhosphorIpc::IpcRouter::connectionClosed, m_session,
                              &SessionManager::releaseIdleHoldsOf);
+            QObject::connect(m_router, &PhosphorIpc::IpcRouter::connectionClosed, m_session,
+                             &SessionManager::releaseIdleClaimOf);
         }
     }
 }
@@ -187,6 +190,17 @@ void SessionIpcTarget::tellIdleState()
     }
 }
 
+void SessionIpcTarget::tellIdleClaim()
+{
+    const QVariantMap claim{{QStringLiteral("claimed"), m_session->isIdleClaimed()},
+                            {QStringLiteral("claimedBy"), m_session->idleClaimedBy()}};
+    Q_EMIT idleClaimChanged(claim);
+    if (m_router) {
+        m_router->broadcastEvent(QStringLiteral("session"), QStringLiteral("idleClaimChanged"),
+                                 QJsonArray{QJsonObject::fromVariantMap(claim)});
+    }
+}
+
 QVariantMap SessionIpcTarget::inhibitIdle(const QString& reason, int minutes, bool untilDisconnect)
 {
     if (reason.trimmed().isEmpty()) {
@@ -219,6 +233,18 @@ bool SessionIpcTarget::releaseIdle(const QString& id)
         return true;
     }
     return fail(IpcErrorCode::NoIdleHold, QStringLiteral("Unknown hold: %1").arg(id));
+}
+
+bool SessionIpcTarget::claimIdle()
+{
+    if (!m_session) {
+        return fail(PhosphorIpc::ErrorCode::Unavailable, QStringLiteral("Session manager is unavailable"));
+    }
+    const auto claimed = m_session->claimIdle(connectionId(), processName(connectionPid()));
+    if (!claimed) {
+        return fail(PhosphorIpc::ErrorCode::Unavailable, claimed.error());
+    }
+    return true;
 }
 
 QVariantList SessionIpcTarget::inhibitors()

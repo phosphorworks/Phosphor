@@ -401,7 +401,10 @@ void AppearancePageController::discard()
 
 void AppearancePageController::resetToDefaults()
 {
-    const State defaults{};
+    State defaults;
+    if (m_portalColorSchemeInShell) {
+        defaults.portalColorScheme = m_staged.portalColorScheme;
+    }
     if (m_staged == defaults) {
         return;
     }

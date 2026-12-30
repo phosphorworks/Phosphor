@@ -179,6 +179,8 @@ void PhosphorIpcBridge::subscribeSignals()
     (void)m_client.subscribe(QStringLiteral("plugins"), QStringLiteral("changed"), makeLogReply("plugins.changed"));
     (void)m_client.subscribe(QStringLiteral("session"), QStringLiteral("lockedChanged"),
                              makeLogReply("session.lockedChanged"));
+    (void)m_client.subscribe(QStringLiteral("session"), QStringLiteral("idleClaimChanged"),
+                             makeLogReply("session.idleClaimChanged"));
 }
 
 void PhosphorIpcBridge::setConnected(bool value)

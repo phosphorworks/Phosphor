@@ -341,7 +341,11 @@ namespace {
             function(
                 "status", Reduced, "Gives the state of the session.", {},
                 result("The state.",
-                       {field("running", "boolean"), field("locked", "boolean", "The session is locked."),
+                       {field("running", "boolean"),
+                        field("fullSession", "boolean",
+                              "Phosphor runs the desktop of this computer. False: it is a window in another session, a "
+                              "test or a kiosk, so a shell must not suspend the computer."),
+                        field("locked", "boolean", "The session is locked."),
                         field("waylandDisplay", "string", "The name of the Wayland socket."),
                         privateField("ipcSocketPath", "string", "The path of the socket of phosphorctl."),
                         field("x11Display", "string", "The X11 display. Empty: XWayland does not run."),
@@ -351,6 +355,10 @@ namespace {
                         field("idleLockTimeoutSec", "integer", "The idle time before the lock. 0: never.", "s"),
                         field("idleDpmsTimeoutSec", "integer", "The idle time before the outputs turn off. 0: never.",
                               "s"),
+                        field("idleClaimed", "boolean",
+                              "A program runs the idle times (session.claimIdle), so the two idle times of Phosphor "
+                              "have no effect."),
+                        field("idleClaimedBy", "string", "The program that runs the idle times. Empty: Phosphor."),
                         field("sleepInhibitorHeld", "boolean", "Phosphor can delay sleep to lock the session first."),
                         field("waitingForSleepLock", "boolean", "The computer waits for the lock to sleep."),
                         field("screenSaverInhibitCount", "integer",
@@ -358,7 +366,8 @@ namespace {
                         field("screenSaverThrottleCount", "integer",
                               "The number of requests to slow down the lock screen."),
                         field("idle", "boolean",
-                              "The time before the lock or before the outputs turn off ended, with no input since."),
+                              "The time before the lock or before the outputs turn off ended, with no input since. "
+                              "It does not become true while another program runs the idle times."),
                         field("idleInhibited", "boolean", "Something stops the idle time."),
                         field("idleInhibitorCount", "integer", "The number of entries that session.inhibitors gives."),
                         field("version", "string", "The version of the running Phosphor.")})),
@@ -380,6 +389,11 @@ namespace {
             function("releaseIdle", Allowed, "Ends a hold of session.inhibitIdle. Other apps end their own inhibitors.",
                      {argument("id", "The ID that session.inhibitIdle gave.")}, result("True."),
                      {error(IpcErrorCode::NoIdleHold, "There is no such hold, or it ended.")}),
+            function("claimIdle", Allowed,
+                     "Lets a shell run the idle times. Phosphor then does not lock the session or turn the outputs off "
+                     "after a time. The claim ends when the connection that made it closes. The idle times of Phosphor "
+                     "then start again from zero. A phosphorctl call closes its connection at once.",
+                     {}, result("True."), {error(PhosphorIpc::ErrorCode::Unavailable, "The session does not run.")}),
             function(
                 "inhibitors", Reduced,
                 "Gives everything that stops the idle time now. The event idleChanged tells that the number changed.",
@@ -435,6 +449,11 @@ namespace {
                             "idle, inhibited and inhibitorCount. They are idle, idleInhibited and idleInhibitorCount "
                             "of session.status.")},
                   "status"),
+            event(
+                "idleClaimChanged",
+                "A program started to run the idle times, or stopped. The next program with a claim can follow it.",
+                {argument("claim", "claimed and claimedBy. They are idleClaimed and idleClaimedBy of session.status.")},
+                "status"),
             event("capturesChanged", "A capture started or ended.",
                   {argument("state", "count, the number of entries of session.captures.")}, "captures"),
             event("projectSessionSaved", "A project session was saved.",

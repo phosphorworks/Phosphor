@@ -1468,6 +1468,53 @@ set_property(TEST test_phase14_control_module_save APPEND PROPERTY ENVIRONMENT_M
     "XDG_SESSION_ID=unset:"
 )
 
+add_library(test_shell_module MODULE fixtures/shellmodule.cpp)
+set_target_properties(test_shell_module PROPERTIES
+    PREFIX ""
+    AUTOMOC ON
+)
+target_link_libraries(test_shell_module PRIVATE
+    PhosphorControl::PhosphorControl
+    Qt6::Core
+)
+phosphor_add_control_module_metadata(test_shell_module
+    METADATA "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/shell-module.json"
+)
+phosphor_stamp_seam_plugin(test_shell_module)
+
+add_executable(test_phase14_control_module_shell
+    test_phase14_control_module_shell.cpp
+)
+add_dependencies(test_phase14_control_module_shell phosphor_control_module test_shell_module)
+target_link_libraries(test_phase14_control_module_shell
+    PRIVATE
+        PhosphorControl::PhosphorControl
+        PhosphorIpc::PhosphorIpc
+        Qt6::Test
+)
+target_compile_definitions(test_phase14_control_module_shell
+    PRIVATE
+        PHOSPHOR_CONTROL_MODULE_PATH="$<TARGET_FILE:phosphor_control_module>"
+        SHELL_MODULE_PATH="$<TARGET_FILE:test_shell_module>"
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase14_control_module_shell PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase14_control_module_shell COMMAND test_phase14_control_module_shell)
+phosphor_configure_test_properties(test_phase14_control_module_shell)
+set_property(TEST test_phase14_control_module_shell APPEND PROPERTY ENVIRONMENT
+    "PHOSPHOR_CONTROL_SOCKET="
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase14_control_module_shell/config"
+)
+set_property(TEST test_phase14_control_module_shell APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORM=set:offscreen"
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
+
 add_executable(test_phase14_control_module
     test_phase14_control_module.cpp
 )

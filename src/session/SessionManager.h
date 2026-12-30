@@ -280,6 +280,16 @@ public:
     bool releaseIdle(const QString& id);
     void releaseIdleHoldsOf(quint64 connection);
 
+    /// Leave the idle times to the program @p app until @p connection closes: this class then neither locks the session
+    /// nor turns the outputs off after a time. With more than one claim, the times stay off until the last one ends.
+    /// Gives the reason when there is no claim.
+    [[nodiscard]] std::expected<void, QString> claimIdle(quint64 connection, const QString& app);
+    /// The times of this class start again from now when the last claim ends.
+    void releaseIdleClaimOf(quint64 connection);
+    [[nodiscard]] bool isIdleClaimed() const noexcept;
+    /// The program with the oldest claim. Empty when there is no claim.
+    [[nodiscard]] QString idleClaimedBy() const;
+
     /// Simulate user activity (resets compositor idle timers and wakes idle DPMS without unlocking).
     void simulateUserActivity();
 
@@ -326,6 +336,8 @@ Q_SIGNALS:
     void screenSaverThrottleCountChanged(quint32 count);
     /// idleState() changed.
     void idleStateChanged();
+    /// The answer of idleClaimedBy(), or that there is a claim, changed.
+    void idleClaimChanged();
 
 private Q_SLOTS:
     void onDbusPrepareForSleep(bool goingToSleep);
@@ -420,6 +432,12 @@ private:
     std::int32_t m_syncedIdleLockSec = -1;
     std::int32_t m_syncedIdleDpmsSec = -1;
     bool m_dpmsOffByIdle = false;
+    struct IdleClaim
+    {
+        quint64 connection = 0;
+        QString app;
+    };
+    std::vector<IdleClaim> m_idleClaims; ///< The oldest first.
     bool m_xdgAutostartPreference = true;
     bool m_execOnceRan = false;
     bool m_reloadCommandsPending = false;

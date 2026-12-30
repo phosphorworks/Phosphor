@@ -4164,6 +4164,7 @@ private Q_SLOTS:
         auto sessGuard = qScopeGuard([&sm]() {
             sm.stop();
         });
+        QCOMPARE(sm.statusMap().value(QStringLiteral("fullSession")), QVariant(false));
         QCOMPARE(sm.idleLockTimeoutSec(), 300);
         QCOMPARE(sm.idleDpmsTimeoutSec(), 600);
         QVERIFY(QFile::remove(cfgPath));
