@@ -2491,6 +2491,39 @@ private Q_SLOTS:
         QVERIFY(!wakes());
     }
 
+    // A shortcut starts a program that turns the output off and ends, while the user still holds the keys.
+    void theReleaseOfTheShortcutLeavesTheOutputDark()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(
+            std::vector<OutputSpec>{{.name = "OUT-1", .width = 400, .height = 300}})));
+        const auto cleanup = qScopeGuard([&comp] {
+            comp.shutdown();
+        });
+        const auto isLit = [&comp] {
+            return comp.outputs().hot(comp.outputByName("OUT-1"))->powerOn;
+        };
+        ClientConn client;
+        QVERIFY(client.connect(comp.display().socketName()));
+        pump(comp, {&client});
+        comp.injectKey(1, KEY_LEFTMETA, true);
+        comp.injectKey(1, KEY_M, true);
+        zwlr_output_power_v1* const power =
+            zwlr_output_power_manager_v1_get_output_power(client.wlrOutputPowerMgr, client.outputs.front());
+        zwlr_output_power_v1_set_mode(power, ZWLR_OUTPUT_POWER_V1_MODE_OFF);
+        zwlr_output_power_v1_destroy(power);
+        pump(comp, {&client});
+        QVERIFY(!isLit());
+        comp.injectKey(1, KEY_M, false);
+        comp.injectKey(1, KEY_LEFTMETA, false);
+        QVERIFY(!isLit());
+        comp.injectKey(1, KEY_M, true);
+        QVERIFY(isLit());
+        comp.injectKey(1, KEY_M, false);
+    }
+
     // The client ends while the hardware turns the output off for it.
     void aClientThatEndsDuringItsPowerRequestIsSafe()
     {
