@@ -482,6 +482,15 @@ void Compositor::forgetOutputWake(OutputId id)
     std::erase(m_outputsOffByIdle, id);
 }
 
+void Compositor::wakeOutputOnInput(OutputId id)
+{
+    const OutputHot* const hot = m_outputs.hot(id);
+    if (hot && !hot->powerOn && !std::ranges::contains(m_outputsOffUntilInput, id)
+        && !std::ranges::contains(m_outputsOffUntilCommand, id)) {
+        m_outputsOffUntilInput.push_back(id);
+    }
+}
+
 void Compositor::turnOutputsOffByIdle()
 {
     const std::vector<OutputId> outputs(m_outputs.ids().begin(), m_outputs.ids().end());
@@ -548,7 +557,7 @@ void Compositor::turnAllOutputsOn()
 
 void Compositor::turnOutputsOnAfterIdle()
 {
-    std::vector<OutputId> outputs(m_outputs.ids().begin(), m_outputs.ids().end());
+    std::vector<OutputId> outputs = m_outputsOffByIdle;
     std::erase_if(outputs, [this](OutputId id) {
         // Real input turned these on already, or tried it.
         return std::ranges::contains(m_outputsOffUntilInput, id) || std::ranges::contains(m_outputsOffUntilCommand, id)

@@ -47,6 +47,7 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -457,6 +458,47 @@ struct ClientConn
         wl_registry_add_listener(reg, &kRegL, this);
         return true;
     }
+};
+
+/// The outputs of HeadlessBackend with a hardware that can turn them off.
+class PowerBackend final : public IBackend
+{
+public:
+    PowerBackend(std::vector<OutputSpec> specs, std::function<void()> onPowerOff)
+        : m_outputs(std::move(specs))
+        , m_onPowerOff(std::move(onPowerOff))
+    {
+    }
+
+    [[nodiscard]] std::string_view name() const noexcept override
+    {
+        return "power";
+    }
+    [[nodiscard]] bool start(Compositor& compositor) override
+    {
+        return m_outputs.start(compositor);
+    }
+    void stop(Compositor& compositor) override
+    {
+        m_outputs.stop(compositor);
+    }
+    [[nodiscard]] bool supportsHardwareOutputPower(OutputId) const noexcept override
+    {
+        return true;
+    }
+    bool setOutputPowerMode(OutputId, bool powerOn) override
+    {
+        if (!powerOn) {
+            m_onPowerOff();
+        }
+        return !powerOn || !refusesOn;
+    }
+
+    bool refusesOn = false;
+
+private:
+    HeadlessBackend m_outputs;
+    std::function<void()> m_onPowerOff;
 };
 
 void pump(Compositor& comp, std::initializer_list<ClientConn*> clients, int rounds = 8)
@@ -2314,6 +2356,238 @@ private Q_SLOTS:
         QVERIFY(renderer.captureOutput(comp, outId, img));
         const QRgb restoredPx = img.pixel(50, 50);
         QVERIFY(qRed(restoredPx) > 240 && qGreen(restoredPx) > 240 && qBlue(restoredPx) > 240);
+    }
+
+    // A client made both outputs dark, and then its connection ends.
+    void aDarkOutputOfALostClientWakesOnInput_data()
+    {
+        QTest::addColumn<bool>("destroysFirst");
+        QTest::addColumn<bool>("anotherClientDecides");
+        QTest::addColumn<bool>("wakes");
+        QTest::newRow("the client is lost") << false << false << true;
+        QTest::newRow("the client destroys its object first") << true << false << true;
+        QTest::newRow("another client also turned it off") << false << true << false;
+        QTest::newRow("another client also turned it off, and this one destroys its object") << true << true << false;
+    }
+
+    void aDarkOutputOfALostClientWakesOnInput()
+    {
+        QFETCH(const bool, destroysFirst);
+        QFETCH(const bool, anotherClientDecides);
+        QFETCH(const bool, wakes);
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(
+            std::vector<OutputSpec>{{.name = "OUT-1", .width = 400, .height = 300},
+                                    {.name = "OUT-2", .width = 400, .height = 300}})));
+        const auto cleanup = qScopeGuard([&comp] {
+            comp.shutdown();
+        });
+        const auto lit = [&comp] {
+            return std::ranges::count_if(comp.outputs().ids(), [&comp](OutputId id) {
+                return comp.outputs().hot(id)->powerOn;
+            });
+        };
+        const auto type = [&comp] {
+            comp.injectKey(1, KEY_A, true);
+            comp.injectKey(1, KEY_A, false);
+        };
+        const auto powersOf = [](ClientConn& client) {
+            std::vector<zwlr_output_power_v1*> powers;
+            for (wl_output* const output : client.outputs) {
+                powers.push_back(zwlr_output_power_manager_v1_get_output_power(client.wlrOutputPowerMgr, output));
+            }
+            return powers;
+        };
+        const auto turnOff = [](const std::vector<zwlr_output_power_v1*>& powers) {
+            for (zwlr_output_power_v1* const power : powers) {
+                zwlr_output_power_v1_set_mode(power, ZWLR_OUTPUT_POWER_V1_MODE_OFF);
+            }
+        };
+
+        ClientConn other;
+        QVERIFY(other.connect(comp.display().socketName()));
+        auto client = std::make_unique<ClientConn>();
+        QVERIFY(client->connect(comp.display().socketName()));
+        pump(comp, {&other, client.get()});
+        const std::vector<zwlr_output_power_v1*> powers = powersOf(*client);
+        const std::vector<zwlr_output_power_v1*> otherPowers = powersOf(other);
+        const auto destroyAll = [](const std::vector<zwlr_output_power_v1*>& objects) {
+            std::ranges::for_each(objects, zwlr_output_power_v1_destroy);
+        };
+        const auto otherGuard = qScopeGuard([&] {
+            destroyAll(otherPowers);
+        });
+        QCOMPARE(powers.size(), std::size_t(2));
+        turnOff(powers);
+        pump(comp, {client.get()});
+        QCOMPARE(lit(), 0);
+        if (anotherClientDecides) {
+            turnOff(otherPowers);
+            pump(comp, {&other});
+        }
+
+        // While a client is there, it decides.
+        type();
+        QCOMPARE(lit(), 0);
+
+        if (destroysFirst) {
+            destroyAll(powers);
+            pump(comp, {client.get()});
+        } else {
+            // Only the memory here. The compositor gets no request.
+            for (zwlr_output_power_v1* const power : powers) {
+                wl_proxy_destroy(reinterpret_cast<wl_proxy*>(power));
+            }
+        }
+        client.reset();
+        pump(comp, {&other});
+        // The end of the client itself turns nothing on.
+        QCOMPARE(lit(), 0);
+        type();
+        QCOMPARE(lit(), wakes ? 2 : 0);
+    }
+
+    // Two clients made the output dark. The later one leaves first, as a command line tool does.
+    void aDarkOutputWaitsForEachClientThatHoldsIt()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(
+            std::vector<OutputSpec>{{.name = "OUT-1", .width = 400, .height = 300}})));
+        const auto cleanup = qScopeGuard([&comp] {
+            comp.shutdown();
+        });
+        const OutputId output = comp.outputByName("OUT-1");
+        ClientConn client;
+        QVERIFY(client.connect(comp.display().socketName()));
+        pump(comp, {&client});
+        const auto turnOff = [&] {
+            zwlr_output_power_v1* const power =
+                zwlr_output_power_manager_v1_get_output_power(client.wlrOutputPowerMgr, client.outputs.front());
+            zwlr_output_power_v1_set_mode(power, ZWLR_OUTPUT_POWER_V1_MODE_OFF);
+            pump(comp, {&client});
+            return power;
+        };
+        const auto wakes = [&] {
+            pump(comp, {&client});
+            comp.injectKey(1, KEY_A, true);
+            comp.injectKey(1, KEY_A, false);
+            return comp.outputs().hot(output)->powerOn;
+        };
+        zwlr_output_power_v1* const first = turnOff();
+        zwlr_output_power_v1* const second = turnOff();
+        zwlr_output_power_v1_destroy(second);
+        QVERIFY(!wakes());
+        zwlr_output_power_v1_destroy(first);
+        QVERIFY(wakes());
+
+        // A command that keeps the output dark counts more than the end of the client.
+        zwlr_output_power_v1* const third = turnOff();
+        QVERIFY(comp.turnOutputOff(output, /*wakesOnInput=*/false));
+        zwlr_output_power_v1_destroy(third);
+        QVERIFY(!wakes());
+    }
+
+    // The client ends while the hardware turns the output off for it.
+    void aClientThatEndsDuringItsPowerRequestIsSafe()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        ClientConn client;
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<PowerBackend>(
+            std::vector<OutputSpec>{{.name = "OUT-1", .width = 400, .height = 300}}, [&client] {
+                ::shutdown(wl_display_get_fd(client.dpy), SHUT_RDWR);
+            })));
+        const auto cleanup = qScopeGuard([&comp] {
+            comp.shutdown();
+        });
+        QVERIFY(client.connect(comp.display().socketName()));
+        pump(comp, {&client});
+        // Both requests arrive together, so an event waits for the client when its connection ends.
+        zwlr_output_power_v1* const power =
+            zwlr_output_power_manager_v1_get_output_power(client.wlrOutputPowerMgr, client.outputs.front());
+        const auto powerGuard = qScopeGuard([power] {
+            zwlr_output_power_v1_destroy(power);
+        });
+        zwlr_output_power_v1_set_mode(power, ZWLR_OUTPUT_POWER_V1_MODE_OFF);
+        pump(comp, {&client});
+        const OutputHot* const output = comp.outputs().hot(comp.outputByName("OUT-1"));
+        QVERIFY(!output->powerOn);
+        comp.injectKey(1, KEY_A, true);
+        comp.injectKey(1, KEY_A, false);
+        QVERIFY(output->powerOn);
+    }
+
+    // The hardware does not turn the output on for the client. The next input tries it again.
+    void anOutputThatAClientCannotTurnOnWakesOnInput()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        auto owned = std::make_unique<PowerBackend>(
+            std::vector<OutputSpec>{{.name = "OUT-1", .width = 400, .height = 300}}, [] { });
+        PowerBackend* const backend = owned.get();
+        Compositor comp;
+        QVERIFY(comp.init(std::move(owned)));
+        const auto cleanup = qScopeGuard([&comp] {
+            comp.shutdown();
+        });
+        ClientConn client;
+        QVERIFY(client.connect(comp.display().socketName()));
+        pump(comp, {&client});
+        zwlr_output_power_v1* const power =
+            zwlr_output_power_manager_v1_get_output_power(client.wlrOutputPowerMgr, client.outputs.front());
+        const auto powerGuard = qScopeGuard([power] {
+            zwlr_output_power_v1_destroy(power);
+        });
+        zwlr_output_power_v1_set_mode(power, ZWLR_OUTPUT_POWER_V1_MODE_OFF);
+        pump(comp, {&client});
+        backend->refusesOn = true;
+        zwlr_output_power_v1_set_mode(power, ZWLR_OUTPUT_POWER_V1_MODE_ON);
+        pump(comp, {&client});
+        const OutputHot* const output = comp.outputs().hot(comp.outputByName("OUT-1"));
+        QVERIFY(!output->powerOn);
+        backend->refusesOn = false;
+        comp.injectKey(1, KEY_A, true);
+        comp.injectKey(1, KEY_A, false);
+        QVERIFY(output->powerOn);
+    }
+
+    // The end of the idle time turns on only what the idle time made dark.
+    void theIdleTimeLeavesTheOutputOfAClientDark()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(
+            std::vector<OutputSpec>{{.name = "OUT-1", .width = 400, .height = 300},
+                                    {.name = "OUT-2", .width = 400, .height = 300}})));
+        const auto cleanup = qScopeGuard([&comp] {
+            comp.shutdown();
+        });
+        const auto litCount = [&comp] {
+            return std::ranges::count_if(comp.outputs().ids(), [&comp](OutputId id) {
+                return comp.outputs().hot(id)->powerOn;
+            });
+        };
+        ClientConn client;
+        QVERIFY(client.connect(comp.display().socketName()));
+        pump(comp, {&client});
+        zwlr_output_power_v1* const power =
+            zwlr_output_power_manager_v1_get_output_power(client.wlrOutputPowerMgr, client.outputs.back());
+        const auto powerGuard = qScopeGuard([power] {
+            zwlr_output_power_v1_destroy(power);
+        });
+        zwlr_output_power_v1_set_mode(power, ZWLR_OUTPUT_POWER_V1_MODE_OFF);
+        pump(comp, {&client});
+        QCOMPARE(litCount(), 1);
+        comp.turnOutputsOffByIdle();
+        QCOMPARE(litCount(), 0);
+        comp.turnOutputsOnAfterIdle();
+        QCOMPARE(litCount(), 1);
     }
 
     void testForeignToplevelIdentifierCorrelationAndFallback()

@@ -50,7 +50,12 @@ private:
         wl_resource* resource = nullptr;
         OutputId output;
         bool failed = false;
+        /// This object asked for the dark output, and nothing turned it on since.
+        bool madeDark = false;
     };
+
+    /// The object no longer holds its output dark. Without another one that does, the next input turns the output on.
+    void releaseDarkOutput(PowerBinding& binding);
 
     static void bind(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
     static void managerGetOutputPower(wl_client* client, wl_resource* resource, std::uint32_t id,

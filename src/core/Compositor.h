@@ -3554,9 +3554,12 @@ public:
     bool turnOutputOff(OutputId id, bool wakesOnInput);
     /// The next input does not turn the output on any more, except while the session is locked and after the unlock.
     void forgetOutputWake(OutputId id);
+    /// The program that made the output dark is gone, so the next input turns it on. An output that turnOutputOff()
+    /// made dark in the meantime keeps its rule.
+    void wakeOutputOnInput(OutputId id);
     /// The user is idle, so each output goes dark until turnOutputsOnAfterIdle().
     void turnOutputsOffByIdle();
-    /// As turnAllOutputsOn(), but an output that does not wake on input stays dark.
+    /// The outputs of turnOutputsOffByIdle(). Another one that is dark stays dark.
     void turnOutputsOnAfterIdle();
     /// Turn each output on. An output that does not come on gets another try at the unlock and when the user does
     /// something.
