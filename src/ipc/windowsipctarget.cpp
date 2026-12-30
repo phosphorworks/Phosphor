@@ -6,7 +6,6 @@
 #include <core/Compositor.h>
 #include <placement/PlacementController.h>
 
-#include <PhosphorEngineRuntime/WindowTracker.h>
 #include <PhosphorIpc/IpcProtocol.h>
 #include <PhosphorIpc/IpcRouter.h>
 
@@ -540,14 +539,8 @@ bool WindowsIpcTarget::setFloating(const QString& windowId, bool floating)
     if (!vid.isValid()) {
         return false;
     }
-    if (m_placement && m_placement->isRunning() && m_placement->runtime() && m_placement->runtime()->windowTracker()) {
-        const QString canonicalId = m_placement->engineWindowIdForView(vid);
-        if (!canonicalId.isEmpty()) {
-            m_placement->runtime()->windowTracker()->setWindowFloating(canonicalId, floating);
-            // Keep compositor view state in sync even if the screen is unmanaged by a tiling engine.
-            (void)m_compositor->setViewFloating(vid, floating);
-            return true;
-        }
+    if (m_placement && m_placement->isRunning() && m_placement->setWindowFloating(vid, floating)) {
+        return true;
     }
     if (!m_compositor->setViewFloating(vid, floating)) {
         return fail(PhosphorIpc::ErrorCode::NotSupported,

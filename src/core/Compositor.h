@@ -1247,6 +1247,16 @@ struct PlacementObserver
     /// An order for the output that the view is on ended a layout that waited for the client. The view stays there,
     /// also when its geometry is the same as before.
     void (*onLayoutEndedByOrder)(void* userData, ViewId id) = nullptr;
+    /// Fired before an output or per-output workspace order moves @p id to @p targetOutput.
+    void (*onViewOutputOrderAboutToRun)(void* userData, ViewId id, OutputId targetOutput, WorkspaceId targetWorkspace,
+                                        bool movesWholeGroup) = nullptr;
+    /// Fired after that output or per-output workspace order finishes.
+    void (*onViewOutputOrderFinished)(void* userData, ViewId id, OutputId targetOutput, WorkspaceId targetWorkspace,
+                                      bool movesWholeGroup, bool succeeded) = nullptr;
+    /// Fired when a user, IPC call, or script explicitly chooses a view's geometry (noteChosenGeometry()).
+    void (*onViewGeometryChosen)(void* userData, ViewId id) = nullptr;
+    /// Fired before a view leaves any previous group and joins a tab group.
+    void (*onViewJoinedTabGroup)(void* userData, ViewId id) = nullptr;
     void (*onViewFocusChanged)(void* userData, ViewId id) = nullptr;
     /// The user puts @p view in @p zone of @p workspace in the overview.
     void (*onOverviewZone)(void* userData, ViewId view, OutputId output, WorkspaceId workspace,
@@ -2621,9 +2631,9 @@ public:
     }
     [[nodiscard]] ViewSizeHints effectiveViewSizeHints(ViewId viewId) const noexcept;
 
-    /// The client or a plugin chooses the next geometry. It is the own one of a view without a place, also when the
-    /// view had the geometry of a tile until now.
-    void noteChosenGeometry(ViewId viewId);
+    /// The client, IPC, or a plugin chooses the next geometry. It is the own one of a view without a place, also when
+    /// the view had the geometry of a tile until now. Set @p fromUser to false for client-initiated geometry requests.
+    void noteChosenGeometry(ViewId viewId, bool fromUser = true);
     /// The view goes to @p layoutOutput. When it is invalid or off, the output with the most of @p geometry counts.
     bool setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive = false, bool forceConfigure = false,
                          bool skipAnimation = false, OutputId layoutOutput = {});

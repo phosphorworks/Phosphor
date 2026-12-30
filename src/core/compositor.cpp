@@ -48,6 +48,24 @@ constexpr double kMinOutputScale = 0.1;
 constexpr double kMaxOutputScale = 16.0;
 constexpr std::int32_t kMaxOutputPixels = 16384;
 
+struct OutputOrderScope
+{
+    const PlacementObserver& observer;
+    bool active;
+    ViewId view;
+    OutputId output;
+    WorkspaceId workspace;
+    bool movesWholeGroup;
+    bool& ok;
+
+    ~OutputOrderScope()
+    {
+        if (active && observer.onViewOutputOrderFinished) {
+            observer.onViewOutputOrderFinished(observer.userData, view, output, workspace, movesWholeGroup, ok);
+        }
+    }
+};
+
 [[nodiscard]] std::int32_t logicalSizeFromPixels(std::int32_t pixels, double scale) noexcept
 {
     if (!std::isfinite(scale) || scale <= 0.0) {
@@ -13592,16 +13610,29 @@ void Compositor::clearActiveTags(OutputId targetOutput)
 
 bool Compositor::moveViewToWorkspace(ViewId viewId, WorkspaceId workspaceId)
 {
-    ViewHot* const vh = m_views.hot(viewId);
+    ViewHot* vh = m_views.hot(viewId);
     const WorkspaceHot* const wsHot = m_workspaces.hot(workspaceId);
     if (!vh || !wsHot) {
         return false;
     }
-    const bool alreadySingle = (vh->workspace == workspaceId && !vh->hasPinnedWorkspaces);
     const OutputId wsOutput = (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) ? wsHot->output : OutputId{};
+    const bool notifiesOutputOrder = wsOutput.isValid() && m_outputs.alive(wsOutput);
+    bool orderSucceeded = false;
+    OutputOrderScope orderScope{m_placementObserver, notifiesOutputOrder,      viewId,        wsOutput,
+                                workspaceId,         /*movesWholeGroup=*/true, orderSucceeded};
+    if (notifiesOutputOrder && m_placementObserver.onViewOutputOrderAboutToRun) {
+        m_placementObserver.onViewOutputOrderAboutToRun(m_placementObserver.userData, viewId, wsOutput, workspaceId,
+                                                        /*movesWholeGroup=*/true);
+        vh = m_views.hot(viewId);
+        if (!vh || !m_workspaces.alive(workspaceId) || !m_outputs.alive(wsOutput)) {
+            return false;
+        }
+    }
+    const bool alreadySingle = (vh->workspace == workspaceId && !vh->hasPinnedWorkspaces);
     // A workspace of one output is a choice of that output too, also when the view has it already.
     vh->outputChosen = !vh->mapped && (vh->outputChosen || wsOutput.isValid());
     if (alreadySingle && (!wsOutput.isValid() || vh->output == wsOutput)) {
+        orderSucceeded = true;
         return true;
     }
     if (vh->tabGroup.isValid()) {
@@ -13646,6 +13677,7 @@ bool Compositor::moveViewToWorkspace(ViewId viewId, WorkspaceId workspaceId)
                 m_xdgSessionManagement.onToplevelStateChanged(mvh->toplevel, /*persistNow=*/true);
             }
         }
+        orderSucceeded = true;
         return true;
     }
     const bool crossOutput = (wsOutput.isValid() && m_outputs.alive(wsOutput) && vh->output != wsOutput);
@@ -13670,6 +13702,7 @@ bool Compositor::moveViewToWorkspace(ViewId viewId, WorkspaceId workspaceId)
     if (const ViewHot* const curVh = m_views.hot(viewId); curVh && curVh->mapped && curVh->toplevel.isValid()) {
         m_xdgSessionManagement.onToplevelStateChanged(curVh->toplevel, /*persistNow=*/true);
     }
+    orderSucceeded = true;
     return true;
 }
 
@@ -13775,12 +13808,30 @@ bool Compositor::setViewWorkspaces(ViewId viewId, std::span<const WorkspaceId> w
     if (deduped.empty()) {
         return false;
     }
-    const bool crossOutput = (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && groupOutput.isValid()
-                              && m_outputs.alive(groupOutput) && vh->output != groupOutput);
-    vh->workspace = deduped.front();
-    vc->pinnedWorkspaces.assign(deduped.begin() + 1, deduped.end());
-    vh->hasPinnedWorkspaces = !vc->pinnedWorkspaces.empty();
-    vh->outputChosen = !vh->mapped && (vh->outputChosen || groupOutput.isValid());
+    const bool notifiesOutputOrder = (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && groupOutput.isValid()
+                                      && m_outputs.alive(groupOutput));
+    bool orderSucceeded = false;
+    OutputOrderScope orderScope{m_placementObserver,       notifiesOutputOrder, viewId, groupOutput, deduped.front(),
+                                /*movesWholeGroup=*/false, orderSucceeded};
+    if (notifiesOutputOrder && m_placementObserver.onViewOutputOrderAboutToRun) {
+        m_placementObserver.onViewOutputOrderAboutToRun(m_placementObserver.userData, viewId, groupOutput,
+                                                        deduped.front(), /*movesWholeGroup=*/false);
+    }
+    ViewHot* const curView = m_views.hot(viewId);
+    ViewCold* const curCold = m_views.cold(viewId);
+    if (!curView || !curCold || (notifiesOutputOrder && !m_outputs.alive(groupOutput))) {
+        return false;
+    }
+    for (const WorkspaceId wid : deduped) {
+        if (!m_workspaces.alive(wid)) {
+            return false;
+        }
+    }
+    const bool crossOutput = (notifiesOutputOrder && curView->output != groupOutput);
+    curView->workspace = deduped.front();
+    curCold->pinnedWorkspaces.assign(deduped.begin() + 1, deduped.end());
+    curView->hasPinnedWorkspaces = !curCold->pinnedWorkspaces.empty();
+    curView->outputChosen = !curView->mapped && (curView->outputChosen || groupOutput.isValid());
     if (crossOutput) {
         relocateViewGeometryToOutput(viewId, groupOutput);
     } else {
@@ -13794,6 +13845,7 @@ bool Compositor::setViewWorkspaces(ViewId viewId, std::span<const WorkspaceId> w
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
+    orderSucceeded = true;
     return true;
 }
 
@@ -13973,10 +14025,13 @@ ViewSizeHints Compositor::effectiveViewSizeHints(ViewId viewId) const noexcept
     return hints;
 }
 
-void Compositor::noteChosenGeometry(ViewId viewId)
+void Compositor::noteChosenGeometry(ViewId viewId, bool fromUser)
 {
     if (ViewHot* const vh = m_views.hot(viewId); vh && !vh->hasZoneFrame) {
         vh->hasTileGeometry = false;
+    }
+    if (fromUser && m_placementObserver.onViewGeometryChosen && m_views.alive(viewId)) {
+        m_placementObserver.onViewGeometryChosen(m_placementObserver.userData, viewId);
     }
 }
 
@@ -15287,10 +15342,22 @@ bool Compositor::isRuleShieldedView(ViewId viewId) const noexcept
 bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
 {
     forgetOutputOfView(viewId);
-    ViewHot* const vh = m_views.hot(viewId);
-    const OutputHot* const oh = m_outputs.hot(outputId);
+    ViewHot* vh = m_views.hot(viewId);
+    const OutputHot* oh = m_outputs.hot(outputId);
     if (!vh || !oh) {
         return false;
+    }
+    bool orderSucceeded = false;
+    OutputOrderScope orderScope{m_placementObserver, /*active=*/true,           viewId,        outputId,
+                                WorkspaceId{},       /*movesWholeGroup=*/false, orderSucceeded};
+    if (m_placementObserver.onViewOutputOrderAboutToRun) {
+        m_placementObserver.onViewOutputOrderAboutToRun(m_placementObserver.userData, viewId, outputId, WorkspaceId{},
+                                                        /*movesWholeGroup=*/false);
+        vh = m_views.hot(viewId);
+        oh = m_outputs.hot(outputId);
+        if (!vh || !oh) {
+            return false;
+        }
     }
     const OutputId prevOutput = vh->output;
     vh->output = outputId;
@@ -15311,6 +15378,7 @@ bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
             staysThere = hasTiledPlace(viewId) || viewFrameGeometry(viewId).intersects(oh->logicalGeometry);
         }
         if (staysThere) {
+            orderSucceeded = true;
             return true; // The view keeps its tile, its zone or its free place.
         }
     }
@@ -15349,6 +15417,7 @@ bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
             m_xdgSessionManagement.onToplevelStateChanged(curVh->toplevel, /*persistNow=*/true);
         }
     }
+    orderSucceeded = ok;
     return ok;
 }
 
