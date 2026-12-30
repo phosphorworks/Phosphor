@@ -323,6 +323,9 @@ public:
     /// Replaces them and applies the rules again. False: the window has no content yet, or no rule may change it.
     [[nodiscard]] bool setWindowProperties(ViewId id, const WindowProperties& properties);
 
+    /// Sets the floating state of @p id through the engine and compositor while preserving any pending output move.
+    [[nodiscard]] bool setWindowFloating(ViewId id, bool floating);
+
     /// Reload window rules from EngineRuntime::ruleService() and re-evaluate every live view.
     void reloadWindowRules();
 
@@ -531,6 +534,12 @@ private:
     static void cbViewDestroyed(void* userData, ViewId id);
     static void cbViewGeometryChanged(void* userData, ViewId id, const RectI& geometry);
     static void cbLayoutEndedByOrder(void* userData, ViewId id);
+    static void cbViewOutputOrderAboutToRun(void* userData, ViewId id, OutputId targetOutput,
+                                            WorkspaceId targetWorkspace, bool movesWholeGroup);
+    static void cbViewOutputOrderFinished(void* userData, ViewId id, OutputId targetOutput, WorkspaceId targetWorkspace,
+                                          bool movesWholeGroup, bool succeeded);
+    static void cbViewGeometryChosen(void* userData, ViewId id);
+    static void cbViewJoinedTabGroup(void* userData, ViewId id);
     static void cbViewFocusChanged(void* userData, ViewId id);
     static void cbOverviewZone(void* userData, ViewId view, OutputId output, WorkspaceId workspace,
                                const OverviewZone& zone);
@@ -602,6 +611,31 @@ private:
     void handleViewGeometryChanged(ViewId id, const RectI& geometry);
     /// The window stays on its output, and the engine can have its place on the output of the ended layout.
     void handleLayoutEndedByOrder(ViewId id);
+    void handleViewOutputOrderAboutToRun(ViewId id, OutputId targetOutput, WorkspaceId targetWorkspace,
+                                         bool movesWholeGroup);
+    void handleViewOutputOrderFinished(ViewId id, OutputId targetOutput, WorkspaceId targetWorkspace,
+                                       bool movesWholeGroup, bool succeeded);
+    void handleViewGeometryChosen(ViewId id);
+    void handleViewJoinedTabGroup(ViewId id);
+    void cancelPendingOutputMove(ViewId id, bool markTouched, bool deferCrossingFromPreMove,
+                                 bool clearDeferred = false);
+    void transferPendingOutputMove(ViewId fromHolder, ViewId toHolder);
+    [[nodiscard]] bool hasActiveUserOutputOrder(ViewId holder) const noexcept;
+    struct PendingOutputMove
+    {
+        OutputId targetOutput;
+        QString targetOutputName;
+        WorkspaceId targetWorkspace;
+        ViewId movedTab;
+        QString preMoveScreen;
+        QString preMoveEngineScreen;
+        OutputId preMoveOutput;
+        std::uint64_t orderEpoch = 0;
+        bool waitingForDragEnd = false;
+        bool crossedOtherOutput = false;
+    };
+    void executePendingOutputMoves();
+    void executePendingOutputMove(ViewId holder, const PendingOutputMove& pending);
     void handleViewFocusChanged(ViewId id);
     void handleViewMetadataChanged(ViewId id);
     void handleViewStateChanged(ViewId id);
@@ -1181,6 +1215,25 @@ private:
     /// engines last heard of it, so reportMinSizeIfChanged sends only a real change.
     QHash<std::uint64_t, QSize> m_reportedMinSizes;
     QHash<std::uint64_t, QString> m_pendingEngineScreen;
+    /// Monotonic placement-order counter per canonical group holder (raised on output/place-claiming user orders).
+    QHash<std::uint64_t, std::uint64_t> m_placementOrderEpoch;
+    /// Pending user output-move orders waiting for the current output settle (or held drag) to finish.
+    QHash<std::uint64_t, PendingOutputMove> m_pendingOutputMoves;
+    /// Pre-move engine screen for windows moved by a user action during settle while crossings are deferred.
+    QHash<std::uint64_t, QString> m_userCrossedFromDuringSettle;
+    /// Pre-move screen preserved for a drag that was held across settle completion and dropped afterwards.
+    QHash<std::uint64_t, QString> m_pendingDropCrossings;
+    struct ActiveUserOutputOrder
+    {
+        ViewId holder;
+        std::optional<PendingOutputMove> previousPending;
+        bool tracked = false;
+    };
+    QVector<ActiveUserOutputOrder> m_activeUserOutputOrders;
+    ViewId m_floatTogglePendingMoveHolder;
+    std::vector<ViewId> m_floatToggleShortcutPrevHolders;
+    bool m_suppressUserOrderTracking = false;
+    bool m_applyingSettleVerdicts = false;
     /// See stripCrops(). Without a value until it is asked.
     mutable std::optional<QHash<QString, StripCrop>> m_stripCrops;
     QSet<std::uint64_t> m_floatingViews;

@@ -2638,6 +2638,13 @@ bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
     if (vh->tabGroup == groupId) {
         return true;
     }
+    if (m_placementObserver.onViewJoinedTabGroup && m_views.alive(viewId)) {
+        m_placementObserver.onViewJoinedTabGroup(m_placementObserver.userData, viewId);
+    }
+    vh = m_views.hot(viewId);
+    if (!vh || !vh->mapped || !m_tabGroups.alive(groupId)) {
+        return false;
+    }
     // Remove from any previous tab group BEFORE caching SlotMap pointers to groupId,
     // because dissolving the previous group calls SlotMap::erase (swap-and-pop).
     if (vh->tabGroup.isValid()) {

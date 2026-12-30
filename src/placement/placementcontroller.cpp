@@ -1037,7 +1037,36 @@ bool PlacementController::start()
     m_runtime->setShellCheatsheet(m_shellCheatsheet.get());
     m_shellMessage =
         std::make_unique<ShellMessage>(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent")));
+    if (auto* const shortcuts = m_runtime->shortcutManager()) {
+        // Connected before EngineRuntime::start() so the pending-move guard is active before handleFloat() runs.
+        QObject::connect(shortcuts, &PhosphorEngineRuntime::ShortcutManager::toggleWindowFloatRequested, this,
+                         [this]() {
+                             m_floatToggleShortcutPrevHolders.push_back(m_floatTogglePendingMoveHolder);
+                             if (!m_compositor) {
+                                 return;
+                             }
+                             const ViewId active =
+                                 m_compositor->activeView().isValid() ? m_compositor->activeView() : m_lastFocusedView;
+                             if (!active.isValid()) {
+                                 return;
+                             }
+                             const ViewId holder = tileHolderFor(active);
+                             if (m_pendingOutputMoves.contains(holder.raw)) {
+                                 m_floatTogglePendingMoveHolder = holder;
+                             }
+                         });
+    }
     m_runtime->start();
+    if (auto* const shortcuts = m_runtime->shortcutManager()) {
+        // Connected after EngineRuntime::start() so the guard is restored right after handleFloat() returns.
+        QObject::connect(shortcuts, &PhosphorEngineRuntime::ShortcutManager::toggleWindowFloatRequested, this,
+                         [this]() {
+                             if (!m_floatToggleShortcutPrevHolders.empty()) {
+                                 m_floatTogglePendingMoveHolder = m_floatToggleShortcutPrevHolders.back();
+                                 m_floatToggleShortcutPrevHolders.pop_back();
+                             }
+                         });
+    }
     // The compositor must not stand still while another program holds the lock of a file. The engine saves the change
     // later.
     PhosphorFsLoader::FileLock::setDefaultTimeout(std::chrono::milliseconds(100));
@@ -1157,6 +1186,10 @@ bool PlacementController::start()
         .onViewDestroyed = &PlacementController::cbViewDestroyed,
         .onViewGeometryChanged = &PlacementController::cbViewGeometryChanged,
         .onLayoutEndedByOrder = &PlacementController::cbLayoutEndedByOrder,
+        .onViewOutputOrderAboutToRun = &PlacementController::cbViewOutputOrderAboutToRun,
+        .onViewOutputOrderFinished = &PlacementController::cbViewOutputOrderFinished,
+        .onViewGeometryChosen = &PlacementController::cbViewGeometryChosen,
+        .onViewJoinedTabGroup = &PlacementController::cbViewJoinedTabGroup,
         .onViewFocusChanged = &PlacementController::cbViewFocusChanged,
         .onOverviewZone = &PlacementController::cbOverviewZone,
         .onActiveOutputChanged = &PlacementController::cbActiveOutputChanged,
@@ -1332,6 +1365,15 @@ void PlacementController::stop()
     m_reportedFrames.clear();
     m_reportedMinSizes.clear();
     m_pendingEngineScreen.clear();
+    m_placementOrderEpoch.clear();
+    m_pendingOutputMoves.clear();
+    m_userCrossedFromDuringSettle.clear();
+    m_pendingDropCrossings.clear();
+    m_activeUserOutputOrders.clear();
+    m_floatTogglePendingMoveHolder = {};
+    m_floatToggleShortcutPrevHolders.clear();
+    m_suppressUserOrderTracking = false;
+    m_applyingSettleVerdicts = false;
     m_floatingViews.clear();
     m_refusedFloats.clear();
     m_floatsOfBefore.clear();
@@ -1510,137 +1552,165 @@ void PlacementController::connectRuntimeSignals()
     if (auto* tiling = m_runtime->tilingService()) {
         QObject::connect(tiling, &PhosphorEngineRuntime::TilingService::hiddenWindowsTileRequested, this,
                          &PlacementController::applyHiddenTiles);
-        QObject::connect(tiling, &PhosphorEngineRuntime::TilingService::windowsTileRequested, this,
-                         [this](PhosphorProtocol::TileRequestList requests) {
-                             // The engine can hold a batch until the workspace shows. A window of it can float since.
-                             requests.removeIf([this](const auto& request) {
-                                 auto* const windows = m_runtime ? m_runtime->windowTracker() : nullptr;
-                                 return windows && !request.floating && windows->isWindowFloating(request.windowId);
-                             });
-                             if (!m_compositor || !m_tilingHandler || requests.isEmpty()) {
-                                 return;
-                             }
-                             for (const auto& request : requests) {
-                                 noteLayoutChange(request.screenId);
-                             }
-                             PhosphorCompositor::TilingBatchPlanOptions options;
-                             // The end of the resize needs the tile of the resized window too.
-                             options.skipInteractiveGesture = !m_activeResizeSession.has_value();
-                             const PhosphorCompositor::TilingBatchPlan plan =
-                                 m_tilingHandler->planTileBatch(requests, options);
-                             m_gestureMissedTile = m_gestureMissedTile || plan.skippedGestureCount > 0;
-                             (void)m_tilingHandler->commitPlannedMembership(plan);
-                             syncTiledStates();
-                             const QPointer<PlacementController> self(this);
-                             for (const auto& fl : plan.floats) {
-                                 if (!self || !m_running || !m_compositor) {
-                                     return;
-                                 }
-                                 if (fl.windowId.isValid()) {
-                                     applyEngineFloatingState(PhosphorHost::toViewId(fl.windowId), true);
-                                 }
-                             }
-                             if (!self || !m_running || !m_compositor) {
-                                 return;
-                             }
-                             OutputId activeResizeOutput;
-                             if (m_activeResizeSession.has_value() && m_activeResizeView.isValid()) {
-                                 // The resized tile can have most of its area on another output now.
-                                 activeResizeOutput = m_activeResizeOutput;
-                             }
-                             std::vector<LayoutTransactionTarget> targets;
-                             targets.reserve(static_cast<std::size_t>(plan.tiles.size()));
-                             std::vector<ViewId> notHeardByStrip;
-                             for (const auto& tile : plan.tiles) {
-                                 const ViewId vid = PhosphorHost::toViewId(tile.windowId);
-                                 if (!m_compositor->views().hot(vid)) {
-                                     continue;
-                                 }
-                                 if (!takeMaximizeOfStrip(vid, tile.screenId, tile.maximizedToEdges)) {
-                                     notHeardByStrip.push_back(vid);
-                                 }
-                                 if (!self || !m_running || !m_compositor) {
-                                     return;
-                                 }
-                                 const ViewHot* const vh = m_compositor->views().hot(vid);
-                                 if (!vh) {
-                                     continue;
-                                 }
-                                 // The engine names a tab group by its first tab, and another tab can show later.
-                                 const ViewId named = resolveViewByWindowId(tile.canonicalId);
-                                 const ViewId holder = named.isValid() ? named : vid;
-                                 const QRect& r = tile.targetRect;
-                                 const RectI frame{r.x(), r.y(), r.width(), r.height()};
-                                 if (m_activeResizeSession.has_value()
-                                     && ((activeResizeOutput.isValid()
-                                          && (vh->output == activeResizeOutput
-                                              || (!tile.screenId.isEmpty()
-                                                  && outputIdForScreenId(tile.screenId) == activeResizeOutput)))
-                                         || vid == m_activeResizeView)) {
-                                     m_skippedTiles.insert(holder.raw, SkippedTile{frame, tile.screenId});
-                                     continue;
-                                 }
-                                 m_skippedTiles.remove(holder.raw);
-                                 targets.push_back(layoutTarget(vid, frame, tile.screenId, /*resizing=*/false));
-                             }
-                             if (!m_activeResizeSession.has_value()) {
-                                 takeSkippedTiles(targets);
-                             }
-                             if (m_motionRuntime && !targets.empty()) {
-                                 QSet<std::uint64_t> seededOutputs;
-                                 for (const auto& req : requests) {
-                                     if (!req.validationError().isEmpty() || req.floating || req.viewDelta == 0
-                                         || req.screenId.isEmpty()) {
-                                         continue;
-                                     }
-                                     const OutputId oid = outputIdForScreenId(req.screenId);
-                                     if (!oid.isValid() || (activeResizeOutput.isValid() && oid == activeResizeOutput)
-                                         || seededOutputs.contains(oid.raw)) {
-                                         continue;
-                                     }
-                                     seededOutputs.insert(oid.raw);
-                                     if (m_gesturePanActive && oid == m_gestureOutput) {
-                                         cancelActiveTouchpadGesture();
-                                     }
-                                     const OutputHot* const oh = m_compositor->outputs().hot(oid);
-                                     const RectI workArea = oh ? oh->workArea() : RectI{};
-                                     const bool vertical = scrollAxisVerticalForScreen(req.screenId);
-                                     // The overview has its own scroll position. Without this, the strip would
-                                     // still move when the overview is closed.
-                                     const WorkspaceStreamMode shown = m_compositor->workspaceStream().mode;
-                                     if (req.viewImmediate || shown == WorkspaceStreamMode::Overview
-                                         || !m_compositor->effectsConfig().animationsEnabled) {
-                                         m_motionRuntime->applyStripImmediateDelta(
-                                             oid, static_cast<double>(req.viewDelta), vertical, workArea);
-                                     } else {
-                                         (void)m_motionRuntime->applyStripBatchDelta(
-                                             oid, static_cast<double>(req.viewDelta), vertical, workArea);
-                                     }
-                                 }
-                             }
-                             if (!targets.empty()) {
-                                 recordEngineMoveTargets(targets);
-                                 (void)m_compositor->beginLayoutTransaction(targets);
-                             }
-                             // Each call can give the strip a new layout, so this comes after the present one.
-                             for (const ViewId vid : notHeardByStrip) {
-                                 (void)giveMaximizeToStrip(vid);
-                                 if (!self || !m_running || !m_compositor) {
-                                     return;
-                                 }
-                             }
-                             for (const auto& fl : plan.floats) {
-                                 if (fl.windowId.isValid()) {
-                                     evaluateWindowRules(PhosphorHost::toViewId(fl.windowId), /*isInitialOpen=*/false);
-                                 }
-                             }
-                             for (const auto& tile : plan.tiles) {
-                                 if (tile.windowId.isValid()) {
-                                     evaluateWindowRules(PhosphorHost::toViewId(tile.windowId),
-                                                         /*isInitialOpen=*/false);
-                                 }
-                             }
-                         });
+        QObject::connect(
+            tiling, &PhosphorEngineRuntime::TilingService::windowsTileRequested, this,
+            [this](PhosphorProtocol::TileRequestList requests) {
+                // The engine can hold a batch until the workspace shows. A window of it can float since.
+                requests.removeIf([this](const auto& request) {
+                    auto* const windows = m_runtime ? m_runtime->windowTracker() : nullptr;
+                    return windows && !request.floating && windows->isWindowFloating(request.windowId);
+                });
+                if (!m_compositor || !m_tilingHandler || requests.isEmpty()) {
+                    return;
+                }
+                for (const auto& request : requests) {
+                    noteLayoutChange(request.screenId);
+                }
+                PhosphorCompositor::TilingBatchPlanOptions options;
+                // The end of the resize needs the tile of the resized window too.
+                options.skipInteractiveGesture = !m_activeResizeSession.has_value();
+                const PhosphorCompositor::TilingBatchPlan plan = m_tilingHandler->planTileBatch(requests, options);
+                m_gestureMissedTile = m_gestureMissedTile || plan.skippedGestureCount > 0;
+                (void)m_tilingHandler->commitPlannedMembership(plan);
+                syncTiledStates();
+                const QPointer<PlacementController> self(this);
+                for (const auto& fl : plan.floats) {
+                    if (!self || !m_running || !m_compositor) {
+                        return;
+                    }
+                    if (fl.windowId.isValid()) {
+                        applyEngineFloatingState(PhosphorHost::toViewId(fl.windowId), true);
+                    }
+                }
+                if (!self || !m_running || !m_compositor) {
+                    return;
+                }
+                OutputId activeResizeOutput;
+                if (m_activeResizeSession.has_value() && m_activeResizeView.isValid()) {
+                    // The resized tile can have most of its area on another output now.
+                    activeResizeOutput = m_activeResizeOutput;
+                }
+                std::vector<LayoutTransactionTarget> targets;
+                targets.reserve(static_cast<std::size_t>(plan.tiles.size()));
+                std::vector<ViewId> notHeardByStrip;
+                for (const auto& tile : plan.tiles) {
+                    const ViewId vid = PhosphorHost::toViewId(tile.windowId);
+                    if (!m_compositor->views().hot(vid)) {
+                        continue;
+                    }
+                    // The engine names a tab group by its first tab, and another tab can show later.
+                    const ViewId named = resolveViewByWindowId(tile.canonicalId);
+                    const ViewId holder = named.isValid() ? named : vid;
+                    if (!m_applyingSettleVerdicts && !tile.screenId.isEmpty()) {
+                        if (const auto pendingIt = m_pendingOutputMoves.constFind(holder.raw);
+                            pendingIt != m_pendingOutputMoves.cend()
+                            && (!pendingIt->preMoveScreen.isEmpty() || !pendingIt->preMoveEngineScreen.isEmpty())) {
+                            const bool matchesPreMove = !pendingIt->preMoveScreen.isEmpty()
+                                && PhosphorIdentity::VirtualScreenId::samePhysical(tile.screenId,
+                                                                                   pendingIt->preMoveScreen);
+                            const bool matchesPreEngine = !pendingIt->preMoveEngineScreen.isEmpty()
+                                && PhosphorIdentity::VirtualScreenId::samePhysical(tile.screenId,
+                                                                                   pendingIt->preMoveEngineScreen);
+                            if (matchesPreMove || matchesPreEngine) {
+                                continue;
+                            }
+                            cancelPendingOutputMove(holder, /*markTouched=*/true,
+                                                    /*deferCrossingFromPreMove=*/false,
+                                                    /*clearDeferred=*/true);
+                        } else if (m_screenChangeHandler && m_screenChangeHandler->isScreenChangeInProgress()) {
+                            const QString crossedFrom = m_userCrossedFromDuringSettle.value(holder.raw);
+                            if (!crossedFrom.isEmpty()
+                                && PhosphorIdentity::VirtualScreenId::samePhysical(tile.screenId, crossedFrom)) {
+                                const QString liveScreen = screenIdForView(m_compositor->shownTabFor(holder));
+                                if (!liveScreen.isEmpty()
+                                    && !PhosphorIdentity::VirtualScreenId::samePhysical(liveScreen, tile.screenId)) {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if (!takeMaximizeOfStrip(vid, tile.screenId, tile.maximizedToEdges)) {
+                        notHeardByStrip.push_back(vid);
+                    }
+                    if (!self || !m_running || !m_compositor) {
+                        return;
+                    }
+                    const ViewHot* const vh = m_compositor->views().hot(vid);
+                    if (!vh) {
+                        continue;
+                    }
+                    const QRect& r = tile.targetRect;
+                    const RectI frame{r.x(), r.y(), r.width(), r.height()};
+                    if (m_activeResizeSession.has_value()
+                        && ((activeResizeOutput.isValid()
+                             && (vh->output == activeResizeOutput
+                                 || (!tile.screenId.isEmpty()
+                                     && outputIdForScreenId(tile.screenId) == activeResizeOutput)))
+                            || vid == m_activeResizeView)) {
+                        m_skippedTiles.insert(holder.raw, SkippedTile{frame, tile.screenId});
+                        continue;
+                    }
+                    m_skippedTiles.remove(holder.raw);
+                    targets.push_back(layoutTarget(vid, frame, tile.screenId, /*resizing=*/false));
+                }
+                if (!m_activeResizeSession.has_value()) {
+                    takeSkippedTiles(targets);
+                }
+                if (m_motionRuntime && !targets.empty()) {
+                    QSet<std::uint64_t> seededOutputs;
+                    for (const auto& req : requests) {
+                        if (!req.validationError().isEmpty() || req.floating || req.viewDelta == 0
+                            || req.screenId.isEmpty()) {
+                            continue;
+                        }
+                        const OutputId oid = outputIdForScreenId(req.screenId);
+                        if (!oid.isValid() || (activeResizeOutput.isValid() && oid == activeResizeOutput)
+                            || seededOutputs.contains(oid.raw)) {
+                            continue;
+                        }
+                        seededOutputs.insert(oid.raw);
+                        if (m_gesturePanActive && oid == m_gestureOutput) {
+                            cancelActiveTouchpadGesture();
+                        }
+                        const OutputHot* const oh = m_compositor->outputs().hot(oid);
+                        const RectI workArea = oh ? oh->workArea() : RectI{};
+                        const bool vertical = scrollAxisVerticalForScreen(req.screenId);
+                        // The overview has its own scroll position. Without this, the strip would
+                        // still move when the overview is closed.
+                        const WorkspaceStreamMode shown = m_compositor->workspaceStream().mode;
+                        if (req.viewImmediate || shown == WorkspaceStreamMode::Overview
+                            || !m_compositor->effectsConfig().animationsEnabled) {
+                            m_motionRuntime->applyStripImmediateDelta(oid, static_cast<double>(req.viewDelta), vertical,
+                                                                      workArea);
+                        } else {
+                            (void)m_motionRuntime->applyStripBatchDelta(oid, static_cast<double>(req.viewDelta),
+                                                                        vertical, workArea);
+                        }
+                    }
+                }
+                if (!targets.empty()) {
+                    recordEngineMoveTargets(targets);
+                    (void)m_compositor->beginLayoutTransaction(targets);
+                }
+                // Each call can give the strip a new layout, so this comes after the present one.
+                for (const ViewId vid : notHeardByStrip) {
+                    (void)giveMaximizeToStrip(vid);
+                    if (!self || !m_running || !m_compositor) {
+                        return;
+                    }
+                }
+                for (const auto& fl : plan.floats) {
+                    if (fl.windowId.isValid()) {
+                        evaluateWindowRules(PhosphorHost::toViewId(fl.windowId), /*isInitialOpen=*/false);
+                    }
+                }
+                for (const auto& tile : plan.tiles) {
+                    if (tile.windowId.isValid()) {
+                        evaluateWindowRules(PhosphorHost::toViewId(tile.windowId),
+                                            /*isInitialOpen=*/false);
+                    }
+                }
+            });
 
         QObject::connect(tiling, &PhosphorEngineRuntime::TilingService::windowsUntiledOnScreen, this,
                          [this](const QString& screenId, const QStringList& windowIds) {
@@ -1786,6 +1856,38 @@ void PlacementController::connectRuntimeSignals()
     }
 
     if (auto* wt = m_runtime->windowTracker()) {
+        if (auto* const snap = wt->snapEngine()) {
+            QObject::connect(
+                snap, &PhosphorSnapEngine::SnapEngine::snappedByUser, this,
+                [this](const QString& windowId, const PhosphorEngine::PlacementStateKey& key) {
+                    if (m_applyingSettleVerdicts) {
+                        return;
+                    }
+                    const ViewId vid = resolveViewByWindowId(windowId);
+                    if (!vid.isValid()) {
+                        return;
+                    }
+                    const ViewId holder = tileHolderFor(vid);
+                    if (m_floatTogglePendingMoveHolder.isValid() && holder == m_floatTogglePendingMoveHolder) {
+                        if (const auto pendingIt = m_pendingOutputMoves.constFind(holder.raw);
+                            pendingIt != m_pendingOutputMoves.cend()) {
+                            const bool matchesOld = key.screenId.isEmpty()
+                                || (!pendingIt->preMoveScreen.isEmpty()
+                                    && PhosphorIdentity::VirtualScreenId::samePhysical(key.screenId,
+                                                                                       pendingIt->preMoveScreen))
+                                || (!pendingIt->preMoveEngineScreen.isEmpty()
+                                    && PhosphorIdentity::VirtualScreenId::samePhysical(key.screenId,
+                                                                                       pendingIt->preMoveEngineScreen));
+                            if (matchesOld) {
+                                return;
+                            }
+                        }
+                    }
+                    cancelPendingOutputMove(vid, /*markTouched=*/true,
+                                            /*deferCrossingFromPreMove=*/false,
+                                            /*clearDeferred=*/true);
+                });
+        }
         QObject::connect(
             wt, &PhosphorEngineRuntime::WindowTracker::applyGeometriesBatch, this,
             [this](PhosphorProtocol::WindowGeometryList geometries, const QString& action) {
@@ -1850,6 +1952,23 @@ void PlacementController::connectRuntimeSignals()
                     updateZoneFrame(vid, RectI{});
                     return; // The user put the window where it is, for example with a drop, or holds it now.
                 }
+                const ViewId floatHolder = tileHolderFor(vid);
+                const bool isFloatToggleForPending =
+                    m_floatTogglePendingMoveHolder.isValid() && floatHolder == m_floatTogglePendingMoveHolder;
+                if (isFloatToggleForPending && !zoneId.isEmpty()) {
+                    if (const auto pendingIt = m_pendingOutputMoves.constFind(floatHolder.raw);
+                        pendingIt != m_pendingOutputMoves.cend()) {
+                        const bool matchesOld = screenId.isEmpty()
+                            || (!pendingIt->preMoveScreen.isEmpty()
+                                && PhosphorIdentity::VirtualScreenId::samePhysical(screenId, pendingIt->preMoveScreen))
+                            || (!pendingIt->preMoveEngineScreen.isEmpty()
+                                && PhosphorIdentity::VirtualScreenId::samePhysical(screenId,
+                                                                                   pendingIt->preMoveEngineScreen));
+                        if (matchesOld) {
+                            return;
+                        }
+                    }
+                }
                 const RectI frame{x, y, width, height};
                 // Without a zone, the engine can move a window with its live size, which is the area of a
                 // maximized one. It limits that size to the area of the output.
@@ -1863,14 +1982,38 @@ void PlacementController::connectRuntimeSignals()
                     takeFloat();
                 }
                 updateZoneFrame(vid, place);
+                const bool isRestated = purpose == static_cast<int>(PhosphorProtocol::PlacementPurpose::Restatement);
                 if (zoneId.isEmpty()) {
+                    if (const auto pendingIt = m_pendingOutputMoves.constFind(floatHolder.raw);
+                        pendingIt != m_pendingOutputMoves.cend()) {
+                        const bool matchesPreMove = !screenId.isEmpty() && !pendingIt->preMoveScreen.isEmpty()
+                            && PhosphorIdentity::VirtualScreenId::samePhysical(screenId, pendingIt->preMoveScreen);
+                        const bool matchesPreEngine = !screenId.isEmpty() && !pendingIt->preMoveEngineScreen.isEmpty()
+                            && PhosphorIdentity::VirtualScreenId::samePhysical(screenId,
+                                                                               pendingIt->preMoveEngineScreen);
+                        if (isFloatToggleForPending && (screenId.isEmpty() || matchesPreMove || matchesPreEngine)) {
+                            return;
+                        }
+                        if (!m_applyingSettleVerdicts && m_openingView != vid) {
+                            if (matchesPreMove || matchesPreEngine) {
+                                return;
+                            }
+                            if (!isFloatToggleForPending && !isRestated && !screenId.isEmpty()) {
+                                cancelPendingOutputMove(vid, /*markTouched=*/true, /*deferCrossingFromPreMove=*/false,
+                                                        /*clearDeferred=*/true);
+                            }
+                        }
+                    }
                     const RectI free = m_compositor->frameToContentGeometry(shown, frame);
                     moveFloat({shown, fitToClientLimits(shown, free), /*resizing=*/false, place,
                                outputIdForScreenId(screenId)});
                     return;
                 }
                 const OutputId named = outputIdForScreenId(screenId);
-                const bool isRestated = purpose == static_cast<int>(PhosphorProtocol::PlacementPurpose::Restatement);
+                if (!isRestated && !m_applyingSettleVerdicts && m_openingView != vid) {
+                    cancelPendingOutputMove(vid, /*markTouched=*/true, /*deferCrossingFromPreMove=*/false,
+                                            /*clearDeferred=*/true);
+                }
                 const RectI shownFrame = isRestated ? restatedFrame(shown, frame, named) : frame;
                 const RectI content = m_compositor->frameToContentGeometry(vid, shownFrame);
                 const LayoutTransactionTarget target{vid, content, /*resizing=*/false, place, named};
@@ -1933,6 +2076,8 @@ void PlacementController::connectRuntimeSignals()
                 if (!vid.isValid() || (m_openingView == vid && isDialogOrChild(vid))) {
                     return; // The rules do not take a dialog away from its parent.
                 }
+                const QScopedValueRollback<bool> suppressGuard(m_suppressUserOrderTracking,
+                                                               m_suppressUserOrderTracking || m_openingView == vid);
                 WorkspaceId ws;
                 if (desktop > 0) {
                     ws = m_compositor->workspaceAtPosition(static_cast<std::uint32_t>(desktop));
@@ -4169,6 +4314,27 @@ void PlacementController::handleViewFloatChosen(ViewId id, bool isFloating)
     reportChoice(holder, isFloating, /*isForAll=*/true);
 }
 
+bool PlacementController::setWindowFloating(ViewId id, bool floating)
+{
+    if (!m_compositor || !id.isValid() || !m_compositor->views().alive(id)) {
+        return false;
+    }
+    if (m_running && m_runtime && m_runtime->windowTracker()) {
+        const QString canonicalId = engineWindowIdForView(id);
+        if (!canonicalId.isEmpty()) {
+            const ViewId floatHolder = tileHolderFor(id);
+            const bool hasPendingOutputMove = m_pendingOutputMoves.contains(floatHolder.raw);
+            const QScopedValueRollback<ViewId> floatToggleGuard(
+                m_floatTogglePendingMoveHolder, hasPendingOutputMove ? floatHolder : m_floatTogglePendingMoveHolder);
+            m_runtime->windowTracker()->setWindowFloating(canonicalId, floating);
+            // Keep compositor view state in sync even if the screen is unmanaged by a tiling engine.
+            (void)m_compositor->setViewFloating(id, floating);
+            return true;
+        }
+    }
+    return false;
+}
+
 void PlacementController::reportChoice(ViewId id, bool isFloating, bool isForAll)
 {
     auto* const windows = m_runtime->windowTracker();
@@ -4177,6 +4343,10 @@ void PlacementController::reportChoice(ViewId id, bool isFloating, bool isForAll
     if (m_compositor->isViewVisibleOnActiveWorkspace(m_compositor->shownTabFor(id))) {
         dropRefusedFloatInView(id); // This choice takes its place, so the answer of the engine counts.
     }
+    const ViewId floatHolder = tileHolderFor(id);
+    const bool hasPendingOutputMove = m_pendingOutputMoves.contains(floatHolder.raw);
+    const QScopedValueRollback<ViewId> floatToggleGuard(
+        m_floatTogglePendingMoveHolder, hasPendingOutputMove ? floatHolder : m_floatTogglePendingMoveHolder);
     windows->setWindowFloating(windowId, isFloating);
     if (!self || !m_running || !m_compositor) {
         return;
@@ -4305,6 +4475,10 @@ void PlacementController::reportRefusedFloat(ViewId id)
             // This call can cause another change of the window.
             RefusedFloat before = m_refusedFloats.take(id.raw);
             if (wanted.isFloating || windows->isWindowFloating(windowId)) {
+                const ViewId floatHolder = tileHolderFor(id);
+                const ViewId guardHolder =
+                    m_pendingOutputMoves.contains(floatHolder.raw) ? floatHolder : m_floatTogglePendingMoveHolder;
+                const QScopedValueRollback<ViewId> floatGuard(m_floatTogglePendingMoveHolder, guardHolder);
                 windows->setWindowFloating(windowId, wanted.isFloating);
             }
             const WorkspaceLayoutMode mode = layoutModeOfGroup(id);
@@ -4454,6 +4628,10 @@ void PlacementController::reportFloat(ViewId id)
     const QString windowId = engineWindowIdForView(id);
     if (!m_floatsOfBefore.contains(id.raw)
         && (enginePlaceFor(id).isHeld || (windows->service() && windows->service()->isSuspensionFloat(windowId)))) {
+        const ViewId floatHolder = tileHolderFor(id);
+        const ViewId guardHolder =
+            m_pendingOutputMoves.contains(floatHolder.raw) ? floatHolder : m_floatTogglePendingMoveHolder;
+        const QScopedValueRollback<ViewId> floatGuard(m_floatTogglePendingMoveHolder, guardHolder);
         windows->setWindowFloating(windowId, true);
     }
 }
@@ -5089,6 +5267,7 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
         return;
     }
     const ViewId vid = window.isValid() ? PhosphorHost::toViewId(window) : resolveViewByWindowId(stableId);
+    const QString dropPreMoveScreen = vid.isValid() ? m_pendingDropCrossings.take(tileHolderFor(vid).raw) : QString{};
     const QString dragId = dragIdFor(vid, stableId);
     const int cursorX = m_compositor ? static_cast<int>(std::lround(m_compositor->input().pointerX())) : 0;
     const int cursorY = m_compositor ? static_cast<int>(std::lround(m_compositor->input().pointerY())) : 0;
@@ -5112,7 +5291,7 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
     m_transport->callAsync(
         this, QString(PhosphorProtocol::Service::Interface::WindowDrag), QStringLiteral("endDrag"),
         QVariantList{dragId, cursorX, cursorY, modifiers, mouseButtons, effectiveCancelled},
-        [this, fallbackVid = vid, fallbackDragId = dragId, effectiveCancelled, isFloatOfUser,
+        [this, fallbackVid = vid, fallbackDragId = dragId, effectiveCancelled, isFloatOfUser, dropPreMoveScreen,
          start = m_moveStart](const PhosphorCompositor::TransportReply& reply) {
             if (!reply.ok || !m_compositor || reply.count() < 1) {
                 return;
@@ -5192,6 +5371,14 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
                     (void)m_compositor->setViewFloating(targetVid, true);
                 }
             }
+            if (!dropPreMoveScreen.isEmpty() && outcome.action != PhosphorProtocol::DragOutcome::ApplySnap) {
+                const QString currentScreen = screenIdForView(targetVid);
+                if (!currentScreen.isEmpty()
+                    && !PhosphorIdentity::VirtualScreenId::samePhysical(dropPreMoveScreen, currentScreen)) {
+                    handleWindowScreenCrossing(targetVid, dropPreMoveScreen, currentScreen);
+                    evaluateWindowRules(targetVid, /*isInitialOpen=*/false);
+                }
+            }
         });
 }
 
@@ -5209,6 +5396,7 @@ void PlacementController::onSettleVerdicts(const PhosphorProtocol::OutputSettleV
     if (!m_compositor || !m_running) {
         return;
     }
+    const QScopedValueRollback<bool> settleGuard(m_applyingSettleVerdicts, true);
     const QPointer<PlacementController> self(this);
     for (const auto& verdict : verdicts) {
         if (!self || !m_running || !m_compositor) {
@@ -5249,6 +5437,10 @@ void PlacementController::onScreenChangeFinished()
             }
         }
     }
+    if (!m_host.outputs().isEmpty()) {
+        m_userCrossedFromDuringSettle.clear();
+    }
+    executePendingOutputMoves();
 }
 
 // ── Static PlacementObserver trampolines ─────────────────────────────────────
@@ -5307,6 +5499,30 @@ void PlacementController::cbViewGeometryChanged(void* userData, ViewId id, const
 void PlacementController::cbLayoutEndedByOrder(void* userData, ViewId id)
 {
     static_cast<PlacementController*>(userData)->handleLayoutEndedByOrder(id);
+}
+
+void PlacementController::cbViewOutputOrderAboutToRun(void* userData, ViewId id, OutputId targetOutput,
+                                                      WorkspaceId targetWorkspace, bool movesWholeGroup)
+{
+    static_cast<PlacementController*>(userData)->handleViewOutputOrderAboutToRun(id, targetOutput, targetWorkspace,
+                                                                                 movesWholeGroup);
+}
+
+void PlacementController::cbViewOutputOrderFinished(void* userData, ViewId id, OutputId targetOutput,
+                                                    WorkspaceId targetWorkspace, bool movesWholeGroup, bool succeeded)
+{
+    static_cast<PlacementController*>(userData)->handleViewOutputOrderFinished(id, targetOutput, targetWorkspace,
+                                                                               movesWholeGroup, succeeded);
+}
+
+void PlacementController::cbViewGeometryChosen(void* userData, ViewId id)
+{
+    static_cast<PlacementController*>(userData)->handleViewGeometryChosen(id);
+}
+
+void PlacementController::cbViewJoinedTabGroup(void* userData, ViewId id)
+{
+    static_cast<PlacementController*>(userData)->handleViewJoinedTabGroup(id);
 }
 
 void PlacementController::cbViewFocusChanged(void* userData, ViewId id)
@@ -6011,6 +6227,7 @@ int PlacementController::routeToWorkspace(const QString& windowId, const Phospho
     if (!ruled.isEmpty() && screenId) {
         *screenId = ruled;
     }
+    const QScopedValueRollback<bool> suppress(m_suppressUserOrderTracking, true);
     (void)m_compositor->moveViewToWorkspace(m_compositor->shownTabFor(id), workspace);
     return position;
 }
@@ -6040,6 +6257,7 @@ void PlacementController::routeByRules(ViewId id)
     const bool isInState = m_compositor->isViewFullscreen(id) || m_compositor->isViewMaximized(id);
     if (live->output != output) {
         // The engine hears of the window when it opens there, and not of a move.
+        const QScopedValueRollback<bool> suppress(m_suppressUserOrderTracking, true);
         m_pendingEngineScreen.insert(id.raw, screenIdForOutput(output));
         (void)m_compositor->moveViewToOutput(id, output);
         m_pendingEngineScreen.remove(id.raw);
@@ -6321,6 +6539,7 @@ PlacementController::OpeningPlace PlacementController::refreshedPlace(OpeningPla
     if (const ViewHot* const vh = m_compositor->views().hot(place.view);
         vh && vh->workspace != place.workspaceBefore && isDialogOrChild(place.view)) {
         // The client gave the window a parent after its first configure. A dialog stays with its parent.
+        const QScopedValueRollback<bool> suppress(m_suppressUserOrderTracking, true);
         (void)m_compositor->moveViewToWorkspace(place.view, place.workspaceBefore);
     }
     if (place.isZone) {
@@ -6395,6 +6614,7 @@ void PlacementController::takeOpeningPlace(const OpeningPlace& place)
         const bool isElsewhere = place.output.isValid() && place.output != vh->output;
         updateZoneFrame(id, RectI{});
         if (isElsewhere) {
+            const QScopedValueRollback<bool> suppress(m_suppressUserOrderTracking, true);
             (void)m_compositor->moveViewToOutput(id, place.output);
         }
         return;
@@ -6581,6 +6801,42 @@ void PlacementController::handleViewUnmapped(ViewId id)
     m_reportedFrames.remove(id.raw);
     m_skippedTiles.remove(id.raw);
     m_reportedMinSizes.remove(id.raw);
+    if (m_pendingOutputMoves.contains(id.raw)) {
+        ViewId survivor;
+        if (closing && closing->tabGroup.isValid()) {
+            if (const TabGroupCold* const group = m_compositor->tabGroups().cold(closing->tabGroup)) {
+                for (const ViewId tab : group->views) {
+                    if (tab != id) {
+                        if (const ViewHot* const tabVh = m_compositor->views().hot(tab); tabVh && tabVh->mapped) {
+                            survivor = tab;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!survivor.isValid() && m_compositor) {
+            for (auto it = m_tileHolders.cbegin(); it != m_tileHolders.cend(); ++it) {
+                if (it.value() == id.raw && it.key() != id.raw) {
+                    const ViewId tab{it.key()};
+                    if (const ViewHot* const tabVh = m_compositor->views().hot(tab); tabVh && tabVh->mapped) {
+                        survivor = tab;
+                        break;
+                    }
+                }
+            }
+        }
+        if (survivor.isValid()) {
+            transferPendingOutputMove(id, survivor);
+        } else {
+            m_pendingOutputMoves.remove(id.raw);
+            m_placementOrderEpoch.remove(id.raw);
+        }
+    } else {
+        m_placementOrderEpoch.remove(id.raw);
+    }
+    m_userCrossedFromDuringSettle.remove(id.raw);
+    m_pendingDropCrossings.remove(id.raw);
     m_tileHolders.remove(id.raw);
     m_pendingEngineScreen.remove(id.raw);
     m_floatingViews.remove(id.raw);
@@ -6675,6 +6931,13 @@ void PlacementController::handleViewUnmapped(ViewId id)
 void PlacementController::handleViewDestroyed(ViewId id)
 {
     handleViewUnmapped(id);
+    m_pendingOutputMoves.remove(id.raw);
+    m_placementOrderEpoch.remove(id.raw);
+    m_userCrossedFromDuringSettle.remove(id.raw);
+    m_pendingDropCrossings.remove(id.raw);
+    if (m_screenChangeHandler) {
+        m_screenChangeHandler->clearUserOutputMove(PhosphorHost::toWindowId(id));
+    }
     m_unmappedOwnFrames.remove(id.raw);
     m_viewIdTexts.erase(id);
     m_reportedFrames.remove(id.raw);
@@ -6738,10 +7001,13 @@ void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geom
     }
     if (screenChanged) {
         const QString pendingEngine = takePendingEngineScreen(id, currentScreen);
+        const ViewId holder = tileHolderFor(id);
         if (pendingEngine == currentScreen) {
             // Engine-initiated layout transaction already accounts for the destination screen.
         } else if (m_screenChangeHandler && m_screenChangeHandler->isScreenChangeInProgress()) {
-            m_screenChangeHandler->deferCrossing(PhosphorHost::toWindowId(id), prevScreen);
+            if (!hasActiveUserOutputOrder(holder) && !m_pendingOutputMoves.contains(holder.raw)) {
+                m_screenChangeHandler->deferCrossing(PhosphorHost::toWindowId(id), prevScreen);
+            }
         } else if (!m_dragTracker || m_dragTracker->draggedWindow() != PhosphorHost::toWindowId(id)) {
             handleWindowScreenCrossing(id, prevScreen, currentScreen);
         }
@@ -6769,15 +7035,528 @@ void PlacementController::handleLayoutEndedByOrder(ViewId id)
     evaluateWindowRules(id, /*isInitialOpen=*/false);
 }
 
+bool PlacementController::hasActiveUserOutputOrder(ViewId holder) const noexcept
+{
+    if (!holder.isValid()) {
+        return false;
+    }
+    for (const ActiveUserOutputOrder& order : m_activeUserOutputOrders) {
+        if (order.tracked && order.holder == holder) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void PlacementController::handleViewOutputOrderAboutToRun(ViewId id, OutputId targetOutput, WorkspaceId targetWorkspace,
+                                                          bool movesWholeGroup)
+{
+    if (!m_running || !m_compositor) {
+        return;
+    }
+    if (m_suppressUserOrderTracking || m_openingView == id) {
+        m_activeUserOutputOrders.push_back(ActiveUserOutputOrder{});
+        return;
+    }
+    const ViewId shown = m_compositor->shownTabFor(id);
+    // An order for a hidden tab alone does not move the group and must not replace or remove the group's order.
+    if (!movesWholeGroup && shown != id) {
+        m_activeUserOutputOrders.push_back(ActiveUserOutputOrder{});
+        return;
+    }
+    const ViewId holder = tileHolderFor(id);
+    if (!holder.isValid()) {
+        m_activeUserOutputOrders.push_back(ActiveUserOutputOrder{});
+        return;
+    }
+    const ViewHot* const shownVh = m_compositor->views().hot(shown);
+    if (!shownVh) {
+        m_activeUserOutputOrders.push_back(ActiveUserOutputOrder{});
+        return;
+    }
+    if (!shownVh->mapped && m_openingPlaces.contains(shown.raw)) {
+        giveBackPlace(m_openingPlaces.take(shown.raw));
+    }
+    const bool settling = m_screenChangeHandler && m_screenChangeHandler->isScreenChangeInProgress();
+    const bool hasPending = m_pendingOutputMoves.contains(holder.raw);
+    if (!settling) {
+        m_userCrossedFromDuringSettle.remove(holder.raw);
+        if (hasPending) {
+            cancelPendingOutputMove(holder, /*markTouched=*/false, /*deferCrossingFromPreMove=*/false);
+        } else {
+            ++m_placementOrderEpoch[holder.raw];
+        }
+        m_activeUserOutputOrders.push_back(ActiveUserOutputOrder{});
+        return;
+    }
+    const QString targetScreen = screenIdForOutput(targetOutput);
+    const EnginePlace enginePlace = enginePlaceFor(holder);
+    const bool engineMatchesTarget = !enginePlace.isHeld || enginePlace.screenId.isEmpty() || targetScreen.isEmpty()
+        || PhosphorIdentity::VirtualScreenId::samePhysical(enginePlace.screenId, targetScreen);
+    if (!hasPending && shownVh->mapped && shownVh->output == targetOutput
+        && (!targetWorkspace.isValid() || shownVh->workspace == targetWorkspace) && engineMatchesTarget) {
+        if (m_screenChangeHandler) {
+            m_screenChangeHandler->noteUserTouched(PhosphorHost::toWindowId(holder));
+            if (const ViewHot* const holderVh = m_compositor->views().hot(holder)) {
+                if (const TabGroupCold* const group = m_compositor->tabGroups().cold(holderVh->tabGroup)) {
+                    for (const ViewId tab : group->views) {
+                        if (tab != holder) {
+                            m_screenChangeHandler->noteUserTouched(PhosphorHost::toWindowId(tab));
+                        }
+                    }
+                }
+            }
+            if (shown != holder) {
+                m_screenChangeHandler->noteUserTouched(PhosphorHost::toWindowId(shown));
+            }
+        }
+        ++m_placementOrderEpoch[holder.raw];
+        m_activeUserOutputOrders.push_back(ActiveUserOutputOrder{});
+        return;
+    }
+    m_userCrossedFromDuringSettle.remove(holder.raw);
+    const std::optional<PendingOutputMove> prevPending =
+        hasPending ? std::optional<PendingOutputMove>{m_pendingOutputMoves.value(holder.raw)} : std::nullopt;
+    if (m_screenChangeHandler) {
+        m_screenChangeHandler->noteUserOutputMove(PhosphorHost::toWindowId(holder));
+        if (const ViewHot* const holderVh = m_compositor->views().hot(holder)) {
+            if (const TabGroupCold* const group = m_compositor->tabGroups().cold(holderVh->tabGroup)) {
+                for (const ViewId tab : group->views) {
+                    m_screenChangeHandler->noteUserOutputMove(PhosphorHost::toWindowId(tab));
+                }
+            }
+        }
+        if (shown != holder) {
+            m_screenChangeHandler->noteUserOutputMove(PhosphorHost::toWindowId(shown));
+        }
+    }
+    PendingOutputMove& pending = m_pendingOutputMoves[holder.raw];
+    if (!hasPending) {
+        pending.preMoveOutput = shownVh->output;
+        QString preScreen = screenIdForView(shown);
+        if (preScreen.isEmpty()) {
+            if (const auto offIt = m_screensThatAreOff.find(shownVh->output.raw); offIt != m_screensThatAreOff.end()) {
+                preScreen = offIt->second;
+            } else if (const OutputCold* const oc = m_compositor->outputs().cold(shownVh->output)) {
+                preScreen = PhosphorScreens::ScreenIdentity::idForName(utf8ToQString(oc->name));
+            }
+        }
+        pending.preMoveScreen = preScreen;
+        pending.preMoveEngineScreen = enginePlace.screenId;
+    }
+    if (targetOutput != pending.preMoveOutput
+        || (!targetScreen.isEmpty() && !pending.preMoveScreen.isEmpty()
+            && !PhosphorIdentity::VirtualScreenId::samePhysical(targetScreen, pending.preMoveScreen))) {
+        pending.crossedOtherOutput = true;
+    }
+    pending.targetOutput = targetOutput;
+    if (const OutputCold* const targetCold = m_compositor->outputs().cold(targetOutput)) {
+        pending.targetOutputName = utf8ToQString(targetCold->name);
+    }
+    pending.targetWorkspace = targetWorkspace;
+    pending.movedTab = shown;
+    pending.orderEpoch = ++m_placementOrderEpoch[holder.raw];
+    pending.waitingForDragEnd = false;
+    m_activeUserOutputOrders.push_back(ActiveUserOutputOrder{holder, prevPending, /*tracked=*/true});
+}
+
+void PlacementController::handleViewOutputOrderFinished(ViewId /*id*/, OutputId /*targetOutput*/,
+                                                        WorkspaceId /*targetWorkspace*/, bool /*movesWholeGroup*/,
+                                                        bool succeeded)
+{
+    if (m_activeUserOutputOrders.isEmpty()) {
+        return;
+    }
+    const ActiveUserOutputOrder active = m_activeUserOutputOrders.takeLast();
+    if (!active.tracked || !active.holder.isValid()) {
+        return;
+    }
+    if (!succeeded) {
+        if (active.previousPending.has_value()) {
+            if (m_compositor && m_compositor->views().alive(active.holder)) {
+                PendingOutputMove restored = *active.previousPending;
+                restored.orderEpoch = m_placementOrderEpoch.value(active.holder.raw);
+                m_pendingOutputMoves.insert(active.holder.raw, std::move(restored));
+            }
+        } else {
+            cancelPendingOutputMove(active.holder, /*markTouched=*/false, /*deferCrossingFromPreMove=*/false);
+        }
+    }
+}
+
+void PlacementController::handleViewGeometryChosen(ViewId id)
+{
+    if (!m_running || !m_compositor || m_suppressUserOrderTracking || m_openingView == id) {
+        return;
+    }
+    if (m_compositor->shownTabFor(id) != id) {
+        return;
+    }
+    cancelPendingOutputMove(id, /*markTouched=*/true, /*deferCrossingFromPreMove=*/true);
+}
+
+void PlacementController::handleViewJoinedTabGroup(ViewId id)
+{
+    if (!m_running || !m_compositor || m_suppressUserOrderTracking) {
+        return;
+    }
+    const ViewId holder = tileHolderFor(id);
+    if (const ViewHot* const vh = m_compositor->views().hot(id); vh && vh->tabGroup.isValid()) {
+        if (holder != id) {
+            if (m_screenChangeHandler) {
+                const PhosphorCompositor::WindowId wid = PhosphorHost::toWindowId(id);
+                m_screenChangeHandler->clearUserOutputMove(wid);
+                m_screenChangeHandler->noteUserTouched(wid);
+                m_screenChangeHandler->clearDeferredCrossing(wid);
+            }
+            return;
+        }
+        if (const TabGroupCold* const group = m_compositor->tabGroups().cold(vh->tabGroup)) {
+            ViewId survivor;
+            for (const ViewId tab : group->views) {
+                if (tab != id) {
+                    if (const ViewHot* const tabVh = m_compositor->views().hot(tab); tabVh && tabVh->mapped) {
+                        survivor = tab;
+                        break;
+                    }
+                }
+            }
+            if (survivor.isValid()) {
+                if (m_pendingOutputMoves.contains(id.raw)) {
+                    transferPendingOutputMove(id, survivor);
+                    if (const auto movedIt = m_pendingOutputMoves.find(survivor.raw);
+                        movedIt != m_pendingOutputMoves.end()) {
+                        movedIt->movedTab = survivor;
+                    }
+                }
+                if (m_screenChangeHandler) {
+                    const PhosphorCompositor::WindowId wid = PhosphorHost::toWindowId(id);
+                    m_screenChangeHandler->clearUserOutputMove(wid);
+                    m_screenChangeHandler->noteUserTouched(wid);
+                    m_screenChangeHandler->clearDeferredCrossing(wid);
+                }
+                m_userCrossedFromDuringSettle.remove(id.raw);
+                m_pendingDropCrossings.remove(id.raw);
+                return;
+            }
+        }
+    }
+    cancelPendingOutputMove(id, /*markTouched=*/true, /*deferCrossingFromPreMove=*/false, /*clearDeferred=*/true);
+}
+
+void PlacementController::cancelPendingOutputMove(ViewId id, bool markTouched, bool deferCrossingFromPreMove,
+                                                  bool clearDeferred)
+{
+    if (!m_compositor || !id.isValid()) {
+        return;
+    }
+    const ViewId holder = tileHolderFor(id);
+    if (!holder.isValid()) {
+        return;
+    }
+    ++m_placementOrderEpoch[holder.raw];
+    const auto it = m_pendingOutputMoves.find(holder.raw);
+    const bool hadPending = (it != m_pendingOutputMoves.end());
+    const PendingOutputMove old = hadPending ? it.value() : PendingOutputMove{};
+    if (hadPending) {
+        m_pendingOutputMoves.erase(it);
+    }
+    m_pendingDropCrossings.remove(holder.raw);
+    if (!m_screenChangeHandler) {
+        return;
+    }
+    const ViewId shown = m_compositor->shownTabFor(holder);
+    const auto updateTab = [&](ViewId tab) {
+        const PhosphorCompositor::WindowId wid = PhosphorHost::toWindowId(tab);
+        m_screenChangeHandler->clearUserOutputMove(wid);
+        if (markTouched) {
+            m_screenChangeHandler->noteUserTouched(wid);
+        }
+        if (clearDeferred) {
+            m_screenChangeHandler->clearDeferredCrossing(wid);
+        }
+    };
+    updateTab(holder);
+    if (const ViewHot* const holderVh = m_compositor->views().hot(holder)) {
+        if (const TabGroupCold* const group = m_compositor->tabGroups().cold(holderVh->tabGroup)) {
+            for (const ViewId tab : group->views) {
+                if (tab != holder) {
+                    updateTab(tab);
+                }
+            }
+        }
+    }
+    if (shown != holder) {
+        updateTab(shown);
+    }
+    if (clearDeferred) {
+        m_userCrossedFromDuringSettle.remove(holder.raw);
+    }
+    if (deferCrossingFromPreMove && hadPending && !old.preMoveScreen.isEmpty()) {
+        if (m_screenChangeHandler->isScreenChangeInProgress()) {
+            m_screenChangeHandler->deferCrossing(PhosphorHost::toWindowId(shown), old.preMoveScreen);
+            m_userCrossedFromDuringSettle.insert(holder.raw, old.preMoveScreen);
+        } else {
+            const PhosphorCompositor::WindowId dragged =
+                m_dragTracker ? m_dragTracker->draggedWindow() : PhosphorCompositor::WindowId{};
+            if (dragged.isValid()
+                && (dragged == PhosphorHost::toWindowId(shown) || dragged == PhosphorHost::toWindowId(id))) {
+                m_pendingDropCrossings.insert(holder.raw, old.preMoveScreen);
+            } else {
+                const QString currentScreen = screenIdForView(shown);
+                if (!currentScreen.isEmpty() && currentScreen != old.preMoveScreen
+                    && !PhosphorIdentity::VirtualScreenId::samePhysical(old.preMoveScreen, currentScreen)) {
+                    handleWindowScreenCrossing(shown, old.preMoveScreen, currentScreen);
+                    evaluateWindowRules(shown, /*isInitialOpen=*/false);
+                }
+            }
+        }
+    } else if (deferCrossingFromPreMove && !hadPending && m_screenChangeHandler->isScreenChangeInProgress()) {
+        const EnginePlace place = enginePlaceFor(holder);
+        if (place.isHeld && !place.screenId.isEmpty()) {
+            m_userCrossedFromDuringSettle.insert(holder.raw, place.screenId);
+        }
+    }
+}
+
+void PlacementController::transferPendingOutputMove(ViewId fromHolder, ViewId toHolder)
+{
+    if (!fromHolder.isValid() || !toHolder.isValid() || fromHolder == toHolder) {
+        return;
+    }
+    if (const auto it = m_pendingOutputMoves.find(fromHolder.raw); it != m_pendingOutputMoves.end()) {
+        PendingOutputMove moved = it.value();
+        m_pendingOutputMoves.erase(it);
+        const std::uint64_t nextEpoch =
+            std::max(m_placementOrderEpoch.value(fromHolder.raw), m_placementOrderEpoch.value(toHolder.raw)) + 1;
+        m_placementOrderEpoch.insert(toHolder.raw, nextEpoch);
+        m_placementOrderEpoch.remove(fromHolder.raw);
+        moved.orderEpoch = nextEpoch;
+        m_pendingOutputMoves.insert(toHolder.raw, std::move(moved));
+    }
+}
+
+void PlacementController::executePendingOutputMoves()
+{
+    if (!m_running || !m_compositor || m_pendingOutputMoves.isEmpty()) {
+        return;
+    }
+    // Keep pending orders while no output is enabled (for example when all outputs go away for a moment).
+    if (m_host.outputs().isEmpty()) {
+        return;
+    }
+    const QList<std::uint64_t> keys = m_pendingOutputMoves.keys();
+    const QPointer<PlacementController> self(this);
+    for (const std::uint64_t holderRaw : keys) {
+        if (!self || !m_running || !m_compositor) {
+            return;
+        }
+        const auto it = m_pendingOutputMoves.find(holderRaw);
+        if (it == m_pendingOutputMoves.end()) {
+            continue;
+        }
+        const ViewId holder{holderRaw};
+        const ViewId shown = m_compositor->shownTabFor(holder);
+        const ViewHot* const shownVh = m_compositor->views().hot(shown);
+        const bool dragging = (shownVh && shownVh->interactiveMoving)
+            || (m_dragTracker && m_dragTracker->draggedWindow() == PhosphorHost::toWindowId(shown));
+        if (dragging) {
+            it->waitingForDragEnd = true;
+            continue;
+        }
+        const PendingOutputMove pending = it.value();
+        m_pendingOutputMoves.erase(it);
+        executePendingOutputMove(holder, pending);
+    }
+}
+
+void PlacementController::executePendingOutputMove(ViewId holder, const PendingOutputMove& pending)
+{
+    if (!m_running || !m_compositor || !holder.isValid() || !m_compositor->views().alive(holder)) {
+        return;
+    }
+    if (m_placementOrderEpoch.value(holder.raw) != pending.orderEpoch) {
+        return;
+    }
+    const ViewId shown = m_compositor->shownTabFor(holder);
+    const ViewHot* vh = m_compositor->views().hot(shown);
+    if (!vh || !vh->mapped) {
+        return;
+    }
+
+    OutputId resolvedTarget;
+    if (pending.targetOutput.isValid() && m_compositor->outputs().alive(pending.targetOutput)) {
+        resolvedTarget = pending.targetOutput;
+    } else if (!pending.targetOutputName.isEmpty()) {
+        const QByteArray nameUtf8 = pending.targetOutputName.toUtf8();
+        resolvedTarget = m_compositor->outputByName(
+            std::string_view(nameUtf8.constData(), static_cast<std::size_t>(nameUtf8.size())));
+    }
+
+    const OutputHot* const targetOh = resolvedTarget.isValid() ? m_compositor->outputs().hot(resolvedTarget) : nullptr;
+    if (targetOh && !targetOh->enabled) {
+        if (vh->output != resolvedTarget) {
+            const QScopedValueRollback<bool> suppress(m_suppressUserOrderTracking, true);
+            (void)m_compositor->moveViewToOutput(shown, resolvedTarget);
+        }
+        const QString canonicalId = canonicalIdForView(holder);
+        if (!canonicalId.isEmpty() && m_runtime && m_runtime->windowTracker()) {
+            for (PhosphorEngine::PlacementEngineBase* const engine :
+                 std::array<PhosphorEngine::PlacementEngineBase*, 3>{
+                     m_runtime->windowTracker()->snapEngine(),
+                     qobject_cast<PhosphorEngine::PlacementEngineBase*>(m_runtime->autotileEngine()),
+                     qobject_cast<PhosphorEngine::PlacementEngineBase*>(m_runtime->scrollEngine()),
+                 }) {
+                if (engine) {
+                    engine->releaseWindowOffScreen(canonicalId, QString());
+                }
+            }
+        }
+        if (m_tilingHandler && !canonicalId.isEmpty()) {
+            m_tilingHandler->clearWindowTiledAllScreens(canonicalId);
+            syncTiledStates();
+        }
+        queueZoneFrames();
+        m_pendingOutputMoves.insert(holder.raw, pending);
+        return;
+    }
+
+    const QScopedValueRollback<bool> suppress(m_suppressUserOrderTracking, true);
+    if (targetOh && targetOh->enabled) {
+        const QString targetScreen = screenIdForOutput(resolvedTarget);
+        if (targetScreen.isEmpty()) {
+            return;
+        }
+        const EnginePlace place = enginePlaceFor(shown);
+        const QString fromScreen = (place.isHeld && !place.screenId.isEmpty()) ? place.screenId : pending.preMoveScreen;
+        const auto collectPendingMembers = [&]() {
+            QList<std::uint64_t> members;
+            members.append(shown.raw);
+            if (holder != shown) {
+                members.append(holder.raw);
+            }
+            if (vh && vh->tabGroup.isValid()) {
+                if (const TabGroupCold* const group = m_compositor->tabGroups().cold(vh->tabGroup)) {
+                    for (const ViewId tab : group->views) {
+                        if (tab.isValid() && !members.contains(tab.raw)) {
+                            members.append(tab.raw);
+                        }
+                    }
+                }
+            }
+            return members;
+        };
+        const bool needsWorkspace = pending.targetWorkspace.isValid()
+            && m_compositor->workspaces().alive(pending.targetWorkspace) && vh->workspace != pending.targetWorkspace;
+        if (needsWorkspace) {
+            const QList<std::uint64_t> members = collectPendingMembers();
+            for (const std::uint64_t raw : members) {
+                m_pendingEngineScreen.insert(raw, targetScreen);
+            }
+            (void)m_compositor->moveViewToWorkspace(shown, pending.targetWorkspace);
+            for (const std::uint64_t raw : members) {
+                m_pendingEngineScreen.remove(raw);
+            }
+            vh = m_compositor->views().hot(shown);
+            if (!vh || !vh->mapped) {
+                return;
+            }
+        }
+        const LayoutTransactionEntry* const waitingTx = m_compositor->layoutTransactions().entryFor(shown);
+        const OutputId txOutput = waitingTx
+            ? (waitingTx->output.isValid() ? waitingTx->output
+                                           : m_compositor->outputForFrame(waitingTx->targetGeometry))
+            : OutputId{};
+        const bool waitingForOtherOutput = waitingTx && txOutput != resolvedTarget;
+        if (vh->output != resolvedTarget || waitingForOtherOutput) {
+            const QList<std::uint64_t> members = collectPendingMembers();
+            for (const std::uint64_t raw : members) {
+                m_pendingEngineScreen.insert(raw, targetScreen);
+            }
+            (void)m_compositor->moveViewToOutput(shown, resolvedTarget);
+            for (const std::uint64_t raw : members) {
+                m_pendingEngineScreen.remove(raw);
+            }
+            vh = m_compositor->views().hot(shown);
+            if (!vh || !vh->mapped) {
+                return;
+            }
+        }
+        if (!fromScreen.isEmpty() && fromScreen != targetScreen
+            && !PhosphorIdentity::VirtualScreenId::samePhysical(fromScreen, targetScreen)) {
+            handleWindowScreenCrossing(shown, fromScreen, targetScreen);
+            evaluateWindowRules(shown, /*isInitialOpen=*/false);
+        } else if (place.isHeld) {
+            if (place.isTiling()) {
+                layOutAgain(shown);
+            } else if (pending.crossedOtherOutput && m_runtime && m_runtime->windowTracker()) {
+                if (auto* const snap = m_runtime->windowTracker()->snapEngine()) {
+                    snap->uncommitSnap(canonicalIdForView(holder));
+                }
+                updateZoneFrame(holder, RectI{});
+                queueZoneFrames();
+                evaluateWindowRules(shown, /*isInitialOpen=*/false);
+            }
+        } else {
+            if (!vh->floating || vh->floatsWithoutChoice) {
+                announceOpenWindows({engineScreenForView(shown)}, {holder.raw});
+            }
+            evaluateWindowRules(shown, /*isInitialOpen=*/false);
+        }
+        return;
+    }
+
+    // Target output was removed for good: sync the engine to the view's current live output so no stale place remains.
+    const QString currentScreen = screenIdForView(shown);
+    if (currentScreen.isEmpty()) {
+        return;
+    }
+    const EnginePlace place = enginePlaceFor(shown);
+    const QString fromScreen = (place.isHeld && !place.screenId.isEmpty()) ? place.screenId : pending.preMoveScreen;
+    if (!fromScreen.isEmpty() && fromScreen != currentScreen
+        && !PhosphorIdentity::VirtualScreenId::samePhysical(fromScreen, currentScreen)) {
+        handleWindowScreenCrossing(shown, fromScreen, currentScreen);
+        evaluateWindowRules(shown, /*isInitialOpen=*/false);
+    } else if (place.isHeld) {
+        if (place.isTiling()) {
+            layOutAgain(shown);
+        } else if (pending.crossedOtherOutput && m_runtime && m_runtime->windowTracker()) {
+            if (auto* const snap = m_runtime->windowTracker()->snapEngine()) {
+                snap->uncommitSnap(canonicalIdForView(holder));
+            }
+            updateZoneFrame(holder, RectI{});
+            queueZoneFrames();
+            evaluateWindowRules(shown, /*isInitialOpen=*/false);
+        }
+    } else {
+        if (!vh->floating || vh->floatsWithoutChoice) {
+            announceOpenWindows({engineScreenForView(shown)}, {holder.raw});
+        }
+        evaluateWindowRules(shown, /*isInitialOpen=*/false);
+    }
+}
+
 void PlacementController::handleViewFocusChanged(ViewId id)
 {
     if (m_compositor && m_runtime && id.isValid()) {
         if (const ViewCold* const vc = m_compositor->views().cold(id)) {
             // The engine shortcuts act on the window that is active here, and the engine knows a tab group by the
             // tab that holds its tile.
-            const ViewCold* const holder = m_compositor->views().cold(tileHolderFor(id));
+            const ViewId holderId = tileHolderFor(id);
+            const ViewCold* const holder = m_compositor->views().cold(holderId);
             const QString stableId = utf8ToQString(holder ? holder->stableId : vc->stableId);
-            const QString screenId = engineScreenForView(id);
+            QString screenId = engineScreenForView(id);
+            if (m_screenChangeHandler && m_screenChangeHandler->isScreenChangeInProgress()) {
+                if (const auto pendingIt = m_pendingOutputMoves.constFind(holderId.raw);
+                    pendingIt != m_pendingOutputMoves.cend()) {
+                    const EnginePlace place = enginePlaceFor(holderId);
+                    if (place.isHeld && !place.screenId.isEmpty()) {
+                        screenId = place.screenId;
+                    } else if (!pendingIt->preMoveScreen.isEmpty()) {
+                        screenId = pendingIt->preMoveScreen;
+                    }
+                }
+            }
             if (auto* wt = m_runtime->windowTracker()) {
                 wt->windowActivated(stableId, screenId);
             }
@@ -6887,11 +7666,16 @@ void PlacementController::handleViewStateChanged(ViewId id)
                         syncTiledStates();
                     }
                     const QPointer<PlacementController> self(this);
+                    const ViewId floatHolder = tileHolderFor(id);
+                    const bool hasPendingOutputMove = m_pendingOutputMoves.contains(floatHolder.raw);
                     // On a workspace that does not show, the engine keeps the zone of a float.
                     bool hasKeptZone = false;
                     if (auto* wt = m_runtime->windowTracker()) {
                         if (!canonicalId.isEmpty()) {
                             hasKeptZone = !nowFloating && !wt->getZoneForWindow(canonicalId).isEmpty();
+                            const QScopedValueRollback<ViewId> floatToggleGuard(
+                                m_floatTogglePendingMoveHolder,
+                                hasPendingOutputMove ? floatHolder : m_floatTogglePendingMoveHolder);
                             // A tab takes the float of its group. The engine hears only of a float that the user made.
                             if (!nowFloating || !vh->floatsWithoutChoice || enginePlaceFor(id).isHeld) {
                                 reportChoice(id, nowFloating, /*isForAll=*/!isOfDialog);
@@ -6906,7 +7690,7 @@ void PlacementController::handleViewStateChanged(ViewId id)
                     if (nowFloating && m_compositor->shownTabFor(id) == id) {
                         giveFloatItsFrame(id);
                     }
-                    if (hasKeptZone) {
+                    if (hasKeptZone && !hasPendingOutputMove) {
                         giveKeptZoneItsFrame(id);
                     }
                     if (!nowFloating && m_tilingHandler && !canonicalId.isEmpty() && !enginePlaceFor(id).isHeld) {
@@ -7317,6 +8101,27 @@ void PlacementController::layOutAgain(ViewId id)
 
 void PlacementController::handleViewMoveResizeFinished(ViewId id, bool isResize, bool cancelled)
 {
+    if (!isResize && m_compositor) {
+        if (!cancelled) {
+            cancelPendingOutputMove(id, /*markTouched=*/true, /*deferCrossingFromPreMove=*/true);
+        } else {
+            const ViewId holder = tileHolderFor(id);
+            if (const auto it = m_pendingOutputMoves.find(holder.raw);
+                it != m_pendingOutputMoves.end() && it->waitingForDragEnd) {
+                it->waitingForDragEnd = false;
+                if (!m_screenChangeHandler || !m_screenChangeHandler->isScreenChangeInProgress()) {
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this]() {
+                            if (!m_screenChangeHandler || !m_screenChangeHandler->isScreenChangeInProgress()) {
+                                executePendingOutputMoves();
+                            }
+                        },
+                        Qt::QueuedConnection);
+                }
+            }
+        }
+    }
     const QScopedValueRollback<std::optional<bool>> moveEndGuard(
         m_moveEndCancelled, isResize ? std::optional<bool>{} : std::optional<bool>{cancelled});
     m_host.notifyWindowMoveResizeEnded(id, isResize);
@@ -8072,6 +8877,75 @@ void PlacementController::handleTabGroupsChanged()
 {
     const QHash<std::uint64_t, std::uint64_t> previousHolders = m_tileHolders;
     syncTabGroupTiles();
+    if (m_running && m_compositor && !m_pendingOutputMoves.isEmpty()) {
+        const QList<std::uint64_t> pendingHolders = m_pendingOutputMoves.keys();
+        for (const std::uint64_t oldHolderRaw : pendingHolders) {
+            const auto pendingIt = m_pendingOutputMoves.find(oldHolderRaw);
+            if (pendingIt == m_pendingOutputMoves.end()) {
+                continue;
+            }
+            const ViewId oldHolder{oldHolderRaw};
+            const ViewHot* const oldVh = m_compositor->views().hot(oldHolder);
+            const bool oldAliveMapped = oldVh && oldVh->mapped;
+            if (oldAliveMapped) {
+                const ViewId newHolder = tileHolderFor(oldHolder);
+                if (newHolder.isValid() && newHolder != oldHolder) {
+                    transferPendingOutputMove(oldHolder, newHolder);
+                } else {
+                    const ViewId movedTab = pendingIt->movedTab;
+                    const ViewHot* const movedVh = movedTab.isValid() ? m_compositor->views().hot(movedTab) : nullptr;
+                    if (!movedVh || !movedVh->mapped || tileHolderFor(movedTab) != oldHolder) {
+                        pendingIt->movedTab = m_compositor->shownTabFor(oldHolder);
+                    }
+                }
+                continue;
+            }
+            ViewId survivor;
+            const ViewId movedTab = pendingIt->movedTab;
+            if (movedTab.isValid() && movedTab != oldHolder) {
+                if (const ViewHot* const movedVh = m_compositor->views().hot(movedTab); movedVh && movedVh->mapped) {
+                    survivor = movedTab;
+                }
+            }
+            if (!survivor.isValid()) {
+                for (auto prevIt = previousHolders.cbegin(); prevIt != previousHolders.cend(); ++prevIt) {
+                    if (prevIt.value() == oldHolderRaw && prevIt.key() != oldHolderRaw) {
+                        const ViewId candidate{prevIt.key()};
+                        if (const ViewHot* const candVh = m_compositor->views().hot(candidate);
+                            candVh && candVh->mapped) {
+                            survivor = candidate;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (survivor.isValid()) {
+                const ViewId newHolder = tileHolderFor(survivor);
+                if (newHolder.isValid() && newHolder != oldHolder) {
+                    transferPendingOutputMove(oldHolder, newHolder);
+                    if (const auto movedIt = m_pendingOutputMoves.find(newHolder.raw);
+                        movedIt != m_pendingOutputMoves.end()) {
+                        movedIt->movedTab = m_compositor->shownTabFor(newHolder);
+                    }
+                }
+            }
+        }
+    }
+    if (m_running && m_compositor && m_screenChangeHandler && !previousHolders.isEmpty()) {
+        QSet<std::uint64_t> prevGroupMembers;
+        prevGroupMembers.reserve(previousHolders.size() * 2);
+        for (auto it = previousHolders.cbegin(); it != previousHolders.cend(); ++it) {
+            prevGroupMembers.insert(it.key());
+            prevGroupMembers.insert(it.value());
+        }
+        for (const std::uint64_t raw : std::as_const(prevGroupMembers)) {
+            const ViewId tab{raw};
+            const ViewId curHolder = tileHolderFor(tab);
+            if (!curHolder.isValid() || !m_pendingOutputMoves.contains(curHolder.raw)) {
+                m_screenChangeHandler->clearUserOutputMove(PhosphorHost::toWindowId(tab));
+            }
+        }
+    }
     if (m_running && m_compositor && m_runtime) {
         const QList<std::uint64_t> holders = m_tileHolders.values();
         const QSet<std::uint64_t> groups(holders.cbegin(), holders.cend());
@@ -8129,7 +9003,10 @@ void PlacementController::handleTabGroupsChanged()
                 if (pendingEngine == currentScreen) {
                     // Engine-initiated layout transaction already accounts for the destination screen.
                 } else if (m_screenChangeHandler && m_screenChangeHandler->isScreenChangeInProgress()) {
-                    m_screenChangeHandler->deferCrossing(PhosphorHost::toWindowId(shown), prevScreen);
+                    const ViewId shownHolder = tileHolderFor(shown);
+                    if (!hasActiveUserOutputOrder(shownHolder) && !m_pendingOutputMoves.contains(shownHolder.raw)) {
+                        m_screenChangeHandler->deferCrossing(PhosphorHost::toWindowId(shown), prevScreen);
+                    }
                 } else if (!m_dragTracker || m_dragTracker->draggedWindow() != PhosphorHost::toWindowId(shown)) {
                     handleWindowScreenCrossing(shown, prevScreen, currentScreen);
                 }
@@ -8850,6 +9727,7 @@ void PlacementController::putInZone(ViewId view, OutputId output, WorkspaceId wo
         return tracker->screenForWindow(window) == screen && tracker->zonesForWindow(window).contains(heldZone);
     };
     if (isInZone(view, zone)) {
+        cancelPendingOutputMove(view, /*markTouched=*/true, /*deferCrossingFromPreMove=*/false, /*clearDeferred=*/true);
         return;
     }
     const QStringList oldZones = isPlacedByZone(view) ? tracker->zonesForWindow(windowId) : QStringList();
@@ -10246,6 +11124,18 @@ void PlacementController::finishAndDispatchGestureOutcome(
         }
     } else if (outcome.kind == TG::OutcomeKind::TriggerAction) {
         if (m_runtime && m_runtime->controlService() && !screenId.isEmpty()) {
+            const bool isFloatGesture = outcome.action == TG::GestureAction::SnapToggleFloat
+                || outcome.action == TG::GestureAction::TileToggleFloat
+                || outcome.action == TG::GestureAction::ScrollToggleFloat;
+            const ViewId active = m_compositor
+                ? (m_compositor->activeView().isValid() ? m_compositor->activeView() : m_lastFocusedView)
+                : ViewId{};
+            const ViewId floatHolder = active.isValid() ? tileHolderFor(active) : ViewId{};
+            const QScopedValueRollback<ViewId> floatToggleGuard(
+                m_floatTogglePendingMoveHolder,
+                (isFloatGesture && floatHolder.isValid() && m_pendingOutputMoves.contains(floatHolder.raw))
+                    ? floatHolder
+                    : m_floatTogglePendingMoveHolder);
             m_runtime->controlService()->triggerGestureAction(screenId, static_cast<int>(mode),
                                                               static_cast<int>(outcome.action),
                                                               static_cast<int>(outcome.resolvedDirection));

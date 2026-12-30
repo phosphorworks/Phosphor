@@ -31754,6 +31754,704 @@ return plugin
                     ->getZoneForWindow(f.placement->canonicalIdForView(window))
                     .isEmpty());
     }
+
+    void testWindowSentAwayWhileTheOutputsSettle_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<QString>("change");
+        QTest::addColumn<bool>("isGroup");
+        for (const char* const mode : {"snapping", "tiling", "scrolling"}) {
+            for (const char* const change :
+                 {"none", "other is new", "other was off", "other was removed", "off", "off and on", "removed",
+                  "removed and added", "removed before", "third is new"}) {
+                for (const bool isGroup : {false, true}) {
+                    QTest::addRow("%s, %s, %s", mode, change, isGroup ? "group" : "window")
+                        << QString::fromLatin1(mode) << QString::fromLatin1(change) << isGroup;
+                }
+            }
+        }
+    }
+
+    /// The outputs settle for a short time after a change. A window that the user sends to another output in that time
+    /// gets the same place there as at any other time. The changes are those of the output of the window, except when
+    /// they name another one. In a tab group, the engines know the first tab, which is hidden.
+    void testWindowSentAwayWhileTheOutputsSettle()
+    {
+        QFETCH(const QString, mode);
+        QFETCH(const QString, change);
+        QFETCH(const bool, isGroup);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-sentsettle")));
+        const auto isSettled = [&f] {
+            return !f.placement->screenChangeHandler()->isScreenChangeInProgress();
+        };
+        auto* const runtime = f.placement->runtime();
+        std::array<QString, 3> zones;
+        for (int i = 0; i < 3; ++i) {
+            const QString name = QStringLiteral("OUT-%1").arg(i + 1);
+            if (mode == QLatin1String("snapping")) {
+                zones[i] = f.assignColumns(name);
+            } else {
+                const bool scrolls = mode == QLatin1String("scrolling");
+                runtime->layoutService()->setAssignmentEntry(name, 1, QString(), scrolls ? 2 : 1, QString(),
+                                                             scrolls ? QString() : QStringLiteral("p6-test-split"));
+            }
+        }
+        runtime->layoutService()->applyAssignmentChanges();
+        const auto add = [&f](int number) {
+            return f.comp.addOutput(
+                OutputSpec{number == 2 ? "OUT-2" : "OUT-3", 1000, 700, 60000, number == 2 ? 1200 : 2200, 0, 1.0});
+        };
+        const auto settle = [&] {
+            return f.settle() && QTest::qWaitFor(isSettled) && f.settle();
+        };
+        OutputId own = add(2);
+        OutputId to = change == QLatin1String("other is new") ? OutputId{} : add(3);
+        QVERIFY(settle());
+        QVERIFY(f.open(0, "app.sent", 300, 200));
+        const ViewId holder = f.comp.stackingOrder().back();
+        ViewId window = holder;
+        QVERIFY(f.comp.moveViewToOutput(holder, own));
+        QVERIFY(settle());
+        if (mode == QLatin1String("snapping")) {
+            QVERIFY(f.snapTo(holder, zones[1], QStringLiteral("OUT-2")));
+        }
+        if (isGroup) {
+            const TabGroupId group = f.comp.createTabGroup(holder);
+            QVERIFY(f.open(1, "app.tab", 300, 200));
+            window = f.comp.stackingOrder().back();
+            QVERIFY(f.comp.addViewToTabGroup(group, window));
+            QVERIFY(f.comp.activateTabInGroup(group, window));
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.shownTabFor(holder), window);
+            QCOMPARE(f.comp.views().hot(window)->output, own);
+        }
+        QTRY_VERIFY(f.settle() && f.comp.isViewTiled(window));
+        const auto zoneNow = [&] {
+            return runtime->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(holder));
+        };
+        QCOMPARE(zoneNow(), zones[1]);
+
+        if (change == QLatin1String("other is new")) {
+            to = add(3);
+        } else if (change == QLatin1String("other was off")) {
+            QVERIFY(f.comp.setOutputEnabled(to, false) && settle() && f.comp.setOutputEnabled(to, true));
+        } else if (change == QLatin1String("other was removed")) {
+            QVERIFY(f.comp.removeOutput(to) && settle());
+            to = add(3);
+        } else if (change.startsWith(QLatin1String("off"))) {
+            QVERIFY(f.comp.setOutputEnabled(own, false));
+            if (change == QLatin1String("off and on")) {
+                QVERIFY(settle() && f.comp.setOutputEnabled(own, true));
+            }
+        } else if (change.startsWith(QLatin1String("removed"))) {
+            QVERIFY(f.comp.removeOutput(own));
+            if (change != QLatin1String("removed")) {
+                QVERIFY(settle());
+            }
+            if (change == QLatin1String("removed and added")) {
+                own = add(2);
+                QCOMPARE(f.comp.views().hot(window)->output, own);
+            }
+        } else if (change == QLatin1String("third is new")) {
+            QVERIFY(f.comp.addOutput(OutputSpec{"OUT-4", 800, 600, 60000, 3200, 0, 1.0}).isValid());
+        }
+        QVERIFY(to.isValid());
+        QCOMPARE(isSettled(), change == QLatin1String("none") || change == QLatin1String("removed before"));
+        QVERIFY(f.comp.moveViewToOutput(window, to));
+        QVERIFY(settle());
+
+        QCOMPARE(f.comp.views().hot(window)->output, to);
+        QCOMPARE(zoneNow(), QString());
+        if (change == QLatin1String("removed") || change == QLatin1String("removed before")) {
+            // The window lost its output for good, which makes it a float, also when nothing waits.
+            QVERIFY(f.comp.views().hot(window)->floating);
+            return;
+        }
+        QVERIFY(!f.comp.views().hot(window)->floating);
+        QVERIFY(!runtime->windowTracker()->isWindowFloating(f.placement->canonicalIdForView(holder)));
+        if (mode != QLatin1String("snapping")) {
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(window));
+            QCOMPARE(f.placement->enginePlaceFor(window).screenId, QStringLiteral("OUT-3"));
+        }
+    }
+
+    void testActionsBetweenOutputMoveAndSettle_data()
+    {
+        QTest::addColumn<QString>("scenario");
+        for (const char* const scenario : {"another output",
+                                           "title bar click",
+                                           "drag",
+                                           "drag held and dropped",
+                                           "drag held and cancelled",
+                                           "drop as tab",
+                                           "addToGroup",
+                                           "hidden tab order",
+                                           "two shown tabs order",
+                                           "zone",
+                                           "same zone again",
+                                           "float",
+                                           "shared workspace",
+                                           "per-output workspace",
+                                           "moveToWorkspace across outputs",
+                                           "setGeometry",
+                                           "tiling neighbor shortcut",
+                                           "scrolling neighbor shortcut",
+                                           "minimize and restore",
+                                           "client becomes dialog",
+                                           "unmapped opens",
+                                           "named tab closes",
+                                           "first tab closes",
+                                           "target off then on",
+                                           "target off then removed",
+                                           "target removed",
+                                           "target away briefly",
+                                           "third output off",
+                                           "third output removed",
+                                           "third output away briefly",
+                                           "all outputs away briefly",
+                                           "remove move readd",
+                                           "snapping return to origin",
+                                           "snapping float and unfloat",
+                                           "snapping ipc float and unfloat",
+                                           "snapping shortcut float and unfloat"}) {
+            QTest::newRow(scenario) << QString::fromLatin1(scenario);
+        }
+    }
+
+    /// Actions between an output-move order during settle and settle completion follow last-order-wins for
+    /// output-claiming orders, keep the pending order for non-claiming changes, and handle lifecycle and output events.
+    void testActionsBetweenOutputMoveAndSettle()
+    {
+        QFETCH(const QString, scenario);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-settleactions")));
+        const auto isSettled = [&f] {
+            return !f.placement->screenChangeHandler()->isScreenChangeInProgress();
+        };
+        const auto settle = [&] {
+            return f.settle() && QTest::qWaitFor(isSettled) && f.settle();
+        };
+        auto* const runtime = f.placement->runtime();
+
+        const bool isPerOutputWs = (scenario == QLatin1String("per-output workspace")
+                                    || scenario == QLatin1String("moveToWorkspace across outputs"));
+        if (isPerOutputWs) {
+            f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        }
+
+        const bool isSnapping =
+            (scenario == QLatin1String("zone") || scenario == QLatin1String("same zone again")
+             || scenario == QLatin1String("setGeometry") || scenario == QLatin1String("minimize and restore")
+             || scenario == QLatin1String("client becomes dialog")
+             || scenario == QLatin1String("snapping return to origin")
+             || scenario == QLatin1String("snapping float and unfloat")
+             || scenario == QLatin1String("snapping ipc float and unfloat")
+             || scenario == QLatin1String("snapping shortcut float and unfloat"));
+        const bool isScrolling = (scenario == QLatin1String("scrolling neighbor shortcut"));
+
+        OutputId out1 = f.comp.outputByName("OUT-1");
+        OutputId out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+        OutputId out3 = f.comp.addOutput(OutputSpec{"OUT-3", 1000, 700, 60000, 2200, 0, 1.0});
+        QVERIFY(out1.isValid() && out2.isValid() && out3.isValid());
+        QVERIFY(settle());
+
+        std::array<QString, 3> zones;
+        for (int i = 0; i < 3; ++i) {
+            const QString name = QStringLiteral("OUT-%1").arg(i + 1);
+            const OutputId oid = (i == 0) ? out1 : (i == 1 ? out2 : out3);
+            const int desktop =
+                std::max(1, static_cast<int>(f.comp.workspacePosition(f.comp.activeWorkspaceForOutput(oid))));
+            if (isSnapping) {
+                zones[i] = f.assignColumns(name, desktop);
+            } else {
+                runtime->layoutService()->setAssignmentEntry(name, desktop, QString(), isScrolling ? 2 : 1, QString(),
+                                                             isScrolling ? QString() : QStringLiteral("p6-test-split"));
+            }
+        }
+        runtime->layoutService()->applyAssignmentChanges();
+        QVERIFY(settle());
+
+        const auto triggerSettle = [&]() -> OutputId {
+            OutputId out4 = f.comp.addOutput(OutputSpec{"OUT-4", 800, 600, 60000, 3200, 0, 1.0});
+            return out4;
+        };
+
+        if (scenario == QLatin1String("unmapped opens")) {
+            QVERIFY(triggerSettle().isValid());
+            QVERIFY(!isSettled());
+            QVERIFY(f.windows[0].createUnmapped(f.client, f.comp, "app.unmapped", "app.unmapped"));
+            ViewId unmapped;
+            for (const ViewId vid : f.comp.views().ids()) {
+                if (const ViewCold* const vc = f.comp.views().cold(vid); vc && vc->appId == "app.unmapped") {
+                    unmapped = vid;
+                    break;
+                }
+            }
+            QVERIFY(unmapped.isValid());
+            QVERIFY(!f.comp.views().hot(unmapped)->mapped);
+            QVERIFY(f.comp.moveViewToOutput(unmapped, out3));
+            QVERIFY(f.windows[0].commitSize(f.client, f.comp, 300, 200, f.windows[0].lastConfigureSerial));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(unmapped)->output, out3);
+            QVERIFY(!f.comp.views().hot(unmapped)->floating);
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(unmapped));
+            QCOMPARE(f.placement->enginePlaceFor(unmapped).screenId, QStringLiteral("OUT-3"));
+            return;
+        }
+
+        QVERIFY(f.open(0, "app.act", 300, 200));
+        const ViewId holder = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(holder, true);
+        QVERIFY(f.comp.moveViewToOutput(holder, out2));
+        QVERIFY(settle());
+        if (isSnapping && scenario != QLatin1String("setGeometry")) {
+            QVERIFY(f.snapTo(holder, zones[1], QStringLiteral("OUT-2")));
+        } else if (!isSnapping) {
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+        }
+
+        const auto zoneNow = [&](ViewId v) {
+            return runtime->windowTracker()->getZoneForWindow(f.placement->canonicalIdForView(v));
+        };
+
+        if (scenario == QLatin1String("moveToWorkspace across outputs")) {
+            const WorkspaceId ws3 = f.comp.activeWorkspaceForOutput(out3);
+            QVERIFY(ws3.isValid());
+            QVERIFY(triggerSettle().isValid());
+            QVERIFY(!isSettled());
+            QVERIFY(f.comp.moveViewToWorkspace(holder, ws3));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QCOMPARE(f.comp.views().hot(holder)->workspace, ws3);
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-3"));
+            return;
+        }
+
+        if (scenario == QLatin1String("hidden tab order") || scenario == QLatin1String("two shown tabs order")
+            || scenario == QLatin1String("named tab closes") || scenario == QLatin1String("first tab closes")) {
+            const TabGroupId group = f.comp.createTabGroup(holder);
+            QVERIFY(f.open(1, "app.act.tab", 300, 200));
+            const ViewId shown = f.comp.stackingOrder().back();
+            QVERIFY(f.comp.addViewToTabGroup(group, shown));
+            QVERIFY(f.comp.activateTabInGroup(group, shown));
+            QVERIFY(settle());
+
+            QVERIFY(triggerSettle().isValid());
+            QVERIFY(!isSettled());
+            QVERIFY(f.comp.moveViewToOutput(shown, out3));
+
+            if (scenario == QLatin1String("hidden tab order")) {
+                // Moving the hidden tab alone must not cancel or replace the group's order to OUT-3.
+                QVERIFY(f.comp.moveViewToOutput(holder, out1));
+                QVERIFY(settle());
+                QCOMPARE(f.comp.views().hot(shown)->output, out3);
+                QVERIFY(!f.comp.views().hot(shown)->floating);
+                QTRY_VERIFY(f.settle() && f.comp.isViewTiled(shown));
+                QCOMPARE(f.placement->enginePlaceFor(shown).screenId, QStringLiteral("OUT-3"));
+            } else if (scenario == QLatin1String("two shown tabs order")) {
+                QVERIFY(f.comp.activateTabInGroup(group, holder));
+                QVERIFY(f.comp.moveViewToOutput(holder, out1));
+                QVERIFY(settle());
+                QCOMPARE(f.comp.views().hot(holder)->output, out1);
+                QVERIFY(!f.comp.views().hot(holder)->floating);
+                QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+                QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-1"));
+            } else if (scenario == QLatin1String("named tab closes")) {
+                f.windows[1].destroy();
+                QVERIFY(settle());
+                QCOMPARE(f.comp.views().hot(holder)->output, out3);
+                QVERIFY(!f.comp.views().hot(holder)->floating);
+                QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+                QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-3"));
+            } else {
+                // First (holder) tab closes before settle: surviving tab still finishes moving to OUT-3.
+                f.windows[0].destroy();
+                QVERIFY(settle());
+                QCOMPARE(f.comp.views().hot(shown)->output, out3);
+                QVERIFY(!f.comp.views().hot(shown)->floating);
+                QTRY_VERIFY(f.settle() && f.comp.isViewTiled(shown));
+                QCOMPARE(f.placement->enginePlaceFor(shown).screenId, QStringLiteral("OUT-3"));
+            }
+            return;
+        }
+
+        if (scenario == QLatin1String("drop as tab") || scenario == QLatin1String("addToGroup")) {
+            QVERIFY(f.open(1, "app.target", 300, 200));
+            const ViewId target = f.comp.stackingOrder().back();
+            f.comp.setViewServerDecorations(target, true);
+            QVERIFY(f.comp.moveViewToOutput(target, out1));
+            QVERIFY(settle());
+
+            QVERIFY(triggerSettle().isValid());
+            QVERIFY(!isSettled());
+            QVERIFY(f.comp.moveViewToOutput(holder, out3));
+
+            if (scenario == QLatin1String("drop as tab")) {
+                const RectI startFrame = f.comp.viewFrameGeometry(holder);
+                const RectI targetFrame = f.comp.viewFrameGeometry(target);
+                f.comp.injectPointerMotionAbsolute(1, startFrame.x + 20, startFrame.y + 10);
+                QVERIFY(f.comp.beginInteractiveMove(holder));
+                f.comp.injectPointerMotionAbsolute(2, targetFrame.x + 40, targetFrame.y + 10);
+                QCOMPARE(f.comp.interactiveGrab().tabDropTarget, target);
+                f.comp.endInteractiveGrab(/*cancelled=*/false);
+            } else {
+                const TabGroupId group = f.comp.createTabGroup(target);
+                QVERIFY(group.isValid());
+                WindowsIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
+                const QString groupIdStr = QStringLiteral("group:%1").arg(group.raw);
+                const QString winIdStr = QString::fromStdString(f.comp.views().cold(holder)->stableId);
+                QVERIFY(ipc.addToGroup(groupIdStr, winIdStr));
+            }
+            QVERIFY(settle());
+            QVERIFY(f.comp.views().hot(holder)->tabGroup.isValid());
+            QCOMPARE(f.comp.views().hot(holder)->tabGroup, f.comp.views().hot(target)->tabGroup);
+            QCOMPARE(f.comp.views().hot(f.comp.shownTabFor(target))->output, out1);
+            return;
+        }
+
+        if (scenario == QLatin1String("target off then removed")) {
+            // Place holder tiled on primary OUT-1 so removing disabled OUT-3 evacuates it back to preMoveScreen.
+            QVERIFY(f.comp.moveViewToOutput(holder, out1));
+            QVERIFY(settle());
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-1"));
+
+            QVERIFY(triggerSettle().isValid());
+            QVERIFY(!isSettled());
+            QVERIFY(f.comp.moveViewToOutput(holder, out3));
+            QVERIFY(f.comp.setOutputEnabled(out3, false));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QCOMPARE(f.placement->enginePlaceFor(holder).isHeld, false);
+
+            QVERIFY(f.comp.removeOutput(out3));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out1);
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).isHeld, true);
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-1"));
+            return;
+        }
+
+        if (scenario == QLatin1String("remove move readd")) {
+            QVERIFY(f.comp.removeOutput(out2));
+            QVERIFY(!isSettled());
+            QVERIFY(f.comp.moveViewToOutput(holder, out3));
+            out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+            QVERIFY(out2.isValid());
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-3"));
+            return;
+        }
+
+        const OutputId out4 = triggerSettle();
+        QVERIFY(out4.isValid());
+        QVERIFY(!isSettled());
+        QVERIFY(f.comp.moveViewToOutput(holder, out3));
+
+        if (scenario == QLatin1String("another output")) {
+            QVERIFY(f.comp.moveViewToOutput(holder, out1));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out1);
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-1"));
+        } else if (scenario == QLatin1String("title bar click")) {
+            const RectI frame = f.comp.viewFrameGeometry(holder);
+            f.comp.injectPointerMotionAbsolute(1, frame.x + 20, frame.y + 10);
+            QVERIFY(f.comp.beginInteractiveMove(holder));
+            f.comp.endInteractiveGrab(/*cancelled=*/false);
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-3"));
+        } else if (scenario == QLatin1String("drag")) {
+            const RectI frame = f.comp.viewFrameGeometry(holder);
+            f.comp.injectPointerMotionAbsolute(1, frame.x + 20, frame.y + 10);
+            QVERIFY(f.comp.beginInteractiveMove(holder));
+            f.comp.injectPointerMotionAbsolute(2, 300, 200);
+            f.comp.endInteractiveGrab(/*cancelled=*/false);
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out1);
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-1"));
+            QTRY_COMPARE(runtime->autotileEngine()->screenForTrackedWindow(f.placement->canonicalIdForView(holder)),
+                         QStringLiteral("OUT-1"));
+        } else if (scenario == QLatin1String("drag held and dropped")
+                   || scenario == QLatin1String("drag held and cancelled")) {
+            const RectI frame = f.comp.viewFrameGeometry(holder);
+            f.comp.injectPointerMotionAbsolute(1, frame.x + 20, frame.y + 10);
+            QVERIFY(f.comp.beginInteractiveMove(holder));
+            f.comp.injectPointerMotionAbsolute(2, 300, 200);
+            // Settle expires while the user is still holding the window on OUT-1: must not yank back to OUT-3.
+            QVERIFY(settle());
+            QVERIFY(f.comp.views().hot(holder)->interactiveMoving);
+            QCOMPARE(f.comp.views().hot(holder)->output, out1);
+            const bool cancelled = (scenario == QLatin1String("drag held and cancelled"));
+            f.comp.endInteractiveGrab(cancelled);
+            QVERIFY(f.settle());
+            if (cancelled) {
+                QTRY_COMPARE(f.comp.views().hot(holder)->output, out3);
+                QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+                QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-3"));
+            } else {
+                QCOMPARE(f.comp.views().hot(holder)->output, out1);
+                QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-1"));
+                QTRY_COMPARE(runtime->autotileEngine()->screenForTrackedWindow(f.placement->canonicalIdForView(holder)),
+                             QStringLiteral("OUT-1"));
+            }
+        } else if (scenario == QLatin1String("zone")) {
+            runtime->snapService()->moveWindowToZoneOnScreen(f.placement->canonicalIdForView(holder), zones[0],
+                                                             QStringLiteral("OUT-1"));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out1);
+            QCOMPARE(zoneNow(holder), zones[0]);
+        } else if (scenario == QLatin1String("same zone again")) {
+            runtime->snapService()->moveWindowToZoneOnScreen(f.placement->canonicalIdForView(holder), zones[1],
+                                                             QStringLiteral("OUT-2"));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out2);
+            QCOMPARE(zoneNow(holder), zones[1]);
+        } else if (scenario == QLatin1String("float")) {
+            QVERIFY(f.comp.setViewFloating(holder, true));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QVERIFY(f.comp.views().hot(holder)->floating);
+        } else if (scenario == QLatin1String("shared workspace")) {
+            const WorkspaceId ws2 = f.comp.createWorkspace("ws2");
+            QVERIFY(ws2.isValid());
+            QVERIFY(f.comp.moveViewToWorkspace(holder, ws2));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QCOMPARE(f.comp.views().hot(holder)->workspace, ws2);
+        } else if (scenario == QLatin1String("per-output workspace")) {
+            const WorkspaceId ws1 = f.comp.activeWorkspaceForOutput(out1);
+            QVERIFY(ws1.isValid());
+            QVERIFY(f.comp.moveViewToWorkspace(holder, ws1));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out1);
+            QCOMPARE(f.comp.views().hot(holder)->workspace, ws1);
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-1"));
+        } else if (scenario == QLatin1String("setGeometry")) {
+            WindowsIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
+            const QString winIdStr = QString::fromStdString(f.comp.views().cold(holder)->stableId);
+            QVERIFY(ipc.setGeometry(winIdStr, 120, 140, 360, 240));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out1);
+            QCOMPARE(f.comp.views().hot(holder)->geometry, (RectI{120, 140, 360, 240}));
+        } else if (scenario == QLatin1String("tiling neighbor shortcut")
+                   || scenario == QLatin1String("scrolling neighbor shortcut")) {
+            f.comp.focusView(holder);
+            QVERIFY(f.settle());
+            Q_EMIT runtime->shortcutManager()->moveWindowRequested(PhosphorEngineRuntime::NavigationDirection::Left);
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out1);
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-1"));
+        } else if (scenario == QLatin1String("minimize and restore")) {
+            QVERIFY(f.comp.setViewMinimized(holder, true));
+            QVERIFY(f.settle());
+            QVERIFY(f.comp.setViewMinimized(holder, false));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QCOMPARE(zoneNow(holder), QString());
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+        } else if (scenario == QLatin1String("client becomes dialog")) {
+            xdg_dialog_v1* const dialog = xdg_wm_dialog_v1_get_xdg_dialog(f.client.wmDialog, f.windows[0].toplevel);
+            QVERIFY(dialog != nullptr);
+            xdg_dialog_v1_set_modal(dialog);
+            wl_surface_commit(f.windows[0].surface);
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QVERIFY(f.comp.views().hot(holder)->floating);
+            xdg_dialog_v1_destroy(dialog);
+        } else if (scenario == QLatin1String("target off then on")) {
+            QVERIFY(f.comp.setOutputEnabled(out3, false));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QCOMPARE(f.placement->enginePlaceFor(holder).isHeld, false);
+            QVERIFY(f.comp.setOutputEnabled(out3, true));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-3"));
+        } else if (scenario == QLatin1String("target removed")) {
+            QVERIFY(f.comp.removeOutput(out3));
+            QVERIFY(settle());
+            const OutputId landed = f.comp.views().hot(holder)->output;
+            QVERIFY(landed.isValid() && landed != out3);
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, f.placement->screenIdForOutput(landed));
+        } else if (scenario == QLatin1String("target away briefly")) {
+            QVERIFY(f.comp.removeOutput(out3));
+            out3 = f.comp.addOutput(OutputSpec{"OUT-3", 1000, 700, 60000, 2200, 0, 1.0});
+            QVERIFY(out3.isValid());
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-3"));
+        } else if (scenario == QLatin1String("third output off")) {
+            QVERIFY(f.comp.setOutputEnabled(out4, false));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-3"));
+        } else if (scenario == QLatin1String("third output removed")) {
+            QVERIFY(f.comp.removeOutput(out4));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-3"));
+        } else if (scenario == QLatin1String("third output away briefly")) {
+            QVERIFY(f.comp.removeOutput(out4));
+            QVERIFY(f.comp.addOutput(OutputSpec{"OUT-4", 800, 600, 60000, 3200, 0, 1.0}).isValid());
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-3"));
+        } else if (scenario == QLatin1String("all outputs away briefly")) {
+            QVERIFY(f.comp.removeOutput(out4));
+            QVERIFY(f.comp.removeOutput(out3));
+            QVERIFY(f.comp.removeOutput(out2));
+            QVERIFY(f.comp.removeOutput(out1));
+            out1 = f.comp.addOutput(OutputSpec{"OUT-1", 1200, 800, 60000, 0, 0, 1.0});
+            out2 = f.comp.addOutput(OutputSpec{"OUT-2", 1000, 700, 60000, 1200, 0, 1.0});
+            out3 = f.comp.addOutput(OutputSpec{"OUT-3", 1000, 700, 60000, 2200, 0, 1.0});
+            QVERIFY(out1.isValid() && out2.isValid() && out3.isValid());
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-3"));
+        } else if (scenario == QLatin1String("snapping return to origin")) {
+            QVERIFY(f.comp.moveViewToOutput(holder, out2));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out2);
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+            QCOMPARE(zoneNow(holder), QString());
+            QVERIFY(!f.comp.isViewTiled(holder));
+        } else if (scenario == QLatin1String("snapping float and unfloat")) {
+            QVERIFY(f.comp.setViewFloating(holder, true));
+            QVERIFY(f.settle());
+            QVERIFY(!isSettled());
+            QVERIFY(f.comp.setViewFloating(holder, false));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+            QCOMPARE(zoneNow(holder), QString());
+            QVERIFY(!f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-3"));
+        } else if (scenario == QLatin1String("snapping ipc float and unfloat")) {
+            WindowsIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
+            const QString winIdStr = QString::fromStdString(f.comp.views().cold(holder)->stableId);
+            QVERIFY(ipc.setFloating(winIdStr, true));
+            QVERIFY(f.settle());
+            QVERIFY(!isSettled());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QVERIFY(f.comp.views().hot(holder)->floating);
+            QVERIFY(ipc.setFloating(winIdStr, false));
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+            QCOMPARE(zoneNow(holder), QString());
+            QVERIFY(!f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-3"));
+        } else if (scenario == QLatin1String("snapping shortcut float and unfloat")) {
+            f.comp.focusView(holder);
+            QVERIFY(f.settle());
+            QVERIFY(!isSettled());
+            Q_EMIT runtime->shortcutManager()->toggleWindowFloatRequested();
+            QVERIFY(f.settle());
+            QVERIFY(!isSettled());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QVERIFY(f.comp.views().hot(holder)->floating);
+            QTest::qWait(110);
+            QVERIFY(!isSettled());
+            Q_EMIT runtime->shortcutManager()->toggleWindowFloatRequested();
+            QVERIFY(settle());
+            QCOMPARE(f.comp.views().hot(holder)->output, out3);
+            QVERIFY(!f.comp.views().hot(holder)->floating);
+            QCOMPARE(zoneNow(holder), QString());
+            QVERIFY(!f.comp.isViewTiled(holder));
+            QCOMPARE(f.placement->enginePlaceFor(holder).screenId, QStringLiteral("OUT-3"));
+        }
+    }
+
+    /// Repro from workspace#291 comment: disable OUT-2 -> moveToOutput(OUT-1) -> enable OUT-2 -> moveToOutput(OUT-2)
+    /// while outputs are still settling places the window tiled and non-floating on OUT-2.
+    void testLiveReproDisableMoveEnableMoveBack()
+    {
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-liverepro291")));
+        const auto isSettled = [&f] {
+            return !f.placement->screenChangeHandler()->isScreenChangeInProgress();
+        };
+        const auto settle = [&] {
+            return f.settle() && QTest::qWaitFor(isSettled) && f.settle();
+        };
+        auto* const runtime = f.placement->runtime();
+        runtime->layoutService()->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), 1, QString(),
+                                                     QStringLiteral("p6-test-split"));
+        runtime->layoutService()->setAssignmentEntry(QStringLiteral("OUT-2"), 1, QString(), 1, QString(),
+                                                     QStringLiteral("p6-test-split"));
+        runtime->layoutService()->applyAssignmentChanges();
+        QVERIFY(settle());
+
+        const OutputId out1 = f.comp.outputByName("OUT-1");
+        const OutputId out2 = f.comp.outputByName("OUT-2");
+        QVERIFY(out1.isValid() && out2.isValid());
+
+        std::array<ViewId, 3> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.repro291", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            QVERIFY(f.comp.moveViewToOutput(views[i], out2));
+        }
+        QVERIFY(settle());
+        for (const ViewId v : views) {
+            QCOMPARE(f.comp.views().hot(v)->output, out2);
+            QTRY_VERIFY(f.settle() && f.comp.isViewTiled(v));
+        }
+
+        WindowsIpcTarget ipc(&f.comp, f.placement.get(), nullptr);
+        const QString winId = QString::fromStdString(f.comp.views().cold(views[0])->stableId);
+
+        // 1. Disable OUT-2.
+        QVERIFY(f.comp.setOutputEnabled(out2, false));
+        // 2. Move one window to OUT-1 while OUT-2 disable is still settling -> must tile cleanly on OUT-1.
+        QVERIFY(ipc.moveToOutput(winId, QStringLiteral("OUT-1")));
+        QVERIFY(settle());
+        QCOMPARE(f.comp.views().hot(views[0])->output, out1);
+        QVERIFY(!f.comp.views().hot(views[0])->floating);
+        QTRY_VERIFY(f.settle() && f.comp.isViewTiled(views[0]));
+        QCOMPARE(f.placement->enginePlaceFor(views[0]).screenId, QStringLiteral("OUT-1"));
+
+        // 3. Re-enable OUT-2.
+        QVERIFY(f.comp.setOutputEnabled(out2, true));
+        QVERIFY(!isSettled());
+        // 4. Immediately (within the 500ms settle window) send the window back to OUT-2.
+        QVERIFY(ipc.moveToOutput(winId, QStringLiteral("OUT-2")));
+        QVERIFY(settle());
+
+        QCOMPARE(f.comp.views().hot(views[0])->output, out2);
+        QVERIFY(!f.comp.views().hot(views[0])->floating);
+        QVERIFY(!runtime->windowTracker()->isWindowFloating(f.placement->canonicalIdForView(views[0])));
+        QTRY_VERIFY(f.settle() && f.comp.isViewTiled(views[0]));
+        QCOMPARE(f.placement->enginePlaceFor(views[0]).screenId, QStringLiteral("OUT-2"));
+    }
 };
 
 int main(int argc, char** argv)
