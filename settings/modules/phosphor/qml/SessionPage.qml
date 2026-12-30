@@ -83,10 +83,18 @@ SettingsFlickable {
             contentItem: ColumnLayout {
                 spacing: Kirigami.Units.smallSpacing
 
+                // The search still finds the two hidden times, and shows this card.
+                SettingsRow {
+                    title: PhosphorI18n.i18n("Lambent sets these times")
+                    description: PhosphorI18n.i18n("Change them on the pages of Lambent.")
+                    enabled: root.controller.idleTimesInShell
+                }
+
                 SettingsRow {
                     title: PhosphorI18n.i18n("Lock after idle")
                     description: PhosphorI18n.i18n("Seconds of inactivity before locking the session (0 disables idle lock).")
                     searchAnchor: "idleLockTimeout"
+                    enabled: !root.controller.idleTimesInShell
 
                     SettingsSpinBox {
                         id: idleLockSpin
@@ -111,6 +119,7 @@ SettingsFlickable {
                     title: PhosphorI18n.i18n("Turn screens off after idle")
                     description: PhosphorI18n.i18n("Seconds of inactivity before powering displays off via DPMS (0 disables idle DPMS).")
                     searchAnchor: "idleDpmsTimeout"
+                    enabled: !root.controller.idleTimesInShell
 
                     SettingsSpinBox {
                         id: idleDpmsSpin

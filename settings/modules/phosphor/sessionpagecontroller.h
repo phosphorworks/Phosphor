@@ -30,6 +30,7 @@ class SessionPageController final : public PhosphorControl::PageController
     Q_PROPERTY(int idleDpmsTimeoutSec READ idleDpmsTimeoutSec WRITE setIdleDpmsTimeoutSec NOTIFY valuesChanged)
     Q_PROPERTY(int minIdleTimeoutSec READ minIdleTimeoutSec CONSTANT)
     Q_PROPERTY(int maxIdleTimeoutSec READ maxIdleTimeoutSec CONSTANT)
+    Q_PROPERTY(bool idleTimesInShell READ idleTimesInShell NOTIFY liveStatusChanged)
     Q_PROPERTY(QVariantMap liveStatus READ liveStatus NOTIFY liveStatusChanged)
 
 public:
@@ -52,6 +53,13 @@ public:
 
     [[nodiscard]] int minIdleTimeoutSec() const noexcept;
     [[nodiscard]] int maxIdleTimeoutSec() const noexcept;
+
+    /// True when the desktop shell has a page for the idle times and a program runs them in this session. This page
+    /// then does not show its own two, and a reset keeps them. When nobody claims the idle times, those of Phosphor
+    /// run, so the page shows them.
+    [[nodiscard]] bool idleTimesInShell() const;
+    /// The settings module of the shell is there. Set it before the page loads.
+    void setShellHasIdleTimes(bool hasIdleTimes) noexcept;
 
     [[nodiscard]] QVariantMap liveStatus() const;
 
@@ -94,6 +102,7 @@ private:
     QVariantMap m_liveStatus;
     quint64 m_statusGen = 0;
     bool m_dirty = false;
+    bool m_shellHasIdleTimes = false;
 };
 
 } // namespace Phosphor::ControlModule

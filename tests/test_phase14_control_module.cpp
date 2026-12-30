@@ -1838,6 +1838,84 @@ private Q_SLOTS:
         }
     }
 
+    /// Without a claim the idle times of Phosphor run, so the page shows them also when the shell has a page for them.
+    void thePageShowsTheIdleTimesThatRun()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString socket = dir.filePath(QStringLiteral("ipc.sock"));
+        const QByteArray runtime = qgetenv("XDG_RUNTIME_DIR");
+        qputenv("XDG_RUNTIME_DIR", dir.path().toUtf8());
+        const auto restore = qScopeGuard([&runtime] {
+            qputenv("XDG_RUNTIME_DIR", runtime);
+        });
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{OutputSpec{}})));
+        SessionManager manager(&comp);
+        QVERIFY(manager.start());
+        PhosphorIpc::IpcRouter router;
+        SessionIpcTarget target(&comp, &manager, &router);
+        QVERIFY(router.registerTarget(QStringLiteral("session"), &target));
+        QVERIFY(router.start(socket));
+
+        PhosphorIpcBridge ipc(socket);
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        SessionPageController page(QStringLiteral("phosphor:session"), &store, &ipc);
+        page.setShellHasIdleTimes(true);
+        SessionPageController alone(QStringLiteral("phosphor:session"), &store, &ipc);
+        ipc.start();
+        QTRY_VERIFY(!page.liveStatus().isEmpty() && !alone.liveStatus().isEmpty());
+        QVERIFY(!page.idleTimesInShell());
+
+        const auto edit = [&page]() {
+            page.setLockBeforeSleep(false);
+            page.setIdleLockTimeoutSec(180);
+            page.setIdleDpmsTimeoutSec(420);
+        };
+        edit();
+        page.resetToDefaults();
+        QCOMPARE(page.idleLockTimeoutSec(), 300);
+
+        QSignalSpy changes(&page, &SessionPageController::liveStatusChanged);
+        QVERIFY(manager.claimIdle(7, QStringLiteral("lambent")).has_value());
+        QTRY_VERIFY(page.idleTimesInShell());
+        QVERIFY(!changes.isEmpty());
+        QTRY_VERIFY(alone.liveStatus().value(QStringLiteral("idleClaimed")).toBool());
+        QVERIFY(!alone.idleTimesInShell());
+        // The page does not show the two times now, so a reset keeps them.
+        edit();
+        page.resetToDefaults();
+        QCOMPARE(page.lockBeforeSleep(), true);
+        QCOMPARE(page.idleLockTimeoutSec(), 180);
+        QCOMPARE(page.idleDpmsTimeoutSec(), 420);
+
+        // The shell lost its connection to the compositor.
+        manager.releaseIdleClaimOf(7);
+        QTRY_VERIFY(!page.idleTimesInShell());
+        QVERIFY(manager.claimIdle(8, QStringLiteral("lambent")).has_value());
+        QTRY_VERIFY(page.idleTimesInShell());
+        // The settings app lost its connection, so it does not know who runs the idle times.
+        router.stop();
+        QTRY_VERIFY(!page.idleTimesInShell());
+    }
+
+    /// The page does not show the color scheme that the shell has, so a reset of the page keeps its value.
+    void aResetKeepsTheColorSchemeOfTheShell()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        for (const bool inShell : {false, true}) {
+            AppearancePageController appearance(QStringLiteral("phosphor:appearance"), &store);
+            appearance.setPortalColorSchemeInShell(inShell);
+            appearance.setPortalColorScheme(QStringLiteral("dark"));
+            appearance.setIconTheme(QStringLiteral("Papirus"));
+            appearance.resetToDefaults();
+            QCOMPARE(appearance.portalColorScheme(), inShell ? QStringLiteral("dark") : QStringLiteral("follow"));
+            QVERIFY(appearance.iconTheme() != QLatin1String("Papirus"));
+        }
+    }
+
     void testLiveIpcRoundTripWithHeadlessCompositor()
     {
         QTemporaryDir dir;

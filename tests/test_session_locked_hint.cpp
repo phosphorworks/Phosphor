@@ -148,6 +148,7 @@ private Q_SLOTS:
     {
         Desktop desktop;
         QVERIFY(desktop.start());
+        QCOMPARE(desktop.session->statusMap().value(QStringLiteral("fullSession")), QVariant(true));
         QTRY_COMPARE(m_session->reads, 1);
         desktop.comp.setSessionLocked(true);
         QTRY_COMPARE(m_session->calls, QList<bool>({true}));

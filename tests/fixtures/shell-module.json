@@ -1,0 +1,9 @@
+{
+    "Id": "lambent",
+    "ApiVersion": 1,
+    "Name": "Lambent",
+    "Icon": "preferences-desktop",
+    "Pages": [
+        {"Id": "empty", "Name": "Empty", "Icon": "preferences-desktop"}
+    ]
+}

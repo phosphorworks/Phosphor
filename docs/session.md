@@ -190,6 +190,17 @@ Explicit CLI flags override loaded configuration values at startup. `SessionMana
 and `idleDpmsTimeoutSec` through internal `ExtIdleGlobal` watchers (0 disables a timer), and `config.list` and
 `session.status` expose both values.
 
+A shell can run the idle times itself with `session.claimIdle`. Phosphor then keeps its two watchers off, so only one
+program locks the session and turns the outputs off. The claim belongs to the connection that made it. When the shell
+ends or loses the connection, the two times of Phosphor start again from zero. Outputs that are dark at the claim stay
+dark until the next input. `session.status` gives `idleClaimed` and `idleClaimedBy`, and the event
+`session.idleClaimChanged` tells that they changed. `fullSession` of `session.status` is false in a nested session, a
+test and a kiosk. A shell must not suspend the computer there.
+
+When the settings module of Lambent is installed, the page Session does not show the two times while a program claims
+them. Without a claim, the times of Phosphor run, so the page shows them. The page Appearance does not show the portal
+color scheme when that module is installed.
+
 ## Workspaces
 
 The workspaces are one row. By default they are dynamic. The row always has one empty workspace at its end, and another
@@ -401,7 +412,7 @@ The schema of each target (`phosphorctl schema TARGET`) gives the lock class of 
 
 | Class | What the function does | Functions |
 | --- | --- | --- |
-| `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `binds.actions`, `session.lock`, `session.inhibitIdle`, `session.releaseIdle`, `session.activeProject`, `outputs.list`, `outputs.setPower`, `outputs.layers`, `effects.status`, `effects.packs`, `effects.overviewState` |
+| `allowed` | The same as in an unlocked session | `accessibility.*`, `input.*`, `shortcuts.*`, `binds.submap`, `binds.actions`, `session.lock`, `session.inhibitIdle`, `session.releaseIdle`, `session.claimIdle`, `session.activeProject`, `outputs.list`, `outputs.setPower`, `outputs.layers`, `effects.status`, `effects.packs`, `effects.overviewState` |
 | `reduced` | An answer leaves out the private fields, if it has any. An action does only the allowed part | `session.status`, `session.inhibitors`, `session.captures`, `windows.list`, `windows.get`, `windows.listGroups`, `windows.listPortals`, `windows.listScratchpads`, `workspaces.list`, `workspaces.settings`, `workspaces.listTags`, `workspaces.liveSnapshot`, `plugins.status`, `plugins.list`, `binds.setSubmap` (only the empty name), `binds.run` (only the actions with `allowedWhenLocked` in `binds.actions`), `effects.setOverview` (only `false`) |
 | `refused` | Nothing. The error is `SESSION_LOCKED` | All others |
 

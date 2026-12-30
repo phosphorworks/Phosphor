@@ -28,6 +28,7 @@ class AppearancePageController final : public PhosphorControl::PageController
     Q_PROPERTY(QString fontHinting READ fontHinting WRITE setFontHinting NOTIFY stateChanged)
     Q_PROPERTY(QString iconTheme READ iconTheme WRITE setIconTheme NOTIFY stateChanged)
     Q_PROPERTY(QString portalColorScheme READ portalColorScheme WRITE setPortalColorScheme NOTIFY stateChanged)
+    Q_PROPERTY(bool portalColorSchemeInShell READ portalColorSchemeInShell CONSTANT)
     Q_PROPERTY(QStringList availableIconThemes READ availableIconThemes NOTIFY iconThemesChanged)
     Q_PROPERTY(QVariantList iconThemeModel READ iconThemeModel NOTIFY iconThemesChanged)
     Q_PROPERTY(int minFontSizePt READ minFontSizePt CONSTANT)
@@ -53,6 +54,17 @@ public:
 
     [[nodiscard]] QString portalColorScheme() const;
     void setPortalColorScheme(const QString& scheme);
+
+    /// True when the desktop shell answers the portal. This page then does not show the row, and a reset keeps the
+    /// value. Set it before the page loads.
+    [[nodiscard]] bool portalColorSchemeInShell() const noexcept
+    {
+        return m_portalColorSchemeInShell;
+    }
+    void setPortalColorSchemeInShell(bool inShell) noexcept
+    {
+        m_portalColorSchemeInShell = inShell;
+    }
 
     [[nodiscard]] QStringList availableIconThemes() const;
     [[nodiscard]] QVariantList iconThemeModel() const;
@@ -101,6 +113,7 @@ private:
     State m_staged;
     QStringList m_iconThemes;
     bool m_dirty = false;
+    bool m_portalColorSchemeInShell = false;
 };
 
 } // namespace Phosphor::ControlModule

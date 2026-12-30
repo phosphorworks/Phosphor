@@ -401,6 +401,10 @@ void SessionManager::stop()
     m_screenSaverInhibits.clear();
     m_screenSaverThrottles.clear();
     m_idleHolds.clear();
+    if (!m_idleClaims.empty()) {
+        m_idleClaims.clear();
+        Q_EMIT idleClaimChanged();
+    }
     syncExternalIdleInhibit();
     syncScreenSaverThrottleCount();
 }
@@ -471,6 +475,9 @@ void SessionManager::onIdleDpmsResumed(void* userData)
     }
     self->m_dpmsOffByIdle = false;
     self->m_compositor->turnOutputsOnAfterIdle();
+    if (!self->m_idleClaims.empty()) {
+        self->syncIdleWatchers(); // The watcher stayed only for this.
+    }
 }
 
 void SessionManager::syncIdleWatchers()
@@ -500,9 +507,12 @@ void SessionManager::syncIdleWatchers()
         }
     };
 
-    syncOne(m_idleLockWatcherId, m_syncedIdleLockSec, m_options.idleLockTimeoutSec,
+    const bool claimed = !m_idleClaims.empty();
+    syncOne(m_idleLockWatcherId, m_syncedIdleLockSec, claimed ? 0 : m_options.idleLockTimeoutSec,
             &SessionManager::onIdleLockTriggered, nullptr);
-    syncOne(m_idleDpmsWatcherId, m_syncedIdleDpmsSec, m_options.idleDpmsTimeoutSec,
+    // Outputs that are dark by the idle time stay dark at a claim. Their watcher stays until the next activity turns
+    // them on.
+    syncOne(m_idleDpmsWatcherId, m_syncedIdleDpmsSec, claimed && !m_dpmsOffByIdle ? 0 : m_options.idleDpmsTimeoutSec,
             &SessionManager::onIdleDpmsTriggered, &SessionManager::onIdleDpmsResumed);
     if (m_options.idleDpmsTimeoutSec <= 0 && m_dpmsOffByIdle) {
         m_dpmsOffByIdle = false;
@@ -1273,6 +1283,50 @@ void SessionManager::releaseIdleHoldsOf(quint64 connection)
     m_idleHolds.releaseConnection(connection);
 }
 
+std::expected<void, QString> SessionManager::claimIdle(quint64 connection, const QString& app)
+{
+    if (!m_running) {
+        return std::unexpected(QStringLiteral("The session does not run"));
+    }
+    if (connection == 0) {
+        return std::unexpected(QStringLiteral("The claim needs a connection that can end"));
+    }
+    if (!std::ranges::contains(m_idleClaims, connection, &IdleClaim::connection)) {
+        m_idleClaims.push_back({.connection = connection, .app = app});
+        syncIdleWatchers();
+        if (m_idleClaims.size() == 1) {
+            Q_EMIT idleClaimChanged();
+        }
+    }
+    return {};
+}
+
+void SessionManager::releaseIdleClaimOf(quint64 connection)
+{
+    const QString claimedBy = idleClaimedBy();
+    if (std::erase_if(m_idleClaims,
+                      [connection](const IdleClaim& claim) {
+                          return claim.connection == connection;
+                      })
+        == 0) {
+        return;
+    }
+    syncIdleWatchers();
+    if (m_idleClaims.empty() || idleClaimedBy() != claimedBy) {
+        Q_EMIT idleClaimChanged();
+    }
+}
+
+bool SessionManager::isIdleClaimed() const noexcept
+{
+    return !m_idleClaims.empty();
+}
+
+QString SessionManager::idleClaimedBy() const
+{
+    return m_idleClaims.empty() ? QString() : m_idleClaims.front().app;
+}
+
 void SessionManager::syncScreenSaverThrottleCount()
 {
     const auto count = static_cast<std::uint32_t>(m_screenSaverThrottles.size());
@@ -1306,6 +1360,7 @@ QVariantMap SessionManager::statusMap() const
 {
     QVariantMap map;
     map.insert(QStringLiteral("running"), m_running);
+    map.insert(QStringLiteral("fullSession"), m_options.connectLogind);
     map.insert(QStringLiteral("locked"), isSessionLocked());
     map.insert(QStringLiteral("waylandDisplay"), m_options.waylandDisplay);
     map.insert(QStringLiteral("ipcSocketPath"), m_options.ipcSocketPath);
@@ -1319,6 +1374,8 @@ QVariantMap SessionManager::statusMap() const
     map.insert(QStringLiteral("waitingForSleepLock"), m_waitingForSleepLock);
     map.insert(QStringLiteral("screenSaverInhibitCount"), static_cast<int>(m_screenSaverInhibits.size()));
     map.insert(QStringLiteral("screenSaverThrottleCount"), static_cast<int>(m_screenSaverThrottles.size()));
+    map.insert(QStringLiteral("idleClaimed"), isIdleClaimed());
+    map.insert(QStringLiteral("idleClaimedBy"), idleClaimedBy());
     const IdleState idle = idleState();
     map.insert(QStringLiteral("idle"), idle.idle);
     map.insert(QStringLiteral("idleInhibited"), idle.inhibited);

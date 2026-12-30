@@ -15,6 +15,7 @@ path = [
     "src/qpa/phosphor_qpa.json",
     "data/placement-hosts/phosphor.json",
     "settings/modules/phosphor/phosphor-module.json",
+    "tests/fixtures/shell-module.json",
 ]
 SPDX-FileCopyrightText = "2026 Phosphor Works Team"
 SPDX-License-Identifier = "GPL-3.0-or-later"

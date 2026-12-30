@@ -3759,6 +3759,7 @@ Result: object. The state.
 | Field | Value | Description |
 | --- | --- | --- |
 | `running` | boolean |  |
+| `fullSession` | boolean | Phosphor runs the desktop of this computer. False: it is a window in another session, a test or a kiosk, so a shell must not suspend the computer. |
 | `locked` | boolean | The session is locked. |
 | `waylandDisplay` | string | The name of the Wayland socket. |
 | `ipcSocketPath` | string; not in a reduced answer | The path of the socket of phosphorctl. |
@@ -3768,11 +3769,13 @@ Result: object. The state.
 | `lockBeforeSleep` | boolean | The session locks before the computer sleeps. |
 | `idleLockTimeoutSec` | integer in s | The idle time before the lock. 0: never. |
 | `idleDpmsTimeoutSec` | integer in s | The idle time before the outputs turn off. 0: never. |
+| `idleClaimed` | boolean | A program runs the idle times (session.claimIdle), so the two idle times of Phosphor have no effect. |
+| `idleClaimedBy` | string | The program that runs the idle times. Empty: Phosphor. |
 | `sleepInhibitorHeld` | boolean | Phosphor can delay sleep to lock the session first. |
 | `waitingForSleepLock` | boolean | The computer waits for the lock to sleep. |
 | `screenSaverInhibitCount` | integer | The number of apps that stop the idle time through D-Bus. |
 | `screenSaverThrottleCount` | integer | The number of requests to slow down the lock screen. |
-| `idle` | boolean | The time before the lock or before the outputs turn off ended, with no input since. |
+| `idle` | boolean | The time before the lock or before the outputs turn off ended, with no input since. It does not become true while another program runs the idle times. |
 | `idleInhibited` | boolean | Something stops the idle time. |
 | `idleInhibitorCount` | integer | The number of entries that session.inhibitors gives. |
 | `version` | string | The version of the running Phosphor. |
@@ -3823,6 +3826,22 @@ Result: boolean. True.
 | Error | Meaning |
 | --- | --- |
 | `NO_IDLE_HOLD` | There is no such hold, or it ended. |
+
+The function also works while the session is locked.
+
+#### session.claimIdle
+
+```text
+phosphorctl session claimIdle
+```
+
+Lets a shell run the idle times. Phosphor then does not lock the session or turn the outputs off after a time. The claim ends when the connection that made it closes. The idle times of Phosphor then start again from zero. A phosphorctl call closes its connection at once.
+
+Result: boolean. True.
+
+| Error | Meaning |
+| --- | --- |
+| `UNAVAILABLE` | The session does not run. |
 
 The function also works while the session is locked.
 
@@ -4004,6 +4023,20 @@ The session became idle or active, or the number of inhibitors changed. It also 
 | Argument | Value | Description |
 | --- | --- | --- |
 | `state` | object | idle, inhibited and inhibitorCount. They are idle, idleInhibited and idleInhibitorCount of session.status. |
+
+This is an event. With `--initial`, the state comes from `session.status`.
+
+#### session.idleClaimChanged
+
+```text
+phosphorctl subscribe session.idleClaimChanged
+```
+
+A program started to run the idle times, or stopped. The next program with a claim can follow it.
+
+| Argument | Value | Description |
+| --- | --- | --- |
+| `claim` | object | claimed and claimedBy. They are idleClaimed and idleClaimedBy of session.status. |
 
 This is an event. With `--initial`, the state comes from `session.status`.
 

@@ -811,6 +811,8 @@ private Q_SLOTS:
                               QStringLiteral("outputs.layers"),
                               // They need a session manager: anIdleHoldStopsTheIdleTime() has them.
                               QStringLiteral("session.inhibitIdle"), QStringLiteral("session.inhibitors"),
+                              // aClaimStopsTheIdleTimesOfPhosphor() has it.
+                              QStringLiteral("session.claimIdle"),
                               // It needs a client: capturesAreListed() of test_phase13a_capture_vrr_tearing has it.
                               QStringLiteral("session.captures")};
         for (const Row& row : rows) {
@@ -1198,12 +1200,13 @@ private Q_SLOTS:
     {
         const QSet<QString> allowedTargets{QStringLiteral("accessibility"), QStringLiteral("input"),
                                            QStringLiteral("shortcuts"), QStringLiteral("test")};
-        const QSet<QString> allowed{QStringLiteral("binds.actions"),       QStringLiteral("binds.submap"),
-                                    QStringLiteral("session.lock"),        QStringLiteral("session.inhibitIdle"),
-                                    QStringLiteral("session.releaseIdle"), QStringLiteral("session.activeProject"),
-                                    QStringLiteral("outputs.list"),        QStringLiteral("outputs.setPower"),
-                                    QStringLiteral("outputs.layers"),      QStringLiteral("effects.status"),
-                                    QStringLiteral("effects.packs"),       QStringLiteral("effects.overviewState")};
+        const QSet<QString> allowed{QStringLiteral("binds.actions"),        QStringLiteral("binds.submap"),
+                                    QStringLiteral("session.lock"),         QStringLiteral("session.inhibitIdle"),
+                                    QStringLiteral("session.releaseIdle"),  QStringLiteral("session.activeProject"),
+                                    QStringLiteral("session.claimIdle"),    QStringLiteral("outputs.list"),
+                                    QStringLiteral("outputs.setPower"),     QStringLiteral("outputs.layers"),
+                                    QStringLiteral("effects.status"),       QStringLiteral("effects.packs"),
+                                    QStringLiteral("effects.overviewState")};
         // With an empty name and with false, the last two do their allowed part. An empty action is a wrong one.
         const QSet<QString> reduced{QStringLiteral("windows.list"),        QStringLiteral("windows.get"),
                                     QStringLiteral("windows.active"),      QStringLiteral("windows.listGroups"),
@@ -2454,6 +2457,104 @@ private Q_SLOTS:
         const auto left = f.session->idleInhibitors();
         QCOMPARE(left.front().reason, QStringLiteral("a talk"));
         QCOMPARE(left.back().reason, QStringLiteral("mine"));
+    }
+
+    void aClaimStopsTheIdleTimesOfPhosphor()
+    {
+        const QString session = QStringLiteral("session");
+        int locks = 0;
+        SessionManagerOptions options;
+        options.idleLockTimeoutSec = 2;
+        options.idleDpmsTimeoutSec = 4;
+        options.processLauncher = [&locks](const QStringList&, const QProcessEnvironment&, const QString&) {
+            ++locks;
+            return true;
+        };
+        Fixture f;
+        f.session = std::make_unique<SessionManager>(&f.s.comp, options);
+        QVERIFY(f.init());
+        QCOMPARE(f.call(session, QStringLiteral("claimIdle")).errorCode, QStringLiteral("UNAVAILABLE"));
+        f.s.comp.idle().notifyUserActivity(f.s.nowNs);
+        QVERIFY(f.session->start());
+        const OutputId output = f.s.comp.outputs().ids().front();
+        const auto isLit = [&f, output]() {
+            return f.s.comp.outputs().hot(output)->powerOn;
+        };
+        const auto wait = [&f](int seconds) {
+            f.s.nowNs += static_cast<std::uint64_t>(seconds) * 1'000'000'000ULL;
+            f.s.comp.setClockOverrideNs(f.s.nowNs);
+            f.s.comp.idle().advanceTimers(f.s.nowNs);
+        };
+        const auto claimedBy = [&f, &session]() {
+            const QJsonObject status = f.call(session, QStringLiteral("status")).result.toObject();
+            const QString app = status.value(QStringLiteral("idleClaimedBy")).toString();
+            return status.value(QStringLiteral("idleClaimed")).toBool() == !app.isEmpty() ? app
+                                                                                          : QStringLiteral("not equal");
+        };
+        const auto claim = [&f, &session](PhosphorIpc::IpcClient& shell) {
+            return shell.connectToServer(f.dir.filePath(QStringLiteral("ipc.sock"))) && QTest::qWaitFor([&shell]() {
+                       return shell.state() == PhosphorIpc::IpcClient::State::Connected;
+                   })
+                && Fixture::callOn(shell, session, QStringLiteral("claimIdle"), {}).result == QJsonValue(true);
+        };
+        QCOMPARE(claimedBy(), QString());
+        QVERIFY(f.subscribe(session, QStringLiteral("idleClaimChanged")));
+        const auto changes = [&f]() {
+            QStringList apps;
+            for (const QJsonValue& change : f.take("session.idleClaimChanged")) {
+                const QString app = change.toObject().value(QStringLiteral("claimedBy")).toString();
+                const bool claimed = change.toObject().value(QStringLiteral("claimed")).toBool();
+                apps.append(claimed == !app.isEmpty() ? app : QStringLiteral("not equal"));
+            }
+            return apps;
+        };
+
+        PhosphorIpc::IpcClient shell;
+        QVERIFY(claim(shell));
+        // A second call on the same connection is the same claim.
+        QCOMPARE(Fixture::callOn(shell, session, QStringLiteral("claimIdle"), {}).result, QJsonValue(true));
+        QCOMPARE(claimedBy(), QStringLiteral("test_ipc_contract"));
+        QCOMPARE(changes(), QStringList{QStringLiteral("test_ipc_contract")});
+        wait(30);
+        QCOMPARE(locks, 0);
+        QVERIFY(isLit());
+        // A change of the settings does not start the times.
+        f.session->setIdleLockTimeoutSec(1);
+        wait(30);
+        QCOMPARE(locks, 0);
+
+        // A new shell can claim before the old one is gone.
+        PhosphorIpc::IpcClient next;
+        QVERIFY(claim(next));
+        shell.close();
+        QTest::qWait(50);
+        wait(30);
+        QCOMPARE(locks, 0);
+        QCOMPARE(claimedBy(), QStringLiteral("test_ipc_contract"));
+
+        // The times of Phosphor start from zero when the last claim is lost.
+        QCOMPARE(changes(), QStringList());
+        next.close();
+        QTRY_COMPARE(claimedBy(), QString());
+        QCOMPARE(changes(), QStringList{QString()});
+        QCOMPARE(locks, 0);
+        QVERIFY(isLit());
+        wait(2);
+        QCOMPARE(locks, 1);
+        wait(3);
+        QVERIFY(!isLit());
+
+        // A claim leaves the dark outputs dark, and the next activity turns them on.
+        PhosphorIpc::IpcClient late;
+        QVERIFY(claim(late));
+        QVERIFY(!isLit());
+        f.s.comp.idle().notifyUserActivity(f.s.nowNs);
+        QVERIFY(isLit());
+        wait(30);
+        QVERIFY(isLit());
+        QCOMPARE(locks, 1);
+        f.session->stop();
+        QCOMPARE(claimedBy(), QString());
     }
 
     void anIdleHoldEndsAfterItsTime()

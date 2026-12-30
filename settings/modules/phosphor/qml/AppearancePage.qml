@@ -233,6 +233,7 @@ SettingsFlickable {
                     title: PhosphorI18n.i18n("Portal color scheme")
                     description: PhosphorI18n.i18n("Color-scheme preference advertised to XDG desktop portals and apps.")
                     searchAnchor: "portalColorScheme"
+                    enabled: !root.controller.portalColorSchemeInShell
 
                     WideComboBox {
                         width: Kirigami.Units.gridUnit * 12
