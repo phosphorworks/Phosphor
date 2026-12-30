@@ -145,6 +145,9 @@ keeps changes only when `XDG_STATE_HOME` is explicitly set.
   lock ends `wake=false`, so after the unlock it applies only when a command sets it again. A monitor that could still
   show the desktop stays dark until the unlock, the end of a sleep, or a command that turns it on.
 - A monitor that went off during the lock comes on with the first input after the unlock.
+- A program can make monitors dark with `wlr-output-power-management`. It decides when they come on again. When
+  the program ends or destroys its object, the next input turns them on. They stay dark while another program that
+  also made them dark still runs. To keep a monitor dark, use `outputs.setPower` with `wake=false`.
 - The kept mode, place, scale and transform include the values of an `outputs` entry. They stay when you remove the
   entry. Use a display tool to change them.
 

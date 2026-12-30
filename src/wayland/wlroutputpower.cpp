@@ -45,6 +45,7 @@ void WlrOutputPowerGlobal::onOutputPowerChanged(OutputId outputId, bool powerOn)
     std::vector<wl_resource*> targets;
     for (const auto& [res, b] : m_bindings) {
         if (b && !b->failed && b->output == outputId) {
+            b->madeDark = b->madeDark && !powerOn;
             targets.push_back(res);
         }
     }
@@ -52,6 +53,20 @@ void WlrOutputPowerGlobal::onOutputPowerChanged(OutputId outputId, bool powerOn)
         if (m_bindings.find(res) != m_bindings.end()) {
             zwlr_output_power_v1_send_mode(res, mode);
         }
+    }
+}
+
+void WlrOutputPowerGlobal::releaseDarkOutput(PowerBinding& binding)
+{
+    if (!binding.madeDark || !m_compositor) {
+        return;
+    }
+    binding.madeDark = false;
+    const auto holdsIt = [&binding](const auto& entry) {
+        return entry.second && entry.second->madeDark && entry.second->output == binding.output;
+    };
+    if (!std::ranges::any_of(m_bindings, holdsIt)) {
+        m_compositor->wakeOutputOnInput(binding.output);
     }
 }
 
@@ -123,9 +138,11 @@ void WlrOutputPowerGlobal::managerGetOutputPower(wl_client* client, wl_resource*
     };
     wl_resource_set_implementation(powerRes, &kPowerIface, raw, [](wl_resource* r) {
         auto* b = static_cast<PowerBinding*>(wl_resource_get_user_data(r));
-        if (b && b->owner) {
-            b->owner->m_bindings.erase(r);
+        if (!b || !b->owner) {
+            return;
         }
+        b->owner->releaseDarkOutput(*b);
+        b->owner->m_bindings.erase(r);
     });
 
     if (!oh) {
@@ -156,6 +173,8 @@ void WlrOutputPowerGlobal::powerSetMode(wl_client*, wl_resource* resource, std::
     }
     const bool powerOn = (mode == ZWLR_OUTPUT_POWER_V1_MODE_ON);
     if (!b->owner->m_compositor->setOutputPowerMode(b->output, powerOn)) {
+        // This object can do nothing more for the output.
+        b->owner->releaseDarkOutput(*b);
         b->failed = true;
         b->output = OutputId{};
         zwlr_output_power_v1_send_failed(resource);
@@ -163,6 +182,7 @@ void WlrOutputPowerGlobal::powerSetMode(wl_client*, wl_resource* resource, std::
     }
     if (!powerOn) {
         b->owner->m_compositor->forgetOutputWake(b->output);
+        b->madeDark = true;
     }
 }
 
