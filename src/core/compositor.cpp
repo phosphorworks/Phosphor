@@ -1062,8 +1062,8 @@ void Compositor::onHardwareOutputPoweredOff(OutputId id)
             sc->latchedPresentationFeedbacks.clear();
         }
     }
+    // No flush here: a request of a client can come to this place, and a flush can destroy that client.
     m_extSessionLock.onOutputAvailabilityChanged();
-    m_display.flushClients();
 }
 
 bool Compositor::setOutputPowerMode(OutputId id, bool powerOn)
