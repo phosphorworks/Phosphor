@@ -1048,6 +1048,9 @@ bool PlacementController::start()
     m_runtime->windowTracker()->setWaitingScreenResolver([this](const QString& windowId) {
         return waitingScreenOf(windowId);
     });
+    m_runtime->windowTracker()->setWindowScreenResolver([this](const QString& windowId) {
+        return windowScreenOf(windowId);
+    });
     noteRecordsOfLastSession();
 
     m_host.setCanonicalIdResolver([this](ViewId vid) {
@@ -1278,8 +1281,12 @@ void PlacementController::stop()
     cancelActiveTouchpadGesture();
     resetTouchpadGestureState();
 
-    if (m_activeResizeSession.has_value() && m_runtime && m_runtime->windowTracker()) {
-        m_runtime->windowTracker()->cancelInteractiveResize(*m_activeResizeSession);
+    if (m_runtime && m_runtime->windowTracker()) {
+        if (m_activeResizeSession.has_value()) {
+            m_runtime->windowTracker()->cancelInteractiveResize(*m_activeResizeSession);
+        }
+        m_runtime->windowTracker()->setWindowScreenResolver({});
+        m_runtime->windowTracker()->setWaitingScreenResolver({});
     }
     m_activeResizeSession.reset();
     m_activeResizeView = {};
@@ -4609,6 +4616,24 @@ QString PlacementController::waitingScreenOf(const QString& windowId) const
     }
     const auto known = m_screensThatAreOff.find(vh->output.raw);
     return known != m_screensThatAreOff.end() ? known->second : screenIdForOutput(vh->output);
+}
+
+QString PlacementController::windowScreenOf(const QString& windowId) const
+{
+    if (!m_compositor) {
+        return {};
+    }
+    // The engine names a tab group by its first tab. The screen is that of the tab that shows.
+    const ViewId shown = m_compositor->shownTabFor(resolveViewByWindowId(windowId));
+    const ViewHot* const vh = m_compositor->views().hot(shown);
+    if (!vh || !vh->mapped) {
+        return {};
+    }
+    const OutputHot* const output = m_compositor->outputs().hot(vh->output);
+    if (!output || !output->enabled) {
+        return {};
+    }
+    return screenIdForOutput(vh->output);
 }
 
 void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& prevScreen, const QString& currentScreen)

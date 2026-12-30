@@ -15,6 +15,7 @@
 #include <placement/PlacementController.h>
 #include <scripting/PluginHost.h>
 
+#include <PhosphorEngine/WindowPlacement.h>
 #include <PhosphorEngineRules/ActionParams.h>
 #include <PhosphorEngineRules/ActionTypes.h>
 #include <PhosphorEngineRules/ContextRuleBridge.h>
@@ -31569,6 +31570,189 @@ return plugin
         QVERIFY(!f.comp.views().hot(tab0)->croppedLateClient);
         QCOMPARE(f.comp.views().hot(other)->geometry, otherTarget);
         QVERIFY(!f.comp.layoutTransactions().hasActiveTransaction());
+    }
+
+    void testZoneStaysOverARestartWithAScrolledColumn_data()
+    {
+        QTest::addColumn<QString>("column");
+        for (const char* const column : {"in view", "past the edge", "past the edge, maximized"}) {
+            QTest::newRow(column) << QString::fromLatin1(column);
+        }
+    }
+
+    /// A window has a zone on one workspace and is a column of a strip on another one. The strip scrolls the column
+    /// over the output beside it, and the engine starts again. The window still belongs to the output of its strip, so
+    /// it keeps its zone.
+    void testZoneStaysOverARestartWithAScrolledColumn()
+    {
+        QFETCH(const QString, column);
+        const QString name = QStringLiteral("phosphor-test-p6-scrolledrestart");
+        const QString screen = QStringLiteral("OUT-2");
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(name));
+        const auto isSettled = [&f] {
+            return !f.placement->screenChangeHandler()->isScreenChangeInProgress();
+        };
+        QTRY_VERIFY(isSettled());
+        const OutputId first = f.comp.outputByName("OUT-1");
+        const OutputId second = f.comp.outputByName("OUT-2");
+        const WorkspaceId snaps = f.comp.activeWorkspace();
+        const WorkspaceId scrolls = f.comp.createWorkspace("strip");
+        const QString zone = f.assignColumns(screen);
+        auto* const layouts = f.placement->runtime()->layoutService();
+        layouts->setAssignmentEntry(screen, 2, QString(), 2, QString(), QString());
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        const std::array<WorkspaceId, 2> both{snaps, scrolls};
+        const std::array<const char*, 4> apps{"app.zoned", "app.column1", "app.column2", "app.column3"};
+        std::array<ViewId, 4> views;
+        for (std::size_t i = 0; i < apps.size(); ++i) {
+            QVERIFY(f.open(i, apps[i], 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            QVERIFY(f.comp.moveViewToOutput(views[i], second));
+            QVERIFY(f.settle());
+            if (i == 0) {
+                QVERIFY(f.snapTo(views[0], zone, screen));
+                QVERIFY(f.comp.setViewWorkspaces(views[0], both));
+                QVERIFY(f.comp.activateWorkspace(scrolls));
+                QVERIFY(f.settle());
+            }
+            f.comp.focusView(views[i]);
+            f.placement->runtime()->scrollingService()->setColumnWidthProportion(screen, 0.75);
+            QVERIFY(f.settle());
+        }
+        const ViewId window = views[0];
+        f.comp.focusView(window);
+        QVERIFY(f.settle());
+        if (column.endsWith(QLatin1String("maximized"))) {
+            QVERIFY(f.comp.setViewMaximized(window, true));
+            QVERIFY(f.settle());
+        }
+        const RectI firstArea = f.comp.outputs().hot(first)->logicalGeometry;
+        const auto isOverTheFirst = [&] {
+            const RectI frame = f.comp.viewFrameGeometry(window);
+            return frame.intersected(firstArea).width > frame.width / 2;
+        };
+        if (column != QLatin1String("in view")) {
+            for (std::size_t i = 1; i < views.size() && !isOverTheFirst(); ++i) {
+                f.comp.focusView(views[i]);
+                QVERIFY(f.settle());
+            }
+        }
+        QCOMPARE(isOverTheFirst(), column != QLatin1String("in view"));
+        QCOMPARE(f.comp.views().hot(window)->output, second);
+
+        f.placement->stop();
+        PlacementControllerOptions opts;
+        opts.appDirectoryName = name;
+        f.placement = std::make_unique<PlacementController>(&f.comp, opts);
+        QVERIFY(f.placement->start());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(isSettled());
+        QStringList alive;
+        for (const ViewId view : views) {
+            alive.append(f.placement->canonicalIdForView(view));
+        }
+        f.placement->runtime()->windowTracker()->pruneStaleWindows(alive);
+        QVERIFY(f.settle());
+        const QString canonicalId = f.placement->canonicalIdForView(window);
+        const auto record = f.placement->runtime()->windowTracker()->service()->placementStore().peekExact(canonicalId);
+        QVERIFY(record.has_value());
+        QCOMPARE(record->slotFor(PhosphorEngine::WindowPlacement::snapEngineId()).state,
+                 PhosphorEngine::WindowPlacement::stateSnapped());
+        if (column.endsWith(QLatin1String("maximized"))) {
+            // Unmaximize before visiting snaps so SnapEngine late-reclaim is not busy.
+            QVERIFY(f.comp.setViewMaximized(window, false));
+            QVERIFY(f.settle());
+        }
+        QVERIFY(f.comp.activateWorkspace(snaps));
+        QVERIFY(f.settle());
+
+        QCOMPARE(f.comp.views().hot(window)->output, second);
+        QCOMPARE(f.placement->runtime()->windowTracker()->getZoneForWindow(canonicalId), zone);
+    }
+
+    /// A window moves to another output while the engine is stopped. After restart, the host screen resolver reports
+    /// the new output and the engine releases the old zone on the previous output.
+    void testZoneReleasesOverARestartWhenMovedToAnotherOutput()
+    {
+        const QString name = QStringLiteral("phosphor-test-p6-scrolledrestart-moved");
+        const QString screen = QStringLiteral("OUT-2");
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(name));
+        const auto isSettled = [&f] {
+            return !f.placement->screenChangeHandler()->isScreenChangeInProgress();
+        };
+        QTRY_VERIFY(isSettled());
+        const OutputId first = f.comp.outputByName("OUT-1");
+        const OutputId second = f.comp.outputByName("OUT-2");
+        const WorkspaceId snaps = f.comp.activeWorkspace();
+        const WorkspaceId scrolls = f.comp.createWorkspace("strip");
+        const QString zone = f.assignColumns(screen);
+        auto* const layouts = f.placement->runtime()->layoutService();
+        layouts->setAssignmentEntry(screen, 2, QString(), 2, QString(), QString());
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        const std::array<WorkspaceId, 2> both{snaps, scrolls};
+        const std::array<const char*, 4> apps{"app.zoned", "app.column1", "app.column2", "app.column3"};
+        std::array<ViewId, 4> views;
+        for (std::size_t i = 0; i < apps.size(); ++i) {
+            QVERIFY(f.open(i, apps[i], 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            QVERIFY(f.comp.moveViewToOutput(views[i], second));
+            QVERIFY(f.settle());
+            if (i == 0) {
+                QVERIFY(f.snapTo(views[0], zone, screen));
+                QVERIFY(f.comp.setViewWorkspaces(views[0], both));
+                QVERIFY(f.comp.activateWorkspace(scrolls));
+                QVERIFY(f.settle());
+            }
+            f.comp.focusView(views[i]);
+            f.placement->runtime()->scrollingService()->setColumnWidthProportion(screen, 0.75);
+            QVERIFY(f.settle());
+        }
+        const ViewId window = views[0];
+        f.comp.focusView(window);
+        QVERIFY(f.settle());
+        const RectI firstArea = f.comp.outputs().hot(first)->logicalGeometry;
+        const auto isOverTheFirst = [&] {
+            const RectI frame = f.comp.viewFrameGeometry(window);
+            return frame.intersected(firstArea).width > frame.width / 2;
+        };
+        for (std::size_t i = 1; i < views.size() && !isOverTheFirst(); ++i) {
+            f.comp.focusView(views[i]);
+            QVERIFY(f.settle());
+        }
+        QVERIFY(isOverTheFirst());
+        QCOMPARE(f.comp.views().hot(window)->output, second);
+
+        f.placement->stop();
+        QVERIFY(f.comp.moveViewToOutput(window, first));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(window)->output, first);
+
+        PlacementControllerOptions opts;
+        opts.appDirectoryName = name;
+        f.placement = std::make_unique<PlacementController>(&f.comp, opts);
+        QVERIFY(f.placement->start());
+        QVERIFY(f.settle());
+        QTRY_VERIFY(isSettled());
+        QStringList alive;
+        for (const ViewId view : views) {
+            alive.append(f.placement->canonicalIdForView(view));
+        }
+        f.placement->runtime()->windowTracker()->pruneStaleWindows(alive);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activateWorkspace(snaps));
+        QVERIFY(f.settle());
+
+        QCOMPARE(f.comp.views().hot(window)->output, first);
+        QVERIFY(f.placement->runtime()
+                    ->windowTracker()
+                    ->getZoneForWindow(f.placement->canonicalIdForView(window))
+                    .isEmpty());
     }
 };
 
