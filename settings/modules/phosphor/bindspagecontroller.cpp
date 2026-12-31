@@ -186,6 +186,10 @@ QString qtKeyToXkbName(int qtKey)
     case Qt::Key_MediaPlay:
     case Qt::Key_MediaTogglePlayPause:
         return QStringLiteral("XF86AudioPlay");
+    case Qt::Key_MediaPause:
+        return QStringLiteral("XF86AudioPause");
+    case Qt::Key_MediaStop:
+        return QStringLiteral("XF86AudioStop");
     case Qt::Key_MediaNext:
         return QStringLiteral("XF86AudioNext");
     case Qt::Key_MediaPrevious:

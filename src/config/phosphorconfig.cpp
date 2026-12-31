@@ -256,6 +256,18 @@ std::vector<ConfigBindEntry> PhosphorConfigManager::defaultSessionBinds()
     addDefault("default-brightness-down", "XF86MonBrightnessDown", {},
                lambentOr("brightness.change --arg delta=-5", "brightnessctl set 5%- -q"),
                BindFlagAllowWhenLocked | BindFlagRepeat);
+    // The player that the media panel shows. The pause key only pauses: a headset that sends it when it is taken off
+    // must not start a paused player. The play key also pauses, because many keyboards have only that key.
+    addDefault("default-media-play", "XF86AudioPlay", {}, {"lambentctl", "call", "media.playPause"},
+               BindFlagAllowWhenLocked);
+    addDefault("default-media-pause", "XF86AudioPause", {}, {"lambentctl", "call", "media.pause"},
+               BindFlagAllowWhenLocked);
+    addDefault("default-media-next", "XF86AudioNext", {}, {"lambentctl", "call", "media.next"},
+               BindFlagAllowWhenLocked);
+    addDefault("default-media-previous", "XF86AudioPrev", {}, {"lambentctl", "call", "media.previous"},
+               BindFlagAllowWhenLocked);
+    addDefault("default-media-stop", "XF86AudioStop", {}, {"lambentctl", "call", "media.stop"},
+               BindFlagAllowWhenLocked);
 
     return defaults;
 }
