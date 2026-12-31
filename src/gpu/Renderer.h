@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <string>
@@ -71,6 +72,7 @@ struct RendererStats
     std::uint64_t staticBlurCacheRebuilds = 0;
     std::uint64_t staticBlurFastDraws = 0;
     std::uint64_t liveBlurDraws = 0;
+    std::uint64_t crossfadeLayers = 0; ///< Render passes that mix the old and the new picture of windows
     std::uint64_t analyticShadowDraws = 0;
     std::uint64_t wobblyDraws = 0;
     std::uint64_t hdrFramesRendered = 0;
@@ -540,15 +542,23 @@ private:
         bool yInverted = false;
     };
 
+    /// What a draw does with the pixels below it.
+    enum class DrawBlend : std::uint8_t {
+        Replace = 0,
+        Over = 1,
+        Add = 2,
+        Fade = 3, ///< Multiplies the pixels below by 1 - alpha, and adds no color.
+    };
+
     struct PipelineKey
     {
         QVector<quint32> rpFormat;
         PipelineKind kind = PipelineKind::Solid;
-        bool blendEnabled = false;
+        DrawBlend blend = DrawBlend::Replace;
 
         [[nodiscard]] bool operator==(const PipelineKey& other) const noexcept
         {
-            return kind == other.kind && blendEnabled == other.blendEnabled && rpFormat == other.rpFormat;
+            return kind == other.kind && blend == other.blend && rpFormat == other.rpFormat;
         }
     };
 
@@ -571,11 +581,46 @@ private:
         std::uint32_t liveKawasePassCount = 0;
         std::size_t planDrawIndex = 0;
         bool blendEnabled = false;
+        DrawBlend blend = DrawBlend::Over; ///< Only when blendEnabled is true
         bool useColorShader = false;
         bool useYuvShader = false;
         bool isCustomShader = false;
         bool quad3dBackfaceCull = true;
         bool useWhiteFallback = false;
+    };
+
+    /// Where the pixels of a target are in a layer.
+    struct LayerPlace
+    {
+        QPoint offset; ///< The place of the top-left pixel of the target in the layer
+        QSize size; ///< The size of the layer
+    };
+
+    /// The draws of the old and the new picture of one view. See QuadDrawItem::crossfadeView.
+    struct Crossfade
+    {
+        std::size_t begin = 0; ///< The first draw of the plan
+        std::size_t end = 0;
+        float progress = 1.0f;
+        /// All draws of the new picture are parts of one texture, so its share can go into their opacity.
+        bool newIsOneTexture = true;
+        PooledRenderTarget* layer =
+            nullptr; ///< Where the two pictures are mixed. Without one, there is nothing to mix.
+        RectI rect; ///< The pixels of the target that belong to this crossfade
+        LayerPlace place;
+        /// The draws of a tilted window without the tilt. The mix gets the tilt. Empty for other windows.
+        std::vector<QuadDrawItem> flatDraws;
+        std::vector<PreparedDraw> newDraws;
+        std::vector<PreparedDraw> oldDraws;
+        QuadDrawItem fadeItem; ///< Gives the new picture its share, when it has more than one texture.
+        std::uint32_t fadeUboSlot = 0;
+        QuadDrawItem mixItem; ///< Draws the layer.
+
+        /// What the opacity of the draws of the new picture is multiplied by.
+        [[nodiscard]] float newDrawOpacity() const noexcept
+        {
+            return newIsOneTexture ? progress : 1.0f;
+        }
     };
 
     struct AcquiredTarget
@@ -641,7 +686,12 @@ private:
     [[nodiscard]] bool ensureGammaSrb(GammaLutEntry& entry, const PooledRenderTarget& sceneRt,
                                       bool useLinearSampler = false);
     [[nodiscard]] QRhiGraphicsPipeline* pipelineFor(QRhiRenderPassDescriptor* rpDesc, PipelineKind kind,
-                                                    bool blendEnabled);
+                                                    DrawBlend blend);
+    [[nodiscard]] QRhiGraphicsPipeline* pipelineFor(QRhiRenderPassDescriptor* rpDesc, PipelineKind kind,
+                                                    bool blendEnabled)
+    {
+        return pipelineFor(rpDesc, kind, blendEnabled ? DrawBlend::Over : DrawBlend::Replace);
+    }
     [[nodiscard]] SurfaceTextureEntry* uploadSurfaceShm(Compositor& compositor, SurfaceId surfaceId,
                                                         QRhiCommandBuffer* cb);
     [[nodiscard]] SurfaceTextureEntry* uploadCursorSprite(const Compositor& compositor, std::uint32_t shape,
@@ -719,8 +769,23 @@ private:
                          std::int32_t bufferHeight = 0) const noexcept;
     void fillHdrEncodeParams(const OutputFramePlan& outPlan, bool encodeToSrgbCapture, bool swizzleRb,
                              ColorParamsStd140& outParams) const noexcept;
+    /// With @p place, the pass is on a layer that holds a part of the target. The draw and the scissor keep the
+    /// coordinates of the target.
     void emitDraw(QRhiCommandBuffer* cb, QRhiRenderPassDescriptor* rpDesc, std::int32_t rtWidth, std::int32_t rtHeight,
-                  const PreparedDraw& draw, QRhiShaderResourceBindings* overrideSrb, const RectI& scissorTopLeft);
+                  const PreparedDraw& draw, QRhiShaderResourceBindings* overrideSrb, const RectI& scissorTopLeft,
+                  const LayerPlace* place = nullptr);
+    /// The bindings of a wobbly draw. They live until the end of the frame.
+    [[nodiscard]] QRhiShaderResourceBindings* makeWobblySrb(const PreparedDraw& draw);
+    /// The crossfades in @p draws, each with its layer and the part of @p clip that it changes. A layer has the size of
+    /// the target, and it holds as many crossfades as it has room for. A tilted window has a layer of its own.
+    [[nodiscard]] std::vector<Crossfade> planCrossfades(const Compositor& compositor,
+                                                        std::span<const QuadDrawItem> draws, const QSize& targetSize,
+                                                        const RectI& clip);
+    /// Moves the draws of each crossfade that has a layer out of @p draws. One draw of the layer takes their place.
+    void takeCrossfadeDraws(std::vector<Crossfade>& crossfades, std::vector<PreparedDraw>& draws,
+                            std::span<const Quad3DData> tilts, const QSize& targetSize, std::uint32_t& nextUboSlot);
+    /// Mixes the pictures in the layers. Call it between two render passes.
+    void encodeCrossfades(QRhiCommandBuffer* cb, const std::vector<Crossfade>& crossfades, const QSize& targetSize);
     [[nodiscard]] std::uint32_t submitFramePlan(Compositor& compositor, const FramePlan& plan,
                                                 const std::vector<AcquiredTarget>& preAcquiredTargets,
                                                 std::uint64_t presentTimeNs,

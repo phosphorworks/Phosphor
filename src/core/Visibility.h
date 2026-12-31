@@ -33,6 +33,13 @@ struct DrawVisibilityInfo
     RectI shownRect;
 };
 
+/// True when the client says with its opaque region that no pixel of the surface is translucent. The alpha of the
+/// buffer has no meaning then, also while an effect blends the surface.
+[[nodiscard]] bool opaqueRegionCoversSurface(const Compositor& compositor, SurfaceId surface) noexcept;
+
+/// The mesh that warps @p entry: the main surface of a wobbling window, or its old picture in a morph.
+[[nodiscard]] const WobblyMesh* wobblyMeshOf(const Compositor& compositor, const DrawListEntry& entry) noexcept;
+
 /// Which places of the windows computeOutputVisibility() uses.
 enum class VisibilityBasis : std::uint8_t {
     Shown, ///< Where the window is shown now

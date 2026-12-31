@@ -639,7 +639,7 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
                 if (!cnh) {
                     break;
                 }
-                if (hasNodeFlag(cnh->flags, NodeFlags::Enabled)) {
+                if (hasNodeFlag(cnh->flags, NodeFlags::Enabled) && !hasNodeFlag(cnh->flags, NodeFlags::KeepsSize)) {
                     ++enabledChildren;
                 }
                 child = cnh->nextSibling;
@@ -649,8 +649,9 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
     }
 
     QRhi* const rhi = m_device->rhi();
-    const auto computeClientFormatFlags = [](const SurfaceHot& sh) noexcept -> QuadFormatFlags {
-        QuadFormatFlags ff = QuadFormatFlags::None;
+    const auto computeClientFormatFlags = [&compositor](SurfaceId surface, const SurfaceHot& sh) noexcept {
+        QuadFormatFlags ff =
+            opaqueRegionCoversSurface(compositor, surface) ? QuadFormatFlags::IgnoreAlpha : QuadFormatFlags::None;
         if (sh.committed.isShm) {
             if (sh.committed.shmFormat == WL_SHM_FORMAT_XRGB8888 || sh.committed.shmFormat == WL_SHM_FORMAT_XBGR8888) {
                 ff = ff | QuadFormatFlags::IgnoreAlpha;
@@ -724,7 +725,7 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
                     outResult.canvasRect = compositor.viewSurfaceRect(viewId, frameRect);
                     outResult.frameRect = frameRect;
                     outResult.bufferTransform = rootSh->committed.bufferTransform;
-                    outResult.formatFlags = computeClientFormatFlags(*rootSh);
+                    outResult.formatFlags = computeClientFormatFlags(vh->surface, *rootSh);
                     outResult.isComposite = false;
                     return true;
                 }
@@ -773,6 +774,9 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
     for (const DrawListEntry& e : entries) {
         if (e.kind == NodeKind::Snapshot || e.kind == NodeKind::Blur) {
             continue;
+        }
+        if (e.kind == NodeKind::Surface && e.keepsSize) {
+            continue; // A popup stays on its own above the captured window.
         }
         const RectI globalGeom = e.globalGeometry.translated(rootParentOffsetX, rootParentOffsetY);
         const RectI clipped = globalGeom.intersected(canvasRect);
@@ -856,7 +860,6 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
             if (sh->committed.isSinglePixel) {
                 item.op = DrawOpKind::SolidRect;
                 item.colorRgba = sh->committed.singlePixelRgba;
-                item.opacity *= sh->committed.alphaMultiplier;
                 item.opaque = (item.opacity >= 0.999f && sh->committed.singlePixelRgba[3] >= 0.999f);
                 item.hasColorDescription = sh->committed.hasColorDescription;
                 item.colorDescription = sh->committed.colorDescription;
@@ -868,7 +871,6 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
                 item.surface = e.surface;
                 item.buffer = sh->committed.buffer;
                 item.bufferTransform = sh->committed.bufferTransform;
-                item.opacity *= sh->committed.alphaMultiplier;
                 item.opaque = hasNodeFlag(e.flags, NodeFlags::Opaque) && item.opacity >= 0.999f;
                 if (sh->committed.hasViewportSource && sh->committed.bufferWidth > 0
                     && sh->committed.bufferHeight > 0) {
@@ -898,7 +900,7 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
                         };
                     }
                 }
-                item.formatFlags = computeClientFormatFlags(*sh);
+                item.formatFlags = computeClientFormatFlags(e.surface, *sh);
                 item.drmFormat = sh->committed.drmFormat;
                 item.hasColorDescription = sh->committed.hasColorDescription;
                 item.colorDescription = sh->committed.colorDescription;
@@ -1832,14 +1834,14 @@ bool Renderer::ensureGammaSrb(GammaLutEntry& entry, const PooledRenderTarget& sc
     return true;
 }
 
-QRhiGraphicsPipeline* Renderer::pipelineFor(QRhiRenderPassDescriptor* rpDesc, PipelineKind kind, bool blendEnabled)
+QRhiGraphicsPipeline* Renderer::pipelineFor(QRhiRenderPassDescriptor* rpDesc, PipelineKind kind, DrawBlend blend)
 {
     if (!rpDesc) {
         return nullptr;
     }
     const QVector<quint32> rpFormat = rpDesc->serializedFormat();
     for (const auto& entry : m_pipelines) {
-        if (entry.key.kind == kind && entry.key.blendEnabled == blendEnabled && entry.key.rpFormat == rpFormat) {
+        if (entry.key.kind == kind && entry.key.blend == blend && entry.key.rpFormat == rpFormat) {
             return entry.pipeline.get();
         }
     }
@@ -1934,7 +1936,7 @@ QRhiGraphicsPipeline* Renderer::pipelineFor(QRhiRenderPassDescriptor* rpDesc, Pi
         pipe->setCullMode(kind == PipelineKind::Quad3DCullBack ? QRhiGraphicsPipeline::Back
                                                                : QRhiGraphicsPipeline::None);
         pipe->setDepthTest(true);
-        pipe->setDepthWrite(!blendEnabled);
+        pipe->setDepthWrite(blend == DrawBlend::Replace);
         pipe->setDepthOp(QRhiGraphicsPipeline::LessOrEqual);
         break;
     case PipelineKind::Textured:
@@ -1959,27 +1961,29 @@ QRhiGraphicsPipeline* Renderer::pipelineFor(QRhiRenderPassDescriptor* rpDesc, Pi
     inputLayout.setAttributes({QRhiVertexInputAttribute(0, 0, QRhiVertexInputAttribute::Float2, 0)});
     pipe->setVertexInputLayout(inputLayout);
 
-    QRhiGraphicsPipeline::TargetBlend blend;
-    blend.enable = blendEnabled;
-    if (blendEnabled) {
-        blend.srcColor = QRhiGraphicsPipeline::One;
-        blend.dstColor = QRhiGraphicsPipeline::OneMinusSrcAlpha;
-        blend.opColor = QRhiGraphicsPipeline::Add;
-        blend.srcAlpha = QRhiGraphicsPipeline::One;
-        blend.dstAlpha = QRhiGraphicsPipeline::OneMinusSrcAlpha;
-        blend.opAlpha = QRhiGraphicsPipeline::Add;
+    QRhiGraphicsPipeline::TargetBlend targetBlend;
+    targetBlend.enable = blend != DrawBlend::Replace;
+    if (targetBlend.enable) {
+        const auto source = blend == DrawBlend::Fade ? QRhiGraphicsPipeline::Zero : QRhiGraphicsPipeline::One;
+        const auto below = blend == DrawBlend::Add ? QRhiGraphicsPipeline::One : QRhiGraphicsPipeline::OneMinusSrcAlpha;
+        targetBlend.srcColor = source;
+        targetBlend.dstColor = below;
+        targetBlend.opColor = QRhiGraphicsPipeline::Add;
+        targetBlend.srcAlpha = source;
+        targetBlend.dstAlpha = below;
+        targetBlend.opAlpha = QRhiGraphicsPipeline::Add;
     }
-    pipe->setTargetBlends({blend});
+    pipe->setTargetBlends({targetBlend});
     pipe->setRenderPassDescriptor(rpDesc);
 
     if (!pipe->create()) {
         qCWarning(lcPhosphorRenderer) << "Failed to create QRhiGraphicsPipeline (kind=" << static_cast<int>(kind)
-                                      << "blend=" << blendEnabled << ")";
+                                      << "blend=" << static_cast<int>(blend) << ")";
         return nullptr;
     }
 
     QRhiGraphicsPipeline* raw = pipe.get();
-    m_pipelines.push_back(PipelineEntry{PipelineKey{rpFormat, kind, blendEnabled}, std::move(pipe)});
+    m_pipelines.push_back(PipelineEntry{PipelineKey{rpFormat, kind, blend}, std::move(pipe)});
     return raw;
 }
 
@@ -2696,9 +2700,12 @@ void Renderer::fillHdrEncodeParams(const OutputFramePlan& outPlan, bool encodeTo
 
 void Renderer::emitDraw(QRhiCommandBuffer* cb, QRhiRenderPassDescriptor* rpDesc, std::int32_t rtWidth,
                         std::int32_t rtHeight, const PreparedDraw& draw, QRhiShaderResourceBindings* overrideSrb,
-                        const RectI& scissorTopLeft)
+                        const RectI& scissorTopLeft, const LayerPlace* place)
 {
-    const RectI clipped = clampToTarget(croppedTo(*draw.item, scissorTopLeft), rtWidth, rtHeight);
+    const QPoint offset = place ? place->offset : QPoint();
+    const QSize passSize = place ? place->size : QSize(rtWidth, rtHeight);
+    const RectI clipped = clampToTarget(croppedTo(*draw.item, scissorTopLeft).translated(offset.x(), offset.y()),
+                                        passSize.width(), passSize.height());
     if (clipped.isEmpty()) {
         return;
     }
@@ -2726,7 +2733,7 @@ void Renderer::emitDraw(QRhiCommandBuffer* cb, QRhiRenderPassDescriptor* rpDesc,
         kind = PipelineKind::Textured;
     }
 
-    QRhiGraphicsPipeline* pipe = pipelineFor(rpDesc, kind, draw.blendEnabled);
+    QRhiGraphicsPipeline* pipe = pipelineFor(rpDesc, kind, draw.blendEnabled ? draw.blend : DrawBlend::Replace);
     if (!pipe) {
         return;
     }
@@ -2756,8 +2763,11 @@ void Renderer::emitDraw(QRhiCommandBuffer* cb, QRhiRenderPassDescriptor* rpDesc,
     }
 
     cb->setGraphicsPipeline(pipe);
-    cb->setViewport(QRhiViewport(0.0f, 0.0f, static_cast<float>(rtWidth), static_cast<float>(rtHeight)));
-    cb->setScissor(toRhiScissor(clipped, rtHeight));
+    // The y of a viewport starts at the bottom.
+    cb->setViewport(QRhiViewport(static_cast<float>(offset.x()),
+                                 static_cast<float>(passSize.height() - offset.y() - rtHeight),
+                                 static_cast<float>(rtWidth), static_cast<float>(rtHeight)));
+    cb->setScissor(toRhiScissor(clipped, passSize.height()));
 
     const QRhiCommandBuffer::DynamicOffset dynOffset(0, static_cast<quint32>(draw.uboSlot * m_uboStride));
     cb->setShaderResources(srb, 1, &dynOffset);
@@ -2780,6 +2790,275 @@ void Renderer::emitDraw(QRhiCommandBuffer* cb, QRhiRenderPassDescriptor* rpDesc,
         }
     }
     ++m_stats.drawsSubmitted;
+}
+
+QRhiShaderResourceBindings* Renderer::makeWobblySrb(const PreparedDraw& draw)
+{
+    QRhiTexture* const texture = draw.dmabufTex
+        ? draw.dmabufTex->texture.get()
+        : (draw.surfaceTex ? draw.surfaceTex->texture.get() : (draw.externalTex ? draw.externalTex->texture : nullptr));
+    if (!texture) {
+        return nullptr;
+    }
+    const auto uboStages = QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage;
+    auto srb = std::unique_ptr<QRhiShaderResourceBindings>(m_device->rhi()->newShaderResourceBindings());
+    srb->setBindings({
+        QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, uboStages, m_ubo.get(),
+                                                                  sizeof(WobblyParamsStd140)),
+        QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage, texture,
+                                                  m_sampler.get()),
+    });
+    if (!srb->create()) {
+        return nullptr;
+    }
+    return m_transientOffscreenSrbs.emplace_back(std::move(srb)).get();
+}
+
+namespace {
+
+/// The first place in a layer of @p size where @p rect covers nothing of @p taken. Its own place comes first.
+[[nodiscard]] std::optional<RectI> freePlace(const RectI& rect, const std::vector<RectI>& taken, const QSize& size)
+{
+    const auto isFree = [&](const RectI& at) {
+        return at.x >= 0 && at.y >= 0 && at.right64() <= size.width() && at.bottom64() <= size.height()
+            && std::ranges::none_of(taken, [&](const RectI& other) {
+                   return other.intersects(at);
+               });
+    };
+    if (isFree(rect)) {
+        return rect;
+    }
+    std::vector<std::int32_t> lefts{0};
+    std::vector<std::int32_t> tops{0};
+    for (const RectI& other : taken) {
+        lefts.push_back(other.right());
+        tops.push_back(other.bottom());
+    }
+    for (const std::int32_t y : tops) {
+        for (const std::int32_t x : lefts) {
+            if (const RectI at{x, y, rect.width, rect.height}; isFree(at)) {
+                return at;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& compositor,
+                                                          std::span<const QuadDrawItem> draws, const QSize& targetSize,
+                                                          const RectI& clip)
+{
+    // An animation pack that took a draw over does the whole animation itself.
+    const auto isIn = [](const QuadDrawItem& draw, ViewId view) {
+        return draw.crossfadePart != CrossfadePart::None && draw.crossfadeView == view
+            && !isCustomShaderDrawOp(draw.op);
+    };
+    // Two rounded shares of a color can miss it by one step in 8 bits.
+    const auto acquireLayer = [&](const QSize& size) -> PooledRenderTarget* {
+        const int limit = m_device->rhi()->resourceLimit(QRhi::TextureSizeMax);
+        return size.width() <= limit && size.height() <= limit
+            ? m_rtPool.acquire(m_device->rhi(), size, QRhiTexture::RGBA16F, m_frameSerial)
+            : nullptr;
+    };
+    struct SharedLayer
+    {
+        PooledRenderTarget* target = nullptr;
+        std::vector<RectI> taken;
+    };
+    std::vector<SharedLayer> layers;
+    std::vector<Crossfade> result;
+    const RectI target = clampToTarget(clip, targetSize.width(), targetSize.height());
+    for (std::size_t i = 0; i < draws.size();) {
+        const ViewId view = draws[i].crossfadeView;
+        if (!isIn(draws[i], view)) {
+            ++i;
+            continue;
+        }
+        Crossfade fade;
+        fade.begin = i;
+        fade.progress = draws[i].crossfadeProgress;
+        const bool isTilted = draws[i].op == DrawOpKind::Quad3D;
+        bool hasOld = false;
+        const QuadDrawItem* firstNew = nullptr;
+        for (; i < draws.size() && isIn(draws[i], view); ++i) {
+            const QuadDrawItem& draw = draws[i];
+            // The tilt can move each pixel of the flat window into the clip.
+            fade.rect =
+                fade.rect.united(isTilted ? draw.dstPixels : croppedTo(draw, target.intersected(draw.dstPixels)));
+            if (draw.crossfadePart == CrossfadePart::Old) {
+                hasOld = true;
+            } else if (!firstNew) {
+                firstNew = &draw;
+            } else if (draw.node != firstNew->node) {
+                fade.newIsOneTexture = false;
+            }
+        }
+        fade.end = i;
+        if (!firstNew) {
+            continue; // The old picture alone has its share already.
+        }
+        const bool needsLayer = hasOld || (!fade.newIsOneTexture && fade.progress < 1.0f);
+        if (!needsLayer || fade.rect.isEmpty()) {
+            result.push_back(std::move(fade));
+            continue;
+        }
+        const QSize rectSize(fade.rect.width, fade.rect.height);
+        RectI at{0, 0, fade.rect.width, fade.rect.height};
+        if (isTilted) {
+            fade.layer = acquireLayer(rectSize);
+            fade.place.size = rectSize;
+        } else {
+            for (SharedLayer& layer : layers) {
+                if (const auto place = freePlace(fade.rect, layer.taken, targetSize)) {
+                    at = *place;
+                    layer.taken.push_back(at);
+                    fade.layer = layer.target;
+                    break;
+                }
+            }
+            if (!fade.layer) {
+                at = fade.rect;
+                fade.layer = acquireLayer(targetSize);
+                if (fade.layer) {
+                    layers.push_back(SharedLayer{fade.layer, {at}});
+                }
+            }
+            fade.place.size = targetSize;
+        }
+        if (!fade.layer) {
+            // No memory is left for a layer. The old picture over the whole new one is the closest to the mix.
+            continue;
+        }
+        fade.place.offset = QPoint(at.x - fade.rect.x, at.y - fade.rect.y);
+        fade.mixItem.op = isTilted ? DrawOpKind::Quad3D : DrawOpKind::OffscreenTexture;
+        fade.mixItem.dstPixels = fade.rect;
+        const auto width = static_cast<float>(fade.place.size.width());
+        const auto height = static_cast<float>(fade.place.size.height());
+        fade.mixItem.srcUv = {static_cast<float>(at.x) / width, static_cast<float>(at.y) / height,
+                              static_cast<float>(at.right()) / width, static_cast<float>(at.bottom()) / height};
+        if (isTilted) {
+            fade.mixItem.quad3DIndex = draws[fade.begin].quad3DIndex;
+            fade.mixItem.cropPixels = draws[fade.begin].cropPixels;
+            for (QuadDrawItem flat : draws.subspan(fade.begin, fade.end - fade.begin)) {
+                const SurfaceHot* const sh = compositor.surfaces().hot(flat.surface);
+                flat.op = flat.externalTextureId != 0   ? DrawOpKind::ExternalTexture
+                    : sh && sh->committed.isSinglePixel ? DrawOpKind::SolidRect
+                                                        : DrawOpKind::TexturedSurface;
+                flat.cropPixels = {};
+                fade.flatDraws.push_back(flat);
+            }
+        }
+        result.push_back(std::move(fade));
+    }
+    return result;
+}
+
+void Renderer::takeCrossfadeDraws(std::vector<Crossfade>& crossfades, std::vector<PreparedDraw>& draws,
+                                  std::span<const Quad3DData> tilts, const QSize& targetSize,
+                                  std::uint32_t& nextUboSlot)
+{
+    if (std::ranges::none_of(crossfades, &Crossfade::layer)) {
+        return;
+    }
+    const auto pushUbo = [&](const QuadDrawItem& item) {
+        const std::uint32_t slot = nextUboSlot++;
+        const auto write = [&](const auto& params) {
+            std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &params, sizeof(params));
+        };
+        if (item.op == DrawOpKind::Quad3D) {
+            Quad3DParamsStd140 params{};
+            fillQuad3DParams(item, tilts[static_cast<std::size_t>(item.quad3DIndex)], targetSize.width(),
+                             targetSize.height(), params);
+            write(params);
+        } else {
+            QuadParamsStd140 params{};
+            fillQuadParams(item, targetSize.width(), targetSize.height(), params);
+            write(params);
+        }
+        return slot;
+    };
+    std::vector<PreparedDraw> kept;
+    kept.reserve(draws.size());
+    auto fade = crossfades.begin();
+    for (PreparedDraw& draw : draws) {
+        while (fade != crossfades.end() && draw.planDrawIndex >= fade->end) {
+            ++fade;
+        }
+        if (fade == crossfades.end() || draw.planDrawIndex < fade->begin || !fade->layer) {
+            kept.push_back(draw);
+            continue;
+        }
+        if (fade->newDraws.empty() && fade->oldDraws.empty()) {
+            PreparedDraw mix;
+            mix.item = &fade->mixItem;
+            mix.offscreenSrc = fade->layer;
+            mix.blendEnabled = true;
+            mix.quad3dBackfaceCull = fade->mixItem.op == DrawOpKind::Quad3D
+                && tilts[static_cast<std::size_t>(fade->mixItem.quad3DIndex)].backfaceCull;
+            mix.uboSlot = pushUbo(fade->mixItem);
+            kept.push_back(mix);
+            if (!fade->newIsOneTexture) {
+                fade->fadeItem.op = DrawOpKind::SolidRect;
+                fade->fadeItem.dstPixels = fade->rect;
+                fade->fadeItem.colorRgba = {0.0f, 0.0f, 0.0f, 1.0f};
+                fade->fadeItem.opacity = 1.0f - fade->progress;
+                fade->fadeUboSlot = pushUbo(fade->fadeItem);
+            }
+        }
+        if (draw.item->crossfadePart == CrossfadePart::Old) {
+            draw.blendEnabled = true;
+            draw.blend = DrawBlend::Add;
+            fade->oldDraws.push_back(draw);
+        } else {
+            fade->newDraws.push_back(draw);
+        }
+    }
+    draws = std::move(kept);
+}
+
+void Renderer::encodeCrossfades(QRhiCommandBuffer* cb, const std::vector<Crossfade>& crossfades,
+                                const QSize& targetSize)
+{
+    std::vector<PooledRenderTarget*> done;
+    for (const Crossfade& first : crossfades) {
+        PooledRenderTarget* const layer = first.layer;
+        if (!layer || std::ranges::contains(done, layer)) {
+            continue;
+        }
+        done.push_back(layer);
+        PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::CrossfadePass");
+        cb->beginPass(layer->renderTarget.get(), QColor(0, 0, 0, 0), {1.0f, 0});
+        for (const Crossfade& fade : crossfades) {
+            if (fade.layer != layer) {
+                continue;
+            }
+            const auto emit = [&](const PreparedDraw& draw) {
+                QRhiShaderResourceBindings* srb = nullptr;
+                if (draw.item->op == DrawOpKind::WobblySurface && !draw.useYuvShader && !draw.useColorShader) {
+                    srb = makeWobblySrb(draw);
+                    if (!srb) {
+                        return;
+                    }
+                }
+                emitDraw(cb, layer->renderPassDesc.get(), targetSize.width(), targetSize.height(), draw, srb, fade.rect,
+                         &fade.place);
+            };
+            std::ranges::for_each(fade.newDraws, emit);
+            if (!fade.newIsOneTexture) {
+                PreparedDraw share;
+                share.item = &fade.fadeItem;
+                share.uboSlot = fade.fadeUboSlot;
+                share.blendEnabled = true;
+                share.blend = DrawBlend::Fade;
+                emit(share);
+            }
+            std::ranges::for_each(fade.oldDraws, emit);
+        }
+        cb->endPass();
+        ++m_stats.crossfadeLayers;
+    }
 }
 
 bool Renderer::executeFramePlan(Compositor& compositor, const FramePlan& plan, std::uint64_t presentTimeNs)
@@ -2810,16 +3089,22 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
     bool allOffscreenCopiesOk = true;
     ++m_frameSerial;
 
+    // A layer has a draw of its own and one that fades the new picture.
+    const auto crossfadeUboSlots = [](std::span<const QuadDrawItem> draws) {
+        return 2 * static_cast<std::size_t>(std::ranges::count_if(draws, [](const QuadDrawItem& item) {
+                   return item.crossfadePart != CrossfadePart::None;
+               }));
+    };
     std::size_t totalUboSlots = 0;
     for (const auto& off : plan.offscreenPasses) {
-        totalUboSlots += off.draws.size();
+        totalUboSlots += off.draws.size() + crossfadeUboSlots(off.draws);
     }
     for (const auto& out : plan.outputPasses) {
         if (out.needsBackgroundClear) {
             totalUboSlots += 1;
         }
         // Reserve 3 extra UBO slots per output for optional gamma LUT, HDR encode, or 3D depth blit.
-        totalUboSlots += out.draws.size() + out.debugOverlays.size() + 3;
+        totalUboSlots += out.draws.size() + crossfadeUboSlots(out.draws) + out.debugOverlays.size() + 3;
         if (out.hasStaticBlur) {
             totalUboSlots += out.staticBackdropDraws.size() + 16; // up to 4 Kawase levels (8 steps) + fallback
         }
@@ -2992,6 +3277,32 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
     };
 
     std::vector<std::vector<PreparedDraw>> offscreenPrepared(plan.offscreenPasses.size());
+    std::vector<std::vector<Crossfade>> offscreenCrossfades(plan.offscreenPasses.size());
+    // The draw with the share of the new picture in its opacity, when no layer gives it the share. @p shared holds it.
+    const auto withShare = [](const QuadDrawItem& planned, std::size_t index, const std::vector<Crossfade>& crossfades,
+                              QuadDrawItem& shared) -> const QuadDrawItem& {
+        if (planned.crossfadePart != CrossfadePart::New) {
+            return planned;
+        }
+        const auto fade = std::ranges::find_if(crossfades, [&](const Crossfade& candidate) {
+            return index >= candidate.begin && index < candidate.end;
+        });
+        if (fade == crossfades.end() || fade->newDrawOpacity() >= 1.0f) {
+            return planned;
+        }
+        shared = planned;
+        shared.opacity *= fade->newDrawOpacity();
+        shared.opaque = false;
+        return shared;
+    };
+    // The draw without the tilt, when a layer takes it.
+    const auto inLayer = [](const QuadDrawItem& planned, std::size_t index,
+                            const std::vector<Crossfade>& crossfades) -> const QuadDrawItem& {
+        const auto fade = std::ranges::find_if(crossfades, [&](const Crossfade& candidate) {
+            return !candidate.flatDraws.empty() && index >= candidate.begin && index < candidate.end;
+        });
+        return fade == crossfades.end() ? planned : fade->flatDraws[index - fade->begin];
+    };
     for (std::size_t p = 0; p < plan.offscreenPasses.size(); ++p) {
         const auto& off = plan.offscreenPasses[p];
         auto& list = offscreenPrepared[p];
@@ -3002,10 +3313,15 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         offSdrPlan.hdrEnabled = false;
         offSdrPlan.sdrBrightnessNits = kDefaultSdrBrightnessNits;
         offSdrPlan.colorDescription = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
+        const QSize offSize(off.pixelWidth, off.pixelHeight);
+        offscreenCrossfades[p] =
+            planCrossfades(compositor, off.draws, offSize, RectI{0, 0, off.pixelWidth, off.pixelHeight});
+        QuadDrawItem shared;
         for (std::size_t drawIdx = 0; drawIdx < off.draws.size(); ++drawIdx) {
-            const auto& item = off.draws[drawIdx];
+            const QuadDrawItem& planned = off.draws[drawIdx];
+            const QuadDrawItem& item = withShare(planned, drawIdx, offscreenCrossfades[p], shared);
             PreparedDraw pd;
-            pd.item = &item;
+            pd.item = &planned;
             pd.planDrawIndex = drawIdx;
             if (isCustomShaderDrawOp(item.op)) {
                 pd.isCustomShader = true;
@@ -3014,9 +3330,11 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             }
             const bool solidMaskOrShadow =
                 item.op == DrawOpKind::SolidRect && (!item.cutoutPixels.isEmpty() || item.shadowSoftnessPx > 0.0f);
-            pd.blendEnabled =
-                !item.opaque || item.opacity < 0.999f || hasRoundedCorners(item.cornerRadiiPx) || solidMaskOrShadow;
-            if (item.op == DrawOpKind::TexturedSurface) {
+            pd.blendEnabled = !item.opaque || item.opacity < 0.999f || hasRoundedCorners(item.cornerRadiiPx)
+                || solidMaskOrShadow || item.op == DrawOpKind::WobblySurface;
+            const bool isExternal = item.op == DrawOpKind::ExternalTexture
+                || (item.op == DrawOpKind::WobblySurface && item.externalTextureId != 0);
+            if (!isExternal && (item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface)) {
                 if (ClientDmabufPool::ImportedEntry* dmabuf =
                         item.buffer.isValid() ? m_dmabufPool.entry(item.buffer) : nullptr) {
                     if (!dmabuf->acquired) {
@@ -3049,7 +3367,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     continue;
                 }
                 pd.offscreenSrc = it->second;
-            } else if (item.op == DrawOpKind::ExternalTexture) {
+            } else if (isExternal) {
                 auto it = m_externalTextures.find(item.externalTextureId);
                 if (it == m_externalTextures.end() || !ensureExternalSrb(it->second)) {
                     continue;
@@ -3067,7 +3385,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             if (pd.externalTex && pd.externalTex->yInverted) {
                 uboItem.formatFlags = uboItem.formatFlags | QuadFormatFlags::YInvert;
             }
-            const bool wantColor = !pd.useYuvShader && item.op == DrawOpKind::TexturedSurface
+            const bool wantColor = !pd.useYuvShader
+                && (item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface)
                 && ((item.hasColorDescription && !item.colorDescription.isDefaultSrgb())
                     || item.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical);
             if (pd.useYuvShader || wantColor) {
@@ -3079,6 +3398,17 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &cParams,
                             sizeof(cParams));
                 pd.uboSlot = slot;
+            } else if (item.op == DrawOpKind::WobblySurface) {
+                if (item.wobblyMeshIndex < 0
+                    || static_cast<std::size_t>(item.wobblyMeshIndex) >= off.wobblyMeshes.size()) {
+                    continue;
+                }
+                pd.uboSlot = nextUboSlot++;
+                WobblyParamsStd140 wParams{};
+                fillWobblyParams(uboItem, off.wobblyMeshes[static_cast<std::size_t>(item.wobblyMeshIndex)],
+                                 off.pixelWidth, off.pixelHeight, wParams);
+                std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(pd.uboSlot) * m_uboStride, &wParams,
+                            sizeof(wParams));
             } else {
                 if (uboItem.op == DrawOpKind::SolidRect
                     && (uboItem.hasColorDescription
@@ -3089,6 +3419,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             }
             list.push_back(pd);
         }
+        takeCrossfadeDraws(offscreenCrossfades[p], list, {}, offSize, nextUboSlot);
     }
 
     struct PreparedOutput
@@ -3117,6 +3448,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         std::uint32_t depthBlitUboSlot = 0;
         bool useHeadlessDepthTarget = false;
         std::vector<PreparedDraw> draws;
+        std::vector<Crossfade> crossfades;
         std::vector<PreparedDraw> debugOverlays;
         bool rebuildStaticCache = false;
         std::uint16_t staticBlurRadiusPx = 0;
@@ -3235,10 +3567,14 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
 
         std::uint16_t maxStaticBlurRadius = 0;
         po.draws.reserve(out.draws.size());
+        const QSize sceneSize(out.pixelWidth, out.pixelHeight);
+        po.crossfades = planCrossfades(compositor, out.draws, sceneSize, out.renderDamagePx.extents());
+        QuadDrawItem shared;
         for (std::size_t drawIdx = 0; drawIdx < out.draws.size(); ++drawIdx) {
-            const QuadDrawItem& item = out.draws[drawIdx];
+            const QuadDrawItem& planned = inLayer(out.draws[drawIdx], drawIdx, po.crossfades);
+            const QuadDrawItem& item = withShare(planned, drawIdx, po.crossfades, shared);
             PreparedDraw pd;
-            pd.item = &item;
+            pd.item = &planned;
             pd.planDrawIndex = drawIdx;
             if (isCustomShaderDrawOp(item.op)) {
                 pd.isCustomShader = true;
@@ -3337,7 +3673,9 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 item.op == DrawOpKind::SolidRect && (!item.cutoutPixels.isEmpty() || item.shadowSoftnessPx > 0.0f);
             pd.blendEnabled = !item.opaque || item.opacity < 0.999f || hasRoundedCorners(item.cornerRadiiPx)
                 || solidMaskOrShadow || item.op == DrawOpKind::BlurBackdrop || item.op == DrawOpKind::WobblySurface;
-            if (item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface) {
+            const bool isExternal = item.op == DrawOpKind::ExternalTexture
+                || (item.op == DrawOpKind::WobblySurface && item.externalTextureId != 0);
+            if (!isExternal && (item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface)) {
                 if (ClientDmabufPool::ImportedEntry* dmabuf =
                         item.buffer.isValid() ? m_dmabufPool.entry(item.buffer) : nullptr) {
                     if (!dmabuf->acquired) {
@@ -3406,7 +3744,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     continue;
                 }
                 pd.offscreenSrc = it->second;
-            } else if (item.op == DrawOpKind::ExternalTexture) {
+            } else if (isExternal) {
                 auto it = m_externalTextures.find(item.externalTextureId);
                 if (it == m_externalTextures.end() || !ensureExternalSrb(it->second)) {
                     continue;
@@ -3469,6 +3807,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             }
             po.draws.push_back(pd);
         }
+        takeCrossfadeDraws(po.crossfades, po.draws, out.quad3Ds, sceneSize, nextUboSlot);
 
         // Check whether this output's cached static-background blur buffer needs a rebuild.
         std::uint16_t targetStaticRadius = std::max(maxStaticBlurRadius, out.maxStaticBlurRadiusPx);
@@ -3946,6 +4285,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         const QColor clearCol =
             QColor::fromRgbF(off.clearColor[0], off.clearColor[1], off.clearColor[2], off.clearColor[3]);
         {
+            encodeCrossfades(cb, offscreenCrossfades[p], QSize(off.pixelWidth, off.pixelHeight));
             PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::OffscreenPass");
             cb->beginPass(rt->renderTarget.get(), clearCol, {1.0f, 0});
             const RectI fullScissor{0, 0, off.pixelWidth, off.pixelHeight};
@@ -3957,6 +4297,12 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     continue;
                 }
                 QRhiShaderResourceBindings* overrideSrb = pd.offscreenSrc ? srbForOffscreen(pd.offscreenSrc) : nullptr;
+                if (pd.item->op == DrawOpKind::WobblySurface && !pd.useYuvShader && !pd.useColorShader) {
+                    overrideSrb = makeWobblySrb(pd);
+                    if (!overrideSrb) {
+                        continue;
+                    }
+                }
                 emitDraw(cb, rt->renderPassDesc.get(), off.pixelWidth, off.pixelHeight, pd, overrideSrb, fullScissor);
             }
             cb->endPass();
@@ -3998,26 +4344,6 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             QRhiShaderResourceBinding::sampledTexture(2, QRhiShaderResourceBinding::FragmentStage, noBlurTex,
                                                       m_sampler.get()),
             QRhiShaderResourceBinding::sampledTexture(3, QRhiShaderResourceBinding::FragmentStage, resolvedMask,
-                                                      m_sampler.get()),
-        });
-        if (!srb->create()) {
-            return nullptr;
-        }
-        QRhiShaderResourceBindings* raw = srb.get();
-        m_transientOffscreenSrbs.push_back(std::move(srb));
-        return raw;
-    };
-
-    auto makeWobblySrb = [&](QRhiTexture* tex) -> QRhiShaderResourceBindings* {
-        if (!tex) {
-            return nullptr;
-        }
-        const auto uboStages = QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage;
-        auto srb = std::unique_ptr<QRhiShaderResourceBindings>(rhi->newShaderResourceBindings());
-        srb->setBindings({
-            QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, uboStages, m_ubo.get(),
-                                                                      sizeof(WobblyParamsStd140)),
-            QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage, tex,
                                                       m_sampler.get()),
         });
         if (!srb->create()) {
@@ -4109,6 +4435,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             (void)m_customShaders.prepareFrameDraws(out, cb, sceneRt, sceneRpDesc, po.effectiveHdr, texLookup,
                                                     m_frameSerial);
         }
+
+        encodeCrossfades(cb, po.crossfades, QSize(out.pixelWidth, out.pixelHeight));
 
         QRhiTextureRenderTarget* activeSceneRt = sceneRt;
         QRhiRenderPassDescriptor* activeSceneRpDesc = sceneRpDesc;
@@ -4274,9 +4602,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
 
                 QRhiShaderResourceBindings* overrideSrb = pd.offscreenSrc ? srbForOffscreen(pd.offscreenSrc) : nullptr;
                 if (pd.item->op == DrawOpKind::WobblySurface && !pd.useYuvShader && !pd.useColorShader) {
-                    QRhiTexture* const wTex = pd.dmabufTex ? pd.dmabufTex->texture.get()
-                                                           : (pd.surfaceTex ? pd.surfaceTex->texture.get() : nullptr);
-                    overrideSrb = makeWobblySrb(wTex);
+                    overrideSrb = makeWobblySrb(pd);
                     if (!overrideSrb) {
                         continue;
                     }
@@ -6215,7 +6541,6 @@ PooledRenderTarget* Renderer::renderViewOffscreenToTarget(Compositor& compositor
             if (sh->committed.isSinglePixel) {
                 item.op = DrawOpKind::SolidRect;
                 item.colorRgba = sh->committed.singlePixelRgba;
-                item.opacity *= sh->committed.alphaMultiplier;
                 item.hasColorDescription = sh->committed.hasColorDescription;
                 item.colorDescription = sh->committed.colorDescription;
                 item.renderIntent = sh->committed.renderIntent;
@@ -6226,7 +6551,6 @@ PooledRenderTarget* Renderer::renderViewOffscreenToTarget(Compositor& compositor
                 item.surface = e.surface;
                 item.buffer = sh->committed.buffer;
                 item.bufferTransform = sh->committed.bufferTransform;
-                item.opacity *= sh->committed.alphaMultiplier;
                 if (sh->committed.hasViewportSource && sh->committed.bufferWidth > 0
                     && sh->committed.bufferHeight > 0) {
                     const double scale = static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale));

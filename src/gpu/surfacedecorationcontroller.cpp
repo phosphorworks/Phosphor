@@ -228,7 +228,7 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
                 item.dstPixels = dstPx;
                 item.cornerRadiiPx = scaledRadii;
                 item.cornerReachPx = reachPx;
-                item.opacity = accumOpacity * sh->committed.alphaMultiplier;
+                item.opacity = accumOpacity;
                 item.hasColorDescription = sh->committed.hasColorDescription;
                 item.colorDescription = sh->committed.colorDescription;
                 item.renderIntent = sh->committed.renderIntent;
@@ -2681,6 +2681,15 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                         cdCopy.instanceKey = mixSurfaceHash64(cdCopy.instanceKey, 0xba5ec0de12345678ULL);
                         copy.customShaderIndex = static_cast<std::int32_t>(bgPass.customShaderDraws.size());
                         bgPass.customShaderDraws.push_back(cdCopy);
+                    }
+                    if (copy.op == DrawOpKind::WobblySurface) {
+                        WobblyMeshPixels mesh = outputPlan.wobblyMeshes[static_cast<std::size_t>(copy.wobblyMeshIndex)];
+                        for (std::size_t point = 0; point < mesh.posX.size(); ++point) {
+                            mesh.posX[point] -= static_cast<float>(grp.canvasPx.x);
+                            mesh.posY[point] -= static_cast<float>(grp.canvasPx.y);
+                        }
+                        copy.wobblyMeshIndex = static_cast<std::int32_t>(bgPass.wobblyMeshes.size());
+                        bgPass.wobblyMeshes.push_back(mesh);
                     }
                     bgPass.draws.push_back(copy);
                 }

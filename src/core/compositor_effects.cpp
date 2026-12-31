@@ -1027,10 +1027,6 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
         }
         const RectI curRect = it->interpolatedCanvasRect();
         damageLayoutCrossfade(*it);
-        if (isWorkspaceStreamActiveForOutput(vh->output)) {
-            // The overview draws the window at rest, with the opacity of this step.
-            damageGlobalRect(viewDamageBounds(it->view, vh->geometry));
-        }
 
         if (running) {
             if (vh->snapshotNode.isValid() && it->snapshotTextureId != 0) {
@@ -1040,22 +1036,12 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
                 m_scene.setOpacity(vh->snapshotNode, 1.0f - it->progress);
                 m_scene.setEnabled(vh->snapshotNode, true);
             }
-            if (vh->surface.isValid()) {
-                if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface)) {
-                    m_scene.setOpacity(sh->containerNode, it->progress);
-                }
-            }
             ++it;
         } else {
             m_scene.setDrawnElsewhere(vh->viewRootNode, false);
             if (vh->snapshotNode.isValid()) {
                 m_scene.setEnabled(vh->snapshotNode, false);
                 m_scene.setExternalTextureId(vh->snapshotNode, 0);
-            }
-            if (vh->surface.isValid()) {
-                if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface)) {
-                    m_scene.setOpacity(sh->containerNode, 1.0f);
-                }
             }
             if (it->snapshotTextureId != 0 && m_snapshotHooks.onReleaseSnapshot) {
                 m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, it->snapshotTextureId);
@@ -1481,6 +1467,24 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
     cf.snapshotTextureId = snapTexId;
     cf.snapshotBufferTransform = cap.isComposite ? 0 : cap.bufferTransform;
     cf.snapshotFormatFlags = cap.isComposite ? QuadFormatFlags::None : cap.formatFlags;
+    const RectI meshRect = wobblyMeshRect(viewId, capFrame);
+    if (cap.isComposite && !capCanvas.isEmpty()) {
+        const auto u = [&](std::int64_t x) {
+            return static_cast<float>(static_cast<double>(x - capCanvas.x) / capCanvas.width);
+        };
+        const auto v = [&](std::int64_t y) {
+            return static_cast<float>(static_cast<double>(y - capCanvas.y) / capCanvas.height);
+        };
+        cf.snapshotSurfaceUv = {u(meshRect.x), v(meshRect.y), u(meshRect.right64()), v(meshRect.bottom64())};
+    }
+    // A copy of the client texture has square corners. A composite has the corners of the window in it.
+    const SurfaceHot* const mainSurface = m_surfaces.hot(vh->surface);
+    const NodeHot* const content = mainSurface ? m_scene.hot(mainSurface->contentNode) : nullptr;
+    if (content && !cap.isComposite) {
+        m_scene.setCornerRadii(vh->snapshotNode, content->cornerRadii, content->cornerReach);
+    } else {
+        m_scene.setCornerRadii(vh->snapshotNode, {0, 0, 0, 0});
+    }
     cf.oldWindowOpacity = 1.0f;
     cf.legSeed = nextLegSeed();
     const MorphClock clock = startMorphClock(kind, viewId, vh->output);
@@ -1704,11 +1708,6 @@ void Compositor::cancelLayoutCrossfade(ViewId viewId)
                 if (vh->snapshotNode.isValid()) {
                     m_scene.setEnabled(vh->snapshotNode, false);
                     m_scene.setExternalTextureId(vh->snapshotNode, 0);
-                }
-                if (vh->surface.isValid()) {
-                    if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface)) {
-                        m_scene.setOpacity(sh->containerNode, 1.0f);
-                    }
                 }
             }
             damageLayoutCrossfade(*it);

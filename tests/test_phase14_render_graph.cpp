@@ -179,6 +179,9 @@ private Q_SLOTS:
     void framePlanDependencyGraphTopologicalSortAndCycleDetection();
     void mixedDpiPerNodeOutputOffscreenCacheAndOutOfOrderGpuExecution();
     void renderTargetPoolExpiresIdleTargetsByTime();
+    void crossfadesMixInAnOffscreenPassToo_data();
+    void crossfadesMixInAnOffscreenPassToo();
+    void anOffscreenPassDrawsAWobblyMesh();
 };
 
 void TestPhase14RenderGraph::orderedViewTransformerStack()
@@ -670,6 +673,158 @@ void TestPhase14RenderGraph::renderTargetPoolExpiresIdleTargetsByTime()
     QCOMPARE(pool.size(), std::size_t{1});
 
     pool.clear();
+}
+
+/// A pack with a live backdrop copies the draws below its window into a pass of its own, also those of a morph.
+void TestPhase14RenderGraph::crossfadesMixInAnOffscreenPassToo_data()
+{
+    QTest::addColumn<RectI>("upper");
+    QTest::addColumn<std::uint64_t>("layers");
+    QTest::newRow("one layer has room for all") << RectI{16, 16, 32, 32} << std::uint64_t{1};
+    QTest::newRow("the last one needs its own layer") << RectI{8, 8, 48, 48} << std::uint64_t{2};
+}
+
+void TestPhase14RenderGraph::crossfadesMixInAnOffscreenPassToo()
+{
+    QFETCH(RectI, upper);
+    QFETCH(std::uint64_t, layers);
+    Compositor comp;
+    QVERIFY(comp.init(
+        std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec("HEADLESS-1", 64, 64, 1.0, 0)})));
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan GPU device unavailable: %1").arg(gpu.lastError())));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    const auto detachGuard = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        gpu.shutdown();
+        comp.shutdown();
+    });
+    const OutputId out = comp.outputs().ids().front();
+    renderer.onOutputAdded(out, 64, 64);
+    comp.frameArena().reset();
+    FramePlan plan(comp.frameArena().resource());
+    auto& pass = plan.offscreenPasses.emplace_back(comp.frameArena().resource());
+    pass.targetId = 1;
+    pass.pixelWidth = 64;
+    pass.pixelHeight = 64;
+    pass.clearColor = {0.0f, 0.0f, 1.0f, 1.0f};
+    // Two crossfades side by side, and one over both.
+    const std::array<RectI, 3> rects{RectI{0, 0, 32, 32}, RectI{32, 0, 32, 32}, upper};
+    for (std::size_t i = 0; i < rects.size(); ++i) {
+        for (const CrossfadePart part : {CrossfadePart::New, CrossfadePart::Old}) {
+            QuadDrawItem item;
+            item.op = DrawOpKind::SolidRect;
+            item.dstPixels = rects[i];
+            item.colorRgba = {0.5f, 0.0f, 0.0f, 0.5f};
+            item.opacity = part == CrossfadePart::Old ? 0.6f : 1.0f;
+            item.crossfadeView = ViewId::pack(static_cast<std::uint32_t>(i), 1);
+            item.crossfadePart = part;
+            item.crossfadeProgress = 0.4f;
+            pass.draws.push_back(item);
+        }
+    }
+    auto& output = plan.outputPasses.emplace_back(comp.frameArena().resource());
+    output.output = out;
+    output.pixelWidth = 64;
+    output.pixelHeight = 64;
+    output.renderDamagePx.add(RectI{0, 0, 64, 64});
+    QuadDrawItem blit;
+    blit.op = DrawOpKind::OffscreenTexture;
+    blit.offscreenTargetId = 1;
+    blit.dstPixels = RectI{0, 0, 64, 64};
+    blit.opaque = true;
+    output.draws.push_back(blit);
+    const std::uint64_t layersBefore = renderer.stats().crossfadeLayers;
+    QVERIFY(renderer.executeFramePlan(comp, plan, 16'666'667ULL));
+    QCOMPARE(renderer.stats().crossfadeLayers - layersBefore, layers);
+    QImage image;
+    QVERIFY(renderer.captureOutput(comp, out, image));
+    const auto isNear = [&](int x, int y, int red, int blue) {
+        const QRgb shown = image.pixel(x, y);
+        return std::abs(qRed(shown) - red) <= 1 && qGreen(shown) == 0 && std::abs(qBlue(shown) - blue) <= 1;
+    };
+    QVERIFY2(isNear(4, 4, 128, 127), qPrintable(image.pixelColor(4, 4).name()));
+    QVERIFY2(isNear(60, 4, 128, 127), qPrintable(image.pixelColor(60, 4).name()));
+    QVERIFY2(isNear(20, 20, 191, 64), qPrintable(image.pixelColor(20, 20).name()));
+    QVERIFY2(isNear(24, 44, 128, 127), qPrintable(image.pixelColor(24, 44).name()));
+    QVERIFY2(isNear(4, 60, 0, 255), qPrintable(image.pixelColor(4, 60).name()));
+}
+
+void TestPhase14RenderGraph::anOffscreenPassDrawsAWobblyMesh()
+{
+    Compositor comp;
+    QVERIFY(comp.init(
+        std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec("HEADLESS-1", 64, 64, 1.0, 0)})));
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan GPU device unavailable: %1").arg(gpu.lastError())));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    const auto detachGuard = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        gpu.shutdown();
+        comp.shutdown();
+    });
+    const OutputId out = comp.outputs().ids().front();
+    renderer.onOutputAdded(out, 64, 64);
+    comp.frameArena().reset();
+    FramePlan plan(comp.frameArena().resource());
+    auto& pass = plan.offscreenPasses.emplace_back(comp.frameArena().resource());
+    pass.targetId = 1;
+    pass.pixelWidth = 64;
+    pass.pixelHeight = 64;
+    pass.clearColor = {0.0f, 0.0f, 1.0f, 1.0f};
+    // Any texture that is one color. The first pass makes it.
+    pass.clearColor = {1.0f, 0.0f, 0.0f, 1.0f};
+    const std::unique_ptr<QRhiTexture> red(gpu.rhi()->newTexture(QRhiTexture::RGBA8, QSize(64, 64)));
+    QVERIFY(red->create());
+    const std::uint64_t redId = renderer.registerExternalTexture(red.get(), /*yInverted=*/false);
+    pass.copyToExternalTextureId = redId;
+    auto& warped = plan.offscreenPasses.emplace_back(comp.frameArena().resource());
+    warped.targetId = 2;
+    warped.pixelWidth = 64;
+    warped.pixelHeight = 64;
+    warped.clearColor = {0.0f, 0.0f, 1.0f, 1.0f};
+    QVERIFY(warped.addDependency(1));
+    WobblyMeshPixels mesh;
+    for (std::size_t point = 0; point < 16; ++point) {
+        mesh.posX[point] = 16.0f + 32.0f * static_cast<float>(point % 4) / 3.0f;
+        mesh.posY[point] = 16.0f + 32.0f * static_cast<float>(point / 4) / 3.0f;
+    }
+    warped.wobblyMeshes.push_back(mesh);
+    QuadDrawItem item;
+    item.op = DrawOpKind::WobblySurface;
+    item.externalTextureId = redId;
+    item.wobblyMeshIndex = 0;
+    item.dstPixels = RectI{14, 14, 36, 36};
+    warped.draws.push_back(item);
+    auto& output = plan.outputPasses.emplace_back(comp.frameArena().resource());
+    output.output = out;
+    output.pixelWidth = 64;
+    output.pixelHeight = 64;
+    output.renderDamagePx.add(RectI{0, 0, 64, 64});
+    QuadDrawItem blit;
+    blit.op = DrawOpKind::OffscreenTexture;
+    blit.offscreenTargetId = 2;
+    blit.dstPixels = RectI{0, 0, 64, 64};
+    blit.opaque = true;
+    output.draws.push_back(blit);
+    QVERIFY(renderer.executeFramePlan(comp, plan, 16'666'667ULL));
+    QImage image;
+    QVERIFY(renderer.captureOutput(comp, out, image));
+    QCOMPARE(image.pixel(32, 32), qRgb(255, 0, 0));
+    QCOMPARE(image.pixel(20, 44), qRgb(255, 0, 0));
+    QCOMPARE(image.pixel(8, 32), qRgb(0, 0, 255));
+    QCOMPARE(image.pixel(32, 56), qRgb(0, 0, 255));
+    renderer.unregisterExternalTexture(redId);
 }
 
 void TestPhase14RenderGraph::mixedDpiPerNodeOutputOffscreenCacheAndOutOfOrderGpuExecution()

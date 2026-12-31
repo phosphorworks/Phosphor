@@ -113,6 +113,36 @@ void buildEntryOpaqueRegion(const Compositor& compositor, const DrawListEntry& e
 
 } // namespace
 
+bool opaqueRegionCoversSurface(const Compositor& compositor, SurfaceId surface) noexcept
+{
+    const SurfaceHot* const sh = compositor.surfaces().hot(surface);
+    const SurfaceCold* const sc = compositor.surfaces().cold(surface);
+    if (!sh || !sc || sc->committedRegions.opaqueRegion.isEmpty()) {
+        return false;
+    }
+    const RectI whole{0, 0, sh->committed.surfaceWidth, sh->committed.surfaceHeight};
+    UnderApproxRectList opaque;
+    for (const RectI& rect : sc->committedRegions.opaqueRegion.rects()) {
+        if (const RectI part = rect.intersected(whole); !part.isEmpty()) {
+            opaque.add(part);
+        }
+    }
+    return !whole.isEmpty() && regionCoversRect(opaque, whole);
+}
+
+const WobblyMesh* wobblyMeshOf(const Compositor& compositor, const DrawListEntry& entry) noexcept
+{
+    const ViewHot* const vh = entry.view.isValid() ? compositor.views().hot(entry.view) : nullptr;
+    if (!vh) {
+        return nullptr;
+    }
+    const bool isMainSurface =
+        entry.kind == NodeKind::Surface && entry.surface.isValid() && vh->surface == entry.surface;
+    const bool isOldPicture = entry.kind == NodeKind::Snapshot && !entry.ghost.isValid()
+        && compositor.activeLayoutCrossfadeForView(entry.view) != nullptr;
+    return isMainSurface || isOldPicture ? compositor.activeWobblyForView(entry.view) : nullptr;
+}
+
 void subtractCornerSquares(UnderApproxRectList& region, const RectI& bounds,
                            const std::array<std::uint16_t, 4>& radii) noexcept
 {
@@ -264,14 +294,10 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
         }
         const bool packDraws = entry.kind == NodeKind::Surface && entry.view.isValid() && placement.view == entry.view
             && placement.morph && placement.morph->drawnByPack;
-        if (entry.kind == NodeKind::Surface && entry.view.isValid() && entry.surface.isValid()) {
-            if (const ViewHot* const vh = compositor.views().hot(entry.view); vh && vh->surface == entry.surface) {
-                if (const WobblyMesh* const wm = compositor.activeWobblyForView(entry.view)) {
-                    const RectI wb = wm->boundingBox();
-                    if (!wb.isEmpty()) {
-                        entryGeom = wb;
-                    }
-                }
+        if (const WobblyMesh* const mesh = wobblyMeshOf(compositor, entry)) {
+            const RectI bounds = mesh->boundingBox();
+            if (!bounds.isEmpty()) {
+                entryGeom = bounds;
             }
         }
         const RectI crop = placement.cropOn(outHot->bitIndex, entry);
