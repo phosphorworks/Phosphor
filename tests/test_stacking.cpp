@@ -166,6 +166,103 @@ private Q_SLOTS:
         QCOMPARE(orderOf(comp), (Order{dialog, s.newView}));
     }
 
+    /// A program can ignore the clicks on a window while its dialog is open. The dialog must not go behind it.
+    void aWindowDoesNotCoverItsDialogs()
+    {
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.openNew());
+        Compositor& comp = s.comp;
+        const ViewId parent = s.oldView;
+        const ViewId other = s.newView;
+        Window dialogWindow(s.oldClient, "dialog");
+        dialogWindow.setParent(*s.oldWindow);
+        const ViewId dialog = s.map(s.oldClient, dialogWindow);
+        Window nestedWindow(s.oldClient, "nested");
+        nestedWindow.setParent(dialogWindow);
+        const ViewId nested = s.map(s.oldClient, nestedWindow);
+        Window secondWindow(s.oldClient, "second");
+        secondWindow.setParent(*s.oldWindow);
+        const ViewId second = s.map(s.oldClient, secondWindow);
+        bringToFront(comp, other);
+        QCOMPARE(orderOf(comp), (Order{parent, dialog, nested, second, other}));
+
+        // All dialogs come to the front with the window, in their order.
+        bringToFront(comp, parent);
+        QCOMPARE(orderOf(comp), (Order{other, parent, dialog, nested, second}));
+        QCOMPARE(comp.raiseOrder().back(), parent);
+        bringToFront(comp, dialog);
+        QCOMPARE(orderOf(comp), (Order{other, parent, second, dialog, nested}));
+
+        // Another window can come between them, until the window comes to the front again.
+        bringToFront(comp, other);
+        bringToFront(comp, second);
+        QCOMPARE(orderOf(comp), (Order{parent, dialog, nested, other, second}));
+        bringToFront(comp, parent);
+        QCOMPARE(orderOf(comp), (Order{other, parent, dialog, nested, second}));
+
+        // A dialog that goes to the back stays in front of its window.
+        comp.lowerView(dialog);
+        QCOMPARE(orderOf(comp), (Order{other, parent, dialog, nested, second}));
+
+        // The picture of a window that closes does not stay in front of the dialogs.
+        const NodeId top = comp.views().hot(second)->viewRootNode;
+        const NodeId picture = comp.scene().createNode(NodeKind::Snapshot, comp.scene().hot(top)->parent, "picture");
+        QCOMPARE(comp.scene().hot(top)->nextSibling, picture);
+        comp.raiseView(parent);
+        QVERIFY(!comp.scene().hot(top)->nextSibling.isValid());
+    }
+
+    /// An X11 client can make a ring of parents. No window of the ring is the dialog, but a dialog of it stays in
+    /// front.
+    void aRingOfParentsKeepsItsDialogs()
+    {
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.openNew());
+        Compositor& comp = s.comp;
+        const ViewId a = s.oldView;
+        const ViewId b = s.newView;
+        const auto toplevelOf = [&comp](ViewId view) {
+            return comp.views().hot(view)->toplevel;
+        };
+        Window dialogWindow(s.oldClient, "dialog");
+        dialogWindow.setParent(*s.oldWindow);
+        const ViewId dialog = s.map(s.oldClient, dialogWindow);
+        comp.setToplevelParent(toplevelOf(a), toplevelOf(a));
+        bringToFront(comp, a);
+        QCOMPARE(orderOf(comp), (Order{b, a, dialog}));
+
+        comp.setToplevelParent(toplevelOf(a), toplevelOf(b));
+        comp.setToplevelParent(toplevelOf(b), toplevelOf(a));
+        bringToFront(comp, b);
+        QCOMPARE(orderOf(comp), (Order{a, b, dialog}));
+        bringToFront(comp, a);
+        QCOMPARE(orderOf(comp), (Order{b, a, dialog}));
+    }
+
+    /// A dialog that the user lowers stays in front of its window, which is new over a fullscreen window.
+    void aLoweredDialogStaysWithItsNewWindow()
+    {
+        Session s;
+        QVERIFY(s.init());
+        Compositor& comp = s.comp;
+        const ViewId full = s.oldView;
+        bringToFront(comp, full);
+        QVERIFY(comp.setViewFullscreen(full, true));
+        s.pump();
+        s.oldWindow->show(1280, 720);
+        s.pump();
+        QVERIFY(s.openNew(/*asks=*/false));
+        Window dialogWindow(s.newClient, "dialog");
+        dialogWindow.setParent(*s.newWindow);
+        const ViewId dialog = s.map(s.newClient, dialogWindow);
+        comp.focusView(full);
+        QCOMPARE(orderOf(comp), (Order{full, s.newView, dialog}));
+        comp.lowerView(dialog);
+        QCOMPARE(orderOf(comp), (Order{full, s.newView, dialog}));
+    }
+
     /// As in KWin: a fullscreen window covers a window that stays above only while it is active.
     void onlyAnActiveFullscreenWindowCoversAWindowThatStaysAbove()
     {

@@ -181,10 +181,12 @@ namespace {
                   notSupported("No output shows the place, or the window is tiled, maximized or fullscreen, or it has "
                                "no content yet. "
                                "windows.setFloating takes it out of the layout.")}),
-        function("raise", Refused, "Puts a window in front of the others that do not stay above it.", {window()},
-                 result("True."), {noWindow(), notSupported("The window has no content yet.")}),
-        function("lower", Refused, "Puts a window behind the others that do not stay below it.", {window()},
-                 result("True."), {noWindow(), notSupported("The window has no content yet.")}),
+        function("raise", Refused,
+                 "Puts a window in front of the others that do not stay above it. Its dialogs come with it.",
+                 {window()}, result("True."), {noWindow(), notSupported("The window has no content yet.")}),
+        function("lower", Refused,
+                 "Puts a window behind the others that do not stay below it. A dialog stays in front of its window.",
+                 {window()}, result("True."), {noWindow(), notSupported("The window has no content yet.")}),
         function(
             "setProperties", Refused,
             "Changes properties of a window until it closes. A value wins over the window rules. A null gives the "

@@ -28,6 +28,7 @@
 #include <random>
 #include <algorithm>
 #include <functional>
+#include <ranges>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -5766,13 +5767,21 @@ void Compositor::raiseView(ViewId id)
         keepNewViewsRaised(id);
     }
     restackViews();
-    // The picture of a window that closes can still be above it, also when no window moved.
-    const NodeId root = m_views.hot(id)->viewRootNode;
-    const auto next = std::ranges::find(m_stackingOrder, id) + 1;
-    if (next == m_stackingOrder.end()) {
-        m_scene.raiseToTop(root);
-    } else if (const NodeId above = m_views.hot(*next)->viewRootNode; m_scene.hot(above)->prevSibling != root) {
-        m_scene.placeBefore(root, above);
+    // The picture of a window that closes can still be above it or its dialogs, also when no window moved.
+    NodeId above;
+    for (const ViewId view : m_stackingOrder | std::views::reverse) {
+        const NodeId root = m_views.hot(view)->viewRootNode;
+        if (view == id || isDialogOf(view, id)) {
+            if (!above.isValid()) {
+                m_scene.raiseToTop(root);
+            } else if (m_scene.hot(above)->prevSibling != root) {
+                m_scene.placeBefore(root, above);
+            }
+        }
+        if (view == id) {
+            break;
+        }
+        above = root;
     }
 }
 
@@ -5821,6 +5830,17 @@ ViewId Compositor::parentViewOf(ViewId id) const noexcept
     const XdgToplevelHot* const parent = m_xdgToplevels.hot(own->parent);
     const XdgToplevelHot* const foreign = m_xdgToplevels.hot(own->foreignParent);
     return parent ? parent->view : foreign ? foreign->view : ViewId{};
+}
+
+bool Compositor::isDialogOf(ViewId id, ViewId owner) const noexcept
+{
+    for (int depth = 0; depth < MaxParentDepth && id.isValid(); ++depth) {
+        id = parentViewOf(id);
+        if (id == owner) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool Compositor::isActiveFullscreen(ViewId id) const noexcept
@@ -5939,6 +5959,9 @@ Compositor::StackLayer Compositor::stackLayerOf(ViewId id) const noexcept
         if (!view->keepBelow && isActiveFullscreen(id)) {
             return StackLayer::ActiveFullscreen;
         }
+        if (!view->keepBelow && isNewOverFullscreen(id)) {
+            return StackLayer::New;
+        }
         if (view->keepAbove) {
             layer = StackLayer::Above;
         }
@@ -5963,9 +5986,20 @@ void Compositor::restackViews()
     m_restackScratch.clear();
     for (const StackLayer layer :
          {StackLayer::Below, StackLayer::Normal, StackLayer::Above, StackLayer::ActiveFullscreen, StackLayer::New}) {
+        const auto first = std::ssize(m_restackScratch);
         for (std::size_t i = 0; i < m_raiseOrder.size(); ++i) {
             if (m_restackLayers[i] == layer) {
-                m_restackScratch.push_back(m_raiseOrder[i]);
+                const ViewId id = m_raiseOrder[i];
+                m_restackScratch.push_back(id);
+                // Its dialogs come with it. They keep their order. In a ring of parents, no window is the dialog.
+                auto at = m_restackScratch.begin() + first;
+                for (auto left = m_restackScratch.end() - at - 1; left > 0; --left) {
+                    if (isDialogOf(*at, id) && !isDialogOf(id, *at)) {
+                        std::rotate(at, at + 1, m_restackScratch.end());
+                    } else {
+                        ++at;
+                    }
+                }
             }
         }
     }
