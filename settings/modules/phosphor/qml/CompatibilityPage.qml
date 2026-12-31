@@ -1,37 +1,44 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+pragma ComponentBehavior: Bound
+
 import QtQuick
-import QtQuick.Controls as QQC2
 import QtQuick.Dialogs
-import QtQuick.Layouts
-import org.kde.kirigami as Kirigami
-import org.phosphor.control
+import Phosphor.Design
+import Phosphor.Settings
+import Phosphor.Style as Style
+import org.phosphor.control as PhosphorControl
 import org.phosphor.compositor.controlmodule
 
 SettingsFlickable {
     id: root
 
     required property QtObject controller
-    required property ApplicationController settingsApp
+    required property PhosphorControl.ApplicationController settingsApp
 
     property string ioBannerText: ""
     property bool ioBannerOk: true
     property QtObject _historyHoldWindow: null
 
-    function _escapeRichText(str) {
-        return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    function _indexForValue(options: var, value: string): int {
+        if (!options || options.length === 0)
+            return -1;
+        for (let i = 0; i < options.length; ++i) {
+            if (String(options[i].value ?? "") === value)
+                return i;
+        }
+        return 0;
     }
 
-    function _releaseHistoryHold() {
+    function _releaseHistoryHold(): void {
         const win = root._historyHoldWindow;
         root._historyHoldWindow = null;
-        if (win && typeof win.releaseHistoryInput === "function") {
+        if (win && typeof win.releaseHistoryInput === "function")
             win.releaseHistoryInput(root);
-        }
     }
 
-    function _setDialogHold(active) {
+    function _setDialogHold(active: bool): void {
         if (active) {
             const win = root.Window.window;
             if (win && typeof win.holdHistoryInput === "function") {
@@ -43,17 +50,16 @@ SettingsFlickable {
         }
     }
 
-    clip: true
-    naturalContentHeight: column.implicitHeight
+    pageMargin: 0
+    contentWidth: width
+    naturalContentHeight: pageColumn.implicitHeight + Metrics.space16
 
     onVisibleChanged: {
         if (!root.visible) {
-            if (exportDialog.visible) {
+            if (exportDialog.visible)
                 exportDialog.reject();
-            }
-            if (importDialog.visible) {
+            if (importDialog.visible)
                 importDialog.reject();
-            }
         }
     }
     Component.onDestruction: root._releaseHistoryHold()
@@ -61,14 +67,13 @@ SettingsFlickable {
     Connections {
         target: root.controller
 
-        function onIoActionFinished(ok, message) {
+        function onIoActionFinished(ok: bool, message: string): void {
             root.holdContentHeight();
             root.ioBannerOk = ok;
             root.ioBannerText = message;
-            ioBanner.visible = message.length > 0;
         }
 
-        function onValidationChanged() {
+        function onValidationChanged(): void {
             root.holdContentHeight();
         }
     }
@@ -93,101 +98,228 @@ SettingsFlickable {
         onAccepted: root.controller.importConfigFromFile(String(selectedFile))
     }
 
-    ColumnLayout {
-        id: column
+    Column {
+        id: pageColumn
 
-        width: parent.width
-        spacing: Kirigami.Units.largeSpacing
+        objectName: "pageColumn"
+        x: root.centeredContentX
+        width: root.centeredContentWidth
+        spacing: Metrics.gapSection
 
-        SettingsCard {
-            Layout.fillWidth: true
-            headerText: PhosphorI18n.i18n("GPU and rendering compatibility")
+        SettingSection {
+            id: gpuSection
 
-            contentItem: ColumnLayout {
-                spacing: Kirigami.Units.smallSpacing
+            objectName: "sectionGpuCompatibility"
+            text: PhosphorI18n.i18n("GPU and rendering compatibility")
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Primary GPU device")
-                    description: PhosphorI18n.i18n("Choose the DRM device node for multi-GPU systems. Takes effect on restart.")
-                    searchAnchor: "primaryGpu"
+            SettingGroup {
+                width: parent.width
 
-                    WideComboBox {
-                        width: Kirigami.Units.gridUnit * 14
-                        Accessible.name: PhosphorI18n.i18n("Primary GPU device")
-                        textRole: "text"
-                        valueRole: "value"
-                        model: root.controller.gpuOptions
-                        storedValue: root.controller.primaryGpu
-                        onActivated: root.controller.primaryGpu = String(currentValue)
+                SettingRow {
+                    id: primaryGpuRow
+
+                    objectName: "rowPrimaryGpu"
+                    text: PhosphorI18n.i18n("Primary GPU device")
+                    modified: root.controller.primaryGpu !== ""
+                    onReset: root.controller.primaryGpu = ""
+
+                    Component.onCompleted: root.registerSearchAnchor("primaryGpu", primaryGpuRow)
+                    Component.onDestruction: root.unregisterSearchAnchor("primaryGpu", primaryGpuRow)
+
+                    Style.ComboBox {
+                        id: primaryGpuCombo
+
+                        readonly property var _options: root.controller.gpuOptions
+                        readonly property int _targetIndex: root._indexForValue(_options, root.controller.primaryGpu)
+
+                        objectName: "primaryGpuCombo"
+                        implicitWidth: Math.min(240, Math.max(160, Math.round(pageColumn.width * 0.42)))
+                        Accessible.name: primaryGpuRow.text
+                        model: _options.map(o => String(o.text ?? ""))
+                        onModelChanged: {
+                            if (!popup.visible)
+                                currentIndex = _targetIndex;
+                        }
+                        onActivated: index => {
+                            if (index >= 0 && index < _options.length)
+                                root.controller.primaryGpu = String(_options[index].value);
+                        }
+
+                        Binding {
+                            target: primaryGpuCombo
+                            property: "currentIndex"
+                            value: primaryGpuCombo._targetIndex
+                            when: !primaryGpuCombo.popup.visible
+                            restoreMode: Binding.RestoreNone
+                        }
+
+                        Binding {
+                            target: primaryGpuCombo.popup
+                            property: "width"
+                            value: Math.max(primaryGpuCombo.width, Math.min(320, pageColumn.width - 2 * Metrics.space8))
+                            restoreMode: Binding.RestoreNone
+                        }
+
+                        Binding {
+                            target: primaryGpuCombo.popup
+                            property: "x"
+                            value: primaryGpuCombo.width - primaryGpuCombo.popup.width
+                            restoreMode: Binding.RestoreNone
+                        }
+
+                        Binding {
+                            target: primaryGpuCombo.popup
+                            property: "leftMargin"
+                            value: Metrics.space8
+                            restoreMode: Binding.RestoreNone
+                        }
+
+                        Binding {
+                            target: primaryGpuCombo.popup
+                            property: "rightMargin"
+                            value: Metrics.space8
+                            restoreMode: Binding.RestoreNone
+                        }
                     }
                 }
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Direct scanout")
-                    description: PhosphorI18n.i18n("Bypass GPU composition for fullscreen opaque windows to cut latency and power.")
-                    searchAnchor: "directScanout"
+                SettingRow {
+                    id: directScanoutRow
 
-                    SettingsSwitch {
-                        checked: root.controller.directScanout
-                        accessibleName: PhosphorI18n.i18n("Direct scanout")
-                        onToggled: newValue => root.controller.directScanout = newValue
+                    objectName: "rowDirectScanout"
+                    text: PhosphorI18n.i18n("Direct scanout")
+                    modified: !root.controller.directScanout
+                    onReset: root.controller.directScanout = true
+
+                    Component.onCompleted: root.registerSearchAnchor("directScanout", directScanoutRow)
+                    Component.onDestruction: root.unregisterSearchAnchor("directScanout", directScanoutRow)
+
+                    Style.Switch {
+                        id: directScanoutSwitch
+
+                        objectName: "directScanoutSwitch"
+                        Accessible.name: directScanoutRow.text
+                        onToggled: root.controller.directScanout = checked
+
+                        Binding {
+                            target: directScanoutSwitch
+                            property: "checked"
+                            value: root.controller.directScanout
+                            restoreMode: Binding.RestoreNone
+                        }
                     }
                 }
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Explicit GPU synchronization")
-                    description: PhosphorI18n.i18n("Use linux-drm-syncobj explicit fences between clients and the compositor.")
-                    searchAnchor: "explicitSync"
+                SettingRow {
+                    id: explicitSyncRow
 
-                    SettingsSwitch {
-                        checked: root.controller.explicitSync
-                        accessibleName: PhosphorI18n.i18n("Explicit GPU synchronization")
-                        onToggled: newValue => root.controller.explicitSync = newValue
+                    objectName: "rowExplicitSync"
+                    text: PhosphorI18n.i18n("Explicit GPU synchronization")
+                    modified: !root.controller.explicitSync
+                    onReset: root.controller.explicitSync = true
+
+                    Component.onCompleted: root.registerSearchAnchor("explicitSync", explicitSyncRow)
+                    Component.onDestruction: root.unregisterSearchAnchor("explicitSync", explicitSyncRow)
+
+                    Style.Switch {
+                        id: explicitSyncSwitch
+
+                        objectName: "explicitSyncSwitch"
+                        Accessible.name: explicitSyncRow.text
+                        onToggled: root.controller.explicitSync = checked
+
+                        Binding {
+                            target: explicitSyncSwitch
+                            property: "checked"
+                            value: root.controller.explicitSync
+                            restoreMode: Binding.RestoreNone
+                        }
                     }
                 }
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Variable frame rate when idle")
-                    description: PhosphorI18n.i18n("Skip redundant redraws when the scene has no damage.")
-                    searchAnchor: "vfrIdle"
+                SettingRow {
+                    id: vfrIdleRow
 
-                    SettingsSwitch {
-                        checked: root.controller.vfrIdle
-                        accessibleName: PhosphorI18n.i18n("Variable frame rate when idle")
-                        onToggled: newValue => root.controller.vfrIdle = newValue
+                    objectName: "rowVfrIdle"
+                    text: PhosphorI18n.i18n("Variable frame rate when idle")
+                    modified: root.controller.vfrIdle
+                    onReset: root.controller.vfrIdle = false
+
+                    Component.onCompleted: root.registerSearchAnchor("vfrIdle", vfrIdleRow)
+                    Component.onDestruction: root.unregisterSearchAnchor("vfrIdle", vfrIdleRow)
+
+                    Style.Switch {
+                        id: vfrIdleSwitch
+
+                        objectName: "vfrIdleSwitch"
+                        Accessible.name: vfrIdleRow.text
+                        onToggled: root.controller.vfrIdle = checked
+
+                        Binding {
+                            target: vfrIdleSwitch
+                            property: "checked"
+                            value: root.controller.vfrIdle
+                            restoreMode: Binding.RestoreNone
+                        }
                     }
                 }
             }
         }
 
-        SettingsCard {
-            Layout.fillWidth: true
-            headerText: PhosphorI18n.i18n("Configuration management")
-            searchAnchor: "configManagement"
+        SettingSection {
+            id: configManagementSection
 
-            contentItem: ColumnLayout {
-                spacing: Kirigami.Units.smallSpacing
+            objectName: "sectionConfigManagement"
+            text: PhosphorI18n.i18n("Configuration management")
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Live file-watcher reload")
-                    description: PhosphorI18n.i18n("Apply changes of the settings files at once. When this is off, changes apply at the next reload.")
-                    searchAnchor: "configWatchReload"
+            Component.onCompleted: root.registerSearchAnchor("configManagement", configManagementSection)
+            Component.onDestruction: root.unregisterSearchAnchor("configManagement", configManagementSection)
 
-                    SettingsSwitch {
-                        checked: root.controller.configWatchReload
-                        accessibleName: PhosphorI18n.i18n("Live file-watcher reload")
-                        onToggled: newValue => root.controller.configWatchReload = newValue
+            SettingGroup {
+                width: parent.width
+
+                SettingRow {
+                    id: configWatchReloadRow
+
+                    objectName: "rowConfigWatchReload"
+                    text: PhosphorI18n.i18n("Live file-watcher reload")
+                    modified: !root.controller.configWatchReload
+                    onReset: root.controller.configWatchReload = true
+
+                    Component.onCompleted: root.registerSearchAnchor("configWatchReload", configWatchReloadRow)
+                    Component.onDestruction: root.unregisterSearchAnchor("configWatchReload", configWatchReloadRow)
+
+                    Style.Switch {
+                        id: configWatchReloadSwitch
+
+                        objectName: "configWatchReloadSwitch"
+                        Accessible.name: configWatchReloadRow.text
+                        onToggled: root.controller.configWatchReload = checked
+
+                        Binding {
+                            target: configWatchReloadSwitch
+                            property: "checked"
+                            value: root.controller.configWatchReload
+                            restoreMode: Binding.RestoreNone
+                        }
                     }
                 }
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Validate configuration")
-                    description: root.controller.configPath
-                    searchAnchor: "validateConfig"
+                SettingRow {
+                    id: validateConfigRow
 
-                    QQC2.Button {
+                    objectName: "rowValidateConfig"
+                    text: PhosphorI18n.i18n("Validate configuration")
+
+                    Component.onCompleted: root.registerSearchAnchor("validateConfig", validateConfigRow)
+                    Component.onDestruction: root.unregisterSearchAnchor("validateConfig", validateConfigRow)
+
+                    Style.Button {
+                        id: validateConfigButton
+
+                        objectName: "validateConfigButton"
                         text: PhosphorI18n.i18n("Validate")
-                        icon.name: "checkmark"
+                        icon.name: "check"
                         Accessible.name: PhosphorI18n.i18n("Validate configuration")
                         onClicked: {
                             root.holdContentHeight();
@@ -196,45 +328,32 @@ SettingsFlickable {
                     }
                 }
 
-                Kirigami.InlineMessage {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    visible: root.controller.validationSummary.length > 0
-                    type: !root.controller.validationValid ? Kirigami.MessageType.Error : (root.controller.validationDiagnostics.length > 0 ? Kirigami.MessageType.Warning : Kirigami.MessageType.Positive)
-                    text: "<qt>" + root._escapeRichText(root.controller.validationSummary) + "</qt>"
-                }
+                SettingRow {
+                    id: importExportRow
 
-                Repeater {
-                    model: root.controller.validationDiagnostics
+                    objectName: "rowImportExport"
+                    text: PhosphorI18n.i18n("Import or export JSON")
 
-                    delegate: SettingsRow {
-                        required property int index
-                        required property var modelData
+                    Row {
+                        spacing: Metrics.gap
 
-                        title: modelData.path !== undefined ? String(modelData.path) : "$"
-                        description: modelData.message !== undefined ? String(modelData.message) : ""
-                    }
-                }
+                        Style.Button {
+                            id: exportConfigButton
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Import or export JSON")
-                    description: PhosphorI18n.i18n("Back up or restore Phosphor's configuration file.")
-
-                    RowLayout {
-                        spacing: Kirigami.Units.smallSpacing
-
-                        QQC2.Button {
+                            objectName: "exportConfigButton"
                             text: PhosphorI18n.i18n("Export...")
-                            icon.name: "document-export"
+                            icon.name: "upload"
                             enabled: !exportDialog.visible && !importDialog.visible
                             Accessible.name: PhosphorI18n.i18n("Export configuration to JSON file")
                             onClicked: exportDialog.open()
                         }
 
-                        QQC2.Button {
+                        Style.Button {
+                            id: importConfigButton
+
+                            objectName: "importConfigButton"
                             text: PhosphorI18n.i18n("Import...")
-                            icon.name: "document-import"
+                            icon.name: "download"
                             enabled: !exportDialog.visible && !importDialog.visible
                             Accessible.name: PhosphorI18n.i18n("Import configuration from JSON file")
                             onClicked: importDialog.open()
@@ -242,22 +361,118 @@ SettingsFlickable {
                     }
                 }
 
-                Kirigami.InlineMessage {
-                    id: ioBanner
+                Item {
+                    objectName: "configPathRow"
+                    visible: root.controller.configPath.length > 0
+                    width: parent.width
+                    implicitHeight: Math.max(Metrics.listRowHeight, configPathText.implicitHeight + 2 * Metrics.space10)
 
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    visible: false
-                    type: root.ioBannerOk ? Kirigami.MessageType.Positive : Kirigami.MessageType.Error
-                    showCloseButton: true
-                    text: "<qt>" + root._escapeRichText(root.ioBannerText) + "</qt>"
-                    onVisibleChanged: {
-                        if (!visible) {
-                            root.ioBannerText = "";
+                    Rectangle {
+                        width: parent.width
+                        height: Metrics.lineWidth
+                        color: Theme.line
+                    }
+
+                    Text {
+                        id: configPathText
+
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.controller.configPath
+                        textFormat: Text.PlainText
+                        elide: Text.ElideMiddle
+                        color: Theme.muted
+                        font.family: Metrics.fontMono
+                        font.pixelSize: Metrics.textLabel
+                        font.weight: Metrics.weightBody
+                    }
+                }
+            }
+
+            InlineMessage {
+                id: validationBanner
+
+                objectName: "validationBanner"
+                width: parent.width
+                visible: root.controller.validationSummary.length > 0
+                kind: !root.controller.validationValid ? "error" : (root.controller.validationDiagnostics.length > 0 ? "warning" : "success")
+                text: root.controller.validationSummary
+            }
+
+            SettingGroup {
+                objectName: "validationDiagnosticsGroup"
+                width: parent.width
+                visible: root.controller.validationDiagnostics.length > 0
+
+                Repeater {
+                    model: root.controller.validationDiagnostics
+
+                    delegate: Item {
+                        id: diagnosticRow
+
+                        required property int index
+                        required property var modelData
+
+                        readonly property string diagPath: modelData.path !== undefined ? String(modelData.path) : "$"
+                        readonly property string diagMessage: modelData.message !== undefined ? String(modelData.message) : ""
+                        readonly property string diagSeverity: modelData.severity !== undefined ? String(modelData.severity) : ""
+
+                        objectName: "validationDiagnosticRow"
+                        width: parent.width
+                        implicitHeight: Math.max(Metrics.rowHeight, diagCol.implicitHeight + 2 * Metrics.space10)
+
+                        Rectangle {
+                            width: parent.width
+                            height: Metrics.lineWidth
+                            color: Theme.line
+                            visible: diagnosticRow.index > 0
+                        }
+
+                        Column {
+                            id: diagCol
+
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: Metrics.space2
+
+                            Text {
+                                width: parent.width
+                                text: diagnosticRow.diagPath
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                color: diagnosticRow.diagSeverity === "error" ? Theme.danger : diagnosticRow.diagSeverity === "warning" ? Theme.warning : Theme.muted
+                                font.family: Metrics.fontMono
+                                font.pixelSize: Metrics.textLabel
+                                font.weight: Metrics.weightStrongMono
+                            }
+
+                            Text {
+                                width: parent.width
+                                text: diagnosticRow.diagMessage
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                color: Theme.text
+                                font.family: Metrics.fontUi
+                                font.pixelSize: Metrics.textBody
+                                font.weight: Metrics.weightBody
+                            }
                         }
                     }
                 }
+            }
+
+            InlineMessage {
+                id: ioBanner
+
+                objectName: "ioBanner"
+                width: parent.width
+                visible: root.ioBannerText.length > 0
+                kind: root.ioBannerOk ? "success" : "error"
+                dismissable: true
+                text: root.ioBannerText
+                onDismissed: root.ioBannerText = ""
             }
         }
     }
