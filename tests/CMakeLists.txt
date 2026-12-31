@@ -2545,6 +2545,30 @@ endif()
 add_test(NAME test_drag_icon COMMAND test_drag_icon)
 phosphor_configure_test_properties(test_drag_icon)
 
+add_executable(test_drag_modifiers
+    test_drag_modifiers.cpp
+)
+add_dependencies(test_drag_modifiers phosphor_wayland_backend)
+target_include_directories(test_drag_modifiers
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_drag_modifiers
+    PRIVATE
+        phosphor_core
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Core
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_drag_modifiers PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_drag_modifiers COMMAND test_drag_modifiers)
+phosphor_configure_test_properties(test_drag_modifiers)
+
 add_executable(test_focus_while_locked
     test_focus_while_locked.cpp
     "${TEST_SESSION_LOCK_CLIENT_HDR}"

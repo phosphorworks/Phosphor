@@ -106,6 +106,8 @@ public:
     [[nodiscard]] ViewId draggedToplevelView() const noexcept;
     void onPointerMotion(std::uint32_t timeMs, double globalX, double globalY);
     void onPointerButtonReleased();
+    /// Called after the program with the keyboard heard of other modifiers.
+    void onModifiersChanged();
     void cancelActiveDrag();
 
     void setPrimarySelectionEnabled(bool enabled);
@@ -233,6 +235,7 @@ private:
         wl_client* hoveredClient = nullptr;
         wl_resource* hoveredDevice = nullptr;
         wl_resource* hoveredOffer = nullptr;
+        wl_client* modifiersClient = nullptr; ///< heard of the modifiers without the keyboard focus, and needs a reset
         bool hoveredIsXwayland = false;
         bool xwaylandAccepted = false;
         std::uint32_t xwaylandChosenAction = 0;
@@ -261,6 +264,8 @@ private:
                                                 const DataOfferBinding& offer) const noexcept;
     void updateDragOfferActions(DataOfferBinding& offer);
     void leaveDragTarget();
+    void sendModifiersToDragTarget();
+    void resetModifiersOfDragTarget();
     void onSourceDestroyed(wl_resource* sourceRes);
 
     // wl_data_device_manager
