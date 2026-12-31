@@ -839,6 +839,9 @@ bool InputManager::interceptKey(std::uint32_t evdevKeycode, bool pressed, bool s
         return false;
     }
 
+    // A key that the user gave to something else never runs its default, also when the bind of the user must not run
+    // now.
+    bool takenByUser = false;
     for (std::size_t i = 0; i < m_binds.size(); ++i) {
         const Keybind& b = m_binds[i];
         if (b.trigger != BindTriggerKind::Key || b.keysym == 0 || b.mods != activeMods) {
@@ -851,12 +854,17 @@ bool InputManager::interceptKey(std::uint32_t evdevKeycode, bool pressed, bool s
             && !(b.keysym == kKeysymAboveTab && evdevKeycode == kEvdevKeyAboveTab)) {
             continue;
         }
+        if (b.isDefault && takenByUser) {
+            continue;
+        }
         const bool allowLocked = (b.flags & BindFlagAllowWhenLocked) != 0;
         if (sessionLocked && !allowLocked) {
+            takenByUser = takenByUser || !b.isDefault;
             continue;
         }
         const bool bypassInhibit = (b.flags & BindFlagInhibitBypass) != 0;
         if (shortcutsInhibited && !sessionLocked && !bypassInhibit) {
+            takenByUser = takenByUser || !b.isDefault;
             continue;
         }
 

@@ -432,6 +432,8 @@ private Q_SLOTS:
     void hotCornersMultiOutputHysteresisAndSuppression();
     void defaultSessionKeybindsAndConfigOverride();
     void shiftTellsTheKeyOfTheDesktopFromTheKeyOfTheDashboard();
+    void playerKeysCallLambent_data();
+    void playerKeysCallLambent();
     void mediaKeysChangeTheValueOnce_data();
     void mediaKeysChangeTheValueOnce();
 };
@@ -1132,6 +1134,85 @@ void TestInputTriggers::hotCornersMultiOutputHysteresisAndSuppression()
     comp.setWorkspaceOverview(false);
 
     comp.setClockOverrideNs(std::nullopt);
+}
+
+void TestInputTriggers::playerKeysCallLambent_data()
+{
+    QTest::addColumn<std::uint32_t>("key");
+    QTest::addColumn<QString>("combo");
+    QTest::addColumn<QString>("function");
+    QTest::newRow("play") << std::uint32_t{KEY_PLAYPAUSE} << "XF86AudioPlay" << "media.playPause";
+    QTest::newRow("pause") << std::uint32_t{KEY_PAUSECD} << "XF86AudioPause" << "media.pause";
+    QTest::newRow("next") << std::uint32_t{KEY_NEXTSONG} << "XF86AudioNext" << "media.next";
+    QTest::newRow("previous") << std::uint32_t{KEY_PREVIOUSSONG} << "XF86AudioPrev" << "media.previous";
+    QTest::newRow("stop") << std::uint32_t{KEY_STOPCD} << "XF86AudioStop" << "media.stop";
+}
+
+void TestInputTriggers::playerKeysCallLambent()
+{
+    QFETCH(std::uint32_t, key);
+    QFETCH(QString, combo);
+    QFETCH(QString, function);
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{OutputSpec{.name = "OUT-1"}}),
+                      "phosphor-input-triggers-player"));
+    const auto compGuard = qScopeGuard([&comp]() {
+        comp.shutdown();
+    });
+    using Commands = std::vector<std::vector<std::string>>;
+    Commands ran;
+    comp.input().setCommandRunner(
+        [](void* data, const std::vector<std::string>& command) {
+            static_cast<Commands*>(data)->push_back(command);
+        },
+        &ran);
+    const auto tap = [&comp, key]() {
+        comp.injectKey(1, key, true);
+        comp.injectKey(1, key, false);
+    };
+    const std::vector<std::string> call{"lambentctl", "call", function.toStdString()};
+
+    const QString path = env.dir.filePath(QStringLiteral("config.json"));
+    PhosphorConfigManager config(path);
+    QVERIFY(config.reload());
+    config.applyTo(comp);
+    tap();
+    QCOMPARE(ran, (Commands{call}));
+    comp.setSessionLocked(true);
+    tap();
+    comp.setSessionLocked(false);
+    QCOMPARE(ran, (Commands{call, call}));
+
+    // A bind of the user on the key is the only one that runs.
+    ran.clear();
+    const QString own = QStringLiteral(R"({"useDefaultBinds": true, "binds": [{"combo": "%1", "command": ["own"]}]})");
+    QVERIFY(writeTextFile(path, own.arg(combo).toUtf8()));
+    QVERIFY(config.reload());
+    config.applyTo(comp);
+    tap();
+    QCOMPARE(ran, (Commands{{"own"}}));
+
+    // A bind of the command line does not run while the session is locked, and the default does not run for it.
+    ran.clear();
+    QVERIFY(writeTextFile(path, "{}"));
+    QVERIFY(config.reload());
+    const std::vector<ConfigBindEntry> defaults = PhosphorConfigManager::defaultSessionBinds();
+    const auto entry = std::ranges::find(defaults, combo.toStdString(), &ConfigBindEntry::combo);
+    QVERIFY(entry != defaults.end());
+    ConfigBindEntry cli = *entry;
+    cli.id = "cli";
+    cli.flags = BindFlagNone;
+    cli.command = {"cli"};
+    config.setCliBinds({cli});
+    config.applyTo(comp);
+    comp.setSessionLocked(true);
+    tap();
+    comp.setSessionLocked(false);
+    QCOMPARE(ran.size(), std::size_t{0});
+    tap();
+    QCOMPARE(ran, (Commands{{"cli"}}));
 }
 
 void TestInputTriggers::mediaKeysChangeTheValueOnce_data()

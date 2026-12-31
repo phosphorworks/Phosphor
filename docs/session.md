@@ -314,17 +314,24 @@ When `config.json` omits `binds`, Phosphor installs these default session keybin
 | `Super+Page_Up`, `Super+Page_Down` | Maximize or minimize the window |
 | `Super+Return` | Open a terminal with `xdg-terminal-exec`, or with `afterglow` when that program is not there |
 | `XF86AudioRaiseVolume`, `XF86AudioLowerVolume`, `XF86AudioMute`, `XF86AudioMicMute` | Change the volume by 5 percent, or turn the sound or the microphone off and on, with `lambentctl call audio.changeVolume`, `audio.toggleMuted` or `audio.toggleInputMuted`. Without Lambent, use `wpctl` |
+| `XF86AudioPlay` | Pause the player of the media panel, or start it again, with `lambentctl call media.playPause` |
+| `XF86AudioPause` | Pause that player with `lambentctl call media.pause`. The key never starts it |
+| `XF86AudioNext`, `XF86AudioPrev`, `XF86AudioStop` | Go to the next or the previous track, or stop the player, with `lambentctl call media.next`, `media.previous` or `media.stop` |
 | `XF86MonBrightnessUp`, `XF86MonBrightnessDown` | Change the brightness by 5 percent with `lambentctl call brightness.change`. Without Lambent, use `brightnessctl` |
 
 Lambent also shows the new volume or brightness on the screen. The keys use `wpctl` or `brightnessctl` only when the call
 did not reach a function of Lambent. After another error or a timeout they do nothing more, because the change can be
 made already.
 
+The keys for the volume, the brightness and the player also work while the session is locked. The keys for the player do
+nothing without Lambent.
+
 The placement engine adds its own keys, which the placement settings change. Its key for the shortcuts opens the
 cheatsheet of Lambent. The sheet of the engine opens only when Lambent does not run or cannot show its own.
 
 When two binds have the same key, the first one in this order runs: a bind of your configuration, a key of the
-placement settings, a default bind.
+placement settings, a default bind. A default bind never runs for a key that has another bind, also when that bind does
+not run because the session is locked.
 
 Set `"binds": []` or `"useDefaultBinds": false` to disable default binds. Set `"useDefaultBinds": true` alongside
 `binds` to override individual defaults while keeping the remaining entries. Set `"disabled": true` on a bind entry

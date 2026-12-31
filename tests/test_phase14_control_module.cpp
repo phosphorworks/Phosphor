@@ -1088,6 +1088,13 @@ private Q_SLOTS:
         QCOMPARE(binds.formatRecordedKey(Qt::Key_AsciiTilde, Qt::MetaModifier | Qt::ShiftModifier),
                  QStringLiteral("Super+Shift+asciitilde"));
         QCOMPARE(binds.formatRecordedKey(Qt::Key_Shift, Qt::ShiftModifier), QString());
+        for (const auto& [key, name] : {std::pair{Qt::Key_MediaPlay, "XF86AudioPlay"},
+                                        {Qt::Key_MediaPause, "XF86AudioPause"},
+                                        {Qt::Key_MediaStop, "XF86AudioStop"},
+                                        {Qt::Key_MediaNext, "XF86AudioNext"},
+                                        {Qt::Key_MediaPrevious, "XF86AudioPrev"}}) {
+            QCOMPARE(binds.formatRecordedKey(key, Qt::NoModifier), QString::fromLatin1(name));
+        }
 
         // Reject invalid action, submap, multi-modifier-only trigger, and non-strict mouse/workspace numbers.
         QVERIFY(!binds.addBindEx({
