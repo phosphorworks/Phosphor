@@ -81,6 +81,7 @@ private Q_SLOTS:
         // Verify metadata and extension registration on the loaded plugin.
         const auto meta = host.metadata(QStringLiteral("phosphor"));
         QVERIFY(meta.has_value());
+        QCOMPARE(meta->slotVersion(QStringLiteral("session"), QStringLiteral("idle-lock")), 1);
         QCOMPARE(meta->slotVersion(QStringLiteral("session"), QStringLiteral("tabs")), 1);
         const PhosphorControl::ModuleExtensionMetadata* const extMeta =
             meta->extension(QStringLiteral("nightLightScreens"));

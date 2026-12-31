@@ -32,8 +32,12 @@ SettingsFlickable {
 
         function syncEditorText(): void {
             const editor = spin.contentItem as TextInput;
-            if (editor)
-                editor.text = Qt.binding(() => spin.displayText);
+            if (!editor)
+                return;
+            const expected = spin.textFromValue(spin.value, spin.locale);
+            if (editor.text !== expected)
+                editor.text = expected;
+            editor.text = Qt.binding(() => spin.displayText);
         }
 
         implicitWidth: Math.max(implicitBackgroundWidth + leftInset + rightInset, Math.ceil(Math.max(maxValueMetrics.advanceWidth, offLabelMetrics.advanceWidth) + unitMetrics.advanceWidth) + leftPadding + rightPadding + Metrics.space12)
@@ -64,7 +68,15 @@ SettingsFlickable {
         Connections {
             target: spin.contentItem
 
-            function onEditingFinished() {
+            function onEditingFinished(): void {
+                const editor = spin.contentItem as TextInput;
+                if (editor) {
+                    const parsed = spin.valueFromText(editor.text, spin.locale);
+                    if (parsed !== spin.value) {
+                        spin.value = parsed;
+                        spin.valueModified();
+                    }
+                }
                 spin.syncEditorText();
             }
         }
@@ -112,7 +124,7 @@ SettingsFlickable {
             builtInTabs: [
                 {
                     "tabId": "session",
-                    "title": PhosphorI18n.i18n("Session"),
+                    "title": PhosphorI18n.i18n("Idle and lock"),
                     "order": 0,
                     "tabComponent": sessionTabComponent
                 }
@@ -126,14 +138,69 @@ SettingsFlickable {
         Column {
             id: sessionTab
 
+            property bool _syncingSpinBoxes: false
+            property string _syncedLockCommand: ""
+
+            function _syncIdleAnchors(): void {
+                if (root.controller.idleTimesInShell) {
+                    root.unregisterSearchAnchor("idleLockTimeout", idleLockRow);
+                    root.unregisterSearchAnchor("idleDpmsTimeout", idleDpmsRow);
+                } else {
+                    root.registerSearchAnchor("idleLockTimeout", idleLockRow);
+                    root.registerSearchAnchor("idleDpmsTimeout", idleDpmsRow);
+                }
+            }
+
+            function _syncSpinEditor(spin: TimeoutSpinBox, targetValue: int): void {
+                const prev = sessionTab._syncingSpinBoxes;
+                sessionTab._syncingSpinBoxes = true;
+                try {
+                    spin.value = targetValue;
+                    const editor = spin.contentItem as TextInput;
+                    if (editor) {
+                        editor.text = spin.textFromValue(targetValue, spin.locale);
+                        editor.text = Qt.binding(() => spin.displayText);
+                    }
+                    spin.focus = false;
+                } finally {
+                    sessionTab._syncingSpinBoxes = prev;
+                }
+            }
+
+            function _syncAllSpinBoxes(forceSync: bool): void {
+                const lockTarget = root.controller.idleLockTimeoutSec;
+                if (forceSync || (!idleLockSpin._modifying && idleLockSpin.value !== lockTarget))
+                    sessionTab._syncSpinEditor(idleLockSpin, lockTarget);
+                const dpmsTarget = root.controller.idleDpmsTimeoutSec;
+                if (forceSync || (!idleDpmsSpin._modifying && idleDpmsSpin.value !== dpmsTarget))
+                    sessionTab._syncSpinEditor(idleDpmsSpin, dpmsTarget);
+            }
+
+            function _syncLockCommandField(forceSync: bool): void {
+                const target = root.controller ? root.controller.lockCommand : "";
+                if (forceSync) {
+                    sessionTab._syncedLockCommand = target;
+                    if (lockCommandField.text !== target)
+                        lockCommandField.text = target;
+                    if (lockCommandField.activeFocus)
+                        lockCommandField.focus = false;
+                    return;
+                }
+                if (!lockCommandField._editing && target !== sessionTab._syncedLockCommand) {
+                    sessionTab._syncedLockCommand = target;
+                    if (lockCommandField.activeFocus && lockCommandField.text !== target)
+                        lockCommandField.text = target;
+                }
+            }
+
             width: parent ? parent.width : Metrics.pageWidth
             spacing: Metrics.gapSection
 
             Component.onCompleted: {
+                sessionTab._syncedLockCommand = root.controller ? root.controller.lockCommand : "";
                 root.registerSearchAnchor("lockCommand", lockCommandRow);
                 root.registerSearchAnchor("lockBeforeSleep", lockBeforeSleepRow);
-                root.registerSearchAnchor("idleLockTimeout", idleLockRow);
-                root.registerSearchAnchor("idleDpmsTimeout", idleDpmsRow);
+                sessionTab._syncIdleAnchors();
             }
             Component.onDestruction: {
                 root.unregisterSearchAnchor("lockCommand", lockCommandRow);
@@ -145,37 +212,152 @@ SettingsFlickable {
             Connections {
                 target: root.controller
 
-                function onValuesChanged() {
-                    if (!lockCommandField._editing && lockCommandField.activeFocus)
-                        lockCommandField.text = root.controller.lockCommand;
-                    if (!idleLockSpin._modifying)
-                        idleLockSpin.syncEditorText();
-                    if (!idleDpmsSpin._modifying)
-                        idleDpmsSpin.syncEditorText();
+                function onValuesChanged(): void {
+                    if (!sessionTab._syncingSpinBoxes)
+                        sessionTab._syncAllSpinBoxes(false);
+                    sessionTab._syncLockCommandField(false);
                 }
 
-                function onDiscardResult(ok) {
+                function onDiscardResult(ok: bool): void {
                     if (!ok)
                         return;
-                    if (lockCommandField.activeFocus)
-                        lockCommandField.text = root.controller.lockCommand;
-                    idleLockSpin.syncEditorText();
-                    idleDpmsSpin.syncEditorText();
+                    sessionTab._syncAllSpinBoxes(true);
+                    sessionTab._syncLockCommandField(true);
+                }
+
+                function onLiveStatusChanged(): void {
+                    sessionTab._syncIdleAnchors();
                 }
             }
 
-            SettingSection {
+            ExtensionSlot {
+                id: idleLockSlot
+
+                objectName: "sessionIdleLockSlot"
                 width: parent.width
-                text: PhosphorI18n.i18n("Screen lock and sleep")
+                settingsApp: root.settingsApp
+                pageId: "phosphor:session"
+                slot: "idle-lock"
+            }
+
+            SettingSection {
+                id: idleTimeoutsSection
+
+                objectName: "sessionIdleTimeoutsSection"
+                width: parent.width
+                visible: !root.controller.idleTimesInShell
+                text: PhosphorI18n.i18n("When idle")
 
                 SettingGroup {
                     width: parent.width
 
                     SettingRow {
+                        id: idleLockRow
+
+                        objectName: "sessionIdleLockRow"
+                        text: PhosphorI18n.i18n("Lock screen")
+
+                        TimeoutSpinBox {
+                            id: idleLockSpin
+
+                            objectName: "sessionIdleLockSpin"
+                            from: root.controller.minIdleTimeoutSec
+                            to: root.controller.maxIdleTimeoutSec
+                            Accessible.name: idleLockRow.text
+                            onValueModified: {
+                                if (sessionTab._syncingSpinBoxes)
+                                    return;
+                                idleLockSpin._modifying = true;
+                                try {
+                                    root.controller.idleLockTimeoutSec = idleLockSpin.value;
+                                } finally {
+                                    idleLockSpin._modifying = false;
+                                }
+                            }
+
+                            Binding {
+                                target: idleLockSpin
+                                property: "value"
+                                value: root.controller.idleLockTimeoutSec
+                                when: !idleLockSpin.activeFocus
+                                restoreMode: Binding.RestoreNone
+                            }
+                        }
+                    }
+
+                    SettingRow {
+                        id: idleDpmsRow
+
+                        objectName: "sessionIdleDpmsRow"
+                        text: PhosphorI18n.i18n("Turn off screens")
+
+                        TimeoutSpinBox {
+                            id: idleDpmsSpin
+
+                            objectName: "sessionIdleDpmsSpin"
+                            from: root.controller.minIdleTimeoutSec
+                            to: root.controller.maxIdleTimeoutSec
+                            Accessible.name: idleDpmsRow.text
+                            onValueModified: {
+                                if (sessionTab._syncingSpinBoxes)
+                                    return;
+                                idleDpmsSpin._modifying = true;
+                                try {
+                                    root.controller.idleDpmsTimeoutSec = idleDpmsSpin.value;
+                                } finally {
+                                    idleDpmsSpin._modifying = false;
+                                }
+                            }
+
+                            Binding {
+                                target: idleDpmsSpin
+                                property: "value"
+                                value: root.controller.idleDpmsTimeoutSec
+                                when: !idleDpmsSpin.activeFocus
+                                restoreMode: Binding.RestoreNone
+                            }
+                        }
+                    }
+                }
+            }
+
+            SettingSection {
+                id: lockSection
+
+                objectName: "sessionLockSection"
+                width: parent.width
+                text: PhosphorI18n.i18n("Lock")
+
+                SettingGroup {
+                    width: parent.width
+
+                    SettingRow {
+                        id: lockBeforeSleepRow
+
+                        objectName: "sessionLockBeforeSleepRow"
+                        text: PhosphorI18n.i18n("Lock before suspend")
+
+                        Style.Switch {
+                            id: lockBeforeSleepSwitch
+
+                            objectName: "sessionLockBeforeSleepSwitch"
+                            Accessible.name: lockBeforeSleepRow.text
+                            onToggled: root.controller.lockBeforeSleep = checked
+
+                            Binding {
+                                target: lockBeforeSleepSwitch
+                                property: "checked"
+                                value: root.controller.lockBeforeSleep
+                                restoreMode: Binding.RestoreNone
+                            }
+                        }
+                    }
+
+                    SettingRow {
                         id: lockCommandRow
 
                         objectName: "sessionLockCommandRow"
-                        text: PhosphorI18n.i18n("Lock command")
+                        text: PhosphorI18n.i18n("Lock program")
 
                         Row {
                             spacing: Metrics.gap
@@ -189,12 +371,13 @@ SettingsFlickable {
                                 width: Math.max(120, Math.min(240, lockCommandRow.width - lockNowButton.implicitWidth - Metrics.gap - 120))
                                 height: Metrics.controlHeight
                                 anchors.verticalCenter: parent.verticalCenter
-                                Accessible.name: PhosphorI18n.i18n("Lock command")
+                                Accessible.name: lockCommandRow.text
                                 placeholderText: "lambentctl call lock.lock"
                                 onTextEdited: {
                                     lockCommandField._editing = true;
                                     try {
                                         root.controller.lockCommand = text;
+                                        sessionTab._syncedLockCommand = root.controller.lockCommand;
                                     } finally {
                                         lockCommandField._editing = false;
                                     }
@@ -218,111 +401,6 @@ SettingsFlickable {
                                 icon.name: "lock"
                                 enabled: root.controller.ipcConnected
                                 onClicked: root.controller.lockNow()
-                            }
-                        }
-                    }
-
-                    SettingRow {
-                        id: lockBeforeSleepRow
-
-                        objectName: "sessionLockBeforeSleepRow"
-                        text: PhosphorI18n.i18n("Lock before sleep")
-
-                        Style.Switch {
-                            id: lockBeforeSleepSwitch
-
-                            objectName: "sessionLockBeforeSleepSwitch"
-                            Accessible.name: PhosphorI18n.i18n("Lock before sleep")
-                            onToggled: root.controller.lockBeforeSleep = checked
-
-                            Binding {
-                                target: lockBeforeSleepSwitch
-                                property: "checked"
-                                value: root.controller.lockBeforeSleep
-                                restoreMode: Binding.RestoreNone
-                            }
-                        }
-                    }
-                }
-            }
-
-            SettingSection {
-                width: parent.width
-                text: PhosphorI18n.i18n("Idle timeouts")
-
-                InlineMessage {
-                    id: idleInShellNotice
-
-                    objectName: "sessionIdleInShellNotice"
-                    width: parent.width
-                    visible: root.controller.idleTimesInShell
-                    kind: "info"
-                    text: PhosphorI18n.i18n("Lambent sets these times. Change them on the pages of Lambent.")
-                }
-
-                SettingGroup {
-                    width: parent.width
-
-                    SettingRow {
-                        id: idleLockRow
-
-                        objectName: "sessionIdleLockRow"
-                        text: PhosphorI18n.i18n("Lock after idle")
-                        enabled: !root.controller.idleTimesInShell
-
-                        TimeoutSpinBox {
-                            id: idleLockSpin
-
-                            objectName: "sessionIdleLockSpin"
-                            from: root.controller.minIdleTimeoutSec
-                            to: root.controller.maxIdleTimeoutSec
-                            Accessible.name: PhosphorI18n.i18n("Lock after idle")
-                            onValueModified: {
-                                idleLockSpin._modifying = true;
-                                try {
-                                    root.controller.idleLockTimeoutSec = idleLockSpin.value;
-                                } finally {
-                                    idleLockSpin._modifying = false;
-                                }
-                            }
-
-                            Binding {
-                                target: idleLockSpin
-                                property: "value"
-                                value: root.controller.idleLockTimeoutSec
-                                restoreMode: Binding.RestoreNone
-                            }
-                        }
-                    }
-
-                    SettingRow {
-                        id: idleDpmsRow
-
-                        objectName: "sessionIdleDpmsRow"
-                        text: PhosphorI18n.i18n("Turn screens off after idle")
-                        enabled: !root.controller.idleTimesInShell
-
-                        TimeoutSpinBox {
-                            id: idleDpmsSpin
-
-                            objectName: "sessionIdleDpmsSpin"
-                            from: root.controller.minIdleTimeoutSec
-                            to: root.controller.maxIdleTimeoutSec
-                            Accessible.name: PhosphorI18n.i18n("Turn screens off after idle")
-                            onValueModified: {
-                                idleDpmsSpin._modifying = true;
-                                try {
-                                    root.controller.idleDpmsTimeoutSec = idleDpmsSpin.value;
-                                } finally {
-                                    idleDpmsSpin._modifying = false;
-                                }
-                            }
-
-                            Binding {
-                                target: idleDpmsSpin
-                                property: "value"
-                                value: root.controller.idleDpmsTimeoutSec
-                                restoreMode: Binding.RestoreNone
                             }
                         }
                     }
