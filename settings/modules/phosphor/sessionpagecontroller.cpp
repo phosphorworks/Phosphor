@@ -233,12 +233,7 @@ void SessionPageController::resetToDefaults()
 
 bool SessionPageController::idleTimesInShell() const
 {
-    return m_shellHasIdleTimes && m_liveStatus.value(QLatin1String("idleClaimed")).toBool();
-}
-
-void SessionPageController::setShellHasIdleTimes(bool hasIdleTimes) noexcept
-{
-    m_shellHasIdleTimes = hasIdleTimes;
+    return m_liveStatus.value(QLatin1String("idleClaimed")).toBool();
 }
 
 bool SessionPageController::loadFromStore(SessionState& outState, QString& errorOut) const

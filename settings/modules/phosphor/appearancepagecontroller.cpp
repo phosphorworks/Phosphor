@@ -9,12 +9,16 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFontDatabase>
+#include <QGuiApplication>
 #include <QJsonObject>
+#include <QSet>
 #include <QStandardPaths>
 #include <QVariantMap>
 
 #include <algorithm>
 #include <cmath>
+#include <ranges>
 
 namespace Phosphor::ControlModule {
 
@@ -217,6 +221,67 @@ void AppearancePageController::setPortalColorScheme(const QString& scheme)
     m_staged.portalColorScheme = norm;
     updateDirty();
     Q_EMIT stateChanged();
+}
+
+QStringList AppearancePageController::availableFixedWidthFonts() const
+{
+    if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) == nullptr) {
+        return {};
+    }
+    const QStringList families = QFontDatabase::families();
+    QList<FontCandidate> candidates;
+    candidates.reserve(families.size());
+    for (const QString& family : families) {
+        candidates.append(FontCandidate{
+            .family = family,
+            .fixedPitch = QFontDatabase::isFixedPitch(family),
+            .scalable = QFontDatabase::isScalable(family),
+        });
+    }
+    return filterFixedWidthFonts(candidates);
+}
+
+QStringList AppearancePageController::filterFixedWidthFonts(const QList<FontCandidate>& candidates)
+{
+    static const QStringList kPreferred{
+        QStringLiteral("JetBrains Mono"),   QStringLiteral("Fira Code"),       QStringLiteral("Iosevka"),
+        QStringLiteral("Noto Sans Mono"),   QStringLiteral("IBM Plex Mono"),   QStringLiteral("Hack"),
+        QStringLiteral("DejaVu Sans Mono"), QStringLiteral("Liberation Mono"),
+    };
+
+    QSet<QString> accepted;
+    for (const FontCandidate& candidate : candidates) {
+        if (!candidate.fixedPitch || !candidate.scalable) {
+            continue;
+        }
+        const QString name = candidate.family.trimmed();
+        if (name.isEmpty()) {
+            continue;
+        }
+        const QString lower = name.toLower();
+        if (lower.endsWith(QLatin1String(".pcf")) || lower.endsWith(QLatin1String(".pcf.gz"))
+            || lower.endsWith(QLatin1String(".bdf")) || lower.endsWith(QLatin1String(".bdf.gz"))
+            || lower.contains(QLatin1String("cursor"))) {
+            continue;
+        }
+        accepted.insert(name);
+    }
+
+    QStringList result;
+    result.reserve(accepted.size());
+    for (const QString& pref : kPreferred) {
+        if (accepted.remove(pref)) {
+            result.append(pref);
+        }
+    }
+
+    QStringList remaining(accepted.begin(), accepted.end());
+    std::ranges::sort(remaining, [](const QString& a, const QString& b) {
+        const int cmp = a.compare(b, Qt::CaseInsensitive);
+        return cmp != 0 ? cmp < 0 : a < b;
+    });
+    result.append(remaining);
+    return result;
 }
 
 QStringList AppearancePageController::availableIconThemes() const

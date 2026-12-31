@@ -136,6 +136,7 @@ target_link_libraries(phosphor_control_module_core
         PhosphorIpc::PhosphorIpc
         Qt6::Core
     PRIVATE
+        Qt6::Gui
         phosphor_config_checks
 )
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

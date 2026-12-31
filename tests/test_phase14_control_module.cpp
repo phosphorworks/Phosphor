@@ -1868,10 +1868,8 @@ private Q_SLOTS:
         PhosphorIpcBridge ipc(socket);
         PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
         SessionPageController page(QStringLiteral("phosphor:session"), &store, &ipc);
-        page.setShellHasIdleTimes(true);
-        SessionPageController alone(QStringLiteral("phosphor:session"), &store, &ipc);
         ipc.start();
-        QTRY_VERIFY(!page.liveStatus().isEmpty() && !alone.liveStatus().isEmpty());
+        QTRY_VERIFY(!page.liveStatus().isEmpty());
         QVERIFY(!page.idleTimesInShell());
 
         const auto edit = [&page]() {
@@ -1887,8 +1885,6 @@ private Q_SLOTS:
         QVERIFY(manager.claimIdle(7, QStringLiteral("lambent")).has_value());
         QTRY_VERIFY(page.idleTimesInShell());
         QVERIFY(!changes.isEmpty());
-        QTRY_VERIFY(alone.liveStatus().value(QStringLiteral("idleClaimed")).toBool());
-        QVERIFY(!alone.idleTimesInShell());
         // The page does not show the two times now, so a reset keeps them.
         edit();
         page.resetToDefaults();
@@ -2820,6 +2816,41 @@ return {
         const PluginInvokeResult inv = host.invokeAction(QStringLiteral("pkg-hello"), QStringLiteral("ping"));
         QVERIFY(inv.ok);
         comp.shutdown();
+    }
+
+    void testFilterFixedWidthFonts()
+    {
+        using Candidate = AppearancePageController::FontCandidate;
+        const QList<Candidate> candidates{
+            {QStringLiteral("Manrope"), false, true},         {QStringLiteral("Noto Sans"), false, true},
+            {QStringLiteral("Inter"), false, true},           {QStringLiteral("cursor.pcf"), true, false},
+            {QStringLiteral("cursor.pcf.gz"), true, true},    {QStringLiteral("ter-u16n.pcf"), true, true},
+            {QStringLiteral("ter-u16n.pcf.gz"), true, true},  {QStringLiteral("legacy.bdf"), true, true},
+            {QStringLiteral("legacy.bdf.gz"), true, true},    {QStringLiteral("X11 Cursor"), true, true},
+            {QStringLiteral("Fixed"), true, false},           {QStringLiteral("Zed Mono"), true, true},
+            {QStringLiteral("Cascadia Code"), true, true},    {QStringLiteral("Liberation Mono"), true, true},
+            {QStringLiteral("DejaVu Sans Mono"), true, true}, {QStringLiteral("Hack"), true, true},
+            {QStringLiteral("IBM Plex Mono"), true, true},    {QStringLiteral("Noto Sans Mono"), true, true},
+            {QStringLiteral("Iosevka"), true, true},          {QStringLiteral("Fira Code"), true, true},
+            {QStringLiteral("JetBrains Mono"), true, true},   {QStringLiteral("JetBrains Mono"), true, true},
+            {QStringLiteral("alpha mono"), true, true},       {QStringLiteral("   "), true, true},
+        };
+
+        const QStringList filtered = AppearancePageController::filterFixedWidthFonts(candidates);
+        const QStringList expected{
+            QStringLiteral("JetBrains Mono"),   QStringLiteral("Fira Code"),       QStringLiteral("Iosevka"),
+            QStringLiteral("Noto Sans Mono"),   QStringLiteral("IBM Plex Mono"),   QStringLiteral("Hack"),
+            QStringLiteral("DejaVu Sans Mono"), QStringLiteral("Liberation Mono"), QStringLiteral("alpha mono"),
+            QStringLiteral("Cascadia Code"),    QStringLiteral("Zed Mono"),
+        };
+        QCOMPARE(filtered, expected);
+
+        // In a guiless QCoreApplication, availableFixedWidthFonts() returns empty cleanly without aborting.
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        AppearancePageController ctrl(QStringLiteral("phosphor:appearance"), &store);
+        QVERIFY(ctrl.availableFixedWidthFonts().isEmpty());
     }
 };
 

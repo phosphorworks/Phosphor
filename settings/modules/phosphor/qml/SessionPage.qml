@@ -230,14 +230,23 @@ SettingsFlickable {
                 }
             }
 
-            ExtensionSlot {
-                id: idleLockSlot
+            Item {
+                id: idleLockSlotContainer
 
-                objectName: "sessionIdleLockSlot"
+                objectName: "sessionIdleLockSlotContainer"
                 width: parent.width
-                settingsApp: root.settingsApp
-                pageId: "phosphor:session"
-                slot: "idle-lock"
+                visible: root.controller.idleTimesInShell && idleLockSlot.shownCount > 0
+                implicitHeight: visible ? idleLockSlot.implicitHeight : 0
+
+                ExtensionSlot {
+                    id: idleLockSlot
+
+                    objectName: "sessionIdleLockSlot"
+                    width: parent.width
+                    settingsApp: root.settingsApp
+                    pageId: "phosphor:session"
+                    slot: "idle-lock"
+                }
             }
 
             SettingSection {

@@ -126,25 +126,19 @@ SettingsFlickable {
     naturalContentHeight: pageColumn.implicitHeight + Metrics.space16
 
     Component.onCompleted: {
-        const installed = Qt.fontFamilies();
+        const installed = root.controller.availableFixedWidthFonts;
         const opts = [];
         const seen = {};
-        const addFont = function (name) {
-            if (!name || seen[name])
-                return;
+        for (let i = 0; i < installed.length; ++i) {
+            const name = String(installed[i] || "").trim();
+            if (name.length === 0 || seen[name])
+                continue;
             seen[name] = true;
             opts.push({
                 "text": name,
                 "value": name
             });
-        };
-        const preferred = ["Manrope", "Inter", "Noto Sans", "IBM Plex Sans", "JetBrains Mono", "Fira Code", "Iosevka", "Noto Sans Mono"];
-        for (let i = 0; i < preferred.length; ++i) {
-            if (installed.indexOf(preferred[i]) >= 0)
-                addFont(preferred[i]);
         }
-        for (let i = 0; i < installed.length; ++i)
-            addFont(installed[i]);
         root._cachedFontSet = seen;
         root.fontFamilyOptions = opts;
         root.ensureStagedFontsInModel();

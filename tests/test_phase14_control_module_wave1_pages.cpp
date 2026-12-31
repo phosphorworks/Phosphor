@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <aboutpagecontroller.h>
 #include <accessibilitypagecontroller.h>
 #include <appearancepagecontroller.h>
 #include <compatibilitypagecontroller.h>
@@ -14,6 +15,7 @@
 #include <QColor>
 #include <QDir>
 #include <QFile>
+#include <QFontDatabase>
 #include <QGuiApplication>
 #include <QImage>
 #include <QJSValue>
@@ -280,6 +282,43 @@ void verifyRightAlignedWiderPopup(QQuickItem* combo)
 
 } // namespace
 
+class MockWhatsNew final : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(bool hasUnseen READ hasUnseen NOTIFY hasUnseenChanged)
+
+public:
+    explicit MockWhatsNew(QObject* parent = nullptr)
+        : QObject(parent)
+    {
+    }
+
+    [[nodiscard]] bool hasUnseen() const noexcept
+    {
+        return m_hasUnseen;
+    }
+
+    void setHasUnseen(bool unseen)
+    {
+        if (m_hasUnseen == unseen) {
+            return;
+        }
+        m_hasUnseen = unseen;
+        Q_EMIT hasUnseenChanged();
+    }
+
+    Q_INVOKABLE bool isModuleUnseen(const QString& moduleId) const
+    {
+        return m_hasUnseen && moduleId == QLatin1String("phosphor");
+    }
+
+Q_SIGNALS:
+    void hasUnseenChanged();
+
+private:
+    bool m_hasUnseen = true;
+};
+
 class TestPhase14ControlModuleWave1Pages final : public QObject
 {
     Q_OBJECT
@@ -293,9 +332,10 @@ private Q_SLOTS:
     void sourcePurity()
     {
         const QStringList files = {
-            QStringLiteral("AccessibilityPage.qml"), QStringLiteral("AppearancePage.qml"),
-            QStringLiteral("CursorPage.qml"),        QStringLiteral("XwaylandPage.qml"),
-            QStringLiteral("PluginsPage.qml"),       QStringLiteral("CompatibilityPage.qml"),
+            QStringLiteral("AboutPage.qml"),         QStringLiteral("AccessibilityPage.qml"),
+            QStringLiteral("AppearancePage.qml"),    QStringLiteral("CursorPage.qml"),
+            QStringLiteral("XwaylandPage.qml"),      QStringLiteral("PluginsPage.qml"),
+            QStringLiteral("CompatibilityPage.qml"),
         };
         const QRegularExpression hexColorRe(QStringLiteral(R"("#[0-9A-Fa-f]{3,8}")"));
 
@@ -446,9 +486,32 @@ private Q_SLOTS:
             return;
         }
 
+        // Fixed-width font list includes only scalable fixed-pitch families, never proportional or bitmap cursor fonts.
+        const QStringList fixedFonts = ctrl.availableFixedWidthFonts();
+        QVERIFY(!fixedFonts.contains(QStringLiteral("Noto Sans")));
+        QVERIFY(!fixedFonts.contains(QStringLiteral("Manrope")));
+        for (const QString& family : fixedFonts) {
+            QVERIFY2(QFontDatabase::isFixedPitch(family), qPrintable(family + QStringLiteral(" is not fixed-pitch")));
+            QVERIFY2(QFontDatabase::isScalable(family), qPrintable(family + QStringLiteral(" is not scalable")));
+            const QString lower = family.toLower();
+            QVERIFY2(!lower.endsWith(QLatin1String(".pcf")) && !lower.endsWith(QLatin1String(".pcf.gz"))
+                         && !lower.endsWith(QLatin1String(".bdf")) && !lower.endsWith(QLatin1String(".bdf.gz"))
+                         && !lower.contains(QLatin1String("cursor")),
+                     qPrintable(family + QStringLiteral(" is a bitmap or cursor font")));
+        }
+
+        const QStringList comboModel = fontCombo->property("model").toStringList();
+        QVERIFY(!comboModel.isEmpty());
+        QVERIFY(!comboModel.contains(QStringLiteral("Noto Sans")));
+        QVERIFY(!comboModel.contains(QStringLiteral("Manrope")));
+        for (const QString& entry : comboModel) {
+            QVERIFY2(!entry.toLower().contains(QLatin1String(".pcf")), qPrintable(entry));
+        }
+
         // Dynamic model addition keeps combo synced when controller changes externally.
         ctrl.setFixedWidthFont(QStringLiteral("CustomTestMono"));
         QTRY_COMPARE(fontCombo->property("displayText").toString(), QStringLiteral("CustomTestMono"));
+        QVERIFY(fontCombo->property("model").toStringList().contains(QStringLiteral("CustomTestMono")));
 
         // Uncommitted spin editor text is reset by discard() while preserving reactive binding.
         QQuickItem* editor = sizeSpin->property("contentItem").value<QQuickItem*>();
@@ -814,6 +877,192 @@ private Q_SLOTS:
             return;
         }
         host.verifyNoWarnings();
+    }
+
+    void aboutPage()
+    {
+        AboutPageController ctrl(QStringLiteral("phosphor:about"));
+        PhosphorControl::ApplicationController app;
+
+        // 1. Host window without showWhatsNew(): row stays hidden, dark and light themes render with matching surface.
+        {
+            PageHost host;
+            host.load(QStringLiteral("AboutPage.qml"), &ctrl, &app, 800, 960);
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            host.page->setProperty("openLinksExternally", false);
+
+            QCOMPARE(host.page->objectName(), QStringLiteral("phosphorAboutPage"));
+            QCOMPARE(host.page->property("appName").toString(), QStringLiteral("Phosphor"));
+            QCOMPARE(host.page->property("appIcon").toString(), QStringLiteral("phosphor"));
+            QCOMPARE(host.page->property("appVersion").toString(), QStringLiteral("Version ") + ctrl.version());
+            QCOMPARE(host.page->property("license").toString(), QStringLiteral("GPL-3.0-or-later"));
+            QCOMPARE(host.page->property("copyright").toString(), QStringLiteral("© 2026 Phosphor Works Team"));
+
+            QVERIFY(host.page->findChild<QQuickItem*>(QStringLiteral("aboutLinksSection")) != nullptr);
+            QVERIFY(host.page->findChild<QQuickItem*>(QStringLiteral("aboutCreditsSection")) != nullptr);
+            QVERIFY(host.page->findChild<QQuickItem*>(QStringLiteral("aboutSystemGroup")) != nullptr);
+
+            auto* whatsNewRow = host.page->findChild<QQuickItem*>(QStringLiteral("linkRowWhatsNew"));
+            QVERIFY(whatsNewRow != nullptr);
+            QCOMPARE(whatsNewRow->isVisible(), false);
+
+            auto* creditsStack = host.page->findChild<QQuickItem*>(QStringLiteral("creditsStack"));
+            QVERIFY(creditsStack != nullptr);
+            QVERIFY(!creditsStack->property("text").toString().contains(QLatin1String("Kirigami")));
+
+            // Verify all 5 external links emit linkActivated with the expected URLs.
+            QSignalSpy linkSpy(host.page, SIGNAL(linkActivated(QString, QString)));
+            QVERIFY(linkSpy.isValid());
+            const QList<QPair<QString, QString>> expectedLinks{
+                {QStringLiteral("linkRowGithubButton"), QStringLiteral("https://github.com/phosphorworks/Phosphor")},
+                {QStringLiteral("linkRowIssuesButton"),
+                 QStringLiteral("https://github.com/phosphorworks/Phosphor/issues/new")},
+                {QStringLiteral("linkRowDiscordButton"), QStringLiteral("https://discord.gg/9CQzAptdJ5")},
+                {QStringLiteral("linkRowDocsButton"), QStringLiteral("https://phosphor-works.org/phosphor/")},
+                {QStringLiteral("linkRowReleasesButton"),
+                 QStringLiteral("https://github.com/phosphorworks/Phosphor/releases")},
+            };
+            for (const auto& [btnName, url] : expectedLinks) {
+                auto* btn = host.page->findChild<QQuickItem*>(btnName);
+                QVERIFY2(btn != nullptr, qPrintable(btnName));
+                QVERIFY2(QMetaObject::invokeMethod(btn, "clicked"), qPrintable(btnName));
+            }
+            QCOMPARE(linkSpy.count(), expectedLinks.size());
+            for (qsizetype i = 0; i < expectedLinks.size(); ++i) {
+                QCOMPARE(linkSpy.at(i).at(1).toString(), expectedLinks.at(i).second);
+            }
+
+            // Render both dark and light schemes and verify the background follows Theme.surface (no black light mode).
+            const QString aboutShotDir = qEnvironmentVariable("PHOSPHOR_ABOUT_SHOT_DIR");
+            if (!aboutShotDir.isEmpty()) {
+                QVERIFY(QDir().mkpath(aboutShotDir));
+            }
+
+            for (const QString& scheme : {QStringLiteral("dark"), QStringLiteral("light")}) {
+                host.theme->setProperty("scheme", scheme);
+                QTRY_COMPARE(host.theme->property("dark").toBool(), scheme == QLatin1String("dark"));
+                const QColor surface = host.theme->property("surface").value<QColor>();
+                QTRY_COMPARE(host.window->color(), surface);
+                PageHost::polishAll(host.window->contentItem());
+                QSignalSpy frameSwapped(host.window.get(), &QQuickWindow::afterSynchronizing);
+                host.window->requestUpdate();
+                QTRY_VERIFY(frameSwapped.count() >= 1);
+                const QImage img = host.window->grabWindow();
+                QVERIFY(!img.isNull());
+                const QPointF pageScenePt = host.page->mapToScene(QPointF(host.page->width() - 8.0, 8.0));
+                const QPoint pagePx(qRound(pageScenePt.x() * img.devicePixelRatio()),
+                                    qRound(pageScenePt.y() * img.devicePixelRatio()));
+                QVERIFY(img.rect().contains(pagePx));
+                const QColor pageSample = img.pixelColor(pagePx);
+                if (scheme == QLatin1String("light")) {
+                    QVERIFY2(pageSample.lightnessF() > 0.7,
+                             qPrintable(QStringLiteral("Expected light AboutPage surface in light mode, got %1")
+                                            .arg(pageSample.name())));
+                } else {
+                    QVERIFY2(pageSample.lightnessF() < 0.3,
+                             qPrintable(QStringLiteral("Expected dark AboutPage surface in dark mode, got %1")
+                                            .arg(pageSample.name())));
+                }
+                if (!aboutShotDir.isEmpty()) {
+                    const QString outPath = QDir(aboutShotDir).filePath(QStringLiteral("about_%1.png").arg(scheme));
+                    QVERIFY2(img.save(outPath),
+                             qPrintable(QStringLiteral("Failed to save AboutPage screenshot: %1").arg(outPath)));
+                }
+            }
+
+            host.verifyNoWarnings();
+        }
+
+        // 2. Host window with showWhatsNew(), showToast(), and whatsNew: What is new row, unseen badge, and safe URL
+        // refusal toast.
+        {
+            MockWhatsNew whatsNew;
+            QStringList warnings;
+            QQmlEngine engine;
+            QObject::connect(&engine, &QQmlEngine::warnings, &engine, [&warnings](const QList<QQmlError>& list) {
+                for (const QQmlError& error : list) {
+                    warnings.append(error.toString());
+                }
+            });
+
+            QQmlComponent hostComp(&engine);
+            hostComp.setData(
+                QByteArrayLiteral(
+                    "import QtQuick\n"
+                    "import Phosphor.Design\n"
+                    "import org.phosphor.compositor.controlmodule\n"
+                    "Window {\n"
+                    "    id: win\n"
+                    "    required property QtObject pageController\n"
+                    "    required property QtObject settingsApp\n"
+                    "    required property QtObject whatsNew\n"
+                    "    property int whatsNewCalls: 0\n"
+                    "    property string lastToast: \"\"\n"
+                    "    property alias page: pageLoader.item\n"
+                    "    function showWhatsNew(): void { whatsNewCalls += 1; }\n"
+                    "    function showToast(msg: string): void { lastToast = msg; }\n"
+                    "    width: 800\n"
+                    "    height: 960\n"
+                    "    color: Theme.surface\n"
+                    "    Component.onCompleted: {\n"
+                    "        Theme.followDesktop = false;\n"
+                    "        Theme.scheme = \"dark\";\n"
+                    "        Motion.reduced = true;\n"
+                    "        Motion.slow = 0;\n"
+                    "    }\n"
+                    "    Loader {\n"
+                    "        id: pageLoader\n"
+                    "        anchors.fill: parent\n"
+                    "        anchors.margins: Metrics.pageMargin\n"
+                    "        Component.onCompleted: {\n"
+                    "            setSource(\"qrc:/qt/qml/org/phosphor/compositor/controlmodule/qml/AboutPage.qml\", {\n"
+                    "                \"controller\": win.pageController,\n"
+                    "                \"settingsApp\": win.settingsApp,\n"
+                    "                \"openLinksExternally\": false\n"
+                    "            });\n"
+                    "        }\n"
+                    "    }\n"
+                    "}\n"),
+                QUrl(QStringLiteral("qrc:/test_about_whatsnew_host.qml")));
+            QVERIFY2(hostComp.status() == QQmlComponent::Ready, qPrintable(hostComp.errorString()));
+
+            std::unique_ptr<QObject> winObj(hostComp.createWithInitialProperties({
+                {QStringLiteral("pageController"), QVariant::fromValue<QObject*>(&ctrl)},
+                {QStringLiteral("settingsApp"), QVariant::fromValue<QObject*>(&app)},
+                {QStringLiteral("whatsNew"), QVariant::fromValue<QObject*>(&whatsNew)},
+            }));
+            QVERIFY2(winObj != nullptr, qPrintable(hostComp.errorString()));
+            auto* win = qobject_cast<QQuickWindow*>(winObj.get());
+            QVERIFY(win != nullptr);
+            win->show();
+            QVERIFY(QTest::qWaitForWindowExposed(win));
+
+            QQuickItem* page = nullptr;
+            QTRY_VERIFY((page = win->property("page").value<QQuickItem*>()) != nullptr);
+
+            auto* whatsNewRow = page->findChild<QQuickItem*>(QStringLiteral("linkRowWhatsNew"));
+            auto* badge = page->findChild<QQuickItem*>(QStringLiteral("whatsNewUnseenBadge"));
+            auto* whatsNewBtn = page->findChild<QQuickItem*>(QStringLiteral("whatsNewButton"));
+            QVERIFY(whatsNewRow && badge && whatsNewBtn);
+            QCOMPARE(whatsNewRow->isVisible(), true);
+            QCOMPARE(badge->isVisible(), true);
+
+            QVERIFY(QMetaObject::invokeMethod(whatsNewBtn, "clicked"));
+            QCOMPARE(win->property("whatsNewCalls").toInt(), 1);
+
+            whatsNew.setHasUnseen(false);
+            QCOMPARE(badge->isVisible(), false);
+
+            QTest::ignoreMessage(QtWarningMsg,
+                                 QRegularExpression(QStringLiteral("refusing to open non-http\\(s\\) URL")));
+            QVERIFY(QMetaObject::invokeMethod(page, "_openSafeLink", Q_ARG(QString, QStringLiteral("bad")),
+                                              Q_ARG(QString, QStringLiteral("file:///etc/passwd"))));
+            QCOMPARE(win->property("lastToast").toString(), QStringLiteral("Cannot open this link"));
+            QVERIFY2(warnings.isEmpty(),
+                     qPrintable(QStringLiteral("QML warnings:\n") + warnings.join(QLatin1Char('\n'))));
+        }
     }
 };
 
