@@ -124,6 +124,11 @@
     "ExtensionPoints": [
         {
             "Page": "session",
+            "Id": "idle-lock",
+            "Version": 1
+        },
+        {
+            "Page": "session",
             "Id": "tabs",
             "Version": 1
         }

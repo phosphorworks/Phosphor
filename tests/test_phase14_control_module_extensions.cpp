@@ -76,7 +76,21 @@ public:
     }
 };
 
-/// Minimal clean StagingDomain for mock tab extensions on `phosphor:session` / `tabs`.
+/// Minimal IPC `session` target used to test dynamic `idleTimesInShell` toggling without any GPU/compositor.
+class FakeSessionTarget final : public QObject
+{
+    Q_OBJECT
+
+public:
+    bool idleClaimed = false;
+
+    Q_INVOKABLE QVariantMap status() const
+    {
+        return {{QStringLiteral("idleClaimed"), idleClaimed}};
+    }
+};
+
+/// Minimal clean StagingDomain for mock extensions on `phosphor:session`.
 class MockTabDomain final : public PhosphorControl::StagingDomain
 {
     Q_OBJECT
@@ -200,7 +214,8 @@ private Q_SLOTS:
         QCOMPARE(ext->name, QStringLiteral("Screens"));
         QCOMPARE(ext->keywords, (QStringList{QStringLiteral("night light"), QStringLiteral("monitor")}));
 
-        // Request 2: session / tabs v1 extension point + preserved anchors
+        // Request 2: session / idle-lock v1 and tabs v1 extension points + preserved anchors
+        QCOMPARE(meta.slotVersion(QStringLiteral("session"), QStringLiteral("idle-lock")), 1);
         QCOMPARE(meta.slotVersion(QStringLiteral("session"), QStringLiteral("tabs")), 1);
         const PhosphorControl::ModulePageMetadata* const sessionPage = meta.page(QStringLiteral("session"));
         QVERIFY(sessionPage != nullptr);
@@ -894,38 +909,50 @@ private Q_SLOTS:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
-        SessionPageController sessionCtrl(QStringLiteral("phosphor:session"), &store, nullptr);
+
+        const QString socketPath = dir.filePath(QStringLiteral("phosphor-session.sock"));
+        FakeSessionTarget fakeSession;
+        PhosphorIpc::IpcRouter router;
+        QVERIFY(router.registerTarget(QStringLiteral("session"), &fakeSession));
+        QVERIFY(router.start(socketPath));
+
+        PhosphorIpcBridge ipc(socketPath);
+        ipc.start();
+        QTRY_VERIFY(ipc.isConnected());
+
+        SessionPageController sessionCtrl(QStringLiteral("phosphor:session"), &store, &ipc);
+        sessionCtrl.setShellHasIdleTimes(true);
+        QTRY_VERIFY(!sessionCtrl.liveStatus().isEmpty());
+        QVERIFY(!sessionCtrl.idleTimesInShell());
+
         PhosphorControl::ApplicationController app;
 
-        // Write a tiny mock tab QML file for testing `phosphor:session` / `tabs` v1 injection.
-        const QString mockIdlePath = dir.filePath(QStringLiteral("MockIdleTab.qml"));
+        // Mock "When idle" section for `phosphor:session` / `idle-lock` v1.
+        const QString mockWhenIdlePath = dir.filePath(QStringLiteral("MockWhenIdleSection.qml"));
         {
-            QFile f(mockIdlePath);
+            QFile f(mockWhenIdlePath);
             QVERIFY(f.open(QIODevice::WriteOnly));
             f.write(R"(
                 import QtQuick
                 import Phosphor.Design
                 import Phosphor.Style as Style
 
-                Column {
+                SettingSection {
                     required property QtObject domain
                     width: parent ? parent.width : Metrics.pageWidth
-                    spacing: Metrics.gapSection
-                    SettingSection {
+                    text: "When idle"
+                    SettingGroup {
                         width: parent.width
-                        text: "When idle"
-                        SettingGroup {
-                            width: parent.width
-                            SettingRow {
-                                objectName: "mockIdleDimRow"
-                                text: "Dim screens"
-                                Style.Switch { checked: true }
-                            }
+                        SettingRow {
+                            objectName: "mockWhenIdleDimRow"
+                            text: "Dim screens"
+                            Style.Switch { checked: true }
                         }
                     }
                 }
             )");
         }
+        // Mock "Battery" tab for `phosphor:session` / `tabs` v1.
         const QString mockBatteryPath = dir.filePath(QStringLiteral("MockBatteryTab.qml"));
         {
             QFile f(mockBatteryPath);
@@ -975,12 +1002,42 @@ private Q_SLOTS:
         auto* const tabSlot = findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionTabSlot"));
         QVERIFY(tabSlot != nullptr);
 
-        // No external tabs: tab bar is hidden (no awkward lone tab bar), single built-in tab active.
+        // No external tabs: tab bar is hidden, single built-in "Idle and lock" tab active.
         QTRY_COMPARE(tabSlot->property("shownCount").toInt(), 1);
         QCOMPARE(tabSlot->property("tabBarVisible").toBool(), false);
         QCOMPARE(tabSlot->property("currentTabId").toString(), QStringLiteral("session"));
 
-        // Verify all 4 controls and anchors exist.
+        auto* const sessionTabButton =
+            findQuickItemByObjectName(pageObj.get(), QStringLiteral("tab-extension-button:session"));
+        QVERIFY(sessionTabButton != nullptr);
+        QCOMPARE(sessionTabButton->property("text").toString(), QStringLiteral("Idle and lock"));
+
+        auto* const idleLockSlot = findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionIdleLockSlot"));
+        QVERIFY(idleLockSlot != nullptr);
+        QCOMPARE(idleLockSlot->property("pageId").toString(), QStringLiteral("phosphor:session"));
+        QCOMPARE(idleLockSlot->property("slot").toString(), QStringLiteral("idle-lock"));
+        QCOMPARE(idleLockSlot->property("shownCount").toInt(), 0);
+        QCOMPARE(idleLockSlot->isVisible(), false);
+
+        // Inline dimmed-rows notice is removed completely.
+        QVERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionIdleInShellNotice")) == nullptr);
+
+        // Fallback Phosphor idle section sits above the Lock section when !idleTimesInShell.
+        auto* const idleSection =
+            findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionIdleTimeoutsSection"));
+        auto* const lockSection = findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionLockSection"));
+        QVERIFY(idleSection != nullptr);
+        QVERIFY(lockSection != nullptr);
+        QCOMPARE(idleSection->isVisible(), true);
+        QCOMPARE(lockSection->isVisible(), true);
+        QQuickItem* const tabColumn = idleSection->parentItem();
+        QVERIFY(tabColumn != nullptr);
+        const QList<QQuickItem*> tabChildren = tabColumn->childItems();
+        QVERIFY(tabChildren.indexOf(idleLockSlot) >= 0);
+        QVERIFY(tabChildren.indexOf(idleSection) > tabChildren.indexOf(idleLockSlot));
+        QVERIFY(tabChildren.indexOf(lockSection) > tabChildren.indexOf(idleSection));
+
+        // Verify all 4 controls and anchors exist and resolve when !idleTimesInShell.
         QTRY_VERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionLockCommandRow")) != nullptr);
         QVERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionLockBeforeSleepRow")) != nullptr);
         QVERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionIdleLockRow")) != nullptr);
@@ -989,6 +1046,7 @@ private Q_SLOTS:
         for (const QString& anchor : {QStringLiteral("lockCommand"), QStringLiteral("lockBeforeSleep"),
                                       QStringLiteral("idleLockTimeout"), QStringLiteral("idleDpmsTimeout")}) {
             QVERIFY(QMetaObject::invokeMethod(pageObj.get(), "revealAnchor", Q_ARG(QVariant, anchor)));
+            QCOMPARE(pageObj->property("_pendingRevealAnchor").toString(), QString());
         }
 
         // Verify controls bind to controller.
@@ -1003,55 +1061,106 @@ private Q_SLOTS:
         sessionCtrl.discard();
         QCOMPARE(sleepSwitch->property("checked").toBool(), true);
 
-        // Inject mock external tab extensions for `phosphor:session` / `tabs`.
+        // Inject mock "When idle" section into `idle-lock` AND mock "Battery" tab into `tabs`.
         QVERIFY(app.setExtensionProvider(&providerOwner, [&](const QString& pageId, const QString& slot) {
-            if (pageId != QLatin1String("phosphor:session") || slot != QLatin1String("tabs")) {
+            if (pageId != QLatin1String("phosphor:session")) {
                 return QVariantList{};
             }
-            return QVariantList{
-                QVariantMap{
-                    {QStringLiteral("id"), QStringLiteral("lambent:idle")},
-                    {QStringLiteral("moduleId"), QStringLiteral("lambent")},
-                    {QStringLiteral("moduleName"), QStringLiteral("Lambent")},
-                    {QStringLiteral("name"), QStringLiteral("Idle")},
-                    {QStringLiteral("icon"), QString()},
-                    {QStringLiteral("order"), 10},
-                    {QStringLiteral("modulePageId"), QStringLiteral("lambent:idle")},
-                    {QStringLiteral("qmlSource"), QUrl::fromLocalFile(mockIdlePath)},
-                    {QStringLiteral("domain"), QVariant::fromValue<QObject*>(&idleDomain)},
-                },
-                QVariantMap{
-                    {QStringLiteral("id"), QStringLiteral("lambent:battery")},
-                    {QStringLiteral("moduleId"), QStringLiteral("lambent")},
-                    {QStringLiteral("moduleName"), QStringLiteral("Lambent")},
-                    {QStringLiteral("name"), QStringLiteral("Battery")},
-                    {QStringLiteral("icon"), QString()},
-                    {QStringLiteral("order"), 20},
-                    {QStringLiteral("modulePageId"), QStringLiteral("lambent:idle")},
-                    {QStringLiteral("qmlSource"), QUrl::fromLocalFile(mockBatteryPath)},
-                    {QStringLiteral("domain"), QVariant::fromValue<QObject*>(&batteryDomain)},
-                },
-            };
+            if (slot == QLatin1String("idle-lock")) {
+                return QVariantList{
+                    QVariantMap{
+                        {QStringLiteral("id"), QStringLiteral("lambent:whenIdle")},
+                        {QStringLiteral("moduleId"), QStringLiteral("lambent")},
+                        {QStringLiteral("moduleName"), QStringLiteral("Lambent")},
+                        {QStringLiteral("name"), QStringLiteral("When idle")},
+                        {QStringLiteral("icon"), QString()},
+                        {QStringLiteral("order"), 10},
+                        {QStringLiteral("modulePageId"), QStringLiteral("lambent:idle")},
+                        {QStringLiteral("qmlSource"), QUrl::fromLocalFile(mockWhenIdlePath)},
+                        {QStringLiteral("domain"), QVariant::fromValue<QObject*>(&idleDomain)},
+                    },
+                };
+            }
+            if (slot == QLatin1String("tabs")) {
+                return QVariantList{
+                    QVariantMap{
+                        {QStringLiteral("id"), QStringLiteral("lambent:battery")},
+                        {QStringLiteral("moduleId"), QStringLiteral("lambent")},
+                        {QStringLiteral("moduleName"), QStringLiteral("Lambent")},
+                        {QStringLiteral("name"), QStringLiteral("Battery")},
+                        {QStringLiteral("icon"), QString()},
+                        {QStringLiteral("order"), 20},
+                        {QStringLiteral("modulePageId"), QStringLiteral("lambent:idle")},
+                        {QStringLiteral("qmlSource"), QUrl::fromLocalFile(mockBatteryPath)},
+                        {QStringLiteral("domain"), QVariant::fromValue<QObject*>(&batteryDomain)},
+                    },
+                };
+            }
+            return QVariantList{};
         }));
         app.notifyExtensionsChanged(QStringLiteral("phosphor:session"));
 
-        // Tab bar now shows with Session + Idle + Battery.
-        QTRY_COMPARE(tabSlot->property("shownCount").toInt(), 3);
+        // Tab bar now shows "Idle and lock" + "Battery".
+        QTRY_COMPARE(tabSlot->property("shownCount").toInt(), 2);
         QCOMPARE(tabSlot->property("tabBarVisible").toBool(), true);
-        QCOMPARE(tabSlot->property("extensionCount").toInt(), 2);
+        QCOMPARE(tabSlot->property("extensionCount").toInt(), 1);
 
-        // Select Idle tab and verify its content loads.
+        // `idle-lock` slot loads the contributed "When idle" section above Lock.
+        QTRY_COMPARE(idleLockSlot->property("shownCount").toInt(), 1);
+        QCOMPARE(idleLockSlot->isVisible(), true);
+        QTRY_VERIFY(findQuickItemByObjectName(idleLockSlot, QStringLiteral("mockWhenIdleDimRow")) != nullptr);
+        QVERIFY(tabColumn->childItems().indexOf(idleLockSlot) < tabColumn->childItems().indexOf(lockSection));
+
+        // Claim idle in shell: fallback Phosphor idle section hides and its search anchors unregister.
+        fakeSession.idleClaimed = true;
+        sessionCtrl.refreshStatus();
+        QTRY_VERIFY(sessionCtrl.idleTimesInShell());
+        QCOMPARE(idleSection->isVisible(), false);
+        QVERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionIdleInShellNotice")) == nullptr);
+
+        // Select Battery tab and verify its content loads.
         bool selected = false;
         QVERIFY(QMetaObject::invokeMethod(tabSlot, "selectTab", Q_RETURN_ARG(bool, selected),
-                                          Q_ARG(QString, QStringLiteral("lambent:idle"))));
+                                          Q_ARG(QString, QStringLiteral("lambent:battery"))));
         QVERIFY(selected);
-        QCOMPARE(tabSlot->property("currentTabId").toString(), QStringLiteral("lambent:idle"));
-        QTRY_VERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("mockIdleDimRow")) != nullptr);
+        QCOMPARE(tabSlot->property("currentTabId").toString(), QStringLiteral("lambent:battery"));
+        QTRY_VERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("mockBatteryLowRow")) != nullptr);
 
-        // Revealing a Session anchor automatically switches back to the built-in Session tab!
+        // Hidden fallback idle anchors are unregistered while idleTimesInShell is true.
+        for (const QString& anchor : {QStringLiteral("idleLockTimeout"), QStringLiteral("idleDpmsTimeout")}) {
+            QVERIFY(QMetaObject::invokeMethod(pageObj.get(), "revealAnchor", Q_ARG(QVariant, anchor)));
+            QCOMPARE(pageObj->property("_pendingRevealAnchor").toString(), anchor);
+            QCOMPARE(tabSlot->property("currentTabId").toString(), QStringLiteral("lambent:battery"));
+        }
+
+        // Extension anchor inside idleLockSlot switches back to the "Idle and lock" tab.
+        QVERIFY(QMetaObject::invokeMethod(pageObj.get(), "revealAnchor",
+                                          Q_ARG(QVariant, QStringLiteral("lambent:whenIdle"))));
+        QCOMPARE(pageObj->property("_pendingRevealAnchor").toString(), QString());
+        QCOMPARE(tabSlot->property("currentTabId").toString(), QStringLiteral("session"));
+
+        // Revealing a Lock anchor switches back to the "Idle and lock" tab as well.
+        QVERIFY(QMetaObject::invokeMethod(tabSlot, "selectTab", Q_RETURN_ARG(bool, selected),
+                                          Q_ARG(QString, QStringLiteral("lambent:battery"))));
+        QVERIFY(selected);
         QVERIFY(
             QMetaObject::invokeMethod(pageObj.get(), "revealAnchor", Q_ARG(QVariant, QStringLiteral("lockCommand"))));
+        QCOMPARE(pageObj->property("_pendingRevealAnchor").toString(), QString());
         QCOMPARE(tabSlot->property("currentTabId").toString(), QStringLiteral("session"));
+
+        // Release idle claim: fallback Phosphor idle section returns and re-registers its search anchors.
+        QVERIFY(QMetaObject::invokeMethod(tabSlot, "selectTab", Q_RETURN_ARG(bool, selected),
+                                          Q_ARG(QString, QStringLiteral("lambent:battery"))));
+        QVERIFY(selected);
+        fakeSession.idleClaimed = false;
+        sessionCtrl.refreshStatus();
+        QTRY_VERIFY(!sessionCtrl.idleTimesInShell());
+
+        QVERIFY(QMetaObject::invokeMethod(pageObj.get(), "revealAnchor",
+                                          Q_ARG(QVariant, QStringLiteral("idleLockTimeout"))));
+        QCOMPARE(pageObj->property("_pendingRevealAnchor").toString(), QString());
+        QCOMPARE(tabSlot->property("currentTabId").toString(), QStringLiteral("session"));
+        QCOMPARE(idleSection->isVisible(), true);
     }
 
     void sessionPageLayoutTimeoutSpinBoxAndFocusedReset()
@@ -1110,6 +1219,12 @@ private Q_SLOTS:
                  qPrintable(QStringLiteral("Asymmetric margins: left=%1 right=%2").arg(leftMargin).arg(rightMargin)));
 
         QTRY_VERIFY(findQuickItemByObjectName(win, QStringLiteral("sessionIdleLockSpin")) != nullptr);
+        auto* const idleSection = findQuickItemByObjectName(win, QStringLiteral("sessionIdleTimeoutsSection"));
+        auto* const lockSection = findQuickItemByObjectName(win, QStringLiteral("sessionLockSection"));
+        QVERIFY(idleSection != nullptr);
+        QVERIFY(lockSection != nullptr);
+        QTRY_VERIFY(idleSection->y() < lockSection->y());
+
         auto* const lockSpin = findQuickItemByObjectName(win, QStringLiteral("sessionIdleLockSpin"));
         auto* const dpmsSpin = findQuickItemByObjectName(win, QStringLiteral("sessionIdleDpmsSpin"));
         auto* const lockField = findQuickItemByObjectName(win, QStringLiteral("sessionLockCommandField"));
@@ -1187,11 +1302,38 @@ private Q_SLOTS:
         QCOMPARE(sessionCtrl.idleLockTimeoutSec(), 600);
         QVERIFY(sessionCtrl.isDirty());
 
-        // Also leave uncommitted text in the focused editor before discard.
+        // Unrelated valuesChanged edits must NOT wipe or blur a focused SpinBox with uncommitted editor text.
+        lockSpin->forceActiveFocus();
+        QTRY_VERIFY(lockSpin->hasActiveFocus());
+        lockEditor->setProperty("text", QStringLiteral("450"));
+        sessionCtrl.setLockBeforeSleep(false);
+        QCOMPARE(lockSpin->hasActiveFocus(), true);
+        QCOMPARE(lockEditor->property("text").toString(), QStringLiteral("450"));
+        QCOMPARE(lockSpin->property("value").toInt(), 600);
+
+        // Failed discardResult(false) must NOT wipe or blur the focused SpinBox either.
+        Q_EMIT sessionCtrl.discardResult(false, QStringLiteral("Simulated failure"));
+        QCOMPARE(lockSpin->hasActiveFocus(), true);
+        QCOMPARE(lockEditor->property("text").toString(), QStringLiteral("450"));
+
+        // Successful discard restores uncommitted text and blurs the focused SpinBox.
+        sessionCtrl.discard();
+        QCOMPARE(lockSpin->property("value").toInt(), 300);
+        QCOMPARE(lockEditor->property("text").toString(), lockSpin->property("displayText").toString());
+        QCOMPARE(lockSpin->hasActiveFocus(), false);
+
+        // Also leave uncommitted text in the focused editor after modifying value before discard.
+        lockSpin->forceActiveFocus();
+        QTRY_VERIFY(lockSpin->hasActiveFocus());
+        lockSpin->setProperty("value", 600);
+        QVERIFY(QMetaObject::invokeMethod(lockSpin, "valueModified"));
+        QCOMPARE(sessionCtrl.idleLockTimeoutSec(), 600);
+        QVERIFY(sessionCtrl.isDirty());
         lockEditor->setProperty("text", QStringLiteral("999"));
         sessionCtrl.discard();
         QCOMPARE(lockSpin->property("value").toInt(), 300);
         QCOMPARE(lockEditor->property("text").toString(), lockSpin->property("displayText").toString());
+        QCOMPARE(lockSpin->hasActiveFocus(), false);
 
         // Stepping after discard must keep editor.text reactively bound to displayText.
         QVERIFY(QMetaObject::invokeMethod(lockSpin, "increase"));
@@ -1227,13 +1369,17 @@ private Q_SLOTS:
         QCOMPARE(sessionCtrl.lockCommand(), QStringLiteral("swaylock -f"));
         sessionCtrl.discard();
         QCOMPARE(lockField->property("text").toString(), QStringLiteral("lambentctl call lock.lock"));
+        QCOMPARE(lockField->hasActiveFocus(), false);
 
         // Empty text is ignored by controller (valuesChanged not emitted), so discardResult must still restore field.
+        lockField->forceActiveFocus();
+        QTRY_VERIFY(lockField->hasActiveFocus());
         lockField->setProperty("text", QString());
         QVERIFY(QMetaObject::invokeMethod(lockField, "textEdited"));
         QCOMPARE(lockField->property("text").toString(), QString());
         sessionCtrl.discard();
         QCOMPARE(lockField->property("text").toString(), QStringLiteral("lambentctl call lock.lock"));
+        QCOMPARE(lockField->hasActiveFocus(), false);
 
         // Responsive lockCommandField width stays clamped to [120, 240] at narrow widths.
         win->resize(420, 600);
@@ -1244,19 +1390,37 @@ private Q_SLOTS:
 
     void renderVisualVerificationScreenshots()
     {
-        QString outDir = qEnvironmentVariable("PHOSPHOR_EXT_SCREENSHOT_DIR");
+        QString outDir = qEnvironmentVariable("PHOSPHOR_SESSION_SHOT_DIR");
+        if (outDir.isEmpty()) {
+            outDir = qEnvironmentVariable("PHOSPHOR_EXT_SCREENSHOT_DIR");
+        }
         if (outDir.isEmpty()) {
             outDir = qEnvironmentVariable("PHOSPHOR_EXT_SHOT_DIR");
         }
         if (outDir.isEmpty()) {
-            QSKIP("PHOSPHOR_EXT_SCREENSHOT_DIR / PHOSPHOR_EXT_SHOT_DIR not set");
+            QSKIP("PHOSPHOR_SESSION_SHOT_DIR / PHOSPHOR_EXT_SCREENSHOT_DIR / PHOSPHOR_EXT_SHOT_DIR not set");
         }
         QVERIFY(QDir().mkpath(outDir));
 
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
-        SessionPageController sessionCtrl(QStringLiteral("phosphor:session"), &store, nullptr);
+        SessionPageController standaloneCtrl(QStringLiteral("phosphor:session"), &store, nullptr);
+
+        const QString socketPath = dir.filePath(QStringLiteral("phosphor-shot.sock"));
+        FakeSessionTarget fakeSession;
+        fakeSession.idleClaimed = true;
+        PhosphorIpc::IpcRouter router;
+        QVERIFY(router.registerTarget(QStringLiteral("session"), &fakeSession));
+        QVERIFY(router.start(socketPath));
+        PhosphorIpcBridge ipc(socketPath);
+        ipc.start();
+        QTRY_VERIFY(ipc.isConnected());
+
+        SessionPageController claimedCtrl(QStringLiteral("phosphor:session"), &store, &ipc);
+        claimedCtrl.setShellHasIdleTimes(true);
+        QTRY_VERIFY(claimedCtrl.idleTimesInShell());
+
         NightLightScreensDomain nlDomain(&store, nullptr);
         nlDomain.setConnectedOutputs({
             QVariantMap{{QStringLiteral("name"), QStringLiteral("DP-1")}, {QStringLiteral("nightLight"), true}},
@@ -1264,98 +1428,157 @@ private Q_SLOTS:
             QVariantMap{{QStringLiteral("name"), QStringLiteral("HDMI-A-1")}, {QStringLiteral("nightLight"), true}},
         });
 
-        // Write mock Idle & Battery tabs so the SessionPage screenshots show TabExtensionSlot in action.
-        const QString mockTabPath = dir.filePath(QStringLiteral("MockTab.qml"));
+        // Mock "When idle" section for `phosphor:session` / `idle-lock` v1.
+        const QString mockWhenIdlePath = dir.filePath(QStringLiteral("ShotWhenIdleSection.qml"));
         {
-            QFile f(mockTabPath);
+            QFile f(mockWhenIdlePath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(R"(
+                import QtQuick
+                import Phosphor.Design
+                import Phosphor.Style as Style
+
+                SettingSection {
+                    required property QtObject domain
+                    width: parent ? parent.width : Metrics.pageWidth
+                    text: "When idle"
+                    SettingGroup {
+                        width: parent.width
+                        SettingRow {
+                            text: "Dim screens"
+                            Style.SpinBox { from: 0; to: 240; value: 5; suffix: "min" }
+                        }
+                        SettingRow {
+                            text: "Lock screen"
+                            Style.SpinBox { from: 0; to: 240; value: 5; suffix: "min" }
+                        }
+                        SettingRow {
+                            text: "Turn off screens"
+                            Style.SpinBox { from: 0; to: 240; value: 10; suffix: "min" }
+                        }
+                        SettingRow {
+                            text: "Suspend"
+                            Style.SpinBox { from: 0; to: 240; value: 15; suffix: "min" }
+                        }
+                    }
+                }
+            )");
+        }
+        // Mock "Battery" tab for `phosphor:session` / `tabs` v1.
+        const QString mockBatteryPath = dir.filePath(QStringLiteral("ShotBatteryTab.qml"));
+        {
+            QFile f(mockBatteryPath);
             QVERIFY(f.open(QIODevice::WriteOnly));
             f.write("import QtQuick\nItem { required property QtObject domain; implicitHeight: 40 }\n");
         }
-        PhosphorControl::ApplicationController app;
+
+        PhosphorControl::ApplicationController standaloneApp;
+        PhosphorControl::ApplicationController extApp;
         MockTabDomain idleDomain;
         MockTabDomain batteryDomain;
         QObject providerOwner;
         const auto clearProvider = qScopeGuard([&] {
-            app.clearExtensionProvider(&providerOwner);
+            extApp.clearExtensionProvider(&providerOwner);
         });
-        QVERIFY(app.setExtensionProvider(&providerOwner, [&](const QString& pageId, const QString& slot) {
-            if (pageId != QLatin1String("phosphor:session") || slot != QLatin1String("tabs")) {
+        QVERIFY(extApp.setExtensionProvider(&providerOwner, [&](const QString& pageId, const QString& slot) {
+            if (pageId != QLatin1String("phosphor:session")) {
                 return QVariantList{};
             }
-            return QVariantList{
-                QVariantMap{
-                    {QStringLiteral("id"), QStringLiteral("lambent:idle")},
-                    {QStringLiteral("moduleId"), QStringLiteral("lambent")},
-                    {QStringLiteral("moduleName"), QStringLiteral("Lambent")},
-                    {QStringLiteral("name"), QStringLiteral("Idle")},
-                    {QStringLiteral("icon"), QString()},
-                    {QStringLiteral("order"), 10},
-                    {QStringLiteral("modulePageId"), QStringLiteral("lambent:idle")},
-                    {QStringLiteral("qmlSource"), QUrl::fromLocalFile(mockTabPath)},
-                    {QStringLiteral("domain"), QVariant::fromValue<QObject*>(&idleDomain)},
-                },
-                QVariantMap{
-                    {QStringLiteral("id"), QStringLiteral("lambent:battery")},
-                    {QStringLiteral("moduleId"), QStringLiteral("lambent")},
-                    {QStringLiteral("moduleName"), QStringLiteral("Lambent")},
-                    {QStringLiteral("name"), QStringLiteral("Battery")},
-                    {QStringLiteral("icon"), QString()},
-                    {QStringLiteral("order"), 20},
-                    {QStringLiteral("modulePageId"), QStringLiteral("lambent:idle")},
-                    {QStringLiteral("qmlSource"), QUrl::fromLocalFile(mockTabPath)},
-                    {QStringLiteral("domain"), QVariant::fromValue<QObject*>(&batteryDomain)},
-                },
-            };
+            if (slot == QLatin1String("idle-lock")) {
+                return QVariantList{
+                    QVariantMap{
+                        {QStringLiteral("id"), QStringLiteral("lambent:whenIdle")},
+                        {QStringLiteral("moduleId"), QStringLiteral("lambent")},
+                        {QStringLiteral("moduleName"), QStringLiteral("Lambent")},
+                        {QStringLiteral("name"), QStringLiteral("When idle")},
+                        {QStringLiteral("icon"), QString()},
+                        {QStringLiteral("order"), 10},
+                        {QStringLiteral("modulePageId"), QStringLiteral("lambent:idle")},
+                        {QStringLiteral("qmlSource"), QUrl::fromLocalFile(mockWhenIdlePath)},
+                        {QStringLiteral("domain"), QVariant::fromValue<QObject*>(&idleDomain)},
+                    },
+                };
+            }
+            if (slot == QLatin1String("tabs")) {
+                return QVariantList{
+                    QVariantMap{
+                        {QStringLiteral("id"), QStringLiteral("lambent:battery")},
+                        {QStringLiteral("moduleId"), QStringLiteral("lambent")},
+                        {QStringLiteral("moduleName"), QStringLiteral("Lambent")},
+                        {QStringLiteral("name"), QStringLiteral("Battery")},
+                        {QStringLiteral("icon"), QString()},
+                        {QStringLiteral("order"), 20},
+                        {QStringLiteral("modulePageId"), QStringLiteral("lambent:idle")},
+                        {QStringLiteral("qmlSource"), QUrl::fromLocalFile(mockBatteryPath)},
+                        {QStringLiteral("domain"), QVariant::fromValue<QObject*>(&batteryDomain)},
+                    },
+                };
+            }
+            return QVariantList{};
         }));
 
-        const auto renderScheme = [&](const QString& schemeName) {
-            // 1. SessionPage screenshot
-            {
-                QQmlEngine engine;
-                engine.rootContext()->setContextProperty(QStringLiteral("shotController"), &sessionCtrl);
-                engine.rootContext()->setContextProperty(QStringLiteral("shotApp"), &app);
-                engine.rootContext()->setContextProperty(QStringLiteral("shotScheme"), schemeName);
+        const auto renderSessionPage = [&](SessionPageController* ctrl, PhosphorControl::ApplicationController* appPtr,
+                                           const QString& schemeName, int height, const QString& filename) {
+            QQmlEngine engine;
+            engine.rootContext()->setContextProperty(QStringLiteral("shotController"), ctrl);
+            engine.rootContext()->setContextProperty(QStringLiteral("shotApp"), appPtr);
+            engine.rootContext()->setContextProperty(QStringLiteral("shotScheme"), schemeName);
+            engine.rootContext()->setContextProperty(QStringLiteral("shotHeight"), height);
 
-                QQmlComponent comp(&engine);
-                comp.setData(R"(
-                    import QtQuick
-                    import Phosphor.Design
-                    import org.phosphor.compositor.controlmodule
+            QQmlComponent comp(&engine);
+            comp.setData(R"(
+                import QtQuick
+                import Phosphor.Design
+                import org.phosphor.compositor.controlmodule
 
-                    Window {
-                        width: 720
-                        height: 520
-                        color: Theme.surface
+                Window {
+                    width: 720
+                    height: shotHeight
+                    color: Theme.surface
 
-                        Component.onCompleted: {
-                            Theme.followDesktop = false;
-                            Theme.scheme = shotScheme;
-                            Motion.reduced = true;
-                        }
-
-                        SessionPage {
-                            anchors.fill: parent
-                            anchors.margins: Metrics.pageMargin
-                            controller: shotController
-                            settingsApp: shotApp
-                        }
+                    Component.onCompleted: {
+                        Theme.followDesktop = false;
+                        Theme.scheme = shotScheme;
+                        Motion.reduced = true;
                     }
-                )",
-                             QUrl(QStringLiteral("shot-session.qml")));
-                QVERIFY2(!comp.isError(), qPrintable(comp.errorString()));
-                std::unique_ptr<QObject> obj(comp.create());
-                QVERIFY2(obj, qPrintable(comp.errorString()));
-                auto* const win = qobject_cast<QQuickWindow*>(obj.get());
-                QVERIFY(win != nullptr);
-                QVERIFY(
-                    renderItemToPng(win, outDir + QStringLiteral("/session-") + schemeName + QStringLiteral(".png")));
+
+                    SessionPage {
+                        anchors.fill: parent
+                        anchors.margins: Metrics.pageMargin
+                        controller: shotController
+                        settingsApp: shotApp
+                    }
+                }
+            )",
+                         QUrl(QStringLiteral("shot-session.qml")));
+            QVERIFY2(!comp.isError(), qPrintable(comp.errorString()));
+            std::unique_ptr<QObject> obj(comp.create());
+            QVERIFY2(obj, qPrintable(comp.errorString()));
+            auto* const win = qobject_cast<QQuickWindow*>(obj.get());
+            QVERIFY(win != nullptr);
+            QVERIFY(renderItemToPng(win, outDir + QLatin1Char('/') + filename));
+        };
+
+        const auto renderScheme = [&](const QString& schemeName) {
+            // 1. Standalone Phosphor SessionPage (no shell claim -> fallback idle section + Lock, hidden tab bar)
+            renderSessionPage(&standaloneCtrl, &standaloneApp, schemeName, 480,
+                              QStringLiteral("session-standalone-") + schemeName + QStringLiteral(".png"));
+            if (QTest::currentTestFailed()) {
+                return;
             }
 
-            // 2. NightLightScreensExtension screenshot (inside a SettingGroup as hosted by Lambent)
+            // 2. SessionPage with shell extensions ("Idle and lock" + "Battery" tabs, mock "When idle" + Lock)
+            renderSessionPage(&claimedCtrl, &extApp, schemeName, 640,
+                              QStringLiteral("session-with-extensions-") + schemeName + QStringLiteral(".png"));
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+
+            // 3. NightLightScreensExtension screenshot (inside a SettingGroup as hosted by Lambent)
             {
                 QQmlEngine engine;
                 engine.rootContext()->setContextProperty(QStringLiteral("shotDomain"), &nlDomain);
-                engine.rootContext()->setContextProperty(QStringLiteral("shotApp"), &app);
+                engine.rootContext()->setContextProperty(QStringLiteral("shotApp"), &extApp);
                 engine.rootContext()->setContextProperty(QStringLiteral("shotScheme"), schemeName);
 
                 QQmlComponent comp(&engine);
@@ -1415,6 +1638,9 @@ private Q_SLOTS:
         };
 
         renderScheme(QStringLiteral("dark"));
+        if (QTest::currentTestFailed()) {
+            return;
+        }
         renderScheme(QStringLiteral("light"));
     }
 };
