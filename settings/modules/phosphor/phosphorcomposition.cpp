@@ -173,9 +173,8 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_about = new AboutPageController(m_aboutScopedId, this);
     m_nightLightScreens = new NightLightScreensDomain(m_store, m_ipc, this);
 
-    // The pages of Lambent show the idle times and the color scheme of the portal.
+    // The pages of Lambent show the color scheme of the portal.
     const bool hasShell = context.moduleIds().contains(QLatin1String("lambent"));
-    m_session->setShellHasIdleTimes(hasShell);
     m_appearance->setPortalColorSchemeInShell(hasShell);
 
     connect(m_ipc, &PhosphorIpcBridge::connectedChanged, this, &PhosphorComposition::refreshConnectionNotice);

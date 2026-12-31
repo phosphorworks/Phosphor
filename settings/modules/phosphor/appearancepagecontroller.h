@@ -5,6 +5,7 @@
 
 #include <PhosphorControl/PageController.h>
 
+#include <QList>
 #include <QPointer>
 #include <QString>
 #include <QStringList>
@@ -29,6 +30,7 @@ class AppearancePageController final : public PhosphorControl::PageController
     Q_PROPERTY(QString iconTheme READ iconTheme WRITE setIconTheme NOTIFY stateChanged)
     Q_PROPERTY(QString portalColorScheme READ portalColorScheme WRITE setPortalColorScheme NOTIFY stateChanged)
     Q_PROPERTY(bool portalColorSchemeInShell READ portalColorSchemeInShell CONSTANT)
+    Q_PROPERTY(QStringList availableFixedWidthFonts READ availableFixedWidthFonts CONSTANT)
     Q_PROPERTY(QStringList availableIconThemes READ availableIconThemes NOTIFY iconThemesChanged)
     Q_PROPERTY(QVariantList iconThemeModel READ iconThemeModel NOTIFY iconThemesChanged)
     Q_PROPERTY(int minFontSizePt READ minFontSizePt CONSTANT)
@@ -65,6 +67,16 @@ public:
     {
         m_portalColorSchemeInShell = inShell;
     }
+
+    struct FontCandidate
+    {
+        QString family;
+        bool fixedPitch = false;
+        bool scalable = false;
+    };
+
+    [[nodiscard]] QStringList availableFixedWidthFonts() const;
+    [[nodiscard]] static QStringList filterFixedWidthFonts(const QList<FontCandidate>& candidates);
 
     [[nodiscard]] QStringList availableIconThemes() const;
     [[nodiscard]] QVariantList iconThemeModel() const;

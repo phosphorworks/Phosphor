@@ -921,7 +921,6 @@ private Q_SLOTS:
         QTRY_VERIFY(ipc.isConnected());
 
         SessionPageController sessionCtrl(QStringLiteral("phosphor:session"), &store, &ipc);
-        sessionCtrl.setShellHasIdleTimes(true);
         QTRY_VERIFY(!sessionCtrl.liveStatus().isEmpty());
         QVERIFY(!sessionCtrl.idleTimesInShell());
 
@@ -1012,11 +1011,15 @@ private Q_SLOTS:
         QVERIFY(sessionTabButton != nullptr);
         QCOMPARE(sessionTabButton->property("text").toString(), QStringLiteral("Idle and lock"));
 
+        auto* const idleLockSlotContainer =
+            findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionIdleLockSlotContainer"));
         auto* const idleLockSlot = findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionIdleLockSlot"));
+        QVERIFY(idleLockSlotContainer != nullptr);
         QVERIFY(idleLockSlot != nullptr);
         QCOMPARE(idleLockSlot->property("pageId").toString(), QStringLiteral("phosphor:session"));
         QCOMPARE(idleLockSlot->property("slot").toString(), QStringLiteral("idle-lock"));
         QCOMPARE(idleLockSlot->property("shownCount").toInt(), 0);
+        QCOMPARE(idleLockSlotContainer->isVisible(), false);
         QCOMPARE(idleLockSlot->isVisible(), false);
 
         // Inline dimmed-rows notice is removed completely.
@@ -1033,8 +1036,8 @@ private Q_SLOTS:
         QQuickItem* const tabColumn = idleSection->parentItem();
         QVERIFY(tabColumn != nullptr);
         const QList<QQuickItem*> tabChildren = tabColumn->childItems();
-        QVERIFY(tabChildren.indexOf(idleLockSlot) >= 0);
-        QVERIFY(tabChildren.indexOf(idleSection) > tabChildren.indexOf(idleLockSlot));
+        QVERIFY(tabChildren.indexOf(idleLockSlotContainer) >= 0);
+        QVERIFY(tabChildren.indexOf(idleSection) > tabChildren.indexOf(idleLockSlotContainer));
         QVERIFY(tabChildren.indexOf(lockSection) > tabChildren.indexOf(idleSection));
 
         // Verify all 4 controls and anchors exist and resolve when !idleTimesInShell.
@@ -1105,17 +1108,22 @@ private Q_SLOTS:
         QCOMPARE(tabSlot->property("tabBarVisible").toBool(), true);
         QCOMPARE(tabSlot->property("extensionCount").toInt(), 1);
 
-        // `idle-lock` slot loads the contributed "When idle" section above Lock.
+        // While idleClaimed is false, the `idle-lock` slot loads its extension frame, but its container stays hidden
+        // so only Phosphor's fallback "When idle" section is shown.
         QTRY_COMPARE(idleLockSlot->property("shownCount").toInt(), 1);
-        QCOMPARE(idleLockSlot->isVisible(), true);
         QTRY_VERIFY(findQuickItemByObjectName(idleLockSlot, QStringLiteral("mockWhenIdleDimRow")) != nullptr);
-        QVERIFY(tabColumn->childItems().indexOf(idleLockSlot) < tabColumn->childItems().indexOf(lockSection));
+        QCOMPARE(idleLockSlotContainer->isVisible(), false);
+        QCOMPARE(idleSection->isVisible(), true);
+        QVERIFY(tabColumn->childItems().indexOf(idleLockSlotContainer) < tabColumn->childItems().indexOf(lockSection));
 
-        // Claim idle in shell: fallback Phosphor idle section hides and its search anchors unregister.
+        // Claim idle in shell: fallback Phosphor idle section hides, its search anchors unregister, and the `idle-lock`
+        // extension container becomes visible.
         fakeSession.idleClaimed = true;
         sessionCtrl.refreshStatus();
         QTRY_VERIFY(sessionCtrl.idleTimesInShell());
         QCOMPARE(idleSection->isVisible(), false);
+        QCOMPARE(idleLockSlotContainer->isVisible(), true);
+        QCOMPARE(idleLockSlot->isVisible(), true);
         QVERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionIdleInShellNotice")) == nullptr);
 
         // Select Battery tab and verify its content loads.
@@ -1161,6 +1169,7 @@ private Q_SLOTS:
         QCOMPARE(pageObj->property("_pendingRevealAnchor").toString(), QString());
         QCOMPARE(tabSlot->property("currentTabId").toString(), QStringLiteral("session"));
         QCOMPARE(idleSection->isVisible(), true);
+        QCOMPARE(idleLockSlotContainer->isVisible(), false);
     }
 
     void sessionPageLayoutTimeoutSpinBoxAndFocusedReset()
@@ -1418,7 +1427,6 @@ private Q_SLOTS:
         QTRY_VERIFY(ipc.isConnected());
 
         SessionPageController claimedCtrl(QStringLiteral("phosphor:session"), &store, &ipc);
-        claimedCtrl.setShellHasIdleTimes(true);
         QTRY_VERIFY(claimedCtrl.idleTimesInShell());
 
         NightLightScreensDomain nlDomain(&store, nullptr);
