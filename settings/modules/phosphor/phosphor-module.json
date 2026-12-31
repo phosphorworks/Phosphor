@@ -2,84 +2,84 @@
     "Id": "phosphor",
     "ApiVersion": 1,
     "Name": "Phosphor",
-    "Icon": "preferences-desktop-display",
+    "Icon": "phosphor",
     "Prepare": true,
     "PrepareOrder": 10,
     "Pages": [
         {
             "Id": "outputs",
             "Name": "Outputs",
-            "Icon": "video-display",
+            "Icon": "screen",
             "Keywords": ["output", "monitor", "display", "resolution", "scale", "transform", "position", "vrr", "tearing", "hdr", "edid", "mirror", "primary", "profile", "night light", "modeline"],
             "Anchors": ["vrrMode", "allowTearing", "hdr", "sdrBrightness", "monitorArrangement", "displayProfiles", "connectedOutputs", "savedOutputs"]
         },
         {
             "Id": "input",
             "Name": "Input",
-            "Icon": "input-keyboard",
+            "Icon": "keyboard",
             "Keywords": ["input", "focus", "keyboard", "xkb", "layout", "repeat", "mouse", "touchpad", "trackpoint", "tablet", "touch", "numlock", "compose", "paste"],
             "Anchors": ["focusPolicy", "raiseOnClick", "raiseOnFocus", "warpMouseToFocus", "focusFollowsMouseDelayMs", "middleClickPaste", "focusStealingPrevention", "xkbLayout", "layoutToggleShortcut", "composeKey", "numlockOnStartup", "perWindowLayout", "repeatRate", "repeatDelayMs", "mouseAccelSpeed", "mouseNaturalScroll", "touchpadTapToClick", "touchpadNaturalScroll", "touchpadDisableWhileTyping", "tabletOutputName", "deviceOverrides", "tabletArea"]
         },
         {
             "Id": "cursor",
             "Name": "Cursor",
-            "Icon": "input-mouse",
+            "Icon": "mouse",
             "Keywords": ["cursor", "pointer", "theme", "xcursor", "size", "hide", "typing", "inactive", "shake", "software"],
             "Anchors": ["cursorTheme", "cursorSize", "hideWhenTyping", "hideAfterInactiveMs", "cursorHardwarePolicy", "shakeToFind"]
         },
         {
             "Id": "binds",
             "Name": "Key bindings",
-            "Icon": "preferences-desktop-keyboard-shortcuts",
+            "Icon": "key",
             "Keywords": ["bind", "shortcut", "key", "command", "action", "hotkey", "submap", "mouse", "wheel", "switch", "lid", "record"],
             "Anchors": ["addBind", "bindsList"]
         },
         {
             "Id": "gestures",
             "Name": "Gestures",
-            "Icon": "input-touchpad",
+            "Icon": "swap",
             "Keywords": ["gesture", "swipe", "touchpad", "hot corner", "edge", "screen edge", "drag", "overview", "workspace"],
             "Anchors": ["swipe3Horizontal", "swipe3Vertical", "swipe4Horizontal", "swipe4Vertical", "swipeDistancePx", "gestureBindings", "dndEdgeWorkspaceSwitch", "hotCorners", "screenEdges"]
         },
         {
             "Id": "workspaces",
             "Name": "Workspaces",
-            "Icon": "virtual-desktops",
+            "Icon": "tray",
             "Keywords": ["workspace", "desktop", "dynamic", "count", "name", "screen", "wrap"],
             "Anchors": ["dynamicWorkspaces", "workspaceCount", "workspacesPerScreen", "workspaceWrap", "namedWorkspaces"]
         },
         {
             "Id": "decorations",
             "Name": "Decorations",
-            "Icon": "preferences-desktop-theme",
+            "Icon": "window",
             "Keywords": ["decoration", "titlebar", "compact", "border", "corner", "shadow", "color", "ssd", "csd", "theme", "svg", "button", "pin", "shade", "placement", "snap", "dim"],
             "Anchors": ["decorationMode", "ssdEnabled", "compactTitlebar", "titleBarHeight", "borderWidth", "cornerRadius", "decorationTheme", "titlebarButtons", "windowBehavior", "decorationColors", "shadowEnabled"]
         },
         {
             "Id": "appearance",
             "Name": "Fonts and icons",
-            "Icon": "preferences-desktop-font",
+            "Icon": "text",
             "Keywords": ["font", "monospace", "fixed", "subpixel", "hinting", "icon", "theme", "portal", "color scheme", "dark", "light"],
             "Anchors": ["fixedWidthFont", "fontRendering", "iconTheme", "portalColorScheme"]
         },
         {
             "Id": "effects",
             "Name": "Compositor effects",
-            "Icon": "preferences-desktop-effects",
+            "Icon": "play",
             "Keywords": ["effect", "animation", "transition", "duration", "blur", "noise", "shadow", "wobbly", "stiffness", "drag", "shader", "pack"],
             "Anchors": ["blurEnabled", "blurRadiusPx", "blurNoise", "analyticShadows", "wobblyEnabled", "wobblyStiffness"]
         },
         {
             "Id": "accessibility",
             "Name": "Accessibility",
-            "Icon": "preferences-desktop-accessibility",
+            "Icon": "eye",
             "Keywords": ["accessibility", "zoom", "magnifier", "invert", "grayscale", "reduced motion"],
             "Anchors": ["zoomFactor", "resetLiveZoom", "zoomStep", "zoomTracking", "followPointer", "invertColors", "grayscale", "reducedMotion"]
         },
         {
             "Id": "xwayland",
             "Name": "XWayland",
-            "Icon": "preferences-system-windows",
+            "Icon": "window",
             "Visibility": "AdvancedOnly",
             "Keywords": ["xwayland", "x11", "scaling", "unscaled", "zero-scaling", "hidpi"],
             "Anchors": ["xwaylandEnabled", "xwaylandScaleMode"]
@@ -87,21 +87,21 @@
         {
             "Id": "session",
             "Name": "Session and power",
-            "Icon": "system-lock-screen",
+            "Icon": "power",
             "Keywords": ["session", "power", "lock", "sleep", "idle", "dpms", "suspend"],
             "Anchors": ["lockCommand", "lockBeforeSleep", "idleLockTimeout", "idleDpmsTimeout"]
         },
         {
             "Id": "startup",
             "Name": "Startup and privacy",
-            "Icon": "system-run",
+            "Icon": "flag",
             "Keywords": ["startup", "autostart", "exec", "environment", "env", "screencast", "privacy", "capture", "block"],
             "Anchors": ["startupCommands", "xdgAutostart", "sessionEnvironment", "screencastPrivacy"]
         },
         {
             "Id": "plugins",
             "Name": "Plugins",
-            "Icon": "preferences-plugin",
+            "Icon": "plug",
             "Visibility": "AdvancedOnly",
             "Keywords": ["plugin", "luau", "script", "sandbox", "watchdog", "memory"],
             "Anchors": ["pluginsEnabled", "pluginTimeout", "pluginMemoryCap", "pluginPaths", "pluginsDisabled"]
@@ -109,7 +109,7 @@
         {
             "Id": "compatibility",
             "Name": "System and compatibility",
-            "Icon": "preferences-system",
+            "Icon": "gpu",
             "Visibility": "AdvancedOnly",
             "Keywords": ["gpu", "scanout", "sync", "vfr", "validate", "schema", "import", "export", "watch", "reload"],
             "Anchors": ["primaryGpu", "directScanout", "explicitSync", "vfrIdle", "configManagement", "configWatchReload", "validateConfig"]
@@ -117,7 +117,7 @@
         {
             "Id": "about",
             "Name": "About",
-            "Icon": "help-about",
+            "Icon": "info",
             "Keywords": ["about", "version", "license", "credits"]
         }
     ],
