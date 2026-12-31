@@ -503,6 +503,49 @@ private Q_SLOTS:
     void liveBlurTwoStepDamageAndAlphaMask();
     void wobblySpringPhysicsAndMeshRender();
     void layoutCrossfadeAndDragCancel();
+    void retargetedMorphKeepsTheShownContent_data();
+    void retargetedMorphKeepsTheShownContent();
+    void morphOfAClientThatStaysLateKeepsItsContent();
+    void morphMovesTheLiveWindow();
+    void morphPositionOvershoots();
+    void morphKeepsTheSizeOfShadowsAndButtons();
+    void stretchedDrawKeepsItsMargins();
+    void morphMovesSubsurfacesAndPopups();
+    void morphFollowsACommitOfAnotherSize();
+    void morphKeepsTheShadowsOfALateClient();
+    void aLateClientGoesToItsOwnSizeWithoutAJump();
+    void morphBendsToATargetThatChanges();
+    void aMorphNextToAResizedWindowEnds();
+    void aCropInAMorphStaysAtTheShownFrame();
+    void aCropInAMorphKeepsTheInputAndTheOutputs_data();
+    void aCropInAMorphKeepsTheInputAndTheOutputs();
+    void aMorphAfterACroppedOneShowsTheSameContent_data();
+    void aMorphAfterACroppedOneShowsTheSameContent();
+    void aSnapshotKeepsTheCropAfterTheClientAnswers();
+    void aSnapshotStaysWhenTheTargetChanges();
+    void aMorphDamagesOnlyWhereItIsShown();
+    void theOverviewShowsEachStepOfAMorph();
+    void aPackShowsALargerOldPictureOnTheNextOutput();
+    void aCroppedSnapshotStaysInTheFrameAndTheWorkspace_data();
+    void aCroppedSnapshotStaysInTheFrameAndTheWorkspace();
+    void aCropFollowsAnX11ClientThatResizes();
+    void theSharesGoOnWithoutAJump();
+    void aPackEndsAtTheEdgeOfTheOutput();
+    void aSecondSizeKeepsTheLiveContent_data();
+    void aSecondSizeKeepsTheLiveContent();
+    void aSlowClientDoesNotTurnTheMorphBack();
+    void aRemovedOutputLeavesTheMorph();
+    void morphStepsDamageWhereTheWindowIsShown();
+    void morphLeavesTheOutputWithoutTheCropOfTheNewOne();
+    void theTabIndicatorMovesWithTheMorph();
+    void transformAppliesAfterTheMorph();
+    void morphDrawsTheSnapshotAsItWasCaptured();
+    void morphBlursBehindTheShownWindow();
+    void morphDoesNotChangeTheOutputsOfTheSurface();
+    void morphDrawsOnEachOutputThatItReaches();
+    void packDrawsOnlyWhereItsRectsReach();
+    void aMorphOverAPlaneCandidateBlocksThePlane();
+    void aCancelledMorphLeavesTheSceneAsItWas();
     void windowGeometryEffectsCoverTheShadows();
     void shadingDoubleClickAndSsdCascade();
     void tabGroupsVisibilityAndDissolve();
@@ -523,6 +566,1742 @@ private Q_SLOTS:
     void tier2dWindowBehaviorAndSvgDecorationTheme();
     void svgThemePackFrameBordersOrnamentsLayoutAndPackages();
 };
+
+namespace {
+
+/// Gives outputs an overlay plane and draws nothing.
+class PlaneBackend final : public IBackend
+{
+public:
+    explicit PlaneBackend(std::vector<OutputSpec> specs)
+        : m_specs(std::move(specs))
+    {
+    }
+    [[nodiscard]] std::string_view name() const noexcept override
+    {
+        return "plane-test";
+    }
+    [[nodiscard]] bool start(Compositor& compositor) override
+    {
+        for (const OutputSpec& spec : m_specs) {
+            m_outputs.push_back(compositor.addOutput(spec));
+        }
+        return true;
+    }
+    void stop(Compositor& compositor) override
+    {
+        for (const OutputId id : m_outputs) {
+            compositor.removeOutput(id);
+        }
+    }
+    [[nodiscard]] bool supportsOverlayPlanes(OutputId) const noexcept override
+    {
+        return true;
+    }
+
+private:
+    std::vector<OutputSpec> m_specs;
+    std::vector<OutputId> m_outputs;
+};
+
+/// A compositor with one client and no GPU. The snapshots of the morphs are only an ID, so a test checks the plans.
+struct MorphScene
+{
+    static constexpr std::uint64_t kStartNs = 5'000'000'000ULL;
+
+    ScopedTestEnv env;
+    Compositor comp;
+    TestClient client;
+    RectI clipAtCapture; ///< The clip of the content at the last capture
+    SnapshotCaptureResult capture; ///< What the next capture gives, when its texture is not 0
+
+    ~MorphScene()
+    {
+        client.disconnect();
+        comp.shutdown();
+    }
+
+    bool init(const char* socket, std::vector<OutputSpec> specs)
+    {
+        if (!comp.init(std::make_unique<PlaneBackend>(std::move(specs)), socket)) {
+            return false;
+        }
+        SnapshotHooks hooks;
+        hooks.userData = this;
+        hooks.onCaptureViewComposite = [](void* data, ViewId view, SnapshotCaptureFlags, SnapshotCaptureResult* out) {
+            auto* const self = static_cast<MorphScene*>(data);
+            *out = self->capture;
+            const ViewHot* const vh = self->comp.views().hot(view);
+            self->clipAtCapture =
+                self->comp.scene().hot(self->comp.surfaces().hot(vh->surface)->containerNode)->childClipLocalGeometry;
+            if (out->textureId == 0) {
+                out->textureId = 77;
+                out->frameRect = self->comp.views().hot(view)->geometry;
+                out->canvasRect = self->comp.viewSurfaceRect(view, out->frameRect);
+            }
+            return true;
+        };
+        comp.setSnapshotHooks(hooks);
+        EffectsConfig fx = comp.effectsConfig();
+        fx.animationsEnabled = false;
+        comp.setEffectsConfig(fx);
+        comp.setClockOverrideNs(kStartNs);
+        return client.connect(comp.display().socketName(), comp);
+    }
+
+    /// Starts a morph from @p from to @p to, and shows it after @p ms of 200.
+    const LayoutCrossfadeState* morph(ViewId view, const RectI& from, const RectI& to, std::uint64_t ms = 60)
+    {
+        (void)comp.setViewGeometry(view, from, /*interactive=*/false);
+        EffectsConfig fx = comp.effectsConfig();
+        fx.animationsEnabled = true;
+        fx.layoutTransitionMs = 200;
+        comp.setEffectsConfig(fx);
+        (void)comp.setViewGeometry(view, to, /*interactive=*/false);
+        (void)comp.advanceEffects(kStartNs + ms * 1'000'000ULL);
+        return comp.activeLayoutCrossfadeForView(view);
+    }
+
+    /// The plan of a frame that repaints @p damage, or the whole output when it is empty.
+    [[nodiscard]] OutputFramePlan plan(OutputId output, const RectI& damage = {})
+    {
+        OutputDamageRing::DamageList full;
+        full.add(damage.isEmpty() ? comp.outputs().hot(output)->logicalGeometry : damage);
+        OutputFramePlan result(comp.frameArena().resource());
+        buildOutputFramePlan(comp, output, full, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
+                             comp.frameArena(), result);
+        return result;
+    }
+
+    [[nodiscard]] SurfaceId surfaceOf(wl_surface* surface) const
+    {
+        const std::uint32_t protocolId = wl_proxy_get_id(reinterpret_cast<wl_proxy*>(surface));
+        for (const SurfaceId id : comp.surfaces().ids()) {
+            const SurfaceCold* const sc = comp.surfaces().cold(id);
+            if (sc && sc->resource && wl_resource_get_id(sc->resource) == protocolId) {
+                return id;
+            }
+        }
+        return {};
+    }
+};
+
+/// The rect that all draws of @p surface cover.
+RectI drawnRect(const OutputFramePlan& plan, SurfaceId surface)
+{
+    RectI bounds;
+    for (const QuadDrawItem& item : plan.draws) {
+        if (item.surface == surface && item.op == DrawOpKind::TexturedSurface) {
+            bounds = bounds.united(item.dstPixels);
+        }
+    }
+    return bounds;
+}
+
+/// @p rect in the content of @p from, stretched with it to @p to.
+RectI stretchedIn(const RectI& rect, const RectI& from, const RectI& to)
+{
+    const auto edge = [](std::int64_t v, std::int32_t begin, std::int32_t size, std::int32_t toBegin,
+                         std::int32_t toSize) {
+        return toBegin + std::llround(static_cast<double>(v - begin) * toSize / size);
+    };
+    return RectI::fromEdges(edge(rect.x, from.x, from.width, to.x, to.width),
+                            edge(rect.y, from.y, from.height, to.y, to.height),
+                            edge(rect.right64(), from.x, from.width, to.x, to.width),
+                            edge(rect.bottom64(), from.y, from.height, to.y, to.height));
+}
+
+/// A surface with one color for a subsurface or a popup.
+struct ColorSurface
+{
+    wl_surface* surface = nullptr;
+    ShmClientBuffer buffer;
+
+    bool create(TestClient& client)
+    {
+        surface = wl_compositor_create_surface(client.compositor);
+        return surface != nullptr;
+    }
+    bool show(TestClient& client, std::int32_t w, std::int32_t h, std::uint32_t argb)
+    {
+        if (!buffer.create(client.shm, w, h, argb, WL_SHM_FORMAT_ARGB8888)) {
+            return false;
+        }
+        wl_surface_attach(surface, buffer.buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, w, h);
+        wl_surface_commit(surface);
+        return true;
+    }
+};
+
+} // namespace
+
+namespace {
+
+OutputSpec specAt(const char* name, const RectI& rect)
+{
+    OutputSpec spec = makeOutputSpec(rect.width, rect.height);
+    spec.name = name;
+    spec.x = rect.x;
+    spec.y = rect.y;
+    spec.hasExplicitPosition = true;
+    return spec;
+}
+
+OutputId outputAt(const Compositor& comp, std::int32_t x, std::int32_t y)
+{
+    for (const OutputId id : comp.outputs().ids()) {
+        const RectI& rect = comp.outputs().hot(id)->logicalGeometry;
+        if (rect.x == x && rect.y == y) {
+            return id;
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+// Without an animation pack, the parts of a window that have no view of their own follow the morph too. A subsurface
+// stretches with the content, and a popup keeps its size.
+void Phase12EffectsTest::morphMovesSubsurfacesAndPopups()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    TestClient& client = scene.client;
+    QVERIFY(scene.init("phosphor-p12-parts", {makeOutputSpec(640, 480)}));
+    TestToplevel win;
+    QVERIFY(win.map(client, comp, 400, 300, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+
+    ColorSurface child;
+    QVERIFY(child.create(client));
+    wl_subsurface* const sub = wl_subcompositor_get_subsurface(client.subcompositor, child.surface, win.surface);
+    wl_subsurface_set_position(sub, 100, 60);
+    QVERIFY(child.show(client, 200, 120, 0xFFE02020u));
+    wl_surface_commit(win.surface);
+
+    ColorSurface menu;
+    QVERIFY(menu.create(client));
+    xdg_surface* const menuXdg = xdg_wm_base_get_xdg_surface(client.xdgWmBase, menu.surface);
+    static const xdg_surface_listener kAck{[](void*, xdg_surface* xs, std::uint32_t serial) {
+        xdg_surface_ack_configure(xs, serial);
+    }};
+    xdg_surface_add_listener(menuXdg, &kAck, nullptr);
+    xdg_positioner* const positioner = xdg_wm_base_create_positioner(client.xdgWmBase);
+    xdg_positioner_set_size(positioner, 50, 40);
+    xdg_positioner_set_anchor_rect(positioner, 390, 30, 1, 1); // The popup reaches past the window.
+    xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+    xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+    xdg_popup* const popup = xdg_surface_get_popup(menuXdg, win.xdgSurf, positioner);
+    xdg_positioner_destroy(positioner);
+    wl_surface_commit(menu.surface);
+    pumpWayland(client.display, comp, 8);
+    QVERIFY(menu.show(client, 50, 40, 0xFF20E020u));
+    pumpWayland(client.display, comp, 8);
+
+    // The client still draws its old size, and all of its content stretches to the shown frame.
+    const RectI content{200, 160, 400, 300};
+    const RectI target{200, 160, 200, 150};
+    const LayoutCrossfadeState* const cf = scene.morph(vid, RectI{20, 20, 400, 300}, target);
+    QVERIFY(cf != nullptr);
+    const RectI shown = cf->interpolatedRect();
+    QVERIFY(shown != cf->fromRect && shown != target);
+    const OutputFramePlan plan = scene.plan(comp.outputs().ids().front());
+    const SurfaceId menuId = scene.surfaceOf(menu.surface);
+    QCOMPARE(drawnRect(plan, comp.views().hot(vid)->surface), shown);
+    QCOMPARE(drawnRect(plan, scene.surfaceOf(child.surface)), stretchedIn(RectI{300, 220, 200, 120}, content, shown));
+    const RectI point = stretchedIn(RectI{590, 190, 1, 1}, content, shown);
+    QCOMPARE(drawnRect(plan, menuId), (RectI{point.x, point.y, 50, 40}));
+    {
+        // A frame that repaints only the shown popup draws it, although the popup at rest is somewhere else.
+        const RectI at = drawnRect(plan, menuId);
+        const RectI rest = comp.scene().globalGeometry(comp.surfaces().hot(menuId)->containerNode);
+        const RectI around{at.x - 8, at.y - 8, at.width + 16, at.height + 16};
+        QVERIFY(!(RectI{rest.x, rest.y, 50, 40}.intersects(around)));
+        QCOMPARE(drawnRect(scene.plan(comp.outputs().ids().front(), at), menuId), at);
+    }
+    // The damage of each step covers the popup where it is shown.
+    QVERIFY(comp.shownViewBounds(vid).intersected(drawnRect(plan, menuId)) == drawnRect(plan, menuId));
+
+    {
+        OutputDamageRing* const steps = comp.outputDamageRing(comp.outputs().ids().front());
+        steps->commitFrame(1);
+        (void)comp.advanceEffects(MorphScene::kStartNs + 90'000'000ULL);
+        const RectI next = drawnRect(scene.plan(comp.outputs().ids().front()), menuId);
+        QVERIFY(next != drawnRect(plan, menuId));
+        OutputDamageRing::DamageList damage;
+        steps->acquireBufferDamage(1, damage);
+        QVERIFY(damage.coversRect(drawnRect(plan, menuId)));
+        QVERIFY(damage.coversRect(next));
+    }
+
+    // The 2D transform takes the subsurface along as well.
+    comp.cancelLayoutCrossfade(vid);
+    comp.startViewTransform2D(vid, 0.5f, 0.5f, 0.5f, 200);
+    (void)comp.advanceEffects(MorphScene::kStartNs);
+    const OutputFramePlan scaled = scene.plan(comp.outputs().ids().front());
+    const RectI window = drawnRect(scaled, comp.views().hot(vid)->surface);
+    QVERIFY(window.width < content.width);
+    const RectI childRect = drawnRect(scaled, scene.surfaceOf(child.surface));
+    const RectI expected = stretchedIn(RectI{300, 220, 200, 120}, content, window);
+    QCOMPARE_LE(std::abs(childRect.x - expected.x), 1);
+    QCOMPARE_LE(std::abs(childRect.width - expected.width), 1);
+
+    // A 3D transform takes the popup along, and its start and its end repaint the popup.
+    (void)comp.advanceEffects(MorphScene::kStartNs + 300'000'000ULL);
+    QVERIFY(comp.setViewGeometry(vid, RectI{20, 20, 60, 50}, false));
+    comp.cancelLayoutCrossfade(vid);
+    comp.applyCommits();
+    OutputDamageRing* const ring = comp.outputDamageRing(comp.outputs().ids().front());
+    const RectI menuRect = comp.scene().globalGeometry(comp.surfaces().hot(menuId)->containerNode);
+    for (const bool active : {true, false}) {
+        ring->commitFrame(1);
+        QVERIFY(!ring->hasCurrentDamage());
+        Transform3DState tr;
+        tr.view = vid;
+        tr.active = active;
+        tr.translateY = 200.0f;
+        comp.setViewTransform3D(vid, tr);
+        OutputDamageRing::DamageList damage;
+        ring->acquireBufferDamage(1, damage);
+        QVERIFY(damage.coversRect(RectI{menuRect.x, menuRect.y, 50, 40}));
+        QVERIFY(damage.coversRect(RectI{menuRect.x, menuRect.y + 200, 50, 40}));
+    }
+
+    xdg_popup_destroy(popup);
+    xdg_surface_destroy(menuXdg);
+    wl_surface_destroy(menu.surface);
+    menu.buffer.destroy();
+    wl_subsurface_destroy(sub);
+    wl_surface_destroy(child.surface);
+    child.buffer.destroy();
+    win.destroy();
+}
+
+// A client that rounds its size (a terminal) commits a frame that is smaller than the target in the middle of a morph.
+void Phase12EffectsTest::morphFollowsACommitOfAnotherSize()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-round", {makeOutputSpec(640, 480)}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 200, 150, 0xFFCC3344u, /*requestSsd=*/true));
+    const ViewId vid = comp.views().ids().front();
+    const RectI target{200, 160, 400, 300};
+    const LayoutCrossfadeState* cf = scene.morph(vid, RectI{20, 40, 200, 150}, target);
+    QVERIFY(cf != nullptr);
+    // First the client draws its old size once more. The decorations at rest are around that size, and they still span
+    // the frame that is shown.
+    wl_surface_attach(win.surface, win.buf.buffer, 0, 0);
+    wl_surface_damage_buffer(win.surface, 0, 0, 200, 150);
+    wl_surface_commit(win.surface);
+    pumpWayland(scene.client.display, comp, 6);
+    QCOMPARE(comp.views().hot(vid)->geometry.width, 200);
+    (void)comp.advanceEffects(MorphScene::kStartNs + 60'000'000ULL);
+    {
+        const RectI frame = comp.activeLayoutCrossfadeForView(vid)->interpolatedRect();
+        const OutputFramePlan late = scene.plan(comp.outputs().ids().front());
+        const auto title = std::ranges::find(late.draws, comp.views().hot(vid)->ssdTitleBarNode, &QuadDrawItem::node);
+        QVERIFY(title != late.draws.end());
+        QCOMPARE(title->dstPixels.x, frame.x);
+        QCOMPARE(title->dstPixels.width, frame.width);
+        QCOMPARE(drawnRect(late, comp.views().hot(vid)->surface), frame);
+    }
+    win.buf.destroy();
+    QVERIFY(win.buf.create(scene.client.shm, 391, 290, 0xFFCC3344u, WL_SHM_FORMAT_ARGB8888));
+    wl_surface_attach(win.surface, win.buf.buffer, 0, 0);
+    wl_surface_damage_buffer(win.surface, 0, 0, 391, 290);
+    wl_surface_commit(win.surface);
+    pumpWayland(scene.client.display, comp, 6);
+    const ViewHot* const vh = comp.views().hot(vid);
+    QCOMPARE(vh->geometry.width, 391);
+    comp.setClockOverrideNs(MorphScene::kStartNs + 60'000'000ULL);
+    const RectI before = comp.activeLayoutCrossfadeForView(vid)->interpolatedRect();
+    (void)comp.advanceEffects(MorphScene::kStartNs + 60'000'000ULL);
+    cf = comp.activeLayoutCrossfadeForView(vid);
+    QVERIFY(cf != nullptr);
+    const RectI shown = cf->interpolatedRect();
+    QCOMPARE(shown, before);
+    QCOMPARE(cf->toRect, (RectI{200, 160, 391, 290}));
+    const OutputFramePlan plan = scene.plan(comp.outputs().ids().front());
+    QCOMPARE(drawnRect(plan, vh->surface), shown);
+    // The title bar spans the shown frame, and its buttons keep their size at the right of it.
+    const RectI titleAtRest = comp.scene().globalGeometry(vh->ssdTitleBarNode);
+    const RectI closeAtRest = comp.scene().globalGeometry(vh->ssdBtnCloseNode);
+    QCOMPARE(titleAtRest.width, 391);
+    int found = 0;
+    for (const QuadDrawItem& item : plan.draws) {
+        if (item.node == vh->ssdTitleBarNode) {
+            ++found;
+            QCOMPARE(item.dstPixels, (RectI{shown.x, shown.y - titleAtRest.height, shown.width, titleAtRest.height}));
+        } else if (item.node == vh->ssdBtnCloseNode) {
+            ++found;
+            QCOMPARE(item.dstPixels.width, closeAtRest.width);
+            QCOMPARE(shown.right64() - item.dstPixels.right64(), vh->geometry.right64() - closeAtRest.right64());
+        }
+    }
+    QCOMPARE(found, 2);
+    win.destroy();
+}
+
+// The client still draws a window that is larger than the target. Its shadows keep their size around its content.
+void Phase12EffectsTest::morphKeepsTheShadowsOfALateClient()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-late-large", {makeOutputSpec(640, 480)}));
+    TestToplevel win;
+    win.windowGeometry = RectI{10, 10, 400, 300};
+    QVERIFY(win.map(scene.client, comp, 420, 320, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const LayoutCrossfadeState* const cf = scene.morph(vid, RectI{20, 20, 400, 300}, RectI{100, 100, 200, 150});
+    QVERIFY(cf != nullptr);
+    const RectI shown = cf->interpolatedRect();
+    const OutputFramePlan plan = scene.plan(comp.outputs().ids().front());
+    const SurfaceId surface = comp.views().hot(vid)->surface;
+    const RectI content = shown;
+    QCOMPARE(drawnRect(plan, surface), content.outset(10));
+    const auto drawnAt = [&](const RectI& rect) {
+        return std::ranges::any_of(plan.draws, [&](const QuadDrawItem& item) {
+            return item.surface == surface && item.op == DrawOpKind::TexturedSurface && item.dstPixels == rect;
+        });
+    };
+    QVERIFY(drawnAt(content));
+    QVERIFY(drawnAt(RectI{content.x - 10, content.y - 10, 10, 10}));
+    QVERIFY(drawnAt(RectI{content.x + content.width, content.y + content.height, 10, 10}));
+    win.destroy();
+}
+
+// The two pictures of a late client are on each other in each frame. The content gets its own size before the end, and
+// a new layout in between does not move it.
+void Phase12EffectsTest::aLateClientGoesToItsOwnSizeWithoutAJump()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-late-steps", {makeOutputSpec(640, 480)}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 200, 150, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const OutputId out = comp.outputs().ids().front();
+    const SurfaceId surface = comp.views().hot(vid)->surface;
+    QVERIFY(scene.morph(vid, RectI{20, 20, 200, 150}, RectI{200, 160, 400, 300}, 0) != nullptr);
+    const auto snapshotRect = [](const OutputFramePlan& plan) {
+        const auto it = std::ranges::find(plan.draws, DrawOpKind::ExternalTexture, &QuadDrawItem::op);
+        return it == plan.draws.end() ? RectI{} : it->dstPixels;
+    };
+    RectI last{20, 20, 200, 150};
+    for (std::uint64_t ms = 2; ms < 200; ms += 2) {
+        (void)comp.advanceEffects(MorphScene::kStartNs + ms * 1'000'000ULL);
+        const OutputFramePlan plan = scene.plan(out);
+        const RectI live = drawnRect(plan, surface);
+        const RectI old = snapshotRect(plan);
+        QCOMPARE_LE(std::abs(live.width - old.width) + std::abs(live.height - old.height), 2);
+        QCOMPARE_LE(std::abs(live.width - last.width), 20);
+        last = live;
+        if (ms == 120) {
+            // A morph that replaces this one starts with the content where it is.
+            QVERIFY(comp.setViewGeometry(vid, RectI{100, 100, 300, 220}, false));
+            const RectI start = drawnRect(scene.plan(out), surface);
+            QCOMPARE_LE(std::abs(start.x - live.x) + std::abs(start.width - live.width), 2);
+            comp.cancelLayoutCrossfade(vid);
+            QVERIFY(comp.setViewGeometry(vid, RectI{20, 20, 200, 150}, false));
+            comp.cancelLayoutCrossfade(vid);
+            QVERIFY(comp.setViewGeometry(vid, RectI{200, 160, 400, 300}, false));
+            (void)comp.advanceEffects(MorphScene::kStartNs + ms * 1'000'000ULL);
+            last = drawnRect(scene.plan(out), surface);
+        }
+    }
+    QCOMPARE_LE(std::abs(last.width - 200), 4);
+    QCOMPARE_LE(std::abs(last.height - 150), 4);
+    win.destroy();
+}
+
+// Something else than setViewGeometry() moves the window in the middle of a morph: a layout transaction, an X11 client,
+// a commit of a rounded size. The window goes to the new place from where it is shown.
+void Phase12EffectsTest::morphBendsToATargetThatChanges()
+{
+    const RectI target{600, 700, 391, 290};
+    // -0.1 is a curve that swings back first, and 1.01 is a spring that swings past its end.
+    for (const float at : {-0.1f, 0.2f, 0.5f, 0.6f, 0.95f, 1.0f, 1.01f}) {
+        LayoutCrossfadeState cf;
+        cf.active = true;
+        cf.fromRect = RectI{0, 0, 200, 100};
+        cf.toRect = RectI{1000, 500, 400, 300};
+        QVERIFY(cf.applyProgress(at, true));
+        const RectI shown = cf.interpolatedRect();
+        const RectI end = cf.pathEnd();
+        cf.glideTo(target);
+        // A pack has its own curve between the start and the end of the path. All three stay, so it draws the same.
+        QCOMPARE(cf.fromRect, (RectI{0, 0, 200, 100}));
+        QCOMPARE(cf.pathEnd(), end);
+        QCOMPARE(cf.progress, at);
+        QCOMPARE(cf.interpolatedRect(), shown);
+        // The same is true for a second change in the middle of the glide.
+        cf.applyGlide(0.4f, true);
+        const RectI middle = cf.pathEnd();
+        QVERIFY(middle != end && middle != target);
+        cf.glideTo(RectI{20, 30, 500, 60});
+        QCOMPARE(cf.pathEnd(), middle);
+        cf.applyGlide(1.0f, false);
+        QVERIFY(cf.applyProgress(1.0f, true));
+        QCOMPARE(cf.interpolatedRect(), (RectI{20, 30, 500, 60}));
+    }
+
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-bend", {makeOutputSpec(640, 480)}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 100, 80, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const SurfaceId surface = comp.views().hot(vid)->surface;
+    const OutputId out = comp.outputs().ids().front();
+    const RectI last{100, 380, 100, 80};
+    const RectI first{500, 0, 100, 80};
+    for (const std::uint64_t ms : {10, 60, 180}) {
+        QVERIFY(scene.morph(vid, RectI{0, 0, 100, 80}, first, ms) != nullptr);
+        const RectI shown = drawnRect(scene.plan(out), surface);
+        comp.setClockOverrideNs(MorphScene::kStartNs + ms * 1'000'000ULL);
+        comp.applyTransactionViewGeometry(vid, last, false, 0);
+        // The window goes on from where it is, in small steps, and it ends at the new place.
+        RectI at = shown;
+        for (std::uint64_t t = ms; t < ms + 400; t += 2) {
+            comp.setClockOverrideNs(MorphScene::kStartNs + t * 1'000'000ULL);
+            (void)comp.advanceEffects(MorphScene::kStartNs + t * 1'000'000ULL);
+            const RectI now = drawnRect(scene.plan(out), surface);
+            QCOMPARE_LE(std::abs(now.x - at.x), 20);
+            QCOMPARE_LE(std::abs(now.y - at.y), 20);
+            QCOMPARE(now.width, 100);
+            at = now;
+        }
+        QCOMPARE(at, last);
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
+        comp.setClockOverrideNs(MorphScene::kStartNs);
+        EffectsConfig fx = comp.effectsConfig();
+        fx.animationsEnabled = false;
+        comp.setEffectsConfig(fx);
+    }
+    // The compositor gives the window its old size back. That is a new target, and not a late commit.
+    QVERIFY(scene.morph(vid, RectI{0, 0, 100, 80}, RectI{0, 0, 300, 240}, 10) != nullptr);
+    comp.applyTransactionViewGeometry(vid, RectI{0, 0, 100, 80}, false, 0);
+    (void)comp.advanceEffects(MorphScene::kStartNs + 10'000'000ULL);
+    QCOMPARE(comp.activeLayoutCrossfadeForView(vid)->toRect, (RectI{0, 0, 100, 80}));
+    win.destroy();
+}
+
+// A window next to one that the user resizes gets a new place with each step. A morph that still runs must end in time,
+// and must not trail behind the edge that the user holds.
+void Phase12EffectsTest::aMorphNextToAResizedWindowEnds()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-resize-step", {makeOutputSpec(1280, 480)}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 100, 80, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(scene.morph(vid, RectI{0, 0, 100, 80}, RectI{200, 0, 100, 80}, 40) != nullptr);
+    // The size stays, so each transaction applies at once.
+    for (std::uint64_t ms = 40; ms <= 240; ms += 4) {
+        const std::uint64_t nowNs = MorphScene::kStartNs + ms * 1'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        LayoutTransactionTarget target;
+        target.view = vid;
+        target.targetGeometry = RectI{200 + static_cast<std::int32_t>(ms), 0, 100, 80};
+        target.resizing = true;
+        (void)comp.layoutTransactions().beginTransaction(comp, std::span(&target, 1), nowNs, 1'000'000ULL);
+        (void)comp.layoutTransactions().tryComplete(comp, nowNs + 2'000'000ULL);
+        QCOMPARE(comp.views().hot(vid)->geometry.x, target.targetGeometry.x);
+        (void)comp.advanceEffects(nowNs);
+        const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+        QCOMPARE(cf != nullptr, ms < 200);
+        if (cf) {
+            QCOMPARE(cf->toRect, target.targetGeometry);
+            QVERIFY(!cf->gliding);
+        }
+    }
+    win.destroy();
+}
+
+void Phase12EffectsTest::aSecondSizeKeepsTheLiveContent_data()
+{
+    QTest::addColumn<RectI>("second");
+    QTest::addColumn<int>("changeMs");
+    QTest::newRow("smaller") << RectI{20, 20, 200, 150} << 80;
+    QTest::newRow("larger") << RectI{0, 0, 600, 450} << 80;
+    // The path ends before the client answers.
+    QTest::newRow("near the end") << RectI{200, 160, 420, 310} << 192;
+}
+
+// The client drew the size of the first target, and then gets another size. Its content fills the shown window all the
+// time, also when it draws the first size once more.
+void Phase12EffectsTest::aSecondSizeKeepsTheLiveContent()
+{
+    QFETCH(RectI, second);
+    QFETCH(int, changeMs);
+    const auto change = static_cast<std::uint64_t>(changeMs);
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-second-size", {makeOutputSpec(640, 480)}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 200, 150, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const OutputId out = comp.outputs().ids().front();
+    const ViewHot* const vh = comp.views().hot(vid);
+    const auto draw = [&](std::int32_t width, std::int32_t height) {
+        if (win.buf.width != width) {
+            win.buf.destroy();
+            QVERIFY(win.buf.create(scene.client.shm, width, height, 0xFFCC3344u, WL_SHM_FORMAT_ARGB8888));
+        }
+        wl_surface_attach(win.surface, win.buf.buffer, 0, 0);
+        wl_surface_damage_buffer(win.surface, 0, 0, width, height);
+        wl_surface_commit(win.surface);
+        pumpWayland(scene.client.display, comp, 6);
+    };
+    QVERIFY(scene.morph(vid, RectI{20, 20, 200, 150}, RectI{200, 160, 400, 300}, 20) != nullptr);
+    pumpWayland(scene.client.display, comp, 6);
+    draw(400, 300);
+    RectI last;
+    for (std::uint64_t ms = 40; ms < 480; ms += 4) {
+        const std::uint64_t nowNs = MorphScene::kStartNs + ms * 1'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        if (ms == change) {
+            QVERIFY(comp.setViewGeometry(vid, second, false));
+            // This frame is from before the client reads the second size.
+            draw(400, 300);
+            QCOMPARE(vh->geometry.width, 400);
+        } else if (ms == change + 48) {
+            // In the last row, the path is at its end, and the window still goes to the second size.
+            draw(second.width, second.height);
+        }
+        (void)comp.advanceEffects(nowNs);
+        const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+        const RectI shown = cf ? cf->interpolatedRect() : vh->geometry;
+        if (cf) {
+            QCOMPARE(cf->toRect, ms < change ? (RectI{200, 160, 400, 300}) : second);
+        }
+        const RectI drawn = drawnRect(scene.plan(out), vh->surface);
+        QCOMPARE_LE(std::abs(drawn.width - shown.width) + std::abs(drawn.height - shown.height), 2);
+        if (!last.isEmpty()) {
+            QCOMPARE_LE(std::abs(drawn.width - last.width), 20);
+        }
+        last = drawn;
+    }
+    QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
+    QCOMPARE(last, second);
+    win.destroy();
+}
+
+// A layout transaction ends without the client, and the crop starts in the middle of a morph. The content keeps its
+// scale in that frame, nothing reaches past the shown frame, and the window ends with its own pixels in the new frame.
+void Phase12EffectsTest::aCropInAMorphStaysAtTheShownFrame()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-crop-morph", {makeOutputSpec(1280, 720)}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 600, 400, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const OutputId out = comp.outputs().ids().front();
+    const ViewHot* const vh = comp.views().hot(vid);
+    QVERIFY(scene.morph(vid, RectI{0, 0, 600, 400}, RectI{400, 200, 600, 400}, 40) != nullptr);
+    // How many pixels of the window one pixel of the output has.
+    const auto density = [&](const OutputFramePlan& plan) {
+        const auto draw = std::ranges::find(plan.draws, vh->surface, &QuadDrawItem::surface);
+        return draw == plan.draws.end() ? 0.0 : (draw->srcUv[2] - draw->srcUv[0]) * 600.0 / draw->dstPixels.width;
+    };
+    double last = density(scene.plan(out));
+    QCOMPARE_LE(std::abs(last - 1.0), 0.01);
+    for (std::uint64_t ms = 40; ms < 300; ms += 4) {
+        const std::uint64_t nowNs = MorphScene::kStartNs + ms * 1'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        if (ms == 60) {
+            comp.applyTransactionViewGeometry(vid, RectI{400, 200, 300, 200}, /*cropLateClient=*/true, 1);
+        }
+        (void)comp.advanceEffects(nowNs);
+        const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+        const RectI shown = cf ? cf->interpolatedRect() : vh->geometry;
+        const OutputFramePlan plan = scene.plan(out);
+        const RectI drawn = drawnRect(plan, vh->surface);
+        QCOMPARE_LE(std::abs(drawn.x - shown.x) + std::abs(drawn.y - shown.y), 2);
+        QCOMPARE_LE(std::abs(drawn.width - shown.width) + std::abs(drawn.height - shown.height), 4);
+        const double now = density(plan);
+        QCOMPARE_LE(std::abs(now - last), 0.25);
+        last = now;
+        const auto old = std::ranges::find(plan.draws, DrawOpKind::ExternalTexture, &QuadDrawItem::op);
+        if (ms >= 60 && old != plan.draws.end()) {
+            QCOMPARE(old->cropPixels.intersected(old->dstPixels), old->dstPixels.intersected(shown));
+        }
+    }
+    QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
+    QCOMPARE(drawnRect(scene.plan(out), vh->surface), (RectI{400, 200, 300, 200}));
+    QCOMPARE_LE(std::abs(last - 1.0), 0.01);
+    win.destroy();
+}
+
+// The crop moves only for the draws. A click beside the cropped frame does not go to the window, and the surface does
+// not enter an output that its frame does not reach.
+void Phase12EffectsTest::aCropInAMorphKeepsTheInputAndTheOutputs_data()
+{
+    QTest::addColumn<RectI>("windowGeometry");
+    QTest::newRow("no shadow") << RectI{0, 0, 600, 400};
+    QTest::newRow("client shadow") << RectI{10, 6, 600, 400};
+}
+
+void Phase12EffectsTest::aCropInAMorphKeepsTheInputAndTheOutputs()
+{
+    QFETCH(RectI, windowGeometry);
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-crop-input", {specAt("A", {0, 0, 1280, 720}), specAt("B", {1280, 0, 640, 480})}));
+    TestToplevel win;
+    win.windowGeometry = windowGeometry;
+    QVERIFY(win.map(scene.client, comp, 600 + 2 * windowGeometry.x, 400 + 2 * windowGeometry.y, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const SurfaceId surface = comp.views().hot(vid)->surface;
+    QVERIFY(scene.morph(vid, RectI{0, 0, 600, 400}, RectI{100, 200, 600, 400}, 40) != nullptr);
+    // 600 pixels of content would reach the second output from here. The frame of 300 does not.
+    comp.applyTransactionViewGeometry(vid, RectI{900, 200, 300, 200}, /*cropLateClient=*/true, 1);
+    comp.setClockOverrideNs(MorphScene::kStartNs + 60'000'000ULL);
+    (void)comp.advanceEffects(MorphScene::kStartNs + 60'000'000ULL);
+    QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+    double localX = 0.0;
+    double localY = 0.0;
+    QCOMPARE(comp.surfaceAt(1000.0, 250.0, localX, localY), surface);
+    QVERIFY(comp.surfaceAt(1250.0, 250.0, localX, localY) != surface);
+    // The shadow of the client is outside its frame, and the crop hides it.
+    QCOMPARE(comp.surfaceAt(1195.0, 250.0, localX, localY), surface);
+    QVERIFY(comp.surfaceAt(895.0, 250.0, localX, localY) != surface);
+    const RectI shown = comp.activeLayoutCrossfadeForView(vid)->interpolatedRect();
+    const RectI drawn = drawnRect(scene.plan(outputAt(comp, 0, 0)), surface);
+    QCOMPARE_LE(std::abs(drawn.x - shown.x) + std::abs(drawn.y - shown.y), 2);
+    QCOMPARE_LE(std::abs(drawn.width - shown.width) + std::abs(drawn.height - shown.height), 4);
+    updateGlobalSurfaceVisibility(comp);
+    QCOMPARE(comp.surfaces().hot(surface)->committed.activeOutputsMask,
+             std::uint64_t{1} << comp.outputs().hot(outputAt(comp, 0, 0))->bitIndex);
+    // A new geometry without a morph has the crop at its own frame.
+    QVERIFY(comp.setViewGeometry(vid, RectI{100, 100, 500, 400}, false, false, /*skipAnimation=*/true));
+    QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
+    QCOMPARE(drawnRect(scene.plan(outputAt(comp, 0, 0)), surface), (RectI{100, 100, 500, 400}));
+    win.destroy();
+}
+
+// The path of a cropped morph is over, and its end still glides. A new morph starts with the part of the content that
+// the window shows then, in the snapshot and in the live window.
+void Phase12EffectsTest::aMorphAfterACroppedOneShowsTheSameContent_data()
+{
+    QTest::addColumn<RectI>("windowGeometry");
+    QTest::newRow("no shadow") << RectI{0, 0, 600, 400};
+    QTest::newRow("client shadow") << RectI{10, 6, 600, 400};
+}
+
+void Phase12EffectsTest::aMorphAfterACroppedOneShowsTheSameContent()
+{
+    QFETCH(RectI, windowGeometry);
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-crop-next", {makeOutputSpec(1280, 720)}));
+    TestToplevel win;
+    win.windowGeometry = windowGeometry;
+    QVERIFY(win.map(scene.client, comp, 600 + 2 * windowGeometry.x, 400 + 2 * windowGeometry.y, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(scene.morph(vid, RectI{0, 0, 600, 400}, RectI{400, 200, 600, 400}, 40) != nullptr);
+    for (const std::uint64_t ms : {120, 204, 212}) {
+        const std::uint64_t nowNs = MorphScene::kStartNs + ms * 1'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        if (ms == 120) {
+            comp.applyTransactionViewGeometry(vid, RectI{400, 200, 300, 200}, /*cropLateClient=*/true, 1);
+        }
+        (void)comp.advanceEffects(nowNs);
+    }
+    const LayoutCrossfadeState* cf = comp.activeLayoutCrossfadeForView(vid);
+    QVERIFY(cf != nullptr && cf->pathDone);
+    const double shownPixels = 600.0 / cf->liveShareX;
+    QVERIFY(shownPixels > 310.0 && shownPixels < 590.0);
+    QVERIFY(comp.setViewGeometry(vid, RectI{100, 100, 320, 210}, false));
+    cf = comp.activeLayoutCrossfadeForView(vid);
+    QVERIFY(cf != nullptr && !cf->pathDone);
+    QCOMPARE(scene.clipAtCapture.x, windowGeometry.x);
+    QCOMPARE(scene.clipAtCapture.y, windowGeometry.y);
+    QCOMPARE_LE(std::abs(scene.clipAtCapture.width - shownPixels), 1.0);
+    QCOMPARE_LE(std::abs(cf->contentWidth / cf->shownShareX - shownPixels), 1.0);
+    QCOMPARE_LE(std::abs(600.0 / cf->liveShareX - shownPixels), 1.0);
+    win.destroy();
+}
+
+// The client answers in the middle of the morph, so its crop ends. The old picture still ends at the shown frame.
+void Phase12EffectsTest::aSnapshotKeepsTheCropAfterTheClientAnswers()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-crop-end", {makeOutputSpec(1280, 720)}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 600, 400, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const OutputId out = comp.outputs().ids().front();
+    const ViewHot* const vh = comp.views().hot(vid);
+    QVERIFY(scene.morph(vid, RectI{0, 0, 600, 400}, RectI{400, 200, 600, 400}, 40) != nullptr);
+    int checked = 0;
+    for (std::uint64_t ms = 40; ms < 300; ms += 4) {
+        const std::uint64_t nowNs = MorphScene::kStartNs + ms * 1'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        if (ms == 60) {
+            comp.applyTransactionViewGeometry(vid, RectI{400, 200, 300, 200}, /*cropLateClient=*/true, 1);
+        } else if (ms == 80) {
+            pumpWayland(scene.client.display, comp, 6);
+            win.buf.destroy();
+            QVERIFY(win.buf.create(scene.client.shm, 300, 200, 0xFFCC3344u, WL_SHM_FORMAT_ARGB8888));
+            wl_surface_attach(win.surface, win.buf.buffer, 0, 0);
+            wl_surface_damage_buffer(win.surface, 0, 0, 300, 200);
+            wl_surface_commit(win.surface);
+            pumpWayland(scene.client.display, comp, 6);
+            QVERIFY(!vh->croppedLateClient);
+        }
+        (void)comp.advanceEffects(nowNs);
+        const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+        const OutputFramePlan plan = scene.plan(out);
+        const auto old = std::ranges::find(plan.draws, DrawOpKind::ExternalTexture, &QuadDrawItem::op);
+        if (cf && ms >= 80 && old != plan.draws.end()) {
+            QCOMPARE(old->cropPixels.intersected(old->dstPixels), old->dstPixels.intersected(cf->interpolatedRect()));
+            ++checked;
+        }
+    }
+    QVERIFY(checked > 5);
+    QCOMPARE(drawnRect(scene.plan(out), vh->surface), (RectI{400, 200, 300, 200}));
+    win.destroy();
+}
+
+// The workspace shows the window only in a part of the output. The old picture of a cropped window is in that part and
+// in the shown frame, also when the two do not meet, and when a transform scales or tilts the window.
+void Phase12EffectsTest::aCroppedSnapshotStaysInTheFrameAndTheWorkspace_data()
+{
+    QTest::addColumn<int>("transform");
+    QTest::addColumn<double>("outputScale");
+    QTest::newRow("no transform") << 0 << 1.0;
+    QTest::newRow("no transform, fractional output") << 0 << 1.5;
+    QTest::newRow("scaled") << 2 << 1.0;
+    QTest::newRow("scaled, fractional output") << 2 << 1.5;
+    QTest::newRow("tilted") << 3 << 1.0;
+    QTest::newRow("tilted, fractional output") << 3 << 1.5;
+}
+
+void Phase12EffectsTest::aCroppedSnapshotStaysInTheFrameAndTheWorkspace()
+{
+    QFETCH(int, transform);
+    QFETCH(double, outputScale);
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    OutputSpec spec =
+        makeOutputSpec(static_cast<std::int32_t>(1280 * outputScale), static_cast<std::int32_t>(720 * outputScale));
+    spec.scale = outputScale;
+    QVERIFY(scene.init("phosphor-p12-crop-part", {spec}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 600, 400, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const OutputId out = comp.outputs().ids().front();
+    // The tilted window stays in the workspace, because the old picture gets wider than the frame only near the end.
+    const RectI workspace = transform == 3 ? RectI{8, 0, 1264, 720} : RectI{640, 0, 640, 720};
+    const RectI outputRect = comp.outputs().hot(out)->logicalGeometry;
+    QCOMPARE(outputRect.width, 1280);
+    const auto pixels = [&](const RectI& rect) {
+        return logicalToOutputPixelsUnclamped(rect, outputRect, outputScale);
+    };
+    QVERIFY(scene.morph(vid, RectI{660, 200, 600, 400}, RectI{100, 200, 600, 400}, 20) != nullptr);
+    comp.setClockOverrideNs(MorphScene::kStartNs + 20'000'000ULL);
+    comp.applyTransactionViewGeometry(vid, RectI{100, 200, 300, 200}, /*cropLateClient=*/true, 1);
+    if (transform == 2) {
+        comp.startViewTransform2D(vid, 0.5f, 0.5f, 0.5f, 400);
+    }
+    int inside = 0;
+    int outside = 0;
+    int cut = 0;
+    for (std::uint64_t ms = 24; ms < 200; ms += 4) {
+        const std::uint64_t nowNs = MorphScene::kStartNs + ms * 1'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        if (transform == 3) {
+            Transform3DState tr;
+            tr.view = vid;
+            tr.active = true;
+            tr.rotateYDeg = 30.0f;
+            comp.setViewTransform3D(vid, tr);
+        }
+        (void)comp.advanceEffects(nowNs);
+        QVERIFY(comp.scene().setCrop(comp.views().hot(vid)->viewRootNode, workspace));
+        const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+        QVERIFY(cf != nullptr);
+        const RectI frame = cf->interpolatedRect();
+        const RectI canvas = cf->interpolatedCanvasRect();
+        const Transform2DState* const tr2d = comp.activeTransform2DForView(vid);
+        const RectI shown = tr2d ? tr2d->apply(frame, frame) : frame;
+        const OutputFramePlan plan = scene.plan(out);
+        for (const QuadDrawItem& draw : plan.draws) {
+            if (draw.externalTextureId == 0) {
+                continue;
+            }
+            QVERIFY(!draw.cropPixels.isEmpty());
+            if (transform == 3) {
+                QCOMPARE(draw.op, DrawOpKind::Quad3D);
+                QCOMPARE(draw.cropPixels, pixels(workspace));
+                const RectI part = canvas.intersected(frame);
+                cut += part != canvas ? 1 : 0;
+                QCOMPARE(draw.dstPixels, pixels(part));
+                QCOMPARE_LE(std::abs((draw.srcUv[2] - draw.srcUv[0]) * canvas.width - part.width), 0.01);
+                QCOMPARE_LE(std::abs((draw.srcUv[3] - draw.srcUv[1]) * canvas.height - part.height), 0.01);
+            } else {
+                QCOMPARE(draw.cropPixels, pixels(shown.intersected(workspace)));
+            }
+            ++inside;
+        }
+        outside += !shown.intersects(workspace) && canvas.right64() > workspace.x ? 1 : 0;
+    }
+    QVERIFY(inside > 0);
+    if (transform == 0) {
+        QVERIFY(outside > 0);
+    } else if (transform == 3) {
+        QVERIFY(cut > 0);
+    }
+    win.destroy();
+}
+
+// The client of a cropped X11 window gives the window another size. The crop is at the new frame at once.
+void Phase12EffectsTest::aCropFollowsAnX11ClientThatResizes()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-crop-x11", {makeOutputSpec(1280, 720)}));
+    wl_surface* const surface = wl_compositor_create_surface(scene.client.compositor);
+    pumpWayland(scene.client.display, comp, 6);
+    const SurfaceId surfaceId = scene.surfaceOf(surface);
+    QVERIFY(surfaceId.isValid());
+    const ViewId vid =
+        comp.createXwaylandView(surfaceId, RectI{100, 100, 600, 400}, "X11", "org.test.x11", ViewSizeHints{});
+    ShmClientBuffer buf;
+    QVERIFY(buf.create(scene.client.shm, 600, 400, 0xFFCC3344u, WL_SHM_FORMAT_ARGB8888));
+    wl_surface_attach(surface, buf.buffer, 0, 0);
+    wl_surface_damage_buffer(surface, 0, 0, 600, 400);
+    wl_surface_commit(surface);
+    pumpWayland(scene.client.display, comp, 6);
+    comp.setXwaylandViewMapped(vid, true);
+    comp.updateXwaylandViewGeometryFromClient(vid, RectI{100, 100, 300, 200});
+    comp.cropViewUntilLayoutCompletes(vid);
+    const auto clip = [&] {
+        return comp.scene().hot(comp.surfaces().hot(surfaceId)->containerNode)->childClipLocalGeometry;
+    };
+    QCOMPARE(clip(), (RectI{0, 0, 300, 200}));
+    comp.updateXwaylandViewGeometryFromClient(vid, RectI{100, 100, 500, 300});
+    QCOMPARE(clip(), (RectI{0, 0, 500, 300}));
+    comp.updateXwaylandViewGeometryFromClient(vid, RectI{100, 100, 700, 500});
+    QVERIFY(!comp.views().hot(vid)->croppedLateClient);
+
+    // A layout that gave the window a second target crops it until the end, because a commit of the first target can
+    // still come. A move by the client does not end that crop.
+    XwaylandHooks hooks;
+    // The client is told of the new size, and its answer comes later.
+    hooks.onBeginTransactionConfigure = [](void*, ViewId, const RectI&, bool, std::uint64_t* serial) {
+        *serial = 1;
+        return true;
+    };
+    comp.setXwaylandHooks(hooks);
+    const auto noHooks = qScopeGuard([&] {
+        comp.setXwaylandHooks(XwaylandHooks{});
+    });
+    const LayoutTransactionTarget target{vid, RectI{100, 100, 800, 600}, false};
+    QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1), 5'000'000'000ULL) != 0);
+    QVERIFY(comp.layoutTransactions().retarget(comp, vid, RectI{100, 100, 750, 550}, comp.currentMonotonicNs()));
+    QVERIFY(comp.views().hot(vid)->croppedLateClient);
+    comp.updateXwaylandViewGeometryFromClient(vid, RectI{120, 100, 650, 450});
+    QVERIFY(comp.views().hot(vid)->croppedLateClient);
+    QCOMPARE(clip(), (RectI{0, 0, 650, 450}));
+    comp.destroyXwaylandView(vid);
+    wl_surface_destroy(surface);
+    buf.destroy();
+}
+
+// A capture can come between a new target and the next step of the morph. The old picture is still in its place.
+void Phase12EffectsTest::aSnapshotStaysWhenTheTargetChanges()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-snapshot-place", {makeOutputSpec(1280, 720)}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 200, 150, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const OutputId out = comp.outputs().ids().front();
+    const auto pictureRect = [&] {
+        RectI bounds;
+        const OutputFramePlan plan = scene.plan(out);
+        for (const QuadDrawItem& item : plan.draws) {
+            if (item.op == DrawOpKind::ExternalTexture) {
+                bounds = bounds.united(item.dstPixels);
+            }
+        }
+        return bounds;
+    };
+    QVERIFY(scene.morph(vid, RectI{0, 0, 200, 150}, RectI{600, 200, 400, 300}, 60) != nullptr);
+    comp.setClockOverrideNs(MorphScene::kStartNs + 60'000'000ULL);
+    const RectI before = pictureRect();
+    QCOMPARE(before, comp.activeLayoutCrossfadeForView(vid)->interpolatedCanvasRect());
+    QVERIFY(comp.setViewGeometry(vid, RectI{100, 400, 300, 200}, false));
+    QCOMPARE(pictureRect(), before);
+    win.destroy();
+}
+
+// The window is still on the first output. The second output, where the window goes, has nothing new to draw.
+void Phase12EffectsTest::aMorphDamagesOnlyWhereItIsShown()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-damage-place", {specAt("A", {0, 0, 640, 480}), specAt("B", {640, 0, 640, 480})}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 100, 80, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(scene.morph(vid, RectI{20, 20, 100, 80}, RectI{1000, 20, 100, 80}, 4) != nullptr);
+    OutputDamageRing* const onA = comp.outputDamageRing(outputAt(comp, 0, 0));
+    OutputDamageRing* const onB = comp.outputDamageRing(outputAt(comp, 640, 0));
+    bool reached = false;
+    for (std::uint64_t ms = 8; ms < 260; ms += 4) {
+        onA->commitFrame(1);
+        onB->commitFrame(1);
+        const LayoutCrossfadeState* cf = comp.activeLayoutCrossfadeForView(vid);
+        if (!cf) {
+            break;
+        }
+        const RectI before = cf->interpolatedRect();
+        const std::uint64_t nowNs = MorphScene::kStartNs + ms * 1'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        (void)comp.advanceEffects(nowNs);
+        cf = comp.activeLayoutCrossfadeForView(vid);
+        const RectI after = cf ? cf->interpolatedRect() : comp.views().hot(vid)->geometry;
+        QCOMPARE(onA->hasCurrentDamage(), before.x < 640);
+        QCOMPARE(onB->hasCurrentDamage(), after.right64() > 640);
+        reached |= after.right64() > 640;
+    }
+    QVERIFY(reached);
+    win.destroy();
+}
+
+// The overview draws a window at its place at rest, and it fades with the morph. So each step has something new there,
+// also on the output that the window does not reach yet.
+void Phase12EffectsTest::theOverviewShowsEachStepOfAMorph()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(
+        scene.init("phosphor-p12-overview-morph", {specAt("A", {0, 0, 640, 480}), specAt("B", {640, 0, 640, 480})}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 100, 80, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    (void)comp.setViewGeometry(vid, RectI{20, 20, 100, 80}, false);
+    comp.setWorkspaceOverview(true);
+    OutputDamageRing* const onB = comp.outputDamageRing(outputAt(comp, 640, 0));
+    for (std::uint64_t ms = 0; ms < 2000; ms += 16) {
+        comp.setClockOverrideNs(MorphScene::kStartNs + ms * 1'000'000ULL);
+        (void)comp.advanceEffects(MorphScene::kStartNs + ms * 1'000'000ULL);
+    }
+    // The overview is still now.
+    constexpr std::uint64_t kMorphNs = MorphScene::kStartNs + 2'000'000'000ULL;
+    onB->commitFrame(1);
+    comp.setClockOverrideNs(kMorphNs);
+    (void)comp.advanceEffects(kMorphNs);
+    QVERIFY(!onB->hasCurrentDamage());
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = true;
+    fx.layoutTransitionMs = 200;
+    comp.setEffectsConfig(fx);
+    QVERIFY(comp.setViewGeometry(vid, RectI{1000, 20, 100, 80}, false));
+    QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+    for (std::uint64_t ms = 4; ms < 40; ms += 4) {
+        onB->commitFrame(1);
+        comp.setClockOverrideNs(kMorphNs + ms * 1'000'000ULL);
+        (void)comp.advanceEffects(kMorphNs + ms * 1'000'000ULL);
+        QVERIFY(onB->hasCurrentDamage());
+    }
+    win.destroy();
+}
+
+// The old picture has a wide shadow that the live window does not have. At the end of the path, only that shadow
+// reaches the next output. The pack can draw it there on each step, so that output has the draw and the damage.
+void Phase12EffectsTest::aPackShowsALargerOldPictureOnTheNextOutput()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-old-shadow", {specAt("A", {0, 0, 320, 240}), specAt("B", {320, 0, 320, 240})}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 100, 80, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const SurfaceId surface = comp.views().hot(vid)->surface;
+    scene.capture.textureId = 77;
+    scene.capture.frameRect = RectI{60, 60, 100, 80};
+    scene.capture.canvasRect = RectI{20, 20, 180, 160};
+    scene.capture.isComposite = true;
+    QVERIFY(scene.morph(vid, RectI{60, 60, 100, 80}, RectI{205, 60, 100, 80}, 8) != nullptr);
+    comp.setLayoutCrossfadeDrawnByPack(vid, true);
+    const OutputId next = outputAt(comp, 320, 0);
+    OutputDamageRing* const ring = comp.outputDamageRing(next);
+    ring->commitFrame(1);
+    (void)comp.advanceEffects(MorphScene::kStartNs + 12'000'000ULL);
+    const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+    QVERIFY(cf != nullptr);
+    QVERIFY(cf->interpolatedCanvasRect().right64() < 320);
+    QVERIFY(comp.morphTexture(*cf).roundedOut().right64() < 320);
+    QCOMPARE(cf->canvasRectFor(cf->pathEnd()).right(), 345);
+    QVERIFY(ring->hasCurrentDamage());
+    const OutputFramePlan plan = scene.plan(next);
+    QVERIFY(std::ranges::any_of(plan.draws, [&](const QuadDrawItem& item) {
+        return item.surface == surface;
+    }));
+    win.destroy();
+}
+
+void Phase12EffectsTest::theSharesGoOnWithoutAJump()
+{
+    const RectI old{0, 0, 200, 100};
+    const RectI target{0, 0, 400, 200};
+    LayoutCrossfadeState start;
+    start.active = true;
+    start.fromRect = old;
+    start.toRect = RectI{0, 0, 300, 150};
+    start.committedWidth = start.capturedWidth = start.contentWidth = 200;
+    start.committedHeight = start.capturedHeight = start.contentHeight = 100;
+    start.shownShareX = start.liveShareX = 0.5;
+    start.shownShareY = start.liveShareY = 0.5;
+    start.bendShares(0.0f);
+    // A glide that ends before the path. The answer of the client then has the rest of the path.
+    {
+        LayoutCrossfadeState cf = start;
+        QVERIFY(cf.applyProgress(0.1f, true));
+        cf.glideTo(target);
+        cf.applyGlide(0.1f, true);
+        cf.advanceShare(old);
+        const double before = cf.shownShareX;
+        QCOMPARE(before, 0.5);
+        cf.applyGlide(1.0f, false);
+        QVERIFY(cf.applyProgress(0.5f, true));
+        cf.advanceShare(target);
+        QCOMPARE(cf.liveShareX, 1.0);
+        const double after = cf.shownShareX;
+        QVERIFY(cf.applyProgress(0.75f, true));
+        cf.advanceShare(target);
+        QVERIFY(cf.shownShareX > after && cf.shownShareX < 1.0);
+    }
+    // A spring swings past its end and back. A commit in between keeps its share.
+    {
+        LayoutCrossfadeState cf = start;
+        QVERIFY(cf.applyProgress(1.05f, true));
+        const RectI other{0, 0, 240, 120};
+        cf.advanceShare(other);
+        QCOMPARE(cf.liveShareX, 0.8);
+        QVERIFY(cf.applyProgress(0.98f, true));
+        cf.advanceShare(other);
+        QCOMPARE(cf.liveShareX, 0.8);
+    }
+}
+
+// 697 pixels that stretch to 1920 give a little more than 1920 as a number. The window ends at the edge of its output,
+// and the next output does not draw it.
+void Phase12EffectsTest::aPackEndsAtTheEdgeOfTheOutput()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-pack-edge", {specAt("A", {0, 0, 1920, 480}), specAt("B", {1920, 0, 640, 480})}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 697, 400, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const LayoutCrossfadeState* const cf = scene.morph(vid, RectI{0, 0, 697, 400}, RectI{0, 0, 1920, 480}, 60);
+    QVERIFY(cf != nullptr);
+    comp.setLayoutCrossfadeDrawnByPack(vid, true);
+    QCOMPARE(comp.morphTexture(*cf).roundedOut(), (RectI{0, 0, 1920, 480}));
+    const OutputFramePlan next = scene.plan(outputAt(comp, 1920, 0));
+    QVERIFY(std::ranges::none_of(next.draws, [&](const QuadDrawItem& item) {
+        return item.surface == comp.views().hot(vid)->surface;
+    }));
+    win.destroy();
+}
+
+// A client draws its old size again before it answers. The window goes on to its new size, and does not turn back.
+void Phase12EffectsTest::aSlowClientDoesNotTurnTheMorphBack()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-slow", {makeOutputSpec(640, 480)}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 200, 150, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const RectI target{200, 160, 400, 300};
+    QVERIFY(scene.morph(vid, RectI{20, 20, 200, 150}, target, 0) != nullptr);
+    // This commit is from before the client reads the new size.
+    wl_surface_attach(win.surface, win.buf.buffer, 0, 0);
+    wl_surface_damage_buffer(win.surface, 0, 0, 200, 150);
+    wl_surface_commit(win.surface);
+    pumpWayland(scene.client.display, comp, 6);
+    ViewHot* const vh = comp.views().hot(vid);
+    QCOMPARE(vh->geometry.width, 200);
+    std::int32_t last = 200;
+    for (std::uint64_t ms = 0; ms < 200; ms += 4) {
+        if (ms == 100) {
+            // A layout transaction that still waits has another size. The window does not have it yet.
+            vh->pendingGeometry.width = 300;
+        }
+        const std::uint64_t nowNs = MorphScene::kStartNs + ms * 1'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        (void)comp.advanceEffects(nowNs);
+        const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+        QVERIFY(cf != nullptr);
+        QCOMPARE(cf->toRect.width, 400);
+        QCOMPARE_GE(cf->interpolatedRect().width, last);
+        last = cf->interpolatedRect().width;
+    }
+    // The client still did not answer at the end. The window goes back to the size that it has, in small steps.
+    for (std::uint64_t ms = 200; ms < 420; ms += 4) {
+        const std::uint64_t nowNs = MorphScene::kStartNs + ms * 1'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        (void)comp.advanceEffects(nowNs);
+        const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+        const std::int32_t width = cf ? cf->interpolatedRect().width : vh->geometry.width;
+        QCOMPARE_LE(std::abs(width - last), 20);
+        last = width;
+    }
+    QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
+    QCOMPARE(last, 200);
+
+    // A client that answers and keeps its old size does not want the new one.
+    comp.setClockOverrideNs(MorphScene::kStartNs);
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = false;
+    comp.setEffectsConfig(fx);
+    QVERIFY(scene.morph(vid, RectI{20, 20, 200, 150}, target, 20) != nullptr);
+    pumpWayland(scene.client.display, comp, 6);
+    wl_surface_attach(win.surface, win.buf.buffer, 0, 0);
+    wl_surface_damage_buffer(win.surface, 0, 0, 200, 150);
+    wl_surface_commit(win.surface);
+    pumpWayland(scene.client.display, comp, 6);
+    (void)comp.advanceEffects(MorphScene::kStartNs + 20'000'000ULL);
+    QCOMPARE(comp.activeLayoutCrossfadeForView(vid)->toRect.width, 200);
+    win.destroy();
+}
+
+// A new output gets the bit of a removed one. A morph that left the removed output does not leave the new one.
+void Phase12EffectsTest::aRemovedOutputLeavesTheMorph()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-removed", {specAt("A", {0, 0, 320, 240}), specAt("B", {320, 0, 320, 240})}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 100, 80, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const OutputId a = outputAt(comp, 0, 0);
+    const std::uint64_t bit = std::uint64_t{1} << comp.outputs().hot(a)->bitIndex;
+    const LayoutCrossfadeState* cf = scene.morph(vid, RectI{100, 20, 100, 80}, RectI{400, 20, 100, 80}, 10);
+    QVERIFY(cf != nullptr);
+    QCOMPARE(cf->leftOutputs, bit);
+    comp.removeOutput(a);
+    cf = comp.activeLayoutCrossfadeForView(vid);
+    QVERIFY(cf != nullptr);
+    QCOMPARE(cf->leftOutputs, std::uint64_t{0});
+    win.destroy();
+}
+
+// Each step repaints the place that the window leaves and the place that it takes, in every buffer of the output.
+void Phase12EffectsTest::morphStepsDamageWhereTheWindowIsShown()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-step-damage", {makeOutputSpec(640, 480)}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 100, 80, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const OutputId out = comp.outputs().ids().front();
+    QVERIFY(scene.morph(vid, RectI{0, 0, 100, 80}, RectI{500, 380, 100, 80}, 20) != nullptr);
+    comp.applyCommits();
+    OutputDamageRing* const ring = comp.outputDamageRing(out);
+    QVERIFY(ring != nullptr);
+    ring->commitFrame(1);
+    QVERIFY(!ring->hasCurrentDamage());
+    const RectI before = comp.activeLayoutCrossfadeForView(vid)->interpolatedRect();
+    (void)comp.advanceEffects(MorphScene::kStartNs + 60'000'000ULL);
+    const RectI after = comp.activeLayoutCrossfadeForView(vid)->interpolatedRect();
+    QVERIFY(!before.intersects(after));
+    OutputDamageRing::DamageList damage;
+    ring->acquireBufferDamage(1, damage);
+    QVERIFY(damage.coversRect(before));
+    QVERIFY(damage.coversRect(after));
+    QVERIFY(!damage.coversRect(RectI{0, 0, 640, 480}));
+    win.destroy();
+}
+
+// The crop of a scrolling workspace hides a window beside its own output. It does not hide the window on the output
+// that a morph leaves.
+void Phase12EffectsTest::morphLeavesTheOutputWithoutTheCropOfTheNewOne()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-left-crop", {specAt("A", {0, 0, 320, 240}), specAt("B", {320, 0, 320, 240})}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 100, 80, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const SurfaceId surface = comp.views().hot(vid)->surface;
+    const OutputId a = outputAt(comp, 0, 0);
+    const OutputId b = outputAt(comp, 320, 0);
+    // The new output has a strip of 8 pixels that shows no windows.
+    const RectI crop{328, 0, 312, 240};
+    const auto drawsOn = [&](OutputId output) {
+        const OutputFramePlan plan = scene.plan(output);
+        return std::ranges::any_of(plan.draws, [&](const QuadDrawItem& item) {
+            return item.surface == surface && (item.cropPixels.isEmpty() || item.cropPixels.intersects(item.dstPixels));
+        });
+    };
+    for (const bool pack : {false, true}) {
+        const LayoutCrossfadeState* const cf = scene.morph(vid, RectI{100, 20, 100, 80}, RectI{400, 20, 100, 80}, 0);
+        QVERIFY(cf != nullptr);
+        comp.setLayoutCrossfadeDrawnByPack(vid, pack);
+        QCOMPARE(comp.views().hot(vid)->output, b);
+        QVERIFY(comp.scene().setCrop(comp.views().hot(vid)->viewRootNode, crop));
+        QVERIFY(drawsOn(a));
+        // A second layout change on the new output does not hide the part that is still on the old one.
+        (void)comp.advanceEffects(MorphScene::kStartNs + 40'000'000ULL);
+        const RectI crossing = comp.activeLayoutCrossfadeForView(vid)->interpolatedRect();
+        QVERIFY(crossing.x < 320 && crossing.right64() > 320);
+        QVERIFY(comp.setViewGeometry(vid, RectI{500, 20, 100, 80}, false));
+        comp.setLayoutCrossfadeDrawnByPack(vid, pack);
+        QVERIFY(comp.scene().setCrop(comp.views().hot(vid)->viewRootNode, crop));
+        QVERIFY(drawsOn(a));
+        // A transaction puts the window back on the first output, and it is still shown on the second one.
+        comp.setClockOverrideNs(MorphScene::kStartNs + 40'000'000ULL);
+        comp.applyTransactionViewGeometry(vid, RectI{100, 20, 100, 80}, false, 0);
+        QCOMPARE(comp.views().hot(vid)->output, a);
+        (void)comp.advanceEffects(MorphScene::kStartNs + 40'000'000ULL);
+        QVERIFY(comp.scene().setCrop(comp.views().hot(vid)->viewRootNode, RectI{0, 0, 312, 240}));
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid)->interpolatedRect().right64() > 320);
+        QVERIFY(drawsOn(b));
+        // The path ends while its end still glides back. A new morph starts there, and the window is still on both.
+        comp.cancelLayoutCrossfade(vid);
+        comp.setClockOverrideNs(MorphScene::kStartNs);
+        QVERIFY(comp.setViewGeometry(vid, RectI{400, 20, 100, 80}, false));
+        for (const std::uint64_t ms : {100, 190, 210}) {
+            comp.setClockOverrideNs(MorphScene::kStartNs + ms * 1'000'000ULL);
+            if (ms == 190) {
+                comp.applyTransactionViewGeometry(vid, RectI{100, 20, 100, 80}, false, 0);
+            }
+            (void)comp.advanceEffects(MorphScene::kStartNs + ms * 1'000'000ULL);
+        }
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid)->pathDone);
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid)->interpolatedRect().right64() > 320);
+        QVERIFY(comp.setViewGeometry(vid, RectI{20, 20, 100, 80}, false));
+        QVERIFY(!comp.activeLayoutCrossfadeForView(vid)->pathDone);
+        QVERIFY(comp.scene().setCrop(comp.views().hot(vid)->viewRootNode, RectI{0, 0, 312, 240}));
+        QVERIFY(drawsOn(b));
+        comp.cancelLayoutCrossfade(vid);
+        comp.setClockOverrideNs(MorphScene::kStartNs);
+        QVERIFY(comp.setViewGeometry(vid, RectI{400, 20, 100, 80}, false));
+        QVERIFY(comp.scene().setCrop(comp.views().hot(vid)->viewRootNode, crop));
+        // A morph inside the workspace stays inside its crop.
+        comp.cancelLayoutCrossfade(vid);
+        QVERIFY(!drawsOn(a));
+        QVERIFY(comp.setViewGeometry(vid, RectI{330, 20, 100, 80}, false));
+        comp.cancelLayoutCrossfade(vid);
+        QVERIFY(comp.scene().setCrop(comp.views().hot(vid)->viewRootNode, crop));
+        QVERIFY(comp.setViewGeometry(vid, RectI{280, 20, 200, 80}, false));
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+        (void)comp.advanceEffects(MorphScene::kStartNs + 150'000'000ULL);
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid)->interpolatedRect().x < 320);
+        QVERIFY(comp.scene().setCrop(comp.views().hot(vid)->viewRootNode, crop));
+        QVERIFY(!drawsOn(a));
+        QVERIFY(drawsOn(b));
+        const OutputFramePlan plan = scene.plan(b);
+        const auto draw = std::ranges::find(plan.draws, surface, &QuadDrawItem::surface);
+        QVERIFY(draw != plan.draws.end());
+        QCOMPARE(draw->cropPixels, (RectI{8, 0, 312, 240}));
+        comp.cancelLayoutCrossfade(vid);
+        QVERIFY(comp.scene().setCrop(comp.views().hot(vid)->viewRootNode, RectI{}));
+        EffectsConfig fx = comp.effectsConfig();
+        fx.animationsEnabled = false;
+        comp.setEffectsConfig(fx);
+    }
+    win.destroy();
+}
+
+// The tab indicator is not in the scene. It keeps its size in the middle of its edge of the window that is shown.
+void Phase12EffectsTest::theTabIndicatorMovesWithTheMorph()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-indicator", {makeOutputSpec(640, 480)}));
+    comp.setDecorationMode(DecorationMode::ClientSide);
+    TestToplevel first;
+    TestToplevel second;
+    QVERIFY(first.map(scene.client, comp, 200, 150, 0xFFCC3344u));
+    QVERIFY(second.map(scene.client, comp, 200, 150, 0xFF33CC44u));
+    const TabGroupId group = comp.createTabGroup(comp.views().ids()[0]);
+    QVERIFY(comp.addViewToTabGroup(group, comp.views().ids()[1]));
+    const ViewId vid = comp.tabGroups().hot(group)->activeView;
+    const OutputHot& oh = *comp.outputs().hot(comp.outputs().ids().front());
+    for (const TabIndicatorEdge edge : {TabIndicatorEdge::Left, TabIndicatorEdge::Top}) {
+        TabIndicatorConfig config = comp.tabIndicatorConfig();
+        config.enabled = true;
+        config.edge = edge;
+        comp.setTabIndicatorConfig(config);
+        const LayoutCrossfadeState* const cf = scene.morph(vid, RectI{40, 40, 200, 150}, RectI{220, 160, 400, 300}, 30);
+        QVERIFY(cf != nullptr);
+        RectI rest;
+        RectI bar;
+        std::vector<RectI> segments;
+        QVERIFY(comp.computeTabIndicatorLayout(group, rest, segments));
+        QVERIFY(comp.tabIndicatorLayoutOn(oh, group, 0, 0, bar, segments));
+        const RectI target = comp.views().hot(vid)->geometry;
+        const RectI shown = cf->interpolatedRect();
+        QCOMPARE(bar.width, rest.width);
+        QCOMPARE(bar.height, rest.height);
+        if (edge == TabIndicatorEdge::Left) {
+            QCOMPARE(bar.x - shown.x, rest.x - target.x);
+            QCOMPARE_LE(std::abs((2 * bar.y + bar.height) - (2 * shown.y + shown.height)), 3);
+        } else {
+            QCOMPARE(bar.y - shown.y, rest.y - target.y);
+            QCOMPARE_LE(std::abs((2 * bar.x + bar.width) - (2 * shown.x + shown.width)), 3);
+        }
+        QCOMPARE(bar.united(segments.front()), bar);
+        QCOMPARE(comp.shownViewBounds(vid).intersected(bar), bar);
+        comp.cancelLayoutCrossfade(vid);
+        EffectsConfig still = comp.effectsConfig();
+        still.animationsEnabled = false;
+        comp.setEffectsConfig(still);
+        // A bar for a large window reaches past a small one, and the damage covers it.
+        config.fraction = 1.0f;
+        comp.setTabIndicatorConfig(config);
+        QVERIFY(scene.morph(vid, RectI{300, 220, 60, 50}, RectI{0, 0, 600, 440}, 0) != nullptr);
+        QVERIFY(comp.tabIndicatorLayoutOn(oh, group, 0, 0, bar, segments));
+        QVERIFY(std::max(bar.width, bar.height) > 300);
+        QCOMPARE(comp.shownViewBounds(vid).intersected(bar), bar);
+        config.fraction = 0.5f;
+        comp.setTabIndicatorConfig(config);
+        comp.cancelLayoutCrossfade(vid);
+        EffectsConfig fx = comp.effectsConfig();
+        fx.animationsEnabled = false;
+        comp.setEffectsConfig(fx);
+    }
+    first.destroy();
+    second.destroy();
+}
+
+// The morph gives the place of the window, and the transform scales the window around the center of that place.
+void Phase12EffectsTest::transformAppliesAfterTheMorph()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-order", {makeOutputSpec(640, 480)}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 400, 300, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const LayoutCrossfadeState* cf = scene.morph(vid, RectI{0, 0, 400, 300}, RectI{200, 160, 400, 300}, 0);
+    QVERIFY(cf != nullptr);
+    comp.startViewTransform2D(vid, 0.5f, 0.5f, 0.5f, 200);
+    (void)comp.advanceEffects(MorphScene::kStartNs + 60'000'000ULL);
+    cf = comp.activeLayoutCrossfadeForView(vid);
+    const Transform2DState* const tr = comp.activeTransform2DForView(vid);
+    QVERIFY(cf != nullptr && tr != nullptr);
+    QVERIFY(tr->curScaleX > 0.5f && tr->curScaleX < 1.0f);
+    const RectI shown = cf->interpolatedRect();
+    const double w = shown.width * static_cast<double>(tr->curScaleX);
+    const double h = shown.height * static_cast<double>(tr->curScaleY);
+    const double x = shown.x + (shown.width - w) / 2;
+    const double y = shown.y + (shown.height - h) / 2;
+    const OutputFramePlan plan = scene.plan(comp.outputs().ids().front());
+    const RectI drawn = drawnRect(plan, comp.views().hot(vid)->surface);
+    QCOMPARE_LE(std::abs(drawn.x - x), 1.0);
+    QCOMPARE_LE(std::abs(drawn.y - y), 1.0);
+    QCOMPARE_LE(std::abs(drawn.width - w), 1.0);
+    QCOMPARE_LE(std::abs(drawn.height - h), 1.0);
+    // The snapshot has the size of the window and no shadows, so it is at the same place. The damage of the step covers
+    // both.
+    RectI snapshot;
+    for (const QuadDrawItem& item : plan.draws) {
+        if (item.op == DrawOpKind::ExternalTexture) {
+            snapshot = snapshot.united(item.dstPixels);
+        }
+    }
+    QCOMPARE(snapshot, drawn);
+    QCOMPARE(comp.shownViewBounds(vid).intersected(drawn), drawn);
+    win.destroy();
+}
+
+// A composite is upright and has its alpha, whatever the buffer of the client is. A copy has the form of the buffer at
+// the time of the capture.
+void Phase12EffectsTest::morphDrawsTheSnapshotAsItWasCaptured()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-form", {makeOutputSpec(640, 480)}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 200, 150, 0xFFCC3344u, false, WL_SHM_FORMAT_XRGB8888));
+    const ViewId vid = comp.views().ids().front();
+    for (const bool composite : {true, false}) {
+        scene.capture = SnapshotCaptureResult{};
+        scene.capture.textureId = 78;
+        scene.capture.isComposite = composite;
+        scene.capture.bufferTransform = composite ? 0 : WL_OUTPUT_TRANSFORM_90;
+        scene.capture.formatFlags = composite ? QuadFormatFlags::None : QuadFormatFlags::YInvert;
+        scene.capture.frameRect = RectI{20, 20, 200, 150};
+        scene.capture.canvasRect = scene.capture.frameRect;
+        QVERIFY(scene.morph(vid, RectI{20, 20, 200, 150}, RectI{200, 160, 400, 300}) != nullptr);
+        const OutputFramePlan plan = scene.plan(comp.outputs().ids().front());
+        const auto snapshot = std::ranges::find(plan.draws, DrawOpKind::ExternalTexture, &QuadDrawItem::op);
+        QVERIFY(snapshot != plan.draws.end());
+        QCOMPARE(snapshot->bufferTransform, scene.capture.bufferTransform);
+        QVERIFY(snapshot->formatFlags == scene.capture.formatFlags);
+        comp.cancelLayoutCrossfade(vid);
+        EffectsConfig fx = comp.effectsConfig();
+        fx.animationsEnabled = false;
+        comp.setEffectsConfig(fx);
+    }
+    win.destroy();
+}
+
+// The blur region of the client is behind the window where the morph and the transform show it.
+void Phase12EffectsTest::morphBlursBehindTheShownWindow()
+{
+#ifndef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+    QSKIP("Built without ext-background-effect-v1");
+#else
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-morph-blur", {makeOutputSpec(640, 480)}));
+    EffectsConfig fx = comp.effectsConfig();
+    fx.blurEnabled = true;
+    fx.blurRadiusPx = 12;
+    fx.blurStrength = 1.0f;
+    comp.setEffectsConfig(fx);
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 400, 300, 0x30080808u));
+    const ViewId vid = comp.views().ids().front();
+    ext_background_effect_surface_v1* const bg =
+        ext_background_effect_manager_v1_get_background_effect(scene.client.bgEffectMgr, win.surface);
+    wl_region* const band = wl_compositor_create_region(scene.client.compositor);
+    wl_region_add(band, 0, 0, 400, 100);
+    ext_background_effect_surface_v1_set_blur_region(bg, band);
+    wl_region_destroy(band);
+    wl_surface_commit(win.surface);
+    pumpWayland(scene.client.display, comp, 6);
+    // The client still draws its old size, and all of its content stretches to the shown frame.
+    const RectI content{200, 160, 400, 300};
+    const RectI target{200, 160, 200, 150};
+    const LayoutCrossfadeState* const cf = scene.morph(vid, RectI{20, 20, 400, 300}, target);
+    QVERIFY(cf != nullptr);
+    const RectI shown = cf->interpolatedRect();
+    {
+        const OutputFramePlan plan = scene.plan(comp.outputs().ids().front());
+        QCOMPARE(plan.blurClipRectsPx.size(), std::size_t{1});
+        QCOMPARE(plan.blurClipRectsPx[0], stretchedIn(RectI{200, 160, 400, 100}, content, shown));
+    }
+    comp.startViewTransform2D(vid, 0.5f, 0.5f, 0.5f, 200);
+    {
+        const Transform2DState* const tr = comp.activeTransform2DForView(vid);
+        QVERIFY(tr != nullptr && tr->movesOrScales());
+        const OutputFramePlan plan = scene.plan(comp.outputs().ids().front());
+        const RectI window = drawnRect(plan, comp.views().hot(vid)->surface);
+        QVERIFY(window.width < shown.width);
+        QCOMPARE(plan.blurClipRectsPx.size(), std::size_t{1});
+        QCOMPARE(plan.blurClipRectsPx[0].x, window.x);
+        QCOMPARE(plan.blurClipRectsPx[0].y, window.y);
+        QCOMPARE(plan.blurClipRectsPx[0].width, window.width);
+        QCOMPARE_LE(std::abs(plan.blurClipRectsPx[0].height - window.height / 3), 1);
+    }
+    {
+        // A crop with round corners has them at the part of the content that is shown, and not at the frame at rest.
+        const ViewHot* const vh = comp.views().hot(vid);
+        comp.applyTransactionViewGeometry(vid, target, /*cropLateClient=*/true, 1);
+        comp.scene().setCornerRadii(comp.surfaces().hot(vh->surface)->contentNode, {8, 8, 8, 8}, 0);
+        (void)comp.advanceEffects(MorphScene::kStartNs + 60'000'000ULL);
+        QCOMPARE(comp.scene().hot(vh->blurNode)->cutoutLocalGeometry.width,
+                 static_cast<std::int32_t>(std::lround(400.0 / cf->liveShareX)));
+    }
+    ext_background_effect_surface_v1_destroy(bg);
+    win.destroy();
+#endif
+}
+
+// The client sees one move from the old output to the new one, not a visit to each output that the morph crosses.
+void Phase12EffectsTest::morphDoesNotChangeTheOutputsOfTheSurface()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-member", {specAt("A", {0, 0, 320, 240}), specAt("B", {320, 0, 320, 240})}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 100, 80, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const OutputId b = outputAt(comp, 320, 0);
+    for (const bool pack : {false, true}) {
+        const LayoutCrossfadeState* const cf = scene.morph(vid, RectI{20, 20, 100, 80}, RectI{400, 20, 100, 80}, 0);
+        QVERIFY(cf != nullptr);
+        comp.setLayoutCrossfadeDrawnByPack(vid, pack);
+        QVERIFY(cf->interpolatedRect().right64() < 320);
+        updateGlobalSurfaceVisibility(comp);
+        const SurfaceHot* const sh = comp.surfaces().hot(comp.views().hot(vid)->surface);
+        QCOMPARE(sh->committed.primaryOutput, b);
+        QCOMPARE(sh->committed.activeOutputsMask, std::uint64_t{1} << comp.outputs().hot(b)->bitIndex);
+        comp.cancelLayoutCrossfade(vid);
+        EffectsConfig fx = comp.effectsConfig();
+        fx.animationsEnabled = false;
+        comp.setEffectsConfig(fx);
+    }
+    win.destroy();
+}
+
+// Without a pack, the window is drawn on the output that it leaves for as long as it is there.
+void Phase12EffectsTest::morphDrawsOnEachOutputThatItReaches()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-two", {specAt("A", {0, 0, 320, 240}), specAt("B", {320, 0, 320, 240})}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 100, 80, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const SurfaceId surface = comp.views().hot(vid)->surface;
+    const OutputId a = outputAt(comp, 0, 0);
+    const OutputId b = outputAt(comp, 320, 0);
+    const LayoutCrossfadeState* const cf = scene.morph(vid, RectI{200, 20, 100, 80}, RectI{400, 20, 100, 80}, 20);
+    QVERIFY(cf != nullptr);
+    const RectI shown = cf->interpolatedRect();
+    QVERIFY(shown.x < 320 && shown.right64() > 320);
+    QCOMPARE(drawnRect(scene.plan(a), surface), shown);
+    QCOMPARE(drawnRect(scene.plan(b), surface), (RectI{shown.x - 320, shown.y, shown.width, shown.height}));
+    (void)comp.advanceEffects(MorphScene::kStartNs + 150'000'000ULL);
+    QVERIFY(comp.activeLayoutCrossfadeForView(vid)->interpolatedRect().x >= 320);
+    QVERIFY(drawnRect(scene.plan(a), surface).isEmpty());
+    QVERIFY(!drawnRect(scene.plan(b), surface).isEmpty());
+    win.destroy();
+}
+
+// A pack draws on the outputs of the old and the new rect. An output that only their common bounds reach gets nothing,
+// and a wobbly mesh does not take the pack away.
+void Phase12EffectsTest::packDrawsOnlyWhereItsRectsReach()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init(
+        "phosphor-p12-l-shape",
+        {specAt("A", {0, 0, 320, 240}), specAt("B", {320, 240, 320, 240}), specAt("C", {320, 0, 320, 240})}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 100, 80, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const SurfaceId surface = comp.views().hot(vid)->surface;
+    QVERIFY(scene.morph(vid, RectI{20, 20, 100, 80}, RectI{420, 300, 100, 80}, 199) != nullptr);
+    comp.setLayoutCrossfadeDrawnByPack(vid, true);
+    const auto drawsWindow = [&](const OutputId output) {
+        const OutputFramePlan plan = scene.plan(output);
+        return std::ranges::any_of(plan.draws, [&](const QuadDrawItem& item) {
+            return item.surface == surface;
+        });
+    };
+    const OutputId left = outputAt(comp, 0, 0);
+    const OutputId entered = outputAt(comp, 320, 240);
+    const OutputId between = outputAt(comp, 320, 0);
+    QVERIFY(left.isValid() && entered.isValid() && between.isValid());
+    QVERIFY(drawsWindow(left));
+    QVERIFY(drawsWindow(entered));
+    QVERIFY(!drawsWindow(between));
+
+    EffectsConfig fx = comp.effectsConfig();
+    fx.wobblyEnabled = true;
+    comp.setEffectsConfig(fx);
+    // The mesh of a move still swings when the layout changes.
+    comp.cancelLayoutCrossfade(vid);
+    comp.injectPointerMotionAbsolute(10, 430.0, 310.0);
+    QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
+    comp.injectPointerMotionAbsolute(26, 470.0, 340.0);
+    comp.endInteractiveGrab(false);
+    QVERIFY(comp.setViewGeometry(vid, RectI{20, 20, 100, 80}, false));
+    comp.cancelLayoutCrossfade(vid);
+    QVERIFY(comp.setViewGeometry(vid, RectI{420, 300, 100, 80}, false));
+    comp.setLayoutCrossfadeDrawnByPack(vid, true);
+    QVERIFY(comp.activeWobblyForView(vid) != nullptr);
+    QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+    QVERIFY(drawsWindow(left));
+    win.destroy();
+}
+
+// A surface has its own plane only when nothing is above it. A window that morphs is where it is shown.
+void Phase12EffectsTest::aMorphOverAPlaneCandidateBlocksThePlane()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-plane", {makeOutputSpec(640, 480)}));
+    comp.setDecorationMode(DecorationMode::ClientSide);
+    TestToplevel video;
+    QVERIFY(video.map(scene.client, comp, 100, 80, 0xFF000000u, false, WL_SHM_FORMAT_XRGB8888));
+    const ViewId videoView = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(videoView, RectI{20, 20, 100, 80}, false));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 100, 80, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().back();
+    QVERIFY(vid != videoView);
+    // The plan only reads the state of the buffer, so the picture does not have to be a real dma-buf.
+    SurfaceHot* const sh = comp.surfaces().hot(comp.views().hot(videoView)->surface);
+    sh->committed.isShm = false;
+    sh->committed.isDmabuf = true;
+    sh->committed.drmFormat = 0x34325258; // DRM_FORMAT_XRGB8888
+    const OutputId out = comp.outputs().ids().front();
+    const auto planeOf = [&] {
+        OutputDamageRing::DamageList full;
+        full.add(RectI{0, 0, 640, 480});
+        auto list = comp.frameArena().makeVector<DrawListEntry>(64);
+        comp.scene().flatten(comp.scene().root(), RectI{0, 0, 640, 480}, list, RectI{},
+                             FlattenCull::KeepDrawnElsewhere);
+        auto info = comp.frameArena().makeVector<DrawVisibilityInfo>(64);
+        OutputVisibilityResult result;
+        computeOutputVisibility(comp, out, list, full, info, result);
+        return queryOverlayPlane(comp, out, list, info, false, false, DebugRenderMode::None);
+    };
+    QVERIFY(comp.setViewGeometry(vid, RectI{400, 300, 100, 80}, false));
+    QVERIFY(planeOf().eligible);
+    // The window ends beside the video, and it is still above it.
+    QVERIFY(scene.morph(vid, RectI{60, 40, 100, 80}, RectI{400, 300, 100, 80}, 0) != nullptr);
+    QVERIFY(!planeOf().eligible);
+    (void)comp.advanceEffects(MorphScene::kStartNs + 150'000'000ULL);
+    QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+    QVERIFY(planeOf().eligible);
+    // The other way: the window ends above the video, and it is not there yet.
+    comp.cancelLayoutCrossfade(vid);
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = false;
+    comp.setEffectsConfig(fx);
+    QVERIFY(scene.morph(vid, RectI{400, 300, 100, 80}, RectI{60, 40, 100, 80}, 0) != nullptr);
+    QVERIFY(planeOf().eligible);
+    sh->committed.isDmabuf = false;
+    sh->committed.isShm = true;
+    win.destroy();
+    video.destroy();
+}
+
+void Phase12EffectsTest::aCancelledMorphLeavesTheSceneAsItWas()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-cancel", {makeOutputSpec(640, 480)}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 100, 80, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    const SurfaceId surface = comp.views().hot(vid)->surface;
+    const RectI target{400, 300, 100, 80};
+    const RectI elsewhere{0, 0, 200, 200}; // The target is not in it.
+    const auto holdsWindow = [&](FlattenCull cull) {
+        auto list = comp.frameArena().makeVector<DrawListEntry>(64);
+        comp.scene().flatten(comp.scene().root(), elsewhere, list, RectI{}, cull);
+        return std::ranges::contains(list, surface, &DrawListEntry::surface);
+    };
+    QVERIFY(scene.morph(vid, RectI{20, 20, 100, 80}, target) != nullptr);
+    QVERIFY(holdsWindow(FlattenCull::KeepDrawnElsewhere));
+    QVERIFY(!holdsWindow(FlattenCull::ByGeometry));
+    comp.cancelLayoutCrossfade(vid);
+    QVERIFY(!holdsWindow(FlattenCull::KeepDrawnElsewhere));
+    QCOMPARE(drawnRect(scene.plan(comp.outputs().ids().front()), surface), target);
+    // The end of a morph clears it too.
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = false;
+    comp.setEffectsConfig(fx);
+    QVERIFY(scene.morph(vid, RectI{20, 20, 100, 80}, target) != nullptr);
+    (void)comp.advanceEffects(MorphScene::kStartNs + 250'000'000ULL);
+    QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
+    QVERIFY(!holdsWindow(FlattenCull::KeepDrawnElsewhere));
+    QCOMPARE(drawnRect(scene.plan(comp.outputs().ids().front()), surface), target);
+    win.destroy();
+}
 
 void Phase12EffectsTest::analyticShadowGaussianAndCutout()
 {
@@ -985,6 +2764,456 @@ void Phase12EffectsTest::layoutCrossfadeAndDragCancel()
     client.disconnect();
 }
 
+void Phase12EffectsTest::retargetedMorphKeepsTheShownContent_data()
+{
+    QTest::addColumn<bool>("shadows");
+    QTest::addColumn<bool>("subsurface");
+    QTest::addColumn<bool>("cropped");
+    QTest::newRow("plain") << false << false << false;
+    QTest::newRow("client shadows") << true << false << false;
+    QTest::newRow("subsurface") << false << true << false;
+    QTest::newRow("cropped") << false << false << true;
+}
+
+// A layout change in the middle of a morph departs from the rect that is on the screen. The client is late here: it did
+// not draw the size of any change yet, and its content must still fill the shown rect.
+void Phase12EffectsTest::retargetedMorphKeepsTheShownContent()
+{
+    QFETCH(bool, shadows);
+    QFETCH(bool, subsurface);
+    QFETCH(bool, cropped);
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(640, 480)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-retarget"));
+    QVERIFY(!comp.outputs().ids().empty());
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(comp.outputs().ids().front(), 640, 480);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    const RectI content = shadows ? RectI{10, 6, 200, 150} : RectI{0, 0, 200, 150};
+    const std::int32_t surfaceW = shadows ? 224 : 200;
+    const std::int32_t surfaceH = shadows ? 176 : 150;
+    TestToplevel win;
+    if (shadows) {
+        win.windowGeometry = content;
+    }
+    QVERIFY(win.map(client, comp, surfaceW, surfaceH, 0xFFCC3344u, /*requestSsd=*/false));
+    QVERIFY(!comp.views().ids().empty());
+    const ViewId vid = comp.views().ids().front();
+    wl_surface* childSurface = nullptr;
+    wl_subsurface* child = nullptr;
+    ShmClientBuffer childBuf;
+    if (subsurface) {
+        QVERIFY(client.subcompositor != nullptr);
+        childSurface = wl_compositor_create_surface(client.compositor);
+        child = wl_subcompositor_get_subsurface(client.subcompositor, childSurface, win.surface);
+        wl_subsurface_set_position(child, 10, 10);
+        QVERIFY(childBuf.create(client.shm, 30, 20, 0xFFE02020u, WL_SHM_FORMAT_ARGB8888));
+        wl_surface_attach(childSurface, childBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(childSurface, 0, 0, 30, 20);
+        wl_surface_commit(childSurface);
+        wl_surface_commit(win.surface);
+        pumpWayland(client.display, comp, 6);
+    }
+    QVERIFY(comp.setViewGeometry(vid, RectI{40, 40, 200, 150}, /*interactive=*/false));
+    QCOMPARE(renderer.renderFrame(comp, 0, true), std::uint32_t{1});
+
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = true;
+    fx.layoutTransitionMs = 200;
+    comp.setEffectsConfig(fx);
+    std::uint64_t nowNs = 5'000'000'000ULL;
+    comp.setClockOverrideNs(nowNs);
+    QVERIFY(comp.setViewGeometry(vid, RectI{200, 160, 400, 300}, /*interactive=*/false));
+
+    // The rect of the content in the snapshot. What is around it keeps its size. A copy holds the surface alone. A
+    // composite also holds the whole captured frame, and a crop hides what is outside that frame.
+    // What the crop showed at the last capture.
+    RectI cropAtCapture = content;
+    const auto contentRect = [&](const LayoutCrossfadeState& cf, const RectI& capturedFrame) {
+        const bool composite = subsurface || cropped;
+        const std::int32_t capturedW = composite ? std::max(surfaceW, capturedFrame.width) : surfaceW;
+        const std::int32_t capturedH = composite ? std::max(surfaceH, capturedFrame.height) : surfaceH;
+        const std::int32_t drawnW = cropped ? std::min(content.width, cropAtCapture.width) : content.width;
+        const std::int32_t drawnH = cropped ? std::min(content.height, cropAtCapture.height) : content.height;
+        const RectI canvas = cf.interpolatedCanvasRect();
+        return RectI{canvas.x + content.x, canvas.y + content.y, canvas.width - (capturedW - drawnW),
+                     canvas.height - (capturedH - drawnH)};
+    };
+    const auto near = [](const RectI& a, const RectI& b) {
+        return std::abs(a.x - b.x) <= 1 && std::abs(a.y - b.y) <= 1 && std::abs(a.width - b.width) <= 1
+            && std::abs(a.height - b.height) <= 1;
+    };
+    // The first change is in the middle of the path: the same morph goes on, and its end glides. The second change is
+    // after the path and before the end of the glide: a new morph starts. The two rounds end at a small frame and at a
+    // large one, because the capture of a late client is different there.
+    std::uint64_t frame = 100;
+    RectI capturedFrame{40, 40, 200, 150};
+    const std::array<std::array<RectI, 2>, 2> rounds{
+        {{RectI{20, 260, 100, 80}, RectI{300, 40, 300, 240}}, {RectI{200, 160, 400, 300}, RectI{20, 260, 100, 80}}}};
+    for (const auto& [middle, next] : rounds) {
+        nowNs += 60'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        QCOMPARE(renderer.renderFrame(comp, frame++, true), std::uint32_t{1});
+        const LayoutCrossfadeState* cf = comp.activeLayoutCrossfadeForView(vid);
+        QVERIFY(cf != nullptr);
+        const RectI start = cf->fromRect;
+        const RectI shown = cf->interpolatedRect();
+        const RectI shownContent = contentRect(*cf, capturedFrame);
+        const float progress = cf->progress;
+        QVERIFY(shown != cf->fromRect && shown != cf->toRect);
+        QVERIFY(comp.setViewGeometry(vid, middle, /*interactive=*/false));
+        QCOMPARE(renderer.renderFrame(comp, frame++, true), std::uint32_t{1});
+        cf = comp.activeLayoutCrossfadeForView(vid);
+        QVERIFY(cf != nullptr);
+        QCOMPARE(cf->fromRect, start);
+        QCOMPARE(cf->toRect, middle);
+        QCOMPARE(cf->progress, progress);
+        QCOMPARE(cf->interpolatedRect(), shown);
+        QCOMPARE(contentRect(*cf, capturedFrame), shownContent);
+
+        nowNs += 150'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        QCOMPARE(renderer.renderFrame(comp, frame++, true), std::uint32_t{1});
+        cf = comp.activeLayoutCrossfadeForView(vid);
+        QVERIFY(cf != nullptr);
+        QVERIFY(cf->pathDone && cf->gliding);
+        const RectI late = cf->interpolatedRect();
+        RectI lateContent = contentRect(*cf, capturedFrame);
+        QVERIFY(late != middle);
+        if (cropped) {
+            comp.cropViewUntilLayoutCompletes(vid);
+            // The new picture holds what the crop shows now, at the scale that the content has now.
+            const double oldWidth = std::min(content.width, cropAtCapture.width);
+            const double oldHeight = std::min(content.height, cropAtCapture.height);
+            cropAtCapture.width = static_cast<std::int32_t>(std::lround(content.width / cf->liveShareX));
+            cropAtCapture.height = static_cast<std::int32_t>(std::lround(content.height / cf->liveShareY));
+            lateContent.width = static_cast<std::int32_t>(
+                std::lround(lateContent.width * std::min(content.width, cropAtCapture.width) / oldWidth));
+            lateContent.height = static_cast<std::int32_t>(
+                std::lround(lateContent.height * std::min(content.height, cropAtCapture.height) / oldHeight));
+        }
+        capturedFrame = middle;
+        QVERIFY(comp.setViewGeometry(vid, next, /*interactive=*/false));
+        cf = comp.activeLayoutCrossfadeForView(vid);
+        QVERIFY(cf != nullptr);
+        QCOMPARE(cf->fromRect, late);
+        QCOMPARE(cf->toRect, next);
+        QCOMPARE(cf->interpolatedRect(), late);
+        const RectI kept = contentRect(*cf, capturedFrame);
+        QVERIFY2(near(kept, lateContent),
+                 qPrintable(QStringLiteral("%1x%2 at %3,%4, and before %5x%6 at %7,%8")
+                                .arg(kept.width)
+                                .arg(kept.height)
+                                .arg(kept.x)
+                                .arg(kept.y)
+                                .arg(lateContent.width)
+                                .arg(lateContent.height)
+                                .arg(lateContent.x)
+                                .arg(lateContent.y)));
+    }
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+
+    if (child) {
+        wl_subsurface_destroy(child);
+        wl_surface_destroy(childSurface);
+        childBuf.destroy();
+    }
+    win.destroy();
+    client.disconnect();
+}
+
+// A client that misses a whole morph shows its content at its own size in the next frame. The morphs after that keep
+// the content where it is, and do not stretch it over the frame.
+void Phase12EffectsTest::morphOfAClientThatStaysLateKeepsItsContent()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(640, 480)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-late"));
+    QVERIFY(!comp.outputs().ids().empty());
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(comp.outputs().ids().front(), 640, 480);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel win;
+    QVERIFY(win.map(client, comp, 200, 150, 0xFFCC3344u, /*requestSsd=*/false));
+    QVERIFY(!comp.views().ids().empty());
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{40, 40, 200, 150}, /*interactive=*/false));
+    QCOMPARE(renderer.renderFrame(comp, 0, true), std::uint32_t{1});
+
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = true;
+    fx.layoutTransitionMs = 200;
+    comp.setEffectsConfig(fx);
+    comp.setClockOverrideNs(5'000'000'000ULL);
+    QVERIFY(comp.setViewGeometry(vid, RectI{200, 160, 400, 300}, /*interactive=*/false));
+    comp.setClockOverrideNs(5'300'000'000ULL);
+    QCOMPARE(renderer.renderFrame(comp, 300, true), std::uint32_t{1});
+    QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
+
+    QVERIFY(comp.setViewGeometry(vid, RectI{20, 20, 600, 420}, /*interactive=*/false));
+    const LayoutCrossfadeState* cf = comp.activeLayoutCrossfadeForView(vid);
+    QVERIFY(cf != nullptr);
+    QCOMPARE(cf->interpolatedCanvasRect(), (RectI{200, 160, 200, 150}));
+    comp.setClockOverrideNs(5'360'000'000ULL);
+    QCOMPARE(renderer.renderFrame(comp, 360, true), std::uint32_t{1});
+    cf = comp.activeLayoutCrossfadeForView(vid);
+    QVERIFY(cf != nullptr);
+    const RectI shown = cf->interpolatedRect();
+    const RectI canvas = cf->interpolatedCanvasRect();
+    QVERIFY(shown != cf->fromRect && shown != cf->toRect);
+
+    QVERIFY(comp.setViewGeometry(vid, RectI{300, 100, 220, 180}, /*interactive=*/false));
+    QCOMPARE(renderer.renderFrame(comp, 361, true), std::uint32_t{1});
+    cf = comp.activeLayoutCrossfadeForView(vid);
+    QVERIFY(cf != nullptr);
+    QCOMPARE(cf->interpolatedRect(), shown);
+    QCOMPARE(cf->toRect, (RectI{300, 100, 220, 180}));
+    const RectI kept = cf->interpolatedCanvasRect();
+    QCOMPARE_LE(std::abs(kept.x - canvas.x), 1);
+    QCOMPARE_LE(std::abs(kept.y - canvas.y), 1);
+    QCOMPARE_LE(std::abs(kept.width - canvas.width), 1);
+    QCOMPARE_LE(std::abs(kept.height - canvas.height), 1);
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+
+    win.destroy();
+    client.disconnect();
+}
+
+// Without an animation pack, the live window fades in on the rect of the morph. A second layout change then has no jump
+// from the target back to that rect.
+void Phase12EffectsTest::morphMovesTheLiveWindow()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(640, 480)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-live"));
+    QVERIFY(!comp.outputs().ids().empty());
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(comp.outputs().ids().front(), 640, 480);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel win;
+    QVERIFY(win.map(client, comp, 200, 150, 0xFFCC3344u, /*requestSsd=*/false));
+    QVERIFY(!comp.views().ids().empty());
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{40, 40, 200, 150}, /*interactive=*/false));
+    QCOMPARE(renderer.renderFrame(comp, 0, true), std::uint32_t{1});
+
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = true;
+    fx.layoutTransitionMs = 200;
+    comp.setEffectsConfig(fx);
+    comp.setClockOverrideNs(5'000'000'000ULL);
+    QVERIFY(comp.setViewGeometry(vid, RectI{200, 160, 400, 300}, /*interactive=*/false));
+    comp.setClockOverrideNs(5'060'000'000ULL);
+    QCOMPARE(renderer.renderFrame(comp, 60, true), std::uint32_t{1});
+    const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+    QVERIFY(cf != nullptr);
+    const RectI shown = cf->interpolatedRect();
+    QVERIFY(shown != cf->fromRect && shown != cf->toRect);
+
+    OutputDamageRing::DamageList fullDmg;
+    fullDmg.add(RectI{0, 0, 640, 480});
+    OutputFramePlan plan(comp.frameArena().resource());
+    buildOutputFramePlan(comp, comp.outputs().ids().front(), fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
+                         comp.backgroundColor(), comp.frameArena(), plan);
+    const SurfaceId surface = comp.views().hot(vid)->surface;
+    const auto draw = std::ranges::find_if(plan.draws, [surface](const QuadDrawItem& item) {
+        return item.surface == surface && item.op == DrawOpKind::TexturedSurface;
+    });
+    QVERIFY(draw != plan.draws.end());
+    // The client is late. Its content fills the shown frame, as the snapshot of it does.
+    QCOMPARE(draw->dstPixels, shown);
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+
+    win.destroy();
+    client.disconnect();
+}
+
+// A spring moves the window past its target. The rect of the morph is the rect that the packs draw, so its position
+// follows, and its size stays at the target.
+void Phase12EffectsTest::morphPositionOvershoots()
+{
+    LayoutCrossfadeState cf;
+    cf.active = true;
+    cf.fromRect = RectI{0, 100, 200, 100};
+    cf.toRect = RectI{1000, 100, 400, 300};
+    QVERIFY(cf.applyProgress(1.02f, true));
+    QCOMPARE(cf.interpolatedRect(), (RectI{1020, 100, 400, 300}));
+    QCOMPARE(cf.liveMap(cf.toRect, cf.toRect).stretched(cf.toRect, true), cf.interpolatedRect());
+    QVERIFY(cf.applyProgress(-0.02f, true));
+    QCOMPARE(cf.interpolatedRect(), (RectI{-20, 100, 200, 100}));
+}
+
+// What is around the content (shadows, borders, buttons) moves with its edge of the window and does not stretch.
+void Phase12EffectsTest::morphKeepsTheSizeOfShadowsAndButtons()
+{
+    LayoutCrossfadeState cf;
+    cf.active = true;
+    cf.fromRect = RectI{0, 100, 200, 100};
+    cf.toRect = RectI{100, 100, 400, 300};
+    QVERIFY(cf.applyProgress(0.0f, true));
+    const RectI shown{0, 100, 200, 100};
+    const MorphMap map = cf.liveMap(cf.toRect, cf.toRect);
+    const auto moved = [](const MorphMap& m, const RectI& part, bool isContent) {
+        const auto [dx, dy] = m.movementOf(part, isContent);
+        return part.translated(dx, dy);
+    };
+    for (const bool isContent : {false, true}) {
+        // The content and its shadows of 10, 6, 14 and 20.
+        QCOMPARE(map.stretched(RectI{90, 94, 424, 326}, isContent), (RectI{-10, 94, 224, 126}));
+        // The middle of the content stretches.
+        QCOMPARE(map.stretched(RectI{200, 175, 200, 150}, isContent), (RectI{50, 125, 100, 50}));
+    }
+    // The title bar spans the window. The buttons keep their size and their distance from the nearest side.
+    QCOMPARE(map.stretched(RectI{100, 70, 400, 30}, false), (RectI{0, 70, shown.width, 30}));
+    QCOMPARE(moved(map, RectI{464, 71, 28, 28}, false), (RectI{164, 71, 28, 28}));
+    QCOMPARE(moved(map, RectI{108, 71, 28, 28}, false), (RectI{8, 71, 28, 28}));
+    // A menu that opens in the content stays at its point of the content.
+    QCOMPARE(moved(map, RectI{200, 175, 300, 300}, true), (RectI{50, 125, 300, 300}));
+
+    // The client committed a frame that is 8 pixels narrower than the target. The title bar still spans the window.
+    const MorphMap narrower = cf.liveMap(RectI{100, 100, 392, 300}, RectI{0, 0, 392, 300});
+    QCOMPARE(narrower.stretched(RectI{100, 70, 392, 30}, false), (RectI{0, 70, shown.width, 30}));
+
+    // A late client drew twice the size of the target, with shadows of 10. The content takes the same share of the
+    // shown frame, and the shadows keep their size.
+    cf.liveShareX = cf.liveShareY = 2.0;
+    const MorphMap late = cf.liveMap(cf.toRect, RectI{0, 0, 800, 600});
+    QCOMPARE(late.stretched(RectI{90, 90, 820, 620}, true), (RectI{-10, 90, 420, 220}));
+    // At the end, everything is where the scene has it.
+    cf.progress = 1.0f;
+    const MorphMap end = cf.liveMap(cf.toRect, RectI{0, 0, 800, 600});
+    QCOMPARE(end.stretched(RectI{90, 90, 820, 620}, true), (RectI{90, 90, 820, 620}));
+}
+
+void Phase12EffectsTest::stretchedDrawKeepsItsMargins()
+{
+    const auto same = [](const RectI& rect) {
+        return rect;
+    };
+    std::pmr::vector<QuadDrawItem> draws;
+    QuadDrawItem item;
+    item.cornerRadiiPx = {5, 6, 7, 8};
+    appendStretchedDraw(draws, item, RectI{100, 50, 224, 126}, 424, 326, StretchMargins{10, 6, 14, 20}, same);
+    QCOMPARE(draws.size(), std::size_t{9});
+    std::int64_t area = 0;
+    for (const QuadDrawItem& part : draws) {
+        area += static_cast<std::int64_t>(part.dstPixels.width) * part.dstPixels.height;
+    }
+    QCOMPARE(area, std::int64_t{224} * 126);
+    QCOMPARE(draws[0].dstPixels, (RectI{100, 50, 10, 6}));
+    QCOMPARE(draws[4].dstPixels, (RectI{110, 56, 200, 100}));
+    QCOMPARE(draws[8].dstPixels, (RectI{310, 156, 14, 20}));
+    // One pixel of a shadow is still one pixel of the texture.
+    QCOMPARE_LE(std::abs((draws[0].srcUv[2] - draws[0].srcUv[0]) * 424.0f - 10.0f), 0.01f);
+    QCOMPARE_LE(std::abs((draws[8].srcUv[2] - draws[8].srcUv[0]) * 424.0f - 14.0f), 0.01f);
+    QCOMPARE(draws[0].cornerRadiiPx, (std::array<std::uint16_t, 4>{5, 0, 0, 0}));
+    QCOMPARE(draws[4].cornerRadiiPx, (std::array<std::uint16_t, 4>{0, 0, 0, 0}));
+    QCOMPARE(draws[8].cornerRadiiPx, (std::array<std::uint16_t, 4>{0, 0, 7, 0}));
+
+    // A title bar that has no room keeps its buttons at the right and cuts the title.
+    draws.clear();
+    appendStretchedDraw(draws, item, RectI{0, 0, 150, 30}, 400, 30, StretchMargins{300, 0, 100, 0}, same);
+    QCOMPARE(draws.size(), std::size_t{2});
+    QCOMPARE(draws[0].dstPixels, (RectI{0, 0, 50, 30}));
+    QCOMPARE(draws[1].dstPixels, (RectI{50, 0, 100, 30}));
+    QCOMPARE_LE(std::abs(draws[0].srcUv[2] * 400.0f - 50.0f), 0.01f);
+    QCOMPARE_LE(std::abs(draws[1].srcUv[0] * 400.0f - 300.0f), 0.01f);
+
+    // At a fractional scale, the parts share their edges: no gap and no overlap.
+    draws.clear();
+    const auto scaled = [](const RectI& rect) {
+        const auto px = [](std::int64_t v) {
+            return static_cast<std::int64_t>(std::lround(static_cast<double>(v) * 1.25));
+        };
+        return RectI::fromEdges(px(rect.x), px(rect.y), px(rect.right64()), px(rect.bottom64()));
+    };
+    const RectI dst{101, 51, 223, 125};
+    appendStretchedDraw(draws, item, dst, 424, 326, StretchMargins{11, 7, 13, 19}, scaled);
+    QCOMPARE(draws.size(), std::size_t{9});
+    OutputDamageRing::DamageList rest;
+    rest.add(scaled(dst));
+    area = 0;
+    for (const QuadDrawItem& part : draws) {
+        area += static_cast<std::int64_t>(part.dstPixels.width) * part.dstPixels.height;
+        rest.subtract(part.dstPixels);
+    }
+    QVERIFY(rest.isEmpty());
+    QCOMPARE(area, static_cast<std::int64_t>(scaled(dst).width) * scaled(dst).height);
+
+    // A draw of a part of the texture stays inside that part. The buffer transform goes to each part.
+    draws.clear();
+    QuadDrawItem partial = item;
+    partial.srcUv = {0.25f, 0.5f, 0.75f, 1.0f};
+    partial.bufferTransform = WL_OUTPUT_TRANSFORM_90;
+    appendStretchedDraw(draws, partial, RectI{0, 0, 60, 60}, 100, 100, StretchMargins{10, 10, 10, 10}, same);
+    QCOMPARE(draws.size(), std::size_t{9});
+    QCOMPARE_LE(std::abs(draws[0].srcUv[0] - 0.25f) + std::abs(draws[0].srcUv[2] - 0.30f), 1e-5f);
+    QCOMPARE_LE(std::abs(draws[8].srcUv[1] - 0.95f) + std::abs(draws[8].srcUv[3] - 1.0f), 1e-5f);
+    QVERIFY(std::ranges::all_of(draws, [](const QuadDrawItem& part) {
+        return part.bufferTransform == WL_OUTPUT_TRANSFORM_90;
+    }));
+
+    // No margin, or no stretch, is one draw.
+    draws.clear();
+    appendStretchedDraw(draws, item, RectI{0, 0, 150, 30}, 400, 30, StretchMargins{}, same);
+    appendStretchedDraw(draws, item, RectI{0, 0, 400, 30}, 400, 30, StretchMargins{10, 0, 10, 0}, same);
+    QCOMPARE(draws.size(), std::size_t{2});
+}
+
 // A window with client-side shadows sets its window geometry inside its buffer, so its surface reaches past its
 // frame. The effects that draw or damage the surface use the surface, and the blur region stays surface-local.
 void Phase12EffectsTest::windowGeometryEffectsCoverTheShadows()
@@ -1113,12 +3342,31 @@ void Phase12EffectsTest::windowGeometryEffectsCoverTheShadows()
     const ViewHot* vh = comp.views().hot(vid);
     QVERIFY(vh != nullptr && vh->snapshotNode.isValid());
     QCOMPARE(comp.scene().globalGeometry(vh->snapshotNode), surfaceRectOf(frame));
-    comp.setClockOverrideNs(5'100'000'000ULL);
+    comp.setClockOverrideNs(5'050'000'000ULL);
     QCOMPARE(renderer.renderFrame(comp, 100), std::uint32_t{1});
     cf = comp.activeLayoutCrossfadeForView(vid);
     QVERIFY(cf != nullptr);
     QVERIFY(cf->progress > 0.1f && cf->progress < 0.95f);
     QCOMPARE(cf->interpolatedCanvasRect(), surfaceRectOf(cf->interpolatedRect()));
+    {
+        // The draws keep the shadows at their size around the shown rect, in the snapshot and in the live window.
+        const RectI shown = cf->interpolatedRect();
+        OutputDamageRing::DamageList fullDmg;
+        fullDmg.add(RectI{0, 0, 640, 480});
+        OutputFramePlan plan(comp.frameArena().resource());
+        buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
+                             comp.frameArena(), plan);
+        const auto draws = [&plan](DrawOpKind op, const RectI& dst) {
+            return std::ranges::count_if(plan.draws, [&](const QuadDrawItem& item) {
+                return item.op == op && item.dstPixels == dst;
+            });
+        };
+        const RectI topLeftShadow{shown.x - kLeft, shown.y - kTop, kLeft, kTop};
+        QCOMPARE(std::ranges::count(plan.draws, DrawOpKind::ExternalTexture, &QuadDrawItem::op), 9);
+        QCOMPARE(draws(DrawOpKind::ExternalTexture, shown), 1);
+        QCOMPARE(draws(DrawOpKind::ExternalTexture, topLeftShadow), 1);
+        QCOMPARE(draws(DrawOpKind::TexturedSurface, topLeftShadow), 1);
+    }
     QCOMPARE(comp.scene().globalGeometry(vh->snapshotNode), cf->interpolatedCanvasRect());
     comp.cancelLayoutCrossfade(vid);
     fx.animationsEnabled = false;

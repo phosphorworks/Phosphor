@@ -220,7 +220,7 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
     // A plane shows its whole buffer.
     if (cand.kind != NodeKind::Surface || !cand.surface.isValid() || !candVis.fullyOpaque || cand.opacity < 0.999f
         || !cand.crop.isEmpty() || !isZeroCorners(cand.cornerRadii)
-        || (cand.view.isValid() && compositor.viewHasNonOpaqueEffect(cand.view))) {
+        || (cand.owner.isValid() && compositor.viewHasNonOpaqueEffect(cand.owner))) {
         return plan;
     }
 
@@ -390,7 +390,7 @@ OverlayPlanePlan queryOverlayPlane(const Compositor& compositor, OutputId output
             }
             const DrawListEntry& e = drawList[i];
             if (e.kind != NodeKind::Surface || !e.surface.isValid() || e.opacity < 0.999f || !e.crop.isEmpty()
-                || !isZeroCorners(e.cornerRadii) || (e.view.isValid() && compositor.viewHasNonOpaqueEffect(e.view))) {
+                || !isZeroCorners(e.cornerRadii) || (e.owner.isValid() && compositor.viewHasNonOpaqueEffect(e.owner))) {
                 continue;
             }
             const SurfaceHot* const sh = compositor.surfaces().hot(e.surface);
@@ -417,8 +417,8 @@ OverlayPlanePlan queryOverlayPlane(const Compositor& compositor, OutputId output
             for (std::size_t j = i + 1; j < drawList.size(); ++j) {
                 // A live blur reads the pixels around it, and a surface on its own plane is not there.
                 const RectI reads = isLiveBlur(drawList[j])
-                    ? drawList[j].globalGeometry.outset(blurReachLogical(drawList[j].blur, oh->fractionalScale))
-                    : drawList[j].globalGeometry;
+                    ? visInfo[j].shownRect.outset(blurReachLogical(drawList[j].blur, oh->fractionalScale))
+                    : visInfo[j].shownRect;
                 if (visInfo[j].visible && reads.intersects(e.globalGeometry)) {
                     occludedAbove = true;
                     break;
@@ -553,7 +553,11 @@ void collectBlurLogicalRects(const Compositor& compositor, const DrawListEntry& 
                              BlurRectList& outRects) noexcept
 {
     outRects.clear();
-    const RectI blurBounds = entry.globalGeometry.intersected(clipBounds);
+    const ViewPlacement placement = viewPlacement(compositor, entry.owner);
+    const auto shown = [&](const RectI& rect) noexcept {
+        return placement.transformed(placement.morphed(entry, rect));
+    };
+    const RectI blurBounds = shown(entry.globalGeometry).intersected(clipBounds);
     if (blurBounds.isEmpty()) {
         return;
     }
@@ -579,10 +583,11 @@ void collectBlurLogicalRects(const Compositor& compositor, const DrawListEntry& 
         if (localClipped.isEmpty()) {
             continue;
         }
-        const RectI globalR = RectI::fromEdges(static_cast<std::int64_t>(localClipped.x) + originX,
-                                               static_cast<std::int64_t>(localClipped.y) + originY,
-                                               localClipped.right64() + originX, localClipped.bottom64() + originY)
-                                  .intersected(blurBounds);
+        const RectI globalR =
+            shown(RectI::fromEdges(static_cast<std::int64_t>(localClipped.x) + originX,
+                                   static_cast<std::int64_t>(localClipped.y) + originY,
+                                   localClipped.right64() + originX, localClipped.bottom64() + originY))
+                .intersected(blurBounds);
         if (!globalR.isEmpty()) {
             outRects.add(globalR);
         }
@@ -740,11 +745,13 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     }
 
     const std::size_t activeOutputs = std::max<std::size_t>(1, compositor.outputs().size());
-    const std::size_t drawListReserve = activeOutputs > 1
+    // Each output gets the nodes of every window that morphs.
+    const std::size_t drawListReserve = activeOutputs > 1 && compositor.activeLayoutCrossfades().empty()
         ? std::min(compositor.scene().nodeCount(), compositor.scene().nodeCount() / activeOutputs + 128)
         : compositor.scene().nodeCount();
     auto drawList = tempArena.makeVector<DrawListEntry>(drawListReserve);
-    compositor.scene().flatten(compositor.scene().root(), outputBounds, drawList);
+    compositor.scene().flatten(compositor.scene().root(), outputBounds, drawList, RectI{},
+                               FlattenCull::KeepDrawnElsewhere);
 
     // Only the final frame has the content of the windows, so the chips blur here and not in an offscreen pass.
     auto tabIndicators = compositor.tabIndicatorPlaces(*oh, drawList);
@@ -898,14 +905,33 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         : RectI::fromEdges(static_cast<std::int64_t>(damageExtentsLogical.x) - logicalPad,
                            static_cast<std::int64_t>(damageExtentsLogical.y) - logicalPad,
                            damageExtentsLogical.right64() + logicalPad, damageExtentsLogical.bottom64() + logicalPad);
+    // A window that moves or stretches now draws its popups and subsurfaces away from their scene geometry. A pack can
+    // draw a window itself anywhere.
+    ViewId checkedOwner; // The entries of a view follow each other.
+    bool ownerMoves = false;
+    const auto drawsElsewhere = [&](const DrawListEntry& e) noexcept {
+        if (e.ghost.isValid() || e.view.isValid()) {
+            return true;
+        }
+        if (e.owner.isValid() && e.owner != checkedOwner) {
+            checkedOwner = e.owner;
+            ownerMoves = compositor.activeLayoutCrossfadeForView(e.owner) != nullptr
+                || compositor.activeTransform2DForView(e.owner) != nullptr
+                || compositor.activeTransform3DForView(e.owner) != nullptr;
+        }
+        return e.owner.isValid() && ownerMoves;
+    };
     std::size_t estimatedDraws = 1;
     for (std::size_t i = 0; i < drawList.size(); ++i) {
         if (!visInfo[i].visible) {
             continue;
         }
         const DrawListEntry& e = drawList[i];
-        if (e.ghost.isValid() || e.view.isValid() || e.globalGeometry.intersects(damageExtentsPadded)) {
-            ++estimatedDraws;
+        if (drawsElsewhere(e) || e.globalGeometry.intersects(damageExtentsPadded)) {
+            // A texture that stretches in a morph takes up to nine draws.
+            const bool stretches = e.owner.isValid() && e.kind != NodeKind::Rect && e.kind != NodeKind::Blur
+                && compositor.activeLayoutCrossfadeForView(e.owner) != nullptr;
+            estimatedDraws += stretches ? 9 : 1;
         }
     }
 
@@ -917,7 +943,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             const std::size_t first = outPlan.draws.size();
             compositor.appendTabIndicatorDraws(*oh, oh->fractionalScale, nextIndicator->group, 0, 0, outPlan.draws,
                                                /*blurredBelow=*/true);
-            const RectI crop = compositor.viewCrop(compositor.tabGroups().hot(nextIndicator->group)->activeView);
+            const RectI crop = compositor.viewCropOn(compositor.tabGroups().hot(nextIndicator->group)->activeView, *oh);
             for (std::size_t d = first; !crop.isEmpty() && d < outPlan.draws.size(); ++d) {
                 outPlan.draws[d].cropPixels = logicalToOutputPixelsUnclamped(crop, outputBounds, oh->fractionalScale);
             }
@@ -926,6 +952,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             compositor.appendTabDropTargetDraw(*oh, 0, 0, outPlan.draws);
         }
     };
+    ViewPlacement placement; // The entries of a view follow each other.
     for (std::size_t i = 0; i < drawList.size(); ++i) {
         appendIndicatorsBelow(i);
         if (!visInfo[i].visible) {
@@ -935,7 +962,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         const DrawListEntry& e = drawList[i];
 
         // Fast reject untransformed entries strictly outside the padded logical damage extents.
-        if (!e.ghost.isValid() && !e.view.isValid() && !e.globalGeometry.intersects(damageExtentsPadded)) {
+        if (!drawsElsewhere(e) && !e.globalGeometry.intersects(damageExtentsPadded)) {
             continue;
         }
 
@@ -943,9 +970,11 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         // off-screen surfaces map their UVs cleanly and scissor clips them.
         RectI geomLogical = e.globalGeometry;
         RectI cutoutLogical = e.cutoutGlobalGeometry;
+        RectI morphedLogical = geomLogical;
+        std::array<float, 4> srcUv = e.srcUv;
+        const LayoutCrossfadeState* morph = nullptr;
         const Transform2DState* activeTr2d = nullptr;
-        double tr2dCx = 0.0;
-        double tr2dCy = 0.0;
+        const Transform3DState* activeTr3d = nullptr;
         if (e.ghost.isValid()) {
             if (const GhostHot* const gh = compositor.activeGhost(e.ghost)) {
                 const bool hasScale =
@@ -973,59 +1002,37 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                     cutoutLogical = xformRect(cutoutLogical);
                 }
             }
-        } else if (e.view.isValid()) {
-            if (const Transform2DState* const tr = compositor.activeTransform2DForView(e.view)) {
-                const bool hasScale =
-                    (std::abs(tr->curScaleX - 1.0f) > 1e-3f || std::abs(tr->curScaleY - 1.0f) > 1e-3f);
-                const bool hasOffset = (std::abs(tr->curOffsetX) > 1e-3f || std::abs(tr->curOffsetY) > 1e-3f);
-                if (hasScale || hasOffset) {
-                    if (const ViewHot* const vh = compositor.views().hot(e.view); vh && !vh->geometry.isEmpty()) {
-                        activeTr2d = tr;
-                        tr2dCx = static_cast<double>(vh->geometry.x) + static_cast<double>(vh->geometry.width) * 0.5;
-                        tr2dCy = static_cast<double>(vh->geometry.y) + static_cast<double>(vh->geometry.height) * 0.5;
-                        const double cx = tr2dCx;
-                        const double cy = tr2dCy;
-                        const auto xformRect = [&](const RectI& r) noexcept -> RectI {
-                            if (r.isEmpty()) {
-                                return r;
-                            }
-                            const double nx0 = cx + (static_cast<double>(r.x) - cx) * tr->curScaleX + tr->curOffsetX;
-                            const double ny0 = cy + (static_cast<double>(r.y) - cy) * tr->curScaleY + tr->curOffsetY;
-                            const double nx1 =
-                                cx + (static_cast<double>(r.right64()) - cx) * tr->curScaleX + tr->curOffsetX;
-                            const double ny1 =
-                                cy + (static_cast<double>(r.bottom64()) - cy) * tr->curScaleY + tr->curOffsetY;
-                            return RectI::fromEdges(static_cast<std::int64_t>(std::lround(nx0)),
-                                                    static_cast<std::int64_t>(std::lround(ny0)),
-                                                    static_cast<std::int64_t>(std::lround(nx1)),
-                                                    static_cast<std::int64_t>(std::lround(ny1)));
-                        };
-                        geomLogical = xformRect(geomLogical);
-                        cutoutLogical = xformRect(cutoutLogical);
-                    }
-                }
+        } else if (e.owner.isValid()) {
+            if (placement.view != e.owner) {
+                placement = viewPlacement(compositor, e.owner);
             }
-        }
-        const Transform3DState* activeTr3d = nullptr;
-        RectI tr3dPivotLogical;
-        RectI untransformedLogical = geomLogical;
-        if (!e.ghost.isValid() && e.view.isValid()) {
-            if (const Transform3DState* const tr3d = compositor.activeTransform3DForView(e.view);
-                tr3d && !tr3d->isIdentity()) {
-                if (const ViewHot* const vh = compositor.views().hot(e.view); vh && !vh->geometry.isEmpty()) {
-                    activeTr3d = tr3d;
-                    tr3dPivotLogical = vh->geometry;
-                    const RectI pb = tr3d->projectedBounds(vh->geometry, geomLogical);
-                    if (!pb.isEmpty()) {
-                        geomLogical = pb;
-                    }
-                    if (!cutoutLogical.isEmpty()) {
-                        const RectI pcb = tr3d->projectedBounds(vh->geometry, cutoutLogical);
-                        if (!pcb.isEmpty()) {
-                            cutoutLogical = pcb;
-                        }
-                    }
+            morph = placement.morph;
+            activeTr2d = placement.transform2D;
+            activeTr3d = placement.transform3D;
+            morphedLogical = placement.morphed(e, geomLogical);
+            if (const RectI part = placement.snapshotPart(e, morphedLogical); activeTr3d && part != morphedLogical) {
+                // A scissor cannot follow a tilted edge, so the quad itself is only the part.
+                if (part.isEmpty()) {
+                    continue;
                 }
+                const auto at = [](std::int64_t v, std::int32_t begin, std::int32_t size, float uv0, float uv1) {
+                    return uv0 + (uv1 - uv0) * static_cast<float>(static_cast<double>(v - begin) / size);
+                };
+                const RectI whole = morphedLogical;
+                srcUv = {at(part.x, whole.x, whole.width, e.srcUv[0], e.srcUv[2]),
+                         at(part.y, whole.y, whole.height, e.srcUv[1], e.srcUv[3]),
+                         at(part.right64(), whole.x, whole.width, e.srcUv[0], e.srcUv[2]),
+                         at(part.bottom64(), whole.y, whole.height, e.srcUv[1], e.srcUv[3])};
+                morphedLogical = part;
+            }
+            geomLogical = placement.transformed(morphedLogical);
+            cutoutLogical = placement.transformed(placement.morphed(e, cutoutLogical));
+        }
+        const RectI untransformedLogical = geomLogical;
+        if (activeTr3d) {
+            geomLogical = placement.projected(geomLogical);
+            if (!cutoutLogical.isEmpty()) {
+                cutoutLogical = placement.projected(cutoutLogical);
             }
         }
         const WobblyMesh* wobblyMesh = nullptr;
@@ -1055,9 +1062,67 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         const RectI quad3dBasePx = activeTr3d ? toOutputPx(untransformedLogical) : dstPx;
         // Filter against expanded framebuffer-pixel damage so fractional-scale
         // 1px clear expansion never leaves abutting surfaces unredrawn.
-        if (dstPx.isEmpty() || !outPlan.renderDamagePx.intersects(dstPx)) {
+        // A pack that draws the morph replaces the draw of the surface, also on an output that the window left.
+        const bool packDrawsHere = morph && morph->drawnByPack && e.kind == NodeKind::Surface;
+        if (dstPx.isEmpty() || (!packDrawsHere && !outPlan.renderDamagePx.intersects(dstPx))) {
             continue;
         }
+
+        // In a morph, the shadows, the borders, the corners and the title keep their size. Only the content stretches.
+        const auto appendTextured = [&](const QuadDrawItem& textured) {
+            if (!morph || activeTr3d || wobblyMesh) {
+                outPlan.draws.push_back(textured);
+                return;
+            }
+            StretchMargins margins;
+            std::int32_t sourceWidth = e.globalGeometry.width;
+            std::int32_t sourceHeight = e.globalGeometry.height;
+            const ViewHot* const vh = compositor.views().hot(e.owner);
+            if (e.kind == NodeKind::Snapshot) {
+                margins = {morph->canvasLeft, morph->canvasTop, morph->canvasRight, morph->canvasBottom};
+                sourceWidth = morph->canvasLeft + morph->contentWidth + morph->canvasRight;
+                sourceHeight = morph->canvasTop + morph->contentHeight + morph->canvasBottom;
+            } else if (vh && e.node == vh->ssdTitleBarTexNode) {
+                std::int32_t titleLeft = 0;
+                std::int32_t titleRight = 0;
+                (void)computeSsdButtonLayout(sourceWidth, sourceHeight, compositor.decorationStyle(), titleLeft,
+                                             titleRight);
+                margins = {titleRight, 0, sourceWidth - titleRight, 0};
+            } else {
+                const RectI& inner =
+                    e.surface.isValid() ? placement.morphMap.contentFrom : placement.morphMap.frameFrom;
+                margins = {RectI::clampInt32(static_cast<std::int64_t>(inner.x) - e.globalGeometry.x),
+                           RectI::clampInt32(static_cast<std::int64_t>(inner.y) - e.globalGeometry.y),
+                           RectI::clampInt32(e.globalGeometry.right64() - inner.right64()),
+                           RectI::clampInt32(e.globalGeometry.bottom64() - inner.bottom64())};
+                if (vh && e.node == vh->ssdFrameTexNode) {
+                    const WindowBorder border = compositor.decorationStyle().resolvedBorder(
+                        vh->borderRule, compositor.isViewTiled(e.view), compositor.activeView() == e.view,
+                        compositor.isViewMaximized(e.view), vh->urgent);
+                    const std::int32_t reach = std::ranges::max(border.frameRadii);
+                    margins.left += reach;
+                    margins.top += reach;
+                    margins.right += reach;
+                    margins.bottom += reach;
+                }
+            }
+            // A rounded corner is in one part, so a margin has at least the size of its corners.
+            if (e.kind != NodeKind::Snapshot) {
+                const auto fitCorners = [&e](std::int32_t& margin, std::size_t a, std::size_t b) noexcept {
+                    if (margin > 0) {
+                        margin = std::max<std::int32_t>(margin, std::max(e.cornerRadii[a], e.cornerRadii[b]));
+                    }
+                };
+                fitCorners(margins.left, 0, 3);
+                fitCorners(margins.top, 0, 1);
+                fitCorners(margins.right, 1, 2);
+                fitCorners(margins.bottom, 2, 3);
+            }
+            appendStretchedDraw(outPlan.draws, textured, morphedLogical, sourceWidth, sourceHeight, margins,
+                                [&](const RectI& rect) noexcept {
+                                    return toOutputPx(placement.transformed(rect));
+                                });
+        };
 
         const auto promoteItemToQuad3D = [&](QuadDrawItem& qItem, bool quadOpaque) noexcept {
             if (!activeTr3d || quad3dBasePx.isEmpty()) {
@@ -1069,7 +1134,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             qItem.opaque = quadOpaque && qItem.opacity >= 0.999f;
             qItem.quad3DIndex = static_cast<std::int32_t>(outPlan.quad3Ds.size());
             outPlan.quad3Ds.push_back(
-                Quad3DData::fromTransform3D(*activeTr3d, tr3dPivotLogical, outputBounds, oh->fractionalScale));
+                Quad3DData::fromTransform3D(*activeTr3d, placement.pivot, outputBounds, oh->fractionalScale));
             outPlan.needsDepthBuffer = true;
         };
 
@@ -1077,10 +1142,23 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         item.node = e.node;
         item.surface = e.surface;
         item.dstPixels = dstPx;
-        if (!e.crop.isEmpty()) {
-            item.cropPixels = toOutputPx(e.crop);
+        RectI crop = placement.cropOn(oh->bitIndex, e);
+        if (!activeTr3d && placement.cropsSnapshot && e.kind == NodeKind::Snapshot && e.owner == placement.view) {
+            // Without a tilt, a scissor at the shown frame is the exact edge, also for the parts of a stretched draw.
+            const RectI frame = placement.transformed(placement.pivot);
+            crop = crop.isEmpty() ? frame : crop.intersected(frame);
+            if (crop.isEmpty()) {
+                continue;
+            }
         }
-        item.srcUv = e.srcUv;
+        if (!crop.isEmpty()) {
+            item.cropPixels = toOutputPx(crop);
+            if (item.cropPixels.isEmpty()) {
+                // Less than one pixel is left. An empty crop would show all of the draw.
+                continue;
+            }
+        }
+        item.srcUv = srcUv;
         item.opacity = e.opacity;
         item.opaque = visInfo[i].fullyOpaque;
         item.analyticShadow = compositor.effectsConfig().analyticShadows;
@@ -1146,27 +1224,10 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             if (e.surface.isValid()) {
                 if (const SurfaceCold* const sc = compositor.surfaces().cold(e.surface);
                     sc && !sc->committedRegions.blurRegion.isEmpty()) {
-                    collectBlurLogicalRects(compositor, e, e.globalGeometry, blurLogicalRects);
+                    collectBlurLogicalRects(compositor, e, untransformedLogical, blurLogicalRects);
                     BlurRectList clipPxList;
                     for (std::size_t b = 0; b < blurLogicalRects.size(); ++b) {
-                        RectI br = blurLogicalRects[b];
-                        if (activeTr2d) {
-                            const double nx0 = tr2dCx + (static_cast<double>(br.x) - tr2dCx) * activeTr2d->curScaleX
-                                + activeTr2d->curOffsetX;
-                            const double ny0 = tr2dCy + (static_cast<double>(br.y) - tr2dCy) * activeTr2d->curScaleY
-                                + activeTr2d->curOffsetY;
-                            const double nx1 = tr2dCx
-                                + (static_cast<double>(br.right64()) - tr2dCx) * activeTr2d->curScaleX
-                                + activeTr2d->curOffsetX;
-                            const double ny1 = tr2dCy
-                                + (static_cast<double>(br.bottom64()) - tr2dCy) * activeTr2d->curScaleY
-                                + activeTr2d->curOffsetY;
-                            br = RectI::fromEdges(static_cast<std::int64_t>(std::lround(nx0)),
-                                                  static_cast<std::int64_t>(std::lround(ny0)),
-                                                  static_cast<std::int64_t>(std::lround(nx1)),
-                                                  static_cast<std::int64_t>(std::lround(ny1)));
-                        }
-                        const RectI rPx = toOutputPx(br).intersected(dstPx);
+                        const RectI rPx = toOutputPx(blurLogicalRects[b]).intersected(dstPx);
                         if (!rPx.isEmpty()) {
                             clipPxList.add(rPx);
                         }
@@ -1200,15 +1261,10 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                     item.formatFlags = gh->formatFlags;
                 }
             } else if (e.kind == NodeKind::Snapshot && e.view.isValid()) {
-                if (const ViewHot* const vh = compositor.views().hot(e.view); vh && vh->surface.isValid()) {
-                    if (const SurfaceHot* const sh = compositor.surfaces().hot(vh->surface)) {
-                        item.bufferTransform = sh->committed.bufferTransform;
-                        if (sh->committed.isShm) {
-                            item.formatFlags = formatFlagsForShm(sh->committed.shmFormat);
-                        } else if (sh->committed.isDmabuf) {
-                            item.formatFlags = formatFlagsForDmabuf(sh->committed.drmFormat, sh->committed.dmabufFlags);
-                        }
-                    }
+                // The texture has the form that the capture gave it, not the form of the buffer of now.
+                if (const LayoutCrossfadeState* const cf = compositor.activeLayoutCrossfadeForView(e.view)) {
+                    item.bufferTransform = cf->snapshotBufferTransform;
+                    item.formatFlags = cf->snapshotFormatFlags;
                 }
             }
             item.opaque = false;
@@ -1216,7 +1272,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 item.colorRgba = {1.0f, 1.0f, 1.0f, 1.0f};
                 promoteItemToQuad3D(item, /*quadOpaque=*/false);
             }
-            outPlan.draws.push_back(item);
+            appendTextured(item);
         } else if (e.kind == NodeKind::Surface && e.surface.isValid()) {
             const SurfaceHot* const sh = compositor.surfaces().hot(e.surface);
             if (!sh || !sh->committed.mapped) {
@@ -1297,7 +1353,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                         || hasQuadFormatFlag(item.formatFlags, QuadFormatFlags::IgnoreAlpha);
                     promoteItemToQuad3D(item, surfOpaque);
                 }
-                outPlan.draws.push_back(item);
+                appendTextured(item);
             }
         }
 

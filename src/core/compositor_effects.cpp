@@ -924,21 +924,6 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
     }
 
     // 1. 2D view transformers (open / minimize / unminimize, z = 1).
-    auto transformViewBounds = [](const RectI& base, const RectI& pivot, const Transform2DState& tr) noexcept -> RectI {
-        if (base.isEmpty()) {
-            return base;
-        }
-        const RectI p = pivot.isEmpty() ? base : pivot;
-        const double cx = static_cast<double>(p.x) + static_cast<double>(p.width) * 0.5;
-        const double cy = static_cast<double>(p.y) + static_cast<double>(p.height) * 0.5;
-        const double nx0 = cx + (static_cast<double>(base.x) - cx) * tr.curScaleX + tr.curOffsetX;
-        const double ny0 = cy + (static_cast<double>(base.y) - cy) * tr.curScaleY + tr.curOffsetY;
-        const double nx1 = cx + (static_cast<double>(base.right64()) - cx) * tr.curScaleX + tr.curOffsetX;
-        const double ny1 = cy + (static_cast<double>(base.bottom64()) - cy) * tr.curScaleY + tr.curOffsetY;
-        return RectI::fromEdges(
-            static_cast<std::int64_t>(std::lround(nx0)), static_cast<std::int64_t>(std::lround(ny0)),
-            static_cast<std::int64_t>(std::lround(nx1)), static_cast<std::int64_t>(std::lround(ny1)));
-    };
     for (auto it = m_transform2Ds.begin(); it != m_transform2Ds.end();) {
         const ViewHot* const vh = m_views.hot(it->view);
         if (!vh || !vh->viewRootNode.isValid()) {
@@ -948,14 +933,13 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
             syncBuiltInViewTransformers(deadView);
             continue;
         }
-        const RectI baseBounds = viewDamageBounds(it->view, vh->geometry).united(vh->ssdBounds);
-        const RectI prevBounds = transformViewBounds(baseBounds, vh->geometry, *it);
+        const RectI prevBounds = shownViewBounds(it->view);
         float evalProgress = 0.0f;
         bool evalActive = false;
         const bool running = stepMotionTrack(it->motionTrackId, evalProgress, evalActive)
             ? it->applyProgress(evalProgress, evalActive)
             : it->step(nowNs);
-        const RectI curBounds = transformViewBounds(baseBounds, vh->geometry, *it);
+        const RectI curBounds = shownViewBounds(it->view);
         m_scene.setOpacity(vh->viewRootNode, std::clamp(it->curOpacity * vh->opacity, 0.0f, 1.0f));
         if (!prevBounds.isEmpty()) {
             damageGlobalRect(prevBounds);
@@ -1014,24 +998,38 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
         ViewHot* const vh = m_views.hot(it->view);
         if (!vh || !vh->viewRootNode.isValid()) {
             destroyMotionTrack(it->motionTrackId);
+            destroyMotionTrack(it->glideClock.trackId);
             if (it->snapshotTextureId != 0 && m_snapshotHooks.onReleaseSnapshot) {
                 m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, it->snapshotTextureId);
             }
             it = m_layoutCrossfades.erase(it);
             continue;
         }
-        const RectI prevRect = it->interpolatedCanvasRect();
-        float evalProgress = 0.0f;
-        bool evalActive = false;
-        const bool running = stepMotionTrack(it->motionTrackId, evalProgress, evalActive)
-            ? it->applyProgress(evalProgress, evalActive)
-            : it->step(nowNs);
+        damageLayoutCrossfade(*it);
+        if (!it->pathDone) {
+            float evalProgress = 0.0f;
+            bool evalActive = false;
+            it->pathDone = stepMotionTrack(it->motionTrackId, evalProgress, evalActive)
+                ? !it->applyProgress(evalProgress, evalActive)
+                : !it->step(nowNs);
+        }
+        if (it->gliding) {
+            stepMorphGlide(*it, nowNs);
+        }
+        followMorphTarget(*it, *vh);
+        const bool running = !it->pathDone || it->gliding;
+        it->active = running;
+        it->advanceShare(committedFrameSize(*vh));
+        if (vh->croppedLateClient) {
+            it->cropsSnapshot = true;
+            // The content stretches with the shown frame, so the clip at that frame moves over the content.
+            setViewContentClipped(*vh, true);
+        }
         const RectI curRect = it->interpolatedCanvasRect();
-        damageGlobalRect(prevRect);
-        damageGlobalRect(curRect);
-        damageGlobalRect(viewDamageBounds(it->view, vh->geometry));
-        if (!vh->ssdBounds.isEmpty()) {
-            damageGlobalRect(vh->ssdBounds);
+        damageLayoutCrossfade(*it);
+        if (isWorkspaceStreamActiveForOutput(vh->output)) {
+            // The overview draws the window at rest, with the opacity of this step.
+            damageGlobalRect(viewDamageBounds(it->view, vh->geometry));
         }
 
         if (running) {
@@ -1049,6 +1047,7 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
             }
             ++it;
         } else {
+            m_scene.setDrawnElsewhere(vh->viewRootNode, false);
             if (vh->snapshotNode.isValid()) {
                 m_scene.setEnabled(vh->snapshotNode, false);
                 m_scene.setExternalTextureId(vh->snapshotNode, 0);
@@ -1062,6 +1061,7 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
                 m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, it->snapshotTextureId);
             }
             destroyMotionTrack(it->motionTrackId);
+            destroyMotionTrack(it->glideClock.trackId);
             it = m_layoutCrossfades.erase(it);
         }
     }
@@ -1371,12 +1371,32 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
         return;
     }
 
+    const auto runs = std::ranges::find(m_layoutCrossfades, viewId, &LayoutCrossfadeState::view);
+    const LayoutCrossfadeState* const running = runs == m_layoutCrossfades.end() ? nullptr : &*runs;
+    if (running && !running->pathDone) {
+        // Only the pack knows where it draws in the middle of a path. The path stays, and its end glides to the new
+        // place. See followMorphTarget().
+        return;
+    }
+    // At the end of its path, each pack draws the window where the path ends. A new morph departs from there.
+    const std::optional<LayoutCrossfadeState> replaced = running ? std::optional(*running) : std::nullopt;
+    const RectI departure = replaced ? replaced->interpolatedRect() : oldGeom;
+    // The crop shows this part of the content now. The snapshot has to hold the same part.
+    const RectI cropShown = contentClip(*vh);
     cancelLayoutCrossfade(viewId);
+    const SurfaceHot* const cropped = vh->croppedLateClient ? m_surfaces.hot(vh->surface) : nullptr;
+    if (cropped) {
+        const RectI wg = viewWindowGeometry(*vh);
+        m_scene.setClipChildrenRect(cropped->containerNode, cropShown.translated(wg.x, wg.y));
+    }
 
     std::uint64_t snapTexId = 0;
     SnapshotCaptureResult cap;
     if (captureViewComposite(viewId, SnapshotCaptureFlags::Immediate, cap)) {
         snapTexId = cap.textureId;
+    }
+    if (cropped) {
+        setViewContentClipped(*vh, true);
     }
     // Skip crossfade when no GPU snapshot is available (for example single-pixel or non-copyable
     // dma-buf surfaces) so the view never blinks invisible while fading in from opacity 0.
@@ -1388,55 +1408,286 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
         vh->snapshotNode = m_scene.createNode(NodeKind::Snapshot, vh->viewRootNode, "layout-snapshot");
         m_scene.setView(vh->snapshotNode, viewId);
     }
-    // The snapshot holds its whole canvas (client shadows, server decorations), so it keeps the same insets
-    // around the frame while the frame morphs. The texture covers the canvas only, so the node does too.
     const RectI capFrame = cap.frameRect.isEmpty() ? oldGeom : cap.frameRect;
     const RectI capCanvas = cap.canvasRect.isEmpty() ? capFrame : cap.canvasRect;
+    LayoutCrossfadeState cf;
+    cf.fromRect = departure;
+    cf.toRect = newGeom;
+    cf.askedWidth = newGeom.width;
+    cf.askedHeight = newGeom.height;
+    // The content that the client drew is not as large as the captured frame when the client is late. A new morph
+    // starts from the content at its own size. A morph that replaces another one keeps the content where that one
+    // showed it. When the client drew a new size in between, the content fills the frame.
+    const RectI committed = committedFrameSize(*vh);
+    const RectI drawn = committed.isEmpty() ? capFrame : committed;
+    cf.committedWidth = drawn.width;
+    cf.committedHeight = drawn.height;
+    if (!replaced) {
+        cf.liveShareX = static_cast<double>(drawn.width) / capFrame.width;
+        cf.liveShareY = static_cast<double>(drawn.height) / capFrame.height;
+    } else {
+        const auto [shareX, shareY] = replaced->liveShare(drawn);
+        cf.liveShareX = shareX;
+        cf.liveShareY = shareY;
+    }
+    cf.contentWidth = drawn.width;
+    cf.contentHeight = drawn.height;
+    cf.capturedWidth = drawn.width;
+    cf.capturedHeight = drawn.height;
+    cf.shownShareX = cf.liveShareX;
+    cf.shownShareY = cf.liveShareY;
+    // A crop hides the content outside the frame, so what is left of a large content fills the frame.
+    if (vh->croppedLateClient) {
+        cf.contentWidth = std::min(cf.contentWidth, cropShown.width);
+        cf.contentHeight = std::min(cf.contentHeight, cropShown.height);
+        cf.cropsSnapshot = true;
+        cf.shownShareX = std::min(cf.shownShareX, 1.0);
+        cf.shownShareY = std::min(cf.shownShareY, 1.0);
+    }
+    cf.waitsForClient = drawn.width != newGeom.width || drawn.height != newGeom.height;
+    cf.bendShares(0.0f);
+    // The view still has its old output here. A morph that replaces another one can still be on the outputs that the
+    // first one leaves.
+    for (const OutputId id : m_outputs.ids()) {
+        const OutputHot* const oh = m_outputs.hot(id);
+        if (!oh || oh->bitIndex >= 64) {
+            continue;
+        }
+        const std::uint64_t bit = std::uint64_t{1} << oh->bitIndex;
+        const bool stillLeaving =
+            replaced && (replaced->leftOutputs & bit) != 0 && oh->logicalGeometry.intersects(departure);
+        if (id == vh->output || stillLeaving) {
+            cf.leftOutputs |= bit;
+        }
+    }
+    // The snapshot holds its whole canvas (client shadows, server decorations), with the content inside it.
     const auto inset = [](std::int64_t v) noexcept {
         return static_cast<std::int32_t>(std::clamp<std::int64_t>(v, std::numeric_limits<std::int32_t>::min(),
                                                                   std::numeric_limits<std::int32_t>::max()));
     };
-    const std::int32_t canvasLeft = inset(static_cast<std::int64_t>(capFrame.x) - capCanvas.x);
-    const std::int32_t canvasTop = inset(static_cast<std::int64_t>(capFrame.y) - capCanvas.y);
-    const std::int32_t canvasRight = inset(capCanvas.right64() - capFrame.right64());
-    const std::int32_t canvasBottom = inset(capCanvas.bottom64() - capFrame.bottom64());
-    const std::int64_t snapX = static_cast<std::int64_t>(oldGeom.x) - newGeom.x;
-    const std::int64_t snapY = static_cast<std::int64_t>(oldGeom.y) - newGeom.y;
+    cf.canvasLeft = inset(static_cast<std::int64_t>(capFrame.x) - capCanvas.x);
+    cf.canvasTop = inset(static_cast<std::int64_t>(capFrame.y) - capCanvas.y);
+    cf.canvasRight = inset(capCanvas.right64() - (static_cast<std::int64_t>(capFrame.x) + cf.contentWidth));
+    cf.canvasBottom = inset(capCanvas.bottom64() - (static_cast<std::int64_t>(capFrame.y) + cf.contentHeight));
+    const RectI canvas = cf.canvasRectFor(departure);
     m_scene.setExternalTextureId(vh->snapshotNode, snapTexId);
     m_scene.setGeometry(vh->snapshotNode,
-                        RectI::fromEdges(snapX - canvasLeft, snapY - canvasTop, snapX + oldGeom.width + canvasRight,
-                                         snapY + oldGeom.height + canvasBottom));
+                        RectI{canvas.x - newGeom.x, canvas.y - newGeom.y, canvas.width, canvas.height});
     m_scene.setOpacity(vh->snapshotNode, 1.0f);
     m_scene.setEnabled(vh->snapshotNode, true);
 
+    cf.view = viewId;
+    cf.kind = kind;
+    cf.snapshotTextureId = snapTexId;
+    cf.snapshotBufferTransform = cap.isComposite ? 0 : cap.bufferTransform;
+    cf.snapshotFormatFlags = cap.isComposite ? QuadFormatFlags::None : cap.formatFlags;
+    cf.oldWindowOpacity = 1.0f;
+    cf.legSeed = nextLegSeed();
+    const MorphClock clock = startMorphClock(kind, viewId, vh->output);
+    cf.motionTrackId = clock.trackId;
+    cf.startTimeNs = clock.startTimeNs;
+    cf.durationNs = clock.durationNs;
+    cf.output = vh->output;
+    cf.active = true;
+    cf.drawnByPack = replaced && replaced->drawnByPack;
+    m_layoutCrossfades.push_back(cf);
+    m_scene.setDrawnElsewhere(vh->viewRootNode, true);
+}
+
+MorphClock Compositor::startMorphClock(LayoutCrossfadeKind kind, ViewId viewId, OutputId output)
+{
     MotionEventKind motionKind = MotionEventKind::WindowLayoutSwitch;
     if (kind == LayoutCrossfadeKind::PlaceIn) {
         motionKind = MotionEventKind::WindowPlaceIn;
     } else if (kind == LayoutCrossfadeKind::PlaceOut) {
         motionKind = MotionEventKind::WindowPlaceOut;
     }
-
-    const std::uint32_t morphDurMs = m_accessibility.reducedMotion
+    const std::uint32_t durationMs = m_accessibility.reducedMotion
         ? std::min<std::uint32_t>(m_effectsConfig.layoutTransitionMs, kReducedMotionFadeMs)
         : m_effectsConfig.layoutTransitionMs;
-    LayoutCrossfadeState cf;
-    cf.view = viewId;
-    cf.kind = kind;
-    cf.fromRect = oldGeom;
-    cf.toRect = newGeom;
-    cf.canvasLeft = canvasLeft;
-    cf.canvasTop = canvasTop;
-    cf.canvasRight = canvasRight;
-    cf.canvasBottom = canvasBottom;
-    cf.snapshotTextureId = snapTexId;
-    cf.oldWindowOpacity = 1.0f;
-    cf.legSeed = nextLegSeed();
-    cf.motionTrackId = startMotionTrack(vh->output, motionKind, morphDurMs, viewId);
-    cf.startTimeNs = currentMonotonicNs();
-    cf.durationNs = static_cast<std::uint64_t>(morphDurMs) * 1'000'000ULL;
-    cf.progress = 0.0f;
-    cf.active = true;
-    m_layoutCrossfades.push_back(cf);
+    return {.trackId = startMotionTrack(output, motionKind, durationMs, viewId),
+            .startTimeNs = currentMonotonicNs(),
+            .durationNs = static_cast<std::uint64_t>(durationMs) * 1'000'000ULL};
+}
+
+bool Compositor::owesFrameSize(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->pendingGeometry.isEmpty()
+        || (vh->pendingGeometry.width == vh->geometry.width && vh->pendingGeometry.height == vh->geometry.height)) {
+        return false;
+    }
+    const XdgToplevelHot* const tl = m_xdgToplevels.hot(vh->toplevel);
+    const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
+    if (!xdg) {
+        return true;
+    }
+    // An acknowledged size that the client did not draw is a size that it does not want. A transaction that ended
+    // without the client has a serial of its own.
+    const auto waitsFor = [xdg](std::uint32_t serial) noexcept {
+        return serial != 0 && static_cast<std::int32_t>(xdg->lastAckedSerial - serial) < 0;
+    };
+    return waitsFor(vh->geometryConfigureSerial) || waitsFor(vh->cropExpectedSerial);
+}
+
+void Compositor::stepMorphGlide(LayoutCrossfadeState& cf, std::uint64_t nowNs) noexcept
+{
+    float progress = 0.0f;
+    bool active = false;
+    if (!stepMotionTrack(cf.glideClock.trackId, progress, active)) {
+        const std::optional<float> eased = cf.glideClock.progressAt(nowNs);
+        progress = eased.value_or(1.0f);
+        active = eased.has_value();
+    }
+    cf.applyGlide(progress, active);
+}
+
+void Compositor::followMorphTarget(LayoutCrossfadeState& cf, const ViewHot& vh)
+{
+    if (vh.output != cf.output) {
+        if (const OutputHot* const left = m_outputs.hot(cf.output); left && left->bitIndex < 64) {
+            cf.leftOutputs |= std::uint64_t{1} << left->bitIndex;
+        }
+        cf.output = vh.output;
+    }
+    RectI target = vh.geometry;
+    // A client that still has to answer can commit any size that it had to have before. The window goes on to the size
+    // that it has to have now, as long as it moves.
+    const bool moves = !cf.pathDone || cf.gliding;
+    if (!moves || !owesFrameSize(cf.view)) {
+        // At the end of the motion, the window takes the size that it has, also when the client did not answer.
+        cf.askedWidth = target.width;
+        cf.askedHeight = target.height;
+    } else {
+        target.width = cf.askedWidth;
+        target.height = cf.askedHeight;
+    }
+    if (!target.isEmpty() && target != cf.toRect) {
+        if (cf.followsResize) {
+            // What is left of a glide stays, so the window comes nearer to its target with each step.
+            cf.toRect = target;
+        } else {
+            cf.glideTo(target);
+            destroyMotionTrack(cf.glideClock.trackId);
+            cf.glideClock = startMorphClock(cf.kind, cf.view, vh.output);
+        }
+    }
+}
+
+void Compositor::setMorphTargetSize(ViewId viewId, const RectI& target, bool followsResize) noexcept
+{
+    for (LayoutCrossfadeState& cf : m_layoutCrossfades) {
+        if (cf.view == viewId) {
+            cf.askedWidth = target.width;
+            cf.askedHeight = target.height;
+            cf.followsResize = followsResize;
+        }
+    }
+}
+
+std::array<std::int32_t, 2> Compositor::tabIndicatorMovement(ViewId viewId) const noexcept
+{
+    const LayoutCrossfadeState* const cf = activeLayoutCrossfadeForView(viewId);
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!cf || !vh || cf->drawnByPack) {
+        return {0, 0};
+    }
+    // The indicator keeps its size and stays in the middle of its edge of the window.
+    const RectI rest = vh->geometry;
+    const RectI shown = cf->interpolatedRect();
+    const bool vertical = m_tabIndicatorConfig.edge == TabIndicatorEdge::Left;
+    return {shown.x - rest.x + (vertical ? 0 : (shown.width - rest.width) / 2),
+            shown.y - rest.y + (vertical ? (shown.height - rest.height) / 2 : 0)};
+}
+
+RectI Compositor::viewCropOn(ViewId viewId, const OutputHot& oh) const noexcept
+{
+    const LayoutCrossfadeState* const cf = activeLayoutCrossfadeForView(viewId);
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (cf && vh && m_outputs.hot(vh->output) != &oh && oh.bitIndex < 64
+        && (cf->leftOutputs & (std::uint64_t{1} << oh.bitIndex)) != 0) {
+        return {};
+    }
+    return viewCrop(viewId);
+}
+
+RectI Compositor::shownViewBounds(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->geometry.isEmpty()) {
+        return {};
+    }
+    const ViewPlacement placement = viewPlacement(*this, viewId);
+    RectI bounds = viewDamageBounds(viewId, vh->geometry).united(vh->ssdBounds);
+    if (placement.morph) {
+        const MorphMap& map = placement.morphMap;
+        bounds = map.stretched(bounds, /*isContent=*/false).united(map.stretched(bounds, /*isContent=*/true));
+        bounds = bounds.united(placement.morph->interpolatedCanvasRect());
+        for (const NodeId button : {vh->ssdBtnMinNode, vh->ssdBtnMaxNode, vh->ssdBtnCloseNode}) {
+            const RectI rect = m_scene.globalGeometry(button);
+            const auto [dx, dy] = map.movementOf(rect, /*isContent=*/false);
+            bounds = bounds.united(rect.translated(dx, dy));
+        }
+    }
+    if (placement.morph && vh->tabGroup.isValid() && !hasIntegratedSsdTabStrip(viewId)) {
+        // The tab indicator keeps its size, so it can reach past a window that is smaller than at rest.
+        RectI bar;
+        if (layOutTabIndicator(vh->tabGroup, bar, /*outSegmentRects=*/nullptr, /*anyWorkspace=*/true)) {
+            const auto [dx, dy] = tabIndicatorMovement(viewId);
+            bounds = bounds.united(bar.translated(dx, dy));
+        }
+    }
+    // The popups move with the window, and they reach past it.
+    for (const XdgPopupId popupId : m_xdgPopups.ids()) {
+        const XdgPopupHot* const pop = m_xdgPopups.hot(popupId);
+        const SurfaceHot* const sh = pop ? m_surfaces.hot(pop->surface) : nullptr;
+        const XdgSurfaceHot* const xdg = pop ? m_xdgSurfaces.hot(pop->xdgSurface) : nullptr;
+        if (!sh || !xdg || !sh->committed.mapped || !m_scene.isAncestor(vh->viewRootNode, sh->containerNode)) {
+            continue;
+        }
+        const RectI container = m_scene.globalGeometry(sh->containerNode);
+        RectI tree =
+            xdg->treeBounds.translated(container.x, container.y)
+                .united(RectI{container.x, container.y, sh->committed.surfaceWidth, sh->committed.surfaceHeight});
+        if (placement.morph) {
+            // A nested popup moves with the outermost one.
+            RectI outermost = container;
+            for (NodeId node = sh->containerNode; node.isValid() && node != vh->viewRootNode;) {
+                const NodeHot* const nh = m_scene.hot(node);
+                if (!nh) {
+                    break;
+                }
+                if (hasNodeFlag(nh->flags, NodeFlags::KeepsSize)) {
+                    outermost = m_scene.globalGeometry(node);
+                }
+                node = nh->parent;
+            }
+            const auto [dx, dy] = placement.morphMap.movementOf(outermost, /*isContent=*/true);
+            tree = tree.translated(dx, dy);
+        }
+        bounds = bounds.united(tree);
+    }
+    return placement.projected(placement.transformed(bounds));
+}
+
+void Compositor::damageLayoutCrossfade(const LayoutCrossfadeState& cf) noexcept
+{
+    damageGlobalRect(cf.interpolatedCanvasRect());
+    damageGlobalRect(shownViewBounds(cf.view));
+    if (cf.drawnByPack) {
+        damageGlobalRect(cf.canvasRectFor(cf.fromRect));
+        damageGlobalRect(cf.canvasRectFor(cf.pathEnd()));
+        damageGlobalRect(morphTexture(cf).roundedOut());
+    }
+}
+
+void Compositor::setLayoutCrossfadeDrawnByPack(ViewId viewId, bool drawnByPack) noexcept
+{
+    for (LayoutCrossfadeState& cf : m_layoutCrossfades) {
+        if (cf.view == viewId) {
+            cf.drawnByPack = drawnByPack;
+        }
+    }
 }
 
 void Compositor::cancelLayoutCrossfade(ViewId viewId)
@@ -1444,10 +1695,12 @@ void Compositor::cancelLayoutCrossfade(ViewId viewId)
     for (auto it = m_layoutCrossfades.begin(); it != m_layoutCrossfades.end();) {
         if (it->view == viewId) {
             destroyMotionTrack(it->motionTrackId);
+            destroyMotionTrack(it->glideClock.trackId);
             if (it->snapshotTextureId != 0 && m_snapshotHooks.onReleaseSnapshot) {
                 m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, it->snapshotTextureId);
             }
             if (const ViewHot* const vh = m_views.hot(viewId)) {
+                m_scene.setDrawnElsewhere(vh->viewRootNode, false);
                 if (vh->snapshotNode.isValid()) {
                     m_scene.setEnabled(vh->snapshotNode, false);
                     m_scene.setExternalTextureId(vh->snapshotNode, 0);
@@ -1458,8 +1711,11 @@ void Compositor::cancelLayoutCrossfade(ViewId viewId)
                     }
                 }
             }
-            damageGlobalRect(it->interpolatedCanvasRect());
+            damageLayoutCrossfade(*it);
             it = m_layoutCrossfades.erase(it);
+            if (ViewHot* const vh = m_views.hot(viewId); vh && vh->croppedLateClient) {
+                setViewContentClipped(*vh, true);
+            }
         } else {
             ++it;
         }
@@ -1516,6 +1772,23 @@ RectI Compositor::viewSurfaceTextureRect(ViewId viewId, const RectI& frame) cons
         return {};
     }
     return viewSurfaceRect(viewId, frame);
+}
+
+ExactRect Compositor::morphTexture(const LayoutCrossfadeState& cf) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(cf.view);
+    const SurfaceHot* const sh = (vh && vh->surface.isValid()) ? m_surfaces.hot(vh->surface) : nullptr;
+    const RectI committed = vh ? committedFrameSize(*vh) : RectI{};
+    if (!sh || committed.isEmpty()) {
+        return {};
+    }
+    const RectI end = cf.pathEnd();
+    const RectI wg = viewWindowGeometry(*vh);
+    const auto [shareX, shareY] = cf.liveShare(committed);
+    const double scaleX = end.width * shareX / committed.width;
+    const double scaleY = end.height * shareY / committed.height;
+    return {end.x - wg.x * scaleX, end.y - wg.y * scaleY, sh->committed.surfaceWidth * scaleX,
+            sh->committed.surfaceHeight * scaleY};
 }
 
 RectI Compositor::wobblyMeshRect(ViewId viewId, const RectI& frame) const noexcept
@@ -1728,19 +2001,7 @@ void Compositor::setViewTransform3D(ViewId viewId, const Transform3DState& state
     if (!viewId.isValid() || !m_views.alive(viewId)) {
         return;
     }
-    const ViewHot* const vh = m_views.hot(viewId);
-    const RectI baseBounds =
-        (vh && !vh->geometry.isEmpty()) ? (viewDamageBounds(viewId, vh->geometry).united(vh->ssdBounds)) : RectI{};
-    const RectI oldBounds = [&]() noexcept -> RectI {
-        if (!vh || baseBounds.isEmpty()) {
-            return {};
-        }
-        if (const Transform3DState* const prev = activeTransform3DForView(viewId)) {
-            return prev->projectedBounds(vh->geometry, baseBounds);
-        }
-        return baseBounds;
-    }();
-
+    const RectI oldBounds = shownViewBounds(viewId);
     Transform3DState copy = state;
     copy.view = viewId;
     if (!copy.active) {
@@ -1759,12 +2020,8 @@ void Compositor::setViewTransform3D(ViewId viewId, const Transform3DState& state
         m_transform3Ds.push_back(copy);
     }
     syncBuiltInViewTransformers(viewId);
-    if (!oldBounds.isEmpty()) {
-        damageGlobalRect(oldBounds);
-    }
-    if (vh && !baseBounds.isEmpty()) {
-        damageGlobalRect(copy.projectedBounds(vh->geometry, baseBounds));
-    }
+    damageGlobalRect(oldBounds);
+    damageGlobalRect(shownViewBounds(viewId));
 }
 
 void Compositor::clearViewTransform3D(ViewId viewId)
@@ -1772,14 +2029,7 @@ void Compositor::clearViewTransform3D(ViewId viewId)
     if (!viewId.isValid()) {
         return;
     }
-    const ViewHot* const vh = m_views.hot(viewId);
-    const RectI baseBounds =
-        (vh && !vh->geometry.isEmpty()) ? (viewDamageBounds(viewId, vh->geometry).united(vh->ssdBounds)) : RectI{};
-    for (const Transform3DState& tr : m_transform3Ds) {
-        if (tr.view == viewId && vh && !baseBounds.isEmpty()) {
-            damageGlobalRect(tr.projectedBounds(vh->geometry, baseBounds));
-        }
-    }
+    const RectI oldBounds = shownViewBounds(viewId);
     const std::size_t before = m_transform3Ds.size();
     m_transform3Ds.erase(std::remove_if(m_transform3Ds.begin(), m_transform3Ds.end(),
                                         [viewId](const Transform3DState& tr) {
@@ -1788,9 +2038,8 @@ void Compositor::clearViewTransform3D(ViewId viewId)
                          m_transform3Ds.end());
     if (m_transform3Ds.size() != before) {
         syncBuiltInViewTransformers(viewId);
-        if (!baseBounds.isEmpty()) {
-            damageGlobalRect(baseBounds);
-        }
+        damageGlobalRect(oldBounds);
+        damageGlobalRect(shownViewBounds(viewId));
     }
 }
 
@@ -2292,9 +2541,7 @@ bool Compositor::viewHasNonOpaqueEffect(ViewId viewId) const noexcept
         return true;
     }
     if (const Transform2DState* const tr = activeTransform2DForView(viewId)) {
-        if (tr->kind == TransformAnimationKind::Focus || tr->curOpacity < 0.999f
-            || std::abs(tr->curScaleX - 1.0f) > 1e-3f || std::abs(tr->curScaleY - 1.0f) > 1e-3f
-            || std::abs(tr->curOffsetX) > 1e-3f || std::abs(tr->curOffsetY) > 1e-3f) {
+        if (tr->kind == TransformAnimationKind::Focus || tr->curOpacity < 0.999f || tr->movesOrScales()) {
             return true;
         }
     }
@@ -4265,7 +4512,7 @@ void Compositor::syncSurfaceBackgroundBlur(SurfaceId surfaceId)
                                          static_cast<std::int64_t>(region.y) - windowGeometry.y,
                                          region.right64() - windowGeometry.x, region.bottom64() - windowGeometry.y);
             if (vh->croppedLateClient) {
-                blurLocal = blurLocal.intersected(frameLocal);
+                blurLocal = blurLocal.intersected(contentClip(*vh));
             }
         } else {
             blurLocal = frameLocal;
@@ -4340,8 +4587,16 @@ void Compositor::buildStaticBackdropDraws(OutputId outputId, FrameArena& arena,
 bool Compositor::computeTabIndicatorLayout(TabGroupId groupId, RectI& outBarRect, std::vector<RectI>& outSegmentRects,
                                            bool anyWorkspace) const
 {
+    return layOutTabIndicator(groupId, outBarRect, &outSegmentRects, anyWorkspace);
+}
+
+bool Compositor::layOutTabIndicator(TabGroupId groupId, RectI& outBarRect, std::vector<RectI>* outSegmentRects,
+                                    bool anyWorkspace) const
+{
     outBarRect = RectI{};
-    outSegmentRects.clear();
+    if (outSegmentRects) {
+        outSegmentRects->clear();
+    }
     if (m_sessionLocked) {
         return false;
     }
@@ -4379,9 +4634,12 @@ bool Compositor::computeTabIndicatorLayout(TabGroupId groupId, RectI& outBarRect
         const std::int32_t originX = col.x;
         const std::int32_t originY = col.y - tbH;
         outBarRect = strip.stripRect.translated(originX, originY);
-        outSegmentRects.reserve(strip.tabs.size());
+        if (!outSegmentRects) {
+            return true;
+        }
+        outSegmentRects->reserve(strip.tabs.size());
         for (const SsdTabSlot& slot : strip.tabs) {
-            outSegmentRects.push_back(slot.tabRect.translated(originX, originY));
+            outSegmentRects->push_back(slot.tabRect.translated(originX, originY));
         }
         return true;
     }
@@ -4410,7 +4668,10 @@ bool Compositor::computeTabIndicatorLayout(TabGroupId groupId, RectI& outBarRect
     const std::int32_t barY = vertical ? (col.y + (col.height - clampedExtent) / 2) : col.y + gap;
     outBarRect = RectI{barX, barY, vertical ? thickness : clampedExtent, vertical ? clampedExtent : thickness};
 
-    outSegmentRects.reserve(gc->views.size());
+    if (!outSegmentRects) {
+        return true;
+    }
+    outSegmentRects->reserve(gc->views.size());
     for (std::int32_t i = 0; i < count; ++i) {
         const std::int32_t segStart =
             static_cast<std::int32_t>(std::lround(static_cast<double>(i) * (alongF + static_cast<double>(spacing))));
@@ -4418,9 +4679,9 @@ bool Compositor::computeTabIndicatorLayout(TabGroupId groupId, RectI& outBarRect
             std::lround(static_cast<double>(i + 1) * alongF + static_cast<double>(i) * static_cast<double>(spacing)));
         const std::int32_t segLen = std::max<std::int32_t>(1, segEnd - segStart);
         if (vertical) {
-            outSegmentRects.push_back(RectI{barX, barY + segStart, thickness, segLen});
+            outSegmentRects->push_back(RectI{barX, barY + segStart, thickness, segLen});
         } else {
-            outSegmentRects.push_back(RectI{barX + segStart, barY, segLen, thickness});
+            outSegmentRects->push_back(RectI{barX + segStart, barY, segLen, thickness});
         }
     }
     return true;
@@ -4604,8 +4865,16 @@ bool Compositor::tabIndicatorLayoutOn(const OutputHot& oh, TabGroupId gid, std::
     // SSD views render their tabs integrated inside the titlebar (no stacked second tab bar).
     if (!gh || !gc || gc->views.size() < 2 || hasIntegratedSsdTabStrip(gh->activeView)
         || (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(gh->activeView))
-        || !isViewShownOn(gh->activeView, oh) || !computeTabIndicatorLayout(gid, outBar, outSegments, anyWorkspace)) {
+        || !(viewCropOn(gh->activeView, oh).isEmpty() || isViewShownOn(gh->activeView, oh))
+        || !computeTabIndicatorLayout(gid, outBar, outSegments, anyWorkspace)) {
         return false;
+    }
+    if (!anyWorkspace) {
+        const auto [dx, dy] = tabIndicatorMovement(gh->activeView);
+        outBar = outBar.translated(dx, dy);
+        for (RectI& segment : outSegments) {
+            segment = segment.translated(dx, dy);
+        }
     }
     outBar = outBar.translated(shiftX, shiftY);
     return outBar.intersects(oh.logicalGeometry);
@@ -4723,7 +4992,7 @@ void Compositor::appendTabChipBlurs(const OutputHot& oh, TabGroupId group,
         entry.globalGeometry = segments[s];
         entry.blur = blurParams(m_effectsConfig);
         entry.cornerRadii.fill(m_tabIndicatorConfig.chipRadiusPx);
-        entry.crop = viewCrop(m_tabGroups.hot(group)->activeView);
+        entry.crop = viewCropOn(m_tabGroups.hot(group)->activeView, oh);
         outEntries.push_back(entry);
     }
 }

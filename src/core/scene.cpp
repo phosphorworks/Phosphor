@@ -22,6 +22,10 @@ struct FlattenFrame
     bool frontDone = false; ///< The node, or one around it, has had its turn for NodeFlags::InFrontOfLayer.
     bool isEndOfLayer = false; ///< No node: all others of the layer are done.
     RectI crop = {};
+    bool drawnElsewhere = false; ///< The node, or one around it, has NodeFlags::DrawnElsewhere.
+    ViewId owner = {}; ///< See DrawListEntry::owner
+    bool keepsSize = false;
+    RectI keepsSizeGeometry = {}; ///< See DrawListEntry::keepsSizeGeometry
 };
 
 [[nodiscard]] bool isRenderableKind(NodeKind kind) noexcept
@@ -532,6 +536,34 @@ bool Scene::setOpaque(NodeId id, bool opaque)
     return true;
 }
 
+bool Scene::setDrawnElsewhere(NodeId id, bool elsewhere)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (hasNodeFlag(h->flags, NodeFlags::DrawnElsewhere) != elsewhere) {
+        h->flags = static_cast<NodeFlags>(static_cast<std::uint16_t>(h->flags)
+                                          ^ static_cast<std::uint16_t>(NodeFlags::DrawnElsewhere));
+        m_dirty = true;
+    }
+    return true;
+}
+
+bool Scene::setKeepsSize(NodeId id, bool keepsSize)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (hasNodeFlag(h->flags, NodeFlags::KeepsSize) != keepsSize) {
+        h->flags = static_cast<NodeFlags>(static_cast<std::uint16_t>(h->flags)
+                                          ^ static_cast<std::uint16_t>(NodeFlags::KeepsSize));
+        m_dirty = true;
+    }
+    return true;
+}
+
 bool Scene::setClipChildren(NodeId id, bool clip)
 {
     NodeHot* const h = m_nodes.hot(id);
@@ -565,6 +597,19 @@ bool Scene::setClipChildrenRect(NodeId id, const RectI& localClip)
     if (!hasNodeFlag(h->flags, NodeFlags::ClipChildren) || h->childClipLocalGeometry != localClip) {
         h->flags = h->flags | NodeFlags::ClipChildren;
         h->childClipLocalGeometry = localClip;
+        m_dirty = true;
+    }
+    return true;
+}
+
+bool Scene::setShownClip(NodeId id, const RectI& localClip)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (h->shownClipLocalGeometry != localClip) {
+        h->shownClipLocalGeometry = localClip;
         m_dirty = true;
     }
     return true;
@@ -641,7 +686,7 @@ bool Scene::setBlurParams(NodeId id, const BlurParams& params)
 }
 
 void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vector<DrawListEntry>& out,
-                    const RectI& crop) const
+                    const RectI& crop, FlattenCull cull) const
 {
     PHOSPHOR_ZONE_SCOPED_N("Scene::flatten");
     out.clear();
@@ -699,8 +744,14 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
         const std::int32_t gy = frame.offsetY + h->localGeometry.y;
         const RectI globalGeom{gx, gy, h->localGeometry.width, h->localGeometry.height};
         const float combinedOpacity = frame.opacity * h->opacity;
+        const bool drawnElsewhere = frame.drawnElsewhere || hasNodeFlag(h->flags, NodeFlags::DrawnElsewhere);
+        const ViewId owner = h->view.isValid() ? h->view : frame.owner;
+        const bool keepsSize = frame.keepsSize || hasNodeFlag(h->flags, NodeFlags::KeepsSize);
+        const RectI keepsSizeGeometry = keepsSize && !frame.keepsSize ? globalGeom : frame.keepsSizeGeometry;
         const RectI shownIn = h->crop.isEmpty() || frame.node == subtreeRoot ? frame.crop : h->crop;
-        const bool isCroppedAway = !shownIn.isEmpty() && !clipBounds.isEmpty() && !shownIn.intersects(clipBounds);
+        const bool keep = drawnElsewhere && cull == FlattenCull::KeepDrawnElsewhere;
+        const bool isCroppedAway =
+            !keep && !shownIn.isEmpty() && !clipBounds.isEmpty() && !shownIn.intersects(clipBounds);
 
         if (isRenderableKind(h->kind) && !isCroppedAway) {
             RectI clippedGeom = globalGeom;
@@ -717,11 +768,14 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
                     srcUv[3] = static_cast<float>(clippedGeom.bottom64() - globalGeom.y) * invH;
                 }
             }
-            if (!clippedGeom.isEmpty() && (clipBounds.isEmpty() || clippedGeom.intersects(clipBounds))) {
+            if (!clippedGeom.isEmpty() && (clipBounds.isEmpty() || keep || clippedGeom.intersects(clipBounds))) {
                 DrawListEntry entry;
                 entry.node = frame.node;
                 entry.surface = h->surface;
                 entry.view = h->view;
+                entry.owner = owner;
+                entry.keepsSize = keepsSize;
+                entry.keepsSizeGeometry = keepsSizeGeometry;
                 entry.ghost = h->ghost;
                 entry.externalTextureId = h->externalTextureId;
                 entry.globalGeometry = clippedGeom;
@@ -749,7 +803,9 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
         bool childHasClip = frame.hasClip;
         RectI childClip = frame.clipRect;
         if (hasNodeFlag(h->flags, NodeFlags::ClipChildren)) {
-            const RectI ownClip = childClipRect(*h, gx, gy);
+            const RectI ownClip = keep && !h->shownClipLocalGeometry.isEmpty()
+                ? h->shownClipLocalGeometry.translated(gx, gy)
+                : childClipRect(*h, gx, gy);
             childClip = childHasClip ? childClip.intersected(ownClip) : ownClip;
             childHasClip = true;
             if (childClip.isEmpty()) {
@@ -762,7 +818,8 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
         while (child.isValid()) {
             const NodeHot* const ch = m_nodes.hot(child);
             stack.push_back(FlattenFrame{child, gx, gy, combinedOpacity, childHasClip, childClip, frame.frontDone,
-                                         /*isEndOfLayer=*/false, shownIn});
+                                         /*isEndOfLayer=*/false, shownIn, drawnElsewhere, owner, keepsSize,
+                                         keepsSizeGeometry});
             child = ch ? ch->prevSibling : NodeId{};
         }
     }

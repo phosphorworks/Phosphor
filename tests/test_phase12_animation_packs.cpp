@@ -766,6 +766,432 @@ private Q_SLOTS:
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
     }
 
+    // The buffer of the last frame with a surface-extent pack holds pixels of the pack anywhere on the output. When the
+    // pack ends, that buffer must get full damage, or those pixels come back with it.
+    void endOfSurfaceExtentPackDamagesEveryBuffer()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 240)}),
+                          "phosphor-p12-pack-end"));
+        comp.setDecorationMode(DecorationMode::ClientSide);
+        std::uint64_t simNs = 1'000'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+        }
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        renderer.attachCompositor(comp);
+        for (const OutputId id : comp.outputs().ids()) {
+            renderer.onOutputAdded(id, 320, 240);
+        }
+
+        MotionRuntime motion;
+        motion.attachCompositor(comp);
+        AnimationPackController controller;
+        controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        controller.attach(comp, renderer, motion);
+
+        ShmClient client;
+        ShmWindow win;
+        auto cleanup = qScopeGuard([&]() {
+            win.destroy();
+            client.disconnect();
+            controller.detach();
+            motion.detachCompositor(comp);
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+            comp.shutdown();
+            gpu.shutdown();
+        });
+
+        QVERIFY(client.connectTo(comp));
+        QVERIFY(win.createAndMap(client, comp, 100, 80, 0xFF20D840u));
+        const ViewId vid = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{20, 80, 100, 80}, false, true, true));
+        const OutputId outId = comp.outputs().ids().front();
+        QVERIFY(controller.requestBakePack(QStringLiteral("stretch")) != 0);
+        QVERIFY(renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(15000)));
+        // Each buffer of the output gets a frame, so that the ring knows them all.
+        for (std::uint32_t frame = 0; frame < 4; ++frame) {
+            QCOMPARE(renderer.renderFrame(comp, 1 + frame, true), std::uint32_t{1});
+        }
+
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.layoutTransitionMs = 240;
+        comp.setEffectsConfig(cfg);
+        assignPack(motion, PhosphorAnimation::ProfilePaths::WindowLayoutSwitch, QStringLiteral("stretch"));
+        QVERIFY(comp.setViewGeometry(vid, RectI{180, 80, 100, 80}, false, true, false));
+        const std::uint64_t drawsBefore = controller.augmentedDrawCount();
+        // The frame itself steps the effects, as on a real output. A step before the frame leaves the scene dirty, and
+        // the compositor then damages every output, which hides a buffer that has too little damage.
+        const auto advanceClock = [&](std::uint64_t deltaMs) {
+            simNs += deltaMs * 1'000'000ULL;
+            comp.setClockOverrideNs(simNs);
+        };
+        for (std::uint32_t frame = 0; frame < 4; ++frame) {
+            advanceClock(16);
+            // The renderer defers a frame that nothing forces while the GPU is busy.
+            QTRY_VERIFY(gpu.canStartNextFrame());
+            QCOMPARE(renderer.renderFrame(comp, 16 + frame, false), std::uint32_t{1});
+        }
+        QVERIFY(controller.augmentedDrawCount() > drawsBefore);
+
+        // Only the buffer of the frame that was presented last has no damage.
+        const OutputDamageRing* const ring = comp.outputDamageRing(outId);
+        QVERIFY(ring != nullptr);
+        std::uint64_t lastPackBuffer = 0;
+        for (std::uint64_t key = 1; key <= 16; ++key) {
+            OutputDamageRing::DamageList damage;
+            ring->acquireBufferDamage(key, damage);
+            if (damage.isEmpty()) {
+                QCOMPARE(lastPackBuffer, std::uint64_t{0});
+                lastPackBuffer = key;
+            }
+        }
+        QVERIFY(lastPackBuffer != 0);
+
+        advanceClock(400);
+        const std::uint64_t packDraws = controller.augmentedDrawCount();
+        QTRY_VERIFY(gpu.canStartNextFrame());
+        QCOMPARE(renderer.renderFrame(comp, 32, false), std::uint32_t{1});
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
+        QCOMPARE(controller.augmentedDrawCount(), packDraws);
+        OutputDamageRing::DamageList damage;
+        ring->acquireBufferDamage(lastPackBuffer, damage);
+        QVERIFY(damage.coversRect(RectI{0, 0, 320, 240}));
+        // The repaint happens one time and does not keep the output busy.
+        QVERIFY(!ring->hasCurrentDamage());
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    // A pack has a curve of its own and blends the old picture with it. When the target changes in the middle, the pack
+    // must draw the same frame as before, and then the end of its path glides to the new target.
+    void aNewTargetDoesNotMakeAPackJump()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 240)}),
+                          "phosphor-p12-pack-target"));
+        comp.setDecorationMode(DecorationMode::ClientSide);
+        std::uint64_t simNs = 1'000'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+        }
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        renderer.attachCompositor(comp);
+        for (const OutputId id : comp.outputs().ids()) {
+            renderer.onOutputAdded(id, 320, 240);
+        }
+
+        MotionRuntime motion;
+        motion.attachCompositor(comp);
+        AnimationPackController controller;
+        controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        controller.attach(comp, renderer, motion);
+
+        ShmClient client;
+        ShmWindow win;
+        auto cleanup = qScopeGuard([&]() {
+            win.destroy();
+            client.disconnect();
+            controller.detach();
+            motion.detachCompositor(comp);
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+            comp.shutdown();
+            gpu.shutdown();
+        });
+
+        QVERIFY(client.connectTo(comp));
+        QVERIFY(win.createAndMap(client, comp, 120, 100, 0xFF20D840u, RectI{10, 10, 100, 80}));
+        const ViewId vid = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{20, 80, 100, 80}, false, true, true));
+        const OutputId outId = comp.outputs().ids().front();
+        QVERIFY(controller.requestBakePack(QStringLiteral("fold")) != 0);
+        QVERIFY(renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(15000)));
+        QCOMPARE(renderer.renderFrame(comp, 1, true), std::uint32_t{1});
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.layoutTransitionMs = 240;
+        comp.setEffectsConfig(cfg);
+        assignPack(motion, PhosphorAnimation::ProfilePaths::WindowLayoutSwitch, QStringLiteral("fold"));
+        const auto packDraw = [&]() -> std::optional<CustomShaderDrawData> {
+            OutputDamageRing::DamageList full;
+            full.add(RectI{0, 0, 320, 240});
+            OutputFramePlan plan(comp.frameArena().resource());
+            buildOutputFramePlan(comp, outId, full, SoftwareCursorState{}, DebugRenderMode::None,
+                                 comp.backgroundColor(), comp.frameArena(), plan);
+            controller.augmentOutputPlan(comp, plan);
+            return plan.customShaderDraws.size() == 1 ? std::optional(plan.customShaderDraws.front()) : std::nullopt;
+        };
+        QVERIFY(comp.setViewGeometry(vid, RectI{180, 80, 100, 80}, false, true, false));
+        for (const RectI& target : {RectI{20, 20, 200, 160}, RectI{200, 150, 100, 80}}) {
+            advanceSim(comp, simNs, 60);
+            const std::optional<CustomShaderDrawData> before = packDraw();
+            QVERIFY(before.has_value());
+            QVERIFY(before->time > 0.0f);
+            QVERIFY(comp.setViewGeometry(vid, target, false, true, false));
+            advanceSim(comp, simNs, 0);
+            const std::optional<CustomShaderDrawData> after = packDraw();
+            QVERIFY(after.has_value());
+            QCOMPARE(after->time, before->time);
+            QCOMPARE(after->fromRect, before->fromRect);
+            QCOMPARE(after->toRect, before->toRect);
+            // The quad and the window in it stay too. A pack places the window from the end of the path.
+            QCOMPARE(after->surfaceScreenPos, before->surfaceScreenPos);
+            QCOMPARE(after->anchorSize, before->anchorSize);
+            QCOMPARE(after->anchorRectInTexture, before->anchorRectInTexture);
+            QCOMPARE(after->windowClipTransform, before->windowClipTransform);
+            QCOMPARE(after->surfaceScreenPos[0], after->toRect[0]);
+            QCOMPARE(after->anchorSize[0], after->toRect[2]);
+            QCOMPARE(after->userTextureHandles[3], before->userTextureHandles[3]);
+            QCOMPARE(comp.activeLayoutCrossfadeForView(vid)->toRect, target);
+        }
+        // A crop hides what is outside the frame. The pack shows only the frame, so its window does not change.
+        advanceSim(comp, simNs, 16);
+        {
+            const std::optional<CustomShaderDrawData> before = packDraw();
+            comp.cropViewUntilLayoutCompletes(vid);
+            const std::optional<CustomShaderDrawData> after = packDraw();
+            QVERIFY(before.has_value() && after.has_value());
+            QCOMPARE(after->anchorRectInTexture, before->anchorRectInTexture);
+        }
+        std::array<float, 4> end{};
+        for (int i = 0; i < 200 && comp.activeLayoutCrossfadeForView(vid); ++i) {
+            if (const std::optional<CustomShaderDrawData> draw = packDraw()) {
+                end = draw->toRect;
+            }
+            advanceSim(comp, simNs, 8);
+        }
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
+        QCOMPARE_LE(std::abs(end[0] - 200.0f), 4.0f);
+        QCOMPARE_LE(std::abs(end[1] - 150.0f), 4.0f);
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    // A client that is late for a larger size goes to its own size at the end. The part of the frame that it did not
+    // draw is empty. It does not show the last pixels of the window as streaks.
+    void aPackLeavesThePartEmptyThatALateClientDidNotDraw()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 240)}),
+                          "phosphor-p12-pack-late"));
+        comp.setDecorationMode(DecorationMode::ClientSide);
+        std::uint64_t simNs = 1'000'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+        }
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        renderer.attachCompositor(comp);
+        for (const OutputId id : comp.outputs().ids()) {
+            renderer.onOutputAdded(id, 320, 240);
+        }
+
+        MotionRuntime motion;
+        motion.attachCompositor(comp);
+        AnimationPackController controller;
+        controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        controller.attach(comp, renderer, motion);
+
+        ShmClient client;
+        ShmWindow win;
+        auto cleanup = qScopeGuard([&]() {
+            win.destroy();
+            client.disconnect();
+            controller.detach();
+            motion.detachCompositor(comp);
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+            comp.shutdown();
+            gpu.shutdown();
+        });
+
+        QVERIFY(client.connectTo(comp));
+        QVERIFY(win.createAndMap(client, comp, 100, 80, 0xFF20D840u));
+        const ViewId vid = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{20, 80, 100, 80}, false, true, true));
+        const OutputId outId = comp.outputs().ids().front();
+        QVERIFY(controller.requestBakePack(QStringLiteral("window-morph")) != 0);
+        QVERIFY(renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(15000)));
+        QCOMPARE(renderer.renderFrame(comp, 1, true), std::uint32_t{1});
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.layoutTransitionMs = 240;
+        comp.setEffectsConfig(cfg);
+        assignPack(motion, PhosphorAnimation::ProfilePaths::WindowLayoutSwitch, QStringLiteral("window-morph"));
+        QVERIFY(comp.setViewGeometry(vid, RectI{20, 20, 280, 200}, false, true, false));
+        const LayoutCrossfadeState* cf = comp.activeLayoutCrossfadeForView(vid);
+        for (int i = 0; i < 200 && cf && cf->liveShareX > 0.6; ++i) {
+            advanceSim(comp, simNs, 4);
+            cf = comp.activeLayoutCrossfadeForView(vid);
+        }
+        QVERIFY(cf != nullptr);
+        const RectI shown = cf->interpolatedRect();
+        const double share = cf->liveShareX;
+        // The old picture is on the live one.
+        {
+            OutputDamageRing::DamageList full;
+            full.add(RectI{0, 0, 320, 240});
+            OutputFramePlan plan(comp.frameArena().resource());
+            buildOutputFramePlan(comp, outId, full, SoftwareCursorState{}, DebugRenderMode::None,
+                                 comp.backgroundColor(), comp.frameArena(), plan);
+            controller.augmentOutputPlan(comp, plan);
+            QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
+            const CustomShaderDrawData& draw = plan.customShaderDraws.front();
+            QCOMPARE_LE(std::abs(draw.oldAnchorRectInTexture[2] - draw.anchorRectInTexture[2]), 0.001f);
+            QVERIFY(draw.anchorRectInTexture[2] > 1.5f);
+        }
+        QTRY_VERIFY(gpu.canStartNextFrame());
+        QCOMPARE(renderer.renderFrame(comp, 100, true), std::uint32_t{1});
+        QImage img;
+        QVERIFY(renderer.captureOutput(comp, outId, img));
+        const QColor inside = img.pixelColor(shown.x + 10, shown.y + 10);
+        const QColor outside =
+            img.pixelColor(shown.x + static_cast<int>(shown.width * (share + 1.0) / 2.0), shown.y + 10);
+        QVERIFY2(inside.green() > 160 && inside.red() < 80, qPrintable(inside.name()));
+        QVERIFY2(outside.green() < 100, qPrintable(outside.name()));
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    // A window that hangs over the edge of its output morphs to a place inside the output. The next output still shows
+    // a part of the morph, and must draw it with the pack too, not with the plain snapshot.
+    void geometryMorphPackDrawsOnTheOutputThatTheWindowLeaves()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        OutputSpec next = makeOutputSpec(320, 240);
+        next.name = "HEADLESS-2";
+        next.x = 320;
+        next.hasExplicitPosition = true;
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 240), next}),
+                          "phosphor-p12-morph-leaves"));
+        comp.setDecorationMode(DecorationMode::ClientSide);
+        std::uint64_t simNs = 1'000'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+        }
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        renderer.attachCompositor(comp);
+        for (const OutputId id : comp.outputs().ids()) {
+            renderer.onOutputAdded(id, 320, 240);
+        }
+
+        MotionRuntime motion;
+        motion.attachCompositor(comp);
+        AnimationPackController controller;
+        controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        controller.attach(comp, renderer, motion);
+
+        ShmClient client;
+        ShmWindow win;
+        auto cleanup = qScopeGuard([&]() {
+            win.destroy();
+            client.disconnect();
+            controller.detach();
+            motion.detachCompositor(comp);
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+            comp.shutdown();
+            gpu.shutdown();
+        });
+
+        QVERIFY(client.connectTo(comp));
+        QVERIFY(win.createAndMap(client, comp, 100, 80, 0xFF20D840u));
+        const ViewId vid = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{270, 80, 100, 80}, false, true, true));
+        QCOMPARE(comp.outputs().size(), std::size_t{2});
+        OutputId nextOut;
+        for (const OutputId id : comp.outputs().ids()) {
+            if (comp.outputs().hot(id)->logicalGeometry.x == 320) {
+                nextOut = id;
+            }
+        }
+        QVERIFY(nextOut.isValid());
+        QVERIFY(controller.requestBakePack(QStringLiteral("window-morph")) != 0);
+        QVERIFY(renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(15000)));
+        QCOMPARE(renderer.renderFrame(comp, 16, true), std::uint32_t{2});
+
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.layoutTransitionMs = 2000;
+        comp.setEffectsConfig(cfg);
+        QVERIFY(comp.setViewGeometry(vid, RectI{200, 80, 100, 80}, false, true, false));
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+        advanceSim(comp, simNs, 16);
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid)->interpolatedRect().right64() > 340);
+
+        {
+            OutputDamageRing::DamageList fullDmg;
+            fullDmg.add(RectI{320, 0, 320, 240});
+            OutputFramePlan plan(comp.frameArena().resource());
+            buildOutputFramePlan(comp, nextOut, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
+                                 comp.backgroundColor(), comp.frameArena(), plan);
+            controller.augmentOutputPlan(comp, plan);
+            QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
+            QVERIFY(std::ranges::none_of(plan.draws, [](const QuadDrawItem& item) {
+                return item.op == DrawOpKind::ExternalTexture;
+            }));
+        }
+        QTRY_VERIFY(gpu.canStartNextFrame());
+        QCOMPARE(renderer.renderFrame(comp, 24, false), std::uint32_t{2});
+        QImage img;
+        QVERIFY(renderer.captureOutput(comp, nextOut, img));
+        const QColor px = img.pixelColor(8, 120);
+        QVERIFY2(px.green() > 160 && px.red() < 80,
+                 qPrintable(QStringLiteral("Expected the green window on the next output, got %1").arg(px.name())));
+
+        // The pack can draw outside the rect of the window, so it stays on the output after that rect left it.
+        for (int i = 0; i < 120 && comp.activeLayoutCrossfadeForView(vid)->interpolatedRect().right64() > 320; ++i) {
+            advanceSim(comp, simNs, 16);
+            QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+        }
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid)->interpolatedRect().right64() <= 320);
+        {
+            OutputDamageRing::DamageList fullDmg;
+            fullDmg.add(RectI{320, 0, 320, 240});
+            OutputFramePlan plan(comp.frameArena().resource());
+            buildOutputFramePlan(comp, nextOut, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
+                                 comp.backgroundColor(), comp.frameArena(), plan);
+            controller.augmentOutputPlan(comp, plan);
+            QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
+        }
+        QTRY_VERIFY(gpu.canStartNextFrame());
+        QCOMPARE(renderer.renderFrame(comp, 700, false), std::uint32_t{2});
+        // The end of the morph repaints that output too. The step is in the frame, as on a real output.
+        simNs += 3'000'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+        QTRY_VERIFY(gpu.canStartNextFrame());
+        QCOMPARE(renderer.renderFrame(comp, 3700, false), std::uint32_t{2});
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
     // A window with client-side shadows sets its window geometry inside its buffer. A pack that draws the surface
     // covers the whole surface, and its anchor is the frame inside the surface texture.
     void geometryMorphPackCoversClientShadows()

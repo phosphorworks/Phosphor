@@ -217,12 +217,12 @@ struct CustomShaderDrawData
 
     /// Sets oldAnchorRectInTexture to the rect of a card of @p cardW x @p cardH inside a snapshot whose canvas reaches
     /// past the card by @p left, @p top, @p right and @p bottom (negative where the canvas ends inside the card).
-    void setOldAnchorFromCanvas(std::int32_t cardW, std::int32_t cardH, std::int32_t left, std::int32_t top,
-                                std::int32_t right, std::int32_t bottom) noexcept
+    void setOldAnchorFromCanvas(double cardW, double cardH, double left, double top, double right,
+                                double bottom) noexcept
     {
-        const double canvasW = static_cast<double>(cardW) + left + right;
-        const double canvasH = static_cast<double>(cardH) + top + bottom;
-        if (cardW <= 0 || cardH <= 0 || canvasW <= 0.0 || canvasH <= 0.0) {
+        const double canvasW = cardW + left + right;
+        const double canvasH = cardH + top + bottom;
+        if (cardW <= 0.0 || cardH <= 0.0 || canvasW <= 0.0 || canvasH <= 0.0) {
             oldAnchorRectInTexture = {0.0f, 0.0f, 0.0f, 0.0f};
             return;
         }
@@ -241,18 +241,32 @@ struct CustomShaderDrawData
                                                std::int32_t outputPixelW, std::int32_t outputPixelH, double scale,
                                                const RectI& captureCanvasLogical = RectI{}) noexcept
     {
-        const RectI canvasLogical = captureCanvasLogical.isEmpty() ? anchorLogical : captureCanvasLogical;
+        return populateExtentGeometry(anchorLogical, outputLogical, outputPixelW, outputPixelH, scale,
+                                      ExactRect::from(captureCanvasLogical));
+    }
+
+    /// The same for a canvas between two logical pixels.
+    [[nodiscard]] RectI populateExtentGeometry(const RectI& anchorLogical, const RectI& outputLogical,
+                                               std::int32_t outputPixelW, std::int32_t outputPixelH, double scale,
+                                               const ExactRect& captureCanvasLogical) noexcept
+    {
+        const ExactRect anchorExact = ExactRect::from(anchorLogical);
+        ExactRect canvasLogical = captureCanvasLogical.isEmpty() ? anchorExact : captureCanvasLogical;
+        if (fboExtent == CustomShaderFboExtent::Anchor) {
+            // The quad is the canvas, so both are on the same pixels.
+            canvasLogical = ExactRect::from(canvasLogical.roundedOut());
+        }
         const float outW = static_cast<float>(std::max<std::int32_t>(1, outputLogical.width));
         const float outH = static_cast<float>(std::max<std::int32_t>(1, outputLogical.height));
         const float cardW = static_cast<float>(std::max<std::int32_t>(1, anchorLogical.width));
         const float cardH = static_cast<float>(std::max<std::int32_t>(1, anchorLogical.height));
-        const float canvasW = static_cast<float>(std::max<std::int32_t>(1, canvasLogical.width));
-        const float canvasH = static_cast<float>(std::max<std::int32_t>(1, canvasLogical.height));
+        const float canvasW = static_cast<float>(std::max(1.0, canvasLogical.width));
+        const float canvasH = static_cast<float>(std::max(1.0, canvasLogical.height));
         const float relX = static_cast<float>(anchorLogical.x - outputLogical.x);
         const float relY = static_cast<float>(anchorLogical.y - outputLogical.y);
 
         // Compute normalized anchor sub-rect inside the captured canvas texture.
-        if (!canvasLogical.isEmpty() && canvasLogical != anchorLogical) {
+        if (!canvasLogical.isEmpty() && canvasLogical != anchorExact) {
             const float invCw = 1.0f / canvasW;
             const float invCh = 1.0f / canvasH;
             anchorRectInTexture = {
@@ -297,14 +311,12 @@ struct CustomShaderDrawData
         anchorPosInFbo = {static_cast<float>(anchorLogical.x - canvasLogical.x),
                           static_cast<float>(anchorLogical.y - canvasLogical.y)};
         windowClipTransform = {1.0f, 1.0f, 0.0f, 0.0f};
-        const auto x0 =
-            static_cast<std::int32_t>(std::floor(static_cast<double>(canvasLogical.x - outputLogical.x) * effScale));
-        const auto y0 =
-            static_cast<std::int32_t>(std::floor(static_cast<double>(canvasLogical.y - outputLogical.y) * effScale));
-        const auto x1 = static_cast<std::int32_t>(
-            std::ceil(static_cast<double>(canvasLogical.right64() - outputLogical.x) * effScale));
-        const auto y1 = static_cast<std::int32_t>(
-            std::ceil(static_cast<double>(canvasLogical.bottom64() - outputLogical.y) * effScale));
+        const auto x0 = static_cast<std::int32_t>(std::floor((canvasLogical.x - outputLogical.x) * effScale));
+        const auto y0 = static_cast<std::int32_t>(std::floor((canvasLogical.y - outputLogical.y) * effScale));
+        const auto x1 =
+            static_cast<std::int32_t>(std::ceil((canvasLogical.x + canvasLogical.width - outputLogical.x) * effScale));
+        const auto y1 =
+            static_cast<std::int32_t>(std::ceil((canvasLogical.y + canvasLogical.height - outputLogical.y) * effScale));
         return RectI::fromEdges(x0, y0, x1, y1);
     }
 };
@@ -423,6 +435,89 @@ struct QuadDrawItem
     bool analyticShadow = true; ///< True -> render shadow with single-pass analytical erf shader
     bool isSoftwareCursor = false; ///< True for the compositor software cursor draw item
 };
+
+/// The parts of a texture that keep their size while the rest stretches, in logical pixels from each edge.
+struct StretchMargins
+{
+    std::int32_t left = 0;
+    std::int32_t top = 0;
+    std::int32_t right = 0;
+    std::int32_t bottom = 0;
+
+    [[nodiscard]] bool isEmpty() const noexcept
+    {
+        return left <= 0 && top <= 0 && right <= 0 && bottom <= 0;
+    }
+};
+
+/// Appends @p item, which draws a texture of @p sourceWidth x @p sourceHeight logical pixels into @p dstLogical. The
+/// margins keep their size, so it takes up to nine draws of the texture. A margin that has no room is cut on its inner
+/// side, first on the left and at the top. @p toPixels maps a logical rect to output pixels.
+template<typename ToPixels>
+void appendStretchedDraw(std::pmr::vector<QuadDrawItem>& draws, const QuadDrawItem& item, const RectI& dstLogical,
+                         std::int32_t sourceWidth, std::int32_t sourceHeight, const StretchMargins& margins,
+                         ToPixels&& toPixels)
+{
+    if (margins.isEmpty() || sourceWidth <= 0 || sourceHeight <= 0
+        || (dstLogical.width == sourceWidth && dstLogical.height == sourceHeight)) {
+        draws.push_back(item);
+        return;
+    }
+    struct Span
+    {
+        double srcBegin = 0.0;
+        double srcEnd = 0.0;
+        std::int32_t dstBegin = 0;
+        std::int32_t dstEnd = 0;
+    };
+    const auto spansOf = [](std::int32_t source, std::int32_t dst, std::int32_t near, std::int32_t far) {
+        far = std::clamp(far, 0, source);
+        // The middle has at least one pixel to stretch.
+        near = std::clamp(near, 0, std::max(0, source - far - 1));
+        const std::int32_t farShown = std::min(far, dst);
+        const std::int32_t nearShown = std::min(near, dst - farShown);
+        return std::array<Span, 3>{
+            Span{0.0, static_cast<double>(nearShown), 0, nearShown},
+            Span{static_cast<double>(near), static_cast<double>(source - far), nearShown, dst - farShown},
+            Span{static_cast<double>(source - farShown), static_cast<double>(source), dst - farShown, dst}};
+    };
+    const auto columns = spansOf(sourceWidth, dstLogical.width, margins.left, margins.right);
+    const auto rows = spansOf(sourceHeight, dstLogical.height, margins.top, margins.bottom);
+    const float uSize = item.srcUv[2] - item.srcUv[0];
+    const float vSize = item.srcUv[3] - item.srcUv[1];
+    for (const Span& row : rows) {
+        for (const Span& column : columns) {
+            QuadDrawItem part = item;
+            part.dstPixels = toPixels(RectI{dstLogical.x + column.dstBegin, dstLogical.y + row.dstBegin,
+                                            column.dstEnd - column.dstBegin, row.dstEnd - row.dstBegin});
+            if (column.dstEnd <= column.dstBegin || row.dstEnd <= row.dstBegin || part.dstPixels.isEmpty()) {
+                continue;
+            }
+            part.srcUv = {item.srcUv[0] + uSize * static_cast<float>(column.srcBegin / sourceWidth),
+                          item.srcUv[1] + vSize * static_cast<float>(row.srcBegin / sourceHeight),
+                          item.srcUv[0] + uSize * static_cast<float>(column.srcEnd / sourceWidth),
+                          item.srcUv[1] + vSize * static_cast<float>(row.srcEnd / sourceHeight)};
+            // Only the parts at a corner of the whole draw keep the radius of that corner.
+            const bool atLeft = column.dstBegin == 0;
+            const bool atRight = column.dstEnd == dstLogical.width;
+            const bool atTop = row.dstBegin == 0;
+            const bool atBottom = row.dstEnd == dstLogical.height;
+            if (!(atTop && atLeft)) {
+                part.cornerRadiiPx[0] = 0;
+            }
+            if (!(atTop && atRight)) {
+                part.cornerRadiiPx[1] = 0;
+            }
+            if (!(atBottom && atRight)) {
+                part.cornerRadiiPx[2] = 0;
+            }
+            if (!(atBottom && atLeft)) {
+                part.cornerRadiiPx[3] = 0;
+            }
+            draws.push_back(part);
+        }
+    }
+}
 
 /// Deterministic render-graph pass stage category (workspace#116).
 enum class PassStageKind : std::uint8_t {
