@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace Phosphor {
 namespace {
@@ -829,6 +830,12 @@ void WlDataDeviceGlobal::onKeyboardFocusChanged(SurfaceId surfaceId)
     }
     wl_client* const oldClient = m_focusedClient;
     m_focusedClient = newClient;
+    if (m_drag.hoveredDevice && m_drag.hoveredClient == newClient) {
+        // It gets the modifiers with the focus, and from now on with each change.
+        m_drag.modifiersClient = nullptr;
+    } else if (m_drag.hoveredDevice && m_drag.hoveredClient == oldClient) {
+        sendModifiersToDragTarget();
+    }
 
     if (oldClient) {
         invalidateClientSelectionOffers(oldClient);
@@ -993,6 +1000,7 @@ void WlDataDeviceGlobal::leaveDragTarget()
     if (m_drag.hoveredDevice && m_devices.find(m_drag.hoveredDevice) != m_devices.end()) {
         wl_data_device_send_leave(m_drag.hoveredDevice);
     }
+    resetModifiersOfDragTarget();
     if (m_drag.hoveredSurface.isValid() && m_drag.source && m_drag.source->kind == SourceKind::External
         && m_drag.source->isExternalDrag && m_bridgeHooks.onExternalDragStatus) {
         m_bridgeHooks.onExternalDragStatus(m_bridgeHooks.userData, false, WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE);
@@ -1001,6 +1009,52 @@ void WlDataDeviceGlobal::leaveDragTarget()
     m_drag.hoveredClient = nullptr;
     m_drag.hoveredDevice = nullptr;
     m_drag.hoveredOffer = nullptr;
+}
+
+void WlDataDeviceGlobal::onModifiersChanged()
+{
+    if (!m_drag.active || !m_drag.hoveredDevice || !m_compositor || m_compositor->isSessionLocked()) {
+        return;
+    }
+    sendModifiersToDragTarget();
+    // A client looks at the modifiers only when it handles an event of the drag, and the pointer can rest.
+    onPointerMotion(static_cast<std::uint32_t>(m_compositor->currentMonotonicNs() / 1'000'000ULL),
+                    m_compositor->input().pointerX(), m_compositor->input().pointerY());
+}
+
+/// Tells the client below the drag which modifiers are down, so that Shift and Ctrl can choose what its drop does.
+/// Without this, only the client with the keyboard focus knows them, and that is mostly the one that started the drag.
+///
+/// wl_keyboard.modifiers allows it: "The compositor may send this event without a surface of the client having keyboard
+/// focus, for example to tie modifier information to pointer focus instead."
+///
+/// Other compositors choose the action from the modifiers, and send it with wl_data_offer.action. That is not enough
+/// here. Qt gives this event to no program. The compositor can also choose only an action that the target allows, and
+/// the source then hears of it. A target that moves files itself wants to answer "copy" always, because a source can
+/// delete its files after a "move". So here the target chooses, and the source hears only what the target asked for.
+///
+/// An X11 target gets nothing, because in XDND the source chooses.
+void WlDataDeviceGlobal::sendModifiersToDragTarget()
+{
+    if (!m_compositor || m_compositor->isSessionLocked() || !m_drag.hoveredClient
+        || m_drag.hoveredClient == m_focusedClient) {
+        return;
+    }
+    m_drag.modifiersClient = m_drag.hoveredClient;
+    m_compositor->seat().sendModifiersTo(m_drag.modifiersClient, m_compositor->seat().modifiers());
+}
+
+/// "In order to reset the modifier state again, the compositor can send a wl_keyboard.modifiers event with no pressed
+/// modifiers." The client hears of no release after the drag, so a modifier would stay down in it.
+/// GTK handles the drop after this reset, so a GTK program knows the keys from the last motion.
+void WlDataDeviceGlobal::resetModifiersOfDragTarget()
+{
+    wl_client* const client = std::exchange(m_drag.modifiersClient, nullptr);
+    if (!client || !m_compositor) {
+        return;
+    }
+    const XkbModifierWireState none{.group = m_compositor->seat().modifiers().group};
+    m_compositor->seat().sendModifiersTo(client, none);
 }
 
 void WlDataDeviceGlobal::onPointerMotion(std::uint32_t timeMs, double globalX, double globalY)
@@ -1172,11 +1226,12 @@ void WlDataDeviceGlobal::onPointerMotion(std::uint32_t timeMs, double globalX, d
         }
     }
 
-    const std::uint32_t enterSerial = m_compositor->display().nextSerial();
     m_drag.hoveredSurface = hitSurf;
     m_drag.hoveredClient = targetClient;
     m_drag.hoveredDevice = targetDev->resource;
     m_drag.hoveredOffer = offerRes;
+    sendModifiersToDragTarget();
+    const std::uint32_t enterSerial = m_compositor->display().nextSerial();
     wl_data_device_send_enter(targetDev->resource, enterSerial, sc->resource, wl_fixed_from_double(wireX),
                               wl_fixed_from_double(wireY), offerRes);
 }
@@ -1241,6 +1296,7 @@ void WlDataDeviceGlobal::onPointerButtonReleased()
             offer->dropPerformed = true;
         }
         wl_data_device_send_drop(m_drag.hoveredDevice);
+        resetModifiersOfDragTarget();
         if (src && src->kind == SourceKind::WlDataSource && src->resource
             && wl_resource_get_version(src->resource) >= WL_DATA_SOURCE_DND_DROP_PERFORMED_SINCE_VERSION) {
             wl_data_source_send_dnd_drop_performed(src->resource);
@@ -1415,6 +1471,7 @@ void WlDataDeviceGlobal::dmGetDataDevice(wl_client* client, wl_resource* resourc
         if (d->owner->m_drag.hoveredDevice == r) {
             d->owner->m_drag.hoveredDevice = nullptr;
             d->owner->m_drag.hoveredOffer = nullptr;
+            d->owner->resetModifiersOfDragTarget();
         }
         d->owner->m_devices.erase(r);
     });

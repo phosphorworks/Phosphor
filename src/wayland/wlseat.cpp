@@ -145,6 +145,7 @@ void WlSeatGlobal::clearBindings()
     m_keyboardBindings.clear();
     m_pointerBindings.clear();
     m_seatBindings.clear();
+    m_sentModifiers = {};
     m_compositor = nullptr;
     m_pointerFrameDirty = false;
     m_hasTouchCapability = false;
@@ -223,6 +224,9 @@ void WlSeatGlobal::sendRepeatInfoToKeyboard(wl_resource* keyboardRes)
 
 void WlSeatGlobal::broadcastKeymap()
 {
+    if (m_compositor) {
+        m_sentModifiers = m_compositor->input().keymap().wireState();
+    }
     for (auto& [res, binding] : m_keyboardBindings) {
         sendKeymapToKeyboard(res);
     }
@@ -287,6 +291,10 @@ void WlSeatGlobal::setKeyboardFocus(SurfaceId surfaceId)
 
     m_compositor->input().setKeyboardFocus(surfaceId);
     updateInhibitorsForFocus(surfaceId);
+    // The enter brings the modifiers of the keymap. A release that moves the focus, as at the end of Alt+Tab, sends no
+    // other event for them.
+    const XkbModifierWireState mods = m_compositor->input().keymap().wireState();
+    const bool isChanged = std::exchange(m_sentModifiers, mods) != mods;
     m_compositor->dataDevice().onKeyboardFocusChanged(surfaceId);
 
     if (surfaceId.isValid()) {
@@ -295,6 +303,9 @@ void WlSeatGlobal::setKeyboardFocus(SurfaceId surfaceId)
             const std::uint32_t enterSerial = m_compositor->display().nextSerial();
             sendKeyboardEnterToClient(newClient, newRes, enterSerial);
         }
+    }
+    if (isChanged) {
+        m_compositor->dataDevice().onModifiersChanged();
     }
     m_compositor->textInputMethod().onKeyboardFocusChanged(oldFocus, surfaceId);
 }
@@ -350,8 +361,14 @@ void WlSeatGlobal::sendModifiers(const XkbModifierWireState& mods)
         return;
     }
     const SurfaceId focus = m_compositor->input().keyboardFocus();
-    wl_client* const client = surfaceClient(focus);
-    if (!client) {
+    sendModifiersTo(surfaceClient(focus), mods);
+    m_sentModifiers = mods;
+    m_compositor->dataDevice().onModifiersChanged();
+}
+
+void WlSeatGlobal::sendModifiersTo(wl_client* client, const XkbModifierWireState& mods)
+{
+    if (!m_compositor || !client) {
         return;
     }
     const std::uint32_t serial = m_compositor->display().nextSerial();

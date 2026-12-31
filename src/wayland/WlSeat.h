@@ -53,7 +53,15 @@ public:
     void setKeyboardFocus(SurfaceId surfaceId);
     void sendKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed);
     void sendKeyRepeat(std::uint32_t timeMs, std::uint32_t evdevKeycode);
+    /// Sends @p mods to the client with the keyboard. The target of a drag hears of them too.
     void sendModifiers(const XkbModifierWireState& mods);
+    /// What the client with the keyboard heard last, also from a virtual keyboard or an input method.
+    [[nodiscard]] const XkbModifierWireState& modifiers() const noexcept
+    {
+        return m_sentModifiers;
+    }
+    /// Sends @p mods to @p client, also when it does not have the keyboard.
+    void sendModifiersTo(wl_client* client, const XkbModifierWireState& mods);
 
     // ── Pointer delivery ─────────────────────────────────────────────────
     void setPointerFocus(SurfaceId surfaceId, double localX, double localY);
@@ -307,6 +315,7 @@ private:
     std::unordered_map<wl_resource*, std::unique_ptr<SeatResourceBinding>> m_seatBindings;
     std::unordered_map<wl_resource*, std::unique_ptr<SeatResourceBinding>> m_pointerBindings;
     std::unordered_map<wl_resource*, std::unique_ptr<SeatResourceBinding>> m_keyboardBindings;
+    XkbModifierWireState m_sentModifiers;
     std::unordered_map<wl_resource*, std::unique_ptr<SeatResourceBinding>> m_touchBindings;
     std::unordered_map<wl_resource*, std::unique_ptr<SeatResourceBinding>> m_relPtrBindings;
     std::unordered_map<wl_resource*, std::unique_ptr<CursorShapeDeviceBinding>> m_cursorShapeBindings;
