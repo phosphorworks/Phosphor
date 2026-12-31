@@ -1638,6 +1638,47 @@ set_property(TEST test_phase14_control_module_wave1_pages APPEND PROPERTY ENVIRO
     "XDG_SESSION_ID=unset:"
 )
 
+add_executable(test_phase14_control_module_wave2_pages
+    test_phase14_control_module_wave2_pages.cpp
+)
+target_link_libraries(test_phase14_control_module_wave2_pages
+    PRIVATE
+        phosphor_control_module_core
+        phosphor_control_module_qml
+        phosphor_control_module_qmlplugin
+        PhosphorSettings::PhosphorSettingsQml
+        PhosphorSettingsQmlplugin
+        PhosphorDesignQmlplugin
+        PhosphorStyleQmlplugin
+        PhosphorControlQmlplugin
+        PhosphorControl::PhosphorControl
+        Qt6::Quick
+        Qt6::QuickControls2
+        Qt6::Test
+)
+target_compile_definitions(test_phase14_control_module_wave2_pages
+    PRIVATE
+        PHOSPHOR_MODULE_METADATA_PATH="${PROJECT_SOURCE_DIR}/settings/modules/phosphor/phosphor-module.json"
+        PHOSPHOR_MODULE_QML_DIR="${PROJECT_SOURCE_DIR}/settings/modules/phosphor/qml"
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase14_control_module_wave2_pages PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase14_control_module_wave2_pages COMMAND test_phase14_control_module_wave2_pages)
+phosphor_configure_test_properties(test_phase14_control_module_wave2_pages)
+set_property(TEST test_phase14_control_module_wave2_pages APPEND PROPERTY ENVIRONMENT
+    "PHOSPHOR_CONTROL_SOCKET="
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase14_control_module_wave2_pages/config"
+)
+set_property(TEST test_phase14_control_module_wave2_pages APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORM=set:offscreen"
+    "QSG_RHI_BACKEND=set:software"
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "XDG_SESSION_ID=unset:"
+)
+
 add_executable(test_phase14_render_graph
     test_phase14_render_graph.cpp
 )

@@ -1,71 +1,134 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+pragma ComponentBehavior: Bound
+
 import QtQuick
-import QtQuick.Controls as QQC2
 import QtQuick.Layouts
-import org.kde.kirigami as Kirigami
-import org.phosphor.control
+import Phosphor.Design
+import Phosphor.Settings
+import Phosphor.Style as Style
+import org.phosphor.control as PhosphorControl
 import org.phosphor.compositor.controlmodule
 
 SettingsFlickable {
     id: root
 
     required property QtObject controller
-    required property ApplicationController settingsApp
+    required property PhosphorControl.ApplicationController settingsApp
 
-    clip: true
-    naturalContentHeight: column.implicitHeight
+    pageMargin: 0
+    implicitWidth: Metrics.pageWidth
+    implicitHeight: contentColumn.implicitHeight + Metrics.space24
+    contentWidth: width
+    naturalContentHeight: contentColumn.implicitHeight + Metrics.space24
+
+    Component.onCompleted: {
+        root.registerSearchAnchor("startupCommands", startupCommandsSection);
+        root.registerSearchAnchor("xdgAutostart", xdgAutostartRow);
+        root.registerSearchAnchor("sessionEnvironment", sessionEnvironmentSection);
+        root.registerSearchAnchor("screencastPrivacy", screencastPrivacySection);
+    }
+    Component.onDestruction: {
+        root.unregisterSearchAnchor("startupCommands", startupCommandsSection);
+        root.unregisterSearchAnchor("xdgAutostart", xdgAutostartRow);
+        root.unregisterSearchAnchor("sessionEnvironment", sessionEnvironmentSection);
+        root.unregisterSearchAnchor("screencastPrivacy", screencastPrivacySection);
+    }
+
+    Connections {
+        target: root.controller
+
+        function onDiscardResult(ok: bool): void {
+            if (!ok)
+                return;
+            envError.text = "";
+            envError.visible = false;
+        }
+    }
 
     ColumnLayout {
-        id: column
+        id: contentColumn
 
-        width: parent.width
-        spacing: Kirigami.Units.largeSpacing
+        objectName: "startupContentColumn"
+        x: root.centeredContentX
+        width: root.centeredContentWidth
+        spacing: Metrics.gapSection
 
-        SettingsCard {
+        SettingSection {
+            id: startupCommandsSection
+
+            objectName: "startupCommandsSection"
             Layout.fillWidth: true
-            headerText: PhosphorI18n.i18n("Startup commands")
-            searchAnchor: "startupCommands"
+            text: PhosphorI18n.i18n("Startup commands")
 
-            contentItem: ColumnLayout {
-                spacing: Kirigami.Units.smallSpacing
+            SettingGroup {
+                width: parent.width
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Launch XDG autostart entries")
-                    description: PhosphorI18n.i18n("Run qualifying desktop files from XDG autostart folders when a full session starts.")
-                    searchAnchor: "xdgAutostart"
+                SettingRow {
+                    id: xdgAutostartRow
 
-                    SettingsSwitch {
-                        checked: root.controller.xdgAutostart
-                        accessibleName: PhosphorI18n.i18n("Launch XDG autostart entries")
-                        onToggled: newValue => root.controller.xdgAutostart = newValue
+                    objectName: "startupXdgAutostartRow"
+                    text: PhosphorI18n.i18n("Launch XDG autostart entries")
+
+                    Style.Switch {
+                        id: xdgAutostartSwitch
+
+                        objectName: "startupXdgAutostartSwitch"
+                        Accessible.name: PhosphorI18n.i18n("Launch XDG autostart entries")
+                        onToggled: root.controller.xdgAutostart = xdgAutostartSwitch.checked
+
+                        Binding {
+                            target: xdgAutostartSwitch
+                            property: "checked"
+                            value: root.controller.xdgAutostart
+                            restoreMode: Binding.RestoreNone
+                        }
                     }
                 }
+            }
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    spacing: Kirigami.Units.smallSpacing
+            SettingGroup {
+                width: parent.width
 
-                    QQC2.TextField {
-                        id: execOnceField
+                Item {
+                    width: parent.width
+                    implicitHeight: execOnceBar.implicitHeight + 2 * Metrics.space10
 
-                        Layout.fillWidth: true
-                        Accessible.name: PhosphorI18n.i18n("Run once on startup command")
-                        placeholderText: PhosphorI18n.i18n("Run once on startup (for example: lambent)")
-                    }
+                    RowLayout {
+                        id: execOnceBar
 
-                    QQC2.Button {
-                        text: PhosphorI18n.i18n("Add")
-                        icon.name: "list-add"
-                        enabled: execOnceField.text.trim().length > 0
-                        Accessible.name: PhosphorI18n.i18n("Add startup command")
-                        onClicked: {
-                            root.holdContentHeight();
-                            if (root.controller.addExecOnce(execOnceField.text)) {
-                                execOnceField.text = "";
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Metrics.gap
+
+                        Style.TextField {
+                            id: execOnceField
+
+                            objectName: "startupExecOnceField"
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Metrics.controlHeight
+                            Accessible.name: PhosphorI18n.i18n("Run once on startup command")
+                            placeholderText: PhosphorI18n.i18n("Run once on startup (for example: lambent)")
+                            onAccepted: {
+                                if (addExecOnceButton.enabled)
+                                    addExecOnceButton.clicked();
+                            }
+                        }
+
+                        Style.Button {
+                            id: addExecOnceButton
+
+                            objectName: "startupAddExecOnceButton"
+                            text: PhosphorI18n.i18n("Add")
+                            icon.name: "plus"
+                            enabled: execOnceField.text.trim().length > 0
+                            Accessible.name: PhosphorI18n.i18n("Add startup command")
+                            onClicked: {
+                                root.holdContentHeight();
+                                if (root.controller.addExecOnce(execOnceField.text))
+                                    execOnceField.text = "";
                             }
                         }
                     }
@@ -74,48 +137,88 @@ SettingsFlickable {
                 Repeater {
                     model: root.controller.execOnce
 
-                    delegate: SettingsRow {
+                    delegate: SettingRow {
+                        id: execOnceEntry
+
                         required property int index
                         required property string modelData
 
-                        title: modelData
-                        description: PhosphorI18n.i18n("Runs once on session start")
+                        objectName: "startupExecOnceRow:" + execOnceEntry.index
+                        text: execOnceEntry.modelData
 
-                        QQC2.Button {
-                            text: PhosphorI18n.i18n("Remove")
-                            icon.name: "list-remove"
-                            Accessible.name: PhosphorI18n.i18n("Remove startup command %1 (%2)", modelData, index + 1)
-                            onClicked: {
-                                root.holdContentHeight();
-                                root.controller.removeExecOnce(index);
+                        Row {
+                            spacing: Metrics.gap
+
+                            Chip {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: PhosphorI18n.i18n("On start")
+                            }
+
+                            IconButton {
+                                id: removeExecOnceBtn
+
+                                objectName: "startupRemoveExecOnceButton:" + execOnceEntry.index
+                                anchors.verticalCenter: parent.verticalCenter
+                                iconName: "trash"
+                                text: PhosphorI18n.i18n("Remove startup command %1", execOnceEntry.modelData)
+                                onClicked: {
+                                    root.holdContentHeight();
+                                    root.controller.removeExecOnce(execOnceEntry.index);
+                                }
+
+                                Style.ToolTip {
+                                    visible: removeExecOnceBtn.hovered
+                                    text: removeExecOnceBtn.text
+                                }
                             }
                         }
                     }
                 }
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    spacing: Kirigami.Units.smallSpacing
+                Item {
+                    width: parent.width
+                    implicitHeight: execReloadBar.implicitHeight + 2 * Metrics.space10
 
-                    QQC2.TextField {
-                        id: execReloadField
-
-                        Layout.fillWidth: true
-                        Accessible.name: PhosphorI18n.i18n("Run on reload command")
-                        placeholderText: PhosphorI18n.i18n("Run on start and reload")
+                    Rectangle {
+                        width: parent.width
+                        height: Metrics.lineWidth
+                        color: Theme.line
                     }
 
-                    QQC2.Button {
-                        text: PhosphorI18n.i18n("Add")
-                        icon.name: "list-add"
-                        enabled: execReloadField.text.trim().length > 0
-                        Accessible.name: PhosphorI18n.i18n("Add reload command")
-                        onClicked: {
-                            root.holdContentHeight();
-                            if (root.controller.addExecOnReload(execReloadField.text)) {
-                                execReloadField.text = "";
+                    RowLayout {
+                        id: execReloadBar
+
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Metrics.gap
+
+                        Style.TextField {
+                            id: execReloadField
+
+                            objectName: "startupExecReloadField"
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Metrics.controlHeight
+                            Accessible.name: PhosphorI18n.i18n("Run on reload command")
+                            placeholderText: PhosphorI18n.i18n("Run on start and reload")
+                            onAccepted: {
+                                if (addExecReloadButton.enabled)
+                                    addExecReloadButton.clicked();
+                            }
+                        }
+
+                        Style.Button {
+                            id: addExecReloadButton
+
+                            objectName: "startupAddExecReloadButton"
+                            text: PhosphorI18n.i18n("Add")
+                            icon.name: "plus"
+                            enabled: execReloadField.text.trim().length > 0
+                            Accessible.name: PhosphorI18n.i18n("Add reload command")
+                            onClicked: {
+                                root.holdContentHeight();
+                                if (root.controller.addExecOnReload(execReloadField.text))
+                                    execReloadField.text = "";
                             }
                         }
                     }
@@ -124,20 +227,40 @@ SettingsFlickable {
                 Repeater {
                     model: root.controller.execOnReload
 
-                    delegate: SettingsRow {
+                    delegate: SettingRow {
+                        id: execReloadEntry
+
                         required property int index
                         required property string modelData
 
-                        title: modelData
-                        description: PhosphorI18n.i18n("Runs on start and configuration reload")
+                        objectName: "startupExecReloadRow:" + execReloadEntry.index
+                        text: execReloadEntry.modelData
 
-                        QQC2.Button {
-                            text: PhosphorI18n.i18n("Remove")
-                            icon.name: "list-remove"
-                            Accessible.name: PhosphorI18n.i18n("Remove reload command %1 (%2)", modelData, index + 1)
-                            onClicked: {
-                                root.holdContentHeight();
-                                root.controller.removeExecOnReload(index);
+                        Row {
+                            spacing: Metrics.gap
+
+                            Chip {
+                                anchors.verticalCenter: parent.verticalCenter
+                                tone: "accent"
+                                text: PhosphorI18n.i18n("On reload")
+                            }
+
+                            IconButton {
+                                id: removeExecReloadBtn
+
+                                objectName: "startupRemoveExecReloadButton:" + execReloadEntry.index
+                                anchors.verticalCenter: parent.verticalCenter
+                                iconName: "trash"
+                                text: PhosphorI18n.i18n("Remove reload command %1", execReloadEntry.modelData)
+                                onClicked: {
+                                    root.holdContentHeight();
+                                    root.controller.removeExecOnReload(execReloadEntry.index);
+                                }
+
+                                Style.ToolTip {
+                                    visible: removeExecReloadBtn.hovered
+                                    text: removeExecReloadBtn.text
+                                }
                             }
                         }
                     }
@@ -145,97 +268,169 @@ SettingsFlickable {
             }
         }
 
-        SettingsCard {
+        SettingSection {
+            id: sessionEnvironmentSection
+
+            objectName: "startupEnvironmentSection"
             Layout.fillWidth: true
-            headerText: PhosphorI18n.i18n("Session environment")
-            searchAnchor: "sessionEnvironment"
+            text: PhosphorI18n.i18n("Session environment")
 
-            contentItem: ColumnLayout {
-                spacing: Kirigami.Units.smallSpacing
+            InlineMessage {
+                id: envError
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    spacing: Kirigami.Units.smallSpacing
+                objectName: "startupEnvError"
+                width: parent.width
+                visible: false
+                kind: "error"
+                dismissable: true
+                onDismissed: envError.visible = false
+            }
 
-                    QQC2.TextField {
-                        id: envKeyField
+            SettingGroup {
+                width: parent.width
 
-                        Layout.preferredWidth: Kirigami.Units.gridUnit * 11
-                        Accessible.name: PhosphorI18n.i18n("Environment variable name")
-                        placeholderText: "QT_SCALE_FACTOR"
-                        onTextEdited: {
-                            envError.text = "";
-                            envError.visible = false;
-                        }
-                    }
+                Item {
+                    width: parent.width
+                    implicitHeight: envBar.implicitHeight + 2 * Metrics.space10
 
-                    QQC2.TextField {
-                        id: envValField
+                    RowLayout {
+                        id: envBar
 
-                        Layout.fillWidth: true
-                        Accessible.name: PhosphorI18n.i18n("Environment variable value")
-                        placeholderText: "1"
-                    }
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Metrics.gap
 
-                    QQC2.Button {
-                        text: PhosphorI18n.i18n("Set")
-                        icon.name: "list-add"
-                        enabled: envKeyField.text.trim().length > 0
-                        Accessible.name: PhosphorI18n.i18n("Set environment variable")
-                        onClicked: {
-                            root.holdContentHeight();
-                            if (root.controller.setEnvVar(envKeyField.text, envValField.text)) {
-                                envKeyField.text = "";
-                                envValField.text = "";
+                        Style.TextField {
+                            id: envKeyField
+
+                            objectName: "startupEnvKeyField"
+                            Layout.preferredWidth: Math.min(200, Math.max(110, Math.round(contentColumn.width * 0.34)))
+                            Layout.preferredHeight: Metrics.controlHeight
+                            Accessible.name: PhosphorI18n.i18n("Environment variable name")
+                            placeholderText: "QT_SCALE_FACTOR"
+                            onTextEdited: {
                                 envError.text = "";
                                 envError.visible = false;
-                            } else {
-                                envError.text = PhosphorI18n.i18n("Enter a valid POSIX variable name that is not reserved.");
-                                envError.visible = true;
+                            }
+                            onAccepted: {
+                                if (setEnvButton.enabled)
+                                    setEnvButton.clicked();
+                            }
+                        }
+
+                        Style.TextField {
+                            id: envValField
+
+                            objectName: "startupEnvValField"
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Metrics.controlHeight
+                            Accessible.name: PhosphorI18n.i18n("Environment variable value")
+                            placeholderText: "1"
+                            onAccepted: {
+                                if (setEnvButton.enabled)
+                                    setEnvButton.clicked();
+                            }
+                        }
+
+                        Style.Button {
+                            id: setEnvButton
+
+                            objectName: "startupSetEnvButton"
+                            text: PhosphorI18n.i18n("Set")
+                            icon.name: "plus"
+                            enabled: envKeyField.text.trim().length > 0
+                            Accessible.name: PhosphorI18n.i18n("Set environment variable")
+                            onClicked: {
+                                root.holdContentHeight();
+                                if (root.controller.setEnvVar(envKeyField.text, envValField.text)) {
+                                    envKeyField.text = "";
+                                    envValField.text = "";
+                                    envError.text = "";
+                                    envError.visible = false;
+                                } else {
+                                    envError.text = PhosphorI18n.i18n("Enter a valid POSIX variable name that is not reserved.");
+                                    envError.visible = true;
+                                }
                             }
                         }
                     }
                 }
 
-                Kirigami.InlineMessage {
-                    id: envError
-
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    type: Kirigami.MessageType.Error
-                    showCloseButton: true
-                    visible: false
-                }
-
-                SettingsRow {
+                Item {
+                    objectName: "startupEnvEmptyRow"
+                    width: parent.width
                     visible: root.controller.environment.length === 0
-                    title: PhosphorI18n.i18n("No custom environment variables")
-                    description: PhosphorI18n.i18n("Variables added here export to launched apps and systemd activation.")
+                    implicitHeight: visible ? envEmptyText.implicitHeight + 2 * Metrics.space12 : 0
+
+                    Rectangle {
+                        width: parent.width
+                        height: Metrics.lineWidth
+                        color: Theme.line
+                    }
+
+                    Text {
+                        id: envEmptyText
+
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: PhosphorI18n.i18n("No custom environment variables. Variables export to launched apps and systemd activation.")
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        color: Theme.muted
+                        font.family: Metrics.fontUi
+                        font.pixelSize: Metrics.textBody
+                        font.weight: Metrics.weightBody
+                    }
                 }
 
                 Repeater {
                     model: root.controller.environment
 
-                    delegate: SettingsRow {
+                    delegate: SettingRow {
+                        id: envEntry
+
                         required property int index
                         required property var modelData
-
                         readonly property string keyText: modelData.key !== undefined ? String(modelData.key) : ""
                         readonly property string valText: modelData.value !== undefined ? String(modelData.value) : ""
 
-                        title: keyText
-                        description: valText
+                        objectName: "startupEnvRow:" + envEntry.keyText
+                        text: envEntry.keyText
 
-                        QQC2.Button {
-                            text: PhosphorI18n.i18n("Remove")
-                            icon.name: "list-remove"
-                            Accessible.name: PhosphorI18n.i18n("Remove environment variable %1", keyText)
-                            onClicked: {
-                                root.holdContentHeight();
-                                root.controller.removeEnvVar(keyText);
+                        Row {
+                            spacing: Metrics.gap
+
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: Math.min(implicitWidth, Math.max(80, Math.round(contentColumn.width * 0.42)))
+                                text: envEntry.valText
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                horizontalAlignment: Text.AlignRight
+                                color: Theme.muted
+                                font.family: Metrics.fontMono
+                                font.pixelSize: Metrics.textBody
+                                font.weight: Metrics.weightBody
+                            }
+
+                            IconButton {
+                                id: removeEnvBtn
+
+                                objectName: "startupRemoveEnvButton:" + envEntry.keyText
+                                anchors.verticalCenter: parent.verticalCenter
+                                iconName: "trash"
+                                text: PhosphorI18n.i18n("Remove environment variable %1", envEntry.keyText)
+                                onClicked: {
+                                    root.holdContentHeight();
+                                    root.controller.removeEnvVar(envEntry.keyText);
+                                }
+
+                                Style.ToolTip {
+                                    visible: removeEnvBtn.hovered
+                                    text: removeEnvBtn.text
+                                }
                             }
                         }
                     }
@@ -243,65 +438,124 @@ SettingsFlickable {
             }
         }
 
-        SettingsCard {
+        SettingSection {
+            id: screencastPrivacySection
+
+            objectName: "startupPrivacySection"
             Layout.fillWidth: true
-            headerText: PhosphorI18n.i18n("Screencast privacy")
-            searchAnchor: "screencastPrivacy"
+            text: PhosphorI18n.i18n("Screencast privacy")
 
-            contentItem: ColumnLayout {
-                spacing: Kirigami.Units.smallSpacing
+            SettingGroup {
+                width: parent.width
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    spacing: Kirigami.Units.smallSpacing
+                Item {
+                    width: parent.width
+                    implicitHeight: blockBar.implicitHeight + 2 * Metrics.space10
 
-                    QQC2.TextField {
-                        id: blockAppField
+                    RowLayout {
+                        id: blockBar
 
-                        Layout.fillWidth: true
-                        Accessible.name: PhosphorI18n.i18n("Blocked application ID")
-                        placeholderText: "org.keepassxc.KeePassXC"
-                    }
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Metrics.gap
 
-                    QQC2.Button {
-                        text: PhosphorI18n.i18n("Block")
-                        icon.name: "list-add"
-                        enabled: blockAppField.text.trim().length > 0
-                        Accessible.name: PhosphorI18n.i18n("Block application from screencast")
-                        onClicked: {
-                            root.holdContentHeight();
-                            if (root.controller.addBlockedAppId(blockAppField.text)) {
-                                blockAppField.text = "";
+                        Style.TextField {
+                            id: blockAppField
+
+                            objectName: "startupBlockAppField"
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Metrics.controlHeight
+                            Accessible.name: PhosphorI18n.i18n("Blocked application ID")
+                            placeholderText: "org.keepassxc.KeePassXC"
+                            onAccepted: {
+                                if (blockAppButton.enabled)
+                                    blockAppButton.clicked();
+                            }
+                        }
+
+                        Style.Button {
+                            id: blockAppButton
+
+                            objectName: "startupBlockAppButton"
+                            text: PhosphorI18n.i18n("Block")
+                            icon.name: "shield"
+                            enabled: blockAppField.text.trim().length > 0
+                            Accessible.name: PhosphorI18n.i18n("Block application from screencast")
+                            onClicked: {
+                                root.holdContentHeight();
+                                if (root.controller.addBlockedAppId(blockAppField.text))
+                                    blockAppField.text = "";
                             }
                         }
                     }
                 }
 
-                SettingsRow {
+                Item {
+                    objectName: "startupPrivacyEmptyRow"
+                    width: parent.width
                     visible: root.controller.screencastBlockAppIds.length === 0
-                    title: PhosphorI18n.i18n("No screencast privacy rules")
-                    description: PhosphorI18n.i18n("Windows whose app ID matches a rule are blacked out in screen captures.")
+                    implicitHeight: visible ? privacyEmptyText.implicitHeight + 2 * Metrics.space12 : 0
+
+                    Rectangle {
+                        width: parent.width
+                        height: Metrics.lineWidth
+                        color: Theme.line
+                    }
+
+                    Text {
+                        id: privacyEmptyText
+
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: PhosphorI18n.i18n("No screencast privacy rules. Matching windows are blacked out in screen captures.")
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        color: Theme.muted
+                        font.family: Metrics.fontUi
+                        font.pixelSize: Metrics.textBody
+                        font.weight: Metrics.weightBody
+                    }
                 }
 
                 Repeater {
                     model: root.controller.screencastBlockAppIds
 
-                    delegate: SettingsRow {
+                    delegate: SettingRow {
+                        id: blockedEntry
+
                         required property int index
                         required property string modelData
 
-                        title: modelData
-                        description: PhosphorI18n.i18n("Redacted from screencast and window capture")
+                        objectName: "startupBlockedAppRow:" + blockedEntry.index
+                        text: blockedEntry.modelData
 
-                        QQC2.Button {
-                            text: PhosphorI18n.i18n("Remove")
-                            icon.name: "list-remove"
-                            Accessible.name: PhosphorI18n.i18n("Remove blocked application %1 (%2)", modelData, index + 1)
-                            onClicked: {
-                                root.holdContentHeight();
-                                root.controller.removeBlockedAppId(index);
+                        Row {
+                            spacing: Metrics.gap
+
+                            Chip {
+                                anchors.verticalCenter: parent.verticalCenter
+                                tone: "warning"
+                                text: PhosphorI18n.i18n("Redacted")
+                            }
+
+                            IconButton {
+                                id: removeBlockedBtn
+
+                                objectName: "startupRemoveBlockedAppButton:" + blockedEntry.index
+                                anchors.verticalCenter: parent.verticalCenter
+                                iconName: "trash"
+                                text: PhosphorI18n.i18n("Remove blocked application %1", blockedEntry.modelData)
+                                onClicked: {
+                                    root.holdContentHeight();
+                                    root.controller.removeBlockedAppId(blockedEntry.index);
+                                }
+
+                                Style.ToolTip {
+                                    visible: removeBlockedBtn.hovered
+                                    text: removeBlockedBtn.text
+                                }
                             }
                         }
                     }
