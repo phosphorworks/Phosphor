@@ -38,7 +38,7 @@ Phosphor stores active view transformers in flat data-oriented arrays ordered by
 | Transformer | Z-order | Behavior |
 | --- | --- | --- |
 | `Transform2D` | 1 | Scales and fades newly mapped windows over `windowAnimMs`. |
-| `LayoutCrossfade` | 1 | Captures a GPU snapshot of a window before a programmatic geometry change and crossfades to the new rectangle over `layoutTransitionMs`. Cancels immediately when an interactive move or resize grab starts. |
+| `LayoutCrossfade` | 1 | Captures a GPU snapshot of a window before a programmatic geometry change and crossfades to the new rectangle over `layoutTransitionMs`. A new target in the middle does not start it again: its end glides to the new target. Cancels immediately when an interactive move or resize grab starts. |
 | `Wobbly` | 500 | Simulates a 4x4 damped spring-mass lattice during interactive moves and renders the window as a bicubic Bezier mesh (`wobbly.vert`). |
 | `Blur` | 1000 | Composites static or live backdrop blur behind the linked surface. |
 

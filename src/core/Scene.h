@@ -42,6 +42,19 @@ enum class NodeFlags : std::uint16_t {
     /// For a child of the root: its nodes with InFrontOfLayer come after the next layer too. A flatten() of this layer
     /// alone leaves them out.
     FrontAboveNextLayer = 1u << 4,
+    /// An animation shows the node and its descendants at another place than their geometry. See
+    /// FlattenCull::KeepDrawnElsewhere.
+    DrawnElsewhere = 1u << 5,
+    /// The node and its descendants move with a window that an animation stretches, and keep their own size: a button
+    /// of the title bar, a popup.
+    KeepsSize = 1u << 6,
+};
+
+/// What flatten() does with a node with NodeFlags::DrawnElsewhere that is outside the clip bounds.
+enum class FlattenCull : std::uint8_t {
+    ByGeometry,
+    /// The caller knows where the node is shown, and leaves it out itself.
+    KeepDrawnElsewhere,
 };
 
 [[nodiscard]] constexpr NodeFlags operator|(NodeFlags a, NodeFlags b) noexcept
@@ -79,6 +92,7 @@ struct NodeHot
     /// The rect that ClipChildren clips the children to, in the coordinates of this node. Empty means the bounds
     /// of the node.
     RectI childClipLocalGeometry;
+    RectI shownClipLocalGeometry; ///< See Scene::setShownClip()
     RectI crop; ///< See Scene::setCrop()
     std::array<float, 4> colorRgba{1.0f, 1.0f, 1.0f, 1.0f};
     float opacity = 1.0f;
@@ -105,9 +119,14 @@ struct DrawListEntry
     NodeId node;
     SurfaceId surface;
     ViewId view;
+    /// The view that the node is a part of. The subsurfaces and the popups of a window have no view of their own.
+    ViewId owner;
     GhostId ghost;
     std::uint64_t externalTextureId = 0;
     RectI globalGeometry;
+    /// The global geometry of the outermost node with NodeFlags::KeepsSize around this one, or of this one.
+    RectI keepsSizeGeometry;
+    bool keepsSize = false; ///< True if keepsSizeGeometry has a value. A container can have no size.
     RectI cutoutGlobalGeometry;
     RectI crop; ///< See Scene::setCrop(). Empty when the crop cuts nothing from the bounds that flatten() got.
     std::array<float, 4> srcUv{0.0f, 0.0f, 1.0f, 1.0f};
@@ -168,10 +187,18 @@ public:
     bool setOpacity(NodeId id, float opacity);
     bool setColor(NodeId id, const std::array<float, 4>& colorRgba);
     bool setOpaque(NodeId id, bool opaque);
+    /// See NodeFlags::DrawnElsewhere.
+    bool setDrawnElsewhere(NodeId id, bool elsewhere);
+    /// See NodeFlags::KeepsSize.
+    bool setKeepsSize(NodeId id, bool keepsSize);
     /// Turns the clip of the children on or off. The clip is the bounds of the node.
     bool setClipChildren(NodeId id, bool clip);
     /// Clips the children to @p localClip, in the coordinates of the node.
     bool setClipChildrenRect(NodeId id, const RectI& localClip);
+    /// The clip of the children while they are drawn elsewhere (NodeFlags::DrawnElsewhere):
+    /// FlattenCull::KeepDrawnElsewhere uses it in place of the clip of setClipChildrenRect(). An empty one is none. The
+    /// input and the outputs of a window always follow the clip at rest.
+    bool setShownClip(NodeId id, const RectI& localClip);
     /// Shows the node and its descendants only inside @p crop, in the coordinates of the root. The crop does not move
     /// with the node, and an empty one is none. Unlike ClipChildren it comes after the transforms and it changes no
     /// size, so it cuts no corner or shadow into a new shape. It does not count for a descendant with InFrontOfLayer.
@@ -244,7 +271,7 @@ public:
      * in the coordinates of @p clipBounds.
      */
     void flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vector<DrawListEntry>& out,
-                 const RectI& crop = {}) const;
+                 const RectI& crop = {}, FlattenCull cull = FlattenCull::ByGeometry) const;
 
     /// Convenience helper flattening from the scene root.
     void flattenAll(std::pmr::vector<DrawListEntry>& out) const

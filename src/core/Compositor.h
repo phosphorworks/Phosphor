@@ -2771,6 +2771,9 @@ public:
     /// workspace that does not show takes @p anyWorkspace.
     [[nodiscard]] bool computeTabIndicatorLayout(TabGroupId groupId, RectI& outBarRect,
                                                  std::vector<RectI>& outSegmentRects, bool anyWorkspace = false) const;
+    /// computeTabIndicatorLayout(), or only the bar when @p outSegmentRects is null.
+    [[nodiscard]] bool layOutTabIndicator(TabGroupId groupId, RectI& outBarRect, std::vector<RectI>* outSegmentRects,
+                                          bool anyWorkspace) const;
 
     /// The tab indicator of @p gid, shifted by (@p shiftX, @p shiftY). False when @p oh does not show one.
     [[nodiscard]] bool tabIndicatorLayoutOn(const OutputHot& oh, TabGroupId gid, std::int32_t shiftX,
@@ -2880,6 +2883,10 @@ public:
     /// subsurfaces that make the frame larger) and no crop is active, else an empty rect. A draw of the whole
     /// surface texture covers this rect.
     [[nodiscard]] RectI viewSurfaceTextureRect(ViewId viewId, const RectI& frame) const noexcept;
+    /// The rect that the surface texture of a morphing window has around the end of the path. Its content has the live
+    /// share of that frame, so the content of a late client stays where it is. An animation pack draws from there. It
+    /// shows only the frame, so a crop needs no other rect.
+    [[nodiscard]] ExactRect morphTexture(const LayoutCrossfadeState& cf) const noexcept;
     [[nodiscard]] RectI clampContentGeometryToUsableArea(ViewId viewId, const RectI& contentGeometry,
                                                          const RectI& usableArea) const noexcept;
     [[nodiscard]] DecorationHitPart hitTestDecoration(double globalX, double globalY, ViewId& outView) const noexcept;
@@ -3225,6 +3232,8 @@ public:
     [[nodiscard]] const Transform2DState* activeTransform2DForView(ViewId viewId) const noexcept;
     [[nodiscard]] const Transform3DState* activeTransform3DForView(ViewId viewId) const noexcept;
     [[nodiscard]] const LayoutCrossfadeState* activeLayoutCrossfadeForView(ViewId viewId) const noexcept;
+    /// The animation packs report here if a pack draws the layout crossfade of @p viewId.
+    void setLayoutCrossfadeDrawnByPack(ViewId viewId, bool drawnByPack) noexcept;
     [[nodiscard]] const HeldMoveState* activeHeldMoveForView(ViewId viewId) const noexcept;
     [[nodiscard]] const TabSwitchState* activeTabSwitchForView(ViewId viewId) const noexcept;
     [[nodiscard]] const std::vector<Transform2DState>& activeTransform2Ds() const noexcept
@@ -3272,6 +3281,13 @@ public:
         return m_tabSwitches;
     }
     [[nodiscard]] bool viewHasNonOpaqueEffect(ViewId viewId) const noexcept;
+    /// Where the window, its decorations and its popups are shown now, with the animations of the view.
+    [[nodiscard]] RectI shownViewBounds(ViewId viewId) const noexcept;
+    /// viewCrop() on @p oh. It is empty on the output that a morph leaves: the crop belongs to the new output.
+    [[nodiscard]] RectI viewCropOn(ViewId viewId, const OutputHot& oh) const noexcept;
+    /// The part of the content of @p vh that a crop shows, from the origin of the frame. At rest it has the size of the
+    /// frame. In a morph it has the content that fills the shown frame.
+    [[nodiscard]] RectI contentClip(const ViewHot& vh) const noexcept;
 
     /// Show-desktop peek animation (desktop.peek: FROM = windows, TO = bare desktop).
     void setDesktopPeek(bool peek);
@@ -3430,6 +3446,10 @@ public:
                                                          std::uint64_t& outSyncSerial);
     void endXwaylandTransactionConfigure(ViewId viewId, std::uint64_t syncSerial);
     void onXwaylandSyncAcked(ViewId viewId, std::uint64_t syncSerial);
+
+    /// Tells the morph of @p viewId the size of @p target, which the view gets now. The client can commit its old size
+    /// before the next frame. With @p followsResize, the morph takes each new target at once.
+    void setMorphTargetSize(ViewId viewId, const RectI& target, bool followsResize) noexcept;
 
     /// Start an atomic multi-window layout transaction. Returns 0 if no live views were targeted.
     std::uint64_t beginLayoutTransaction(std::span<const LayoutTransactionTarget> targets,
@@ -4438,6 +4458,17 @@ private:
     void destroyMotionTrack(std::uint64_t& trackId) noexcept;
     bool stepMotionTrack(std::uint64_t trackId, float& outProgress, bool& outActive) noexcept;
     void tickMotionClocks(std::uint64_t nowNs) noexcept;
+    /// Starts the time of a motion of the morph of @p viewId, which is on @p output.
+    [[nodiscard]] MorphClock startMorphClock(LayoutCrossfadeKind kind, ViewId viewId, OutputId output);
+    /// Moves the target of a morph to the geometry that its view has now: something else placed the window, or the
+    /// client rounded its size. What is shown goes on without a jump.
+    void followMorphTarget(LayoutCrossfadeState& cf, const ViewHot& vh);
+    /// Steps the glide of the target of @p cf.
+    void stepMorphGlide(LayoutCrossfadeState& cf, std::uint64_t nowNs) noexcept;
+    /// The client of @p viewId did not acknowledge the size yet that it has to have.
+    [[nodiscard]] bool owesFrameSize(ViewId viewId) const noexcept;
+    /// How far the tab indicator of @p viewId moves with a morph that no pack draws.
+    [[nodiscard]] std::array<std::int32_t, 2> tabIndicatorMovement(ViewId viewId) const noexcept;
     void populatePlanAccessibilityFields(const OutputHot& oh, OutputFramePlan& outPass) const noexcept;
     void appendSoftwareCursorDraw(OutputId outputId, const OutputHot& oh, OutputFramePlan& outPass) const noexcept;
 
@@ -4481,6 +4512,8 @@ private:
     std::vector<ViewTransformerEntry> m_viewTransformers;
     std::uint64_t m_nextTransformerId = 1;
     void syncBuiltInViewTransformers(ViewId viewId);
+    /// Damage what a layout crossfade shows now: the snapshot, the live window and what a pack can draw.
+    void damageLayoutCrossfade(const LayoutCrossfadeState& cf) noexcept;
     void syncAllBuiltInViewTransformers();
     std::vector<LayoutCrossfadeState> m_layoutCrossfades;
     std::vector<WobblyMesh> m_wobblyMeshes;

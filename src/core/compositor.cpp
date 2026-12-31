@@ -319,6 +319,7 @@ void Compositor::shutdown()
     }
     for (LayoutCrossfadeState& cf : m_layoutCrossfades) {
         destroyMotionTrack(cf.motionTrackId);
+        destroyMotionTrack(cf.glideClock.trackId);
     }
     cancelAllTabSwitches();
     for (const GhostId gid : m_ghosts.ids()) {
@@ -2089,6 +2090,10 @@ bool Compositor::removeOutput(OutputId id)
         m_outputSchedulers[bitIndex] = OutputFrameScheduler{};
         m_usedOutputBits &= ~bit;
         m_fullscreenOutputBits &= ~bit;
+        // The next new output can get this bit.
+        for (LayoutCrossfadeState& cf : m_layoutCrossfades) {
+            cf.leftOutputs &= ~bit;
+        }
     }
 
     for (const SurfaceId sid : m_surfaces.ids()) {
@@ -5704,7 +5709,9 @@ XdgPopupId Compositor::createXdgPopup(XdgSurfaceId xdgSurface, XdgSurfaceId pare
         if (!parentSurf || !m_scene.reparent(sh->containerNode, parentSurf->containerNode)) {
             return {};
         }
-        // A menu is above all windows. It keeps the place, the opacity and the effects of its own one.
+        // A menu is above all windows. It keeps the place, the opacity and the effects of its own one, but not a
+        // stretch.
+        m_scene.setKeepsSize(sh->containerNode, true);
         m_scene.setInFrontOfLayer(sh->containerNode, m_scene.isAncestor(m_layerWindows, sh->containerNode));
     }
 
@@ -5749,6 +5756,7 @@ void Compositor::destroyXdgPopup(XdgPopupId id)
         m_scene.setEnabled(sh->contentNode, false);
         m_scene.reparent(sh->containerNode, m_scene.root());
         m_scene.setInFrontOfLayer(sh->containerNode, false);
+        m_scene.setKeepsSize(sh->containerNode, false);
         clearSurfaceOutputs(pop->surface);
     }
     m_xdgPopups.erase(id);
@@ -14098,6 +14106,9 @@ bool Compositor::setViewGeometryImpl(ViewId viewId, const RectI& geometry, bool 
     } else if (!interactive && !skipAnimation && !oldGeom.isEmpty() && oldGeom != geometry) {
         startLayoutCrossfadeIfEligible(viewId, oldGeom, geometry);
     }
+    if (!interactive) {
+        setMorphTargetSize(viewId, geometry, /*followsResize=*/false);
+    }
 
     requestTabSize(viewId, geometry);
     vh->geometry = geometry;
@@ -14109,6 +14120,9 @@ bool Compositor::setViewGeometryImpl(ViewId viewId, const RectI& geometry, bool 
         }
     }
     m_scene.setGeometry(vh->viewRootNode, geometry);
+    if (vh->croppedLateClient) {
+        setViewContentClipped(*vh, true);
+    }
     // The output and the workspaces of the view follow its frame before the configure, because the tiled states of
     // the configure depend on them. The observers hear of the change after the configure.
     const OutputId prevOutput = vh->output;
@@ -16212,8 +16226,9 @@ void Compositor::clipViewBlur(const ViewHot& view)
         std::int32_t height = content->localGeometry.height;
         if (view.croppedLateClient) {
             // The content is larger than the frame, and the round corners are at the crop.
-            width = std::min(width, view.geometry.width);
-            height = std::min(height, view.geometry.height);
+            const RectI clip = contentClip(view);
+            width = std::min(width, clip.width);
+            height = std::min(height, clip.height);
         }
         box = RectI{content->localGeometry.x - blur->localGeometry.x,
                     content->localGeometry.y + above - blur->localGeometry.y, width, height - above};
@@ -16303,14 +16318,17 @@ void Compositor::syncViewDecorations(ViewId viewId)
     if (!vh->ssdBtnMinNode.isValid()) {
         vh->ssdBtnMinNode = m_scene.createNode(NodeKind::Rect, vh->viewRootNode, "ssd-btn-min");
         m_scene.setView(vh->ssdBtnMinNode, viewId);
+        m_scene.setKeepsSize(vh->ssdBtnMinNode, true);
     }
     if (!vh->ssdBtnMaxNode.isValid()) {
         vh->ssdBtnMaxNode = m_scene.createNode(NodeKind::Rect, vh->viewRootNode, "ssd-btn-max");
         m_scene.setView(vh->ssdBtnMaxNode, viewId);
+        m_scene.setKeepsSize(vh->ssdBtnMaxNode, true);
     }
     if (!vh->ssdBtnCloseNode.isValid()) {
         vh->ssdBtnCloseNode = m_scene.createNode(NodeKind::Rect, vh->viewRootNode, "ssd-btn-close");
         m_scene.setView(vh->ssdBtnCloseNode, viewId);
+        m_scene.setKeepsSize(vh->ssdBtnCloseNode, true);
     }
 
     // Content surface gets bottom corners when title bar is present, or all 4 when titleBarHeight == 0,
@@ -16813,6 +16831,12 @@ void Compositor::updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI
         }
     }
     m_scene.setGeometry(vh->viewRootNode, geometry);
+    if (!m_layoutTransactions.entryFor(viewId)) {
+        endCropIfContentFits(*vh);
+    } else if (vh->croppedLateClient) {
+        // A commit of an older target can still come. The crop stays until the layout is complete.
+        setViewContentClipped(*vh, true);
+    }
     if (!oldGeom.isEmpty()) {
         damageGlobalRect(viewDamageBounds(viewId, oldGeom));
     }
@@ -17250,8 +17274,10 @@ void Compositor::setViewContentClipped(ViewHot& vh, bool clipped)
             m_scene.setSize(sh->containerNode, vh.geometry.width, vh.geometry.height);
             m_scene.setClipChildrenRect(
                 sh->containerNode, RectI{wg.x, wg.y, std::max(0, vh.geometry.width), std::max(0, vh.geometry.height)});
+            m_scene.setShownClip(sh->containerNode, contentClip(vh).translated(wg.x, wg.y));
         } else {
             m_scene.setClipChildren(sh->containerNode, false);
+            m_scene.setShownClip(sh->containerNode, {});
         }
         // The view blur is outside the container, so it follows the crop on its own.
         syncSurfaceBackgroundBlur(vh.surface);
@@ -17418,6 +17444,20 @@ RectI Compositor::committedFrameSize(const ViewHot& vh) const noexcept
     const RectI wg = viewWindowGeometry(vh);
     return wg.isEmpty() ? RectI{0, 0, sh->committed.surfaceWidth, sh->committed.surfaceHeight}
                         : RectI{0, 0, wg.width, wg.height};
+}
+
+RectI Compositor::contentClip(const ViewHot& vh) const noexcept
+{
+    const RectI committed = committedFrameSize(vh);
+    for (const LayoutCrossfadeState& cf : m_layoutCrossfades) {
+        if (!cf.active || committed.isEmpty() || m_views.hot(cf.view) != &vh) {
+            continue;
+        }
+        const auto [shareX, shareY] = cf.liveShare(committed);
+        return RectI{0, 0, RectI::clampInt32(std::max(1LL, std::llround(committed.width / std::max(shareX, 1.0e-3)))),
+                     RectI::clampInt32(std::max(1LL, std::llround(committed.height / std::max(shareY, 1.0e-3))))};
+    }
+    return RectI{0, 0, std::max(0, vh.geometry.width), std::max(0, vh.geometry.height)};
 }
 
 bool Compositor::committedFrameFits(const ViewHot& vh) const noexcept
@@ -20495,7 +20535,7 @@ DirectScanoutPlan Compositor::evaluateOutputDirectScanout(OutputId outputId)
     }
 
     auto drawList = m_frameArena.makeVector<DrawListEntry>(m_scene.nodeCount());
-    m_scene.flatten(m_scene.root(), outputBounds, drawList);
+    m_scene.flatten(m_scene.root(), outputBounds, drawList, RectI{}, FlattenCull::KeepDrawnElsewhere);
 
     OutputDamageRing::DamageList wholeDamage;
     wholeDamage.add(outputBounds);

@@ -189,6 +189,28 @@ bool GhostHot::step(std::uint64_t nowNs) noexcept
     return applyProgress(easeOutCubic(rawT), true);
 }
 
+bool Transform2DState::movesOrScales() const noexcept
+{
+    return std::abs(curScaleX - 1.0f) > 1e-3f || std::abs(curScaleY - 1.0f) > 1e-3f || std::abs(curOffsetX) > 1e-3f
+        || std::abs(curOffsetY) > 1e-3f;
+}
+
+RectI Transform2DState::apply(const RectI& rect, const RectI& pivot) const noexcept
+{
+    if (rect.isEmpty()) {
+        return rect;
+    }
+    const double cx = static_cast<double>(pivot.x) + static_cast<double>(pivot.width) * 0.5;
+    const double cy = static_cast<double>(pivot.y) + static_cast<double>(pivot.height) * 0.5;
+    const auto mapX = [&](std::int64_t v) noexcept {
+        return static_cast<std::int64_t>(std::lround(cx + (static_cast<double>(v) - cx) * curScaleX + curOffsetX));
+    };
+    const auto mapY = [&](std::int64_t v) noexcept {
+        return static_cast<std::int64_t>(std::lround(cy + (static_cast<double>(v) - cy) * curScaleY + curOffsetY));
+    };
+    return RectI::fromEdges(mapX(rect.x), mapY(rect.y), mapX(rect.right64()), mapY(rect.bottom64()));
+}
+
 RectI GhostHot::transformedBounds() const noexcept
 {
     const RectI base = canvasRect.isEmpty() ? frameRect : canvasRect;
@@ -226,39 +248,221 @@ bool LayoutCrossfadeState::step(std::uint64_t nowNs) noexcept
     if (!active) {
         return false;
     }
-    if (durationNs == 0 || (nowNs >= startTimeNs && (nowNs - startTimeNs) >= durationNs)) {
-        return applyProgress(1.0f, false);
-    }
-    const float rawT = (nowNs > startTimeNs)
-        ? static_cast<float>(static_cast<double>(nowNs - startTimeNs) / static_cast<double>(durationNs))
-        : 0.0f;
-    return applyProgress(easeOutCubic(rawT), true);
+    const std::optional<float> eased = MorphClock{0, startTimeNs, durationNs}.progressAt(nowNs);
+    return applyProgress(eased.value_or(1.0f), eased.has_value());
 }
+
+namespace {
+
+/// The rect at @p t of the path from @p from to @p to. The size of an extrapolated rect can become negative, so only
+/// the position overshoots, as in the packs.
+[[nodiscard]] RectI rectOnPath(const RectI& from, const RectI& to, double t) noexcept
+{
+    const double sizeT = std::clamp(t, 0.0, 1.0);
+    const auto x = std::llround(std::lerp(static_cast<double>(from.x), static_cast<double>(to.x), t));
+    const auto y = std::llround(std::lerp(static_cast<double>(from.y), static_cast<double>(to.y), t));
+    const auto w =
+        std::max(1LL, std::llround(std::lerp(static_cast<double>(from.width), static_cast<double>(to.width), sizeT)));
+    const auto h =
+        std::max(1LL, std::llround(std::lerp(static_cast<double>(from.height), static_cast<double>(to.height), sizeT)));
+    return RectI::fromEdges(x, y, x + w, y + h);
+}
+
+/// The progress after which the share of a snapshot takes its new target at once.
+constexpr float kLastShareProgress = 0.999f;
+
+} // namespace
 
 RectI LayoutCrossfadeState::interpolatedRect() const noexcept
 {
-    const float t = std::clamp(progress, 0.0f, 1.0f);
-    const auto x =
-        static_cast<std::int32_t>(std::lround(lerpF(static_cast<float>(fromRect.x), static_cast<float>(toRect.x), t)));
-    const auto y =
-        static_cast<std::int32_t>(std::lround(lerpF(static_cast<float>(fromRect.y), static_cast<float>(toRect.y), t)));
-    const auto w =
-        std::max<std::int32_t>(1,
-                               static_cast<std::int32_t>(std::lround(
-                                   lerpF(static_cast<float>(fromRect.width), static_cast<float>(toRect.width), t))));
-    const auto h =
-        std::max<std::int32_t>(1,
-                               static_cast<std::int32_t>(std::lround(
-                                   lerpF(static_cast<float>(fromRect.height), static_cast<float>(toRect.height), t))));
-    return RectI{x, y, w, h};
+    return rectOnPath(fromRect, pathEnd(), progress);
+}
+
+std::optional<float> MorphClock::progressAt(std::uint64_t nowNs) const noexcept
+{
+    const std::uint64_t elapsedNs = nowNs > startTimeNs ? nowNs - startTimeNs : 0;
+    if (elapsedNs >= durationNs) {
+        return std::nullopt;
+    }
+    return easeOutCubic(static_cast<float>(static_cast<double>(elapsedNs) / static_cast<double>(durationNs)));
+}
+
+RectI LayoutCrossfadeState::pathEnd() const noexcept
+{
+    if (!gliding) {
+        return toRect;
+    }
+    const double left = 1.0 - glideProgress;
+    const double sizeLeft = std::clamp(left, 0.0, 1.0);
+    const auto x = std::llround(toRect.x + glideOffset[0] * left);
+    const auto y = std::llround(toRect.y + glideOffset[1] * left);
+    const auto width = std::max(1LL, std::llround(toRect.width + glideOffset[2] * sizeLeft));
+    const auto height = std::max(1LL, std::llround(toRect.height + glideOffset[3] * sizeLeft));
+    return RectI::fromEdges(x, y, x + width, y + height);
+}
+
+void LayoutCrossfadeState::bendShares(float startProgress) noexcept
+{
+    bendShareX = shownShareX;
+    bendShareY = shownShareY;
+    bendLiveX = liveShareX;
+    bendLiveY = liveShareY;
+    shareProgress = std::clamp(startProgress, 0.0f, kLastShareProgress);
+}
+
+void LayoutCrossfadeState::glideTo(const RectI& target) noexcept
+{
+    const RectI end = pathEnd();
+    glideOffset = {static_cast<double>(end.x) - target.x, static_cast<double>(end.y) - target.y,
+                   static_cast<double>(end.width) - target.width, static_cast<double>(end.height) - target.height};
+    glideProgress = 0.0f;
+    gliding = true;
+    toRect = target;
+    // A client that drew the old target has to draw this one too, and its content stays where it is until then.
+    waitsForClient = committedWidth != target.width || committedHeight != target.height;
+    shareGlides = true;
+    bendShares(0.0f);
+}
+
+void LayoutCrossfadeState::applyGlide(float evaluatedProgress, bool stillActive) noexcept
+{
+    gliding = stillActive;
+    glideProgress = !stillActive ? 1.0f : std::isfinite(evaluatedProgress) ? evaluatedProgress : 0.0f;
+}
+
+void LayoutCrossfadeState::advanceShare(const RectI& committed) noexcept
+{
+    if (committed.isEmpty() || toRect.isEmpty()) {
+        return;
+    }
+    float now = shareGlides ? glideProgress : progress;
+    const double targetX = static_cast<double>(committed.width) / toRect.width;
+    const double targetY = static_cast<double>(committed.height) / toRect.height;
+    if (committed.width != committedWidth || committed.height != committedHeight) {
+        committedWidth = committed.width;
+        committedHeight = committed.height;
+        waitsForClient = committedWidth != toRect.width || committedHeight != toRect.height;
+        if (!waitsForClient) {
+            liveShareX = targetX;
+            liveShareY = targetY;
+        }
+        if (shareGlides && !gliding && !pathDone) {
+            // The glide is over, and the path still has a part of the way.
+            shareGlides = false;
+            now = progress;
+        }
+        bendShares(now);
+        if (now >= kLastShareProgress) {
+            // Nothing of the way is left. A curve that swings back must not go back to the old shares.
+            bendLiveX = targetX;
+            bendLiveY = targetY;
+            bendShareX = targetX;
+            bendShareY = targetY;
+        }
+    }
+    // A snapshot from a crop holds only a part of the content. It stays on that part of the live content.
+    const bool isCaptured = committed.width == capturedWidth && committed.height == capturedHeight;
+    const double snapshotX = isCaptured ? targetX * contentWidth / capturedWidth : targetX;
+    const double snapshotY = isCaptured ? targetY * contentHeight / capturedHeight : targetY;
+    double t = std::clamp((static_cast<double>(now) - shareProgress) / (1.0 - shareProgress), 0.0, 1.0);
+    if (waitsForClient) {
+        // Most clients draw the new size soon. The content of one that does not goes to its own size at the end.
+        t = std::max(0.0, (t - kLateProgress) / (1.0 - kLateProgress));
+    }
+    shownShareX = std::lerp(bendShareX, snapshotX, t);
+    shownShareY = std::lerp(bendShareY, snapshotY, t);
+    liveShareX = std::lerp(bendLiveX, targetX, t);
+    liveShareY = std::lerp(bendLiveY, targetY, t);
+}
+
+std::array<double, 2> LayoutCrossfadeState::liveShare(const RectI& committed) const noexcept
+{
+    // The client drew the size of the target after the last step.
+    const bool isNew = committed.width != committedWidth || committed.height != committedHeight;
+    if (isNew && committed.width == toRect.width && committed.height == toRect.height) {
+        return {1.0, 1.0};
+    }
+    return {liveShareX, liveShareY};
+}
+
+RectI LayoutCrossfadeState::canvasRectFor(const RectI& frame) const noexcept
+{
+    const double contentW = frame.width * shownShareX;
+    const double contentH = frame.height * shownShareY;
+    // A negative inset is a part of the content, so it stretches.
+    const auto inset = [](std::int32_t value, double shownSize, std::int32_t size) noexcept {
+        return value >= 0 ? static_cast<double>(value) : value * shownSize / std::max(1, size);
+    };
+    return RectI::fromEdges(std::llround(frame.x - inset(canvasLeft, contentW, contentWidth)),
+                            std::llround(frame.y - inset(canvasTop, contentH, contentHeight)),
+                            std::llround(frame.x + contentW + inset(canvasRight, contentW, contentWidth)),
+                            std::llround(frame.y + contentH + inset(canvasBottom, contentH, contentHeight)));
 }
 
 RectI LayoutCrossfadeState::interpolatedCanvasRect() const noexcept
 {
-    const RectI frame = interpolatedRect();
-    return RectI::fromEdges(static_cast<std::int64_t>(frame.x) - canvasLeft,
-                            static_cast<std::int64_t>(frame.y) - canvasTop, frame.right64() + canvasRight,
-                            frame.bottom64() + canvasBottom);
+    return canvasRectFor(interpolatedRect());
+}
+
+MorphMap LayoutCrossfadeState::liveMap(const RectI& frame, const RectI& committed) const noexcept
+{
+    MorphMap map;
+    map.frameFrom = frame;
+    map.frameTo = interpolatedRect();
+    const RectI size = committed.isEmpty() ? frame : committed;
+    map.contentFrom = RectI{frame.x, frame.y, size.width, size.height};
+    const auto [shareX, shareY] = liveShare(committed);
+    const auto shownSize = [](std::int32_t frameSize, double share) noexcept {
+        return RectI::clampInt32(std::max(1LL, std::llround(frameSize * share)));
+    };
+    map.contentTo = RectI{map.frameTo.x, map.frameTo.y, shownSize(map.frameTo.width, shareX),
+                          shownSize(map.frameTo.height, shareY)};
+    return map;
+}
+
+namespace {
+
+[[nodiscard]] std::int64_t mapStretchedEdge(std::int64_t v, std::int64_t from, std::int64_t fromEnd, std::int64_t to,
+                                            std::int64_t toEnd) noexcept
+{
+    if (v <= from) {
+        return to + (v - from);
+    }
+    if (v >= fromEnd) {
+        return toEnd + (v - fromEnd);
+    }
+    return to + std::llround(static_cast<double>(v - from) * static_cast<double>(toEnd - to) / (fromEnd - from));
+}
+
+} // namespace
+
+RectI MorphMap::stretched(const RectI& rect, bool isContent) const noexcept
+{
+    const RectI& from = isContent ? contentFrom : frameFrom;
+    const RectI& to = isContent ? contentTo : frameTo;
+    if (rect.isEmpty() || from.isEmpty()) {
+        return rect;
+    }
+    return RectI::fromEdges(mapStretchedEdge(rect.x, from.x, from.right64(), to.x, to.right64()),
+                            mapStretchedEdge(rect.y, from.y, from.bottom64(), to.y, to.bottom64()),
+                            mapStretchedEdge(rect.right64(), from.x, from.right64(), to.x, to.right64()),
+                            mapStretchedEdge(rect.bottom64(), from.y, from.bottom64(), to.y, to.bottom64()));
+}
+
+std::array<std::int32_t, 2> MorphMap::movementOf(const RectI& part, bool isContent) const noexcept
+{
+    const RectI& from = isContent ? contentFrom : frameFrom;
+    const RectI& to = isContent ? contentTo : frameTo;
+    if (from.isEmpty()) {
+        return {0, 0};
+    }
+    std::int64_t dx = mapStretchedEdge(part.x, from.x, from.right64(), to.x, to.right64()) - part.x;
+    if (part.bottom64() <= from.y || part.y >= from.bottom64()) {
+        const bool atRight = part.x + part.right64() > from.x + from.right64();
+        dx = atRight ? to.right64() - from.right64() : static_cast<std::int64_t>(to.x) - from.x;
+    }
+    const std::int64_t dy = mapStretchedEdge(part.y, from.y, from.bottom64(), to.y, to.bottom64()) - part.y;
+    return {RectI::clampInt32(dx), RectI::clampInt32(dy)};
 }
 
 void WobblyMesh::init(ViewId viewId, const RectI& geom, float stiff, float damp) noexcept

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <core/DamageRing.h>
+#include <core/Effects.h>
 #include <core/FrameArena.h>
 #include <core/Handle.h>
 #include <core/Scene.h>
@@ -28,7 +29,45 @@ struct DrawVisibilityInfo
     bool fullyOpaque = false;
     /// Visible (unoccluded) area in logical square pixels on this output.
     std::int64_t visibleArea = 0;
+    /// Where the entry can draw on this output, in global logical coordinates, with the animations applied.
+    RectI shownRect;
 };
+
+/// Which places of the windows computeOutputVisibility() uses.
+enum class VisibilityBasis : std::uint8_t {
+    Shown, ///< Where the window is shown now
+    Settled, ///< Where the window is after its geometry morph. The outputs of a surface do not follow the morph.
+};
+
+/// Where the parts of one view are shown now: a geometry morph moves and stretches them, and then the 2D and the 3D
+/// transform apply around the center of the shown frame.
+struct ViewPlacement
+{
+    ViewId view;
+    const LayoutCrossfadeState* morph = nullptr;
+    MorphMap morphMap;
+    const Transform2DState* transform2D = nullptr; ///< Null at identity
+    const Transform3DState* transform3D = nullptr; ///< Null at identity
+    RectI pivot; ///< The shown frame
+    std::uint64_t leftOutputs = 0; ///< See LayoutCrossfadeState::leftOutputs. Without the output of the view.
+    bool cropsSnapshot = false; ///< The view has a crop, and the snapshot of its morph is only in the shown frame.
+
+    /// The crop of @p entry on the output with the bit index @p outputBit. The window leaves an output whole: the crop
+    /// belongs to the new one.
+    [[nodiscard]] RectI cropOn(std::uint32_t outputBit, const DrawListEntry& entry) const noexcept;
+    /// The part of @p rect that is shown of the snapshot of a cropped view: the part in the shown frame, or nothing.
+    /// All of @p rect for another entry. Before the transforms, so a tilted window has the exact edge too.
+    [[nodiscard]] RectI snapshotPart(const DrawListEntry& entry, const RectI& rect) const noexcept;
+    /// @p rect, a part of @p entry, after the morph and before the transforms.
+    [[nodiscard]] RectI morphed(const DrawListEntry& entry, const RectI& rect) const noexcept;
+    /// A rect from morphed() after the 2D transform.
+    [[nodiscard]] RectI transformed(const RectI& rect) const noexcept;
+    /// The bounds of a rect from transformed() after the 3D transform.
+    [[nodiscard]] RectI projected(const RectI& rect) const noexcept;
+};
+
+[[nodiscard]] ViewPlacement viewPlacement(const Compositor& compositor, ViewId viewId,
+                                          VisibilityBasis basis = VisibilityBasis::Shown) noexcept;
 
 /// Result of running visibility, occlusion, and background-clear culling for
 /// one output's flattened draw list.
@@ -63,7 +102,8 @@ void subtractCornerSquares(UnderApproxRectList& region, const RectI& bounds,
 void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
                              const std::pmr::vector<DrawListEntry>& drawList,
                              const OutputDamageRing::DamageList& outputDamage,
-                             std::pmr::vector<DrawVisibilityInfo>& outInfo, OutputVisibilityResult& outResult) noexcept;
+                             std::pmr::vector<DrawVisibilityInfo>& outInfo, OutputVisibilityResult& outResult,
+                             VisibilityBasis basis = VisibilityBasis::Shown) noexcept;
 
 /**
  * @brief Update every mapped surface's visible flag, activeOutputsMask, and

@@ -29,7 +29,7 @@ void buildEntryOpaqueRegion(const Compositor& compositor, const DrawListEntry& e
     if (entry.opacity < 0.999f || entry.globalGeometry.isEmpty()) {
         return;
     }
-    if (entry.view.isValid() && compositor.viewHasNonOpaqueEffect(entry.view)) {
+    if (entry.owner.isValid() && compositor.viewHasNonOpaqueEffect(entry.owner)) {
         return;
     }
 
@@ -141,10 +141,83 @@ void subtractCornerSquares(UnderApproxRectList& region, const RectI& bounds,
     }
 }
 
+RectI ViewPlacement::cropOn(std::uint32_t outputBit, const DrawListEntry& entry) const noexcept
+{
+    const bool leaves = entry.owner == view && outputBit < 64 && (leftOutputs & (std::uint64_t{1} << outputBit)) != 0;
+    return leaves ? RectI{} : entry.crop;
+}
+
+RectI ViewPlacement::snapshotPart(const DrawListEntry& entry, const RectI& rect) const noexcept
+{
+    const bool cut = cropsSnapshot && entry.kind == NodeKind::Snapshot && entry.owner == view;
+    return cut ? rect.intersected(pivot) : rect;
+}
+
+RectI ViewPlacement::morphed(const DrawListEntry& entry, const RectI& rect) const noexcept
+{
+    if (!morph || rect.isEmpty()) {
+        return rect;
+    }
+    if (entry.kind == NodeKind::Snapshot) {
+        // The node gets its place in a step of the morph. The view can have a new geometry since the last one.
+        return morph->interpolatedCanvasRect();
+    }
+    const bool isContent = entry.surface.isValid();
+    if (entry.keepsSize) {
+        const auto [dx, dy] = morphMap.movementOf(entry.keepsSizeGeometry, isContent);
+        return rect.translated(dx, dy);
+    }
+    return morphMap.stretched(rect, isContent);
+}
+
+RectI ViewPlacement::transformed(const RectI& rect) const noexcept
+{
+    return transform2D ? transform2D->apply(rect, pivot) : rect;
+}
+
+RectI ViewPlacement::projected(const RectI& rect) const noexcept
+{
+    if (!transform3D) {
+        return rect;
+    }
+    const RectI bounds = transform3D->projectedBounds(pivot, rect);
+    return bounds.isEmpty() ? rect : bounds;
+}
+
+ViewPlacement viewPlacement(const Compositor& compositor, ViewId viewId, VisibilityBasis basis) noexcept
+{
+    ViewPlacement placement;
+    placement.view = viewId;
+    const ViewHot* const vh = viewId.isValid() ? compositor.views().hot(viewId) : nullptr;
+    if (!vh || vh->geometry.isEmpty()) {
+        return placement;
+    }
+    placement.pivot = vh->geometry;
+    if (const LayoutCrossfadeState* const cf = compositor.activeLayoutCrossfadeForView(viewId);
+        cf && basis == VisibilityBasis::Shown) {
+        placement.morph = cf;
+        placement.leftOutputs = cf->leftOutputs;
+        if (const OutputHot* const oh = compositor.outputs().hot(vh->output); oh && oh->bitIndex < 64) {
+            placement.leftOutputs &= ~(std::uint64_t{1} << oh->bitIndex);
+        }
+        placement.morphMap = cf->liveMap(vh->geometry, compositor.committedFrameSize(*vh));
+        placement.pivot = placement.morphMap.frameTo;
+        placement.cropsSnapshot = vh->croppedLateClient || cf->cropsSnapshot;
+    }
+    if (const Transform2DState* const tr = compositor.activeTransform2DForView(viewId); tr && tr->movesOrScales()) {
+        placement.transform2D = tr;
+    }
+    if (const Transform3DState* const tr = compositor.activeTransform3DForView(viewId); tr && !tr->isIdentity()) {
+        placement.transform3D = tr;
+    }
+    return placement;
+}
+
 void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
                              const std::pmr::vector<DrawListEntry>& drawList,
                              const OutputDamageRing::DamageList& outputDamage,
-                             std::pmr::vector<DrawVisibilityInfo>& outInfo, OutputVisibilityResult& outResult) noexcept
+                             std::pmr::vector<DrawVisibilityInfo>& outInfo, OutputVisibilityResult& outResult,
+                             VisibilityBasis basis) noexcept
 {
     PHOSPHOR_ZONE_SCOPED_N("Visibility::computeOutputVisibility");
     outInfo.assign(drawList.size(), DrawVisibilityInfo{});
@@ -168,6 +241,7 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
     bool clearOverflowed = false;
 
     const bool omitPrivate = compositor.isCapturingWithoutPrivateViews();
+    ViewPlacement placement; // The entries of a view follow each other.
     for (std::size_t idx = drawList.size(); idx-- > 0;) {
         const DrawListEntry& entry = drawList[idx];
         if (omitPrivate && compositor.isDrawEntryBlockedFromScreencast(entry.view, entry.surface, entry.ghost)) {
@@ -181,41 +255,15 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
                     entryGeom = gb;
                 }
             }
-        } else if (entry.view.isValid()) {
-            if (const Transform2DState* const tr = compositor.activeTransform2DForView(entry.view)) {
-                const bool hasScale =
-                    (std::abs(tr->curScaleX - 1.0f) > 1e-3f || std::abs(tr->curScaleY - 1.0f) > 1e-3f);
-                const bool hasOffset = (std::abs(tr->curOffsetX) > 1e-3f || std::abs(tr->curOffsetY) > 1e-3f);
-                if (hasScale || hasOffset) {
-                    if (const ViewHot* const vh = compositor.views().hot(entry.view); vh && !vh->geometry.isEmpty()) {
-                        const double cx =
-                            static_cast<double>(vh->geometry.x) + static_cast<double>(vh->geometry.width) * 0.5;
-                        const double cy =
-                            static_cast<double>(vh->geometry.y) + static_cast<double>(vh->geometry.height) * 0.5;
-                        const double nx0 =
-                            cx + (static_cast<double>(entryGeom.x) - cx) * tr->curScaleX + tr->curOffsetX;
-                        const double ny0 =
-                            cy + (static_cast<double>(entryGeom.y) - cy) * tr->curScaleY + tr->curOffsetY;
-                        const double nx1 =
-                            cx + (static_cast<double>(entryGeom.right64()) - cx) * tr->curScaleX + tr->curOffsetX;
-                        const double ny1 =
-                            cy + (static_cast<double>(entryGeom.bottom64()) - cy) * tr->curScaleY + tr->curOffsetY;
-                        entryGeom = RectI::fromEdges(
-                            static_cast<std::int64_t>(std::lround(nx0)), static_cast<std::int64_t>(std::lround(ny0)),
-                            static_cast<std::int64_t>(std::lround(nx1)), static_cast<std::int64_t>(std::lround(ny1)));
-                    }
-                }
+        } else if (entry.owner.isValid()) {
+            if (placement.view != entry.owner) {
+                placement = viewPlacement(compositor, entry.owner, basis);
             }
-            if (const Transform3DState* const tr3d = compositor.activeTransform3DForView(entry.view);
-                tr3d && !tr3d->isIdentity()) {
-                if (const ViewHot* const vh = compositor.views().hot(entry.view); vh && !vh->geometry.isEmpty()) {
-                    const RectI pb = tr3d->projectedBounds(vh->geometry, entryGeom);
-                    if (!pb.isEmpty()) {
-                        entryGeom = pb;
-                    }
-                }
-            }
+            entryGeom = placement.projected(
+                placement.transformed(placement.snapshotPart(entry, placement.morphed(entry, entryGeom))));
         }
+        const bool packDraws = entry.kind == NodeKind::Surface && entry.view.isValid() && placement.view == entry.view
+            && placement.morph && placement.morph->drawnByPack;
         if (entry.kind == NodeKind::Surface && entry.view.isValid() && entry.surface.isValid()) {
             if (const ViewHot* const vh = compositor.views().hot(entry.view); vh && vh->surface == entry.surface) {
                 if (const WobblyMesh* const wm = compositor.activeWobblyForView(entry.view)) {
@@ -226,8 +274,17 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
                 }
             }
         }
-        const RectI shownIn = entry.crop.isEmpty() ? outputBounds : outputBounds.intersected(entry.crop);
-        const RectI clippedGeom = entryGeom.intersected(shownIn);
+        const RectI crop = placement.cropOn(outHot->bitIndex, entry);
+        const RectI shownIn = crop.isEmpty() ? outputBounds : outputBounds.intersected(crop);
+        RectI clippedGeom = entryGeom.intersected(shownIn);
+        if (packDraws) {
+            // The pack can draw anywhere from the old rect to the new one. Each rect counts alone: their union can
+            // reach an output that neither of them reaches.
+            clippedGeom = clippedGeom.united(entry.globalGeometry.intersected(shownIn))
+                              .united(placement.morph->canvasRectFor(placement.morph->fromRect).intersected(shownIn))
+                              .united(placement.morph->canvasRectFor(placement.morph->pathEnd()).intersected(shownIn))
+                              .united(compositor.morphTexture(*placement.morph).roundedOut().intersected(shownIn));
+        }
         const bool keepZeroOpacityForShader = (entry.kind == NodeKind::Surface && entry.view.isValid()
                                                && (compositor.activeTransform2DForView(entry.view) != nullptr
                                                    || compositor.activeLayoutCrossfadeForView(entry.view) != nullptr));
@@ -259,6 +316,7 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
         DrawVisibilityInfo& info = outInfo[idx];
         info.visible = true;
         info.visibleArea = visibleRegion.totalArea();
+        info.shownRect = clippedGeom;
 
         buildEntryOpaqueRegion(compositor, entry, shownIn, entryOpaque);
         if (!entryOpaque.isEmpty()) {
@@ -366,7 +424,8 @@ void updateGlobalSurfaceVisibility(Compositor& compositor) noexcept
             OutputDamageRing::DamageList wholeDamage;
             wholeDamage.add(outEntry.logicalGeometry);
             OutputVisibilityResult visRes;
-            computeOutputVisibility(compositor, outEntry.id, drawList, wholeDamage, visInfo, visRes);
+            computeOutputVisibility(compositor, outEntry.id, drawList, wholeDamage, visInfo, visRes,
+                                    VisibilityBasis::Settled);
 
             for (std::size_t i = 0; i < drawList.size(); ++i) {
                 if (!visInfo[i].visible || visInfo[i].visibleArea <= 0) {

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <cmath>
 #include <cstdint>
 #include <span>
@@ -271,6 +272,12 @@ struct Transform2DState
     {
         return isReversed ? (1.0f - progress) : progress;
     }
+
+    /// True if the scale or the offset of now differs from the identity.
+    [[nodiscard]] bool movesOrScales() const noexcept;
+
+    /// @p rect with the scale of now around the center of @p pivot, and the offset of now.
+    [[nodiscard]] RectI apply(const RectI& rect, const RectI& pivot) const noexcept;
 };
 
 /// 3D perspective view transformer (z = 2) with analytic ray-to-plane unprojection.
@@ -410,21 +417,126 @@ struct SnapshotCaptureResult
     bool isComposite = false; ///< True when rendered into an upright pre-composited RGBA texture
 };
 
+/// Where the parts of a live window are shown while a morph stretches it. A rect on the left (From) is where the scene
+/// has the part, and a rect on the right (To) is where it is shown now.
+struct MorphMap
+{
+    RectI frameFrom; ///< The frame of the view. The server decorations are around it.
+    RectI frameTo;
+    RectI contentFrom; ///< The content that the client drew. A late client has another size than the frame.
+    RectI contentTo;
+
+    /// What is inside the frame or the content stretches with it. What is outside (shadows, borders, the title bar)
+    /// keeps its size and its distance from the edge.
+    [[nodiscard]] RectI stretched(const RectI& rect, bool isContent) const noexcept;
+
+    /// How far a part that keeps its size moves (a button, a popup). @p part is the whole part. A part above or below
+    /// the window keeps its distance from the nearest side, and another one stays at its point of the content.
+    [[nodiscard]] std::array<std::int32_t, 2> movementOf(const RectI& part, bool isContent) const noexcept;
+};
+
+/// A logical rect that can lie between two pixels.
+struct ExactRect
+{
+    double x = 0.0;
+    double y = 0.0;
+    double width = 0.0;
+    double height = 0.0;
+
+    /// A rect that ends at a pixel must not reach the next one because of a rounding error.
+    static constexpr double kNoise = 1.0e-4;
+
+    bool operator==(const ExactRect&) const = default;
+    [[nodiscard]] bool isEmpty() const noexcept
+    {
+        return !(width > 0.0 && height > 0.0);
+    }
+    [[nodiscard]] static ExactRect from(const RectI& rect) noexcept
+    {
+        return {static_cast<double>(rect.x), static_cast<double>(rect.y), static_cast<double>(rect.width),
+                static_cast<double>(rect.height)};
+    }
+    /// The smallest rect of whole pixels around this one.
+    [[nodiscard]] RectI roundedOut() const noexcept
+    {
+        return isEmpty() ? RectI{}
+                         : RectI::fromEdges(std::llround(std::floor(x + kNoise)), std::llround(std::floor(y + kNoise)),
+                                            std::llround(std::ceil(x + width - kNoise)),
+                                            std::llround(std::ceil(y + height - kNoise)));
+    }
+};
+
+/// The time of one motion of a morph: a track of the motion runtime, or a start and a duration without one.
+struct MorphClock
+{
+    std::uint64_t trackId = 0;
+    std::uint64_t startTimeNs = 0;
+    std::uint64_t durationNs = 0;
+
+    /// The eased progress at @p nowNs without a track, or nothing when the duration is over.
+    [[nodiscard]] std::optional<float> progressAt(std::uint64_t nowNs) const noexcept;
+};
+
 /// Animated layout change transition: geometry morph from oldRect -> newRect.
 /// Never active during an interactive edge-drag resize (workspace#6 item 12).
 struct LayoutCrossfadeState
 {
     ViewId view;
     RectI fromRect;
-    RectI toRect;
-    /// How far the snapshot canvas reaches past the frame on each edge (client shadows, server decorations). An
-    /// edge is negative where the snapshot ends inside the frame: a snapshot of the main surface, with subsurfaces
-    /// that make the frame larger.
+    RectI toRect; ///< The target. While the target glides, the path ends at pathEnd() and not here.
+    /// How far the captured snapshot canvas reaches past the content on each edge (client shadows, server decorations).
+    /// These parts keep their size while the content stretches. An edge is negative where the snapshot ends inside the
+    /// content: a snapshot of the main surface, with subsurfaces that make the frame larger.
     std::int32_t canvasLeft = 0;
     std::int32_t canvasTop = 0;
     std::int32_t canvasRight = 0;
     std::int32_t canvasBottom = 0;
+    /// The frame size that the client had committed at the capture.
+    std::int32_t capturedWidth = 0;
+    std::int32_t capturedHeight = 0;
+    /// The size of the content in the snapshot.
+    std::int32_t contentWidth = 0;
+    std::int32_t contentHeight = 0;
+    /// The share of the shown frame that the content of the snapshot fills now, and the share that the live content
+    /// fills. They differ after the client drew a new size: the live content has its share at once, and the snapshot
+    /// goes there. See advanceShare().
+    double shownShareX = 1.0;
+    double shownShareY = 1.0;
+    double liveShareX = 1.0;
+    double liveShareY = 1.0;
+    /// The frame size that the client had committed in the last frame.
+    std::int32_t committedWidth = 0;
+    std::int32_t committedHeight = 0;
+    /// The frame size that the view was asked to have last. A commit of a client that still owes it changes the
+    /// geometry of the view, and not this size.
+    std::int32_t askedWidth = 0;
+    std::int32_t askedHeight = 0;
+    bool waitsForClient = true; ///< The client did not draw the size of the target yet.
+    /// The share that the snapshot had at the progress where its share got another target.
+    double bendShareX = 1.0;
+    double bendShareY = 1.0;
+    double bendLiveX = 1.0; ///< The same for the live content
+    double bendLiveY = 1.0;
+    float shareProgress = 0.0f;
+    bool shareGlides = false; ///< The share follows glideProgress, and not progress.
+    /// How far the end of the path was from a new target when the target changed: x, y, width and height. This part
+    /// goes away with glideProgress. The progress of the path stays, so no pack sees a jump, whatever its curve is.
+    std::array<double, 4> glideOffset{};
+    float glideProgress = 1.0f;
+    MorphClock glideClock;
+    bool gliding = false;
+    /// The client was late for a crop in this morph. The snapshot then stays in the shown frame until the end.
+    bool cropsSnapshot = false;
+    bool pathDone = false; ///< The path is at its end. The morph then lives until the target stops to glide.
+    /// The window is next to one that the user resizes. Its target follows each step at once.
+    bool followsResize = false;
+    OutputId output; ///< The output that the view had in the last frame
+    /// A bit (OutputHot::bitIndex) for each output that the window is shown on and that it leaves. The crop of the new
+    /// output does not apply there.
+    std::uint64_t leftOutputs = 0;
     std::uint64_t snapshotTextureId = 0; ///< Optional offscreen snapshot captured by Renderer
+    std::int32_t snapshotBufferTransform = 0; ///< See SnapshotCaptureResult::bufferTransform
+    QuadFormatFlags snapshotFormatFlags = QuadFormatFlags::None;
     std::uint64_t motionTrackId = 0; ///< Optional PhosphorAnimation track ID when MotionHooks is installed
     std::uint64_t startTimeNs = 0;
     std::uint64_t durationNs = 0;
@@ -434,6 +546,9 @@ struct LayoutCrossfadeState
     std::int32_t frameCounter = 0;
     LayoutCrossfadeKind kind = LayoutCrossfadeKind::LayoutSwitch;
     bool active = false;
+    /// An animation pack draws the morph. It can draw anywhere between the two rects, so each output that one of them
+    /// reaches keeps the draw of the view until the end.
+    bool drawnByPack = false;
 
     /// Advance transition to @p nowNs. Returns true while still running.
     bool step(std::uint64_t nowNs) noexcept;
@@ -441,10 +556,40 @@ struct LayoutCrossfadeState
     /// Apply externally evaluated curve/spring progress from MotionHooks.
     bool applyProgress(float evaluatedProgress, bool stillActive) noexcept;
 
+    /// From this progress on, the content of a client that is still late goes to its own size.
+    static constexpr float kLateProgress = 0.75f;
+
+    /// Starts the way of the shares to those of the target again, from the shares that are shown now.
+    void bendShares(float startProgress) noexcept;
+
+    /// Moves the target to @p target. The path ends where it ended before, until the glide moves its end.
+    void glideTo(const RectI& target) noexcept;
+
+    /// Applies the evaluated progress of the glide.
+    void applyGlide(float evaluatedProgress, bool stillActive) noexcept;
+
+    /// The end of the path now.
+    [[nodiscard]] RectI pathEnd() const noexcept;
+
+    /// Updates the shares of the snapshot and of the live content for the progress of now. @p committed has the frame
+    /// size that the client committed.
+    void advanceShare(const RectI& committed) noexcept;
+
+    /// The share of the shown frame that the live content fills.
+    [[nodiscard]] std::array<double, 2> liveShare(const RectI& committed) const noexcept;
+
+    /// The frame that is shown now. The position follows a curve that overshoots. The size stays between the two sizes.
     [[nodiscard]] RectI interpolatedRect() const noexcept;
 
-    /// The interpolated frame grown by the canvas insets: where the snapshot texture is drawn.
+    /// Where the snapshot texture is when the frame is at @p frame.
+    [[nodiscard]] RectI canvasRectFor(const RectI& frame) const noexcept;
+
+    /// The canvas around the interpolated frame: where the snapshot texture is drawn.
     [[nodiscard]] RectI interpolatedCanvasRect() const noexcept;
+
+    /// How the live window is shown now. @p frame is the geometry of the view, and @p committed has the frame size that
+    /// the client committed.
+    [[nodiscard]] MorphMap liveMap(const RectI& frame, const RectI& committed) const noexcept;
 };
 
 /**

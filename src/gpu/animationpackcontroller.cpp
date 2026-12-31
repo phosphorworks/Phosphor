@@ -824,13 +824,23 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
         plan.needsBackgroundClear = true;
     };
 
-    if (plan.draws.empty()) {
-        if (m_outputsWithSurfaceExtentDraw.remove(plan.output.raw)) {
-            expandDamageToFullOutput();
+    const RectI outLogical = outputLogicalBounds(compositor, plan.output, plan);
+    // The first frame without a surface-extent draw repaints the whole output. The damage also goes to the ring: the
+    // buffer of the last frame with the pack has no damage yet, and it would keep the pixels of the pack.
+    const auto repaintAfterSurfaceExtentDraw = [&]() {
+        if (!m_outputsWithSurfaceExtentDraw.remove(plan.output.raw)) {
+            return;
         }
+        expandDamageToFullOutput();
+        if (m_compositor) {
+            m_compositor->damageGlobalRect(outLogical);
+        }
+    };
+
+    if (plan.draws.empty()) {
+        repaintAfterSurfaceExtentDraw();
         return;
     }
-    const RectI outLogical = outputLogicalBounds(compositor, plan.output, plan);
 
     // Track upgraded draw indices and views so we suppress static sibling chrome and snapshots.
     std::vector<ViewId> handledViews;
@@ -1032,8 +1042,12 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
         // 2c. Geometry morph (window.movement.{placeIn,placeOut,layoutSwitch}, default window-morph).
         if (const LayoutCrossfadeState* const cf = compositor.activeLayoutCrossfadeForView(vid)) {
             ResolvedPack pack;
-            if (resolveReadyPack(geometryEventPath(cf->kind), QLatin1StringView("geometry"),
-                                 QStringLiteral("window-morph"), pack, vid)) {
+            const bool packReady = resolveReadyPack(geometryEventPath(cf->kind), QLatin1StringView("geometry"),
+                                                    QStringLiteral("window-morph"), pack, vid);
+            if (m_compositor) {
+                m_compositor->setLayoutCrossfadeDrawnByPack(vid, packReady);
+            }
+            if (packReady) {
                 CustomShaderDrawData cd;
                 cd.programId = pack.programId;
                 cd.programGeneration = pack.programGeneration;
@@ -1053,19 +1067,24 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                 cd.surfaceFocused = (compositor.activeView() == vid);
                 cd.fromRect = {static_cast<float>(cf->fromRect.x), static_cast<float>(cf->fromRect.y),
                                static_cast<float>(cf->fromRect.width), static_cast<float>(cf->fromRect.height)};
-                cd.toRect = {static_cast<float>(cf->toRect.x), static_cast<float>(cf->toRect.y),
-                             static_cast<float>(cf->toRect.width), static_cast<float>(cf->toRect.height)};
+                const RectI end = cf->pathEnd();
+                cd.toRect = {static_cast<float>(end.x), static_cast<float>(end.y), static_cast<float>(end.width),
+                             static_cast<float>(end.height)};
                 cd.needsAudio = pack.effect.useAudio;
                 bindPackUserTextures(pack.effect, cd, 2);
                 if (cf->snapshotTextureId != 0) {
                     cd.userTextureHandles[3] = cf->snapshotTextureId;
                     cd.userTextureIsCached[3] = false;
                     // The old frame inside the canvas of its snapshot.
-                    cd.setOldAnchorFromCanvas(cf->fromRect.width, cf->fromRect.height, cf->canvasLeft, cf->canvasTop,
-                                              cf->canvasRight, cf->canvasBottom);
+                    const double cardW = cf->contentWidth / cf->shownShareX;
+                    const double cardH = cf->contentHeight / cf->shownShareY;
+                    cd.setOldAnchorFromCanvas(cardW, cardH, cf->canvasLeft, cf->canvasTop,
+                                              cf->canvasRight + cf->contentWidth - cardW,
+                                              cf->canvasBottom + cf->contentHeight - cardH);
                 }
-                const RectI dstPx = cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth,
-                                                              plan.pixelHeight, plan.scale, surfaceCanvas);
+                // The packs move the window from its place at the end of the path, so the quad is there.
+                const RectI dstPx = cd.populateExtentGeometry(end, outLogical, plan.pixelWidth, plan.pixelHeight,
+                                                              plan.scale, compositor.morphTexture(*cf));
                 pack.params.applyTo(cd);
 
                 const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
@@ -1189,8 +1208,8 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
         if (m_compositor) {
             m_compositor->damageGlobalRect(outLogical);
         }
-    } else if (m_outputsWithSurfaceExtentDraw.remove(plan.output.raw)) {
-        expandDamageToFullOutput();
+    } else {
+        repaintAfterSurfaceExtentDraw();
     }
 }
 
