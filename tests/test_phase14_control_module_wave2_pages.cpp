@@ -1,0 +1,869 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <decorationspagecontroller.h>
+#include <effectspagecontroller.h>
+#include <gesturespagecontroller.h>
+#include <phosphorconfigstore.h>
+#include <startuppagecontroller.h>
+#include <workspacespagecontroller.h>
+
+#include <PhosphorControl/ApplicationController.h>
+#include <PhosphorControl/ModuleMetadata.h>
+
+#include <QColor>
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QImage>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
+#include <QLocale>
+#include <QMetaObject>
+#include <QQmlComponent>
+#include <QQmlContext>
+#include <QQmlEngine>
+#include <QQmlError>
+#include <QQuickItem>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QRegularExpression>
+#include <QStringList>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QUrl>
+#include <QVariant>
+#include <QVariantMap>
+#include <QtQml/QQmlExtensionPlugin>
+
+#include <cmath>
+#include <memory>
+
+Q_IMPORT_QML_PLUGIN(Phosphor_SettingsPlugin)
+Q_IMPORT_QML_PLUGIN(Phosphor_DesignPlugin)
+Q_IMPORT_QML_PLUGIN(Phosphor_StylePlugin)
+Q_IMPORT_QML_PLUGIN(org_phosphor_controlPlugin)
+Q_IMPORT_QML_PLUGIN(org_phosphor_compositor_controlmodulePlugin)
+
+using namespace Phosphor::ControlModule;
+
+namespace {
+
+QQuickItem* findQuickItemByObjectName(QObject* root, const QString& objectName)
+{
+    if (!root) {
+        return nullptr;
+    }
+    if (auto* const item = qobject_cast<QQuickItem*>(root)) {
+        if (item->objectName() == objectName) {
+            return item;
+        }
+        const QList<QQuickItem*> visualChildren = item->childItems();
+        for (QQuickItem* child : visualChildren) {
+            if (QQuickItem* found = findQuickItemByObjectName(child, objectName)) {
+                return found;
+            }
+        }
+    }
+    const QObjectList objChildren = root->children();
+    for (QObject* child : objChildren) {
+        if (QQuickItem* found = findQuickItemByObjectName(child, objectName)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+struct PageHost
+{
+    // Declared BEFORE engine so QQmlEngine is torn down while warnings is still alive.
+    QStringList warnings;
+    QQmlEngine engine;
+    std::unique_ptr<QObject> windowObj;
+    QQuickWindow* window = nullptr;
+    QQuickItem* page = nullptr;
+
+    void load(const QString& qmlTypeName, QObject* controller, PhosphorControl::ApplicationController* app,
+              int width = 800, int height = 640, const QString& scheme = QStringLiteral("dark"),
+              bool wrapWithPageMargin = false)
+    {
+        QObject::connect(&engine, &QQmlEngine::warnings, &engine, [this](const QList<QQmlError>& errs) {
+            for (const QQmlError& e : errs) {
+                warnings.append(e.toString());
+            }
+        });
+
+        engine.rootContext()->setContextProperty(QStringLiteral("hostController"), controller);
+        engine.rootContext()->setContextProperty(QStringLiteral("hostApp"), app);
+        engine.rootContext()->setContextProperty(QStringLiteral("hostScheme"), scheme);
+        engine.rootContext()->setContextProperty(QStringLiteral("hostWidth"), width);
+        engine.rootContext()->setContextProperty(QStringLiteral("hostHeight"), height);
+
+        const QString marginLine =
+            wrapWithPageMargin ? QStringLiteral("anchors.margins: Metrics.pageMargin") : QString();
+        const QString qml = QStringLiteral(R"(
+            import QtQuick
+            import Phosphor.Design
+            import org.phosphor.compositor.controlmodule
+
+            Window {
+                id: win
+                property bool _themeReady: false
+                width: hostWidth
+                height: hostHeight
+                visible: true
+                color: Theme.surface
+
+                Component.onCompleted: {
+                    Motion.reduced = true;
+                    Theme.followDesktop = false;
+                    Theme.scheme = hostScheme;
+                    win._themeReady = true;
+                }
+
+                Loader {
+                    id: pageLoader
+                    anchors.fill: parent
+                    %2
+                    active: win._themeReady
+                    sourceComponent: %1 {
+                        objectName: "hostedWave2Page"
+                        controller: hostController
+                        settingsApp: hostApp
+                    }
+                }
+            }
+        )")
+                                .arg(qmlTypeName, marginLine);
+
+        QQmlComponent component(&engine);
+        component.setData(qml.toUtf8(), QUrl(QStringLiteral("inline-wave2-%1.qml").arg(qmlTypeName)));
+        QVERIFY2(!component.isError(), qPrintable(component.errorString()));
+
+        windowObj.reset(component.create());
+        QVERIFY2(windowObj, qPrintable(component.errorString()));
+        window = qobject_cast<QQuickWindow*>(windowObj.get());
+        QVERIFY(window != nullptr);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window, 3000));
+        QCoreApplication::processEvents();
+
+        page = findQuickItemByObjectName(window, QStringLiteral("hostedWave2Page"));
+        QVERIFY(page != nullptr);
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join(QLatin1Char('\n'))));
+    }
+
+    void verifySymmetricCentering(const QString& contentColumnObjectName) const
+    {
+        QCOMPARE(page->property("pageMargin").toReal(), 0.0);
+        auto* const contentColumn = findQuickItemByObjectName(window, contentColumnObjectName);
+        QVERIFY2(contentColumn != nullptr, qPrintable(contentColumnObjectName));
+        const qreal leftMargin = contentColumn->x();
+        const qreal rightMargin = page->width() - (contentColumn->x() + contentColumn->width());
+        QVERIFY2(std::abs(leftMargin - rightMargin) <= 1.0,
+                 qPrintable(QStringLiteral("Asymmetric margins on %1: left=%2 right=%3")
+                                .arg(contentColumnObjectName)
+                                .arg(leftMargin)
+                                .arg(rightMargin)));
+    }
+
+    void verifyAnchors(const QStringList& anchors) const
+    {
+        const QVariantMap registered = page->property("_searchAnchors").toMap();
+        for (const QString& anchor : anchors) {
+            QVERIFY2(registered.contains(anchor), qPrintable(QStringLiteral("Missing search anchor: %1").arg(anchor)));
+            QVERIFY2(registered.value(anchor).value<QObject*>() != nullptr,
+                     qPrintable(QStringLiteral("Null search anchor target: %1").arg(anchor)));
+            QVERIFY(QMetaObject::invokeMethod(page, "revealAnchor", Q_ARG(QVariant, anchor)));
+            QCOMPARE(page->property("_pendingRevealAnchor").toString(), QString());
+        }
+    }
+
+    void saveCleanScreenshot(const QString& path) const
+    {
+        if (QQuickItem* focused = window->activeFocusItem()) {
+            focused->setFocus(false);
+        }
+        QCoreApplication::processEvents();
+        const QImage shot = window->grabWindow();
+        QVERIFY2(!shot.isNull(), qPrintable(path));
+        QVERIFY2(shot.save(path), qPrintable(path));
+    }
+};
+
+PhosphorControl::ModuleMetadata loadModuleMetadata()
+{
+    QFile file(QStringLiteral(PHOSPHOR_MODULE_METADATA_PATH));
+    if (!file.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    QJsonParseError pe;
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+        return {};
+    }
+    QStringList errors;
+    QStringList warnings;
+    return PhosphorControl::ModuleMetadata::parse(doc.object(), QLocale::c(), &errors, &warnings);
+}
+
+void armStrictQmlWarnings()
+{
+    QTest::failOnWarning(QRegularExpression(QStringLiteral("\\.qml:\\d+")));
+    QTest::failOnWarning(QRegularExpression(QStringLiteral("Binding loop")));
+    QTest::failOnWarning(QRegularExpression(QStringLiteral("coerced to void")));
+}
+
+} // namespace
+
+class TestPhase14ControlModuleWave2Pages final : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void initTestCase()
+    {
+        QQuickStyle::setStyle(QStringLiteral("Phosphor.Style"));
+    }
+
+    void wave2QmlSourcesPassPurityChecks()
+    {
+        const QStringList files{
+            QStringLiteral("WorkspacesPage.qml"),  QStringLiteral("StartupPage.qml"),
+            QStringLiteral("GesturesPage.qml"),    QStringLiteral("EffectsPage.qml"),
+            QStringLiteral("DecorationsPage.qml"),
+        };
+
+        const QRegularExpression unannotatedTypedFn(QStringLiteral(
+            "function\\s+[A-Za-z_][A-Za-z0-9_]*\\s*\\([^)]*:\\s*[A-Za-z_][A-Za-z0-9_<>]*[^)]*\\)\\s*\\{"));
+        const QRegularExpression hardcodedHexColor(QStringLiteral("#[0-9a-fA-F]{3,8}\\b"));
+
+        for (const QString& name : files) {
+            const QString path = QStringLiteral(PHOSPHOR_MODULE_QML_DIR "/") + name;
+            QFile f(path);
+            QVERIFY2(f.open(QIODevice::ReadOnly), qPrintable(path));
+            const QString src = QString::fromUtf8(f.readAll());
+
+            QVERIFY2(src.contains(QLatin1String("SPDX-License-Identifier: GPL-3.0-or-later")), qPrintable(name));
+            QVERIFY2(src.contains(QLatin1String("pragma ComponentBehavior: Bound")), qPrintable(name));
+            QVERIFY2(!src.contains(QLatin1String("Kirigami")), qPrintable(name));
+            QVERIFY2(!src.contains(QLatin1String("org.kde.kirigami")), qPrintable(name));
+            QVERIFY2(!src.contains(QLatin1String("QtQuick.Controls")), qPrintable(name));
+            QVERIFY2(!src.contains(QLatin1String("PhosphorMotionAnimation")), qPrintable(name));
+            QVERIFY2(!src.contains(QLatin1String("%n")), qPrintable(name));
+
+            const QRegularExpressionMatch fnMatch = unannotatedTypedFn.match(src);
+            QVERIFY2(!fnMatch.hasMatch(),
+                     qPrintable(QStringLiteral("%1 has typed-parameter function without return type: %2")
+                                    .arg(name, fnMatch.captured(0))));
+
+            const QRegularExpressionMatch colorMatch = hardcodedHexColor.match(src);
+            QVERIFY2(!colorMatch.hasMatch(),
+                     qPrintable(QStringLiteral("%1 has hardcoded hex color: %2").arg(name, colorMatch.captured(0))));
+        }
+    }
+
+    void workspacesPageAnchorsControlsAndDiscard()
+    {
+        armStrictQmlWarnings();
+
+        const PhosphorControl::ModuleMetadata meta = loadModuleMetadata();
+        const PhosphorControl::ModulePageMetadata* const pageMeta = meta.page(QStringLiteral("workspaces"));
+        QVERIFY(pageMeta != nullptr);
+        QVERIFY(!pageMeta->anchors.isEmpty());
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        WorkspacesPageController ctrl(QStringLiteral("phosphor:workspaces"), &store);
+        PhosphorControl::ApplicationController app;
+
+        PageHost host;
+        host.load(QStringLiteral("WorkspacesPage"), &ctrl, &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        host.verifySymmetricCentering(QStringLiteral("workspacesContentColumn"));
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        host.verifyAnchors(pageMeta->anchors);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        auto* const dynamicSwitch = findQuickItemByObjectName(host.window, QStringLiteral("workspacesDynamicSwitch"));
+        auto* const countRow = findQuickItemByObjectName(host.window, QStringLiteral("workspacesCountRow"));
+        auto* const countSpin = findQuickItemByObjectName(host.window, QStringLiteral("workspacesCountSpin"));
+        auto* const perScreenSwitch =
+            findQuickItemByObjectName(host.window, QStringLiteral("workspacesPerScreenSwitch"));
+        auto* const wrapSegmented = findQuickItemByObjectName(host.window, QStringLiteral("workspacesWrapSegmented"));
+        auto* const newNameField = findQuickItemByObjectName(host.window, QStringLiteral("workspacesNewNameField"));
+        auto* const addButton = findQuickItemByObjectName(host.window, QStringLiteral("workspacesAddButton"));
+        QVERIFY(dynamicSwitch && countRow && countSpin && perScreenSwitch && wrapSegmented && newNameField
+                && addButton);
+
+        QCOMPARE(dynamicSwitch->property("checked").toBool(), true);
+        QCOMPARE(countRow->isVisible(), false);
+
+        // Toggle dynamic off -> count row becomes visible and SpinBox binds cleanly.
+        QVERIFY(QMetaObject::invokeMethod(dynamicSwitch, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(dynamicSwitch, "toggled"));
+        QCOMPARE(ctrl.dynamic(), false);
+        QCOMPARE(countRow->isVisible(), true);
+        host.verifyAnchors(QStringList{QStringLiteral("workspaceCount")});
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        auto* const countEditor = qobject_cast<QQuickItem*>(countSpin->property("contentItem").value<QObject*>());
+        QVERIFY(countEditor != nullptr);
+        countSpin->forceActiveFocus();
+        QTRY_VERIFY(countSpin->hasActiveFocus());
+
+        countSpin->setProperty("value", 7);
+        QVERIFY(QMetaObject::invokeMethod(countSpin, "valueModified"));
+        QCOMPARE(ctrl.count(), 7);
+        countEditor->setProperty("text", QStringLiteral("29"));
+
+        // Discard while focused reverts value and uncommitted text; stepping stays reactive.
+        ctrl.discard();
+        QCOMPARE(ctrl.dynamic(), true);
+        QCOMPARE(ctrl.count(), 4);
+        QCOMPARE(countSpin->property("value").toInt(), 4);
+        QCOMPARE(countEditor->property("text").toString(), countSpin->property("displayText").toString());
+
+        QVERIFY(QMetaObject::invokeMethod(countSpin, "increase"));
+        QCOMPARE(countSpin->property("value").toInt(), 5);
+        QCOMPARE(countEditor->property("text").toString(), countSpin->property("displayText").toString());
+        ctrl.discard();
+
+        // Segmented + per-screen switch + named workspaces list CRUD and duplicate rejection.
+        QVERIFY(QMetaObject::invokeMethod(perScreenSwitch, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(perScreenSwitch, "toggled"));
+        QCOMPARE(ctrl.perOutput(), true);
+
+        QVERIFY(QMetaObject::invokeMethod(wrapSegmented, "picked", Q_ARG(QVariant, true)));
+        QCOMPARE(ctrl.wrap(), true);
+        QCOMPARE(wrapSegmented->property("value").toBool(), true);
+
+        newNameField->setProperty("text", QStringLiteral("Code"));
+        QVERIFY(QMetaObject::invokeMethod(addButton, "clicked"));
+        newNameField->setProperty("text", QStringLiteral("Web"));
+        QVERIFY(QMetaObject::invokeMethod(addButton, "clicked"));
+        QCOMPARE(ctrl.names(), (QStringList{QStringLiteral("Code"), QStringLiteral("Web")}));
+
+        // Duplicate name sets errorText on newNameField.
+        newNameField->setProperty("text", QStringLiteral("Code"));
+        QVERIFY(QMetaObject::invokeMethod(addButton, "clicked"));
+        QVERIFY(!newNameField->property("errorText").toString().isEmpty());
+
+        auto* const moveDown0 = findQuickItemByObjectName(host.window, QStringLiteral("workspacesMoveDownButton:0"));
+        QVERIFY(moveDown0 != nullptr);
+        QVERIFY(QMetaObject::invokeMethod(moveDown0, "clicked"));
+        QCOMPARE(ctrl.names(), (QStringList{QStringLiteral("Web"), QStringLiteral("Code")}));
+
+        ctrl.discard();
+        QVERIFY(ctrl.names().isEmpty());
+        QCOMPARE(newNameField->property("errorText").toString(), QString());
+        QCOMPARE(wrapSegmented->property("value").toBool(), false);
+        QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
+    }
+
+    void startupPageAnchorsListsAndValidation()
+    {
+        armStrictQmlWarnings();
+
+        const PhosphorControl::ModuleMetadata meta = loadModuleMetadata();
+        const PhosphorControl::ModulePageMetadata* const pageMeta = meta.page(QStringLiteral("startup"));
+        QVERIFY(pageMeta != nullptr);
+        QVERIFY(!pageMeta->anchors.isEmpty());
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        StartupPageController ctrl(QStringLiteral("phosphor:startup"), &store);
+        PhosphorControl::ApplicationController app;
+
+        PageHost host;
+        host.load(QStringLiteral("StartupPage"), &ctrl, &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        host.verifySymmetricCentering(QStringLiteral("startupContentColumn"));
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        host.verifyAnchors(pageMeta->anchors);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        auto* const autostartSwitch =
+            findQuickItemByObjectName(host.window, QStringLiteral("startupXdgAutostartSwitch"));
+        auto* const execOnceField = findQuickItemByObjectName(host.window, QStringLiteral("startupExecOnceField"));
+        auto* const addExecOnceBtn = findQuickItemByObjectName(host.window, QStringLiteral("startupAddExecOnceButton"));
+        auto* const execReloadField = findQuickItemByObjectName(host.window, QStringLiteral("startupExecReloadField"));
+        auto* const addExecReloadBtn =
+            findQuickItemByObjectName(host.window, QStringLiteral("startupAddExecReloadButton"));
+        auto* const envKeyField = findQuickItemByObjectName(host.window, QStringLiteral("startupEnvKeyField"));
+        auto* const envValField = findQuickItemByObjectName(host.window, QStringLiteral("startupEnvValField"));
+        auto* const setEnvBtn = findQuickItemByObjectName(host.window, QStringLiteral("startupSetEnvButton"));
+        auto* const envError = findQuickItemByObjectName(host.window, QStringLiteral("startupEnvError"));
+        auto* const blockAppField = findQuickItemByObjectName(host.window, QStringLiteral("startupBlockAppField"));
+        auto* const blockAppBtn = findQuickItemByObjectName(host.window, QStringLiteral("startupBlockAppButton"));
+        QVERIFY(autostartSwitch && execOnceField && addExecOnceBtn && execReloadField && addExecReloadBtn && envKeyField
+                && envValField && setEnvBtn && envError && blockAppField && blockAppBtn);
+
+        // Toggle autostart.
+        QVERIFY(QMetaObject::invokeMethod(autostartSwitch, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(autostartSwitch, "toggled"));
+        QCOMPARE(ctrl.xdgAutostart(), false);
+
+        // Add & remove execOnce and execOnReload.
+        execOnceField->setProperty("text", QStringLiteral("lambent"));
+        QVERIFY(QMetaObject::invokeMethod(addExecOnceBtn, "clicked"));
+        QCOMPARE(ctrl.execOnce(), QStringList{QStringLiteral("lambent")});
+        QCOMPARE(execOnceField->property("text").toString(), QString());
+
+        execReloadField->setProperty("text", QStringLiteral("waybar"));
+        QVERIFY(QMetaObject::invokeMethod(addExecReloadBtn, "clicked"));
+        QCOMPARE(ctrl.execOnReload(), QStringList{QStringLiteral("waybar")});
+
+        // Invalid POSIX env key shows inline error; valid key clears it.
+        envKeyField->setProperty("text", QStringLiteral("123BAD"));
+        envValField->setProperty("text", QStringLiteral("val"));
+        QVERIFY(QMetaObject::invokeMethod(setEnvBtn, "clicked"));
+        QCOMPARE(envError->isVisible(), true);
+
+        envKeyField->setProperty("text", QStringLiteral("QT_SCALE_FACTOR"));
+        envValField->setProperty("text", QStringLiteral("1.25"));
+        QVERIFY(QMetaObject::invokeMethod(setEnvBtn, "clicked"));
+        QCOMPARE(envError->isVisible(), false);
+        QCOMPARE(ctrl.environment().size(), 1);
+
+        // Add screencast blocked app.
+        blockAppField->setProperty("text", QStringLiteral("org.keepassxc.KeePassXC"));
+        QVERIFY(QMetaObject::invokeMethod(blockAppBtn, "clicked"));
+        QCOMPARE(ctrl.screencastBlockAppIds(), QStringList{QStringLiteral("org.keepassxc.KeePassXC")});
+
+        // Discard restores everything cleanly.
+        ctrl.discard();
+        QCOMPARE(ctrl.xdgAutostart(), true);
+        QCOMPARE(autostartSwitch->property("checked").toBool(), true);
+        QVERIFY(ctrl.execOnce().isEmpty());
+        QVERIFY(ctrl.execOnReload().isEmpty());
+        QVERIFY(ctrl.environment().isEmpty());
+        QVERIFY(ctrl.screencastBlockAppIds().isEmpty());
+        QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
+    }
+
+    void gesturesPageAnchorsCombosBindingsAndAdvanced()
+    {
+        armStrictQmlWarnings();
+
+        const PhosphorControl::ModuleMetadata meta = loadModuleMetadata();
+        const PhosphorControl::ModulePageMetadata* const pageMeta = meta.page(QStringLiteral("gestures"));
+        QVERIFY(pageMeta != nullptr);
+        QVERIFY(!pageMeta->anchors.isEmpty());
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        GesturesPageController ctrl(QStringLiteral("phosphor:gestures"), &store);
+        PhosphorControl::ApplicationController app;
+
+        PageHost host;
+        host.load(QStringLiteral("GesturesPage"), &ctrl, &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        host.verifySymmetricCentering(QStringLiteral("gesturesContentColumn"));
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        host.verifyAnchors(pageMeta->anchors);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        auto* const swipe3HCombo =
+            findQuickItemByObjectName(host.window, QStringLiteral("gesturesSwipe3HorizontalCombo"));
+        auto* const swipeDistanceSlider =
+            findQuickItemByObjectName(host.window, QStringLiteral("gesturesSwipeDistanceSlider"));
+        auto* const wayCombo = findQuickItemByObjectName(host.window, QStringLiteral("gesturesWayCombo"));
+        auto* const fingersSpin = findQuickItemByObjectName(host.window, QStringLiteral("gesturesFingersSpin"));
+        auto* const addBindingBtn = findQuickItemByObjectName(host.window, QStringLiteral("gesturesAddBindingButton"));
+        auto* const dndDelayRow = findQuickItemByObjectName(host.window, QStringLiteral("gesturesDndEdgeDelayRow"));
+        auto* const barrierRow = findQuickItemByObjectName(host.window, QStringLiteral("gesturesHotCornerBarrierRow"));
+        auto* const topLeftCombo = findQuickItemByObjectName(host.window, QStringLiteral("gesturesTopLeftCombo"));
+        QVERIFY(swipe3HCombo && swipeDistanceSlider && wayCombo && fingersSpin && addBindingBtn && dndDelayRow
+                && barrierRow && topLeftCombo);
+
+        // Combo popup right-alignment bindings when popup is wider than button.
+        QObject* const popupObj = swipe3HCombo->property("popup").value<QObject*>();
+        QVERIFY(popupObj != nullptr);
+        QCOMPARE(popupObj->property("leftMargin").toReal(), 8.0);
+        QCOMPARE(popupObj->property("rightMargin").toReal(), 8.0);
+        QVERIFY(QMetaObject::invokeMethod(popupObj, "open"));
+        QTRY_COMPARE(popupObj->property("visible").toBool(), true);
+        const qreal popupW = popupObj->property("width").toReal();
+        const qreal popupX = popupObj->property("x").toReal();
+        const qreal expectedPopupX = swipe3HCombo->width() - popupW;
+        QVERIFY2(std::abs(popupX - expectedPopupX) <= 0.5,
+                 qPrintable(QStringLiteral("comboW=%1 popupW=%2 popupX=%3 expectedX=%4")
+                                .arg(swipe3HCombo->width())
+                                .arg(popupW)
+                                .arg(popupX)
+                                .arg(expectedPopupX)));
+        QVERIFY(QMetaObject::invokeMethod(popupObj, "close"));
+        QTRY_COMPARE(popupObj->property("visible").toBool(), false);
+
+        // Changing swipe combo updates controller; discard reverts currentIndex.
+        swipe3HCombo->setProperty("currentIndex", 1); // workspace-switch
+        QVERIFY(QMetaObject::invokeMethod(swipe3HCombo, "activated", Q_ARG(int, 1)));
+        QCOMPARE(ctrl.swipe3Horizontal(), QStringLiteral("workspace-switch"));
+
+        // Slider moved updates controller.
+        swipeDistanceSlider->setProperty("value", 200.0);
+        QVERIFY(QMetaObject::invokeMethod(swipeDistanceSlider, "moved"));
+        QCOMPARE(ctrl.swipeDistancePx(), 200);
+
+        // Switching gestureWay from pinch to swipe updates fingersSpin.from from 2 to 3.
+        QCOMPARE(fingersSpin->property("from").toInt(), 2);
+        fingersSpin->setProperty("value", 2);
+        wayCombo->setProperty("currentIndex", 2); // swipe:left
+        QCOMPARE(fingersSpin->property("from").toInt(), 3);
+        QCOMPARE(fingersSpin->property("value").toInt(), 3);
+
+        // Add & remove custom gesture binding.
+        QVERIFY(QMetaObject::invokeMethod(addBindingBtn, "clicked"));
+        QCOMPARE(ctrl.bindings().size(), 1);
+        QQuickItem* removeBtn0 = nullptr;
+        QTRY_VERIFY(
+            (removeBtn0 = findQuickItemByObjectName(host.window, QStringLiteral("gesturesRemoveBindingButton:0")))
+            != nullptr);
+        QVERIFY(QMetaObject::invokeMethod(removeBtn0, "clicked"));
+        QVERIFY(ctrl.bindings().isEmpty());
+
+        // Advanced-only rows follow showAdvanced (defaults to true in PageRegistry).
+        QCOMPARE(dndDelayRow->isVisible(), true);
+        QCOMPARE(barrierRow->isVisible(), true);
+        app.registry()->setShowAdvanced(false);
+        QCOMPARE(dndDelayRow->isVisible(), false);
+        QCOMPARE(barrierRow->isVisible(), false);
+        app.registry()->setShowAdvanced(true);
+        QCOMPARE(dndDelayRow->isVisible(), true);
+        QCOMPARE(barrierRow->isVisible(), true);
+
+        // Hot corner combo + discard.
+        topLeftCombo->setProperty("currentIndex", 1); // overview
+        QVERIFY(QMetaObject::invokeMethod(topLeftCombo, "activated", Q_ARG(int, 1)));
+        QCOMPARE(ctrl.topLeft(), QStringLiteral("overview"));
+
+        ctrl.discard();
+        QCOMPARE(ctrl.swipe3Horizontal(), QStringLiteral("scrolling-pan"));
+        QCOMPARE(swipe3HCombo->property("currentValue").toString(), QStringLiteral("scrolling-pan"));
+        QCOMPARE(ctrl.swipeDistancePx(), 120);
+        QCOMPARE(ctrl.topLeft(), QStringLiteral("none"));
+        QCOMPARE(topLeftCombo->property("currentValue").toString(), QStringLiteral("none"));
+        QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
+    }
+
+    void effectsPageAnchorsSpinBoxesSlidersAndDiscard()
+    {
+        armStrictQmlWarnings();
+
+        const PhosphorControl::ModuleMetadata meta = loadModuleMetadata();
+        const PhosphorControl::ModulePageMetadata* const pageMeta = meta.page(QStringLiteral("effects"));
+        QVERIFY(pageMeta != nullptr);
+        QVERIFY(!pageMeta->anchors.isEmpty());
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        EffectsPageController ctrl(QStringLiteral("phosphor:effects"), &store, nullptr);
+        PhosphorControl::ApplicationController app;
+
+        PageHost host;
+        host.load(QStringLiteral("EffectsPage"), &ctrl, &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        host.verifySymmetricCentering(QStringLiteral("effectsContentColumn"));
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        host.verifyAnchors(pageMeta->anchors);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        auto* const blurSwitch = findQuickItemByObjectName(host.window, QStringLiteral("effectsBlurEnabledSwitch"));
+        auto* const blurRadiusRow = findQuickItemByObjectName(host.window, QStringLiteral("effectsBlurRadiusRow"));
+        auto* const blurRadiusSpin = findQuickItemByObjectName(host.window, QStringLiteral("effectsBlurRadiusSpin"));
+        auto* const blurStrengthSlider =
+            findQuickItemByObjectName(host.window, QStringLiteral("effectsBlurStrengthSlider"));
+        auto* const wobblySwitch = findQuickItemByObjectName(host.window, QStringLiteral("effectsWobblyEnabledSwitch"));
+        auto* const wobblyStiffnessRow =
+            findQuickItemByObjectName(host.window, QStringLiteral("effectsWobblyStiffnessRow"));
+        auto* const layoutSpin = findQuickItemByObjectName(host.window, QStringLiteral("effectsLayoutTransitionSpin"));
+        QVERIFY(blurSwitch && blurRadiusRow && blurRadiusSpin && blurStrengthSlider && wobblySwitch
+                && wobblyStiffnessRow && layoutSpin);
+
+        QCOMPARE(blurRadiusRow->isEnabled(), true);
+        QCOMPARE(wobblyStiffnessRow->isEnabled(), false);
+
+        // Toggle wobbly on -> stiffness row enables.
+        QVERIFY(QMetaObject::invokeMethod(wobblySwitch, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(wobblySwitch, "toggled"));
+        QCOMPARE(ctrl.wobblyEnabled(), true);
+        QCOMPARE(wobblyStiffnessRow->isEnabled(), true);
+
+        // Focused SpinBox edit + uncommitted text + discard + reactivity check.
+        auto* const layoutEditor = qobject_cast<QQuickItem*>(layoutSpin->property("contentItem").value<QObject*>());
+        QVERIFY(layoutEditor != nullptr);
+        layoutSpin->forceActiveFocus();
+        QTRY_VERIFY(layoutSpin->hasActiveFocus());
+
+        layoutSpin->setProperty("value", 360);
+        QVERIFY(QMetaObject::invokeMethod(layoutSpin, "valueModified"));
+        QCOMPARE(ctrl.layoutTransitionMs(), 360);
+        layoutEditor->setProperty("text", QStringLiteral("999"));
+
+        ctrl.discard();
+        QCOMPARE(ctrl.layoutTransitionMs(), 200);
+        QCOMPARE(layoutSpin->property("value").toInt(), 200);
+        QCOMPARE(layoutEditor->property("text").toString(), layoutSpin->property("displayText").toString());
+
+        QVERIFY(QMetaObject::invokeMethod(layoutSpin, "increase"));
+        QCOMPARE(layoutSpin->property("value").toInt(), 220);
+        QCOMPARE(layoutEditor->property("text").toString(), layoutSpin->property("displayText").toString());
+
+        // ResetToDefaults while focused reverts cleanly.
+        ctrl.setLayoutTransitionMs(420);
+        QCOMPARE(layoutSpin->property("value").toInt(), 420);
+        ctrl.resetToDefaults();
+        QCOMPARE(layoutSpin->property("value").toInt(), 200);
+        QCOMPARE(layoutEditor->property("text").toString(), layoutSpin->property("displayText").toString());
+
+        // Slider updates controller and discard reverts.
+        blurStrengthSlider->setProperty("value", 75.0);
+        QVERIFY(QMetaObject::invokeMethod(blurStrengthSlider, "moved"));
+        QVERIFY(std::abs(ctrl.blurStrength() - 0.75) < 0.01);
+
+        QVERIFY(QMetaObject::invokeMethod(blurSwitch, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(blurSwitch, "toggled"));
+        QCOMPARE(blurRadiusRow->isEnabled(), false);
+
+        ctrl.discard();
+        QCOMPARE(ctrl.blurEnabled(), true);
+        QCOMPARE(blurRadiusRow->isEnabled(), true);
+        QVERIFY(std::abs(ctrl.blurStrength() - 1.0) < 0.01);
+        QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
+    }
+
+    void decorationsPageAnchorsColorsThemesButtonsAndDiscard()
+    {
+        armStrictQmlWarnings();
+
+        const PhosphorControl::ModuleMetadata meta = loadModuleMetadata();
+        const PhosphorControl::ModulePageMetadata* const pageMeta = meta.page(QStringLiteral("decorations"));
+        QVERIFY(pageMeta != nullptr);
+        QVERIFY(!pageMeta->anchors.isEmpty());
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        DecorationsPageController ctrl(QStringLiteral("phosphor:decorations"), &store);
+        PhosphorControl::ApplicationController app;
+
+        PageHost host;
+        host.load(QStringLiteral("DecorationsPage"), &ctrl, &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        host.verifySymmetricCentering(QStringLiteral("decorationsContentColumn"));
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        host.verifyAnchors(pageMeta->anchors);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        auto* const modeSeg = findQuickItemByObjectName(host.window, QStringLiteral("decorationsModeSegmented"));
+        auto* const titleBarSpin =
+            findQuickItemByObjectName(host.window, QStringLiteral("decorationsTitleBarHeightSpin"));
+        auto* const themeCombo = findQuickItemByObjectName(host.window, QStringLiteral("decorationsThemeCombo"));
+        auto* const refreshBtn =
+            findQuickItemByObjectName(host.window, QStringLiteral("decorationsRefreshThemesButton"));
+        auto* const addTitlebarBtn =
+            findQuickItemByObjectName(host.window, QStringLiteral("decorationsAddTitlebarButton"));
+        auto* const activeTitleColorBtn =
+            findQuickItemByObjectName(host.window, QStringLiteral("decorationsActiveTitleColorButton"));
+        auto* const shadowColorBtn =
+            findQuickItemByObjectName(host.window, QStringLiteral("decorationsShadowColorButton"));
+        auto* const borderPackField =
+            findQuickItemByObjectName(host.window, QStringLiteral("decorationsBorderPackField"));
+        auto* const packPathField = findQuickItemByObjectName(host.window, QStringLiteral("decorationsPackPathField"));
+        auto* const addPackPathBtn =
+            findQuickItemByObjectName(host.window, QStringLiteral("decorationsAddPackPathButton"));
+        QVERIFY(modeSeg && titleBarSpin && themeCombo && refreshBtn && addTitlebarBtn && activeTitleColorBtn
+                && shadowColorBtn && borderPackField && packPathField && addPackPathBtn);
+
+        // Segmented mode pick + discard.
+        QVERIFY(QMetaObject::invokeMethod(modeSeg, "picked", Q_ARG(QVariant, QStringLiteral("auto"))));
+        QCOMPARE(ctrl.decorationMode(), QStringLiteral("auto"));
+        QCOMPARE(modeSeg->property("value").toString(), QStringLiteral("auto"));
+
+        // Dynamic theme combo keeps index synced across refreshDecorationThemes().
+        QVERIFY(QMetaObject::invokeMethod(refreshBtn, "clicked"));
+        QCOMPARE(themeCombo->property("currentValue").toString(), ctrl.decorationTheme());
+        QObject* const themePopup = themeCombo->property("popup").value<QObject*>();
+        QVERIFY(themePopup != nullptr);
+        QCOMPARE(themePopup->property("leftMargin").toReal(), 8.0);
+        QCOMPARE(themePopup->property("rightMargin").toReal(), 8.0);
+        QVERIFY(QMetaObject::invokeMethod(themePopup, "open"));
+        QTRY_COMPARE(themePopup->property("visible").toBool(), true);
+        const qreal themePopupW = themePopup->property("width").toReal();
+        const qreal themePopupX = themePopup->property("x").toReal();
+        const qreal expectedThemeX = themeCombo->width() - themePopupW;
+        QVERIFY2(std::abs(themePopupX - expectedThemeX) <= 0.5,
+                 qPrintable(QStringLiteral("themeComboW=%1 popupW=%2 popupX=%3 expectedX=%4")
+                                .arg(themeCombo->width())
+                                .arg(themePopupW)
+                                .arg(themePopupX)
+                                .arg(expectedThemeX)));
+        QVERIFY(QMetaObject::invokeMethod(themePopup, "close"));
+        QTRY_COMPARE(themePopup->property("visible").toBool(), false);
+
+        // Titlebar buttons add / flip / remove.
+        const int initialRightCount = ctrl.rightButtons().size();
+        QVERIFY(QMetaObject::invokeMethod(addTitlebarBtn, "clicked"));
+        QCOMPARE(ctrl.rightButtons().size(), initialRightCount + 1);
+        QQuickItem* flipRight0 = nullptr;
+        QTRY_VERIFY((flipRight0 = findQuickItemByObjectName(host.window, QStringLiteral("decorationsChipFlip:right:0")))
+                    != nullptr);
+        QVERIFY(QMetaObject::invokeMethod(flipRight0, "clicked"));
+        QCOMPARE(ctrl.leftButtons().size(), 1);
+
+        // ColorButton binding stays intact after editing and reverts cleanly on discard.
+        const QString origActiveColor = ctrl.activeTitleColor();
+        activeTitleColorBtn->setProperty("color", QColor(QStringLiteral("#cc112233")));
+        QVERIFY(QMetaObject::invokeMethod(activeTitleColorBtn, "edited"));
+        QCOMPARE(ctrl.activeTitleColor(), QStringLiteral("#cc112233"));
+
+        shadowColorBtn->setProperty("color", QColor(QStringLiteral("#80010203")));
+        QVERIFY(QMetaObject::invokeMethod(shadowColorBtn, "edited"));
+        QCOMPARE(ctrl.shadowColor(), QStringLiteral("#80010203"));
+
+        // Focused SpinBox + focused TextField discard.
+        auto* const titleBarEditor = qobject_cast<QQuickItem*>(titleBarSpin->property("contentItem").value<QObject*>());
+        QVERIFY(titleBarEditor != nullptr);
+        titleBarSpin->forceActiveFocus();
+        QTRY_VERIFY(titleBarSpin->hasActiveFocus());
+        titleBarSpin->setProperty("value", 44);
+        QVERIFY(QMetaObject::invokeMethod(titleBarSpin, "valueModified"));
+        QCOMPARE(ctrl.titleBarHeight(), 44);
+        titleBarEditor->setProperty("text", QStringLiteral("99"));
+
+        ctrl.discard();
+        QCOMPARE(ctrl.titleBarHeight(), 36);
+        QCOMPARE(titleBarSpin->property("value").toInt(), 36);
+        QCOMPARE(titleBarEditor->property("text").toString(), titleBarSpin->property("displayText").toString());
+        QCOMPARE(ctrl.activeTitleColor(), origActiveColor);
+        QCOMPARE(activeTitleColorBtn->property("color").value<QColor>(), QColor(origActiveColor));
+        QCOMPARE(ctrl.decorationMode(), QStringLiteral("server"));
+        QCOMPARE(modeSeg->property("value").toString(), QStringLiteral("server"));
+
+        // Focused borderPackField discard + responsive clamp at 520px width.
+        borderPackField->forceActiveFocus();
+        QTRY_VERIFY(borderPackField->hasActiveFocus());
+        borderPackField->setProperty("text", QStringLiteral("custom-pack"));
+        QVERIFY(QMetaObject::invokeMethod(borderPackField, "textEdited"));
+        QCOMPARE(ctrl.borderPack(), QStringLiteral("custom-pack"));
+        ctrl.discard();
+        QCOMPARE(borderPackField->property("text").toString(), QStringLiteral("border"));
+
+        packPathField->setProperty("text", QStringLiteral("/tmp/test-surface-packs"));
+        QVERIFY(QMetaObject::invokeMethod(addPackPathBtn, "clicked"));
+        QCOMPARE(ctrl.surfacePackPaths().size(), 1);
+        ctrl.discard();
+        QVERIFY(ctrl.surfacePackPaths().isEmpty());
+
+        host.window->resize(520, 640);
+        QTRY_VERIFY(host.page->width() <= 520.0);
+        QVERIFY(borderPackField->width() >= 120.0 && borderPackField->width() <= 200.0);
+        QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
+    }
+
+    void renderWave2Screenshots()
+    {
+        const QString outDir = qEnvironmentVariable("PHOSPHOR_W2_SHOT_DIR");
+        if (outDir.isEmpty()) {
+            QSKIP("PHOSPHOR_W2_SHOT_DIR not set");
+        }
+        QVERIFY(QDir().mkpath(outDir));
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        PhosphorControl::ApplicationController app;
+
+        WorkspacesPageController workspacesCtrl(QStringLiteral("phosphor:workspaces"), &store);
+        workspacesCtrl.setDynamic(false);
+        workspacesCtrl.addName(QStringLiteral("Code"));
+        workspacesCtrl.addName(QStringLiteral("Web"));
+
+        StartupPageController startupCtrl(QStringLiteral("phosphor:startup"), &store);
+        startupCtrl.addExecOnce(QStringLiteral("lambent"));
+        startupCtrl.addExecOnReload(QStringLiteral("phosphorctl call config.reload"));
+        startupCtrl.setEnvVar(QStringLiteral("QT_SCALE_FACTOR"), QStringLiteral("1.25"));
+        startupCtrl.addBlockedAppId(QStringLiteral("org.keepassxc.KeePassXC"));
+
+        GesturesPageController gesturesCtrl(QStringLiteral("phosphor:gestures"), &store);
+        gesturesCtrl.setBinding(QStringLiteral("pinch:4:in"), QStringLiteral("overview"));
+
+        EffectsPageController effectsCtrl(QStringLiteral("phosphor:effects"), &store, nullptr);
+        effectsCtrl.setWobblyEnabled(true);
+
+        DecorationsPageController decorationsCtrl(QStringLiteral("phosphor:decorations"), &store);
+        decorationsCtrl.addTitlebarButton(QStringLiteral("left"), QStringLiteral("pin"));
+
+        struct ShotSpec
+        {
+            QString qmlType;
+            QString slug;
+            QObject* ctrl;
+            int height;
+        };
+        const QList<ShotSpec> specs{
+            {QStringLiteral("WorkspacesPage"), QStringLiteral("workspaces"), &workspacesCtrl, 640},
+            {QStringLiteral("StartupPage"), QStringLiteral("startup"), &startupCtrl, 760},
+            {QStringLiteral("GesturesPage"), QStringLiteral("gestures"), &gesturesCtrl, 820},
+            {QStringLiteral("EffectsPage"), QStringLiteral("effects"), &effectsCtrl, 880},
+            {QStringLiteral("DecorationsPage"), QStringLiteral("decorations"), &decorationsCtrl, 900},
+        };
+
+        for (const QString& scheme : {QStringLiteral("dark"), QStringLiteral("light")}) {
+            for (const ShotSpec& spec : specs) {
+                PageHost host;
+                host.load(spec.qmlType, spec.ctrl, &app, 760, spec.height, scheme, true);
+                if (QTest::currentTestFailed()) {
+                    return;
+                }
+                const QString path =
+                    outDir + QLatin1Char('/') + spec.slug + QLatin1Char('-') + scheme + QStringLiteral(".png");
+                host.saveCleanScreenshot(path);
+                if (QTest::currentTestFailed()) {
+                    return;
+                }
+            }
+        }
+    }
+};
+
+QTEST_MAIN(TestPhase14ControlModuleWave2Pages)
+#include "test_phase14_control_module_wave2_pages.moc"

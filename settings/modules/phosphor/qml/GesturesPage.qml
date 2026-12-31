@@ -1,496 +1,780 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+pragma ComponentBehavior: Bound
+
 import QtQuick
-import QtQuick.Controls as QQC2
 import QtQuick.Layouts
-import org.kde.kirigami as Kirigami
-import org.phosphor.control
+import Phosphor.Design
+import Phosphor.Settings
+import Phosphor.Style as Style
+import org.phosphor.control as PhosphorControl
 import org.phosphor.compositor.controlmodule
 
 SettingsFlickable {
     id: root
 
     required property QtObject controller
-    required property ApplicationController settingsApp
+    required property PhosphorControl.ApplicationController settingsApp
 
     readonly property var swipeActionModel: [
         {
-            text: PhosphorI18n.i18n("None"),
-            value: "none"
+            "text": PhosphorI18n.i18n("None"),
+            "value": "none"
         },
         {
-            text: PhosphorI18n.i18n("Switch workspace"),
-            value: "workspace-switch"
+            "text": PhosphorI18n.i18n("Switch workspace"),
+            "value": "workspace-switch"
         },
         {
-            text: PhosphorI18n.i18n("Toggle overview"),
-            value: "overview"
+            "text": PhosphorI18n.i18n("Toggle overview"),
+            "value": "overview"
         },
         {
-            text: PhosphorI18n.i18n("Pan scrolling strip"),
-            value: "scrolling-pan"
+            "text": PhosphorI18n.i18n("Pan scrolling strip"),
+            "value": "scrolling-pan"
         }
     ]
 
     readonly property var gestureModel: [
         {
-            text: PhosphorI18n.i18n("Pinch in"),
-            value: "pinch:in"
+            "text": PhosphorI18n.i18n("Pinch in"),
+            "value": "pinch:in"
         },
         {
-            text: PhosphorI18n.i18n("Pinch out"),
-            value: "pinch:out"
+            "text": PhosphorI18n.i18n("Pinch out"),
+            "value": "pinch:out"
         },
         {
-            text: PhosphorI18n.i18n("Swipe left"),
-            value: "swipe:left"
+            "text": PhosphorI18n.i18n("Swipe left"),
+            "value": "swipe:left"
         },
         {
-            text: PhosphorI18n.i18n("Swipe right"),
-            value: "swipe:right"
+            "text": PhosphorI18n.i18n("Swipe right"),
+            "value": "swipe:right"
         },
         {
-            text: PhosphorI18n.i18n("Swipe up"),
-            value: "swipe:up"
+            "text": PhosphorI18n.i18n("Swipe up"),
+            "value": "swipe:up"
         },
         {
-            text: PhosphorI18n.i18n("Swipe down"),
-            value: "swipe:down"
+            "text": PhosphorI18n.i18n("Swipe down"),
+            "value": "swipe:down"
         }
     ]
 
     readonly property var hotCornerActionModel: [
         {
-            text: PhosphorI18n.i18n("None"),
-            value: "none"
+            "text": PhosphorI18n.i18n("None"),
+            "value": "none"
         },
         {
-            text: PhosphorI18n.i18n("Toggle overview"),
-            value: "overview"
+            "text": PhosphorI18n.i18n("Toggle overview"),
+            "value": "overview"
         },
         {
-            text: PhosphorI18n.i18n("Next workspace"),
-            value: "workspace-next"
+            "text": PhosphorI18n.i18n("Next workspace"),
+            "value": "workspace-next"
         },
         {
-            text: PhosphorI18n.i18n("Previous workspace"),
-            value: "workspace-prev"
+            "text": PhosphorI18n.i18n("Previous workspace"),
+            "value": "workspace-prev"
         },
         {
-            text: PhosphorI18n.i18n("Lock session"),
-            value: "lock"
+            "text": PhosphorI18n.i18n("Lock session"),
+            "value": "lock"
         },
         {
-            text: PhosphorI18n.i18n("Close active window"),
-            value: "close"
+            "text": PhosphorI18n.i18n("Close active window"),
+            "value": "close"
         }
     ]
 
-    clip: true
-    naturalContentHeight: column.implicitHeight
+    function optionIndex(options: var, role: string, targetValue: string): int {
+        if (!options)
+            return -1;
+        for (let i = 0; i < options.length; ++i) {
+            const entry = options[i];
+            if (entry && String(entry[role]) === targetValue)
+                return i;
+        }
+        return -1;
+    }
+
+    function _syncSpinEditor(spin: Style.SpinBox): void {
+        const editor = spin.contentItem as TextInput;
+        if (!editor)
+            return;
+        editor.text = spin.textFromValue(spin.value, spin.locale);
+        editor.text = Qt.binding(() => spin.displayText);
+    }
+
+    pageMargin: 0
+    implicitWidth: Metrics.pageWidth
+    implicitHeight: contentColumn.implicitHeight + Metrics.space24
+    contentWidth: width
+    naturalContentHeight: contentColumn.implicitHeight + Metrics.space24
+
+    Component.onCompleted: {
+        root.registerSearchAnchor("swipe3Horizontal", swipe3HorizontalRow);
+        root.registerSearchAnchor("swipe3Vertical", swipe3VerticalRow);
+        root.registerSearchAnchor("swipe4Horizontal", swipe4HorizontalRow);
+        root.registerSearchAnchor("swipe4Vertical", swipe4VerticalRow);
+        root.registerSearchAnchor("swipeDistancePx", swipeDistanceRow);
+        root.registerSearchAnchor("gestureBindings", gestureBindingsSection);
+        root.registerSearchAnchor("dndEdgeWorkspaceSwitch", dndEdgeRow);
+        root.registerSearchAnchor("hotCorners", topLeftRow);
+        root.registerSearchAnchor("screenEdges", edgeTopRow);
+    }
+    Component.onDestruction: {
+        root.unregisterSearchAnchor("swipe3Horizontal", swipe3HorizontalRow);
+        root.unregisterSearchAnchor("swipe3Vertical", swipe3VerticalRow);
+        root.unregisterSearchAnchor("swipe4Horizontal", swipe4HorizontalRow);
+        root.unregisterSearchAnchor("swipe4Vertical", swipe4VerticalRow);
+        root.unregisterSearchAnchor("swipeDistancePx", swipeDistanceRow);
+        root.unregisterSearchAnchor("gestureBindings", gestureBindingsSection);
+        root.unregisterSearchAnchor("dndEdgeWorkspaceSwitch", dndEdgeRow);
+        root.unregisterSearchAnchor("hotCorners", topLeftRow);
+        root.unregisterSearchAnchor("screenEdges", edgeTopRow);
+    }
+
+    component OptionComboBox: Style.ComboBox {
+        id: combo
+
+        property string storedValue: ""
+        property real popupMinWidth: 220
+
+        textRole: "text"
+        valueRole: "value"
+        implicitWidth: Math.min(200, Math.max(150, Math.round(root.centeredContentWidth * 0.34)))
+        onModelChanged: {
+            if (!combo.popup.visible)
+                combo.currentIndex = root.optionIndex(combo.model, combo.valueRole, combo.storedValue);
+        }
+
+        Binding {
+            target: combo
+            property: "currentIndex"
+            value: root.optionIndex(combo.model, combo.valueRole, combo.storedValue)
+            when: !combo.popup.visible
+            restoreMode: Binding.RestoreNone
+        }
+
+        Binding {
+            target: combo.popup
+            property: "width"
+            value: Math.max(combo.width, combo.popupMinWidth)
+            restoreMode: Binding.RestoreNone
+        }
+
+        Binding {
+            target: combo.popup
+            property: "x"
+            value: combo.width - combo.popup.width
+            restoreMode: Binding.RestoreNone
+        }
+
+        Binding {
+            target: combo.popup
+            property: "leftMargin"
+            value: Metrics.space8
+            restoreMode: Binding.RestoreNone
+        }
+
+        Binding {
+            target: combo.popup
+            property: "rightMargin"
+            value: Metrics.space8
+            restoreMode: Binding.RestoreNone
+        }
+    }
 
     ColumnLayout {
-        id: column
+        id: contentColumn
 
-        width: parent.width
-        spacing: Kirigami.Units.largeSpacing
+        objectName: "gesturesContentColumn"
+        x: root.centeredContentX
+        width: root.centeredContentWidth
+        spacing: Metrics.gapSection
 
-        SettingsCard {
+        SettingSection {
             Layout.fillWidth: true
-            headerText: PhosphorI18n.i18n("Touchpad swipes")
+            text: PhosphorI18n.i18n("Touchpad swipes")
 
-            contentItem: ColumnLayout {
-                spacing: Kirigami.Units.smallSpacing
+            SettingGroup {
+                width: parent.width
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("3-finger horizontal swipe")
-                    description: PhosphorI18n.i18n("Action triggered when swiping left or right with three fingers.")
-                    searchAnchor: "swipe3Horizontal"
+                SettingRow {
+                    id: swipe3HorizontalRow
 
-                    WideComboBox {
-                        width: Kirigami.Units.gridUnit * 12
+                    objectName: "gesturesSwipe3HorizontalRow"
+                    text: PhosphorI18n.i18n("3-finger horizontal swipe")
+
+                    OptionComboBox {
+                        id: swipe3HorizontalCombo
+
+                        objectName: "gesturesSwipe3HorizontalCombo"
                         Accessible.name: PhosphorI18n.i18n("3-finger horizontal swipe")
-                        textRole: "text"
-                        valueRole: "value"
                         model: root.swipeActionModel
                         storedValue: root.controller.swipe3Horizontal
-                        onActivated: root.controller.swipe3Horizontal = String(currentValue)
+                        onActivated: root.controller.swipe3Horizontal = String(swipe3HorizontalCombo.currentValue)
                     }
                 }
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("3-finger vertical swipe")
-                    description: PhosphorI18n.i18n("Action triggered when swiping up or down with three fingers.")
-                    searchAnchor: "swipe3Vertical"
+                SettingRow {
+                    id: swipe3VerticalRow
 
-                    WideComboBox {
-                        width: Kirigami.Units.gridUnit * 12
+                    objectName: "gesturesSwipe3VerticalRow"
+                    text: PhosphorI18n.i18n("3-finger vertical swipe")
+
+                    OptionComboBox {
+                        id: swipe3VerticalCombo
+
+                        objectName: "gesturesSwipe3VerticalCombo"
                         Accessible.name: PhosphorI18n.i18n("3-finger vertical swipe")
-                        textRole: "text"
-                        valueRole: "value"
                         model: root.swipeActionModel
                         storedValue: root.controller.swipe3Vertical
-                        onActivated: root.controller.swipe3Vertical = String(currentValue)
+                        onActivated: root.controller.swipe3Vertical = String(swipe3VerticalCombo.currentValue)
                     }
                 }
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("4-finger horizontal swipe")
-                    description: PhosphorI18n.i18n("Action triggered when swiping left or right with four fingers.")
-                    searchAnchor: "swipe4Horizontal"
+                SettingRow {
+                    id: swipe4HorizontalRow
 
-                    WideComboBox {
-                        width: Kirigami.Units.gridUnit * 12
+                    objectName: "gesturesSwipe4HorizontalRow"
+                    text: PhosphorI18n.i18n("4-finger horizontal swipe")
+
+                    OptionComboBox {
+                        id: swipe4HorizontalCombo
+
+                        objectName: "gesturesSwipe4HorizontalCombo"
                         Accessible.name: PhosphorI18n.i18n("4-finger horizontal swipe")
-                        textRole: "text"
-                        valueRole: "value"
                         model: root.swipeActionModel
                         storedValue: root.controller.swipe4Horizontal
-                        onActivated: root.controller.swipe4Horizontal = String(currentValue)
+                        onActivated: root.controller.swipe4Horizontal = String(swipe4HorizontalCombo.currentValue)
                     }
                 }
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("4-finger vertical swipe")
-                    description: PhosphorI18n.i18n("Action triggered when swiping up or down with four fingers.")
-                    searchAnchor: "swipe4Vertical"
+                SettingRow {
+                    id: swipe4VerticalRow
 
-                    WideComboBox {
-                        width: Kirigami.Units.gridUnit * 12
+                    objectName: "gesturesSwipe4VerticalRow"
+                    text: PhosphorI18n.i18n("4-finger vertical swipe")
+
+                    OptionComboBox {
+                        id: swipe4VerticalCombo
+
+                        objectName: "gesturesSwipe4VerticalCombo"
                         Accessible.name: PhosphorI18n.i18n("4-finger vertical swipe")
-                        textRole: "text"
-                        valueRole: "value"
                         model: root.swipeActionModel
                         storedValue: root.controller.swipe4Vertical
-                        onActivated: root.controller.swipe4Vertical = String(currentValue)
+                        onActivated: root.controller.swipe4Vertical = String(swipe4VerticalCombo.currentValue)
                     }
                 }
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Swipe activation distance")
-                    description: PhosphorI18n.i18n("Minimum touchpad travel required before triggering a swipe action.")
-                    searchAnchor: "swipeDistancePx"
+                SettingRow {
+                    id: swipeDistanceRow
 
-                    SettingsSlider {
+                    objectName: "gesturesSwipeDistanceRow"
+                    text: PhosphorI18n.i18n("Swipe activation distance")
+
+                    Style.Slider {
+                        id: swipeDistanceSlider
+
+                        objectName: "gesturesSwipeDistanceSlider"
                         from: root.controller.minSwipeDistancePx
                         to: root.controller.maxSwipeDistancePx
                         stepSize: 10
-                        tickMarkStepSize: 60
-                        sliderWidth: Kirigami.Units.gridUnit * 10
-                        labelWidth: Kirigami.Units.gridUnit * 4
-                        value: root.controller.swipeDistancePx
-                        formatValue: v => PhosphorI18n.i18n("%1 px", Math.round(v))
-                        accessibleName: PhosphorI18n.i18n("Swipe activation distance")
-                        onMoved: newValue => root.controller.swipeDistancePx = Math.round(newValue)
+                        suffix: PhosphorI18n.i18nc("pixels unit suffix", "px")
+                        Accessible.name: PhosphorI18n.i18n("Swipe activation distance")
+                        onMoved: root.controller.swipeDistancePx = Math.round(swipeDistanceSlider.value)
+
+                        Binding {
+                            target: swipeDistanceSlider
+                            property: "value"
+                            value: root.controller.swipeDistancePx
+                            when: !swipeDistanceSlider.pressed
+                            restoreMode: Binding.RestoreNone
+                        }
                     }
                 }
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Invert horizontal swipe")
-                    description: PhosphorI18n.i18n("Reverse left and right workspace swipe direction.")
+                SettingRow {
+                    id: invertHorizontalRow
 
-                    SettingsSwitch {
-                        checked: root.controller.invertHorizontal
-                        accessibleName: PhosphorI18n.i18n("Invert horizontal swipe")
-                        onToggled: newValue => root.controller.invertHorizontal = newValue
+                    objectName: "gesturesInvertHorizontalRow"
+                    text: PhosphorI18n.i18n("Invert horizontal swipe")
+
+                    Style.Switch {
+                        id: invertHorizontalSwitch
+
+                        objectName: "gesturesInvertHorizontalSwitch"
+                        Accessible.name: PhosphorI18n.i18n("Invert horizontal swipe")
+                        onToggled: root.controller.invertHorizontal = invertHorizontalSwitch.checked
+
+                        Binding {
+                            target: invertHorizontalSwitch
+                            property: "checked"
+                            value: root.controller.invertHorizontal
+                            restoreMode: Binding.RestoreNone
+                        }
                     }
                 }
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Invert vertical swipe")
-                    description: PhosphorI18n.i18n("Reverse up and down swipe direction.")
+                SettingRow {
+                    id: invertVerticalRow
 
-                    SettingsSwitch {
-                        checked: root.controller.invertVertical
-                        accessibleName: PhosphorI18n.i18n("Invert vertical swipe")
-                        onToggled: newValue => root.controller.invertVertical = newValue
+                    objectName: "gesturesInvertVerticalRow"
+                    text: PhosphorI18n.i18n("Invert vertical swipe")
+
+                    Style.Switch {
+                        id: invertVerticalSwitch
+
+                        objectName: "gesturesInvertVerticalSwitch"
+                        Accessible.name: PhosphorI18n.i18n("Invert vertical swipe")
+                        onToggled: root.controller.invertVertical = invertVerticalSwitch.checked
+
+                        Binding {
+                            target: invertVerticalSwitch
+                            property: "checked"
+                            value: root.controller.invertVertical
+                            restoreMode: Binding.RestoreNone
+                        }
                     }
                 }
             }
         }
 
-        SettingsCard {
+        SettingSection {
+            id: gestureBindingsSection
+
+            objectName: "gesturesBindingsSection"
             Layout.fillWidth: true
-            headerText: PhosphorI18n.i18n("Actions for more gestures")
-            searchAnchor: "gestureBindings"
+            text: PhosphorI18n.i18n("Actions for more gestures")
 
-            contentItem: ColumnLayout {
-                spacing: Kirigami.Units.smallSpacing
+            SettingGroup {
+                width: parent.width
 
-                Repeater {
-                    model: root.controller.bindings
+                Item {
+                    width: parent.width
+                    implicitHeight: addGestureColumn.implicitHeight + 2 * Metrics.space10
 
-                    delegate: SettingsRow {
-                        id: gestureRow
+                    ColumnLayout {
+                        id: addGestureColumn
 
-                        required property int index
-                        required property var modelData
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Metrics.gap
 
-                        title: modelData.text.length > 0 ? modelData.text : modelData.gesture
-                        description: modelData.target
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Metrics.gap
 
-                        QQC2.Button {
-                            text: PhosphorI18n.i18n("Remove")
-                            icon.name: "list-remove"
-                            Accessible.name: PhosphorI18n.i18n("Remove the action of %1", gestureRow.title)
-                            onClicked: {
-                                root.holdContentHeight();
-                                root.controller.removeBinding(gestureRow.index);
+                            Style.ComboBox {
+                                id: gestureWay
+
+                                objectName: "gesturesWayCombo"
+                                Layout.fillWidth: true
+                                Accessible.name: PhosphorI18n.i18n("Gesture")
+                                textRole: "text"
+                                valueRole: "value"
+                                model: root.gestureModel
+                            }
+
+                            Style.SpinBox {
+                                id: gestureFingers
+
+                                objectName: "gesturesFingersSpin"
+                                // The input library reports two-finger motion as scrolling, not as a swipe.
+                                from: String(gestureWay.currentValue).startsWith("swipe") ? 3 : 2
+                                to: 5
+                                value: 4
+                                editable: true
+                                suffix: PhosphorI18n.i18n("fingers")
+                                Accessible.name: PhosphorI18n.i18n("Number of fingers")
+                                onFromChanged: {
+                                    if (gestureFingers.value < gestureFingers.from) {
+                                        gestureFingers.value = gestureFingers.from;
+                                        root._syncSpinEditor(gestureFingers);
+                                    }
+                                }
+
+                                Connections {
+                                    target: gestureFingers.contentItem
+
+                                    function onEditingFinished(): void {
+                                        root._syncSpinEditor(gestureFingers);
+                                    }
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Metrics.gap
+
+                            Style.ComboBox {
+                                id: gestureAction
+
+                                objectName: "gesturesActionCombo"
+                                Layout.fillWidth: true
+                                Accessible.name: PhosphorI18n.i18n("Action of the gesture")
+                                textRole: "text"
+                                valueRole: "value"
+                                model: root.controller.availableActions
+                                onModelChanged: {
+                                    if (!gestureAction.popup.visible && gestureAction.currentIndex < 0 && gestureAction.count > 0)
+                                        gestureAction.currentIndex = 0;
+                                }
+                            }
+
+                            Style.Button {
+                                id: addGestureButton
+
+                                objectName: "gesturesAddBindingButton"
+                                text: PhosphorI18n.i18n("Add")
+                                icon.name: "plus"
+                                enabled: gestureAction.currentIndex >= 0
+                                Accessible.name: PhosphorI18n.i18n("Add the gesture")
+                                onClicked: {
+                                    root.holdContentHeight();
+                                    const way = String(gestureWay.currentValue).split(":");
+                                    if (way.length === 2)
+                                        root.controller.setBinding(way[0] + ":" + gestureFingers.value + ":" + way[1], String(gestureAction.currentValue));
+                                }
                             }
                         }
                     }
                 }
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    spacing: Kirigami.Units.smallSpacing
+                Item {
+                    objectName: "gesturesBindingsEmptyRow"
+                    width: parent.width
+                    visible: root.controller.bindings.length === 0
+                    implicitHeight: visible ? bindingsEmptyText.implicitHeight + 2 * Metrics.space12 : 0
 
-                    WideComboBox {
-                        id: gestureWay
-
-                        Layout.fillWidth: true
-                        Accessible.name: PhosphorI18n.i18n("Gesture")
-                        textRole: "text"
-                        valueRole: "value"
-                        model: root.gestureModel
+                    Rectangle {
+                        width: parent.width
+                        height: Metrics.lineWidth
+                        color: Theme.line
                     }
 
-                    SettingsSpinBox {
-                        id: gestureFingers
+                    Text {
+                        id: bindingsEmptyText
 
-                        // The input library reports two fingers that move together as scrolling, not as a swipe.
-                        from: String(gestureWay.currentValue).startsWith("swipe") ? 3 : 2
-                        to: 5
-                        value: 4
-                        unitText: PhosphorI18n.i18n("fingers")
-                        accessibleName: PhosphorI18n.i18n("Number of fingers")
-                        onValueModified: newValue => value = newValue
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: PhosphorI18n.i18n("No extra gesture bindings configured.")
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        color: Theme.muted
+                        font.family: Metrics.fontUi
+                        font.pixelSize: Metrics.textBody
+                        font.weight: Metrics.weightBody
                     }
+                }
 
-                    WideComboBox {
-                        id: gestureAction
+                Repeater {
+                    model: root.controller.bindings
 
-                        Layout.fillWidth: true
-                        Accessible.name: PhosphorI18n.i18n("Action of the gesture")
-                        textRole: "text"
-                        valueRole: "value"
-                        model: root.controller.availableActions
-                    }
+                    delegate: SettingRow {
+                        id: gestureRow
 
-                    QQC2.Button {
-                        text: PhosphorI18n.i18n("Add")
-                        icon.name: "list-add"
-                        Accessible.name: PhosphorI18n.i18n("Add the gesture")
-                        onClicked: {
-                            root.holdContentHeight();
-                            const way = String(gestureWay.currentValue).split(":");
-                            root.controller.setBinding(way[0] + ":" + gestureFingers.value + ":" + way[1], String(gestureAction.currentValue));
+                        required property int index
+                        required property var modelData
+                        readonly property string labelText: modelData.text && modelData.text.length > 0 ? String(modelData.text) : String(modelData.gesture ?? "")
+                        readonly property string targetText: modelData.target ? String(modelData.target) : ""
+
+                        objectName: "gesturesBindingRow:" + gestureRow.index
+                        text: gestureRow.labelText
+
+                        Row {
+                            spacing: Metrics.gap
+
+                            Chip {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: gestureRow.targetText
+                            }
+
+                            IconButton {
+                                id: removeBindingBtn
+
+                                objectName: "gesturesRemoveBindingButton:" + gestureRow.index
+                                anchors.verticalCenter: parent.verticalCenter
+                                iconName: "trash"
+                                text: PhosphorI18n.i18n("Remove the action of %1", gestureRow.labelText)
+                                onClicked: {
+                                    root.holdContentHeight();
+                                    root.controller.removeBinding(gestureRow.index);
+                                }
+
+                                Style.ToolTip {
+                                    visible: removeBindingBtn.hovered
+                                    text: removeBindingBtn.text
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        SettingsCard {
+        SettingSection {
             Layout.fillWidth: true
-            headerText: PhosphorI18n.i18n("Screen edges and hot corners")
+            text: PhosphorI18n.i18n("Screen edges and hot corners")
 
-            contentItem: ColumnLayout {
-                spacing: Kirigami.Units.smallSpacing
+            SettingGroup {
+                width: parent.width
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Drag-and-drop edge workspace switch")
-                    description: PhosphorI18n.i18n("Switch workspace when holding a dragged item at the left or right screen edge.")
-                    searchAnchor: "dndEdgeWorkspaceSwitch"
+                SettingRow {
+                    id: dndEdgeRow
 
-                    SettingsSwitch {
-                        checked: root.controller.dndEdgeWorkspaceSwitch
-                        accessibleName: PhosphorI18n.i18n("Drag-and-drop edge workspace switch")
-                        onToggled: newValue => root.controller.dndEdgeWorkspaceSwitch = newValue
+                    objectName: "gesturesDndEdgeRow"
+                    text: PhosphorI18n.i18n("Drag-and-drop edge workspace switch")
+
+                    Style.Switch {
+                        id: dndEdgeSwitch
+
+                        objectName: "gesturesDndEdgeSwitch"
+                        Accessible.name: PhosphorI18n.i18n("Drag-and-drop edge workspace switch")
+                        onToggled: root.controller.dndEdgeWorkspaceSwitch = dndEdgeSwitch.checked
+
+                        Binding {
+                            target: dndEdgeSwitch
+                            property: "checked"
+                            value: root.controller.dndEdgeWorkspaceSwitch
+                            restoreMode: Binding.RestoreNone
+                        }
                     }
                 }
 
-                SettingsRow {
-                    advancedOnly: true
-                    advancedMode: root.settingsApp.registry.showAdvanced
-                    enabled: root.controller.dndEdgeWorkspaceSwitch
-                    title: PhosphorI18n.i18n("Drag-and-drop edge delay")
-                    description: PhosphorI18n.i18n("Time to hold at the screen edge during drag-and-drop before switching.")
+                SettingRow {
+                    id: dndEdgeDelayRow
 
-                    SettingsSlider {
+                    objectName: "gesturesDndEdgeDelayRow"
+                    visible: root.settingsApp.registry.showAdvanced
+                    enabled: root.controller.dndEdgeWorkspaceSwitch
+                    text: PhosphorI18n.i18n("Drag-and-drop edge delay")
+
+                    Style.Slider {
+                        id: dndEdgeDelaySlider
+
+                        objectName: "gesturesDndEdgeDelaySlider"
                         from: root.controller.minDndEdgeDelayMs
                         to: root.controller.maxDndEdgeDelayMs
                         stepSize: 50
-                        tickMarkStepSize: 500
-                        sliderWidth: Kirigami.Units.gridUnit * 10
-                        labelWidth: Kirigami.Units.gridUnit * 4
-                        value: root.controller.dndEdgeDelayMs
-                        formatValue: v => PhosphorI18n.i18n("%1 ms", Math.round(v))
-                        accessibleName: PhosphorI18n.i18n("Drag-and-drop edge delay")
-                        onMoved: newValue => root.controller.dndEdgeDelayMs = Math.round(newValue)
+                        suffix: PhosphorI18n.i18nc("milliseconds unit suffix", "ms")
+                        Accessible.name: PhosphorI18n.i18n("Drag-and-drop edge delay")
+                        onMoved: root.controller.dndEdgeDelayMs = Math.round(dndEdgeDelaySlider.value)
+
+                        Binding {
+                            target: dndEdgeDelaySlider
+                            property: "value"
+                            value: root.controller.dndEdgeDelayMs
+                            when: !dndEdgeDelaySlider.pressed
+                            restoreMode: Binding.RestoreNone
+                        }
                     }
                 }
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Top-left hot corner")
-                    description: PhosphorI18n.i18n("Action triggered when the pointer rests in the top-left corner.")
-                    searchAnchor: "hotCorners"
+                SettingRow {
+                    id: hotCornerDelayRow
 
-                    WideComboBox {
-                        width: Kirigami.Units.gridUnit * 12
-                        Accessible.name: PhosphorI18n.i18n("Top-left hot corner")
-                        textRole: "text"
-                        valueRole: "value"
-                        model: root.hotCornerActionModel
-                        storedValue: root.controller.topLeft
-                        onActivated: root.controller.topLeft = String(currentValue)
-                    }
-                }
+                    objectName: "gesturesHotCornerDelayRow"
+                    text: PhosphorI18n.i18n("Hot-corner activation delay")
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Top-right hot corner")
-                    description: PhosphorI18n.i18n("Action triggered when the pointer rests in the top-right corner.")
+                    Style.Slider {
+                        id: hotCornerDelaySlider
 
-                    WideComboBox {
-                        width: Kirigami.Units.gridUnit * 12
-                        Accessible.name: PhosphorI18n.i18n("Top-right hot corner")
-                        textRole: "text"
-                        valueRole: "value"
-                        model: root.hotCornerActionModel
-                        storedValue: root.controller.topRight
-                        onActivated: root.controller.topRight = String(currentValue)
-                    }
-                }
-
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Bottom-left hot corner")
-                    description: PhosphorI18n.i18n("Action triggered when the pointer rests in the bottom-left corner.")
-
-                    WideComboBox {
-                        width: Kirigami.Units.gridUnit * 12
-                        Accessible.name: PhosphorI18n.i18n("Bottom-left hot corner")
-                        textRole: "text"
-                        valueRole: "value"
-                        model: root.hotCornerActionModel
-                        storedValue: root.controller.bottomLeft
-                        onActivated: root.controller.bottomLeft = String(currentValue)
-                    }
-                }
-
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Bottom-right hot corner")
-                    description: PhosphorI18n.i18n("Action triggered when the pointer rests in the bottom-right corner.")
-
-                    WideComboBox {
-                        width: Kirigami.Units.gridUnit * 12
-                        Accessible.name: PhosphorI18n.i18n("Bottom-right hot corner")
-                        textRole: "text"
-                        valueRole: "value"
-                        model: root.hotCornerActionModel
-                        storedValue: root.controller.bottomRight
-                        onActivated: root.controller.bottomRight = String(currentValue)
-                    }
-                }
-
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Top screen edge")
-                    description: PhosphorI18n.i18n("Action triggered when the pointer rests on the top screen edge.")
-                    searchAnchor: "screenEdges"
-
-                    WideComboBox {
-                        width: Kirigami.Units.gridUnit * 12
-                        Accessible.name: PhosphorI18n.i18n("Top screen edge")
-                        textRole: "text"
-                        valueRole: "value"
-                        model: root.hotCornerActionModel
-                        storedValue: root.controller.edgeTop
-                        onActivated: root.controller.edgeTop = String(currentValue)
-                    }
-                }
-
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Bottom screen edge")
-                    description: PhosphorI18n.i18n("Action triggered when the pointer rests on the bottom screen edge.")
-
-                    WideComboBox {
-                        width: Kirigami.Units.gridUnit * 12
-                        Accessible.name: PhosphorI18n.i18n("Bottom screen edge")
-                        textRole: "text"
-                        valueRole: "value"
-                        model: root.hotCornerActionModel
-                        storedValue: root.controller.edgeBottom
-                        onActivated: root.controller.edgeBottom = String(currentValue)
-                    }
-                }
-
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Left screen edge")
-                    description: PhosphorI18n.i18n("Action triggered when the pointer rests on the outer left screen edge.")
-
-                    WideComboBox {
-                        width: Kirigami.Units.gridUnit * 12
-                        Accessible.name: PhosphorI18n.i18n("Left screen edge")
-                        textRole: "text"
-                        valueRole: "value"
-                        model: root.hotCornerActionModel
-                        storedValue: root.controller.edgeLeft
-                        onActivated: root.controller.edgeLeft = String(currentValue)
-                    }
-                }
-
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Right screen edge")
-                    description: PhosphorI18n.i18n("Action triggered when the pointer rests on the outer right screen edge.")
-
-                    WideComboBox {
-                        width: Kirigami.Units.gridUnit * 12
-                        Accessible.name: PhosphorI18n.i18n("Right screen edge")
-                        textRole: "text"
-                        valueRole: "value"
-                        model: root.hotCornerActionModel
-                        storedValue: root.controller.edgeRight
-                        onActivated: root.controller.edgeRight = String(currentValue)
-                    }
-                }
-
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Hot-corner activation delay")
-                    description: PhosphorI18n.i18n("Dwell time in milliseconds before triggering a hot corner.")
-
-                    SettingsSlider {
+                        objectName: "gesturesHotCornerDelaySlider"
                         from: root.controller.minHotCornerDelayMs
                         to: root.controller.maxHotCornerDelayMs
                         stepSize: 50
-                        tickMarkStepSize: 500
-                        sliderWidth: Kirigami.Units.gridUnit * 10
-                        labelWidth: Kirigami.Units.gridUnit * 4
-                        value: root.controller.hotCornerDelayMs
-                        formatValue: v => PhosphorI18n.i18n("%1 ms", Math.round(v))
-                        accessibleName: PhosphorI18n.i18n("Hot-corner activation delay")
-                        onMoved: newValue => root.controller.hotCornerDelayMs = Math.round(newValue)
+                        suffix: PhosphorI18n.i18nc("milliseconds unit suffix", "ms")
+                        Accessible.name: PhosphorI18n.i18n("Hot-corner activation delay")
+                        onMoved: root.controller.hotCornerDelayMs = Math.round(hotCornerDelaySlider.value)
+
+                        Binding {
+                            target: hotCornerDelaySlider
+                            property: "value"
+                            value: root.controller.hotCornerDelayMs
+                            when: !hotCornerDelaySlider.pressed
+                            restoreMode: Binding.RestoreNone
+                        }
                     }
                 }
 
-                SettingsRow {
-                    advancedOnly: true
-                    advancedMode: root.settingsApp.registry.showAdvanced
-                    title: PhosphorI18n.i18n("Hot-corner push-back barrier")
-                    description: PhosphorI18n.i18n("Corner trigger zone width in logical pixels.")
+                SettingRow {
+                    id: hotCornerBarrierRow
 
-                    SettingsSlider {
+                    objectName: "gesturesHotCornerBarrierRow"
+                    visible: root.settingsApp.registry.showAdvanced
+                    text: PhosphorI18n.i18n("Hot-corner push-back barrier")
+
+                    Style.Slider {
+                        id: hotCornerBarrierSlider
+
+                        objectName: "gesturesHotCornerBarrierSlider"
                         from: root.controller.minHotCornerBarrierPx
                         to: root.controller.maxHotCornerBarrierPx
                         stepSize: 2
-                        tickMarkStepSize: 16
-                        sliderWidth: Kirigami.Units.gridUnit * 10
-                        labelWidth: Kirigami.Units.gridUnit * 4
-                        value: root.controller.hotCornerBarrierPx
-                        formatValue: v => PhosphorI18n.i18n("%1 px", Math.round(v))
-                        accessibleName: PhosphorI18n.i18n("Hot-corner push-back barrier")
-                        onMoved: newValue => root.controller.hotCornerBarrierPx = Math.round(newValue)
+                        suffix: PhosphorI18n.i18nc("pixels unit suffix", "px")
+                        Accessible.name: PhosphorI18n.i18n("Hot-corner push-back barrier")
+                        onMoved: root.controller.hotCornerBarrierPx = Math.round(hotCornerBarrierSlider.value)
+
+                        Binding {
+                            target: hotCornerBarrierSlider
+                            property: "value"
+                            value: root.controller.hotCornerBarrierPx
+                            when: !hotCornerBarrierSlider.pressed
+                            restoreMode: Binding.RestoreNone
+                        }
+                    }
+                }
+            }
+
+            SettingGroup {
+                width: parent.width
+
+                SettingRow {
+                    id: topLeftRow
+
+                    objectName: "gesturesTopLeftRow"
+                    text: PhosphorI18n.i18n("Top-left hot corner")
+
+                    OptionComboBox {
+                        id: topLeftCombo
+
+                        objectName: "gesturesTopLeftCombo"
+                        Accessible.name: PhosphorI18n.i18n("Top-left hot corner")
+                        model: root.hotCornerActionModel
+                        storedValue: root.controller.topLeft
+                        onActivated: root.controller.topLeft = String(topLeftCombo.currentValue)
+                    }
+                }
+
+                SettingRow {
+                    id: topRightRow
+
+                    objectName: "gesturesTopRightRow"
+                    text: PhosphorI18n.i18n("Top-right hot corner")
+
+                    OptionComboBox {
+                        id: topRightCombo
+
+                        objectName: "gesturesTopRightCombo"
+                        Accessible.name: PhosphorI18n.i18n("Top-right hot corner")
+                        model: root.hotCornerActionModel
+                        storedValue: root.controller.topRight
+                        onActivated: root.controller.topRight = String(topRightCombo.currentValue)
+                    }
+                }
+
+                SettingRow {
+                    id: bottomLeftRow
+
+                    objectName: "gesturesBottomLeftRow"
+                    text: PhosphorI18n.i18n("Bottom-left hot corner")
+
+                    OptionComboBox {
+                        id: bottomLeftCombo
+
+                        objectName: "gesturesBottomLeftCombo"
+                        Accessible.name: PhosphorI18n.i18n("Bottom-left hot corner")
+                        model: root.hotCornerActionModel
+                        storedValue: root.controller.bottomLeft
+                        onActivated: root.controller.bottomLeft = String(bottomLeftCombo.currentValue)
+                    }
+                }
+
+                SettingRow {
+                    id: bottomRightRow
+
+                    objectName: "gesturesBottomRightRow"
+                    text: PhosphorI18n.i18n("Bottom-right hot corner")
+
+                    OptionComboBox {
+                        id: bottomRightCombo
+
+                        objectName: "gesturesBottomRightCombo"
+                        Accessible.name: PhosphorI18n.i18n("Bottom-right hot corner")
+                        model: root.hotCornerActionModel
+                        storedValue: root.controller.bottomRight
+                        onActivated: root.controller.bottomRight = String(bottomRightCombo.currentValue)
+                    }
+                }
+            }
+
+            SettingGroup {
+                width: parent.width
+
+                SettingRow {
+                    id: edgeTopRow
+
+                    objectName: "gesturesEdgeTopRow"
+                    text: PhosphorI18n.i18n("Top screen edge")
+
+                    OptionComboBox {
+                        id: edgeTopCombo
+
+                        objectName: "gesturesEdgeTopCombo"
+                        Accessible.name: PhosphorI18n.i18n("Top screen edge")
+                        model: root.hotCornerActionModel
+                        storedValue: root.controller.edgeTop
+                        onActivated: root.controller.edgeTop = String(edgeTopCombo.currentValue)
+                    }
+                }
+
+                SettingRow {
+                    id: edgeBottomRow
+
+                    objectName: "gesturesEdgeBottomRow"
+                    text: PhosphorI18n.i18n("Bottom screen edge")
+
+                    OptionComboBox {
+                        id: edgeBottomCombo
+
+                        objectName: "gesturesEdgeBottomCombo"
+                        Accessible.name: PhosphorI18n.i18n("Bottom screen edge")
+                        model: root.hotCornerActionModel
+                        storedValue: root.controller.edgeBottom
+                        onActivated: root.controller.edgeBottom = String(edgeBottomCombo.currentValue)
+                    }
+                }
+
+                SettingRow {
+                    id: edgeLeftRow
+
+                    objectName: "gesturesEdgeLeftRow"
+                    text: PhosphorI18n.i18n("Left screen edge")
+
+                    OptionComboBox {
+                        id: edgeLeftCombo
+
+                        objectName: "gesturesEdgeLeftCombo"
+                        Accessible.name: PhosphorI18n.i18n("Left screen edge")
+                        model: root.hotCornerActionModel
+                        storedValue: root.controller.edgeLeft
+                        onActivated: root.controller.edgeLeft = String(edgeLeftCombo.currentValue)
+                    }
+                }
+
+                SettingRow {
+                    id: edgeRightRow
+
+                    objectName: "gesturesEdgeRightRow"
+                    text: PhosphorI18n.i18n("Right screen edge")
+
+                    OptionComboBox {
+                        id: edgeRightCombo
+
+                        objectName: "gesturesEdgeRightCombo"
+                        Accessible.name: PhosphorI18n.i18n("Right screen edge")
+                        model: root.hotCornerActionModel
+                        storedValue: root.controller.edgeRight
+                        onActivated: root.controller.edgeRight = String(edgeRightCombo.currentValue)
                     }
                 }
             }

@@ -1,215 +1,419 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+pragma ComponentBehavior: Bound
+
 import QtQuick
-import QtQuick.Controls as QQC2
 import QtQuick.Layouts
-import org.phosphor.control
+import Phosphor.Design
+import Phosphor.Settings
+import Phosphor.Style as Style
+import org.phosphor.control as PhosphorControl
 import org.phosphor.compositor.controlmodule
 
 SettingsFlickable {
     id: root
 
     required property QtObject controller
-    required property ApplicationController settingsApp
+    required property PhosphorControl.ApplicationController settingsApp
 
-    readonly property int gap: 8
-
-    // Moves a name and keeps the focus on it, so that the next press moves it again.
-    function moveName(index: int, step: int): void {
-        if (!controller.move(index, index + step))
+    function _syncSpinEditor(spin: Style.SpinBox): void {
+        const editor = spin.contentItem as TextInput;
+        if (!editor)
             return;
-        const row = nameRows.itemAt(index + step);
-        const button = step < 0 ? row.upButton : row.downButton;
-        (button.enabled ? button : step < 0 ? row.downButton : row.upButton).forceActiveFocus();
+        editor.text = spin.textFromValue(spin.value, spin.locale);
+        editor.text = Qt.binding(() => spin.displayText);
     }
 
-    clip: true
-    naturalContentHeight: column.implicitHeight
+    function _syncNameFields(): void {
+        for (let i = 0; i < nameRows.count; ++i) {
+            const row = nameRows.itemAt(i);
+            if (row && typeof row.syncFromModel === "function")
+                row.syncFromModel();
+        }
+    }
+
+    // Moves a name and keeps focus on the move button so repeated presses continue moving it.
+    function moveName(index: int, step: int): void {
+        if (!root.controller.move(index, index + step))
+            return;
+        const row = nameRows.itemAt(index + step);
+        if (!row)
+            return;
+        const primary = step < 0 ? row.upButton : row.downButton;
+        const fallback = step < 0 ? row.downButton : row.upButton;
+        (primary.enabled ? primary : fallback).forceActiveFocus();
+    }
+
+    pageMargin: 0
+    implicitWidth: Metrics.pageWidth
+    implicitHeight: contentColumn.implicitHeight + Metrics.space24
+    contentWidth: width
+    naturalContentHeight: contentColumn.implicitHeight + Metrics.space24
+
+    Component.onCompleted: {
+        root.registerSearchAnchor("dynamicWorkspaces", dynamicRow);
+        root.registerSearchAnchor("workspaceCount", countRow);
+        root.registerSearchAnchor("workspacesPerScreen", perOutputRow);
+        root.registerSearchAnchor("workspaceWrap", wrapRow);
+        root.registerSearchAnchor("namedWorkspaces", namedSection);
+    }
+    Component.onDestruction: {
+        root.unregisterSearchAnchor("dynamicWorkspaces", dynamicRow);
+        root.unregisterSearchAnchor("workspaceCount", countRow);
+        root.unregisterSearchAnchor("workspacesPerScreen", perOutputRow);
+        root.unregisterSearchAnchor("workspaceWrap", wrapRow);
+        root.unregisterSearchAnchor("namedWorkspaces", namedSection);
+    }
+
+    Connections {
+        target: root.controller
+
+        function onStateChanged(): void {
+            if (!countSpin._modifying)
+                root._syncSpinEditor(countSpin);
+            root._syncNameFields();
+        }
+
+        function onDiscardResult(ok: bool): void {
+            if (!ok)
+                return;
+            root._syncSpinEditor(countSpin);
+            root._syncNameFields();
+            newNameField.errorText = "";
+        }
+    }
 
     ColumnLayout {
-        id: column
+        id: contentColumn
 
-        width: parent.width
-        spacing: root.gap
+        objectName: "workspacesContentColumn"
+        x: root.centeredContentX
+        width: root.centeredContentWidth
+        spacing: Metrics.gapSection
 
-        SettingsCard {
+        SettingSection {
             Layout.fillWidth: true
-            headerText: PhosphorI18n.i18n("Workspaces")
+            text: PhosphorI18n.i18n("Workspaces")
 
-            contentItem: ColumnLayout {
-                spacing: root.gap / 2
+            SettingGroup {
+                width: parent.width
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Make a workspace when the last one has a window")
-                    description: PhosphorI18n.i18n("An empty workspace goes away when you leave it.")
-                    searchAnchor: "dynamicWorkspaces"
+                SettingRow {
+                    id: dynamicRow
 
-                    SettingsSwitch {
-                        checked: root.controller.dynamic
-                        accessibleName: PhosphorI18n.i18n("Make a workspace when the last one has a window")
-                        onToggled: newValue => root.controller.dynamic = newValue
-                    }
-                }
+                    objectName: "workspacesDynamicRow"
+                    text: PhosphorI18n.i18n("Create workspaces dynamically")
 
-                SettingsRow {
-                    visible: !root.controller.dynamic
-                    title: PhosphorI18n.i18n("Number of workspaces")
-                    searchAnchor: "workspaceCount"
+                    Style.Switch {
+                        id: dynamicSwitch
 
-                    SettingsSpinBox {
-                        id: countSpin
+                        objectName: "workspacesDynamicSwitch"
+                        Accessible.name: PhosphorI18n.i18n("Create workspaces dynamically")
+                        onToggled: root.controller.dynamic = dynamicSwitch.checked
 
-                        from: 1
-                        to: root.controller.maxCount
-                        unitText: ""
-                        accessibleName: PhosphorI18n.i18n("Number of workspaces")
-                        onValueModified: newValue => root.controller.count = newValue
-
-                        Binding on value {
-                            value: root.controller.count
-                            when: !countSpin.editing
+                        Binding {
+                            target: dynamicSwitch
+                            property: "checked"
+                            value: root.controller.dynamic
                             restoreMode: Binding.RestoreNone
                         }
                     }
                 }
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Each screen has its own workspaces")
-                    searchAnchor: "workspacesPerScreen"
+                SettingRow {
+                    id: countRow
 
-                    SettingsSwitch {
-                        checked: root.controller.perOutput
-                        accessibleName: PhosphorI18n.i18n("Each screen has its own workspaces")
-                        onToggled: newValue => root.controller.perOutput = newValue
+                    objectName: "workspacesCountRow"
+                    visible: !root.controller.dynamic
+                    text: PhosphorI18n.i18n("Number of workspaces")
+
+                    Style.SpinBox {
+                        id: countSpin
+
+                        property bool _modifying: false
+
+                        objectName: "workspacesCountSpin"
+                        from: 1
+                        to: root.controller.maxCount
+                        editable: true
+                        Accessible.name: PhosphorI18n.i18n("Number of workspaces")
+                        onValueModified: {
+                            countSpin._modifying = true;
+                            try {
+                                root.controller.count = countSpin.value;
+                            } finally {
+                                countSpin._modifying = false;
+                            }
+                        }
+
+                        Binding {
+                            target: countSpin
+                            property: "value"
+                            value: root.controller.count
+                            restoreMode: Binding.RestoreNone
+                        }
+
+                        Connections {
+                            target: countSpin.contentItem
+
+                            function onEditingFinished(): void {
+                                root._syncSpinEditor(countSpin);
+                            }
+                        }
                     }
                 }
 
-                SettingsRow {
-                    title: PhosphorI18n.i18n("After the last workspace")
-                    searchAnchor: "workspaceWrap"
+                SettingRow {
+                    id: perOutputRow
 
-                    SettingsButtonGroup {
-                        model: [PhosphorI18n.i18n("Stop"), PhosphorI18n.i18n("Go to the first")]
-                        currentIndex: root.controller.wrap ? 1 : 0
-                        Accessible.name: PhosphorI18n.i18n("After the last workspace")
-                        onIndexChanged: index => root.controller.wrap = index === 1
+                    objectName: "workspacesPerScreenRow"
+                    text: PhosphorI18n.i18n("Each screen has its own workspaces")
+
+                    Style.Switch {
+                        id: perOutputSwitch
+
+                        objectName: "workspacesPerScreenSwitch"
+                        Accessible.name: PhosphorI18n.i18n("Each screen has its own workspaces")
+                        onToggled: root.controller.perOutput = perOutputSwitch.checked
+
+                        Binding {
+                            target: perOutputSwitch
+                            property: "checked"
+                            value: root.controller.perOutput
+                            restoreMode: Binding.RestoreNone
+                        }
+                    }
+                }
+
+                SettingRow {
+                    id: wrapRow
+
+                    objectName: "workspacesWrapRow"
+                    text: PhosphorI18n.i18n("After the last workspace")
+
+                    Segmented {
+                        id: wrapSegmented
+
+                        objectName: "workspacesWrapSegmented"
+                        label: PhosphorI18n.i18n("After the last workspace")
+                        options: [
+                            {
+                                "value": false,
+                                "text": PhosphorI18n.i18n("Stop")
+                            },
+                            {
+                                "value": true,
+                                "text": PhosphorI18n.i18n("Go to first")
+                            }
+                        ]
+                        onPicked: pickedValue => root.controller.wrap = Boolean(pickedValue)
+
+                        Binding {
+                            target: wrapSegmented
+                            property: "value"
+                            value: root.controller.wrap
+                            restoreMode: Binding.RestoreNone
+                        }
                     }
                 }
             }
         }
 
-        SettingsCard {
+        SettingSection {
+            id: namedSection
+
+            objectName: "workspacesNamedSection"
             Layout.fillWidth: true
-            headerText: PhosphorI18n.i18n("Named workspaces")
-            searchAnchor: "namedWorkspaces"
+            text: PhosphorI18n.i18n("Named workspaces")
 
-            contentItem: ColumnLayout {
-                spacing: root.gap / 2
+            SettingGroup {
+                width: parent.width
 
-                SettingsRow {
-                    visible: root.controller.names.length === 0
-                    title: PhosphorI18n.i18n("No workspace has a name")
-                    description: PhosphorI18n.i18n("A workspace with a name stays when it is empty.")
+                Item {
+                    width: parent.width
+                    implicitHeight: addRowLayout.implicitHeight + 2 * Metrics.space10
+
+                    RowLayout {
+                        id: addRowLayout
+
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Metrics.gap
+
+                        Style.TextField {
+                            id: newNameField
+
+                            objectName: "workspacesNewNameField"
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Metrics.controlHeight
+                            Accessible.name: PhosphorI18n.i18n("Name of the new workspace")
+                            placeholderText: PhosphorI18n.i18n("Add a named workspace")
+                            onTextEdited: newNameField.errorText = ""
+                            onAccepted: {
+                                if (addWorkspaceButton.enabled)
+                                    addWorkspaceButton.clicked();
+                            }
+                        }
+
+                        Style.Button {
+                            id: addWorkspaceButton
+
+                            objectName: "workspacesAddButton"
+                            text: PhosphorI18n.i18n("Add")
+                            icon.name: "plus"
+                            enabled: newNameField.text.trim().length > 0
+                            Accessible.name: PhosphorI18n.i18n("Add a workspace")
+                            onClicked: {
+                                root.holdContentHeight();
+                                if (root.controller.addName(newNameField.text)) {
+                                    newNameField.text = "";
+                                    newNameField.errorText = "";
+                                } else {
+                                    newNameField.errorText = PhosphorI18n.i18n("Enter a unique workspace name.");
+                                }
+                            }
+                        }
+                    }
                 }
 
-                // The model is the count, so an edit or a move keeps the rows and the focus.
+                Item {
+                    objectName: "workspacesEmptyRow"
+                    width: parent.width
+                    visible: root.controller.names.length === 0
+                    implicitHeight: visible ? emptyText.implicitHeight + 2 * Metrics.space12 : 0
+
+                    Rectangle {
+                        width: parent.width
+                        height: Metrics.lineWidth
+                        color: Theme.line
+                    }
+
+                    Text {
+                        id: emptyText
+
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: PhosphorI18n.i18n("No named workspaces yet. A named workspace stays open when empty.")
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        color: Theme.muted
+                        font.family: Metrics.fontUi
+                        font.pixelSize: Metrics.textBody
+                        font.weight: Metrics.weightBody
+                    }
+                }
+
+                // The model is the count so renaming or reordering keeps the rows and focus.
                 Repeater {
                     id: nameRows
 
                     model: root.controller.names.length
 
-                    delegate: RowLayout {
+                    delegate: Item {
                         id: entry
 
                         required property int index
                         readonly property string name: root.controller.names[index] ?? ""
-                        property alias upButton: upButton
-                        property alias downButton: downButton
+                        readonly property alias upButton: upBtn
+                        readonly property alias downButton: downBtn
 
-                        Layout.fillWidth: true
-                        Layout.leftMargin: root.gap
-                        Layout.rightMargin: root.gap
-                        spacing: root.gap
+                        function syncFromModel(): void {
+                            if (!nameField._editing && nameField.activeFocus)
+                                nameField.text = root.controller.names[entry.index] ?? "";
+                        }
 
-                        QQC2.TextField {
-                            id: nameField
+                        objectName: "workspacesNameRow:" + entry.index
+                        width: parent ? parent.width : Metrics.pageWidth
+                        implicitHeight: Metrics.rowHeight
 
-                            Layout.fillWidth: true
-                            Accessible.name: PhosphorI18n.i18n("Name of workspace %1", entry.index + 1)
-                            onEditingFinished: {
-                                if (!root.controller.renameAt(entry.index, text)) {
-                                    text = entry.name;
+                        Rectangle {
+                            width: parent.width
+                            height: Metrics.lineWidth
+                            color: Theme.line
+                        }
+
+                        RowLayout {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: Metrics.gap
+
+                            Style.TextField {
+                                id: nameField
+
+                                property bool _editing: false
+
+                                objectName: "workspacesNameField:" + entry.index
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: Metrics.controlHeight
+                                Accessible.name: PhosphorI18n.i18n("Name of workspace %1", entry.index + 1)
+                                onEditingFinished: {
+                                    nameField._editing = true;
+                                    try {
+                                        if (!root.controller.renameAt(entry.index, nameField.text))
+                                            nameField.text = entry.name;
+                                    } finally {
+                                        nameField._editing = false;
+                                    }
+                                }
+
+                                Binding {
+                                    target: nameField
+                                    property: "text"
+                                    value: entry.name
+                                    when: !nameField.activeFocus
+                                    restoreMode: Binding.RestoreNone
                                 }
                             }
 
-                            Binding on text {
-                                value: entry.name
-                                when: !nameField.activeFocus
-                                restoreMode: Binding.RestoreNone
+                            IconButton {
+                                id: upBtn
+
+                                objectName: "workspacesMoveUpButton:" + entry.index
+                                iconName: "arrowUp"
+                                enabled: entry.index > 0
+                                text: PhosphorI18n.i18n("Move %1 up", entry.name)
+                                onClicked: root.moveName(entry.index, -1)
+
+                                Style.ToolTip {
+                                    visible: upBtn.hovered
+                                    text: upBtn.text
+                                }
                             }
-                        }
 
-                        QQC2.Button {
-                            id: upButton
+                            IconButton {
+                                id: downBtn
 
-                            icon.name: "go-up"
-                            enabled: entry.index > 0
-                            Accessible.name: PhosphorI18n.i18n("Move %1 up", entry.name)
-                            QQC2.ToolTip.visible: hovered
-                            QQC2.ToolTip.text: Accessible.name
-                            onClicked: root.moveName(entry.index, -1)
-                        }
+                                objectName: "workspacesMoveDownButton:" + entry.index
+                                iconName: "arrowDown"
+                                enabled: entry.index < root.controller.names.length - 1
+                                text: PhosphorI18n.i18n("Move %1 down", entry.name)
+                                onClicked: root.moveName(entry.index, 1)
 
-                        QQC2.Button {
-                            id: downButton
-
-                            icon.name: "go-down"
-                            enabled: entry.index < root.controller.names.length - 1
-                            Accessible.name: PhosphorI18n.i18n("Move %1 down", entry.name)
-                            QQC2.ToolTip.visible: hovered
-                            QQC2.ToolTip.text: Accessible.name
-                            onClicked: root.moveName(entry.index, 1)
-                        }
-
-                        QQC2.Button {
-                            icon.name: "list-remove"
-                            Accessible.name: PhosphorI18n.i18n("Remove %1", entry.name)
-                            QQC2.ToolTip.visible: hovered
-                            QQC2.ToolTip.text: Accessible.name
-                            onClicked: {
-                                root.holdContentHeight();
-                                root.controller.removeAt(entry.index);
+                                Style.ToolTip {
+                                    visible: downBtn.hovered
+                                    text: downBtn.text
+                                }
                             }
-                        }
-                    }
-                }
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: root.gap
-                    Layout.rightMargin: root.gap
-                    spacing: root.gap
+                            IconButton {
+                                id: removeBtn
 
-                    QQC2.TextField {
-                        id: newName
+                                objectName: "workspacesRemoveButton:" + entry.index
+                                iconName: "trash"
+                                text: PhosphorI18n.i18n("Remove %1", entry.name)
+                                onClicked: {
+                                    root.holdContentHeight();
+                                    root.controller.removeAt(entry.index);
+                                }
 
-                        Layout.fillWidth: true
-                        Accessible.name: PhosphorI18n.i18n("Name of the new workspace")
-                        placeholderText: PhosphorI18n.i18n("Name")
-                        onAccepted: addButton.clicked()
-                    }
-
-                    QQC2.Button {
-                        id: addButton
-
-                        text: PhosphorI18n.i18n("Add a workspace")
-                        icon.name: "list-add"
-                        enabled: newName.text.trim().length > 0
-                        onClicked: {
-                            root.holdContentHeight();
-                            if (root.controller.addName(newName.text)) {
-                                newName.text = "";
+                                Style.ToolTip {
+                                    visible: removeBtn.hovered
+                                    text: removeBtn.text
+                                }
                             }
                         }
                     }
