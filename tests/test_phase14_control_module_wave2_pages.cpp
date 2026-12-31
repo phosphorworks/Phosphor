@@ -29,7 +29,9 @@
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QRectF>
 #include <QRegularExpression>
+#include <QSignalSpy>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QTest>
@@ -335,9 +337,10 @@ private Q_SLOTS:
             findQuickItemByObjectName(host.window, QStringLiteral("workspacesPerScreenSwitch"));
         auto* const wrapSegmented = findQuickItemByObjectName(host.window, QStringLiteral("workspacesWrapSegmented"));
         auto* const newNameField = findQuickItemByObjectName(host.window, QStringLiteral("workspacesNewNameField"));
+        auto* const newNameError = findQuickItemByObjectName(host.window, QStringLiteral("workspacesNewNameError"));
         auto* const addButton = findQuickItemByObjectName(host.window, QStringLiteral("workspacesAddButton"));
         QVERIFY(dynamicSwitch && countRow && countSpin && perScreenSwitch && wrapSegmented && newNameField
-                && addButton);
+                && newNameError && addButton);
 
         QCOMPARE(dynamicSwitch->property("checked").toBool(), true);
         QCOMPARE(countRow->isVisible(), false);
@@ -389,20 +392,86 @@ private Q_SLOTS:
         QVERIFY(QMetaObject::invokeMethod(addButton, "clicked"));
         QCOMPARE(ctrl.names(), (QStringList{QStringLiteral("Code"), QStringLiteral("Web")}));
 
-        // Duplicate name sets errorText on newNameField.
+        // Duplicate name shows the inline error below the add field and above row 0 without a floating popup.
         newNameField->setProperty("text", QStringLiteral("Code"));
         QVERIFY(QMetaObject::invokeMethod(addButton, "clicked"));
-        QVERIFY(!newNameField->property("errorText").toString().isEmpty());
+        QCOMPARE(newNameField->property("errorText").toString(), QString());
+        QCOMPARE(newNameError->isVisible(), true);
+        QCOMPARE(newNameError->property("text").toString(), QStringLiteral("Enter a unique workspace name."));
+
+        auto* const row0 = findQuickItemByObjectName(host.window, QStringLiteral("workspacesNameRow:0"));
+        QVERIFY(row0 != nullptr);
+        auto polishPostOrder = [](auto& self, QQuickItem* item) -> void {
+            if (!item) {
+                return;
+            }
+            for (QQuickItem* child : item->childItems()) {
+                self(self, child);
+            }
+            item->ensurePolished();
+        };
+        polishPostOrder(polishPostOrder, host.window->contentItem());
+        QCoreApplication::processEvents();
+        polishPostOrder(polishPostOrder, host.window->contentItem());
+        QTRY_VERIFY(newNameError->width() > 0.0 && newNameError->height() > 0.0 && row0->height() > 0.0);
+        const QRectF fieldScene =
+            newNameField->mapRectToScene(QRectF(0.0, 0.0, newNameField->width(), newNameField->height()));
+        const QRectF errorScene =
+            newNameError->mapRectToScene(QRectF(0.0, 0.0, newNameError->width(), newNameError->height()));
+        const QRectF row0Scene = row0->mapRectToScene(QRectF(0.0, 0.0, row0->width(), row0->height()));
+        QVERIFY2(fieldScene.bottom() <= errorScene.top(),
+                 qPrintable(QStringLiteral("Add field (%1..%2) overlapped inline error (%3..%4)")
+                                .arg(fieldScene.top())
+                                .arg(fieldScene.bottom())
+                                .arg(errorScene.top())
+                                .arg(errorScene.bottom())));
+        QVERIFY2(errorScene.bottom() <= row0Scene.top(),
+                 qPrintable(QStringLiteral("Inline error (%1..%2) overlapped row 0 (%3..%4)")
+                                .arg(errorScene.top())
+                                .arg(errorScene.bottom())
+                                .arg(row0Scene.top())
+                                .arg(row0Scene.bottom())));
+
+        // Editing the field clears the inline error and Accessible.description.
+        QVERIFY(QMetaObject::invokeMethod(newNameField, "textEdited"));
+        QCOMPARE(newNameError->isVisible(), false);
+        QCOMPARE(newNameError->property("text").toString(), QString());
+
+        // Re-trigger duplicate error and verify dismissing it clears the error.
+        newNameField->setProperty("text", QStringLiteral("Code"));
+        QVERIFY(QMetaObject::invokeMethod(addButton, "clicked"));
+        QCOMPARE(newNameError->isVisible(), true);
+        QVERIFY(QMetaObject::invokeMethod(newNameError, "dismissed"));
+        QCOMPARE(newNameError->isVisible(), false);
+        QCOMPARE(newNameError->property("text").toString(), QString());
+
+        // Re-trigger duplicate error and confirm Applying clears it when applyResult(true, "") fires.
+        newNameField->setProperty("text", QStringLiteral("Code"));
+        QVERIFY(QMetaObject::invokeMethod(addButton, "clicked"));
+        QCOMPARE(newNameError->isVisible(), true);
+        QSignalSpy applySpy(&ctrl, &PhosphorControl::PageController::applyResult);
+        ctrl.apply();
+        QCOMPARE(applySpy.count(), 1);
+        QCOMPARE(applySpy.first().at(0).toBool(), true);
+        QCOMPARE(newNameError->isVisible(), false);
+        QCOMPARE(newNameError->property("text").toString(), QString());
+
+        // Re-trigger duplicate error and confirm discard also clears it cleanly.
+        newNameField->setProperty("text", QStringLiteral("Code"));
+        QVERIFY(QMetaObject::invokeMethod(addButton, "clicked"));
+        QCOMPARE(newNameError->isVisible(), true);
 
         auto* const moveDown0 = findQuickItemByObjectName(host.window, QStringLiteral("workspacesMoveDownButton:0"));
         QVERIFY(moveDown0 != nullptr);
         QVERIFY(QMetaObject::invokeMethod(moveDown0, "clicked"));
         QCOMPARE(ctrl.names(), (QStringList{QStringLiteral("Web"), QStringLiteral("Code")}));
+        QCOMPARE(newNameError->isVisible(), true);
 
         ctrl.discard();
-        QVERIFY(ctrl.names().isEmpty());
-        QCOMPARE(newNameField->property("errorText").toString(), QString());
-        QCOMPARE(wrapSegmented->property("value").toBool(), false);
+        QCOMPARE(ctrl.names(), (QStringList{QStringLiteral("Code"), QStringLiteral("Web")}));
+        QCOMPARE(newNameError->isVisible(), false);
+        QCOMPARE(newNameError->property("text").toString(), QString());
+        QCOMPARE(wrapSegmented->property("value").toBool(), true);
         QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
     }
 
