@@ -3710,9 +3710,10 @@ public:
         return m_raiseOrder;
     }
 
-    /// Bring @p id to the front of its StackLayer.
+    /// Bring @p id to the front of its StackLayer. Its dialogs stay in front of it.
     void raiseView(ViewId id);
-    /// Put @p id behind the others of its StackLayer.
+    /// Put @p id behind the others of its StackLayer. A dialog stays in front of its parent, but
+    /// not when it is to stay below the other windows.
     void lowerView(ViewId id);
 
     [[nodiscard]] Display& display() noexcept
@@ -4102,6 +4103,8 @@ private:
     static constexpr int MaxParentDepth = 16;
     /// The window that the dialog @p id belongs to.
     [[nodiscard]] ViewId parentViewOf(ViewId id) const noexcept;
+    /// True when @p id is a dialog of @p owner, or a dialog of such a dialog.
+    [[nodiscard]] bool isDialogOf(ViewId id, ViewId owner) const noexcept;
     /// A fullscreen window covers the windows that stay above while it is active. That is also while its dialog is
     /// active, and while the active window is on another output.
     [[nodiscard]] bool isActiveFullscreen(ViewId id) const noexcept;

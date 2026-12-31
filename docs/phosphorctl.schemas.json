@@ -10204,7 +10204,7 @@
                     }
                 },
                 {
-                    "description": "Puts a window in front of the others that do not stay above it.",
+                    "description": "Puts a window in front of the others that do not stay above it. Its dialogs come with it.",
                     "errors": [
                         {
                             "code": "NO_WINDOW",
@@ -10230,7 +10230,7 @@
                     }
                 },
                 {
-                    "description": "Puts a window behind the others that do not stay below it.",
+                    "description": "Puts a window behind the others that do not stay below it. A dialog stays in front of its window.",
                     "errors": [
                         {
                             "code": "NO_WINDOW",

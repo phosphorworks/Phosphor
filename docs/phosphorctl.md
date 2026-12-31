@@ -5355,7 +5355,7 @@ While the session is locked, the call fails.
 phosphorctl windows raise <windowId>
 ```
 
-Puts a window in front of the others that do not stay above it.
+Puts a window in front of the others that do not stay above it. Its dialogs come with it.
 
 | Argument | Value | Description |
 | --- | --- | --- |
@@ -5376,7 +5376,7 @@ While the session is locked, the call fails.
 phosphorctl windows lower <windowId>
 ```
 
-Puts a window behind the others that do not stay below it.
+Puts a window behind the others that do not stay below it. A dialog stays in front of its window.
 
 | Argument | Value | Description |
 | --- | --- | --- |
