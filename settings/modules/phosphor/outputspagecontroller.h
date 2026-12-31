@@ -109,6 +109,9 @@ public:
     [[nodiscard]] bool isDirty() const override;
     [[nodiscard]] bool supportsReset() const override;
 
+    /// Silently reload saved and staged display state from the config store without emitting discardResult.
+    void reloadFromStore();
+
     Q_INVOKABLE void refreshOutputs();
     Q_INVOKABLE void applyOutputMode(const QString& name, int width, int height, int refreshMilliHz);
     Q_INVOKABLE void applyOutputScale(const QString& name, double scale);

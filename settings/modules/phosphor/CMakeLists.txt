@@ -13,10 +13,18 @@ include("${PHOSPHOR_LIBS_CMAKE_DIR}/PhosphorLinkFirewall.cmake")
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-set(_phosphor_control_qml_import_paths "${CMAKE_BINARY_DIR}/qml_install")
-if(DEFINED PhosphorControl_STATIC_QML_IMPORT_PATH)
-    list(APPEND _phosphor_control_qml_import_paths "${PhosphorControl_STATIC_QML_IMPORT_PATH}")
-endif()
+set(_phosphor_control_qml_import_paths "${CMAKE_BINARY_DIR}/qml" "${CMAKE_BINARY_DIR}/qml_install")
+foreach(_phosphor_qml_import_var
+    PhosphorControl_STATIC_QML_IMPORT_PATH
+    PhosphorDesign_STATIC_QML_IMPORT_PATH
+    PhosphorSettings_STATIC_QML_IMPORT_PATH
+    PhosphorStyle_STATIC_QML_IMPORT_PATH
+)
+    if(DEFINED ${_phosphor_qml_import_var})
+        list(APPEND _phosphor_control_qml_import_paths "${${_phosphor_qml_import_var}}")
+    endif()
+endforeach()
+list(REMOVE_DUPLICATES _phosphor_control_qml_import_paths)
 
 add_library(phosphor_control_module_qml STATIC
     phosphorqmli18n.cpp
@@ -41,6 +49,7 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/EffectsPage.qml
         qml/GesturesPage.qml
         qml/InputPage.qml
+        qml/NightLightScreensExtension.qml
         qml/OutputsPage.qml
         qml/PluginsPage.qml
         qml/SessionPage.qml
@@ -48,9 +57,16 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/WorkspacesPage.qml
         qml/XwaylandPage.qml
 )
-if(TARGET PhosphorControlQmlSharedplugin)
-    add_dependencies(phosphor_control_module_qml PhosphorControlQmlSharedplugin)
-endif()
+foreach(_phosphor_qml_dep
+    PhosphorControlQmlSharedplugin
+    PhosphorDesignQmlplugin
+    PhosphorSettingsQmlplugin
+    PhosphorStyleQmlplugin
+)
+    if(TARGET ${_phosphor_qml_dep})
+        add_dependencies(phosphor_control_module_qml ${_phosphor_qml_dep})
+    endif()
+endforeach()
 target_include_directories(phosphor_control_module_qml PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(phosphor_control_module_qml PRIVATE
@@ -79,6 +95,8 @@ add_library(phosphor_control_module_core STATIC
     gesturespagecontroller.h
     inputpagecontroller.cpp
     inputpagecontroller.h
+    nightlightscreensdomain.cpp
+    nightlightscreensdomain.h
     outputspagecontroller.cpp
     outputspagecontroller.h
     phosphorcomposition.cpp

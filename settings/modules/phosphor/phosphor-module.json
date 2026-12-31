@@ -121,6 +121,23 @@
             "Keywords": ["about", "version", "license", "credits"]
         }
     ],
+    "ExtensionPoints": [
+        {
+            "Page": "session",
+            "Id": "tabs",
+            "Version": 1
+        }
+    ],
+    "Extensions": [
+        {
+            "Id": "nightLightScreens",
+            "Target": "lambent:night-light",
+            "Slot": "screens",
+            "TargetVersion": 1,
+            "Name": "Screens",
+            "Keywords": ["night light", "monitor"]
+        }
+    ],
     "Search": [
         {"Page": "outputs", "Anchor": "vrrMode", "Title": "Variable refresh rate", "Keywords": ["vrr", "freesync", "adaptive sync", "refresh"]},
         {"Page": "outputs", "Anchor": "allowTearing", "Title": "Allow tearing", "Keywords": ["tearing", "vsync", "async flip", "latency"]},

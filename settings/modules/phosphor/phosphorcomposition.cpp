@@ -13,6 +13,7 @@
 #include "effectspagecontroller.h"
 #include "gesturespagecontroller.h"
 #include "inputpagecontroller.h"
+#include "nightlightscreensdomain.h"
 #include "outputspagecontroller.h"
 #include "phosphorconfigstore.h"
 #include "phosphoripcbridge.h"
@@ -127,6 +128,11 @@ QString PhosphorComposition::aboutPageId()
     return QStringLiteral("about");
 }
 
+QString PhosphorComposition::nightLightScreensExtensionId()
+{
+    return QStringLiteral("nightLightScreens");
+}
+
 PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context, QObject* parent)
     : QObject(parent)
     , m_app(context.application())
@@ -165,6 +171,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_plugins = new PluginsPageController(context.pageId(pluginsPageId()), m_store, m_ipc, this);
     m_compatibility = new CompatibilityPageController(context.pageId(compatibilityPageId()), m_store, m_ipc, this);
     m_about = new AboutPageController(m_aboutScopedId, this);
+    m_nightLightScreens = new NightLightScreensDomain(m_store, m_ipc, this);
 
     // The pages of Lambent show the idle times and the color scheme of the portal.
     const bool hasShell = context.moduleIds().contains(QLatin1String("lambent"));
@@ -186,6 +193,9 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
                 ctrl->discard();
             }
         }
+        if (m_nightLightScreens) {
+            m_nightLightScreens->discard();
+        }
     });
     m_ipc->start();
     refreshConnectionNotice();
@@ -206,6 +216,8 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     context.registerPage(pluginsPageId(), m_plugins, qmlSource("PluginsPage.qml"));
     context.registerPage(compatibilityPageId(), m_compatibility, qmlSource("CompatibilityPage.qml"));
     context.registerPage(aboutPageId(), m_about, qmlSource("AboutPage.qml"));
+    context.registerExtension(nightLightScreensExtensionId(), m_nightLightScreens,
+                              qmlSource("NightLightScreensExtension.qml"));
     context.registerNotice(m_connectionNotice);
 }
 

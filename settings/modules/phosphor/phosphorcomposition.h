@@ -26,6 +26,7 @@ class EffectsPageController;
 class GesturesPageController;
 class WorkspacesPageController;
 class InputPageController;
+class NightLightScreensDomain;
 class OutputsPageController;
 class PhosphorConfigStore;
 class PhosphorIpcBridge;
@@ -68,6 +69,7 @@ public:
     [[nodiscard]] static QString pluginsPageId();
     [[nodiscard]] static QString compatibilityPageId();
     [[nodiscard]] static QString aboutPageId();
+    [[nodiscard]] static QString nightLightScreensExtensionId();
 
 private:
     void refreshConnectionNotice();
@@ -93,6 +95,7 @@ private:
     PluginsPageController* m_plugins = nullptr;
     CompatibilityPageController* m_compatibility = nullptr;
     AboutPageController* m_about = nullptr;
+    NightLightScreensDomain* m_nightLightScreens = nullptr;
 };
 
 } // namespace Phosphor::ControlModule
