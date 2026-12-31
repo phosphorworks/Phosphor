@@ -90,6 +90,14 @@ OutputsPageController::OutputsPageController(const QString& id, PhosphorConfigSt
     }
     m_staged = m_saved;
 
+    if (m_store) {
+        connect(m_store, &PhosphorConfigStore::fileWritten, this, [this](const QString& section) {
+            if (section == QLatin1String("outputs") && !m_dirty) {
+                reloadFromStore();
+            }
+        });
+    }
+
     if (m_ipc) {
         connect(m_ipc, &PhosphorIpcBridge::connectedChanged, this, [this] {
             Q_EMIT ipcConnectedChanged();
@@ -758,6 +766,17 @@ void OutputsPageController::apply()
     setStaged(m_saved);
 
     Q_EMIT applyResult(true, QString());
+}
+
+void OutputsPageController::reloadFromStore()
+{
+    DisplayState reloaded;
+    QString err;
+    if (!loadFromStore(reloaded, err)) {
+        return;
+    }
+    m_saved = std::move(reloaded);
+    setStaged(m_saved);
 }
 
 void OutputsPageController::discard()

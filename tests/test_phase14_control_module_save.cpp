@@ -6,8 +6,10 @@
 
 #include <PhosphorControl/ApplicationController.h>
 #include <PhosphorControl/ModuleHost.h>
+#include <PhosphorControl/ModuleMetadata.h>
 #include <PhosphorControl/PageController.h>
 #include <PhosphorControl/PageRegistry.h>
+#include <PhosphorControl/StagingDomain.h>
 
 #include <QDir>
 #include <QFile>
@@ -75,6 +77,25 @@ private Q_SLOTS:
         const QObject* const appearance = app.registry()->controller(QStringLiteral("phosphor:appearance"));
         QVERIFY(appearance);
         QCOMPARE(appearance->property("portalColorSchemeInShell"), QVariant(false));
+
+        // Verify metadata and extension registration on the loaded plugin.
+        const auto meta = host.metadata(QStringLiteral("phosphor"));
+        QVERIFY(meta.has_value());
+        QCOMPARE(meta->slotVersion(QStringLiteral("session"), QStringLiteral("tabs")), 1);
+        const PhosphorControl::ModuleExtensionMetadata* const extMeta =
+            meta->extension(QStringLiteral("nightLightScreens"));
+        QVERIFY(extMeta != nullptr);
+        QCOMPARE(extMeta->target, QStringLiteral("lambent:night-light"));
+        QCOMPARE(extMeta->slot, QStringLiteral("screens"));
+        QCOMPARE(extMeta->targetVersion, 1);
+
+        const QList<PhosphorControl::ModuleHost::ModuleExtension> extensions =
+            host.moduleExtensions(QStringLiteral("phosphor"));
+        QCOMPARE(extensions.size(), 1);
+        QCOMPARE(extensions.constFirst().id, QStringLiteral("nightLightScreens"));
+        QVERIFY(extensions.constFirst().domain != nullptr);
+        QVERIFY(static_cast<QObject*>(extensions.constFirst().domain)
+                != app.registry()->controller(QStringLiteral("phosphor:outputs")));
         QTRY_VERIFY(received.contains("lockedChanged"));
         const qsizetype before = received.size();
         Q_EMIT app.applyAllComplete(true, {});

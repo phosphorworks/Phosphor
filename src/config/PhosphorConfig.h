@@ -446,6 +446,7 @@ private:
     mutable std::set<std::pair<std::uintptr_t, std::uint64_t>> m_fallbackPlacedOutputs;
     /// The outputs that an entry configured, turned off or made a mirror. They get the defaults back without it.
     mutable std::set<std::pair<std::uintptr_t, std::uint64_t>> m_configuredOutputs;
+    mutable std::set<std::pair<std::uintptr_t, std::uint64_t>> m_nightLightConfiguredOutputs;
     mutable std::set<std::pair<std::uintptr_t, std::uint64_t>> m_turnedOffOutputs;
     mutable std::set<std::pair<std::uintptr_t, std::uint64_t>> m_mirroredOutputs;
 };

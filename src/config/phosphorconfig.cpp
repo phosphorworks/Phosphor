@@ -132,6 +132,18 @@ namespace {
     return nullptr;
 }
 
+/// True when @p entry sets only `nightLight` (plus identity keys), so it must not override
+/// `newOutputFallback` or clear live output properties such as mirror, VRR, HDR, or scanout.
+[[nodiscard]] bool isNightLightOnly(const OutputConfigEntry& entry) noexcept
+{
+    return entry.nightLight.has_value() && !entry.enabled.has_value() && !entry.primary.has_value()
+        && entry.mirrorOf.isEmpty() && !entry.width.has_value() && !entry.height.has_value()
+        && !entry.refreshMilliHz.has_value() && !entry.x.has_value() && !entry.y.has_value() && !entry.scale.has_value()
+        && !entry.transform.has_value() && !entry.vrr.has_value() && !entry.directScanout.has_value()
+        && !entry.vfrIdle.has_value() && !entry.hdr.has_value() && !entry.sdrBrightnessNits.has_value()
+        && !entry.hdrMinLuminance.has_value() && !entry.hdrMaxLuminance.has_value() && entry.customModes.empty();
+}
+
 [[nodiscard]] QString focusPolicyName(FocusPolicy p)
 {
     switch (p) {
@@ -2669,10 +2681,11 @@ PhosphorConfigManager::displayProfileChanges(Compositor& compositor, const QStri
         } else {
             // What the entry from before did ends with it.
             entry.enabled = now.enabled || (target.before && !target.before->enabled.value_or(true));
-            if (target.after || (target.before && !target.before->mirrorOf.isEmpty())) {
+            if ((target.after && !isNightLightOnly(*target.after))
+                || (target.before && !target.before->mirrorOf.isEmpty())) {
                 entry.mirrorOf.clear();
             }
-            if (!target.after) {
+            if (!target.after || isNightLightOnly(*target.after)) {
                 entry.scale = fallback.scale.value_or(entry.scale);
                 entry.transform = fallback.transform.value_or(entry.transform);
             }
@@ -2743,7 +2756,9 @@ PhosphorConfigManager::displayProfileChanges(Compositor& compositor, const QStri
         } else {
             change.position = std::pair{entry.x, entry.y};
         }
-        const bool hasEntry = target.before || target.after;
+        const bool beforeIsFull = target.before && !isNightLightOnly(*target.before);
+        const bool afterIsFull = target.after && !isNightLightOnly(*target.after);
+        const bool hasEntry = beforeIsFull || afterIsFull;
         change.vrr = entry.vrr.value_or(hasEntry ? std::nullopt : target.present.vrr);
         change.adaptiveSync = entry.adaptiveSync;
         const bool hadBrightness = target.before && target.before->sdrBrightnessNits;
@@ -2752,7 +2767,7 @@ PhosphorConfigManager::displayProfileChanges(Compositor& compositor, const QStri
         if (entry.enabled) {
             // An output that is off can have neither a new mode nor HDR.
             change.mode = compositor.outputModeFor(id, entry.width, entry.height, entry.refreshMilliHz);
-            const bool hadHdr = (target.before ? target.before->hdr : fallback.hdr).has_value();
+            const bool hadHdr = (beforeIsFull ? target.before->hdr : fallback.hdr).has_value();
             change.hdr = entry.hdr.value_or(hadHdr ? m_data.hdr : target.present.hdr)
                 && compositor.outputs().hot(id)->hdrCapable;
         }
@@ -2964,7 +2979,8 @@ void PhosphorConfigManager::applyToStoredOutput(Compositor& compositor, OutputId
                          const OutputConfigEntry* const other = outputEntryFor(compositor, id);
                          return other && other->primary.value_or(false) && other->enabled.value_or(true);
                      });
-    if (hot && !entry) {
+    const bool hasFullEntry = entry && !isNightLightOnly(*entry);
+    if (hot && !hasFullEntry) {
         // The rule for new outputs fills what the user did not keep.
         if (!stored.vrr && m_data.newOutputFallback.vrr) {
             stored.vrr.emplace(m_data.newOutputFallback.vrr);
@@ -2973,7 +2989,7 @@ void PhosphorConfigManager::applyToStoredOutput(Compositor& compositor, OutputId
             stored.hdr = m_data.newOutputFallback.hdr;
         }
     }
-    if (!hot || !entry) {
+    if (!hot || !hasFullEntry) {
         return;
     }
     const bool staysOn = outputToKeepOn(compositor) == outputId;
@@ -3056,7 +3072,8 @@ namespace {
 void PhosphorConfigManager::clearMirror(Compositor& compositor, OutputId outputId, const OutputConfigEntry* entry) const
 {
     const auto key = keyOf(compositor, outputId);
-    if (m_mirroredOutputs.erase(key) > 0 || entry) {
+    const bool hasFullEntry = entry && !isNightLightOnly(*entry);
+    if (m_mirroredOutputs.erase(key) > 0 || hasFullEntry) {
         (void)compositor.setOutputMirror(outputId, OutputId{});
     }
     if (entry && !entry->mirrorOf.isEmpty()) {
@@ -3077,11 +3094,13 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
         return false;
     }
     const OutputConfigEntry* const entry = outputEntryFor(compositor, outputId);
+    const bool nightLightOnly = entry && isNightLightOnly(*entry);
+    const OutputConfigEntry* const fullEntry = nightLightOnly ? nullptr : entry;
     const auto outputKey = keyOf(compositor, outputId);
-    if (entry && !entry->mirrorOf.isEmpty()) {
+    if (fullEntry && !fullEntry->mirrorOf.isEmpty()) {
         m_mirroredOutputs.insert(outputKey); // The link can also come later, when its source arrives.
     }
-    if (m_turnedOffOutputs.contains(outputKey) && !(entry && entry->enabled)) {
+    if (m_turnedOffOutputs.contains(outputKey) && !(fullEntry && fullEntry->enabled)) {
         // An entry turned the output off, and no entry says so now. A display tool can have turned it off too.
         const std::optional<StoredOutputEntry> stored = compositor.storedOutputEntry(outputId);
         const bool staysOff = stored && !stored->enabled;
@@ -3102,22 +3121,35 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
         }
         m_turnedOffOutputs.erase(outputKey);
     }
-    if (!entry) {
+    if (!fullEntry) {
         compositor.setOutputConfigurationDue(outputId, false); // The entry that was refused is gone.
         if (m_configuredOutputs.erase(outputKey) > 0) {
             m_fallbackPlacedOutputs.erase(outputKey); // The entry can have changed the place.
             (void)compositor.setOutputColorManagement(outputId, oc->edidHdrMinLuminanceNits,
-                                                      oc->edidHdrMaxLuminanceNits, /*nightLightEnabled=*/true);
+                                                      oc->edidHdrMaxLuminanceNits,
+                                                      nightLightOnly ? *entry->nightLight : true);
             if (const auto stored = compositor.storedOutputEntry(outputId); !stored || !stored->vrr) {
                 (void)compositor.setOutputVrrMode(outputId, std::nullopt);
             }
             (void)compositor.setOutputDirectScanout(outputId, std::nullopt);
             (void)compositor.setOutputVfrOverride(outputId, std::nullopt);
+            if (nightLightOnly) {
+                m_nightLightConfiguredOutputs.insert(outputKey);
+            } else {
+                m_nightLightConfiguredOutputs.erase(outputKey);
+            }
+        } else if (nightLightOnly) {
+            (void)compositor.setOutputColorManagement(outputId, oh->hdrMinLuminanceNits, oh->hdrMaxLuminanceNits,
+                                                      *entry->nightLight);
+            m_nightLightConfiguredOutputs.insert(outputKey);
+        } else if (m_nightLightConfiguredOutputs.erase(outputKey) > 0) {
+            (void)compositor.setOutputColorManagement(outputId, oh->hdrMinLuminanceNits, oh->hdrMaxLuminanceNits,
+                                                      /*nightLightEnabled=*/true);
         }
         // Apply new-output fallback rule if configured (placement only once per output so reloads never leapfrog).
         const NewOutputFallbackConfig& fb = m_data.newOutputFallback;
         if (!fb.configured) {
-            return false;
+            return nightLightOnly;
         }
         bool appliedFallback = false;
         // An output that has its stored values keeps them through a reload. A step over the value of the rule would
@@ -3193,7 +3225,7 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
                 }
             }
         }
-        return appliedFallback;
+        return appliedFallback || nightLightOnly;
     }
 
     for (const OutputModeInfo& cm : entry->customModes) {
@@ -3319,6 +3351,7 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
     const float maxLum = static_cast<float>(entry->hdrMaxLuminance.value_or(static_cast<double>(defaultMaxLum)));
     const bool nl = entry->nightLight.value_or(true);
     (void)compositor.setOutputColorManagement(outputId, minLum, maxLum, nl);
+    m_nightLightConfiguredOutputs.erase(outputKey);
     m_configuredOutputs.insert(outputKey);
     return true;
 }
@@ -3358,7 +3391,7 @@ void PhosphorConfigManager::applyOutputs(Compositor& compositor) const
     for (const OutputId oid : compositor.outputs().ids()) {
         const OutputConfigEntry* const entry = outputEntryFor(compositor, oid);
         clearMirror(compositor, oid, entry);
-        if (entry) {
+        if (entry && !isNightLightOnly(*entry)) {
             matchedOutputs.emplace_back(oid, entry);
         } else {
             unmatchedOutputs.push_back(oid);
@@ -3437,7 +3470,7 @@ std::optional<bool> PhosphorConfigManager::ownHdrOf(const Compositor& compositor
     if (const auto stored = compositor.storedOutputEntry(outputId); stored && stored->hdr) {
         return stored->hdr; // The user kept it with outputs.configure.
     }
-    return entry ? std::nullopt : m_data.newOutputFallback.hdr;
+    return (entry && !isNightLightOnly(*entry)) ? std::nullopt : m_data.newOutputFallback.hdr;
 }
 
 float PhosphorConfigManager::sdrBrightnessFor(const Compositor& compositor, OutputId outputId) const
@@ -3486,9 +3519,13 @@ void PhosphorConfigManager::applyChangedOutputs(Compositor& compositor, const Ph
         if (old && old->sdrBrightnessNits && !(entry && entry->sdrBrightnessNits)) {
             (void)compositor.setOutputSdrBrightness(id, sdrBrightnessFor(compositor, id));
         }
-        // The rule for new outputs counts only without an entry.
-        const bool hadOwnHdr = (old ? old->hdr : before.m_data.newOutputFallback.hdr).has_value();
-        if (hadOwnHdr && !(entry && entry->hdr)) {
+        const bool oldIsFull = old && !isNightLightOnly(*old);
+        const bool newIsFull = entry && !isNightLightOnly(*entry);
+        // The rule for new outputs counts only without a full entry.
+        const bool hadOwnHdr = (oldIsFull ? old->hdr : before.m_data.newOutputFallback.hdr).has_value();
+        const bool hdrOwnerChanged =
+            oldIsFull || newIsFull || before.m_data.newOutputFallback.hdr != m_data.newOutputFallback.hdr;
+        if (hdrOwnerChanged && hadOwnHdr && !(entry && entry->hdr)) {
             const bool hdr = ownHdrOf(compositor, id).value_or(m_data.hdr);
             const auto stored = compositor.storedOutputEntry(id);
             const bool staysOn = entry && entry->enabled ? *entry->enabled : !stored || stored->enabled;
