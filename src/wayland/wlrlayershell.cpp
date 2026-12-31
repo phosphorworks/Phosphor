@@ -175,8 +175,9 @@ void WlrLayerShellGlobal::shellGetLayerSurface(wl_client* client, wl_resource* r
     OutputId targetOutput;
     if (outputRes) {
         targetOutput = self->m_compositor->outputManager().outputIdFromResource(outputRes);
-    } else if (!self->m_compositor->outputs().empty()) {
-        targetOutput = self->m_compositor->outputs().ids().front();
+    } else {
+        // The client lets the compositor choose: the output that the user works on.
+        targetOutput = self->m_compositor->activeOutput();
     }
 
     wl_resource* lsRes =
