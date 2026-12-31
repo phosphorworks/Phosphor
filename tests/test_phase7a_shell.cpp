@@ -428,8 +428,14 @@ struct LayerSurfaceClient
 
     void create(ClientConn& c, std::uint32_t layer, const char* ns)
     {
+        createOn(c, c.output, layer, ns);
+    }
+
+    /// Creates the surface on @p output, or lets the compositor choose when it is null.
+    void createOn(ClientConn& c, wl_output* output, std::uint32_t layer, const char* ns)
+    {
         surface = wl_compositor_create_surface(c.compositor);
-        layerSurf = zwlr_layer_shell_v1_get_layer_surface(c.layerShell, surface, c.output, layer, ns);
+        layerSurf = zwlr_layer_shell_v1_get_layer_surface(c.layerShell, surface, output, layer, ns);
         static const zwlr_layer_surface_v1_listener kListener = {
             .configure =
                 [](void* d, zwlr_layer_surface_v1*, std::uint32_t serial, std::uint32_t w, std::uint32_t h) {
@@ -730,6 +736,105 @@ private Q_SLOTS:
         QVERIFY(topBar.closed);
 
         placement.stop();
+        comp.shutdown();
+    }
+
+    /// The compositor chooses the output of a layer surface when its client names none. That is the output that the
+    /// user works on, and not the one that was connected first.
+    void testLayerSurfaceWithNoOutputGoesToTheActiveOutput()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        OutputSpec left;
+        left.name = "HEADLESS-1";
+        left.width = 1920;
+        left.height = 1080;
+        OutputSpec right;
+        right.name = "HEADLESS-2";
+        right.x = 1920;
+        right.width = 1280;
+        right.height = 720;
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{left, right})));
+        const auto outputIds = comp.outputs().ids();
+        QCOMPARE(outputIds.size(), std::size_t{2});
+        const OutputId first = outputIds[0];
+        const OutputId second = outputIds[1];
+
+        ClientConn c;
+        QVERIFY(c.connect(comp.display().socketName()));
+        pump(comp, {&c});
+        QVERIFY(c.layerShell != nullptr);
+        QVERIFY(c.output != nullptr);
+
+        const auto outputOf = [&comp](const char* ns) {
+            for (const LayerSurfaceId id : comp.layerSurfaces().ids()) {
+                if (comp.layerSurfaces().cold(id)->namespaceName == ns) {
+                    return comp.layerSurfaces().hot(id)->output;
+                }
+            }
+            return OutputId{};
+        };
+        const auto pointAt = [&comp](OutputId id) {
+            const RectI area = comp.outputs().hot(id)->logicalGeometry;
+            comp.putPointerAt(area.x + area.width / 2.0, area.y + area.height / 2.0);
+        };
+
+        // With no active window, the output below the pointer.
+        pointAt(second);
+        QCOMPARE(comp.activeOutput(), second);
+        LayerSurfaceClient below;
+        below.createOn(c, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "below-pointer");
+        zwlr_layer_surface_v1_set_size(below.layerSurf, 200, 100);
+        wl_surface_commit(below.surface);
+        pump(comp, {&c});
+        QCOMPARE(outputOf("below-pointer"), second);
+        QVERIFY(below.configureCount >= 1);
+
+        // The surface keeps its output when another one becomes active.
+        pointAt(first);
+        QCOMPARE(comp.activeOutput(), first);
+        pump(comp, {&c});
+        QCOMPARE(outputOf("below-pointer"), second);
+        LayerSurfaceClient other;
+        other.createOn(c, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "other-output");
+        pump(comp, {&c});
+        QCOMPARE(outputOf("other-output"), first);
+
+        // An output that the client names wins. The client bound one output.
+        const OutputId named = comp.outputManager().outputIdFromResource(
+            wl_client_get_object(wl_resource_get_client(comp.surfaces().cold(comp.surfaces().ids().front())->resource),
+                                 wl_proxy_get_id(reinterpret_cast<wl_proxy*>(c.output))));
+        QVERIFY(named.isValid());
+        pointAt(named == first ? second : first);
+        LayerSurfaceClient chosen;
+        chosen.create(c, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "named-output");
+        pump(comp, {&c});
+        QCOMPARE(outputOf("named-output"), named);
+
+        // The output of the active window comes before the one below the pointer.
+        pointAt(first);
+        ToplevelClient win;
+        win.create(c);
+        wl_surface_commit(win.surface);
+        pump(comp, {&c});
+        ShmBuf winBuf;
+        QVERIFY(winBuf.create(c.shm, 400, 300));
+        xdg_surface_ack_configure(win.xdgSurf, win.configuredSerial);
+        wl_surface_attach(win.surface, winBuf.buffer, 0, 0);
+        wl_surface_commit(win.surface);
+        pump(comp, {&c});
+        const ViewId active = comp.input().activeView();
+        QVERIFY(active.isValid());
+        QCOMPARE(comp.views().hot(active)->output, first);
+        pointAt(second);
+        LayerSurfaceClient beside;
+        beside.createOn(c, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "active-window");
+        pump(comp, {&c});
+        QCOMPARE(outputOf("active-window"), first);
+
         comp.shutdown();
     }
 

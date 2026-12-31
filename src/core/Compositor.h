@@ -1699,7 +1699,8 @@ public:
     bool setOutputSdrBrightness(OutputId id, float nits);
     bool setOutputPrimary(OutputId id);
     [[nodiscard]] OutputId primaryOutput() const noexcept;
-    /// The output that the user works on: that of the active window, else the one below the pointer.
+    /// The output that the user works on: that of the active window, else the one below the pointer, else the first
+    /// one. Not valid only when there is no output.
     [[nodiscard]] OutputId activeOutput() const noexcept
     {
         return layoutModeOutput();
