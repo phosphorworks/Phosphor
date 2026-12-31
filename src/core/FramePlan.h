@@ -387,6 +387,13 @@ struct WobblyMeshPixels
     std::array<float, 16> posY{};
 };
 
+/// Which picture of a crossfade a draw belongs to. See QuadDrawItem::crossfadeView.
+enum class CrossfadePart : std::uint8_t {
+    None = 0,
+    Old = 1, ///< The snapshot. The opacity of the draw has its share (1 - progress) in it.
+    New = 2, ///< The live content. The opacity of the draw does not have its share (progress) in it.
+};
+
 /// One flat draw item emitted in back-to-front execution order into FrameArena.
 struct QuadDrawItem
 {
@@ -421,7 +428,7 @@ struct QuadDrawItem
     BlurParams blur{};
     std::uint32_t blurClipRectOffset = 0; ///< Start index into OutputFramePlan::blurClipRectsPx
     std::uint32_t blurClipRectCount = 0; ///< Number of pixel clip rects (0 = use full dstPixels)
-    std::int32_t wobblyMeshIndex = -1; ///< Index into OutputFramePlan::wobblyMeshes when op == WobblySurface
+    std::int32_t wobblyMeshIndex = -1; ///< Index into the wobblyMeshes of the pass when op == WobblySurface
     std::int32_t customShaderIndex = -1; ///< Index into OutputFramePlan::customShaderDraws for custom shader ops
     std::int32_t quad3DIndex = -1; ///< Index into OutputFramePlan::quad3Ds when op == Quad3D
     std::int32_t bufferTransform = 0; ///< wl_output_transform 0..7
@@ -434,6 +441,11 @@ struct QuadDrawItem
     bool opaque = false; ///< True -> disable GPU alpha blending (BLEND_MODE_NONE)
     bool analyticShadow = true; ///< True -> render shadow with single-pass analytical erf shader
     bool isSoftwareCursor = false; ///< True for the compositor software cursor draw item
+    /// The renderer mixes the old and the new picture of this view, and draws the result one time. One picture over the
+    /// other would show what is behind the window. The draws of the two pictures follow each other.
+    ViewId crossfadeView;
+    CrossfadePart crossfadePart = CrossfadePart::None;
+    float crossfadeProgress = 1.0f; ///< The share of the new picture, from 0 to 1
 };
 
 /// The parts of a texture that keep their size while the rest stretches, in logical pixels from each edge.
@@ -552,10 +564,12 @@ struct OffscreenPassPlan
     std::uint8_t dependsOnCount = 0;
     std::pmr::vector<CustomShaderDrawData> customShaderDraws;
     std::pmr::vector<QuadDrawItem> draws;
+    std::pmr::vector<WobblyMeshPixels> wobblyMeshes; ///< See QuadDrawItem::wobblyMeshIndex
 
     explicit OffscreenPassPlan(std::pmr::memory_resource* mr)
         : customShaderDraws(mr)
         , draws(mr)
+        , wobblyMeshes(mr)
     {
     }
 

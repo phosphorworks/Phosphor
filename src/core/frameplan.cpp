@@ -1035,12 +1035,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 cutoutLogical = placement.projected(cutoutLogical);
             }
         }
-        const WobblyMesh* wobblyMesh = nullptr;
-        if (e.kind == NodeKind::Surface && e.view.isValid() && e.surface.isValid()) {
-            if (const ViewHot* const vh = compositor.views().hot(e.view); vh && vh->surface == e.surface) {
-                wobblyMesh = compositor.activeWobblyForView(e.view);
-            }
-        }
+        const WobblyMesh* const wobblyMesh = wobblyMeshOf(compositor, e);
         if (wobblyMesh != nullptr) {
             const RectI wb = wobblyMesh->boundingBox();
             if (!wb.isEmpty()) {
@@ -1107,17 +1102,15 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 }
             }
             // A rounded corner is in one part, so a margin has at least the size of its corners.
-            if (e.kind != NodeKind::Snapshot) {
-                const auto fitCorners = [&e](std::int32_t& margin, std::size_t a, std::size_t b) noexcept {
-                    if (margin > 0) {
-                        margin = std::max<std::int32_t>(margin, std::max(e.cornerRadii[a], e.cornerRadii[b]));
-                    }
-                };
-                fitCorners(margins.left, 0, 3);
-                fitCorners(margins.top, 0, 1);
-                fitCorners(margins.right, 1, 2);
-                fitCorners(margins.bottom, 2, 3);
-            }
+            const auto fitCorners = [&e](std::int32_t& margin, std::size_t a, std::size_t b) noexcept {
+                if (margin > 0) {
+                    margin = std::max<std::int32_t>(margin, std::max(e.cornerRadii[a], e.cornerRadii[b]));
+                }
+            };
+            fitCorners(margins.left, 0, 3);
+            fitCorners(margins.top, 0, 1);
+            fitCorners(margins.right, 1, 2);
+            fitCorners(margins.bottom, 2, 3);
             appendStretchedDraw(outPlan.draws, textured, morphedLogical, sourceWidth, sourceHeight, margins,
                                 [&](const RectI& rect) noexcept {
                                     return toOutputPx(placement.transformed(rect));
@@ -1138,12 +1131,29 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             outPlan.needsDepthBuffer = true;
         };
 
+        const auto warpWithMesh = [&](QuadDrawItem& warped) {
+            WobblyMeshPixels mesh;
+            for (std::size_t p = 0; p < WobblyMesh::VertexCount; ++p) {
+                mesh.posX[p] =
+                    static_cast<float>((static_cast<double>(wobblyMesh->posX[p]) - static_cast<double>(outputBounds.x))
+                                       * oh->fractionalScale);
+                mesh.posY[p] =
+                    static_cast<float>((static_cast<double>(wobblyMesh->posY[p]) - static_cast<double>(outputBounds.y))
+                                       * oh->fractionalScale);
+            }
+            warped.op = DrawOpKind::WobblySurface;
+            warped.wobblyMeshIndex = static_cast<std::int32_t>(outPlan.wobblyMeshes.size());
+            warped.opaque = false;
+            outPlan.wobblyMeshes.push_back(mesh);
+        };
+
         QuadDrawItem item;
         item.node = e.node;
         item.surface = e.surface;
         item.dstPixels = dstPx;
         RectI crop = placement.cropOn(oh->bitIndex, e);
-        if (!activeTr3d && placement.cropsSnapshot && e.kind == NodeKind::Snapshot && e.owner == placement.view) {
+        if (!activeTr3d && !wobblyMesh && placement.cropsSnapshot && e.kind == NodeKind::Snapshot
+            && e.owner == placement.view) {
             // Without a tilt, a scissor at the shown frame is the exact edge, also for the parts of a stretched draw.
             const RectI frame = placement.transformed(placement.pivot);
             crop = crop.isEmpty() ? frame : crop.intersected(frame);
@@ -1161,6 +1171,12 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         item.srcUv = srcUv;
         item.opacity = e.opacity;
         item.opaque = visInfo[i].fullyOpaque;
+        // The decorations and the popups are not in the snapshot, so they do not fade.
+        if (morph && (e.kind == NodeKind::Snapshot || (e.kind == NodeKind::Surface && !e.keepsSize))) {
+            item.crossfadeView = e.owner;
+            item.crossfadePart = e.kind == NodeKind::Snapshot ? CrossfadePart::Old : CrossfadePart::New;
+            item.crossfadeProgress = std::clamp(morph->progress, 0.0f, 1.0f);
+        }
         item.analyticShadow = compositor.effectsConfig().analyticShadows;
         // The corners shrink with the box in an animation. A corner stays round when the two scales differ.
         const double reachScale = oh->fractionalScale * (activeTr2d ? activeTr2d->curScaleY : 1.0f);
@@ -1265,6 +1281,11 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 if (const LayoutCrossfadeState* const cf = compositor.activeLayoutCrossfadeForView(e.view)) {
                     item.bufferTransform = cf->snapshotBufferTransform;
                     item.formatFlags = cf->snapshotFormatFlags;
+                    if (wobblyMesh) {
+                        // The live picture is on this mesh, so the old one has to be there too.
+                        warpWithMesh(item);
+                        item.srcUv = cf->snapshotSurfaceUv;
+                    }
                 }
             }
             item.opaque = false;
@@ -1291,19 +1312,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 outPlan.draws.push_back(item);
             } else {
                 if (wobblyMesh != nullptr) {
-                    WobblyMeshPixels mp;
-                    for (std::size_t p = 0; p < 16; ++p) {
-                        mp.posX[p] = static_cast<float>(
-                            (static_cast<double>(wobblyMesh->posX[p]) - static_cast<double>(outputBounds.x))
-                            * oh->fractionalScale);
-                        mp.posY[p] = static_cast<float>(
-                            (static_cast<double>(wobblyMesh->posY[p]) - static_cast<double>(outputBounds.y))
-                            * oh->fractionalScale);
-                    }
-                    item.op = DrawOpKind::WobblySurface;
-                    item.wobblyMeshIndex = static_cast<std::int32_t>(outPlan.wobblyMeshes.size());
-                    item.opaque = false;
-                    outPlan.wobblyMeshes.push_back(mp);
+                    warpWithMesh(item);
                 } else {
                     item.op = DrawOpKind::TexturedSurface;
                 }
@@ -1343,6 +1352,9 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                     item.formatFlags = formatFlagsForDmabuf(sh->committed.drmFormat, sh->committed.dmabufFlags);
                     item.drmFormat = sh->committed.drmFormat;
                 }
+                if (opaqueRegionCoversSurface(compositor, e.surface)) {
+                    item.formatFlags = item.formatFlags | QuadFormatFlags::IgnoreAlpha;
+                }
                 item.hasColorDescription = sh->committed.hasColorDescription;
                 item.colorDescription = sh->committed.colorDescription;
                 item.renderIntent = sh->committed.renderIntent;
@@ -1369,6 +1381,27 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     }
 
     appendIndicatorsBelow(drawList.size());
+
+    // Decorations or popups can be between the two pictures of a morph in the scene. The snapshot goes on the content.
+    for (const LayoutCrossfadeState& cf : compositor.activeLayoutCrossfades()) {
+        const auto rangeOf = [&](CrossfadePart part) {
+            const auto isPart = [&](const QuadDrawItem& draw) {
+                return draw.crossfadePart == part && draw.crossfadeView == cf.view;
+            };
+            const auto begin = std::ranges::find_if(outPlan.draws, isPart);
+            return std::pair{begin, std::find_if_not(begin, outPlan.draws.end(), isPart)};
+        };
+        const auto [oldBegin, oldEnd] = rangeOf(CrossfadePart::Old);
+        const auto [newBegin, newEnd] = rangeOf(CrossfadePart::New);
+        if (oldBegin == oldEnd || newBegin == newEnd) {
+            continue;
+        }
+        if (oldBegin < newBegin) {
+            std::rotate(oldBegin, oldEnd, newEnd);
+        } else {
+            std::rotate(newEnd, oldBegin, oldEnd);
+        }
+    }
 
     // Zero-copy live PiP corner portals above all layers, below software cursor.
     compositor.appendPortalMirrorDraws(outputId, *oh, outPlan.draws);

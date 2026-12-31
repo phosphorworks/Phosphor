@@ -537,6 +537,8 @@ struct LayoutCrossfadeState
     std::uint64_t snapshotTextureId = 0; ///< Optional offscreen snapshot captured by Renderer
     std::int32_t snapshotBufferTransform = 0; ///< See SnapshotCaptureResult::bufferTransform
     QuadFormatFlags snapshotFormatFlags = QuadFormatFlags::None;
+    /// The part of the snapshot that holds the main surface (u0, v0, u1, v1). A wobbly mesh warps the main surface.
+    std::array<float, 4> snapshotSurfaceUv{0.0f, 0.0f, 1.0f, 1.0f};
     std::uint64_t motionTrackId = 0; ///< Optional PhosphorAnimation track ID when MotionHooks is installed
     std::uint64_t startTimeNs = 0;
     std::uint64_t durationNs = 0;

@@ -1494,6 +1494,30 @@ void Phase12SurfaceDecorationsTest::dualKawaseBackdropBlurTiledStaticAndFloating
                        .arg(floatCenter.blue())
                        .arg(floatCenter.alpha())));
 
+    // The window below stays in the live backdrop while it wobbles.
+    EffectsConfig wobbly = rig.comp.effectsConfig();
+    const EffectsConfig still = wobbly;
+    wobbly.animationsEnabled = true;
+    wobbly.wobblyEnabled = true;
+    rig.comp.setEffectsConfig(wobbly);
+    rig.comp.injectPointerMotionAbsolute(10, 320.0, 300.0);
+    QVERIFY(rig.comp.beginInteractiveMove(greenVid, 0x110 /* BTN_LEFT */));
+    QVERIFY(rig.comp.activeWobblyForView(greenVid) != nullptr);
+    rig.comp.focusView(floatVid);
+    rig.comp.raiseView(floatVid);
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 40, /*forceRenderAll=*/true) >= 1u);
+    QVERIFY(rig.comp.activeWobblyForView(greenVid) != nullptr);
+    QImage imgWobbly;
+    QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, imgWobbly));
+    const QColor wobblyCenter = imgWobbly.pixelColor(430, 210);
+    QVERIFY2(std::abs(wobblyCenter.green() - floatCenter.green()) <= 3
+                 && std::abs(wobblyCenter.blue() - floatCenter.blue()) <= 3,
+             qPrintable(wobblyCenter.name() + QStringLiteral(" and at rest ") + floatCenter.name()));
+    rig.comp.endInteractiveGrab(false);
+    rig.comp.setEffectsConfig(still);
+    rig.comp.setViewGeometry(greenVid, RectI{300, 100, 260, 220});
+    rig.comp.setViewFloating(greenVid, false);
+
     // 3. The live backdrop has nothing of the part that the crop of the window below cuts off, its glow included.
     QVERIFY(rig.waitForPackBaked(QStringLiteral("glow")));
     PhosphorSurfaceShaders::DecorationProfile glowProf;

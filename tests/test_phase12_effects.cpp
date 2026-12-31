@@ -524,7 +524,6 @@ private Q_SLOTS:
     void aSnapshotKeepsTheCropAfterTheClientAnswers();
     void aSnapshotStaysWhenTheTargetChanges();
     void aMorphDamagesOnlyWhereItIsShown();
-    void theOverviewShowsEachStepOfAMorph();
     void aPackShowsALargerOldPictureOnTheNextOutput();
     void aCroppedSnapshotStaysInTheFrameAndTheWorkspace_data();
     void aCroppedSnapshotStaysInTheFrameAndTheWorkspace();
@@ -546,6 +545,24 @@ private Q_SLOTS:
     void packDrawsOnlyWhereItsRectsReach();
     void aMorphOverAPlaneCandidateBlocksThePlane();
     void aCancelledMorphLeavesTheSceneAsItWas();
+    void aMorphShowsNothingBehindTheWindow_data();
+    void aMorphShowsNothingBehindTheWindow();
+    void aMorphMixesTheOldAndTheNewPicture_data();
+    void aMorphMixesTheOldAndTheNewPicture();
+    void aMorphShowsAPopupOnceAndSolid_data();
+    void aMorphShowsAPopupOnceAndSolid();
+    void aMovedWindowKeepsEachPixel();
+    void aMorphMixesLightOnAnHdrOutput();
+    void aMorphKeepsTheRoundCorners_data();
+    void aMorphKeepsTheRoundCorners();
+    void aMorphOnTwoOutputsIsSolid();
+    void aTiltedMorphStaysBehindANearerWindow();
+    void aTiltedMorphThatIsTooLargeForALayerIsSolid();
+    void morphsThatOverlapShowEachOther();
+    void theTwoPicturesOfAMorphFollowEachOther();
+    void aMorphOfAWobblingWindowIsSolid_data();
+    void aMorphOfAWobblingWindowIsSolid();
+    void theOverviewShowsAMorphingWindowSolid();
     void windowGeometryEffectsCoverTheShadows();
     void shadingDoubleClickAndSsdCascade();
     void tabGroupsVisibilityAndDissolve();
@@ -731,6 +748,214 @@ struct ColorSurface
         wl_surface_damage_buffer(surface, 0, 0, w, h);
         wl_surface_commit(surface);
         return true;
+    }
+};
+
+/// Draws morphs with the renderer. The window colors are premultiplied, and the background is blue.
+struct MorphPixels
+{
+    static constexpr std::uint64_t kStartNs = 5'000'000'000ULL;
+
+    ScopedTestEnv env;
+    Compositor comp;
+    GpuDevice gpu;
+    Renderer renderer;
+    TestClient client;
+    OutputId out;
+    std::uint32_t frameMs = 0;
+    bool attached = false;
+
+    ~MorphPixels()
+    {
+        client.disconnect();
+        if (attached) {
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+        }
+        comp.shutdown();
+        gpu.shutdown();
+    }
+
+    bool init(double scale = 1.0, bool twoOutputs = false)
+    {
+        OutputSpec spec = makeOutputSpec(640, 480);
+        spec.scale = scale;
+        spec.hdrCapable = true;
+        std::vector<OutputSpec> specs{spec};
+        if (twoOutputs) {
+            OutputSpec second = spec;
+            second.name = "HEADLESS-2";
+            second.x = 640;
+            second.hasExplicitPosition = true;
+            specs.push_back(second);
+        }
+        if (!comp.init(std::make_unique<HeadlessBackend>(std::move(specs))) || !renderer.init(&gpu)) {
+            return false;
+        }
+        renderer.attachCompositor(comp);
+        attached = true;
+        out = comp.outputs().ids().front();
+        for (const OutputId id : comp.outputs().ids()) {
+            renderer.onOutputAdded(id, 640, 480);
+        }
+        comp.setBackgroundColor({0.0f, 0.0f, 1.0f, 1.0f});
+        EffectsConfig fx = comp.effectsConfig();
+        fx.animationsEnabled = false;
+        comp.setEffectsConfig(fx);
+        comp.setClockOverrideNs(kStartNs);
+        return client.connect(comp.display().socketName(), comp);
+    }
+
+    void animate()
+    {
+        EffectsConfig fx = comp.effectsConfig();
+        fx.animationsEnabled = true;
+        fx.layoutTransitionMs = 200;
+        comp.setEffectsConfig(fx);
+    }
+
+    /// Renders a frame @p ms after the start. It repaints only what changed, unless @p all is set.
+    bool frame(std::uint64_t ms, bool all = false)
+    {
+        comp.setClockOverrideNs(kStartNs + ms * 1'000'000ULL);
+        return QTest::qWaitFor([&] {
+            return renderer.renderFrame(comp, ++frameMs, all) > 0;
+        });
+    }
+
+    [[nodiscard]] QImage picture(OutputId of = {})
+    {
+        QImage image;
+        return renderer.captureOutput(comp, of.isValid() ? of : out, image) ? image : QImage{};
+    }
+
+    [[nodiscard]] QPoint pixelAt(double x, double y) const
+    {
+        const double scale = comp.outputs().hot(out)->fractionalScale;
+        return {static_cast<int>(x * scale), static_cast<int>(y * scale)};
+    }
+
+    void recolor(TestToplevel& win, std::uint32_t argb)
+    {
+        std::fill_n(win.buf.pixels, static_cast<std::size_t>(win.buf.width) * win.buf.height, argb);
+        wl_surface_attach(win.surface, win.buf.buffer, 0, 0);
+        wl_surface_damage_buffer(win.surface, 0, 0, win.buf.width, win.buf.height);
+        wl_surface_commit(win.surface);
+        pumpWayland(client.display, comp, 6);
+    }
+};
+
+using Premultiplied = std::array<double, 4>; ///< Red, green, blue, alpha from 0 to 255
+
+Premultiplied premultiplied(std::uint32_t argb)
+{
+    return {double((argb >> 16) & 0xFF), double((argb >> 8) & 0xFF), double(argb & 0xFF), double(argb >> 24)};
+}
+
+Premultiplied over(const Premultiplied& top, const Premultiplied& below)
+{
+    Premultiplied result{};
+    for (std::size_t c = 0; c < 4; ++c) {
+        result[c] = top[c] + below[c] * (1.0 - top[3] / 255.0);
+    }
+    return result;
+}
+
+Premultiplied mixed(const Premultiplied& from, const Premultiplied& to, double t)
+{
+    Premultiplied result{};
+    for (std::size_t c = 0; c < 4; ++c) {
+        result[c] = from[c] * (1.0 - t) + to[c] * t;
+    }
+    return result;
+}
+
+double difference(QRgb shown, const Premultiplied& expected)
+{
+    return std::max({std::abs(qRed(shown) - expected[0]), std::abs(qGreen(shown) - expected[1]),
+                     std::abs(qBlue(shown) - expected[2])});
+}
+
+QByteArray described(QRgb shown, const Premultiplied& expected)
+{
+    return QStringLiteral("shown %1, expected %2 %3 %4")
+        .arg(QColor(shown).name())
+        .arg(expected[0])
+        .arg(expected[1])
+        .arg(expected[2])
+        .toUtf8();
+}
+
+struct SolidCount
+{
+    int window = 0;
+    int other = 0; ///< Neither the window nor the blue background
+};
+
+SolidCount countSolid(const QImage& image, std::uint32_t argb)
+{
+    SolidCount count;
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            const QRgb pixel = image.pixel(x, y);
+            const bool isWindow = difference(pixel, premultiplied(argb)) <= 1.0;
+            count.window += isWindow ? 1 : 0;
+            count.other += !isWindow && difference(pixel, premultiplied(0xFF0000FFu)) > 1.0 ? 1 : 0;
+        }
+    }
+    return count;
+}
+
+/// The light of a PQ value from 0 to 255, where 1.0 is 10000 nits, and back.
+double lightOfPq(double value)
+{
+    const double e = std::pow(value / 255.0, 32.0 / 2523.0);
+    return std::pow(std::max(e - 3424.0 / 4096.0, 0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * e), 16384.0 / 2610.0);
+}
+
+double pqOfLight(double light)
+{
+    const double y = std::pow(light, 2610.0 / 16384.0);
+    return 255.0 * std::pow((3424.0 / 4096.0 + 2413.0 / 128.0 * y) / (1.0 + 2392.0 / 128.0 * y), 2523.0 / 32.0);
+}
+
+/// A popup of @p win at @p at.
+struct TestPopup
+{
+    ColorSurface menu;
+    xdg_surface* xdg = nullptr;
+    xdg_popup* popup = nullptr;
+
+    bool show(TestClient& client, Compositor& comp, const TestToplevel& win, const RectI& at, std::uint32_t argb)
+    {
+        if (!menu.create(client)) {
+            return false;
+        }
+        xdg = xdg_wm_base_get_xdg_surface(client.xdgWmBase, menu.surface);
+        static const xdg_surface_listener kAck{[](void*, xdg_surface* xs, std::uint32_t serial) {
+            xdg_surface_ack_configure(xs, serial);
+        }};
+        xdg_surface_add_listener(xdg, &kAck, nullptr);
+        xdg_positioner* const positioner = xdg_wm_base_create_positioner(client.xdgWmBase);
+        xdg_positioner_set_size(positioner, at.width, at.height);
+        xdg_positioner_set_anchor_rect(positioner, at.x, at.y, 1, 1);
+        xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+        xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+        popup = xdg_surface_get_popup(xdg, win.xdgSurf, positioner);
+        xdg_positioner_destroy(positioner);
+        wl_surface_commit(menu.surface);
+        pumpWayland(client.display, comp, 8);
+        const bool shown = menu.show(client, at.width, at.height, argb);
+        pumpWayland(client.display, comp, 8);
+        return shown;
+    }
+
+    void destroy()
+    {
+        xdg_popup_destroy(popup);
+        xdg_surface_destroy(xdg);
+        wl_surface_destroy(menu.surface);
+        menu.buffer.destroy();
     }
 };
 
@@ -1578,45 +1803,6 @@ void Phase12EffectsTest::aMorphDamagesOnlyWhereItIsShown()
     win.destroy();
 }
 
-// The overview draws a window at its place at rest, and it fades with the morph. So each step has something new there,
-// also on the output that the window does not reach yet.
-void Phase12EffectsTest::theOverviewShowsEachStepOfAMorph()
-{
-    MorphScene scene;
-    Compositor& comp = scene.comp;
-    QVERIFY(
-        scene.init("phosphor-p12-overview-morph", {specAt("A", {0, 0, 640, 480}), specAt("B", {640, 0, 640, 480})}));
-    TestToplevel win;
-    QVERIFY(win.map(scene.client, comp, 100, 80, 0xFFCC3344u));
-    const ViewId vid = comp.views().ids().front();
-    (void)comp.setViewGeometry(vid, RectI{20, 20, 100, 80}, false);
-    comp.setWorkspaceOverview(true);
-    OutputDamageRing* const onB = comp.outputDamageRing(outputAt(comp, 640, 0));
-    for (std::uint64_t ms = 0; ms < 2000; ms += 16) {
-        comp.setClockOverrideNs(MorphScene::kStartNs + ms * 1'000'000ULL);
-        (void)comp.advanceEffects(MorphScene::kStartNs + ms * 1'000'000ULL);
-    }
-    // The overview is still now.
-    constexpr std::uint64_t kMorphNs = MorphScene::kStartNs + 2'000'000'000ULL;
-    onB->commitFrame(1);
-    comp.setClockOverrideNs(kMorphNs);
-    (void)comp.advanceEffects(kMorphNs);
-    QVERIFY(!onB->hasCurrentDamage());
-    EffectsConfig fx = comp.effectsConfig();
-    fx.animationsEnabled = true;
-    fx.layoutTransitionMs = 200;
-    comp.setEffectsConfig(fx);
-    QVERIFY(comp.setViewGeometry(vid, RectI{1000, 20, 100, 80}, false));
-    QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
-    for (std::uint64_t ms = 4; ms < 40; ms += 4) {
-        onB->commitFrame(1);
-        comp.setClockOverrideNs(kMorphNs + ms * 1'000'000ULL);
-        (void)comp.advanceEffects(kMorphNs + ms * 1'000'000ULL);
-        QVERIFY(onB->hasCurrentDamage());
-    }
-    win.destroy();
-}
-
 // The old picture has a wide shadow that the live window does not have. At the end of the path, only that shadow
 // reaches the next output. The pack can draw it there on each step, so that output has the draw and the damage.
 void Phase12EffectsTest::aPackShowsALargerOldPictureOnTheNextOutput()
@@ -2300,6 +2486,725 @@ void Phase12EffectsTest::aCancelledMorphLeavesTheSceneAsItWas()
     QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
     QVERIFY(!holdsWindow(FlattenCull::KeepDrawnElsewhere));
     QCOMPARE(drawnRect(scene.plan(comp.outputs().ids().front()), surface), target);
+    win.destroy();
+}
+
+void Phase12EffectsTest::theTwoPicturesOfAMorphFollowEachOther()
+{
+    MorphScene scene;
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.init("phosphor-p12-order", {makeOutputSpec(640, 480)}));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 160, 120, 0xFFCC3344u, /*requestSsd=*/true));
+    const ViewId vid = comp.views().ids().front();
+    TestPopup popup;
+    QVERIFY(popup.show(scene.client, comp, win, RectI{100, 60, 40, 40}, 0xFF20E020u));
+    const ViewHot* const vh = comp.views().hot(vid);
+    const NodeId container = comp.surfaces().hot(vh->surface)->containerNode;
+    QVERIFY(scene.morph(vid, RectI{40, 60, 160, 120}, RectI{200, 160, 300, 200}) != nullptr);
+    const SurfaceId menu = scene.surfaceOf(popup.menu.surface);
+    // An update of the decorations can put the content above the snapshot again.
+    for (const bool contentOnTop : {false, true}) {
+        if (contentOnTop) {
+            comp.scene().raiseToTop(container);
+        } else {
+            comp.scene().raiseToTop(vh->snapshotNode);
+        }
+        const OutputFramePlan plan = scene.plan(comp.outputs().ids().front());
+        std::vector<CrossfadePart> parts;
+        std::size_t lastPart = 0;
+        std::size_t menuAt = 0;
+        for (std::size_t i = 0; i < plan.draws.size(); ++i) {
+            const QuadDrawItem& draw = plan.draws[i];
+            if (draw.surface == menu) {
+                menuAt = i;
+                QVERIFY(draw.crossfadePart == CrossfadePart::None);
+            }
+            if (draw.crossfadePart == CrossfadePart::None) {
+                continue;
+            }
+            QVERIFY(draw.crossfadeView == vid);
+            QVERIFY(parts.empty() || i == lastPart + 1);
+            lastPart = i;
+            if (parts.empty() || parts.back() != draw.crossfadePart) {
+                parts.push_back(draw.crossfadePart);
+            }
+        }
+        QVERIFY(parts == (std::vector{CrossfadePart::New, CrossfadePart::Old}));
+        QVERIFY(menuAt > lastPart);
+    }
+    popup.destroy();
+    win.destroy();
+}
+
+void Phase12EffectsTest::aMorphOfAWobblingWindowIsSolid_data()
+{
+    QTest::addColumn<bool>("subsurfaceReachesOut"); // The snapshot is larger than the main surface then.
+    QTest::newRow("one surface") << false;
+    QTest::newRow("with a subsurface that reaches out") << true;
+}
+
+/// A window that the user dropped still wobbles when its tile moves it.
+void Phase12EffectsTest::aMorphOfAWobblingWindowIsSolid()
+{
+    QFETCH(bool, subsurfaceReachesOut);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 240, 200, 0xFFCC3344u));
+    ColorSurface sub;
+    wl_subsurface* subsurface = nullptr;
+    if (subsurfaceReachesOut) {
+        QVERIFY(sub.create(scene.client));
+        subsurface = wl_subcompositor_get_subsurface(scene.client.subcompositor, sub.surface, win.surface);
+        wl_subsurface_set_position(subsurface, -60, -40);
+        QVERIFY(sub.show(scene.client, 80, 60, 0xFFCC3344u));
+        scene.recolor(win, 0xFFCC3344u);
+    }
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{80, 80, 240, 200}, false));
+    QVERIFY(scene.frame(0, true));
+    scene.animate();
+    EffectsConfig fx = comp.effectsConfig();
+    fx.wobblyEnabled = true;
+    comp.setEffectsConfig(fx);
+    comp.injectPointerMotionAbsolute(10, 120.0, 100.0);
+    QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
+    comp.injectPointerMotionAbsolute(20, 150.0, 120.0);
+    QVERIFY(scene.frame(16));
+    comp.endInteractiveGrab(false);
+    const RectI dropped = comp.views().hot(vid)->geometry;
+    QVERIFY(comp.setViewGeometry(vid, RectI{dropped.x + 120, dropped.y + 60, 250, 210}, false));
+    int steps = 0;
+    for (const std::uint64_t ms : {48, 80, 112, 144}) {
+        QVERIFY(scene.frame(ms));
+        const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+        QVERIFY(cf != nullptr);
+        if (!comp.activeWobblyForView(vid)) {
+            break;
+        }
+        ++steps;
+        const QImage image = scene.picture();
+        const WobblyMesh* const mesh = comp.activeWobblyForView(vid);
+        for (float v = 0.02f; v < 1.0f; v += 0.04f) {
+            for (float u = 0.02f; u < 1.0f; u += 0.04f) {
+                float x = 0.0f;
+                float y = 0.0f;
+                mesh->evaluateBicubic(u, v, x, y);
+                const QRgb pixel = image.pixel(static_cast<int>(x), static_cast<int>(y));
+                QVERIFY2(difference(pixel, premultiplied(0xFFCC3344u)) <= 1.0,
+                         described(pixel, premultiplied(0xFFCC3344u)).constData());
+            }
+        }
+        OutputDamageRing::DamageList full;
+        full.add(RectI{0, 0, 640, 480});
+        auto list = comp.frameArena().makeVector<DrawListEntry>(64);
+        comp.scene().flatten(comp.scene().root(), RectI{0, 0, 640, 480}, list, RectI{},
+                             FlattenCull::KeepDrawnElsewhere);
+        auto info = comp.frameArena().makeVector<DrawVisibilityInfo>(64);
+        OutputVisibilityResult result;
+        computeOutputVisibility(comp, scene.out, list, full, info, result);
+        const RectI warped = mesh->boundingBox().intersected(RectI{0, 0, 640, 480});
+        int pictures = 0;
+        for (std::size_t entry = 0; entry < list.size(); ++entry) {
+            if (list[entry].kind == NodeKind::Snapshot || list[entry].surface == comp.views().hot(vid)->surface) {
+                QCOMPARE(info[entry].shownRect, warped);
+                ++pictures;
+            }
+        }
+        QCOMPARE(pictures, 2);
+        if (!subsurfaceReachesOut) {
+            QCOMPARE(countSolid(image, 0xFFCC3344u).other, 0);
+        }
+    }
+    QVERIFY(steps > 0);
+    if (subsurface) {
+        wl_subsurface_destroy(subsurface);
+        wl_surface_destroy(sub.surface);
+        sub.buffer.destroy();
+    }
+    win.destroy();
+}
+
+void Phase12EffectsTest::theOverviewShowsAMorphingWindowSolid()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 160, 120, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{20, 20, 160, 120}, false));
+    comp.setWorkspaceOverview(true);
+    for (std::uint64_t ms = 0; ms <= 2000; ms += 100) {
+        QVERIFY(scene.frame(ms, true));
+    }
+    const auto solidPixels = [&] {
+        const QImage image = scene.picture();
+        int count = 0;
+        for (int y = 0; y < image.height(); ++y) {
+            for (int x = 0; x < image.width(); ++x) {
+                count += image.pixel(x, y) == qRgb(0xCC, 0x33, 0x44) ? 1 : 0;
+            }
+        }
+        return count;
+    };
+    const int atRest = solidPixels();
+    QVERIFY(atRest > 500);
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(vid, RectI{400, 300, 160, 120}, false));
+    for (const std::uint64_t ms : {2030, 2060, 2120}) {
+        comp.setClockOverrideNs(MorphPixels::kStartNs + ms * 1'000'000ULL);
+        (void)scene.renderer.renderFrame(comp, ++scene.frameMs, false);
+        const QImage step = scene.picture();
+        QVERIFY(scene.frame(ms, true));
+        QCOMPARE(scene.picture(), step); // A step repaints all that changed.
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+        const int now = solidPixels();
+        QVERIFY2(now > atRest * 3 / 4, qPrintable(QStringLiteral("%1 of %2 pixels").arg(now).arg(atRest)));
+    }
+    win.destroy();
+}
+
+void Phase12EffectsTest::aMorphShowsNothingBehindTheWindow_data()
+{
+    QTest::addColumn<std::uint32_t>("color");
+    QTest::addColumn<double>("scale");
+    QTest::addColumn<bool>("hdr");
+    QTest::addColumn<bool>("tilted");
+    QTest::addColumn<float>("multiplier"); // Of wp_alpha_modifier_v1
+    QTest::addColumn<bool>("opaqueRegion");
+    QTest::newRow("solid") << 0xFFCC3344u << 1.0 << false << false << 1.0f << false;
+    QTest::newRow("translucent") << 0x80401020u << 1.0 << false << false << 1.0f << false;
+    QTest::newRow("fractional scale") << 0x80401020u << 1.25 << false << false << 1.0f << false;
+    QTest::newRow("hdr") << 0xFFCC3344u << 1.0 << true << false << 1.0f << false;
+    QTest::newRow("hdr translucent") << 0x80401020u << 1.0 << true << false << 1.0f << false;
+    QTest::newRow("tilted") << 0x80401020u << 1.0 << false << true << 1.0f << false;
+    QTest::newRow("half opacity") << 0xFFCC3344u << 1.0 << false << false << 0.5f << false;
+    QTest::newRow("opaque region") << 0x00CC3344u << 1.0 << false << false << 1.0f << true;
+}
+
+/// The old picture and the new one are the same here, so each step looks as the window at rest.
+void Phase12EffectsTest::aMorphShowsNothingBehindTheWindow()
+{
+    QFETCH(std::uint32_t, color);
+    QFETCH(double, scale);
+    QFETCH(bool, hdr);
+    QFETCH(bool, tilted);
+    QFETCH(float, multiplier);
+    QFETCH(bool, opaqueRegion);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init(scale));
+    Compositor& comp = scene.comp;
+    if (hdr) {
+        QVERIFY(comp.setOutputHdr(scene.out, true));
+    }
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 160, 120, color));
+    const ViewId vid = comp.views().ids().front();
+    const RectI from{20, 20, 160, 120};
+    QVERIFY(comp.setViewGeometry(vid, from, false));
+    SurfaceHot* const surface = comp.surfaces().hot(comp.views().hot(vid)->surface);
+    surface->committed.alphaMultiplier = multiplier;
+    comp.scene().setOpacity(surface->contentNode, multiplier);
+    if (opaqueRegion) {
+        wl_region* const region = wl_compositor_create_region(scene.client.compositor);
+        wl_region_add(region, 0, 0, 160, 120);
+        wl_surface_set_opaque_region(win.surface, region);
+        wl_region_destroy(region);
+        scene.recolor(win, color);
+    }
+    if (tilted) {
+        Transform3DState tr;
+        tr.view = vid;
+        tr.active = true;
+        tr.rotateYDeg = 20.0f;
+        comp.setViewTransform3D(vid, tr);
+    }
+    QVERIFY(scene.frame(0, true));
+    const QRgb rest = scene.picture().pixel(scene.pixelAt(100, 80));
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(vid, RectI{200, 140, 240, 200}, false));
+    for (const std::uint64_t ms : {1, 30, 60, 90, 120, 160}) {
+        QVERIFY(scene.frame(ms));
+        const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+        QVERIFY(cf != nullptr);
+        const RectI shown = cf->interpolatedRect();
+        const QImage image = scene.picture();
+        const QRgb pixel = image.pixel(scene.pixelAt(shown.x + shown.width / 2.0, shown.y + shown.height / 2.0));
+        const Premultiplied expected{double(qRed(rest)), double(qGreen(rest)), double(qBlue(rest)), 255.0};
+        QVERIFY2(difference(pixel, expected) <= 1.0, described(pixel, expected).constData());
+        if (tilted) {
+            // The near side of the window reaches past its rect.
+            int outside = 0;
+            for (int y = 0; y < image.height(); ++y) {
+                for (int x = 0; x < image.width(); ++x) {
+                    outside += !shown.contains(x, y) && difference(image.pixel(x, y), expected) <= 1.0 ? 1 : 0;
+                }
+            }
+            QVERIFY(outside > 0);
+        }
+        // A step repaints all that changed.
+        QVERIFY(scene.frame(ms, true));
+        QCOMPARE(scene.picture(), image);
+    }
+    win.destroy();
+}
+
+void Phase12EffectsTest::aMorphMixesTheOldAndTheNewPicture_data()
+{
+    QTest::addColumn<std::uint32_t>("before");
+    QTest::addColumn<std::uint32_t>("after");
+    QTest::addColumn<std::uint32_t>("child"); // A subsurface that the new picture has. 0 is none.
+    QTest::newRow("solid") << 0xFFCC3344u << 0xFF22BB44u << 0u;
+    QTest::newRow("to translucent") << 0xFFCC3344u << 0x60004000u << 0u;
+    QTest::newRow("from translucent") << 0x60400000u << 0xFF22BB44u << 0u;
+    QTest::newRow("two surfaces") << 0xFFCC3344u << 0x80004000u << 0x80006000u;
+}
+
+void Phase12EffectsTest::aMorphMixesTheOldAndTheNewPicture()
+{
+    QFETCH(std::uint32_t, before);
+    QFETCH(std::uint32_t, after);
+    QFETCH(std::uint32_t, child);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 160, 120, before));
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{20, 20, 160, 120}, false));
+    QVERIFY(scene.frame(0, true));
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(vid, RectI{200, 140, 240, 200}, false));
+    QVERIFY(scene.frame(1));
+
+    ColorSurface sub;
+    wl_subsurface* subsurface = nullptr;
+    if (child != 0) {
+        QVERIFY(sub.create(scene.client));
+        subsurface = wl_subcompositor_get_subsurface(scene.client.subcompositor, sub.surface, win.surface);
+        wl_subsurface_set_position(subsurface, 40, 30);
+        QVERIFY(sub.show(scene.client, 80, 60, child));
+    }
+    scene.recolor(win, after);
+    const Premultiplied background{0.0, 0.0, 255.0, 255.0};
+    const Premultiplied whole = child != 0 ? over(premultiplied(child), premultiplied(after)) : premultiplied(after);
+    for (const std::uint64_t ms : {30, 60, 90, 120}) {
+        QVERIFY(scene.frame(ms));
+        const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+        QVERIFY(cf != nullptr);
+        const RectI shown = cf->interpolatedRect();
+        const QImage image = scene.picture();
+        const QRgb middle = image.pixel(shown.x + shown.width / 2, shown.y + shown.height / 2);
+        const Premultiplied expected =
+            over(mixed(premultiplied(before), whole, std::clamp(cf->progress, 0.0f, 1.0f)), background);
+        QVERIFY2(difference(middle, expected) <= 1.5, described(middle, expected).constData());
+        const QRgb corner = image.pixel(shown.x + 6, shown.y + 6);
+        const Premultiplied outsideChild =
+            over(mixed(premultiplied(before), premultiplied(after), std::clamp(cf->progress, 0.0f, 1.0f)), background);
+        QVERIFY2(difference(corner, outsideChild) <= 1.5, described(corner, outsideChild).constData());
+    }
+    if (subsurface) {
+        wl_subsurface_destroy(subsurface);
+        wl_surface_destroy(sub.surface);
+        sub.buffer.destroy();
+    }
+    win.destroy();
+}
+
+void Phase12EffectsTest::aMorphShowsAPopupOnceAndSolid_data()
+{
+    QTest::addColumn<bool>("hasSubsurface");
+    QTest::newRow("one surface") << false;
+    QTest::newRow("with a subsurface") << true;
+}
+
+/// A popup keeps its size and is above the window, so it is not in the mix of the two pictures.
+void Phase12EffectsTest::aMorphShowsAPopupOnceAndSolid()
+{
+    QFETCH(bool, hasSubsurface);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 160, 120, 0xFFCC3344u, false, WL_SHM_FORMAT_XRGB8888));
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{20, 20, 160, 120}, false));
+    ColorSurface sub;
+    wl_subsurface* subsurface = nullptr;
+    if (hasSubsurface) {
+        QVERIFY(sub.create(scene.client));
+        subsurface = wl_subcompositor_get_subsurface(scene.client.subcompositor, sub.surface, win.surface);
+        wl_subsurface_set_position(subsurface, 10, 10);
+        QVERIFY(sub.show(scene.client, 50, 40, 0xFFCC3344u));
+        scene.recolor(win, 0xFFCC3344u);
+    }
+    TestPopup popup;
+    QVERIFY(popup.show(scene.client, comp, win, RectI{100, 60, 40, 40}, 0xFF20E020u));
+    QVERIFY(scene.frame(0, true));
+    QCOMPARE(scene.picture().pixel(20 + 110, 20 + 70), qRgb(0x20, 0xE0, 0x20));
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(vid, RectI{20, 20, 480, 360}, false));
+    QVERIFY(scene.frame(1));
+    QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+    // A copy of one texture keeps the format of the client. A popup does not make the slower composite necessary.
+    QCOMPARE(comp.activeLayoutCrossfadeForView(vid)->snapshotFormatFlags,
+             hasSubsurface ? QuadFormatFlags::None : QuadFormatFlags::IgnoreAlpha);
+    for (const std::uint64_t ms : {30, 60, 90, 120}) {
+        QVERIFY(scene.frame(ms));
+        const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+        QVERIFY(cf != nullptr);
+        // The client does not draw the new size, so its content goes back to its own size at the end.
+        const RectI shown = cf->liveMap(comp.views().hot(vid)->geometry, RectI{0, 0, 160, 120}).contentTo;
+        const QImage image = scene.picture();
+        const RectI at = stretchedIn(RectI{120, 80, 1, 1}, RectI{20, 20, 160, 120}, shown);
+        int popupPixels = 0;
+        for (int y = shown.y + 2; y < shown.bottom() - 2; ++y) {
+            for (int x = shown.x + 2; x < shown.right() - 2; ++x) {
+                const bool inPopup = RectI{at.x, at.y, 40, 40}.contains(x, y);
+                const bool nearEdge = !RectI{at.x + 2, at.y + 2, 36, 36}.contains(x, y)
+                    && RectI{at.x - 2, at.y - 2, 44, 44}.contains(x, y);
+                if (nearEdge) {
+                    continue;
+                }
+                const Premultiplied expected = premultiplied(inPopup ? 0xFF20E020u : 0xFFCC3344u);
+                QVERIFY2(difference(image.pixel(x, y), expected) <= 1.0,
+                         described(image.pixel(x, y), expected).constData());
+                popupPixels += inPopup ? 1 : 0;
+            }
+        }
+        QCOMPARE(popupPixels, 36 * 36);
+    }
+    popup.destroy();
+    if (subsurface) {
+        wl_subsurface_destroy(subsurface);
+        wl_surface_destroy(sub.surface);
+        sub.buffer.destroy();
+    }
+    win.destroy();
+}
+
+/// A window that only moves has the same pixels at each step.
+void Phase12EffectsTest::aMovedWindowKeepsEachPixel()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 160, 120, 0xFF000000u));
+    const auto colorAt = [](int x, int y) {
+        return 0xFF000000u | ((static_cast<std::uint32_t>(x * 7919 + y * 104729) * 2654435761u) >> 8);
+    };
+    for (int y = 0; y < 120; ++y) {
+        for (int x = 0; x < 160; ++x) {
+            win.buf.pixels[y * 160 + x] = colorAt(x, y);
+        }
+    }
+    wl_surface_attach(win.surface, win.buf.buffer, 0, 0);
+    wl_surface_damage_buffer(win.surface, 0, 0, 160, 120);
+    wl_surface_commit(win.surface);
+    pumpWayland(scene.client.display, comp, 6);
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{20, 20, 160, 120}, false));
+    QVERIFY(scene.frame(0, true));
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(vid, RectI{301, 217, 160, 120}, false));
+    for (const std::uint64_t ms : {30, 60, 90, 120}) {
+        QVERIFY(scene.frame(ms));
+        const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+        QVERIFY(cf != nullptr);
+        const RectI shown = cf->interpolatedRect();
+        QCOMPARE(shown.width, 160);
+        const QImage image = scene.picture();
+        for (int y = 0; y < 120; ++y) {
+            for (int x = 0; x < 160; ++x) {
+                const QRgb pixel = image.pixel(shown.x + x, shown.y + y);
+                const Premultiplied expected = premultiplied(colorAt(x, y));
+                QVERIFY2(difference(pixel, expected) <= 1.0, described(pixel, expected).constData());
+            }
+        }
+    }
+    win.destroy();
+}
+
+void Phase12EffectsTest::morphsThatOverlapShowEachOther()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    constexpr std::uint32_t kLower = 0x80800000u;
+    constexpr std::uint32_t kUpper = 0x80008000u;
+    TestToplevel lower;
+    TestToplevel upper;
+    QVERIFY(lower.map(scene.client, comp, 160, 120, kLower));
+    const ViewId lowerId = comp.views().ids().front();
+    QVERIFY(upper.map(scene.client, comp, 160, 120, kUpper));
+    ViewId upperId;
+    for (const ViewId id : comp.views().ids()) {
+        upperId = id != lowerId ? id : upperId;
+    }
+    QVERIFY(comp.setViewGeometry(lowerId, RectI{20, 20, 160, 120}, false));
+    QVERIFY(comp.setViewGeometry(upperId, RectI{60, 50, 160, 120}, false));
+    QVERIFY(scene.frame(0, true));
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(lowerId, RectI{220, 120, 240, 200}, false));
+    QVERIFY(comp.setViewGeometry(upperId, RectI{260, 150, 240, 200}, false));
+    const Premultiplied background{0.0, 0.0, 255.0, 255.0};
+    const Premultiplied both = over(premultiplied(kUpper), over(premultiplied(kLower), background));
+    const Premultiplied one = over(premultiplied(kLower), background);
+    for (const std::uint64_t ms : {30, 60, 90, 120}) {
+        const std::uint64_t layersBefore = scene.renderer.stats().crossfadeLayers;
+        QVERIFY(scene.frame(ms));
+        QCOMPARE(scene.renderer.stats().crossfadeLayers - layersBefore, std::uint64_t{1});
+        QVERIFY(comp.activeLayoutCrossfadeForView(lowerId) && comp.activeLayoutCrossfadeForView(upperId));
+        const RectI below = comp.activeLayoutCrossfadeForView(lowerId)->interpolatedRect();
+        const RectI common = below.intersected(comp.activeLayoutCrossfadeForView(upperId)->interpolatedRect());
+        const QImage image = scene.picture();
+        const QRgb shared = image.pixel(common.x + common.width / 2, common.y + common.height / 2);
+        QVERIFY2(difference(shared, both) <= 1.5, described(shared, both).constData());
+        const QRgb alone = image.pixel(below.x + 6, below.y + 6);
+        QVERIFY2(difference(alone, one) <= 1.5, described(alone, one).constData());
+    }
+    upper.destroy();
+    lower.destroy();
+}
+
+/// The pictures mix as light, and not as the values that the monitor gets.
+void Phase12EffectsTest::aMorphMixesLightOnAnHdrOutput()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    QVERIFY(comp.setOutputHdr(scene.out, true));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 160, 120, 0xFF22BB44u));
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{20, 20, 160, 120}, false));
+    QVERIFY(scene.frame(0, true));
+    const QRgb after = scene.picture().pixel(100, 80);
+    scene.recolor(win, 0xFFCC3344u);
+    QVERIFY(scene.frame(0, true));
+    const QRgb before = scene.picture().pixel(100, 80);
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(vid, RectI{200, 140, 240, 200}, false));
+    QVERIFY(scene.frame(1));
+    scene.recolor(win, 0xFF22BB44u);
+    for (const std::uint64_t ms : {20, 40, 70, 100}) {
+        QVERIFY(scene.frame(ms));
+        const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+        QVERIFY(cf != nullptr);
+        const RectI shown = cf->interpolatedRect();
+        const auto share = [&](int from, int to) {
+            return pqOfLight(std::lerp(lightOfPq(from), lightOfPq(to), static_cast<double>(cf->progress)));
+        };
+        const Premultiplied expected{share(qRed(before), qRed(after)), share(qGreen(before), qGreen(after)),
+                                     share(qBlue(before), qBlue(after)), 255.0};
+        const QRgb middle = scene.picture().pixel(shown.x + shown.width / 2, shown.y + shown.height / 2);
+        QVERIFY2(difference(middle, expected) <= 2.0, described(middle, expected).constData());
+    }
+    win.destroy();
+}
+
+void Phase12EffectsTest::aMorphKeepsTheRoundCorners_data()
+{
+    QTest::addColumn<bool>("subsurfaceReachesOut"); // The snapshot is a composite then. Its own corners are square.
+    QTest::newRow("one surface") << false;
+    QTest::newRow("with a subsurface that reaches out") << true;
+}
+
+/// The snapshot is a copy of the client texture, which has square corners.
+void Phase12EffectsTest::aMorphKeepsTheRoundCorners()
+{
+    QFETCH(bool, subsurfaceReachesOut);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    DecorationStyle style;
+    style.enabled = true;
+    style.titleBarHeight = 24;
+    style.borderWidth = 0;
+    style.cornerRadii = {16, 16, 16, 16};
+    style.shadowEnabled = false;
+    comp.setDecorationStyle(style);
+    TestToplevel win;
+    win.windowGeometry = RectI{0, 0, 160, 120}; // Without it, the subsurface makes the frame larger.
+    QVERIFY(win.map(scene.client, comp, 160, 120, 0xFFCC3344u, /*requestSsd=*/true));
+    ColorSurface sub;
+    wl_subsurface* subsurface = nullptr;
+    if (subsurfaceReachesOut) {
+        QVERIFY(sub.create(scene.client));
+        subsurface = wl_subcompositor_get_subsurface(scene.client.subcompositor, sub.surface, win.surface);
+        wl_subsurface_set_position(subsurface, 0, 80);
+        QVERIFY(sub.show(scene.client, 40, 80, 0xFF20E020u));
+        scene.recolor(win, 0xFFCC3344u);
+    }
+    const ViewId vid = comp.views().ids().front();
+    const RectI from{20, 60, 160, 120};
+    QVERIFY(comp.setViewGeometry(vid, from, false));
+    QVERIFY(scene.frame(0, true));
+    const auto cornersAreRight = [&](const RectI& content) {
+        const QImage image = scene.picture();
+        const Premultiplied background = premultiplied(0xFF0000FFu);
+        const int y = content.bottom() - 2;
+        // The subsurface covers the left corner, and its own corner is square.
+        const bool left = subsurfaceReachesOut
+            ? difference(image.pixel(content.x + 1, content.bottom() + 38), premultiplied(0xFF20E020u)) <= 1.0
+            : difference(image.pixel(content.x + 1, y), background) <= 1.0;
+        return left && difference(image.pixel(content.right() - 2, y), background) <= 1.0
+            && difference(image.pixel(content.x + content.width / 2, y), premultiplied(0xFFCC3344u)) <= 1.0;
+    };
+    QVERIFY(cornersAreRight(from));
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(vid, RectI{200, 140, 240, 200}, false));
+    for (const std::uint64_t ms : {1, 20, 60, 120}) {
+        QVERIFY(scene.frame(ms));
+        const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+        QVERIFY(cf != nullptr);
+        QVERIFY(cornersAreRight(cf->liveMap(comp.views().hot(vid)->geometry, RectI{0, 0, 160, 120}).contentTo));
+    }
+    if (subsurface) {
+        wl_subsurface_destroy(subsurface);
+        wl_surface_destroy(sub.surface);
+        sub.buffer.destroy();
+    }
+    win.destroy();
+}
+
+void Phase12EffectsTest::aMorphOnTwoOutputsIsSolid()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init(1.0, /*twoOutputs=*/true));
+    Compositor& comp = scene.comp;
+    QCOMPARE(comp.outputs().ids().size(), std::size_t{2});
+    const OutputId second = comp.outputs().ids().back();
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 160, 120, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{400, 100, 160, 120}, false));
+    QVERIFY(scene.frame(0, true));
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(vid, RectI{700, 200, 240, 200}, false));
+    bool onBoth = false;
+    for (const std::uint64_t ms : {5, 15, 25, 35, 50, 80}) {
+        QVERIFY(scene.frame(ms));
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+        const SolidCount first = countSolid(scene.picture(), 0xFFCC3344u);
+        const SolidCount next = countSolid(scene.picture(second), 0xFFCC3344u);
+        QCOMPARE(first.other, 0);
+        QCOMPARE(next.other, 0);
+        QVERIFY(first.window + next.window > 10'000);
+        onBoth |= first.window > 0 && next.window > 0;
+    }
+    QVERIFY(onBoth);
+    win.destroy();
+}
+
+/// The mix of the two pictures has the depth of the window.
+void Phase12EffectsTest::aTiltedMorphStaysBehindANearerWindow()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel nearer;
+    TestToplevel farther;
+    QVERIFY(nearer.map(scene.client, comp, 160, 120, 0xFF22BB44u, false, WL_SHM_FORMAT_XRGB8888));
+    const ViewId nearerId = comp.views().ids().front();
+    QVERIFY(farther.map(scene.client, comp, 160, 120, 0xFFCC3344u, false, WL_SHM_FORMAT_XRGB8888));
+    ViewId fartherId;
+    for (const ViewId id : comp.views().ids()) {
+        fartherId = id != nearerId ? id : fartherId;
+    }
+    QVERIFY(comp.setViewGeometry(nearerId, RectI{200, 150, 160, 120}, false));
+    QVERIFY(comp.setViewGeometry(fartherId, RectI{140, 110, 160, 120}, false));
+    for (const ViewId id : {nearerId, fartherId}) {
+        Transform3DState tr;
+        tr.view = id;
+        tr.active = true;
+        tr.rotateXDeg = 5.0f;
+        tr.translateZ = id == fartherId ? -200.0f : 0.0f;
+        comp.setViewTransform3D(id, tr);
+    }
+    QVERIFY(scene.frame(0, true));
+    // The farther window is higher in the stack, and the depth hides it here.
+    QCOMPARE(scene.picture().pixel(280, 210), qRgb(0x22, 0xBB, 0x44));
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(fartherId, RectI{120, 100, 200, 160}, false));
+    for (const std::uint64_t ms : {1, 40, 90}) {
+        QVERIFY(scene.frame(ms));
+        QVERIFY(comp.activeLayoutCrossfadeForView(fartherId) != nullptr);
+        const QImage image = scene.picture();
+        QCOMPARE(image.pixel(280, 210), qRgb(0x22, 0xBB, 0x44));
+        QCOMPARE(image.pixel(180, 180), qRgb(0xCC, 0x33, 0x44));
+    }
+    farther.destroy();
+    nearer.destroy();
+}
+
+void Phase12EffectsTest::aTiltedMorphThatIsTooLargeForALayerIsSolid()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 160, 120, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{240, 180, 160, 120}, false));
+    Transform3DState tr;
+    tr.view = vid;
+    tr.active = true;
+    tr.rotateXDeg = 20.0f;
+    comp.setViewTransform3D(vid, tr);
+    QVERIFY(scene.frame(0, true));
+    scene.animate();
+    const int limit = scene.gpu.rhi()->resourceLimit(QRhi::TextureSizeMax);
+    QVERIFY(comp.setViewGeometry(vid, RectI{320 - limit, 180, 2 * limit, 120}, false));
+    const std::uint64_t layersBefore = scene.renderer.stats().crossfadeLayers;
+    QVERIFY(scene.frame(70));
+    const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+    QVERIFY(cf != nullptr);
+    QVERIFY(cf->interpolatedRect().width > limit);
+    QCOMPARE(scene.renderer.stats().crossfadeLayers, layersBefore);
+    const QRgb middle = scene.picture().pixel(320, 240);
+    QVERIFY2(difference(middle, premultiplied(0xFFCC3344u)) <= 1.0,
+             described(middle, premultiplied(0xFFCC3344u)).constData());
     win.destroy();
 }
 
