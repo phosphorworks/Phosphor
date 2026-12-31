@@ -59,6 +59,9 @@ qt_add_qml_module(phosphor_control_module_qml
 )
 foreach(_phosphor_qml_dep
     PhosphorControlQmlSharedplugin
+    PhosphorDesignQmlSharedplugin
+    PhosphorSettingsQmlSharedplugin
+    PhosphorStyleQmlSharedplugin
     PhosphorDesignQmlplugin
     PhosphorSettingsQmlplugin
     PhosphorStyleQmlplugin
