@@ -5492,7 +5492,7 @@ XdgToplevelId Compositor::createXdgToplevel(XdgSurfaceId xdgSurface, wl_resource
     ViewHot viewHot;
     viewHot.surface = xdg->surface;
     viewHot.viewRootNode = viewRoot;
-    viewHot.output = defaultWorkspaceOutput();
+    viewHot.output = activeOutput();
     viewHot.workspace = activeWorkspaceForOutput(viewHot.output);
     ViewCold viewCold;
     viewHot.openSerial = m_nextStableViewId;
@@ -11467,10 +11467,16 @@ OutputId Compositor::pointerOutput() const noexcept
 
 OutputId Compositor::layoutModeOutput() const noexcept
 {
-    if (!m_input.activeView().isValid()) {
-        if (const OutputId below = pointerOutput(); below.isValid()) {
-            return below;
+    if (const ViewId activeVid = m_input.activeView(); activeVid.isValid()) {
+        if (const ViewHot* const vh = m_views.hot(activeVid);
+            vh && vh->output.isValid() && m_outputs.alive(vh->output)) {
+            if (const OutputHot* const oh = m_outputs.hot(vh->output); oh && oh->enabled) {
+                return vh->output;
+            }
         }
+    }
+    if (const OutputId below = pointerOutput(); below.isValid()) {
+        return below;
     }
     return defaultWorkspaceOutput();
 }
@@ -16684,14 +16690,9 @@ ViewId Compositor::createXwaylandView(SurfaceId surfaceId, const RectI& geometry
     vh.serverDecorations = (m_decorationMode != DecorationMode::ClientSide);
     vh.mapped = false;
 
-    OutputId initialOut;
-    for (const OutputId oid : m_outputs.ids()) {
-        if (const OutputHot* const oh = m_outputs.hot(oid)) {
-            if (!initialOut.isValid()
-                || (!geometry.isEmpty() && !oh->logicalGeometry.intersected(geometry).isEmpty())) {
-                initialOut = oid;
-            }
-        }
+    OutputId initialOut = outputForFrame(geometry);
+    if (!initialOut.isValid()) {
+        initialOut = activeOutput();
     }
     vh.output = initialOut;
     vh.workspace = activeWorkspaceForOutput(initialOut);

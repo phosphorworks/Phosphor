@@ -16,6 +16,7 @@ SettingsFlickable {
 
     required property QtObject controller
     required property PhosphorControl.ApplicationController settingsApp
+    property string _newNameError: ""
 
     function _syncSpinEditor(spin: Style.SpinBox): void {
         const editor = spin.contentItem as TextInput;
@@ -73,6 +74,14 @@ SettingsFlickable {
             if (!countSpin._modifying)
                 root._syncSpinEditor(countSpin);
             root._syncNameFields();
+            if (root._newNameError.length > 0 && root.controller.names.length === 0)
+                root._newNameError = "";
+        }
+
+        function onApplyResult(ok: bool): void {
+            if (!ok)
+                return;
+            root._newNameError = "";
         }
 
         function onDiscardResult(ok: bool): void {
@@ -80,7 +89,7 @@ SettingsFlickable {
                 return;
             root._syncSpinEditor(countSpin);
             root._syncNameFields();
-            newNameField.errorText = "";
+            root._newNameError = "";
         }
     }
 
@@ -232,47 +241,70 @@ SettingsFlickable {
 
                 Item {
                     width: parent.width
-                    implicitHeight: addRowLayout.implicitHeight + 2 * Metrics.space10
+                    implicitHeight: addRowColumn.implicitHeight + 2 * Metrics.space10
 
-                    RowLayout {
-                        id: addRowLayout
+                    ColumnLayout {
+                        id: addRowColumn
 
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: Metrics.gap
 
-                        Style.TextField {
-                            id: newNameField
+                        RowLayout {
+                            id: addRowLayout
 
-                            objectName: "workspacesNewNameField"
                             Layout.fillWidth: true
-                            Layout.preferredHeight: Metrics.controlHeight
-                            Accessible.name: PhosphorI18n.i18n("Name of the new workspace")
-                            placeholderText: PhosphorI18n.i18n("Add a named workspace")
-                            onTextEdited: newNameField.errorText = ""
-                            onAccepted: {
-                                if (addWorkspaceButton.enabled)
-                                    addWorkspaceButton.clicked();
+                            spacing: Metrics.gap
+
+                            Style.TextField {
+                                id: newNameField
+
+                                objectName: "workspacesNewNameField"
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: Metrics.controlHeight
+                                Accessible.name: PhosphorI18n.i18n("Name of the new workspace")
+                                Accessible.description: root._newNameError
+                                placeholderText: PhosphorI18n.i18n("Add a named workspace")
+                                onTextEdited: root._newNameError = ""
+                                onAccepted: {
+                                    if (addWorkspaceButton.enabled)
+                                        addWorkspaceButton.clicked();
+                                }
+                            }
+
+                            Style.Button {
+                                id: addWorkspaceButton
+
+                                objectName: "workspacesAddButton"
+                                text: PhosphorI18n.i18n("Add")
+                                icon.name: "plus"
+                                enabled: newNameField.text.trim().length > 0
+                                Accessible.name: PhosphorI18n.i18n("Add a workspace")
+                                onClicked: {
+                                    root.holdContentHeight();
+                                    if (root.controller.addName(newNameField.text)) {
+                                        newNameField.text = "";
+                                        root._newNameError = "";
+                                    } else {
+                                        root._newNameError = PhosphorI18n.i18n("Enter a unique workspace name.");
+                                    }
+                                }
                             }
                         }
 
-                        Style.Button {
-                            id: addWorkspaceButton
+                        InlineMessage {
+                            id: newNameError
 
-                            objectName: "workspacesAddButton"
-                            text: PhosphorI18n.i18n("Add")
-                            icon.name: "plus"
-                            enabled: newNameField.text.trim().length > 0
-                            Accessible.name: PhosphorI18n.i18n("Add a workspace")
-                            onClicked: {
-                                root.holdContentHeight();
-                                if (root.controller.addName(newNameField.text)) {
-                                    newNameField.text = "";
-                                    newNameField.errorText = "";
-                                } else {
-                                    newNameField.errorText = PhosphorI18n.i18n("Enter a unique workspace name.");
-                                }
+                            objectName: "workspacesNewNameError"
+                            Layout.fillWidth: true
+                            visible: root._newNameError.length > 0
+                            kind: "error"
+                            text: root._newNameError
+                            dismissable: true
+                            onDismissed: {
+                                root._newNameError = "";
+                                newNameField.forceActiveFocus();
                             }
                         }
                     }
@@ -353,7 +385,9 @@ SettingsFlickable {
                                 onEditingFinished: {
                                     nameField._editing = true;
                                     try {
-                                        if (!root.controller.renameAt(entry.index, nameField.text))
+                                        if (root.controller.renameAt(entry.index, nameField.text))
+                                            root._newNameError = "";
+                                        else
                                             nameField.text = entry.name;
                                     } finally {
                                         nameField._editing = false;
@@ -407,7 +441,8 @@ SettingsFlickable {
                                 text: PhosphorI18n.i18n("Remove %1", entry.name)
                                 onClicked: {
                                     root.holdContentHeight();
-                                    root.controller.removeAt(entry.index);
+                                    if (root.controller.removeAt(entry.index))
+                                        root._newNameError = "";
                                 }
 
                                 Style.ToolTip {

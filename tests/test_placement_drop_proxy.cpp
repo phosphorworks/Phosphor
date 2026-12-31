@@ -613,6 +613,9 @@ private Q_SLOTS:
         tileWinA.destroy();
         client.pump(comp, 8);
 
+        // Return the pointer from OUT-2 back onto OUT-1 so the new scrolling windows open on OUT-1.
+        comp.injectPointerMotionAbsolute(106, 200.0, 200.0);
+
         // ── 3. Scrolling mode drop proxy + Shift-drop tab creation ──────────
         rt->layoutService()->setAssignmentEntry(out1Id, 1, QString(), 2, QString(), QString());
         rt->layoutService()->applyAssignmentChanges();

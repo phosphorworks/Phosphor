@@ -137,6 +137,7 @@ private Q_SLOTS:
     void occlusionUnderApproximationWith25PerimeterWindows();
     void backgroundClearCullingAndFractionalContraction();
     void primaryOutputOverlapThreshold();
+    void newXdgToplevelUsesActiveOutput();
     void steadyStateZeroAllocations200Windows();
     void benchmark200And1000Windows3Outputs();
 
@@ -486,6 +487,139 @@ void TestPhase2Core::primaryOutputOverlapThreshold()
     comp.runVisibilityAndDamage();
     QCOMPARE(sh->committed.primaryOutput, rightOut);
     QCOMPARE(sh->committed.activeOutputsMask, rightBit);
+
+    comp.shutdown();
+}
+
+void TestPhase2Core::newXdgToplevelUsesActiveOutput()
+{
+    OutputSpec left;
+    left.name = "HEADLESS-1";
+    left.x = 0;
+    left.y = 0;
+    left.width = 1920;
+    left.height = 1080;
+
+    OutputSpec middle;
+    middle.name = "HEADLESS-2";
+    middle.x = 1920;
+    middle.y = 0;
+    middle.width = 1280;
+    middle.height = 720;
+
+    OutputSpec right;
+    right.name = "HEADLESS-3";
+    right.x = 3200;
+    right.y = 0;
+    right.width = 1280;
+    right.height = 720;
+
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{left, middle, right})));
+    const auto outputIds = comp.outputs().ids();
+    QCOMPARE(outputIds.size(), std::size_t{3});
+    const OutputId first = outputIds[0];
+    const OutputId second = outputIds[1];
+    const OutputId third = outputIds[2];
+
+    // Switch to per-output workspaces so we verify workspace assignment matches the chosen output too.
+    WorkspaceConfig wsCfg = comp.workspaceConfig();
+    wsCfg.mode = WorkspaceSwitchMode::PerOutput;
+    comp.setWorkspaceConfig(wsCfg);
+    const WorkspaceId firstWs = comp.activeWorkspaceForOutput(first);
+    const WorkspaceId secondWs = comp.activeWorkspaceForOutput(second);
+    const WorkspaceId thirdWs = comp.activeWorkspaceForOutput(third);
+    QVERIFY(firstWs.isValid());
+    QVERIFY(secondWs.isValid());
+    QVERIFY(thirdWs.isValid());
+    QVERIFY(firstWs != secondWs && secondWs != thirdWs && firstWs != thirdWs);
+
+    const auto pointAt = [&comp](OutputId oid) {
+        const RectI area = comp.outputs().hot(oid)->logicalGeometry;
+        comp.putPointerAt(area.x + area.width / 2.0, area.y + area.height / 2.0);
+    };
+    const auto createToplevelView = [&comp]() -> ViewId {
+        const SurfaceId surf = comp.createSurface(nullptr);
+        if (!surf.isValid()) {
+            return {};
+        }
+        const XdgSurfaceId xdg = comp.createXdgSurface(surf, nullptr);
+        const XdgToplevelId tl = comp.createXdgToplevel(xdg, nullptr);
+        const XdgToplevelHot* const tlHot = comp.xdgToplevels().hot(tl);
+        return tlHot ? tlHot->view : ViewId{};
+    };
+
+    // With no active window and the pointer on output 2, a new XDG toplevel opens on output 2.
+    QVERIFY(!comp.activeView().isValid());
+    pointAt(second);
+    QCOMPARE(comp.activeOutput(), second);
+
+    const ViewId onSecond = createToplevelView();
+    QVERIFY(onSecond.isValid());
+    QCOMPARE(comp.views().hot(onSecond)->output, second);
+    QCOMPARE(comp.views().hot(onSecond)->workspace, secondWs);
+
+    // XWayland views with empty or off-screen geometry fall back to activeOutput().
+    const ViewId xwEmpty = comp.createXwaylandView(SurfaceId{}, RectI{}, "X11", "org.test.x11", ViewSizeHints{});
+    QVERIFY(xwEmpty.isValid());
+    QCOMPARE(comp.views().hot(xwEmpty)->output, second);
+    QCOMPARE(comp.views().hot(xwEmpty)->workspace, secondWs);
+
+    const ViewId xwOffscreen =
+        comp.createXwaylandView(SurfaceId{}, RectI{-5000, -5000, 400, 300}, "X11", "org.test.x11", ViewSizeHints{});
+    QVERIFY(xwOffscreen.isValid());
+    QCOMPARE(comp.views().hot(xwOffscreen)->output, second);
+    QCOMPARE(comp.views().hot(xwOffscreen)->workspace, secondWs);
+
+    // An XWayland view whose geometry intersects an enabled output stays on that output over activeOutput().
+    const ViewId xwOnFirst =
+        comp.createXwaylandView(SurfaceId{}, RectI{100, 100, 600, 400}, "X11", "org.test.x11", ViewSizeHints{});
+    QVERIFY(xwOnFirst.isValid());
+    QCOMPARE(comp.views().hot(xwOnFirst)->output, first);
+    QCOMPARE(comp.views().hot(xwOnFirst)->workspace, firstWs);
+
+    // Once a window on output 2 is active, its output wins over a pointer moved to output 1.
+    if (ViewHot* const vh = comp.views().hot(onSecond)) {
+        vh->mapped = true;
+    }
+    comp.focusView(onSecond);
+    QCOMPARE(comp.activeView(), onSecond);
+    pointAt(first);
+    QCOMPARE(comp.activeOutput(), second);
+
+    const ViewId besideActive = createToplevelView();
+    QVERIFY(besideActive.isValid());
+    QCOMPARE(comp.views().hot(besideActive)->output, second);
+    QCOMPARE(comp.views().hot(besideActive)->workspace, secondWs);
+
+    // When the active view's output is disabled and the pointer is on output 3,
+    // activeOutput() falls back to pointerOutput() (output 3), not the first enabled output.
+    // An XWayland view overlapping the disabled output also falls back to activeOutput().
+    comp.setOutputEnabled(second, false);
+    pointAt(third);
+    QCOMPARE(comp.activeOutput(), third);
+
+    const ViewId onThirdAfterDisable = createToplevelView();
+    QVERIFY(onThirdAfterDisable.isValid());
+    QCOMPARE(comp.views().hot(onThirdAfterDisable)->output, third);
+    QCOMPARE(comp.views().hot(onThirdAfterDisable)->workspace, thirdWs);
+
+    const ViewId xwOnDisabled =
+        comp.createXwaylandView(SurfaceId{}, RectI{2000, 100, 400, 300}, "X11", "org.test.x11", ViewSizeHints{});
+    QVERIFY(xwOnDisabled.isValid());
+    QCOMPARE(comp.views().hot(xwOnDisabled)->output, third);
+    QCOMPARE(comp.views().hot(xwOnDisabled)->workspace, thirdWs);
+
+    // Clearing focus lets the pointer on output 1 select output 1 for the next new toplevel.
+    comp.focusView(ViewId{});
+    pointAt(first);
+    QVERIFY(!comp.activeView().isValid());
+    QCOMPARE(comp.activeOutput(), first);
+
+    const ViewId onFirst = createToplevelView();
+    QVERIFY(onFirst.isValid());
+    QCOMPARE(comp.views().hot(onFirst)->output, first);
+    QCOMPARE(comp.views().hot(onFirst)->workspace, firstWs);
 
     comp.shutdown();
 }
