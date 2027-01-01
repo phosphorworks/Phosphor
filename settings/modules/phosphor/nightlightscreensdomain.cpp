@@ -5,6 +5,7 @@
 
 #include "phosphorconfigstore.h"
 #include "phosphoripcbridge.h"
+#include "screenentries.h"
 
 #include <QCoreApplication>
 #include <QJsonArray>
@@ -18,117 +19,12 @@ namespace Phosphor::ControlModule {
 
 namespace {
 
-struct OutputEntryIdentity
-{
-    QString name;
-    QString make;
-    QString model;
-    QString serial;
-};
-
-[[nodiscard]] OutputEntryIdentity identityOf(const QJsonObject& obj)
-{
-    return OutputEntryIdentity{
-        .name = obj.value(QLatin1String("name")).toString().trimmed(),
-        .make = obj.value(QLatin1String("make")).toString().trimmed(),
-        .model = obj.value(QLatin1String("model")).toString().trimmed(),
-        .serial = obj.value(QLatin1String("serial")).toString().trimmed(),
-    };
-}
-
-/// Match an output entry in @p entries using the same precedence as
-/// PhosphorConfigManager's findMatchingOutputEntry():
-/// 1. EDID match with serial number.
-/// 2. EDID make/model match + connector name (no serial).
-/// 3. EDID make/model match (no serial).
-/// 4. Connector name match (no EDID constraints).
-[[nodiscard]] qsizetype findMatchingOutputIndex(const QJsonArray& entries, const QString& name, const QString& make,
-                                                const QString& model, const QString& serial)
-{
-    const auto edidMatches = [&](const OutputEntryIdentity& id) {
-        const bool hasEdid = !id.make.isEmpty() || !id.model.isEmpty() || !id.serial.isEmpty();
-        if (!hasEdid) {
-            return false;
-        }
-        if (!id.make.isEmpty() && id.make != make) {
-            return false;
-        }
-        if (!id.model.isEmpty() && id.model != model) {
-            return false;
-        }
-        if (!id.serial.isEmpty() && id.serial != serial) {
-            return false;
-        }
-        return true;
-    };
-
-    for (qsizetype i = 0; i < entries.size(); ++i) {
-        if (!entries.at(i).isObject()) {
-            continue;
-        }
-        const OutputEntryIdentity id = identityOf(entries.at(i).toObject());
-        if (!id.serial.isEmpty() && edidMatches(id)) {
-            return i;
-        }
-    }
-    for (qsizetype i = 0; i < entries.size(); ++i) {
-        if (!entries.at(i).isObject()) {
-            continue;
-        }
-        const OutputEntryIdentity id = identityOf(entries.at(i).toObject());
-        if (id.serial.isEmpty() && !id.name.isEmpty() && id.name == name && edidMatches(id)) {
-            return i;
-        }
-    }
-    for (qsizetype i = 0; i < entries.size(); ++i) {
-        if (!entries.at(i).isObject()) {
-            continue;
-        }
-        const OutputEntryIdentity id = identityOf(entries.at(i).toObject());
-        if (id.serial.isEmpty() && edidMatches(id)) {
-            return i;
-        }
-    }
-    for (qsizetype i = 0; i < entries.size(); ++i) {
-        if (!entries.at(i).isObject()) {
-            continue;
-        }
-        const OutputEntryIdentity id = identityOf(entries.at(i).toObject());
-        if (id.make.isEmpty() && id.model.isEmpty() && id.serial.isEmpty() && !id.name.isEmpty() && id.name == name) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-/// Find the index of the active display profile in @p profiles, or -1 when top-level `outputs` is active.
-[[nodiscard]] qsizetype activeProfileIndex(const QJsonObject& root, QJsonArray& outProfiles)
-{
-    const QString activeName = root.value(QLatin1String("activeDisplayProfile")).toString().trimmed();
-    if (activeName.isEmpty() || activeName.size() > 64) {
-        return -1;
-    }
-    outProfiles = root.value(QLatin1String("displayProfiles")).toArray();
-    for (qsizetype i = 0; i < outProfiles.size(); ++i) {
-        if (!outProfiles.at(i).isObject()) {
-            continue;
-        }
-        const QString name = outProfiles.at(i).toObject().value(QLatin1String("name")).toString().trimmed();
-        if (name == activeName) {
-            return i;
-        }
-    }
-    return -1;
-}
-
 [[nodiscard]] QJsonArray activeOutputsArray(const QJsonObject& root)
 {
-    QJsonArray profiles;
-    const qsizetype profIdx = activeProfileIndex(root, profiles);
-    if (profIdx >= 0) {
-        return profiles.at(profIdx).toObject().value(QLatin1String("outputs")).toArray();
-    }
-    return root.value(QLatin1String("outputs")).toArray();
+    const qsizetype profile = activeProfileIndex(root);
+    const QJsonObject owner =
+        profile < 0 ? root : root.value(QLatin1String("displayProfiles")).toArray().at(profile).toObject();
+    return owner.value(QLatin1String("outputs")).toArray();
 }
 
 } // namespace
@@ -368,11 +264,12 @@ void NightLightScreensDomain::apply()
     QString err;
     const bool ok = m_store->mutateRoot(
         [this](QJsonObject& root) {
-            QJsonArray profiles;
-            const qsizetype profIdx = activeProfileIndex(root, profiles);
-            QJsonArray outputsArr = profIdx >= 0
-                ? profiles.at(profIdx).toObject().value(QLatin1String("outputs")).toArray()
-                : root.value(QLatin1String("outputs")).toArray();
+            const qsizetype profIdx = activeProfileIndex(root);
+            QJsonArray outputsArr = activeOutputsArray(root);
+            QList<ScreenIdentity> connected;
+            for (const ConnectedScreen& screen : std::as_const(m_connected)) {
+                connected.append(identityOf(screen));
+            }
 
             for (const ConnectedScreen& screen : std::as_const(m_connected)) {
                 const auto overrideIt = m_stagedOverrides.constFind(screen.name);
@@ -380,49 +277,29 @@ void NightLightScreensDomain::apply()
                     continue;
                 }
                 const bool targetNightLight = overrideIt.value();
-                qsizetype matchIdx =
-                    findMatchingOutputIndex(outputsArr, screen.name, screen.make, screen.model, screen.serial);
-                bool matchedSiblingEdid = false;
-                if (matchIdx >= 0) {
-                    const OutputEntryIdentity matchedId = identityOf(outputsArr.at(matchIdx).toObject());
-                    if (matchedId.serial.isEmpty() && !matchedId.name.isEmpty() && matchedId.name != screen.name) {
-                        const bool belongsToConnectedSibling =
-                            std::ranges::any_of(m_connected, [&](const ConnectedScreen& other) {
-                                return other.name == matchedId.name;
-                            });
-                        if (belongsToConnectedSibling) {
-                            matchedSiblingEdid = true;
-                            matchIdx = -1;
-                        }
-                    }
-                }
-                if (matchIdx >= 0) {
-                    QJsonObject existing = outputsArr.at(matchIdx).toObject();
+                const ScreenEntryPlace place =
+                    screenEntryPlace(screenIdentitiesOf(outputsArr), identityOf(screen), connected);
+                if (place.index >= 0) {
+                    QJsonObject existing = outputsArr.at(place.index).toObject();
                     existing.insert(QStringLiteral("nightLight"), targetNightLight);
-                    outputsArr.replace(matchIdx, existing);
+                    outputsArr.replace(place.index, existing);
                 } else {
-                    QJsonObject shortEntry;
-                    shortEntry.insert(QStringLiteral("name"), screen.name);
-                    const bool hasUniqueSerial = !screen.serial.isEmpty() && !isSerialShared(screen);
-                    const bool writeConnectorOnly =
-                        !hasUniqueSerial && !matchedSiblingEdid && isMakeModelShared(screen);
-                    if (!writeConnectorOnly) {
-                        if (!screen.make.isEmpty()) {
-                            shortEntry.insert(QStringLiteral("make"), screen.make);
+                    QJsonObject shortEntry{{QStringLiteral("name"), place.identity.name}};
+                    const auto insertText = [&shortEntry](const QString& key, const QString& text) {
+                        if (!text.isEmpty()) {
+                            shortEntry.insert(key, text);
                         }
-                        if (!screen.model.isEmpty()) {
-                            shortEntry.insert(QStringLiteral("model"), screen.model);
-                        }
-                        if (hasUniqueSerial) {
-                            shortEntry.insert(QStringLiteral("serial"), screen.serial);
-                        }
-                    }
+                    };
+                    insertText(QStringLiteral("make"), place.identity.make);
+                    insertText(QStringLiteral("model"), place.identity.model);
+                    insertText(QStringLiteral("serial"), place.identity.serial);
                     shortEntry.insert(QStringLiteral("nightLight"), targetNightLight);
                     outputsArr.append(shortEntry);
                 }
             }
 
             if (profIdx >= 0) {
+                QJsonArray profiles = root.value(QLatin1String("displayProfiles")).toArray();
                 QJsonObject profObj = profiles.at(profIdx).toObject();
                 profObj.insert(QStringLiteral("outputs"), outputsArr);
                 profiles.replace(profIdx, profObj);
@@ -513,9 +390,9 @@ bool NightLightScreensDomain::loadSavedValues(QHash<QString, bool>& outSaved, QS
         return false;
     }
     const QJsonArray outputsArr = activeOutputsArray(root);
+    const QList<ScreenIdentity> entries = screenIdentitiesOf(outputsArr);
     for (const ConnectedScreen& screen : m_connected) {
-        const qsizetype matchIdx =
-            findMatchingOutputIndex(outputsArr, screen.name, screen.make, screen.model, screen.serial);
+        const qsizetype matchIdx = matchingScreenEntry(entries, identityOf(screen));
         if (matchIdx >= 0) {
             const QJsonObject obj = outputsArr.at(matchIdx).toObject();
             const QJsonValue nlVal = obj.value(QLatin1String("nightLight"));
@@ -535,25 +412,9 @@ bool NightLightScreensDomain::effectiveNightLight(const QString& name) const
     return m_savedValues.value(name, true);
 }
 
-bool NightLightScreensDomain::isSerialShared(const ConnectedScreen& screen) const
+ScreenIdentity NightLightScreensDomain::identityOf(const ConnectedScreen& screen)
 {
-    if (screen.serial.isEmpty()) {
-        return false;
-    }
-    return std::ranges::any_of(m_connected, [&](const ConnectedScreen& other) {
-        return other.name != screen.name && other.make == screen.make && other.model == screen.model
-            && other.serial == screen.serial;
-    });
-}
-
-bool NightLightScreensDomain::isMakeModelShared(const ConnectedScreen& screen) const
-{
-    if (screen.make.isEmpty() && screen.model.isEmpty()) {
-        return false;
-    }
-    return std::ranges::any_of(m_connected, [&](const ConnectedScreen& other) {
-        return other.name != screen.name && other.make == screen.make && other.model == screen.model;
-    });
+    return ScreenIdentity{.name = screen.name, .make = screen.make, .model = screen.model, .serial = screen.serial};
 }
 
 void NightLightScreensDomain::pruneStagedOverrides()

@@ -141,6 +141,8 @@ add_library(phosphor_control_module_core STATIC
     pointerpagecontroller.h
     privacypagecontroller.cpp
     privacypagecontroller.h
+    screenentries.cpp
+    screenentries.h
     sessionpagecontroller.cpp
     sessionpagecontroller.h
     startupdomain.cpp
