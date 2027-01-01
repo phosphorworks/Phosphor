@@ -242,6 +242,7 @@ struct ShmWindow
     xdg_surface* xdgSurface = nullptr;
     xdg_toplevel* toplevel = nullptr;
     wl_subsurface* subsurface = nullptr;
+    xdg_popup* popup = nullptr;
     wl_shm_pool* pool = nullptr;
     wl_buffer* buffer = nullptr;
     void* mapped = nullptr;
@@ -289,6 +290,25 @@ struct ShmWindow
         wl_surface_commit(parent.surface);
         client.pump(comp);
         return isShown;
+    }
+
+    /// Maps the surface as a popup of @p parent at @p at.
+    bool createPopup(ShmClient& client, Compositor& comp, const ShmWindow& parent, const RectI& at, std::uint32_t argb)
+    {
+        surface = wl_compositor_create_surface(client.compositor);
+        xdgSurface = xdg_wm_base_get_xdg_surface(client.wmBase, surface);
+        static constexpr xdg_surface_listener xsListener{&ShmWindow::onXdgConfigure};
+        xdg_surface_add_listener(xdgSurface, &xsListener, this);
+        xdg_positioner* const positioner = xdg_wm_base_create_positioner(client.wmBase);
+        xdg_positioner_set_size(positioner, at.width, at.height);
+        xdg_positioner_set_anchor_rect(positioner, at.x, at.y, 1, 1);
+        xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+        xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+        popup = xdg_surface_get_popup(xdgSurface, parent.xdgSurface, positioner);
+        xdg_positioner_destroy(positioner);
+        wl_surface_commit(surface);
+        client.pump(comp);
+        return show(client, comp, at.width, at.height, argb);
     }
 
     bool show(ShmClient& client, Compositor& comp, std::int32_t w, std::int32_t h, std::uint32_t argb,
@@ -382,6 +402,10 @@ struct ShmWindow
             wl_shm_pool_destroy(p);
         }
         extraPools.clear();
+        if (popup) {
+            xdg_popup_destroy(popup);
+            popup = nullptr;
+        }
         if (toplevel) {
             xdg_toplevel_destroy(toplevel);
             toplevel = nullptr;
@@ -691,6 +715,447 @@ void makeWindowsHdr(Compositor& comp)
     return {};
 }
 
+/// How the desktop moves while a window has an animation of its own.
+enum class DesktopMove {
+    None,
+    Strip,
+    ParkedStrip, ///< The layout has the window out of view already, and the strip still shows it.
+    Switch,
+    Peek,
+    Cube,
+    Overview3D,
+};
+
+/// What is around the window of AnimatedWindow.
+enum class WindowLook {
+    Plain,
+    Decorated, ///< With a title bar, a border and a shadow
+    Chain, ///< With a pack that draws into the picture of the window
+    Glass, ///< The client blurs what is behind a part of it.
+    Chips, ///< With the chips of its tabs
+    Frame, ///< With a title bar and a border that no pack draws, and dimmed without the focus
+    Subsurface, ///< A part of the window is a subsurface.
+    Popup, ///< With an open menu
+    Pair, ///< A window that is farther away covers a part of it in the stack.
+    GlassPair, ///< As Pair, and the farther window blurs what is behind it.
+};
+
+/// The picture of a desktop with a window in the middle of an animation, and where it shows the desktop.
+struct AnimatedDesktop
+{
+    QImage picture;
+    QPoint shift; ///< Of the desktop in the picture
+    QRectF face; ///< The place of the desktop in the picture, when it is a side of the cube or a card
+    bool hasShaderOnMesh = false; ///< A shader draws the wobble. The input and the damage of the window follow it.
+    QByteArray problem; ///< Why there is no picture
+};
+
+/// One window on a PackScene that starts @p animation, and a desktop that starts @p move while that animation runs.
+struct AnimatedWindow
+{
+    PackScene scene;
+    SurfaceDecorationController decorations;
+    std::array<ShmWindow, 2> windows;
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+    ext_background_effect_surface_v1* effect = nullptr;
+#endif
+    ViewId view;
+    WorkspaceId other;
+    ViewId farther; ///< The other window of a pair
+    OverviewStripPlace stripPlace;
+    static constexpr RectI kFrame{60, 60, 90, 60};
+    static constexpr RectI kFartherFrame{95, 85, 90, 60};
+
+    ~AnimatedWindow()
+    {
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+        if (effect) {
+            ext_background_effect_surface_v1_destroy(effect);
+        }
+#endif
+        // A popup goes before its window.
+        std::ranges::for_each(windows | std::views::reverse, &ShmWindow::destroy);
+        decorations.detach();
+    }
+
+    static QString packOf(const QString& animation)
+    {
+        return animation == QLatin1StringView("pack open") ? QStringLiteral("dissolve")
+            : animation == QLatin1StringView("pack morph") ? QStringLiteral("window-morph")
+            : animation == QLatin1StringView("pack move")  ? QStringLiteral("wobble")
+                                                           : QStringLiteral("none");
+    }
+
+    bool open(const QString& animation, WindowLook look, bool isFloating, bool isHdr)
+    {
+        const QString pack = packOf(animation);
+        if (!scene.init(isHdr, pack == QLatin1StringView("none") ? QStringList{} : QStringList{pack})) {
+            return false;
+        }
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.3f, 0.35f, 0.4f, 1.0f});
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+        indicator.enabled = look == WindowLook::Chips;
+        indicator.style = TabIndicatorStyle::Chips;
+        indicator.edge = TabIndicatorEdge::Left;
+        comp.setTabIndicatorConfig(indicator);
+        if (look == WindowLook::Frame) {
+            setPlainServerStyle(comp, 4);
+            WindowBehaviorConfig behavior = comp.windowBehaviorConfig();
+            behavior.inactiveDimStrength = 0.5f;
+            behavior.inactiveDimDurationMs = 0;
+            comp.setWindowBehaviorConfig(behavior);
+        } else if (look == WindowLook::Decorated) {
+            setPlainServerStyle(comp, 4);
+            DecorationStyle style = comp.decorationStyle();
+            style.shadowEnabled = true;
+            style.shadowColor = {0.0f, 0.0f, 0.0f, 1.0f};
+            comp.setDecorationStyle(style);
+            (void)decorations.requestBakePack(QStringLiteral("border"));
+            (void)decorations.requestBakePack(QStringLiteral("shadow"));
+        } else if (look == WindowLook::Chain) {
+            PhosphorSurfaceShaders::DecorationProfile profile;
+            profile.chain = QStringList{QStringLiteral("border"), QStringLiteral("opacity-tint")};
+            PhosphorSurfaceShaders::DecorationProfileTree tree;
+            tree.setOverride(QStringLiteral("window"), profile);
+            decorations.setDecorationTree(tree);
+            (void)decorations.requestBakePack(QStringLiteral("border"));
+            (void)decorations.requestBakePack(QStringLiteral("opacity-tint"));
+        }
+        if (!scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000))) {
+            return false;
+        }
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.blurEnabled = look == WindowLook::Glass || look == WindowLook::Chips || look == WindowLook::GlassPair;
+        cfg.blurRadiusPx = 4;
+        cfg.blurStrength = 1.0f;
+        cfg.blurBrightness = 1.6f; // The desktop has one color, so this shows where the blur is.
+        comp.setEffectsConfig(cfg);
+        std::uint32_t alpha = look == WindowLook::Glass ? 0x60u : 0xFFu;
+        const auto paint = [&alpha](std::int32_t x, std::int32_t y) -> std::uint32_t {
+            const auto part = [alpha](std::int32_t value) {
+                return static_cast<std::uint32_t>(value) * alpha / 255u;
+            };
+            const bool isOdd = (x / 10 + y / 10) % 2 != 0;
+            return alpha << 24u | part(isOdd ? 230 : 40 + x) << 16u | part(60 + 2 * y) << 8u | part(isOdd ? 30 : 180);
+        };
+        std::array<ViewId, 2> views;
+        const bool isPair = look == WindowLook::Pair || look == WindowLook::GlassPair;
+        const std::size_t count = look == WindowLook::Chips || isPair ? 2 : 1;
+        for (std::size_t i = 0; i < count; ++i) {
+            alpha = look == WindowLook::GlassPair && i == 1 ? 0x60u : alpha;
+            if (!windows[i].createAndMap(scene.client, comp, kFrame.width, kFrame.height, 0xFF808080u)
+                || !windows[i].commitPainted(scene.client, comp, kFrame.width, kFrame.height,
+                                             RectI{0, 0, kFrame.width, kFrame.height}, paint)) {
+                return false;
+            }
+            views[i] = comp.stackingOrder().back();
+            comp.setViewFloating(views[i], isFloating);
+            comp.setViewServerDecorations(views[i], look == WindowLook::Decorated || look == WindowLook::Frame);
+            if (isPair && alpha == 0xFFu) {
+                wl_region* const region = wl_compositor_create_region(scene.client.compositor);
+                wl_region_add(region, 0, 0, kFrame.width, kFrame.height);
+                wl_surface_set_opaque_region(windows[i].surface, region);
+                wl_region_destroy(region);
+                wl_surface_commit(windows[i].surface);
+                scene.client.pump(comp);
+            }
+            if (!comp.setViewGeometry(views[i], isPair && i == 1 ? kFartherFrame : kFrame, false, true, true)) {
+                return false;
+            }
+        }
+        view = views[isPair ? 0 : count - 1];
+        farther = isPair ? views[1] : ViewId{};
+        if (look == WindowLook::Popup
+            && !windows[1].createPopup(scene.client, comp, windows[0], RectI{20, 15, 40, 30}, 0xFF20C060u)) {
+            return false;
+        }
+        if (look == WindowLook::Subsurface
+            && !windows[1].createSubsurface(scene.client, comp, windows[0], 40, 30, 0xFF20C060u)) {
+            return false;
+        }
+        if (look == WindowLook::Chips) {
+            const TabGroupId group = comp.createTabGroup(views[0]);
+            if (!comp.addViewToTabGroup(group, view) || !comp.activateTabInGroup(group, view)) {
+                return false;
+            }
+        }
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+        if (look == WindowLook::Glass || look == WindowLook::GlassPair) {
+            wl_surface* const surface = windows[look == WindowLook::GlassPair ? 1 : 0].surface;
+            effect = ext_background_effect_manager_v1_get_background_effect(scene.client.backgroundEffects, surface);
+            wl_region* const region = wl_compositor_create_region(scene.client.compositor);
+            wl_region_add(region, 10, 10, 50, 40);
+            ext_background_effect_surface_v1_set_blur_region(effect, region);
+            wl_region_destroy(region);
+            wl_surface_commit(surface);
+        }
+#endif
+        scene.client.pump(comp);
+        comp.focusView(ViewId{});
+        for (int i = 0; i < 4; ++i) {
+            if (scene.picture().isNull()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Starts the animation. It runs for a second.
+    bool animate(const QString& animation)
+    {
+        Compositor& comp = scene.comp;
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 1000;
+        cfg.layoutTransitionMs = 1000;
+        cfg.workspaceSwitchMs = 400;
+        cfg.wobblyEnabled = animation == QLatin1StringView("wobble") || animation == QLatin1StringView("pack move");
+        comp.setEffectsConfig(cfg);
+        const QString pack = packOf(animation);
+        for (const QString& path :
+             {PhosphorAnimation::ProfilePaths::WindowOpen, PhosphorAnimation::ProfilePaths::WindowMove,
+              PhosphorAnimation::ProfilePaths::ScrollingView, PhosphorAnimation::ProfilePaths::DesktopPeek,
+              PhosphorAnimation::ProfilePaths::DesktopSwitch}) {
+            assignPack(scene.motion, path, QStringLiteral("none"));
+        }
+        assignMorphPack(scene.motion, animation == QLatin1StringView("pack morph") ? pack : QStringLiteral("none"));
+        if (animation == QLatin1StringView("pack open")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowOpen, pack);
+        } else if (animation == QLatin1StringView("pack move")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowMove, pack);
+        }
+        scene.controller.syncCompositorFlags();
+        if (animation == QLatin1StringView("none")) {
+            return true;
+        }
+        if (animation == QLatin1StringView("open") || animation == QLatin1StringView("pack open")) {
+            comp.startViewTransform2D(view, 0.5f, 0.5f, 0.3f, 1000);
+            return comp.activeTransform2DForView(view) != nullptr;
+        }
+        if (animation == QLatin1StringView("morph") || animation == QLatin1StringView("pack morph")) {
+            return comp.setViewGeometry(view, RectI{80, 50, 110, 80}, false)
+                && comp.activeLayoutCrossfadeForView(view) != nullptr;
+        }
+        if (animation == QLatin1StringView("morph away")) {
+            return comp.setViewGeometry(view, RectI{PackScene::kWidth + 20, 50, 90, 60}, false)
+                && comp.activeLayoutCrossfadeForView(view) != nullptr;
+        }
+        if (animation == QLatin1StringView("tilted morph")
+            && !comp.setViewGeometry(view, RectI{80, 50, 110, 80}, false)) {
+            return false;
+        }
+        if (animation == QLatin1StringView("tilt") || animation == QLatin1StringView("tilted morph")) {
+            Transform3DState tilt;
+            tilt.view = view;
+            tilt.active = true;
+            tilt.rotateYDeg = 35.0f;
+            tilt.rotateXDeg = 15.0f;
+            tilt.cameraDistancePx = 300.0f;
+            comp.setViewTransform3D(view, tilt);
+            if (farther.isValid()) {
+                tilt.view = farther;
+                tilt.translateZ = -60.0f;
+                comp.setViewTransform3D(farther, tilt);
+            }
+            return comp.activeTransform3DForView(view) != nullptr;
+        }
+        comp.setHeldMoveAnimationEnabled(true);
+        comp.beginHeldMove(view, 105.0, 70.0);
+        for (int step = 1; step <= 3; ++step) {
+            advanceSim(comp, scene.simNs, 8);
+            const RectI moved = kFrame.translated(8 * step, 5 * step);
+            if (!comp.setViewGeometry(view, moved, false, true, true)) {
+                return false;
+            }
+            comp.updateHeldMove(view, moved, 105.0 + 8 * step, 70.0 + 5 * step);
+        }
+        return comp.activeWobblyForView(view) != nullptr;
+    }
+
+    /// Lets the animation run for a while, and the desktop moves in the last part of it.
+    AnimatedDesktop run(const QString& animation, WindowLook look, bool isFloating, bool isHdr, DesktopMove move)
+    {
+        const auto fail = [](const char* problem) {
+            return AnimatedDesktop{.picture = {},
+                                   .shift = {},
+                                   .face = {},
+                                   .hasShaderOnMesh = false,
+                                   .problem = problem};
+        };
+        if (!open(animation, look, isFloating, isHdr)) {
+            return fail("no window");
+        }
+        Compositor& comp = scene.comp;
+        const QImage still = scene.picture();
+        if (!animate(animation)) {
+            return fail("no animation");
+        }
+        advanceSim(comp, scene.simNs, 60);
+        if (look != WindowLook::Subsurface) { // That look has the first frame of its animation on the moving desktop.
+            (void)scene.picture();
+        }
+        const bool isStrip = move == DesktopMove::Strip || move == DesktopMove::ParkedStrip;
+        if (move == DesktopMove::ParkedStrip) {
+            const RectI frame = comp.viewFrameGeometry(view);
+            stripPlace = {.view = view, .x = frame.x, .y = frame.y};
+            comp.applyTransactionViewGeometry(view, RectI{5, 5000, kFrame.width, kFrame.height},
+                                              /*cropLateClient=*/false);
+            comp.setPlacementObserver(PlacementObserver{
+                .userData = &stripPlace,
+                .stripPlaces =
+                    [](void* place, OutputId, std::vector<OverviewStripPlace>& out) {
+                        out.push_back(*static_cast<const OverviewStripPlace*>(place));
+                    },
+            });
+        }
+        if (move == DesktopMove::Switch) {
+            other = comp.createWorkspace("other");
+            if (!comp.activateWorkspace(other) || !comp.isWorkspaceStreamActive()) {
+                return fail("no switch");
+            }
+        } else if (isStrip) {
+            scene.motion.tickOutputClock(scene.out, scene.simNs, 60.0);
+            if (!scene.motion.applyStripBatchDelta({scene.out}, 60.0, /*verticalAxis=*/false,
+                                                   RectI{0, 0, PackScene::kWidth, PackScene::kHeight})) {
+                return fail("no scroll");
+            }
+        }
+        advanceSim(comp, scene.simNs, 40);
+        if (isStrip) {
+            (void)scene.motion.advanceStripAnimations(comp, scene.simNs);
+        } else if (move == DesktopMove::Peek) {
+            comp.setDesktopPeek(true);
+        } else if (move == DesktopMove::Cube) {
+            comp.setWorkspaceCube(true);
+        } else if (move == DesktopMove::Overview3D) {
+            comp.setWorkspaceOverview3D(true);
+        }
+        if (look == WindowLook::Frame) {
+            // An update of the decoration can put the content above the old picture, with the dimming between the two.
+            const SurfaceHot* const content = comp.surfaces().hot(comp.views().hot(view)->surface);
+            comp.scene().raiseToTop(content->containerNode);
+        }
+        AnimatedDesktop result;
+        result.picture = scene.picture();
+        if (move == DesktopMove::None && animation != QLatin1StringView("none")
+            && exactDifference(result.picture, still, 20).isEmpty()) {
+            return fail("the animation changes nothing");
+        }
+        const WobblyMesh* const mesh = comp.activeWobblyForView(view);
+        result.hasShaderOnMesh = mesh && mesh->shaderOutputs != 0;
+        const RectI whole{0, 0, PackScene::kWidth, PackScene::kHeight};
+        if (isStrip) {
+            result.shift.setX(isFloating ? 0 : static_cast<int>(std::lround(scene.motion.stripOffset({scene.out}))));
+            if (!comp.activeStripScrollForOutput(scene.out) || (!isFloating && result.shift.isNull())) {
+                return fail("the strip stands still");
+            }
+        } else if (move == DesktopMove::Switch) {
+            std::vector<WorkspaceStreamTile> tiles;
+            comp.workspaceStream().computeSwitchSlideLayout(whole, tiles);
+            if (tiles.empty() || tiles.front().dstRect.x == 0) {
+                return fail("the workspace stands still");
+            }
+            result.shift.setX(tiles.front().dstRect.x);
+        } else if (move == DesktopMove::Cube || move == DesktopMove::Overview3D) {
+            std::vector<WorkspaceCubeFace> faces;
+            const std::vector<WorkspaceId> workspaces = comp.workspacesForOutput(scene.out);
+            const WorkspaceId active = comp.activeWorkspaceForOutput(scene.out);
+            if (move == DesktopMove::Cube) {
+                comp.workspaceStream().computeCubeFaces(workspaces, active, whole, faces);
+            } else {
+                comp.workspaceStream().computeOverview3DFaces(workspaces, active, whole, faces);
+            }
+            if (faces.size() != 1) {
+                return fail("not one workspace");
+            }
+            const Transform3DState& transform = faces.front().transform;
+            QPointF first;
+            QPointF last;
+            if (!transform.projectPoint(whole, 0.0, 0.0, first.rx(), first.ry())
+                || !transform.projectPoint(whole, whole.width, whole.height, last.rx(), last.ry())) {
+                return fail("the workspace is not in the picture");
+            }
+            result.face = QRectF(first, last);
+        }
+        if (scene.gpu.validationErrorCount() != 0) {
+            return fail("a validation error");
+        }
+        return result;
+    }
+};
+
+/// The first pixel of the window in @p moving that @p still does not have at the same place of the desktop.
+[[nodiscard]] QByteArray differenceOfDesktops(const AnimatedDesktop& moving, const AnimatedDesktop& still)
+{
+    if (!moving.problem.isEmpty() || !still.problem.isEmpty()) {
+        return moving.problem + still.problem;
+    }
+    if (moving.hasShaderOnMesh != still.hasShaderOnMesh) {
+        return QByteArrayLiteral("the compositor does not know who draws the wobble");
+    }
+    const QImage& now = moving.picture;
+    const QImage& rest = still.picture;
+    if (now.isNull() || now.size() != rest.size()) {
+        return QByteArrayLiteral("no picture");
+    }
+    if (moving.face.isEmpty()) {
+        // Only the places that both pictures show
+        QImage expected = now;
+        for (int y = 0; y < now.height(); ++y) {
+            for (int x = 0; x < now.width(); ++x) {
+                const QPoint at = QPoint(x, y) - moving.shift;
+                if (rest.rect().contains(at)) {
+                    expected.setPixelColor(x, y, rest.pixelColor(at));
+                }
+            }
+        }
+        return exactDifference(now, expected, 3);
+    }
+    // The desktop is smaller, so each pixel is between those around its place.
+    constexpr int kCorner = 9; // A card has round corners.
+    const auto differs = [&](int x, int y) {
+        const double restX = (x + 0.5 - moving.face.x()) * rest.width() / moving.face.width();
+        const double restY = (y + 0.5 - moving.face.y()) * rest.height() / moving.face.height();
+        const QRect around =
+            QRect(static_cast<int>(restX) - 2, static_cast<int>(restY) - 2, 5, 5).intersected(rest.rect());
+        const QColor seen = now.pixelColor(x, y);
+        for (const auto channel : {&QColor::red, &QColor::green, &QColor::blue}) {
+            int low = 255;
+            int high = 0;
+            for (int ry = around.top(); ry <= around.bottom(); ++ry) {
+                for (int rx = around.left(); rx <= around.right(); ++rx) {
+                    const int value = (rest.pixelColor(rx, ry).*channel)();
+                    low = std::min(low, value);
+                    high = std::max(high, value);
+                }
+            }
+            const int value = (seen.*channel)();
+            if (value < low - 8 || value > high + 8) {
+                return true;
+            }
+        }
+        return false;
+    };
+    // The picture of a card has fewer pixels than the desktop, so an edge or a thin line can be one of them off.
+    const int size = moving.face.width() < rest.width() * 0.8 ? 3 : 1;
+    const QRect inner = moving.face.toAlignedRect().adjusted(kCorner, kCorner, -kCorner, -kCorner);
+    for (int y = inner.top(); y + size - 1 <= inner.bottom(); ++y) {
+        for (int x = inner.left(); x + size - 1 <= inner.right(); ++x) {
+            bool isDifferent = true;
+            for (int i = 0; isDifferent && i < size * size; ++i) {
+                isDifferent = differs(x + i % size, y + i / size);
+            }
+            if (isDifferent) {
+                return QByteArray::number(x) + ", " + QByteArray::number(y) + ": not as on the desktop at rest";
+            }
+        }
+    }
+    return {};
+}
+
 } // namespace
 
 class Phase12AnimationPacksTest : public QObject
@@ -698,6 +1163,97 @@ class Phase12AnimationPacksTest : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    void aWindowKeepsItsAnimationOnAMovingDesktop_data()
+    {
+        QTest::addColumn<QString>("animation");
+        QTest::addColumn<WindowLook>("look");
+        QTest::addColumn<bool>("isFloating");
+        QTest::addColumn<bool>("isHdr");
+        QTest::addColumn<DesktopMove>("move");
+        const auto add = [](const char* animation, WindowLook look, bool isFloating, bool isHdr, DesktopMove move) {
+            static constexpr std::array kMoves{"still", "strip", "parked strip", "switch",
+                                               "peek",  "cube",  "3D overview"};
+            static constexpr std::array kLooks{"plain", "decorated",  "chain", "glass", "chips",
+                                               "frame", "subsurface", "popup", "pair",  "glass pair"};
+            QTest::addRow("%s, %s, %s%s%s", animation, kMoves[static_cast<std::size_t>(move)],
+                          kLooks[static_cast<std::size_t>(look)], isFloating ? ", floating" : "", isHdr ? ", HDR" : "")
+                << QString::fromLatin1(animation) << look << isFloating << isHdr << move;
+        };
+        for (const char* const animation :
+             {"none", "open", "morph", "tilt", "wobble", "pack open", "pack morph", "pack move"}) {
+            for (const DesktopMove move : {DesktopMove::Strip, DesktopMove::Switch}) {
+                add(animation, WindowLook::Plain, false, false, move);
+                add(animation, WindowLook::Decorated, false, false, move);
+            }
+            for (const DesktopMove move : {DesktopMove::Peek, DesktopMove::Cube, DesktopMove::Overview3D}) {
+                add(animation, WindowLook::Decorated, false, false, move);
+            }
+            add(animation, WindowLook::Chain, false, false, DesktopMove::Strip);
+            add(animation, WindowLook::Decorated, true, false, DesktopMove::Strip);
+            add(animation, WindowLook::Plain, false, true, DesktopMove::Strip);
+            add(animation, WindowLook::Decorated, false, true, DesktopMove::Switch);
+        }
+        for (const char* const animation :
+             {"none", "open", "morph", "tilt", "wobble", "pack open", "pack morph", "pack move"}) {
+            add(animation, WindowLook::Glass, false, false, DesktopMove::Strip);
+            add(animation, WindowLook::Glass, true, false, DesktopMove::Strip);
+            add(animation, WindowLook::Glass, false, true, DesktopMove::Switch);
+        }
+        for (const DesktopMove move : {DesktopMove::Strip, DesktopMove::Switch}) {
+            add("tilt", WindowLook::Pair, false, false, move);
+            add("tilt", WindowLook::GlassPair, false, false, move);
+            add("tilted morph", WindowLook::Plain, false, false, move);
+            add("morph away", WindowLook::Plain, false, false, move);
+            add("morph", WindowLook::Frame, false, false, move);
+            add("morph", WindowLook::Popup, false, false, move);
+            add("open", WindowLook::Popup, false, false, move);
+            add("wobble", WindowLook::Subsurface, false, false, move);
+            add("pack move", WindowLook::Subsurface, false, false, move);
+        }
+        for (const char* const animation : {"none", "open", "tilt", "pack open"}) {
+            add(animation, WindowLook::Plain, false, false, DesktopMove::ParkedStrip);
+            add(animation, WindowLook::Decorated, false, false, DesktopMove::ParkedStrip);
+        }
+        for (const DesktopMove move : {DesktopMove::Switch, DesktopMove::Peek, DesktopMove::Cube}) {
+            add("tilt", WindowLook::GlassPair, true, false, move); // The blur of a floating window is live.
+            add("morph", WindowLook::Glass, true, false, move);
+        }
+        add("none", WindowLook::Chips, false, false, DesktopMove::Strip);
+        add("morph", WindowLook::Chips, false, false, DesktopMove::Strip);
+        add("morph", WindowLook::Chips, false, false, DesktopMove::Switch);
+    }
+
+    /// The same moment of an animation looks the same on a desktop that moves and on one that stands still.
+    void aWindowKeepsItsAnimationOnAMovingDesktop()
+    {
+        QFETCH(const QString, animation);
+        QFETCH(const WindowLook, look);
+        QFETCH(const bool, isFloating);
+        QFETCH(const bool, isHdr);
+        QFETCH(const DesktopMove, move);
+#ifndef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+        if (look == WindowLook::Glass || look == WindowLook::GlassPair) {
+            QSKIP("Built without ext-background-effect-v1");
+        }
+#endif
+        std::array<AnimatedDesktop, 2> desktops;
+        for (const std::size_t i : {0u, 1u}) {
+            AnimatedWindow window;
+            if (!window.scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+                QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + window.scene.gpu.lastError()));
+            }
+            desktops[i] = window.run(animation, look, isFloating, isHdr, i == 0 ? DesktopMove::None : move);
+        }
+        const QByteArray difference = differenceOfDesktops(desktops[1], desktops[0]);
+        if (!difference.isEmpty() && qEnvironmentVariableIsSet("PHOSPHOR_TEST_PICTURES")) {
+            const QString base = qEnvironmentVariable("PHOSPHOR_TEST_PICTURES") + QLatin1Char('/')
+                + QString::fromLatin1(QTest::currentDataTag()).replace(QLatin1Char(' '), QLatin1Char('-'));
+            desktops[0].picture.save(base + QStringLiteral("-still.png"));
+            desktops[1].picture.save(base + QStringLiteral("-moving.png"));
+        }
+        QVERIFY2(difference.isEmpty(), difference.constData());
+    }
+
     void allNinetyFourBundledAnimationPacksBakeOffMainThread()
     {
         ScopedTestEnv env;

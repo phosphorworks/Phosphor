@@ -3535,7 +3535,7 @@ void TestPhase14Workspaces::universalWindowGroupsDragMergeAndTearOff()
             std::pmr::vector<QuadDrawItem> draws(arena.resource());
             const OutputHot& shownOn = *comp.outputs().hot(dp1);
             comp.appendTabIndicatorDraws(shownOn, shownOn.fractionalScale, gid, shiftX, 0, draws,
-                                         /*blurredBelow=*/false, /*anyWorkspace=*/true);
+                                         /*blurredBelow=*/false, WindowPicture::Overview);
             return std::vector<QuadDrawItem>(draws.begin(), draws.end());
         };
         const std::vector<QuadDrawItem> still = offscreen(0);

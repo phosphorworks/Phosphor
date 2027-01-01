@@ -686,7 +686,7 @@ bool Scene::setBlurParams(NodeId id, const BlurParams& params)
 }
 
 void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vector<DrawListEntry>& out,
-                    const RectI& crop, FlattenCull cull) const
+                    const RectI& crop, FlattenCull cull, FlattenRoot root) const
 {
     PHOSPHOR_ZONE_SCOPED_N("Scene::flatten");
     out.clear();
@@ -725,7 +725,8 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
         }
 
         const NodeHot* const h = m_nodes.hot(frame.node);
-        if (!h || !hasNodeFlag(h->flags, NodeFlags::Enabled)) {
+        const bool isShownRoot = root == FlattenRoot::Always && frame.node == subtreeRoot;
+        if (!h || !(isShownRoot || hasNodeFlag(h->flags, NodeFlags::Enabled))) {
             continue;
         }
         if (hasNodeFlag(h->flags, NodeFlags::InFrontOfLayer) && !frame.frontDone && frame.node != subtreeRoot) {

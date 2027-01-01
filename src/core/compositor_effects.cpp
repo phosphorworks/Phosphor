@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <span>
 #include <cmath>
 
 namespace Phosphor {
@@ -230,54 +231,6 @@ void appendScreenEntry(const Compositor& compositor, const DrawListEntry& e, con
     }
     pass.hasLiveBlur = true;
     pass.draws.push_back(item);
-}
-
-/// Adds the blur behind a window to the picture of a desktop. @p e is the blur node at its own place, and the picture
-/// shows it moved by (@p shiftX, @p shiftY). @p outClips gets the parts of the blur.
-void appendBlurDraws(const Compositor& compositor, const DrawListEntry& e, std::int32_t shiftX, std::int32_t shiftY,
-                     const OutputHot& output, double effScale, std::pmr::vector<QuadDrawItem>& outDraws,
-                     std::pmr::vector<RectI>& outClips) noexcept
-{
-    if (!e.blur.isActive() || e.opacity <= 0.0f) {
-        return;
-    }
-    DrawListEntry moved = e;
-    moved.globalGeometry = e.globalGeometry.translated(shiftX, shiftY);
-    if (!e.cutoutGlobalGeometry.isEmpty()) {
-        moved.cutoutGlobalGeometry = e.cutoutGlobalGeometry.translated(shiftX, shiftY);
-    }
-    QuadDrawItem item = scaledDrawItem(moved, output.logicalGeometry, effScale, /*analyticShadows=*/false);
-    if (item.dstPixels.isEmpty()) {
-        return;
-    }
-    item.op = DrawOpKind::BlurBackdrop;
-    item.opaque = false;
-    item.blur = e.blur;
-    // The static backdrop has the size of the output, also for a smaller picture.
-    const double blurScale = e.blur.optimizedStaticBackdrop ? output.fractionalScale : effScale;
-    item.blur.radiusPx = static_cast<std::uint16_t>(
-        std::clamp<long>(std::lround(static_cast<double>(e.blur.radiusPx) * blurScale), 1, 64));
-    linkBlurMask(compositor, e, item);
-    BlurRectList parts;
-    collectBlurLogicalRects(compositor, e, e.globalGeometry, parts, /*isAtRest=*/true);
-    BlurRectList clips;
-    for (std::size_t i = 0; i < parts.size(); ++i) {
-        const RectI clip =
-            logicalToOutputPixelsUnclamped(parts[i].translated(shiftX, shiftY), output.logicalGeometry, effScale)
-                .intersected(item.dstPixels);
-        if (!clip.isEmpty()) {
-            clips.add(clip);
-        }
-    }
-    if (clips.isEmpty()) {
-        return;
-    }
-    item.blurClipRectOffset = static_cast<std::uint32_t>(outClips.size());
-    item.blurClipRectCount = static_cast<std::uint32_t>(clips.size());
-    for (std::size_t i = 0; i < clips.size(); ++i) {
-        outClips.push_back(clips[i]);
-    }
-    outDraws.push_back(item);
 }
 
 } // namespace
@@ -5201,7 +5154,7 @@ bool Compositor::hitTestTabIndicator(double globalX, double globalY, TabGroupId&
 }
 
 bool Compositor::tabIndicatorLayoutOn(const OutputHot& oh, TabGroupId gid, std::int32_t shiftX, std::int32_t shiftY,
-                                      RectI& outBar, std::vector<RectI>& outSegments, bool anyWorkspace) const
+                                      RectI& outBar, std::vector<RectI>& outSegments, WindowPicture picture) const
 {
     const TabGroupHot* const gh = m_tabGroups.hot(gid);
     const TabGroupCold* const gc = m_tabGroups.cold(gid);
@@ -5209,10 +5162,10 @@ bool Compositor::tabIndicatorLayoutOn(const OutputHot& oh, TabGroupId gid, std::
     if (!gh || !gc || gc->views.size() < 2 || hasIntegratedSsdTabStrip(gh->activeView)
         || (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(gh->activeView))
         || !(viewCropOn(gh->activeView, oh).isEmpty() || isViewShownOn(gh->activeView, oh))
-        || !computeTabIndicatorLayout(gid, outBar, outSegments, anyWorkspace)) {
+        || !computeTabIndicatorLayout(gid, outBar, outSegments, /*anyWorkspace=*/picture != WindowPicture::Screen)) {
         return false;
     }
-    if (!anyWorkspace) {
+    if (picture != WindowPicture::Overview) {
         const auto [dx, dy] = tabIndicatorMovement(gh->activeView);
         outBar = outBar.translated(dx, dy);
         for (RectI& segment : outSegments) {
@@ -5318,23 +5271,23 @@ bool Compositor::isGlassChip(const TabGroupHot& group, ViewId tab) const
 }
 
 void Compositor::appendTabChipBlurs(const OutputHot& oh, TabGroupId group, std::pmr::vector<DrawListEntry>& outEntries,
-                                    std::int32_t shiftX, std::int32_t shiftY, bool anyWorkspace) const
+                                    std::int32_t shiftX, std::int32_t shiftY, WindowPicture picture) const
 {
     RectI bar;
     std::vector<RectI> segments;
     if (m_sessionLocked || !m_tabIndicatorConfig.enabled
-        || !tabIndicatorLayoutOn(oh, group, shiftX, shiftY, bar, segments, anyWorkspace)) {
+        || !tabIndicatorLayoutOn(oh, group, shiftX, shiftY, bar, segments, picture)) {
         return;
     }
     const std::vector<ViewId>& tabs = m_tabGroups.cold(group)->views;
     for (std::size_t s = 0; s < segments.size() && s < tabs.size(); ++s) {
-        const RectI place = segments[s].translated(shiftX, shiftY);
-        if (!isGlassChip(*m_tabGroups.hot(group), tabs[s]) || !place.intersects(oh.logicalGeometry)) {
+        if (!isGlassChip(*m_tabGroups.hot(group), tabs[s])
+            || !segments[s].translated(shiftX, shiftY).intersects(oh.logicalGeometry)) {
             continue;
         }
         DrawListEntry entry;
         entry.kind = NodeKind::Blur;
-        entry.globalGeometry = place;
+        entry.globalGeometry = segments[s];
         entry.blur = blurParams(m_effectsConfig);
         entry.cornerRadii.fill(m_tabIndicatorConfig.chipRadiusPx);
         entry.crop = viewCropOn(m_tabGroups.hot(group)->activeView, oh);
@@ -5344,13 +5297,13 @@ void Compositor::appendTabChipBlurs(const OutputHot& oh, TabGroupId group, std::
 
 void Compositor::appendTabIndicatorDraws(const OutputHot& oh, double scale, TabGroupId group, std::int32_t shiftX,
                                          std::int32_t shiftY, std::pmr::vector<QuadDrawItem>& outDraws,
-                                         bool blurredBelow, bool anyWorkspace, const OverviewMove& move) const
+                                         bool blurredBelow, WindowPicture picture, const OverviewMove& move) const
 {
     std::vector<RectI> segments;
     RectI shiftedBar;
     if (m_sessionLocked || oh.pixelWidth <= 0 || oh.pixelHeight <= 0 || !m_tabIndicatorConfig.enabled
         || !tabIndicatorLayoutOn(oh, group, shiftX - move.scrollX, shiftY - move.scrollY, shiftedBar, segments,
-                                 anyWorkspace)) {
+                                 picture)) {
         return;
     }
     const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
@@ -5456,89 +5409,77 @@ void Compositor::appendTabIndicatorDraws(const OutputHot& oh, double scale, TabG
 
 void Compositor::appendWindowDraws(const OutputHot& oh, double scale, const ViewHot& window, std::int32_t shiftX,
                                    std::int32_t shiftY, std::pmr::vector<DrawListEntry>& scratch,
-                                   std::pmr::vector<QuadDrawItem>& outDraws, std::pmr::vector<RectI>* blurClips,
-                                   const OverviewMove& move, bool cropped, const RectI& area) const
+                                   const DrawLists& lists, WindowPicture picture, const OverviewMove& move,
+                                   bool cropped, const RectI& area) const
 {
     const NodeHot* const rootHot = m_scene.hot(window.viewRootNode);
     if (!rootHot) {
         return;
     }
-    const std::int32_t vx = rootHot->localGeometry.x + shiftX;
-    const std::int32_t vy = rootHot->localGeometry.y + shiftY;
+    const bool isAtRest = picture == WindowPicture::Overview;
+    // The window keeps its own coordinates, because its animations have them too. The picture shows another area.
+    const SceneView view{.area = oh.logicalGeometry.translated(-shiftX, -shiftY),
+                         .scale = scale,
+                         .staticBlurScale = oh.fractionalScale,
+                         .outputBit = oh.bitIndex,
+                         .isAtRest = isAtRest};
     // Content above the output can go down into it.
-    RectI localClip = oh.logicalGeometry.translated(move.scrollX - vx, move.scrollY - vy - move.lowered);
-    localClip.height += move.lowered;
+    RectI shownArea = view.area.translated(move.scrollX, move.scrollY - move.lowered);
+    shownArea.height += move.lowered;
     const RectI shownIn = !area.isEmpty() ? area : cropped ? rootHot->crop : RectI{};
-    const RectI crop = shownIn.isEmpty() ? RectI{} : shownIn.translated(-vx, -vy);
-    const std::int32_t scrollPxX = overviewPixel(move.scrollX, 0, scale);
-    const std::int32_t scrollPxY = overviewPixel(move.scrollY, 0, scale);
+    const RectI crop = shownIn.isEmpty() ? RectI{} : shownIn.translated(-shiftX, -shiftY);
+    OutputDamageRing::DamageList shownPx;
+    shownPx.add(logicalToOutputPixelsUnclamped(shownArea, view.area, scale).outset(2)); // For the rounding
+    const std::size_t first = lists.draws.size();
+    EntryDrawer drawer(*this, view, shownPx, lists);
     // The tab indicator is above the window and below its popups, as in a frame on the screen.
     bool indicatorPending = true;
     const auto appendIndicator = [&] {
-        if (std::exchange(indicatorPending, false)) {
-            if (blurClips) {
-                std::pmr::vector<DrawListEntry> chips(scratch.get_allocator());
-                appendTabChipBlurs(oh, window.tabGroup, chips, shiftX, shiftY, /*anyWorkspace=*/true);
-                for (DrawListEntry& chip : chips) {
-                    chip.crop = shownIn;
-                    appendBlurDraws(*this, chip, 0, 0, oh, scale, outDraws, *blurClips);
-                }
+        if (!std::exchange(indicatorPending, false)) {
+            return;
+        }
+        if (!isAtRest) {
+            std::pmr::vector<DrawListEntry> chips(scratch.get_allocator());
+            appendTabChipBlurs(oh, window.tabGroup, chips, shiftX, shiftY, picture);
+            for (DrawListEntry& chip : chips) {
+                chip.crop = crop;
+                (void)drawer.append(chip, /*isOpaque=*/false);
             }
-            const std::size_t first = outDraws.size();
-            appendTabIndicatorDraws(oh, scale, window.tabGroup, shiftX, shiftY, outDraws, blurClips != nullptr,
-                                    /*anyWorkspace=*/true, move);
-            for (std::size_t i = first; !crop.isEmpty() && i < outDraws.size(); ++i) {
-                outDraws[i].cropPixels = logicalToOutputPixelsUnclamped(shownIn, oh.logicalGeometry, scale);
-            }
+        }
+        const std::size_t firstOfIndicator = lists.draws.size();
+        appendTabIndicatorDraws(oh, scale, window.tabGroup, shiftX, shiftY, lists.draws, /*blurredBelow=*/!isAtRest,
+                                picture, move);
+        for (std::size_t i = firstOfIndicator; !crop.isEmpty() && i < lists.draws.size(); ++i) {
+            lists.draws[i].cropPixels = logicalToOutputPixelsUnclamped(shownIn, oh.logicalGeometry, scale);
         }
     };
-    NodeId child = rootHot->firstChild;
-    while (child.isValid()) {
-        const NodeHot* const ch = m_scene.hot(child);
-        if (ch && (blurClips || ch->kind != NodeKind::Blur) && ch->kind != NodeKind::Snapshot) {
-            m_scene.flatten(child, localClip, scratch, crop);
-            for (DrawListEntry& de : scratch) {
-                if (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(de.view, de.surface, de.ghost)) {
-                    continue;
-                }
-                if (isAboveTabIndicator(window, de)) {
-                    appendIndicator();
-                }
-                if (de.kind == NodeKind::Blur) {
-                    de.globalGeometry =
-                        de.globalGeometry.translated(rootHot->localGeometry.x, rootHot->localGeometry.y);
-                    if (!de.cutoutGlobalGeometry.isEmpty()) {
-                        de.cutoutGlobalGeometry =
-                            de.cutoutGlobalGeometry.translated(rootHot->localGeometry.x, rootHot->localGeometry.y);
-                    }
-                    if (!de.crop.isEmpty()) {
-                        de.crop = de.crop.translated(vx, vy);
-                    }
-                    de.opacity *= rootHot->opacity;
-                    appendBlurDraws(*this, de, shiftX, shiftY, oh, scale, outDraws, *blurClips);
-                    continue;
-                }
-                de.globalGeometry = de.globalGeometry.translated(vx, vy);
-                if (!de.cutoutGlobalGeometry.isEmpty()) {
-                    de.cutoutGlobalGeometry = de.cutoutGlobalGeometry.translated(vx, vy);
-                }
-                if (!de.crop.isEmpty()) {
-                    de.crop = de.crop.translated(vx, vy);
-                }
-                de.opacity *= rootHot->opacity;
-                const std::size_t next = outDraws.size();
-                appendDrawEntryScaled(*this, de, oh.logicalGeometry, scale, m_effectsConfig.analyticShadows, outDraws);
-                for (std::size_t i = next; i < outDraws.size(); ++i) {
-                    outDraws[i].dstPixels = outDraws[i].dstPixels.translated(-scrollPxX, -scrollPxY);
-                    if (!outDraws[i].cutoutPixels.isEmpty()) {
-                        outDraws[i].cutoutPixels = outDraws[i].cutoutPixels.translated(-scrollPxX, -scrollPxY);
-                    }
-                }
+    const std::int32_t scrollPxX = overviewPixel(move.scrollX, 0, scale);
+    const std::int32_t scrollPxY = overviewPixel(move.scrollY, 0, scale);
+    m_scene.flatten(window.viewRootNode, shownArea, scratch, crop,
+                    isAtRest ? FlattenCull::ByGeometry : FlattenCull::KeepDrawnElsewhere, FlattenRoot::Always);
+    for (const DrawListEntry& entry : scratch) {
+        if ((isAtRest && (entry.kind == NodeKind::Blur || entry.kind == NodeKind::Snapshot))
+            || (m_capturingWithoutPrivateViews
+                && isDrawEntryBlockedFromScreencast(entry.view, entry.surface, entry.ghost))) {
+            continue;
+        }
+        if (isAboveTabIndicator(window, entry)) {
+            appendIndicator();
+        }
+        const std::size_t next = lists.draws.size();
+        (void)drawer.append(entry, /*isOpaque=*/false);
+        for (std::size_t i = next; i < lists.draws.size(); ++i) {
+            QuadDrawItem& draw = lists.draws[i];
+            draw.dstPixels = draw.dstPixels.translated(-scrollPxX, -scrollPxY);
+            if (!draw.cutoutPixels.isEmpty()) {
+                draw.cutoutPixels = draw.cutoutPixels.translated(-scrollPxX, -scrollPxY);
             }
         }
-        child = ch ? ch->nextSibling : NodeId{};
     }
     appendIndicator();
+    if (!isAtRest) {
+        joinCrossfadeParts(std::span(lists.draws).subspan(first), rootHot->view);
+    }
 }
 
 void Compositor::appendTabDropTargetDraw(const OutputHot& oh, std::int32_t shiftX, std::int32_t shiftY,
@@ -6486,8 +6427,8 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
             }
             const auto appendCard = [&](const OverviewWindow& card) {
                 const std::size_t first = offPass.draws.size();
-                appendWindowDraws(*oh, effScale, *m_views.hot(card.view), 0, 0, childScratch, offPass.draws,
-                                  /*blurClips=*/nullptr);
+                appendWindowDraws(*oh, effScale, *m_views.hot(card.view), 0, 0, childScratch, drawListsOf(offPass),
+                                  WindowPicture::Overview);
                 for (std::size_t i = first; i < offPass.draws.size(); ++i) {
                     offPass.draws[i].opacity *= shown;
                     offPass.draws[i].opaque = false;
@@ -6506,7 +6447,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                         .translated(-overviewPixel(stripX, 0, effScale), -overviewPixel(stripY, 0, effScale));
                 const std::size_t first = offPass.draws.size();
                 appendWindowDraws(*oh, effScale, *m_views.hot(window.view), window.shiftX, window.shiftY, childScratch,
-                                  offPass.draws, /*blurClips=*/nullptr, OverviewMove{stripX, stripY, lowered},
+                                  drawListsOf(offPass), WindowPicture::Overview, OverviewMove{stripX, stripY, lowered},
                                   /*cropped=*/false);
                 lowerOverviewContent(*oh, effScale, window, framePx, first, offPass.draws);
                 roundOverviewCorners(*oh, framePx, first, offPass.draws);
@@ -6537,7 +6478,8 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                     continue;
                 }
             }
-            appendWindowDraws(*oh, effScale, *vh, 0, 0, childScratch, offPass.draws, &offPass.blurClipRectsPx);
+            appendWindowDraws(*oh, effScale, *vh, 0, 0, childScratch, drawListsOf(offPass),
+                              WindowPicture::MovingDesktop);
         }
         outPlan.offscreenPasses.push_back(std::move(offPass));
         return targetId;
@@ -7096,8 +7038,8 @@ void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, Fram
                     continue;
                 }
             }
-            appendWindowDraws(*oh, oh->fractionalScale, *vh, 0, 0, childEntries, windowsPass.draws,
-                              &windowsPass.blurClipRectsPx);
+            appendWindowDraws(*oh, oh->fractionalScale, *vh, 0, 0, childEntries, drawListsOf(windowsPass),
+                              WindowPicture::MovingDesktop);
         }
         outPlan.offscreenPasses.push_back(std::move(windowsPass));
     }
@@ -7301,21 +7243,23 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
         auto [x, y] = shiftOf(strip);
         RectI area;
         if (const RectI frame = viewFrameGeometry(vid); isOutOfView(frame)) {
-            // The layout also hides windows below the outputs that the strip did not carry there.
-            if (!strip || !place || place->overflows) {
+            if (strip && place && !place->overflows) {
+                x += place->x - frame.x;
+                y += place->y - frame.y;
+                area = place->area;
+            } else if (!activeLayoutCrossfadeForView(vid)) {
+                // The layout also hides windows below the outputs that the strip did not carry there. A morph shows
+                // such a window until it is there.
                 continue;
             }
-            x += place->x - frame.x;
-            y += place->y - frame.y;
-            area = place->area;
         } else {
             area = partOfColumn(vid, *vh);
         }
         if (x != wholeX || y != wholeY) {
             stripPass.stripShifts.push_back({.view = vid, .x = x - wholeX, .y = y - wholeY});
         }
-        appendWindowDraws(*oh, oh->fractionalScale, *vh, x, y, childEntries, stripPass.draws,
-                          &stripPass.blurClipRectsPx, OverviewMove{}, /*cropped=*/true, area);
+        appendWindowDraws(*oh, oh->fractionalScale, *vh, x, y, childEntries, drawListsOf(stripPass),
+                          WindowPicture::MovingDesktop, OverviewMove{}, /*cropped=*/true, area);
     }
     outPlan.offscreenPasses.push_back(std::move(stripPass));
 
@@ -7340,7 +7284,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
     outPass.draws.push_back(stripItem);
 
     // 2. Sharp floating windows, TOP, OVERLAY, and software cursor on top.
-    outPass.hasWindowsAtRest = true;
+    outPass.hasFloatingWindows = true;
     for (const ViewId vid : m_stackingOrder) {
         if (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(vid)) {
             continue;
@@ -7357,7 +7301,8 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
                 continue;
             }
         }
-        appendWindowDraws(*oh, oh->fractionalScale, *vh, 0, 0, childEntries, outPass.draws, &outPass.blurClipRectsPx);
+        appendWindowDraws(*oh, oh->fractionalScale, *vh, 0, 0, childEntries, drawListsOf(outPass),
+                          WindowPicture::MovingDesktop);
     }
     // The pass keeps its picture, which the blur behind a floating window reads.
     outPass.hasLiveBlur = std::ranges::any_of(outPass.draws, [](const QuadDrawItem& item) {

@@ -106,7 +106,7 @@ namespace {
                                         const OutputFramePlan& plan) noexcept
 {
     if (const OutputHot* const oh = compositor.outputs().hot(outputId); oh && !oh->logicalGeometry.isEmpty()) {
-        return oh->logicalGeometry;
+        return oh->logicalGeometry.translated(-plan.windowShiftX, -plan.windowShiftY);
     }
     const double effScale = (std::isfinite(plan.scale) && plan.scale > 0.01) ? plan.scale : 1.0;
     return RectI{0, 0, std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(plan.pixelWidth / effScale))),
@@ -677,10 +677,9 @@ AnimationPackController::LiveLeg AnimationPackController::resolveLiveLeg(const C
     return LiveLeg::None;
 }
 
-PackDraw AnimationPackController::drawsView(const Compositor& compositor, OutputId output, ViewId viewId)
+PackDraw AnimationPackController::drawsView(const Compositor& compositor, ViewId viewId)
 {
-    if (!m_renderer || !m_motion || compositor.isWorkspaceStreamActiveForOutput(output)
-        || compositor.isDesktopPeekActive() || compositor.activeStripScrollForOutput(output) != nullptr) {
+    if (!m_renderer || !m_motion) {
         return PackDraw::None;
     }
     const ViewHot* const vh = compositor.views().hot(viewId);
@@ -704,11 +703,10 @@ PackDraw AnimationPackController::drawsView(const Compositor& compositor, Output
     }
 }
 
-PackDraw AnimationPackController::handlePackDrawsView(void* userData, const Compositor& compositor, OutputId output,
-                                                      ViewId viewId)
+PackDraw AnimationPackController::handlePackDrawsView(void* userData, const Compositor& compositor, ViewId viewId)
 {
     auto* const self = static_cast<AnimationPackController*>(userData);
-    return self ? self->drawsView(compositor, output, viewId) : PackDraw::None;
+    return self ? self->drawsView(compositor, viewId) : PackDraw::None;
 }
 
 bool AnimationPackController::handlePackDrawsMorph(void* userData, const Compositor& compositor, ViewId viewId,
@@ -1028,6 +1026,8 @@ void AnimationPackController::augmentStripScrollPass(const Compositor& composito
 
 void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compositor, OutputFramePlan& plan)
 {
+    // Each frame of a moving desktop draws and damages all of the output.
+    const bool isMovingDesktop = plan.isDesktopPicture || plan.hasFloatingWindows;
     const RectI fullPx{0, 0, plan.pixelWidth, plan.pixelHeight};
     const auto expandDamageToFullOutput = [&]() {
         if (fullPx.isEmpty()) {
@@ -1042,16 +1042,16 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
         plan.needsBackgroundClear = true;
     };
 
-    const RectI outLogical = outputLogicalBounds(compositor, plan.output, plan);
+    const RectI planLogical = outputLogicalBounds(compositor, plan.output, plan);
     // The first frame without a surface-extent draw repaints the whole output. The damage also goes to the ring: the
     // buffer of the last frame with the pack has no damage yet, and it would keep the pixels of the pack.
     const auto repaintAfterSurfaceExtentDraw = [&]() {
-        if (!m_outputsWithSurfaceExtentDraw.remove(plan.output.raw)) {
+        if (isMovingDesktop || !m_outputsWithSurfaceExtentDraw.remove(plan.output.raw)) {
             return;
         }
         expandDamageToFullOutput();
         if (m_compositor) {
-            m_compositor->damageGlobalRect(outLogical);
+            m_compositor->damageGlobalRect(planLogical);
         }
     };
 
@@ -1128,8 +1128,8 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
             const bool isWholeCanvas =
                 cd.hasSurfaceLayer && cd.fboExtent == CustomShaderFboExtent::Anchor && !gh->canvasRect.isEmpty();
             const RectI dstPx = isWholeCanvas
-                ? cd.populateWholeCanvas(ghostCanvas, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale)
-                : cd.populateExtentGeometry(gh->frameRect, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale,
+                ? cd.populateWholeCanvas(ghostCanvas, planLogical, plan.pixelWidth, plan.pixelHeight, plan.scale)
+                : cd.populateExtentGeometry(gh->frameRect, planLogical, plan.pixelWidth, plan.pixelHeight, plan.scale,
                                             ghostCanvas);
             bindPackUserTextures(pack.effect, cd);
             pack.params.applyTo(cd);
@@ -1347,6 +1347,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
             }
         }
         bindPackUserTextures(pack.effect, cd, packTextures);
+        const RectI outLogical = plan.areaFor(vid, planLogical);
         const RectI dstPx = isWholeCanvas
             ? cd.populateWholeCanvas(canvas, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale)
             : cd.populateExtentGeometry(anchor, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale, canvas);
@@ -1414,11 +1415,11 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
         plan.draws.resize(write);
     }
 
-    if (hasSurfaceExtentDraw) {
+    if (hasSurfaceExtentDraw && !isMovingDesktop) {
         expandDamageToFullOutput();
         m_outputsWithSurfaceExtentDraw.insert(plan.output.raw);
         if (m_compositor) {
-            m_compositor->damageGlobalRect(outLogical);
+            m_compositor->damageGlobalRect(planLogical);
         }
     } else {
         repaintAfterSurfaceExtentDraw();
@@ -1433,6 +1434,10 @@ void AnimationPackController::augmentOutputPlan(const Compositor& compositor, Fr
         return;
     }
     pruneClosingRuleOverrides(compositor);
+    if (plan.isDesktopPicture) {
+        augmentWindowAndGhostDraws(compositor, plan);
+        return;
+    }
     if (compositor.isWorkspaceStreamActiveForOutput(plan.output)) {
         m_outputsWithSurfaceExtentDraw.remove(plan.output.raw);
         augmentDesktopSwitchPass(compositor, plan);
@@ -1446,6 +1451,9 @@ void AnimationPackController::augmentOutputPlan(const Compositor& compositor, Fr
     if (compositor.activeStripScrollForOutput(plan.output) != nullptr) {
         m_outputsWithSurfaceExtentDraw.remove(plan.output.raw);
         augmentStripScrollPass(compositor, framePlan, plan);
+        if (plan.hasFloatingWindows) {
+            augmentWindowAndGhostDraws(compositor, plan);
+        }
         return;
     }
     augmentWindowAndGhostDraws(compositor, plan);
