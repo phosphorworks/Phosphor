@@ -18,6 +18,7 @@
             "Name": "Keyboard",
             "Icon": "keyboard",
             "Category": "input",
+            "Order": 20,
             "Keywords": ["keyboard", "layout", "xkb", "keymap", "variant", "model", "compose", "repeat", "num lock", "options"],
             "Anchors": ["keyboardLayouts", "layoutToggleShortcut", "perWindowLayout", "keyboardModel", "composeKey", "keyboardOptions", "numlockOnStartup", "repeatRate", "repeatDelayMs"]
         },
@@ -26,6 +27,7 @@
             "Name": "Pointer",
             "Icon": "mouse",
             "Category": "input",
+            "Order": 30,
             "Keywords": ["pointer", "cursor", "mouse", "touchpad", "trackpoint", "tablet", "touch", "scroll", "theme", "xcursor", "paste", "software"],
             "Anchors": ["pointerSpeed", "pointerAcceleration", "naturalScrolling", "scrollSpeed", "leftHanded", "middleEmulation", "scrollButton", "scrollButtonLock", "touchpadEnable", "touchpadTapToClick", "touchpadTapDrag", "touchpadTapButtonMap", "touchpadScrollMethod", "touchpadClickMethod", "touchpadDisableWhileTyping", "deviceOverrides", "tabletOutputName", "tabletRotation", "tabletLeftHanded", "tabletRelativeMode", "tabletArea", "tabletPressureMin", "tabletPressureMax", "tabletPressureGamma", "touchOutputName", "cursorTheme", "cursorSize", "hideWhenTyping", "hideAfterInactiveMs", "shakeToFind", "middleClickPaste", "cursorHardwarePolicy"]
         },
