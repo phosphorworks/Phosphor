@@ -1402,8 +1402,9 @@ private Q_SLOTS:
             /// An item that gets a click before the picture, and whether it is a list
             QString pressed = {};
             bool isList = false;
-            /// What the user types then, before one press of the Down key
+            /// What the user types then, and the item below the pointer after that
             QByteArray typed = {};
+            QString hovered = {};
         };
         const QString page = QStringLiteral("SessionPage");
         const QString keyboardPage = QStringLiteral("KeyboardPage");
@@ -1441,7 +1442,8 @@ private Q_SLOTS:
              {},
              QStringLiteral("keyboardOptionsControl"),
              false,
-             "additional esc"},
+             "additional esc",
+             QStringLiteral("pickRow_caps:escape_shifted_capslock")},
             {keyboardPage,
              QStringLiteral("keyboard-shortcut-list"),
              &keyboardCtrl,
@@ -1497,7 +1499,16 @@ private Q_SLOTS:
                     for (const char character : spec.typed) {
                         QTest::keyClick(host.window, character);
                     }
-                    QTest::keyClick(host.window, Qt::Key_Down);
+                }
+                if (!spec.hovered.isEmpty()) {
+                    // The picture has no focus, so a tooltip for the arrow keys does not show in it.
+                    // The rows of the filtered list get their places in the next frame.
+                    QTest::qWait(100);
+                    QQuickItem* const hovered = findQuickItemByObjectName(host.window, spec.hovered);
+                    QVERIFY2(hovered, qPrintable(spec.hovered));
+                    const QPoint center = hovered->mapToScene(hovered->boundingRect().center()).toPoint();
+                    QTest::mouseMove(host.window, center - QPoint(5, 0));
+                    QTest::mouseMove(host.window, center);
                 }
                 QTest::qWait(100);
                 const QString path =
