@@ -29,6 +29,8 @@ When an output enables HDR, `Renderer` composes into a pooled `QRhiTexture::RGBA
 - Default sRGB premultiplied surfaces on SDR outputs stay on the fast `quad.frag` path.
 - Surfaces with non-sRGB primaries, HDR transfer functions, or straight alpha use `color_quad.frag`. That shader applies the source EOTF, primaries matrix, and luminance-preserving tone mapping.
 - Multi-plane YUV dma-buf surfaces (`NV12`, `P010`, `YUV420`, `YVU420`) import per-plane `VkImage` and `QRhiTexture` views (`R8`, `RG8`, `R16`, `RG16`) and sample through `yuv_quad.frag`.
+- Window animations show a saved picture of the window. `Renderer` saves it as 8-bit sRGB for animation shaders and SDR outputs. For a window with a non-sRGB color description, it also saves one linear `RGBA16F` picture for each HDR output with different luminance settings or primaries. An HDR output draws its own picture, so highlights and wide colors stay the same.
+- The color and YUV shaders do not tilt a window. `Renderer` draws a tilted window that needs them into a flat `RGBA16F` layer first, and then tilts the layer.
 - At the end of an HDR output pass, `hdr_encode.frag` encodes the linear scene into a 10-bit ST.2084 PQ BT.2020 swapchain. For 8-bit capture readback, it tone-maps BT.2020 linear light to sRGB.
 
 ## DRM HDR signaling and overlay planes

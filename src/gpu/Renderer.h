@@ -496,9 +496,11 @@ private:
         /// touches, so one that asks for less uses the wider blur. Else two users with different radii would make the
         /// cache again in every frame. A change of the settings is a new revision, which starts with the radius asked
         /// for.
-        [[nodiscard]] bool fits(const QSize& size, std::uint64_t revision, std::uint16_t radiusPx) const noexcept
+        [[nodiscard]] bool fits(const QSize& size, QRhiTexture::Format wanted, std::uint64_t revision,
+                                std::uint16_t radiusPx) const noexcept
         {
-            return valid && pixelSize == size && cachedRevision == revision && cachedRadiusPx >= radiusPx;
+            return valid && pixelSize == size && format == wanted && cachedRevision == revision
+                && cachedRadiusPx >= radiusPx;
         }
     };
 
@@ -542,12 +544,21 @@ private:
         bool yInverted = false;
     };
 
+    /// The same picture as a snapshot, but with the colors that sRGB cannot hold. Only an HDR scene draws it.
+    struct WidePicture
+    {
+        std::unique_ptr<QRhiTexture> texture;
+        ExternalTextureEntry entry;
+        ColorImageDescription color; ///< Linear light, multiplied by the alpha
+    };
+
     /// What a draw does with the pixels below it.
     enum class DrawBlend : std::uint8_t {
         Replace = 0,
         Over = 1,
         Add = 2,
         Fade = 3, ///< Multiplies the pixels below by 1 - alpha, and adds no color.
+        DepthOnly = 4, ///< Changes no color. A tilted draw gives its depth.
     };
 
     struct PipelineKey
@@ -580,6 +591,7 @@ private:
         std::uint32_t liveKawaseFirstSlot = 0;
         std::uint32_t liveKawasePassCount = 0;
         std::size_t planDrawIndex = 0;
+        std::optional<std::uint32_t> depthUboSlot; ///< Set when the solid pixels of a tilted draw hide what is behind
         bool blendEnabled = false;
         DrawBlend blend = DrawBlend::Over; ///< Only when blendEnabled is true
         bool useColorShader = false;
@@ -608,6 +620,7 @@ private:
             nullptr; ///< Where the two pictures are mixed. Without one, there is nothing to mix.
         bool ownLayer =
             false; ///< The layer holds only this crossfade, and its draws have the coordinates of the layer.
+        bool hidesFarther = false; ///< See QuadDrawItem::hidesFarther
         RectI rect; ///< The pixels of the target that belong to this crossfade
         LayerPlace place;
         /// What the renderer draws for a tilted or a wobbling window in place of the draws of the plan: the flat window
@@ -731,6 +744,8 @@ private:
                                  QuadParamsStd140& outParams) const noexcept;
     void fillWobblyParams(const QuadDrawItem& item, const WobblyMeshPixels& mesh, std::int32_t rtWidth,
                           std::int32_t rtHeight, WobblyParamsStd140& outParams) const noexcept;
+    /// The draw of @p params again, for DrawBlend::DepthOnly.
+    [[nodiscard]] std::uint32_t pushDepthUbo(Quad3DParamsStd140 params, std::uint32_t& nextUboSlot);
     void fillQuad3DParams(const QuadDrawItem& item, const Quad3DData& data, std::int32_t rtWidth, std::int32_t rtHeight,
                           Quad3DParamsStd140& outParams) const noexcept;
     static std::uint64_t handleCaptureViewSnapshot(void* userData, ViewId viewId);
@@ -896,6 +911,8 @@ private:
     std::unordered_map<std::uint64_t, std::uint64_t> m_externalTextureCopySerial;
     std::vector<std::uint64_t> m_frameCopiedExternalIds;
     std::unordered_map<std::uint64_t, std::unique_ptr<QRhiTexture>> m_ownedSnapshots;
+    /// By the ID of the sRGB snapshot. HDR outputs with other colors have a picture each.
+    std::unordered_map<std::uint64_t, std::vector<WidePicture>> m_widePictures;
     std::vector<PendingSnapshotCopy> m_pendingSnapshotCopies;
     Compositor* m_attachedCompositor = nullptr;
     std::uint64_t m_nextExternalTextureId = 1;
@@ -992,6 +1009,7 @@ private:
 
     std::vector<PipelineEntry> m_pipelines;
     std::unique_ptr<QRhiRenderPassDescriptor> m_compositeCompatRpDesc;
+    std::unique_ptr<QRhiRenderPassDescriptor> m_wideCompatRpDesc;
     std::vector<std::unique_ptr<QRhiShaderResourceBindings>> m_transientOffscreenSrbs;
 
     RendererStats m_stats{};

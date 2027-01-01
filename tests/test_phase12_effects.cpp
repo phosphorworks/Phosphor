@@ -559,6 +559,29 @@ private Q_SLOTS:
     void aMorphKeepsTheRoundCorners();
     void aMorphOnTwoOutputsIsSolid();
     void aTiltedMorphStaysBehindANearerWindow();
+    void aTiltedMorphHidesAFartherWindowAboveIt_data();
+    void aTiltedMorphHidesAFartherWindowAboveIt();
+    void aTiltedWindowWithOtherColorsIsTilted_data();
+    void aTiltedWindowWithOtherColorsIsTilted();
+    void aMorphKeepsTheHighlightsOnAnHdrOutput_data();
+    void aMorphKeepsTheHighlightsOnAnHdrOutput();
+    void twoWobblingWindowsFollowTheOutputOfEachOther_data();
+    void twoWobblingWindowsFollowTheOutputOfEachOther();
+    void aTiltedWindowHidesOnlyWhatItsKindHides_data();
+    void aTiltedWindowHidesOnlyWhatItsKindHides();
+    void aTiltedLateWindowHidesAFartherOne_data();
+    void aTiltedLateWindowHidesAFartherOne();
+    void aCroppedWindowShowsWhatIsBehindItsSeeThroughPart();
+    void aSeeThroughPartOfATiltedSolidWindowHidesNothing();
+    void aTiltedShadedWindowHidesAFartherOne();
+    void aTiltedChildWithOtherColorsIsTiltedInAGlide();
+    void aMorphHasTheColorsOfEachHdrOutput_data();
+    void aMorphHasTheColorsOfEachHdrOutput();
+    void aMorphFollowsTheBrightnessOfTheOutput();
+    void aClosedWindowKeepsTheHighlightsOnAnHdrOutput();
+    void theSidesOfTheCubeAreAsDarkOnAnHdrOutput();
+    void whiteIsAsBrightInEachViewOfTheDesktop_data();
+    void whiteIsAsBrightInEachViewOfTheDesktop();
     void aTiltedMorphThatIsTooLargeForALayerIsSolid();
     void aTiltedMorphShowsThePartFromOutsideTheOutput();
     void aPartOfAWobblyMeshIsTheSameSurface();
@@ -756,9 +779,10 @@ struct ColorSurface
         surface = wl_compositor_create_surface(client.compositor);
         return surface != nullptr;
     }
-    bool show(TestClient& client, std::int32_t w, std::int32_t h, std::uint32_t argb)
+    bool show(TestClient& client, std::int32_t w, std::int32_t h, std::uint32_t argb,
+              std::uint32_t format = WL_SHM_FORMAT_ARGB8888)
     {
-        if (!buffer.create(client.shm, w, h, argb, WL_SHM_FORMAT_ARGB8888)) {
+        if (!buffer.create(client.shm, w, h, argb, format)) {
             return false;
         }
         wl_surface_attach(surface, buffer.buffer, 0, 0);
@@ -4061,6 +4085,913 @@ void Phase12EffectsTest::aTiltedMorphStaysBehindANearerWindow()
     nearer.destroy();
 }
 
+void Phase12EffectsTest::aTiltedMorphHidesAFartherWindowAboveIt_data()
+{
+    QTest::addColumn<int>("corner");
+    QTest::newRow("square corners") << 0;
+    QTest::newRow("round corners") << 30;
+}
+
+/// The window below in the stack is nearer, so the other one is behind it, at rest and in a morph.
+void Phase12EffectsTest::aTiltedMorphHidesAFartherWindowAboveIt()
+{
+    QFETCH(const int, corner);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel nearer;
+    TestToplevel farther;
+    QVERIFY(nearer.map(scene.client, comp, 160, 120, 0xFF22BB44u, false, WL_SHM_FORMAT_XRGB8888));
+    const ViewId nearerId = comp.views().ids().front();
+    QVERIFY(farther.map(scene.client, comp, 160, 120, 0xFFCC3344u, false, WL_SHM_FORMAT_XRGB8888));
+    ViewId fartherId;
+    for (const ViewId id : comp.views().ids()) {
+        fartherId = id != nearerId ? id : fartherId;
+    }
+    QVERIFY(comp.setViewGeometry(nearerId, RectI{200, 150, 160, 120}, false));
+    QVERIFY(comp.setViewGeometry(fartherId, RectI{140, 110, 160, 120}, false));
+    for (const ViewId id : {nearerId, fartherId}) {
+        const auto radius = static_cast<std::uint16_t>(corner);
+        comp.scene().setCornerRadii(comp.surfaces().hot(comp.views().hot(id)->surface)->contentNode,
+                                    {radius, radius, radius, radius});
+        Transform3DState tr;
+        tr.view = id;
+        tr.active = true;
+        tr.rotateXDeg = 5.0f;
+        tr.translateZ = id == fartherId ? -200.0f : 0.0f;
+        comp.setViewTransform3D(id, tr);
+    }
+    QVERIFY(scene.frame(0, true));
+    QCOMPARE(scene.picture().pixel(260, 190), qRgb(0x22, 0xBB, 0x44));
+    QCOMPARE(scene.picture().pixel(180, 160), qRgb(0xCC, 0x33, 0x44));
+    // A round corner hides nothing.
+    QCOMPARE(scene.picture().pixel(204, 154), corner > 0 ? qRgb(0xCC, 0x33, 0x44) : qRgb(0x22, 0xBB, 0x44));
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(nearerId, RectI{190, 140, 200, 160}, false));
+    for (const std::uint64_t ms : {1, 40, 90}) {
+        QVERIFY(scene.frame(ms));
+        QVERIFY(comp.activeLayoutCrossfadeForView(nearerId) != nullptr);
+        const QImage image = scene.picture();
+        QCOMPARE(image.pixel(260, 190), qRgb(0x22, 0xBB, 0x44));
+        QCOMPARE(image.pixel(170, 150), qRgb(0xCC, 0x33, 0x44));
+    }
+    farther.destroy();
+    nearer.destroy();
+}
+
+void Phase12EffectsTest::aTiltedWindowWithOtherColorsIsTilted_data()
+{
+    QTest::addColumn<bool>("hdr");
+    QTest::newRow("sdr output") << false;
+    QTest::newRow("hdr output") << true;
+}
+
+/// The shader that converts the colors does not tilt, so the renderer does the two things one after the other.
+void Phase12EffectsTest::aTiltedWindowWithOtherColorsIsTilted()
+{
+    QFETCH(const bool, hdr);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    QVERIFY(comp.setOutputHdr(scene.out, hdr));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 300, 200, 0xFFB09060u));
+    const ViewId vid = comp.views().ids().front();
+    SurfaceHot* const sh = comp.surfaces().hot(comp.views().hot(vid)->surface);
+    sh->committed.hasColorDescription = true;
+    sh->committed.colorDescription = makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
+    QVERIFY(comp.setViewGeometry(vid, RectI{170, 140, 300, 200}, false));
+    QVERIFY(scene.frame(0, true));
+    const QRgb flat = scene.picture().pixel(320, 240);
+    const QRgb background = scene.picture().pixel(20, 20);
+    QCOMPARE(scene.picture().pixel(180, 240), flat);
+    Transform3DState tr;
+    tr.view = vid;
+    tr.active = true;
+    tr.rotateYDeg = 60.0f;
+    comp.setViewTransform3D(vid, tr);
+    QVERIFY(scene.frame(0, true));
+    const QImage image = scene.picture();
+    QVERIFY2(difference(image.pixel(320, 240),
+                        Premultiplied{double(qRed(flat)), double(qGreen(flat)), double(qBlue(flat)), 255.0})
+                 <= 1.0,
+             qPrintable(QString::number(image.pixel(320, 240), 16)));
+    QCOMPARE(image.pixel(180, 240), background);
+    QCOMPARE(image.pixel(460, 240), background);
+    win.destroy();
+}
+
+void Phase12EffectsTest::aMorphKeepsTheHighlightsOnAnHdrOutput_data()
+{
+    QTest::addColumn<bool>("withSubsurface");
+    QTest::addColumn<bool>("isTilted");
+    QTest::addColumn<bool>("isSeeThrough");
+    QTest::addColumn<bool>("isOnSdrOutput"); // The window belongs to an SDR output and reaches into an HDR one.
+    QTest::newRow("one surface") << false << false << false << false;
+    QTest::newRow("with a subsurface") << true << false << false << false;
+    QTest::newRow("tilted") << false << true << false << false;
+    QTest::newRow("see-through") << false << false << true << false;
+    QTest::newRow("from an sdr output") << false << false << false << true;
+}
+
+/// The old picture has colors that are brighter than sRGB white, and outside of the sRGB primaries.
+void Phase12EffectsTest::aMorphKeepsTheHighlightsOnAnHdrOutput()
+{
+    QFETCH(const bool, withSubsurface);
+    QFETCH(const bool, isTilted);
+    QFETCH(const bool, isSeeThrough);
+    QFETCH(const bool, isOnSdrOutput);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init(1.0, /*twoOutputs=*/isOnSdrOutput));
+    Compositor& comp = scene.comp;
+    const OutputId hdrOutput = comp.outputs().ids().back();
+    QVERIFY(comp.setOutputHdr(hdrOutput, true));
+    const int shift = isOnSdrOutput ? 400 : 0;
+    const std::uint32_t color = isSeeThrough ? 0x80205C18u : 0xFF40B830u; // In PQ, the green is about 700 nits.
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 240, 200, color));
+    ColorSurface sub;
+    wl_subsurface* subsurface = nullptr;
+    if (withSubsurface) {
+        QVERIFY(sub.create(scene.client));
+        subsurface = wl_subcompositor_get_subsurface(scene.client.subcompositor, sub.surface, win.surface);
+        wl_subsurface_set_position(subsurface, 60, 40);
+        QVERIFY(sub.show(scene.client, 100, 80, color));
+        scene.recolor(win, color);
+    }
+    for (const SurfaceId id : comp.surfaces().ids()) {
+        comp.surfaces().hot(id)->committed.hasColorDescription = true;
+        comp.surfaces().hot(id)->committed.colorDescription =
+            makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
+    }
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{80 + shift, 80, 240, 200}, false));
+    if (isTilted) {
+        Transform3DState tr;
+        tr.view = vid;
+        tr.active = true;
+        tr.rotateXDeg = 5.0f;
+        comp.setViewTransform3D(vid, tr);
+    }
+    QVERIFY(comp.views().hot(vid)->output == scene.out);
+    QVERIFY(scene.frame(0, true));
+    const QRgb rest = scene.picture(hdrOutput).pixel(isOnSdrOutput ? 40 : 200, 180);
+    const Premultiplied expected{double(qRed(rest)), double(qGreen(rest)), double(qBlue(rest)), 255.0};
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(vid, RectI{100 + shift, 90, 300, 260}, false));
+    for (const std::uint64_t ms : {1, 30, 60, 90}) {
+        QVERIFY(scene.frame(ms));
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+        const QImage image = scene.picture(hdrOutput);
+        const int left = isOnSdrOutput ? 240 : 0;
+        for (QPoint at : {QPoint(250, 150), QPoint(260, 180), QPoint(300, 220)}) {
+            at.rx() -= left;
+            QVERIFY2(difference(image.pixel(at), expected) <= 1.0, described(image.pixel(at), expected).constData());
+        }
+    }
+    if (subsurface) {
+        wl_subsurface_destroy(subsurface);
+        wl_surface_destroy(sub.surface);
+        sub.buffer.destroy();
+    }
+    win.destroy();
+}
+
+void Phase12EffectsTest::twoWobblingWindowsFollowTheOutputOfEachOther_data()
+{
+    QTest::addColumn<bool>("isCircle");
+    QTest::newRow("each follows the other") << true;
+    QTest::newRow("one follows the other") << false;
+}
+
+/// Each window has its main surface on one output and a subsurface on the other. No order of the outputs is right for
+/// both when a shader starts or stops to draw them. With one such window there is a right order, and each output has
+/// one plan.
+void Phase12EffectsTest::twoWobblingWindowsFollowTheOutputOfEachOther()
+{
+    QFETCH(const bool, isCircle);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init(1.0, /*twoOutputs=*/true));
+    Compositor& comp = scene.comp;
+    struct Window
+    {
+        TestToplevel top;
+        ColorSurface sub;
+        wl_subsurface* subsurface = nullptr;
+        ViewId view;
+        RectI place;
+        int subX = 0;
+    };
+    std::array<Window, 2> windows;
+    windows[0].place = RectI{420, 20, 200, 120};
+    windows[0].subX = isCircle ? 160 : 40;
+    windows[1].place = RectI{660, 240, 200, 120};
+    windows[1].subX = -60;
+    struct Shader
+    {
+        std::array<SurfaceId, 2> surfaces;
+        bool draws = false;
+        int plans = 0;
+    } shader;
+    for (std::size_t w = 0; w < windows.size(); ++w) {
+        Window& win = windows[w];
+        win.top.windowGeometry = RectI{0, 0, 200, 120};
+        QVERIFY(win.top.map(scene.client, comp, 200, 120, 0xFFCC3344u));
+        for (const ViewId id : comp.views().ids()) {
+            win.view = w == 0 || id != windows[0].view ? id : win.view;
+        }
+        QVERIFY(win.sub.create(scene.client));
+        win.subsurface = wl_subcompositor_get_subsurface(scene.client.subcompositor, win.sub.surface, win.top.surface);
+        wl_subsurface_set_position(win.subsurface, win.subX, 30);
+        QVERIFY(win.sub.show(scene.client, 100, 60, 0xFF20E020u));
+        scene.recolor(win.top, 0xFFCC3344u);
+        QVERIFY(comp.setViewGeometry(win.view, win.place, false));
+        shader.surfaces[w] = comp.views().hot(win.view)->surface;
+    }
+    QVERIFY(scene.frame(0, true));
+    const std::uint64_t stage = scene.renderer.addPassStage(
+        PassStageKind::SurfaceDecoration,
+        [](void* data, const Compositor&, FramePlan&, OutputFramePlan& plan) {
+            Shader& self = *static_cast<Shader*>(data);
+            ++self.plans;
+            std::erase_if(plan.draws, [&](const QuadDrawItem& draw) {
+                return self.draws && draw.surface.isValid() && std::ranges::contains(self.surfaces, draw.surface);
+            });
+        },
+        &shader);
+    scene.animate();
+    EffectsConfig fx = comp.effectsConfig();
+    fx.wobblyEnabled = true;
+    comp.setEffectsConfig(fx);
+    std::uint32_t time = 10;
+    std::uint64_t ms = 8;
+    for (const Window& win : windows) {
+        const double x = win.place.x + 100.0;
+        const double y = win.place.y + 10.0;
+        comp.injectPointerMotionAbsolute(time++, x, y);
+        QVERIFY(comp.beginInteractiveMove(win.view, BTN_LEFT));
+        comp.injectPointerMotionAbsolute(time++, x, y + 90.0);
+        QVERIFY(scene.frame(ms));
+        ms += 8;
+        comp.endInteractiveGrab(false);
+    }
+    for (int step = 0; step < 6; ++step, ms += 8) {
+        shader.draws = !shader.draws;
+        shader.plans = 0;
+        QVERIFY(scene.frame(ms));
+        QCOMPARE(shader.plans, isCircle ? 6 : 4); // Each output plans again, because the shader changed the mesh.
+        for (const Window& win : windows) {
+            QVERIFY(comp.activeWobblyForView(win.view) != nullptr);
+            QCOMPARE(std::popcount(comp.activeWobblyForView(win.view)->mainOutputs), 1);
+        }
+        // A second frame at the same time has all reports, so it is what the first one has to show.
+        QVERIFY2(scene.fullRepaintIsTheSame(ms), qPrintable(QString::number(step)));
+    }
+    QVERIFY(scene.renderer.removePassStage(stage));
+    for (Window& win : windows) {
+        wl_subsurface_destroy(win.subsurface);
+        wl_surface_destroy(win.sub.surface);
+        win.sub.buffer.destroy();
+        win.top.destroy();
+    }
+}
+
+void Phase12EffectsTest::aTiltedWindowHidesOnlyWhatItsKindHides_data()
+{
+    const std::uint32_t solid = 0xFF22BB44u;
+    const std::uint32_t seeThrough = 0x80115D22u;
+    const std::uint32_t argb = WL_SHM_FORMAT_ARGB8888;
+    const std::uint32_t xrgb = WL_SHM_FORMAT_XRGB8888;
+    const QRect child(30, 20, 120, 50);
+    const QList<QRect> allButTheCorners{QRect(12, 0, 136, 120), QRect(0, 12, 160, 96)};
+    QTest::addColumn<std::uint32_t>("color");
+    QTest::addColumn<QList<QRect>>("opaqueRegion");
+    QTest::addColumn<QRect>("childRect");
+    QTest::addColumn<std::uint32_t>("childFormat");
+    QTest::addColumn<bool>("hasWindowGeometry");
+    QTest::addColumn<bool>("isSolid");
+    QTest::newRow("opaque region without the corners") << solid << allButTheCorners << child << argb << true << true;
+    QTest::newRow("no window geometry") << solid << allButTheCorners << child << argb << false << true;
+    QTest::newRow("see-through") << seeThrough << QList<QRect>{} << child << argb << true << false;
+    QTest::newRow("see-through with an opaque child") << seeThrough << QList<QRect>{} << child << xrgb << true << false;
+    QTest::newRow("see-through below an opaque child")
+        << seeThrough << QList<QRect>{} << QRect(0, 0, 160, 120) << xrgb << true << true;
+    QTest::newRow("see-through with an opaque strip")
+        << seeThrough << QList<QRect>{QRect(0, 0, 160, 40), QRect(0, 10, 160, 40)} << child << argb << true << false;
+}
+
+/// The window below in the stack is nearer and has a solid child. The child never shows through the other window alone.
+void Phase12EffectsTest::aTiltedWindowHidesOnlyWhatItsKindHides()
+{
+    QFETCH(const std::uint32_t, color);
+    QFETCH(const QList<QRect>, opaqueRegion);
+    QFETCH(const QRect, childRect);
+    QFETCH(const std::uint32_t, childFormat);
+    QFETCH(const bool, hasWindowGeometry);
+    QFETCH(const bool, isSolid);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel nearer;
+    TestToplevel farther;
+    QVERIFY(nearer.map(scene.client, comp, 160, 120, color));
+    const ViewId nearerId = comp.views().ids().front();
+    ColorSurface child;
+    QVERIFY(child.create(scene.client));
+    wl_subsurface* const subsurface =
+        wl_subcompositor_get_subsurface(scene.client.subcompositor, child.surface, nearer.surface);
+    wl_subsurface_set_position(subsurface, childRect.x(), childRect.y());
+    QVERIFY(child.show(scene.client, childRect.width(), childRect.height(), 0xFFE0C020u, childFormat));
+    if (!opaqueRegion.isEmpty()) {
+        wl_region* const region = wl_compositor_create_region(scene.client.compositor);
+        for (const QRect& rect : opaqueRegion) {
+            wl_region_add(region, rect.x(), rect.y(), rect.width(), rect.height());
+        }
+        wl_surface_set_opaque_region(nearer.surface, region);
+        wl_region_destroy(region);
+    }
+    scene.recolor(nearer, color);
+    QVERIFY(farther.map(scene.client, comp, 160, 120, 0xFFCC3344u, false, WL_SHM_FORMAT_XRGB8888));
+    ViewId fartherId;
+    for (const ViewId id : comp.views().ids()) {
+        fartherId = id != nearerId ? id : fartherId;
+    }
+    QVERIFY(comp.setViewGeometry(nearerId, RectI{200, 150, 160, 120}, false));
+    QVERIFY(comp.setViewGeometry(fartherId, RectI{140, 110, 160, 120}, false));
+    for (const ViewId id : {nearerId, fartherId}) {
+        Transform3DState tr;
+        tr.view = id;
+        tr.active = true;
+        tr.rotateXDeg = 5.0f;
+        tr.translateZ = id == fartherId ? -200.0f : 0.0f;
+        comp.setViewTransform3D(id, tr);
+    }
+    if (!hasWindowGeometry) { // As an X11 window
+        const XdgToplevelId toplevel = comp.views().hot(nearerId)->toplevel;
+        comp.xdgSurfaces().hot(comp.xdgToplevels().hot(toplevel)->xdgSurface)->effectiveGeometry = RectI{};
+    }
+    const QRgb red = qRgb(0xCC, 0x33, 0x44);
+    const QRgb yellow = qRgb(0xE0, 0xC0, 0x20);
+    const auto check = [&] {
+        const QImage image = scene.picture();
+        QCOMPARE(image.pixel(260, 190), isSolid ? yellow : red);
+        QCOMPARE(image.pixel(214, 190), isSolid ? (childRect.x() == 0 ? yellow : QRgb(color)) : red);
+        QCOMPARE(image.pixel(335, 190), yellow); // The child is in the plane of its window, and in front of it.
+        QCOMPARE(image.pixel(180, 160), red);
+    };
+    QVERIFY(scene.frame(0, true));
+    check();
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(nearerId, RectI{200, 150, 170, 128}, false));
+    for (const std::uint64_t ms : {1, 40, 90}) {
+        QVERIFY(scene.frame(ms));
+        QVERIFY(comp.activeLayoutCrossfadeForView(nearerId) != nullptr);
+        check();
+    }
+    farther.destroy();
+    wl_subsurface_destroy(subsurface);
+    wl_surface_destroy(child.surface);
+    child.buffer.destroy();
+    nearer.destroy();
+}
+
+void Phase12EffectsTest::aTiltedLateWindowHidesAFartherOne_data()
+{
+    QTest::addColumn<int>("margin");
+    QTest::addColumn<std::uint32_t>("format");
+    QTest::newRow("opaque format") << 0 << std::uint32_t(WL_SHM_FORMAT_XRGB8888);
+    QTest::newRow("opaque region in a shadow") << 60 << std::uint32_t(WL_SHM_FORMAT_ARGB8888);
+}
+
+/// A client did not answer a smaller size yet. Only a small part of its old content shows, and that part is solid.
+void Phase12EffectsTest::aTiltedLateWindowHidesAFartherOne()
+{
+    QFETCH(const int, margin);
+    QFETCH(const std::uint32_t, format);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel nearer;
+    TestToplevel farther;
+    nearer.windowGeometry = RectI{margin, margin, 300, 240};
+    QVERIFY(nearer.map(scene.client, comp, 300 + 2 * margin, 240 + 2 * margin, 0xFF22BB44u, false, format));
+    const ViewId nearerId = comp.views().ids().front();
+    if (margin > 0) {
+        wl_region* const region = wl_compositor_create_region(scene.client.compositor);
+        wl_region_add(region, margin, margin, 300, 240);
+        wl_surface_set_opaque_region(nearer.surface, region);
+        wl_region_destroy(region);
+        scene.recolor(nearer, 0xFF22BB44u);
+    }
+    QVERIFY(farther.map(scene.client, comp, 160, 120, 0xFFCC3344u, false, WL_SHM_FORMAT_XRGB8888));
+    ViewId fartherId;
+    for (const ViewId id : comp.views().ids()) {
+        fartherId = id != nearerId ? id : fartherId;
+    }
+    QVERIFY(comp.setViewGeometry(nearerId, RectI{200, 150, 300, 240}, false));
+    comp.cropViewUntilLayoutCompletes(nearerId);
+    QVERIFY(comp.setViewGeometry(nearerId, RectI{200, 150, 120, 100}, false));
+    comp.cropViewUntilLayoutCompletes(nearerId);
+    QVERIFY(comp.setViewGeometry(fartherId, RectI{140, 110, 160, 120}, false));
+    for (const ViewId id : {nearerId, fartherId}) {
+        Transform3DState tr;
+        tr.view = id;
+        tr.active = true;
+        tr.rotateXDeg = 5.0f;
+        tr.translateZ = id == fartherId ? -200.0f : 0.0f;
+        comp.setViewTransform3D(id, tr);
+    }
+    QVERIFY(scene.frame(0, true));
+    const QImage image = scene.picture();
+    QCOMPARE(image.pixel(250, 190), qRgb(0x22, 0xBB, 0x44));
+    QCOMPARE(image.pixel(180, 160), qRgb(0xCC, 0x33, 0x44));
+    QCOMPARE(image.pixel(360, 200), qRgb(0x00, 0x00, 0xFF)); // The crop is in use.
+    farther.destroy();
+    nearer.destroy();
+}
+
+/// A solid window has a see-through part that reaches out of it. A farther window above it in the stack covers the
+/// part.
+void Phase12EffectsTest::aSeeThroughPartOfATiltedSolidWindowHidesNothing()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel nearer;
+    TestToplevel farther;
+    nearer.windowGeometry = RectI{0, 0, 160, 120};
+    QVERIFY(nearer.map(scene.client, comp, 160, 120, 0xFF22BB44u, false, WL_SHM_FORMAT_XRGB8888));
+    const ViewId nearerId = comp.views().ids().front();
+    ColorSurface child;
+    QVERIFY(child.create(scene.client));
+    wl_subsurface* const subsurface =
+        wl_subcompositor_get_subsurface(scene.client.subcompositor, child.surface, nearer.surface);
+    wl_subsurface_set_position(subsurface, -50, 20);
+    QVERIFY(child.show(scene.client, 50, 50, 0x80706010u));
+    scene.recolor(nearer, 0xFF22BB44u);
+    QVERIFY(farther.map(scene.client, comp, 160, 120, 0xFFCC3344u, false, WL_SHM_FORMAT_XRGB8888));
+    ViewId fartherId;
+    for (const ViewId id : comp.views().ids()) {
+        fartherId = id != nearerId ? id : fartherId;
+    }
+    QVERIFY(comp.setViewGeometry(nearerId, RectI{200, 150, 160, 120}, false));
+    QVERIFY(comp.setViewGeometry(fartherId, RectI{140, 110, 160, 120}, false));
+    for (const ViewId id : {nearerId, fartherId}) {
+        Transform3DState tr;
+        tr.view = id;
+        tr.active = true;
+        tr.rotateXDeg = 5.0f;
+        tr.translateZ = id == fartherId ? -200.0f : 0.0f;
+        comp.setViewTransform3D(id, tr);
+    }
+    QVERIFY(scene.frame(0, true));
+    const QImage image = scene.picture();
+    QCOMPARE(image.pixel(175, 190), qRgb(0xCC, 0x33, 0x44));
+    QCOMPARE(image.pixel(260, 190), qRgb(0x22, 0xBB, 0x44));
+    farther.destroy();
+    wl_subsurface_destroy(subsurface);
+    wl_surface_destroy(child.surface);
+    child.buffer.destroy();
+    nearer.destroy();
+}
+
+/// Only the title bar of a shaded window shows, and it is solid.
+void Phase12EffectsTest::aTiltedShadedWindowHidesAFartherOne()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    DecorationStyle style = comp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 40;
+    style.activeTitleColor = {0.0f, 1.0f, 0.0f, 1.0f};
+    style.inactiveTitleColor = {0.0f, 1.0f, 0.0f, 1.0f};
+    comp.setDecorationStyle(style);
+    TestToplevel nearer;
+    TestToplevel farther;
+    QVERIFY(nearer.map(scene.client, comp, 160, 120, 0xFF22BB44u, false, WL_SHM_FORMAT_XRGB8888));
+    const ViewId nearerId = comp.views().ids().front();
+    comp.setViewServerDecorations(nearerId, true);
+    QVERIFY(farther.map(scene.client, comp, 160, 120, 0xFFCC3344u, false, WL_SHM_FORMAT_XRGB8888));
+    ViewId fartherId;
+    for (const ViewId id : comp.views().ids()) {
+        fartherId = id != nearerId ? id : fartherId;
+    }
+    comp.setViewServerDecorations(fartherId, false);
+    QVERIFY(comp.setViewGeometry(nearerId, RectI{200, 190, 160, 120}, false));
+    QVERIFY(comp.setViewGeometry(fartherId, RectI{140, 110, 160, 120}, false));
+    comp.setViewShaded(nearerId, true);
+    for (const ViewId id : {nearerId, fartherId}) {
+        Transform3DState tr;
+        tr.view = id;
+        tr.active = true;
+        tr.translateZ = id == fartherId ? -200.0f : 0.0f;
+        tr.rotateXDeg = 5.0f;
+        comp.setViewTransform3D(id, tr);
+    }
+    QVERIFY(scene.frame(0, true));
+    const QImage image = scene.picture();
+    for (int x = 215; x < 285; ++x) { // The title is in the bar too.
+        QVERIFY2(image.pixel(x, 180) != qRgb(0xCC, 0x33, 0x44), qPrintable(QString::number(x)));
+    }
+    QCOMPARE(image.pixel(180, 160), qRgb(0xCC, 0x33, 0x44));
+    farther.destroy();
+    nearer.destroy();
+}
+
+/// The window has a shadow of its own and a solid side bar. The crop moves the corner of what shows, but not the bar.
+void Phase12EffectsTest::aCroppedWindowShowsWhatIsBehindItsSeeThroughPart()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel behind;
+    TestToplevel window;
+    QVERIFY(behind.map(scene.client, comp, 40, 40, 0xFFCC3344u, false, WL_SHM_FORMAT_XRGB8888));
+    const ViewId behindId = comp.views().ids().front();
+    window.windowGeometry = RectI{60, 60, 300, 240};
+    const std::uint32_t color = 0x80115D22u;
+    QVERIFY(window.map(scene.client, comp, 420, 360, color));
+    wl_region* const region = wl_compositor_create_region(scene.client.compositor);
+    wl_region_add(region, 60, 60, 70, 240);
+    wl_surface_set_opaque_region(window.surface, region);
+    wl_region_destroy(region);
+    scene.recolor(window, color);
+    ViewId windowId;
+    for (const ViewId id : comp.views().ids()) {
+        windowId = id != behindId ? id : windowId;
+    }
+    QVERIFY(comp.setViewGeometry(behindId, RectI{180, 180, 40, 40}, false));
+    QVERIFY(comp.setViewGeometry(windowId, RectI{100, 100, 200, 160}, false));
+    comp.cropViewUntilLayoutCompletes(windowId);
+    QVERIFY(scene.frame(0, true));
+    const QImage image = scene.picture();
+    const Premultiplied expected = over(premultiplied(color), premultiplied(0xFFCC3344u));
+    QVERIFY2(difference(image.pixel(200, 200), expected) <= 1.0,
+             described(image.pixel(200, 200), expected).constData());
+    window.destroy();
+    behind.destroy();
+}
+
+/// The old picture is gone after the path, and the morph still glides. Only the child has other colors.
+void Phase12EffectsTest::aTiltedChildWithOtherColorsIsTiltedInAGlide()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 300, 200, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    ColorSurface child;
+    QVERIFY(child.create(scene.client));
+    wl_subsurface* const subsurface =
+        wl_subcompositor_get_subsurface(scene.client.subcompositor, child.surface, win.surface);
+    wl_subsurface_set_position(subsurface, 0, 40);
+    QVERIFY(child.show(scene.client, 100, 120, 0xFF70B060u));
+    scene.recolor(win, 0xFFCC3344u);
+    for (const SurfaceId id : comp.surfaces().ids()) {
+        if (id != comp.views().hot(vid)->surface) {
+            CommittedSurfaceHot& committed = comp.surfaces().hot(id)->committed;
+            committed.hasColorDescription = true;
+            committed.colorDescription = makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
+        }
+    }
+    QVERIFY(comp.setViewGeometry(vid, RectI{170, 140, 300, 200}, false));
+    Transform3DState tr;
+    tr.view = vid;
+    tr.active = true;
+    tr.rotateYDeg = 60.0f;
+    comp.setViewTransform3D(vid, tr);
+    QVERIFY(scene.frame(0, true));
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(vid, RectI{150, 120, 340, 240}, false));
+    QVERIFY(scene.frame(60));
+    QVERIFY(comp.setViewGeometry(vid, RectI{130, 100, 380, 280}, false));
+    QVERIFY(scene.frame(61));
+    QVERIFY(scene.frame(210));
+    const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
+    QVERIFY(cf != nullptr);
+    QVERIFY(cf->pathDone && cf->gliding);
+    const QImage image = scene.picture();
+    const int flatLeft = cf->interpolatedRect().x;
+    int childPixels = 0;
+    for (int x = 0; x < image.width(); ++x) {
+        const QRgb pixel = image.pixel(x, 240);
+        const bool isBackground = difference(pixel, premultiplied(0xFF0000FFu)) <= 1.0;
+        QVERIFY2(isBackground || x > flatLeft + 40, qPrintable(QString::number(x)));
+        childPixels += !isBackground && difference(pixel, premultiplied(0xFFCC3344u)) > 1.0 ? 1 : 0;
+    }
+    QCOMPARE(image.pixel(330, 240), qRgb(0xCC, 0x33, 0x44));
+    QCOMPARE_GT(childPixels, 20);
+    wl_subsurface_destroy(subsurface);
+    wl_surface_destroy(child.surface);
+    child.buffer.destroy();
+    win.destroy();
+}
+
+void Phase12EffectsTest::aMorphHasTheColorsOfEachHdrOutput_data()
+{
+    QTest::addColumn<std::array<float, 2>>("sdrNits");
+    QTest::addColumn<std::array<float, 2>>("peakNits");
+    QTest::addColumn<bool>("isAbsolute"); // The light of the content does not follow the SDR brightness.
+    using Pair = std::array<float, 2>;
+    QTest::newRow("other SDR brightness") << Pair{203.0f, 400.0f} << Pair{1000.0f, 1000.0f} << false;
+    QTest::newRow("other SDR brightness, absolute") << Pair{203.0f, 400.0f} << Pair{1000.0f, 1000.0f} << true;
+    QTest::newRow("lower peak") << Pair{203.0f, 203.0f} << Pair{1000.0f, 400.0f} << false;
+    QTest::newRow("higher peak") << Pair{203.0f, 203.0f} << Pair{400.0f, 1000.0f} << false;
+}
+
+/// A window on two HDR outputs. The outputs show its highlights in different ways, also in the old picture.
+void Phase12EffectsTest::aMorphHasTheColorsOfEachHdrOutput()
+{
+    using Pair = std::array<float, 2>;
+    QFETCH(const Pair, sdrNits);
+    QFETCH(const Pair, peakNits);
+    QFETCH(const bool, isAbsolute);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init(1.0, /*twoOutputs=*/true));
+    Compositor& comp = scene.comp;
+    const std::array<OutputId, 2> outputs{outputAt(comp, 0, 0), outputAt(comp, 640, 0)};
+    for (std::size_t o = 0; o < outputs.size(); ++o) {
+        comp.outputs().hot(outputs[o])->hdrMaxLuminanceNits = peakNits[o];
+        QVERIFY(comp.setOutputHdr(outputs[o], true));
+        QVERIFY(comp.setOutputSdrBrightness(outputs[o], sdrNits[o]));
+    }
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 240, 200, 0xFF40B830u));
+    const ViewId vid = comp.views().ids().front();
+    CommittedSurfaceHot& committed = comp.surfaces().hot(comp.views().hot(vid)->surface)->committed;
+    committed.hasColorDescription = true;
+    committed.colorDescription = makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
+    committed.colorDescription.isWindowsBt2100 = isAbsolute;
+    QVERIFY(comp.setViewGeometry(vid, RectI{520, 80, 240, 200}, false));
+    QVERIFY(scene.frame(0, true));
+    const std::array<QPoint, 2> places{QPoint(600, 180), QPoint(40, 180)};
+    std::array<Premultiplied, 2> expected{};
+    for (std::size_t o = 0; o < outputs.size(); ++o) {
+        const QRgb rest = scene.picture(outputs[o]).pixel(places[o]);
+        expected[o] = {double(qRed(rest)), double(qGreen(rest)), double(qBlue(rest)), 255.0};
+    }
+    QVERIFY(isAbsolute || std::abs(expected[0][1] - expected[1][1]) > 4.0);
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(vid, RectI{500, 70, 300, 260}, false));
+    for (const std::uint64_t ms : {1, 30, 60, 90}) {
+        QVERIFY(scene.frame(ms));
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+        for (std::size_t o = 0; o < outputs.size(); ++o) {
+            const QRgb shown = scene.picture(outputs[o]).pixel(places[o]);
+            QVERIFY2(difference(shown, expected[o]) <= 1.0, described(shown, expected[o]).constData());
+        }
+    }
+    win.destroy();
+}
+
+/// The old picture has the colors of the output at the start of the morph. Then a user changes the SDR brightness.
+void Phase12EffectsTest::aMorphFollowsTheBrightnessOfTheOutput()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    QVERIFY(comp.setOutputHdr(scene.out, true));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 240, 200, 0xFF40B830u));
+    const ViewId vid = comp.views().ids().front();
+    CommittedSurfaceHot& committed = comp.surfaces().hot(comp.views().hot(vid)->surface)->committed;
+    committed.hasColorDescription = true;
+    committed.colorDescription = makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
+    QVERIFY(comp.setViewGeometry(vid, RectI{80, 80, 240, 200}, false));
+    std::array<Premultiplied, 2> expected{};
+    for (const int i : {1, 0}) {
+        QVERIFY(comp.setOutputSdrBrightness(scene.out, i == 0 ? 203.0f : 300.0f));
+        QVERIFY(scene.frame(0, true));
+        const QRgb rest = scene.picture().pixel(200, 180);
+        expected[i] = {double(qRed(rest)), double(qGreen(rest)), double(qBlue(rest)), 255.0};
+    }
+    QVERIFY(std::abs(expected[0][1] - expected[1][1]) > 4.0);
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(vid, RectI{70, 70, 300, 260}, false));
+    QVERIFY(scene.frame(20));
+    QVERIFY2(difference(scene.picture().pixel(200, 180), expected[0]) <= 1.0,
+             described(scene.picture().pixel(200, 180), expected[0]).constData());
+    QVERIFY(comp.setOutputSdrBrightness(scene.out, 300.0f));
+    QVERIFY(scene.frame(40, true));
+    QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+    QVERIFY2(difference(scene.picture().pixel(200, 180), expected[1]) <= 3.0,
+             described(scene.picture().pixel(200, 180), expected[1]).constData());
+    win.destroy();
+}
+
+/// The picture that fades after a close has the colors of the window.
+void Phase12EffectsTest::aClosedWindowKeepsTheHighlightsOnAnHdrOutput()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    QVERIFY(comp.setOutputHdr(scene.out, true));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 240, 200, 0xFF40B830u));
+    const ViewId vid = comp.views().ids().front();
+    CommittedSurfaceHot& committed = comp.surfaces().hot(comp.views().hot(vid)->surface)->committed;
+    committed.hasColorDescription = true;
+    committed.colorDescription = makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
+    QVERIFY(comp.setViewGeometry(vid, RectI{80, 80, 240, 200}, false));
+    QVERIFY(scene.frame(0, true));
+    const QRgb rest = scene.picture().pixel(200, 180);
+    const Premultiplied expected{double(qRed(rest)), double(qGreen(rest)), double(qBlue(rest)), 255.0};
+    scene.animate();
+    EffectsConfig fx = comp.effectsConfig();
+    fx.windowAnimMs = 1000;
+    comp.setEffectsConfig(fx);
+    win.destroy();
+    pumpWayland(scene.client.display, comp, 8);
+    QCOMPARE(comp.ghostCount(), std::size_t{1});
+    QVERIFY(scene.frame(0, true));
+    QCOMPARE(comp.ghostCount(), std::size_t{1});
+    const QRgb shown = scene.picture().pixel(200, 180);
+    QVERIFY2(difference(shown, expected) <= 2.0, described(shown, expected).constData());
+}
+
+/// A side of the cube gets the same part of the light on an SDR output and on an HDR one.
+void Phase12EffectsTest::theSidesOfTheCubeAreAsDarkOnAnHdrOutput()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    std::vector<WorkspaceId> workspaces = comp.workspaces().ids();
+    while (workspaces.size() < 4) {
+        workspaces.push_back(comp.createWorkspace());
+        QVERIFY(workspaces.back().isValid());
+    }
+    std::array<TestToplevel, 4> windows;
+    for (std::size_t w = 0; w < windows.size(); ++w) {
+        QVERIFY(comp.activateWorkspace(workspaces[w]) || w == 0);
+        QVERIFY(windows[w].map(scene.client, comp, 640, 480, 0xFFFFFFFFu));
+        const ViewId vid = comp.views().ids().back();
+        QVERIFY(comp.setViewGeometry(vid, RectI{0, 0, 640, 480}, false));
+        comp.moveViewToWorkspace(vid, workspaces[w]);
+    }
+    comp.activateWorkspace(workspaces[0]);
+    std::array<std::array<double, 2>, 2> parts{};
+    for (const bool hdr : {false, true}) {
+        QVERIFY(comp.setOutputHdr(scene.out, hdr));
+        const auto lightAt = [&](const QImage& image, int x) {
+            const double value = qGreen(image.pixel(x, 240));
+            return hdr ? lightOfPq(value) : std::pow((value / 255.0 + 0.055) / 1.055, 2.4);
+        };
+        QVERIFY(scene.frame(0, true));
+        const double white = lightAt(scene.picture(), 240);
+        comp.setWorkspaceCube(true);
+        comp.beginWorkspaceCubeDrag(320.0, 240.0);
+        comp.updateWorkspaceCubeDrag(220.0, 240.0);
+        QVERIFY(scene.frame(0, true));
+        const QImage image = scene.picture();
+        parts[hdr ? 1 : 0] = {lightAt(image, 200) / white, lightAt(image, 440) / white};
+        comp.endWorkspaceCubeDrag();
+        comp.setWorkspaceCube(false);
+        comp.activateWorkspace(workspaces[0]);
+    }
+    for (std::size_t side = 0; side < 2; ++side) {
+        const QByteArray text = QByteArray::number(parts[0][side]) + " and " + QByteArray::number(parts[1][side]);
+        QVERIFY2(parts[0][side] > 0.1 && std::abs(parts[0][side] - parts[1][side]) < 0.03, text.constData());
+    }
+    QVERIFY(std::min(parts[0][0], parts[0][1]) < 0.9);
+    for (TestToplevel& win : windows) {
+        win.destroy();
+    }
+}
+
+void Phase12EffectsTest::whiteIsAsBrightInEachViewOfTheDesktop_data()
+{
+    QTest::addColumn<QString>("shown");
+    QTest::addColumn<bool>("isGray"); // White has the same value in sRGB and in linear light, and gray does not.
+    for (const char* const shown : {"switch", "overview", "wall", "cube", "peek", "strip"}) {
+        QTest::addRow("%s, white", shown) << QString::fromLatin1(shown) << false;
+        QTest::addRow("%s, gray", shown) << QString::fromLatin1(shown) << true;
+    }
+}
+
+/// Each of them has a plan of its own for the output. The plan needs the colors of the output too.
+void Phase12EffectsTest::whiteIsAsBrightInEachViewOfTheDesktop()
+{
+    QFETCH(const QString, shown);
+    QFETCH(const bool, isGray);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    const std::uint32_t color = isGray ? 0xFF808080u : 0xFFFFFFFFu;
+    const float level = isGray ? 128.0f / 255.0f : 1.0f;
+    comp.setBackgroundColor({level, level, level, 1.0f});
+    QVERIFY(comp.setOutputHdr(scene.out, true));
+    std::vector<WorkspaceId> workspaces = comp.workspaces().ids();
+    while (workspaces.size() < 4) {
+        workspaces.push_back(comp.createWorkspace());
+        QVERIFY(workspaces.back().isValid());
+    }
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 640, 480, color));
+    QVERIFY(comp.setViewGeometry(comp.views().ids().front(), RectI{0, 0, 640, 480}, false));
+    QVERIFY(scene.frame(0, true));
+    const int rest = qGreen(scene.picture().pixel(320, 240));
+    // A capture of the screen is sRGB.
+    std::vector<std::uint8_t> captured(std::size_t{640} * 480 * 4);
+    const auto captureOfScreen = [&](std::vector<std::uint8_t>& pixels) {
+        const ImageCaptureHooks& hooks = comp.imageCaptureHooks();
+        return hooks.captureOutputRgba(hooks.userData, scene.out, /*paintCursors=*/false, pixels.data(), 640, 480,
+                                       640 * 4);
+    };
+    QVERIFY(captureOfScreen(captured));
+    const int restInCapture = captured[(std::size_t{240} * 640 + 320) * 4 + 1];
+    if (shown == QLatin1String("switch") || shown == QLatin1String("peek")) {
+        EffectsConfig fx = comp.effectsConfig();
+        fx.animationsEnabled = true;
+        fx.workspaceSwitchMs = 200;
+        comp.setEffectsConfig(fx);
+    }
+    if (shown == QLatin1String("switch")) {
+        comp.activateWorkspace(workspaces[1]);
+        QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::SwitchSlide);
+    } else if (shown == QLatin1String("overview")) {
+        comp.setWorkspaceOverview(true);
+    } else if (shown == QLatin1String("wall")) {
+        comp.setWorkspaceOverview3D(true);
+    } else if (shown == QLatin1String("cube")) {
+        comp.setWorkspaceCube(true);
+    } else if (shown == QLatin1String("peek")) {
+        comp.setDesktopPeek(true);
+    } else {
+        StripScrollState strip;
+        strip.active = true;
+        comp.setOutputStripScrollState(scene.out, strip);
+    }
+    QVERIFY(scene.frame(60, true));
+    QVERIFY(comp.isWorkspaceStreamActiveForOutput(scene.out) || comp.isDesktopPeekActive()
+            || comp.activeStripScrollForOutput(scene.out) != nullptr);
+    const QImage image = scene.picture();
+    int brightest = 0;
+    int sameAsAtRest = 0;
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            const int value = qGreen(image.pixel(x, y));
+            brightest = std::max(brightest, value);
+            sameAsAtRest += std::abs(value - rest) <= 1 ? 1 : 0;
+        }
+    }
+    QVERIFY(captureOfScreen(captured));
+    int sameInCapture = 0;
+    for (std::size_t at = 1; at < captured.size(); at += 4) {
+        sameInCapture += std::abs(captured[at] - restInCapture) <= 1 ? 1 : 0;
+    }
+    QCOMPARE_GT(sameInCapture, 640 * 480 / 20);
+    QVERIFY(isGray || brightest <= rest + 1); // The overview has lines that are brighter than gray.
+    QCOMPARE_GT(sameAsAtRest, 640 * 480 / 20);
+    win.destroy();
+}
+
 void Phase12EffectsTest::aTiltedMorphThatIsTooLargeForALayerIsSolid()
 {
     MorphPixels scene;
@@ -4239,6 +5170,7 @@ void Phase12EffectsTest::staticBlurCacheAndInvalidation()
 
     Compositor comp;
     std::vector<OutputSpec> specs{makeOutputSpec(256, 256)};
+    specs.front().hdrCapable = true;
     QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-sblur"));
     QVERIFY(!comp.outputs().ids().empty());
     const OutputId outId = comp.outputs().ids().front();
@@ -4309,6 +5241,15 @@ void Phase12EffectsTest::staticBlurCacheAndInvalidation()
              qPrintable(QStringLiteral("Expected green after cache invalidation, got r=%1 g=%2")
                             .arg(blurredGreen.red())
                             .arg(blurredGreen.green())));
+
+    // A capture is the first one that needs the blur in the format of an HDR output.
+    QVERIFY(comp.setOutputHdr(outId, true));
+    std::vector<std::uint8_t> capture(std::size_t{256} * 256 * 4);
+    QVERIFY(comp.imageCaptureHooks().captureOutputRgba(comp.imageCaptureHooks().userData, outId,
+                                                       /*paintCursors=*/false, capture.data(), 256, 256, 256 * 4));
+    QCOMPARE(renderer.stats().staticBlurCacheRebuilds, std::uint64_t{3});
+    const std::size_t at = (std::size_t{128} * 256 + 124) * 4;
+    QVERIFY2(capture[at + 1] > 20, qPrintable(QString::number(capture[at + 1])));
 }
 
 void Phase12EffectsTest::liveBlurTwoStepDamageAndAlphaMask()

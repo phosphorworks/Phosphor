@@ -37,6 +37,10 @@ struct DrawVisibilityInfo
 /// buffer has no meaning then, also while an effect blends the surface.
 [[nodiscard]] bool opaqueRegionCoversSurface(const Compositor& compositor, SurfaceId surface) noexcept;
 
+/// True when most of the window has no translucent pixel. Its subsurfaces count too. Its shadow, its round corners and
+/// its decorations can be translucent.
+[[nodiscard]] bool isWindowSolid(const Compositor& compositor, ViewId view) noexcept;
+
 /// Which places of the windows computeOutputVisibility() uses.
 enum class VisibilityBasis : std::uint8_t {
     Shown, ///< Where the window is shown now

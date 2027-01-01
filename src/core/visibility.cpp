@@ -8,7 +8,10 @@
 #include <wayland-server-protocol.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
+#include <memory_resource>
 
 namespace Phosphor {
 
@@ -18,6 +21,40 @@ namespace {
 {
     return format == WL_SHM_FORMAT_XRGB8888 || format == WL_SHM_FORMAT_XBGR8888 || format == WL_SHM_FORMAT_RGBX8888
         || format == WL_SHM_FORMAT_BGRX8888;
+}
+
+/// The geometry of an entry without the clip of its container. A surface has its coordinates from here.
+[[nodiscard]] RectI unclippedGeometry(const Compositor& compositor, const DrawListEntry& entry) noexcept
+{
+    constexpr std::array<float, 4> kWhole{0.0f, 0.0f, 1.0f, 1.0f};
+    return entry.srcUv == kWhole ? entry.globalGeometry : compositor.scene().globalGeometry(entry.node);
+}
+
+/// Calls @p take with each rectangle where the buffer of a surface entry has no translucent pixel. They can overlap.
+template<typename Take>
+void forEachOpaqueRect(const Compositor& compositor, const DrawListEntry& entry, Take&& take)
+{
+    const SurfaceHot* const sh = compositor.surfaces().hot(entry.surface);
+    if (!sh || !sh->committed.mapped) {
+        return;
+    }
+    const CommittedSurfaceHot& committed = sh->committed;
+    if ((committed.isShm && isShmFormatOpaque(committed.shmFormat))
+        || (committed.isDmabuf && isDrmFormatOpaque(committed.drmFormat))
+        || (committed.isSinglePixel && committed.singlePixelRgba[3] >= 0.999f)
+        || hasNodeFlag(entry.flags, NodeFlags::Opaque)) {
+        take(entry.globalGeometry);
+        return;
+    }
+    if (const SurfaceCold* const sc = compositor.surfaces().cold(entry.surface)) {
+        const RectI whole = unclippedGeometry(compositor, entry);
+        for (const RectI& rect : sc->committedRegions.opaqueRegion.rects()) {
+            const RectI part = rect.translated(whole.x, whole.y).intersected(entry.globalGeometry);
+            if (!part.isEmpty()) {
+                take(part);
+            }
+        }
+    }
 }
 
 /// Build the under-approximated opaque region (in global logical coordinates)
@@ -39,25 +76,9 @@ void buildEntryOpaqueRegion(const Compositor& compositor, const DrawListEntry& e
             outOpaque.add(entry.globalGeometry);
         }
     } else if (entry.kind == NodeKind::Surface && entry.surface.isValid()) {
-        const SurfaceHot* const sh = compositor.surfaces().hot(entry.surface);
-        const SurfaceCold* const sc = compositor.surfaces().cold(entry.surface);
-        if (!sh || !sh->committed.mapped) {
-            return;
-        }
-        const bool formatOpaque = (sh->committed.isShm && isShmFormatOpaque(sh->committed.shmFormat))
-            || (sh->committed.isDmabuf && isDrmFormatOpaque(sh->committed.drmFormat))
-            || (sh->committed.isSinglePixel && sh->committed.singlePixelRgba[3] >= 0.999f);
-        if (formatOpaque || hasNodeFlag(entry.flags, NodeFlags::Opaque)) {
-            outOpaque.add(entry.globalGeometry);
-        } else if (sc && !sc->committedRegions.opaqueRegion.isEmpty()) {
-            for (const RectI& r : sc->committedRegions.opaqueRegion.rects()) {
-                const RectI globalR = r.translated(entry.globalGeometry.x, entry.globalGeometry.y);
-                const RectI clipped = globalR.intersected(entry.globalGeometry);
-                if (!clipped.isEmpty()) {
-                    outOpaque.add(clipped);
-                }
-            }
-        }
+        forEachOpaqueRect(compositor, entry, [&outOpaque](const RectI& rect) {
+            outOpaque.add(rect);
+        });
     }
 
     if (!outOpaque.isEmpty()) {
@@ -128,6 +149,53 @@ bool opaqueRegionCoversSurface(const Compositor& compositor, SurfaceId surface) 
         }
     }
     return !whole.isEmpty() && regionCoversRect(opaque, whole);
+}
+
+bool isWindowSolid(const Compositor& compositor, ViewId view) noexcept
+{
+    const ViewHot* const vh = compositor.views().hot(view);
+    if (!vh) {
+        return false;
+    }
+    if (vh->shaded) { // Only the title bar shows. The node keeps its flag also while a texture replaces it.
+        const NodeHot* const bar = compositor.scene().hot(vh->ssdTitleBarNode);
+        return bar && hasNodeFlag(bar->flags, NodeFlags::Opaque);
+    }
+    std::array<std::byte, 16 * 1024> memory;
+    std::pmr::monotonic_buffer_resource resource(memory.data(), memory.size());
+    std::pmr::vector<DrawListEntry> entries(&resource);
+    compositor.scene().flatten(vh->viewRootNode, RectI{}, entries, RectI{}, FlattenCull::KeepDrawnElsewhere);
+    const auto main = std::ranges::find(entries, vh->surface, &DrawListEntry::surface);
+    if (main == entries.end()) {
+        return false;
+    }
+    // An X11 window has no window geometry. All of its surface is the window.
+    const RectI whole = unclippedGeometry(compositor, *main);
+    RectI frame = compositor.viewWindowGeometry(view).translated(whole.x, whole.y);
+    if (frame.isEmpty()) {
+        frame = whole;
+    }
+    const auto isPart = [](const DrawListEntry& entry) {
+        return entry.kind == NodeKind::Surface && !entry.keepsSize;
+    };
+    // Only the part that shows counts. The client can be late with a smaller size.
+    RectI shown;
+    for (const DrawListEntry& entry : entries) {
+        shown = isPart(entry) ? shown.united(entry.globalGeometry) : shown;
+    }
+    frame = frame.intersected(shown);
+    // A client leaves its round corners and its shadow out of the opaque region.
+    UnderApproxRectList solid;
+    for (const DrawListEntry& entry : entries) {
+        if (isPart(entry) && entry.opacity >= 0.999f) {
+            forEachOpaqueRect(compositor, entry, [&](const RectI& rect) {
+                if (const RectI part = rect.intersected(frame); !part.isEmpty()) {
+                    solid.add(part);
+                }
+            });
+        }
+    }
+    return 2 * solid.totalArea() > static_cast<std::int64_t>(frame.width) * frame.height;
 }
 
 void subtractCornerSquares(UnderApproxRectList& region, const RectI& bounds,

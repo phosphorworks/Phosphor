@@ -984,6 +984,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     ViewPlacement placement; // The entries of a view follow each other.
     ViewId warpedView; // The view of the last mesh
     std::int32_t warpedMeshIndex = -1;
+    std::pair<ViewId, bool> solidity; // isWindowSolid() of the last tilted window
     for (std::size_t i = 0; i < drawList.size(); ++i) {
         appendIndicatorsBelow(i);
         if (!visInfo[i].visible) {
@@ -1154,6 +1155,11 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             qItem.dstPixels = quad3dBasePx;
             qItem.opacity *= std::clamp(activeTr3d->opacity, 0.0f, 1.0f);
             qItem.opaque = quadOpaque && qItem.opacity >= 0.999f;
+            // An opaque part of a see-through window hides no more than the rest of that window.
+            if (e.owner.isValid() && solidity.first != e.owner) {
+                solidity = {e.owner, isWindowSolid(compositor, e.owner)};
+            }
+            qItem.hidesFarther = e.owner.isValid() ? solidity.second : qItem.opaque;
             qItem.quad3DIndex = static_cast<std::int32_t>(outPlan.quad3Ds.size());
             outPlan.quad3Ds.push_back(
                 Quad3DData::fromTransform3D(*activeTr3d, placement.pivot, outputBounds, oh->fractionalScale));
