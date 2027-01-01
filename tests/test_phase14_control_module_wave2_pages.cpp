@@ -3,7 +3,6 @@
 
 #include <decorationspagecontroller.h>
 #include <effectspagecontroller.h>
-#include <gesturespagecontroller.h>
 #include <keyboardpagecontroller.h>
 #include <phosphorconfigstore.h>
 #include <privacypagecontroller.h>
@@ -279,13 +278,13 @@ private Q_SLOTS:
     void wave2QmlSourcesPassPurityChecks()
     {
         const QStringList files{
-            QStringLiteral("WorkspacesPage.qml"), QStringLiteral("PrivacyPage.qml"),
-            QStringLiteral("SessionPage.qml"),    QStringLiteral("IdleLockTab.qml"),
-            QStringLiteral("StartupTab.qml"),     QStringLiteral("EnvironmentTab.qml"),
-            QStringLiteral("RowPlaces.qml"),      QStringLiteral("PageRow.qml"),
-            QStringLiteral("SliderRow.qml"),      QStringLiteral("GesturesPage.qml"),
-            QStringLiteral("EffectsPage.qml"),    QStringLiteral("DecorationsPage.qml"),
-            QStringLiteral("KeyboardPage.qml"),   QStringLiteral("PickDialog.qml"),
+            QStringLiteral("WorkspacesPage.qml"),  QStringLiteral("PrivacyPage.qml"),
+            QStringLiteral("SessionPage.qml"),     QStringLiteral("IdleLockTab.qml"),
+            QStringLiteral("StartupTab.qml"),      QStringLiteral("EnvironmentTab.qml"),
+            QStringLiteral("RowPlaces.qml"),       QStringLiteral("PageRow.qml"),
+            QStringLiteral("SliderRow.qml"),       QStringLiteral("EffectsPage.qml"),
+            QStringLiteral("DecorationsPage.qml"), QStringLiteral("KeyboardPage.qml"),
+            QStringLiteral("PickDialog.qml"),
         };
 
         const QRegularExpression unannotatedTypedFn(QStringLiteral(
@@ -1001,118 +1000,6 @@ private Q_SLOTS:
         QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
     }
 
-    void gesturesPageAnchorsCombosBindingsAndAdvanced()
-    {
-        armStrictQmlWarnings();
-
-        const PhosphorControl::ModuleMetadata meta = loadModuleMetadata();
-        const PhosphorControl::ModulePageMetadata* const pageMeta = meta.page(QStringLiteral("gestures"));
-        QVERIFY(pageMeta != nullptr);
-        QVERIFY(!pageMeta->anchors.isEmpty());
-
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
-        GesturesPageController ctrl(QStringLiteral("phosphor:gestures"), &store);
-        PhosphorControl::ApplicationController app;
-
-        PageHost host;
-        host.load(QStringLiteral("GesturesPage"), &ctrl, &app);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-        host.verifySymmetricCentering(QStringLiteral("gesturesContentColumn"));
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-        host.verifyAnchors(pageMeta->anchors);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-
-        auto* const swipe3HCombo =
-            findQuickItemByObjectName(host.window, QStringLiteral("gesturesSwipe3HorizontalCombo"));
-        auto* const swipeDistanceSlider =
-            findQuickItemByObjectName(host.window, QStringLiteral("gesturesSwipeDistanceSlider"));
-        auto* const wayCombo = findQuickItemByObjectName(host.window, QStringLiteral("gesturesWayCombo"));
-        auto* const fingersSpin = findQuickItemByObjectName(host.window, QStringLiteral("gesturesFingersSpin"));
-        auto* const addBindingBtn = findQuickItemByObjectName(host.window, QStringLiteral("gesturesAddBindingButton"));
-        auto* const dndDelayRow = findQuickItemByObjectName(host.window, QStringLiteral("gesturesDndEdgeDelayRow"));
-        auto* const barrierRow = findQuickItemByObjectName(host.window, QStringLiteral("gesturesHotCornerBarrierRow"));
-        auto* const topLeftCombo = findQuickItemByObjectName(host.window, QStringLiteral("gesturesTopLeftCombo"));
-        QVERIFY(swipe3HCombo && swipeDistanceSlider && wayCombo && fingersSpin && addBindingBtn && dndDelayRow
-                && barrierRow && topLeftCombo);
-
-        // Combo popup right-alignment bindings when popup is wider than button.
-        QObject* const popupObj = swipe3HCombo->property("popup").value<QObject*>();
-        QVERIFY(popupObj != nullptr);
-        QCOMPARE(popupObj->property("leftMargin").toReal(), 8.0);
-        QCOMPARE(popupObj->property("rightMargin").toReal(), 8.0);
-        QVERIFY(QMetaObject::invokeMethod(popupObj, "open"));
-        QTRY_COMPARE(popupObj->property("visible").toBool(), true);
-        const qreal popupW = popupObj->property("width").toReal();
-        const qreal popupX = popupObj->property("x").toReal();
-        const qreal expectedPopupX = swipe3HCombo->width() - popupW;
-        QVERIFY2(std::abs(popupX - expectedPopupX) <= 0.5,
-                 qPrintable(QStringLiteral("comboW=%1 popupW=%2 popupX=%3 expectedX=%4")
-                                .arg(swipe3HCombo->width())
-                                .arg(popupW)
-                                .arg(popupX)
-                                .arg(expectedPopupX)));
-        QVERIFY(QMetaObject::invokeMethod(popupObj, "close"));
-        QTRY_COMPARE(popupObj->property("visible").toBool(), false);
-
-        // Changing swipe combo updates controller; discard reverts currentIndex.
-        swipe3HCombo->setProperty("currentIndex", 1); // workspace-switch
-        QVERIFY(QMetaObject::invokeMethod(swipe3HCombo, "activated", Q_ARG(int, 1)));
-        QCOMPARE(ctrl.swipe3Horizontal(), QStringLiteral("workspace-switch"));
-
-        // Slider moved updates controller.
-        swipeDistanceSlider->setProperty("value", 200.0);
-        QVERIFY(QMetaObject::invokeMethod(swipeDistanceSlider, "moved"));
-        QCOMPARE(ctrl.swipeDistancePx(), 200);
-
-        // Switching gestureWay from pinch to swipe updates fingersSpin.from from 2 to 3.
-        QCOMPARE(fingersSpin->property("from").toInt(), 2);
-        fingersSpin->setProperty("value", 2);
-        wayCombo->setProperty("currentIndex", 2); // swipe:left
-        QCOMPARE(fingersSpin->property("from").toInt(), 3);
-        QCOMPARE(fingersSpin->property("value").toInt(), 3);
-
-        // Add & remove custom gesture binding.
-        QVERIFY(QMetaObject::invokeMethod(addBindingBtn, "clicked"));
-        QCOMPARE(ctrl.bindings().size(), 1);
-        QQuickItem* removeBtn0 = nullptr;
-        QTRY_VERIFY(
-            (removeBtn0 = findQuickItemByObjectName(host.window, QStringLiteral("gesturesRemoveBindingButton:0")))
-            != nullptr);
-        QVERIFY(QMetaObject::invokeMethod(removeBtn0, "clicked"));
-        QVERIFY(ctrl.bindings().isEmpty());
-
-        // Advanced-only rows follow showAdvanced (defaults to true in PageRegistry).
-        QCOMPARE(dndDelayRow->isVisible(), true);
-        QCOMPARE(barrierRow->isVisible(), true);
-        app.registry()->setShowAdvanced(false);
-        QCOMPARE(dndDelayRow->isVisible(), false);
-        QCOMPARE(barrierRow->isVisible(), false);
-        app.registry()->setShowAdvanced(true);
-        QCOMPARE(dndDelayRow->isVisible(), true);
-        QCOMPARE(barrierRow->isVisible(), true);
-
-        // Hot corner combo + discard.
-        topLeftCombo->setProperty("currentIndex", 1); // overview
-        QVERIFY(QMetaObject::invokeMethod(topLeftCombo, "activated", Q_ARG(int, 1)));
-        QCOMPARE(ctrl.topLeft(), QStringLiteral("overview"));
-
-        ctrl.discard();
-        QCOMPARE(ctrl.swipe3Horizontal(), QStringLiteral("scrolling-pan"));
-        QCOMPARE(swipe3HCombo->property("currentValue").toString(), QStringLiteral("scrolling-pan"));
-        QCOMPARE(ctrl.swipeDistancePx(), 120);
-        QCOMPARE(ctrl.topLeft(), QStringLiteral("none"));
-        QCOMPARE(topLeftCombo->property("currentValue").toString(), QStringLiteral("none"));
-        QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
-    }
-
     void effectsPageAnchorsSpinBoxesSlidersAndDiscard()
     {
         armStrictQmlWarnings();
@@ -1382,9 +1269,6 @@ private Q_SLOTS:
         keyboardCtrl.setLayoutToggleShortcut(QStringLiteral("grp:alt_shift_toggle"));
         keyboardCtrl.setKeyboardOptions({QStringLiteral("caps:escape")});
 
-        GesturesPageController gesturesCtrl(QStringLiteral("phosphor:gestures"), &store);
-        gesturesCtrl.setBinding(QStringLiteral("pinch:4:in"), QStringLiteral("overview"));
-
         EffectsPageController effectsCtrl(QStringLiteral("phosphor:effects"), &store, nullptr);
         effectsCtrl.setWobblyEnabled(true);
 
@@ -1465,7 +1349,6 @@ private Q_SLOTS:
              {},
              QStringLiteral("composeKeyControl"),
              true},
-            {QStringLiteral("GesturesPage"), QStringLiteral("gestures"), &gesturesCtrl, 820},
             {QStringLiteral("EffectsPage"), QStringLiteral("effects"), &effectsCtrl, 880},
             {QStringLiteral("DecorationsPage"), QStringLiteral("decorations"), &decorationsCtrl, 900},
         };

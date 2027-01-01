@@ -219,15 +219,24 @@ private Q_SLOTS:
         QCOMPARE(ext->name, QStringLiteral("Screens"));
         QCOMPARE(ext->keywords, (QStringList{QStringLiteral("night light"), QStringLiteral("monitor")}));
 
-        // The tabs of the page Screens of the placement module
+        // The tabs on the pages of the placement module
         QCOMPARE(meta.page(QStringLiteral("outputs")), nullptr);
-        const auto isScreensTab = [&meta](const QString& id, const QString& name, int order) {
+        QCOMPARE(meta.page(QStringLiteral("gestures")), nullptr);
+        const auto isTab = [&meta](const QString& id, const QString& page, const QString& name, int order) {
             const PhosphorControl::ModuleExtensionMetadata* const tab = meta.extension(id);
-            return tab && tab->target == QLatin1String("placement:screens") && tab->slot == QLatin1String("tabs")
-                && tab->targetVersion == 1 && tab->name == name && tab->order == order;
+            return tab && tab->target == page && tab->slot == QLatin1String("tabs") && tab->targetVersion == 1
+                && tab->name == name && tab->order == order;
         };
-        QVERIFY(isScreensTab(QStringLiteral("screensArrange"), QStringLiteral("Size and position"), 30));
-        QVERIFY(isScreensTab(QStringLiteral("screensColor"), QStringLiteral("Color"), 40));
+        const QString screens = QStringLiteral("placement:screens");
+        QVERIFY(isTab(QStringLiteral("screensArrange"), screens, QStringLiteral("Size and position"), 30));
+        QVERIFY(isTab(QStringLiteral("screensColor"), screens, QStringLiteral("Color"), 40));
+        QVERIFY(isTab(QStringLiteral("gesturesEdges"), QStringLiteral("placement:gestures"),
+                      QStringLiteral("Screen edges"), 20));
+        const PhosphorControl::ModuleExtensionMetadata* const touchpad =
+            meta.extension(QStringLiteral("gesturesTouchpad"));
+        QVERIFY(touchpad);
+        QCOMPARE(touchpad->target, QStringLiteral("placement:gestures"));
+        QCOMPARE(touchpad->slot, QStringLiteral("touchpad"));
 
         // Request 2: session / idle-lock v1 and tabs v1 extension points + preserved anchors
         QCOMPARE(meta.slotVersion(QStringLiteral("session"), QStringLiteral("idle-lock")), 1);

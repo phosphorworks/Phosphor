@@ -11,7 +11,7 @@
 #include "decorationspagecontroller.h"
 #include "effectspagecontroller.h"
 #include "focuspagecontroller.h"
-#include "gesturespagecontroller.h"
+#include "gesturesdomain.h"
 #include "keyboardpagecontroller.h"
 #include "nightlightscreensdomain.h"
 #include "phosphorconfigstore.h"
@@ -75,11 +75,6 @@ QString PhosphorComposition::bindsPageId()
 QString PhosphorComposition::workspacesPageId()
 {
     return QStringLiteral("workspaces");
-}
-
-QString PhosphorComposition::gesturesPageId()
-{
-    return QStringLiteral("gestures");
 }
 
 QString PhosphorComposition::decorationsPageId()
@@ -147,6 +142,16 @@ QString PhosphorComposition::screensColorExtensionId()
     return QStringLiteral("screensColor");
 }
 
+QString PhosphorComposition::gesturesEdgesExtensionId()
+{
+    return QStringLiteral("gesturesEdges");
+}
+
+QString PhosphorComposition::gesturesTouchpadExtensionId()
+{
+    return QStringLiteral("gesturesTouchpad");
+}
+
 PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context, QObject* parent)
     : QObject(parent)
     , m_app(context.application())
@@ -176,7 +181,8 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_pointer = new PointerPageController(context.pageId(pointerPageId()), m_store, m_ipc, this);
     m_focus = new FocusPageController(context.pageId(focusPageId()), m_store, this);
     m_binds = new BindsPageController(context.pageId(bindsPageId()), m_store, m_ipc, this);
-    m_gestures = new GesturesPageController(context.pageId(gesturesPageId()), m_store, this);
+    m_gestures = new GesturesDomain(m_store, this);
+    m_touchpadGestures = new SharedDomain(m_gestures, this);
     m_workspaces = new WorkspacesPageController(context.pageId(workspacesPageId()), m_store, this);
     m_decorations = new DecorationsPageController(context.pageId(decorationsPageId()), m_store, this);
     m_appearance = new AppearancePageController(context.pageId(appearancePageId()), m_store, this);
@@ -224,7 +230,6 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     context.attachDomainToPage(m_pointer->look(), pointerPageId());
     context.registerPage(focusPageId(), m_focus, qmlSource("FocusPage.qml"));
     context.registerPage(bindsPageId(), m_binds, qmlSource("BindsPage.qml"));
-    context.registerPage(gesturesPageId(), m_gestures, qmlSource("GesturesPage.qml"));
     context.registerPage(workspacesPageId(), m_workspaces, qmlSource("WorkspacesPage.qml"));
     context.registerPage(decorationsPageId(), m_decorations, qmlSource("DecorationsPage.qml"));
     context.registerPage(appearancePageId(), m_appearance, qmlSource("AppearancePage.qml"));
@@ -242,6 +247,9 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
                               qmlSource("NightLightScreensExtension.qml"));
     context.registerExtension(screensArrangeExtensionId(), m_screens, qmlSource("ScreensArrangeTab.qml"));
     context.registerExtension(screensColorExtensionId(), m_screenColors, qmlSource("ScreensColorTab.qml"));
+    context.registerExtension(gesturesEdgesExtensionId(), m_gestures, qmlSource("GesturesEdgesTab.qml"));
+    context.registerExtension(gesturesTouchpadExtensionId(), m_touchpadGestures,
+                              qmlSource("GesturesTouchpadSection.qml"));
     context.registerNotice(m_connectionNotice);
 }
 

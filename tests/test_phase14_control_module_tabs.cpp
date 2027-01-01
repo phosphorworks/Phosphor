@@ -4,6 +4,7 @@
 // The tabs and sections of the settings module that show on pages of the placement module, without that module.
 // test_phase14_control_module_placement loads both modules.
 
+#include <gesturesdomain.h>
 #include <phosphorconfigstore.h>
 #include <phosphoripcbridge.h>
 #include <screensdomain.h>
@@ -14,9 +15,11 @@
 #include <PhosphorControl/ApplicationController.h>
 #include <PhosphorIpc/IpcRouter.h>
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QGuiApplication>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QQuickItem>
@@ -25,12 +28,16 @@
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTranslator>
 #include <QVariantList>
 #include <QVariantMap>
 #include <QtQml/QQmlExtensionPlugin>
 
+#include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <memory>
+#include <utility>
 
 Q_IMPORT_QML_PLUGIN(Phosphor_DesignPlugin)
 Q_IMPORT_QML_PLUGIN(Phosphor_SettingsPlugin)
@@ -154,6 +161,35 @@ struct MockPhosphor
     }
 };
 
+/// A catalog with a form of its own for 2 to 4, as Polish has: "few: %n fingers" and "many: %n fingers"
+class PluralForms final : public QTranslator
+{
+public:
+    PluralForms()
+    {
+        QCoreApplication::installTranslator(this);
+    }
+
+    ~PluralForms() override
+    {
+        QCoreApplication::removeTranslator(this);
+    }
+
+    QString translate(const char* context, const char* sourceText, const char*, int n) const override
+    {
+        const QString source = QString::fromUtf8(sourceText);
+        if (qstrcmp(context, "phosphor") != 0 || !source.contains(QLatin1String("%n"))) {
+            return {};
+        }
+        return (n >= 2 && n <= 4 ? QStringLiteral("few: ") : QStringLiteral("many: ")) + source;
+    }
+
+    bool isEmpty() const override
+    {
+        return false;
+    }
+};
+
 QVariantMap screenOf(const ScreensDomain& screens, const char* name)
 {
     for (const QVariant& screen : screens.screens()) {
@@ -180,9 +216,12 @@ private Q_SLOTS:
     {
         const QDir folder(QStringLiteral(PHOSPHOR_CONTROL_MODULE_QML_DIR));
         const QRegularExpression color(QStringLiteral(R"("#[0-9A-Fa-f]{3,8}")"));
-        for (const QString& name : {QStringLiteral("ExtensionPage.qml"), QStringLiteral("KeepSettingsDialog.qml"),
-                                    QStringLiteral("NameField.qml"), QStringLiteral("ScreenArrangement.qml"),
-                                    QStringLiteral("ScreensArrangeTab.qml"), QStringLiteral("ScreensColorTab.qml")}) {
+        for (const QString& name :
+             {QStringLiteral("ExtensionPage.qml"), QStringLiteral("KeepSettingsDialog.qml"),
+              QStringLiteral("NameField.qml"), QStringLiteral("ScreenArrangement.qml"),
+              QStringLiteral("ScreensArrangeTab.qml"), QStringLiteral("ScreensColorTab.qml"),
+              QStringLiteral("GesturesEdgesTab.qml"), QStringLiteral("GesturesTouchpadSection.qml"),
+              QStringLiteral("ValueListRow.qml")}) {
             QFile file(folder.filePath(name));
             QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(name));
             const QString text = QString::fromUtf8(file.readAll());
@@ -450,6 +489,259 @@ private Q_SLOTS:
         QTRY_COMPARE(results.count(), 2);
         QCOMPARE(phosphor.outputs.confirms, 1);
         QTRY_VERIFY(!screens.isQuestionShown());
+        host.verifyNoWarnings();
+    }
+
+    void gesturesTouchpadSection()
+    {
+        QTemporaryDir dir;
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        QString error;
+        QVERIFY(store.writeSectionObject(
+            QStringLiteral("gestures"),
+            {{QStringLiteral("bindings"),
+              QJsonArray{
+                  QJsonObject{{QStringLiteral("gesture"), QStringLiteral("swipe:5:up")},
+                              {QStringLiteral("command"), QJsonArray{QStringLiteral("foot"), QStringLiteral("-e")}}}}}},
+            error));
+        GesturesDomain gestures(&store);
+        SharedDomain shared(&gestures);
+        PhosphorControl::ApplicationController app;
+        PageHost host;
+        host.loadExtension(QStringLiteral("GesturesTouchpadSection.qml"), QStringLiteral("gesturesTouchpad"), &shared,
+                           &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        const auto item = [&host](const QString& name) {
+            return PageHost::findQuickItem(host.page, name);
+        };
+        QTRY_VERIFY(item(QStringLiteral("swipeDistancePxControl")));
+        const QStringList anchors = manifestAnchorsForExtension(QStringLiteral("gesturesTouchpad"));
+        QCOMPARE(anchors.size(), 7);
+        host.verifyAnchors(anchors);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        // Each list shows and changes its own setting, and the reset button brings the default back.
+        const QHash<QString, QString> defaults{{QStringLiteral("swipe3Horizontal"), QStringLiteral("Scroll strip")},
+                                               {QStringLiteral("swipe3Vertical"), QStringLiteral("None")},
+                                               {QStringLiteral("swipe4Horizontal"), QStringLiteral("Switch workspace")},
+                                               {QStringLiteral("swipe4Vertical"), QStringLiteral("Overview")}};
+        const QStringList values{QStringLiteral("none"), QStringLiteral("workspace-switch"), QStringLiteral("overview"),
+                                 QStringLiteral("scrolling-pan")};
+        for (auto it = defaults.cbegin(); it != defaults.cend(); ++it) {
+            QQuickItem* const list = item(it.key() + QStringLiteral("Control"));
+            QQuickItem* const row = item(it.key() + QStringLiteral("Row"));
+            QVERIFY2(list && row, qPrintable(it.key()));
+            QCOMPARE(list->property("displayText").toString(), it.value());
+            const QVariant before = gestures.property(it.key().toLatin1().constData());
+            for (int index = 0; index < values.size(); ++index) {
+                QVERIFY(QMetaObject::invokeMethod(list, "activated", Q_ARG(int, index)));
+                QCOMPARE(gestures.property(it.key().toLatin1().constData()).toString(), values.at(index));
+                QCOMPARE(row->property("modified").toBool(), values.at(index) != before.toString());
+            }
+            QVERIFY(QMetaObject::invokeMethod(row, "reset"));
+            QCOMPARE(gestures.property(it.key().toLatin1().constData()), before);
+        }
+        QVERIFY(!gestures.isDirty());
+
+        for (const QString& name : {QStringLiteral("invertHorizontal"), QStringLiteral("invertVertical")}) {
+            QQuickItem* const control = item(name + QStringLiteral("Control"));
+            QVERIFY2(control, qPrintable(name));
+            QVERIFY(control->setProperty("checked", true));
+            QVERIFY(QMetaObject::invokeMethod(control, "toggled"));
+            QCOMPARE(gestures.property(name.toLatin1().constData()).toBool(), true);
+        }
+        QVERIFY(QMetaObject::invokeMethod(item(QStringLiteral("invertDirectionRow")), "resetColumn",
+                                          Q_ARG(QString, QStringLiteral("invertVertical"))));
+        QVERIFY(gestures.invertHorizontal() && !gestures.invertVertical());
+        QQuickItem* const distance = item(QStringLiteral("swipeDistancePxControl"));
+        QVERIFY(distance->setProperty("value", 205.0));
+        QVERIFY(QMetaObject::invokeMethod(distance, "moved"));
+        QCOMPARE(gestures.swipeDistancePx(), 205);
+        QVERIFY(gestures.isDirty() && !shared.isDirty());
+
+        // A command of the file stays, and a new gesture comes after it.
+        QCOMPARE(item(QStringLiteral("gesture0"))->property("text").toString(),
+                 QStringLiteral("Swipe up with 5 fingers: foot -e"));
+        QQuickItem* const gesture = item(QStringLiteral("gestureAddGesture"));
+        QQuickItem* const action = item(QStringLiteral("gestureAddAction"));
+        QQuickItem* const add = item(QStringLiteral("gestureAdd"));
+        QVERIFY(gesture && action && add);
+        QCOMPARE(gesture->property("displayText").toString(), QStringLiteral("Pinch in with 4 fingers"));
+        QCOMPARE(gestures.availableGestures().size(), 20);
+        const QVariantList actions = gestures.availableActions();
+        const auto overview = std::ranges::find_if(actions, [](const QVariant& option) {
+            return option.toMap().value(QStringLiteral("value")) == QLatin1String("overview");
+        });
+        QVERIFY(overview != actions.cend());
+        QVERIFY(QMetaObject::invokeMethod(action, "activated",
+                                          Q_ARG(int, static_cast<int>(std::distance(actions.cbegin(), overview)))));
+        QVERIFY(QMetaObject::invokeMethod(add, "clicked"));
+        QCOMPARE(gestures.bindings().size(), 2);
+        QCOMPARE(gestures.bindings().at(1).toMap().value(QStringLiteral("gesture")).toString(),
+                 QStringLiteral("pinch:4:in"));
+        QTRY_VERIFY(item(QStringLiteral("gesture1")));
+        QCOMPARE(item(QStringLiteral("gesture1"))->property("text").toString(),
+                 QStringLiteral("Pinch in with 4 fingers: Toggle overview"));
+
+        // The button of the last row goes with it, so the keys go to the button that adds a gesture.
+        host.window->requestActivate();
+        QTRY_VERIFY(host.window->isActive());
+        item(QStringLiteral("gestureRemove1"))->forceActiveFocus(Qt::TabFocusReason);
+        QVERIFY(QMetaObject::invokeMethod(item(QStringLiteral("gestureRemove0")), "clicked"));
+        QCOMPARE(gestures.bindings().size(), 1);
+        QCOMPARE(gestures.bindings().constFirst().toMap().value(QStringLiteral("gesture")).toString(),
+                 QStringLiteral("pinch:4:in"));
+        QTRY_VERIFY(add->hasActiveFocus());
+        host.verifyNoWarnings();
+    }
+
+    void gestureTextsHavePluralForms()
+    {
+        GesturesDomain gestures(nullptr);
+        const auto text = [&gestures](const QString& gesture) {
+            for (const QVariant& option : gestures.availableGestures()) {
+                if (option.toMap().value(QStringLiteral("value")) == gesture) {
+                    return option.toMap().value(QStringLiteral("text")).toString();
+                }
+            }
+            return QString();
+        };
+        const PluralForms catalog;
+        QCOMPARE(text(QStringLiteral("pinch:2:in")), QStringLiteral("few: Pinch in with 2 fingers"));
+        QCOMPARE(text(QStringLiteral("pinch:5:out")), QStringLiteral("many: Pinch out with 5 fingers"));
+        QCOMPARE(text(QStringLiteral("swipe:3:left")), QStringLiteral("few: Swipe left with 3 fingers"));
+        QCOMPARE(text(QStringLiteral("swipe:5:right")), QStringLiteral("many: Swipe right with 5 fingers"));
+        QCOMPARE(text(QStringLiteral("swipe:4:up")), QStringLiteral("few: Swipe up with 4 fingers"));
+        QCOMPARE(text(QStringLiteral("swipe:5:down")), QStringLiteral("many: Swipe down with 5 fingers"));
+        QCOMPARE(text(QStringLiteral("swipe:2:down")), QString());
+    }
+
+    void gesturesEdgesTab()
+    {
+        QTemporaryDir dir;
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        GesturesDomain gestures(&store);
+        PhosphorControl::ApplicationController app;
+        PageHost host;
+        host.loadExtension(QStringLiteral("GesturesEdgesTab.qml"), QStringLiteral("gesturesEdges"), &gestures, &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        const auto item = [&host](const QString& name) {
+            return PageHost::findQuickItem(host.page, name);
+        };
+        QTRY_VERIFY(item(QStringLiteral("dndEdgeDelayMsControl")));
+        const QStringList anchors = manifestAnchorsForExtension(QStringLiteral("gesturesEdges"));
+        QCOMPARE(anchors.size(), 5);
+        host.verifyAnchors(anchors);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        // A click on a place selects it, and the list below the picture changes the action of this place only.
+        QQuickItem* const row = item(QStringLiteral("screenEdgeActionRow"));
+        QQuickItem* const list = item(QStringLiteral("screenEdgeActionControl"));
+        QVERIFY(row && list);
+        const QList<std::pair<QString, QString>> places{
+            {QStringLiteral("topLeft"), QStringLiteral("Top left corner")},
+            {QStringLiteral("edgeTop"), QStringLiteral("Top edge")},
+            {QStringLiteral("topRight"), QStringLiteral("Top right corner")},
+            {QStringLiteral("edgeLeft"), QStringLiteral("Left edge")},
+            {QStringLiteral("edgeRight"), QStringLiteral("Right edge")},
+            {QStringLiteral("bottomLeft"), QStringLiteral("Bottom left corner")},
+            {QStringLiteral("edgeBottom"), QStringLiteral("Bottom edge")},
+            {QStringLiteral("bottomRight"), QStringLiteral("Bottom right corner")}};
+        for (const auto& [setting, text] : places) {
+            QQuickItem* const place = item(QStringLiteral("screenEdge:") + setting);
+            QVERIFY2(place, qPrintable(setting));
+            QTest::mouseClick(host.window.get(), Qt::LeftButton, {},
+                              place->mapToScene({place->width() / 2, place->height() / 2}).toPoint());
+            QTRY_COMPARE(row->property("text").toString(), text);
+            QVERIFY(place->property("checked").toBool());
+            QCOMPARE(list->property("displayText").toString(), QStringLiteral("None"));
+            QVERIFY(QMetaObject::invokeMethod(list, "activated", Q_ARG(int, 3)));
+            QCOMPARE(gestures.property(setting.toLatin1().constData()).toString(), QStringLiteral("workspace-prev"));
+            QCOMPARE(place->property("actionText").toString(), QStringLiteral("Previous workspace"));
+        }
+        // The longest text in each place does not overlap its neighbor.
+        for (qsizetype i = 0; i < places.size(); ++i) {
+            const QQuickItem* const one = item(QStringLiteral("screenEdge:") + places.at(i).first);
+            for (qsizetype j = i + 1; j < places.size(); ++j) {
+                const QQuickItem* const other = item(QStringLiteral("screenEdge:") + places.at(j).first);
+                const QRectF a(one->position(), one->size());
+                QVERIFY2(!a.intersects(QRectF(other->position(), other->size())),
+                         qPrintable(places.at(i).first + QLatin1Char(' ') + places.at(j).first));
+            }
+        }
+        QVERIFY(QMetaObject::invokeMethod(row, "reset"));
+        QCOMPARE(gestures.bottomRight(), QStringLiteral("none"));
+        QCOMPARE(gestures.edgeBottom(), QStringLiteral("workspace-prev"));
+
+        const auto slide = [&](const char* name, double value) {
+            QQuickItem* const slider = item(QString::fromLatin1(name));
+            return slider && slider->setProperty("value", value) && QMetaObject::invokeMethod(slider, "moved");
+        };
+        QVERIFY(slide("hotCornerDelayMsControl", 0));
+        QCOMPARE(gestures.hotCornerDelayMs(), 0);
+        QVERIFY(slide("hotCornerBarrierPxControl", 20));
+        QCOMPARE(gestures.hotCornerBarrierPx(), 20);
+        QVERIFY(slide("dndEdgeDelayMsControl", 800));
+        QCOMPARE(gestures.dndEdgeDelayMs(), 800);
+        QQuickItem* const dragging = item(QStringLiteral("dndEdgeWorkspaceSwitchControl"));
+        QVERIFY(dragging->setProperty("checked", false));
+        QVERIFY(QMetaObject::invokeMethod(dragging, "toggled"));
+        QVERIFY(!gestures.dndEdgeWorkspaceSwitch());
+        QTRY_VERIFY(!item(QStringLiteral("dndEdgeDelayMsControl"))->isEnabled());
+        host.verifyNoWarnings();
+    }
+
+    void gesturePictures()
+    {
+        const QString folder = qEnvironmentVariable("PHOSPHOR_W3_SHOT_DIR");
+        if (folder.isEmpty()) {
+            return;
+        }
+        QTemporaryDir dir;
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        GesturesDomain gestures(&store);
+        PhosphorControl::ApplicationController app;
+        {
+            SharedDomain shared(&gestures);
+            PageHost host;
+            host.loadExtension(QStringLiteral("GesturesTouchpadSection.qml"), QStringLiteral("gesturesTouchpad"),
+                               &shared, &app);
+            QTRY_VERIFY(PageHost::findQuickItem(host.page, QStringLiteral("gestureAdd")));
+            const auto shoot = [&](const char* name, const char* list = "") {
+                host.captureShots(QString::fromLatin1(name), folder, 760, QString::fromLatin1(list));
+            };
+            shoot("gestures-touchpad-none");
+            QVERIFY(gestures.setBinding(QStringLiteral("pinch:4:in"), QStringLiteral("overview")));
+            QVERIFY(gestures.setBinding(QStringLiteral("swipe:5:up"), QStringLiteral("maximize")));
+            gestures.setSwipe3Vertical(QStringLiteral("overview"));
+            gestures.setInvertVertical(true);
+            shoot("gestures-touchpad");
+            shoot("gestures-touchpad-swipe-list", "swipe3HorizontalControl");
+            shoot("gestures-touchpad-gesture-list", "gestureAddGesture");
+            shoot("gestures-touchpad-action-list", "gestureAddAction");
+            host.verifyNoWarnings();
+        }
+        PageHost host;
+        host.loadExtension(QStringLiteral("GesturesEdgesTab.qml"), QStringLiteral("gesturesEdges"), &gestures, &app);
+        QTRY_VERIFY(PageHost::findQuickItem(host.page, QStringLiteral("dndEdgeDelayMsControl")));
+        host.captureShots(QStringLiteral("gestures-edges"), folder, 700);
+        host.captureShots(QStringLiteral("gestures-edges-list"), folder, 700,
+                          QStringLiteral("screenEdgeActionControl"));
+        gestures.setTopLeft(QStringLiteral("overview"));
+        gestures.setEdgeTop(QStringLiteral("workspace-prev"));
+        gestures.setTopRight(QStringLiteral("workspace-prev"));
+        gestures.setBottomRight(QStringLiteral("lock"));
+        gestures.setHotCornerDelayMs(0);
+        gestures.setDndEdgeWorkspaceSwitch(false);
+        host.captureShots(QStringLiteral("gestures-edges-changed"), folder, 700);
         host.verifyNoWarnings();
     }
 

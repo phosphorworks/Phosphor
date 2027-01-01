@@ -3,25 +3,23 @@
 
 #pragma once
 
-#include <PhosphorControl/PageController.h>
+#include <PhosphorControl/StagingDomain.h>
 
 #include <QJsonArray>
 #include <QPointer>
 #include <QString>
 #include <QVariantList>
+#include <QVariantMap>
 
 namespace Phosphor::ControlModule {
 
 class PhosphorConfigStore;
 
 /**
- * Controller for the Gestures page (`phosphor:gestures`).
- *
- * Manages 3-finger and 4-finger touchpad swipes, drag-and-drop edge workspace
- * switching, and screen hot-corner settings in the `gestures` section of
- * config.json.
+ * The gestures of Phosphor, for the page Gestures: what swipes on a touchpad do, the actions of single gestures, and
+ * the corners and edges of the screen. It is the section `gestures` of config.json.
  */
-class GesturesPageController final : public PhosphorControl::PageController
+class GesturesDomain final : public PhosphorControl::StagingDomain
 {
     Q_OBJECT
     Q_PROPERTY(QString swipe3Horizontal READ swipe3Horizontal WRITE setSwipe3Horizontal NOTIFY stateChanged)
@@ -31,6 +29,8 @@ class GesturesPageController final : public PhosphorControl::PageController
     /// The actions of single gestures: `gesture` (for example `pinch:4:in`), `text` and `target` of each.
     Q_PROPERTY(QVariantList bindings READ bindings NOTIFY stateChanged)
     Q_PROPERTY(QVariantList availableActions READ availableActions CONSTANT)
+    /// The gestures that can have an action, each with `value` (for example `pinch:4:in`) and `text`
+    Q_PROPERTY(QVariantList availableGestures READ availableGestures CONSTANT)
     Q_PROPERTY(int swipeDistancePx READ swipeDistancePx WRITE setSwipeDistancePx NOTIFY stateChanged)
     Q_PROPERTY(bool invertHorizontal READ invertHorizontal WRITE setInvertHorizontal NOTIFY stateChanged)
     Q_PROPERTY(bool invertVertical READ invertVertical WRITE setInvertVertical NOTIFY stateChanged)
@@ -56,8 +56,11 @@ class GesturesPageController final : public PhosphorControl::PageController
     Q_PROPERTY(int minHotCornerBarrierPx READ minHotCornerBarrierPx CONSTANT)
     Q_PROPERTY(int maxHotCornerBarrierPx READ maxHotCornerBarrierPx CONSTANT)
 
+    /// The defaults of the settings, by the names of the properties
+    Q_PROPERTY(QVariantMap defaults READ defaults CONSTANT)
+
 public:
-    GesturesPageController(const QString& id, PhosphorConfigStore* store, QObject* parent = nullptr);
+    explicit GesturesDomain(PhosphorConfigStore* store, QObject* parent = nullptr);
 
     [[nodiscard]] QString swipe3Horizontal() const;
     void setSwipe3Horizontal(const QString& value);
@@ -73,6 +76,7 @@ public:
 
     [[nodiscard]] QVariantList bindings() const;
     [[nodiscard]] QVariantList availableActions() const;
+    [[nodiscard]] QVariantList availableGestures() const;
     /// Run a compositor action on a gesture. It replaces the action that the gesture has. False for a gesture or
     /// an action that the compositor does not know.
     Q_INVOKABLE bool setBinding(const QString& gesture, const QString& action);
@@ -156,8 +160,8 @@ public:
         return 64;
     }
 
+    [[nodiscard]] QVariantMap defaults() const;
     [[nodiscard]] bool isDirty() const override;
-    [[nodiscard]] bool supportsReset() const override;
 
 public Q_SLOTS:
     void apply() override;
@@ -200,6 +204,7 @@ private:
     QPointer<PhosphorConfigStore> m_store;
     State m_saved;
     State m_staged;
+    QVariantMap m_defaults;
     bool m_dirty = false;
 };
 

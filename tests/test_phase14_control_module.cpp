@@ -9,7 +9,7 @@
 #include <decorationspagecontroller.h>
 #include <effectspagecontroller.h>
 #include <focuspagecontroller.h>
-#include <gesturespagecontroller.h>
+#include <gesturesdomain.h>
 #include <keyboardcatalog.h>
 #include <keyboardpagecontroller.h>
 #include <phosphorconfigstore.h>
@@ -487,7 +487,7 @@ private Q_SLOTS:
         // One corner changes. The others keep their value, and no old spelling stays beside the new one.
         write(R"({"gestures": {"topLeft": "overview", "topRight": "none", "edgeTop": 5, "swipeDistancePx": 9999,
                                "bindings": [7, {"gesture": "swipe:3:up", "action": "overview"}]}})");
-        GesturesPageController gestures(QStringLiteral("phosphor:gestures"), &store, nullptr);
+        GesturesDomain gestures(&store);
         QCOMPARE(gestures.topLeft(), QStringLiteral("overview"));
         gestures.setBottomLeft(QStringLiteral("overview"));
         gestures.apply();
@@ -1563,7 +1563,7 @@ private Q_SLOTS:
         QCOMPARE(mgr.data().binds[3].trigger, BindTriggerKind::Switch);
 
         // Tier 2C controllers: Gestures, Startup, Privacy, and System & Compatibility.
-        GesturesPageController gestures(QStringLiteral("phosphor:gestures"), &store);
+        GesturesDomain gestures(&store);
         QVERIFY(!gestures.isDirty());
         gestures.setSwipe3Horizontal(QStringLiteral("workspace-switch"));
         gestures.setSwipeDistancePx(90);
@@ -1572,7 +1572,7 @@ private Q_SLOTS:
         QVERIFY(gestures.isDirty());
         gestures.apply();
         QVERIFY(!gestures.isDirty());
-        GesturesPageController gesturesReloaded(QStringLiteral("phosphor:gestures"), &store);
+        GesturesDomain gesturesReloaded(&store);
         QCOMPARE(gesturesReloaded.swipe3Horizontal(), QStringLiteral("workspace-switch"));
         QCOMPARE(gesturesReloaded.swipeDistancePx(), 90);
         QCOMPARE(gesturesReloaded.topLeft(), QStringLiteral("overview"));
@@ -1897,7 +1897,7 @@ private Q_SLOTS:
                     QStringLiteral("seed"), err2));
             }
 
-            GesturesPageController gestCtrl(QStringLiteral("phosphor:gestures"), &t2cStore);
+            GesturesDomain gestCtrl(&t2cStore);
             QCOMPARE(gestCtrl.minSwipeDistancePx(), 40);
             QCOMPARE(gestCtrl.maxSwipeDistancePx(), 400);
             gestCtrl.setSwipe3Horizontal(QStringLiteral("workspace-switch"));
@@ -2791,8 +2791,8 @@ private Q_SLOTS:
         QVERIFY(store.readRoot(rootAfterReset, err));
         QVERIFY(!rootAfterReset.contains(QLatin1String("appearance")));
 
-        // 2. GesturesPageController screen-edge triggers persistence.
-        GesturesPageController gestCtrl(QStringLiteral("phosphor:gestures"), &store);
+        // 2. GesturesDomain screen-edge triggers persistence.
+        GesturesDomain gestCtrl(&store);
         gestCtrl.setEdgeTop(QStringLiteral("overview"));
         gestCtrl.setEdgeBottom(QStringLiteral("lock"));
         gestCtrl.setEdgeLeft(QStringLiteral("workspace-prev"));
@@ -2800,7 +2800,7 @@ private Q_SLOTS:
         QVERIFY(gestCtrl.isDirty());
         gestCtrl.apply();
 
-        GesturesPageController gestReload(QStringLiteral("phosphor:gestures"), &store);
+        GesturesDomain gestReload(&store);
         QCOMPARE(gestReload.edgeTop(), QStringLiteral("overview"));
         QCOMPARE(gestReload.edgeBottom(), QStringLiteral("lock"));
         QCOMPARE(gestReload.edgeLeft(), QStringLiteral("workspace-prev"));

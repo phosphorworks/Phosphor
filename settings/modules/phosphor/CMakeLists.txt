@@ -51,7 +51,8 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/EnvironmentTab.qml
         qml/ExtensionPage.qml
         qml/FocusPage.qml
-        qml/GesturesPage.qml
+        qml/GesturesEdgesTab.qml
+        qml/GesturesTouchpadSection.qml
         qml/IdleLockTab.qml
         qml/KeepSettingsDialog.qml
         qml/KeyboardPage.qml
@@ -75,6 +76,7 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/StartupTab.qml
         qml/SwitchRow.qml
         qml/ValueList.qml
+        qml/ValueListRow.qml
         qml/WorkspacesPage.qml
         qml/XwaylandPage.qml
 )
@@ -117,8 +119,8 @@ add_library(phosphor_control_module_core STATIC
     effectspagecontroller.h
     focuspagecontroller.cpp
     focuspagecontroller.h
-    gesturespagecontroller.cpp
-    gesturespagecontroller.h
+    gesturesdomain.cpp
+    gesturesdomain.h
     keyboardcatalog.cpp
     keyboardcatalog.h
     keyboardpagecontroller.cpp
@@ -156,6 +158,7 @@ add_library(phosphor_control_module_core STATIC
     startupdomain.h
     workspacespagecontroller.cpp
     workspacespagecontroller.h
+    writablevalues.h
     xwaylandpagecontroller.cpp
     xwaylandpagecontroller.h
 )
