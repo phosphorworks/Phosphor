@@ -1199,6 +1199,7 @@ bool PlacementController::start()
         .onViewSizeHintsChanged = &PlacementController::cbViewSizeHintsChanged,
         .isViewManagedByPlacement = &PlacementController::cbIsViewManagedByPlacement,
         .viewCrop = &PlacementController::cbViewCrop,
+        .stripPlaces = &PlacementController::cbStripPlaces,
         .onViewMoveResizeStarted = &PlacementController::cbViewMoveResizeStarted,
         .onViewMoveResizeUpdated = &PlacementController::cbViewMoveResizeUpdated,
         .onViewMoveResizeFinished = &PlacementController::cbViewMoveResizeFinished,
@@ -5585,6 +5586,30 @@ RectI PlacementController::cbViewCrop(void* userData, ViewId id)
     return static_cast<PlacementController*>(userData)->cropFor(id);
 }
 
+void PlacementController::cbStripPlaces(void* userData, OutputId output, std::vector<OverviewStripPlace>& out)
+{
+    const auto* const self = static_cast<const PlacementController*>(userData);
+    if (!self->m_running || !self->m_compositor) {
+        return;
+    }
+    const WorkspaceId workspace = self->m_compositor->activeWorkspaceForOutput(output);
+    const QStringList parts = self->partsOf(output);
+    const QStringList leftOut = self->windowIdsWithoutPlaceInView();
+    for (const QString& screenId : parts.isEmpty() ? QStringList{self->screenIdForOutput(output)} : parts) {
+        if (self->cachedLayoutMode(workspace, screenId) != WorkspaceLayoutMode::Scroll) {
+            continue;
+        }
+        const std::size_t first = out.size();
+        self->collectStripPlaces(screenId, workspace, leftOut, out);
+        if (!parts.isEmpty()) {
+            const QRect part = self->m_runtime->screenManager()->screenGeometry(screenId);
+            for (OverviewStripPlace& place : std::span(out).subspan(first)) {
+                place.area = RectI{part.x(), part.y(), part.width(), part.height()};
+            }
+        }
+    }
+}
+
 bool PlacementController::cbViewMoveResizeStarted(void* userData, ViewId id, bool isResize, std::uint32_t edges,
                                                   const RectI& startGeometry)
 {
@@ -9610,9 +9635,7 @@ QStringList PlacementController::windowIdsWithoutPlaceInView() const
 
 void PlacementController::collectOverviewStrips(OutputId output, std::vector<OverviewStrip>& out) const
 {
-    const auto* const engine =
-        m_running && m_runtime ? qobject_cast<PhosphorScrollEngine::ScrollEngine*>(m_runtime->scrollEngine()) : nullptr;
-    if (!engine || !partsOf(output).isEmpty()) {
+    if (!m_running || !m_runtime || !m_runtime->scrollEngine() || !partsOf(output).isEmpty()) {
         return;
     }
     const QString screenId = screenIdForOutput(output);
@@ -9625,15 +9648,27 @@ void PlacementController::collectOverviewStrips(OutputId output, std::vector<Ove
                             .workspace = workspace,
                             .places = {},
                             .vertical = scrollAxisVerticalForScreen(screenId)};
-        const int desktop = static_cast<int>(m_compositor->workspacePosition(workspace));
-        for (const auto& tile : engine->stripTilesForDesktop(screenId, desktop, leftOut)) {
-            // The engine knows a tab group as one window, and the overview draws the tab that shows.
-            const ViewId view = m_compositor->shownTabFor(resolveViewByWindowId(tile.windowId));
-            if (!tile.hidden && view.isValid()) {
-                strip.places.push_back({.view = view, .x = tile.rect.x(), .y = tile.rect.y()});
-            }
-        }
+        collectStripPlaces(screenId, workspace, leftOut, strip.places);
         out.push_back(std::move(strip));
+    }
+}
+
+void PlacementController::collectStripPlaces(const QString& screenId, WorkspaceId workspace, const QStringList& leftOut,
+                                             std::vector<OverviewStripPlace>& out) const
+{
+    const auto* const engine =
+        m_runtime ? qobject_cast<PhosphorScrollEngine::ScrollEngine*>(m_runtime->scrollEngine()) : nullptr;
+    if (!engine) {
+        return;
+    }
+    const int desktop = static_cast<int>(m_compositor->workspacePosition(workspace));
+    for (const auto& tile : engine->stripTilesForDesktop(screenId, desktop, leftOut)) {
+        // The engine knows a tab group as one window, and only the tab that shows is drawn.
+        const ViewId view = m_compositor->shownTabFor(resolveViewByWindowId(tile.windowId));
+        if (!tile.hidden && view.isValid()) {
+            out.push_back(
+                {.view = view, .x = tile.rect.x(), .y = tile.rect.y(), .overflows = tile.overflows, .area = {}});
+        }
     }
 }
 

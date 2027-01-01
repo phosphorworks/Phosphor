@@ -598,6 +598,14 @@ enum class PassColors : std::uint8_t {
     Scene = 2, ///< The linear light of the scene of the output
 };
 
+/// A window that the picture of a strip shows away from its own place, and the distance in logical pixels.
+struct StripShift
+{
+    ViewId view;
+    std::int32_t x = 0;
+    std::int32_t y = 0;
+};
+
 /// Offscreen pass entry in the frame graph (runs before output passes).
 struct OffscreenPassPlan
 {
@@ -627,6 +635,7 @@ struct OffscreenPassPlan
     bool isDesktopPicture = false;
     std::int32_t windowShiftX = 0;
     std::int32_t windowShiftY = 0;
+    std::pmr::vector<StripShift> stripShifts; ///< The columns that are out of view, in addition to the shift above
     /// Explicit producer target IDs that must finish before this pass executes.
     std::array<std::uint32_t, kMaxExplicitDependencies> dependsOnTargets{};
     std::uint8_t dependsOnCount = 0;
@@ -635,7 +644,8 @@ struct OffscreenPassPlan
     std::pmr::vector<WobblyMeshPixels> wobblyMeshes; ///< See QuadDrawItem::wobblyMeshIndex
 
     explicit OffscreenPassPlan(std::pmr::memory_resource* mr)
-        : customShaderDraws(mr)
+        : stripShifts(mr)
+        , customShaderDraws(mr)
         , draws(mr)
         , wobblyMeshes(mr)
     {
@@ -793,6 +803,7 @@ struct OutputFramePlan
     bool isDesktopPicture = false;
     std::int32_t windowShiftX = 0;
     std::int32_t windowShiftY = 0;
+    std::pmr::vector<StripShift> stripShifts; ///< See OffscreenPassPlan::stripShifts
     /// The plan has its windows where they are at rest, without a morph or a transform that runs.
     bool hasWindowsAtRest = false;
     bool needsDepthBuffer = false;
@@ -824,7 +835,8 @@ struct OutputFramePlan
     std::pmr::vector<QuadDrawItem> debugOverlays;
 
     explicit OutputFramePlan(std::pmr::memory_resource* mr)
-        : staticBackdropDraws(mr)
+        : stripShifts(mr)
+        , staticBackdropDraws(mr)
         , wobblyMeshes(mr)
         , customShaderDraws(mr)
         , pointerTrailDraws(mr)

@@ -627,6 +627,10 @@ struct OverviewStripPlace
     ViewId view;
     std::int32_t x = 0;
     std::int32_t y = 0;
+    /// The stack of its column is higher than the screen, which shows no part of this window.
+    bool overflows = false;
+    /// The part of the output that has the strip (empty = all of the output).
+    RectI area{};
 
     [[nodiscard]] bool operator==(const OverviewStripPlace&) const noexcept = default;
 };
@@ -1287,6 +1291,9 @@ struct PlacementObserver
     /// Returns the part of the screen that shows the view, or an empty rect when it shows wherever it is. A strip
     /// scrolls its columns over the edge of its screen.
     RectI (*viewCrop)(void* userData, ViewId id) = nullptr;
+    /// Writes the present place of each column in the strip that the output shows. The layout keeps a column that is
+    /// out of view below all outputs, and the frame of its window is there.
+    void (*stripPlaces)(void* userData, OutputId output, std::vector<OverviewStripPlace>& out) = nullptr;
     /// Returns true if the placement controller takes ownership of the resize session.
     bool (*onViewMoveResizeStarted)(void* userData, ViewId id, bool isResize, std::uint32_t edges,
                                     const RectI& startGeometry) = nullptr;
@@ -2864,11 +2871,11 @@ public:
     /// Emit @p window with its popups and the indicator of its tabs into an offscreen pass, shifted by (@p shiftX,
     /// @p shiftY). @p scratch keeps its memory for the next window. The scroll of @p move moves the picture of the
     /// window by whole pixels, so that a scroll changes no size. Without @p cropped the pass gets all of a window with
-    /// a crop, for a picture that moves the windows to other places.
+    /// a crop, for a picture that moves the windows to other places. An @p area takes the place of the crop.
     void appendWindowDraws(const OutputHot& oh, double scale, const ViewHot& window, std::int32_t shiftX,
                            std::int32_t shiftY, std::pmr::vector<DrawListEntry>& scratch,
-                           std::pmr::vector<QuadDrawItem>& outDraws, const OverviewMove& move = {},
-                           bool cropped = true) const;
+                           std::pmr::vector<QuadDrawItem>& outDraws, const OverviewMove& move = {}, bool cropped = true,
+                           const RectI& area = RectI{}) const;
     /// The band of the window that takes the dragged window as a tab.
     void appendTabDropTargetDraw(const OutputHot& oh, std::int32_t shiftX, std::int32_t shiftY,
                                  std::pmr::vector<QuadDrawItem>& outDraws) const;

@@ -1964,6 +1964,7 @@ void Renderer::decorateDesktopPicture(const Compositor& compositor, FrameArena& 
         picture.isDesktopPicture = true;
         picture.windowShiftX = pass.windowShiftX;
         picture.windowShiftY = pass.windowShiftY;
+        picture.stripShifts = std::move(pass.stripShifts);
         picture.renderDamagePx.add(RectI{0, 0, pass.pixelWidth, pass.pixelHeight});
         picture.draws = std::move(pass.draws);
         picture.customShaderDraws = std::move(pass.customShaderDraws);

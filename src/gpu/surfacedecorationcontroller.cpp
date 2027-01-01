@@ -2408,6 +2408,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         RectI framePx;
         RectI canvasPx;
         RectI windowPx; ///< The window with its title bar, without the border of the style
+        RectI outLogical; ///< The area of the output in the coordinates of the view
         ChainMotion motion = ChainMotion::None;
         ContentStretch stretch; ///< Of the content in the picture for a pack
     };
@@ -2418,7 +2419,12 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
     viewToGroupIdx.reserve(viewIds.size());
     groups.reserve(viewIds.size());
     std::pmr::vector<ViewId> tier0Views(frameMemory);
-    const RectI outLogical = surfaceOutputLogicalBounds(compositor, outputPlan.output, outputPlan);
+    const RectI pictureLogical = surfaceOutputLogicalBounds(compositor, outputPlan.output, outputPlan);
+    // The area of the output in the coordinates of the view at its own place.
+    const auto outputAreaFor = [&](ViewId view) {
+        const auto shift = std::ranges::find(outputPlan.stripShifts, view, &StripShift::view);
+        return shift == outputPlan.stripShifts.end() ? pictureLogical : pictureLogical.translated(-shift->x, -shift->y);
+    };
     const double effScale = (std::isfinite(outputPlan.scale) && outputPlan.scale > 0.01) ? outputPlan.scale : 1.0;
     const bool isAtRest = outputPlan.isDesktopPicture || outputPlan.hasWindowsAtRest;
 
@@ -2449,6 +2455,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             packDraw == PackDraw::Morph ? packMorphStretch(compositor, vid) : ContentStretch{};
         const bool isTab = packDraw == PackDraw::TabSwitch;
         std::optional<FrameAndCanvas> plainPlace;
+        const RectI outLogical = outputAreaFor(vid);
         if (!chainPtr && motion == ChainMotion::Pack) {
             plainPlace = plainViewPlace(compositor, vid, stretch);
             if (!plainPlace) {
@@ -2521,6 +2528,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         grp.framePx = framePx;
         grp.canvasPx = canvasPx;
         grp.windowPx = logicalToOutputPixelsUnclamped(baseFrameLogical, outLogical, effScale);
+        grp.outLogical = outLogical;
         grp.motion = motion;
         grp.stretch = stretch;
         viewToGroupIdx.emplace(vid, groups.size());
@@ -2571,7 +2579,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             if (const Transform3DState* const tr3d = compositor.activeTransform3DForView(grp.viewId);
                 !isAtRest && tr3d && !tr3d->isIdentity()) {
                 const RectI projLogical = tr3d->projectedBounds(vh->geometry, grp.canvasLogical);
-                const RectI clampedProj = logicalToOutputPixels(projLogical, outLogical, outputPlan.pixelWidth,
+                const RectI clampedProj = logicalToOutputPixels(projLogical, grp.outLogical, outputPlan.pixelWidth,
                                                                 outputPlan.pixelHeight, effScale,
                                                                 /*expandForFractionalFilter=*/false);
                 if (!clampedProj.isEmpty() && !outputPlan.renderDamagePx.coversRect(clampedProj)) {
@@ -2746,6 +2754,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         if (!vh) {
             continue;
         }
+        const RectI& outLogical = grp.outLogical;
 
         const int stageCount = static_cast<int>(grp.chain->stages.size());
 
