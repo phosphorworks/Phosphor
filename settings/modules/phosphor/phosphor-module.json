@@ -74,6 +74,7 @@
             "Name": "Accessibility",
             "Icon": "eye",
             "Category": "system",
+            "Order": 10,
             "Keywords": ["accessibility", "zoom", "magnifier", "invert", "grayscale", "color filter", "reduced motion"],
             "Anchors": ["zoomFactor", "zoomStep", "zoomTracking", "colorFilter", "reducedMotion"]
         },
@@ -90,6 +91,7 @@
             "Name": "Session and power",
             "Icon": "power",
             "Category": "system",
+            "Order": 20,
             "Keywords": ["session", "power", "lock", "sleep", "idle", "dpms", "suspend", "startup", "autostart", "exec", "environment", "env"],
             "Anchors": ["lockCommand", "lockBeforeSleep", "idleLockTimeout", "idleDpmsTimeout", "xdgAutostart", "startupCommands", "sessionEnvironment"]
         },
