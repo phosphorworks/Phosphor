@@ -1689,8 +1689,12 @@ void PlacementController::connectRuntimeSignals()
                             m_motionRuntime->applyStripImmediateDelta(strip, static_cast<double>(req.viewDelta),
                                                                       vertical, workArea, part);
                         } else {
+                            // When the strip is back where it started, it stands still at once. The morphs move then
+                            // too.
                             (void)m_motionRuntime->applyStripBatchDelta(strip, static_cast<double>(req.viewDelta),
                                                                         vertical, workArea, part);
+                            m_compositor->scrollMorphs(strip, vertical ? 0 : -req.viewDelta,
+                                                       vertical ? -req.viewDelta : 0);
                         }
                     }
                 }

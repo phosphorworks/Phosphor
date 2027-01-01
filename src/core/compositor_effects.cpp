@@ -1466,8 +1466,20 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
         return;
     }
     // At the end of its path, each pack draws the window where the path ends. A new morph departs from there.
-    const std::optional<LayoutCrossfadeState> replaced = running ? std::optional(*running) : std::nullopt;
-    const RectI departure = replaced ? replaced->interpolatedRect() : oldGeom;
+    std::optional<LayoutCrossfadeState> replaced = running ? std::optional(*running) : std::nullopt;
+    // A window that the layout keeps out of view departs from its place in the strip, or goes there.
+    const auto parkedAt = [&](const RectI& geometry) {
+        return parkedOffset(viewId, vh->output, contentToFrameGeometry(viewId, geometry));
+    };
+    const std::array<std::int32_t, 2> parkedAfter = parkedAt(newGeom);
+    RectI departure;
+    if (replaced) {
+        replaced->moveWithStrip(parkedAfter);
+        departure = replaced->interpolatedRect();
+    } else {
+        const std::array<std::int32_t, 2> parkedBefore = parkedAt(oldGeom);
+        departure = oldGeom.translated(parkedAfter[0] - parkedBefore[0], parkedAfter[1] - parkedBefore[1]);
+    }
     // The crop shows this part of the content now. The snapshot has to hold the same part.
     const RectI cropShown = contentClip(*vh);
     // Without a pack, the decoration goes around the mix of the two pictures. A pack gets each picture with its own.
@@ -1516,6 +1528,7 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
     LayoutCrossfadeState cf;
     cf.fromRect = departure;
     cf.toRect = newGeom;
+    cf.parkedBy = parkedAfter;
     cf.askedWidth = newGeom.width;
     cf.askedHeight = newGeom.height;
     // The content that the client drew is not as large as the captured frame when the client is late. A new morph
@@ -1672,6 +1685,10 @@ void Compositor::followMorphTarget(LayoutCrossfadeState& cf, const ViewHot& vh)
         }
         cf.output = vh.output;
     }
+    // A window that waits for a layout is still at its place from before the scroll.
+    if (!m_layoutTransactions.entryFor(cf.view)) {
+        cf.moveWithStrip(parkedOffset(cf.view, vh.output, viewFrameGeometry(cf.view)));
+    }
     RectI target = vh.geometry;
     // A client that still has to answer can commit any size that it had to have before. The window goes on to the size
     // that it has to have now, as long as it moves.
@@ -1692,6 +1709,51 @@ void Compositor::followMorphTarget(LayoutCrossfadeState& cf, const ViewHot& vh)
             cf.glideTo(target);
             destroyMotionTrack(cf.glideClock.trackId);
             cf.glideClock = startMorphClock(cf.kind, cf.view, vh.output);
+        }
+    }
+}
+
+std::vector<OverviewStripPlace> Compositor::stripPlacesOn(OutputId output) const
+{
+    std::vector<OverviewStripPlace> places;
+    if (m_placementObserver.stripPlaces) {
+        m_placementObserver.stripPlaces(m_placementObserver.userData, output, places);
+    }
+    return places;
+}
+
+bool Compositor::isOutOfView(const RectI& frame) const noexcept
+{
+    return std::ranges::none_of(m_outputs.ids(), [&](OutputId id) {
+        const OutputHot* const output = m_outputs.hot(id);
+        return output && output->enabled && frame.intersects(output->logicalGeometry);
+    });
+}
+
+std::array<std::int32_t, 2> Compositor::parkedOffset(ViewId viewId, OutputId output, const RectI& frame) const
+{
+    if (!isOutOfView(frame)) {
+        return {};
+    }
+    const std::vector<OverviewStripPlace> places = stripPlacesOn(output);
+    const auto place = std::ranges::find(places, viewId, &OverviewStripPlace::view);
+    if (place == places.end() || place->overflows) {
+        return {};
+    }
+    return {frame.x - place->x, frame.y - place->y};
+}
+
+void Compositor::scrollMorphs(const StripId& strip, std::int32_t x, std::int32_t y)
+{
+    if (m_layoutCrossfades.empty()) {
+        return;
+    }
+    const std::vector<OverviewStripPlace> places = stripPlacesOn(strip.output);
+    for (LayoutCrossfadeState& cf : m_layoutCrossfades) {
+        const auto place = std::ranges::find(places, cf.view, &OverviewStripPlace::view);
+        if (place != places.end() && place->part == strip.part) {
+            cf.scrolledBy[0] += x;
+            cf.scrolledBy[1] += y;
         }
     }
 }
@@ -5428,6 +5490,9 @@ void Compositor::appendWindowDraws(const OutputHot& oh, double scale, const View
     shownArea.height += move.lowered;
     const RectI shownIn = !area.isEmpty() ? area : cropped ? rootHot->crop : RectI{};
     const RectI crop = shownIn.isEmpty() ? RectI{} : shownIn.translated(-shiftX, -shiftY);
+    // A window that leaves the output is not cut there, and its tab indicator is not either.
+    const bool isIndicatorCut = !crop.isEmpty() && (!area.isEmpty() || !viewCropOn(rootHot->view, oh).isEmpty());
+    const RectI indicatorCrop = isIndicatorCut ? crop : RectI{};
     OutputDamageRing::DamageList shownPx;
     shownPx.add(logicalToOutputPixelsUnclamped(shownArea, view.area, scale).outset(2)); // For the rounding
     const std::size_t first = lists.draws.size();
@@ -5442,14 +5507,14 @@ void Compositor::appendWindowDraws(const OutputHot& oh, double scale, const View
             std::pmr::vector<DrawListEntry> chips(scratch.get_allocator());
             appendTabChipBlurs(oh, window.tabGroup, chips, shiftX, shiftY, picture);
             for (DrawListEntry& chip : chips) {
-                chip.crop = crop;
+                chip.crop = indicatorCrop;
                 (void)drawer.append(chip, /*isOpaque=*/false);
             }
         }
         const std::size_t firstOfIndicator = lists.draws.size();
         appendTabIndicatorDraws(oh, scale, window.tabGroup, shiftX, shiftY, lists.draws, /*blurredBelow=*/!isAtRest,
                                 picture, move);
-        for (std::size_t i = firstOfIndicator; !crop.isEmpty() && i < lists.draws.size(); ++i) {
+        for (std::size_t i = firstOfIndicator; isIndicatorCut && i < lists.draws.size(); ++i) {
             lists.draws[i].cropPixels = logicalToOutputPixelsUnclamped(shownIn, oh.logicalGeometry, scale);
         }
     };
@@ -7188,16 +7253,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
     stripPass.draws.push_back(belowBase);
 
     stripPass.isDesktopPicture = true;
-    std::vector<OverviewStripPlace> places;
-    if (m_placementObserver.stripPlaces) {
-        m_placementObserver.stripPlaces(m_placementObserver.userData, outputId, places);
-    }
-    const auto isOutOfView = [this](const RectI& frame) {
-        return std::ranges::none_of(m_outputs.ids(), [&](OutputId id) {
-            const OutputHot* const output = m_outputs.hot(id);
-            return output && output->enabled && frame.intersects(output->logicalGeometry);
-        });
-    };
+    const std::vector<OverviewStripPlace> places = stripPlacesOn(outputId);
     // The strip that has the window, and how far it is from its place at rest. A strip that stands still has no state.
     const auto placeOf = [&places](ViewId view) -> const OverviewStripPlace* {
         const auto place = std::ranges::find(places, view, &OverviewStripPlace::view);

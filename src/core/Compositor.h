@@ -3532,6 +3532,10 @@ public:
     void endXwaylandTransactionConfigure(ViewId viewId, std::uint64_t syncSerial);
     void onXwaylandSyncAcked(ViewId viewId, std::uint64_t syncSerial);
 
+    /// The layout of @p strip scrolls by @p x and @p y, and the picture of the strip starts where the strip was. The
+    /// morphs of its windows move with it. Call this before the windows get their new places.
+    void scrollMorphs(const StripId& strip, std::int32_t x, std::int32_t y);
+
     /// Tells the morph of @p viewId the size of @p target, which the view gets now. The client can commit its old size
     /// before the next frame. With @p followsResize, the morph takes each new target at once.
     void setMorphTargetSize(ViewId viewId, const RectI& target, bool followsResize) noexcept;
@@ -4573,6 +4577,11 @@ private:
     /// Moves the target of a morph to the geometry that its view has now: something else placed the window, or the
     /// client rounded its size. What is shown goes on without a jump.
     void followMorphTarget(LayoutCrossfadeState& cf, const ViewHot& vh);
+    /// The places that the strips of @p output have for their windows.
+    [[nodiscard]] std::vector<OverviewStripPlace> stripPlacesOn(OutputId output) const;
+    [[nodiscard]] bool isOutOfView(const RectI& frame) const noexcept;
+    /// How far @p frame of @p viewId is from its place in a strip on @p output, when the layout keeps it out of view.
+    [[nodiscard]] std::array<std::int32_t, 2> parkedOffset(ViewId viewId, OutputId output, const RectI& frame) const;
     /// Steps the glide of the target of @p cf.
     void stepMorphGlide(LayoutCrossfadeState& cf, std::uint64_t nowNs) noexcept;
     /// The client of @p viewId did not acknowledge the size yet that it has to have.

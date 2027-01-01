@@ -462,6 +462,8 @@ private Q_SLOTS:
     void placementControllerClaimingAndPassthrough();
     void scrollingContinuousPanAndAutotileDispatch();
     void aSwipeScrollsOnlyThePartBelowThePointer();
+    void aMorphMovesWithTheStripOfItsWindow_data();
+    void aMorphMovesWithTheStripOfItsWindow();
 };
 
 void TestTouchpadGestures::motionRuntimeInteractivePanAndZeroJumpHandoff()
@@ -1067,6 +1069,205 @@ void TestTouchpadGestures::aSwipeScrollsOnlyThePartBelowThePointer()
     QVERIFY(rt->screenManager()->setVirtualScreenConfig(output, PhosphorScreens::VirtualScreenConfig{output, {}}));
     QVERIFY(!motion.isStripInteractivePanning(left));
     QVERIFY(!comp.activeStripScrollForOutput(outId));
+}
+
+void TestTouchpadGestures::aMorphMovesWithTheStripOfItsWindow_data()
+{
+    QTest::addColumn<bool>("isVertical");
+    QTest::newRow("horizontal") << false;
+    QTest::newRow("vertical") << true;
+}
+
+/// A scroll that starts in the middle of a morph shows each window where it was, also when the layout puts its column
+/// out of view or brings it back. At the end, each window is at its place.
+void TestTouchpadGestures::aMorphMovesWithTheStripOfItsWindow()
+{
+    QFETCH(const bool, isVertical);
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    auto compGuard = qScopeGuard([&comp]() {
+        comp.shutdown();
+    });
+    const OutputId output = comp.outputs().ids().front();
+    std::uint64_t simNs = 1'000'000'000ULL;
+    comp.setClockOverrideNs(simNs);
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/false)) {
+        QSKIP("Vulkan device unavailable in test environment");
+    }
+    auto gpuGuard = qScopeGuard([&gpu]() {
+        gpu.shutdown();
+    });
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.onOutputAdded(output, 1200, 800);
+    renderer.attachCompositor(comp);
+    auto rendererGuard = qScopeGuard([&renderer, &comp]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+    });
+    PlacementControllerOptions opts;
+    opts.enableInProcessOverlays = false;
+    opts.enableEffectsRuntime = true;
+    opts.discoverSystemEffectPacks = false;
+    opts.gpuDevice = &gpu;
+    opts.renderer = &renderer;
+    PlacementController controller(&comp, opts);
+    QVERIFY(controller.start());
+    auto controllerGuard = qScopeGuard([&controller]() {
+        controller.stop();
+    });
+    auto* const settings = controller.runtime()->settings();
+    settings->setAnimationsEnabled(true);
+    settings->setScrollingEnabled(true);
+    settings->setScrollingStripAxis(isVertical ? 2 : 1);
+    settings->setScrollingDefaultColumnWidthKind(0);
+    settings->setScrollingDefaultColumnWidthValue(0.5);
+    QVERIFY(comp.setWorkspaceLayoutMode(comp.activeWorkspace(), WorkspaceLayoutMode::Scroll));
+    QCoreApplication::processEvents();
+
+    GestureClientState c;
+    std::vector<ViewId> views;
+    for (const char* const app : {"a", "b", "c", "d", "e"}) {
+        QVERIFY(connectAndMapWindow(comp, c, app, 300, 300));
+        views.push_back(comp.stackingOrder().back());
+    }
+    const auto advance = [&](std::uint64_t milliseconds) {
+        simNs += milliseconds * 1'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+        (void)comp.advanceEffects(simNs);
+    };
+    // Each client answers its last configure, until no layout waits.
+    const auto settle = [&] {
+        for (int i = 0; i < 12 && (i < 2 || comp.layoutTransactions().hasActiveTransaction()); ++i) {
+            QCoreApplication::processEvents();
+            pumpWayland(comp, c.display);
+            for (const GestureClientState::ClientWindow& window : c.windows) {
+                wl_surface_commit(window.surf);
+            }
+            pumpWayland(comp, c.display);
+            comp.applyCommits();
+        }
+        return !comp.layoutTransactions().hasActiveTransaction();
+    };
+    const auto rest = [&] {
+        QVERIFY(settle());
+        for (int i = 0; i < 120; ++i) {
+            advance(16);
+        }
+        QVERIFY(!comp.activeStripScrollForOutput(output));
+    };
+    EffectsConfig effects = comp.effectsConfig();
+    effects.animationsEnabled = true;
+    effects.layoutTransitionMs = 1500;
+    comp.setEffectsConfig(effects);
+
+    const auto placesOf = [&] {
+        std::vector<OverviewStrip> strips;
+        controller.collectOverviewStrips(output, strips);
+        return strips.empty() ? std::vector<OverviewStripPlace>{} : strips.front().places;
+    };
+    const auto isParked = [&](ViewId view) {
+        return !comp.viewFrameGeometry(view).intersects(RectI{0, 0, 1200, 800});
+    };
+    // Where the picture of the strip has the corner of each window.
+    const auto shown = [&] {
+        std::vector<QPoint> at;
+        const int offset = static_cast<int>(std::lround(controller.motionRuntime()->stripOffset({.output = output})));
+        const QPoint moved = isVertical ? QPoint(0, offset) : QPoint(offset, 0);
+        for (const OverviewStripPlace& place : placesOf()) {
+            const LayoutCrossfadeState* const morph = comp.activeLayoutCrossfadeForView(place.view);
+            const RectI rect = morph ? morph->interpolatedRect() : comp.views().hot(place.view)->geometry;
+            const RectI frame = comp.viewFrameGeometry(place.view);
+            const QPoint parked = isParked(place.view) ? QPoint(frame.x - place.x, frame.y - place.y) : QPoint();
+            at.push_back(QPoint(rect.x, rect.y) - parked + moved);
+        }
+        return at;
+    };
+    for (const bool toFirst : {true, false}) {
+        comp.focusView(toFirst ? views.back() : views.front());
+        rest();
+        QVERIFY(!QTest::currentTestFailed());
+        QCOMPARE(placesOf().size(), views.size());
+        std::vector<bool> wasParked;
+        for (const ViewId view : views) {
+            const RectI geometry = comp.views().hot(view)->geometry;
+            comp.startGeometryMorph(view, geometry.translated(0, -60), geometry, LayoutCrossfadeKind::LayoutSwitch);
+            QVERIFY(comp.activeLayoutCrossfadeForView(view));
+            wasParked.push_back(isParked(view));
+        }
+        advance(300);
+        for (const ViewId view : views) {
+            const LayoutCrossfadeState* const morph = comp.activeLayoutCrossfadeForView(view);
+            QVERIFY(morph && !morph->gliding);
+            QCOMPARE(morph->toRect, comp.views().hot(view)->geometry);
+        }
+        const std::vector<QPoint> before = shown();
+        // The strip of another part does not move them.
+        comp.scrollMorphs({.output = output, .part = 7}, 50, 50);
+        comp.focusView(toFirst ? views.front() : views.back());
+        QVERIFY(settle());
+        QVERIFY(std::abs(controller.motionRuntime()->stripOffset({.output = output})) > 300.0);
+        advance(0);
+        int parked = 0;
+        int returned = 0;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            parked += !wasParked[i] && isParked(views[i]) ? 1 : 0;
+            returned += wasParked[i] && !isParked(views[i]) ? 1 : 0;
+        }
+        QVERIFY(parked > 0);
+        QVERIFY(returned > 0);
+        QCOMPARE(shown(), before);
+        // The user goes back before the strip moved.
+        comp.focusView(toFirst ? views.back() : views.front());
+        QVERIFY(settle());
+        QCOMPARE(controller.motionRuntime()->stripOffset({.output = output}), 0.0);
+        advance(0);
+        QCOMPARE(shown(), before);
+        rest();
+        QVERIFY(!QTest::currentTestFailed());
+        const std::vector<OverviewStripPlace> places = placesOf();
+        const std::vector<QPoint> after = shown();
+        for (std::size_t i = 0; i < places.size(); ++i) {
+            QVERIFY(!comp.activeLayoutCrossfadeForView(places[i].view));
+            const RectI content = comp.views().hot(places[i].view)->geometry;
+            const RectI frame = comp.viewFrameGeometry(places[i].view);
+            QCOMPARE(after[i], QPoint(places[i].x + content.x - frame.x, places[i].y + content.y - frame.y));
+        }
+    }
+
+    // A window that is out of view departs from its place in the strip.
+    const std::vector<OverviewStripPlace> places = placesOf();
+    const auto away = std::ranges::find_if(places, isParked, &OverviewStripPlace::view);
+    QVERIFY(away != places.end());
+    const RectI content = comp.views().hot(away->view)->geometry;
+    const RectI frame = comp.viewFrameGeometry(away->view);
+    comp.startGeometryMorph(away->view, content, RectI{100, 100, content.width, content.height},
+                            LayoutCrossfadeKind::LayoutSwitch);
+    const LayoutCrossfadeState* const morph = comp.activeLayoutCrossfadeForView(away->view);
+    QVERIFY(morph);
+    QCOMPARE(morph->fromRect, content.translated(away->x - frame.x, away->y - frame.y));
+    QCOMPARE(morph->toRect, (RectI{100, 100, content.width, content.height}));
+
+    // A window whose client still has to answer the layout is at its old place, and so is its morph.
+    const auto visible = std::ranges::find_if_not(places, isParked, &OverviewStripPlace::view);
+    QVERIFY(visible != places.end());
+    const RectI old = comp.views().hot(visible->view)->geometry;
+    comp.startGeometryMorph(visible->view, old.translated(0, -60), old, LayoutCrossfadeKind::LayoutSwitch);
+    const LayoutTransactionTarget target{.view = visible->view,
+                                         .targetGeometry = RectI{old.x - 50, old.y, old.width - 40, old.height}};
+    comp.scrollMorphs({.output = output}, -50, 0);
+    QVERIFY(comp.beginLayoutTransaction(std::span(&target, 1)) != 0);
+    QVERIFY(comp.layoutTransactions().entryFor(visible->view));
+    advance(0);
+    QCOMPARE(comp.activeLayoutCrossfadeForView(visible->view)->fromRect, old.translated(0, -60));
+    QVERIFY(settle());
+    advance(0);
+    QCOMPARE(comp.activeLayoutCrossfadeForView(visible->view)->fromRect, old.translated(-50, -60));
 }
 
 void TestTouchpadGestures::scrollingContinuousPanAndAutotileDispatch()
