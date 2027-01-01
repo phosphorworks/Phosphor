@@ -6,12 +6,11 @@
 #include "jsonedit.h"
 #include "phosphorconfigstore.h"
 #include "phosphoripcbridge.h"
+#include "writablevalues.h"
 
 #include <QCoreApplication>
 #include <QJsonObject>
 #include <QJsonValue>
-#include <QMetaObject>
-#include <QMetaProperty>
 
 #include <linux/input-event-codes.h>
 
@@ -101,20 +100,6 @@ constexpr double kFloatEps = 1e-4;
     return std::nullopt;
 }
 
-/// The values of the properties that the page can set
-[[nodiscard]] QVariantMap writableValues(const PointerPageController& controller)
-{
-    QVariantMap values;
-    const QMetaObject& meta = PointerPageController::staticMetaObject;
-    for (int i = meta.propertyOffset(); i < meta.propertyCount(); ++i) {
-        const QMetaProperty property = meta.property(i);
-        if (property.isWritable()) {
-            values.insert(QString::fromLatin1(property.name()), property.read(&controller));
-        }
-    }
-    return values;
-}
-
 } // namespace
 
 bool PointerPageController::PointerState::mouseEqual(const PointerState& other) const noexcept
@@ -179,7 +164,7 @@ PointerPageController::PointerPageController(const QString& id, PhosphorConfigSt
     , m_store(store)
     , m_ipc(ipc)
     , m_look(new PointerLookDomain(store, ipc, this))
-    , m_defaults(writableValues(*this))
+    , m_defaults(writableValues(*this, staticMetaObject))
 {
     QString err;
     PointerState initial;

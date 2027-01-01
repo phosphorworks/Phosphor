@@ -103,7 +103,8 @@ private Q_SLOTS:
         }
         QCOMPARE(extensionIds,
                  (QStringList{QStringLiteral("nightLightScreens"), QStringLiteral("screensArrange"),
-                              QStringLiteral("screensColor")}));
+                              QStringLiteral("screensColor"), QStringLiteral("gesturesTouchpad"),
+                              QStringLiteral("gesturesEdges")}));
 
         // The pages of the headings System and Input, and the addresses of before.
         for (const QString& page :
@@ -168,24 +169,34 @@ private Q_SLOTS:
         addresses.insert(QStringLiteral("phosphor:cursor"), QStringLiteral("phosphor:pointer#cursorTheme"));
         QCOMPARE(host.resolvePageAlias(QStringLiteral("phosphor:input")), QStringLiteral("phosphor:pointer"));
         for (const QString& page : {QStringLiteral("startup"), QStringLiteral("input"), QStringLiteral("cursor"),
-                                    QStringLiteral("outputs")}) {
+                                    QStringLiteral("outputs"), QStringLiteral("gestures")}) {
             QVERIFY(!app.registry()->hasPage(QStringLiteral("phosphor:") + page));
         }
-        // The old pages with the screens are tabs of the page Screens of the placement module now.
-        const auto moveToScreens = [&addresses](const QString& from, const QStringList& anchors) {
+        // The old pages with the screens and the gestures are on pages of the placement module now.
+        const auto moveToTab = [&addresses](const QString& from, const QString& to, const QStringList& anchors) {
             for (const QString& anchor : anchors) {
-                addresses.insert(from + QLatin1Char('#') + anchor,
-                                 QStringLiteral("placement:screens#phosphor:") + anchor);
+                addresses.insert(from + QLatin1Char('#') + anchor, to + QStringLiteral("#phosphor:") + anchor);
             }
         };
         addresses.insert(QStringLiteral("phosphor:outputs"),
                          QStringLiteral("placement:screens#phosphor:monitorArrangement"));
-        moveToScreens(QStringLiteral("phosphor:outputs"),
-                      {QStringLiteral("monitorArrangement"), QStringLiteral("vrrMode"), QStringLiteral("allowTearing"),
-                       QStringLiteral("hdr"), QStringLiteral("sdrBrightness"), QStringLiteral("displayProfiles"),
-                       QStringLiteral("connectedOutputs"), QStringLiteral("savedOutputs")});
-        moveToScreens(QStringLiteral("phosphor:compatibility"),
-                      {QStringLiteral("directScanout"), QStringLiteral("vfrIdle")});
+        moveToTab(QStringLiteral("phosphor:outputs"), QStringLiteral("placement:screens"),
+                  {QStringLiteral("monitorArrangement"), QStringLiteral("vrrMode"), QStringLiteral("allowTearing"),
+                   QStringLiteral("hdr"), QStringLiteral("sdrBrightness"), QStringLiteral("displayProfiles"),
+                   QStringLiteral("connectedOutputs"), QStringLiteral("savedOutputs")});
+        moveToTab(QStringLiteral("phosphor:compatibility"), QStringLiteral("placement:screens"),
+                  {QStringLiteral("directScanout"), QStringLiteral("vfrIdle")});
+        addresses.insert(QStringLiteral("phosphor:gestures"),
+                         QStringLiteral("placement:gestures#phosphor:swipe3Horizontal"));
+        moveToTab(QStringLiteral("phosphor:gestures"), QStringLiteral("placement:gestures"),
+                  {QStringLiteral("swipe3Horizontal"), QStringLiteral("swipe3Vertical"),
+                   QStringLiteral("swipe4Horizontal"), QStringLiteral("swipe4Vertical"),
+                   QStringLiteral("swipeDistancePx"), QStringLiteral("gestureBindings"),
+                   QStringLiteral("dndEdgeWorkspaceSwitch")});
+        for (const QString& anchor : {QStringLiteral("hotCorners"), QStringLiteral("screenEdges")}) {
+            addresses.insert(QStringLiteral("phosphor:gestures#") + anchor,
+                             QStringLiteral("placement:gestures#phosphor:screenEdgeActions"));
+        }
         for (auto it = addresses.cbegin(); it != addresses.cend(); ++it) {
             const QString target = host.resolvePageAlias(it.key());
             QCOMPARE(target, it.value());

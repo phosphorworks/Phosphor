@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "gesturespagecontroller.h"
+#include "gesturesdomain.h"
 
 #include "bindspagecontroller.h"
 #include "jsonedit.h"
 #include "phosphorconfigstore.h"
+#include "writablevalues.h"
 
 #include <QCoreApplication>
 #include <QJsonObject>
@@ -87,21 +88,21 @@ QString gestureText(const QString& gesture)
     const QString& way = parts.at(2);
     const int fingers = parts.at(1).toInt();
     if (way == QLatin1String("in")) {
-        return QCoreApplication::translate("phosphor", "Pinch in with %1 fingers").arg(fingers);
+        return QCoreApplication::translate("phosphor", "Pinch in with %n fingers", nullptr, fingers);
     }
     if (way == QLatin1String("out")) {
-        return QCoreApplication::translate("phosphor", "Pinch out with %1 fingers").arg(fingers);
+        return QCoreApplication::translate("phosphor", "Pinch out with %n fingers", nullptr, fingers);
     }
     if (way == QLatin1String("left")) {
-        return QCoreApplication::translate("phosphor", "Swipe left with %1 fingers").arg(fingers);
+        return QCoreApplication::translate("phosphor", "Swipe left with %n fingers", nullptr, fingers);
     }
     if (way == QLatin1String("right")) {
-        return QCoreApplication::translate("phosphor", "Swipe right with %1 fingers").arg(fingers);
+        return QCoreApplication::translate("phosphor", "Swipe right with %n fingers", nullptr, fingers);
     }
     if (way == QLatin1String("up")) {
-        return QCoreApplication::translate("phosphor", "Swipe up with %1 fingers").arg(fingers);
+        return QCoreApplication::translate("phosphor", "Swipe up with %n fingers", nullptr, fingers);
     }
-    return QCoreApplication::translate("phosphor", "Swipe down with %1 fingers").arg(fingers);
+    return QCoreApplication::translate("phosphor", "Swipe down with %n fingers", nullptr, fingers);
 }
 
 int readClampedInt(const QJsonObject& obj, QLatin1String key, int minVal, int maxVal, int defaultVal)
@@ -120,9 +121,10 @@ int readClampedInt(const QJsonObject& obj, QLatin1String key, int minVal, int ma
 
 } // namespace
 
-GesturesPageController::GesturesPageController(const QString& id, PhosphorConfigStore* store, QObject* parent)
-    : PageController(id, parent)
+GesturesDomain::GesturesDomain(PhosphorConfigStore* store, QObject* parent)
+    : StagingDomain(parent)
     , m_store(store)
+    , m_defaults(writableValues(*this, staticMetaObject))
 {
     QString err;
     State initial;
@@ -132,12 +134,12 @@ GesturesPageController::GesturesPageController(const QString& id, PhosphorConfig
     m_staged = m_saved;
 }
 
-QString GesturesPageController::swipe3Horizontal() const
+QString GesturesDomain::swipe3Horizontal() const
 {
     return m_staged.swipe3Horizontal;
 }
 
-void GesturesPageController::setSwipe3Horizontal(const QString& value)
+void GesturesDomain::setSwipe3Horizontal(const QString& value)
 {
     const QString norm = normalizeSwipeAction(value, m_staged.swipe3Horizontal);
     if (m_staged.swipe3Horizontal == norm) {
@@ -148,12 +150,12 @@ void GesturesPageController::setSwipe3Horizontal(const QString& value)
     Q_EMIT stateChanged();
 }
 
-QString GesturesPageController::swipe3Vertical() const
+QString GesturesDomain::swipe3Vertical() const
 {
     return m_staged.swipe3Vertical;
 }
 
-void GesturesPageController::setSwipe3Vertical(const QString& value)
+void GesturesDomain::setSwipe3Vertical(const QString& value)
 {
     const QString norm = normalizeSwipeAction(value, m_staged.swipe3Vertical);
     if (m_staged.swipe3Vertical == norm) {
@@ -164,12 +166,12 @@ void GesturesPageController::setSwipe3Vertical(const QString& value)
     Q_EMIT stateChanged();
 }
 
-QString GesturesPageController::swipe4Horizontal() const
+QString GesturesDomain::swipe4Horizontal() const
 {
     return m_staged.swipe4Horizontal;
 }
 
-void GesturesPageController::setSwipe4Horizontal(const QString& value)
+void GesturesDomain::setSwipe4Horizontal(const QString& value)
 {
     const QString norm = normalizeSwipeAction(value, m_staged.swipe4Horizontal);
     if (m_staged.swipe4Horizontal == norm) {
@@ -180,12 +182,12 @@ void GesturesPageController::setSwipe4Horizontal(const QString& value)
     Q_EMIT stateChanged();
 }
 
-QString GesturesPageController::swipe4Vertical() const
+QString GesturesDomain::swipe4Vertical() const
 {
     return m_staged.swipe4Vertical;
 }
 
-void GesturesPageController::setSwipe4Vertical(const QString& value)
+void GesturesDomain::setSwipe4Vertical(const QString& value)
 {
     const QString norm = normalizeSwipeAction(value, m_staged.swipe4Vertical);
     if (m_staged.swipe4Vertical == norm) {
@@ -196,7 +198,7 @@ void GesturesPageController::setSwipe4Vertical(const QString& value)
     Q_EMIT stateChanged();
 }
 
-QVariantList GesturesPageController::bindings() const
+QVariantList GesturesDomain::bindings() const
 {
     const QVariantList actions = availableActions();
     QVariantList out;
@@ -224,12 +226,32 @@ QVariantList GesturesPageController::bindings() const
     return out;
 }
 
-QVariantList GesturesPageController::availableActions() const
+QVariantList GesturesDomain::availableActions() const
 {
     return BindsPageController::actionOptions();
 }
 
-bool GesturesPageController::setBinding(const QString& gesture, const QString& action)
+QVariantList GesturesDomain::availableGestures() const
+{
+    QVariantList gestures;
+    const auto add = [&gestures](QLatin1StringView way, int fewest) {
+        for (int fingers = fewest; fingers <= 5; ++fingers) {
+            const QString gesture = QString(way).arg(fingers);
+            gestures.append(
+                QVariantMap{{QStringLiteral("value"), gesture}, {QStringLiteral("text"), gestureText(gesture)}});
+        }
+    };
+    add(QLatin1StringView("pinch:%1:in"), 2);
+    add(QLatin1StringView("pinch:%1:out"), 2);
+    // The input library reports two fingers that move as scrolling, not as a swipe.
+    add(QLatin1StringView("swipe:%1:left"), 3);
+    add(QLatin1StringView("swipe:%1:right"), 3);
+    add(QLatin1StringView("swipe:%1:up"), 3);
+    add(QLatin1StringView("swipe:%1:down"), 3);
+    return gestures;
+}
+
+bool GesturesDomain::setBinding(const QString& gesture, const QString& action)
 {
     const QString spec = normalizeGesture(gesture);
     if (spec.isEmpty() || !BindsPageController::isValidCompositorAction(action)) {
@@ -263,7 +285,7 @@ bool GesturesPageController::setBinding(const QString& gesture, const QString& a
     return true;
 }
 
-bool GesturesPageController::removeBinding(int index)
+bool GesturesDomain::removeBinding(int index)
 {
     if (index < 0 || index >= m_staged.bindings.size()) {
         return false;
@@ -274,12 +296,12 @@ bool GesturesPageController::removeBinding(int index)
     return true;
 }
 
-int GesturesPageController::swipeDistancePx() const noexcept
+int GesturesDomain::swipeDistancePx() const noexcept
 {
     return m_staged.swipeDistancePx;
 }
 
-void GesturesPageController::setSwipeDistancePx(int value)
+void GesturesDomain::setSwipeDistancePx(int value)
 {
     const int clamped = std::clamp(value, 40, 400);
     if (m_staged.swipeDistancePx == clamped) {
@@ -290,12 +312,12 @@ void GesturesPageController::setSwipeDistancePx(int value)
     Q_EMIT stateChanged();
 }
 
-bool GesturesPageController::invertHorizontal() const noexcept
+bool GesturesDomain::invertHorizontal() const noexcept
 {
     return m_staged.invertHorizontal;
 }
 
-void GesturesPageController::setInvertHorizontal(bool value)
+void GesturesDomain::setInvertHorizontal(bool value)
 {
     if (m_staged.invertHorizontal == value) {
         return;
@@ -305,12 +327,12 @@ void GesturesPageController::setInvertHorizontal(bool value)
     Q_EMIT stateChanged();
 }
 
-bool GesturesPageController::invertVertical() const noexcept
+bool GesturesDomain::invertVertical() const noexcept
 {
     return m_staged.invertVertical;
 }
 
-void GesturesPageController::setInvertVertical(bool value)
+void GesturesDomain::setInvertVertical(bool value)
 {
     if (m_staged.invertVertical == value) {
         return;
@@ -320,12 +342,12 @@ void GesturesPageController::setInvertVertical(bool value)
     Q_EMIT stateChanged();
 }
 
-bool GesturesPageController::dndEdgeWorkspaceSwitch() const noexcept
+bool GesturesDomain::dndEdgeWorkspaceSwitch() const noexcept
 {
     return m_staged.dndEdgeWorkspaceSwitch;
 }
 
-void GesturesPageController::setDndEdgeWorkspaceSwitch(bool value)
+void GesturesDomain::setDndEdgeWorkspaceSwitch(bool value)
 {
     if (m_staged.dndEdgeWorkspaceSwitch == value) {
         return;
@@ -335,12 +357,12 @@ void GesturesPageController::setDndEdgeWorkspaceSwitch(bool value)
     Q_EMIT stateChanged();
 }
 
-int GesturesPageController::dndEdgeDelayMs() const noexcept
+int GesturesDomain::dndEdgeDelayMs() const noexcept
 {
     return m_staged.dndEdgeDelayMs;
 }
 
-void GesturesPageController::setDndEdgeDelayMs(int value)
+void GesturesDomain::setDndEdgeDelayMs(int value)
 {
     const int clamped = std::clamp(value, 100, 2000);
     if (m_staged.dndEdgeDelayMs == clamped) {
@@ -351,12 +373,12 @@ void GesturesPageController::setDndEdgeDelayMs(int value)
     Q_EMIT stateChanged();
 }
 
-QString GesturesPageController::topLeft() const
+QString GesturesDomain::topLeft() const
 {
     return m_staged.topLeft;
 }
 
-void GesturesPageController::setTopLeft(const QString& value)
+void GesturesDomain::setTopLeft(const QString& value)
 {
     const QString norm = normalizeHotCornerAction(value, m_staged.topLeft);
     if (m_staged.topLeft == norm) {
@@ -367,12 +389,12 @@ void GesturesPageController::setTopLeft(const QString& value)
     Q_EMIT stateChanged();
 }
 
-QString GesturesPageController::topRight() const
+QString GesturesDomain::topRight() const
 {
     return m_staged.topRight;
 }
 
-void GesturesPageController::setTopRight(const QString& value)
+void GesturesDomain::setTopRight(const QString& value)
 {
     const QString norm = normalizeHotCornerAction(value, m_staged.topRight);
     if (m_staged.topRight == norm) {
@@ -383,12 +405,12 @@ void GesturesPageController::setTopRight(const QString& value)
     Q_EMIT stateChanged();
 }
 
-QString GesturesPageController::bottomLeft() const
+QString GesturesDomain::bottomLeft() const
 {
     return m_staged.bottomLeft;
 }
 
-void GesturesPageController::setBottomLeft(const QString& value)
+void GesturesDomain::setBottomLeft(const QString& value)
 {
     const QString norm = normalizeHotCornerAction(value, m_staged.bottomLeft);
     if (m_staged.bottomLeft == norm) {
@@ -399,12 +421,12 @@ void GesturesPageController::setBottomLeft(const QString& value)
     Q_EMIT stateChanged();
 }
 
-QString GesturesPageController::bottomRight() const
+QString GesturesDomain::bottomRight() const
 {
     return m_staged.bottomRight;
 }
 
-void GesturesPageController::setBottomRight(const QString& value)
+void GesturesDomain::setBottomRight(const QString& value)
 {
     const QString norm = normalizeHotCornerAction(value, m_staged.bottomRight);
     if (m_staged.bottomRight == norm) {
@@ -415,12 +437,12 @@ void GesturesPageController::setBottomRight(const QString& value)
     Q_EMIT stateChanged();
 }
 
-QString GesturesPageController::edgeTop() const
+QString GesturesDomain::edgeTop() const
 {
     return m_staged.edgeTop;
 }
 
-void GesturesPageController::setEdgeTop(const QString& value)
+void GesturesDomain::setEdgeTop(const QString& value)
 {
     const QString norm = normalizeHotCornerAction(value, m_staged.edgeTop);
     if (m_staged.edgeTop == norm) {
@@ -431,12 +453,12 @@ void GesturesPageController::setEdgeTop(const QString& value)
     Q_EMIT stateChanged();
 }
 
-QString GesturesPageController::edgeBottom() const
+QString GesturesDomain::edgeBottom() const
 {
     return m_staged.edgeBottom;
 }
 
-void GesturesPageController::setEdgeBottom(const QString& value)
+void GesturesDomain::setEdgeBottom(const QString& value)
 {
     const QString norm = normalizeHotCornerAction(value, m_staged.edgeBottom);
     if (m_staged.edgeBottom == norm) {
@@ -447,12 +469,12 @@ void GesturesPageController::setEdgeBottom(const QString& value)
     Q_EMIT stateChanged();
 }
 
-QString GesturesPageController::edgeLeft() const
+QString GesturesDomain::edgeLeft() const
 {
     return m_staged.edgeLeft;
 }
 
-void GesturesPageController::setEdgeLeft(const QString& value)
+void GesturesDomain::setEdgeLeft(const QString& value)
 {
     const QString norm = normalizeHotCornerAction(value, m_staged.edgeLeft);
     if (m_staged.edgeLeft == norm) {
@@ -463,12 +485,12 @@ void GesturesPageController::setEdgeLeft(const QString& value)
     Q_EMIT stateChanged();
 }
 
-QString GesturesPageController::edgeRight() const
+QString GesturesDomain::edgeRight() const
 {
     return m_staged.edgeRight;
 }
 
-void GesturesPageController::setEdgeRight(const QString& value)
+void GesturesDomain::setEdgeRight(const QString& value)
 {
     const QString norm = normalizeHotCornerAction(value, m_staged.edgeRight);
     if (m_staged.edgeRight == norm) {
@@ -479,12 +501,12 @@ void GesturesPageController::setEdgeRight(const QString& value)
     Q_EMIT stateChanged();
 }
 
-int GesturesPageController::hotCornerDelayMs() const noexcept
+int GesturesDomain::hotCornerDelayMs() const noexcept
 {
     return m_staged.hotCornerDelayMs;
 }
 
-void GesturesPageController::setHotCornerDelayMs(int value)
+void GesturesDomain::setHotCornerDelayMs(int value)
 {
     const int clamped = std::clamp(value, 0, 2000);
     if (m_staged.hotCornerDelayMs == clamped) {
@@ -495,12 +517,12 @@ void GesturesPageController::setHotCornerDelayMs(int value)
     Q_EMIT stateChanged();
 }
 
-int GesturesPageController::hotCornerBarrierPx() const noexcept
+int GesturesDomain::hotCornerBarrierPx() const noexcept
 {
     return m_staged.hotCornerBarrierPx;
 }
 
-void GesturesPageController::setHotCornerBarrierPx(int value)
+void GesturesDomain::setHotCornerBarrierPx(int value)
 {
     const int clamped = std::clamp(value, 0, 64);
     if (m_staged.hotCornerBarrierPx == clamped) {
@@ -511,17 +533,17 @@ void GesturesPageController::setHotCornerBarrierPx(int value)
     Q_EMIT stateChanged();
 }
 
-bool GesturesPageController::isDirty() const
+QVariantMap GesturesDomain::defaults() const
+{
+    return m_defaults;
+}
+
+bool GesturesDomain::isDirty() const
 {
     return m_dirty;
 }
 
-bool GesturesPageController::supportsReset() const
-{
-    return true;
-}
-
-void GesturesPageController::apply()
+void GesturesDomain::apply()
 {
     if (!m_dirty) {
         Q_EMIT applyResult(true, QString());
@@ -633,7 +655,7 @@ void GesturesPageController::apply()
     Q_EMIT applyResult(true, QString());
 }
 
-void GesturesPageController::discard()
+void GesturesDomain::discard()
 {
     State reloaded;
     QString err;
@@ -651,7 +673,7 @@ void GesturesPageController::discard()
     Q_EMIT discardResult(true, QString());
 }
 
-void GesturesPageController::resetToDefaults()
+void GesturesDomain::resetToDefaults()
 {
     const State defaults{};
     if (m_staged == defaults) {
@@ -662,7 +684,7 @@ void GesturesPageController::resetToDefaults()
     Q_EMIT stateChanged();
 }
 
-bool GesturesPageController::loadFromStore(State& outState, QString& errorOut) const
+bool GesturesDomain::loadFromStore(State& outState, QString& errorOut) const
 {
     outState = State{};
     if (!m_store) {
@@ -739,7 +761,7 @@ bool GesturesPageController::loadFromStore(State& outState, QString& errorOut) c
     return true;
 }
 
-void GesturesPageController::updateDirty()
+void GesturesDomain::updateDirty()
 {
     const bool nextDirty = !(m_staged == m_saved);
     if (m_dirty == nextDirty) {

@@ -23,7 +23,7 @@ class CompatibilityPageController;
 class DecorationsPageController;
 class EffectsPageController;
 class FocusPageController;
-class GesturesPageController;
+class GesturesDomain;
 class WorkspacesPageController;
 class KeyboardPageController;
 class NightLightScreensDomain;
@@ -40,7 +40,7 @@ class XwaylandPageController;
 /**
  * Owns one loaded instance of the `phosphor` control module for a host
  * ApplicationController. Creates the IPC bridge, config store, connection
- * notice, the tabs of the page Screens, and page controllers for Input, Cursor, Binds, Gestures, Workspaces,
+ * notice, the tabs of the pages Screens and Gestures, and page controllers for Input, Cursor, Binds, Workspaces,
  * Decorations, Effects, Accessibility, XWayland, Session, Privacy, Plugins,
  * System and compatibility, and About.
  */
@@ -59,7 +59,6 @@ public:
     [[nodiscard]] static QString pointerPageId();
     [[nodiscard]] static QString focusPageId();
     [[nodiscard]] static QString bindsPageId();
-    [[nodiscard]] static QString gesturesPageId();
     [[nodiscard]] static QString workspacesPageId();
     [[nodiscard]] static QString decorationsPageId();
     [[nodiscard]] static QString appearancePageId();
@@ -74,6 +73,8 @@ public:
     [[nodiscard]] static QString nightLightScreensExtensionId();
     [[nodiscard]] static QString screensArrangeExtensionId();
     [[nodiscard]] static QString screensColorExtensionId();
+    [[nodiscard]] static QString gesturesEdgesExtensionId();
+    [[nodiscard]] static QString gesturesTouchpadExtensionId();
 
 private:
     void refreshConnectionNotice();
@@ -91,7 +92,8 @@ private:
     PointerPageController* m_pointer = nullptr;
     FocusPageController* m_focus = nullptr;
     BindsPageController* m_binds = nullptr;
-    GesturesPageController* m_gestures = nullptr;
+    GesturesDomain* m_gestures = nullptr;
+    SharedDomain* m_touchpadGestures = nullptr;
     WorkspacesPageController* m_workspaces = nullptr;
     DecorationsPageController* m_decorations = nullptr;
     AppearancePageController* m_appearance = nullptr;
