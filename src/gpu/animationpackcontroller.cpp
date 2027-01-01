@@ -888,7 +888,44 @@ void AnimationPackController::augmentDesktopPeekPass(const Compositor& composito
     }
 }
 
-void AnimationPackController::augmentStripScrollPass(const Compositor& compositor, OutputFramePlan& plan)
+namespace {
+
+/// Adds a pass with the part @p part of the picture @p targetId. Returns its target, or 0 without such a picture.
+std::uint32_t addPartPass(FramePlan& framePlan, std::uint32_t targetId, const RectI& part)
+{
+    const auto whole = std::ranges::find(framePlan.offscreenPasses, targetId, &OffscreenPassPlan::targetId);
+    if (whole == framePlan.offscreenPasses.end() || whole->pixelWidth <= 0 || whole->pixelHeight <= 0) {
+        return 0;
+    }
+    OffscreenPassPlan pass(framePlan.offscreenPasses.get_allocator().resource());
+    pass.output = whole->output;
+    pass.stageKind = PassStageKind::Animation;
+    pass.colors = whole->colors;
+    pass.colorOutput = whole->colorOutput;
+    pass.hasCoverageAlpha = whole->hasCoverageAlpha;
+    pass.scale = whole->scale;
+    pass.targetId = framePlan.nextStageTargetId();
+    pass.pixelWidth = part.width;
+    pass.pixelHeight = part.height;
+    QuadDrawItem copy;
+    copy.op = DrawOpKind::OffscreenTexture;
+    copy.offscreenTargetId = targetId;
+    copy.dstPixels = RectI{0, 0, part.width, part.height};
+    const auto width = static_cast<float>(whole->pixelWidth);
+    const auto height = static_cast<float>(whole->pixelHeight);
+    copy.srcUv = {static_cast<float>(part.x) / width, static_cast<float>(part.y) / height,
+                  static_cast<float>(part.right()) / width, static_cast<float>(part.bottom()) / height};
+    copy.opacity = 1.0f;
+    copy.opaque = false; // An opaque draw has no alpha, and the pack needs the coverage of the windows.
+    pass.draws.push_back(copy);
+    framePlan.offscreenPasses.push_back(std::move(pass));
+    return framePlan.offscreenPasses.back().targetId;
+}
+
+} // namespace
+
+void AnimationPackController::augmentStripScrollPass(const Compositor& compositor, FramePlan& framePlan,
+                                                     OutputFramePlan& plan)
 {
     if (compositor.activeStripScrollForOutput(plan.output) == nullptr || plan.transitionFromTargetId == 0
         || plan.transitionToTargetId == 0) {
@@ -921,17 +958,31 @@ void AnimationPackController::augmentStripScrollPass(const Compositor& composito
         if (strip.output != plan.output || !strip.active) {
             continue;
         }
+        // A pack fades at the edges of its picture and reads the pixels around each one. A part has a picture of its
+        // own, so that the pack does not show the windows of the part beside it.
+        const bool isPart = !strip.partLogical.isEmpty();
+        const RectI areaPx = isPart
+            ? logicalToOutputPixelsUnclamped(strip.partLogical, outLogical, effScale).intersected(fullPx)
+            : fullPx;
+        if (areaPx.isEmpty()) {
+            continue;
+        }
+        const std::uint32_t stripPicture = isPart ? addPartPass(framePlan, stripTargetId, areaPx) : stripTargetId;
+        const std::uint32_t belowPicture = isPart ? addPartPass(framePlan, belowTargetId, areaPx) : belowTargetId;
+        if (stripPicture == 0 || belowPicture == 0) {
+            continue;
+        }
         const float offDev = static_cast<float>(strip.offsetLogicalPx * effScale);
         const float velDev = static_cast<float>(strip.velocityLogicalPxPerSec * effScale);
         const float axisExtent =
-            static_cast<float>(std::max<std::int32_t>(1, strip.verticalAxis ? plan.pixelHeight : plan.pixelWidth));
+            static_cast<float>(std::max<std::int32_t>(1, strip.verticalAxis ? areaPx.height : areaPx.width));
 
-        std::array<float, 4> stripRectDev{0.0f, 0.0f, static_cast<float>(plan.pixelWidth),
-                                          static_cast<float>(plan.pixelHeight)};
+        std::array<float, 4> stripRectDev{0.0f, 0.0f, static_cast<float>(areaPx.width),
+                                          static_cast<float>(areaPx.height)};
         if (!strip.workAreaLogical.isEmpty()) {
             stripRectDev = {
-                static_cast<float>((strip.workAreaLogical.x - outLogical.x) * effScale),
-                static_cast<float>((strip.workAreaLogical.y - outLogical.y) * effScale),
+                static_cast<float>((strip.workAreaLogical.x - outLogical.x) * effScale - areaPx.x),
+                static_cast<float>((strip.workAreaLogical.y - outLogical.y) * effScale - areaPx.y),
                 static_cast<float>(strip.workAreaLogical.width * effScale),
                 static_cast<float>(strip.workAreaLogical.height * effScale),
             };
@@ -945,12 +996,12 @@ void AnimationPackController::augmentStripScrollPass(const Compositor& composito
         cd.time = strip.timeSeconds;
         cd.frame = strip.frameCounter;
         cd.legSeed = strip.legSeed;
-        cd.resolution = {static_cast<float>(plan.pixelWidth), static_cast<float>(plan.pixelHeight)};
+        cd.resolution = {static_cast<float>(areaPx.width), static_cast<float>(areaPx.height)};
         cd.stripAxis = strip.verticalAxis ? std::array<float, 2>{0.0f, 1.0f} : std::array<float, 2>{1.0f, 0.0f};
         cd.stripMotion = {offDev, velDev, offDev / axisExtent, velDev / axisExtent};
         cd.stripRect = stripRectDev;
-        cd.userTextureOffscreenTargets[1] = stripTargetId; // uStrip
-        cd.userTextureOffscreenTargets[2] = belowTargetId; // uBelow
+        cd.userTextureOffscreenTargets[1] = stripPicture; // uStrip
+        cd.userTextureOffscreenTargets[2] = belowPicture; // uBelow
         cd.needsAudio = pack.effect.useAudio;
         pack.params.applyTo(cd);
 
@@ -961,17 +1012,16 @@ void AnimationPackController::augmentStripScrollPass(const Compositor& composito
         // strip_transition.glsl already composites pack output over uBelow via stripComposite().
         QuadDrawItem passItem;
         passItem.op = DrawOpKind::FullscreenTransitionPass;
-        passItem.dstPixels = fullPx;
+        passItem.dstPixels = areaPx;
         passItem.customShaderIndex = cdIdx;
         passItem.opacity = 1.0f;
         passItem.opaque = true;
 
-        if (strip.partLogical.isEmpty()) {
+        if (!isPart) {
             plan.draws[stripDrawIdx] = passItem;
             return;
         }
         // The pack draws one part, above the picture that has all of them.
-        passItem.cropPixels = logicalToOutputPixelsUnclamped(strip.partLogical, outLogical, effScale);
         plan.draws.insert(plan.draws.begin() + static_cast<std::ptrdiff_t>(++next), passItem);
     }
 }
@@ -1375,7 +1425,8 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
     }
 }
 
-void AnimationPackController::augmentOutputPlan(const Compositor& compositor, OutputFramePlan& plan)
+void AnimationPackController::augmentOutputPlan(const Compositor& compositor, FramePlan& framePlan,
+                                                OutputFramePlan& plan)
 {
     PHOSPHOR_ZONE_SCOPED_N("AnimationPackController::augmentOutputPlan");
     if (!m_renderer || !m_motion) {
@@ -1394,17 +1445,17 @@ void AnimationPackController::augmentOutputPlan(const Compositor& compositor, Ou
     }
     if (compositor.activeStripScrollForOutput(plan.output) != nullptr) {
         m_outputsWithSurfaceExtentDraw.remove(plan.output.raw);
-        augmentStripScrollPass(compositor, plan);
+        augmentStripScrollPass(compositor, framePlan, plan);
         return;
     }
     augmentWindowAndGhostDraws(compositor, plan);
 }
 
-void AnimationPackController::handleFramePlanStage(void* userData, const Compositor& compositor,
-                                                   FramePlan& /*framePlan*/, OutputFramePlan& plan)
+void AnimationPackController::handleFramePlanStage(void* userData, const Compositor& compositor, FramePlan& framePlan,
+                                                   OutputFramePlan& plan)
 {
     if (auto* self = static_cast<AnimationPackController*>(userData)) {
-        self->augmentOutputPlan(compositor, plan);
+        self->augmentOutputPlan(compositor, framePlan, plan);
     }
 }
 

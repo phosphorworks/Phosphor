@@ -105,7 +105,7 @@ public:
     void syncCompositorFlags();
 
     /// Augment @p plan with custom shader draws for any active animations whose packs are ready.
-    void augmentOutputPlan(const Compositor& compositor, OutputFramePlan& plan);
+    void augmentOutputPlan(const Compositor& compositor, FramePlan& framePlan, OutputFramePlan& plan);
 
     /// How many times the controller translated the friendly parameters of a pack for its shader. The
     /// frames of one running animation translate once (for tests and diagnostics).
@@ -192,7 +192,7 @@ private:
 
     void augmentDesktopSwitchPass(const Compositor& compositor, OutputFramePlan& plan);
     void augmentDesktopPeekPass(const Compositor& compositor, OutputFramePlan& plan);
-    void augmentStripScrollPass(const Compositor& compositor, OutputFramePlan& plan);
+    void augmentStripScrollPass(const Compositor& compositor, FramePlan& framePlan, OutputFramePlan& plan);
     void augmentWindowAndGhostDraws(const Compositor& compositor, OutputFramePlan& plan);
 
     static void handleFramePlanStage(void* userData, const Compositor& compositor, FramePlan& framePlan,

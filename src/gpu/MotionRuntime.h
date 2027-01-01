@@ -209,7 +209,11 @@ public:
     [[nodiscard]] bool isStripInteractivePanning(const StripId& strip) const noexcept;
     [[nodiscard]] double stripOffset(const StripId& strip) const noexcept;
     [[nodiscard]] bool hasActiveStripAnimations() const noexcept;
-    /// Stops each strip of the output, when the output goes away or gets other parts.
+    /// The area of the part that the strip moves in, or none when the strip is at rest.
+    [[nodiscard]] std::optional<RectI> movingStripPart(const StripId& strip) const noexcept;
+    /// Stops one strip, when its part gets another area.
+    void forgetStrip(const StripId& strip);
+    /// Stops each strip of the output, when the output goes away, gets other parts or shows another workspace.
     void forgetStripOutput(OutputId outputId);
     /// Step all active strip springs and settle fades, pushing updated StripScrollState into @p compositor.
     bool advanceStripAnimations(Compositor& compositor, std::uint64_t nowNs);

@@ -1261,7 +1261,8 @@ private Q_SLOTS:
             OutputFramePlan plan(comp.frameArena().resource());
             buildOutputFramePlan(comp, outId, full, SoftwareCursorState{}, DebugRenderMode::None,
                                  comp.backgroundColor(), comp.frameArena(), plan);
-            controller.augmentOutputPlan(comp, plan);
+            FramePlan framePlan(comp.frameArena().resource());
+            controller.augmentOutputPlan(comp, framePlan, plan);
             return plan.customShaderDraws.size() == 1 ? std::optional(plan.customShaderDraws.front()) : std::nullopt;
         };
         QVERIFY(comp.setViewGeometry(vid, RectI{180, 80, 100, 80}, false, true, false));
@@ -1382,7 +1383,8 @@ private Q_SLOTS:
             OutputFramePlan plan(comp.frameArena().resource());
             buildOutputFramePlan(comp, outId, full, SoftwareCursorState{}, DebugRenderMode::None,
                                  comp.backgroundColor(), comp.frameArena(), plan);
-            controller.augmentOutputPlan(comp, plan);
+            FramePlan framePlan(comp.frameArena().resource());
+            controller.augmentOutputPlan(comp, framePlan, plan);
             QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
             const CustomShaderDrawData& draw = plan.customShaderDraws.front();
             QCOMPARE_LE(std::abs(draw.oldAnchorRectInTexture[2] - draw.anchorRectInTexture[2]), 0.001f);
@@ -1479,7 +1481,8 @@ private Q_SLOTS:
             OutputFramePlan plan(comp.frameArena().resource());
             buildOutputFramePlan(comp, nextOut, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
                                  comp.backgroundColor(), comp.frameArena(), plan);
-            controller.augmentOutputPlan(comp, plan);
+            FramePlan framePlan(comp.frameArena().resource());
+            controller.augmentOutputPlan(comp, framePlan, plan);
             QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
             QVERIFY(std::ranges::none_of(plan.draws, [](const QuadDrawItem& item) {
                 return item.op == DrawOpKind::ExternalTexture;
@@ -1505,7 +1508,8 @@ private Q_SLOTS:
             OutputFramePlan plan(comp.frameArena().resource());
             buildOutputFramePlan(comp, nextOut, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
                                  comp.backgroundColor(), comp.frameArena(), plan);
-            controller.augmentOutputPlan(comp, plan);
+            FramePlan framePlan(comp.frameArena().resource());
+            controller.augmentOutputPlan(comp, framePlan, plan);
             QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
         }
         QTRY_VERIFY(gpu.canStartNextFrame());
@@ -1594,7 +1598,8 @@ private Q_SLOTS:
         OutputFramePlan plan(comp.frameArena().resource());
         buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
                              comp.frameArena(), plan);
-        controller.augmentOutputPlan(comp, plan);
+        FramePlan framePlan(comp.frameArena().resource());
+        controller.augmentOutputPlan(comp, framePlan, plan);
         QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
         const CustomShaderDrawData& cd = plan.customShaderDraws.front();
         const std::array<float, 4> expected{static_cast<float>(kLeft) / kSurfaceW, static_cast<float>(kTop) / kSurfaceH,
@@ -1714,7 +1719,8 @@ private Q_SLOTS:
             OutputFramePlan plan(comp.frameArena().resource());
             buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
                                  comp.backgroundColor(), comp.frameArena(), plan);
-            controller.augmentOutputPlan(comp, plan);
+            FramePlan framePlan(comp.frameArena().resource());
+            controller.augmentOutputPlan(comp, framePlan, plan);
             QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
             const CustomShaderDrawData& cd = plan.customShaderDraws.front();
             constexpr float kCanvasW = kLeft + kFrameW + kRight;
@@ -1871,7 +1877,8 @@ private Q_SLOTS:
             OutputFramePlan plan(comp.frameArena().resource());
             buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
                                  comp.backgroundColor(), comp.frameArena(), plan);
-            controller.augmentOutputPlan(comp, plan);
+            FramePlan framePlan(comp.frameArena().resource());
+            controller.augmentOutputPlan(comp, framePlan, plan);
             QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
             const CustomShaderDrawData& cd = plan.customShaderDraws.front();
             constexpr float kCanvasW = kLeft + kFrameW + kRight;
@@ -6022,6 +6029,135 @@ private Q_SLOTS:
         QVERIFY(scene.motion.stripOffset({.output = scene.out, .part = 1}) != 0.0);
         QCOMPARE_GT(changesIn(now, parts[0]), 0);
         QCOMPARE_GT(changesIn(now, parts[1]), 0);
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aStripPackShowsNoWindowOfTheNextPart_data()
+    {
+        QTest::addColumn<QString>("pack");
+        QTest::addColumn<bool>("isHdr");
+        for (const QString& pack :
+             {QStringLiteral("strip-motion-blur"), QStringLiteral("strip-chromatic"), QStringLiteral("strip-jelly"),
+              QStringLiteral("strip-carousel"), QStringLiteral("phosphor-gate")}) {
+            QTest::addRow("%s on SDR", qPrintable(pack)) << pack << false;
+            QTest::addRow("%s on HDR", qPrintable(pack)) << pack << true;
+        }
+    }
+
+    /// A pack reads the pixels around each one, and it does not find those of the next part.
+    void aStripPackShowsNoWindowOfTheNextPart()
+    {
+        QFETCH(const QString, pack);
+        QFETCH(const bool, isHdr);
+        const RectI part{0, 0, 120, PackScene::kHeight};
+        std::array<QImage, 2> pictures;
+        for (const std::size_t isBright : {0u, 1u}) {
+            PackScene scene;
+            if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+                QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+            }
+            QVERIFY(scene.init(isHdr, {pack}));
+            Compositor& comp = scene.comp;
+            std::array<ShmWindow, 2> windows;
+            const auto cleanup = qScopeGuard([&] {
+                std::ranges::for_each(windows, &ShmWindow::destroy);
+            });
+            // The windows meet at the edge of the part.
+            for (const std::size_t i : {0u, 1u}) {
+                const std::uint32_t color = i == 0 ? 0xFF808080u : isBright ? 0xFFFFFFFFu : 0xFF000000u;
+                QVERIFY(windows[i].createAndMap(scene.client, comp, 80, 80, color));
+                QVERIFY(comp.setViewGeometry(comp.stackingOrder().back(),
+                                             RectI{40 + static_cast<std::int32_t>(i) * 80, 40, 80, 80}, false, true,
+                                             true));
+            }
+            const QImage rest = scene.picture();
+            EffectsConfig cfg = comp.effectsConfig();
+            cfg.animationsEnabled = true;
+            comp.setEffectsConfig(cfg);
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingView, pack);
+            scene.motion.tickOutputClock(scene.out, scene.simNs, 60.0);
+            QVERIFY(scene.motion.applyStripBatchDelta({.output = scene.out, .part = 1}, 900.0, /*verticalAxis=*/false,
+                                                      part, part));
+            const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+            for (int i = 0; i < 3; ++i) {
+                scene.simNs += 32'000'000ULL;
+                comp.setClockOverrideNs(scene.simNs);
+                pictures[isBright] = scene.picture();
+            }
+            QCOMPARE(scene.controller.augmentedDrawCount(), drawsBefore + 3);
+            QVERIFY(!pictures[isBright].isNull());
+            int changed = 0;
+            for (int y = 0; y < part.height; ++y) {
+                for (int x = 0; x < part.width; ++x) {
+                    changed += isSameColor(pictures[isBright].pixelColor(x, y), rest.pixelColor(x, y), 2) ? 0 : 1;
+                }
+            }
+            QVERIFY2(changed > 0, "the pack does nothing");
+            QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+        }
+        for (int y = 0; y < part.height; ++y) {
+            for (int x = 0; x < part.width; ++x) {
+                const QColor dark = pictures[0].pixelColor(x, y);
+                const QColor bright = pictures[1].pixelColor(x, y);
+                QVERIFY2(isSameColor(bright, dark, 1), describe(bright, dark).constData());
+            }
+        }
+    }
+
+    void aStripPackLeavesTheWallpaperOfAPartStill_data()
+    {
+        aStripPackShowsNoWindowOfTheNextPart_data();
+    }
+
+    /// A pack moves the windows of a part, and the wallpaper between them stays.
+    void aStripPackLeavesTheWallpaperOfAPartStill()
+    {
+        QFETCH(const QString, pack);
+        QFETCH(const bool, isHdr);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(isHdr, {pack}));
+        Compositor& comp = scene.comp;
+        // Stripes show each movement along the strip.
+        for (std::int32_t x = 0; x < PackScene::kWidth; x += 12) {
+            const NodeId stripe =
+                comp.scene().createNode(NodeKind::Rect, comp.scene().hot(comp.scene().root())->firstChild);
+            QVERIFY(comp.scene().setGeometry(stripe, RectI{x, 0, 6, PackScene::kHeight}));
+            QVERIFY(comp.scene().setColor(stripe, {0.8f, 0.6f, 0.2f, 1.0f}));
+        }
+        ShmWindow window;
+        const auto cleanup = qScopeGuard([&] {
+            window.destroy();
+        });
+        QVERIFY(window.createAndMap(scene.client, comp, 60, 50, 0xFF808080u));
+        QVERIFY(comp.setViewGeometry(comp.stackingOrder().back(), RectI{30, 10, 60, 50}, false, true, true));
+        const QImage rest = scene.picture();
+        QVERIFY(!isSameColor(rest.pixelColor(3, 120), rest.pixelColor(9, 120), 40));
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        comp.setEffectsConfig(cfg);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingView, pack);
+        scene.motion.tickOutputClock(scene.out, scene.simNs, 60.0);
+        const RectI part{0, 0, 120, PackScene::kHeight};
+        QVERIFY(scene.motion.applyStripBatchDelta({.output = scene.out, .part = 1}, 900.0, /*verticalAxis=*/false, part,
+                                                  part));
+        QImage now;
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        for (int i = 0; i < 3; ++i) {
+            scene.simNs += 32'000'000ULL;
+            comp.setClockOverrideNs(scene.simNs);
+            now = scene.picture();
+        }
+        QCOMPARE(scene.controller.augmentedDrawCount(), drawsBefore + 3);
+        // The window is far above these rows.
+        for (int y = 110; y < PackScene::kHeight; ++y) {
+            for (int x = 0; x < PackScene::kWidth; ++x) {
+                QVERIFY2(isSameColor(now.pixelColor(x, y), rest.pixelColor(x, y), 1),
+                         describe(now.pixelColor(x, y), rest.pixelColor(x, y)).constData());
+            }
+        }
         QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
     }
 

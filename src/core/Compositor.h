@@ -2880,8 +2880,9 @@ public:
                            std::pmr::vector<QuadDrawItem>& outDraws, std::pmr::vector<RectI>* blurClips,
                            const OverviewMove& move = {}, bool cropped = true, const RectI& area = RectI{}) const;
     /// The band of the window that takes the dragged window as a tab.
+    /// @p area limits the draw in place of the crop of the window, when it is not empty.
     void appendTabDropTargetDraw(const OutputHot& oh, std::int32_t shiftX, std::int32_t shiftY,
-                                 std::pmr::vector<QuadDrawItem>& outDraws) const;
+                                 std::pmr::vector<QuadDrawItem>& outDraws, const RectI& area = {}) const;
     /// The blurs behind the glass chips of @p group on @p oh, as draw entries with no node. See
     /// appendTabIndicatorDraws().
     void appendTabChipBlurs(const OutputHot& oh, TabGroupId group, std::pmr::vector<DrawListEntry>& outEntries,

@@ -473,10 +473,11 @@ bool MotionRuntime::applyStripBatchDelta(const StripId& strip, double deltaPx, b
     if (!workAreaLogical.isEmpty()) {
         entry.workAreaLogical = workAreaLogical;
     }
-    entry.partLogical = partLogical;
 
     // An axis mismatch cancels any in-flight leg or interactive pan cleanly rather than retargeting across axes.
-    if ((entry.liveLeg || entry.interactivePan) && entry.verticalAxis != verticalAxis) {
+    // The offset of a part with another area also means nothing in the new one.
+    if ((entry.liveLeg || entry.interactivePan)
+        && (entry.verticalAxis != verticalAxis || entry.partLogical != partLogical)) {
         entry.animatedView.cancel();
         entry.liveLeg = false;
         entry.fading = false;
@@ -485,6 +486,7 @@ bool MotionRuntime::applyStripBatchDelta(const StripId& strip, double deltaPx, b
         entry.sampler.reset();
     }
     entry.verticalAxis = verticalAxis;
+    entry.partLogical = partLogical;
 
     const double panResidual = entry.interactivePan ? std::exchange(entry.interactivePanOffset, 0.0) : 0.0;
     entry.interactivePan = false;
@@ -684,6 +686,15 @@ double MotionRuntime::stripOffset(const StripId& strip) const noexcept
     return it->second.committedView - it->second.animatedView.value();
 }
 
+std::optional<RectI> MotionRuntime::movingStripPart(const StripId& strip) const noexcept
+{
+    const auto it = m_stripEntries.find(strip);
+    if (it == m_stripEntries.end() || !(it->second.interactivePan || it->second.liveLeg || it->second.fading)) {
+        return std::nullopt;
+    }
+    return it->second.partLogical;
+}
+
 bool MotionRuntime::hasActiveStripAnimations() const noexcept
 {
     for (const auto& [oid, entry] : m_stripEntries) {
@@ -692,6 +703,14 @@ bool MotionRuntime::hasActiveStripAnimations() const noexcept
         }
     }
     return false;
+}
+
+void MotionRuntime::forgetStrip(const StripId& strip)
+{
+    if (const auto it = m_stripEntries.find(strip); it != m_stripEntries.end()) {
+        hideStrip(strip, it->second);
+        m_stripEntries.erase(it);
+    }
 }
 
 void MotionRuntime::forgetStripOutput(OutputId outputId)

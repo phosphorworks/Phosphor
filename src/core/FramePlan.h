@@ -862,6 +862,16 @@ struct FramePlan
         , outputPasses(mr)
     {
     }
+
+    /// An ID for a pass that a stage adds to the plan of the compositor.
+    [[nodiscard]] std::uint32_t nextStageTargetId() const noexcept
+    {
+        std::uint32_t last = 999;
+        for (const OffscreenPassPlan& pass : offscreenPasses) {
+            last = std::max(last, pass.targetId);
+        }
+        return last + 1;
+    }
 };
 
 /// Convert a logical rectangle relative to an output's origin into framebuffer
