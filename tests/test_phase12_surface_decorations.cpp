@@ -392,6 +392,8 @@ private Q_SLOTS:
     void glassShowsTheSameBackdropOnAnHdrOutput_data();
     void glassShowsTheSameBackdropOnAnHdrOutput();
     void glassFollowsTheBrightnessOfTheOutput();
+    void aBorderLetsNothingThroughAtItsInnerEdge_data();
+    void aBorderLetsNothingThroughAtItsInnerEdge();
     void aCaptureKeepsTheHueOfAnHdrWallpaperBehindGlass();
     void aDecoratedHdrWindowKeepsItsColorsWhenItCloses();
     void aHighlightIsAsBrightInEachPlaceOfAChain_data();
@@ -532,6 +534,80 @@ void Phase12SurfaceDecorationsTest::glassShowsTheSameBackdropOnAnHdrOutput()
     QVERIFY2(std::abs(shown[0].red() - shown[1].red()) <= 3 && std::abs(shown[0].green() - shown[1].green()) <= 3
                  && std::abs(shown[0].blue() - shown[1].blue()) <= 3,
              qPrintable(QStringLiteral("SDR %1, HDR %2").arg(shown[0].name(), shown[1].name())));
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void Phase12SurfaceDecorationsTest::aBorderLetsNothingThroughAtItsInnerEdge_data()
+{
+    QTest::addColumn<QString>("pack");
+    for (const QString& pack : {QStringLiteral("border"), QStringLiteral("border-double")}) {
+        QTest::newRow(qPrintable(pack)) << pack;
+    }
+}
+
+/// A red border is around a blue window on a green desktop. No pixel inside the outer edge shows green.
+void Phase12SurfaceDecorationsTest::aBorderLetsNothingThroughAtItsInnerEdge()
+{
+    QFETCH(const QString, pack);
+    TestRig rig;
+    QVERIFY(rig.init(320, 240, /*enableValidation=*/true));
+    QVERIFY(rig.waitForPackBaked(pack));
+    QVERIFY(rig.waitForPackBaked(QStringLiteral("glow")));
+    const QString red = QStringLiteral("#ffff0000");
+    PhosphorSurfaceShaders::DecorationProfile profile;
+    // With a second pack, the chain draws the window in a shader.
+    profile.chain = QStringList{pack, QStringLiteral("glow")};
+    profile.parameters = QVariantMap{
+        {QStringLiteral("glow"), QVariantMap{{QStringLiteral("glowStrength"), 0.0}}},
+        {pack,
+         QVariantMap{{QStringLiteral("cornerRadius"), 20},
+                     {QStringLiteral("borderWidth"), 6},
+                     {QStringLiteral("useSystemAccent"), false},
+                     {QStringLiteral("activeColor"), red},
+                     {QStringLiteral("inactiveColor"), red},
+                     {QStringLiteral("outerWidth"), 0},
+                     {QStringLiteral("gapWidth"), 1},
+                     {QStringLiteral("innerWidth"), 5},
+                     {QStringLiteral("colorA"), red},
+                     {QStringLiteral("colorB"), red}}},
+    };
+    PhosphorSurfaceShaders::DecorationProfileTree tree;
+    tree.setOverride(QStringLiteral("window"), profile);
+    rig.surfaceCtrl.setDecorationTree(tree);
+    rig.comp.setBackgroundColor({0.0f, 1.0f, 0.0f, 1.0f});
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    ShmClient::Window win;
+    const auto cleanup = qScopeGuard([&] {
+        client.destroyWindow(win);
+        client.disconnect();
+    });
+    QVERIFY(client.createWindow(rig.comp, win, 160, 120, 0xFF0000FFu));
+    const ViewId view = rig.comp.views().ids().front();
+    rig.comp.setViewServerDecorations(view, false);
+    rig.comp.setViewGeometry(view, RectI{80, 60, 160, 120});
+    rig.comp.focusView(view);
+    QImage image;
+    std::uint32_t ms = 0;
+    // The line of a window that gets the focus fades to its full color.
+    const auto isFullRed = [&] {
+        return rig.renderer.renderFrame(rig.comp, ms += 16, /*forceRenderAll=*/true) != 0
+            && rig.renderer.captureOutput(rig.comp, rig.outId, image) && image.pixelColor(83, 120) == QColor(255, 0, 0);
+    };
+    QTRY_VERIFY(isFullRed());
+    QCOMPARE(image.pixelColor(160, 120), QColor(0, 0, 255));
+    for (int y = 62; y < 178; ++y) {
+        for (int x = 82; x < 238; ++x) {
+            // The outer edge has a radius of 26.
+            const double dx = std::max({0.0, 80.0 + 26.0 - (x + 0.5), x + 0.5 - (240.0 - 26.0)});
+            const double dy = std::max({0.0, 60.0 + 26.0 - (y + 0.5), y + 0.5 - (180.0 - 26.0)});
+            if (std::hypot(dx, dy) > 23.5) {
+                continue;
+            }
+            const QColor seen = image.pixelColor(x, y);
+            QVERIFY2(seen.green() <= 6, qPrintable(QStringLiteral("%1, %2: %3").arg(x).arg(y).arg(seen.name())));
+        }
+    }
     QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
 }
 

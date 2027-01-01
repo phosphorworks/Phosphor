@@ -21,6 +21,7 @@
 namespace Phosphor {
 
 class Compositor;
+struct ViewHot;
 
 /// Debug render modes (workspace#32 section 1 & #6 section "Debugging").
 enum class DebugRenderMode : std::uint8_t {
@@ -248,7 +249,8 @@ struct CustomShaderDrawData
     }
 
     /// Populate surface-extent or anchor-extent geometry uniforms for @p anchorLogical
-    /// on an output with logical bounds @p outputLogical and pixel size (@p outputPixelW, @p outputPixelH).
+    /// on an output with logical bounds @p outputLogical and pixel size (@p outputPixelW, @p outputPixelH). Only the
+    /// origin of the bounds counts.
     /// Returns the quad destination rectangle in output framebuffer pixels.
     [[nodiscard]] RectI populateExtentGeometry(const RectI& anchorLogical, const RectI& outputLogical,
                                                std::int32_t outputPixelW, std::int32_t outputPixelH, double scale,
@@ -277,8 +279,9 @@ struct CustomShaderDrawData
             // The quad is the canvas, so both are on the same pixels.
             canvasLogical = ExactRect::from(canvasLogical.roundedOut());
         }
-        const float outW = static_cast<float>(std::max<std::int32_t>(1, outputLogical.width));
-        const float outH = static_cast<float>(std::max<std::int32_t>(1, outputLogical.height));
+        // The logical size of an output is rounded, so it would move the window at a fractional scale.
+        const float outW = static_cast<float>(std::max(1.0, outputPixelW / effScale));
+        const float outH = static_cast<float>(std::max(1.0, outputPixelH / effScale));
         const float cardW = static_cast<float>(std::max<std::int32_t>(1, anchorLogical.width));
         const float cardH = static_cast<float>(std::max<std::int32_t>(1, anchorLogical.height));
         const float canvasW = static_cast<float>(std::max(1.0, canvasLogical.width));
@@ -607,6 +610,10 @@ struct OffscreenPassPlan
     bool hasCoverageAlpha = false;
     /// Optional scene node for per-(node, output) mixed-DPI render target cache keying.
     NodeId cacheNode;
+    std::uint8_t cacheVariant = 0; ///< Tells apart the passes that have the same cacheNode
+    static constexpr std::uint8_t kLastStageVariant = 253;
+    static constexpr std::uint8_t kCrossfadeVariant = 254; ///< The layer of a crossfade in the pass
+    static constexpr std::uint8_t kBackdropVariant = 255;
     std::uint32_t targetId = 0;
     PassStageKind stageKind = PassStageKind::Custom;
     std::int32_t pixelWidth = 0;
@@ -697,7 +704,6 @@ struct OverlayPlanePlan
     ColorRange colorRange = ColorRange::Full;
 };
 
-/// Planned work for one output render pass, allocated entirely in FrameArena.
 /// The picture of a window with its decoration, which an animation pack draws in place of the bare surface.
 struct ViewLayer
 {
@@ -705,8 +711,11 @@ struct ViewLayer
     std::uint32_t offscreenTargetId = 0; ///< The pass that draws the picture, or 0
     std::uint64_t externalTextureId = 0; ///< The saved picture when offscreenTargetId is 0
     ExactRect canvasLogical; ///< What the picture covers while the window is at rest
+    /// The window at rest with its title bar and its border. The picture reaches equally far past opposite sides of it.
+    RectI frameLogical;
 };
 
+/// Planned work for one output render pass, allocated entirely in FrameArena.
 struct OutputFramePlan
 {
     OutputId output;
@@ -859,6 +868,13 @@ void linkBlurMask(const Compositor& compositor, const DrawListEntry& entry, Quad
                                                  const std::pmr::vector<DrawVisibilityInfo>& visInfo,
                                                  bool cursorOnOutput, bool gammaLutActive,
                                                  DebugRenderMode debugMode) noexcept;
+
+/// The parts of the texture of @p node in @p vh that keep their size while the window stretches: the title and the
+/// buttons of a title bar, and for another node what reaches past @p window. @p geometry is the place of the node
+/// before the stretch.
+[[nodiscard]] StretchMargins windowStretchMargins(const Compositor& compositor, ViewId viewId, const ViewHot* vh,
+                                                  NodeId node, const RectI& geometry, const RectI& window,
+                                                  const std::array<std::uint16_t, 4>& cornerRadii) noexcept;
 
 /// Build one OutputFramePlan into @p arena from the compositor's current
 /// flattened draw list, visibility, buffer-keyed damage, cursor, and debug mode.

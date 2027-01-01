@@ -180,7 +180,9 @@ void AnimationPackController::attach(Compositor& compositor, Renderer& renderer,
     m_motion = &motion;
     m_passStageId =
         m_renderer->addPassStage(PassStageKind::Animation, &AnimationPackController::handleFramePlanStage, this);
-    m_renderer->setPackDrawsViewCallback(&AnimationPackController::handlePackDrawsView, this);
+    m_renderer->setPackDrawsCallbacks(&AnimationPackController::handlePackDrawsView,
+                                      &AnimationPackController::handlePackDrawsMorph,
+                                      &AnimationPackController::handlePackDrawsTabSwitch, this);
     seedAnimationPresets();
     syncCompositorFlags();
     if (m_registry.hasEffect(defaultOpenClosePackId())) {
@@ -191,7 +193,7 @@ void AnimationPackController::attach(Compositor& compositor, Renderer& renderer,
 void AnimationPackController::detach()
 {
     if (m_renderer) {
-        m_renderer->setPackDrawsViewCallback(nullptr, nullptr);
+        m_renderer->setPackDrawsCallbacks(nullptr, nullptr, nullptr, nullptr);
         if (m_passStageId != 0) {
             (void)m_renderer->removePassStage(m_passStageId);
         }
@@ -610,29 +612,59 @@ AnimationPackController::LiveLeg AnimationPackController::resolveLiveLeg(const C
     return LiveLeg::None;
 }
 
-bool AnimationPackController::drawsView(const Compositor& compositor, OutputId output, ViewId viewId)
+PackDraw AnimationPackController::drawsView(const Compositor& compositor, OutputId output, ViewId viewId)
 {
     if (!m_renderer || !m_motion || compositor.isWorkspaceStreamActiveForOutput(output)
         || compositor.isDesktopPeekActive() || compositor.activeStripScrollForOutput(output) != nullptr) {
-        return false;
+        return PackDraw::None;
     }
     const ViewHot* const vh = compositor.views().hot(viewId);
     if (!vh || vh->geometry.isEmpty() || !vh->surface.isValid()) {
-        return false;
+        return PackDraw::None;
     }
     // A tilted window is not a flat draw that a pack can take over.
     if (const Transform3DState* const tilt = compositor.activeTransform3DForView(viewId); tilt && !tilt->isIdentity()) {
-        return false;
+        return PackDraw::None;
     }
     ResolvedPack pack;
-    return resolveLiveLeg(compositor, viewId, pack) != LiveLeg::None;
+    switch (resolveLiveLeg(compositor, viewId, pack)) {
+    case LiveLeg::None:
+        return PackDraw::None;
+    case LiveLeg::Morph:
+        return PackDraw::Morph;
+    case LiveLeg::TabSwitch:
+        return PackDraw::TabSwitch;
+    default:
+        return PackDraw::Other;
+    }
 }
 
-bool AnimationPackController::handlePackDrawsView(void* userData, const Compositor& compositor, OutputId output,
-                                                  ViewId viewId)
+PackDraw AnimationPackController::handlePackDrawsView(void* userData, const Compositor& compositor, OutputId output,
+                                                      ViewId viewId)
 {
     auto* const self = static_cast<AnimationPackController*>(userData);
-    return self && self->drawsView(compositor, output, viewId);
+    return self ? self->drawsView(compositor, output, viewId) : PackDraw::None;
+}
+
+bool AnimationPackController::handlePackDrawsMorph(void* userData, const Compositor& compositor, ViewId viewId,
+                                                   LayoutCrossfadeKind kind)
+{
+    auto* const self = static_cast<AnimationPackController*>(userData);
+    const Transform3DState* const tilt = compositor.activeTransform3DForView(viewId);
+    ResolvedPack pack;
+    return self && !(tilt && !tilt->isIdentity())
+        && self->resolveReadyPack(geometryEventPath(kind), QLatin1StringView("geometry"),
+                                  QStringLiteral("window-morph"), pack, viewId);
+}
+
+bool AnimationPackController::handlePackDrawsTabSwitch(void* userData, const Compositor& compositor, ViewId viewId)
+{
+    auto* const self = static_cast<AnimationPackController*>(userData);
+    const Transform3DState* const tilt = compositor.activeTransform3DForView(viewId);
+    ResolvedPack pack;
+    return self && !(tilt && !tilt->isIdentity())
+        && self->resolveReadyPack(PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QLatin1StringView("tab"),
+                                  QString{}, pack, viewId);
 }
 
 void AnimationPackController::bindPackUserTextures(const PhosphorAnimationShaders::AnimationShaderEffect& effect,
@@ -897,6 +929,15 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
         }
     };
 
+    // A decorated window in a morph without a pack has no draw of its surface in the plan, so the loop below does not
+    // see it.
+    for (const LayoutCrossfadeState& cf : compositor.activeLayoutCrossfades()) {
+        ResolvedPack pack;
+        if (m_compositor && cf.drawnByPack && resolveLiveLeg(compositor, cf.view, pack) == LiveLeg::None) {
+            m_compositor->setLayoutCrossfadeDrawnByPack(cf.view, false);
+        }
+    }
+
     if (plan.draws.empty()) {
         repaintAfterSurfaceExtentDraw();
         return;
@@ -957,16 +998,13 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                 cd.iconRect = {static_cast<float>(gh->iconRect.x), static_cast<float>(gh->iconRect.y),
                                static_cast<float>(gh->iconRect.width), static_cast<float>(gh->iconRect.height)};
             }
-            // Custom vertex stages on the UBO branch (genie, phosphor-siphon) pass texCoord straight to cuv.
-            // Use the full ghost canvas as the anchor so iAnchorRectInTexture stays identity.
-            const bool customGridVert = cd.gridSubdivisions > 1 && !pack.effect.vertexShaderPath.isEmpty();
-            const RectI ghostAnchor = (customGridVert && !gh->canvasRect.isEmpty()) ? gh->canvasRect : gh->frameRect;
+            const ExactRect ghostCanvas = gh->canvasExact.isEmpty() ? ExactRect::from(gh->canvasRect) : gh->canvasExact;
             const bool isWholeCanvas =
                 cd.hasSurfaceLayer && cd.fboExtent == CustomShaderFboExtent::Anchor && !gh->canvasRect.isEmpty();
-            const RectI dstPx = isWholeCanvas ? cd.populateWholeCanvas(ExactRect::from(gh->canvasRect), outLogical,
-                                                                       plan.pixelWidth, plan.pixelHeight, plan.scale)
-                                              : cd.populateExtentGeometry(ghostAnchor, outLogical, plan.pixelWidth,
-                                                                          plan.pixelHeight, plan.scale, gh->canvasRect);
+            const RectI dstPx = isWholeCanvas
+                ? cd.populateWholeCanvas(ghostCanvas, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale)
+                : cd.populateExtentGeometry(gh->frameRect, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale,
+                                            ghostCanvas);
             bindPackUserTextures(pack.effect, cd);
             pack.params.applyTo(cd);
 
@@ -1035,17 +1073,34 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
         // Slot 3 of a tab switch and of a morph holds the old picture.
         int packTextures = 3;
         const bool isWholeCanvas = layer && cd.fboExtent == CustomShaderFboExtent::Anchor;
-        // How far the card of the pack reaches past the window on each side.
-        const ExactRect& picture = layer ? layer->canvasLogical : canvas;
-        const double cardLeft = isWholeCanvas ? anchor.x - picture.x : 0.0;
-        const double cardTop = isWholeCanvas ? anchor.y - picture.y : 0.0;
-        const double cardRight = isWholeCanvas ? picture.x + picture.width - anchor.right64() : 0.0;
-        const double cardBottom = isWholeCanvas ? picture.y + picture.height - anchor.bottom64() : 0.0;
-        const auto setOldAnchor = [&](double width, double height, double left, double top, double right,
-                                      double bottom) {
-            cd.setOldAnchorFromCanvas(width + cardLeft + cardRight, height + cardTop + cardBottom, left - cardLeft,
-                                      top - cardTop, right - cardRight, bottom - cardBottom);
+        // The card of the pack is the window with its title bar and its border. A pack that draws only its card cuts at
+        // the edge of the card, so the card is then the whole picture.
+        const RectI frame = layer ? layer->frameLogical : vh->geometry;
+        const ExactRect card = isWholeCanvas ? layer->canvasLogical : ExactRect::from(frame);
+        // The decoration is as wide on the right as on the left, and as high at the bottom as the border on the left.
+        const double frameSide = vh->geometry.x - frame.x;
+        const double frameTop = vh->geometry.y - frame.y;
+        const double cardSide = frame.x - card.x;
+        const double cardTop = frame.y - card.y;
+        const double cardRight = card.x + card.width - frame.right64();
+        const double cardBottom = card.y + card.height - frame.bottom64();
+        // The old window in its picture, without what its card has outside the frame. The distances go from the frame
+        // to the edges of the picture.
+        const auto setOldAnchor = [&](double width, double height, double left, double top, double right, double bottom,
+                                      bool hasDecoration) {
+            // The old picture without a decoration leaves the place for it free.
+            const double side = cardSide + (hasDecoration ? 0.0 : frameSide);
+            const double above = cardTop + (hasDecoration ? 0.0 : frameTop);
+            const double beside = cardRight + (hasDecoration ? 0.0 : frameSide);
+            const double below = cardBottom + (hasDecoration ? 0.0 : frameSide);
+            cd.setOldAnchorFromCanvas(width + side + beside, height + above + below, left - side, top - above,
+                                      right - beside, bottom - below);
         };
+        // The card of a late client is its content, and not the whole window. The old picture and the start of the path
+        // take the same part.
+        const RectI pathEnd = leg == LiveLeg::Morph ? cf->pathEnd() : vh->geometry;
+        const double cardShareX = layer ? (frame.width - 2.0 * frameSide) / std::max(1, pathEnd.width) : 1.0;
+        const double cardShareY = layer ? (frame.height - frameTop - frameSide) / std::max(1, pathEnd.height) : 1.0;
         switch (leg) {
         case LiveLeg::HeldMove: {
             const HeldMoveState& hm = *compositor.activeHeldMoveForView(vid);
@@ -1053,6 +1108,12 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
             cd.frame = hm.frameCounter;
             cd.legSeed = hm.legSeed;
             cd.mouse = {hm.pointerLocalX, hm.pointerLocalY, hm.pointerNormX, hm.pointerNormY};
+            if (layer) {
+                cd.mouse[0] += static_cast<float>(vh->geometry.x - card.x);
+                cd.mouse[1] += static_cast<float>(vh->geometry.y - card.y);
+                cd.mouse[2] = std::clamp(cd.mouse[0] / static_cast<float>(std::max(1.0, card.width)), 0.0f, 1.0f);
+                cd.mouse[3] = std::clamp(cd.mouse[1] / static_cast<float>(std::max(1.0, card.height)), 0.0f, 1.0f);
+            }
             cd.moveTrail = hm.moveTrail;
             cd.moveMesh = hm.moveMesh;
             break;
@@ -1069,11 +1130,12 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
             if (ts.oldSnapshotTextureId != 0) {
                 // old_content.glsl aliases uOldWindow to uTexture3 (slot 3).
                 cd.userTextureHandles[3] = ts.oldSnapshotTextureId;
-                // The outgoing tab's frame inside its own snapshot canvas.
-                const RectI& f = ts.frameRect;
-                const RectI& c = ts.canvasRect.isEmpty() ? ts.frameRect : ts.canvasRect;
-                setOldAnchor(f.width, f.height, f.x - c.x, f.y - c.y, static_cast<double>(c.right64() - f.right64()),
-                             static_cast<double>(c.bottom64() - f.bottom64()));
+                // The old tab stays where it was on the screen. The two windows can have different sizes and
+                // decorations.
+                const ExactRect old = ts.oldCanvasFor(vh->geometry);
+                cd.setOldAnchorFromCanvas(card.width, card.height, card.x - old.x, card.y - old.y,
+                                          old.x + old.width - card.x - card.width,
+                                          old.y + old.height - card.y - card.height);
             }
             break;
         }
@@ -1086,7 +1148,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
             cd.fromRect = {static_cast<float>(cf->fromRect.x), static_cast<float>(cf->fromRect.y),
                            static_cast<float>(cf->fromRect.width), static_cast<float>(cf->fromRect.height)};
             // The packs move the window from its place at the end of the path, so the quad is there.
-            anchor = cf->pathEnd();
+            anchor = pathEnd;
             canvas = compositor.morphTexture(*cf);
             cd.toRect = {static_cast<float>(anchor.x), static_cast<float>(anchor.y), static_cast<float>(anchor.width),
                          static_cast<float>(anchor.height)};
@@ -1094,10 +1156,17 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
             if (cf->snapshotTextureId != 0) {
                 cd.userTextureHandles[3] = cf->snapshotTextureId;
                 // The old frame inside the canvas of its snapshot.
-                const double cardW = cf->contentWidth / cf->shownShareX;
-                const double cardH = cf->contentHeight / cf->shownShareY;
-                setOldAnchor(cardW, cardH, cf->canvasLeft, cf->canvasTop, cf->canvasRight + cf->contentWidth - cardW,
-                             cf->canvasBottom + cf->contentHeight - cardH);
+                const double contentW = cf->contentWidth * cf->contentScaleX;
+                const double contentH = cf->contentHeight * cf->contentScaleY;
+                const double cardW = contentW / cf->shownShareX * cardShareX;
+                const double cardH = contentH / cf->shownShareY * cardShareY;
+                const double side = cf->decorationSide;
+                const double above = cf->decorationTop;
+                setOldAnchor(cardW + 2.0 * side, cardH + above + side, cf->canvasLeft + cf->canvasRest[0] - side,
+                             cf->canvasTop + cf->canvasRest[1] - above,
+                             cf->canvasRight + cf->canvasRest[2] - side + contentW - cardW,
+                             cf->canvasBottom + cf->canvasRest[3] - side + contentH - cardH,
+                             side != 0.0 || above != 0.0);
             }
             break;
         }
@@ -1123,16 +1192,33 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
             cd.sourceOffscreenTargetId = layer->offscreenTargetId;
             cd.sourceTextureId = layer->externalTextureId;
             cd.windowOpacity = 1.0f;
-            const SurfaceHot* const sh = compositor.surfaces().hot(vh->surface);
-            const bool isStretched = leg == LiveLeg::Morph && sh && !canvas.isEmpty();
-            const double stretchX = isStretched ? canvas.width / std::max(1, sh->committed.surfaceWidth) : 1.0;
-            const double stretchY = isStretched ? canvas.height / std::max(1, sh->committed.surfaceHeight) : 1.0;
-            canvas = {anchor.x + (layer->canvasLogical.x - vh->geometry.x) * stretchX,
-                      anchor.y + (layer->canvasLogical.y - vh->geometry.y) * stretchY,
-                      layer->canvasLogical.width * stretchX, layer->canvasLogical.height * stretchY};
+            // At the end of the path of a morph. The picture already has the size of that place.
+            const std::int32_t dx = anchor.x - vh->geometry.x;
+            const std::int32_t dy = anchor.y - vh->geometry.y;
+            canvas = layer->canvasLogical;
+            canvas.x += dx;
+            canvas.y += dy;
+            anchor = frame.translated(dx, dy);
+            if (leg == LiveLeg::Morph) {
+                cd.fromRect = {static_cast<float>(cf->fromRect.x - frameSide),
+                               static_cast<float>(cf->fromRect.y - frameTop),
+                               static_cast<float>(cf->fromRect.width * cardShareX + 2.0 * frameSide),
+                               static_cast<float>(cf->fromRect.height * cardShareY + frameTop + frameSide)};
+                cd.toRect = {static_cast<float>(anchor.x), static_cast<float>(anchor.y),
+                             static_cast<float>(anchor.width), static_cast<float>(anchor.height)};
+            }
             // A draw with a surface shows that surface.
             item.surface = {};
             item.buffer = {};
+        }
+        if (const Transform2DState* const fade = compositor.activeTransform2DForView(vid);
+            fade && leg != LiveLeg::Transform) {
+            // The window still fades in, and the pack of another animation draws it.
+            const float shown = std::clamp(fade->curOpacity, 0.0f, 1.0f);
+            cd.windowOpacity *= shown;
+            if (leg == LiveLeg::Morph) {
+                cd.oldWindowOpacity *= shown;
+            }
         }
         bindPackUserTextures(pack.effect, cd, packTextures);
         const RectI dstPx = isWholeCanvas

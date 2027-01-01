@@ -1149,6 +1149,10 @@ struct SnapshotHooks
     /// Capture a full decorated or plain view snapshot (sync or deferred per @p flags).
     bool (*onCaptureViewComposite)(void* userData, ViewId viewId, SnapshotCaptureFlags flags,
                                    SnapshotCaptureResult* outResult) = nullptr;
+    /// Whether an animation pack will draw a morph of @p viewId. Its snapshot then needs the decoration.
+    bool (*packDrawsMorph)(void* userData, ViewId viewId, LayoutCrossfadeKind kind) = nullptr;
+    /// Whether an animation pack will draw a switch to the tab @p viewId. Nothing else shows one.
+    bool (*packDrawsTabSwitch)(void* userData, ViewId viewId) = nullptr;
 };
 
 /// Plain function-pointer observer for Qt/GPU boundaries (no QObject in core).
@@ -3407,6 +3411,10 @@ public:
     void cancelAllTabSwitches();
     /// Cancel any active layout crossfade on @p viewId (called on drag start or teardown).
     void cancelLayoutCrossfade(ViewId viewId);
+    /// The same as captureViewComposite(), for an animation. @p outOpacity is the opacity that the animation has to
+    /// give to the picture: that of the view, or 1 when the picture has it.
+    [[nodiscard]] bool captureForAnimation(ViewId viewId, SnapshotCaptureFlags flags, SnapshotCaptureResult& outResult,
+                                           float& outOpacity);
     /// Capture a view composite snapshot using the installed SnapshotHooks.
     [[nodiscard]] bool captureViewComposite(ViewId viewId, SnapshotCaptureFlags flags,
                                             SnapshotCaptureResult& outResult) const;

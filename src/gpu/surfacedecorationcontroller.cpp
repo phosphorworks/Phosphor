@@ -110,10 +110,9 @@ enum class ChainMotion : std::uint8_t {
     BuiltIn, ///< A morph or a transform without a pack. The chain goes around the window where it is shown.
 };
 
-[[nodiscard]] ChainMotion chainMotion(const Renderer& renderer, const Compositor& compositor, OutputId output,
-                                      ViewId viewId)
+[[nodiscard]] ChainMotion chainMotion(PackDraw packDraw, const Compositor& compositor, ViewId viewId)
 {
-    if (renderer.packDrawsView(compositor, output, viewId)) {
+    if (packDraw != PackDraw::None) {
         return ChainMotion::Pack;
     }
     const Transform2DState* const tr = compositor.activeTransform2DForView(viewId);
@@ -139,6 +138,17 @@ enum class ChainMotion : std::uint8_t {
             frame = RectI::fromEdges(vh->geometry.x, restFrame.y, vh->geometry.right64(), vh->geometry.bottom64());
         }
         frame = placement.morphMap.stretched(frame, /*isContent=*/false);
+        if (!vh->shaded) {
+            // The content of a late client goes back to its own size at the end, and the decoration stays around it. A
+            // title bar keeps the width of the window.
+            const RectI& whole = placement.morphMap.frameTo;
+            const RectI& content = placement.morphMap.contentTo;
+            const bool hasTitleBar = restFrame.y < vh->geometry.y;
+            const bool isCropped = vh->croppedLateClient;
+            const std::int64_t right = isCropped ? std::min(content.right64(), whole.right64()) : content.right64();
+            const std::int64_t bottom = isCropped ? std::min(content.bottom64(), whole.bottom64()) : content.bottom64();
+            frame = RectI::fromEdges(frame.x, frame.y, hasTitleBar ? std::max(right, whole.right64()) : right, bottom);
+        }
     }
     return placement.transformed(frame);
 }
@@ -205,6 +215,8 @@ void hashSurfaceSubtreeFingerprint(const Compositor& compositor, NodeId nodeId, 
             hash = mixSurfaceHash64(hash, static_cast<std::uint64_t>(nh->surface.raw));
             hash = mixSurfaceHash64(hash, csh->committed.contentSerial);
             hash = mixSurfaceHash64(hash, csh->committed.mapped ? 1ULL : 0ULL);
+            // A client can change its opaque region without a new buffer.
+            hash = mixSurfaceHash64(hash, opaqueRegionCoversSurface(compositor, nh->surface) ? 1ULL : 0ULL);
             hash = mixSurfaceHash64(hash,
                                     (static_cast<std::uint64_t>(static_cast<std::uint32_t>(nextX)) << 32u)
                                         | static_cast<std::uint32_t>(nextY));
@@ -213,6 +225,12 @@ void hashSurfaceSubtreeFingerprint(const Compositor& compositor, NodeId nodeId, 
                 (static_cast<std::uint64_t>(static_cast<std::uint32_t>(nh->localGeometry.width)) << 32u)
                     | static_cast<std::uint32_t>(nh->localGeometry.height));
             hash = mixSurfaceHash64(hash, static_cast<std::uint64_t>(std::lround(nextOpacity * 1000.0f)));
+        }
+    }
+    if (hasNodeFlag(nh->flags, NodeFlags::ClipChildren)) {
+        const RectI clip = Scene::childClipRect(*nh, nextX, nextY);
+        for (const std::int32_t edge : {clip.x, clip.y, clip.width, clip.height}) {
+            hash = mixSurfaceHash64(hash, static_cast<std::uint32_t>(edge));
         }
     }
     for (NodeId child = nh->firstChild; child.isValid();) {
@@ -225,11 +243,69 @@ void hashSurfaceSubtreeFingerprint(const Compositor& compositor, NodeId nodeId, 
     }
 }
 
+} // namespace
+
+/// How much a morph that a pack draws stretches the content of a client that is late for the size of the window. The
+/// title bar and the border keep their size.
+struct ContentStretch
+{
+    double x = 1.0;
+    double y = 1.0;
+    RectI pathEnd; ///< Where the morph ends. Empty without a morph.
+
+    /// How the title bar and its buttons get from the window @p geometry to the end of the path. The two differ while
+    /// the morph glides to a new target.
+    [[nodiscard]] MorphMap decorationMap(const RectI& geometry) const noexcept
+    {
+        MorphMap map;
+        if (!pathEnd.isEmpty()) {
+            map.frameFrom = geometry;
+            map.frameTo = RectI{geometry.x, geometry.y, pathEnd.width, pathEnd.height};
+        }
+        return map;
+    }
+
+    [[nodiscard]] bool isNone() const noexcept
+    {
+        return std::abs(x - 1.0) < 1.0e-6 && std::abs(y - 1.0) < 1.0e-6;
+    }
+    /// Where @p rect of a window at @p origin is shown.
+    [[nodiscard]] RectI stretched(const RectI& rect, const RectI& origin) const noexcept
+    {
+        return isNone() ? rect
+                        : RectI::fromEdges(std::llround(origin.x + (rect.x - origin.x) * x),
+                                           std::llround(origin.y + (rect.y - origin.y) * y),
+                                           std::llround(origin.x + (rect.right64() - origin.x) * x),
+                                           std::llround(origin.y + (rect.bottom64() - origin.y) * y));
+    }
+};
+
+namespace {
+
+[[nodiscard]] ContentStretch packMorphStretch(const Compositor& compositor, ViewId viewId) noexcept
+{
+    const LayoutCrossfadeState* const cf = compositor.activeLayoutCrossfadeForView(viewId);
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    const SurfaceHot* const sh = cf && vh ? compositor.surfaces().hot(vh->surface) : nullptr;
+    if (!sh) {
+        return {};
+    }
+    const ExactRect shown = compositor.morphTexture(*cf);
+    if (shown.isEmpty()) {
+        return {};
+    }
+    return {.x = shown.width / std::max(1, sh->committed.surfaceWidth),
+            .y = shown.height / std::max(1, sh->committed.surfaceHeight),
+            .pathEnd = cf->pathEnd()};
+}
+
+/// The draws of @p nodeId and of the nodes in it. @p clip is the part of the window that shows, before the stretch.
 void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& vh, NodeId nodeId,
                                    std::int32_t parentOriginX, std::int32_t parentOriginY, float parentOpacity,
                                    const RectI& outputLogical, const RectI& canvasPx, double scale,
                                    std::pmr::vector<QuadDrawItem>& outDraws,
-                                   std::optional<float> opacityOfNode = std::nullopt)
+                                   std::optional<float> opacityOfNode = std::nullopt,
+                                   const ContentStretch& stretch = {}, const std::optional<RectI>& clip = std::nullopt)
 {
     if (!nodeId.isValid()) {
         return;
@@ -246,10 +322,34 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
     const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
     const RectI globalGeom{parentOriginX + nh->localGeometry.x, parentOriginY + nh->localGeometry.y,
                            nh->localGeometry.width, nh->localGeometry.height};
+    // A clip cuts the node and its texture, as Scene::flatten() does.
+    const RectI shownGeom = clip ? globalGeom.intersected(*clip) : globalGeom;
+    std::array<float, 4> shownUv{0.0f, 0.0f, 1.0f, 1.0f};
+    if (shownGeom != globalGeom && !shownGeom.isEmpty()) {
+        const double width = globalGeom.width;
+        const double height = globalGeom.height;
+        shownUv = {static_cast<float>((shownGeom.x - globalGeom.x) / width),
+                   static_cast<float>((shownGeom.y - globalGeom.y) / height),
+                   static_cast<float>((shownGeom.right64() - globalGeom.x) / width),
+                   static_cast<float>((shownGeom.bottom64() - globalGeom.y) / height)};
+    }
     // The same pixels as on the output, so a window does not move when its chain needs a capture.
-    const RectI dstPx =
-        logicalToOutputPixelsUnclamped(globalGeom, outputLogical, effScale).translated(-canvasPx.x, -canvasPx.y);
-    if (!dstPx.isEmpty()) {
+    const RectI drawnGeom = [&] {
+        if (nh->kind == NodeKind::Surface) {
+            return stretch.stretched(shownGeom, vh.geometry);
+        }
+        const MorphMap map = stretch.decorationMap(vh.geometry);
+        if (hasNodeFlag(nh->flags, NodeFlags::KeepsSize)) {
+            const auto [dx, dy] = map.movementOf(shownGeom, /*isContent=*/false);
+            return shownGeom.translated(dx, dy);
+        }
+        return map.stretched(shownGeom, /*isContent=*/false);
+    }();
+    const auto toCanvasPx = [&](const RectI& rect) noexcept {
+        return logicalToOutputPixelsUnclamped(rect, outputLogical, effScale).translated(-canvasPx.x, -canvasPx.y);
+    };
+    const RectI dstPx = toCanvasPx(drawnGeom);
+    if (!shownGeom.isEmpty() && !dstPx.isEmpty()) {
         std::array<std::uint16_t, 4> scaledRadii{0, 0, 0, 0};
         for (std::size_t c = 0; c < 4; ++c) {
             scaledRadii[c] = static_cast<std::uint16_t>(
@@ -280,6 +380,7 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
                     item.surface = nh->surface;
                     item.buffer = sh->committed.buffer;
                     item.bufferTransform = sh->committed.bufferTransform;
+                    item.srcUv = shownUv;
                     if (sh->committed.hasViewportSource && sh->committed.bufferWidth > 0
                         && sh->committed.bufferHeight > 0) {
                         const double bScale = static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale));
@@ -292,12 +393,15 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
                             std::swap(baseW, baseH);
                         }
                         if (baseW > 0.0 && baseH > 0.0) {
-                            item.srcUv = {
-                                static_cast<float>(sh->committed.viewportSrcX / baseW),
-                                static_cast<float>(sh->committed.viewportSrcY / baseH),
-                                static_cast<float>((sh->committed.viewportSrcX + sh->committed.viewportSrcW) / baseW),
-                                static_cast<float>((sh->committed.viewportSrcY + sh->committed.viewportSrcH) / baseH),
+                            const auto atX = [&](float u) {
+                                return static_cast<float>((sh->committed.viewportSrcX + sh->committed.viewportSrcW * u)
+                                                          / baseW);
                             };
+                            const auto atY = [&](float v) {
+                                return static_cast<float>((sh->committed.viewportSrcY + sh->committed.viewportSrcH * v)
+                                                          / baseH);
+                            };
+                            item.srcUv = {atX(shownUv[0]), atY(shownUv[1]), atX(shownUv[2]), atY(shownUv[3])};
                         }
                     }
                     if (sh->committed.isShm) {
@@ -321,6 +425,9 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
                             item.formatFlags = item.formatFlags | QuadFormatFlags::YInvert;
                         }
                     }
+                    if (opaqueRegionCoversSurface(compositor, nh->surface)) {
+                        item.formatFlags = item.formatFlags | QuadFormatFlags::IgnoreAlpha;
+                    }
                 }
                 outDraws.push_back(item);
             }
@@ -329,12 +436,17 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
             item.op = DrawOpKind::ExternalTexture;
             item.node = nodeId;
             item.externalTextureId = nh->externalTextureId;
+            item.srcUv = shownUv;
             item.dstPixels = dstPx;
             item.cornerRadiiPx = scaledRadii;
             item.cornerReachPx = reachPx;
             item.opacity = accumOpacity;
             item.opaque = false;
-            outDraws.push_back(item);
+            // The painted title and buttons keep their size, as they do without a pack.
+            appendStretchedDraw(
+                outDraws, item, drawnGeom, shownGeom.width, shownGeom.height,
+                windowStretchMargins(compositor, nh->view, &vh, nodeId, shownGeom, vh.geometry, nh->cornerRadii),
+                toCanvasPx);
         } else if (nh->kind == NodeKind::Rect) {
             QuadDrawItem item;
             item.op = DrawOpKind::SolidRect;
@@ -350,15 +462,77 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
         }
     }
 
+    std::optional<RectI> childClip = clip;
+    if (hasNodeFlag(nh->flags, NodeFlags::ClipChildren)) {
+        // The content of a morph keeps the part that it shows, and the stretch brings that part to the end of the path.
+        const RectI ownClip = !stretch.pathEnd.isEmpty() && !nh->shownClipLocalGeometry.isEmpty()
+            ? nh->shownClipLocalGeometry.translated(globalGeom.x, globalGeom.y)
+            : Scene::childClipRect(*nh, globalGeom.x, globalGeom.y);
+        childClip = clip ? clip->intersected(ownClip) : ownClip;
+        if (childClip->isEmpty()) {
+            return;
+        }
+    }
     for (NodeId child = nh->firstChild; child.isValid();) {
         const NodeHot* const cnh = compositor.scene().hot(child);
         if (!cnh) {
             break;
         }
         appendViewSubtreeCaptureDraws(compositor, vh, child, globalGeom.x, globalGeom.y, accumOpacity, outputLogical,
-                                      canvasPx, effScale, outDraws);
+                                      canvasPx, effScale, outDraws, std::nullopt, stretch, childClip);
         child = cnh->nextSibling;
     }
+}
+
+[[nodiscard]] bool isPixelDistance(double px) noexcept
+{
+    return std::abs(px - std::round(px)) < ExactRect::kNoise;
+}
+
+/// True if an edge of @p rect is between two pixels of the output.
+[[nodiscard]] bool isBetweenPixels(const RectI& rect, const RectI& outputLogical, double scale) noexcept
+{
+    return !isPixelDistance(static_cast<double>(std::int64_t{rect.x} - outputLogical.x) * scale)
+        || !isPixelDistance(static_cast<double>(std::int64_t{rect.y} - outputLogical.y) * scale)
+        || !isPixelDistance(static_cast<double>(rect.right64() - outputLogical.x) * scale)
+        || !isPixelDistance(static_cast<double>(rect.bottom64() - outputLogical.y) * scale);
+}
+
+/// @p canvas around @p frame, with a margin at a fractional scale, for a pack that smooths the edge of the window. The
+/// picture is on whole pixels and the edge is not, so the pack would cut the outer pixels of the picture. With the
+/// margin, the edge that it smooths is outside the window.
+[[nodiscard]] RectI canvasWithMargin(const RectI& frame, const RectI& canvas, double scale) noexcept
+{
+    if (isPixelDistance(scale)) {
+        return canvas;
+    }
+    // The window, its border and the margin are each rounded by half a pixel at most, and the smooth edge is half a
+    // pixel wide.
+    const std::int32_t margin = std::max(1, static_cast<std::int32_t>(std::ceil(2.0 / scale)));
+    return canvas.united(
+        RectI{frame.x - margin, frame.y - margin, frame.width + 2 * margin, frame.height + 2 * margin});
+}
+
+/// @p canvasPx around @p framePx, made larger until it holds the old picture of a tab switch. Without that, the pack
+/// would cut off an old window that is larger than the new one. The packs expect the same margin on opposite sides.
+/// It is in pixels, because a canvas that is larger than both pictures is a gap between two sliding tabs.
+[[nodiscard]] RectI canvasPxWithOldTab(const Compositor& compositor, ViewId viewId, const RectI& framePx,
+                                       const RectI& canvasPx, const RectI& outputLogical, double scale) noexcept
+{
+    const TabSwitchState* const ts = compositor.activeTabSwitchForView(viewId);
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    if (!ts || !vh || ts->oldSnapshotTextureId == 0) {
+        return canvasPx;
+    }
+    const ExactRect old = ts->oldCanvasFor(vh->geometry);
+    const RectI oldPx = ExactRect{(old.x - outputLogical.x) * scale, (old.y - outputLogical.y) * scale,
+                                  old.width * scale, old.height * scale}
+                            .roundedOut();
+    const RectI all = canvasPx.united(oldPx);
+    const std::int64_t side = std::max(static_cast<std::int64_t>(framePx.x) - all.x, all.right64() - framePx.right64());
+    const std::int64_t above =
+        std::max(static_cast<std::int64_t>(framePx.y) - all.y, all.bottom64() - framePx.bottom64());
+    return RectI::fromEdges(framePx.x - side, framePx.y - above, framePx.right64() + side, framePx.bottom64() + above);
 }
 
 /// True if a surface that appendViewSubtreeCaptureDraws() draws has colors that sRGB cannot hold.
@@ -930,7 +1104,8 @@ QString SurfaceDecorationController::surfacePathForView(const Compositor& compos
     return QStringLiteral("window.tiled");
 }
 
-RectI SurfaceDecorationController::viewFrameLogical(const Compositor& compositor, ViewId viewId) const noexcept
+RectI SurfaceDecorationController::viewFrameLogical(const Compositor& compositor, ViewId viewId,
+                                                    const ContentStretch* stretch) const noexcept
 {
     const ViewHot* const vh = compositor.views().hot(viewId);
     if (!vh || vh->geometry.isEmpty()) {
@@ -956,12 +1131,18 @@ RectI SurfaceDecorationController::viewFrameLogical(const Compositor& compositor
                 : (cnh && cnh->localGeometry.height > 0)            ? cnh->localGeometry.height
                                                                     : sh->committed.surfaceHeight;
             if (contentW > 0 && contentH > 0) {
+                // Only the content stretches. The title bar below is as wide as the window.
+                bodyW = stretch ? RectI::clampInt32(std::max(1LL, std::llround(contentW * stretch->x))) : contentW;
+                bodyH = stretch ? RectI::clampInt32(std::max(1LL, std::llround(contentH * stretch->y))) : contentH;
                 if (vh->croppedLateClient) {
-                    bodyW = std::min(bodyW, contentW);
-                    bodyH = std::min(bodyH, contentH);
-                } else {
-                    bodyW = contentW;
-                    bodyH = contentH;
+                    // The snapshot of a morph that replaces another one has the crop of that one.
+                    const NodeHot* const container = compositor.scene().hot(sh->containerNode);
+                    const RectI crop = stretch && !stretch->pathEnd.isEmpty() ? stretch->pathEnd
+                        : container && hasNodeFlag(container->flags, NodeFlags::ClipChildren)
+                        ? Scene::childClipRect(*container, 0, 0)
+                        : vh->geometry;
+                    bodyW = std::min(bodyW, crop.width);
+                    bodyH = std::min(bodyH, crop.height);
                 }
             }
         }
@@ -969,7 +1150,9 @@ RectI SurfaceDecorationController::viewFrameLogical(const Compositor& compositor
     if (!hasSsdTitlebar) {
         return RectI{vh->geometry.x, vh->geometry.y, bodyW, bodyH};
     }
-    return RectI{vh->geometry.x, vh->geometry.y - tbH, std::max(bodyW, vh->geometry.width), bodyH + tbH};
+    // A morph that glides to a new target has not reached the width of the window yet.
+    const std::int32_t titleW = stretch && !stretch->pathEnd.isEmpty() ? stretch->pathEnd.width : vh->geometry.width;
+    return RectI{vh->geometry.x, vh->geometry.y - tbH, std::max(bodyW, titleW), bodyH + tbH};
 }
 
 std::uint64_t SurfaceDecorationController::computeViewContentFingerprint(const Compositor& compositor,
@@ -1789,6 +1972,37 @@ void SurfaceDecorationController::releaseAllChainCaches(bool deferDestroy)
     m_chainCaches.clear();
 }
 
+std::optional<SurfaceDecorationController::FrameAndCanvas>
+SurfaceDecorationController::plainViewPlace(const Compositor& compositor, ViewId viewId,
+                                            const ContentStretch& stretch) const
+{
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    const RectI frame = viewFrameLogical(compositor, viewId, &stretch);
+    if (!vh || vh->geometry.isEmpty() || frame.isEmpty()) {
+        return std::nullopt;
+    }
+    std::pmr::vector<QuadDrawItem> parts;
+    appendViewSubtreeCaptureDraws(compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, RectI{}, RectI{}, 1.0, parts, 1.0f,
+                                  stretch);
+    // What is drawn, and not the size that the window should have: a late client does not fill that yet.
+    RectI bounds = frame;
+    for (const QuadDrawItem& part : parts) {
+        bounds = bounds.united(part.dstPixels);
+    }
+    // One surface without a shadow of the client around it is a picture already.
+    if (parts.empty() || (parts.size() == 1 && bounds == frame)) {
+        return std::nullopt;
+    }
+    // The packs expect the same margin on opposite sides.
+    const std::int64_t side =
+        std::max<std::int64_t>({0, static_cast<std::int64_t>(frame.x) - bounds.x, bounds.right64() - frame.right64()});
+    const std::int64_t above = std::max<std::int64_t>(
+        {0, static_cast<std::int64_t>(frame.y) - bounds.y, bounds.bottom64() - frame.bottom64()});
+    return FrameAndCanvas{
+        .frame = frame,
+        .canvas = RectI::fromEdges(frame.x - side, frame.y - above, frame.right64() + side, frame.bottom64() + above)};
+}
+
 RectI SurfaceDecorationController::expandBuiltInSsdFrame(const RectI& baseFrameLogical,
                                                          const ResolvedChain& chain) noexcept
 {
@@ -1877,7 +2091,11 @@ SurfaceDecorationController::chainPixels(const ResolvedChain& chain, const RectI
         pixels.frame = RectI{pixels.frame.x - bandPx, pixels.frame.y - bandPx, pixels.frame.width + 2 * bandPx,
                              pixels.frame.height + 2 * bandPx};
     }
-    pixels.canvas = logicalToOutputPixelsUnclamped(canvasLogical, outputLogical, scale).united(pixels.frame);
+    // The window and its border are rounded apart, and both together can be one pixel larger. A canvas without a margin
+    // has no place for that pixel, which would be a gap between two sliding tabs.
+    pixels.canvas = canvasLogical == expandBuiltInSsdFrame(baseFrameLogical, chain)
+        ? pixels.frame
+        : logicalToOutputPixelsUnclamped(canvasLogical, outputLogical, scale).united(pixels.frame);
     return pixels;
 }
 
@@ -2098,7 +2316,26 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                                                    OutputFramePlan& outputPlan)
 {
     PHOSPHOR_ZONE_SCOPED_N("SurfaceDecorationController::augmentFramePlan");
-    if (!m_renderer || !m_renderer->isInitialized() || outputPlan.draws.empty()) {
+    if (!m_renderer || !m_renderer->isInitialized()) {
+        return;
+    }
+    // A pack or a morph can draw a decoration away from its window. The frame after the last one repaints the output.
+    // The damage also goes to the ring: each buffer that had a decoration away from its window needs the repaint.
+    // Returns true when the plan needs more draws for it.
+    const auto repaintAfterMotion = [&] {
+        if (outputPlan.isOffscreenCapture || m_outputsWithMovedChain.erase(outputPlan.output) == 0) {
+            return false;
+        }
+        m_compositor->damageGlobalRect(surfaceOutputLogicalBounds(compositor, outputPlan.output, outputPlan));
+        if (outputPlan.hasFullDamage()) {
+            return false;
+        }
+        outputPlan.renderDamagePx.clear();
+        outputPlan.renderDamagePx.add(RectI{0, 0, outputPlan.pixelWidth, outputPlan.pixelHeight});
+        return true;
+    };
+    if (outputPlan.draws.empty()) {
+        (void)repaintAfterMotion();
         return;
     }
 
@@ -2114,6 +2351,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         }
     }
     if (rootNodeToView.empty()) {
+        (void)repaintAfterMotion();
         return;
     }
 
@@ -2154,6 +2392,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         RectI canvasPx;
         RectI windowPx; ///< The window with its title bar, without the border of the style
         ChainMotion motion = ChainMotion::None;
+        ContentStretch stretch; ///< Of the content in the picture for a pack
     };
 
     std::pmr::unordered_map<ViewId, std::size_t> viewToGroupIdx(frameMemory);
@@ -2182,7 +2421,30 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             continue;
         }
         // The cache owns the chain. The pointer holds for this call: nothing below resolves this view again.
-        const ResolvedChain* const chainPtr = cachedViewChain(compositor, vid);
+        const PackDraw packDraw = m_renderer->packDrawsView(compositor, outputPlan.output, vid);
+        const ChainMotion motion = chainMotion(packDraw, compositor, vid);
+        const ResolvedChain* chainPtr = cachedViewChain(compositor, vid);
+        const ContentStretch stretch =
+            packDraw == PackDraw::Morph ? packMorphStretch(compositor, vid) : ContentStretch{};
+        const bool isTab = packDraw == PackDraw::TabSwitch;
+        std::optional<FrameAndCanvas> plainPlace;
+        if (!chainPtr && motion == ChainMotion::Pack) {
+            plainPlace = plainViewPlace(compositor, vid, stretch);
+            if (!plainPlace) {
+                // A single surface is a picture already, unless it needs whole pixels or more place.
+                const RectI frame = viewFrameLogical(compositor, vid, &stretch);
+                // The path of a morph can start between two pixels and end on whole ones.
+                const bool isOnPixels = packDraw == PackDraw::Morph ? isPixelDistance(effScale)
+                                                                    : !isBetweenPixels(frame, outLogical, effScale);
+                const RectI framePx = logicalToOutputPixelsUnclamped(frame, outLogical, effScale);
+                if (!isOnPixels
+                    || (isTab
+                        && canvasPxWithOldTab(compositor, vid, framePx, framePx, outLogical, effScale) != framePx)) {
+                    plainPlace = FrameAndCanvas{.frame = frame, .canvas = frame};
+                }
+            }
+            chainPtr = plainPlace ? &m_noChain : nullptr;
+        }
         if (!chainPtr) {
             if (std::find(tier0Views.begin(), tier0Views.end(), vid) == tier0Views.end()) {
                 tier0Views.push_back(vid);
@@ -2190,11 +2452,10 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             continue;
         }
         const ResolvedChain& chain = *chainPtr;
-        RectI baseFrameLogical = viewFrameLogical(compositor, vid);
+        RectI baseFrameLogical = viewFrameLogical(compositor, vid, &stretch);
         if (baseFrameLogical.isEmpty()) {
             continue;
         }
-        const ChainMotion motion = chainMotion(*m_renderer, compositor, outputPlan.output, vid);
         if (motion == ChainMotion::BuiltIn) {
             baseFrameLogical = shownFrameLogical(compositor, vid, baseFrameLogical);
             if (baseFrameLogical.isEmpty()) {
@@ -2204,9 +2465,20 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         const std::int32_t ssdBw = chain.fromBuiltinSsd ? std::max<std::int32_t>(0, chain.builtinSsdBorderWidth) : 0;
         const RectI frameLogical = expandBuiltInSsdFrame(baseFrameLogical, chain);
         const std::int32_t pad = chain.paddingLogical;
-        const RectI canvasLogical{frameLogical.x - pad, frameLogical.y - pad, frameLogical.width + 2 * pad,
-                                  frameLogical.height + 2 * pad};
-        const auto [framePx, canvasPx] = chainPixels(chain, baseFrameLogical, canvasLogical, outLogical, effScale);
+        RectI canvasLogical = plainPlace ? plainPlace->canvas
+                                         : RectI{frameLogical.x - pad, frameLogical.y - pad,
+                                                 frameLogical.width + 2 * pad, frameLogical.height + 2 * pad};
+        if (motion == ChainMotion::Pack && !isTab) {
+            canvasLogical = canvasWithMargin(frameLogical, canvasLogical, effScale);
+        }
+        auto [framePx, canvasPx] = chainPixels(chain, baseFrameLogical, canvasLogical, outLogical, effScale);
+        if (isTab) {
+            // A tab pack draws the whole picture as its card, so a margin would be a gap between two cards.
+            canvasPx = canvasPxWithOldTab(compositor, vid, framePx, canvasPx, outLogical, effScale);
+            canvasLogical = ExactRect{outLogical.x + canvasPx.x / effScale, outLogical.y + canvasPx.y / effScale,
+                                      canvasPx.width / effScale, canvasPx.height / effScale}
+                                .roundedOut();
+        }
         if (canvasPx.width <= 0 || canvasPx.height <= 0 || framePx.width <= 0 || framePx.height <= 0) {
             continue;
         }
@@ -2229,21 +2501,19 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         grp.canvasPx = canvasPx;
         grp.windowPx = logicalToOutputPixelsUnclamped(baseFrameLogical, outLogical, effScale);
         grp.motion = motion;
+        grp.stretch = stretch;
         viewToGroupIdx.emplace(vid, groups.size());
         groups.push_back(std::move(grp));
     }
 
-    // A pack or a morph can draw a decoration away from its window. The frame after the last one repaints the output.
-    if (!outputPlan.isOffscreenCapture) {
-        if (std::ranges::any_of(groups, [](const ViewDrawGroup& grp) {
-                return grp.motion != ChainMotion::None;
-            })) {
+    if (std::ranges::any_of(groups, [](const ViewDrawGroup& grp) {
+            return grp.motion != ChainMotion::None;
+        })) {
+        if (!outputPlan.isOffscreenCapture) {
             m_outputsWithMovedChain.insert(outputPlan.output);
-        } else if (m_outputsWithMovedChain.erase(outputPlan.output) > 0 && !outputPlan.hasFullDamage()) {
-            outputPlan.renderDamagePx.clear();
-            outputPlan.renderDamagePx.add(RectI{0, 0, outputPlan.pixelWidth, outputPlan.pixelHeight});
-            return;
         }
+    } else if (repaintAfterMotion()) {
+        return;
     }
 
     if (groups.empty()) {
@@ -2394,6 +2664,14 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         return {top, top, bottom, bottom};
     };
 
+    /// The draw that an animation pack will replace, and where the animation without a pack shows that window.
+    struct PackPicture
+    {
+        std::size_t drawIdx = 0;
+        RectI shownPx;
+        float opacity = 1.0f;
+    };
+    std::pmr::vector<PackPicture> packPictures(frameMemory);
     std::pmr::vector<QuadDrawItem> rebuiltDraws(outputPlan.draws.get_allocator());
     rebuiltDraws.reserve(outputPlan.draws.size() + groups.size() * 2u);
     std::pmr::vector<bool> groupEmitted(groups.size(), false, frameMemory);
@@ -2465,6 +2743,9 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         const bool isMoved = grp.motion != ChainMotion::None;
         const bool isForPack = grp.motion == ChainMotion::Pack;
         const bool isBuiltInMotion = grp.motion == ChainMotion::BuiltIn;
+        // A morph changes the size of the window in each frame. A target with a key takes the place of the one of the
+        // last frame, and a target without one stays in the pool for a while.
+        const NodeId targetNode = isMoved ? vh->viewRootNode : NodeId{};
         const Transform2DState* const tr2d = isMoved ? compositor.activeTransform2DForView(grp.viewId) : nullptr;
         // The opacity of an animation fades the decoration too, so it is not in the picture of the window.
         const float motionOpacity = tr2d ? std::clamp(tr2d->curOpacity, 0.0f, 1.0f) : 1.0f;
@@ -2483,6 +2764,21 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 outputPlan.needsDepthBuffer = true;
             }
             if (isForPack) {
+                const RectI shownFrame = expandBuiltInSsdFrame(
+                    shownFrameLogical(compositor, grp.viewId, viewFrameLogical(compositor, grp.viewId)), *grp.chain);
+                const RectI shownPx = logicalToOutputPixelsUnclamped(shownFrame, outLogical, effScale);
+                // The whole picture is scaled, so its margins are too.
+                const double scaleX = static_cast<double>(shownPx.width) / grp.framePx.width;
+                const double scaleY = static_cast<double>(shownPx.height) / grp.framePx.height;
+                packPictures.push_back(PackPicture{
+                    .drawIdx = rebuiltDraws.size(),
+                    .shownPx = RectI::fromEdges(
+                        std::llround(shownPx.x - (grp.framePx.x - grp.canvasPx.x) * scaleX),
+                        std::llround(shownPx.y - (grp.framePx.y - grp.canvasPx.y) * scaleY),
+                        std::llround(shownPx.right64() + (grp.canvasPx.right64() - grp.framePx.right64()) * scaleX),
+                        std::llround(shownPx.bottom64() + (grp.canvasPx.bottom64() - grp.framePx.bottom64()) * scaleY)),
+                    .opacity = motionOpacity,
+                });
                 // The animation controller puts the pack in place of this draw.
                 const SurfaceHot* const sh = compositor.surfaces().hot(vh->surface);
                 quad.node = sh ? sh->contentNode : vh->viewRootNode;
@@ -2494,6 +2790,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                     .canvasLogical = {outLogical.x + grp.canvasPx.x / effScale,
                                       outLogical.y + grp.canvasPx.y / effScale, grp.canvasPx.width / effScale,
                                       grp.canvasPx.height / effScale},
+                    .frameLogical = grp.frameLogical,
                 });
             }
             rebuiltDraws.push_back(quad);
@@ -2747,8 +3044,8 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             }
         }
 
-        // A window that moves without a pack has another picture in each frame.
-        const int leadingStatic = isBuiltInMotion ? 0 : grp.chain->leadingStaticCount;
+        // A window that moves without a pack, or that a morph stretches, has another picture in each frame.
+        const int leadingStatic = isBuiltInMotion || !grp.stretch.isNone() ? 0 : grp.chain->leadingStaticCount;
         ChainCacheKey cacheKey = buildChainCacheKey(compositor, grp.viewId, *grp.chain, grp.canvasPx, grp.framePx,
                                                     outLogical, effScale, liveStaticBackdropRev);
         const bool isWideView = isHdr
@@ -2839,7 +3136,8 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                     item.opacity = std::min(1.0f, item.opacity / motionOpacity);
                     item.opaque = false;
                     if (isOldPicture(rawIdx)) {
-                        // The old picture has the old decoration around it, and the chain draws the new one.
+                        // The old picture can have the shadow of the client around it. The chain draws around the
+                        // window.
                         item.cropPixels =
                             item.cropPixels.isEmpty() ? grp.windowPx : item.cropPixels.intersected(grp.windowPx);
                         if (item.cropPixels.isEmpty()) {
@@ -2858,9 +3156,9 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                     basePass.draws.push_back(item);
                 }
             } else {
-                appendViewSubtreeCaptureDraws(compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, outLogical, grp.canvasPx,
-                                              effScale, basePass.draws,
-                                              isForPack ? std::optional<float>(vh->opacity) : std::nullopt);
+                appendViewSubtreeCaptureDraws(
+                    compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, outLogical, grp.canvasPx, effScale, basePass.draws,
+                    isForPack ? std::optional<float>(vh->opacity) : std::nullopt, grp.stretch);
             }
             const std::int32_t belowBandPx = windowBelowBandPx(*grp.chain, effScale);
             for (QuadDrawItem& item : basePass.draws) {
@@ -2868,6 +3166,14 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                                     belowBandPx, effScale);
             }
             prevStageTargetId = baseTargetId;
+            if (stageCount == 0) {
+                QuadDrawItem picture;
+                picture.op = DrawOpKind::OffscreenTexture;
+                picture.offscreenTargetId = baseTargetId;
+                present(picture);
+                ++m_augmentedChainCount;
+                continue;
+            }
         }
 
         // Check whether any remaining stage needs a backdrop.
@@ -2894,13 +3200,22 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 bgPass.output = outputPlan.output;
                 bgPass.stageKind = PassStageKind::SurfaceDecoration;
                 bgPass.targetId = liveBackdropTargetId;
+                bgPass.cacheNode = targetNode;
+                bgPass.cacheVariant = OffscreenPassPlan::kBackdropVariant;
                 bgPass.pixelWidth = grp.canvasPx.width;
                 bgPass.pixelHeight = grp.canvasPx.height;
                 bgPass.scale = effScale;
                 bgPass.clearColor = {outputPlan.backgroundColor[0], outputPlan.backgroundColor[1],
                                      outputPlan.backgroundColor[2], 1.0f};
 
-                for (const QuadDrawItem& belowItem : rebuiltDraws) {
+                for (std::size_t below = 0; below < rebuiltDraws.size(); ++below) {
+                    QuadDrawItem belowItem = rebuiltDraws[below];
+                    if (const auto picture = std::ranges::find(packPictures, below, &PackPicture::drawIdx);
+                        picture != packPictures.end()) {
+                        // The pack is not in place yet. The glass shows the window where the plain animation has it.
+                        belowItem.dstPixels = picture->shownPx;
+                        belowItem.opacity *= picture->opacity;
+                    }
                     // The mesh can move a draw into the canvas.
                     const RectI shown = belowItem.wobblyMeshIndex >= 0 && !isCustomShaderDrawOp(belowItem.op)
                         ? outputPlan.wobblyMeshes[static_cast<std::size_t>(belowItem.wobblyMeshIndex)]
@@ -3017,6 +3332,9 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 stagePass.colors = chainColors;
                 stagePass.stageKind = PassStageKind::SurfaceDecoration;
                 stagePass.targetId = stageTargetId;
+                stagePass.cacheNode = targetNode;
+                stagePass.cacheVariant =
+                    static_cast<std::uint8_t>(std::min<int>(s + 1, OffscreenPassPlan::kLastStageVariant));
                 stagePass.pixelWidth = grp.canvasPx.width;
                 stagePass.pixelHeight = grp.canvasPx.height;
                 stagePass.scale = effScale;
@@ -3074,7 +3392,8 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
 std::unique_ptr<QRhiTexture>
 SurfaceDecorationController::renderDecoratedView(Compositor& compositor, ViewId viewId, const ResolvedChain& chain,
                                                  const OutputFramePlan& outputPlan, const RectI& outputLogical,
-                                                 const RectI& canvasPx, const RectI& framePx, OutputId wideColors)
+                                                 const RectI& canvasPx, const RectI& framePx, OutputId wideColors,
+                                                 const ContentStretch& stretch)
 {
     QRhi* const rhi = m_renderer->device()->rhi();
     const ViewHot* const vh = compositor.views().hot(viewId);
@@ -3111,7 +3430,7 @@ SurfaceDecorationController::renderDecoratedView(Compositor& compositor, ViewId 
     basePass.scale = scale;
     basePass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
     appendViewSubtreeCaptureDraws(compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, outputLogical, canvasPx, scale,
-                                  basePass.draws);
+                                  basePass.draws, vh->opacity, stretch);
     const std::int32_t belowBandPx = windowBelowBandPx(chain, scale);
     for (QuadDrawItem& item : basePass.draws) {
         putCornersBelowBand(item, chain, framePx.translated(-canvasPx.x, -canvasPx.y), belowBandPx, scale);
@@ -3120,6 +3439,9 @@ SurfaceDecorationController::renderDecoratedView(Compositor& compositor, ViewId 
     const double timeSec = viewTimeSeconds(viewId);
     std::uint32_t prevTargetId = baseTargetId;
     const std::size_t stageCount = chain.stages.size();
+    if (stageCount == 0) {
+        basePass.copyToExternalTextureId = tempExtId;
+    }
     for (std::size_t s = 0; s < stageCount; ++s) {
         const ResolvedStage& stage = chain.stages[s];
         const std::uint32_t stageTargetId = nextTargetId++;
@@ -3194,11 +3516,10 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
     // A capture can run between two ticks. Ask for the tiled state of this view again.
     m_tickTiled.erase(viewId);
     const ResolvedChain* const chainPtr = cachedViewChain(compositor, viewId);
-    if (!chainPtr || chainPtr->stages.empty()) {
-        return false;
-    }
-    const ResolvedChain& chain = *chainPtr;
-
+    const bool isForReadback = hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::Upright);
+    const ContentStretch stretch = hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::InMorph)
+        ? packMorphStretch(compositor, viewId)
+        : ContentStretch{};
     double scale = 1.0;
     OutputId outputId = vh->output;
     if (outputId.isValid()) {
@@ -3218,22 +3539,44 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
             }
         }
     }
+    const OutputHot* const outputHot = outputId.isValid() ? compositor.outputs().hot(outputId) : nullptr;
+    const RectI outputPlace = outputHot ? outputHot->logicalGeometry : RectI{};
 
-    const RectI baseFrameLogical = viewFrameLogical(compositor, viewId);
+    std::optional<FrameAndCanvas> plainPlace;
+    if (!chainPtr || chainPtr->stages.empty()) {
+        if (!isForReadback) {
+            plainPlace = plainViewPlace(compositor, viewId, stretch);
+            const RectI frame = viewFrameLogical(compositor, viewId, &stretch);
+            if (!plainPlace && isBetweenPixels(frame, outputPlace, scale)) {
+                plainPlace = FrameAndCanvas{.frame = frame, .canvas = frame};
+            }
+        }
+        if (!plainPlace) {
+            return false;
+        }
+    }
+    const ResolvedChain& chain = plainPlace ? m_noChain : *chainPtr;
+
+    const RectI baseFrameLogical = viewFrameLogical(compositor, viewId, &stretch);
     const RectI frameLogical = expandBuiltInSsdFrame(baseFrameLogical, chain);
     if (frameLogical.isEmpty()) {
         return false;
     }
     const std::int32_t pad = chain.paddingLogical;
-    const RectI canvasLogical{frameLogical.x - pad, frameLogical.y - pad, frameLogical.width + 2 * pad,
-                              frameLogical.height + 2 * pad};
+    RectI canvasLogical = plainPlace ? plainPlace->canvas
+                                     : RectI{frameLogical.x - pad, frameLogical.y - pad, frameLogical.width + 2 * pad,
+                                             frameLogical.height + 2 * pad};
+    if (!isForReadback && !hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::WithoutMargin)) {
+        canvasLogical = canvasWithMargin(frameLogical, canvasLogical, scale);
+    }
+    const RectI contentRect = frameLogical == vh->geometry ? RectI{} : vh->geometry;
 
     OutputFramePlan syntheticOutPlan(std::pmr::get_default_resource());
     syntheticOutPlan.output = outputId;
     syntheticOutPlan.scale = scale;
-    if (const OutputHot* const oh = outputId.isValid() ? compositor.outputs().hot(outputId) : nullptr) {
-        syntheticOutPlan.pixelWidth = oh->pixelWidth;
-        syntheticOutPlan.pixelHeight = oh->pixelHeight;
+    if (outputHot) {
+        syntheticOutPlan.pixelWidth = outputHot->pixelWidth;
+        syntheticOutPlan.pixelHeight = outputHot->pixelHeight;
     } else {
         syntheticOutPlan.pixelWidth =
             std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(canvasLogical.width * scale)));
@@ -3244,13 +3587,14 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
     const auto [outFramePx, outCanvasPx] = chainPixels(chain, baseFrameLogical, canvasLogical, outLogical, scale);
     const std::int32_t pxW = std::max<std::int32_t>(1, outCanvasPx.width);
     const std::int32_t pxH = std::max<std::int32_t>(1, outCanvasPx.height);
+    const ExactRect canvasExact{outLogical.x + outCanvasPx.x / scale, outLogical.y + outCanvasPx.y / scale, pxW / scale,
+                                pxH / scale};
     const bool immediate = hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::Immediate);
     const bool yInv = rhi->isYUpInFramebuffer();
 
     // The sRGB picture is for screen captures and for SDR outputs. An animation on an HDR output needs the other
     // colors.
     std::vector<OutputId> wideOutputs;
-    const bool isForReadback = hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::Upright);
     if (!isForReadback
         && (hasWideContent(compositor, vh->viewRootNode)
             || std::ranges::any_of(chain.stages,
@@ -3276,7 +3620,7 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
 
     // Fast path: copy the live all-static cached composite directly if its full ChainCacheKey matches and
     // its GPU copy has already completed.
-    if (wideOutputs.empty() && outputId.isValid()
+    if (wideOutputs.empty() && outputId.isValid() && !chain.stages.empty() && stretch.pathEnd.isEmpty()
         && chain.leadingStaticCount == static_cast<int>(chain.stages.size())) {
         const ChainCacheKey expectedKey = buildChainCacheKey(compositor, viewId, chain, outCanvasPx, outFramePx,
                                                              outLogical, scale, compositor.staticBackdropRevision());
@@ -3304,7 +3648,10 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
                             if (extId != 0) {
                                 outResult.textureId = extId;
                                 outResult.canvasRect = canvasLogical;
+                                outResult.canvasExact = canvasExact;
                                 outResult.frameRect = frameLogical;
+                                outResult.contentRect = contentRect;
+                                outResult.hasOpacity = true;
                                 outResult.bufferTransform = 0;
                                 outResult.formatFlags = QuadFormatFlags::None;
                                 outResult.isComposite = true;
@@ -3324,16 +3671,16 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
     }
 
     // Offscreen capture path: execute the full decoration chain into fresh owned snapshot textures.
-    std::unique_ptr<QRhiTexture> picture =
-        renderDecoratedView(compositor, viewId, chain, syntheticOutPlan, outLogical, outCanvasPx, outFramePx, {});
+    std::unique_ptr<QRhiTexture> picture = renderDecoratedView(compositor, viewId, chain, syntheticOutPlan, outLogical,
+                                                               outCanvasPx, outFramePx, {}, stretch);
     if (!picture) {
         return false;
     }
     std::vector<std::pair<OutputId, std::unique_ptr<QRhiTexture>>> widePictures;
     for (const OutputId id : wideOutputs) {
-        widePictures.emplace_back(
-            id,
-            renderDecoratedView(compositor, viewId, chain, syntheticOutPlan, outLogical, outCanvasPx, outFramePx, id));
+        widePictures.emplace_back(id,
+                                  renderDecoratedView(compositor, viewId, chain, syntheticOutPlan, outLogical,
+                                                      outCanvasPx, outFramePx, id, stretch));
     }
     if (immediate) {
         rhi->finish();
@@ -3349,7 +3696,12 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
     }
     outResult.textureId = ownedExtId;
     outResult.canvasRect = canvasLogical;
+    outResult.canvasExact = canvasExact;
     outResult.frameRect = frameLogical;
+    outResult.contentRect = contentRect;
+    outResult.contentScaleX = stretch.x;
+    outResult.contentScaleY = stretch.y;
+    outResult.hasOpacity = true;
     outResult.bufferTransform = 0;
     outResult.formatFlags = QuadFormatFlags::None;
     outResult.isComposite = true;
