@@ -264,6 +264,17 @@ private:
     /// Ends apply() or useArrangement().
     void finish(bool ok, const QString& error);
     void readArrangementInUse();
+    /// Reads the file again when the page has no staged value of its own. The changes of the screens stay.
+    void followFile();
+    /// Ends useArrangement() after the screens are read again.
+    void endArrangement();
+    /// Phosphor knows the arrangement as it is here, so it can show it and ask for it.
+    [[nodiscard]] bool isUsable(const DisplayProfileEntry& profile) const;
+    /// @p entries with what the connected screens show now, and with the other settings of @p arrangement
+    [[nodiscard]] QList<SavedOutputEntry> withPictureOf(QList<SavedOutputEntry> entries,
+                                                        const QList<SavedOutputEntry>& arrangement) const;
+    /// Puts the picture that the user kept into the staged entries, after the file did not get it.
+    void stageKeptPicture();
 
     void setStaged(const DisplayState& next);
     void setConfirmSeconds(int seconds);
@@ -286,6 +297,15 @@ private:
     Step m_step = Step::Idle;
     /// The running step belongs to useArrangement() with this name, and not to apply().
     QString m_usedArrangement;
+    /// apply() came while useArrangement() runs, and starts after it.
+    bool m_isApplyDue = false;
+    /// The user wants to keep the change that Phosphor shows.
+    bool m_isKept = false;
+    /// What outputs.confirm answered for an arrangement. It shows after the screens are read again.
+    QString m_keepError;
+    /// The entries of the screens when apply() began, by name. A value that is another one since then is newer than
+    /// what the screen shows.
+    QMap<QString, QVariantMap> m_entriesBefore;
     /// Answers of Phosphor to an earlier step do not count.
     quint64 m_stepGen = 0;
     QTimer m_confirmTimer;

@@ -25,7 +25,7 @@ constexpr QLatin1StringView NameKey("namespace");
 constexpr QLatin1StringView BackdropKey("overviewBackdrop");
 constexpr QLatin1StringView HideKey("hideInOverview");
 
-/// Whether the compositor uses @p entry. It then ignores a part that is wrong.
+/// Whether the page shows @p entry. The compositor leaves out one with a flag that is not a boolean.
 bool isRule(const QJsonValue& entry)
 {
     const QString name = entry.toObject().value(NameKey).toString().trimmed();
@@ -120,7 +120,8 @@ void ShellSurfacesDomain::apply()
     }
     const auto writer = [this](const QJsonArray& rules) {
         return [this, &rules](QJsonObject& root) {
-            const QJsonArray list = withEntries(root.value(ListKey).toArray(), m_saved, rules, &isRule, &nameOf);
+            const QJsonArray list =
+                withEntries(root.value(ListKey).toArray(), m_saved, rules, &isRule, &nameOf, &withUserChanges);
             if (list.isEmpty()) {
                 root.remove(ListKey);
             } else {
@@ -185,8 +186,18 @@ bool ShellSurfacesDomain::setFlag(int index, QLatin1StringView key, bool isOn)
         return true;
     }
     rule.insert(key, isOn);
+    // With a wrong flag, the compositor does not use the rule, and the change does nothing.
+    for (const QLatin1StringView other : {BackdropKey, HideKey}) {
+        if (!rule.value(other).isBool()) {
+            rule.remove(other);
+        }
+    }
+    // A flag that is on and off again leaves the rule as it is in the file.
+    const auto saved = std::ranges::find_if(m_saved, [&rule](const QJsonValue& entry) {
+        return ruleOf(entry) == ruleOf(rule);
+    });
     QJsonArray next = m_staged;
-    next.replace(index, rule);
+    next.replace(index, saved != m_saved.end() ? QJsonValue(*saved) : QJsonValue(rule));
     setState(m_saved, next);
     return true;
 }

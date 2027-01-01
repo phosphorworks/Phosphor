@@ -45,6 +45,12 @@ int wholeNumber(const QJsonValue& value, int from, int to, int fallback)
     return value.isDouble() ? static_cast<int>(std::lround(std::clamp<double>(value.toDouble(), from, to))) : fallback;
 }
 
+int usableNumber(const QJsonValue& value, int from, int to, int fallback)
+{
+    const double number = value.toDouble(from - 1.0);
+    return number >= from && number <= to && number == std::floor(number) ? static_cast<int>(number) : fallback;
+}
+
 void writeOptionalText(QJsonObject& section, QLatin1StringView key, const QString& text)
 {
     if (text.isEmpty()) {
@@ -145,7 +151,8 @@ QJsonArray withListChanges(const QJsonArray& before, const QStringList& shownKey
 
 QJsonArray withEntries(const QJsonArray& before, const QJsonArray& shown, const QJsonArray& edited,
                        const std::function<bool(const QJsonValue&)>& isShown,
-                       const std::function<QString(const QJsonValue&)>& nameOf)
+                       const std::function<QString(const QJsonValue&)>& nameOf,
+                       const std::function<QJsonValue(const QJsonValue&, const QJsonValue&, const QJsonValue&)>& merged)
 {
     const auto keyOf = [](const QJsonValue& entry) {
         return QString::fromUtf8(QJsonDocument(QJsonArray{entry}).toJson(QJsonDocument::Compact));
@@ -167,11 +174,26 @@ QJsonArray withEntries(const QJsonArray& before, const QJsonArray& shown, const 
         const auto old = std::ranges::find_if(shown, [&](const QJsonValue& candidate) {
             return nameOf(candidate) == nameOf(entry) && !edited.contains(candidate);
         });
-        QString oldKey;
+        QJsonValue oldEntry(QJsonValue::Undefined);
         if (old != shown.end()) {
-            oldKey = keyOf(*old);
+            oldEntry = *old;
         } else if (shown.size() == edited.size() && !edited.contains(shown.at(i))) {
-            oldKey = keyOf(shown.at(i));
+            oldEntry = shown.at(i);
+        }
+        QString oldKey = oldEntry.isUndefined() ? QString() : keyOf(oldEntry);
+        if (merged && (oldEntry.isUndefined() || !before.contains(oldEntry))) {
+            const QString name = nameOf(oldEntry.isUndefined() ? entry : oldEntry);
+            const auto present = std::ranges::find_if(before, [&](const QJsonValue& candidate) {
+                return isShown(candidate) && nameOf(candidate) == name && !shown.contains(candidate);
+            });
+            if (present != before.end()) {
+                const QString key = keyOf(*present);
+                if (const qsizetype place = shownKeys.indexOf(oldKey); place >= 0) {
+                    shownKeys[place] = key;
+                }
+                entries.append({.key = key, .changed = merged(*present, oldEntry, entry)});
+                continue;
+            }
         }
         entries.append({.key = oldKey, .changed = entry});
     }
@@ -181,6 +203,11 @@ QJsonArray withEntries(const QJsonArray& before, const QJsonArray& shown, const 
             return isShown(entry) ? keyOf(entry) : QString();
         },
         nameOf);
+}
+
+QJsonValue withUserChanges(const QJsonValue& inFile, const QJsonValue& shownOne, const QJsonValue& editedOne)
+{
+    return withChanges(inFile.toObject(), shownOne.toObject(), editedOne.toObject());
 }
 
 QStringList shownTexts(const QJsonValue& list, ShownText shownText, bool& hasHidden)
@@ -217,9 +244,15 @@ void writeTexts(QJsonObject& section, QLatin1StringView key, const QStringList& 
     }
     QStringList known = shown;
     QList<ListEntry> entries;
-    for (const QString& text : texts) {
-        entries.append(known.removeOne(text) ? ListEntry{.key = text}
-                                             : ListEntry{.key = QString(), .changed = inFile(text)});
+    for (qsizetype i = 0; i < texts.size(); ++i) {
+        const QString& text = texts.at(i);
+        if (known.removeOne(text)) {
+            entries.append({.key = text});
+            continue;
+        }
+        // A text that the user changed keeps its place.
+        const bool isInPlace = shown.size() == texts.size() && !texts.contains(shown.at(i));
+        entries.append({.key = isInPlace ? shown.at(i) : QString(), .changed = inFile(text)});
     }
     const QJsonArray list = withListChanges(before, shown, entries, shownText, shownText);
     if (list.isEmpty()) {

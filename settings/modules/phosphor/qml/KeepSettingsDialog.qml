@@ -39,7 +39,10 @@ T.Popup {
         if (domain)
             domain.questionShown = false;
     }
-    onOpenedChanged: domain.questionShown = opened
+    onOpenedChanged: {
+        if (domain)
+            domain.questionShown = opened;
+    }
     onOpened: card.forceActiveFocus(Qt.TabFocusReason)
 
     background: Item {}
@@ -56,7 +59,7 @@ T.Popup {
 
         objectName: "keepSettingsCard"
         title: PhosphorI18n.i18n("Keep these settings?")
-        text: shownSeconds === 1 ? PhosphorI18n.i18n("The old resolution comes back in 1 second.") : PhosphorI18n.i18n("The old resolution comes back in %1 seconds.", shownSeconds)
+        text: shownSeconds === 1 ? PhosphorI18n.i18n("The old resolution comes back in 1 second.") : PhosphorI18n.i18np("The old resolution comes back in %n seconds.", shownSeconds)
         acceptText: PhosphorI18n.i18n("Keep")
         rejectText: PhosphorI18n.i18n("Go back")
         defaultAnswer: "reject"

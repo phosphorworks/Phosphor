@@ -15,7 +15,24 @@ Column {
     required property SettingsFlickable page
     required property QtObject controller
 
+    // A search for the number goes to the switch that shows its row.
+    function _placeCountAnchor(): void {
+        if (controller.dynamic)
+            page.registerSearchAnchor("workspaceCount", dynamicRow);
+        else
+            page.unregisterSearchAnchor("workspaceCount", dynamicRow);
+    }
+
     spacing: Metrics.gapSection
+    Component.onCompleted: _placeCountAnchor()
+
+    Connections {
+        function onStateChanged(): void {
+            root._placeCountAnchor();
+        }
+
+        target: root.controller
+    }
 
     SettingSection {
         width: parent.width
@@ -25,6 +42,8 @@ Column {
             width: parent.width
 
             SwitchRow {
+                id: dynamicRow
+
                 page: root.page
                 anchor: "dynamicWorkspaces"
                 text: PhosphorI18n.i18n("Dynamic workspaces")
@@ -40,6 +59,7 @@ Column {
                 page: root.page
                 anchor: "workspaceCount"
                 visible: !root.controller.dynamic
+                searchable: !root.controller.dynamic
                 text: PhosphorI18n.i18n("Number of workspaces")
                 modified: root.controller.count !== 4
                 onReset: root.controller.count = 4

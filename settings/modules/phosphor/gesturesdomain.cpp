@@ -105,20 +105,6 @@ QString gestureText(const QString& gesture)
     return QCoreApplication::translate("phosphor", "Swipe down with %n fingers", nullptr, fingers);
 }
 
-int readClampedInt(const QJsonObject& obj, QLatin1String key, int minVal, int maxVal, int defaultVal)
-{
-    const QJsonValue v = obj.value(key);
-    if (!v.isDouble()) {
-        return defaultVal;
-    }
-    const double d = v.toDouble();
-    if (!std::isfinite(d)) {
-        return defaultVal;
-    }
-    const double clamped = std::clamp(d, static_cast<double>(minVal), static_cast<double>(maxVal));
-    return static_cast<int>(std::lround(clamped));
-}
-
 } // namespace
 
 GesturesDomain::GesturesDomain(PhosphorConfigStore* store, QObject* parent)
@@ -543,6 +529,11 @@ bool GesturesDomain::isDirty() const
     return m_dirty;
 }
 
+bool GesturesDomain::supportsReset() const
+{
+    return true;
+}
+
 void GesturesDomain::apply()
 {
     if (!m_dirty) {
@@ -597,7 +588,16 @@ void GesturesDomain::apply()
             [](const QJsonValue&) {
                 return true;
             },
-            &gestureOf);
+            &gestureOf,
+            [](const QJsonValue& inFile, const QJsonValue& shownOne, const QJsonValue& editedOne) {
+                const QLatin1StringView actionKey("action");
+                QJsonObject binding = withUserChanges(inFile, shownOne, editedOne).toObject();
+                // A binding has an action or a command.
+                if (binding.value(actionKey) != inFile.toObject().value(actionKey)) {
+                    binding.remove(QLatin1StringView("command"));
+                }
+                return QJsonValue(binding);
+            });
         if (bindings.isEmpty()) {
             obj.remove(QLatin1String("bindings"));
         } else {
@@ -650,8 +650,18 @@ void GesturesDomain::apply()
         return;
     }
 
-    m_saved = m_staged;
+    // The file can have gestures that came after the page read it.
+    State reloaded;
+    if (!loadFromStore(reloaded, err)) {
+        reloaded = m_staged;
+    }
+    const bool isChanged = !(m_staged == reloaded);
+    m_saved = reloaded;
+    m_staged = m_saved;
     updateDirty();
+    if (isChanged) {
+        Q_EMIT stateChanged();
+    }
     Q_EMIT applyResult(true, QString());
 }
 
@@ -712,7 +722,8 @@ bool GesturesDomain::loadFromStore(State& outState, QString& errorOut) const
             normalizeSwipeAction(obj.value(QLatin1String("swipe4Vertical")).toString(), outState.swipe4Vertical);
     }
     outState.bindings = obj.value(QLatin1String("bindings")).toArray();
-    outState.swipeDistancePx = readClampedInt(obj, QLatin1String("swipeDistancePx"), 40, 400, outState.swipeDistancePx);
+    outState.swipeDistancePx =
+        usableNumber(obj.value(QLatin1String("swipeDistancePx")), 40, 400, outState.swipeDistancePx);
     if (obj.value(QLatin1String("invertHorizontal")).isBool()) {
         outState.invertHorizontal = obj.value(QLatin1String("invertHorizontal")).toBool();
     }
@@ -722,11 +733,12 @@ bool GesturesDomain::loadFromStore(State& outState, QString& errorOut) const
     if (obj.value(QLatin1String("dndEdgeWorkspaceSwitch")).isBool()) {
         outState.dndEdgeWorkspaceSwitch = obj.value(QLatin1String("dndEdgeWorkspaceSwitch")).toBool();
     }
-    outState.dndEdgeDelayMs = readClampedInt(obj, QLatin1String("dndEdgeDelayMs"), 100, 2000, outState.dndEdgeDelayMs);
+    outState.dndEdgeDelayMs =
+        usableNumber(obj.value(QLatin1String("dndEdgeDelayMs")), 100, 2000, outState.dndEdgeDelayMs);
     outState.hotCornerDelayMs =
-        readClampedInt(obj, QLatin1String("hotCornerDelayMs"), 0, 2000, outState.hotCornerDelayMs);
+        usableNumber(obj.value(QLatin1String("hotCornerDelayMs")), 0, 2000, outState.hotCornerDelayMs);
     outState.hotCornerBarrierPx =
-        readClampedInt(obj, QLatin1String("hotCornerBarrierPx"), 0, 64, outState.hotCornerBarrierPx);
+        usableNumber(obj.value(QLatin1String("hotCornerBarrierPx")), 0, 64, outState.hotCornerBarrierPx);
 
     const QJsonObject hc =
         obj.value(QLatin1String("hotCorners")).isObject() ? obj.value(QLatin1String("hotCorners")).toObject() : obj;

@@ -151,6 +151,50 @@ private Q_SLOTS:
         QVERIFY(sections > 0);
     }
 
+    // A setting that moves to a different page must not stay at its old place, such as "Hardware pointer".
+    void eachSettingHasOnePlace()
+    {
+        const auto metadata = m_host->metadata(Module);
+        QVERIFY(metadata);
+        QStringList anchors;
+        for (const PhosphorControl::ModulePageMetadata& page : metadata->pages) {
+            anchors.append(page.anchors);
+        }
+        for (const PhosphorControl::ModuleExtensionMetadata& extension : metadata->extensions) {
+            anchors.append(extension.anchors);
+        }
+        QStringList found;
+        for (const PhosphorControl::ModuleSearchEntryMetadata& entry : metadata->search) {
+            found.append(entry.anchor);
+        }
+        QVERIFY(anchors.contains(QStringLiteral("cursorHardwarePolicy")));
+        for (const QString& anchor : std::as_const(anchors)) {
+            QVERIFY2(anchors.count(anchor) == 1, qPrintable(anchor));
+            QVERIFY2(found.count(anchor) <= 1, qPrintable(anchor));
+        }
+    }
+
+    // The old pages had a reset for these settings. One section on a page is enough for the page, so each one counts.
+    void eachSectionCanBeReset()
+    {
+        QVERIFY(m_app.canResetPage(QStringLiteral("placement:compatibility")));
+        int sections = 0;
+        for (const PhosphorControl::ModuleHost::ModuleExtension& extension : m_host->moduleExtensions(Module)) {
+            // Its reset takes all rules away, and the page Rules has none.
+            if (extension.id == QLatin1String("shellSurfaces")) {
+                continue;
+            }
+            QVERIFY2(extension.domain, qPrintable(extension.id));
+            // A second tab with the same settings has the domain of the first one as its source.
+            if (extension.domain->metaObject()->indexOfProperty("source") >= 0) {
+                continue;
+            }
+            ++sections;
+            QVERIFY2(extension.domain->supportsReset(), qPrintable(extension.id));
+        }
+        QVERIFY(sections >= 6);
+    }
+
     void onePageIsForWorkspaces()
     {
         QStringList pages;

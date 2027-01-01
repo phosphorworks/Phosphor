@@ -10,6 +10,8 @@
 #include "phosphoripcbridge.h"
 #include "screenentries.h"
 
+#include <PhosphorIpc/IpcClient.h>
+
 #include <QCoreApplication>
 #include <QStringList>
 
@@ -92,6 +94,14 @@ constexpr std::array IdentityKeys{"name", "make", "model", "serial"};
     return QCoreApplication::translate("phosphor", "Phosphor is not connected.");
 }
 
+/// The request failed because the connection ended. connectedChanged() comes after this answer and ends the step.
+[[nodiscard]] bool isConnectionEnd(const PhosphorIpc::IpcReply& reply)
+{
+    return reply.fromClient
+        && (reply.errorCode == QLatin1String(PhosphorIpc::ClientErrorCode::ConnectionClosed)
+            || reply.errorCode == QLatin1String(PhosphorIpc::ClientErrorCode::NotConnected));
+}
+
 } // namespace
 
 ScreensDomain::ScreensDomain(PhosphorConfigStore* store, PhosphorIpcBridge* ipc, QObject* parent)
@@ -111,8 +121,8 @@ ScreensDomain::ScreensDomain(PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
 
     if (m_store) {
         connect(m_store, &PhosphorConfigStore::fileWritten, this, [this](const QString& section) {
-            if (section == QLatin1String("outputs") && !m_dirty) {
-                reloadFromStore();
+            if (section == QLatin1String("outputs")) {
+                followFile();
             }
         });
     }
@@ -120,7 +130,12 @@ ScreensDomain::ScreensDomain(PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
         connect(m_ipc, &PhosphorIpcBridge::connectedChanged, this, [this] {
             if (!isIpcConnected()) {
                 ++m_refreshGen;
-                if (m_step == Step::Reading) {
+                if (std::exchange(m_isApplyDue, false)) {
+                    Q_EMIT applyResult(false, notConnected());
+                }
+                if (m_step == Step::Reading && !m_usedArrangement.isEmpty()) {
+                    endArrangement();
+                } else if (m_step == Step::Reading || (m_step == Step::Keeping && m_usedArrangement.isEmpty())) {
                     // The user kept the change, or has the old state. Only the file is left.
                     writeFile();
                 } else if (m_step != Step::Idle) {
@@ -129,6 +144,14 @@ ScreensDomain::ScreensDomain(PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
                 m_connected.clear();
                 pruneEdits();
                 publish();
+            } else {
+                // The events of Phosphor did not come while there was no connection.
+                followFile();
+                DisplayState inFile;
+                QString error;
+                if (loadFromStore(inFile, error) && inFile.activeDisplayProfile != m_saved.activeDisplayProfile) {
+                    readArrangementInUse();
+                }
             }
             Q_EMIT ipcConnectedChanged();
             refreshScreens();
@@ -144,8 +167,8 @@ ScreensDomain::ScreensDomain(PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
                         onWentBack();
                         return;
                     }
-                    if (signalName == QLatin1String("profileChanged") && m_step == Step::Idle && !m_dirty) {
-                        reloadFromStore();
+                    if (signalName == QLatin1String("profileChanged") || signalName == QLatin1String("reloaded")) {
+                        followFile();
                     }
                     refreshScreens();
                 });
@@ -227,6 +250,10 @@ void ScreensDomain::refreshScreens()
 void ScreensDomain::setConnectedScreens(const QVariantList& screens)
 {
     m_connected = screens;
+    if (m_step == Step::Reading && !m_usedArrangement.isEmpty()) {
+        endArrangement();
+        return;
+    }
     if (m_step == Step::Reading) {
         writeFile();
         return;
@@ -636,6 +663,107 @@ bool ScreensDomain::renameArrangement(const QString& name, const QString& newNam
     return true;
 }
 
+QList<ScreensDomain::SavedOutputEntry> ScreensDomain::withPictureOf(QList<SavedOutputEntry> entries,
+                                                                    const QList<SavedOutputEntry>& arrangement) const
+{
+    struct Screen
+    {
+        ScreenIdentity identity;
+        QVariantMap values;
+        bool isConnected = false;
+    };
+    QList<ScreenIdentity> known;
+    for (const SavedOutputEntry& entry : arrangement) {
+        known.append(screenIdentityOf(entry.normalized));
+    }
+    QList<Screen> screens;
+    QList<qsizetype> used;
+    for (const QVariant& item : std::as_const(m_connected)) {
+        const ScreenIdentity identity = screenIdentityOf(item.toMap());
+        const qsizetype index = matchingScreenEntry(known, identity);
+        used.append(index);
+        QVariantMap values = index < 0 ? QVariantMap() : arrangement.at(index).normalized;
+        const QVariantMap live = normalizeSavedOutput(snapshotLiveOutput(item.toMap()));
+        for (const char* key : PictureKeys) {
+            values.remove(QLatin1String(key));
+            if (live.contains(QLatin1String(key))) {
+                values.insert(QLatin1String(key), live.value(QLatin1String(key)));
+            }
+        }
+        screens.append({identity, values, true});
+    }
+    for (qsizetype i = 0; i < arrangement.size(); ++i) {
+        if (!used.contains(i)) {
+            screens.append({known.at(i), arrangement.at(i).normalized});
+        }
+    }
+
+    QList<ScreenIdentity> all;
+    for (const Screen& screen : std::as_const(screens)) {
+        all.append(screen.identity);
+    }
+    for (SavedOutputEntry& entry : entries) {
+        // The screens that are connected, or the arrangement, have the primary one.
+        QVariantMap values = entry.normalized;
+        if (!screens.isEmpty() && values.remove(QStringLiteral("primary")) > 0) {
+            entry = SavedOutputEntry{values, replacedEntryJson(entry.rawObject, values)};
+        }
+    }
+    QList<qsizetype> taken;
+    for (const Screen& screen : std::as_const(screens)) {
+        QList<ScreenIdentity> identities;
+        for (const SavedOutputEntry& entry : std::as_const(entries)) {
+            identities.append(screenIdentityOf(entry.normalized));
+        }
+        ScreenEntryPlace place = screenEntryPlace(identities, screen.identity, all);
+        if (!screen.isConnected && taken.contains(place.index)) {
+            // The entry is for a connected screen now. Another monitor at the same connector needs its own.
+            if (identities.at(place.index) == screen.identity) {
+                continue;
+            }
+            place = ScreenEntryPlace{.index = -1, .sharedIndex = -1, .identity = screen.identity};
+        }
+        if (screen.isConnected) {
+            taken.append(place.index < 0 ? entries.size() : place.index);
+        }
+        const ScreenIdentity identity = place.index < 0 ? place.identity : identities.at(place.index);
+        // The list keeps what it has for a screen that the arrangement does not have.
+        QVariantMap values = screen.values;
+        if (place.index >= 0 && screen.isConnected && matchingScreenEntry(known, screen.identity) < 0) {
+            values = entries.at(place.index).normalized;
+            for (const char* key : PictureKeys) {
+                values.remove(QLatin1String(key));
+            }
+            values.insert(screen.values);
+        }
+        const qsizetype shownIndex = matchingScreenEntry(known, screen.identity);
+        const bool wasFull = (place.index >= 0 && isFullEntry(entries.at(place.index).normalized))
+            || (shownIndex >= 0 && isFullEntry(arrangement.at(shownIndex).normalized));
+        if (screen.isConnected && !wasFull) {
+            // The rule for new screens ends for this screen, so its values go into the entry.
+            for (const auto& [key, value] : m_staged.fallbackValues.asKeyValueRange()) {
+                if (!values.contains(key)) {
+                    values.insert(key, value);
+                }
+            }
+        }
+        for (const auto& [key, text] : {std::pair{"name", identity.name}, std::pair{"make", identity.make},
+                                        std::pair{"model", identity.model}, std::pair{"serial", identity.serial}}) {
+            values.remove(QLatin1String(key));
+            if (!text.isEmpty()) {
+                values.insert(QLatin1String(key), text);
+            }
+        }
+        if (place.index >= 0) {
+            SavedOutputEntry& entry = entries[place.index];
+            entry = SavedOutputEntry{values, replacedEntryJson(entry.rawObject, values)};
+        } else {
+            entries.append(SavedOutputEntry{values, replacedEntryJson(QJsonObject{}, values)});
+        }
+    }
+    return entries;
+}
+
 bool ScreensDomain::removeArrangement(const QString& name)
 {
     DisplayState next = m_staged;
@@ -643,28 +771,28 @@ bool ScreensDomain::removeArrangement(const QString& name)
     if (profile == next.displayProfiles.end() || m_step != Step::Idle) {
         return false;
     }
+    const QList<SavedOutputEntry> outputs = profile->outputs;
     next.displayProfiles.erase(profile);
     if (next.activeDisplayProfile == name) {
         next.activeDisplayProfile.clear();
+        next.savedOutputs = withPictureOf(next.savedOutputs, outputs);
     }
     setStaged(next);
     return true;
 }
 
+bool ScreensDomain::isUsable(const DisplayProfileEntry& profile) const
+{
+    return isIpcConnected() && m_saved.displayProfiles.contains(profile);
+}
+
 void ScreensDomain::useArrangement(const QString& name)
 {
     const auto profile = std::ranges::find(m_staged.displayProfiles, name, &DisplayProfileEntry::name);
-    if (profile == m_staged.displayProfiles.cend() || m_step != Step::Idle) {
+    if (profile == m_staged.displayProfiles.cend() || m_step != Step::Idle || !isUsable(*profile)) {
         return;
     }
     setActionError(QString());
-    if (!isIpcConnected() || !m_saved.displayProfiles.contains(*profile)) {
-        DisplayState next = m_staged;
-        next.activeDisplayProfile = name;
-        dropArrangementEdits();
-        setStaged(next);
-        return;
-    }
     m_usedArrangement = name;
     m_step = Step::Changing;
     const quint64 gen = ++m_stepGen;
@@ -812,19 +940,41 @@ ScreensDomain::DisplayState ScreensDomain::stateWithEdits() const
             }
         }
 
+        if (edits.isEmpty() && place.index >= 0 && wasFull) {
+            // Only the place counts. The rest of the entry can be newer than what the screen shows.
+            if (!values.contains(QLatin1String("mirrorOf"))
+                && shown.value(QLatin1String("mirrorOf")).toString().isEmpty()) {
+                values.insert(QStringLiteral("x"), shown.value(QLatin1String("x")));
+                values.insert(QStringLiteral("y"), shown.value(QLatin1String("y")));
+            }
+            replace(place.index, normalizeSavedOutput(values));
+            continue;
+        }
+
         // Phosphor applies all of a changed entry, so each setting of the picture that it has must be the present one.
+        const auto before = m_entriesBefore.constFind(nameOf(live));
+        const auto isNewer = [&](QLatin1StringView key) {
+            return before != m_entriesBefore.cend() && !edits.contains(key)
+                && !isSameValue(before->value(key), values.value(key));
+        };
         const auto isWritten = [&](QLatin1StringView key) {
-            return edits.contains(key) || values.contains(key);
+            return edits.contains(key) || (values.contains(key) && !isNewer(key));
         };
         if (isWritten(QLatin1StringView("enabled"))) {
             values.insert(QStringLiteral("enabled"), isOn);
         }
         if (isOn) {
-            if (isWritten(QLatin1StringView("width")) || isWritten(QLatin1StringView("height"))
-                || edits.contains(QLatin1String("refreshMilliHz"))) {
+            // The three are one mode.
+            const bool isModeNewer = !editsOneOf(edits, std::array{"width", "height", "refreshMilliHz"})
+                && (isNewer(QLatin1StringView("width")) || isNewer(QLatin1StringView("height"))
+                    || isNewer(QLatin1StringView("refreshMilliHz")));
+            if (isModeNewer) {
+                // The entry has the newer mode.
+            } else if (isWritten(QLatin1StringView("width")) || isWritten(QLatin1StringView("height"))
+                       || edits.contains(QLatin1String("refreshMilliHz"))) {
                 values.insert(QStringLiteral("width"), shown.value(QLatin1String("pixelWidth")));
                 values.insert(QStringLiteral("height"), shown.value(QLatin1String("pixelHeight")));
-                if (values.contains(QLatin1String("refreshMilliHz"))
+                if (isWritten(QLatin1StringView("refreshMilliHz"))
                     || editsOneOf(edits, std::array{"width", "height", "refreshMilliHz"})) {
                     values.insert(QStringLiteral("refreshMilliHz"), shown.value(QLatin1String("refreshMilliHz")));
                 }
@@ -843,7 +993,9 @@ ScreensDomain::DisplayState ScreensDomain::stateWithEdits() const
                 values.insert(QStringLiteral("transform"), transform);
             }
             const QString mirrorOf = shown.value(QLatin1String("mirrorOf")).toString();
-            if (!mirrorOf.isEmpty()) {
+            if (isNewer(QLatin1StringView("mirrorOf"))) {
+                // The entry has the newer source, or none.
+            } else if (!mirrorOf.isEmpty()) {
                 if (!wasFull || isWritten(QLatin1StringView("mirrorOf"))) {
                     values.insert(QStringLiteral("mirrorOf"), mirrorOf);
                 }
@@ -887,6 +1039,8 @@ ScreensDomain::DisplayState ScreensDomain::stateWithEdits() const
 void ScreensDomain::apply()
 {
     if (m_step != Step::Idle) {
+        // An apply() that runs gives the result itself.
+        m_isApplyDue = m_isApplyDue || !m_usedArrangement.isEmpty();
         return;
     }
     if (!m_dirty) {
@@ -902,6 +1056,9 @@ void ScreensDomain::apply()
         writeFile();
         return;
     }
+    for (const QVariant& item : std::as_const(m_connected)) {
+        m_entriesBefore.insert(nameOf(item.toMap()), entryOf(item.toMap()));
+    }
     m_step = Step::Changing;
     const quint64 gen = ++m_stepGen;
     const QPointer<ScreensDomain> guard(this);
@@ -915,6 +1072,9 @@ void ScreensDomain::apply()
 
 void ScreensDomain::startAsking(const PhosphorIpc::IpcReply& reply)
 {
+    if (isConnectionEnd(reply)) {
+        return;
+    }
     if (reply.isError()) {
         finish(false, reply.errorMessage);
         return;
@@ -950,21 +1110,26 @@ void ScreensDomain::keepSettings()
     }
     m_confirmTimer.stop();
     m_step = Step::Keeping;
+    m_isKept = true;
     setConfirmSeconds(0);
     const quint64 gen = ++m_stepGen;
     const QPointer<ScreensDomain> guard(this);
     m_ipc->call(QStringLiteral("outputs"), QStringLiteral("confirm"), {},
                 [guard, gen](const PhosphorIpc::IpcReply& reply) {
-                    if (!guard || gen != guard->m_stepGen) {
+                    if (!guard || gen != guard->m_stepGen || isConnectionEnd(reply)) {
                         return;
                     }
                     if (reply.isError()) {
-                        guard->finish(false, reply.errorMessage);
-                        return;
-                    }
-                    if (!guard->m_usedArrangement.isEmpty()) {
-                        guard->readArrangementInUse();
-                        guard->finish(true, QString());
+                        if (guard->m_usedArrangement.isEmpty()) {
+                            guard->finish(false, reply.errorMessage);
+                            return;
+                        }
+                        // Phosphor can still show the arrangement until the time ends. A save that waits needs the old
+                        // picture.
+                        guard->m_isKept = false;
+                        guard->m_keepError = reply.errorMessage;
+                        guard->m_step = Step::Asking;
+                        guard->goBack();
                         return;
                     }
                     guard->m_step = Step::Reading;
@@ -989,11 +1154,9 @@ void ScreensDomain::onWentBack()
 {
     m_confirmTimer.stop();
     setConfirmSeconds(0);
-    if (!m_usedArrangement.isEmpty()) {
-        finish(true, QString());
-        return;
+    if (m_usedArrangement.isEmpty()) {
+        dropArrangementEdits();
     }
-    dropArrangementEdits();
     m_step = Step::Reading;
     refreshScreens();
 }
@@ -1008,6 +1171,9 @@ void ScreensDomain::writeFile()
         };
     };
     if (!(next == m_saved) && !m_store->saveChanges(write(m_saved), write(next), QStringLiteral("display"), error)) {
+        if (m_isKept) {
+            stageKeptPicture();
+        }
         finish(false, error);
         return;
     }
@@ -1019,9 +1185,25 @@ void ScreensDomain::writeFile()
     finish(true, QString());
 }
 
+void ScreensDomain::stageKeptPicture()
+{
+    // The screens have the picture already, so it would no longer be a change, and the file would never get it.
+    const QMap<QString, QVariantMap> edits = m_edits;
+    for (QVariantMap& values : m_edits) {
+        values.removeIf([](const std::pair<const QString&, QVariant&>& value) {
+            return !isOneOf(PictureKeys, value.first);
+        });
+    }
+    m_staged = stateWithEdits();
+    m_edits = edits;
+}
+
 void ScreensDomain::finish(bool ok, const QString& error)
 {
     ++m_stepGen;
+    m_isKept = false;
+    m_keepError.clear();
+    m_entriesBefore.clear();
     m_confirmTimer.stop();
     setConfirmSeconds(0);
     // Without a question, Phosphor tells itself when it has read the file.
@@ -1034,6 +1216,9 @@ void ScreensDomain::finish(bool ok, const QString& error)
     }
     if (isArrangement) {
         setActionError(error);
+        if (std::exchange(m_isApplyDue, false)) {
+            apply();
+        }
     } else {
         Q_EMIT applyResult(ok, error);
     }
@@ -1066,8 +1251,27 @@ void ScreensDomain::reloadFromStore()
     setStaged(m_saved);
 }
 
+void ScreensDomain::endArrangement()
+{
+    if (m_isKept) {
+        readArrangementInUse();
+    }
+    const QString error = std::exchange(m_keepError, QString());
+    finish(error.isEmpty(), error);
+}
+
+void ScreensDomain::followFile()
+{
+    if (m_staged == m_saved) {
+        reloadFromStore();
+    }
+}
+
 void ScreensDomain::discard()
 {
+    if (std::exchange(m_isApplyDue, false)) {
+        Q_EMIT applyResult(false, QString());
+    }
     if (m_step != Step::Idle) {
         goBack();
         finish(false, QString());
@@ -1149,7 +1353,8 @@ void ScreensDomain::publish()
     QVariantList arrangements;
     for (const DisplayProfileEntry& profile : std::as_const(m_staged.displayProfiles)) {
         arrangements.append(QVariantMap{{QStringLiteral("name"), profile.name},
-                                        {QStringLiteral("active"), profile.name == m_staged.activeDisplayProfile}});
+                                        {QStringLiteral("active"), profile.name == m_staged.activeDisplayProfile},
+                                        {QStringLiteral("usable"), isUsable(profile)}});
     }
     const bool dirty = !(m_staged == m_saved) || !m_edits.isEmpty();
     const bool isDirtyChanged = std::exchange(m_dirty, dirty) != dirty;

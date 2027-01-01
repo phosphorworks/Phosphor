@@ -16,8 +16,10 @@ Column {
     readonly property var _screens: domain?.screens ?? []
     readonly property var _shownOnes: _screens.filter(screen => screen.enabled)
     property string _selectedName: ""
+    // The screen that shows until the user selects one, and while the selected one is not connected
+    property string _firstName: ""
     // The screen of the map and of the section "Selected screen"
-    readonly property var _selected: _screens.find(screen => screen.name === _selectedName) ?? _screens.find(screen => screen.primary) ?? _screens[0] ?? null
+    readonly property var _selected: _screens.find(screen => screen.name === _selectedName) ?? _screens.find(screen => screen.name === _firstName) ?? null
     readonly property string _name: _selected?.name ?? ""
     readonly property bool _isOn: _selected?.enabled ?? false
     readonly property var _modes: _modesOf(_selected)
@@ -27,6 +29,26 @@ Column {
     // The arrangement that gets a new name
     property string _renamed: ""
     property bool _saving: false
+
+    // It starts with the primary screen, and stays when another one becomes that.
+    function _chooseFirst(): void {
+        if (!_screens.some(screen => screen.name === _firstName))
+            _firstName = (_screens.find(screen => screen.primary) ?? _screens[0])?.name ?? "";
+    }
+
+    // Whether `name` shows the picture of `source`, also through other mirrors
+    function _mirrors(name: string, source: string): bool {
+        for (let i = 0; i < _screens.length && name !== ""; ++i) {
+            name = _screens.find(screen => screen.name === name)?.mirrorOf ?? "";
+            if (name === source)
+                return true;
+        }
+        return false;
+    }
+
+    function _focus(button: Item): void {
+        Qt.callLater(() => button.forceActiveFocus(Qt.TabFocusReason));
+    }
 
     function _modeKey(width: int, height: int, refreshMilliHz: int): string {
         return width + "x" + height + "@" + refreshMilliHz;
@@ -78,6 +100,8 @@ Column {
     }
 
     spacing: Metrics.gapSection
+    on_ScreensChanged: _chooseFirst()
+    Component.onCompleted: _chooseFirst()
 
     ExtensionPage {
         id: place
@@ -226,7 +250,7 @@ Column {
                 // The numbers that the user gave, for the screen that they are for
                 property string _screen: ""
                 property var _numbers: []
-                readonly property var _shown: _screen === root._name ? _numbers : [root._selected?.pixelWidth ?? 0, root._selected?.pixelHeight ?? 0, Math.round((root._selected?.refreshMilliHz ?? 0) / 1000)]
+                readonly property var _shown: _numbers.length > 0 && _screen === root._name ? _numbers : [root._selected?.pixelWidth ?? 0, root._selected?.pixelHeight ?? 0, Math.round((root._selected?.refreshMilliHz ?? 0) / 1000)]
 
                 function _edit(index: int, number: int): void {
                     _numbers = _shown.map((old, place) => place === index ? number : old);
@@ -411,7 +435,7 @@ Column {
                             "value": "",
                             "text": PhosphorI18n.i18nc("no mirroring", "None")
                         }
-                    ].concat(root._shownOnes.filter(screen => screen.name !== root._name).map(screen => ({
+                    ].concat(root._shownOnes.filter(screen => screen.name !== root._name && !root._mirrors(screen.name, root._name)).map(screen => ({
                                 "value": screen.name,
                                 "text": screen.name
                             })))
@@ -571,19 +595,33 @@ Column {
                 model: RowPlaces {
                     rows: root.domain?.arrangements.length ?? 0
                 }
+                // The rows after a removed one move up, and the last row goes.
+                onItemRemoved: (index, item) => {
+                    if (root && item?.removeButton.activeFocus)
+                        Qt.callLater(currentArrangement.takeFocus);
+                }
 
                 SettingRow {
                     id: saved
 
                     required property int index
                     readonly property string name: root.domain?.arrangements[index]?.name ?? ""
+                    readonly property alias removeButton: removeButton
                     readonly property bool isRenamed: name !== "" && root._renamed === name
 
                     function _rename(newName: string): void {
+                        const wanted = newName.trim();
                         if (root.domain.renameArrangement(name, newName))
-                            root._renamed = "";
-                        else
-                            newName.trim() === "" ? renameField.fail(PhosphorI18n.i18n("Enter a name")) : renameField.fail(PhosphorI18n.i18n("This name exists already"));
+                            _endRename();
+                        else if (wanted === "")
+                            renameField.fail(PhosphorI18n.i18n("Enter a name"));
+                        else if (wanted !== name && root.domain.arrangements.some(other => other.name === wanted))
+                            renameField.fail(PhosphorI18n.i18n("This name exists already"));
+                    }
+
+                    function _endRename(): void {
+                        root._renamed = "";
+                        root._focus(renameButton);
                     }
 
                     objectName: "arrangement" + index
@@ -601,18 +639,22 @@ Column {
                             actionText: PhosphorI18n.i18n("Rename")
                             label: saved.name
                             onAccepted: newName => saved._rename(newName)
-                            onCancelled: root._renamed = ""
+                            onCancelled: saved._endRename()
                         }
 
                         Style.Button {
                             objectName: "arrangementApply" + saved.index
                             visible: !saved.isRenamed
+                            // Phosphor does not know a new or renamed one before the save.
+                            enabled: root.domain?.arrangements[saved.index]?.usable ?? false
                             text: PhosphorI18n.i18n("Apply")
                             Accessible.name: PhosphorI18n.i18nc("a setting and its button", "%1, %2", saved.name, text)
                             onClicked: root.domain.useArrangement(saved.name)
                         }
 
                         Style.Button {
+                            id: renameButton
+
                             objectName: "arrangementRename" + saved.index
                             visible: !saved.isRenamed
                             text: PhosphorI18n.i18n("Rename")
@@ -624,12 +666,16 @@ Column {
                         }
 
                         Style.Button {
+                            id: removeButton
+
                             objectName: "arrangementRemove" + saved.index
                             visible: !saved.isRenamed
                             text: PhosphorI18n.i18n("Remove")
                             Accessible.name: PhosphorI18n.i18nc("a setting and its button", "%1, %2", saved.name, text)
                             onClicked: {
                                 place.holdContentHeight();
+                                // The rows after this one move up, and an open field would be at another name.
+                                root._renamed = "";
                                 root.domain.removeArrangement(saved.name);
                             }
                         }
@@ -642,6 +688,18 @@ Column {
 
                 objectName: "currentArrangement"
                 text: PhosphorI18n.i18n("Current arrangement")
+
+                function takeFocus(): void {
+                    if (root._saving)
+                        saveField.takeFocus();
+                    else
+                        saveButton.forceActiveFocus(Qt.TabFocusReason);
+                }
+
+                function _endSave(): void {
+                    root._saving = false;
+                    root._focus(saveButton);
+                }
 
                 Row {
                     spacing: Metrics.space8
@@ -656,14 +714,16 @@ Column {
                         onAccepted: name => {
                             place.holdContentHeight();
                             if (root.domain.saveArrangement(name))
-                                root._saving = false;
-                            else
+                                currentArrangement._endSave();
+                            else if (name.trim() === "")
                                 saveField.fail(PhosphorI18n.i18n("Enter a name"));
                         }
-                        onCancelled: root._saving = false
+                        onCancelled: currentArrangement._endSave()
                     }
 
                     Style.Button {
+                        id: saveButton
+
                         objectName: "currentArrangementSave"
                         visible: !root._saving
                         text: PhosphorI18n.i18n("Save")
@@ -696,11 +756,17 @@ Column {
                 model: RowPlaces {
                     rows: absent._entries.length
                 }
+                // The section goes with its last row.
+                onItemRemoved: (index, item) => {
+                    if (root && item?.removeButton.activeFocus)
+                        Qt.callLater(currentArrangement.takeFocus);
+                }
 
                 SettingRow {
                     id: absentRow
 
                     required property int index
+                    readonly property alias removeButton: absentRemove
                     readonly property var entry: absent._entries[index] ?? ({})
                     readonly property string monitor: [entry.make ?? "", entry.model ?? ""].filter(part => part !== "").join(" ")
                     readonly property string detail: entry.serial ?? entry.name ?? ""
@@ -723,6 +789,8 @@ Column {
                         }
 
                         Style.Button {
+                            id: absentRemove
+
                             objectName: "savedScreenRemove" + absentRow.index
                             text: PhosphorI18n.i18n("Remove")
                             Accessible.name: PhosphorI18n.i18nc("a setting and its button", "%1, %2", absentRow.text, text)

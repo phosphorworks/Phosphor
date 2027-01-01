@@ -618,6 +618,38 @@ private Q_SLOTS:
         QTRY_VERIFY(add->hasActiveFocus());
         QCOMPARE(ctrl.deviceOverrides().size(), 2);
 
+        // The file gets a new setting for the same device while the page has a change.
+        {
+            ctrl.apply();
+            QVERIFY(!ctrl.isDirty());
+            ctrl.updateDeviceOverride(1, {{QStringLiteral("naturalScroll"), false}});
+            QString error;
+            QJsonObject input;
+            QVERIFY(store.readSectionObject(QStringLiteral("input"), input, error));
+            QJsonArray devices = input.value(QLatin1String("devices")).toArray();
+            QCOMPARE(devices.size(), 2);
+            QJsonObject touchpad = devices.at(1).toObject();
+            touchpad.insert(QLatin1String("leftHanded"), true);
+            devices.replace(1, touchpad);
+            input.insert(QLatin1String("devices"), devices);
+            QVERIFY(store.writeSectionObject(QStringLiteral("input"), input, error));
+            ctrl.apply();
+            QVERIFY(store.readSectionObject(QStringLiteral("input"), input, error));
+            touchpad = input.value(QLatin1String("devices")).toArray().at(1).toObject();
+            QCOMPARE(touchpad.value(QLatin1String("leftHanded")).toBool(), true);
+            QCOMPARE(touchpad.value(QLatin1String("naturalScroll")).toBool(), false);
+            QCOMPARE(ctrl.deviceOverrides().at(1).toMap().value(QStringLiteral("leftHanded")).toBool(), true);
+            // The page knows the new form, so it can also remove the device from the file.
+            ctrl.removeDeviceOverride(1);
+            ctrl.apply();
+            QVERIFY(store.readSectionObject(QStringLiteral("input"), input, error));
+            QCOMPARE(input.value(QLatin1String("devices")).toArray().size(), 1);
+            input.insert(QLatin1String("devices"), devices);
+            QVERIFY(store.writeSectionObject(QStringLiteral("input"), input, error));
+            ctrl.discard();
+            QCOMPARE(ctrl.deviceOverrides().size(), 2);
+        }
+
         // The rows after a removed one move up, and the keys stay on the button at the same place.
         QQuickItem* const firstRemove = item("deviceOverrideRemove0");
         QVERIFY(firstRemove);

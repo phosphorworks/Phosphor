@@ -332,7 +332,19 @@ void ScreensDomain::writeState(QJsonObject& root, const DisplayState& state) con
                 [&nameOf](const QJsonValue& profile) {
                     return isProfileName(nameOf(profile));
                 },
-                nameOf));
+                nameOf,
+                [](const QJsonValue& inFile, const QJsonValue& shownOne, const QJsonValue& editedOne) {
+                    if (shownOne.isUndefined()) {
+                        return editedOne;
+                    }
+                    const QLatin1StringView key("outputs");
+                    QJsonObject profile = withChanges(inFile.toObject(), shownOne.toObject(), editedOne.toObject());
+                    profile.insert(key,
+                                   withOutputs(inFile.toObject().value(key).toArray(),
+                                               shownOutputs(shownOne.toObject().value(key).toArray()),
+                                               shownOutputs(editedOne.toObject().value(key).toArray())));
+                    return QJsonValue(profile);
+                }));
 
     if (state.activeDisplayProfile.isEmpty()) {
         root.remove(QLatin1String("activeDisplayProfile"));
@@ -377,7 +389,9 @@ QJsonArray ScreensDomain::withOutputs(const QJsonArray& before, const QList<Save
             return QStringList{textOf(QLatin1StringView("make")), textOf(QLatin1StringView("model")), serial,
                                serial.isEmpty() ? textOf(QLatin1StringView("name")) : QString()}
                 .join(QLatin1Char('\n'));
-        });
+        },
+        // For example `nightLight`, which the page Night light writes
+        &withUserChanges);
 }
 
 bool ScreensDomain::loadFromStore(DisplayState& outState, QString& errorOut) const

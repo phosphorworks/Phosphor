@@ -19,6 +19,7 @@ Rectangle {
     readonly property var _placed: screens.filter(screen => screen.enabled && screen.mirrorOf === "" && screen.width > 0 && screen.height > 0)
     // The map keeps its size while the user holds a screen.
     property string _held: ""
+    readonly property string _names: _placed.map(screen => screen.name).join("\n")
     property rect _bounds: Qt.rect(0, 0, 1, 1)
     readonly property bool _hasRows: _placed.some(one => _placed.some(other => one.y + one.height <= other.y))
     readonly property real _mapScale: Math.min(map.width / _bounds.width, map.height / _bounds.height)
@@ -44,8 +45,15 @@ Rectangle {
             const best = places.reduce((best, place) => Math.abs(raw - place) < Math.abs(raw - best) ? place : best, Infinity);
             return Math.round(Math.abs(raw - best) <= 48 ? best : raw);
         };
-        const others = _placed.filter(screen => screen.name !== name);
-        return Qt.point(nearest(rawX, others.flatMap(screen => [screen.x, screen.x + screen.width, screen.x - width, screen.x + screen.width - width])), nearest(rawY, others.flatMap(screen => [screen.y, screen.y + screen.height, screen.y - height, screen.y + screen.height - height])));
+        const columns = [];
+        const rows = [];
+        for (const screen of _placed) {
+            if (screen.name !== name) {
+                columns.push(screen.x, screen.x + screen.width, screen.x - width, screen.x + screen.width - width);
+                rows.push(screen.y, screen.y + screen.height, screen.y - height, screen.y + screen.height - height);
+            }
+        }
+        return Qt.point(nearest(rawX, columns), nearest(rawY, rows));
     }
 
     implicitHeight: _hasRows ? 280 : 184
@@ -53,6 +61,8 @@ Rectangle {
     color: Theme.card
     on_PlacedChanged: _fit()
     on_HeldChanged: _fit()
+    // A tile can now be for another screen.
+    on_NamesChanged: _held = ""
     Component.onCompleted: _fit()
 
     Accessible.role: Accessible.List
@@ -145,6 +155,7 @@ Rectangle {
 
                 MouseArea {
                     property point _start
+                    property string _name: ""
                     property bool _isDrag: false
 
                     function _end(): void {
@@ -158,13 +169,17 @@ Rectangle {
 
                     anchors.fill: parent
                     preventStealing: true
-                    cursorShape: tile.held ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                    cursorShape: root._placed.length < 2 ? Qt.ArrowCursor : tile.held ? Qt.ClosedHandCursor : Qt.OpenHandCursor
                     onPressed: mouse => {
                         _start = mapToItem(map, mouse.x, mouse.y);
+                        _name = tile.name;
                         tile.forceActiveFocus(Qt.MouseFocusReason);
                         root.picked(tile.name);
                     }
                     onPositionChanged: mouse => {
+                        // One screen alone has no place to go to, and the user can hold a screen that is gone.
+                        if (root._placed.length < 2 || _name !== tile.name || (_isDrag && !tile.held))
+                            return;
                         const point = mapToItem(map, mouse.x, mouse.y);
                         const moved = Qt.point(point.x - _start.x, point.y - _start.y);
                         if (!_isDrag && Math.max(Math.abs(moved.x), Math.abs(moved.y)) < Application.styleHints.startDragDistance)

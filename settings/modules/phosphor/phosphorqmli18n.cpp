@@ -62,4 +62,9 @@ QString PhosphorQmlI18n::i18nc(const QString& disambiguation, const QString& tex
     return substituteArgs(translated, {a1, a2, a3, a4, a5});
 }
 
+QString PhosphorQmlI18n::i18np(const QString& text, int count) const
+{
+    return QCoreApplication::translate(context(), text.toUtf8().constData(), nullptr, count);
+}
+
 } // namespace Phosphor::ControlModule

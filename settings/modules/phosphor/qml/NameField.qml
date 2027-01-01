@@ -25,6 +25,11 @@ Row {
         field.selectAll();
     }
 
+    // The name that the user typed stays.
+    function takeFocus(): void {
+        field.forceActiveFocus(Qt.TabFocusReason);
+    }
+
     function fail(error: string): void {
         field.errorText = error;
         field.forceActiveFocus(Qt.TabFocusReason);

@@ -40,6 +40,7 @@ public:
     Q_INVOKABLE bool importConfigFromFile(const QString& sourcePath);
 
     [[nodiscard]] bool isDirty() const override;
+    [[nodiscard]] bool supportsReset() const override;
 
 public Q_SLOTS:
     void apply() override;

@@ -214,6 +214,11 @@ bool ConfigurationDomain::isDirty() const
     return m_staged != m_saved;
 }
 
+bool ConfigurationDomain::supportsReset() const
+{
+    return true;
+}
+
 void ConfigurationDomain::apply()
 {
     if (!isDirty()) {

@@ -33,6 +33,9 @@ public:
                               const QVariant& a2 = QVariant(), const QVariant& a3 = QVariant(),
                               const QVariant& a4 = QVariant(), const QVariant& a5 = QVariant()) const;
 
+    /// A text with `%n`, in the plural form of the language for @p count
+    Q_INVOKABLE QString i18np(const QString& text, int count) const;
+
     static QString substituteArgs(const QString& text, const QVariantList& args);
 };
 

@@ -2508,8 +2508,9 @@ private Q_SLOTS:
             screens.setScreenVrr(QStringLiteral("DP-1"), QStringLiteral("on-demand"));
             screens.setScreenDirectScanout(QStringLiteral("DP-1"), false);
             QVERIFY(screens.saveArrangement(QStringLiteral("DeskDock")));
-            const QVariantList inUse{
-                QVariantMap{{QStringLiteral("name"), QStringLiteral("DeskDock")}, {QStringLiteral("active"), true}}};
+            const QVariantList inUse{QVariantMap{{QStringLiteral("name"), QStringLiteral("DeskDock")},
+                                                 {QStringLiteral("active"), true},
+                                                 {QStringLiteral("usable"), false}}};
             QCOMPARE(screens.arrangements(), inUse);
             QVERIFY(screens.isDirty());
             screens.apply();

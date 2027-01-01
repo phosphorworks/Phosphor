@@ -21,6 +21,9 @@ namespace Phosphor::ControlModule {
 /// A number of the file as a whole number from @p from to @p to. A value that is no number gives @p fallback.
 [[nodiscard]] int wholeNumber(const QJsonValue& value, int from, int to, int fallback);
 
+/// A number that the compositor takes: a whole one from @p from to @p to. Each other value gives @p fallback.
+[[nodiscard]] int usableNumber(const QJsonValue& value, int from, int to, int fallback);
+
 /// Writes a text that the file has only when it is not empty
 void writeOptionalText(QJsonObject& section, QLatin1StringView key, const QString& text);
 
@@ -47,9 +50,20 @@ struct ListEntry
 
 /// withListChanges() for a page that keeps the entries as they are in the file. It showed the entries @p shown and
 /// now has @p edited. @p isShown tells whether the page shows an entry of the file.
-[[nodiscard]] QJsonArray withEntries(const QJsonArray& before, const QJsonArray& shown, const QJsonArray& edited,
-                                     const std::function<bool(const QJsonValue&)>& isShown,
-                                     const std::function<QString(const QJsonValue&)>& nameOf);
+///
+/// The user and another program can change the same entry. @p merged then gives the new entry from the one in the file,
+/// the one that the page showed, which is undefined for a new one, and the one of the user. Without it, the entry of
+/// the user counts.
+[[nodiscard]] QJsonArray withEntries(
+    const QJsonArray& before, const QJsonArray& shown, const QJsonArray& edited,
+    const std::function<bool(const QJsonValue&)>& isShown, const std::function<QString(const QJsonValue&)>& nameOf,
+    const std::function<QJsonValue(const QJsonValue& inFile, const QJsonValue& shownOne, const QJsonValue& editedOne)>&
+        merged = {});
+
+/// A `merged` of withEntries() for entries with more than one setting. The settings that the user did not change follow
+/// the file.
+[[nodiscard]] QJsonValue withUserChanges(const QJsonValue& inFile, const QJsonValue& shownOne,
+                                         const QJsonValue& editedOne);
 
 /// The text that a page shows for an entry of a list. It is empty for a wrong entry, which the page does not show.
 using ShownText = QString (*)(const QJsonValue& entry);

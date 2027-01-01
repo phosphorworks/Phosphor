@@ -1096,7 +1096,8 @@ void PointerPageController::apply()
                                    keys.value(QLatin1String("vendorId")).toVariant().toString(),
                                    keys.value(QLatin1String("productId")).toVariant().toString()}
                     .join(QLatin1Char('\n'));
-            });
+            },
+            &withUserChanges);
         if (devices.isEmpty()) {
             obj.remove(QLatin1String("devices"));
         } else {
@@ -1108,8 +1109,13 @@ void PointerPageController::apply()
         return;
     }
 
-    m_saved = m_staged;
-    updateDirty();
+    // The file can have settings of a device that came after the page read it.
+    PointerState reloaded;
+    if (!loadFromStore(reloaded, err)) {
+        reloaded = m_staged;
+    }
+    m_saved = reloaded;
+    setStaged(reloaded);
     Q_EMIT applyResult(true, QString());
 }
 

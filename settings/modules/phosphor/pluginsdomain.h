@@ -75,6 +75,7 @@ public:
     Q_INVOKABLE void reloadPlugins();
 
     [[nodiscard]] bool isDirty() const override;
+    [[nodiscard]] bool supportsReset() const override;
 
 public Q_SLOTS:
     void apply() override;

@@ -10,6 +10,7 @@
 #include <graphicsdomain.h>
 #include <phosphorconfigstore.h>
 #include <phosphoripcbridge.h>
+#include <phosphorqmli18n.h>
 #include <pluginsdomain.h>
 #include <screensdomain.h>
 #include <shareddomain.h>
@@ -33,6 +34,7 @@
 #include <QQuickStyle>
 #include <QRegularExpression>
 #include <QScopeGuard>
+#include <QSet>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -273,7 +275,8 @@ class TestPhase14ControlModuleTabs final : public QObject
 private Q_SLOTS:
     void init()
     {
-        QTest::failOnWarning(QRegularExpression(QStringLiteral(".")));
+        // MockPhosphor has only the targets that these pages use, so the connection cannot subscribe to the others.
+        QTest::failOnWarning(QRegularExpression(QStringLiteral("^(?!Failed to subscribe to )")));
     }
 
     void sourcePurity()
@@ -391,6 +394,13 @@ private Q_SLOTS:
         QCOMPARE(screens.fallbackPlacement(), QStringLiteral("mirror-primary"));
         QVERIFY(pick("primaryScreenControl", 1));
         QCOMPARE(screenOf(screens, "HDMI-A-1").value(QLatin1String("primary")).toBool(), true);
+        // The section "Selected screen" stays at its screen.
+        QVERIFY(item("screenTile:DP-1")->property("checked").toBool());
+        // Two screens cannot show each other.
+        screens.setScreenMirror(QStringLiteral("HDMI-A-1"), QStringLiteral("DP-1"));
+        QTRY_COMPARE(item("screenMirrorControl")->property("options").toList().size(), 1);
+        screens.setScreenMirror(QStringLiteral("HDMI-A-1"), QString());
+        QTRY_COMPARE(item("screenMirrorControl")->property("options").toList().size(), 2);
 
         // The arrangements
         QVERIFY(click("currentArrangementSave"));
@@ -411,15 +421,40 @@ private Q_SLOTS:
         QVERIFY(item("arrangementName1Field")->setProperty("text", QStringLiteral("Sofa")));
         QVERIFY(click("arrangementName1Accept"));
         QCOMPARE(screens.arrangements().at(1).toMap().value(QLatin1String("name")).toString(), QStringLiteral("Sofa"));
+        // The keys go back to the button that opened the field, and do not go away with the last row.
+        host.window->requestActivate();
+        QTRY_VERIFY(host.window->isActive());
+        QTRY_VERIFY(item("arrangementRename1")->hasActiveFocus());
         QVERIFY(click("arrangementRemove0"));
         QCOMPARE(screens.arrangements().size(), 1);
+        QTRY_VERIFY(!item("arrangement1"));
+        item("arrangementRemove0")->forceActiveFocus(Qt::TabFocusReason);
+        QVERIFY(click("arrangementRemove0"));
+        QTRY_VERIFY(item("currentArrangementSave")->hasActiveFocus());
+        QVERIFY(click("currentArrangementSave"));
+        QTRY_VERIFY(item("currentArrangementNameField")->hasActiveFocus());
+        QTest::keyClick(host.window.get(), Qt::Key_Escape);
+        QTRY_VERIFY(item("currentArrangementSave")->hasActiveFocus());
 
         // A monitor that is not connected
         QVERIFY(item("savedScreen0"));
         QCOMPARE(item("savedScreen0")->property("text").toString(), QStringLiteral("Acme TV"));
+        // The button "Save" is hidden while its field is open.
+        QVERIFY(click("currentArrangementSave"));
+        QTRY_VERIFY(item("currentArrangementNameField")->hasActiveFocus());
+        QVERIFY(item("currentArrangementNameField")->setProperty("text", QStringLiteral("Half")));
+        item("savedScreenRemove0")->forceActiveFocus(Qt::TabFocusReason);
         QVERIFY(click("savedScreenRemove0"));
         QVERIFY(screens.savedScreens().isEmpty());
         QTRY_VERIFY(!item("sectionSavedScreens")->isVisible());
+        QTRY_VERIFY(item("currentArrangementNameField")->hasActiveFocus());
+        QCOMPARE(item("currentArrangementNameField")->property("text").toString(), QStringLiteral("Half"));
+
+        // The selected screen is the same one after a lost connection.
+        QVERIFY(click("screenTile:HDMI-A-1"));
+        screens.setConnectedScreens({});
+        screens.setConnectedScreens(storyScreens());
+        QTRY_VERIFY(item("screenTile:HDMI-A-1") && item("screenTile:HDMI-A-1")->property("checked").toBool());
 
         // Without a screen only the settings for all of them show.
         screens.setConnectedScreens({});
@@ -460,6 +495,48 @@ private Q_SLOTS:
         QTRY_VERIFY(screens.isDirty());
         QCOMPARE(screenOf(screens, "HDMI-A-1").value(QLatin1String("x")).toInt(), 2560);
         QCOMPARE(screenOf(screens, "HDMI-A-1").value(QLatin1String("y")).toInt(), 0);
+
+        // The screen goes away while the user holds it, and its tile is for another one then.
+        screens.discard();
+        QVariantList left;
+        for (const QVariant& screen : storyScreens()) {
+            if (screen.toMap().value(QLatin1String("name")).toString() != QLatin1String("DP-1")) {
+                left.append(screen);
+            }
+        }
+        QCOMPARE(left.size(), 1);
+        QVariantMap third = left.first().toMap();
+        third.insert(QStringLiteral("name"), QStringLiteral("DP-3"));
+        third.insert(QStringLiteral("x"), third.value(QStringLiteral("x")).toInt() + 1920);
+        QVariantList two = left;
+        two.append(third);
+        QVariantList three = storyScreens();
+        three.append(third);
+        screens.setConnectedScreens(three);
+        QTRY_VERIFY(PageHost::findQuickItem(host.page, QStringLiteral("screenTile:DP-3")));
+        QQuickItem* const held = PageHost::findQuickItem(host.page, QStringLiteral("screenTile:DP-1"));
+        QVERIFY(held);
+        const QPoint grip = held->mapToScene({held->width() / 2, held->height() / 2}).toPoint();
+        QTest::mousePress(host.window.get(), Qt::LeftButton, {}, grip);
+        QTest::mouseMove(host.window.get(), grip + QPoint(0, 20));
+        QTest::mouseMove(host.window.get(), grip + QPoint(0, 30));
+        screens.setConnectedScreens(two);
+        QTest::mouseMove(host.window.get(), grip + QPoint(0, 40));
+        QTest::mouseRelease(host.window.get(), Qt::LeftButton, {}, grip + QPoint(0, 40));
+        QTRY_VERIFY(!PageHost::findQuickItem(host.page, QStringLiteral("screenTile:DP-1")));
+        QVERIFY(!screens.isDirty());
+
+        // One screen alone has no place to go to.
+        screens.setConnectedScreens(left);
+        QTRY_VERIFY(!PageHost::findQuickItem(host.page, QStringLiteral("screenTile:DP-3")));
+        QQuickItem* const alone = PageHost::findQuickItem(host.page, QStringLiteral("screenTile:HDMI-A-1"));
+        QVERIFY(alone);
+        const QPoint middle = alone->mapToScene({alone->width() / 2, alone->height() / 2}).toPoint();
+        QTest::mousePress(host.window.get(), Qt::LeftButton, {}, middle);
+        QTest::mouseMove(host.window.get(), middle + QPoint(25, 0));
+        QTest::mouseMove(host.window.get(), middle + QPoint(40, 0));
+        QTest::mouseRelease(host.window.get(), Qt::LeftButton, {}, middle + QPoint(40, 0));
+        QVERIFY(!screens.isDirty());
         host.verifyNoWarnings();
     }
 
@@ -557,6 +634,41 @@ private Q_SLOTS:
         QCOMPARE(phosphor.outputs.confirms, 1);
         QTRY_VERIFY(!screens.isQuestionShown());
         host.verifyNoWarnings();
+    }
+
+    void aNewerValueOfTheSameGestureStays()
+    {
+        QTemporaryDir dir;
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        const QString section = QStringLiteral("gestures");
+        const auto write = [&](const char* binding) {
+            QString error;
+            return store.writeSectionObject(
+                section,
+                {{QStringLiteral("bindings"), QJsonArray{QJsonDocument::fromJson(QByteArray(binding)).object()}}},
+                error);
+        };
+        const auto inFile = [&] {
+            QString error;
+            QJsonObject gestures;
+            return store.readSectionObject(section, gestures, error)
+                ? gestures.value(QLatin1String("bindings")).toArray()
+                : QJsonArray();
+        };
+        QVERIFY(write(R"({"gesture": "swipe:5:up", "action": "overview"})"));
+        GesturesDomain gestures(&store);
+        QVERIFY(gestures.setBinding(QStringLiteral("swipe:5:up"), QStringLiteral("maximize")));
+        QVERIFY(write(R"({"gesture": "swipe:5:up", "command": "true", "id": "mine"})"));
+        gestures.apply();
+        QCOMPARE(inFile(),
+                 (QJsonArray{QJsonObject{{QStringLiteral("gesture"), QStringLiteral("swipe:5:up")},
+                                         {QStringLiteral("action"), QStringLiteral("maximize")},
+                                         {QStringLiteral("id"), QStringLiteral("mine")}}}));
+        QVERIFY(!gestures.isDirty());
+        // The page knows the new form, so it can also remove it from the file.
+        QVERIFY(gestures.removeBinding(0));
+        gestures.apply();
+        QCOMPARE(inFile(), QJsonArray());
     }
 
     void gesturesTouchpadSection()
@@ -678,6 +790,8 @@ private Q_SLOTS:
             return QString();
         };
         const PluralForms catalog;
+        PhosphorQmlI18n texts;
+        QCOMPARE(texts.i18np(QStringLiteral("%n seconds"), 3), QStringLiteral("few: 3 seconds"));
         QCOMPARE(text(QStringLiteral("pinch:2:in")), QStringLiteral("few: Pinch in with 2 fingers"));
         QCOMPARE(text(QStringLiteral("pinch:5:out")), QStringLiteral("many: Pinch out with 5 fingers"));
         QCOMPARE(text(QStringLiteral("swipe:3:left")), QStringLiteral("few: Swipe left with 3 fingers"));
@@ -784,6 +898,10 @@ private Q_SLOTS:
             QQuickItem* const button = item(name);
             return button && button->isVisible() && button->isEnabled() && QMetaObject::invokeMethod(button, "clicked");
         };
+        // The page reveals the result of a search as soon as it loads, so a hidden row must never be the target.
+        QCOMPARE(
+            host.page->property("_searchAnchors").toMap().value(QStringLiteral("workspaceCount")).value<QQuickItem*>(),
+            item(QStringLiteral("dynamicWorkspacesRow")));
         host.verifyCentered(1100);
         host.verifyCentered(920);
         const QStringList anchors = manifestAnchorsForPage(QStringLiteral("workspaces"));
@@ -803,10 +921,17 @@ private Q_SLOTS:
         QQuickItem* const dynamic = item(QStringLiteral("dynamicWorkspacesControl"));
         QVERIFY(count && dynamic);
         QVERIFY(!count->isVisible());
+        // A search for it then finds the switch that shows it.
+        const auto countTarget = [&host] {
+            const QVariantMap anchors = host.page->property("_searchAnchors").toMap();
+            return anchors.value(QStringLiteral("workspaceCount")).value<QQuickItem*>();
+        };
+        QCOMPARE(countTarget(), item(QStringLiteral("dynamicWorkspacesRow")));
         QVERIFY(dynamic->setProperty("checked", false));
         QVERIFY(QMetaObject::invokeMethod(dynamic, "toggled"));
         QVERIFY(!workspaces.dynamic());
         QTRY_VERIFY(count->isVisible());
+        QCOMPARE(countTarget(), count);
         QQuickItem* const number = item(QStringLiteral("workspaceCountControl"));
         QVERIFY(number->setProperty("value", 7));
         QVERIFY(QMetaObject::invokeMethod(number, "valueModified"));
@@ -894,6 +1019,19 @@ private Q_SLOTS:
         QTRY_VERIFY(field->hasActiveFocus());
         QTRY_VERIFY(empty->isVisible());
         workspaces.discard();
+
+        // A name that came after the page read the file stays.
+        QString error;
+        const QString section = QStringLiteral("workspaces");
+        QVERIFY(
+            store.writeSectionObject(section, {{QStringLiteral("names"), QJsonArray{QStringLiteral("web")}}}, error));
+        workspaces.discard();
+        QVERIFY(workspaces.renameAt(0, QStringLiteral("www")));
+        QVERIFY(store.writeSectionObject(
+            section, {{QStringLiteral("names"), QJsonArray{QStringLiteral("web"), QStringLiteral("mail")}}}, error));
+        workspaces.apply();
+        QCOMPARE(workspaces.names(), (QStringList{QStringLiteral("www"), QStringLiteral("mail")}));
+        QVERIFY(!workspaces.isDirty());
         host.verifyNoWarnings();
     }
 
@@ -1013,12 +1151,26 @@ private Q_SLOTS:
         QTRY_VERIFY(item("plugin2"));
         const QStringList anchors = manifestAnchorsForExtension(QStringLiteral("compatibilityPlugins"));
         QCOMPARE(anchors.size(), 5);
+        QQuickItem* const limits = item("pluginLimits");
+        QVERIFY(limits && !limits->property("expanded").toBool());
+        const double closedHeight = limits->height();
         host.verifyAnchors(anchors);
         if (QTest::currentTestFailed()) {
             return;
         }
-        // The address of a limit opens its row.
-        QTRY_VERIFY(item("pluginLimits")->property("expanded").toBool());
+        // The address of a limit opens its row. With reduced motion the row can close again (workspace#423).
+        QVERIFY(limits->setProperty("expanded", false));
+        QTRY_COMPARE(limits->height(), closedHeight);
+        QVERIFY(host.motion->setProperty("slow", 1));
+        QVERIFY(host.motion->setProperty("reduced", false));
+        QVERIFY(QMetaObject::invokeMethod(host.page, "revealAnchor",
+                                          Q_ARG(QVariant, QVariant(QStringLiteral("phosphor:pluginMemoryCap")))));
+        QVERIFY(limits->property("expanded").toBool());
+        QTRY_VERIFY(!host.page->property("_revealPendingItem").value<QObject*>());
+        QVERIFY(limits->property("expanded").toBool());
+        QVERIFY(item("pluginMemoryCapControl")->isVisible());
+        QVERIFY(host.motion->setProperty("reduced", true));
+        QVERIFY(host.motion->setProperty("slow", 0));
 
         // The plugins of Phosphor come first, then the one that only the file names.
         QCOMPARE(item("plugin0")->property("text").toString(), QStringLiteral("Window tags"));
@@ -1063,6 +1215,25 @@ private Q_SLOTS:
         QVERIFY(QMetaObject::invokeMethod(item("pluginFolderRemove0"), "clicked"));
         QVERIFY(plugins.paths().isEmpty());
         QTRY_VERIFY(item("pluginFolderAdd")->hasActiveFocus());
+
+        // What came into the file after the page read it stays, and a wrong number shows as the default, as in
+        // Phosphor.
+        const QString section = QStringLiteral("plugins");
+        const auto read = [](const char* json) {
+            return QJsonDocument::fromJson(json).object();
+        };
+        QVERIFY(store.writeSectionObject(section, read(R"({"disabled": ["a"], "paths": ["/one"], "timeoutMs": 9999})"),
+                                         error));
+        plugins.discard();
+        QCOMPARE(plugins.timeoutMs(), 100);
+        plugins.setPluginDisabled(QStringLiteral("c"), true);
+        QVERIFY(store.writeSectionObject(
+            section, read(R"({"disabled": ["a", "b"], "paths": ["/one", "/two"], "timeoutMs": 9999})"), error));
+        plugins.apply();
+        QCOMPARE(QSet<QString>(plugins.disabled().cbegin(), plugins.disabled().cend()),
+                 (QSet<QString>{QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("c")}));
+        QCOMPARE(plugins.paths(), (QStringList{QStringLiteral("/one"), QStringLiteral("/two")}));
+        QVERIFY(!plugins.isDirty());
         host.verifyNoWarnings();
     }
 
@@ -1202,6 +1373,39 @@ private Q_SLOTS:
         QJsonObject hidden = dock;
         hidden.insert(QLatin1StringView("hideInOverview"), true);
         QCOMPARE(saved, (QJsonArray{wrong, hidden, rule(R"({"namespace": "osd"})")}));
+
+        // A rule with a wrong flag does nothing in Phosphor, so a change also takes that flag away.
+        QVERIFY(store.writeSectionArray(QStringLiteral("layerRules"),
+                                        {rule(R"({"namespace": "bar", "overviewBackdrop": "yes"})")}, error));
+        surfaces.discard();
+        QVERIFY(surfaces.setHideInOverview(0, true));
+        surfaces.apply();
+        QVERIFY(store.readSectionArray(QStringLiteral("layerRules"), saved, error));
+        QCOMPARE(saved, (QJsonArray{rule(R"({"namespace": "bar", "hideInOverview": true})")}));
+        // The file gets a new value for the same rule while the page has a change.
+        QVERIFY(surfaces.setOverviewBackdrop(0, true));
+        QVERIFY(store.writeSectionArray(QStringLiteral("layerRules"),
+                                        {rule(R"({"namespace": "bar", "hideInOverview": false, "note": "mine"})")},
+                                        error));
+        surfaces.apply();
+        QVERIFY(store.readSectionArray(QStringLiteral("layerRules"), saved, error));
+        QCOMPARE(saved,
+                 (QJsonArray{rule(
+                     R"({"namespace": "bar", "hideInOverview": false, "note": "mine", "overviewBackdrop": true})")}));
+        // The keys do not stay in a section that is gone.
+        QTRY_VERIFY(item("shellSurfaceRemove0"));
+        QQuickItem* const content = host.window->contentItem();
+        QQuickItem before(content);
+        before.setSize({10, 10});
+        before.setActiveFocusOnTab(true);
+        before.stackBefore(content->childItems().first());
+        item("shellSurfaceRemove0")->forceActiveFocus(Qt::TabFocusReason);
+        QVERIFY(QMetaObject::invokeMethod(item("shellSurfaceRemove0"), "clicked"));
+        QVERIFY(surfaces.names().isEmpty());
+        QTRY_VERIFY(!item("module-extension:phosphor:shellSurfaces")->isVisible());
+        QTRY_VERIFY(before.hasActiveFocus());
+        QVERIFY(store.writeSectionArray(QStringLiteral("layerRules"), {dock, rule(R"({"namespace": "osd"})")}, error));
+        surfaces.discard();
 
         // The section goes with the last row, and comes back.
         QQuickItem* const frame = item("module-extension:phosphor:shellSurfaces");
