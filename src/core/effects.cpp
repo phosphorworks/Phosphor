@@ -328,6 +328,16 @@ void LayoutCrossfadeState::glideTo(const RectI& target) noexcept
     bendShares(0.0f);
 }
 
+void LayoutCrossfadeState::moveWithStrip(const std::array<std::int32_t, 2>& parked) noexcept
+{
+    const std::int32_t x = scrolledBy[0] + parked[0] - parkedBy[0];
+    const std::int32_t y = scrolledBy[1] + parked[1] - parkedBy[1];
+    fromRect = fromRect.translated(x, y);
+    toRect = toRect.translated(x, y);
+    scrolledBy = {};
+    parkedBy = parked;
+}
+
 void LayoutCrossfadeState::applyGlide(float evaluatedProgress, bool stillActive) noexcept
 {
     gliding = stillActive;

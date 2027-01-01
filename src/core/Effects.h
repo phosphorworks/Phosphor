@@ -558,6 +558,10 @@ struct LayoutCrossfadeState
     double bendLiveY = 1.0;
     float shareProgress = 0.0f;
     bool shareGlides = false; ///< The share follows glideProgress, and not progress.
+    /// How far the layout keeps the target from the place that the strip of the view has for it. Zero in view.
+    std::array<std::int32_t, 2> parkedBy{};
+    /// How far the strip moved the view since the path moved with it. See moveWithStrip().
+    std::array<std::int32_t, 2> scrolledBy{};
     /// How far the end of the path was from a new target when the target changed: x, y, width and height. This part
     /// goes away with glideProgress. The progress of the path stays, so no pack sees a jump, whatever its curve is.
     std::array<double, 4> glideOffset{};
@@ -603,6 +607,10 @@ struct LayoutCrossfadeState
 
     /// Moves the target to @p target. The path ends where it ended before, until the glide moves its end.
     void glideTo(const RectI& target) noexcept;
+
+    /// Moves the path with the strip of the view, whose target is now @p parked from its place in the strip.
+    /// The path keeps its place in the strip, also when the layout puts a column out of view or brings it back.
+    void moveWithStrip(const std::array<std::int32_t, 2>& parked) noexcept;
 
     /// Applies the evaluated progress of the glide.
     void applyGlide(float evaluatedProgress, bool stillActive) noexcept;

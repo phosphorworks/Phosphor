@@ -719,7 +719,10 @@ void makeWindowsHdr(Compositor& comp)
 enum class DesktopMove {
     None,
     Strip,
+    ScrolledStrip, ///< The layout has the window at its new place already, and the strip starts at the old one.
     ParkedStrip, ///< The layout has the window out of view already, and the strip still shows it.
+    ParkedTwice, ///< As ParkedStrip, and the strip scrolls on while the window is out of view.
+    ReturningStrip, ///< The layout brings the window back into view before the strip stands still.
     Switch,
     Peek,
     Cube,
@@ -740,11 +743,21 @@ enum class WindowLook {
     GlassPair, ///< As Pair, and the farther window blurs what is behind it.
 };
 
+/// What else is different in a row of the test.
+struct AnimationCase
+{
+    double scale = 1.0;
+    RectI part{}; ///< The strip is in this part of the output (empty = all of it).
+    std::uint64_t runsForMs = 60; ///< How long the animation runs before the desktop moves
+    std::uint64_t movesForMs = 40;
+};
+
 /// The picture of a desktop with a window in the middle of an animation, and where it shows the desktop.
 struct AnimatedDesktop
 {
     QImage picture;
     QPoint shift; ///< Of the desktop in the picture
+    QRect part; ///< The picture shows the window only in this part.
     QRectF face; ///< The place of the desktop in the picture, when it is a side of the cube or a card
     bool hasShaderOnMesh = false; ///< A shader draws the wobble. The input and the damage of the window follow it.
     QByteArray problem; ///< Why there is no picture
@@ -763,6 +776,7 @@ struct AnimatedWindow
     WorkspaceId other;
     ViewId farther; ///< The other window of a pair
     OverviewStripPlace stripPlace;
+    RectI newCrop{PackScene::kWidth, 0, 90, PackScene::kHeight}; ///< Of a window that goes to the other output
     static constexpr RectI kFrame{60, 60, 90, 60};
     static constexpr RectI kFartherFrame{95, 85, 90, 60};
 
@@ -786,10 +800,11 @@ struct AnimatedWindow
                                                            : QStringLiteral("none");
     }
 
-    bool open(const QString& animation, WindowLook look, bool isFloating, bool isHdr)
+    bool open(const QString& animation, WindowLook look, bool isFloating, bool isHdr, double scale)
     {
         const QString pack = packOf(animation);
-        if (!scene.init(isHdr, pack == QLatin1StringView("none") ? QStringList{} : QStringList{pack})) {
+        if (!scene.init(isHdr, pack == QLatin1StringView("none") ? QStringList{} : QStringList{pack},
+                        /*twoOutputs=*/animation == QLatin1StringView("morph to an output"), scale)) {
             return false;
         }
         Compositor& comp = scene.comp;
@@ -939,6 +954,22 @@ struct AnimatedWindow
             return comp.setViewGeometry(view, RectI{80, 50, 110, 80}, false)
                 && comp.activeLayoutCrossfadeForView(view) != nullptr;
         }
+        if (animation == QLatin1StringView("morph to an output") || animation == QLatin1StringView("crop")) {
+            const bool isLeaving = animation == QLatin1StringView("morph to an output");
+            newCrop = isLeaving ? newCrop : RectI{100, 0, 140, PackScene::kHeight};
+            comp.setPlacementObserver(PlacementObserver{
+                .userData = &newCrop,
+                .viewCrop =
+                    [](void* crop, ViewId) {
+                        return *static_cast<const RectI*>(crop);
+                    },
+            });
+            const bool isSet =
+                !isLeaving || comp.setViewGeometry(view, RectI{PackScene::kWidth + 20, 50, 90, 60}, false);
+            comp.applyCommits();
+            return isSet && comp.viewCrop(view) == newCrop
+                && isLeaving == (comp.activeLayoutCrossfadeForView(view) != nullptr);
+        }
         if (animation == QLatin1StringView("morph away")) {
             return comp.setViewGeometry(view, RectI{PackScene::kWidth + 20, 50, 90, 60}, false)
                 && comp.activeLayoutCrossfadeForView(view) != nullptr;
@@ -975,17 +1006,48 @@ struct AnimatedWindow
         return comp.activeWobblyForView(view) != nullptr;
     }
 
+    /// The strip has the window at @p at from now on.
+    void putInStrip(const OverviewStripPlace& at)
+    {
+        stripPlace = at;
+        scene.comp.setPlacementObserver(PlacementObserver{
+            .userData = &stripPlace,
+            .stripPlaces =
+                [](void* place, OutputId, std::vector<OverviewStripPlace>& out) {
+                    out.push_back(*static_cast<const OverviewStripPlace*>(place));
+                },
+        });
+    }
+
+    /// The layout moves the strip by @p dx and puts the window at @p place, as the placement does it.
+    bool scroll(const StripId& strip, const RectI& part, std::int32_t dx, const RectI& place)
+    {
+        Compositor& comp = scene.comp;
+        scene.motion.tickOutputClock(scene.out, scene.simNs, 60.0);
+        const RectI area = part.isEmpty() ? RectI{0, 0, PackScene::kWidth, PackScene::kHeight} : part;
+        stripPlace.x += dx;
+        if (!scene.motion.applyStripBatchDelta(strip, -dx, /*verticalAxis=*/false, area, part)) {
+            return false;
+        }
+        comp.scrollMorphs(strip, dx, 0);
+        comp.setMorphTargetSize(view, place, /*followsResize=*/false);
+        comp.applyTransactionViewGeometry(view, place, /*cropLateClient=*/false);
+        return true;
+    }
+
     /// Lets the animation run for a while, and the desktop moves in the last part of it.
-    AnimatedDesktop run(const QString& animation, WindowLook look, bool isFloating, bool isHdr, DesktopMove move)
+    AnimatedDesktop run(const QString& animation, WindowLook look, bool isFloating, bool isHdr, DesktopMove move,
+                        const AnimationCase& with)
     {
         const auto fail = [](const char* problem) {
             return AnimatedDesktop{.picture = {},
                                    .shift = {},
+                                   .part = {},
                                    .face = {},
                                    .hasShaderOnMesh = false,
                                    .problem = problem};
         };
-        if (!open(animation, look, isFloating, isHdr)) {
+        if (!open(animation, look, isFloating, isHdr, with.scale)) {
             return fail("no window");
         }
         Compositor& comp = scene.comp;
@@ -993,37 +1055,59 @@ struct AnimatedWindow
         if (!animate(animation)) {
             return fail("no animation");
         }
-        advanceSim(comp, scene.simNs, 60);
+        advanceSim(comp, scene.simNs, with.runsForMs);
         if (look != WindowLook::Subsurface) { // That look has the first frame of its animation on the moving desktop.
             (void)scene.picture();
         }
-        const bool isStrip = move == DesktopMove::Strip || move == DesktopMove::ParkedStrip;
-        if (move == DesktopMove::ParkedStrip) {
+        const bool isScroll = move == DesktopMove::ScrolledStrip || move == DesktopMove::ParkedStrip
+            || move == DesktopMove::ParkedTwice || move == DesktopMove::ReturningStrip;
+        const bool isStrip = isScroll || move == DesktopMove::Strip;
+        const StripId strip{.output = scene.out, .part = with.part.isEmpty() ? 0u : 1u};
+        std::int32_t scrolled = 0;
+        constexpr std::uint64_t kBetweenScrolls = 8;
+        std::uint64_t sinceScroll = 0;
+        if (isStrip && (isScroll || !with.part.isEmpty())) {
             const RectI frame = comp.viewFrameGeometry(view);
-            stripPlace = {.view = view, .x = frame.x, .y = frame.y};
-            comp.applyTransactionViewGeometry(view, RectI{5, 5000, kFrame.width, kFrame.height},
-                                              /*cropLateClient=*/false);
-            comp.setPlacementObserver(PlacementObserver{
-                .userData = &stripPlace,
-                .stripPlaces =
-                    [](void* place, OutputId, std::vector<OverviewStripPlace>& out) {
-                        out.push_back(*static_cast<const OverviewStripPlace*>(place));
-                    },
-            });
+            putInStrip({.view = view, .x = frame.x, .y = frame.y, .area = with.part, .part = strip.part});
+        }
+        if (isScroll) {
+            constexpr std::int32_t kScroll = -60;
+            const RectI before = comp.views().hot(view)->geometry;
+            const RectI parked{5, 5000, before.width, before.height};
+            const bool isVisible = move == DesktopMove::ScrolledStrip;
+            if (!scroll(strip, with.part, kScroll, isVisible ? before.translated(kScroll, 0) : parked)) {
+                return fail("no scroll");
+            }
+            scrolled = kScroll;
+            if (move == DesktopMove::ParkedTwice || move == DesktopMove::ReturningStrip) {
+                advanceSim(comp, scene.simNs, kBetweenScrolls);
+                (void)scene.picture();
+                sinceScroll = kBetweenScrolls;
+                const bool returns = move == DesktopMove::ReturningStrip;
+                if (!scroll(strip, with.part, returns ? -kScroll : kScroll, returns ? before : parked)) {
+                    return fail("no second scroll");
+                }
+                scrolled = returns ? 0 : 2 * kScroll;
+            }
         }
         if (move == DesktopMove::Switch) {
             other = comp.createWorkspace("other");
             if (!comp.activateWorkspace(other) || !comp.isWorkspaceStreamActive()) {
                 return fail("no switch");
             }
-        } else if (isStrip) {
+        } else if (move == DesktopMove::Strip && with.scale != 1.0) {
+            // A whole number of pixels, so that the edges are at the same part of a pixel in both pictures
+            comp.setOutputStripScrollState(
+                scene.out,
+                StripScrollState{.output = scene.out, .workAreaLogical = {}, .offsetLogicalPx = 24.0, .active = true});
+        } else if (move == DesktopMove::Strip) {
             scene.motion.tickOutputClock(scene.out, scene.simNs, 60.0);
-            if (!scene.motion.applyStripBatchDelta({scene.out}, 60.0, /*verticalAxis=*/false,
-                                                   RectI{0, 0, PackScene::kWidth, PackScene::kHeight})) {
+            if (!scene.motion.applyStripBatchDelta(strip, 60.0, /*verticalAxis=*/false,
+                                                   RectI{0, 0, PackScene::kWidth, PackScene::kHeight}, with.part)) {
                 return fail("no scroll");
             }
         }
-        advanceSim(comp, scene.simNs, 40);
+        advanceSim(comp, scene.simNs, with.movesForMs - sinceScroll);
         if (isStrip) {
             (void)scene.motion.advanceStripAnimations(comp, scene.simNs);
         } else if (move == DesktopMove::Peek) {
@@ -1040,7 +1124,8 @@ struct AnimatedWindow
         }
         AnimatedDesktop result;
         result.picture = scene.picture();
-        if (move == DesktopMove::None && animation != QLatin1StringView("none")
+        const bool isRunning = with.runsForMs + with.movesForMs < 1000;
+        if (move == DesktopMove::None && animation != QLatin1StringView("none") && isRunning
             && exactDifference(result.picture, still, 20).isEmpty()) {
             return fail("the animation changes nothing");
         }
@@ -1048,9 +1133,14 @@ struct AnimatedWindow
         result.hasShaderOnMesh = mesh && mesh->shaderOutputs != 0;
         const RectI whole{0, 0, PackScene::kWidth, PackScene::kHeight};
         if (isStrip) {
-            result.shift.setX(isFloating ? 0 : static_cast<int>(std::lround(scene.motion.stripOffset({scene.out}))));
-            if (!comp.activeStripScrollForOutput(scene.out) || (!isFloating && result.shift.isNull())) {
+            const StripScrollState* const shown = comp.activeStripScroll(strip);
+            if (!shown || std::lround(shown->offsetLogicalPx) == 0) {
                 return fail("the strip stands still");
+            }
+            const long offset = std::lround(shown->offsetLogicalPx) + scrolled;
+            result.shift.setX(isFloating ? 0 : static_cast<int>(std::lround(offset * with.scale)));
+            if (!isFloating) {
+                result.part = QRect(with.part.x, with.part.y, with.part.width, with.part.height);
             }
         } else if (move == DesktopMove::Switch) {
             std::vector<WorkspaceStreamTile> tiles;
@@ -1102,12 +1192,14 @@ struct AnimatedWindow
         return QByteArrayLiteral("no picture");
     }
     if (moving.face.isEmpty()) {
-        // Only the places that both pictures show
+        // Only the places that both pictures show. No window is at the corner.
         QImage expected = now;
         for (int y = 0; y < now.height(); ++y) {
             for (int x = 0; x < now.width(); ++x) {
                 const QPoint at = QPoint(x, y) - moving.shift;
-                if (rest.rect().contains(at)) {
+                if (!moving.part.isNull() && !moving.part.contains(x, y)) {
+                    expected.setPixelColor(x, y, rest.pixelColor(0, 0));
+                } else if (rest.rect().contains(at)) {
                     expected.setPixelColor(x, y, rest.pixelColor(at));
                 }
             }
@@ -1170,14 +1262,18 @@ private Q_SLOTS:
         QTest::addColumn<bool>("isFloating");
         QTest::addColumn<bool>("isHdr");
         QTest::addColumn<DesktopMove>("move");
-        const auto add = [](const char* animation, WindowLook look, bool isFloating, bool isHdr, DesktopMove move) {
-            static constexpr std::array kMoves{"still", "strip", "parked strip", "switch",
-                                               "peek",  "cube",  "3D overview"};
+        QTest::addColumn<AnimationCase>("with");
+        const auto add = [](const char* animation, WindowLook look, bool isFloating, bool isHdr, DesktopMove move,
+                            const AnimationCase& with = {}, const char* detail = "") {
+            static constexpr std::array kMoves{"still",        "strip",           "scrolled strip", "parked strip",
+                                               "parked twice", "returning strip", "switch",         "peek",
+                                               "cube",         "3D overview"};
             static constexpr std::array kLooks{"plain", "decorated",  "chain", "glass", "chips",
                                                "frame", "subsurface", "popup", "pair",  "glass pair"};
-            QTest::addRow("%s, %s, %s%s%s", animation, kMoves[static_cast<std::size_t>(move)],
-                          kLooks[static_cast<std::size_t>(look)], isFloating ? ", floating" : "", isHdr ? ", HDR" : "")
-                << QString::fromLatin1(animation) << look << isFloating << isHdr << move;
+            QTest::addRow("%s, %s, %s%s%s%s", animation, kMoves[static_cast<std::size_t>(move)],
+                          kLooks[static_cast<std::size_t>(look)], isFloating ? ", floating" : "", isHdr ? ", HDR" : "",
+                          detail)
+                << QString::fromLatin1(animation) << look << isFloating << isHdr << move << with;
         };
         for (const char* const animation :
              {"none", "open", "morph", "tilt", "wobble", "pack open", "pack morph", "pack move"}) {
@@ -1218,6 +1314,41 @@ private Q_SLOTS:
             add("tilt", WindowLook::GlassPair, true, false, move); // The blur of a floating window is live.
             add("morph", WindowLook::Glass, true, false, move);
         }
+        // The place in the strip stays the same for a morph that the scroll finds at any part of its way.
+        for (const char* const animation : {"morph", "pack morph"}) {
+            for (const DesktopMove move : {DesktopMove::ScrolledStrip, DesktopMove::ParkedStrip,
+                                           DesktopMove::ParkedTwice, DesktopMove::ReturningStrip}) {
+                add(animation, WindowLook::Plain, false, false, move, {.runsForMs = 1, .movesForMs = 16}, ", start");
+                add(animation, WindowLook::Plain, false, false, move, {.runsForMs = 400}, ", middle");
+                add(animation, WindowLook::Plain, false, false, move, {.runsForMs = 940, .movesForMs = 80}, ", end");
+                add(animation, WindowLook::Decorated, false, false, move, {.runsForMs = 400}, ", middle");
+            }
+            add(animation, WindowLook::Chain, false, false, DesktopMove::ParkedStrip);
+            add(animation, WindowLook::Glass, false, false, DesktopMove::ParkedStrip);
+            add(animation, WindowLook::Plain, false, true, DesktopMove::ParkedStrip);
+        }
+        add("morph", WindowLook::Chips, false, false, DesktopMove::ParkedStrip);
+        for (const char* const animation :
+             {"none", "open", "morph", "tilt", "wobble", "pack open", "pack morph", "pack move"}) {
+            for (const DesktopMove move : {DesktopMove::Strip, DesktopMove::Peek}) {
+                add(animation, WindowLook::Plain, false, false, move, {.scale = 1.25}, ", scale 1.25");
+                add(animation, WindowLook::Decorated, false, false, move, {.scale = 1.25}, ", scale 1.25");
+            }
+            add(animation, WindowLook::Glass, false, false, DesktopMove::Strip, {.scale = 1.25}, ", scale 1.25");
+            const AnimationCase inPart{.part = RectI{0, 0, 140, PackScene::kHeight}};
+            add(animation, WindowLook::Plain, false, false, DesktopMove::Strip, inPart, ", part");
+            add(animation, WindowLook::Decorated, false, false, DesktopMove::Strip, inPart, ", part");
+            add(animation, WindowLook::Glass, false, false, DesktopMove::Strip, inPart, ", part");
+            add(animation, WindowLook::Decorated, false, false, DesktopMove::ParkedStrip, inPart, ", part");
+        }
+        add("morph to an output", WindowLook::Chips, false, false, DesktopMove::Peek, {.runsForMs = 200}, "");
+        add("morph to an output", WindowLook::Plain, false, false, DesktopMove::Peek, {.runsForMs = 200}, "");
+        add("crop", WindowLook::Chips, false, false, DesktopMove::Peek);
+        for (const char* const animation : {"none", "morph"}) {
+            // The chips are outside the part.
+            add(animation, WindowLook::Chips, false, false, DesktopMove::Strip,
+                {.part = RectI{150, 0, 90, PackScene::kHeight}}, ", part");
+        }
         add("none", WindowLook::Chips, false, false, DesktopMove::Strip);
         add("morph", WindowLook::Chips, false, false, DesktopMove::Strip);
         add("morph", WindowLook::Chips, false, false, DesktopMove::Switch);
@@ -1231,6 +1362,7 @@ private Q_SLOTS:
         QFETCH(const bool, isFloating);
         QFETCH(const bool, isHdr);
         QFETCH(const DesktopMove, move);
+        QFETCH(const AnimationCase, with);
 #ifndef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
         if (look == WindowLook::Glass || look == WindowLook::GlassPair) {
             QSKIP("Built without ext-background-effect-v1");
@@ -1242,7 +1374,7 @@ private Q_SLOTS:
             if (!window.scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
                 QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + window.scene.gpu.lastError()));
             }
-            desktops[i] = window.run(animation, look, isFloating, isHdr, i == 0 ? DesktopMove::None : move);
+            desktops[i] = window.run(animation, look, isFloating, isHdr, i == 0 ? DesktopMove::None : move, with);
         }
         const QByteArray difference = differenceOfDesktops(desktops[1], desktops[0]);
         if (!difference.isEmpty() && qEnvironmentVariableIsSet("PHOSPHOR_TEST_PICTURES")) {
@@ -1252,6 +1384,55 @@ private Q_SLOTS:
             desktops[1].picture.save(base + QStringLiteral("-moving.png"));
         }
         QVERIFY2(difference.isEmpty(), difference.constData());
+    }
+
+    /// The stack of a column can be higher than the output. The strip then has no place to show the window at.
+    void aMorphOfAWindowThatTheStackPushesOutStaysWithTheStrip()
+    {
+        AnimatedWindow window;
+        if (!window.scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + window.scene.gpu.lastError()));
+        }
+        Compositor& comp = window.scene.comp;
+        QVERIFY(window.open(QStringLiteral("morph"), WindowLook::Plain, false, false, 1.0));
+        QVERIFY(window.animate(QStringLiteral("morph")));
+        advanceSim(comp, window.scene.simNs, 400);
+        const RectI geometry = comp.views().hot(window.view)->geometry;
+        window.putInStrip({.view = window.view, .x = geometry.x, .y = geometry.y, .overflows = true});
+        const RectI before = comp.activeLayoutCrossfadeForView(window.view)->interpolatedRect();
+        QVERIFY(window.scroll({.output = window.scene.out}, {}, -60, RectI{5, 5000, geometry.width, geometry.height}));
+        advanceSim(comp, window.scene.simNs, 0);
+        QCOMPARE(comp.activeLayoutCrossfadeForView(window.view)->interpolatedRect(), before.translated(-60, 0));
+    }
+
+    /// A morph that replaces one whose target still glides starts where the strip shows the window.
+    void aMorphReplacesThatOfAParkedWindowAtItsPlaceInTheStrip()
+    {
+        AnimatedWindow window;
+        if (!window.scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + window.scene.gpu.lastError()));
+        }
+        Compositor& comp = window.scene.comp;
+        QVERIFY(window.open(QStringLiteral("morph"), WindowLook::Plain, false, false, 1.0));
+        QVERIFY(window.animate(QStringLiteral("morph")));
+        advanceSim(comp, window.scene.simNs, 900);
+        const RectI geometry = comp.views().hot(window.view)->geometry;
+        // The layout also moves the window by 20 in the strip, so its target glides there.
+        window.putInStrip({.view = window.view, .x = geometry.x, .y = geometry.y + 20});
+        const RectI parked{5, 5000, geometry.width, geometry.height};
+        QVERIFY(window.scroll({.output = window.scene.out}, {}, -60, parked));
+        advanceSim(comp, window.scene.simNs, 0);
+        advanceSim(comp, window.scene.simNs, 150);
+        const LayoutCrossfadeState* const first = comp.activeLayoutCrossfadeForView(window.view);
+        QVERIFY(first && first->pathDone && first->gliding);
+        const RectI shown =
+            first->interpolatedRect().translated(window.stripPlace.x - parked.x, window.stripPlace.y - parked.y);
+        QVERIFY(shown.y > geometry.y && shown.y < geometry.y + 20);
+        QVERIFY(comp.setViewGeometry(window.view, geometry, /*interactive=*/false));
+        const LayoutCrossfadeState* const second = comp.activeLayoutCrossfadeForView(window.view);
+        QVERIFY(second && !second->pathDone);
+        QCOMPARE(second->fromRect, shown);
+        QCOMPARE(second->toRect, geometry);
     }
 
     void allNinetyFourBundledAnimationPacksBakeOffMainThread()
