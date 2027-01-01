@@ -30,6 +30,9 @@ layout(std140, binding = 0) uniform ColorParams {
 
 layout(binding = 1) uniform sampler2D uTexture;
 
+// A highlight in an sRGB capture is halfway to white when it is this much brighter than the white of SDR content.
+const float kHalfWhiteExcess = 3.0;
+
 const float kPqM1 = 0.1593017578125;
 const float kPqM2 = 78.84375;
 const float kPqC1 = 0.8359375;
@@ -85,10 +88,12 @@ void main()
         // Tone-map HDR linear scene (BT.2020) to SDR sRGB (for 8-bit capture readback).
         mat3 primMat = mat3(primariesCol0.xyz, primariesCol1.xyz, primariesCol2.xyz);
         vec3 srgbLin = sanitizeNonNeg(primMat * lin);
-        float y = dot(srgbLin, vec3(0.2126, 0.7152, 0.0722));
-        if (y > 0.5) {
-            float mappedY = 0.5 + 0.5 * (1.0 - 0.5 / y);
-            srgbLin *= (mappedY / y);
+        // Colors up to the white of SDR content stay as they are. A highlight keeps its hue, and it gets closer to
+        // white the brighter it is, so its detail stays visible.
+        float brightest = max(srgbLin.r, max(srgbLin.g, srgbLin.b));
+        if (brightest > 1.0) {
+            float excess = brightest - 1.0;
+            srgbLin = mix(srgbLin / brightest, vec3(1.0), excess / (excess + kHalfWhiteExcess));
         }
         outRgb = srgbOetf(srgbLin);
         if ((flags.z & 1) != 0) {

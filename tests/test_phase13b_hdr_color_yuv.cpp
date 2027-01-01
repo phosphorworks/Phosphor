@@ -1462,7 +1462,8 @@ void Phase13bHdrColorYuvTest::hdrLinearCompositingAndToneMapping()
     const int capLow = capRedAt(20, 40);
     const int capMid = capRedAt(60, 40);
     const int capHigh = capRedAt(100, 40);
-    QVERIFY2(capLow > 80 && capLow < capMid && capMid < capHigh && capHigh <= 255,
+    // The middle and the high gray are above the white of SDR content, which is 255 in a capture. So both are white.
+    QVERIFY2(capLow > 80 && capLow < capMid && capMid == 255 && capHigh == 255,
              qPrintable(
                  QStringLiteral("Unexpected HDR->SDR capture luma: %1, %2, %3").arg(capLow).arg(capMid).arg(capHigh)));
 

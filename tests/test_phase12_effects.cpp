@@ -580,6 +580,9 @@ private Q_SLOTS:
     void aMorphFollowsTheBrightnessOfTheOutput();
     void aClosedWindowKeepsTheHighlightsOnAnHdrOutput();
     void theSidesOfTheCubeAreAsDarkOnAnHdrOutput();
+    void aCaptureOfAnHdrOutputHasTheColorsOfAnSdrOne_data();
+    void aCaptureOfAnHdrOutputHasTheColorsOfAnSdrOne();
+    void aCaptureOfAnHdrOutputShowsTheHighlights();
     void whiteIsAsBrightInEachViewOfTheDesktop_data();
     void whiteIsAsBrightInEachViewOfTheDesktop();
     void aTiltedMorphThatIsTooLargeForALayerIsSolid();
@@ -889,6 +892,17 @@ struct MorphPixels
     {
         QImage image;
         return renderer.captureOutput(comp, of.isValid() ? of : out, image) ? image : QImage{};
+    }
+
+    /// What a program gets that captures the screen. It is sRGB, also for an HDR output.
+    [[nodiscard]] QImage screenCapture()
+    {
+        const OutputHot& output = *comp.outputs().hot(out);
+        QImage image(output.pixelWidth, output.pixelHeight, QImage::Format_RGBA8888);
+        const ImageCaptureHooks& hooks = comp.imageCaptureHooks();
+        const bool ok = hooks.captureOutputRgba(hooks.userData, out, /*paintCursors=*/false, image.bits(),
+                                                image.width(), image.height(), static_cast<int>(image.bytesPerLine()));
+        return ok ? image : QImage{};
     }
 
     /// True if a repaint of the whole outputs gives the pictures that the partial one gave.
@@ -4899,6 +4913,73 @@ void Phase12EffectsTest::theSidesOfTheCubeAreAsDarkOnAnHdrOutput()
     QVERIFY(std::min(parts[0][0], parts[0][1]) < 0.9);
     for (TestToplevel& win : windows) {
         win.destroy();
+    }
+}
+
+void Phase12EffectsTest::aCaptureOfAnHdrOutputHasTheColorsOfAnSdrOne_data()
+{
+    QTest::addColumn<QColor>("color");
+    QTest::newRow("white") << QColor(255, 255, 255);
+    QTest::newRow("light gray") << QColor(220, 220, 220);
+    QTest::newRow("gray") << QColor(128, 128, 128);
+    QTest::newRow("orange") << QColor(255, 144, 32);
+    QTest::newRow("yellow") << QColor(255, 255, 0);
+    QTest::newRow("blue") << QColor(0, 0, 255);
+}
+
+void Phase12EffectsTest::aCaptureOfAnHdrOutputHasTheColorsOfAnSdrOne()
+{
+    QFETCH(const QColor, color);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    scene.comp.setBackgroundColor({color.redF(), color.greenF(), color.blueF(), 1.0f});
+    for (const bool hdr : {false, true}) {
+        QVERIFY(scene.comp.setOutputHdr(scene.out, hdr));
+        QVERIFY(scene.frame(hdr ? 60 : 0, true));
+        const QColor shown = scene.screenCapture().pixelColor(320, 240);
+        QVERIFY2(std::abs(shown.red() - color.red()) <= 1 && std::abs(shown.green() - color.green()) <= 1
+                     && std::abs(shown.blue() - color.blue()) <= 1,
+                 qPrintable(QStringLiteral("%1: captured %2, wanted %3")
+                                .arg(hdr ? QStringLiteral("HDR") : QStringLiteral("SDR"), shown.name(), color.name())));
+    }
+}
+
+void Phase12EffectsTest::aCaptureOfAnHdrOutputShowsTheHighlights()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    QVERIFY(comp.setOutputHdr(scene.out, true));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 240, 200, 0xFF000000u));
+    QVERIFY(comp.setViewGeometry(comp.views().ids().front(), RectI{80, 80, 240, 200}, false));
+    for (const SurfaceId id : comp.surfaces().ids()) {
+        comp.surfaces().hot(id)->committed.hasColorDescription = true;
+        comp.surfaces().hot(id)->committed.colorDescription =
+            makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
+    }
+    // Orange in PQ, from about the white of SDR to five times as bright. Each step stays different, and it stays
+    // orange.
+    QColor before;
+    std::uint64_t ms = 0;
+    for (const std::uint32_t argb : {0xFF947050u, 0xFFA07858u, 0xFFB08860u, 0xFFC09870u}) {
+        scene.recolor(win, argb);
+        QVERIFY(scene.frame(ms += 60, true));
+        const QColor shown = scene.screenCapture().pixelColor(200, 180);
+        QCOMPARE_GT(shown.red(), shown.green());
+        QCOMPARE_GT(shown.green(), shown.blue());
+        if (before.isValid()) {
+            QCOMPARE_GE(shown.red(), before.red());
+            QCOMPARE_GT(shown.green(), before.green());
+            QCOMPARE_GT(shown.blue(), before.blue());
+        }
+        before = shown;
     }
 }
 
