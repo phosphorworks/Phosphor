@@ -27272,6 +27272,130 @@ return plugin
         QVERIFY(!f.placement->runPlacementAction(QStringLiteral("promote"), output));
     }
 
+    /// The engine has no tile for a modal dialog. Its steps and its main window start at the window of the dialog.
+    void testTilesGoOnFromAModalDialog()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-modal")));
+        QVERIFY(
+            f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        QVERIFY(f.settle());
+        std::array<ViewId, 4> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.modal", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        const auto [main, window, last, dialog] = views;
+        const XdgToplevelId toplevel = f.comp.views().hot(dialog)->toplevel;
+        f.comp.setToplevelParent(toplevel, f.comp.views().hot(window)->toplevel);
+        f.comp.setToplevelDialog(toplevel, true);
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.isViewTiled(dialog));
+        QVERIFY(f.comp.isViewTiled(window));
+
+        using PhosphorEngineRuntime::NavigationDirection;
+        const auto stepFromWindow = [&](NavigationDirection direction) {
+            f.comp.focusView(main);
+            (void)f.settle();
+            f.comp.focusView(window);
+            (void)f.settle();
+            Q_EMIT f.placement->runtime()->shortcutManager()->focusZoneRequested(direction);
+            (void)f.settle();
+            return f.comp.activeView();
+        };
+        const std::array directions{NavigationDirection::Left, NavigationDirection::Right, NavigationDirection::Up,
+                                    NavigationDirection::Down};
+        std::array<ViewId, 4> plain;
+        std::ranges::transform(directions, plain.begin(), stepFromWindow);
+        QVERIFY(std::ranges::contains(plain, last));
+        f.comp.setToplevelModal(toplevel, true);
+        QVERIFY(f.settle());
+        for (std::size_t i = 0; i < directions.size(); ++i) {
+            QCOMPARE(stepFromWindow(directions[i]), plain[i] == window ? dialog : plain[i]);
+        }
+
+        // The user used another window last.
+        const RectI mainTile = f.comp.views().hot(main)->geometry;
+        f.comp.raiseView(last);
+        f.comp.focusView(last);
+        QVERIFY(f.settle());
+        f.comp.focusView(window);
+        QCOMPARE(f.comp.activeView(), dialog);
+        QVERIFY(f.placement->runPlacementAction(QStringLiteral("promote"), f.comp.outputs().ids().front()));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(window)->geometry, mainTile);
+        QCOMPARE(f.comp.activeView(), dialog);
+    }
+
+    /// The mode of the workspace changes while the modal dialog of a window below another one has the focus.
+    void testANewModeStartsAtTheWindowOfAModalDialog()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-modal-mode")));
+        QVERIFY(
+            f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        QVERIFY(f.settle());
+        std::array<ViewId, 4> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.modal", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        const auto [main, window, last, dialog] = views;
+        const XdgToplevelId toplevel = f.comp.views().hot(dialog)->toplevel;
+        f.comp.setToplevelParent(toplevel, f.comp.views().hot(window)->toplevel);
+        f.comp.setToplevelDialog(toplevel, true);
+        f.comp.setToplevelModal(toplevel, true);
+        QVERIFY(f.settle());
+        f.comp.raiseView(last);
+        f.comp.focusView(window);
+        QCOMPARE(f.comp.activeView(), dialog);
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.activeView(), dialog);
+        Q_EMIT f.placement->runtime()->shortcutManager()->focusZoneRequested(
+            PhosphorEngineRuntime::NavigationDirection::Left);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.activeView(), main);
+    }
+
+    void testAClosedModalDialogGivesTheFocusBack_data()
+    {
+        QTest::addColumn<bool>("goesOn");
+        QTest::newRow("the role ends just before the window") << false;
+        QTest::newRow("the window goes on without the role") << true;
+    }
+    /// Qt ends the dialog role, and with it the modal state, before it closes the window.
+    void testAClosedModalDialogGivesTheFocusBack()
+    {
+        QFETCH(const bool, goesOn);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-modal-role")));
+        QVERIFY(f.client.wmDialog != nullptr);
+        std::array<ViewId, 3> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.modal", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        const auto [parent, other, dialog] = views;
+        xdg_toplevel_set_parent(f.windows[2].toplevel, f.windows[0].toplevel);
+        xdg_dialog_v1* const role = xdg_wm_dialog_v1_get_xdg_dialog(f.client.wmDialog, f.windows[2].toplevel);
+        xdg_dialog_v1_set_modal(role);
+        f.client.pump(f.comp);
+        QVERIFY(f.settle());
+        f.comp.raiseView(other);
+        f.comp.focusView(parent);
+        QCOMPARE(f.comp.activeView(), dialog);
+        QCOMPARE(f.comp.raiseOrder().back(), other);
+
+        xdg_dialog_v1_destroy(role);
+        if (goesOn) {
+            QVERIFY(f.windows[2].commitSize(f.client, f.comp, 300, 200, f.windows[2].lastConfigureSerial));
+        }
+        f.windows[2].destroy();
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.activeView(), goesOn ? other : parent);
+    }
+
     /// The engine knows the workspace of an output before the user changes it there.
     void testEngineKnowsTheWorkspaceOfANewOutput()
     {

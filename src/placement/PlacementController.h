@@ -1058,6 +1058,8 @@ private:
     [[nodiscard]] RectI fitToClientLimits(ViewId id, const RectI& content) const;
     /// The view that holds the tile of @p id in the engines: the first tab of its group, or @p id itself.
     [[nodiscard]] ViewId tileHolderFor(ViewId id) const;
+    /// The engine has no tile for a modal dialog. This is the window with a tile that the dialog blocks, or @p id.
+    [[nodiscard]] ViewId tiledWindowFor(ViewId id) const;
     /// True for a tab that left its group just now and needs no move of a tile to @p screen: the tile of the group is
     /// there already, or the tab gets its own when the change of the group arrives.
     [[nodiscard]] bool leftGroupWithTileOn(ViewId id, const QString& screen) const;

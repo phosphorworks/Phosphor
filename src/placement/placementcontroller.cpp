@@ -7541,11 +7541,13 @@ void PlacementController::handleViewFocusChanged(ViewId id)
     if (m_compositor && m_runtime && id.isValid()) {
         if (const ViewCold* const vc = m_compositor->views().cold(id)) {
             // The engine shortcuts act on the window that is active here, and the engine knows a tab group by the
-            // tab that holds its tile.
-            const ViewId holderId = tileHolderFor(id);
+            // tab that holds its tile. From a modal dialog, the steps to another tile start at the window that it
+            // blocks.
+            const ViewId tiled = tiledWindowFor(id);
+            const ViewId holderId = tileHolderFor(tiled);
             const ViewCold* const holder = m_compositor->views().cold(holderId);
             const QString stableId = utf8ToQString(holder ? holder->stableId : vc->stableId);
-            QString screenId = engineScreenForView(id);
+            QString screenId = engineScreenForView(tiled);
             if (m_screenChangeHandler && m_screenChangeHandler->isScreenChangeInProgress()) {
                 if (const auto pendingIt = m_pendingOutputMoves.constFind(holderId.raw);
                     pendingIt != m_pendingOutputMoves.cend()) {
@@ -7561,7 +7563,7 @@ void PlacementController::handleViewFocusChanged(ViewId id)
                 wt->windowActivated(stableId, screenId);
             }
             if (auto* ts = m_runtime->tilingService()) {
-                ts->notifyWindowFocused(engineWindowIdForView(id), screenId);
+                ts->notifyWindowFocused(engineWindowIdForView(tiled), screenId);
             }
         }
     }
@@ -8422,6 +8424,23 @@ ViewId PlacementController::tileHolderFor(ViewId id) const
     return group && !group->views.empty() ? group->views.front() : id;
 }
 
+ViewId PlacementController::tiledWindowFor(ViewId id) const
+{
+    const auto hasTile = [this](ViewId view) {
+        const EnginePlace place = enginePlaceFor(view);
+        return place.isHeld && place.isTiling() && m_compositor->isViewVisibleOnActiveWorkspace(view);
+    };
+    // The count ends a ring of parents.
+    ViewId window = id;
+    for (std::size_t i = 0; m_compositor && window.isValid() && i < m_compositor->views().size(); ++i) {
+        if (hasTile(window)) {
+            return window;
+        }
+        window = m_compositor->windowBlockedBy(window);
+    }
+    return id;
+}
+
 bool PlacementController::leftGroupWithTileOn(ViewId id, const QString& screen) const
 {
     const ViewHot* const vh = m_compositor ? m_compositor->views().hot(id) : nullptr;
@@ -8580,8 +8599,9 @@ void PlacementController::announceOpenWindows(const QSet<QString>& screens, cons
         }
     }
     // Each open makes its window the current one of the engine, so the last one is current now. The window that has the
-    // focus must be the current one: a scrolling screen shows the column of that window.
-    const ViewId active = m_compositor->activeView();
+    // focus must be the current one: a scrolling screen shows the column of that window. The engine has no tile for a
+    // modal dialog, so the window that it blocks counts.
+    const ViewId active = tiledWindowFor(m_compositor->activeView());
     if (auto* const tiling = m_runtime->tilingService(); tiling && opened && m_compositor->views().cold(active)) {
         const QString screenId = engineScreenForView(active);
         // The engine makes this window its current one, so it must be one that shows.
@@ -9484,6 +9504,8 @@ bool PlacementController::runPlacementAction(const QString& action, OutputId out
     };
     if (here(m_compositor->activeView())) {
         target = m_compositor->activeView();
+    } else if (const ViewId tiled = tiledWindowFor(m_compositor->activeView()); here(tiled)) {
+        target = tiled;
     } else {
         const auto& order = m_compositor->raiseOrder();
         const auto it = std::find_if(order.rbegin(), order.rend(), here);

@@ -4182,6 +4182,18 @@ private Q_SLOTS:
         };
         comp.focusView(view);
         QCOMPARE(set("urgent", true), QStringLiteral("NOT_SUPPORTED"));
+        {
+            // The user is at the window with its modal dialog too.
+            LockTest::Window dialogWindow(f.s.oldClient, "dialog");
+            dialogWindow.setParent(*f.s.oldWindow);
+            const ViewId dialog = f.s.map(f.s.oldClient, dialogWindow);
+            comp.setToplevelModal(comp.views().hot(dialog)->toplevel, true);
+            comp.focusView(view);
+            QCOMPARE(comp.activeView(), dialog);
+            QCOMPARE(set("urgent", true), QStringLiteral("NOT_SUPPORTED"));
+            QVERIFY(!comp.views().hot(view)->urgent);
+        }
+        f.s.pump();
         comp.focusView(ViewId{});
         QCOMPARE(set("urgent", true), QString());
         QCOMPARE(set("noBorder", true), QString());

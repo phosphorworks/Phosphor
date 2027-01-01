@@ -137,7 +137,7 @@ void XdgDialogGlobal::getXdgDialog(wl_client* client, wl_resource* resource, std
         }
         XdgDialogGlobal* const owner = b->owner;
         if (b->compositor && b->toplevel.isValid()) {
-            b->compositor->setToplevelModal(b->toplevel, false);
+            b->compositor->setToplevelModal(b->toplevel, false, /*roleEnds=*/true);
             b->compositor->setToplevelDialog(b->toplevel, false);
         }
         if (owner) {

@@ -213,6 +213,446 @@ private Q_SLOTS:
         QVERIFY(!comp.scene().hot(top)->nextSibling.isValid());
     }
 
+    void aModalDialogTakesTheFocusOfItsWindow_data()
+    {
+        QTest::addColumn<QString>("way");
+        for (const char* const way :
+             {"a click", "a click that raises nothing", "a motion", "the window switch", "a program", "the dock"}) {
+            QTest::newRow(way) << QString::fromLatin1(way);
+        }
+    }
+    /// The client ignores the input of a window with a modal dialog, so the keyboard must go to the dialog.
+    void aModalDialogTakesTheFocusOfItsWindow()
+    {
+        QFETCH(const QString, way);
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.openNew());
+        Compositor& comp = s.comp;
+        FocusConfig config = comp.input().focusConfig();
+        config.raiseOnClick = way != QStringLiteral("a click that raises nothing");
+        config.policy = way == QStringLiteral("a motion") ? FocusPolicy::FollowMouse : FocusPolicy::Click;
+        config.focusFollowsMouseDelayMs = 0;
+        comp.setFocusConfig(config);
+        QVERIFY(comp.setViewGeometry(s.oldView, RectI{100, 100, 300, 200}));
+        Window dialogWindow(s.oldClient, "dialog");
+        dialogWindow.setParent(*s.oldWindow);
+        const ViewId dialog = s.map(s.oldClient, dialogWindow);
+        QVERIFY(comp.setViewGeometry(dialog, RectI{100, 400, 300, 200}));
+        s.pump();
+        const auto goToWindow = [&]() {
+            bringToFront(comp, s.newView);
+            s.pump();
+            QCOMPARE(comp.activeView(), s.newView);
+            comp.injectPointerMotionAbsolute(1, 20.0, 700.0);
+            if (way.startsWith(QStringLiteral("a click"))) {
+                comp.injectPointerMotionAbsolute(2, 200.0, 200.0);
+                comp.injectPointerButton(3, BTN_LEFT, true);
+                comp.injectPointerButton(4, BTN_LEFT, false);
+            } else if (way == QStringLiteral("a motion")) {
+                comp.injectPointerMotionAbsolute(2, 200.0, 200.0);
+                s.advance(Second);
+                comp.advanceInputTimers(s.nowNs);
+            } else if (way == QStringLiteral("the window switch")) {
+                // Without a held key, one step chooses the next window of the list at once.
+                for (int step = 1; step < 4 && comp.activeView() == s.newView; ++step) {
+                    QVERIFY(comp.stepWindowSwitch(step, false));
+                }
+            } else if (way == QStringLiteral("a program")) {
+                // The request needs a click of the user in the window that asks.
+                comp.injectPointerMotionAbsolute(2, 800.0, 200.0);
+                comp.injectPointerButton(3, BTN_LEFT, true);
+                comp.injectPointerButton(4, BTN_LEFT, false);
+                s.pump();
+                s.oldWindow->askForFocus(comp, s.newWindow.get());
+            } else {
+                QVERIFY(comp.showAndFocusView(s.oldView));
+            }
+            s.pump();
+        };
+        // Without the modal state, the window takes the focus.
+        bringToFront(comp, s.oldView);
+        goToWindow();
+        QCOMPARE(comp.activeView(), s.oldView);
+
+        comp.setToplevelModal(comp.views().hot(dialog)->toplevel, true);
+        goToWindow();
+        QCOMPARE(comp.activeView(), dialog);
+        QCOMPARE(comp.input().keyboardFocus(), s.surfaceOf(dialog));
+
+        comp.setToplevelModal(comp.views().hot(dialog)->toplevel, false);
+        bringToFront(comp, s.oldView);
+        goToWindow();
+        QCOMPARE(comp.activeView(), s.oldView);
+    }
+
+    void theLastModalDialogOfAChainTakesTheFocus()
+    {
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.openNew());
+        Compositor& comp = s.comp;
+        const auto setModal = [&comp](ViewId view, bool modal) {
+            comp.setToplevelModal(comp.views().hot(view)->toplevel, modal);
+        };
+        Window firstWindow(s.oldClient, "first");
+        firstWindow.setParent(*s.oldWindow);
+        const ViewId first = s.map(s.oldClient, firstWindow);
+        Window secondWindow(s.oldClient, "second");
+        secondWindow.setParent(firstWindow);
+        const ViewId second = s.map(s.oldClient, secondWindow);
+        setModal(first, true);
+        setModal(second, true);
+        bringToFront(comp, s.newView);
+        bringToFront(comp, s.oldView);
+        QCOMPARE(comp.activeView(), second);
+        bringToFront(comp, first);
+        QCOMPARE(comp.activeView(), second);
+
+        // A dialog of the dialog that is not modal blocks nothing.
+        setModal(second, false);
+        bringToFront(comp, s.oldView);
+        QCOMPARE(comp.activeView(), first);
+
+        // The ends of the chain give the focus back in turn, also with another window in front of the parent.
+        setModal(second, true);
+        bringToFront(comp, s.newView);
+        comp.focusView(second);
+        secondWindow.close();
+        s.pump();
+        QCOMPARE(comp.activeView(), first);
+        bringToFront(comp, s.newView);
+        comp.focusView(first);
+        // Qt ends the dialog role, and with it the modal state, before it closes the window.
+        comp.setToplevelModal(comp.views().hot(first)->toplevel, false, /*roleEnds=*/true);
+        firstWindow.close();
+        s.pump();
+        QCOMPARE(comp.activeView(), s.oldView);
+    }
+
+    /// A dialog that is no longer modal closes as each other window.
+    void aDialogThatIsNotModalAnyMoreGivesNothingBack()
+    {
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.openNew());
+        Compositor& comp = s.comp;
+        Window dialogWindow(s.oldClient, "dialog");
+        dialogWindow.setParent(*s.oldWindow);
+        const ViewId dialog = s.map(s.oldClient, dialogWindow);
+        comp.setToplevelModal(comp.views().hot(dialog)->toplevel, true);
+        comp.setToplevelModal(comp.views().hot(dialog)->toplevel, false);
+        bringToFront(comp, s.newView);
+        comp.focusView(dialog);
+        dialogWindow.close();
+        s.pump();
+        QCOMPARE(comp.activeView(), s.newView);
+    }
+
+    /// A window does not lose the focus to a dialog that the user cannot see.
+    void aHiddenModalDialogDoesNotTakeTheFocus()
+    {
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.openNew());
+        Compositor& comp = s.comp;
+        Window dialogWindow(s.oldClient, "dialog");
+        dialogWindow.setParent(*s.oldWindow);
+        const ViewId dialog = s.map(s.oldClient, dialogWindow);
+        comp.setToplevelModal(comp.views().hot(dialog)->toplevel, true);
+        bringToFront(comp, s.oldView);
+        QCOMPARE(comp.activeView(), dialog);
+
+        QVERIFY(comp.setViewMinimized(dialog, true));
+        bringToFront(comp, s.newView);
+        bringToFront(comp, s.oldView);
+        QCOMPARE(comp.activeView(), s.oldView);
+        QVERIFY(comp.setViewMinimized(dialog, false));
+
+        const WorkspaceId here = comp.views().hot(s.oldView)->workspace;
+        const WorkspaceId other = comp.createWorkspace("other");
+        QVERIFY(other.isValid() && other != here);
+        QVERIFY(comp.moveViewToWorkspace(dialog, other));
+        QVERIFY(comp.isViewVisibleOnActiveWorkspace(s.oldView));
+        bringToFront(comp, s.newView);
+        bringToFront(comp, s.oldView);
+        QCOMPARE(comp.activeView(), s.oldView);
+    }
+
+    /// The parent can come after the modal state, and it can close first.
+    void aModalDialogFollowsItsParent()
+    {
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.openNew());
+        Compositor& comp = s.comp;
+        Window dialogWindow(s.oldClient, "dialog");
+        const ViewId dialog = s.map(s.oldClient, dialogWindow);
+        comp.setToplevelModal(comp.views().hot(dialog)->toplevel, true);
+        bringToFront(comp, s.oldView);
+        QCOMPARE(comp.activeView(), s.oldView);
+
+        dialogWindow.setParent(*s.oldWindow);
+        s.pump();
+        bringToFront(comp, s.newView);
+        bringToFront(comp, s.oldView);
+        QCOMPARE(comp.activeView(), dialog);
+
+        s.oldWindow->close();
+        s.pump();
+        QCOMPARE(comp.activeView(), dialog);
+        bringToFront(comp, s.newView);
+        QCOMPARE(comp.activeView(), s.newView);
+    }
+
+    void aModalDialogTakesThePlaceOfItsWindowInTheSwitch()
+    {
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.openNew());
+        Compositor& comp = s.comp;
+        const ViewId parent = s.oldView;
+        Window otherWindow(s.newClient, "other");
+        const ViewId other = s.map(s.newClient, otherWindow);
+        Window dialogWindow(s.oldClient, "dialog");
+        dialogWindow.setParent(*s.oldWindow);
+        const ViewId dialog = s.map(s.oldClient, dialogWindow);
+        // The dialog was used before the other windows.
+        for (const ViewId view : {dialog, other, parent, s.newView}) {
+            bringToFront(comp, view);
+        }
+        const auto listed = [&comp]() {
+            // A held key keeps the list open.
+            comp.injectKey(1, KEY_LEFTALT, true);
+            const Order views = comp.stepWindowSwitch(1, false) ? comp.windowSwitch().views : Order{};
+            comp.endWindowSwitch(false);
+            comp.injectKey(2, KEY_LEFTALT, false);
+            return views;
+        };
+        QCOMPARE(listed(), (Order{s.newView, parent, other, dialog}));
+
+        const XdgToplevelId toplevel = comp.views().hot(dialog)->toplevel;
+        comp.setToplevelModal(toplevel, true);
+        QCOMPARE(listed(), (Order{s.newView, dialog, other}));
+
+        // A minimized window has no entry of its own either.
+        QVERIFY(comp.setViewMinimized(parent, true));
+        QCOMPARE(listed(), (Order{s.newView, dialog, other}));
+        QVERIFY(comp.setViewMinimized(parent, false));
+
+        // The dialog goes away while the list is open.
+        comp.injectKey(3, KEY_LEFTALT, true);
+        QVERIFY(comp.stepWindowSwitch(1, false));
+        QCOMPARE(comp.windowSwitch().current, std::size_t{1});
+        QVERIFY(comp.setViewMinimized(dialog, true));
+        QCOMPARE(comp.windowSwitch().views, (Order{s.newView, parent, other, dialog}));
+        QCOMPARE(comp.windowSwitch().current, std::size_t{1});
+        comp.endWindowSwitch(false);
+        comp.injectKey(4, KEY_LEFTALT, false);
+        QVERIFY(comp.setViewMinimized(dialog, false));
+
+        // A dialog that the user cannot see does not stand for its window.
+        QVERIFY(comp.setViewMinimized(dialog, true));
+        QCOMPARE(listed(), (Order{s.newView, parent, other, dialog}));
+        QVERIFY(comp.setViewMinimized(dialog, false));
+        const WorkspaceId elsewhere = comp.createWorkspace("other");
+        QVERIFY(elsewhere.isValid());
+        QVERIFY(comp.moveViewToWorkspace(dialog, elsewhere));
+        bringToFront(comp, s.newView);
+        QCOMPARE(listed(), (Order{s.newView, parent, other}));
+    }
+
+    void aWindowStaysInTheSwitchWhenItsDialogsClose_data()
+    {
+        QTest::addColumn<bool>("isChain");
+        QTest::newRow("a dialog of the dialog") << true;
+        QTest::newRow("two dialogs of the window") << false;
+    }
+    void aWindowStaysInTheSwitchWhenItsDialogsClose()
+    {
+        QFETCH(const bool, isChain);
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.openNew());
+        Compositor& comp = s.comp;
+        Window firstWindow(s.oldClient, "first");
+        firstWindow.setParent(*s.oldWindow);
+        const ViewId first = s.map(s.oldClient, firstWindow);
+        Window secondWindow(s.oldClient, "second");
+        secondWindow.setParent(isChain ? firstWindow : *s.oldWindow);
+        const ViewId second = s.map(s.oldClient, secondWindow);
+        for (const ViewId view : {s.oldView, first, second, s.newView}) {
+            bringToFront(comp, view);
+        }
+        comp.setToplevelModal(comp.views().hot(first)->toplevel, true);
+        comp.setToplevelModal(comp.views().hot(second)->toplevel, true);
+        comp.injectKey(1, KEY_LEFTALT, true);
+        QVERIFY(comp.stepWindowSwitch(1, false));
+        QCOMPARE(comp.windowSwitch().views.at(1), second);
+        QVERIFY(!std::ranges::contains(comp.windowSwitch().views, s.oldView));
+        // The switcher reads the list after each change.
+        secondWindow.close();
+        s.pump();
+        QCOMPARE(comp.windowSwitch().views, (Order{s.newView, first}));
+        firstWindow.close();
+        s.pump();
+        QCOMPARE(comp.windowSwitch().views, (Order{s.newView, s.oldView}));
+        comp.endWindowSwitch(false);
+        comp.injectKey(2, KEY_LEFTALT, false);
+    }
+
+    /// The user is at a window when its modal dialog has the focus.
+    void aWindowAsksForNoAttentionWhileItsModalDialogIsActive()
+    {
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.openNew());
+        Compositor& comp = s.comp;
+        Window dialogWindow(s.oldClient, "dialog");
+        dialogWindow.setParent(*s.oldWindow);
+        const ViewId dialog = s.map(s.oldClient, dialogWindow);
+        comp.setToplevelModal(comp.views().hot(dialog)->toplevel, true);
+        bringToFront(comp, s.newView);
+        const auto isUrgent = [&]() {
+            return comp.views().hot(s.oldView)->urgent;
+        };
+        QVERIFY(comp.setViewUrgent(s.oldView, true));
+        QVERIFY(comp.showAndFocusView(s.oldView));
+        QCOMPARE(comp.activeView(), dialog);
+        QVERIFY(!isUrgent());
+
+        // The active window becomes a modal dialog of the window after the mark.
+        const XdgToplevelId toplevel = comp.views().hot(dialog)->toplevel;
+        comp.setToplevelModal(toplevel, false);
+        QVERIFY(comp.setViewUrgent(s.oldView, true));
+        comp.setToplevelModal(toplevel, true);
+        QVERIFY(!isUrgent());
+        comp.setToplevelParent(toplevel, {});
+        QVERIFY(comp.setViewUrgent(s.oldView, true));
+        comp.setToplevelParent(toplevel, comp.views().hot(s.oldView)->toplevel);
+        QVERIFY(!isUrgent());
+        QCOMPARE(comp.activeView(), dialog);
+
+        // A request without a click of the user.
+        s.oldWindow->askForFocus(comp);
+        QCOMPARE(comp.activeView(), dialog);
+        QVERIFY(!isUrgent());
+
+        // The user is in the dialog that came to the front first.
+        Window secondWindow(s.oldClient, "second");
+        secondWindow.setParent(*s.oldWindow);
+        const ViewId second = s.map(s.oldClient, secondWindow);
+        comp.setToplevelModal(comp.views().hot(second)->toplevel, true);
+        comp.raiseView(second);
+        comp.focusView(dialog);
+        QCOMPARE(comp.activeView(), dialog);
+        s.oldWindow->askForFocus(comp);
+        QCOMPARE(comp.activeView(), dialog);
+        QVERIFY(!isUrgent());
+        bringToFront(comp, s.newView);
+        s.oldWindow->askForFocus(comp);
+        QCOMPARE(comp.activeView(), s.newView);
+        QVERIFY(isUrgent());
+    }
+
+    /// The dialog of another program gets its parent over xdg-foreign, maybe after it has the focus.
+    void aForeignParentEndsTheMarkOfAWindow()
+    {
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.openNew());
+        Compositor& comp = s.comp;
+        bringToFront(comp, s.newView);
+        const XdgToplevelId dialog = comp.views().hot(s.newView)->toplevel;
+        comp.setToplevelModal(dialog, true);
+        QVERIFY(comp.setViewUrgent(s.oldView, true));
+        comp.setForeignParent(dialog, comp.views().hot(s.oldView)->toplevel);
+        QVERIFY(!comp.views().hot(s.oldView)->urgent);
+        QCOMPARE(comp.activeView(), s.newView);
+        QVERIFY(!comp.setViewUrgent(s.oldView, true));
+    }
+
+    void aChainOfDialogsEndsTheMarkOfEachWindow()
+    {
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.openNew());
+        Compositor& comp = s.comp;
+        Window middleWindow(s.oldClient, "middle");
+        middleWindow.setParent(*s.oldWindow);
+        const ViewId middle = s.map(s.oldClient, middleWindow);
+        Window lastWindow(s.oldClient, "last");
+        lastWindow.setParent(middleWindow);
+        const ViewId last = s.map(s.oldClient, lastWindow);
+        bringToFront(comp, last);
+        QCOMPARE(comp.activeView(), last);
+        const XdgToplevelId middleToplevel = comp.views().hot(middle)->toplevel;
+        const auto isUrgent = [&comp](ViewId view) {
+            return comp.views().hot(view)->urgent;
+        };
+        comp.setToplevelModal(middleToplevel, true);
+        QVERIFY(comp.setViewUrgent(s.oldView, true));
+        QVERIFY(comp.setViewUrgent(middle, true));
+        comp.setToplevelModal(comp.views().hot(last)->toplevel, true);
+        QVERIFY(!isUrgent(middle));
+        QVERIFY(!isUrgent(s.oldView));
+
+        // The link in the middle changes, and the active dialog does not.
+        comp.setToplevelModal(middleToplevel, false);
+        QVERIFY(comp.setViewUrgent(s.oldView, true));
+        comp.setToplevelModal(middleToplevel, true);
+        QVERIFY(!isUrgent(s.oldView));
+        QCOMPARE(comp.activeView(), last);
+    }
+
+    /// One step from the dialog goes to another window, and not back to the dialog.
+    void aQuickSwitchLeavesAModalDialog()
+    {
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.openNew());
+        Compositor& comp = s.comp;
+        Window dialogWindow(s.oldClient, "dialog");
+        dialogWindow.setParent(*s.oldWindow);
+        const ViewId dialog = s.map(s.oldClient, dialogWindow);
+        bringToFront(comp, s.newView);
+        bringToFront(comp, s.oldView);
+        bringToFront(comp, dialog);
+        comp.setToplevelModal(comp.views().hot(dialog)->toplevel, true);
+        QVERIFY(comp.stepWindowSwitch(1, false));
+        QCOMPARE(comp.activeView(), s.newView);
+        QVERIFY(comp.stepWindowSwitch(1, false));
+        QCOMPARE(comp.activeView(), dialog);
+    }
+
+    /// The steps do not stop at a window that gives the focus back to its dialog.
+    void theFocusStepsLeaveAModalDialog()
+    {
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.openNew());
+        Compositor& comp = s.comp;
+        QVERIFY(comp.setViewGeometry(s.oldView, RectI{400, 100, 200, 200}));
+        Window dialogWindow(s.oldClient, "dialog");
+        dialogWindow.setParent(*s.oldWindow);
+        const ViewId dialog = s.map(s.oldClient, dialogWindow);
+        QVERIFY(comp.setViewGeometry(dialog, RectI{100, 100, 200, 200}));
+        comp.setToplevelModal(comp.views().hot(dialog)->toplevel, true);
+        s.pump();
+        bringToFront(comp, s.newView);
+        bringToFront(comp, s.oldView);
+        QCOMPARE(comp.activeView(), dialog);
+        QVERIFY(comp.focusAdjacentView(1));
+        QCOMPARE(comp.activeView(), s.newView);
+        QVERIFY(comp.focusAdjacentView(1));
+        QCOMPARE(comp.activeView(), dialog);
+        QVERIFY(comp.focusLastView());
+        QCOMPARE(comp.activeView(), s.newView);
+        bringToFront(comp, dialog);
+        QVERIFY(comp.focusViewInDirection(WorkspaceDirection::Right));
+        QCOMPARE(comp.activeView(), s.newView);
+    }
+
     /// An X11 client can make a ring of parents. No window of the ring is the dialog, but a dialog of it stays in
     /// front.
     void aRingOfParentsKeepsItsDialogs()

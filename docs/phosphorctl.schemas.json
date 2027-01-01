@@ -10269,7 +10269,7 @@
                         },
                         {
                             "code": "NOT_SUPPORTED",
-                            "description": "The window has no content yet, window rules cannot change it, it decides about its border itself, or it has the focus and cannot be urgent."
+                            "description": "The window has no content yet, window rules cannot change it, it decides about its border itself, or it or its modal dialog has the focus, so it cannot be urgent."
                         }
                     ],
                     "lockClass": "refused",

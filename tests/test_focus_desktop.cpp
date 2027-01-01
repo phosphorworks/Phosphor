@@ -471,6 +471,42 @@ private Q_SLOTS:
         QCOMPARE(s.comp.activeView(), s.oldView);
     }
 
+    void aMotionInAWindowWithAModalDialogDoesNotTakeTheKeyboard_data()
+    {
+        addPointerRows();
+    }
+    void aMotionInAWindowWithAModalDialogDoesNotTakeTheKeyboard()
+    {
+        QFETCH(const int, policy);
+        QFETCH(const unsigned, layer);
+        QFETCH(const unsigned, delayMs);
+        Session s;
+        QVERIFY(s.init());
+        Window dialogWindow(s.oldClient, "dialog");
+        dialogWindow.setParent(*s.oldWindow);
+        const ViewId dialog = s.map(s.oldClient, dialogWindow);
+        QVERIFY(s.comp.setViewGeometry(dialog, RectI{700, 100, 300, 200}));
+        s.comp.setToplevelModal(s.comp.views().hot(dialog)->toplevel, true);
+        const Desktop surface(s, layer, 0, true, layer == Background ? 720 : 40);
+        setPolicy(s, static_cast<FocusPolicy>(policy), delayMs);
+        s.comp.injectPointerMotionAbsolute(2, 200.0, 200.0);
+        s.advance(Second);
+        s.comp.focusView(s.oldView);
+        QCOMPARE(s.comp.activeView(), dialog);
+        if (layer == Background) {
+            QVERIFY(run(s, "focus-desktop"));
+        } else {
+            s.comp.seat().setKeyboardFocus(surface.id);
+        }
+        QCOMPARE(s.comp.input().keyboardFocus(), surface.id);
+        s.comp.injectPointerMotionAbsolute(3, 200.1, 200.0);
+        s.advance(Second);
+        s.comp.injectPointerMotionAbsolute(4, 260.0, 240.0);
+        s.advance(Second);
+        QCOMPARE(s.comp.input().keyboardFocus(), surface.id);
+        QCOMPARE(s.comp.activeView(), dialog);
+    }
+
     void thePointerThatComesBackGivesTheWindowTheKeyboard_data()
     {
         addPointerRows();
