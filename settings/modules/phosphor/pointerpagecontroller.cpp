@@ -29,7 +29,9 @@ constexpr double kMaxScrollFactor = 10.0;
 constexpr double kMinTabletPressureGamma = 0.25;
 constexpr double kMaxTabletPressureGamma = 4.0;
 constexpr int kMaxScrollButton = 767;
-constexpr double kFloatEps = 1e-4;
+// Only the last digits of a sum. A row has the mark of a changed value for each larger difference, so a reset must
+// see it too.
+constexpr double kFloatEps = 1e-9;
 
 [[nodiscard]] bool approxEqual(double a, double b) noexcept
 {
@@ -669,53 +671,18 @@ void PointerPageController::setTabletRelativeMode(bool enabled)
     setStaged(next);
 }
 
-int PointerPageController::tabletAreaX() const noexcept
+QRectF PointerPageController::tabletArea() const noexcept
 {
-    return static_cast<int>(std::lround(m_staged.tabletRegionX * 100.0));
+    return {m_staged.tabletRegionX, m_staged.tabletRegionY, m_staged.tabletRegionW, m_staged.tabletRegionH};
 }
 
-void PointerPageController::setTabletAreaX(int percent)
+void PointerPageController::setTabletArea(const QRectF& area)
 {
     PointerState next = m_staged;
-    next.tabletRegionX = std::clamp(percent, 0, 99) / 100.0;
-    next.tabletRegionW = std::min(next.tabletRegionW, 1.0 - next.tabletRegionX);
-    setStaged(next);
-}
-
-int PointerPageController::tabletAreaY() const noexcept
-{
-    return static_cast<int>(std::lround(m_staged.tabletRegionY * 100.0));
-}
-
-void PointerPageController::setTabletAreaY(int percent)
-{
-    PointerState next = m_staged;
-    next.tabletRegionY = std::clamp(percent, 0, 99) / 100.0;
-    next.tabletRegionH = std::min(next.tabletRegionH, 1.0 - next.tabletRegionY);
-    setStaged(next);
-}
-
-int PointerPageController::tabletAreaWidth() const noexcept
-{
-    return static_cast<int>(std::lround(m_staged.tabletRegionW * 100.0));
-}
-
-void PointerPageController::setTabletAreaWidth(int percent)
-{
-    PointerState next = m_staged;
-    next.tabletRegionW = std::min(std::clamp(percent, 1, 100) / 100.0, 1.0 - next.tabletRegionX);
-    setStaged(next);
-}
-
-int PointerPageController::tabletAreaHeight() const noexcept
-{
-    return static_cast<int>(std::lround(m_staged.tabletRegionH * 100.0));
-}
-
-void PointerPageController::setTabletAreaHeight(int percent)
-{
-    PointerState next = m_staged;
-    next.tabletRegionH = std::min(std::clamp(percent, 1, 100) / 100.0, 1.0 - next.tabletRegionY);
+    next.tabletRegionX = clampFinite(area.x(), 0.0, 0.99, 0.0);
+    next.tabletRegionY = clampFinite(area.y(), 0.0, 0.99, 0.0);
+    next.tabletRegionW = clampFinite(area.width(), 0.01, 1.0 - next.tabletRegionX, 1.0 - next.tabletRegionX);
+    next.tabletRegionH = clampFinite(area.height(), 0.01, 1.0 - next.tabletRegionY, 1.0 - next.tabletRegionY);
     setStaged(next);
 }
 

@@ -15,33 +15,6 @@ Column {
     required property SettingsFlickable page
     required property QtObject controller
 
-    // One side of the active area, in percent of the tablet. `setting` is a property of the controller, and `preset` is
-    // its value after a reset.
-    component AreaRow: SettingRow {
-        id: areaRow
-
-        required property string setting
-        property int preset: 0
-        property int from: 0
-        property int to: 99
-
-        objectName: setting + "Row"
-        accessibleName: PhosphorI18n.i18nc("group, setting", "%1, %2", area.text, text)
-        modified: root.controller[setting] !== preset
-        onReset: root.controller[setting] = preset
-
-        NumberField {
-            objectName: areaRow.setting + "Control"
-            from: areaRow.from
-            to: areaRow.to
-            stepSize: 5
-            suffix: "%"
-            number: root.controller[areaRow.setting]
-            Accessible.name: areaRow.accessibleName
-            onEdited: percent => root.controller[areaRow.setting] = percent
-        }
-    }
-
     // A part of the pen pressure, which the controller has as a factor. `anchor` is the property too.
     component PressureRow: SliderRow {
         page: root.page
@@ -144,41 +117,22 @@ Column {
                 onEdited: on => root.controller.tabletRelativeMode = on
             }
 
-            ExpandRow {
-                id: area
+            PageRow {
+                id: areaRow
 
-                objectName: "tabletAreaRow"
+                page: root.page
+                anchor: "tabletArea"
                 // In mouse mode the pen moves the pointer from its place, so no area covers the screen.
                 visible: !root.controller.tabletRelativeMode
                 text: PhosphorI18n.i18n("Active area")
-                expanded: true
-                Component.onCompleted: root.page.registerSearchAnchor("tabletArea", area)
+                modified: root.controller.tabletArea !== root.controller.defaults.tabletArea
+                onReset: root.controller.tabletArea = root.controller.defaults.tabletArea
 
-                AreaRow {
-                    setting: "tabletAreaX"
-                    text: PhosphorI18n.i18n("Left edge")
-                }
-
-                AreaRow {
-                    setting: "tabletAreaY"
-                    text: PhosphorI18n.i18n("Top edge")
-                }
-
-                AreaRow {
-                    setting: "tabletAreaWidth"
-                    text: PhosphorI18n.i18n("Width")
-                    // The area ends at the edge of the tablet.
-                    preset: 100 - root.controller.tabletAreaX
-                    from: 1
-                    to: 100
-                }
-
-                AreaRow {
-                    setting: "tabletAreaHeight"
-                    text: PhosphorI18n.i18n("Height")
-                    preset: 100 - root.controller.tabletAreaY
-                    from: 1
-                    to: 100
+                AreaEditor {
+                    objectName: "tabletAreaControl"
+                    label: areaRow.text
+                    area: root.controller.tabletArea
+                    onEdited: area => root.controller.tabletArea = area
                 }
             }
 
