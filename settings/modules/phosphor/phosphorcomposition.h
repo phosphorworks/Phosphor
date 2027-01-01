@@ -36,6 +36,7 @@ class PrivacyPageController;
 class ScreensDomain;
 class SessionPageController;
 class SharedDomain;
+class ShellSurfacesDomain;
 
 /**
  * Owns one loaded instance of the `phosphor` control module for a host
@@ -74,6 +75,7 @@ public:
     [[nodiscard]] static QString compatibilityGraphicsExtensionId();
     [[nodiscard]] static QString compatibilityPluginsExtensionId();
     [[nodiscard]] static QString compatibilityConfigurationExtensionId();
+    [[nodiscard]] static QString shellSurfacesExtensionId();
 
 private:
     void refreshConnectionNotice();
@@ -103,6 +105,7 @@ private:
     GraphicsDomain* m_graphics = nullptr;
     PluginsDomain* m_plugins = nullptr;
     ConfigurationDomain* m_configuration = nullptr;
+    ShellSurfacesDomain* m_shellSurfaces = nullptr;
     AboutPageController* m_about = nullptr;
     NightLightScreensDomain* m_nightLightScreens = nullptr;
 };

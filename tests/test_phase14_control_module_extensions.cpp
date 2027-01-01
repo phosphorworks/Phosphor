@@ -242,6 +242,11 @@ private Q_SLOTS:
         QVERIFY(configuration);
         QCOMPARE(configuration->target, compatibility);
         QCOMPARE(configuration->slot, QStringLiteral("configuration"));
+        const PhosphorControl::ModuleExtensionMetadata* const surfaces =
+            meta.extension(QStringLiteral("shellSurfaces"));
+        QVERIFY(surfaces);
+        QCOMPARE(surfaces->target, QStringLiteral("placement:rules"));
+        QCOMPARE(surfaces->slot, QStringLiteral("shell-surfaces"));
         const PhosphorControl::ModuleExtensionMetadata* const touchpad =
             meta.extension(QStringLiteral("gesturesTouchpad"));
         QVERIFY(touchpad);

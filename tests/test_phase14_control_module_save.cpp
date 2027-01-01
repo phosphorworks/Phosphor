@@ -105,7 +105,8 @@ private Q_SLOTS:
                  (QStringList{QStringLiteral("nightLightScreens"), QStringLiteral("screensArrange"),
                               QStringLiteral("screensColor"), QStringLiteral("gesturesTouchpad"),
                               QStringLiteral("gesturesEdges"), QStringLiteral("compatibilityGraphics"),
-                              QStringLiteral("compatibilityPlugins"), QStringLiteral("compatibilityConfiguration")}));
+                              QStringLiteral("compatibilityPlugins"), QStringLiteral("compatibilityConfiguration"),
+                              QStringLiteral("shellSurfaces")}));
 
         // The pages of the headings System and Input, and the addresses of before.
         for (const QString& page :

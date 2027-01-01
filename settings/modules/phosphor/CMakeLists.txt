@@ -72,6 +72,7 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/ScreensArrangeTab.qml
         qml/ScreensColorTab.qml
         qml/SessionPage.qml
+        qml/ShellSurfacesSection.qml
         qml/SliderRow.qml
         qml/StartupTab.qml
         qml/SwitchRow.qml
@@ -159,6 +160,8 @@ add_library(phosphor_control_module_core STATIC
     sessionpagecontroller.cpp
     sessionpagecontroller.h
     shareddomain.h
+    shellsurfacesdomain.cpp
+    shellsurfacesdomain.h
     startupdomain.cpp
     startupdomain.h
     workspacespagecontroller.cpp
