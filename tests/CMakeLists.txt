@@ -978,6 +978,7 @@ add_dependencies(test_phase12_animation_packs phosphor_wayland_backend)
 target_compile_definitions(test_phase12_animation_packs
     PRIVATE
         "PHOSPHOR_ANIMATION_PACKS_DIR=\"${PHOSPHOR_ANIMATION_PACKS_DIR}\""
+        "PHOSPHOR_SURFACE_PACKS_DIR=\"${PHOSPHOR_SURFACE_PACKS_DIR}\""
 )
 target_link_libraries(test_phase12_animation_packs
     PRIVATE

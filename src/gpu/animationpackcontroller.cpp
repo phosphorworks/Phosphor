@@ -180,6 +180,7 @@ void AnimationPackController::attach(Compositor& compositor, Renderer& renderer,
     m_motion = &motion;
     m_passStageId =
         m_renderer->addPassStage(PassStageKind::Animation, &AnimationPackController::handleFramePlanStage, this);
+    m_renderer->setPackDrawsViewCallback(&AnimationPackController::handlePackDrawsView, this);
     seedAnimationPresets();
     syncCompositorFlags();
     if (m_registry.hasEffect(defaultOpenClosePackId())) {
@@ -189,8 +190,11 @@ void AnimationPackController::attach(Compositor& compositor, Renderer& renderer,
 
 void AnimationPackController::detach()
 {
-    if (m_renderer && m_passStageId != 0) {
-        (void)m_renderer->removePassStage(m_passStageId);
+    if (m_renderer) {
+        m_renderer->setPackDrawsViewCallback(nullptr, nullptr);
+        if (m_passStageId != 0) {
+            (void)m_renderer->removePassStage(m_passStageId);
+        }
     }
     m_passStageId = 0;
     if (m_compositor) {
@@ -575,6 +579,62 @@ bool AnimationPackController::resolveReadyPack(const QString& eventPath, QLatin1
     return true;
 }
 
+AnimationPackController::LiveLeg AnimationPackController::resolveLiveLeg(const Compositor& compositor, ViewId viewId,
+                                                                         ResolvedPack& outPack)
+{
+    // Held interactive drag (window.movement.move: wobble, phosphor-vortex).
+    if (compositor.activeHeldMoveForView(viewId)
+        && resolveReadyPack(PhosphorAnimation::ProfilePaths::WindowMove, QLatin1StringView("move"), QString{}, outPack,
+                            viewId)) {
+        return LiveLeg::HeldMove;
+    }
+    // Scrolling tab switch (scrolling.tabSwitch: 8 tab packs).
+    if (compositor.activeTabSwitchForView(viewId)
+        && resolveReadyPack(PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QLatin1StringView("tab"), QString{},
+                            outPack, viewId)) {
+        return LiveLeg::TabSwitch;
+    }
+    // Geometry morph (window.movement.{placeIn,placeOut,layoutSwitch}, default window-morph).
+    if (const LayoutCrossfadeState* const cf = compositor.activeLayoutCrossfadeForView(viewId); cf
+        && resolveReadyPack(geometryEventPath(cf->kind), QLatin1StringView("geometry"), QStringLiteral("window-morph"),
+                            outPack, viewId)) {
+        return LiveLeg::Morph;
+    }
+    // Live appearance legs (open, unminimize, paint-retained minimize, focus).
+    if (const Transform2DState* const tr = compositor.activeTransform2DForView(viewId); tr
+        && resolveReadyPack(appearanceEventPath(tr->kind), QLatin1StringView("appearance"),
+                            tr->kind == TransformAnimationKind::Open ? defaultOpenClosePackId() : QString{}, outPack,
+                            viewId)) {
+        return LiveLeg::Transform;
+    }
+    return LiveLeg::None;
+}
+
+bool AnimationPackController::drawsView(const Compositor& compositor, OutputId output, ViewId viewId)
+{
+    if (!m_renderer || !m_motion || compositor.isWorkspaceStreamActiveForOutput(output)
+        || compositor.isDesktopPeekActive() || compositor.activeStripScrollForOutput(output) != nullptr) {
+        return false;
+    }
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    if (!vh || vh->geometry.isEmpty() || !vh->surface.isValid()) {
+        return false;
+    }
+    // A tilted window is not a flat draw that a pack can take over.
+    if (const Transform3DState* const tilt = compositor.activeTransform3DForView(viewId); tilt && !tilt->isIdentity()) {
+        return false;
+    }
+    ResolvedPack pack;
+    return resolveLiveLeg(compositor, viewId, pack) != LiveLeg::None;
+}
+
+bool AnimationPackController::handlePackDrawsView(void* userData, const Compositor& compositor, OutputId output,
+                                                  ViewId viewId)
+{
+    auto* const self = static_cast<AnimationPackController*>(userData);
+    return self && self->drawsView(compositor, output, viewId);
+}
+
 void AnimationPackController::bindPackUserTextures(const PhosphorAnimationShaders::AnimationShaderEffect& effect,
                                                    CustomShaderDrawData& outData, int maxSlots)
 {
@@ -890,6 +950,8 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
             cd.windowOpacity = std::clamp(gh->fromOpacity, 0.0f, 1.0f);
             cd.surfaceOpacity = 1.0f;
             cd.sourceTextureId = gh->snapshotTextureId;
+            // A capture with the decoration is a layer, so the packs that cut the window at its edge keep the margin.
+            cd.hasSurfaceLayer = gh->isCompositeTexture;
             cd.needsAudio = pack.effect.useAudio;
             if (!gh->iconRect.isEmpty()) {
                 cd.iconRect = {static_cast<float>(gh->iconRect.x), static_cast<float>(gh->iconRect.y),
@@ -899,8 +961,12 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
             // Use the full ghost canvas as the anchor so iAnchorRectInTexture stays identity.
             const bool customGridVert = cd.gridSubdivisions > 1 && !pack.effect.vertexShaderPath.isEmpty();
             const RectI ghostAnchor = (customGridVert && !gh->canvasRect.isEmpty()) ? gh->canvasRect : gh->frameRect;
-            const RectI dstPx = cd.populateExtentGeometry(ghostAnchor, outLogical, plan.pixelWidth, plan.pixelHeight,
-                                                          plan.scale, gh->canvasRect);
+            const bool isWholeCanvas =
+                cd.hasSurfaceLayer && cd.fboExtent == CustomShaderFboExtent::Anchor && !gh->canvasRect.isEmpty();
+            const RectI dstPx = isWholeCanvas ? cd.populateWholeCanvas(ExactRect::from(gh->canvasRect), outLogical,
+                                                                       plan.pixelWidth, plan.pixelHeight, plan.scale)
+                                              : cd.populateExtentGeometry(ghostAnchor, outLogical, plan.pixelWidth,
+                                                                          plan.pixelHeight, plan.scale, gh->canvasRect);
             bindPackUserTextures(pack.effect, cd);
             pack.params.applyTo(cd);
 
@@ -925,7 +991,11 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
         if (!vid.isValid() || viewHandled(vid)) {
             continue;
         }
-        if (item.op != DrawOpKind::TexturedSurface && item.op != DrawOpKind::WobblySurface) {
+        const auto layerIt = std::ranges::find(plan.viewLayers, vid, &ViewLayer::view);
+        const ViewLayer* const layer = layerIt != plan.viewLayers.end() ? &*layerIt : nullptr;
+        const bool isLayerDraw = layer && item.surface.isValid()
+            && (item.op == DrawOpKind::OffscreenTexture || item.op == DrawOpKind::ExternalTexture);
+        if (!isLayerDraw && item.op != DrawOpKind::TexturedSurface && item.op != DrawOpKind::WobblySurface) {
             continue;
         }
         const ViewHot* const vh = compositor.views().hot(vid);
@@ -936,223 +1006,153 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
         // Client shadows make the surface larger than the frame. Subsurfaces outside it make the frame larger.
         const RectI surfaceCanvas = compositor.viewSurfaceTextureRect(vid, vh->geometry);
 
-        // 2a. Held interactive drag (window.movement.move: wobble, phosphor-vortex).
-        if (const HeldMoveState* const hm = compositor.activeHeldMoveForView(vid)) {
-            ResolvedPack pack;
-            if (resolveReadyPack(PhosphorAnimation::ProfilePaths::WindowMove, QLatin1StringView("move"), QString{},
-                                 pack, vid)) {
-                CustomShaderDrawData cd;
-                cd.programId = pack.programId;
-                cd.programGeneration = pack.programGeneration;
-                cd.fboExtent = (pack.effect.fboExtentKind
-                                == PhosphorAnimationShaders::AnimationShaderEffect::FboExtentKind::Surface)
-                    ? CustomShaderFboExtent::Surface
-                    : CustomShaderFboExtent::Anchor;
-                cd.gridSubdivisions = clampPackGridSubdivisions(pack.effect.geometryGridSubdivisions);
-                cd.blendMode = CustomShaderBlendMode::PremultipliedAlpha;
-                cd.time = hm->progress;
-                cd.frame = hm->frameCounter;
-                cd.legSeed = hm->legSeed;
-                cd.windowOpacity = vh->opacity;
-                cd.surfaceOpacity = 1.0f;
-                cd.surfaceFocused = (compositor.activeView() == vid);
-                cd.mouse = {hm->pointerLocalX, hm->pointerLocalY, hm->pointerNormX, hm->pointerNormY};
-                cd.moveTrail = hm->moveTrail;
-                cd.moveMesh = hm->moveMesh;
-                cd.needsAudio = pack.effect.useAudio;
-                const RectI dstPx = cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth,
-                                                              plan.pixelHeight, plan.scale, surfaceCanvas);
-                bindPackUserTextures(pack.effect, cd);
-                pack.params.applyTo(cd);
-
-                const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
-                plan.customShaderDraws.push_back(cd);
-                ++m_augmentedDrawCount;
-                if (cd.fboExtent == CustomShaderFboExtent::Surface) {
-                    hasSurfaceExtentDraw = true;
-                }
-                item.op = DrawOpKind::CustomShaderQuad;
-                item.dstPixels = dstPx;
-                item.customShaderIndex = cdIdx;
-                item.opacity = 1.0f;
-                item.opaque = false;
-                upgradedDrawIndices.push_back(i);
-                handledViews.push_back(vid);
-                continue;
-            }
+        ResolvedPack pack;
+        const LiveLeg leg = resolveLiveLeg(compositor, vid, pack);
+        const LayoutCrossfadeState* const cf = compositor.activeLayoutCrossfadeForView(vid);
+        if (cf && m_compositor && leg != LiveLeg::HeldMove && leg != LiveLeg::TabSwitch) {
+            m_compositor->setLayoutCrossfadeDrawnByPack(vid, leg == LiveLeg::Morph);
+        }
+        if (leg == LiveLeg::None) {
+            continue;
         }
 
-        // 2b. Scrolling tab switch (scrolling.tabSwitch: 8 tab packs).
-        if (const TabSwitchState* const ts = compositor.activeTabSwitchForView(vid)) {
-            ResolvedPack pack;
-            if (resolveReadyPack(PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QLatin1StringView("tab"),
-                                 QString{}, pack, vid)) {
-                CustomShaderDrawData cd;
-                cd.programId = pack.programId;
-                cd.programGeneration = pack.programGeneration;
-                cd.fboExtent = (pack.effect.fboExtentKind
-                                == PhosphorAnimationShaders::AnimationShaderEffect::FboExtentKind::Surface)
-                    ? CustomShaderFboExtent::Surface
-                    : CustomShaderFboExtent::Anchor;
-                cd.gridSubdivisions = clampPackGridSubdivisions(pack.effect.geometryGridSubdivisions);
-                cd.blendMode = CustomShaderBlendMode::PremultipliedAlpha;
-                cd.isReversed = ts->reversed;
-                cd.time = ts->progress;
-                cd.frame = ts->frameCounter;
-                cd.legSeed = ts->legSeed;
-                cd.windowOpacity = vh->opacity;
-                cd.oldWindowOpacity = ts->oldWindowOpacity;
-                cd.hasOldWindow = (ts->oldSnapshotTextureId != 0);
-                cd.surfaceOpacity = 1.0f;
-                cd.surfaceFocused = (compositor.activeView() == vid);
-                cd.needsAudio = pack.effect.useAudio;
-                bindPackUserTextures(pack.effect, cd, 2);
-                if (ts->oldSnapshotTextureId != 0) {
-                    // old_content.glsl aliases uOldWindow to uTexture3 (slot 3).
-                    cd.userTextureHandles[3] = ts->oldSnapshotTextureId;
-                    cd.userTextureIsCached[3] = false;
-                    // The outgoing tab's frame inside its own snapshot canvas.
-                    const RectI& f = ts->frameRect;
-                    const RectI& c = ts->canvasRect.isEmpty() ? ts->frameRect : ts->canvasRect;
-                    cd.setOldAnchorFromCanvas(f.width, f.height, f.x - c.x, f.y - c.y,
-                                              static_cast<std::int32_t>(c.right64() - f.right64()),
-                                              static_cast<std::int32_t>(c.bottom64() - f.bottom64()));
-                }
-                const RectI dstPx = cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth,
-                                                              plan.pixelHeight, plan.scale, surfaceCanvas);
-                pack.params.applyTo(cd);
+        CustomShaderDrawData cd;
+        cd.programId = pack.programId;
+        cd.programGeneration = pack.programGeneration;
+        cd.fboExtent =
+            (pack.effect.fboExtentKind == PhosphorAnimationShaders::AnimationShaderEffect::FboExtentKind::Surface)
+            ? CustomShaderFboExtent::Surface
+            : CustomShaderFboExtent::Anchor;
+        cd.gridSubdivisions = clampPackGridSubdivisions(pack.effect.geometryGridSubdivisions);
+        cd.blendMode = CustomShaderBlendMode::PremultipliedAlpha;
+        cd.windowOpacity = vh->opacity;
+        cd.surfaceOpacity = 1.0f;
+        cd.surfaceFocused = (compositor.activeView() == vid);
+        cd.needsAudio = pack.effect.useAudio;
 
-                const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
-                plan.customShaderDraws.push_back(cd);
-                ++m_augmentedDrawCount;
-                if (cd.fboExtent == CustomShaderFboExtent::Surface) {
-                    hasSurfaceExtentDraw = true;
-                }
-                item.op = DrawOpKind::CustomShaderQuad;
-                item.dstPixels = dstPx;
-                item.customShaderIndex = cdIdx;
-                item.opacity = 1.0f;
-                item.opaque = false;
-                upgradedDrawIndices.push_back(i);
-                handledViews.push_back(vid);
-                continue;
+        RectI anchor = vh->geometry;
+        ExactRect canvas = ExactRect::from(surfaceCanvas);
+        // Slot 3 of a tab switch and of a morph holds the old picture.
+        int packTextures = 3;
+        const bool isWholeCanvas = layer && cd.fboExtent == CustomShaderFboExtent::Anchor;
+        // How far the card of the pack reaches past the window on each side.
+        const ExactRect& picture = layer ? layer->canvasLogical : canvas;
+        const double cardLeft = isWholeCanvas ? anchor.x - picture.x : 0.0;
+        const double cardTop = isWholeCanvas ? anchor.y - picture.y : 0.0;
+        const double cardRight = isWholeCanvas ? picture.x + picture.width - anchor.right64() : 0.0;
+        const double cardBottom = isWholeCanvas ? picture.y + picture.height - anchor.bottom64() : 0.0;
+        const auto setOldAnchor = [&](double width, double height, double left, double top, double right,
+                                      double bottom) {
+            cd.setOldAnchorFromCanvas(width + cardLeft + cardRight, height + cardTop + cardBottom, left - cardLeft,
+                                      top - cardTop, right - cardRight, bottom - cardBottom);
+        };
+        switch (leg) {
+        case LiveLeg::HeldMove: {
+            const HeldMoveState& hm = *compositor.activeHeldMoveForView(vid);
+            cd.time = hm.progress;
+            cd.frame = hm.frameCounter;
+            cd.legSeed = hm.legSeed;
+            cd.mouse = {hm.pointerLocalX, hm.pointerLocalY, hm.pointerNormX, hm.pointerNormY};
+            cd.moveTrail = hm.moveTrail;
+            cd.moveMesh = hm.moveMesh;
+            break;
+        }
+        case LiveLeg::TabSwitch: {
+            const TabSwitchState& ts = *compositor.activeTabSwitchForView(vid);
+            cd.isReversed = ts.reversed;
+            cd.time = ts.progress;
+            cd.frame = ts.frameCounter;
+            cd.legSeed = ts.legSeed;
+            cd.oldWindowOpacity = ts.oldWindowOpacity;
+            cd.hasOldWindow = (ts.oldSnapshotTextureId != 0);
+            packTextures = 2;
+            if (ts.oldSnapshotTextureId != 0) {
+                // old_content.glsl aliases uOldWindow to uTexture3 (slot 3).
+                cd.userTextureHandles[3] = ts.oldSnapshotTextureId;
+                // The outgoing tab's frame inside its own snapshot canvas.
+                const RectI& f = ts.frameRect;
+                const RectI& c = ts.canvasRect.isEmpty() ? ts.frameRect : ts.canvasRect;
+                setOldAnchor(f.width, f.height, f.x - c.x, f.y - c.y, static_cast<double>(c.right64() - f.right64()),
+                             static_cast<double>(c.bottom64() - f.bottom64()));
             }
+            break;
+        }
+        case LiveLeg::Morph: {
+            cd.time = cf->progress;
+            cd.frame = cf->frameCounter;
+            cd.legSeed = cf->legSeed;
+            cd.oldWindowOpacity = cf->oldWindowOpacity;
+            cd.hasOldWindow = (cf->snapshotTextureId != 0);
+            cd.fromRect = {static_cast<float>(cf->fromRect.x), static_cast<float>(cf->fromRect.y),
+                           static_cast<float>(cf->fromRect.width), static_cast<float>(cf->fromRect.height)};
+            // The packs move the window from its place at the end of the path, so the quad is there.
+            anchor = cf->pathEnd();
+            canvas = compositor.morphTexture(*cf);
+            cd.toRect = {static_cast<float>(anchor.x), static_cast<float>(anchor.y), static_cast<float>(anchor.width),
+                         static_cast<float>(anchor.height)};
+            packTextures = 2;
+            if (cf->snapshotTextureId != 0) {
+                cd.userTextureHandles[3] = cf->snapshotTextureId;
+                // The old frame inside the canvas of its snapshot.
+                const double cardW = cf->contentWidth / cf->shownShareX;
+                const double cardH = cf->contentHeight / cf->shownShareY;
+                setOldAnchor(cardW, cardH, cf->canvasLeft, cf->canvasTop, cf->canvasRight + cf->contentWidth - cardW,
+                             cf->canvasBottom + cf->contentHeight - cardH);
+            }
+            break;
+        }
+        case LiveLeg::Transform: {
+            const Transform2DState& tr = *compositor.activeTransform2DForView(vid);
+            cd.isReversed = tr.isReversed;
+            cd.time = tr.shaderTime();
+            cd.frame = tr.frameCounter;
+            cd.legSeed = tr.legSeed;
+            if (!tr.iconRect.isEmpty()) {
+                cd.iconRect = {static_cast<float>(tr.iconRect.x), static_cast<float>(tr.iconRect.y),
+                               static_cast<float>(tr.iconRect.width), static_cast<float>(tr.iconRect.height)};
+            }
+            break;
+        }
+        case LiveLeg::None:
+            break;
         }
 
-        // 2c. Geometry morph (window.movement.{placeIn,placeOut,layoutSwitch}, default window-morph).
-        if (const LayoutCrossfadeState* const cf = compositor.activeLayoutCrossfadeForView(vid)) {
-            ResolvedPack pack;
-            const bool packReady = resolveReadyPack(geometryEventPath(cf->kind), QLatin1StringView("geometry"),
-                                                    QStringLiteral("window-morph"), pack, vid);
-            if (m_compositor) {
-                m_compositor->setLayoutCrossfadeDrawnByPack(vid, packReady);
-            }
-            if (packReady) {
-                CustomShaderDrawData cd;
-                cd.programId = pack.programId;
-                cd.programGeneration = pack.programGeneration;
-                cd.fboExtent = (pack.effect.fboExtentKind
-                                == PhosphorAnimationShaders::AnimationShaderEffect::FboExtentKind::Surface)
-                    ? CustomShaderFboExtent::Surface
-                    : CustomShaderFboExtent::Anchor;
-                cd.gridSubdivisions = clampPackGridSubdivisions(pack.effect.geometryGridSubdivisions);
-                cd.blendMode = CustomShaderBlendMode::PremultipliedAlpha;
-                cd.time = cf->progress;
-                cd.frame = cf->frameCounter;
-                cd.legSeed = cf->legSeed;
-                cd.windowOpacity = vh->opacity;
-                cd.oldWindowOpacity = cf->oldWindowOpacity;
-                cd.hasOldWindow = (cf->snapshotTextureId != 0);
-                cd.surfaceOpacity = 1.0f;
-                cd.surfaceFocused = (compositor.activeView() == vid);
-                cd.fromRect = {static_cast<float>(cf->fromRect.x), static_cast<float>(cf->fromRect.y),
-                               static_cast<float>(cf->fromRect.width), static_cast<float>(cf->fromRect.height)};
-                const RectI end = cf->pathEnd();
-                cd.toRect = {static_cast<float>(end.x), static_cast<float>(end.y), static_cast<float>(end.width),
-                             static_cast<float>(end.height)};
-                cd.needsAudio = pack.effect.useAudio;
-                bindPackUserTextures(pack.effect, cd, 2);
-                if (cf->snapshotTextureId != 0) {
-                    cd.userTextureHandles[3] = cf->snapshotTextureId;
-                    cd.userTextureIsCached[3] = false;
-                    // The old frame inside the canvas of its snapshot.
-                    const double cardW = cf->contentWidth / cf->shownShareX;
-                    const double cardH = cf->contentHeight / cf->shownShareY;
-                    cd.setOldAnchorFromCanvas(cardW, cardH, cf->canvasLeft, cf->canvasTop,
-                                              cf->canvasRight + cf->contentWidth - cardW,
-                                              cf->canvasBottom + cf->contentHeight - cardH);
-                }
-                // The packs move the window from its place at the end of the path, so the quad is there.
-                const RectI dstPx = cd.populateExtentGeometry(end, outLogical, plan.pixelWidth, plan.pixelHeight,
-                                                              plan.scale, compositor.morphTexture(*cf));
-                pack.params.applyTo(cd);
-
-                const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
-                plan.customShaderDraws.push_back(cd);
-                ++m_augmentedDrawCount;
-                if (cd.fboExtent == CustomShaderFboExtent::Surface) {
-                    hasSurfaceExtentDraw = true;
-                }
-                item.op = DrawOpKind::CustomShaderQuad;
-                item.dstPixels = dstPx;
-                item.customShaderIndex = cdIdx;
-                item.opacity = 1.0f;
-                item.opaque = false;
-                upgradedDrawIndices.push_back(i);
-                handledViews.push_back(vid);
-                continue;
-            }
+        if (layer) {
+            // The layer has the decoration around the window, and the opacity of the window is in it.
+            cd.hasSurfaceLayer = true;
+            cd.sourceOffscreenTargetId = layer->offscreenTargetId;
+            cd.sourceTextureId = layer->externalTextureId;
+            cd.windowOpacity = 1.0f;
+            const SurfaceHot* const sh = compositor.surfaces().hot(vh->surface);
+            const bool isStretched = leg == LiveLeg::Morph && sh && !canvas.isEmpty();
+            const double stretchX = isStretched ? canvas.width / std::max(1, sh->committed.surfaceWidth) : 1.0;
+            const double stretchY = isStretched ? canvas.height / std::max(1, sh->committed.surfaceHeight) : 1.0;
+            canvas = {anchor.x + (layer->canvasLogical.x - vh->geometry.x) * stretchX,
+                      anchor.y + (layer->canvasLogical.y - vh->geometry.y) * stretchY,
+                      layer->canvasLogical.width * stretchX, layer->canvasLogical.height * stretchY};
+            // A draw with a surface shows that surface.
+            item.surface = {};
+            item.buffer = {};
         }
+        bindPackUserTextures(pack.effect, cd, packTextures);
+        const RectI dstPx = isWholeCanvas
+            ? cd.populateWholeCanvas(canvas, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale)
+            : cd.populateExtentGeometry(anchor, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale, canvas);
+        pack.params.applyTo(cd);
 
-        // 2d. Live appearance legs (open, unminimize, paint-retained minimize, focus).
-        if (const Transform2DState* const tr = compositor.activeTransform2DForView(vid)) {
-            const QString defaultPack =
-                (tr->kind == TransformAnimationKind::Open) ? defaultOpenClosePackId() : QString{};
-            ResolvedPack pack;
-            if (resolveReadyPack(appearanceEventPath(tr->kind), QLatin1StringView("appearance"), defaultPack, pack,
-                                 vid)) {
-                CustomShaderDrawData cd;
-                cd.programId = pack.programId;
-                cd.programGeneration = pack.programGeneration;
-                cd.fboExtent = (pack.effect.fboExtentKind
-                                == PhosphorAnimationShaders::AnimationShaderEffect::FboExtentKind::Surface)
-                    ? CustomShaderFboExtent::Surface
-                    : CustomShaderFboExtent::Anchor;
-                cd.gridSubdivisions = clampPackGridSubdivisions(pack.effect.geometryGridSubdivisions);
-                cd.blendMode = CustomShaderBlendMode::PremultipliedAlpha;
-                cd.isReversed = tr->isReversed;
-                cd.time = tr->shaderTime();
-                cd.frame = tr->frameCounter;
-                cd.legSeed = tr->legSeed;
-                cd.windowOpacity = vh->opacity;
-                cd.surfaceOpacity = 1.0f;
-                cd.surfaceFocused = (compositor.activeView() == vid);
-                cd.needsAudio = pack.effect.useAudio;
-                if (!tr->iconRect.isEmpty()) {
-                    cd.iconRect = {static_cast<float>(tr->iconRect.x), static_cast<float>(tr->iconRect.y),
-                                   static_cast<float>(tr->iconRect.width), static_cast<float>(tr->iconRect.height)};
-                }
-                const RectI dstPx = cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth,
-                                                              plan.pixelHeight, plan.scale, surfaceCanvas);
-                bindPackUserTextures(pack.effect, cd);
-                pack.params.applyTo(cd);
-
-                const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
-                plan.customShaderDraws.push_back(cd);
-                ++m_augmentedDrawCount;
-                if (cd.fboExtent == CustomShaderFboExtent::Surface) {
-                    hasSurfaceExtentDraw = true;
-                }
-                item.op = DrawOpKind::CustomShaderQuad;
-                item.dstPixels = dstPx;
-                item.customShaderIndex = cdIdx;
-                item.opacity = 1.0f;
-                item.opaque = false;
-                upgradedDrawIndices.push_back(i);
-                handledViews.push_back(vid);
-                continue;
-            }
+        const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
+        plan.customShaderDraws.push_back(cd);
+        ++m_augmentedDrawCount;
+        if (cd.fboExtent == CustomShaderFboExtent::Surface) {
+            hasSurfaceExtentDraw = true;
         }
+        item.op = DrawOpKind::CustomShaderQuad;
+        item.dstPixels = dstPx;
+        item.customShaderIndex = cdIdx;
+        item.opacity = 1.0f;
+        item.opaque = false;
+        upgradedDrawIndices.push_back(i);
+        handledViews.push_back(vid);
     }
 
     // Suppress static sibling draws (fallback snapshot, SSD chrome, blur backdrop, child subsurfaces)

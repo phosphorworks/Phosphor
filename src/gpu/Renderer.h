@@ -272,6 +272,23 @@ public:
         m_surfaceAugmentUserData = userData;
     }
 
+    using PackDrawsViewCallback = bool (*)(void* userData, const Compositor& compositor, OutputId output,
+                                           ViewId viewId);
+
+    /// Register the answer to packDrawsView(). The animation controller gives it.
+    void setPackDrawsViewCallback(PackDrawsViewCallback cb, void* userData) noexcept
+    {
+        m_packDrawsViewCb = cb;
+        m_packDrawsViewUserData = userData;
+    }
+
+    /// Whether an animation pack draws @p viewId on @p output now. The pack then needs the decorated window as one
+    /// picture.
+    [[nodiscard]] bool packDrawsView(const Compositor& compositor, OutputId output, ViewId viewId) const
+    {
+        return m_packDrawsViewCb && m_packDrawsViewCb(m_packDrawsViewUserData, compositor, output, viewId);
+    }
+
     /// Register an optional callback invoked by captureViewCompositeToTexture() when
     /// IncludeDecorations is set so close ghosts and animations receive decorated surface composites.
     void setSurfaceCompositeCaptureCallback(SurfaceCompositeCaptureCallback cb, void* userData) noexcept
@@ -1057,6 +1074,8 @@ private:
     void* m_deviceResetUserData = nullptr;
     PlanAugmentCallback m_planAugmentCb = nullptr;
     void* m_planAugmentUserData = nullptr;
+    PackDrawsViewCallback m_packDrawsViewCb = nullptr;
+    void* m_packDrawsViewUserData = nullptr;
     FramePlanAugmentCallback m_surfaceAugmentCb = nullptr;
     void* m_surfaceAugmentUserData = nullptr;
     SurfaceCompositeCaptureCallback m_surfaceCaptureCb = nullptr;

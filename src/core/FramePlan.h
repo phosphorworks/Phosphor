@@ -234,6 +234,19 @@ struct CustomShaderDrawData
         };
     }
 
+    /// The geometry of a pack that draws only its card, for a picture with a decoration around the window. Such a pack
+    /// cuts at the edge of the card, so the card is the whole picture. Returns the same as populateExtentGeometry().
+    [[nodiscard]] RectI populateWholeCanvas(const ExactRect& canvasLogical, const RectI& outputLogical,
+                                            std::int32_t outputPixelW, std::int32_t outputPixelH, double scale) noexcept
+    {
+        const RectI dst = populateExtentGeometry(canvasLogical.roundedOut(), outputLogical, outputPixelW, outputPixelH,
+                                                 scale, canvasLogical);
+        anchorRectInTexture = {0.0f, 0.0f, 1.0f, 1.0f};
+        layerRectInTexture = anchorRectInTexture;
+        anchorPosInFbo = {0.0f, 0.0f};
+        return dst;
+    }
+
     /// Populate surface-extent or anchor-extent geometry uniforms for @p anchorLogical
     /// on an output with logical bounds @p outputLogical and pixel size (@p outputPixelW, @p outputPixelH).
     /// Returns the quad destination rectangle in output framebuffer pixels.
@@ -252,7 +265,15 @@ struct CustomShaderDrawData
     {
         const ExactRect anchorExact = ExactRect::from(anchorLogical);
         ExactRect canvasLogical = captureCanvasLogical.isEmpty() ? anchorExact : captureCanvasLogical;
-        if (fboExtent == CustomShaderFboExtent::Anchor) {
+        const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
+        const auto isPixelEdge = [effScale](double logical, std::int32_t origin) {
+            const double px = (logical - origin) * effScale;
+            return std::abs(px - std::round(px)) < ExactRect::kNoise;
+        };
+        if (fboExtent == CustomShaderFboExtent::Anchor
+            && !(isPixelEdge(canvasLogical.x, outputLogical.x) && isPixelEdge(canvasLogical.y, outputLogical.y)
+                 && isPixelEdge(canvasLogical.x + canvasLogical.width, outputLogical.x)
+                 && isPixelEdge(canvasLogical.y + canvasLogical.height, outputLogical.y))) {
             // The quad is the canvas, so both are on the same pixels.
             canvasLogical = ExactRect::from(canvasLogical.roundedOut());
         }
@@ -306,18 +327,13 @@ struct CustomShaderDrawData
             return RectI{0, 0, outputPixelW, outputPixelH};
         }
 
-        const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
         resolution = {canvasW, canvasH};
         anchorPosInFbo = {static_cast<float>(anchorLogical.x - canvasLogical.x),
                           static_cast<float>(anchorLogical.y - canvasLogical.y)};
         windowClipTransform = {1.0f, 1.0f, 0.0f, 0.0f};
-        const auto x0 = static_cast<std::int32_t>(std::floor((canvasLogical.x - outputLogical.x) * effScale));
-        const auto y0 = static_cast<std::int32_t>(std::floor((canvasLogical.y - outputLogical.y) * effScale));
-        const auto x1 =
-            static_cast<std::int32_t>(std::ceil((canvasLogical.x + canvasLogical.width - outputLogical.x) * effScale));
-        const auto y1 =
-            static_cast<std::int32_t>(std::ceil((canvasLogical.y + canvasLogical.height - outputLogical.y) * effScale));
-        return RectI::fromEdges(x0, y0, x1, y1);
+        return ExactRect{(canvasLogical.x - outputLogical.x) * effScale, (canvasLogical.y - outputLogical.y) * effScale,
+                         canvasLogical.width * effScale, canvasLogical.height * effScale}
+            .roundedOut();
     }
 };
 static_assert(std::is_trivially_copyable_v<CustomShaderDrawData>);
@@ -682,6 +698,15 @@ struct OverlayPlanePlan
 };
 
 /// Planned work for one output render pass, allocated entirely in FrameArena.
+/// The picture of a window with its decoration, which an animation pack draws in place of the bare surface.
+struct ViewLayer
+{
+    ViewId view;
+    std::uint32_t offscreenTargetId = 0; ///< The pass that draws the picture, or 0
+    std::uint64_t externalTextureId = 0; ///< The saved picture when offscreenTargetId is 0
+    ExactRect canvasLogical; ///< What the picture covers while the window is at rest
+};
+
 struct OutputFramePlan
 {
     OutputId output;
@@ -762,6 +787,8 @@ struct OutputFramePlan
     std::pmr::vector<Quad3DData> quad3Ds;
     /// Pairwise-disjoint multi-rect blur clip rectangles referenced by QuadDrawItem::blurClipRectOffset/Count.
     std::pmr::vector<RectI> blurClipRectsPx;
+    /// The decorated windows that an animation pack draws in this frame.
+    std::pmr::vector<ViewLayer> viewLayers;
     /// Back-to-front scene draws (including software cursor if visible).
     std::pmr::vector<QuadDrawItem> draws;
     /// Debug overlays drawn on top (damage=highlight / highlight-transparent).
@@ -774,6 +801,7 @@ struct OutputFramePlan
         , pointerTrailDraws(mr)
         , quad3Ds(mr)
         , blurClipRectsPx(mr)
+        , viewLayers(mr)
         , draws(mr)
         , debugOverlays(mr)
     {

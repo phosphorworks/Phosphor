@@ -149,6 +149,18 @@ private:
     [[nodiscard]] bool resolveReadyPack(const QString& eventPath, QLatin1StringView eventClass,
                                         const QString& defaultPackId, ResolvedPack& outPack, ViewId viewId = {},
                                         bool isGhost = false);
+    /// The animation of a live window that a ready pack draws.
+    enum class LiveLeg : std::uint8_t {
+        None,
+        HeldMove,
+        TabSwitch,
+        Morph,
+        Transform,
+    };
+    [[nodiscard]] LiveLeg resolveLiveLeg(const Compositor& compositor, ViewId viewId, ResolvedPack& outPack);
+    /// See Renderer::packDrawsView().
+    [[nodiscard]] bool drawsView(const Compositor& compositor, OutputId output, ViewId viewId);
+    static bool handlePackDrawsView(void* userData, const Compositor& compositor, OutputId output, ViewId viewId);
     void seedAnimationPresets();
     void pruneClosingRuleOverrides(const Compositor& compositor);
     void bindPackUserTextures(const PhosphorAnimationShaders::AnimationShaderEffect& effect,

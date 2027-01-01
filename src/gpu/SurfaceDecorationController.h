@@ -32,6 +32,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Phosphor {
@@ -479,6 +480,7 @@ private:
     };
     std::unordered_map<OutputId, WideBackdrop> m_wideBackdrops;
     std::unordered_map<ViewId, RectI> m_lastPaddedCanvasByView;
+    std::unordered_set<OutputId> m_outputsWithMovedChain; ///< The last frame had a decoration away from its rest
     std::unordered_map<ViewId, ViewAnimClock> m_viewClocks;
     std::unordered_map<ViewId, std::uint64_t> m_lastSeenContentSerials;
     std::unordered_map<ViewId, ViewRuleOverrides> m_viewRuleOverrides;
