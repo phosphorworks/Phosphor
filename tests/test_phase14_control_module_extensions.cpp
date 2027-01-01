@@ -229,6 +229,14 @@ private Q_SLOTS:
                               QStringLiteral("idleLockTimeout"), QStringLiteral("idleDpmsTimeout"),
                               QStringLiteral("xdgAutostart"), QStringLiteral("startupCommands"),
                               QStringLiteral("sessionEnvironment")}));
+
+        // The place of each page among the pages that other modules have below the same heading.
+        const auto hasPlace = [&meta](const QString& id, const QString& category, int order) {
+            const PhosphorControl::ModulePageMetadata* const page = meta.page(id);
+            return page && page->category == category && page->order == order;
+        };
+        QVERIFY(hasPlace(QStringLiteral("accessibility"), QStringLiteral("system"), 10));
+        QVERIFY(hasPlace(QStringLiteral("session"), QStringLiteral("system"), 20));
     }
 
     void qmlSourcesArePurePhosphorDesignAndSettings()
