@@ -2611,6 +2611,14 @@ void Compositor::cancelTabSwitch(ViewId viewId)
 {
     for (auto it = m_tabSwitches.begin(); it != m_tabSwitches.end();) {
         if (it->incomingView == viewId || it->outgoingView == viewId) {
+            // The mix of the two tabs is on the screen, and the old picture can be larger than the view.
+            if (const ViewHot* const vh = m_views.hot(it->incomingView)) {
+                damageGlobalRect(viewDamageBounds(it->incomingView, vh->geometry)
+                                     .united(vh->ssdBounds)
+                                     .united(it->oldCanvasFor(vh->geometry).roundedOut()));
+            } else {
+                damageGlobalRect(it->oldCanvas.roundedOut());
+            }
             destroyMotionTrack(it->motionTrackId);
             if (it->oldSnapshotTextureId != 0 && m_snapshotHooks.onReleaseSnapshot) {
                 m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, it->oldSnapshotTextureId);

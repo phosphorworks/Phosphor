@@ -3330,6 +3330,75 @@ private Q_SLOTS:
         QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
     }
 
+    void aCanceledTabSwitchLeavesNothingBehind_data()
+    {
+        QTest::addColumn<bool>("isOldTabGone");
+        QTest::newRow("the new tab has no animations") << false;
+        QTest::newRow("the old tab closes") << true;
+    }
+
+    /// In the first case nothing else changes on the screen, so only the cancel can bring the window back. In the
+    /// second case the close of the old tab damages its area too.
+    void aCanceledTabSwitchLeavesNothingBehind()
+    {
+        QFETCH(const bool, isOldTabGone);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("tab-fade")}));
+        Compositor& comp = scene.comp;
+        std::array<ShmWindow, 2> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+        });
+        TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+        indicator.enabled = false;
+        comp.setTabIndicatorConfig(indicator);
+        QVERIFY(windows[0].createAndMap(scene.client, comp, 72, 90, 0xFF102040u));
+        const ViewId oldView = comp.views().ids().front();
+        QVERIFY(windows[1].createAndMap(scene.client, comp, 72, 44, 0xFF90A060u));
+        const ViewId newView = comp.views().ids()[0] == oldView ? comp.views().ids()[1] : comp.views().ids()[0];
+        for (const ViewId view : {oldView, newView}) {
+            QVERIFY(comp.setViewGeometry(view, RectI{20, 40, 72, 44}, false, true, true));
+        }
+        const TabGroupId group = comp.createTabGroup(newView);
+        QVERIFY(group.isValid() && comp.addViewToTabGroup(group, oldView) && comp.activateTabInGroup(group, newView));
+        (void)scene.picture();
+        const QImage rest = scene.picture();
+        QVERIFY(comp.activateTabInGroup(group, oldView));
+        (void)scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QStringLiteral("tab-fade"));
+        QVERIFY(comp.activateTabInGroup(group, newView));
+        advanceSim(comp, scene.simNs, 200);
+        const QImage mixed = scene.picture();
+        QVERIFY(!exactDifference(mixed, rest, 6).isEmpty());
+        QCOMPARE(comp.activeTabSwitches().size(), std::size_t{1});
+        const RectI oldCanvas = comp.activeTabSwitches().front().oldCanvas.roundedOut();
+        const OutputDamageRing* const ring = comp.outputDamageRing(scene.out);
+        QVERIFY(ring && ring->currentDamage().extents().intersected(oldCanvas) != oldCanvas);
+        if (isOldTabGone) {
+            windows[0].destroy();
+            scene.client.pump(comp);
+        } else {
+            QVERIFY(comp.setViewAnimationsExcluded(newView, true));
+        }
+        QVERIFY(comp.activeTabSwitches().empty());
+        QCOMPARE(ring->currentDamage().extents().intersected(oldCanvas), oldCanvas);
+        QImage after;
+        // No full repaint here: the frame draws only what the cancel damaged.
+        QVERIFY(QTest::qWaitFor([&] {
+            return scene.renderer.renderFrame(comp, ++scene.frameMs, false) != 0;
+        }));
+        QVERIFY(scene.renderer.captureOutput(comp, scene.out, after));
+        const QByteArray difference = exactDifference(after, rest, 6);
+        QVERIFY2(difference.isEmpty(), difference.constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
     void twoSlidingTabsLeaveNoGap_data()
     {
         QTest::addColumn<double>("scale");
