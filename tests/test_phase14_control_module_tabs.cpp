@@ -13,6 +13,7 @@
 #include <pluginsdomain.h>
 #include <screensdomain.h>
 #include <shareddomain.h>
+#include <shellsurfacesdomain.h>
 #include <workspacespagecontroller.h>
 
 #include "ControlModulePage.h"
@@ -279,15 +280,15 @@ private Q_SLOTS:
     {
         const QDir folder(QStringLiteral(PHOSPHOR_CONTROL_MODULE_QML_DIR));
         const QRegularExpression color(QStringLiteral(R"("#[0-9A-Fa-f]{3,8}")"));
-        for (const QString& name :
-             {QStringLiteral("ExtensionPage.qml"), QStringLiteral("KeepSettingsDialog.qml"),
-              QStringLiteral("NameField.qml"), QStringLiteral("ScreenArrangement.qml"),
-              QStringLiteral("ScreensArrangeTab.qml"), QStringLiteral("ScreensColorTab.qml"),
-              QStringLiteral("GesturesEdgesTab.qml"), QStringLiteral("GesturesTouchpadSection.qml"),
-              QStringLiteral("ValueListRow.qml"), QStringLiteral("WorkspacesPage.qml"),
-              QStringLiteral("WorkspacesBehaviorTab.qml"), QStringLiteral("WorkspacesNamedTab.qml"),
-              QStringLiteral("ConfigurationRows.qml"), QStringLiteral("GraphicsTab.qml"),
-              QStringLiteral("HistoryHold.qml"), QStringLiteral("PluginsTab.qml")}) {
+        for (const QString& name : {QStringLiteral("ExtensionPage.qml"), QStringLiteral("KeepSettingsDialog.qml"),
+                                    QStringLiteral("NameField.qml"), QStringLiteral("ScreenArrangement.qml"),
+                                    QStringLiteral("ScreensArrangeTab.qml"), QStringLiteral("ScreensColorTab.qml"),
+                                    QStringLiteral("GesturesEdgesTab.qml"),
+                                    QStringLiteral("GesturesTouchpadSection.qml"), QStringLiteral("ValueListRow.qml"),
+                                    QStringLiteral("WorkspacesPage.qml"), QStringLiteral("WorkspacesBehaviorTab.qml"),
+                                    QStringLiteral("WorkspacesNamedTab.qml"), QStringLiteral("ConfigurationRows.qml"),
+                                    QStringLiteral("GraphicsTab.qml"), QStringLiteral("HistoryHold.qml"),
+                                    QStringLiteral("PluginsTab.qml"), QStringLiteral("ShellSurfacesSection.qml")}) {
             QFile file(folder.filePath(name));
             QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(name));
             const QString text = QString::fromUtf8(file.readAll());
@@ -1129,6 +1130,113 @@ private Q_SLOTS:
         QTRY_VERIFY(!item("configurationMistake")->isVisible());
         QVERIFY(QMetaObject::invokeMethod(item("configurationResult"), "dismissed"));
         QTRY_VERIFY(!item("configurationResult")->isVisible());
+        host.verifyNoWarnings();
+    }
+
+    void shellSurfacesSection()
+    {
+        QTemporaryDir dir;
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        QString error;
+        const auto rule = [](const char* json) {
+            return QJsonDocument::fromJson(json).object();
+        };
+        const QJsonObject wrong = rule(R"({"namespace": " ", "hideInOverview": true})");
+        const QJsonObject dock = rule(R"({"namespace": "dock*", "hideInOverview": false, "note": "mine"})");
+        QVERIFY(store.writeSectionArray(QStringLiteral("layerRules"),
+                                        {rule(R"({"namespace": " waybar ", "overviewBackdrop": true})"), wrong, dock,
+                                         rule(R"({"namespace": "osd"})")},
+                                        error));
+        ShellSurfacesDomain surfaces(&store);
+        PhosphorControl::ApplicationController app;
+        PageHost host;
+        host.loadExtension(QStringLiteral("ShellSurfacesSection.qml"), QStringLiteral("shellSurfaces"), &surfaces,
+                           &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        const auto item = [&host](const char* name) {
+            return PageHost::findQuickItem(host.page, QString::fromLatin1(name));
+        };
+        const auto turn = [&](const char* name, bool isOn) {
+            QQuickItem* const control = item(name);
+            return control && control->setProperty("checked", isOn) && QMetaObject::invokeMethod(control, "toggled");
+        };
+        QTRY_VERIFY(item("shellSurface2"));
+        const QStringList anchors = manifestAnchorsForExtension(QStringLiteral("shellSurfaces"));
+        QCOMPARE(anchors.size(), 1);
+        host.verifyAnchors(anchors);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QCOMPARE(surfaces.names(),
+                 (QStringList{QStringLiteral("waybar"), QStringLiteral("dock*"), QStringLiteral("osd")}));
+        QVERIFY(item("shellSurfaceBackdrop0Control")->property("checked").toBool());
+        QVERIFY(!item("shellSurfaceHide0Control")->property("checked").toBool());
+
+        // A switch that is on and off again leaves nothing to save, with and without a value in the file.
+        for (const char* name : {"shellSurfaceHide1Control", "shellSurfaceHide2Control"}) {
+            QVERIFY(turn(name, true));
+            QVERIFY(surfaces.isDirty());
+            QVERIFY(turn(name, false));
+            QVERIFY(!surfaces.isDirty());
+        }
+
+        // A row goes with its name, and the keys stay at the same place.
+        QQuickItem* const last = item("shellSurface2");
+        QVERIFY(last->setProperty("expanded", true));
+        host.window->requestActivate();
+        QTRY_VERIFY(host.window->isActive());
+        item("shellSurfaceRemove0")->forceActiveFocus(Qt::TabFocusReason);
+        QVERIFY(QMetaObject::invokeMethod(item("shellSurfaceRemove0"), "clicked"));
+        QTRY_VERIFY(item("shellSurfaceRemove0") && item("shellSurfaceRemove0")->hasActiveFocus());
+        QCOMPARE(item("shellSurface1"), last);
+        QVERIFY(last->property("expanded").toBool());
+        QVERIFY(turn("shellSurfaceHide0Control", true));
+
+        // The save keeps the entry that the page does not show, and what the page does not know.
+        surfaces.apply();
+        QVERIFY(!surfaces.isDirty());
+        QJsonArray saved;
+        QVERIFY(store.readSectionArray(QStringLiteral("layerRules"), saved, error));
+        QJsonObject hidden = dock;
+        hidden.insert(QLatin1StringView("hideInOverview"), true);
+        QCOMPARE(saved, (QJsonArray{wrong, hidden, rule(R"({"namespace": "osd"})")}));
+
+        // The section goes with the last row, and comes back.
+        QQuickItem* const frame = item("module-extension:phosphor:shellSurfaces");
+        QVERIFY(frame && frame->isVisible());
+        surfaces.resetToDefaults();
+        QTRY_VERIFY(!frame->isVisible());
+        surfaces.discard();
+        QTRY_VERIFY(frame->isVisible());
+        QCOMPARE(surfaces.names(), (QStringList{QStringLiteral("dock*"), QStringLiteral("osd")}));
+        host.verifyNoWarnings();
+    }
+
+    void shellSurfacePictures()
+    {
+        const QString folder = qEnvironmentVariable("PHOSPHOR_W3_SHOT_DIR");
+        if (folder.isEmpty()) {
+            return;
+        }
+        QTemporaryDir dir;
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        QString error;
+        QVERIFY(store.writeSectionArray(QStringLiteral("layerRules"),
+                                        {QJsonObject{{QStringLiteral("namespace"), QStringLiteral("waybar")},
+                                                     {QStringLiteral("overviewBackdrop"), true}},
+                                         QJsonObject{{QStringLiteral("namespace"), QStringLiteral("dock*")}}},
+                                        error));
+        ShellSurfacesDomain surfaces(&store);
+        PhosphorControl::ApplicationController app;
+        PageHost host;
+        host.loadExtension(QStringLiteral("ShellSurfacesSection.qml"), QStringLiteral("shellSurfaces"), &surfaces,
+                           &app);
+        QQuickItem* row = nullptr;
+        QTRY_VERIFY((row = PageHost::findQuickItem(host.page, QStringLiteral("shellSurface0"))));
+        QVERIFY(row->setProperty("expanded", true));
+        host.captureShots(QStringLiteral("rules-shell-surfaces"), folder, 320);
         host.verifyNoWarnings();
     }
 

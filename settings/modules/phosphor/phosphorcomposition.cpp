@@ -26,6 +26,7 @@
 #include "screensdomain.h"
 #include "sessionpagecontroller.h"
 #include "shareddomain.h"
+#include "shellsurfacesdomain.h"
 #include "startupdomain.h"
 #include "workspacespagecontroller.h"
 
@@ -153,6 +154,11 @@ QString PhosphorComposition::compatibilityConfigurationExtensionId()
     return QStringLiteral("compatibilityConfiguration");
 }
 
+QString PhosphorComposition::shellSurfacesExtensionId()
+{
+    return QStringLiteral("shellSurfaces");
+}
+
 PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context, QObject* parent)
     : QObject(parent)
     , m_app(context.application())
@@ -194,6 +200,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_graphics = new GraphicsDomain(m_store, systemGraphicsCards(), this);
     m_plugins = new PluginsDomain(m_store, m_ipc, this);
     m_configuration = new ConfigurationDomain(m_store, this);
+    m_shellSurfaces = new ShellSurfacesDomain(m_store, this);
     m_about = new AboutPageController(m_aboutScopedId, this);
     m_nightLightScreens = new NightLightScreensDomain(m_store, m_ipc, this);
 
@@ -210,7 +217,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
         PhosphorControl::StagingDomain* const siblings[] = {
             m_screens,  m_keyboard,           m_pointer,    m_pointer->look(), m_focus,         m_binds,
             m_gestures, m_decorations,        m_appearance, m_effects,         m_accessibility, m_graphics,
-            m_session,  m_session->startup(), m_privacy,    m_plugins,         m_workspaces,
+            m_session,  m_session->startup(), m_privacy,    m_plugins,         m_workspaces,    m_shellSurfaces,
         };
         for (PhosphorControl::StagingDomain* domain : siblings) {
             domain->discard();
@@ -252,6 +259,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     context.registerExtension(compatibilityPluginsExtensionId(), m_plugins, qmlSource("PluginsTab.qml"));
     context.registerExtension(compatibilityConfigurationExtensionId(), m_configuration,
                               qmlSource("ConfigurationRows.qml"));
+    context.registerExtension(shellSurfacesExtensionId(), m_shellSurfaces, qmlSource("ShellSurfacesSection.qml"));
     context.registerNotice(m_connectionNotice);
 }
 

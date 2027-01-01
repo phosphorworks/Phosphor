@@ -253,6 +253,15 @@
             "Name": "Phosphor",
             "Keywords": ["file", "json", "import", "export", "watch", "reload"],
             "Anchors": ["configFile", "configWatchReload", "configManagement"]
+        },
+        {
+            "Id": "shellSurfaces",
+            "Target": "placement:rules",
+            "Slot": "shell-surfaces",
+            "TargetVersion": 1,
+            "Name": "Shell surfaces",
+            "Keywords": ["panel", "bar", "wallpaper", "layer", "namespace", "overview"],
+            "Anchors": ["shellSurfaceRules"]
         }
     ],
     "Search": [
@@ -300,6 +309,7 @@
         {"Extension": "compatibilityConfiguration", "Anchor": "configFile", "Title": "File of Phosphor", "Keywords": ["config", "json", "open", "mistake"]},
         {"Extension": "compatibilityConfiguration", "Anchor": "configWatchReload", "Title": "Reload when files change", "Keywords": ["config", "watch", "live"]},
         {"Extension": "compatibilityConfiguration", "Anchor": "configManagement", "Title": "Import or export JSON", "Keywords": ["config", "backup", "import", "export"]},
+        {"Extension": "shellSurfaces", "Anchor": "shellSurfaceRules", "Title": "Shell surfaces", "Keywords": ["behind overview", "hidden in overview", "panel", "layer"]},
         {"Page": "focus", "Anchor": "focusPolicy", "Title": "Window focus policy", "Keywords": ["focus", "click", "follow mouse", "sloppy"]},
         {"Page": "focus", "Anchor": "warpMouseToFocus", "Title": "Warp pointer to focused window", "Keywords": ["warp", "cursor", "pointer", "focus"]},
         {"Page": "focus", "Anchor": "focusStealingPrevention", "Title": "Focus-stealing prevention", "Keywords": ["focus stealing", "activation", "urgent"]},
