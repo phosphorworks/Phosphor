@@ -17,6 +17,7 @@ namespace Phosphor::ControlModule {
 
 class PhosphorConfigStore;
 class PhosphorIpcBridge;
+struct ScreenIdentity;
 
 /**
  * Dedicated StagingDomain for the `nightLightScreens` extension
@@ -75,8 +76,7 @@ private:
 
     [[nodiscard]] bool loadSavedValues(QHash<QString, bool>& outSaved, QString& errorOut) const;
     [[nodiscard]] bool effectiveNightLight(const QString& name) const;
-    [[nodiscard]] bool isSerialShared(const ConnectedScreen& screen) const;
-    [[nodiscard]] bool isMakeModelShared(const ConnectedScreen& screen) const;
+    [[nodiscard]] static ScreenIdentity identityOf(const ConnectedScreen& screen);
     void pruneStagedOverrides();
     void updateDirty();
 
