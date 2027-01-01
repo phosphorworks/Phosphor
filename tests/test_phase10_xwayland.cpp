@@ -717,6 +717,7 @@ private Q_SLOTS:
     void layerOfARuleDoesNotStayWithAnX11Window_data();
     void layerOfARuleDoesNotStayWithAnX11Window();
     void anX11WindowStaysAboveWithItsDialog();
+    void aModalX11DialogTakesTheFocusOfItsWindow();
     void anX11WindowHasItsProcessAndItsBorder();
     void statesOfAnX11WindowFollowTheUserAndTheClient_data();
     void statesOfAnX11WindowFollowTheUserAndTheClient();
@@ -3460,6 +3461,184 @@ void TestPhase10Xwayland::anX11WindowStaysAboveWithItsDialog()
     comp.raiseView(early);
     comp.raiseView(other);
     QCOMPARE(comp.stackingOrder(), (std::vector<ViewId>{other, mainView, dialog, lateView, early}));
+}
+
+/// A modal state counts only for a dialog of a window that has a view.
+void TestPhase10Xwayland::aModalX11DialogTakesTheFocusOfItsWindow()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    Compositor comp;
+    OutputSpec spec;
+    spec.name = "HEADLESS-1";
+    spec.width = 1280;
+    spec.height = 720;
+    spec.scale = 1.0;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p10-modal"));
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.scaleMode = XwaylandScaleMode::AppScale;
+    opts.displayNumberStart = 120;
+    QVERIFY(xwMgr.start(comp, opts));
+    auto cleanup = qScopeGuard([&]() {
+        xwMgr.stop();
+        comp.shutdown();
+    });
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xwMgr.isReady();
+        },
+        5000));
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+    xcb_connection_t* xconn = connectXcbWhilePumping(comp, nullptr, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    const xcb_atom_t netWmState = internXAtom(comp, nullptr, xconn, "_NET_WM_STATE");
+    const xcb_atom_t netWmStateModal = internXAtom(comp, nullptr, xconn, "_NET_WM_STATE_MODAL");
+    const auto open = [&](bool modal, xcb_window_t parent) {
+        const xcb_window_t window = xcb_generate_id(xconn);
+        const std::uint32_t vals[2] = {screen->white_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+        xcb_create_window(xconn, XCB_COPY_FROM_PARENT, window, screen->root, 0, 0, 400, 300, 0,
+                          XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK,
+                          vals);
+        if (modal) {
+            xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, netWmState, XCB_ATOM_ATOM, 32, 1,
+                                &netWmStateModal);
+        }
+        if (parent != XCB_WINDOW_NONE) {
+            xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, window, XCB_ATOM_WM_TRANSIENT_FOR, XCB_ATOM_WINDOW, 32, 1,
+                                &parent);
+        }
+        const std::size_t before = comp.views().size();
+        const bool isShown =
+            mapAndDrawX11Window(comp, nullptr, xconn, window, 400, 300, 0xFF884422u)
+            && pumpUntil(
+                comp, nullptr,
+                [&]() {
+                    return comp.views().size() > before && comp.views().hot(comp.views().ids().back())->mapped;
+                },
+                4000);
+        return isShown ? window : xcb_window_t{XCB_WINDOW_NONE};
+    };
+    const auto goTo = [&comp](ViewId view) {
+        comp.raiseView(view);
+        comp.focusView(view);
+        return comp.activeView();
+    };
+    const auto sendModal = [&](xcb_window_t window, std::uint32_t action) {
+        xcb_client_message_event_t message{};
+        message.response_type = XCB_CLIENT_MESSAGE;
+        message.format = 32;
+        message.window = window;
+        message.type = netWmState;
+        message.data.data32[0] = action;
+        message.data.data32[1] = netWmStateModal;
+        xcb_send_event(xconn, 0, screen->root,
+                       XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                       reinterpret_cast<const char*>(&message));
+        xcb_flush(xconn);
+    };
+
+    const xcb_window_t main = open(false, XCB_WINDOW_NONE);
+    QVERIFY(main != XCB_WINDOW_NONE);
+    const ViewId mainView = comp.views().ids().back();
+    QVERIFY(open(false, XCB_WINDOW_NONE) != XCB_WINDOW_NONE);
+    const ViewId other = comp.views().ids().back();
+
+    // Without a window that it belongs to, a modal window blocks nothing and keeps its tile.
+    const xcb_window_t alone = open(true, XCB_WINDOW_NONE);
+    QVERIFY(alone != XCB_WINDOW_NONE);
+    const ViewId aloneView = comp.views().ids().back();
+    QCOMPARE(goTo(mainView), mainView);
+    QCOMPARE(goTo(other), other);
+    QVERIFY(!comp.views().hot(aloneView)->floating);
+    QVERIFY(!comp.views().hot(aloneView)->isSecondaryXwayland);
+
+    // The root window as the parent means each window of the program.
+    const xcb_window_t group = open(true, screen->root);
+    QVERIFY(group != XCB_WINDOW_NONE);
+    QCOMPARE(goTo(mainView), mainView);
+    QCOMPARE(goTo(other), other);
+
+    // The program sets and removes the state while the dialog is open.
+    const xcb_window_t dialog = open(false, main);
+    QVERIFY(dialog != XCB_WINDOW_NONE);
+    const ViewId dialogView = comp.views().ids().back();
+    QCOMPARE(goTo(mainView), mainView);
+    const auto focusFromOther = [&]() {
+        return goTo(other) == other ? goTo(mainView) : ViewId{};
+    };
+    for (int round = 0; round < 2; ++round) {
+        sendModal(dialog, 1);
+        QVERIFY(pumpUntil(
+            comp, nullptr,
+            [&]() {
+                return focusFromOther() == dialogView;
+            },
+            3000));
+        sendModal(dialog, 0);
+        QVERIFY(pumpUntil(
+            comp, nullptr,
+            [&]() {
+                return focusFromOther() == mainView;
+            },
+            3000));
+    }
+
+    // The user is at the window once its active dialog is modal.
+    QCOMPARE(goTo(dialogView), dialogView);
+    QVERIFY(comp.setViewUrgent(mainView, true));
+    sendModal(dialog, 1);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return !comp.views().hot(mainView)->urgent;
+        },
+        3000));
+
+    // The same when the active dialog gets its parent after its state.
+    xcb_delete_property(xconn, dialog, XCB_ATOM_WM_TRANSIENT_FOR);
+    xcb_flush(xconn);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return !comp.views().cold(dialogView)->xwaylandParent.isValid();
+        },
+        3000));
+    QCOMPARE(goTo(dialogView), dialogView);
+    QVERIFY(comp.setViewUrgent(mainView, true));
+    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, dialog, XCB_ATOM_WM_TRANSIENT_FOR, XCB_ATOM_WINDOW, 32, 1, &main);
+    xcb_flush(xconn);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return !comp.views().hot(mainView)->urgent;
+        },
+        3000));
+
+    // The state is there at the map, and the window gets the focus back at the end.
+    const xcb_window_t nested = open(true, dialog);
+    QVERIFY(nested != XCB_WINDOW_NONE);
+    const ViewId nestedView = comp.views().ids().back();
+    QCOMPARE(goTo(dialogView), nestedView);
+    QCOMPARE(goTo(other), other);
+    comp.focusView(nestedView);
+    xcb_destroy_window(xconn, nested);
+    xcb_flush(xconn);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return comp.activeView() != nestedView;
+        },
+        3000));
+    QCOMPARE(comp.activeView(), dialogView);
 }
 
 /// The process and the border are those that the client tells.

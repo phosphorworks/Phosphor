@@ -1099,6 +1099,7 @@ struct ViewCold
     std::string windowTag; ///< Client-provided toplevel tag (xdg-toplevel-tag-v1)
     std::string windowDescription; ///< Client-provided translated toplevel description (xdg-toplevel-tag-v1)
     ViewId xwaylandParent; ///< See Compositor::setXwaylandViewSecondary()
+    bool xwaylandIsModal = false; ///< See Compositor::setXwaylandViewModal()
     std::int32_t xwaylandProcessId = 0; ///< See Compositor::setXwaylandProcessId()
     std::uint32_t mapGeneration = 0; ///< Incremented on each map transition so remaps rotate stableId
     std::vector<WorkspaceId> pinnedWorkspaces; ///< Additional workspaces when a view is pinned to multiple workspaces
@@ -2670,6 +2671,8 @@ public:
     bool setViewClientNoBorder(ViewId viewId, bool noBorder);
     /// See ViewHot::isSecondaryXwayland. @p parent is the window that it belongs to, when that one has a view.
     void setXwaylandViewSecondary(ViewId viewId, bool secondary, ViewId parent = {});
+    /// _NET_WM_STATE_MODAL. It counts only for the focus, and only for a window with a parent that has a view.
+    void setXwaylandViewModal(ViewId viewId, bool modal);
     /// Gives a window that opens its place before the user sees it. A client that has not drawn at this size yet is
     /// cropped to it.
     bool placeOpeningView(ViewId viewId, const RectI& content);

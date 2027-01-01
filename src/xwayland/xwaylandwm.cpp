@@ -1311,6 +1311,8 @@ void XwaylandWm::onClientMessage(const xcb_client_message_event_t& ev)
                 nextSticky = applyAction(nextSticky);
             } else if (atom == m_atoms.netWmStateDemandsAttention) {
                 nextUrgent = applyAction(nextUrgent);
+            } else if (atom == m_atoms.netWmStateModal) {
+                rec->modal = applyAction(rec->modal);
             }
         };
         const bool wasMax = rec->maximizedHorz && rec->maximizedVert;
@@ -1351,6 +1353,7 @@ void XwaylandWm::onClientMessage(const xcb_client_message_event_t& ev)
 
         const bool nowMax = nextMaxH && nextMaxV;
         if (rec->view.isValid()) {
+            m_compositor->setXwaylandViewModal(rec->view, rec->modal);
             // A view that is not mapped takes its new state at the map, together with the place that the client asked
             // for. See applyRequestsWhileUnmapped().
             const bool viewMapped = isViewMapped(*rec);
@@ -1703,6 +1706,9 @@ void XwaylandWm::readNetWmStateProperty(X11WindowRecord& rec)
         }
     }
     std::free(r);
+    if (m_compositor) {
+        m_compositor->setXwaylandViewModal(rec.view, rec.modal);
+    }
     if (takeOwnLayer(rec)) {
         // The next read must not find the layer of the rule.
         writeNetWmState(rec);
@@ -1792,6 +1798,7 @@ void XwaylandWm::syncSecondaryView(const X11WindowRecord& rec)
             m_compositor->setXwaylandViewSecondary(window.view,
                                                    window.isSpecialType || window.transientFor != XCB_WINDOW_NONE,
                                                    parent != m_windows.end() ? parent->second.view : ViewId{});
+            m_compositor->setXwaylandViewModal(window.view, window.modal);
         }
     };
     sync(rec);
