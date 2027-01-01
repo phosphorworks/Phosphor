@@ -1707,7 +1707,10 @@ void Phase12SurfaceDecorationsTest::aSecondPlanOfAFrameShowsTheSameTime()
         QTest::qSleep(16);
         rig.surfaceCtrl.notifyActivity(rig.comp.currentMonotonicNs());
         rig.comp.damageGlobalRect(RectI{180, 140, 220, 160});
-        QVERIFY(rig.renderer.renderFrame(rig.comp, frame * 16 + 1, /*forceRenderAll=*/false) >= 1u);
+        // The renderer puts a frame off while the GPU is busy.
+        QVERIFY(QTest::qWaitFor([&] {
+            return rig.renderer.renderFrame(rig.comp, frame * 16 + 1, /*forceRenderAll=*/false) >= 1u;
+        }));
     }
     QVERIFY(rig.renderer.removePassStage(stage));
     QCOMPARE(plans.steps.size(), std::size_t{2});
