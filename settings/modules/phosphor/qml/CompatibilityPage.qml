@@ -184,33 +184,6 @@ SettingsFlickable {
                 }
 
                 SettingRow {
-                    id: directScanoutRow
-
-                    objectName: "rowDirectScanout"
-                    text: PhosphorI18n.i18n("Direct scanout")
-                    modified: !root.controller.directScanout
-                    onReset: root.controller.directScanout = true
-
-                    Component.onCompleted: root.registerSearchAnchor("directScanout", directScanoutRow)
-                    Component.onDestruction: root.unregisterSearchAnchor("directScanout", directScanoutRow)
-
-                    Style.Switch {
-                        id: directScanoutSwitch
-
-                        objectName: "directScanoutSwitch"
-                        Accessible.name: directScanoutRow.text
-                        onToggled: root.controller.directScanout = checked
-
-                        Binding {
-                            target: directScanoutSwitch
-                            property: "checked"
-                            value: root.controller.directScanout
-                            restoreMode: Binding.RestoreNone
-                        }
-                    }
-                }
-
-                SettingRow {
                     id: explicitSyncRow
 
                     objectName: "rowExplicitSync"
@@ -232,33 +205,6 @@ SettingsFlickable {
                             target: explicitSyncSwitch
                             property: "checked"
                             value: root.controller.explicitSync
-                            restoreMode: Binding.RestoreNone
-                        }
-                    }
-                }
-
-                SettingRow {
-                    id: vfrIdleRow
-
-                    objectName: "rowVfrIdle"
-                    text: PhosphorI18n.i18n("Variable frame rate when idle")
-                    modified: root.controller.vfrIdle
-                    onReset: root.controller.vfrIdle = false
-
-                    Component.onCompleted: root.registerSearchAnchor("vfrIdle", vfrIdleRow)
-                    Component.onDestruction: root.unregisterSearchAnchor("vfrIdle", vfrIdleRow)
-
-                    Style.Switch {
-                        id: vfrIdleSwitch
-
-                        objectName: "vfrIdleSwitch"
-                        Accessible.name: vfrIdleRow.text
-                        onToggled: root.controller.vfrIdle = checked
-
-                        Binding {
-                            target: vfrIdleSwitch
-                            property: "checked"
-                            value: root.controller.vfrIdle
                             restoreMode: Binding.RestoreNone
                         }
                     }

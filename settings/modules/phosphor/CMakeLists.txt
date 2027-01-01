@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # The `phosphor` control module: a plugin of the `control` seam that a
-# phosphor-control ModuleHost (Facet) loads. It exposes outputs, keyboard, pointer,
+# phosphor-control ModuleHost (Facet) loads. It exposes screens, keyboard, pointer,
 # focus, key bindings, gestures, workspaces, decorations, compositor effects,
 # accessibility, XWayland, session and power, privacy, plugins, system and
 # compatibility, and about pages backed by Phosphor's JSON config and live
@@ -49,13 +49,15 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/DeviceColumns.qml
         qml/EffectsPage.qml
         qml/EnvironmentTab.qml
+        qml/ExtensionPage.qml
         qml/FocusPage.qml
         qml/GesturesPage.qml
         qml/IdleLockTab.qml
+        qml/KeepSettingsDialog.qml
         qml/KeyboardPage.qml
+        qml/NameField.qml
         qml/NightLightScreensExtension.qml
         qml/NumberField.qml
-        qml/OutputsPage.qml
         qml/PageRow.qml
         qml/PickDialog.qml
         qml/PluginsPage.qml
@@ -65,6 +67,9 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/PointerTabletTab.qml
         qml/PrivacyPage.qml
         qml/RowPlaces.qml
+        qml/ScreenArrangement.qml
+        qml/ScreensArrangeTab.qml
+        qml/ScreensColorTab.qml
         qml/SessionPage.qml
         qml/SliderRow.qml
         qml/StartupTab.qml
@@ -120,8 +125,6 @@ add_library(phosphor_control_module_core STATIC
     keyboardpagecontroller.h
     nightlightscreensdomain.cpp
     nightlightscreensdomain.h
-    outputspagecontroller.cpp
-    outputspagecontroller.h
     phosphorcomposition.cpp
     phosphorcomposition.h
     jsonedit.cpp
@@ -143,8 +146,12 @@ add_library(phosphor_control_module_core STATIC
     privacypagecontroller.h
     screenentries.cpp
     screenentries.h
+    screensdomain.cpp
+    screensdomain.h
+    screensdomain_screens.cpp
     sessionpagecontroller.cpp
     sessionpagecontroller.h
+    shareddomain.h
     startupdomain.cpp
     startupdomain.h
     workspacespagecontroller.cpp

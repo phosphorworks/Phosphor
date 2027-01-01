@@ -14,7 +14,6 @@
 #include "gesturespagecontroller.h"
 #include "keyboardpagecontroller.h"
 #include "nightlightscreensdomain.h"
-#include "outputspagecontroller.h"
 #include "phosphorconfigstore.h"
 #include "phosphoripcbridge.h"
 #include "phosphormodulelogging.h"
@@ -22,7 +21,9 @@
 #include "pointerlookdomain.h"
 #include "pointerpagecontroller.h"
 #include "privacypagecontroller.h"
+#include "screensdomain.h"
 #include "sessionpagecontroller.h"
+#include "shareddomain.h"
 #include "startupdomain.h"
 #include "workspacespagecontroller.h"
 #include "xwaylandpagecontroller.h"
@@ -50,11 +51,6 @@ QUrl qmlSource(const char* file)
 }
 
 } // namespace
-
-QString PhosphorComposition::outputsPageId()
-{
-    return QStringLiteral("outputs");
-}
 
 QString PhosphorComposition::keyboardPageId()
 {
@@ -141,6 +137,16 @@ QString PhosphorComposition::nightLightScreensExtensionId()
     return QStringLiteral("nightLightScreens");
 }
 
+QString PhosphorComposition::screensArrangeExtensionId()
+{
+    return QStringLiteral("screensArrange");
+}
+
+QString PhosphorComposition::screensColorExtensionId()
+{
+    return QStringLiteral("screensColor");
+}
+
 PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context, QObject* parent)
     : QObject(parent)
     , m_app(context.application())
@@ -163,7 +169,8 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_store = new PhosphorConfigStore(json, this);
     m_connectionNotice = new PhosphorControl::Notice(this);
 
-    m_outputs = new OutputsPageController(context.pageId(outputsPageId()), m_store, m_ipc, this);
+    m_screens = new ScreensDomain(m_store, m_ipc, this);
+    m_screenColors = new SharedDomain(m_screens, this);
     m_keyboard =
         new KeyboardPageController(context.pageId(keyboardPageId()), m_store, KeyboardCatalog::systemFolders(), this);
     m_pointer = new PointerPageController(context.pageId(pointerPageId()), m_store, m_ipc, this);
@@ -194,7 +201,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
         }
         // Refresh every sibling page controller after a full config import.
         PhosphorControl::StagingDomain* const siblings[] = {
-            m_outputs,  m_keyboard,           m_pointer,    m_pointer->look(), m_focus,         m_binds,
+            m_screens,  m_keyboard,           m_pointer,    m_pointer->look(), m_focus,         m_binds,
             m_gestures, m_decorations,        m_appearance, m_effects,         m_accessibility, m_xwayland,
             m_session,  m_session->startup(), m_privacy,    m_plugins,         m_workspaces,
         };
@@ -205,10 +212,12 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
             m_nightLightScreens->discard();
         }
     });
+    // The dialog opens with the same signal, when its page is there.
+    connect(m_screens, &ScreensDomain::confirmSecondsChanged, this, &PhosphorComposition::showScreensQuestion,
+            Qt::QueuedConnection);
     m_ipc->start();
     refreshConnectionNotice();
 
-    context.registerPage(outputsPageId(), m_outputs, qmlSource("OutputsPage.qml"));
     context.registerPage(keyboardPageId(), m_keyboard, qmlSource("KeyboardPage.qml"));
     context.registerPage(pointerPageId(), m_pointer, qmlSource("PointerPage.qml"));
     context.registerDomain(m_pointer->look());
@@ -231,6 +240,8 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     context.registerPage(aboutPageId(), m_about, qmlSource("AboutPage.qml"));
     context.registerExtension(nightLightScreensExtensionId(), m_nightLightScreens,
                               qmlSource("NightLightScreensExtension.qml"));
+    context.registerExtension(screensArrangeExtensionId(), m_screens, qmlSource("ScreensArrangeTab.qml"));
+    context.registerExtension(screensColorExtensionId(), m_screenColors, qmlSource("ScreensColorTab.qml"));
     context.registerNotice(m_connectionNotice);
 }
 
@@ -253,6 +264,16 @@ void PhosphorComposition::detachFrom(QObject* application)
     for (QObject* child : children) {
         QObject::disconnect(child, nullptr, application, nullptr);
     }
+}
+
+void PhosphorComposition::showScreensQuestion()
+{
+    const QString page = QStringLiteral("placement:screens");
+    if (!m_app || m_screens->confirmSeconds() == 0 || m_screens->isQuestionShown() || m_app->currentPageId() == page) {
+        return;
+    }
+    m_app->setPendingAnchor(page, QStringLiteral("phosphor:monitorArrangement"));
+    m_app->setCurrentPageId(page);
 }
 
 void PhosphorComposition::refreshConnectionNotice()

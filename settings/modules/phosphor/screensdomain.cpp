@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "outputspagecontroller.h"
+#include "screensdomain.h"
 
 #include "jsonedit.h"
 #include "phosphorconfigstore.h"
 #include "phosphoripcbridge.h"
+#include "screenentries.h"
 
 #include <config/ConfigKeys.h>
 
@@ -24,16 +25,8 @@ namespace {
 constexpr double kMinSdrNits = 80.0;
 constexpr double kMaxSdrNits = 600.0;
 constexpr double kDefaultSdrNits = 200.0;
-constexpr int kMinScalePercent = 50;
-constexpr int kMaxScalePercent = 300;
 constexpr int kMinOutputPos = -65536;
 constexpr int kMaxOutputPos = 65536;
-constexpr int kMinCustomModeWidth = 320;
-constexpr int kMaxCustomModeWidth = 16384;
-constexpr int kMinCustomModeHeight = 200;
-constexpr int kMaxCustomModeHeight = 16384;
-constexpr int kMinCustomModeHz = 1;
-constexpr int kMaxCustomModeHz = 1000;
 
 constexpr const char* kKnownOutputKeys[] = {
     "name",
@@ -67,180 +60,94 @@ bool isProfileName(const QString& name)
 
 } // namespace
 
-bool OutputsPageController::DisplayState::operator==(const DisplayState& other) const noexcept
+bool ScreensDomain::DisplayState::operator==(const DisplayState& other) const noexcept
 {
-    return vrrMode == other.vrrMode && allowTearing == other.allowTearing && hdr == other.hdr
-        && std::abs(sdrBrightnessNits - other.sdrBrightnessNits) < 1e-3
+    return vrrMode == other.vrrMode && allowTearing == other.allowTearing && directScanout == other.directScanout
+        && vfrIdle == other.vfrIdle && hdr == other.hdr && std::abs(sdrBrightnessNits - other.sdrBrightnessNits) < 1e-3
         && namesFallbackPlacement == other.namesFallbackPlacement && fallbackPlacement == other.fallbackPlacement
-        && std::abs(fallbackScale - other.fallbackScale) < 1e-3 && fallbackVrr == other.fallbackVrr
-        && fallbackHdr == other.fallbackHdr && savedOutputs == other.savedOutputs
-        && activeDisplayProfile == other.activeDisplayProfile && displayProfiles == other.displayProfiles;
+        && std::abs(fallbackScale - other.fallbackScale) < 1e-3 && fallbackValues == other.fallbackValues
+        && savedOutputs == other.savedOutputs && activeDisplayProfile == other.activeDisplayProfile
+        && displayProfiles == other.displayProfiles;
 }
 
-OutputsPageController::OutputsPageController(const QString& id, PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
-                                             QObject* parent)
-    : PageController(id, parent)
-    , m_store(store)
-    , m_ipc(ipc)
-{
-    QString err;
-    DisplayState initial;
-    if (loadFromStore(initial, err)) {
-        m_saved = initial;
-    }
-    m_staged = m_saved;
-
-    if (m_store) {
-        connect(m_store, &PhosphorConfigStore::fileWritten, this, [this](const QString& section) {
-            if (section == QLatin1String("outputs") && !m_dirty) {
-                reloadFromStore();
-            }
-        });
-    }
-
-    if (m_ipc) {
-        connect(m_ipc, &PhosphorIpcBridge::connectedChanged, this, [this] {
-            Q_EMIT ipcConnectedChanged();
-            if (isIpcConnected()) {
-                refreshOutputs();
-            } else {
-                ++m_outputsRefreshGen;
-                if (!m_outputs.isEmpty()) {
-                    m_outputs.clear();
-                    Q_EMIT outputsChanged();
-                }
-            }
-        });
-        connect(m_ipc, &PhosphorIpcBridge::eventReceived, this,
-                [this](const QString& target, const QString&, const QJsonArray&) {
-                    if (target == QLatin1String("outputs") || target == QLatin1String("config")) {
-                        refreshOutputs();
-                    }
-                });
-        if (m_ipc->isConnected()) {
-            refreshOutputs();
-        }
-    }
-}
-
-bool OutputsPageController::isIpcConnected() const noexcept
-{
-    return !m_ipc.isNull() && m_ipc->isConnected();
-}
-
-QVariantList OutputsPageController::outputs() const
-{
-    return m_outputs;
-}
-
-QVariantList OutputsPageController::savedOutputs() const
-{
-    QVariantList result;
-    result.reserve(m_staged.savedOutputs.size());
-    for (const SavedOutputEntry& e : m_staged.savedOutputs) {
-        result.append(e.normalized);
-    }
-    return result;
-}
-
-QVariantList OutputsPageController::displayProfiles() const
-{
-    QVariantList result;
-    result.reserve(m_staged.displayProfiles.size());
-    for (const DisplayProfileEntry& prof : m_staged.displayProfiles) {
-        QVariantList outs;
-        outs.reserve(prof.outputs.size());
-        for (const SavedOutputEntry& e : prof.outputs) {
-            outs.append(e.normalized);
-        }
-        result.append(QVariantMap{
-            {QStringLiteral("name"), prof.name},
-            {QStringLiteral("outputCount"), prof.outputs.size()},
-            {QStringLiteral("outputs"), outs},
-        });
-    }
-    return result;
-}
-
-QString OutputsPageController::activeDisplayProfile() const
-{
-    return m_staged.activeDisplayProfile;
-}
-
-void OutputsPageController::setActiveDisplayProfile(const QString& profileName)
-{
-    const QString trimmed = profileName.trimmed();
-    if (!trimmed.isEmpty()) {
-        bool found = false;
-        for (const DisplayProfileEntry& prof : m_staged.displayProfiles) {
-            if (prof.name == trimmed) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            return;
-        }
-    }
-    DisplayState next = m_staged;
-    next.activeDisplayProfile = trimmed;
-    setStaged(next);
-}
-
-QString OutputsPageController::vrrMode() const
+QString ScreensDomain::vrrMode() const
 {
     return m_staged.vrrMode;
 }
 
-void OutputsPageController::setVrrMode(const QString& mode)
+void ScreensDomain::setVrrMode(const QString& mode)
 {
     DisplayState next = m_staged;
     next.vrrMode = normalizeVrrMode(mode);
     setStaged(next);
 }
 
-bool OutputsPageController::allowTearing() const noexcept
+bool ScreensDomain::allowTearing() const noexcept
 {
     return m_staged.allowTearing;
 }
 
-void OutputsPageController::setAllowTearing(bool allow)
+void ScreensDomain::setAllowTearing(bool allow)
 {
     DisplayState next = m_staged;
     next.allowTearing = allow;
     setStaged(next);
 }
 
-bool OutputsPageController::hdr() const noexcept
+bool ScreensDomain::directScanout() const noexcept
+{
+    return m_staged.directScanout;
+}
+
+void ScreensDomain::setDirectScanout(bool enabled)
+{
+    DisplayState next = m_staged;
+    next.directScanout = enabled;
+    setStaged(next);
+}
+
+bool ScreensDomain::vfrIdle() const noexcept
+{
+    return m_staged.vfrIdle;
+}
+
+void ScreensDomain::setVfrIdle(bool enabled)
+{
+    DisplayState next = m_staged;
+    next.vfrIdle = enabled;
+    setStaged(next);
+}
+
+bool ScreensDomain::hdr() const noexcept
 {
     return m_staged.hdr;
 }
 
-void OutputsPageController::setHdr(bool enabled)
+void ScreensDomain::setHdr(bool enabled)
 {
     DisplayState next = m_staged;
     next.hdr = enabled;
     setStaged(next);
 }
 
-double OutputsPageController::sdrBrightnessNits() const noexcept
+double ScreensDomain::sdrBrightnessNits() const noexcept
 {
     return m_staged.sdrBrightnessNits;
 }
 
-void OutputsPageController::setSdrBrightnessNits(double nits)
+void ScreensDomain::setSdrBrightnessNits(double nits)
 {
     DisplayState next = m_staged;
     next.sdrBrightnessNits = normalizeSdrBrightness(nits);
     setStaged(next);
 }
 
-QString OutputsPageController::fallbackPlacement() const
+QString ScreensDomain::fallbackPlacement() const
 {
     return m_staged.fallbackPlacement;
 }
 
-void OutputsPageController::setFallbackPlacement(const QString& placement)
+void ScreensDomain::setFallbackPlacement(const QString& placement)
 {
     DisplayState next = m_staged;
     next.fallbackPlacement = normalizeFallbackPlacement(placement);
@@ -250,12 +157,12 @@ void OutputsPageController::setFallbackPlacement(const QString& placement)
     setStaged(next);
 }
 
-double OutputsPageController::fallbackScale() const noexcept
+double ScreensDomain::fallbackScale() const noexcept
 {
     return m_staged.fallbackScale;
 }
 
-void OutputsPageController::setFallbackScale(double scale)
+void ScreensDomain::setFallbackScale(double scale)
 {
     DisplayState next = m_staged;
     if (!std::isfinite(scale) || scale <= 0.0) {
@@ -266,241 +173,17 @@ void OutputsPageController::setFallbackScale(double scale)
     setStaged(next);
 }
 
-QString OutputsPageController::fallbackVrr() const
-{
-    return m_staged.fallbackVrr;
-}
-
-void OutputsPageController::setFallbackVrr(const QString& vrr)
-{
-    DisplayState next = m_staged;
-    next.fallbackVrr = normalizeOptionalVrrMode(vrr);
-    setStaged(next);
-}
-
-QString OutputsPageController::fallbackHdr() const
-{
-    return m_staged.fallbackHdr;
-}
-
-void OutputsPageController::setFallbackHdr(const QString& hdrMode)
-{
-    DisplayState next = m_staged;
-    next.fallbackHdr = normalizeOptionalTriState(hdrMode);
-    setStaged(next);
-}
-
-int OutputsPageController::minSdrBrightnessNits() const noexcept
+int ScreensDomain::minSdrBrightnessNits() const noexcept
 {
     return static_cast<int>(kMinSdrNits);
 }
 
-int OutputsPageController::maxSdrBrightnessNits() const noexcept
+int ScreensDomain::maxSdrBrightnessNits() const noexcept
 {
     return static_cast<int>(kMaxSdrNits);
 }
 
-int OutputsPageController::minOutputScalePercent() const noexcept
-{
-    return kMinScalePercent;
-}
-
-int OutputsPageController::maxOutputScalePercent() const noexcept
-{
-    return kMaxScalePercent;
-}
-
-int OutputsPageController::minOutputPos() const noexcept
-{
-    return kMinOutputPos;
-}
-
-int OutputsPageController::maxOutputPos() const noexcept
-{
-    return kMaxOutputPos;
-}
-
-int OutputsPageController::minCustomModeWidth() const noexcept
-{
-    return kMinCustomModeWidth;
-}
-
-int OutputsPageController::maxCustomModeWidth() const noexcept
-{
-    return kMaxCustomModeWidth;
-}
-
-int OutputsPageController::minCustomModeHeight() const noexcept
-{
-    return kMinCustomModeHeight;
-}
-
-int OutputsPageController::maxCustomModeHeight() const noexcept
-{
-    return kMaxCustomModeHeight;
-}
-
-int OutputsPageController::minCustomModeHz() const noexcept
-{
-    return kMinCustomModeHz;
-}
-
-int OutputsPageController::maxCustomModeHz() const noexcept
-{
-    return kMaxCustomModeHz;
-}
-
-bool OutputsPageController::isDirty() const
-{
-    return m_dirty;
-}
-
-bool OutputsPageController::supportsReset() const
-{
-    return true;
-}
-
-void OutputsPageController::refreshOutputs()
-{
-    if (!isIpcConnected()) {
-        return;
-    }
-    const quint64 gen = ++m_outputsRefreshGen;
-    const QPointer<OutputsPageController> guard(this);
-    m_ipc->call(QStringLiteral("outputs"), QStringLiteral("list"), {},
-                [guard, gen](const PhosphorIpc::IpcReply& reply) {
-                    if (!guard || !guard->isIpcConnected() || gen != guard->m_outputsRefreshGen || reply.isError()
-                        || !reply.result.isArray()) {
-                        return;
-                    }
-                    const QVariantList nextList = reply.result.toArray().toVariantList();
-                    if (guard->m_outputs != nextList) {
-                        guard->m_outputs = nextList;
-                        Q_EMIT guard->outputsChanged();
-                    }
-                });
-}
-
-void OutputsPageController::applyOutputMode(const QString& name, int width, int height, int refreshMilliHz)
-{
-    sendLiveOutputCall(QStringLiteral("setMode"), {name, width, height, refreshMilliHz});
-}
-
-void OutputsPageController::applyOutputScale(const QString& name, double scale)
-{
-    sendLiveOutputCall(QStringLiteral("setScale"), {name, scale});
-}
-
-void OutputsPageController::applyOutputTransform(const QString& name, const QString& transform)
-{
-    sendLiveOutputCall(QStringLiteral("setTransform"), {name, transform});
-}
-
-void OutputsPageController::applyOutputPosition(const QString& name, int x, int y)
-{
-    sendLiveOutputCall(QStringLiteral("setPosition"), {name, x, y});
-}
-
-void OutputsPageController::applyOutputEnabled(const QString& name, bool enabled)
-{
-    sendLiveOutputCall(QStringLiteral("setEnabled"), {name, enabled});
-}
-
-void OutputsPageController::applyOutputHdr(const QString& name, bool enabled)
-{
-    sendLiveOutputCall(QStringLiteral("setHdr"), {name, enabled});
-}
-
-void OutputsPageController::applyOutputSdrBrightness(const QString& name, double nits)
-{
-    sendLiveOutputCall(QStringLiteral("setSdrBrightness"), {name, normalizeSdrBrightness(nits)});
-}
-
-void OutputsPageController::applyOutputPrimary(const QString& name)
-{
-    sendLiveOutputCall(QStringLiteral("setPrimary"), {name});
-}
-
-void OutputsPageController::applyOutputMirror(const QString& name, const QString& sourceName)
-{
-    sendLiveOutputCall(QStringLiteral("setMirror"), {name, sourceName.trimmed()});
-}
-
-void OutputsPageController::applyOutputVrr(const QString& name, const QString& mode)
-{
-    sendLiveOutputCall(QStringLiteral("setVrr"), {name, normalizeOptionalVrrMode(mode)});
-}
-
-void OutputsPageController::applyOutputDirectScanout(const QString& name, const QString& mode)
-{
-    sendLiveOutputCall(QStringLiteral("setDirectScanout"), {name, normalizeOptionalTriState(mode)});
-}
-
-void OutputsPageController::applyOutputVfr(const QString& name, const QString& mode)
-{
-    sendLiveOutputCall(QStringLiteral("setVfr"), {name, normalizeOptionalTriState(mode)});
-}
-
-void OutputsPageController::applyOutputColorManagement(const QString& name, double hdrMinLuminance,
-                                                       double hdrMaxLuminance, bool nightLight)
-{
-    const double minLum = std::isfinite(hdrMinLuminance) ? std::clamp(hdrMinLuminance, 0.0, 100.0) : 0.0;
-    const double maxLum = std::isfinite(hdrMaxLuminance) ? std::clamp(hdrMaxLuminance, 0.0, 10000.0) : 0.0;
-    sendLiveOutputCall(QStringLiteral("setColorManagement"), {name, minLum, maxLum, nightLight});
-}
-
-void OutputsPageController::addOutputCustomMode(const QString& name, int width, int height, int refreshMilliHz)
-{
-    sendLiveOutputCall(QStringLiteral("addCustomMode"), {name, width, height, refreshMilliHz});
-}
-
-void OutputsPageController::autoArrangeHorizontal()
-{
-    if (!isIpcConnected() || m_outputs.isEmpty()) {
-        return;
-    }
-    struct Item
-    {
-        QString name;
-        int x = 0;
-        int y = 0;
-        int logicalWidth = 1920;
-    };
-    QList<Item> enabled;
-    for (const QVariant& item : m_outputs) {
-        const QVariantMap m = item.toMap();
-        if (!m.value(QLatin1String("enabled"), true).toBool()) {
-            continue;
-        }
-        const QString name = m.value(QLatin1String("name")).toString().trimmed();
-        if (name.isEmpty()) {
-            continue;
-        }
-        int logicalW = m.value(QLatin1String("width")).toInt();
-        if (logicalW <= 0) {
-            const int pw = m.value(QLatin1String("pixelWidth"), 1920).toInt();
-            const double sc = std::max(0.1, m.value(QLatin1String("scale"), 1.0).toDouble());
-            logicalW = std::max(1, static_cast<int>(std::lround(pw / sc)));
-        }
-        enabled.append(Item{name, m.value(QLatin1String("x")).toInt(), m.value(QLatin1String("y")).toInt(), logicalW});
-    }
-    std::sort(enabled.begin(), enabled.end(), [](const Item& a, const Item& b) {
-        if (a.x != b.x) {
-            return a.x < b.x;
-        }
-        if (a.y != b.y) {
-            return a.y < b.y;
-        }
-        return a.name < b.name;
-    });
-    int cursorX = 0;
-    for (const Item& it : enabled) {
-        applyOutputPosition(it.name, cursorX, 0);
-        cursorX += it.logicalWidth;
-    }
-}
-
-QVariantMap OutputsPageController::snapshotLiveOutput(const QVariantMap& m)
+QVariantMap ScreensDomain::snapshotLiveOutput(const QVariantMap& m)
 {
     const QString name = m.value(QLatin1String("name")).toString().trimmed();
     if (name.isEmpty()) {
@@ -574,225 +257,7 @@ QVariantMap OutputsPageController::snapshotLiveOutput(const QVariantMap& m)
     return entry;
 }
 
-bool OutputsPageController::saveOutputConfig(const QString& name)
-{
-    const QString trimmed = name.trimmed();
-    if (trimmed.isEmpty()) {
-        return false;
-    }
-    for (const QVariant& item : m_outputs) {
-        const QVariantMap m = item.toMap();
-        if (m.value(QLatin1String("name")).toString() != trimmed) {
-            continue;
-        }
-        QVariantMap snap = snapshotLiveOutput(m);
-        if (!snap.contains(QLatin1String("customModes"))) {
-            for (const SavedOutputEntry& existing : m_staged.savedOutputs) {
-                if (matchesSavedOutputKey(existing.normalized, snap)
-                    && existing.normalized.contains(QLatin1String("customModes"))) {
-                    snap.insert(QStringLiteral("customModes"), existing.normalized.value(QLatin1String("customModes")));
-                    break;
-                }
-            }
-        }
-        return upsertSavedOutput(snap);
-    }
-    return false;
-}
-
-bool OutputsPageController::upsertSavedOutput(const QVariantMap& entry)
-{
-    const QVariantMap norm = normalizeSavedOutput(entry);
-    if (norm.isEmpty()) {
-        return false;
-    }
-    DisplayState next = m_staged;
-    bool replaced = false;
-    for (int i = 0; i < next.savedOutputs.size(); ++i) {
-        if (matchesSavedOutputKey(next.savedOutputs.at(i).normalized, norm)) {
-            SavedOutputEntry updated;
-            updated.normalized = norm;
-            updated.rawObject = replacedEntryJson(next.savedOutputs.at(i).rawObject, norm);
-            next.savedOutputs[i] = std::move(updated);
-            replaced = true;
-            break;
-        }
-    }
-    if (!replaced) {
-        SavedOutputEntry created;
-        created.normalized = norm;
-        created.rawObject = mergeEntryJson(QJsonObject{}, norm);
-        next.savedOutputs.append(std::move(created));
-    }
-    setStaged(next);
-    return true;
-}
-
-bool OutputsPageController::removeSavedOutput(int index)
-{
-    if (index < 0 || index >= m_staged.savedOutputs.size()) {
-        return false;
-    }
-    DisplayState next = m_staged;
-    next.savedOutputs.removeAt(index);
-    setStaged(next);
-    return true;
-}
-
-bool OutputsPageController::saveDisplayProfile(const QString& name)
-{
-    const QString trimmed = name.trimmed();
-    if (trimmed.isEmpty() || trimmed.size() > 64) {
-        return false;
-    }
-    const DisplayProfileEntry* existingProfile = nullptr;
-    for (const DisplayProfileEntry& prof : m_staged.displayProfiles) {
-        if (prof.name == trimmed) {
-            existingProfile = &prof;
-            break;
-        }
-    }
-    QList<SavedOutputEntry> entries;
-    if (!m_outputs.isEmpty()) {
-        for (const QVariant& item : m_outputs) {
-            QVariantMap norm = normalizeSavedOutput(snapshotLiveOutput(item.toMap()));
-            if (norm.isEmpty()) {
-                continue;
-            }
-            QJsonObject baseRaw;
-            const SavedOutputEntry* matchedExisting = nullptr;
-            if (existingProfile) {
-                for (const SavedOutputEntry& ex : existingProfile->outputs) {
-                    if (matchesSavedOutputKey(ex.normalized, norm)) {
-                        matchedExisting = &ex;
-                        break;
-                    }
-                }
-            }
-            if (!matchedExisting) {
-                for (const SavedOutputEntry& ex : m_staged.savedOutputs) {
-                    if (matchesSavedOutputKey(ex.normalized, norm)) {
-                        matchedExisting = &ex;
-                        break;
-                    }
-                }
-            }
-            if (matchedExisting) {
-                baseRaw = matchedExisting->rawObject;
-                if (!norm.contains(QLatin1String("customModes"))
-                    && matchedExisting->normalized.contains(QLatin1String("customModes"))) {
-                    norm.insert(QStringLiteral("customModes"),
-                                matchedExisting->normalized.value(QLatin1String("customModes")));
-                }
-            }
-            entries.append(SavedOutputEntry{norm, replacedEntryJson(baseRaw, norm)});
-        }
-    } else {
-        for (const SavedOutputEntry& entry : std::as_const(m_staged.savedOutputs)) {
-            entries.append(SavedOutputEntry{entry.normalized, replacedEntryJson(entry.rawObject, entry.normalized)});
-        }
-    }
-
-    DisplayState next = m_staged;
-    bool replaced = false;
-    for (int i = 0; i < next.displayProfiles.size(); ++i) {
-        if (next.displayProfiles.at(i).name == trimmed) {
-            next.displayProfiles[i].outputs = std::move(entries);
-            replaced = true;
-            break;
-        }
-    }
-    if (!replaced) {
-        DisplayProfileEntry prof;
-        prof.name = trimmed;
-        prof.outputs = std::move(entries);
-        next.displayProfiles.append(std::move(prof));
-    }
-    next.activeDisplayProfile = trimmed;
-    setStaged(next);
-    return true;
-}
-
-bool OutputsPageController::removeDisplayProfile(const QString& name)
-{
-    const QString trimmed = name.trimmed();
-    if (trimmed.isEmpty()) {
-        return false;
-    }
-    DisplayState next = m_staged;
-    bool removed = false;
-    for (int i = 0; i < next.displayProfiles.size(); ++i) {
-        if (next.displayProfiles.at(i).name == trimmed) {
-            next.displayProfiles.removeAt(i);
-            removed = true;
-            break;
-        }
-    }
-    if (!removed) {
-        return false;
-    }
-    if (next.activeDisplayProfile == trimmed) {
-        next.activeDisplayProfile.clear();
-    }
-    setStaged(next);
-    return true;
-}
-
-void OutputsPageController::apply()
-{
-    if (!m_dirty) {
-        Q_EMIT applyResult(true, QString());
-        return;
-    }
-    if (!m_store) {
-        Q_EMIT applyResult(false, QCoreApplication::translate("phosphor", "Configuration store is unavailable."));
-        return;
-    }
-
-    QString err;
-    const auto write = [this](const DisplayState& state) {
-        return [this, &state](QJsonObject& root) {
-            writeState(root, state);
-        };
-    };
-    if (!m_store->saveChanges(write(m_saved), write(m_staged), QStringLiteral("display"), err)) {
-        Q_EMIT applyResult(false, err);
-        return;
-    }
-
-    // The file can have entries that came after the page read it.
-    DisplayState reloaded;
-    m_saved = loadFromStore(reloaded, err) ? reloaded : m_staged;
-    setStaged(m_saved);
-
-    Q_EMIT applyResult(true, QString());
-}
-
-void OutputsPageController::reloadFromStore()
-{
-    DisplayState reloaded;
-    QString err;
-    if (!loadFromStore(reloaded, err)) {
-        return;
-    }
-    m_saved = std::move(reloaded);
-    setStaged(m_saved);
-}
-
-void OutputsPageController::discard()
-{
-    DisplayState reloaded;
-    QString err;
-    if (!loadFromStore(reloaded, err)) {
-        Q_EMIT discardResult(false, err);
-        return;
-    }
-    m_saved = reloaded;
-    setStaged(m_saved);
-    Q_EMIT discardResult(true, QString());
-}
-
-void OutputsPageController::writeState(QJsonObject& root, const DisplayState& state) const
+void ScreensDomain::writeState(QJsonObject& root, const DisplayState& state) const
 {
     QJsonObject display = root.value(QLatin1String("display")).toObject();
     display.insert(QLatin1String("vrr"), state.vrrMode);
@@ -800,20 +265,13 @@ void OutputsPageController::writeState(QJsonObject& root, const DisplayState& st
     display.insert(QLatin1String("hdr"), state.hdr);
     display.insert(QLatin1String("sdrBrightnessNits"), state.sdrBrightnessNits);
     QJsonObject fallback = display.value(QLatin1String("newOutputFallback")).toObject();
-    for (const char* key : {"placement", "scale", "vrr", "hdr"}) {
-        fallback.remove(QLatin1String(key));
-    }
+    fallback.remove(QLatin1String("placement"));
+    fallback.remove(QLatin1String("scale"));
     if (state.namesFallbackPlacement) {
         fallback.insert(QLatin1String("placement"), state.fallbackPlacement);
     }
     if (state.fallbackScale > 0.0) {
         fallback.insert(QLatin1String("scale"), state.fallbackScale);
-    }
-    if (state.fallbackVrr != QLatin1String("inherit")) {
-        fallback.insert(QLatin1String("vrr"), state.fallbackVrr);
-    }
-    if (state.fallbackHdr != QLatin1String("inherit")) {
-        fallback.insert(QLatin1String("hdr"), state.fallbackHdr == QLatin1String("on"));
     }
     if (fallback.isEmpty()) {
         display.remove(QLatin1String("newOutputFallback"));
@@ -821,6 +279,18 @@ void OutputsPageController::writeState(QJsonObject& root, const DisplayState& st
         display.insert(QLatin1String("newOutputFallback"), fallback);
     }
     root.insert(QLatin1String("display"), display);
+
+    QJsonObject render = root.value(QLatin1String("render")).toObject();
+    const auto setSwitch = [&render](QLatin1StringView key, bool value, bool defaultValue) {
+        if (value == defaultValue) {
+            render.remove(key);
+        } else {
+            render.insert(key, value);
+        }
+    };
+    setSwitch(QLatin1StringView("directScanout"), state.directScanout, DisplayState{}.directScanout);
+    setSwitch(QLatin1StringView("vfrIdle"), state.vfrIdle, DisplayState{}.vfrIdle);
+    setSection(root, QLatin1StringView("render"), render);
 
     const auto setList = [&root](QLatin1StringView key, const QJsonArray& list) {
         if (list.isEmpty()) {
@@ -871,7 +341,7 @@ void OutputsPageController::writeState(QJsonObject& root, const DisplayState& st
     }
 }
 
-QList<OutputsPageController::SavedOutputEntry> OutputsPageController::shownOutputs(const QJsonArray& list)
+QList<ScreensDomain::SavedOutputEntry> ScreensDomain::shownOutputs(const QJsonArray& list)
 {
     QList<SavedOutputEntry> shown;
     for (const QJsonValue& entry : list) {
@@ -883,8 +353,8 @@ QList<OutputsPageController::SavedOutputEntry> OutputsPageController::shownOutpu
     return shown;
 }
 
-QJsonArray OutputsPageController::withOutputs(const QJsonArray& before, const QList<SavedOutputEntry>& shown,
-                                              const QList<SavedOutputEntry>& edited)
+QJsonArray ScreensDomain::withOutputs(const QJsonArray& before, const QList<SavedOutputEntry>& shown,
+                                      const QList<SavedOutputEntry>& edited)
 {
     const auto inFile = [](const QList<SavedOutputEntry>& entries) {
         QJsonArray list;
@@ -910,12 +380,7 @@ QJsonArray OutputsPageController::withOutputs(const QJsonArray& before, const QL
         });
 }
 
-void OutputsPageController::resetToDefaults()
-{
-    setStaged(DisplayState{});
-}
-
-bool OutputsPageController::loadFromStore(DisplayState& outState, QString& errorOut) const
+bool ScreensDomain::loadFromStore(DisplayState& outState, QString& errorOut) const
 {
     outState = DisplayState{};
     if (!m_store) {
@@ -952,14 +417,17 @@ bool OutputsPageController::loadFromStore(DisplayState& outState, QString& error
                 outState.fallbackScale = s;
             }
         }
-        if (fbObj.value(QLatin1String("vrr")).isString()) {
-            outState.fallbackVrr = normalizeOptionalVrrMode(fbObj.value(QLatin1String("vrr")).toString());
+        const QString vrr = normalizeOptionalVrrMode(fbObj.value(QLatin1String("vrr")).toString());
+        if (vrr != QLatin1String("inherit")) {
+            outState.fallbackValues.insert(QStringLiteral("vrr"), vrr);
         }
-        if (fbObj.value(QLatin1String("hdr")).isBool()) {
-            outState.fallbackHdr =
-                fbObj.value(QLatin1String("hdr")).toBool() ? QStringLiteral("on") : QStringLiteral("off");
+        if (const QJsonValue hdr = fbObj.value(QLatin1String("hdr")); hdr.isBool()) {
+            outState.fallbackValues.insert(QStringLiteral("hdr"), hdr.toBool());
         }
     }
+    const QJsonObject render = root.value(QLatin1String("render")).toObject();
+    outState.directScanout = render.value(QLatin1String("directScanout")).toBool(outState.directScanout);
+    outState.vfrIdle = render.value(QLatin1String("vfrIdle")).toBool(outState.vfrIdle);
     outState.savedOutputs = shownOutputs(root.value(QLatin1String("outputs")).toArray());
     if (root.value(QLatin1String("activeDisplayProfile")).isString()) {
         outState.activeDisplayProfile = root.value(QLatin1String("activeDisplayProfile")).toString().trimmed();
@@ -984,7 +452,7 @@ bool OutputsPageController::loadFromStore(DisplayState& outState, QString& error
     return true;
 }
 
-QString OutputsPageController::normalizeVrrMode(const QString& mode)
+QString ScreensDomain::normalizeVrrMode(const QString& mode)
 {
     const QString lower = mode.trimmed().toLower();
     if (lower == QLatin1String("on") || lower == QLatin1String("fullscreen") || lower == QLatin1String("on-demand")
@@ -997,7 +465,7 @@ QString OutputsPageController::normalizeVrrMode(const QString& mode)
     return QStringLiteral("off");
 }
 
-QString OutputsPageController::normalizeOptionalVrrMode(const QString& mode)
+QString ScreensDomain::normalizeOptionalVrrMode(const QString& mode)
 {
     const QString lower = mode.trimmed().toLower();
     if (lower == QLatin1String("on") || lower == QLatin1String("fullscreen") || lower == QLatin1String("on-demand")
@@ -1010,7 +478,7 @@ QString OutputsPageController::normalizeOptionalVrrMode(const QString& mode)
     return QStringLiteral("inherit");
 }
 
-QString OutputsPageController::normalizeOptionalTriState(const QString& mode)
+QString ScreensDomain::normalizeOptionalTriState(const QString& mode)
 {
     const QString lower = mode.trimmed().toLower();
     if (lower == QLatin1String("on") || lower == QLatin1String("true") || lower == QLatin1String("yes")) {
@@ -1022,7 +490,7 @@ QString OutputsPageController::normalizeOptionalTriState(const QString& mode)
     return QStringLiteral("inherit");
 }
 
-QString OutputsPageController::normalizeFallbackPlacement(const QString& placement)
+QString ScreensDomain::normalizeFallbackPlacement(const QString& placement)
 {
     const QString lower = placement.trimmed().toLower();
     if (lower == QLatin1String("left") || lower == QLatin1String("above") || lower == QLatin1String("below")
@@ -1032,7 +500,7 @@ QString OutputsPageController::normalizeFallbackPlacement(const QString& placeme
     return QStringLiteral("right");
 }
 
-QString OutputsPageController::normalizeTransform(const QVariant& transform)
+QString ScreensDomain::normalizeTransform(const QVariant& transform)
 {
     static constexpr std::array<const char*, 8> names{"normal",  "90",         "180",         "270",
                                                       "flipped", "flipped-90", "flipped-180", "flipped-270"};
@@ -1041,7 +509,7 @@ QString OutputsPageController::normalizeTransform(const QVariant& transform)
         parseOutputTransformValue(QJsonValue::fromVariant(transform), number) ? static_cast<std::size_t>(number) : 0));
 }
 
-QVariantMap OutputsPageController::normalizeSavedOutput(const QVariantMap& raw)
+QVariantMap ScreensDomain::normalizeSavedOutput(const QVariantMap& raw)
 {
     const QString name = raw.value(QLatin1String("name")).toString().trimmed();
     const QString make = raw.value(QLatin1String("make")).toString().trimmed();
@@ -1201,7 +669,7 @@ QVariantMap OutputsPageController::normalizeSavedOutput(const QVariantMap& raw)
     return out;
 }
 
-QJsonObject OutputsPageController::mergeEntryJson(const QJsonObject& base, const QVariantMap& normalized)
+QJsonObject ScreensDomain::mergeEntryJson(const QJsonObject& base, const QVariantMap& normalized)
 {
     QJsonObject merged = base;
     const QVariantMap before = normalizeSavedOutput(base.toVariantMap());
@@ -1220,7 +688,7 @@ QJsonObject OutputsPageController::mergeEntryJson(const QJsonObject& base, const
     return merged;
 }
 
-QJsonObject OutputsPageController::replacedEntryJson(const QJsonObject& base, const QVariantMap& normalized)
+QJsonObject ScreensDomain::replacedEntryJson(const QJsonObject& base, const QVariantMap& normalized)
 {
     QJsonObject entry = mergeEntryJson(base, normalized);
     if (listEntryMistake(QLatin1StringView("outputs"), entry).isEmpty()) {
@@ -1233,7 +701,7 @@ QJsonObject OutputsPageController::replacedEntryJson(const QJsonObject& base, co
     return mergeEntryJson(entry, normalized);
 }
 
-bool OutputsPageController::matchesSavedOutputKey(const QVariantMap& a, const QVariantMap& b)
+bool ScreensDomain::matchesSavedOutputKey(const QVariantMap& a, const QVariantMap& b)
 {
     const QString aSerial = a.value(QLatin1String("serial")).toString();
     const QString bSerial = b.value(QLatin1String("serial")).toString();
@@ -1265,55 +733,12 @@ bool OutputsPageController::matchesSavedOutputKey(const QVariantMap& a, const QV
     return !aName.isEmpty() && !bName.isEmpty() && aName == bName;
 }
 
-double OutputsPageController::normalizeSdrBrightness(double nits)
+double ScreensDomain::normalizeSdrBrightness(double nits)
 {
     if (!std::isfinite(nits)) {
         return kDefaultSdrNits;
     }
     return std::clamp(nits, kMinSdrNits, kMaxSdrNits);
-}
-
-void OutputsPageController::setStaged(const DisplayState& next)
-{
-    if (m_staged == next) {
-        updateDirty();
-        return;
-    }
-    m_staged = next;
-    updateDirty();
-    Q_EMIT valuesChanged();
-}
-
-void OutputsPageController::updateDirty()
-{
-    const bool nextDirty = !(m_staged == m_saved);
-    if (m_dirty == nextDirty) {
-        return;
-    }
-    m_dirty = nextDirty;
-    Q_EMIT dirtyChanged();
-}
-
-void OutputsPageController::sendLiveOutputCall(const QString& method, const QJsonArray& args)
-{
-    if (!isIpcConnected()) {
-        Q_EMIT liveActionFinished(false, QCoreApplication::translate("phosphor", "Phosphor is not connected."));
-        return;
-    }
-    const QPointer<OutputsPageController> guard(this);
-    m_ipc->call(QStringLiteral("outputs"), method, args, [guard](const PhosphorIpc::IpcReply& reply) {
-        if (!guard) {
-            return;
-        }
-        if (reply.isError()) {
-            Q_EMIT guard->liveActionFinished(false, reply.errorMessage);
-            return;
-        }
-        const bool ok = reply.result.isBool() ? reply.result.toBool() : true;
-        guard->refreshOutputs();
-        Q_EMIT guard->liveActionFinished(
-            ok, ok ? QString() : QCoreApplication::translate("phosphor", "Compositor rejected the output change."));
-    });
 }
 
 } // namespace Phosphor::ControlModule

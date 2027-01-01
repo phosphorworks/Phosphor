@@ -759,7 +759,7 @@ private Q_SLOTS:
         }
 
         const QStringList anchors = manifestAnchorsForPage(QStringLiteral("compatibility"));
-        QCOMPARE(anchors.size(), 7);
+        QCOMPARE(anchors.size(), 5);
         host.verifyAnchors(anchors);
         if (QTest::currentTestFailed()) {
             return;
@@ -774,15 +774,12 @@ private Q_SLOTS:
         }
 
         auto* gpuCombo = host.page->findChild<QQuickItem*>(QStringLiteral("primaryGpuCombo"));
-        auto* scanoutSwitch = host.page->findChild<QQuickItem*>(QStringLiteral("directScanoutSwitch"));
         auto* syncSwitch = host.page->findChild<QQuickItem*>(QStringLiteral("explicitSyncSwitch"));
-        auto* vfrSwitch = host.page->findChild<QQuickItem*>(QStringLiteral("vfrIdleSwitch"));
         auto* watchSwitch = host.page->findChild<QQuickItem*>(QStringLiteral("configWatchReloadSwitch"));
         auto* validateBtn = host.page->findChild<QQuickItem*>(QStringLiteral("validateConfigButton"));
         auto* validationBanner = host.page->findChild<QQuickItem*>(QStringLiteral("validationBanner"));
         auto* ioBanner = host.page->findChild<QQuickItem*>(QStringLiteral("ioBanner"));
-        QVERIFY(gpuCombo && scanoutSwitch && syncSwitch && vfrSwitch && watchSwitch && validateBtn && validationBanner
-                && ioBanner);
+        QVERIFY(gpuCombo && syncSwitch && watchSwitch && validateBtn && validationBanner && ioBanner);
 
         verifyRightAlignedWiderPopup(gpuCombo);
         if (QTest::currentTestFailed()) {
@@ -793,9 +790,9 @@ private Q_SLOTS:
         ctrl.setPrimaryGpu(QStringLiteral("/dev/dri/card9"));
         QTRY_COMPARE(gpuCombo->property("displayText").toString(), QStringLiteral("/dev/dri/card9"));
 
-        vfrSwitch->setProperty("checked", true);
-        QVERIFY(QMetaObject::invokeMethod(vfrSwitch, "toggled"));
-        QTRY_COMPARE(ctrl.vfrIdle(), true);
+        syncSwitch->setProperty("checked", false);
+        QVERIFY(QMetaObject::invokeMethod(syncSwitch, "toggled"));
+        QTRY_COMPARE(ctrl.explicitSync(), false);
 
         // Validate button shows validation banner.
         QCOMPARE(validationBanner->isVisible(), false);
@@ -812,7 +809,7 @@ private Q_SLOTS:
         QTRY_COMPARE(ioBanner->isVisible(), false);
 
         ctrl.discard();
-        QTRY_COMPARE(vfrSwitch->property("checked").toBool(), false);
+        QTRY_COMPARE(syncSwitch->property("checked").toBool(), true);
         QTRY_COMPARE(gpuCombo->property("currentIndex").toInt(), 0);
 
         host.captureShots(QStringLiteral("compatibility"));

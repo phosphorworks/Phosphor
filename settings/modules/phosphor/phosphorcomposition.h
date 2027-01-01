@@ -27,19 +27,20 @@ class GesturesPageController;
 class WorkspacesPageController;
 class KeyboardPageController;
 class NightLightScreensDomain;
-class OutputsPageController;
 class PhosphorConfigStore;
 class PhosphorIpcBridge;
 class PluginsPageController;
 class PointerPageController;
 class PrivacyPageController;
+class ScreensDomain;
 class SessionPageController;
+class SharedDomain;
 class XwaylandPageController;
 
 /**
  * Owns one loaded instance of the `phosphor` control module for a host
  * ApplicationController. Creates the IPC bridge, config store, connection
- * notice, and page controllers for Outputs, Input, Cursor, Binds, Gestures, Workspaces,
+ * notice, the tabs of the page Screens, and page controllers for Input, Cursor, Binds, Gestures, Workspaces,
  * Decorations, Effects, Accessibility, XWayland, Session, Privacy, Plugins,
  * System and compatibility, and About.
  */
@@ -54,7 +55,6 @@ public:
     [[nodiscard]] bool isBound() const;
     void detachFrom(QObject* application);
 
-    [[nodiscard]] static QString outputsPageId();
     [[nodiscard]] static QString keyboardPageId();
     [[nodiscard]] static QString pointerPageId();
     [[nodiscard]] static QString focusPageId();
@@ -72,16 +72,21 @@ public:
     [[nodiscard]] static QString compatibilityPageId();
     [[nodiscard]] static QString aboutPageId();
     [[nodiscard]] static QString nightLightScreensExtensionId();
+    [[nodiscard]] static QString screensArrangeExtensionId();
+    [[nodiscard]] static QString screensColorExtensionId();
 
 private:
     void refreshConnectionNotice();
+    /// Opens the page with the question whether to keep a change of the screens, when it does not show.
+    void showScreensQuestion();
 
     QPointer<PhosphorControl::ApplicationController> m_app;
     QString m_aboutScopedId;
     PhosphorIpcBridge* m_ipc = nullptr;
     PhosphorConfigStore* m_store = nullptr;
     PhosphorControl::Notice* m_connectionNotice = nullptr;
-    OutputsPageController* m_outputs = nullptr;
+    ScreensDomain* m_screens = nullptr;
+    SharedDomain* m_screenColors = nullptr;
     KeyboardPageController* m_keyboard = nullptr;
     PointerPageController* m_pointer = nullptr;
     FocusPageController* m_focus = nullptr;

@@ -26,9 +26,7 @@ class CompatibilityPageController final : public PhosphorControl::PageController
 {
     Q_OBJECT
     Q_PROPERTY(QString primaryGpu READ primaryGpu WRITE setPrimaryGpu NOTIFY stateChanged)
-    Q_PROPERTY(bool directScanout READ directScanout WRITE setDirectScanout NOTIFY stateChanged)
     Q_PROPERTY(bool explicitSync READ explicitSync WRITE setExplicitSync NOTIFY stateChanged)
-    Q_PROPERTY(bool vfrIdle READ vfrIdle WRITE setVfrIdle NOTIFY stateChanged)
     Q_PROPERTY(bool configWatchReload READ configWatchReload WRITE setConfigWatchReload NOTIFY stateChanged)
     Q_PROPERTY(QString configPath READ configPath CONSTANT)
     Q_PROPERTY(QVariantList gpuOptions READ gpuOptions NOTIFY gpuOptionsChanged)
@@ -43,14 +41,8 @@ public:
     [[nodiscard]] QString primaryGpu() const;
     void setPrimaryGpu(const QString& value);
 
-    [[nodiscard]] bool directScanout() const noexcept;
-    void setDirectScanout(bool value);
-
     [[nodiscard]] bool explicitSync() const noexcept;
     void setExplicitSync(bool value);
-
-    [[nodiscard]] bool vfrIdle() const noexcept;
-    void setVfrIdle(bool value);
 
     [[nodiscard]] bool configWatchReload() const noexcept;
     void setConfigWatchReload(bool value);
@@ -83,9 +75,7 @@ private:
     struct State
     {
         QString primaryGpu;
-        bool directScanout = true;
         bool explicitSync = true;
-        bool vfrIdle = false;
         bool configWatchReload = true;
 
         bool operator==(const State&) const noexcept = default;

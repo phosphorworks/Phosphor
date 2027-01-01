@@ -12,13 +12,13 @@
 #include <gesturespagecontroller.h>
 #include <keyboardcatalog.h>
 #include <keyboardpagecontroller.h>
-#include <outputspagecontroller.h>
 #include <phosphorconfigstore.h>
 #include <phosphoripcbridge.h>
 #include <pluginspagecontroller.h>
 #include <pointerlookdomain.h>
 #include <pointerpagecontroller.h>
 #include <privacypagecontroller.h>
+#include <screensdomain.h>
 #include <sessionpagecontroller.h>
 #include <startupdomain.h>
 #include <workspacespagecontroller.h>
@@ -102,6 +102,18 @@ bool removeVariable(StartupDomain& startup, const QString& name)
 {
     QVariantMap variables = startup.environment();
     return variables.remove(name) == 1 && startup.setEnvironment(variables);
+}
+
+/// An entry of `outputs.list` for a connected screen without a monitor name
+QVariantMap connectedScreen(const QString& name)
+{
+    return {{QStringLiteral("name"), name},
+            {QStringLiteral("enabled"), true},
+            {QStringLiteral("pixelWidth"), 1920},
+            {QStringLiteral("pixelHeight"), 1080},
+            {QStringLiteral("refreshMilliHz"), 60000},
+            {QStringLiteral("scale"), 1.0},
+            {QStringLiteral("transform"), QStringLiteral("normal")}};
 }
 
 class TestPhase14ControlModule final : public QObject
@@ -526,11 +538,13 @@ private Q_SLOTS:
 
         write(R"({"display": {"vrr": 5}, "outputs": [{"scale": 2}, {"name": "DP-1", "transform": 1.4, "scale": 1},
                                                      {"name": "DP-2"}]})");
-        OutputsPageController outputs(QStringLiteral("phosphor:outputs"), &store, nullptr);
-        QCOMPARE(outputs.savedOutputs().size(), 2);
-        QVERIFY(outputs.upsertSavedOutput(
-            {{QStringLiteral("name"), QStringLiteral("DP-1")}, {QStringLiteral("scale"), 1.5}}));
-        QVERIFY(outputs.removeSavedOutput(1));
+        ScreensDomain outputs(&store, nullptr);
+        QCOMPARE(outputs.savedScreens().size(), 2);
+        outputs.setConnectedScreens({connectedScreen(QStringLiteral("DP-1"))});
+        QCOMPARE(outputs.savedScreens().size(), 1);
+        outputs.setScreenScale(QStringLiteral("DP-1"), 1.5);
+        QVERIFY(
+            outputs.removeSavedScreen(outputs.savedScreens().first().toMap().value(QLatin1String("index")).toInt()));
         outputs.apply();
         const QJsonObject monitors = root();
         QCOMPARE(monitors.value(QLatin1String("display")), QJsonValue(QJsonObject{{QLatin1String("vrr"), 5}}));
@@ -541,12 +555,10 @@ private Q_SLOTS:
         QCOMPARE(list.at(1).toObject().value(QLatin1String("scale")).toDouble(), 1.5);
         QVERIFY(!outputs.isDirty());
 
-        // The user replaces the whole entry, so no wrong value stays in it: the compositor would take none of it.
+        // No wrong value stays in an entry that changes: the compositor would take none of it.
         write(R"({"outputs": [{"name": "DP-1", "transform": 1.4, "scale": "2", "own": 1}]})");
         outputs.discard();
-        QVERIFY(outputs.upsertSavedOutput({{QStringLiteral("name"), QStringLiteral("DP-1")},
-                                           {QStringLiteral("scale"), 2.0},
-                                           {QStringLiteral("transform"), QStringLiteral("normal")}}));
+        outputs.setScreenScale(QStringLiteral("DP-1"), 2.0);
         QVERIFY(outputs.isDirty());
         outputs.apply();
         const QJsonValue entry = root().value(QLatin1String("outputs")).toArray().first();
@@ -555,7 +567,7 @@ private Q_SLOTS:
         QCOMPARE(entry.toObject().value(QLatin1String("own")).toInt(), 1);
     }
 
-    void theMonitorPageReadsATransformAsTheCompositorDoes()
+    void theScreensReadATransformAsTheCompositorDoes()
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
@@ -568,9 +580,9 @@ private Q_SLOTS:
                                        {QLatin1String("transform"), value}});
         }
         QVERIFY(store.writeSectionArray(QStringLiteral("outputs"), outputs, error));
-        OutputsPageController page(QStringLiteral("phosphor:outputs"), &store, nullptr);
+        const ScreensDomain page(&store, nullptr);
         QStringList names;
-        for (const QVariant& output : page.savedOutputs()) {
+        for (const QVariant& output : page.savedScreens()) {
             names.append(output.toMap().value(QLatin1String("transform")).toString());
         }
         QCOMPARE(names.join(QLatin1Char(' ')), QStringLiteral("90 normal flipped-90 270 normal normal"));
@@ -614,7 +626,7 @@ private Q_SLOTS:
         });
         PhosphorIpcBridge ipc(socketPath);
         PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
-        OutputsPageController outputs(QStringLiteral("phosphor:outputs"), &store, &ipc);
+        ScreensDomain outputs(&store, &ipc);
         EffectsPageController effects(QStringLiteral("phosphor:effects"), &store, &ipc);
         AccessibilityPageController accessibility(QStringLiteral("phosphor:accessibility"), &store);
         PointerLookDomain cursor(&store, &ipc);
@@ -833,8 +845,8 @@ private Q_SLOTS:
         const QString cfgPath = dir.filePath(QStringLiteral("config.json"));
         PhosphorConfigStore store(cfgPath);
 
-        // Outputs defaults & bounds match compositor ColorState / OutputsIpcTarget.
-        OutputsPageController outputs(QStringLiteral("phosphor:outputs"), &store, nullptr);
+        // Screens defaults & bounds match compositor ColorState / OutputsIpcTarget.
+        ScreensDomain outputs(&store, nullptr);
         QCOMPARE(outputs.sdrBrightnessNits(), 200.0);
         QCOMPARE(outputs.minSdrBrightnessNits(), 80);
         QCOMPARE(outputs.maxSdrBrightnessNits(), 600);
@@ -1644,9 +1656,7 @@ private Q_SLOTS:
         CompatibilityPageController compat(QStringLiteral("phosphor:compatibility"), &store, nullptr);
         QVERIFY(!compat.isDirty());
         compat.setPrimaryGpu(QStringLiteral("/dev/dri/card0"));
-        compat.setDirectScanout(false);
         compat.setExplicitSync(false);
-        compat.setVfrIdle(true);
         compat.setConfigWatchReload(false);
         compat.apply();
         QVERIFY(!compat.isDirty());
@@ -1668,7 +1678,7 @@ private Q_SLOTS:
         QCOMPARE(mgr.data().gestures.topLeft, HotCornerAction::Overview);
         QCOMPARE(mgr.data().startup.xdgAutostart, false);
         QCOMPARE(mgr.data().privacy.screencastBlockAppIds.size(), 1);
-        QCOMPARE(mgr.data().render.directScanout, false);
+        QCOMPARE(mgr.data().render.explicitSync, false);
         QCOMPARE(mgr.data().configWatchReload, false);
 
         // About page controller
@@ -1676,7 +1686,7 @@ private Q_SLOTS:
         QVERIFY(!about.isDirty());
         QVERIFY(!about.version().isEmpty());
 
-        // Tier 1 controllers: Accessibility, XWayland, Session, Plugins, extended Decorations/Effects/Outputs.
+        // Tier 1 controllers: Accessibility, XWayland, Session, Plugins, extended Decorations/Effects.
         AccessibilityPageController a11y(QStringLiteral("phosphor:accessibility"), &store);
         QVERIFY(!a11y.isDirty());
         QCOMPARE(a11y.zoomFactor(), 1.0);
@@ -1829,7 +1839,7 @@ private Q_SLOTS:
             QVERIFY(!decObj.contains(QLatin1String("shadowColor")));
         }
 
-        // Regression: OutputsPageController saved-output key isolation, integer transform, and extra-key preservation.
+        // Regression: ScreensDomain entry isolation, integer transform, and extra-key preservation.
         {
             QTemporaryDir outDir;
             QVERIFY(outDir.isValid());
@@ -1846,17 +1856,17 @@ private Q_SLOTS:
             seeded.insert(QLatin1String("customVendorKey"), QStringLiteral("keep"));
             QVERIFY(outStore.writeSectionArray(QStringLiteral("outputs"), QJsonArray{seeded}, err2));
 
-            OutputsPageController outCtrl(QStringLiteral("phosphor:outputs"), &outStore, nullptr);
-            QCOMPARE(outCtrl.savedOutputs().size(), 1);
-            QCOMPARE(outCtrl.savedOutputs().first().toMap().value(QLatin1String("transform")).toString(),
+            ScreensDomain screens(&outStore, nullptr);
+            QCOMPARE(screens.savedScreens().size(), 1);
+            QCOMPARE(screens.savedScreens().first().toMap().value(QLatin1String("transform")).toString(),
                      QStringLiteral("90"));
-            QVERIFY(!outCtrl.savedOutputs().first().toMap().contains(QLatin1String("width")));
+            QVERIFY(!screens.savedScreens().first().toMap().contains(QLatin1String("width")));
 
-            // Upserting a connector-only entry on DP-1 must NOT clobber the serial-pinned entry.
-            QVERIFY(outCtrl.upsertSavedOutput(
-                QVariantMap{{QStringLiteral("name"), QStringLiteral("DP-1")}, {QStringLiteral("scale"), 1.25}}));
-            QCOMPARE(outCtrl.savedOutputs().size(), 2);
-            outCtrl.apply();
+            // Another monitor on DP-1 must NOT clobber the serial-pinned entry.
+            screens.setConnectedScreens({connectedScreen(QStringLiteral("DP-1"))});
+            QCOMPARE(screens.savedScreens().size(), 1);
+            screens.setScreenScale(QStringLiteral("DP-1"), 1.25);
+            screens.apply();
 
             QJsonArray persisted;
             QVERIFY(outStore.readSectionArray(QStringLiteral("outputs"), persisted, err2));
@@ -1938,14 +1948,14 @@ private Q_SLOTS:
                 }
             }
             QVERIFY(foundCustomGpu);
-            compatCtrl.setDirectScanout(false);
+            compatCtrl.setExplicitSync(false);
             compatCtrl.apply();
             compatCtrl.resetToDefaults();
             compatCtrl.apply();
             QJsonObject rSec;
             QVERIFY(t2cStore.readSectionObject(QStringLiteral("render"), rSec, err2));
             QCOMPARE(rSec.value(QLatin1String("customR")).toInt(), 4);
-            QVERIFY(!rSec.contains(QLatin1String("directScanout")));
+            QVERIFY(!rSec.contains(QLatin1String("explicitSync")));
 
             // Offline validation catches invalid structured sections.
             {
@@ -1974,7 +1984,7 @@ private Q_SLOTS:
                 QFile f(goodBackup);
                 QVERIFY(f.open(QIODevice::WriteOnly));
                 f.write(
-                    R"({"render":{"primaryGpu":"/dev/dri/card77","vfrIdle":true},"gestures":{"swipeDistancePx":160}})");
+                    R"({"render":{"primaryGpu":"/dev/dri/card77","explicitSync":false},"gestures":{"swipeDistancePx":160}})");
             }
             // Corrupt live config.json on disk.
             {
@@ -1984,7 +1994,7 @@ private Q_SLOTS:
             }
             QVERIFY(compatCtrl.importConfigFromFile(goodBackup));
             QCOMPARE(compatCtrl.primaryGpu(), QStringLiteral("/dev/dri/card77"));
-            QCOMPARE(compatCtrl.vfrIdle(), true);
+            QCOMPARE(compatCtrl.explicitSync(), false);
         }
     }
 
@@ -2261,7 +2271,7 @@ private Q_SLOTS:
 
         PhosphorIpcBridge ipc(sockPath);
         PhosphorConfigStore store(cfgPath);
-        OutputsPageController outputsCtrl(QStringLiteral("phosphor:outputs"), &store, &ipc);
+        ScreensDomain screens(&store, &ipc);
         EffectsPageController effectsCtrl(QStringLiteral("phosphor:effects"), &store, &ipc);
         BindsPageController bindsCtrl(QStringLiteral("phosphor:binds"), &store, &ipc);
         AccessibilityPageController a11yCtrl(QStringLiteral("phosphor:accessibility"), &store);
@@ -2270,47 +2280,31 @@ private Q_SLOTS:
 
         ipc.start();
         QTRY_VERIFY_WITH_TIMEOUT(ipc.isConnected(), 2000);
-        QTRY_COMPARE_WITH_TIMEOUT(outputsCtrl.outputs().size(), 1, 2000);
-        const QVariantMap firstOut = outputsCtrl.outputs().first().toMap();
+        QTRY_COMPARE_WITH_TIMEOUT(screens.screens().size(), 1, 2000);
+        const QVariantMap firstOut = screens.screens().first().toMap();
         QCOMPARE(firstOut.value(QLatin1String("name")).toString(), QStringLiteral("HEADLESS-1"));
         QCOMPARE(firstOut.value(QLatin1String("modes")).toList().size(), 2);
 
-        // Live output scale via IPC, then snapshot to config.json and verify persistence.
-        QSignalSpy liveSpy(&outputsCtrl, &OutputsPageController::liveActionFinished);
-        outputsCtrl.applyOutputScale(QStringLiteral("HEADLESS-1"), 1.5);
-        QTRY_COMPARE_WITH_TIMEOUT(liveSpy.count(), 1, 2000);
-        QCOMPARE(liveSpy.first().first().toBool(), true);
-        QVERIFY(std::abs(comp.outputs().hot(oid)->fractionalScale - 1.5) < 1e-3);
-        QTRY_VERIFY_WITH_TIMEOUT(
-            std::abs(outputsCtrl.outputs().first().toMap().value(QLatin1String("scale")).toDouble() - 1.5) < 1e-3,
-            2000);
-        QVERIFY(outputsCtrl.saveOutputConfig(QStringLiteral("HEADLESS-1")));
-        QCOMPARE(outputsCtrl.savedOutputs().size(), 1);
-        QCOMPARE(outputsCtrl.savedOutputs().first().toMap().value(QLatin1String("serial")).toString(),
-                 QStringLiteral("SN-001"));
-
-        // Display policy apply pushes VRR + tearing live and persists both display and outputs to config.json.
-        outputsCtrl.setVrrMode(QStringLiteral("on-demand"));
-        outputsCtrl.setAllowTearing(true);
-        outputsCtrl.setHdr(true);
-        outputsCtrl.setSdrBrightnessNits(250.0);
-        outputsCtrl.apply();
+        // The settings for all screens, and one of a single screen, reach the compositor through the file.
+        // test_phase14_control_module_screens has the changes that Phosphor asks about.
+        screens.setVrrMode(QStringLiteral("on-demand"));
+        screens.setAllowTearing(true);
+        screens.setHdr(true);
+        screens.setSdrBrightnessNits(250.0);
+        screens.setScreenVrr(QStringLiteral("HEADLESS-1"), QStringLiteral("fullscreen"));
+        screens.setScreenDirectScanout(QStringLiteral("HEADLESS-1"), false);
+        screens.apply();
+        QCOMPARE(screens.confirmSeconds(), 0);
+        QVERIFY(!screens.isDirty());
         QTRY_COMPARE_WITH_TIMEOUT(comp.vrrMode(), VrrMode::OnDemand, 2000);
         QTRY_COMPARE_WITH_TIMEOUT(comp.allowTearing(), true, 2000);
         QTRY_COMPARE_WITH_TIMEOUT(configMgr.data().outputs.size(), std::size_t{1}, 2000);
+        QCOMPARE(configMgr.data().outputs.front().serial, QStringLiteral("SN-001"));
+        QTRY_VERIFY_WITH_TIMEOUT(comp.outputs().hot(oid)->vrrOverride == VrrMode::Fullscreen, 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(comp.outputs().hot(oid)->directScanoutOverride == false, 2000);
 
-        // Live per-output Tier 2D actions via OutputsPageController IPC.
-        outputsCtrl.applyOutputVrr(QStringLiteral("HEADLESS-1"), QStringLiteral("fullscreen"));
-        QTRY_VERIFY_WITH_TIMEOUT(comp.outputs().hot(oid)->vrrOverride.has_value()
-                                     && *comp.outputs().hot(oid)->vrrOverride == VrrMode::Fullscreen,
-                                 2000);
-        outputsCtrl.applyOutputDirectScanout(QStringLiteral("HEADLESS-1"), QStringLiteral("off"));
-        QTRY_VERIFY_WITH_TIMEOUT(comp.outputs().hot(oid)->directScanoutOverride.has_value()
-                                     && !*comp.outputs().hot(oid)->directScanoutOverride,
-                                 2000);
-        outputsCtrl.applyOutputColorManagement(QStringLiteral("HEADLESS-1"), 0.05, 800.0, false);
-        QTRY_COMPARE_WITH_TIMEOUT(comp.outputs().hot(oid)->nightLightEnabled, false, 2000);
-        outputsCtrl.addOutputCustomMode(QStringLiteral("HEADLESS-1"), 1600, 900, 75000);
+        // A resolution of the user is in the list at once.
+        screens.addScreenMode(QStringLiteral("HEADLESS-1"), 1600, 900, 75000);
         QTRY_VERIFY_WITH_TIMEOUT(comp.outputs().cold(oid)->modes.size() >= 3, 2000);
 
         // Accessibility live apply round-trip.
@@ -2402,7 +2396,7 @@ private Q_SLOTS:
         sessionMgr.stop();
     }
 
-    void tier2dOutputsAndDecorationsControllers()
+    void tier2dScreensAndDecorations()
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
@@ -2430,45 +2424,47 @@ private Q_SLOTS:
 
         PhosphorConfigStore store(cfgPath);
 
-        // 1. OutputsPageController: display profiles, new-output fallback, on-demand VRR, extended saved output fields.
+        // 1. ScreensDomain: arrangements, new-output fallback, on-demand VRR, settings of one screen.
         {
-            OutputsPageController outCtrl(QStringLiteral("phosphor:outputs"), &store, nullptr);
-            outCtrl.setVrrMode(QStringLiteral("on-demand"));
-            outCtrl.setFallbackPlacement(QStringLiteral("mirror-primary"));
-            outCtrl.setFallbackScale(1.5);
-            outCtrl.setFallbackVrr(QStringLiteral("fullscreen"));
-            outCtrl.setFallbackHdr(QStringLiteral("on"));
-            QVERIFY(outCtrl.upsertSavedOutput(QVariantMap{
-                {QStringLiteral("name"), QStringLiteral("DP-1")},
-                {QStringLiteral("primary"), true},
-                {QStringLiteral("vrr"), QStringLiteral("on-demand")},
-                {QStringLiteral("directScanout"), false},
-                {QStringLiteral("nightLight"), false},
-            }));
-            QVERIFY(outCtrl.saveDisplayProfile(QStringLiteral("DeskDock")));
-            QCOMPARE(outCtrl.activeDisplayProfile(), QStringLiteral("DeskDock"));
-            QCOMPARE(outCtrl.displayProfiles().size(), 1);
-            QVERIFY(outCtrl.isDirty());
-            outCtrl.apply();
-            QVERIFY(!outCtrl.isDirty());
+            ScreensDomain screens(&store, nullptr);
+            QVariantMap live = connectedScreen(QStringLiteral("DP-1"));
+            live.insert(QStringLiteral("nightLight"), false);
+            screens.setConnectedScreens({live});
+            screens.setVrrMode(QStringLiteral("on-demand"));
+            screens.setFallbackPlacement(QStringLiteral("mirror-primary"));
+            screens.setFallbackScale(1.5);
+            screens.setPrimaryScreen(QStringLiteral("DP-1"));
+            screens.setScreenVrr(QStringLiteral("DP-1"), QStringLiteral("on-demand"));
+            screens.setScreenDirectScanout(QStringLiteral("DP-1"), false);
+            QVERIFY(screens.saveArrangement(QStringLiteral("DeskDock")));
+            const QVariantList inUse{
+                QVariantMap{{QStringLiteral("name"), QStringLiteral("DeskDock")}, {QStringLiteral("active"), true}}};
+            QCOMPARE(screens.arrangements(), inUse);
+            QVERIFY(screens.isDirty());
+            screens.apply();
+            QVERIFY(!screens.isDirty());
 
-            // Reload into a fresh controller and verify full persistence.
-            OutputsPageController reloaded(QStringLiteral("phosphor:outputs"), &store, nullptr);
+            // Reload into a fresh domain and verify full persistence.
+            ScreensDomain reloaded(&store, nullptr);
             QCOMPARE(reloaded.vrrMode(), QStringLiteral("on-demand"));
             QCOMPARE(reloaded.fallbackPlacement(), QStringLiteral("mirror-primary"));
             QVERIFY(std::abs(reloaded.fallbackScale() - 1.5) < 1e-3);
-            QCOMPARE(reloaded.fallbackVrr(), QStringLiteral("fullscreen"));
-            QCOMPARE(reloaded.fallbackHdr(), QStringLiteral("on"));
-            QCOMPARE(reloaded.activeDisplayProfile(), QStringLiteral("DeskDock"));
-            QCOMPARE(reloaded.displayProfiles().size(), 1);
-            QCOMPARE(reloaded.savedOutputs().size(), 1);
-            QCOMPARE(reloaded.savedOutputs().first().toMap().value(QStringLiteral("nightLight")).toBool(), false);
+            QCOMPARE(reloaded.arrangements(), inUse);
+            QJsonArray profiles;
+            QString error;
+            QVERIFY(store.readSectionArray(QStringLiteral("displayProfiles"), profiles, error));
+            const QJsonObject entry =
+                profiles.first().toObject().value(QLatin1String("outputs")).toArray().first().toObject();
+            QCOMPARE(entry.value(QLatin1String("nightLight")), QJsonValue(false));
+            QCOMPARE(entry.value(QLatin1String("primary")), QJsonValue(true));
+            QCOMPARE(entry.value(QLatin1String("vrr")), QJsonValue(QStringLiteral("on-demand")));
+            QCOMPARE(entry.value(QLatin1String("directScanout")), QJsonValue(false));
 
-            // Remove profile clears activeDisplayProfile and persists cleanly.
-            QVERIFY(reloaded.removeDisplayProfile(QStringLiteral("DeskDock")));
-            QCOMPARE(reloaded.activeDisplayProfile(), QString());
+            // No arrangement is in use after the one in use is gone.
+            QVERIFY(reloaded.removeArrangement(QStringLiteral("DeskDock")));
+            QVERIFY(reloaded.arrangements().isEmpty());
             reloaded.discard();
-            QCOMPARE(reloaded.displayProfiles().size(), 1);
+            QCOMPARE(reloaded.arrangements(), inUse);
         }
 
         // 2. DecorationsPageController: SVG theme discovery, titlebar buttons, window behavior, unknown-key
@@ -2683,7 +2679,7 @@ private Q_SLOTS:
             })json");
             ff.close();
             PhosphorConfigStore fbStore(fbPath);
-            OutputsPageController fbCtrl(QStringLiteral("phosphor:outputs"), &fbStore, nullptr);
+            ScreensDomain fbCtrl(&fbStore, nullptr);
             fbCtrl.resetToDefaults();
             QVERIFY(fbCtrl.isDirty());
             fbCtrl.apply();
@@ -2725,7 +2721,7 @@ private Q_SLOTS:
             ff.write(R"json({"display": {"newOutputFallback": {"placement": "right", "scale": 2}}})json");
             ff.close();
             PhosphorConfigStore fbStore(fbPath);
-            OutputsPageController fbCtrl(QStringLiteral("phosphor:outputs"), &fbStore, nullptr);
+            ScreensDomain fbCtrl(&fbStore, nullptr);
             const auto fallback = [&fbStore] {
                 QJsonObject root;
                 QString err;
