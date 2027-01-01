@@ -4665,6 +4665,7 @@ private:
     [[nodiscard]] std::uint64_t sessionSeed();
     [[nodiscard]] std::string nextWorkspaceUuid();
     std::uint64_t m_nextStableViewId = 1;
+    std::uint64_t m_floatingCascadeIndex = 0;
     [[nodiscard]] std::string nextStableViewId(bool isXwayland);
     std::vector<std::string> m_tagRegistry;
     std::uint64_t m_globalActiveTagMask = 0;

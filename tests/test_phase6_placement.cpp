@@ -18415,9 +18415,10 @@ private Q_SLOTS:
             QVERIFY2(now.x >= area.x + area.width / 2 && now.x + now.width <= area.x + area.width, got.constData());
             QCOMPARE(QSize(now.width, now.height), QSize(own.width, own.height));
         } else {
-            // The corner keeps its place on the output. A new window has the first corner of the work area.
+            // The corner keeps its place on the output. A new floating window starts at the first cascade step.
             const RectI origin = f.comp.outputs().hot(first)->workArea();
-            const RectI& before = isRestored ? own : origin;
+            const RectI firstCascade{origin.x + 48, origin.y + 36, own.width, own.height};
+            const RectI& before = isRestored ? own : firstCascade;
             const auto carried = [&](int from, int RectI::* start, int RectI::* length) {
                 const RectI source = f.comp.outputs().hot(first)->workArea();
                 const RectI target = f.comp.outputs().hot(second)->workArea();

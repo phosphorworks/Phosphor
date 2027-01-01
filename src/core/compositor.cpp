@@ -546,6 +546,7 @@ void Compositor::shutdown()
     m_nextWorkspaceSerial = 1;
     m_sessionSeed = 0;
     m_nextStableViewId = 1;
+    m_floatingCascadeIndex = 0;
     m_outputs.clear();
     m_outputDamageRings = {};
     m_outputSchedulers = {};
@@ -3921,11 +3922,11 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 syncViewVisibility(tl->view);
                 if (contentVisible && !viewWasMapped) {
                     // Place newly mapped unplaced floating windows using m_windowBehavior.floatingPlacement.
-                    // Keep the outer SSD frame inside usableArea so it never clips behind an exclusive zone.
+                    // Keep the outer frame inside usableArea so neither CSD nor SSD windows clip behind an
+                    // exclusive zone.
                     if (!vh->hasExplicitGeometry && !isViewFullscreen(tl->view) && !isViewMaximized(tl->view)
                         && vh->geometry.x == 0 && vh->geometry.y == 0) {
-                        const bool hasSsd = vh->serverDecorations && m_decorationStyle.enabled && !vh->noBorder;
-                        if (hasSsd && !vh->outputChosen
+                        if (!vh->outputChosen
                             && m_windowBehavior.floatingPlacement == FloatingPlacementPolicy::UnderCursor) {
                             const std::int32_t ptrX = static_cast<std::int32_t>(std::lround(m_input.pointerX()));
                             const std::int32_t ptrY = static_cast<std::int32_t>(std::lround(m_input.pointerY()));
@@ -3940,6 +3941,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                                                 vh->workspace = outWs;
                                             }
                                         }
+                                        syncViewVisibility(tl->view);
                                     }
                                     break;
                                 }
@@ -3950,7 +3952,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                         const ExclusiveInsets insets = viewDecorationInsets(tl->view);
                         const std::int32_t insetW = insets.left + insets.right;
                         const std::int32_t insetH = insets.top + insets.bottom;
-                        if (hasSsd && !area.isEmpty() && area.width >= 640 && area.height >= 480
+                        if (!area.isEmpty() && area.width >= 640 && area.height >= 480
                             && area.width >= vh->geometry.width + std::max<std::int32_t>(64, insetW)
                             && area.height >= vh->geometry.height + insetH + 48) {
                             const std::int32_t minX = area.x + std::max<std::int32_t>(16, insets.left);
@@ -4031,7 +4033,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                             }
                             case FloatingPlacementPolicy::Cascade:
                             default: {
-                                const std::uint64_t seq = (m_nextStableViewId > 1) ? (m_nextStableViewId - 2) : 0;
+                                const std::uint64_t seq = m_floatingCascadeIndex++;
                                 const std::int32_t step = static_cast<std::int32_t>(seq % 6) * 40;
                                 placedX = area.x + std::max<std::int32_t>(48, insets.left) + step;
                                 placedY = area.y + insets.top + 36 + step;
@@ -4043,9 +4045,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                             vh->pendingGeometry = vh->geometry;
                             m_scene.setGeometry(vh->viewRootNode, vh->geometry);
                             syncViewDecorations(tl->view);
-                            // Subsurfaces that mapped before the view have outputs at the old place.
-                            syncSurfaceTreeMoved(vh->surface);
-                        } else if (!area.isEmpty() && (hasSsd || (oh && area != oh->logicalGeometry))) {
+                        } else if (!area.isEmpty()) {
                             const RectI clamped = clampContentGeometryToUsableArea(tl->view, vh->geometry, area);
                             if (clamped != vh->geometry) {
                                 const bool sizeChanged =
@@ -4061,9 +4061,6 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                                 syncViewDecorations(tl->view);
                                 if (configureFollows) {
                                     releaseTiledStates(tl->view);
-                                }
-                                syncSurfaceTreeMoved(vh->surface);
-                                if (configureFollows) {
                                     const std::uint32_t serial =
                                         m_xdgShell.sendToplevelConfigure(xdg->toplevel, clamped.width, clamped.height);
                                     if (serial != 0) {
@@ -4126,8 +4123,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 }
                 // The client acked a 0x0 configure (in this commit or an earlier one) and shows a size of its own:
                 // fit it into the usable area, so that a title bar at the output origin does not stay above the
-                // top edge. At the first map this runs after the placement, which places only server-side
-                // decorated views. The observers above may have changed the view table, so read the row again.
+                // top edge. At the first map this runs after floating placement. The observers above may have
+                // changed the view table, so read the row again.
                 if (ViewHot* const fitVh = m_views.hot(tl->view); fitVh && contentVisible
                     && fitVh->fitAfterConfigureSerial != 0 && xdg->configured
                     && static_cast<std::int32_t>(xdg->lastAckedSerial - fitVh->fitAfterConfigureSerial) >= 0) {
