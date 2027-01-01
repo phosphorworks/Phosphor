@@ -2681,6 +2681,20 @@ void PlacementController::reloadWindowRules()
     m_verdictEvaluator.clearCache();
     m_openingEvaluator.clearCache();
     m_decorationExclusionEvaluator.clearCache();
+    if (m_animationController) {
+        QSet<QString> packs;
+        for (const PhosphorRules::Rule& rule : m_ruleSet.rules()) {
+            if (!rule.enabled) {
+                continue;
+            }
+            for (const PhosphorRules::RuleAction& action : rule.actions) {
+                if (action.type == PhosphorEngineRules::ActionType::OverrideAnimationShader) {
+                    packs.insert(action.params.value(PhosphorEngineRules::ActionParam::EffectId).toString().trimmed());
+                }
+            }
+        }
+        m_animationController->setRulePacks(std::move(packs));
+    }
     reevaluateAllWindowRules();
     Q_EMIT effectsReloaded();
 }

@@ -21,6 +21,7 @@
 #include <QVariantMap>
 
 #include <cstdint>
+#include <optional>
 #include <unordered_map>
 
 namespace Phosphor {
@@ -95,7 +96,12 @@ public:
     void setViewRuleOverrides(ViewId viewId, ViewRuleOverrides overrides);
     void clearViewRuleOverrides(ViewId viewId);
 
-    /// Update Compositor's focus and held-move tracking flags from MotionRuntime's ShaderProfileTree.
+    /// The packs that the window rules name. They are baked now, so the first window that a rule matches opens with
+    /// its pack.
+    void setRulePacks(QSet<QString> packIds);
+
+    /// Update Compositor's focus and held-move tracking flags from MotionRuntime's ShaderProfileTree, and bake the
+    /// packs that it names. Call it after each change of that tree.
     void syncCompositorFlags();
 
     /// Augment @p plan with custom shader draws for any active animations whose packs are ready.
@@ -147,6 +153,19 @@ private:
 
     [[nodiscard]] ShaderProgramSpec
     buildProgramSpec(const PhosphorAnimationShaders::AnimationShaderEffect& effect) const;
+    /// The pack that the profile tree or a window rule gives an event.
+    struct PackChoice
+    {
+        QString effectId;
+        QString presetId;
+        QVariantMap parameters;
+    };
+    /// Empty when the event has no pack, or one that is not for @p eventClass.
+    [[nodiscard]] std::optional<PackChoice> choosePack(const QString& eventPath, QLatin1StringView eventClass,
+                                                       const QString& defaultPackId, ViewId viewId, bool isGhost) const;
+    /// Bakes each pack that the profile tree and the window rules name, so the first animation already has its pack.
+    void bakeChosenPacks();
+    void updateTrackingFlags();
     [[nodiscard]] bool resolveReadyPack(const QString& eventPath, QLatin1StringView eventClass,
                                         const QString& defaultPackId, ResolvedPack& outPack, ViewId viewId = {},
                                         bool isGhost = false);
@@ -188,6 +207,7 @@ private:
     QHash<QString, std::uint64_t> m_packProgramIds;
     QHash<QString, std::uint64_t> m_cachedTextureHandles;
     QSet<std::uint32_t> m_outputsWithSurfaceExtentDraw;
+    QSet<QString> m_rulePacks;
     std::unordered_map<ViewId, ViewRuleOverrides> m_viewRuleOverrides;
     std::unordered_map<ViewId, ViewRuleOverrides> m_closingRuleOverrides;
     std::uint64_t m_augmentedDrawCount = 0;

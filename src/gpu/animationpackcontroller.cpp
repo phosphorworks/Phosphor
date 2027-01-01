@@ -211,6 +211,7 @@ void AnimationPackController::detach()
     m_paramCache.clear();
     m_paramCacheNext = 0;
     m_outputsWithSurfaceExtentDraw.clear();
+    m_rulePacks.clear();
     m_viewRuleOverrides.clear();
     m_closingRuleOverrides.clear();
 }
@@ -245,7 +246,7 @@ void AnimationPackController::setViewRuleOverrides(ViewId viewId, ViewRuleOverri
     }
     if (!overrides.excluded && overrides.eventOverrides.isEmpty()) {
         if (m_viewRuleOverrides.erase(viewId) > 0) {
-            syncCompositorFlags();
+            updateTrackingFlags();
         }
         return;
     }
@@ -253,7 +254,7 @@ void AnimationPackController::setViewRuleOverrides(ViewId viewId, ViewRuleOverri
         return;
     }
     m_viewRuleOverrides[viewId] = std::move(overrides);
-    syncCompositorFlags();
+    updateTrackingFlags();
 }
 
 void AnimationPackController::clearViewRuleOverrides(ViewId viewId)
@@ -271,7 +272,15 @@ void AnimationPackController::clearViewRuleOverrides(ViewId viewId)
         }
     }
     m_viewRuleOverrides.erase(it);
-    syncCompositorFlags();
+    updateTrackingFlags();
+}
+
+void AnimationPackController::setRulePacks(QSet<QString> packIds)
+{
+    m_rulePacks = std::move(packIds);
+    for (const QString& packId : std::as_const(m_rulePacks)) {
+        (void)requestBakePack(packId);
+    }
 }
 
 void AnimationPackController::addPackSearchPath(const QString& path, PhosphorFsLoader::LiveReload liveReload)
@@ -412,6 +421,12 @@ int AnimationPackController::requestBakeAllPacks()
 
 void AnimationPackController::syncCompositorFlags()
 {
+    updateTrackingFlags();
+    bakeChosenPacks();
+}
+
+void AnimationPackController::updateTrackingFlags()
+{
     if (!m_compositor || !m_motion) {
         return;
     }
@@ -446,6 +461,43 @@ void AnimationPackController::syncCompositorFlags()
         isConfiguredPackValid(PhosphorAnimation::ProfilePaths::WindowMove, QLatin1StringView("move")));
 }
 
+void AnimationPackController::bakeChosenPacks()
+{
+    struct Event
+    {
+        const QString& path;
+        QLatin1StringView eventClass;
+        QString defaultPackId;
+    };
+    namespace Paths = PhosphorAnimation::ProfilePaths;
+    const QLatin1StringView appearance("appearance");
+    const QLatin1StringView geometry("geometry");
+    const QLatin1StringView desktop("desktop");
+    const QString windowMorph = QStringLiteral("window-morph");
+    const std::array events{
+        Event{Paths::WindowOpen, appearance, defaultOpenClosePackId()},
+        Event{Paths::WindowClose, appearance, defaultOpenClosePackId()},
+        Event{Paths::WindowMinimize, appearance, {}},
+        Event{Paths::WindowFocus, appearance, {}},
+        Event{Paths::WindowMove, QLatin1StringView("move"), {}},
+        Event{Paths::WindowPlaceIn, geometry, windowMorph},
+        Event{Paths::WindowPlaceOut, geometry, windowMorph},
+        Event{Paths::WindowLayoutSwitch, geometry, windowMorph},
+        Event{Paths::ScrollingTabSwitch, QLatin1StringView("tab"), {}},
+        Event{Paths::ScrollingView, QLatin1StringView("strip"), {}},
+        Event{Paths::DesktopSwitch, desktop, {}},
+        Event{Paths::DesktopPeek, desktop, {}},
+    };
+    for (const Event& event : events) {
+        if (const auto choice = choosePack(event.path, event.eventClass, event.defaultPackId, {}, false)) {
+            (void)requestBakePack(choice->effectId);
+        }
+    }
+    for (const QString& packId : std::as_const(m_rulePacks)) {
+        (void)requestBakePack(packId);
+    }
+}
+
 bool AnimationPackController::resolveReadyPack(const QString& eventPath, QLatin1StringView eventClass,
                                                const QString& defaultPackId, ResolvedPack& outPack, ViewId viewId,
                                                bool isGhost)
@@ -459,7 +511,51 @@ bool AnimationPackController::resolveReadyPack(const QString& eventPath, QLatin1
     if (viewId.isValid() && m_compositor && m_compositor->isViewAnimationsExcluded(viewId)) {
         return false;
     }
+    const std::optional<PackChoice> choice = choosePack(eventPath, eventClass, defaultPackId, viewId, isGhost);
+    if (!choice) {
+        return false;
+    }
+    const PhosphorAnimationShaders::AnimationShaderEffect effect = m_registry.effect(choice->effectId);
 
+    const std::uint64_t progId = requestBakePack(choice->effectId);
+    if (progId == 0) {
+        return false;
+    }
+    const auto baked = m_renderer->shaderBaker().lookup(progId);
+    if (!baked.has_value() || baked->state != ShaderBakeState::Ready) {
+        return false;
+    }
+
+    QVariantMap friendlyParams;
+    if (!choice->presetId.isEmpty()) {
+        const auto presets =
+            m_motion->presetStore().registry().presetsFor(PhosphorShaders::ShaderFamily::Animation, choice->effectId);
+        for (const PhosphorShaders::ShaderPreset& preset : presets) {
+            if (preset.id == choice->presetId) {
+                friendlyParams = preset.params;
+                break;
+            }
+        }
+    }
+    if (!choice->parameters.isEmpty()) {
+        friendlyParams = PhosphorShaders::overlayPresetDeltas(friendlyParams, choice->parameters);
+    }
+
+    outPack.effect = effect;
+    outPack.friendlyParams = std::move(friendlyParams);
+    outPack.params = cachedParams(outPack.effect, outPack.friendlyParams, baked->generation);
+    outPack.programId = progId;
+    outPack.programGeneration = baked->generation;
+    return true;
+}
+
+std::optional<AnimationPackController::PackChoice>
+AnimationPackController::choosePack(const QString& eventPath, QLatin1StringView eventClass,
+                                    const QString& defaultPackId, ViewId viewId, bool isGhost) const
+{
+    if (!m_motion) {
+        return std::nullopt;
+    }
     QString effectId;
     QString presetId;
     QVariantMap paramOverrides;
@@ -477,14 +573,14 @@ bool AnimationPackController::resolveReadyPack(const QString& eventPath, QLatin1
     }
     if (viewRuleOv) {
         if (viewRuleOv->excluded) {
-            return false;
+            return std::nullopt;
         }
         const bool isolated = PhosphorAnimationShaders::shaderPathResolvesInIsolation(eventPath);
         if (isolated) {
             const auto oit = viewRuleOv->eventOverrides.constFind(eventPath);
             if (oit != viewRuleOv->eventOverrides.cend()) {
                 if (oit->explicitlyCleared) {
-                    return false;
+                    return std::nullopt;
                 }
                 effectId = oit->effectId;
                 presetId = oit->presetId;
@@ -496,7 +592,7 @@ bool AnimationPackController::resolveReadyPack(const QString& eventPath, QLatin1
                 const auto oit = viewRuleOv->eventOverrides.constFind(p);
                 if (oit != viewRuleOv->eventOverrides.cend()) {
                     if (oit->explicitlyCleared) {
-                        return false;
+                        return std::nullopt;
                     }
                     effectId = oit->effectId;
                     presetId = oit->presetId;
@@ -541,44 +637,13 @@ bool AnimationPackController::resolveReadyPack(const QString& eventPath, QLatin1
         }
     }
     if (effectId.isEmpty() || effectId == QLatin1StringView("none") || !m_registry.hasEffect(effectId)) {
-        return false;
+        return std::nullopt;
     }
 
-    const PhosphorAnimationShaders::AnimationShaderEffect effect = m_registry.effect(effectId);
-    if (!effectAppliesToClass(effect, eventClass)) {
-        return false;
+    if (!effectAppliesToClass(m_registry.effect(effectId), eventClass)) {
+        return std::nullopt;
     }
-
-    const std::uint64_t progId = requestBakePack(effectId);
-    if (progId == 0) {
-        return false;
-    }
-    const auto baked = m_renderer->shaderBaker().lookup(progId);
-    if (!baked.has_value() || baked->state != ShaderBakeState::Ready) {
-        return false;
-    }
-
-    QVariantMap friendlyParams;
-    if (!presetId.isEmpty()) {
-        const auto presets =
-            m_motion->presetStore().registry().presetsFor(PhosphorShaders::ShaderFamily::Animation, effectId);
-        for (const PhosphorShaders::ShaderPreset& preset : presets) {
-            if (preset.id == presetId) {
-                friendlyParams = preset.params;
-                break;
-            }
-        }
-    }
-    if (!paramOverrides.isEmpty()) {
-        friendlyParams = PhosphorShaders::overlayPresetDeltas(friendlyParams, paramOverrides);
-    }
-
-    outPack.effect = effect;
-    outPack.friendlyParams = std::move(friendlyParams);
-    outPack.params = cachedParams(outPack.effect, outPack.friendlyParams, baked->generation);
-    outPack.programId = progId;
-    outPack.programGeneration = baked->generation;
-    return true;
+    return PackChoice{.effectId = effectId, .presetId = presetId, .parameters = paramOverrides};
 }
 
 AnimationPackController::LiveLeg AnimationPackController::resolveLiveLeg(const Compositor& compositor, ViewId viewId,
