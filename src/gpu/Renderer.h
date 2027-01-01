@@ -280,8 +280,7 @@ public:
         m_surfaceAugmentUserData = userData;
     }
 
-    using PackDrawsViewCallback = PackDraw (*)(void* userData, const Compositor& compositor, OutputId output,
-                                               ViewId viewId);
+    using PackDrawsViewCallback = PackDraw (*)(void* userData, const Compositor& compositor, ViewId viewId);
 
     using PackDrawsMorphCallback = bool (*)(void* userData, const Compositor& compositor, ViewId viewId,
                                             LayoutCrossfadeKind kind);
@@ -299,12 +298,10 @@ public:
         m_packDrawsViewUserData = userData;
     }
 
-    /// What an animation pack draws of @p viewId on @p output now. The pack then needs the decorated window as one
-    /// picture.
-    [[nodiscard]] PackDraw packDrawsView(const Compositor& compositor, OutputId output, ViewId viewId) const
+    /// What an animation pack draws of @p viewId now. The pack then needs the decorated window as one picture.
+    [[nodiscard]] PackDraw packDrawsView(const Compositor& compositor, ViewId viewId) const
     {
-        return m_packDrawsViewCb ? m_packDrawsViewCb(m_packDrawsViewUserData, compositor, output, viewId)
-                                 : PackDraw::None;
+        return m_packDrawsViewCb ? m_packDrawsViewCb(m_packDrawsViewUserData, compositor, viewId) : PackDraw::None;
     }
 
     /// Register an optional callback invoked by captureViewCompositeToTexture() when
@@ -1133,9 +1130,14 @@ private:
         ViewId view;
         std::optional<bool> drawnByShader; ///< Empty if the plan does not have the main surface
     };
-    std::vector<MeshReport> m_meshReports; ///< From the last run of the pass stages, for planOutput()
+    std::vector<MeshReport> m_meshReports; ///< From the last run of the pass stages. See applyMeshReports().
     std::uint64_t m_nextPassStageId = 1;
     void runRegisteredPassStages(const Compositor& compositor, FramePlan& framePlan, OutputFramePlan& outputPlan);
+    /// Reports for each mesh if a shader took over the main surface of its window. @p before and @p after have the
+    /// windows with that surface on the mesh before and after the pass stages.
+    void reportMeshes(const Compositor& compositor, std::span<const ViewId> before, std::span<const ViewId> after);
+    /// Gives the reports to the compositor. True when the output then needs a new plan.
+    bool applyMeshReports(Compositor& compositor, OutputId output);
     /// True while the output shows a workspace switch, an overview, the desktop peek or a strip that scrolls.
     [[nodiscard]] static bool isDesktopMoving(const Compositor& compositor, OutputId output) noexcept;
     static void buildMovingDesktopPlan(const Compositor& compositor, OutputId output, FrameArena& arena,
@@ -1144,9 +1146,13 @@ private:
     /// passes from @p firstOffscreen on.
     void runMovingDesktopStages(const Compositor& compositor, FrameArena& arena, FramePlan& framePlan,
                                 std::size_t firstOffscreen, bool paintCursors);
-    /// Adds the decoration to the windows in the offscreen pass @p passIndex, the picture of a desktop.
-    void decorateDesktopPicture(const Compositor& compositor, FrameArena& arena, FramePlan& framePlan,
-                                std::size_t passIndex, OutputFramePlan& outputPlan);
+    /// Adds the plan of an output whose desktop moves to @p framePlan, with the pass stages. False when the output
+    /// shows nothing.
+    bool planMovingDesktop(Compositor& compositor, OutputId output, FramePlan& framePlan);
+    /// Runs the pass stages for the windows in the offscreen pass @p passIndex, the picture of a desktop: their
+    /// decoration and their animation packs.
+    void runDesktopPictureStages(const Compositor& compositor, FrameArena& arena, FramePlan& framePlan,
+                                 std::size_t passIndex, OutputFramePlan& outputPlan);
     void decorateWindows(const Compositor& compositor, FramePlan& framePlan, OutputFramePlan& outputPlan);
     /// Plans the blurred backdrop of the output again when @p outputPlan needs it and the cache does not fit.
     void requestStaticBlurCache(const Compositor& compositor, FrameArena& arena, OutputFramePlan& outputPlan);

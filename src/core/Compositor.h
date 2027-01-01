@@ -757,6 +757,13 @@ struct OverviewMove
     std::int32_t lowered = 0; ///< The most that the content goes down after that, in logical pixels
 };
 
+/// What shows a window.
+enum class WindowPicture : std::uint8_t {
+    Screen, ///< The frame of an output: the windows of its workspace, with their animations
+    MovingDesktop, ///< The picture of a desktop that moves: the windows of any workspace, with their animations
+    Overview, ///< The flat overview: the windows of any workspace, at rest and without a blur
+};
+
 /// What is below the pointer in the overview.
 struct OverviewHit
 {
@@ -2809,7 +2816,7 @@ public:
     /// The tab indicator of @p gid, shifted by (@p shiftX, @p shiftY). False when @p oh does not show one.
     [[nodiscard]] bool tabIndicatorLayoutOn(const OutputHot& oh, TabGroupId gid, std::int32_t shiftX,
                                             std::int32_t shiftY, RectI& outBar, std::vector<RectI>& outSegments,
-                                            bool anyWorkspace = false) const;
+                                            WindowPicture picture = WindowPicture::Screen) const;
     /// The tab indicators on @p oh, from the bottom up. An indicator is not in the scene: it draws right above its
     /// window, with the subsurfaces, and below its popups and its dim. A window above that one covers it.
     [[nodiscard]] std::pmr::vector<TabIndicatorPlace>
@@ -2865,28 +2872,28 @@ public:
     bool setViewUrgent(ViewId viewId, bool urgent);
 
     /// Emit the indicator of the tabs of @p group, shifted by (@p shiftX, @p shiftY). Without @p blurredBelow the glass
-    /// chips get their solid color below them. The picture of a desktop can show a window of any workspace.
+    /// chips get their solid color below them.
     void appendTabIndicatorDraws(const OutputHot& oh, double scale, TabGroupId group, std::int32_t shiftX,
                                  std::int32_t shiftY, std::pmr::vector<QuadDrawItem>& outDraws, bool blurredBelow,
-                                 bool anyWorkspace, const OverviewMove& move = {}) const;
-    /// Emit @p window with its popups and the indicator of its tabs into an offscreen pass, shifted by (@p shiftX,
-    /// @p shiftY). @p scratch keeps its memory for the next window. The scroll of @p move moves the picture of the
-    /// window by whole pixels, so that a scroll changes no size. Without @p cropped the pass gets all of a window with
-    /// a crop, for a picture that moves the windows to other places. An @p area takes the place of the crop. With
-    /// @p blurClips, those of the pass, the pass has the blur behind the window too. That needs a pass with the
-    /// background of the desktop.
+                                 WindowPicture picture, const OverviewMove& move = {}) const;
+    /// Emit @p window with its popups and the indicator of its tabs into a pass, shifted by (@p shiftX, @p shiftY).
+    /// @p scratch keeps its memory for the next window. A picture of a moving desktop shows the blur behind the window
+    /// too, so its pass needs the background of the desktop. The scroll of @p move moves the picture of the window by
+    /// whole pixels, so that a scroll changes no size. Without @p cropped the pass gets all of a window with a crop,
+    /// for a picture that moves the windows to other places. An @p area takes the place of the crop.
     void appendWindowDraws(const OutputHot& oh, double scale, const ViewHot& window, std::int32_t shiftX,
-                           std::int32_t shiftY, std::pmr::vector<DrawListEntry>& scratch,
-                           std::pmr::vector<QuadDrawItem>& outDraws, std::pmr::vector<RectI>* blurClips,
-                           const OverviewMove& move = {}, bool cropped = true, const RectI& area = RectI{}) const;
+                           std::int32_t shiftY, std::pmr::vector<DrawListEntry>& scratch, const DrawLists& lists,
+                           WindowPicture picture, const OverviewMove& move = {}, bool cropped = true,
+                           const RectI& area = RectI{}) const;
     /// The band of the window that takes the dragged window as a tab.
     /// @p area limits the draw in place of the crop of the window, when it is not empty.
     void appendTabDropTargetDraw(const OutputHot& oh, std::int32_t shiftX, std::int32_t shiftY,
                                  std::pmr::vector<QuadDrawItem>& outDraws, const RectI& area = {}) const;
-    /// The blurs behind the glass chips of @p group on @p oh, as draw entries with no node. See
-    /// appendTabIndicatorDraws().
+    /// The blurs behind the glass chips of @p group, as draw entries with no node at the place of the window. Only the
+    /// chips that @p oh shows with the shift are there. See appendTabIndicatorDraws().
     void appendTabChipBlurs(const OutputHot& oh, TabGroupId group, std::pmr::vector<DrawListEntry>& outEntries,
-                            std::int32_t shiftX = 0, std::int32_t shiftY = 0, bool anyWorkspace = false) const;
+                            std::int32_t shiftX = 0, std::int32_t shiftY = 0,
+                            WindowPicture picture = WindowPicture::Screen) const;
     /// Returns true when it sent a configure with the new size of an unmapped maximized view.
     bool setViewServerDecorations(ViewId viewId, bool enabled);
     void syncViewDecorations(ViewId viewId);

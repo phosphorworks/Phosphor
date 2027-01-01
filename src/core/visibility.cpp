@@ -164,7 +164,8 @@ bool isWindowSolid(const Compositor& compositor, ViewId view) noexcept
     std::array<std::byte, 16 * 1024> memory;
     std::pmr::monotonic_buffer_resource resource(memory.data(), memory.size());
     std::pmr::vector<DrawListEntry> entries(&resource);
-    compositor.scene().flatten(vh->viewRootNode, RectI{}, entries, RectI{}, FlattenCull::KeepDrawnElsewhere);
+    compositor.scene().flatten(vh->viewRootNode, RectI{}, entries, RectI{}, FlattenCull::KeepDrawnElsewhere,
+                               FlattenRoot::Always);
     const auto main = std::ranges::find(entries, vh->surface, &DrawListEntry::surface);
     if (main == entries.end()) {
         return false;

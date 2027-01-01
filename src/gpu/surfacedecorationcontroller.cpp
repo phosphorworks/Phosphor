@@ -2411,13 +2411,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
     groups.reserve(viewIds.size());
     std::pmr::vector<ViewId> tier0Views(frameMemory);
     const RectI pictureLogical = surfaceOutputLogicalBounds(compositor, outputPlan.output, outputPlan);
-    // The area of the output in the coordinates of the view at its own place.
-    const auto outputAreaFor = [&](ViewId view) {
-        const auto shift = std::ranges::find(outputPlan.stripShifts, view, &StripShift::view);
-        return shift == outputPlan.stripShifts.end() ? pictureLogical : pictureLogical.translated(-shift->x, -shift->y);
-    };
     const double effScale = (std::isfinite(outputPlan.scale) && outputPlan.scale > 0.01) ? outputPlan.scale : 1.0;
-    const bool isAtRest = outputPlan.isDesktopPicture || outputPlan.hasWindowsAtRest;
 
     for (std::size_t i = 0; i < outputPlan.draws.size(); ++i) {
         const QuadDrawItem& item = outputPlan.draws[i];
@@ -2436,17 +2430,14 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             continue;
         }
         // The cache owns the chain. The pointer holds for this call: nothing below resolves this view again.
-        const PackDraw packDraw = outputPlan.isDesktopPicture
-            ? PackDraw::None
-            : m_renderer->packDrawsView(compositor, outputPlan.output, vid);
-        const ChainMotion motion =
-            packDraw == PackDraw::None && isAtRest ? ChainMotion::None : chainMotion(packDraw, compositor, vid);
+        const PackDraw packDraw = m_renderer->packDrawsView(compositor, vid);
+        const ChainMotion motion = chainMotion(packDraw, compositor, vid);
         const ResolvedChain* chainPtr = cachedViewChain(compositor, vid);
         const ContentStretch stretch =
             packDraw == PackDraw::Morph ? packMorphStretch(compositor, vid) : ContentStretch{};
         const bool isTab = packDraw == PackDraw::TabSwitch;
         std::optional<FrameAndCanvas> plainPlace;
-        const RectI outLogical = outputAreaFor(vid);
+        const RectI outLogical = outputPlan.areaFor(vid, pictureLogical);
         if (!chainPtr && motion == ChainMotion::Pack) {
             plainPlace = plainViewPlace(compositor, vid, stretch);
             if (!plainPlace) {
@@ -2529,7 +2520,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
     if (std::ranges::any_of(groups, [](const ViewDrawGroup& grp) {
             return grp.motion != ChainMotion::None;
         })) {
-        if (!outputPlan.isOffscreenCapture) {
+        if (!outputPlan.isOffscreenCapture && !outputPlan.isDesktopPicture) {
             m_outputsWithMovedChain.insert(outputPlan.output);
         }
     } else if (repaintAfterMotion()) {
@@ -2568,7 +2559,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 break;
             }
             if (const Transform3DState* const tr3d = compositor.activeTransform3DForView(grp.viewId);
-                !isAtRest && tr3d && !tr3d->isIdentity()) {
+                tr3d && !tr3d->isIdentity()) {
                 const RectI projLogical = tr3d->projectedBounds(vh->geometry, grp.canvasLogical);
                 const RectI clampedProj = logicalToOutputPixels(projLogical, grp.outLogical, outputPlan.pixelWidth,
                                                                 outputPlan.pixelHeight, effScale,
@@ -2774,7 +2765,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             cur = nh->parent;
         }
 
-        const Transform3DState* const tr3d = isAtRest ? nullptr : compositor.activeTransform3DForView(grp.viewId);
+        const Transform3DState* const tr3d = compositor.activeTransform3DForView(grp.viewId);
         const bool hasActive3D = (tr3d != nullptr && !tr3d->isIdentity());
         const bool isMoved = grp.motion != ChainMotion::None;
         const bool isForPack = grp.motion == ChainMotion::Pack;

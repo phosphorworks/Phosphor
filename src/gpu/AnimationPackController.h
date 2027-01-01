@@ -179,8 +179,8 @@ private:
     };
     [[nodiscard]] LiveLeg resolveLiveLeg(const Compositor& compositor, ViewId viewId, ResolvedPack& outPack);
     /// See Renderer::packDrawsView().
-    [[nodiscard]] PackDraw drawsView(const Compositor& compositor, OutputId output, ViewId viewId);
-    static PackDraw handlePackDrawsView(void* userData, const Compositor& compositor, OutputId output, ViewId viewId);
+    [[nodiscard]] PackDraw drawsView(const Compositor& compositor, ViewId viewId);
+    static PackDraw handlePackDrawsView(void* userData, const Compositor& compositor, ViewId viewId);
     static bool handlePackDrawsMorph(void* userData, const Compositor& compositor, ViewId viewId,
                                      LayoutCrossfadeKind kind);
     static bool handlePackDrawsTabSwitch(void* userData, const Compositor& compositor, ViewId viewId);

@@ -53,7 +53,7 @@ Phosphor excludes views with active non-opaque transformers from opaque occlusio
 
 ## Workspace streams
 
-An animated workspace switch (`workspaceSwitchMs`) renders each participating workspace into a pooled offscreen render target. The workspace overview (`effects.setOverview`) renders the selected workspace into one such target. Phosphor animates overview entry and exit smoothly and completes immediately when reduced motion or a zero duration is active.
+An animated workspace switch (`workspaceSwitchMs`) renders each participating workspace into a pooled offscreen render target. The workspace overview (`effects.setOverview`) renders the selected workspace into one such target. Phosphor animates overview entry and exit smoothly and completes immediately when reduced motion or a zero duration is active. A window keeps its own animation, such as an open, a morph or a wobble, while a switch, a strip scroll, the desktop peek, the cube or the 3D overview moves its desktop. The flat overview shows the windows without animations.
 
 The overview shows the selected workspace large, with its live windows. Each window has its icon, its title and its tabs. All workspaces are small cards in a column at the right, or in a row below the large workspace on an upright output. A small card shows the places and the icons of its windows, and the name of the workspace or its number. It does not show a window in no zone when another window has a place. When all its windows are in no zone, it shows their icons in a row, and a number such as `+3` for those that do not fit. Nothing changes its place when you select a different workspace.
 

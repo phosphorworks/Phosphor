@@ -13,10 +13,13 @@
 #include <core/Scene.h>
 #include <core/Visibility.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory_resource>
+#include <span>
 #include <type_traits>
+#include <utility>
 
 namespace Phosphor {
 
@@ -630,8 +633,8 @@ struct OffscreenPassPlan
     std::array<float, 4> clearColor{0.0f, 0.0f, 0.0f, 0.0f};
     /// Optional external Renderer texture ID to receive a GPU copy of this pass's color output.
     std::uint64_t copyToExternalTextureId = 0;
-    /// The pass is the picture of a desktop, and the pass stage SurfaceDecoration decorates its windows. They are at
-    /// rest, moved by this many logical pixels. Of the offscreen passes, only such a picture shows a blur.
+    /// The pass is the picture of a desktop, and the pass stages SurfaceDecoration and Animation work on its windows.
+    /// The desktop is moved by this many logical pixels. Of the offscreen passes, only such a picture shows a blur.
     bool isDesktopPicture = false;
     std::int32_t windowShiftX = 0;
     std::int32_t windowShiftY = 0;
@@ -642,6 +645,7 @@ struct OffscreenPassPlan
     std::pmr::vector<CustomShaderDrawData> customShaderDraws;
     std::pmr::vector<QuadDrawItem> draws;
     std::pmr::vector<WobblyMeshPixels> wobblyMeshes; ///< See QuadDrawItem::wobblyMeshIndex
+    std::pmr::vector<Quad3DData> quad3Ds; ///< See QuadDrawItem::quad3DIndex
     std::pmr::vector<RectI> blurClipRectsPx; ///< See OutputFramePlan::blurClipRectsPx
 
     explicit OffscreenPassPlan(std::pmr::memory_resource* mr)
@@ -649,6 +653,7 @@ struct OffscreenPassPlan
         , customShaderDraws(mr)
         , draws(mr)
         , wobblyMeshes(mr)
+        , quad3Ds(mr)
         , blurClipRectsPx(mr)
     {
     }
@@ -772,6 +777,13 @@ struct OutputFramePlan
         return flags;
     }
 
+    /// @p area, the part of the scene that the plan shows, in the coordinates of @p view at its own place.
+    [[nodiscard]] RectI areaFor(ViewId view, const RectI& area) const noexcept
+    {
+        const auto shift = std::ranges::find(stripShifts, view, &StripShift::view);
+        return shift == stripShifts.end() ? area : area.translated(-shift->x, -shift->y);
+    }
+
     /// True when renderDamagePx covers the whole output, in one rect or in several.
     [[nodiscard]] bool hasFullDamage() const noexcept
     {
@@ -806,8 +818,8 @@ struct OutputFramePlan
     std::int32_t windowShiftX = 0;
     std::int32_t windowShiftY = 0;
     std::pmr::vector<StripShift> stripShifts; ///< See OffscreenPassPlan::stripShifts
-    /// The plan has its windows where they are at rest, without a morph or a transform that runs.
-    bool hasWindowsAtRest = false;
+    /// The plan shows the floating windows over the picture of a strip that scrolls.
+    bool hasFloatingWindows = false;
     bool needsDepthBuffer = false;
     std::uint16_t maxStaticBlurRadiusPx = 0;
     std::uint64_t staticBlurCacheRevision = 0;
@@ -890,9 +902,8 @@ using BlurRectList = FixedRectList<64, RectListOverflow::CollapseToBounds>;
 
 /// Writes the parts of the blur node @p entry inside @p clipBounds to @p outRects: the blur region of its client, or
 /// the bounds of the node when it has no region.
-/// With @p isAtRest without the morph and the transform of the window.
 void collectBlurLogicalRects(const Compositor& compositor, const DrawListEntry& entry, const RectI& clipBounds,
-                             BlurRectList& outRects, bool isAtRest = false) noexcept;
+                             BlurRectList& outRects) noexcept;
 
 /// Gives the blur draw @p item the alpha of its client surface as a mask. A blur node with no surface has no mask.
 void linkBlurMask(const Compositor& compositor, const DrawListEntry& entry, QuadDrawItem& item) noexcept;
@@ -920,6 +931,65 @@ void linkBlurMask(const Compositor& compositor, const DrawListEntry& entry, Quad
 [[nodiscard]] StretchMargins windowStretchMargins(const Compositor& compositor, ViewId viewId, const ViewHot* vh,
                                                   NodeId node, const RectI& geometry, const RectI& window,
                                                   const std::array<std::uint16_t, 4>& cornerRadii) noexcept;
+
+/// The lists of a pass that the draws of the scene go into.
+struct DrawLists
+{
+    std::pmr::vector<QuadDrawItem>& draws;
+    std::pmr::vector<WobblyMeshPixels>& wobblyMeshes;
+    std::pmr::vector<Quad3DData>& quad3Ds;
+    std::pmr::vector<RectI>& blurClipRectsPx;
+};
+
+template<typename Pass>
+[[nodiscard]] DrawLists drawListsOf(Pass& pass) noexcept
+{
+    return DrawLists{pass.draws, pass.wobblyMeshes, pass.quad3Ds, pass.blurClipRectsPx};
+}
+
+/// The part of the scene that a pass shows, and how.
+struct SceneView
+{
+    RectI area; ///< In global logical coordinates. Its origin is the top left corner of the pass.
+    double scale = 1.0;
+    double staticBlurScale = 1.0; ///< The static backdrop has the size of the output, also for a smaller pass.
+    std::uint32_t outputBit = 64; ///< See OutputHot::bitIndex
+    bool isAtRest = false; ///< Shows the windows without their animations.
+};
+
+/// Turns the entries of a draw list into the draws of a pass, with the animations of their windows. The frame of an
+/// output and the picture of a moving desktop use it, so that a window looks the same in both.
+class EntryDrawer
+{
+public:
+    /// Leaves out what does not touch @p damagePx. The damage and the lists must live as long as the drawer.
+    EntryDrawer(const Compositor& compositor, const SceneView& view, const OutputDamageRing::DamageList& damagePx,
+                const DrawLists& lists) noexcept
+        : m_compositor(compositor)
+        , m_view(view)
+        , m_damagePx(damagePx)
+        , m_lists(lists)
+    {
+    }
+
+    /// Adds the draws of @p e. With @p isOpaque no pixel of it shows what is below, and with @p isUncropped its crop
+    /// does not count. Returns the pixels of a draw that can show what is below it, and an empty rect for another one.
+    RectI append(const DrawListEntry& e, bool isOpaque, bool isUncropped = false);
+
+private:
+    const Compositor& m_compositor;
+    SceneView m_view;
+    const OutputDamageRing::DamageList& m_damagePx;
+    DrawLists m_lists;
+    ViewPlacement m_placement; ///< Of the last window. The entries of a window follow each other.
+    ViewId m_warpedView; ///< The view of the last mesh
+    std::int32_t m_warpedMeshIndex = -1;
+    std::pair<ViewId, bool> m_solidity; ///< isWindowSolid() of the last tilted window
+};
+
+/// Puts the old picture of the morph of @p view right on the new one. Decorations or popups can be between the two in
+/// the scene.
+void joinCrossfadeParts(std::span<QuadDrawItem> draws, ViewId view) noexcept;
 
 /// Build one OutputFramePlan into @p arena from the compositor's current
 /// flattened draw list, visibility, buffer-keyed damage, cursor, and debug mode.

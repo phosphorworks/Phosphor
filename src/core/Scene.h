@@ -57,6 +57,12 @@ enum class FlattenCull : std::uint8_t {
     KeepDrawnElsewhere,
 };
 
+/// What flatten() does with a subtree root that is not enabled, such as a window of another workspace.
+enum class FlattenRoot : std::uint8_t {
+    IfEnabled,
+    Always,
+};
+
 [[nodiscard]] constexpr NodeFlags operator|(NodeFlags a, NodeFlags b) noexcept
 {
     return static_cast<NodeFlags>(static_cast<std::uint16_t>(a) | static_cast<std::uint16_t>(b));
@@ -271,7 +277,8 @@ public:
      * in the coordinates of @p clipBounds.
      */
     void flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vector<DrawListEntry>& out,
-                 const RectI& crop = {}, FlattenCull cull = FlattenCull::ByGeometry) const;
+                 const RectI& crop = {}, FlattenCull cull = FlattenCull::ByGeometry,
+                 FlattenRoot root = FlattenRoot::IfEnabled) const;
 
     /// Convenience helper flattening from the scene root.
     void flattenAll(std::pmr::vector<DrawListEntry>& out) const
