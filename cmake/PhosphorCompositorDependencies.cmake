@@ -64,10 +64,10 @@ set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_SHA256 "c04ab71132b6e308853e3ac0
 # The shader packs commit (LGPL-2.1-or-later with GPL-3.0-or-later and BSD-3-Clause
 # files, phosphorworks/phosphor-shader-packs): animation, surface, pointer, overlay
 # packs, and motion curves installed via its cmake/PhosphorShaderPacks.cmake.
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-shader-packs_VERSION "07dcd45834e9e2525b1f7811c009f40ffaa2905e")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-shader-packs_URL "${PHOSPHOR_FORGE}/phosphor-shader-packs/archive/07dcd45834e9e2525b1f7811c009f40ffaa2905e.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-shader-packs_FILE "phosphor-shader-packs-07dcd45834e9e2525b1f7811c009f40ffaa2905e.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-shader-packs_SHA256 "6bf828beb2b10bd8a9b0190af8d3730c5264a3ab59cc8437b486be9310f0a0b3")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-shader-packs_VERSION "4be33337bc4cd007be9da19c38648c1defbd80d6")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-shader-packs_URL "${PHOSPHOR_FORGE}/phosphor-shader-packs/archive/4be33337bc4cd007be9da19c38648c1defbd80d6.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-shader-packs_FILE "phosphor-shader-packs-4be33337bc4cd007be9da19c38648c1defbd80d6.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-shader-packs_SHA256 "3396716ea21f80b52599509dbe9bf58011c1ddf388626dd9e2c47ea1c309c9dd")
 
 # The suite's branding release (CC-BY-SA-4.0, phosphorworks/branding): the
 # Phosphor and Phosphor-Light XCursor themes, installed via its
