@@ -8,11 +8,10 @@
 #include "appearancepagecontroller.h"
 #include "bindspagecontroller.h"
 #include "compatibilitypagecontroller.h"
-#include "cursorpagecontroller.h"
 #include "decorationspagecontroller.h"
 #include "effectspagecontroller.h"
+#include "focuspagecontroller.h"
 #include "gesturespagecontroller.h"
-#include "inputpagecontroller.h"
 #include "keyboardpagecontroller.h"
 #include "nightlightscreensdomain.h"
 #include "outputspagecontroller.h"
@@ -20,6 +19,8 @@
 #include "phosphoripcbridge.h"
 #include "phosphormodulelogging.h"
 #include "pluginspagecontroller.h"
+#include "pointerlookdomain.h"
+#include "pointerpagecontroller.h"
 #include "privacypagecontroller.h"
 #include "sessionpagecontroller.h"
 #include "startupdomain.h"
@@ -60,14 +61,14 @@ QString PhosphorComposition::keyboardPageId()
     return QStringLiteral("keyboard");
 }
 
-QString PhosphorComposition::inputPageId()
+QString PhosphorComposition::pointerPageId()
 {
-    return QStringLiteral("input");
+    return QStringLiteral("pointer");
 }
 
-QString PhosphorComposition::cursorPageId()
+QString PhosphorComposition::focusPageId()
 {
-    return QStringLiteral("cursor");
+    return QStringLiteral("focus");
 }
 
 QString PhosphorComposition::bindsPageId()
@@ -165,8 +166,8 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_outputs = new OutputsPageController(context.pageId(outputsPageId()), m_store, m_ipc, this);
     m_keyboard =
         new KeyboardPageController(context.pageId(keyboardPageId()), m_store, KeyboardCatalog::systemFolders(), this);
-    m_input = new InputPageController(context.pageId(inputPageId()), m_store, m_ipc, this);
-    m_cursor = new CursorPageController(context.pageId(cursorPageId()), m_store, m_ipc, this);
+    m_pointer = new PointerPageController(context.pageId(pointerPageId()), m_store, m_ipc, this);
+    m_focus = new FocusPageController(context.pageId(focusPageId()), m_store, this);
     m_binds = new BindsPageController(context.pageId(bindsPageId()), m_store, m_ipc, this);
     m_gestures = new GesturesPageController(context.pageId(gesturesPageId()), m_store, this);
     m_workspaces = new WorkspacesPageController(context.pageId(workspacesPageId()), m_store, this);
@@ -193,9 +194,9 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
         }
         // Refresh every sibling page controller after a full config import.
         PhosphorControl::StagingDomain* const siblings[] = {
-            m_outputs,    m_keyboard,   m_input,         m_cursor,   m_binds,   m_gestures,           m_decorations,
-            m_appearance, m_effects,    m_accessibility, m_xwayland, m_session, m_session->startup(), m_privacy,
-            m_plugins,    m_workspaces,
+            m_outputs,  m_keyboard,           m_pointer,    m_pointer->look(), m_focus,         m_binds,
+            m_gestures, m_decorations,        m_appearance, m_effects,         m_accessibility, m_xwayland,
+            m_session,  m_session->startup(), m_privacy,    m_plugins,         m_workspaces,
         };
         for (PhosphorControl::StagingDomain* domain : siblings) {
             domain->discard();
@@ -209,8 +210,10 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
 
     context.registerPage(outputsPageId(), m_outputs, qmlSource("OutputsPage.qml"));
     context.registerPage(keyboardPageId(), m_keyboard, qmlSource("KeyboardPage.qml"));
-    context.registerPage(inputPageId(), m_input, qmlSource("InputPage.qml"));
-    context.registerPage(cursorPageId(), m_cursor, qmlSource("CursorPage.qml"));
+    context.registerPage(pointerPageId(), m_pointer, qmlSource("PointerPage.qml"));
+    context.registerDomain(m_pointer->look());
+    context.attachDomainToPage(m_pointer->look(), pointerPageId());
+    context.registerPage(focusPageId(), m_focus, qmlSource("FocusPage.qml"));
     context.registerPage(bindsPageId(), m_binds, qmlSource("BindsPage.qml"));
     context.registerPage(gesturesPageId(), m_gestures, qmlSource("GesturesPage.qml"));
     context.registerPage(workspacesPageId(), m_workspaces, qmlSource("WorkspacesPage.qml"));

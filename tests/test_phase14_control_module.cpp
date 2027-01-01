@@ -6,17 +6,18 @@
 #include <appearancepagecontroller.h>
 #include <bindspagecontroller.h>
 #include <compatibilitypagecontroller.h>
-#include <cursorpagecontroller.h>
 #include <decorationspagecontroller.h>
 #include <effectspagecontroller.h>
+#include <focuspagecontroller.h>
 #include <gesturespagecontroller.h>
-#include <inputpagecontroller.h>
 #include <keyboardcatalog.h>
 #include <keyboardpagecontroller.h>
 #include <outputspagecontroller.h>
 #include <phosphorconfigstore.h>
 #include <phosphoripcbridge.h>
 #include <pluginspagecontroller.h>
+#include <pointerlookdomain.h>
+#include <pointerpagecontroller.h>
 #include <privacypagecontroller.h>
 #include <sessionpagecontroller.h>
 #include <startupdomain.h>
@@ -463,7 +464,7 @@ private Q_SLOTS:
         };
 
         write(R"({"cursor": {"size": "big", "hideWhenTyping": 1}})");
-        CursorPageController cursor(QStringLiteral("phosphor:cursor"), &store, nullptr);
+        PointerLookDomain cursor(&store);
         cursor.setShakeToFind(!cursor.shakeToFind());
         cursor.apply();
         QCOMPARE(root(),
@@ -490,7 +491,7 @@ private Q_SLOTS:
 
         write(R"({"input": {"repeatRate": "fast", "mouse": {"accelSpeed": 7, "own": 1},
                             "devices": [{"leftHanded": true}, {"matchName": "A"}, {"matchName": "B"}]}})");
-        InputPageController input(QStringLiteral("phosphor:input"), &store);
+        PointerPageController input(QStringLiteral("phosphor:pointer"), &store);
         input.removeDeviceOverride(0);
         input.apply();
         QCOMPARE(root(), parsed(R"({"input": {"repeatRate": "fast", "mouse": {"accelSpeed": 7, "own": 1},
@@ -616,7 +617,7 @@ private Q_SLOTS:
         OutputsPageController outputs(QStringLiteral("phosphor:outputs"), &store, &ipc);
         EffectsPageController effects(QStringLiteral("phosphor:effects"), &store, &ipc);
         AccessibilityPageController accessibility(QStringLiteral("phosphor:accessibility"), &store);
-        CursorPageController cursor(QStringLiteral("phosphor:cursor"), &store, &ipc);
+        PointerLookDomain cursor(&store, &ipc);
         ipc.start();
         QTRY_VERIFY(ipc.isConnected());
         QTRY_VERIFY(!received.isEmpty());
@@ -630,8 +631,8 @@ private Q_SLOTS:
         accessibility.setZoomFactor(2.0);
         accessibility.setColorFilter(QStringLiteral("grayscale"));
         cursor.setSize(40);
-        for (PhosphorControl::PageController* const page :
-             std::initializer_list<PhosphorControl::PageController*>{&outputs, &effects, &accessibility, &cursor}) {
+        for (PhosphorControl::StagingDomain* const page :
+             std::initializer_list<PhosphorControl::StagingDomain*>{&outputs, &effects, &accessibility, &cursor}) {
             QVERIFY(page->isDirty());
             page->apply();
             QVERIFY(!page->isDirty());
@@ -670,7 +671,7 @@ private Q_SLOTS:
         const std::unique_ptr<ConfigFileWatcher> watcher = follow(manager, target);
         PhosphorIpcBridge ipc(socketPath);
         PhosphorConfigStore store(configPath);
-        CursorPageController cursor(QStringLiteral("phosphor:cursor"), &store, &ipc);
+        PointerLookDomain cursor(&store, &ipc);
         ipc.start();
         QTRY_VERIFY(ipc.isConnected());
 
@@ -744,15 +745,15 @@ private Q_SLOTS:
                                           QJsonObject{{QStringLiteral("focusPolicy"), QStringLiteral("click")}}, err));
 
         // Controller apply and discard must both fail cleanly without overwriting the file.
-        InputPageController input(QStringLiteral("phosphor:input"), &store);
+        FocusPageController input(QStringLiteral("phosphor:focus"), &store);
         input.setFocusPolicy(QStringLiteral("sloppy"));
-        QSignalSpy applySpy(&input, &InputPageController::applyResult);
+        QSignalSpy applySpy(&input, &FocusPageController::applyResult);
         input.apply();
         QCOMPARE(applySpy.count(), 1);
         QCOMPARE(applySpy.first().first().toBool(), false);
         QVERIFY(!applySpy.first().at(1).toString().isEmpty());
 
-        QSignalSpy discardSpy(&input, &InputPageController::discardResult);
+        QSignalSpy discardSpy(&input, &FocusPageController::discardResult);
         input.discard();
         QCOMPARE(discardSpy.count(), 1);
         QCOMPARE(discardSpy.first().first().toBool(), false);
@@ -760,6 +761,69 @@ private Q_SLOTS:
         QFile f(cfgPath);
         QVERIFY(f.open(QIODevice::ReadOnly));
         QCOMPARE(f.readAll(), broken);
+    }
+
+    /// One control of the page Pointer has two keys of the file, or a code in place of a word.
+    void thePointerPageJoinsKeys()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath(QStringLiteral("config.json"));
+        PhosphorConfigStore store(path);
+        QString error;
+        const auto section = [&](QLatin1StringView device) {
+            QJsonObject input;
+            return store.readSectionObject(QStringLiteral("input"), input, error) ? input.value(device).toObject()
+                                                                                  : QJsonObject();
+        };
+        PointerPageController pointer(QStringLiteral("phosphor:pointer"), &store);
+        QCOMPARE(pointer.mouseScrollWith(), QStringLiteral("none"));
+        QCOMPARE(pointer.trackpointScrollWith(), QStringLiteral("middle"));
+        QCOMPARE(pointer.touchpadTapDrag(), QStringLiteral("on"));
+        QCOMPARE(pointer.defaults().value(QStringLiteral("trackpointScrollWith")).toString(), QStringLiteral("middle"));
+        QCOMPARE(pointer.defaults().value(QStringLiteral("touchpadTapToClick")).toBool(), true);
+
+        pointer.setMouseScrollWith(QStringLiteral("back"));
+        pointer.setTrackpointScrollWith(QStringLiteral("none"));
+        pointer.setTouchpadTapDrag(QStringLiteral("lock"));
+        pointer.apply();
+        QCOMPARE(section(QLatin1StringView("mouse")),
+                 (QJsonObject{{QLatin1String("scrollMethod"), QStringLiteral("on-button-down")},
+                              {QLatin1String("scrollButton"), 275}}));
+        QCOMPARE(section(QLatin1StringView("trackpoint")), (QJsonObject{{QLatin1String("scrollButton"), 0}}));
+        QCOMPARE(section(QLatin1StringView("touchpad")), (QJsonObject{{QLatin1String("tapDragLock"), true}}));
+        PhosphorConfigManager manager(path);
+        QVERIFY(manager.reload());
+        QCOMPARE(manager.data().inputDevices.mouse.scrollMethod, ScrollMethod::OnButtonDown);
+        QCOMPARE(manager.data().inputDevices.trackpoint.scrollButton, 0u);
+
+        pointer.setMouseScrollWith(QStringLiteral("none"));
+        pointer.setTouchpadTapDrag(QStringLiteral("off"));
+        pointer.apply();
+        QVERIFY(manager.reload());
+        QCOMPARE(manager.data().inputDevices.mouse.scrollMethod, ScrollMethod::None);
+        QVERIFY(!manager.data().inputDevices.touchpad.tapAndDrag);
+        QVERIFY(!manager.data().inputDevices.touchpad.tapDragLock);
+
+        // The side buttons have two codes each, and the file can have what the page does not offer.
+        const QList<std::pair<QByteArray, QString>> files{
+            {R"({"scrollMethod": "on-button-down", "scrollButton": 278})", QStringLiteral("back")},
+            {R"({"scrollMethod": "on-button-down", "scrollButton": 277})", QStringLiteral("forward")},
+            {R"({"scrollMethod": "on-button-down", "scrollButton": 280})", QStringLiteral("280")},
+            {R"({"scrollMethod": "on-button-down"})", QStringLiteral("default")},
+            {R"({"scrollMethod": "edge", "scrollButton": 274})", QStringLiteral("edge")},
+        };
+        for (const auto& [mouse, shown] : files) {
+            QVERIFY(store.writeSectionObject(
+                QStringLiteral("input"), {{QLatin1String("mouse"), QJsonDocument::fromJson(mouse).object()}}, error));
+            pointer.discard();
+            QCOMPARE(pointer.mouseScrollWith(), shown);
+            // The same word again changes nothing, and neither does a word that the page does not offer.
+            pointer.setMouseScrollWith(shown);
+            pointer.setTrackpointScrollWith(QStringLiteral("280"));
+            pointer.setTouchpadTapDrag(pointer.touchpadTapDrag());
+            QVERIFY(!pointer.isDirty());
+        }
     }
 
     void testPageControllersStageApplyDiscardReset()
@@ -780,14 +844,14 @@ private Q_SLOTS:
         QCOMPARE(outputs.sdrBrightnessNits(), 600.0);
 
         // Input page controller defaults & focus-policy alias normalization.
-        InputPageController input(QStringLiteral("phosphor:input"), &store);
+        FocusPageController input(QStringLiteral("phosphor:focus"), &store);
         QVERIFY(!input.isDirty());
         QVERIFY(input.supportsReset());
         input.setFocusPolicy(QStringLiteral("follow_mouse"));
         QCOMPARE(input.focusPolicy(), QStringLiteral("follow-mouse"));
         QVERIFY(input.isDirty());
 
-        QSignalSpy inputApplySpy(&input, &InputPageController::applyResult);
+        QSignalSpy inputApplySpy(&input, &FocusPageController::applyResult);
         input.apply();
         QCOMPARE(inputApplySpy.count(), 1);
         QCOMPARE(inputApplySpy.first().first().toBool(), true);
@@ -801,7 +865,7 @@ private Q_SLOTS:
         // Discard restores saved state.
         input.setFocusPolicy(QStringLiteral("click"));
         QVERIFY(input.isDirty());
-        QSignalSpy inputDiscardSpy(&input, &InputPageController::discardResult);
+        QSignalSpy inputDiscardSpy(&input, &FocusPageController::discardResult);
         input.discard();
         QCOMPARE(inputDiscardSpy.count(), 1);
         QCOMPARE(inputDiscardSpy.first().first().toBool(), true);
@@ -813,28 +877,34 @@ private Q_SLOTS:
         QVERIFY(input.isDirty());
         QCOMPARE(input.focusPolicy(), QStringLiteral("click"));
 
-        // Extended Tier 2 InputPageController + CursorPageController round-trip.
+        // The pages Focus and Pointer have the same section of the file, and each saves its own settings.
+        PointerPageController pointer(QStringLiteral("phosphor:pointer"), &store);
+        QVERIFY(!pointer.isDirty());
+        QVERIFY(pointer.supportsReset());
         input.setWarpMouseToFocus(true);
         input.setFocusFollowsMouseDelayMs(150);
-        input.setMiddleClickPaste(false);
+        pointer.setMiddleClickPaste(false);
         input.setFocusStealingPrevention(QStringLiteral("high"));
-        input.setMouseAccelProfile(QStringLiteral("flat"));
-        input.setMouseNaturalScroll(true);
-        input.setTouchpadTapToClick(false);
-        input.setTouchpadClickMethod(QStringLiteral("clickfinger"));
-        input.setTabletOutputName(QStringLiteral("DP-1"));
-        input.setTabletRotationDegrees(90);
-        input.setTabletAreaX(40);
-        input.setTabletAreaWidth(80); // Only 60 percent is left.
-        QCOMPARE(input.tabletAreaWidth(), 60);
-        input.setTabletAreaHeight(50);
-        input.addDeviceOverride(QStringLiteral("Logitech"));
-        input.updateDeviceOverride(0, QVariantMap{{QStringLiteral("naturalScroll"), true}});
+        pointer.setMouseAccelProfile(QStringLiteral("flat"));
+        pointer.setMouseNaturalScroll(true);
+        pointer.setTouchpadTapToClick(false);
+        pointer.setTouchpadClickMethod(QStringLiteral("clickfinger"));
+        pointer.setTabletOutputName(QStringLiteral("DP-1"));
+        pointer.setTabletRotationDegrees(90);
+        pointer.setTabletAreaX(40);
+        pointer.setTabletAreaWidth(80); // Only 60 percent is left.
+        QCOMPARE(pointer.tabletAreaWidth(), 60);
+        pointer.setTabletAreaHeight(50);
+        pointer.addDeviceOverride(QStringLiteral("Logitech"));
+        pointer.updateDeviceOverride(0, QVariantMap{{QStringLiteral("naturalScroll"), true}});
         QVERIFY(input.isDirty());
+        QVERIFY(pointer.isDirty());
         inputApplySpy.clear();
         input.apply();
         QCOMPARE(inputApplySpy.count(), 1);
         QCOMPARE(inputApplySpy.first().first().toBool(), true);
+        pointer.apply();
+        QVERIFY(!pointer.isDirty());
         QVERIFY(mgr.reload());
         QCOMPARE(mgr.data().focus.warpMouseToFocus, true);
         QCOMPARE(mgr.data().focus.focusFollowsMouseDelayMs, 150u);
@@ -847,7 +917,7 @@ private Q_SLOTS:
         QCOMPARE(mgr.data().inputDevices.touchpad.clickMethod, ClickMethod::Clickfinger);
         QCOMPARE(mgr.data().inputDevices.overrides.size(), std::size_t{1});
 
-        CursorPageController cursorCtrl(QStringLiteral("phosphor:cursor"), &store);
+        PointerLookDomain cursorCtrl(&store);
         QVERIFY(!cursorCtrl.isDirty());
         QCOMPARE(cursorCtrl.size(), 24);
         cursorCtrl.setTheme(QStringLiteral("Breeze"));
@@ -859,7 +929,7 @@ private Q_SLOTS:
         cursorCtrl.setHardwarePolicy(QStringLiteral("software"));
         cursorCtrl.setShakeToFind(true);
         QVERIFY(cursorCtrl.isDirty());
-        QSignalSpy cursorApplySpy(&cursorCtrl, &CursorPageController::applyResult);
+        QSignalSpy cursorApplySpy(&cursorCtrl, &PointerLookDomain::applyResult);
         cursorCtrl.apply();
         QCOMPARE(cursorApplySpy.count(), 1);
         QCOMPARE(cursorApplySpy.first().first().toBool(), true);
@@ -872,7 +942,7 @@ private Q_SLOTS:
         QCOMPARE(mgr.data().cursor.hardwarePolicy, HardwareCursorPolicy::ForceSoftware);
         QCOMPARE(mgr.data().cursor.shakeToFind, true);
 
-        // CursorPageController discard, resetToDefaults, sparse theme removal & unknown-key preservation.
+        // PointerLookDomain discard, resetToDefaults, sparse theme removal & unknown-key preservation.
         {
             QJsonObject curObj;
             QString curErr;
@@ -882,7 +952,7 @@ private Q_SLOTS:
         }
         cursorCtrl.setTheme(QStringLiteral("Other"));
         QVERIFY(cursorCtrl.isDirty());
-        QSignalSpy cursorDiscardSpy(&cursorCtrl, &CursorPageController::discardResult);
+        QSignalSpy cursorDiscardSpy(&cursorCtrl, &PointerLookDomain::discardResult);
         cursorCtrl.discard();
         QCOMPARE(cursorDiscardSpy.count(), 1);
         QCOMPARE(cursorDiscardSpy.first().first().toBool(), true);
@@ -927,10 +997,11 @@ private Q_SLOTS:
             QCOMPARE(aliasMgr.data().inputDevices.overrides.size(), std::size_t{0});
 
             PhosphorConfigStore aliasStore(aliasCfg);
-            InputPageController aliasCtrl(QStringLiteral("phosphor:input"), &aliasStore);
+            PointerPageController aliasCtrl(QStringLiteral("phosphor:pointer"), &aliasStore);
             QCOMPARE(aliasCtrl.tabletRotationDegrees(), 0);
             QCOMPARE(aliasCtrl.deviceOverrides().size(), 0);
-            QCOMPARE(aliasCtrl.focusStealingPrevention(), QStringLiteral("medium"));
+            QCOMPARE(FocusPageController(QStringLiteral("phosphor:focus"), &aliasStore).focusStealingPrevention(),
+                     QStringLiteral("medium"));
             QCOMPARE(aliasCtrl.mouseScrollMethod(), QStringLiteral("on-button-down"));
             QCOMPARE(aliasCtrl.mouseScrollButton(), 704);
             QCOMPARE(aliasCtrl.touchpadScrollMethod(), QStringLiteral("two-finger"));
@@ -938,7 +1009,7 @@ private Q_SLOTS:
             QCOMPARE(aliasCtrl.touchpadSendEventsMode(), QStringLiteral("disabled"));
 
             // Float-epsilon dirty check + deviceOverridesChanged must NOT emit on unrelated edits.
-            QSignalSpy overridesSpy(&aliasCtrl, &InputPageController::deviceOverridesChanged);
+            QSignalSpy overridesSpy(&aliasCtrl, &PointerPageController::deviceOverridesChanged);
             aliasCtrl.setTabletPressureMin(0.1);
             QVERIFY(aliasCtrl.isDirty());
             aliasCtrl.setTabletPressureMin(0.0);
@@ -2290,9 +2361,9 @@ private Q_SLOTS:
         bindsCtrl.resetActiveSubmap();
         QTRY_COMPARE_WITH_TIMEOUT(bindsCtrl.activeSubmap(), QString(), 2000);
 
-        // InputIpcTarget live query (status, devices, cursorThemes) + CursorPageController live apply.
+        // InputIpcTarget live query (status, devices, cursorThemes) + PointerLookDomain live apply.
         {
-            CursorPageController liveCursor(QStringLiteral("phosphor:cursor"), &store, &ipc);
+            PointerLookDomain liveCursor(&store, &ipc);
             liveCursor.setTheme(QStringLiteral("TestCursor"));
             liveCursor.setSize(40);
             liveCursor.setShakeToFind(true);

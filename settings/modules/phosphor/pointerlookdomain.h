@@ -3,12 +3,11 @@
 
 #pragma once
 
-#include <PhosphorControl/PageController.h>
+#include <PhosphorControl/StagingDomain.h>
 
 #include <QPointer>
 #include <QString>
 #include <QStringList>
-#include <QVariantList>
 
 namespace Phosphor::ControlModule {
 
@@ -16,11 +15,10 @@ class PhosphorConfigStore;
 class PhosphorIpcBridge;
 
 /**
- * Controller for the Cursor page (`phosphor:cursor`), editing the `cursor`
- * section of Phosphor's config.json (`theme`, `size`, `hideAfterInactiveMs`,
+ * The `cursor` section of config.json, for the tab Look of the page Pointer (`theme`, `size`, `hideAfterInactiveMs`,
  * `hideWhenTyping`, `hardwarePolicy`, `shakeToFind`).
  */
-class CursorPageController final : public PhosphorControl::PageController
+class PointerLookDomain final : public PhosphorControl::StagingDomain
 {
     Q_OBJECT
     Q_PROPERTY(QString theme READ theme WRITE setTheme NOTIFY valuesChanged)
@@ -29,16 +27,17 @@ class CursorPageController final : public PhosphorControl::PageController
     Q_PROPERTY(bool hideWhenTyping READ hideWhenTyping WRITE setHideWhenTyping NOTIFY valuesChanged)
     Q_PROPERTY(QString hardwarePolicy READ hardwarePolicy WRITE setHardwarePolicy NOTIFY valuesChanged)
     Q_PROPERTY(bool shakeToFind READ shakeToFind WRITE setShakeToFind NOTIFY valuesChanged)
+    /// The names of the installed themes
     Q_PROPERTY(QStringList availableThemes READ availableThemes NOTIFY availableThemesChanged)
-    Q_PROPERTY(QVariantList themeModel READ themeModel NOTIFY themeModelChanged)
+    /// The theme of the file is not installed. False while Phosphor does not tell its themes.
+    Q_PROPERTY(bool isThemeMissing READ isThemeMissing NOTIFY isThemeMissingChanged)
     Q_PROPERTY(int minSize READ minSize CONSTANT)
     Q_PROPERTY(int maxSize READ maxSize CONSTANT)
     Q_PROPERTY(int minHideAfterInactiveMs READ minHideAfterInactiveMs CONSTANT)
     Q_PROPERTY(int maxHideAfterInactiveMs READ maxHideAfterInactiveMs CONSTANT)
 
 public:
-    CursorPageController(const QString& id, PhosphorConfigStore* store, PhosphorIpcBridge* ipc = nullptr,
-                         QObject* parent = nullptr);
+    explicit PointerLookDomain(PhosphorConfigStore* store, PhosphorIpcBridge* ipc = nullptr, QObject* parent = nullptr);
 
     [[nodiscard]] QString theme() const;
     void setTheme(const QString& theme);
@@ -59,13 +58,14 @@ public:
     void setShakeToFind(bool enabled);
 
     [[nodiscard]] QStringList availableThemes() const;
-    [[nodiscard]] QVariantList themeModel() const;
+    [[nodiscard]] bool isThemeMissing() const;
 
     [[nodiscard]] int minSize() const noexcept;
     [[nodiscard]] int maxSize() const noexcept;
     [[nodiscard]] int minHideAfterInactiveMs() const noexcept;
     [[nodiscard]] int maxHideAfterInactiveMs() const noexcept;
 
+    /// Reads the installed themes again
     Q_INVOKABLE void refreshThemes();
 
     [[nodiscard]] bool isDirty() const override;
@@ -79,7 +79,7 @@ public Q_SLOTS:
 Q_SIGNALS:
     void valuesChanged();
     void availableThemesChanged();
-    void themeModelChanged();
+    void isThemeMissingChanged();
 
 private:
     struct CursorState
@@ -96,8 +96,9 @@ private:
 
     [[nodiscard]] bool loadFromStore(CursorState& outState, QString& errorOut) const;
     [[nodiscard]] static QString normalizeHardwarePolicy(const QString& policy);
+    [[nodiscard]] static QStringList themeFolders();
     [[nodiscard]] static QStringList discoverLocalCursorThemes();
-    void setAvailableThemes(const QStringList& themes);
+    void setAvailableThemes(const QStringList& themes, bool isFromPhosphor);
     void setStaged(const CursorState& next);
     void updateDirty();
 
@@ -106,6 +107,7 @@ private:
     CursorState m_saved;
     CursorState m_staged;
     QStringList m_availableThemes;
+    bool m_hasThemesOfPhosphor = false;
     quint64 m_themesRefreshGen = 0;
     bool m_dirty = false;
 };

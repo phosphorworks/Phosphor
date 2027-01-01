@@ -170,6 +170,9 @@ void PhosphorIpcBridge::subscribeSignals()
                              makeLogReply("outputs.outputChanged"));
     (void)m_client.subscribe(QStringLiteral("outputs"), QStringLiteral("outputRemoved"),
                              makeLogReply("outputs.outputRemoved"));
+    (void)m_client.subscribe(QStringLiteral("input"), QStringLiteral("deviceAdded"), makeLogReply("input.deviceAdded"));
+    (void)m_client.subscribe(QStringLiteral("input"), QStringLiteral("deviceRemoved"),
+                             makeLogReply("input.deviceRemoved"));
     (void)m_client.subscribe(QStringLiteral("binds"), QStringLiteral("reloaded"), makeLogReply("binds.reloaded"));
     (void)m_client.subscribe(QStringLiteral("binds"), QStringLiteral("submapChanged"),
                              makeLogReply("binds.submapChanged"));

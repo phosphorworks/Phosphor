@@ -107,10 +107,12 @@ private Q_SLOTS:
             QVERIFY2(pageMeta, qPrintable(page));
             QCOMPARE(pageMeta->category, QStringLiteral("system"));
         }
-        const PhosphorControl::ModulePageMetadata* const keyboardMeta = meta->page(QStringLiteral("keyboard"));
-        QVERIFY(keyboardMeta);
-        QCOMPARE(keyboardMeta->category, QStringLiteral("input"));
-        const QHash<QString, QString> addresses{
+        for (const QString& page : {QStringLiteral("keyboard"), QStringLiteral("pointer")}) {
+            const PhosphorControl::ModulePageMetadata* const pageMeta = meta->page(page);
+            QVERIFY2(pageMeta, qPrintable(page));
+            QCOMPARE(pageMeta->category, QStringLiteral("input"));
+        }
+        QHash<QString, QString> addresses{
             {QStringLiteral("phosphor:startup"), QStringLiteral("phosphor:session#startupCommands")},
             {QStringLiteral("phosphor:startup#startupCommands"), QStringLiteral("phosphor:session#startupCommands")},
             {QStringLiteral("phosphor:startup#xdgAutostart"), QStringLiteral("phosphor:session#xdgAutostart")},
@@ -134,7 +136,35 @@ private Q_SLOTS:
             {QStringLiteral("phosphor:input#repeatRate"), QStringLiteral("phosphor:keyboard#repeatRate")},
             {QStringLiteral("phosphor:input#repeatDelayMs"), QStringLiteral("phosphor:keyboard#repeatDelayMs")},
         };
-        QVERIFY(!app.registry()->hasPage(QStringLiteral("phosphor:startup")));
+        // These anchors of the old pages Input and Cursor have their name on the new page.
+        const auto move = [&addresses](const QString& from, const QString& to, const QStringList& anchors) {
+            for (const QString& anchor : anchors) {
+                addresses.insert(from + QLatin1Char('#') + anchor, to + QLatin1Char('#') + anchor);
+            }
+        };
+        move(QStringLiteral("phosphor:input"), QStringLiteral("phosphor:focus"),
+             {QStringLiteral("focusPolicy"), QStringLiteral("raiseOnClick"), QStringLiteral("raiseOnFocus"),
+              QStringLiteral("warpMouseToFocus"), QStringLiteral("focusFollowsMouseDelayMs"),
+              QStringLiteral("focusStealingPrevention")});
+        move(QStringLiteral("phosphor:input"), QStringLiteral("phosphor:pointer"),
+             {QStringLiteral("middleClickPaste"), QStringLiteral("touchpadTapToClick"),
+              QStringLiteral("touchpadDisableWhileTyping"), QStringLiteral("tabletOutputName"),
+              QStringLiteral("tabletArea"), QStringLiteral("deviceOverrides")});
+        move(QStringLiteral("phosphor:cursor"), QStringLiteral("phosphor:pointer"),
+             {QStringLiteral("cursorTheme"), QStringLiteral("cursorSize"), QStringLiteral("hideWhenTyping"),
+              QStringLiteral("hideAfterInactiveMs"), QStringLiteral("cursorHardwarePolicy"),
+              QStringLiteral("shakeToFind")});
+        addresses.insert(QStringLiteral("phosphor:input#mouseAccelSpeed"),
+                         QStringLiteral("phosphor:pointer#pointerSpeed"));
+        addresses.insert(QStringLiteral("phosphor:input#mouseNaturalScroll"),
+                         QStringLiteral("phosphor:pointer#naturalScrolling"));
+        addresses.insert(QStringLiteral("phosphor:input#touchpadNaturalScroll"),
+                         QStringLiteral("phosphor:pointer#naturalScrolling"));
+        addresses.insert(QStringLiteral("phosphor:cursor"), QStringLiteral("phosphor:pointer#cursorTheme"));
+        QCOMPARE(host.resolvePageAlias(QStringLiteral("phosphor:input")), QStringLiteral("phosphor:pointer"));
+        for (const QString& page : {QStringLiteral("startup"), QStringLiteral("input"), QStringLiteral("cursor")}) {
+            QVERIFY(!app.registry()->hasPage(QStringLiteral("phosphor:") + page));
+        }
         for (auto it = addresses.cbegin(); it != addresses.cend(); ++it) {
             const QString target = host.resolvePageAlias(it.key());
             QCOMPARE(target, it.value());
@@ -158,11 +188,30 @@ private Q_SLOTS:
         QCOMPARE(startup->property("xdgAutostart"), QVariant(true));
         QVERIFY(!app.isPageOwnDirty(sessionPage));
 
+        // The look of the pointer is a part of the page Pointer.
+        QObject* const pointer = app.registry()->controller(QStringLiteral("phosphor:pointer"));
+        QVERIFY(pointer);
+        auto* const look = pointer->property("look").value<QObject*>();
+        QVERIFY(look);
+        const QString pointerPage = QStringLiteral("phosphor:pointer");
+        QVERIFY(!app.isPageOwnDirty(pointerPage));
+        QVERIFY(look->setProperty("size", 48));
+        QVERIFY(app.isPageOwnDirty(pointerPage));
+        app.setCurrentPageId(pointerPage);
+        app.resetCurrentPage();
+        QCOMPARE(look->property("size"), QVariant(24));
+        QVERIFY(!app.isPageOwnDirty(pointerPage));
+
         // An import replaces what the user changed, also in the part of a page and on the page Privacy.
         QObject* const privacy = app.registry()->controller(QStringLiteral("phosphor:privacy"));
         QObject* const compatibility = app.registry()->controller(QStringLiteral("phosphor:compatibility"));
         QVERIFY(privacy && compatibility);
         QVERIFY(startup->setProperty("xdgAutostart", false));
+        QVERIFY(look->setProperty("size", 48));
+        QObject* const focus = app.registry()->controller(QStringLiteral("phosphor:focus"));
+        QVERIFY(focus);
+        QVERIFY(pointer->setProperty("mouseLeftHanded", true));
+        QVERIFY(focus->setProperty("raiseOnFocus", true));
         bool isDone = false;
         QVERIFY(QMetaObject::invokeMethod(privacy, "addBlockedAppId", Q_RETURN_ARG(bool, isDone),
                                           Q_ARG(QString, QStringLiteral("org.example.Staged"))));
@@ -179,6 +228,9 @@ private Q_SLOTS:
         QVERIFY(isDone);
         QCOMPARE(startup->property("xdgAutostart"), QVariant(true));
         QCOMPARE(startup->property("commandCount"), QVariant(1));
+        QCOMPARE(look->property("size"), QVariant(24));
+        QCOMPARE(pointer->property("mouseLeftHanded"), QVariant(false));
+        QCOMPARE(focus->property("raiseOnFocus"), QVariant(false));
         QCOMPARE(privacy->property("screencastBlockAppIds").toStringList(),
                  QStringList{QStringLiteral("org.example.Imported")});
         QVERIFY(!app.isDirty());

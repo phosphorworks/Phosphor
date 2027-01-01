@@ -2229,6 +2229,30 @@ private Q_SLOTS:
         comp.shutdown();
     }
 
+    /// A trackpoint scrolls with its button down. Without a button it does not scroll.
+    void trackpointWithoutAScrollButton()
+    {
+        InputDeviceConfigs configs;
+        const auto method = [&configs](std::string_view type) {
+            return inputDeviceSettings(configs, type, "Own Device", 1, 2).scrollMethod;
+        };
+        QCOMPARE(method("trackpoint"), std::optional(ScrollMethod::OnButtonDown));
+        configs.trackpoint.scrollButton = 0;
+        QCOMPARE(method("trackpoint"), std::optional(ScrollMethod::None));
+
+        // The settings for one device go before the ones for all devices.
+        InputDeviceOverride own;
+        own.matchName = "Own Device";
+        own.scrollButton = 275;
+        configs.overrides = {own};
+        QCOMPARE(method("trackpoint"), std::optional(ScrollMethod::OnButtonDown));
+
+        // On a mouse, 0 stays the button that the device gives.
+        configs.overrides.clear();
+        configs.mouse.scrollMethod = ScrollMethod::OnButtonDown;
+        QCOMPARE(method("mouse"), std::optional(ScrollMethod::OnButtonDown));
+    }
+
     void testShadedAnimatedMinimizeLayerSerialAndLateTouchBind()
     {
         TestRuntimeDir rt;

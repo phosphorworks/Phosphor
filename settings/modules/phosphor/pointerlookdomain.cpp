@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "cursorpagecontroller.h"
+#include "pointerlookdomain.h"
 
 #include "jsonedit.h"
 #include "phosphorconfigstore.h"
@@ -14,7 +14,6 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QStandardPaths>
-#include <QVariantMap>
 
 #include <algorithm>
 #include <set>
@@ -28,9 +27,8 @@ constexpr int kMinHideAfterInactiveMs = 0;
 constexpr int kMaxHideAfterInactiveMs = 600000;
 } // namespace
 
-CursorPageController::CursorPageController(const QString& id, PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
-                                           QObject* parent)
-    : PageController(id, parent)
+PointerLookDomain::PointerLookDomain(PhosphorConfigStore* store, PhosphorIpcBridge* ipc, QObject* parent)
+    : StagingDomain(parent)
     , m_store(store)
     , m_ipc(ipc)
 {
@@ -48,7 +46,7 @@ CursorPageController::CursorPageController(const QString& id, PhosphorConfigStor
                 refreshThemes();
             } else {
                 ++m_themesRefreshGen;
-                setAvailableThemes(discoverLocalCursorThemes());
+                setAvailableThemes(discoverLocalCursorThemes(), false);
             }
         });
         if (m_ipc->isConnected()) {
@@ -57,138 +55,122 @@ CursorPageController::CursorPageController(const QString& id, PhosphorConfigStor
     }
 }
 
-QString CursorPageController::theme() const
+QString PointerLookDomain::theme() const
 {
     return m_staged.theme;
 }
 
-void CursorPageController::setTheme(const QString& theme)
+void PointerLookDomain::setTheme(const QString& theme)
 {
     CursorState next = m_staged;
     next.theme = theme.trimmed();
     setStaged(next);
 }
 
-int CursorPageController::size() const noexcept
+int PointerLookDomain::size() const noexcept
 {
     return m_staged.size;
 }
 
-void CursorPageController::setSize(int size)
+void PointerLookDomain::setSize(int size)
 {
     CursorState next = m_staged;
     next.size = std::clamp(size, kMinCursorSize, kMaxCursorSize);
     setStaged(next);
 }
 
-int CursorPageController::hideAfterInactiveMs() const noexcept
+int PointerLookDomain::hideAfterInactiveMs() const noexcept
 {
     return m_staged.hideAfterInactiveMs;
 }
 
-void CursorPageController::setHideAfterInactiveMs(int ms)
+void PointerLookDomain::setHideAfterInactiveMs(int ms)
 {
     CursorState next = m_staged;
     next.hideAfterInactiveMs = std::clamp(ms, kMinHideAfterInactiveMs, kMaxHideAfterInactiveMs);
     setStaged(next);
 }
 
-bool CursorPageController::hideWhenTyping() const noexcept
+bool PointerLookDomain::hideWhenTyping() const noexcept
 {
     return m_staged.hideWhenTyping;
 }
 
-void CursorPageController::setHideWhenTyping(bool enabled)
+void PointerLookDomain::setHideWhenTyping(bool enabled)
 {
     CursorState next = m_staged;
     next.hideWhenTyping = enabled;
     setStaged(next);
 }
 
-QString CursorPageController::hardwarePolicy() const
+QString PointerLookDomain::hardwarePolicy() const
 {
     return m_staged.hardwarePolicy;
 }
 
-void CursorPageController::setHardwarePolicy(const QString& policy)
+void PointerLookDomain::setHardwarePolicy(const QString& policy)
 {
     CursorState next = m_staged;
     next.hardwarePolicy = normalizeHardwarePolicy(policy);
     setStaged(next);
 }
 
-bool CursorPageController::shakeToFind() const noexcept
+bool PointerLookDomain::shakeToFind() const noexcept
 {
     return m_staged.shakeToFind;
 }
 
-void CursorPageController::setShakeToFind(bool enabled)
+void PointerLookDomain::setShakeToFind(bool enabled)
 {
     CursorState next = m_staged;
     next.shakeToFind = enabled;
     setStaged(next);
 }
 
-QStringList CursorPageController::availableThemes() const
+QStringList PointerLookDomain::availableThemes() const
 {
     return m_availableThemes;
 }
 
-QVariantList CursorPageController::themeModel() const
+bool PointerLookDomain::isThemeMissing() const
 {
-    QVariantList items;
-    items.reserve(m_availableThemes.size() + 2);
-    items.append(QVariantMap{
-        {QStringLiteral("text"), QCoreApplication::translate("phosphor", "System default")},
-        {QStringLiteral("value"), QString()},
-    });
-    bool foundCurrent = m_staged.theme.isEmpty();
-    for (const QString& name : m_availableThemes) {
-        if (name == m_staged.theme) {
-            foundCurrent = true;
-        }
-        items.append(QVariantMap{
-            {QStringLiteral("text"), name},
-            {QStringLiteral("value"), name},
-        });
-    }
-    if (!foundCurrent && !m_staged.theme.isEmpty()) {
-        items.append(QVariantMap{
-            {QStringLiteral("text"), m_staged.theme},
-            {QStringLiteral("value"), m_staged.theme},
-        });
-    }
-    return items;
+    const QString& theme = m_staged.theme;
+    // Only Phosphor knows each folder that it reads. The names of some themes that work are not in its list: "default",
+    // and a theme that has only the name of another one.
+    return m_hasThemesOfPhosphor && !theme.isEmpty() && theme != QLatin1String("default")
+        && !m_availableThemes.contains(theme) && std::ranges::none_of(themeFolders(), [&theme](const QString& folder) {
+               return QFileInfo::exists(folder + QLatin1Char('/') + theme + QStringLiteral("/index.theme"));
+           });
 }
 
-int CursorPageController::minSize() const noexcept
+int PointerLookDomain::minSize() const noexcept
 {
     return kMinCursorSize;
 }
 
-int CursorPageController::maxSize() const noexcept
+int PointerLookDomain::maxSize() const noexcept
 {
     return kMaxCursorSize;
 }
 
-int CursorPageController::minHideAfterInactiveMs() const noexcept
+int PointerLookDomain::minHideAfterInactiveMs() const noexcept
 {
     return kMinHideAfterInactiveMs;
 }
 
-int CursorPageController::maxHideAfterInactiveMs() const noexcept
+int PointerLookDomain::maxHideAfterInactiveMs() const noexcept
 {
     return kMaxHideAfterInactiveMs;
 }
 
-void CursorPageController::refreshThemes()
+void PointerLookDomain::refreshThemes()
 {
     const quint64 gen = ++m_themesRefreshGen;
     if (!m_ipc || !m_ipc->isConnected()) {
-        setAvailableThemes(discoverLocalCursorThemes());
+        setAvailableThemes(discoverLocalCursorThemes(), false);
         return;
     }
-    const QPointer<CursorPageController> guard(this);
+    const QPointer<PointerLookDomain> guard(this);
     m_ipc->call(QStringLiteral("input"), QStringLiteral("cursorThemes"), {},
                 [guard, gen](const PhosphorIpc::IpcReply& reply) {
                     if (!guard || !guard->m_ipc || !guard->m_ipc->isConnected() || gen != guard->m_themesRefreshGen
@@ -204,21 +186,21 @@ void CursorPageController::refreshThemes()
                             themes.append(name);
                         }
                     }
-                    guard->setAvailableThemes(themes);
+                    guard->setAvailableThemes(themes, true);
                 });
 }
 
-bool CursorPageController::isDirty() const
+bool PointerLookDomain::isDirty() const
 {
     return m_dirty;
 }
 
-bool CursorPageController::supportsReset() const
+bool PointerLookDomain::supportsReset() const
 {
     return true;
 }
 
-void CursorPageController::apply()
+void PointerLookDomain::apply()
 {
     if (!m_dirty) {
         Q_EMIT applyResult(true, QString());
@@ -252,7 +234,7 @@ void CursorPageController::apply()
     Q_EMIT applyResult(true, QString());
 }
 
-void CursorPageController::discard()
+void PointerLookDomain::discard()
 {
     CursorState reloaded;
     QString err;
@@ -265,12 +247,12 @@ void CursorPageController::discard()
     Q_EMIT discardResult(true, QString());
 }
 
-void CursorPageController::resetToDefaults()
+void PointerLookDomain::resetToDefaults()
 {
     setStaged(CursorState{});
 }
 
-bool CursorPageController::loadFromStore(CursorState& outState, QString& errorOut) const
+bool PointerLookDomain::loadFromStore(CursorState& outState, QString& errorOut) const
 {
     outState = CursorState{};
     if (!m_store) {
@@ -303,7 +285,7 @@ bool CursorPageController::loadFromStore(CursorState& outState, QString& errorOu
     return true;
 }
 
-QString CursorPageController::normalizeHardwarePolicy(const QString& policy)
+QString PointerLookDomain::normalizeHardwarePolicy(const QString& policy)
 {
     const QString lower = policy.trimmed().toLower();
     if (lower == QLatin1String("software") || lower == QLatin1String("force-software")
@@ -313,7 +295,7 @@ QString CursorPageController::normalizeHardwarePolicy(const QString& policy)
     return QStringLiteral("auto");
 }
 
-QStringList CursorPageController::discoverLocalCursorThemes()
+QStringList PointerLookDomain::themeFolders()
 {
     QStringList dirs;
     const QStringList dataLocations = QStandardPaths::standardLocations(QStandardPaths::GenericDataLocation);
@@ -327,7 +309,12 @@ QStringList CursorPageController::discoverLocalCursorThemes()
         dirs.append(QDir(home).filePath(QStringLiteral(".icons")));
     }
     dirs.append(QStringLiteral("/usr/share/pixmaps"));
+    return dirs;
+}
 
+QStringList PointerLookDomain::discoverLocalCursorThemes()
+{
+    const QStringList dirs = themeFolders();
     std::set<QString> unique;
     for (const QString& dirPath : dirs) {
         const QDir root(dirPath);
@@ -352,17 +339,21 @@ QStringList CursorPageController::discoverLocalCursorThemes()
     return out;
 }
 
-void CursorPageController::setAvailableThemes(const QStringList& themes)
+void PointerLookDomain::setAvailableThemes(const QStringList& themes, bool isFromPhosphor)
 {
-    if (m_availableThemes == themes) {
+    const bool isOther = m_availableThemes != themes;
+    if (!isOther && m_hasThemesOfPhosphor == isFromPhosphor) {
         return;
     }
     m_availableThemes = themes;
-    Q_EMIT availableThemesChanged();
-    Q_EMIT themeModelChanged();
+    m_hasThemesOfPhosphor = isFromPhosphor;
+    if (isOther) {
+        Q_EMIT availableThemesChanged();
+    }
+    Q_EMIT isThemeMissingChanged();
 }
 
-void CursorPageController::setStaged(const CursorState& next)
+void PointerLookDomain::setStaged(const CursorState& next)
 {
     if (m_staged == next) {
         updateDirty();
@@ -373,11 +364,11 @@ void CursorPageController::setStaged(const CursorState& next)
     updateDirty();
     Q_EMIT valuesChanged();
     if (themeChanged) {
-        Q_EMIT themeModelChanged();
+        Q_EMIT isThemeMissingChanged();
     }
 }
 
-void CursorPageController::updateDirty()
+void PointerLookDomain::updateDirty()
 {
     const bool nextDirty = !(m_staged == m_saved);
     if (m_dirty == nextDirty) {
