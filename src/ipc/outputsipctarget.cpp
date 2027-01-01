@@ -116,7 +116,11 @@ OutputsIpcTarget::OutputsIpcTarget(Compositor* compositor, PlacementController* 
                 self->m_router->broadcastEvent(QStringLiteral("outputs"), QStringLiteral("configurationReverted"),
                                                QJsonArray{QJsonObject::fromVariantMap(state)});
             }
-            if (std::exchange(self->m_isReturnDue, false) && self->m_config) {
+            const bool isConfigDue = std::exchange(self->m_isConfigDue, false);
+            if ((std::exchange(self->m_isReturnDue, false) || isConfigDue) && self->m_config) {
+                if (isConfigDue) {
+                    self->m_config->config()->applyValuesForAllOutputs(*self->m_compositor);
+                }
                 self->m_config->config()->applyOutputs(*self->m_compositor);
             }
         };
@@ -1020,6 +1024,8 @@ void OutputsIpcTarget::onChangesApplied(const std::vector<OutputChange>& changes
     m_revertTimer.stop();
     if (revertAfter > 0) {
         m_revertTimer.start(std::chrono::seconds(revertAfter));
+    } else {
+        m_isConfigDue = false;
     }
     if (!m_placement) {
         for (const OutputChange& change : changes) {
@@ -1090,6 +1096,7 @@ bool OutputsIpcTarget::confirm()
                     QStringLiteral("The configuration changed, so the display profile no longer waits"));
     }
     m_revertTimer.stop();
+    m_isConfigDue = false; // The user keeps what the outputs show.
     switch (m_compositor->confirmOutputChanges()) {
     case OutputChangeResult::Done:
         return true;
@@ -1138,6 +1145,7 @@ bool OutputsIpcTarget::requireConfig()
 void OutputsIpcTarget::leaveUnconfirmedProfile(bool appliesOutputs)
 {
     if (!m_unconfirmedProfile) {
+        m_isConfigDue |= appliesOutputs && m_compositor->hasUnconfirmedOutputChanges();
         return;
     }
     const PhosphorConfigManager& config = *m_config->config();
@@ -1148,6 +1156,7 @@ void OutputsIpcTarget::leaveUnconfirmedProfile(bool appliesOutputs)
         return;
     }
     m_unconfirmedProfile.reset();
+    m_isConfigDue = false;
     m_revertTimer.stop();
     if (!isGone && config.activeProfileName() == waiting) {
         (void)m_compositor->confirmOutputChanges(); // The outputs have the profile already.
@@ -1156,6 +1165,7 @@ void OutputsIpcTarget::leaveUnconfirmedProfile(bool appliesOutputs)
     m_compositor->revertOutputChanges();
     // While another virtual terminal is active, the outputs go back later, over the new configuration.
     m_isReturnDue = m_compositor->hasUnconfirmedOutputChanges();
+    m_isConfigDue = m_isReturnDue && appliesOutputs;
 }
 
 void OutputsIpcTarget::checkActiveProfile()
@@ -1244,6 +1254,7 @@ bool OutputsIpcTarget::confirmProfile()
         return fail(ConfigIpcTarget::errorCodeOf(saved.error()), saved.error().reason);
     }
     m_revertTimer.stop();
+    m_isConfigDue = false;
     (void)m_compositor->confirmOutputChanges();
     return true;
 }

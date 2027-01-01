@@ -120,7 +120,8 @@ private:
     /// Makes the profile that waits the active one. After an error, it still waits.
     bool confirmProfile();
     /// Ends the wait when the configuration applies to the outputs, or no longer has the profile that waits. The
-    /// configuration then applies over the state from before the wait.
+    /// configuration then applies over the state from before the wait. A change of configure() goes on waiting, and the
+    /// outputs get the configuration when the old state is back.
     void leaveUnconfirmedProfile(bool appliesOutputs);
     /// Tells the active profile when it is another one.
     void checkActiveProfile();
@@ -145,6 +146,8 @@ private:
     /// The wait for a profile ended while another virtual terminal is active. The outputs go back when Phosphor is
     /// active again, and get the configuration then.
     bool m_isReturnDue = false;
+    /// The configuration applied while a change of configure() waits, so the outputs did not get it yet.
+    bool m_isConfigDue = false;
 };
 
 } // namespace Phosphor

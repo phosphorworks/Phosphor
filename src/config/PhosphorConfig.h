@@ -308,9 +308,12 @@ public:
     void applySetting(const QString& path, const PhosphorConfigManager& before, Compositor& compositor,
                       XwaylandManager* xwayland = nullptr, SessionManager* session = nullptr) const;
 
-    /// Apply the active configuration to compositor, optional XWayland, and optional SessionManager.
+    /// Apply the active configuration to compositor, optional XWayland, and optional SessionManager. The outputs stay
+    /// as they are while a change of them waits for outputs.confirm.
     void applyTo(Compositor& compositor, XwaylandManager* xwayland = nullptr, SessionManager* session = nullptr) const;
 
+    /// Apply the HDR and the SDR brightness for all outputs. applyOutputs() then sets the ones of single outputs.
+    void applyValuesForAllOutputs(Compositor& compositor) const;
     /// Apply the entries of all outputs, and the stored values that they leave.
     void applyOutputs(Compositor& compositor) const;
     /// Apply any matching per-output configuration entry from `outputs` to @p outputId.

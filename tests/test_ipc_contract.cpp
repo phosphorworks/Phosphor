@@ -3458,6 +3458,38 @@ private Q_SLOTS:
         QVERIFY(f.writeConfig(good));
         QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("reload")).isError());
 
+        // A change of outputs.configure goes on waiting after a reload, because the user looks at it. The outputs get
+        // the new file when the old state is back, and keep the change when the user confirms it.
+        QJsonObject other = f.fileContent();
+        other.insert(QStringLiteral("activeDisplayProfile"), QStringLiteral("dock"));
+        QJsonObject display = other.value(QStringLiteral("display")).toObject();
+        display.insert(QStringLiteral("sdrBrightnessNits"), 250);
+        other.insert(QStringLiteral("display"), display);
+        const auto brightness = [&f]() {
+            return f.s.comp.outputs().hot(f.s.comp.outputByName("OUT-1"))->sdrBrightnessNits;
+        };
+        const float before = brightness();
+        QVERIFY(before != 250.0F);
+        for (const bool isKept : {false, true}) {
+            QVERIFY(!f.call(outputs, QStringLiteral("configure"), {QJsonValue(change), false, false, isKept ? 60 : 1})
+                         .isError());
+            QVERIFY(f.writeConfig(QJsonDocument(other).toJson()));
+            QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("reload")).isError());
+            QCOMPARE(scale(), 1.75);
+            QCOMPARE(brightness(), before);
+            if (isKept) {
+                QCOMPARE(f.call(outputs, QStringLiteral("confirm")).result, QJsonValue(true));
+                QCOMPARE(scale(), 1.75);
+            } else {
+                QTRY_COMPARE(scale(), 2.0);
+                QCOMPARE(brightness(), 250.0F);
+                QCOMPARE(f.take("outputs.configurationReverted").size(), 1);
+            }
+            QVERIFY(f.writeConfig(good));
+            QVERIFY(!f.call(QStringLiteral("config"), QStringLiteral("reload")).isError());
+            QCOMPARE(scale(), 1.5);
+        }
+
         // A setting for something else and a new profile do not end the wait.
         QVERIFY(!f.call(outputs, applyProfile, {QStringLiteral("dock"), 60}).isError());
         QVERIFY(
