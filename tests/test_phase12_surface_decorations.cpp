@@ -392,6 +392,7 @@ private Q_SLOTS:
     void glassShowsTheSameBackdropOnAnHdrOutput_data();
     void glassShowsTheSameBackdropOnAnHdrOutput();
     void glassFollowsTheBrightnessOfTheOutput();
+    void aCaptureKeepsTheHueOfAnHdrWallpaperBehindGlass();
     void aDecoratedHdrWindowKeepsItsColorsWhenItCloses();
     void aHighlightIsAsBrightInEachPlaceOfAChain_data();
     void aHighlightIsAsBrightInEachPlaceOfAChain();
@@ -580,6 +581,85 @@ void Phase12SurfaceDecorationsTest::glassFollowsTheBrightnessOfTheOutput()
     rig.comp.markStaticBackdropDirty();
     rebuildsOfFrame();
     QCOMPARE(shown(), bright);
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void Phase12SurfaceDecorationsTest::aCaptureKeepsTheHueOfAnHdrWallpaperBehindGlass()
+{
+    TestRig rig;
+    QVERIFY(rig.init(640, 480, /*enableValidation=*/true));
+    QVERIFY(rig.comp.setOutputHdr(rig.outId, true));
+    QVERIFY(rig.waitForPackBaked(QStringLiteral("blur")));
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    std::array<ShmClient::Window, 2> windows;
+    const auto cleanup = qScopeGuard([&] {
+        for (ShmClient::Window& win : windows) {
+            client.destroyWindow(win);
+        }
+        client.disconnect();
+    });
+    // The surface of the first window takes the place of a wallpaper. In PQ, its red is about 800 nits.
+    QVERIFY(client.createWindow(rig.comp, windows[0], 640, 480, 0xFFC0A060u));
+    const SurfaceId wallpaper = rig.comp.surfaces().ids().front();
+    SurfaceHot* const sh = rig.comp.surfaces().hot(wallpaper);
+    sh->committed.hasColorDescription = true;
+    sh->committed.colorDescription = makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
+    QVERIFY(rig.comp.scene().reparent(sh->containerNode, rig.comp.layerRoot(0)));
+    rig.comp.scene().setGeometry(sh->containerNode, RectI{0, 0, 640, 480});
+    const ViewId wallpaperView = rig.comp.views().ids().front();
+    rig.comp.scene().setEnabled(rig.comp.views().hot(wallpaperView)->viewRootNode, false);
+
+    PhosphorSurfaceShaders::DecorationProfile profile;
+    profile.chain = QStringList{QStringLiteral("blur")};
+    PhosphorSurfaceShaders::DecorationProfileTree tree;
+    tree.setOverride(QStringLiteral("window"), profile);
+    rig.surfaceCtrl.setDecorationTree(tree);
+    QVERIFY(client.createWindow(rig.comp, windows[1], 240, 200, 0x10040404u));
+    const ViewId view = rig.comp.views().ids().back();
+    QVERIFY(view != wallpaperView);
+    rig.comp.setViewGeometry(view, RectI{80, 80, 240, 200});
+    rig.comp.setViewServerDecorations(view, false);
+    std::uint32_t ms = 0;
+    const auto shown = [&] {
+        QImage image;
+        return rig.renderer.renderFrame(rig.comp, ms += 16, /*forceRenderAll=*/true) >= 1u
+                && rig.renderer.captureOutput(rig.comp, rig.outId, image)
+            ? image.pixelColor(200, 180)
+            : QColor();
+    };
+    shown();
+
+    SnapshotCaptureResult result;
+    const std::unique_ptr<QRhiTexture> texture =
+        rig.renderer.captureViewPicture(rig.comp, view, /*decorations=*/true, result);
+    QVERIFY(texture);
+    QCOMPARE(texture->format(), QRhiTexture::RGBA8);
+    QRhi* const rhi = rig.gpu.rhi();
+    QRhiCommandBuffer* cb = nullptr;
+    QCOMPARE(rhi->beginOffscreenFrame(&cb), QRhi::FrameOpSuccess);
+    QRhiReadbackResult pixels;
+    QRhiResourceUpdateBatch* const batch = rhi->nextResourceUpdateBatch();
+    batch->readBackTexture(QRhiReadbackDescription(texture.get()), &pixels);
+    cb->resourceUpdate(batch);
+    QCOMPARE(rhi->endOffscreenFrame(), QRhi::FrameOpSuccess);
+    const QImage image(reinterpret_cast<const uchar*>(pixels.data.constData()), pixels.pixelSize.width(),
+                       pixels.pixelSize.height(), QImage::Format_RGBA8888_Premultiplied);
+    const QColor picture = image.pixelColor(image.width() / 2, image.height() / 2);
+    // Each channel of the wallpaper is above the white of SDR, and a cut at white would make the picture white.
+    QVERIFY2(picture.red() > picture.green() + 5 && picture.green() > picture.blue() + 20, qPrintable(picture.name()));
+
+    // A tiled window reads the blur that all of them share. A floating one has buffers of its own, with highlights.
+    // The capture has other ones, so the window on the screen keeps them.
+    const std::size_t captured = rig.renderer.customShaders().multipassSlotCount();
+    QCOMPARE_GT(captured, std::size_t{0});
+    rig.comp.setViewFloating(view, true);
+    shown();
+    const QColor live = shown();
+    QCOMPARE(rig.renderer.customShaders().multipassSlotCount(), 2 * captured);
+    QVERIFY(rig.renderer.captureViewPicture(rig.comp, view, /*decorations=*/true, result));
+    QCOMPARE(rig.renderer.customShaders().multipassSlotCount(), 2 * captured);
+    QCOMPARE(shown(), live);
     QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
 }
 

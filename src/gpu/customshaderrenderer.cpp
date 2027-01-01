@@ -22,6 +22,20 @@ namespace Phosphor {
 
 namespace {
 
+std::uint64_t mixKey64(std::uint64_t a, std::uint64_t b) noexcept
+{
+    std::uint64_t h = a ^ (b + 0x9e3779b97f4a7c15ULL + (a << 6u) + (a >> 2u));
+    h = (h ^ (h >> 30u)) * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ (h >> 27u)) * 0x94d049bb133111ebULL;
+    return h ^ (h >> 31u);
+}
+
+/// The key of the multipass buffers that hold highlights, for the draw with the key @p key.
+std::uint64_t wideKeyOf(std::uint64_t key) noexcept
+{
+    return mixKey64(key, 0x77696465ULL) | (1ULL << 63u);
+}
+
 [[nodiscard]] std::uint32_t alignUpU32(std::uint32_t value, std::uint32_t alignment) noexcept
 {
     if (alignment <= 1u) {
@@ -1097,14 +1111,10 @@ bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
                 batchUsed = false;
             }
 
-            const auto mixKey64 = [](std::uint64_t a, std::uint64_t b) noexcept -> std::uint64_t {
-                std::uint64_t h = a ^ (b + 0x9e3779b97f4a7c15ULL + (a << 6u) + (a >> 2u));
-                h = (h ^ (h >> 30u)) * 0xbf58476d1ce4e5b9ULL;
-                h = (h ^ (h >> 27u)) * 0x94d049bb133111ebULL;
-                return h ^ (h >> 31u);
-            };
-            const std::uint64_t baseInstKey =
+            const std::uint64_t plainKey =
                 data.instanceKey != 0 ? data.instanceKey : (mixKey64(prog.programId, outputKeyRaw) | (1ULL << 63u));
+            // A capture in sRGB must not make the half-float buffers of the same draw on an HDR output again.
+            const std::uint64_t baseInstKey = outputColor.isWide ? wideKeyOf(plainKey) : plainKey;
             const std::uint32_t occurrence = m_frameMultipassKeyCounts[baseInstKey]++;
             const std::uint64_t instKey = occurrence == 0
                 ? baseInstKey
@@ -1430,18 +1440,20 @@ bool CustomShaderRenderer::emitCustomDraw(std::size_t drawIndex, QRhiCommandBuff
 
 void CustomShaderRenderer::releaseInstance(std::uint64_t instanceKey)
 {
-    const auto it = m_multipassSlots.find(instanceKey);
-    if (it == m_multipassSlots.end()) {
-        return;
-    }
-    if (it->second.pass) {
-        if (m_device && it->second.lastUsedFrame > m_device->completedGpuFrameSerial()) {
-            m_retiredMultipass.push_back(RetiredMultipass{std::move(it->second.pass), it->second.lastUsedFrame});
-        } else {
-            it->second.pass->releaseResources();
+    for (const std::uint64_t key : {instanceKey, wideKeyOf(instanceKey)}) {
+        const auto it = m_multipassSlots.find(key);
+        if (it == m_multipassSlots.end()) {
+            continue;
         }
+        if (it->second.pass) {
+            if (m_device && it->second.lastUsedFrame > m_device->completedGpuFrameSerial()) {
+                m_retiredMultipass.push_back(RetiredMultipass{std::move(it->second.pass), it->second.lastUsedFrame});
+            } else {
+                it->second.pass->releaseResources();
+            }
+        }
+        m_multipassSlots.erase(it);
     }
-    m_multipassSlots.erase(it);
 }
 
 } // namespace Phosphor

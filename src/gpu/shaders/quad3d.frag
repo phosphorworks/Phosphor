@@ -17,7 +17,7 @@ layout(std140, binding = 0) uniform Quad3DParams {
     vec4 colorRgba;
     vec4 cornerRadiiPx;
     ivec4 flags;         // w = 1: only the pixels that hide what is behind them
-    vec4 primariesCol0;  // From linear sRGB to the primaries of a linear target
+    vec4 primariesCol0;  // From linear sRGB to the primaries of a linear target. w = the limit of a straight color
     vec4 primariesCol1;
     vec4 primariesCol2;
 };
@@ -69,7 +69,9 @@ void main()
     // Bit 4: decode premultiplied sRGB to the linear light of an HDR scene.
     if ((flags.y & 16) != 0) {
         mat3 toTarget = mat3(primariesCol0.xyz, primariesCol1.xyz, primariesCol2.xyz);
-        vec3 straight = c.rgb / max(c.a, 1e-5);
+        // The same limits as in color_quad.frag. Above 1, the source is extended sRGB, which has negative values too.
+        float limit = primariesCol0.w;
+        vec3 straight = clamp(c.rgb / max(c.a, 1e-5), vec3(limit > 1.0 ? -limit : 0.0), vec3(limit));
         c.rgb = max(toTarget * extendedSrgbEotf(straight), vec3(0.0)) * c.a;
     }
     // Bit 3: zero alpha while preserving RGB (strip backdrop base before column composite).

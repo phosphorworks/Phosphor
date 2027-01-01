@@ -2266,6 +2266,62 @@ private Q_SLOTS:
         QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
     }
 
+    void aGlowStopsAtThePeakOfTheOutput_data()
+    {
+        QTest::addColumn<QByteArray>("alpha");
+        QTest::newRow("opaque") << QByteArray("1.0");
+        QTest::newRow("translucent") << QByteArray("0.4");
+        QTest::newRow("only light") << QByteArray("0.0");
+    }
+
+    void aGlowStopsAtThePeakOfTheOutput()
+    {
+        QFETCH(const QByteArray, alpha);
+        QTemporaryDir packs;
+        QVERIFY(packs.isValid());
+        const auto write = [&](const QString& name, const QByteArray& text) {
+            QFile file(packs.filePath(name));
+            return file.open(QIODevice::WriteOnly) && file.write(text) == text.size();
+        };
+        // The same glow, with and without a limit of its own.
+        std::array<QColor, 2> shown;
+        const std::array<QByteArray, 2> glows{
+            "vec3(0.5, 9.0, 9.0)", "vec3(0.5, vec2(" + alpha + " + phosphorEncodeLight(iOutputPeak - " + alpha + ")))"};
+        for (const std::size_t i : {0u, 1u}) {
+            const QString pack = QStringLiteral("glow-%1").arg(i);
+            QVERIFY(QDir(packs.path()).mkpath(pack));
+            QVERIFY(
+                write(pack + QStringLiteral("/metadata.json"),
+                      "{\"id\": \"" + pack.toUtf8() + "\", \"name\": \"Glow\", \"fragmentShader\": \"effect.frag\"}"));
+            QVERIFY(write(pack + QStringLiteral("/effect.frag"),
+                          "vec4 pIn(vec2 uv, float t) { return vec4(" + glows[i] + ", " + alpha
+                              + "); }\nvec4 pOut(vec2 uv, float t) { return pIn(uv, t); }\n"));
+            PackScene scene;
+            if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+                QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+            }
+            QVERIFY(scene.init(/*hdr=*/true, {}));
+            scene.controller.addPackSearchPath(packs.path(), PhosphorFsLoader::LiveReload::Off);
+            QVERIFY(scene.controller.requestBakePack(pack) != 0);
+            QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+            ShmWindow win;
+            const auto cleanup = qScopeGuard([&] {
+                win.destroy();
+            });
+            QVERIFY(win.createAndMap(scene.client, scene.comp, 200, 120, 0xFF808080u));
+            const ViewId view = scene.comp.views().ids().front();
+            QVERIFY(scene.comp.setViewGeometry(view, RectI{20, 20, 200, 120}, false, true, true));
+            scene.comp.focusView(ViewId{});
+            QVERIFY(scene.start(QStringLiteral("focus"), pack, view));
+            const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+            shown[i] = scene.shown(120, 80);
+            QCOMPARE_GT(scene.controller.augmentedDrawCount(), drawsBefore);
+            QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+        }
+        QVERIFY2(isSameColor(shown[0], shown[1], 2), describe(shown[0], shown[1]).constData());
+        QVERIFY2(shown[0].red() + 10 < shown[0].green(), describe(shown[0], shown[1]).constData());
+    }
+
     void aPackShowsAWindowWithoutAlpha()
     {
         PackScene scene;

@@ -563,6 +563,7 @@ private Q_SLOTS:
     void aTiltedMorphHidesAFartherWindowAboveIt();
     void aTiltedWindowWithOtherColorsIsTilted_data();
     void aTiltedWindowWithOtherColorsIsTilted();
+    void aTiltedWindowWithLightAboveItsAlphaIsNotBrighter();
     void aMorphKeepsTheHighlightsOnAnHdrOutput_data();
     void aMorphKeepsTheHighlightsOnAnHdrOutput();
     void twoWobblingWindowsFollowTheOutputOfEachOther_data();
@@ -4247,6 +4248,36 @@ void Phase12EffectsTest::aTiltedWindowWithOtherColorsIsTilted()
              qPrintable(QString::number(image.pixel(320, 240), 16)));
     QCOMPARE(image.pixel(180, 240), background);
     QCOMPARE(image.pixel(460, 240), background);
+    win.destroy();
+}
+
+/// A window can have colors above its alpha, which add light. The division by the alpha must not make a highlight of
+/// it.
+void Phase12EffectsTest::aTiltedWindowWithLightAboveItsAlphaIsNotBrighter()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    QVERIFY(comp.setOutputHdr(scene.out, true));
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 300, 200, 0x01191919u));
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{170, 140, 300, 200}, false));
+    QVERIFY(scene.frame(0, true));
+    const QRgb flat = scene.picture().pixel(320, 240);
+    Transform3DState tr;
+    tr.view = vid;
+    tr.active = true;
+    tr.rotateYDeg = 60.0f;
+    comp.setViewTransform3D(vid, tr);
+    QVERIFY(scene.frame(0, true));
+    const QRgb tilted = scene.picture().pixel(320, 240);
+    QVERIFY2(difference(tilted, Premultiplied{double(qRed(flat)), double(qGreen(flat)), double(qBlue(flat)), 255.0})
+                 <= 1.0,
+             qPrintable(QStringLiteral("tilted %1, flat %2").arg(tilted, 0, 16).arg(flat, 0, 16)));
     win.destroy();
 }
 
