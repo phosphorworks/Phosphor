@@ -1514,11 +1514,20 @@ void InProcessOverlayManager::renderPendingOverlays(std::uint32_t timestampMs)
             // another frame during polish/sync/render remain latched for next tick.
             entry->dirty = false;
             QPointer<QQuickRenderControl> rcPtr = entry->renderControl;
-            // QML runs in both steps, and can hide the window or delete it.
+            // QML runs in each step, and can hide the window or delete it.
             const auto stillShows = [&] {
                 entry = !m_shuttingDown && winPtr && rcPtr ? findEntry(winPtr.data()) : nullptr;
                 return entry && entry->attached && entry->renderControlInitialized && winPtr->isVisible();
             };
+            if (entry->reportedDpr != entry->renderTargetDpr) {
+                entry->reportedDpr = entry->renderTargetDpr;
+                // Qt Quick compares the scale of the render target at this event, and not when the target changes.
+                QEvent scaleChange(QEvent::DevicePixelRatioChange);
+                QCoreApplication::sendEvent(winPtr.data(), &scaleChange);
+                if (!stillShows()) {
+                    continue;
+                }
+            }
             rcPtr->polishItems();
             if (!stillShows()) {
                 continue;

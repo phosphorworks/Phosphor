@@ -122,6 +122,11 @@ public:
 
     void setGeometry(const QRect& rect) override;
     void setVisible(bool visible) override;
+    /// The scale of the output. The default of Qt is 1, whatever the screen has.
+    qreal devicePixelRatio() const override
+    {
+        return screen()->devicePixelRatio();
+    }
     WId winId() const override
     {
         return m_winId;

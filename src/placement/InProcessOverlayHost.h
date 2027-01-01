@@ -196,6 +196,7 @@ private:
         std::unique_ptr<QRhiTextureRenderTarget> renderTarget;
         QSize pixelSize;
         double renderTargetDpr = 1.0;
+        double reportedDpr = 0.0; ///< The scale that the items of the window know.
         double dpr = 1.0;
 
         QString screenName;

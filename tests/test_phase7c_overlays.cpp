@@ -376,6 +376,130 @@ private Q_SLOTS:
         QCOMPARE(manager.overlayWindowCount(), std::size_t{0});
     }
 
+    void testAnOverlayOnTheWholeOutputFollowsTheScale_data()
+    {
+        QTest::addColumn<bool>("isHidden");
+        QTest::addColumn<bool>("isFrameFirst");
+        QTest::addColumn<QList<double>>("scales");
+        QTest::newRow("visible") << false << false << QList<double>{1.0, 1.25, 2.0, 1.0};
+        QTest::newRow("hidden") << true << false << QList<double>{1.0, 1.25, 2.0, 1.0};
+        QTest::newRow("never shown before") << true << false << QList<double>{1.25, 2.0, 1.0};
+        QTest::newRow("frame before the events") << false << true << QList<double>{1.0, 1.25, 2.0, 1.0};
+    }
+
+    // The overlay has the same size in pixels at each scale, so its render target stays.
+    void testAnOverlayOnTheWholeOutputFollowsTheScale()
+    {
+        QFETCH(const bool, isHidden);
+        QFETCH(const bool, isFrameFirst);
+        QFETCH(const QList<double>, scales);
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true)) {
+            QSKIP("Vulkan unavailable in test environment");
+        }
+        const auto shutdownGpu = qScopeGuard([&] {
+            gpu.shutdown();
+        });
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        const auto shutdownRenderer = qScopeGuard([&] {
+            renderer.shutdown();
+        });
+
+        OutputSpec outSpec;
+        outSpec.name = "HEADLESS-1";
+        outSpec.width = 800;
+        outSpec.height = 600;
+        QpaSyncObserverCtx obsCtx{&renderer};
+        Compositor comp;
+        comp.setObserver(CompositorObserver{&obsCtx, &syncQpaOutputAdded, &syncQpaOutputUpdated, &syncQpaOutputRemoved,
+                                            &syncQpaSurfaceDestroyed});
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{outSpec})));
+        const auto shutdownComp = qScopeGuard([&] {
+            comp.shutdown();
+        });
+        InProcessOverlayManager manager(&comp, &gpu, &renderer);
+        manager.start();
+        const auto shutdownManager = qScopeGuard([&] {
+            manager.shutdown();
+        });
+
+        const QList<QScreen*> screens = QGuiApplication::screens();
+        const auto screen = std::ranges::find(screens, QStringLiteral("HEADLESS-1"), &QScreen::name);
+        QVERIFY(screen != screens.end());
+        const auto transport = manager.createTransport();
+        PhosphorLayer::WindowCreateArgs create;
+        create.screen = *screen;
+        create.layer = PhosphorLayer::Layer::Overlay;
+        create.scope = QStringLiteral("test-whole-output");
+        const std::unique_ptr<QQuickWindow> window(transport->createWindow(create));
+        QVERIFY(window);
+        window->setColor(Qt::transparent);
+
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        component.setData(
+            "import QtQuick\nItem { property real scaleOfWindow: Window.window ? Window.window.devicePixelRatio : 0;"
+            "Rectangle { x: 200; y: 100; width: 100; height: 100; color: '#f00' } }",
+            QUrl());
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        const std::unique_ptr<QQuickItem> root(qobject_cast<QQuickItem*>(component.create()));
+        QVERIFY(root);
+        root->setParentItem(window->contentItem());
+
+        PhosphorLayer::TransportAttachArgs attach;
+        attach.screen = *screen;
+        attach.layer = PhosphorLayer::Layer::Overlay;
+        attach.anchors = PhosphorLayer::Anchor::Top | PhosphorLayer::Anchor::Bottom | PhosphorLayer::Anchor::Left
+            | PhosphorLayer::Anchor::Right;
+        attach.exclusiveZone = -1;
+        attach.scope = create.scope;
+        const auto handle = transport->attach(window.get(), attach);
+        QVERIFY(handle);
+        if (!isHidden) {
+            window->show();
+        }
+
+        const OutputId output = comp.outputByName("HEADLESS-1");
+        std::uint32_t timeMs = 16;
+        for (const double scale : scales) {
+            if (isHidden) {
+                window->hide();
+            }
+            QVERIFY(comp.setOutputScale(output, scale));
+            manager.onOutputChanged(output);
+            if (window->handle()) {
+                // The next frame does not wait for the events.
+                QCOMPARE(window->devicePixelRatio(), scale);
+            }
+            if (!isFrameFirst) {
+                QCoreApplication::processEvents();
+            }
+            if (isHidden) {
+                window->show();
+            }
+            timeMs += 16;
+            QVERIFY(renderNextFrame(gpu, renderer, comp, timeMs) >= 1);
+            QCoreApplication::processEvents();
+            QImage image;
+            QVERIFY(renderer.captureOutput(comp, output, image));
+            const auto isRed = [&](double x, double y) {
+                const QColor color = image.pixelColor(qRound(x * scale), qRound(y * scale));
+                return color.red() > 220 && color.green() < 20 && color.blue() < 20;
+            };
+            const QByteArray at = "scale " + QByteArray::number(scale);
+            QVERIFY2(isRed(204, 104) && isRed(296, 196), at.constData());
+            QVERIFY2(!isRed(196, 150) && !isRed(304, 150) && !isRed(250, 96) && !isRed(250, 204), at.constData());
+            // The shader items of the overlay use the scale of the window.
+            QCOMPARE(window->devicePixelRatio(), scale);
+            QCOMPARE(root->property("scaleOfWindow").toDouble(), scale);
+        }
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
     /// An overlay with a glass panel has the blur of the compositor behind the panel, and only there.
     void testBlurBehindOverlayPanels()
     {
