@@ -1295,7 +1295,12 @@ private Q_SLOTS:
             return !entry.toMap().value(QStringLiteral("selected")).toBool();
         });
         QVERIFY(quietAt != shownWindows.end());
-        const QPointF quietCenter = model->picture().topLeft() + rectOf(*quietAt).center();
+        // Pick a point inside an uncovered part of the unselected window so a cascaded selected window above it cannot
+        // intercept the overview hit test.
+        const QVariantList quietHeader = quietAt->toMap().value(QStringLiteral("header")).toList();
+        QVERIFY(!quietHeader.isEmpty());
+        const QPointF quietCenter =
+            model->picture().topLeft() + rectOf(*quietAt).topLeft() + rectOf(quietHeader.front()).center();
         QCOMPARE(quietEdge(QPointF(3, 600)), 1.0);
         QCOMPARE(quietEdge(quietCenter), 2.0);
         // The menu covers the windows. When it closes or starts to fade out, the same frame marks the window again, and

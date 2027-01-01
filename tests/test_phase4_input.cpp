@@ -1424,6 +1424,8 @@ void TestPhase4Input::pointerConstraintsRelativePointerAndCursorShape()
 
     InputTestClient client;
     QVERIFY(client.connectAndMap(comp.display().socketName(), comp, 200, 200));
+    const ViewId view = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(view, RectI{0, 0, 200, 200}));
     QVERIFY(client.relPtrMgr != nullptr);
     QVERIFY(client.constraints != nullptr);
     QVERIFY(client.cursorShapeMgr != nullptr);
