@@ -973,8 +973,13 @@ set_property(TEST test_phase12_custom_shaders APPEND PROPERTY ENVIRONMENT_MODIFI
 
 add_executable(test_phase12_animation_packs
     test_phase12_animation_packs.cpp
+    ${TEST_PHASE12_EXTRA_HEADERS}
 )
 add_dependencies(test_phase12_animation_packs phosphor_wayland_backend)
+target_include_directories(test_phase12_animation_packs
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
 target_compile_definitions(test_phase12_animation_packs
     PRIVATE
         "PHOSPHOR_ANIMATION_PACKS_DIR=\"${PHOSPHOR_ANIMATION_PACKS_DIR}\""

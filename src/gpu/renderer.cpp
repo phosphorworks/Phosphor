@@ -1969,6 +1969,7 @@ void Renderer::decorateDesktopPicture(const Compositor& compositor, FrameArena& 
         picture.draws = std::move(pass.draws);
         picture.customShaderDraws = std::move(pass.customShaderDraws);
         picture.wobblyMeshes = std::move(pass.wobblyMeshes);
+        picture.blurClipRectsPx = std::move(pass.blurClipRectsPx);
     }
     decorateWindows(compositor, framePlan, picture);
     // The stage adds passes, so the pass can be in another place of the memory now.
@@ -1976,6 +1977,7 @@ void Renderer::decorateDesktopPicture(const Compositor& compositor, FrameArena& 
     pass.draws = std::move(picture.draws);
     pass.customShaderDraws = std::move(picture.customShaderDraws);
     pass.wobblyMeshes = std::move(picture.wobblyMeshes);
+    pass.blurClipRectsPx = std::move(picture.blurClipRectsPx);
     if (picture.hasStaticBlur) {
         outputPlan.hasStaticBlur = true;
         outputPlan.staticBlurCacheRevision = picture.staticBlurCacheRevision;
@@ -2013,6 +2015,18 @@ void Renderer::runMovingDesktopStages(const Compositor& compositor, FrameArena& 
     outputPlan.directScanoutEligible = false;
     outputPlan.directScanout.status = DirectScanoutStatus::Ineligible;
     outputPlan.overlayPlane.eligible = false;
+    for (std::size_t p = firstOffscreen; p < framePlan.offscreenPasses.size(); ++p) {
+        if (!framePlan.offscreenPasses[p].isDesktopPicture) {
+            continue;
+        }
+        for (const QuadDrawItem& item : framePlan.offscreenPasses[p].draws) {
+            if (item.op == DrawOpKind::BlurBackdrop && item.blur.optimizedStaticBackdrop && item.blur.isActive()) {
+                outputPlan.hasStaticBlur = true;
+                outputPlan.staticBlurCacheRevision = compositor.staticBackdropRevision();
+                outputPlan.maxStaticBlurRadiusPx = std::max(outputPlan.maxStaticBlurRadiusPx, item.blur.radiusPx);
+            }
+        }
+    }
     requestStaticBlurCache(compositor, arena, outputPlan);
 }
 
@@ -3097,6 +3111,9 @@ bool Renderer::encodeKawaseChain(QRhiCommandBuffer* cb, QRhiTexture* srcTex, QRh
         if (!runStep(pyramid[k]->texture.get(), targetRt, targetRpDesc, targetSize, PipelineKind::KawaseUp, slot++)) {
             return false;
         }
+    }
+    for (std::uint32_t k = 0; k < levels; ++k) {
+        m_rtPool.release(pyramid[k]);
     }
     return true;
 }
@@ -4312,9 +4329,23 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
         return slots;
     };
+    const auto isLiveBlurDraw = [](const QuadDrawItem& item) {
+        return item.op == DrawOpKind::BlurBackdrop && !item.blur.optimizedStaticBackdrop && item.blur.isActive();
+    };
+    const auto hasLiveBlurDraw = [&](const OffscreenPassPlan& off) {
+        return off.isDesktopPicture && std::ranges::any_of(off.draws, isLiveBlurDraw);
+    };
+    const auto liveBlurUboSlots = [&](std::span<const QuadDrawItem> draws) {
+        std::size_t slots = 0;
+        for (const QuadDrawItem& item : draws) {
+            slots += isLiveBlurDraw(item) ? static_cast<std::size_t>(item.blur.passCount()) * 2 : 0;
+        }
+        return slots;
+    };
     std::size_t totalUboSlots = 0;
     for (const auto& off : plan.offscreenPasses) {
-        totalUboSlots += off.draws.size() + crossfadeUboSlots(off.draws);
+        totalUboSlots += off.draws.size() + crossfadeUboSlots(off.draws)
+            + (off.isDesktopPicture ? liveBlurUboSlots(off.draws) : 0) + (hasLiveBlurDraw(off) ? 1 : 0);
     }
     for (const auto& out : plan.outputPasses) {
         if (out.needsBackgroundClear) {
@@ -4325,11 +4356,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         if (out.hasStaticBlur) {
             totalUboSlots += out.staticBackdropDraws.size() + 16; // up to 4 Kawase levels (8 steps) + fallback
         }
-        for (const auto& item : out.draws) {
-            if (item.op == DrawOpKind::BlurBackdrop && !item.blur.optimizedStaticBackdrop && item.blur.isActive()) {
-                totalUboSlots += static_cast<std::size_t>(item.blur.passCount()) * 2;
-            }
-        }
+        totalUboSlots += liveBlurUboSlots(out.draws);
     }
     // A pack reads its source, four textures, a backdrop and its blur. Each can need a conversion.
     const auto packPictureUboSlots = [](std::span<const CustomShaderDrawData> draws) {
@@ -4352,7 +4379,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         for (const auto& off : plan.offscreenPasses) {
             for (const auto& item : off.draws) {
                 if ((item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface
-                     || isCustomShaderDrawOp(item.op))
+                     || item.op == DrawOpKind::BlurBackdrop || isCustomShaderDrawOp(item.op))
                     && item.buffer.isValid() && m_dmabufPool.entry(item.buffer)) {
                     m_frameDmabufScratch.push_back(item.buffer);
                 }
@@ -4427,7 +4454,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
     for (const auto& off : plan.offscreenPasses) {
         for (const auto& item : off.draws) {
             if ((item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface
-                 || isCustomShaderDrawOp(item.op))
+                 || item.op == DrawOpKind::BlurBackdrop || isCustomShaderDrawOp(item.op))
                 && item.surface.isValid() && !(item.buffer.isValid() && m_dmabufPool.entry(item.buffer))) {
                 (void)uploadSurfaceShm(compositor, item.surface, cb);
             }
@@ -4488,10 +4515,12 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         const auto acquire = [&](QRhiTexture::Format format) {
             const OffscreenCacheKey cacheKey{off.cacheNode, off.output, off.cacheVariant};
             const QSize size(off.pixelWidth, off.pixelHeight);
+            // A live blur reads the target in the middle of its pass.
+            const bool isResumed = hasLiveBlurDraw(off);
             return cacheKey.isValid()
-                ? m_rtPool.acquireKeyed(rhi, cacheKey, size, format, m_frameSerial, /*preserveContents=*/false,
+                ? m_rtPool.acquireKeyed(rhi, cacheKey, size, format, m_frameSerial, /*preserveContents=*/isResumed,
                                         &m_device->deferredDestroy(), retirePoolTex, &m_customShaders)
-                : m_rtPool.acquire(rhi, size, format, m_frameSerial);
+                : m_rtPool.acquire(rhi, size, format, m_frameSerial, /*preserveContents=*/isResumed);
         };
         OffscreenTarget target;
         target.colorOutput = off.colorOutput.isValid() ? off.colorOutput : off.output;
@@ -4518,6 +4547,39 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         return slot;
     };
 
+    const auto prepareBlur = [&](const QuadDrawItem& item, const QSize& size, PreparedDraw& pd) {
+        // Resolve optional linked surface texture for direct transparency masking.
+        if (const SurfaceHot* const sh = item.surface.isValid() ? compositor.surfaces().hot(item.surface) : nullptr;
+            sh && sh->committed.mapped) {
+            if (sh->committed.isDmabuf && sh->committed.buffer.isValid()) {
+                if (const auto* dm = m_dmabufPool.entry(sh->committed.buffer); dm && dm->acquired) {
+                    pd.blurMaskTex = dm->texture.get();
+                }
+            } else if (sh->committed.isShm) {
+                if (const auto sit = m_surfaceTextures.find(item.surface); sit != m_surfaceTextures.end()) {
+                    pd.blurMaskTex = sit->second.texture.get();
+                }
+            }
+        }
+        pd.blendEnabled = true;
+        pd.uboSlot = nextUboSlot++;
+        QuadParamsStd140 params{};
+        fillBlurCompositeParams(item, size.width(), size.height(), pd.blurMaskTex != nullptr, params);
+        std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(pd.uboSlot) * m_uboStride, &params, sizeof(params));
+        if (!item.blur.optimizedStaticBackdrop) {
+            pd.liveKawasePassCount = item.blur.passCount();
+            pd.liveKawaseFirstSlot = nextUboSlot;
+            fillKawaseUboSlots(size, item.blur.radiusPx, pd.liveKawasePassCount, nextUboSlot);
+        }
+    };
+
+    // The background of a pass that keeps the contents of its target. Such a pass does not clear it.
+    struct PassClear
+    {
+        QuadDrawItem item;
+        PreparedDraw draw;
+    };
+    std::vector<std::unique_ptr<PassClear>> offscreenClears(plan.offscreenPasses.size());
     std::vector<std::vector<PreparedDraw>> offscreenPrepared(plan.offscreenPasses.size());
     std::vector<std::vector<Crossfade>> offscreenCrossfades(plan.offscreenPasses.size());
     // The draw with the share of the new picture in its opacity, when no layer gives it the share. @p shared holds it.
@@ -4551,6 +4613,16 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         const auto ownTarget = offscreenTargets.find(off.targetId);
         const TargetColors colors = ownTarget != offscreenTargets.end() ? ownTarget->second.colors : TargetColors{};
         const QSize offSize(off.pixelWidth, off.pixelHeight);
+        if (ownTarget != offscreenTargets.end() && ownTarget->second.rt->preserveContents) {
+            auto clear = std::make_unique<PassClear>();
+            clear->item.op = DrawOpKind::SolidRect;
+            clear->item.dstPixels = RectI{0, 0, off.pixelWidth, off.pixelHeight};
+            clear->item.colorRgba = colorInTarget(off.clearColor, colors);
+            clear->item.opaque = true;
+            clear->draw.item = &clear->item;
+            clear->draw.uboSlot = pushUbo(clear->item, off.pixelWidth, off.pixelHeight);
+            offscreenClears[p] = std::move(clear);
+        }
         offscreenCrossfades[p] = planCrossfades(
             compositor, off.draws, off.wobblyMeshes, offSize, RectI{0, 0, off.pixelWidth, off.pixelHeight}, off.output,
             colors, OffscreenCacheKey{off.cacheNode, off.output, OffscreenPassPlan::kCrossfadeVariant});
@@ -4566,6 +4638,13 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             if (isCustomShaderDrawOp(item.op)) {
                 pd.isCustomShader = true;
                 list.push_back(pd);
+                continue;
+            }
+            if (item.op == DrawOpKind::BlurBackdrop) {
+                if (off.isDesktopPicture && item.blur.isActive()) {
+                    prepareBlur(item, offSize, pd);
+                    list.push_back(pd);
+                }
                 continue;
             }
             const bool solidMaskOrShadow =
@@ -4863,33 +4942,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 if (item.blur.optimizedStaticBackdrop) {
                     maxStaticBlurRadius = std::max(maxStaticBlurRadius, item.blur.radiusPx);
                 }
-                // Resolve optional linked surface texture for direct transparency masking.
-                if (item.surface.isValid()) {
-                    if (const SurfaceHot* const sh = compositor.surfaces().hot(item.surface);
-                        sh && sh->committed.mapped) {
-                        if (sh->committed.isDmabuf && sh->committed.buffer.isValid()) {
-                            if (const auto* dm = m_dmabufPool.entry(sh->committed.buffer); dm && dm->acquired) {
-                                pd.blurMaskTex = dm->texture.get();
-                            }
-                        } else if (sh->committed.isShm) {
-                            if (const auto sit = m_surfaceTextures.find(item.surface); sit != m_surfaceTextures.end()) {
-                                pd.blurMaskTex = sit->second.texture.get();
-                            }
-                        }
-                    }
-                }
-                const std::uint32_t slot = nextUboSlot++;
-                QuadParamsStd140 bParams{};
-                fillBlurCompositeParams(item, out.pixelWidth, out.pixelHeight, pd.blurMaskTex != nullptr, bParams);
-                std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &bParams,
-                            sizeof(bParams));
-                pd.uboSlot = slot;
-                if (!item.blur.optimizedStaticBackdrop) {
-                    pd.liveKawasePassCount = item.blur.passCount();
-                    pd.liveKawaseFirstSlot = nextUboSlot;
-                    fillKawaseUboSlots(QSize(out.pixelWidth, out.pixelHeight), item.blur.radiusPx,
-                                       pd.liveKawasePassCount, nextUboSlot);
-                }
+                prepareBlur(item, sceneSize, pd);
                 po.draws.push_back(pd);
                 continue;
             } else if (item.op == DrawOpKind::OffscreenTexture) {
@@ -5430,6 +5483,146 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             }};
     };
 
+    auto makeBlurCompositeSrb = [&](QRhiTexture* blurTex, QRhiTexture* noBlurTex,
+                                    QRhiTexture* maskTex) -> QRhiShaderResourceBindings* {
+        if (!blurTex || !noBlurTex) {
+            return nullptr;
+        }
+        QRhiTexture* const resolvedMask = maskTex ? maskTex : m_whiteFallbackTex.get();
+        const auto uboStages = QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage;
+        auto srb = std::unique_ptr<QRhiShaderResourceBindings>(rhi->newShaderResourceBindings());
+        srb->setBindings({
+            QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, uboStages, m_ubo.get(),
+                                                                      sizeof(QuadParamsStd140)),
+            QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage, blurTex,
+                                                      m_sampler.get()),
+            QRhiShaderResourceBinding::sampledTexture(2, QRhiShaderResourceBinding::FragmentStage, noBlurTex,
+                                                      m_sampler.get()),
+            QRhiShaderResourceBinding::sampledTexture(3, QRhiShaderResourceBinding::FragmentStage, resolvedMask,
+                                                      m_sampler.get()),
+        });
+        if (!srb->create()) {
+            return nullptr;
+        }
+        QRhiShaderResourceBindings* raw = srb.get();
+        m_transientOffscreenSrbs.push_back(std::move(srb));
+        return raw;
+    };
+
+    // A pass that a blur can interrupt.
+    struct BlurTarget
+    {
+        QSize size;
+        QRhiTexture* texture = nullptr;
+        const TargetColors* colors = nullptr;
+        OutputId output; ///< Of the static backdrop
+        const OutputDamageRing::DamageList* clips = nullptr;
+        std::span<const RectI> blurClipRects; ///< See QuadDrawItem::blurClipRectOffset
+        QRhiTextureRenderTarget* rt = nullptr; ///< Of the pass that runs
+        QRhiRenderPassDescriptor* rpDesc = nullptr;
+        QRhiTextureRenderTarget* resumeRt = nullptr;
+        QRhiRenderPassDescriptor* resumeRpDesc = nullptr;
+        // Blur nodes with no other draw between them, such as the panels of one overlay, share one blur pass.
+        bool isShared = false;
+        std::uint16_t sharedRadiusPx = 0;
+        PooledRenderTarget* noBlur = nullptr; ///< The next blur of the pass writes these two again.
+        PooledRenderTarget* blur = nullptr;
+    };
+    // The passes run one after the other, so the next one can take the targets.
+    const auto endBlurs = [&](const BlurTarget& target) {
+        m_rtPool.release(target.noBlur);
+        m_rtPool.release(target.blur);
+    };
+    const auto encodeBlur = [&](const PreparedDraw& pd, BlurTarget& target) {
+        const QuadDrawItem& item = *pd.item;
+        const auto& clips = *target.clips;
+        const RectI whole = item.dstPixels;
+        const std::span<const RectI> parts = item.blurClipRectCount == 0
+            ? std::span(&whole, 1)
+            : target.blurClipRects.subspan(
+                  std::min<std::size_t>(item.blurClipRectOffset, target.blurClipRects.size()),
+                  std::min<std::size_t>(
+                      item.blurClipRectCount,
+                      target.blurClipRects.size()
+                          - std::min<std::size_t>(item.blurClipRectOffset, target.blurClipRects.size())));
+        const auto forEachClip = [&](const auto& visit) {
+            for (std::size_t r = 0; r < clips.size(); ++r) {
+                for (const RectI& part : parts) {
+                    const RectI clip = clips[r].intersected(part).intersected(whole);
+                    if (!clip.isEmpty()) {
+                        visit(clip);
+                    }
+                }
+            }
+        };
+        bool isShown = false;
+        forEachClip([&](const RectI&) {
+            isShown = true;
+        });
+        if (!isShown) {
+            return;
+        }
+        const auto composite = [&](QRhiTexture* blurTex, QRhiTexture* noBlurTex) {
+            QRhiShaderResourceBindings* const srb = makeBlurCompositeSrb(blurTex, noBlurTex, pd.blurMaskTex);
+            if (!srb) {
+                return false;
+            }
+            forEachClip([&](const RectI& clip) {
+                emitDraw(cb, target.rpDesc, target.size.width(), target.size.height(), pd, srb, clip);
+            });
+            return true;
+        };
+        if (item.blur.optimizedStaticBackdrop) {
+            const auto cache = m_staticBlurCaches.find(target.output);
+            if (cache != m_staticBlurCaches.end() && cache->second.valid
+                && cache->second.colors.isLinear() == target.colors->isLinear()
+                && composite(cache->second.blurTex.get(), cache->second.noBlurTex.get())) {
+                ++m_stats.staticBlurFastDraws;
+            }
+            return;
+        }
+        // Close the active pass, copy its picture, and run Dual-Kawase once for this blur node. Then resume the pass.
+        // On an output, the composite covers the padding too, because a blur above this one samples it there. The
+        // padding is restored after the pass.
+        if (!target.texture) {
+            return;
+        }
+        if (target.isShared && target.sharedRadiusPx == item.blur.radiusPx) {
+            (void)composite(target.blur->texture.get(), target.noBlur->texture.get());
+            return;
+        }
+        for (PooledRenderTarget** const scratch : {&target.noBlur, &target.blur}) {
+            if (!*scratch) {
+                *scratch = m_rtPool.acquire(rhi, target.size, target.texture->format(), m_frameSerial);
+            }
+        }
+        PooledRenderTarget* const noBlur = target.noBlur;
+        PooledRenderTarget* const blur = target.blur;
+        if (!noBlur || !blur) {
+            return;
+        }
+        target.isShared = false;
+        cb->endPass();
+        bool isBlurred = false;
+        {
+            PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::LiveBackdropBlur");
+            QRhiResourceUpdateBatch* copyBatch = rhi->nextResourceUpdateBatch();
+            copyBatch->copyTexture(noBlur->texture.get(), target.texture);
+            cb->resourceUpdate(copyBatch);
+            isBlurred =
+                encodeKawaseChain(cb, noBlur->texture.get(), blur->renderTarget.get(), blur->renderPassDesc.get(),
+                                  target.size, pd.liveKawasePassCount, pd.liveKawaseFirstSlot);
+        }
+        target.rt = target.resumeRt;
+        target.rpDesc = target.resumeRpDesc;
+        cb->beginPass(target.rt, QColor(0, 0, 0, 0), {1.0f, 0});
+        if (isBlurred && composite(blur->texture.get(), noBlur->texture.get())) {
+            ++m_stats.liveBlurDraws;
+            target.isShared = true;
+            target.sharedRadiusPx = item.blur.radiusPx;
+        }
+    };
+
     // Stage 3b: Execute offscreen passes in resolved topological dependency order (zero nested render passes).
     for (const std::size_t p : offscreenOrder) {
         const auto& off = plan.offscreenPasses[p];
@@ -5456,7 +5649,27 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::OffscreenPass");
             cb->beginPass(rt->renderTarget.get(), clearCol, {1.0f, 0});
             const RectI fullScissor{0, 0, off.pixelWidth, off.pixelHeight};
+            OutputDamageRing::DamageList wholePass;
+            wholePass.add(fullScissor);
+            BlurTarget blurTarget;
+            blurTarget.size = QSize(off.pixelWidth, off.pixelHeight);
+            blurTarget.texture = rt->preserveContents ? rt->texture.get() : nullptr;
+            blurTarget.colors = &colors;
+            blurTarget.output = off.output;
+            blurTarget.clips = &wholePass;
+            blurTarget.blurClipRects = off.blurClipRectsPx;
+            blurTarget.rt = blurTarget.resumeRt = rt->renderTarget.get();
+            blurTarget.rpDesc = blurTarget.resumeRpDesc = rt->renderPassDesc.get();
+            if (offscreenClears[p]) {
+                emitDraw(cb, rt->renderPassDesc.get(), off.pixelWidth, off.pixelHeight, offscreenClears[p]->draw,
+                         nullptr, fullScissor);
+            }
             for (const auto& pd : offscreenPrepared[p]) {
+                if (!pd.isCustomShader && pd.item->op == DrawOpKind::BlurBackdrop) {
+                    encodeBlur(pd, blurTarget);
+                    continue;
+                }
+                blurTarget.isShared = false;
                 if (pd.isCustomShader) {
                     (void)m_customShaders.emitCustomDraw(pd.planDrawIndex, cb, rt->renderTarget.get(),
                                                          rt->renderPassDesc.get(), off.pixelWidth, off.pixelHeight,
@@ -5474,6 +5687,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 emitDraw(cb, rt->renderPassDesc.get(), off.pixelWidth, off.pixelHeight, pd, overrideSrb, fullScissor);
             }
             cb->endPass();
+            endBlurs(blurTarget);
         }
         for (PackPicture& picture : packPictures) {
             if (picture.key.source == PackSource::Offscreen && picture.key.id == off.targetId) {
@@ -5501,32 +5715,6 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             }
         }
     }
-
-    auto makeBlurCompositeSrb = [&](QRhiTexture* blurTex, QRhiTexture* noBlurTex,
-                                    QRhiTexture* maskTex) -> QRhiShaderResourceBindings* {
-        if (!blurTex || !noBlurTex) {
-            return nullptr;
-        }
-        QRhiTexture* const resolvedMask = maskTex ? maskTex : m_whiteFallbackTex.get();
-        const auto uboStages = QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage;
-        auto srb = std::unique_ptr<QRhiShaderResourceBindings>(rhi->newShaderResourceBindings());
-        srb->setBindings({
-            QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, uboStages, m_ubo.get(),
-                                                                      sizeof(QuadParamsStd140)),
-            QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage, blurTex,
-                                                      m_sampler.get()),
-            QRhiShaderResourceBinding::sampledTexture(2, QRhiShaderResourceBinding::FragmentStage, noBlurTex,
-                                                      m_sampler.get()),
-            QRhiShaderResourceBinding::sampledTexture(3, QRhiShaderResourceBinding::FragmentStage, resolvedMask,
-                                                      m_sampler.get()),
-        });
-        if (!srb->create()) {
-            return nullptr;
-        }
-        QRhiShaderResourceBindings* raw = srb.get();
-        m_transientOffscreenSrbs.push_back(std::move(srb));
-        return raw;
-    };
 
     // Stage 4: Execute output passes with PreserveColorContents + damage scissors.
     for (auto& po : preparedOutputs) {
@@ -5630,14 +5818,25 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
 
             // out.renderDamagePx is pairwise disjoint (FixedRectList invariant), so
             // iterating every rect clips accurately without double-blending overlaps.
-            const PooledRenderTarget* sharedNoBlur = nullptr;
-            const PooledRenderTarget* sharedBlur = nullptr;
-            std::uint16_t sharedBlurRadiusPx = 0;
+            BlurTarget blurTarget;
+            blurTarget.size = QSize(out.pixelWidth, out.pixelHeight);
+            blurTarget.texture = sceneTex;
+            blurTarget.colors = &po.colors;
+            blurTarget.output = out.output;
+            blurTarget.clips = &out.renderDamagePx;
+            blurTarget.blurClipRects = out.blurClipRectsPx;
+            blurTarget.rt = activeSceneRt;
+            blurTarget.rpDesc = activeSceneRpDesc;
+            blurTarget.resumeRt = sceneResumeRt;
+            blurTarget.resumeRpDesc = sceneResumeRpDesc;
             for (const auto& pd : po.draws) {
-                // Blur nodes with no other draw between them, such as the panels of one overlay, share one blur pass.
-                if (pd.isCustomShader || pd.item->op != DrawOpKind::BlurBackdrop) {
-                    sharedBlur = nullptr;
+                if (!pd.isCustomShader && pd.item->op == DrawOpKind::BlurBackdrop) {
+                    encodeBlur(pd, blurTarget);
+                    activeSceneRt = blurTarget.rt;
+                    activeSceneRpDesc = blurTarget.rpDesc;
+                    continue;
                 }
+                blurTarget.isShared = false;
                 if (pd.isCustomShader) {
                     for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
                         if (m_customShaders.emitCustomDraw(pd.planDrawIndex, cb, activeSceneRt, activeSceneRpDesc,
@@ -5648,126 +5847,6 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     }
                     continue;
                 }
-                if (pd.item->op == DrawOpKind::BlurBackdrop) {
-                    const auto blurClipsIntersect = [&](const OutputDamageRing::DamageList& clips) noexcept -> bool {
-                        if (pd.item->blurClipRectCount > 0) {
-                            const std::size_t begin = pd.item->blurClipRectOffset;
-                            const std::size_t end =
-                                std::min<std::size_t>(begin + pd.item->blurClipRectCount, out.blurClipRectsPx.size());
-                            for (std::size_t r = 0; r < clips.size(); ++r) {
-                                for (std::size_t c = begin; c < end; ++c) {
-                                    if (!clips[r]
-                                             .intersected(out.blurClipRectsPx[c])
-                                             .intersected(pd.item->dstPixels)
-                                             .isEmpty()) {
-                                        return true;
-                                    }
-                                }
-                            }
-                            return false;
-                        }
-                        for (std::size_t r = 0; r < clips.size(); ++r) {
-                            if (!clips[r].intersected(pd.item->dstPixels).isEmpty()) {
-                                return true;
-                            }
-                        }
-                        return false;
-                    };
-                    const auto emitBlurClips = [&](const OutputDamageRing::DamageList& clips,
-                                                   QRhiShaderResourceBindings* blurSrb) {
-                        if (pd.item->blurClipRectCount > 0) {
-                            const std::size_t begin = pd.item->blurClipRectOffset;
-                            const std::size_t end =
-                                std::min<std::size_t>(begin + pd.item->blurClipRectCount, out.blurClipRectsPx.size());
-                            for (std::size_t r = 0; r < clips.size(); ++r) {
-                                for (std::size_t c = begin; c < end; ++c) {
-                                    const RectI clippedDmg =
-                                        clips[r].intersected(out.blurClipRectsPx[c]).intersected(pd.item->dstPixels);
-                                    if (!clippedDmg.isEmpty()) {
-                                        emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, pd, blurSrb,
-                                                 clippedDmg);
-                                    }
-                                }
-                            }
-                            return;
-                        }
-                        for (std::size_t r = 0; r < clips.size(); ++r) {
-                            const RectI clippedDmg = clips[r].intersected(pd.item->dstPixels);
-                            if (!clippedDmg.isEmpty()) {
-                                emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, pd, blurSrb,
-                                         clippedDmg);
-                            }
-                        }
-                    };
-                    if (pd.item->blur.optimizedStaticBackdrop) {
-                        const auto cit = m_staticBlurCaches.find(out.output);
-                        if (cit == m_staticBlurCaches.end() || !cit->second.valid || !cit->second.blurTex
-                            || !cit->second.noBlurTex) {
-                            continue;
-                        }
-                        if (!blurClipsIntersect(out.renderDamagePx)) {
-                            continue;
-                        }
-                        QRhiShaderResourceBindings* const blurSrb = makeBlurCompositeSrb(
-                            cit->second.blurTex.get(), cit->second.noBlurTex.get(), pd.blurMaskTex);
-                        if (!blurSrb) {
-                            continue;
-                        }
-                        emitBlurClips(out.renderDamagePx, blurSrb);
-                        ++m_stats.staticBlurFastDraws;
-                    } else {
-                        // Close the active pass, copy sceneTex, and run Dual-Kawase once for this blur node.
-                        // Then resume the pass. The composite covers the padding too, because a blur above this one
-                        // samples it there. The padding is restored after the pass.
-                        const auto& clips = out.renderDamagePx;
-                        if (!sceneTex || !blurClipsIntersect(clips)) {
-                            continue;
-                        }
-                        if (sharedBlur && sharedBlurRadiusPx == pd.item->blur.radiusPx) {
-                            if (QRhiShaderResourceBindings* const blurSrb = makeBlurCompositeSrb(
-                                    sharedBlur->texture.get(), sharedNoBlur->texture.get(), pd.blurMaskTex)) {
-                                emitBlurClips(clips, blurSrb);
-                            }
-                            continue;
-                        }
-                        const QSize outSz(out.pixelWidth, out.pixelHeight);
-                        PooledRenderTarget* const liveNoBlur =
-                            m_rtPool.acquire(rhi, outSz, sceneTex->format(), m_frameSerial);
-                        PooledRenderTarget* const liveBlur =
-                            m_rtPool.acquire(rhi, outSz, sceneTex->format(), m_frameSerial);
-                        if (!liveNoBlur || !liveBlur) {
-                            continue;
-                        }
-                        cb->endPass();
-                        bool kawaseOk = false;
-                        {
-                            PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::LiveBackdropBlur");
-                            QRhiResourceUpdateBatch* copyBatch = rhi->nextResourceUpdateBatch();
-                            copyBatch->copyTexture(liveNoBlur->texture.get(), sceneTex);
-                            cb->resourceUpdate(copyBatch);
-
-                            kawaseOk = encodeKawaseChain(cb, liveNoBlur->texture.get(), liveBlur->renderTarget.get(),
-                                                         liveBlur->renderPassDesc.get(), outSz, pd.liveKawasePassCount,
-                                                         pd.liveKawaseFirstSlot);
-                        }
-
-                        activeSceneRt = sceneResumeRt;
-                        activeSceneRpDesc = sceneResumeRpDesc;
-                        cb->beginPass(activeSceneRt, QColor(0, 0, 0, 0), {1.0f, 0});
-                        QRhiShaderResourceBindings* const blurSrb = kawaseOk
-                            ? makeBlurCompositeSrb(liveBlur->texture.get(), liveNoBlur->texture.get(), pd.blurMaskTex)
-                            : nullptr;
-                        if (blurSrb) {
-                            emitBlurClips(clips, blurSrb);
-                            ++m_stats.liveBlurDraws;
-                            sharedNoBlur = liveNoBlur;
-                            sharedBlur = liveBlur;
-                            sharedBlurRadiusPx = pd.item->blur.radiusPx;
-                        }
-                    }
-                    continue;
-                }
-
                 QRhiShaderResourceBindings* overrideSrb =
                     pd.offscreenSrc ? srbForTexture(pd.offscreenSrc->texture.get()) : nullptr;
                 if (pd.item->op == DrawOpKind::WobblySurface && !pd.useYuvShader && !pd.useColorShader) {
@@ -5812,6 +5891,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             }
 
             cb->endPass();
+            endBlurs(blurTarget);
         }
 
         // Restore saved blurPaddingPx rects so pixels outside fbDamageClipsPx remain untouched.

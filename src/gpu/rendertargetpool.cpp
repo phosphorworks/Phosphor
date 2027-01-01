@@ -231,6 +231,13 @@ PooledRenderTarget* RenderTargetPool::acquireKeyed(QRhi* rhi, OffscreenCacheKey 
     return ptr;
 }
 
+void RenderTargetPool::release(PooledRenderTarget* target) noexcept
+{
+    if (target) {
+        target->inUse = false;
+    }
+}
+
 void RenderTargetPool::endFrame(std::uint64_t frameSerial, std::uint64_t maxIdleFrames,
                                 DeferredDestroyQueue* deferredDestroy, RetireTextureCallback retireCb,
                                 void* retireUserData)
