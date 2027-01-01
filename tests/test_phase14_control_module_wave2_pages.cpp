@@ -488,6 +488,19 @@ private Q_SLOTS:
         QCOMPARE(newNameError->isVisible(), false);
         QCOMPARE(newNameError->property("text").toString(), QString());
         QCOMPARE(wrapSegmented->property("value").toBool(), true);
+
+        // The keys stay on the button at the same place, and go to the field for a new name with the last row.
+        auto* const remove0 = findQuickItemByObjectName(host.window, QStringLiteral("workspacesRemoveButton:0"));
+        QVERIFY(remove0 != nullptr);
+        remove0->forceActiveFocus();
+        QVERIFY(QMetaObject::invokeMethod(remove0, "clicked"));
+        QCOMPARE(ctrl.names(), QStringList{QStringLiteral("Web")});
+        QCOMPARE(findQuickItemByObjectName(host.window, QStringLiteral("workspacesRemoveButton:0")), remove0);
+        QVERIFY(remove0->hasActiveFocus());
+        QVERIFY(QMetaObject::invokeMethod(remove0, "clicked"));
+        QVERIFY(ctrl.names().isEmpty());
+        QVERIFY(newNameField->hasActiveFocus());
+        ctrl.discard();
         QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
     }
 

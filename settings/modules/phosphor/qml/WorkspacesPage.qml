@@ -338,11 +338,18 @@ SettingsFlickable {
                     }
                 }
 
-                // The model is the count so renaming or reordering keeps the rows and focus.
+                // A row shows the name at its place, so the rows and the focus stay while the names change.
                 Repeater {
                     id: nameRows
 
-                    model: root.controller.names.length
+                    model: RowPlaces {
+                        rows: root.controller.names.length
+                    }
+                    // The rows after a removed one move up, and the last row goes.
+                    onItemRemoved: (index, item) => {
+                        if (root && item?.holdsFocus)
+                            newNameField.forceActiveFocus(Qt.TabFocusReason);
+                    }
 
                     delegate: Item {
                         id: entry
@@ -351,6 +358,7 @@ SettingsFlickable {
                         readonly property string name: root.controller.names[index] ?? ""
                         readonly property alias upButton: upBtn
                         readonly property alias downButton: downBtn
+                        readonly property bool holdsFocus: nameField.activeFocus || upBtn.activeFocus || downBtn.activeFocus || removeBtn.activeFocus
 
                         function syncFromModel(): void {
                             if (!nameField._editing && nameField.activeFocus)
