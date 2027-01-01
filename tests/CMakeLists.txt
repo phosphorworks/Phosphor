@@ -925,16 +925,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
     )
 endif()
-add_test(NAME test_phase12_effects COMMAND test_phase12_effects)
-phosphor_configure_test_properties(test_phase12_effects)
-set_property(TEST test_phase12_effects APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase12_effects/config"
-)
-set_property(TEST test_phase12_effects APPEND PROPERTY ENVIRONMENT_MODIFICATION
-    "QT_QPA_PLATFORMTHEME=unset:"
-    "QSG_RHI_BACKEND=unset:"
-    "XDG_SESSION_ID=unset:"
-)
+phosphor_add_split_test(test_phase12_effects 3 "^    void [A-Za-z0-9]+\\(\\);$")
+foreach(entry 1 2 3 functions)
+    set_property(TEST test_phase12_effects.${entry} APPEND PROPERTY ENVIRONMENT
+        "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase12_effects.${entry}/config"
+    )
+    set_property(TEST test_phase12_effects.${entry} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+        "QT_QPA_PLATFORMTHEME=unset:"
+        "QSG_RHI_BACKEND=unset:"
+        "XDG_SESSION_ID=unset:"
+    )
+endforeach()
 
 add_executable(test_phase12_custom_shaders
     test_phase12_custom_shaders.cpp
