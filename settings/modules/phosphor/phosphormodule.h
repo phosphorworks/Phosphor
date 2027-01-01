@@ -17,7 +17,7 @@ class PhosphorComposition;
 /**
  * The `phosphor` control module plugin loaded by a PhosphorControl ModuleHost
  * from the `control` seam. Exposes Phosphor compositor settings pages for
- * Outputs, Input, Binds, Decorations, Compositor Effects, and About.
+ * Outputs, Input, Binds, Decorations, and Compositor Effects.
  */
 class PhosphorModule final : public QObject,
                              public PhosphorControl::IControlModule,

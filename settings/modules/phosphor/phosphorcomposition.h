@@ -15,7 +15,6 @@ class Notice;
 
 namespace Phosphor::ControlModule {
 
-class AboutPageController;
 class AccessibilityPageController;
 class AppearancePageController;
 class BindsPageController;
@@ -66,7 +65,6 @@ public:
     [[nodiscard]] static QString accessibilityPageId();
     [[nodiscard]] static QString sessionPageId();
     [[nodiscard]] static QString privacyPageId();
-    [[nodiscard]] static QString aboutPageId();
     [[nodiscard]] static QString nightLightScreensExtensionId();
     [[nodiscard]] static QString screensArrangeExtensionId();
     [[nodiscard]] static QString screensColorExtensionId();
@@ -83,7 +81,8 @@ private:
     void showScreensQuestion();
 
     QPointer<PhosphorControl::ApplicationController> m_app;
-    QString m_aboutScopedId;
+    /// The address of the page that isBound() looks for.
+    QString m_privacyScopedId;
     PhosphorIpcBridge* m_ipc = nullptr;
     PhosphorConfigStore* m_store = nullptr;
     PhosphorControl::Notice* m_connectionNotice = nullptr;
@@ -106,7 +105,6 @@ private:
     PluginsDomain* m_plugins = nullptr;
     ConfigurationDomain* m_configuration = nullptr;
     ShellSurfacesDomain* m_shellSurfaces = nullptr;
-    AboutPageController* m_about = nullptr;
     NightLightScreensDomain* m_nightLightScreens = nullptr;
 };
 

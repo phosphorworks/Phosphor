@@ -37,7 +37,6 @@ qt_add_qml_module(phosphor_control_module_qml
     RESOURCE_PREFIX /qt/qml
     OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/qml/org/phosphor/compositor/controlmodule
     QML_FILES
-        qml/AboutPage.qml
         qml/AccessibilityPage.qml
         qml/AppearancePage.qml
         qml/BindsPage.qml
@@ -103,8 +102,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(phosphor_control_module_core STATIC
-    aboutpagecontroller.cpp
-    aboutpagecontroller.h
     accessibilitypagecontroller.cpp
     accessibilitypagecontroller.h
     appearancepagecontroller.cpp
@@ -169,9 +166,6 @@ add_library(phosphor_control_module_core STATIC
     writablevalues.h
 )
 target_include_directories(phosphor_control_module_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_definitions(phosphor_control_module_core PRIVATE
-    PHOSPHOR_VERSION_STRING="${PROJECT_VERSION}"
-)
 target_link_libraries(phosphor_control_module_core
     PUBLIC
         PhosphorConfig::PhosphorConfig
@@ -216,6 +210,7 @@ endif()
 
 phosphor_add_control_module_metadata(phosphor_control_module
     METADATA ${CMAKE_CURRENT_SOURCE_DIR}/phosphor-module.json
+    VERSION ${PROJECT_VERSION}
 )
 
 phosphor_install_seam_plugin(phosphor_control_module SEAM control)

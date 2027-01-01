@@ -85,6 +85,11 @@ private Q_SLOTS:
         // Verify metadata and extension registration on the loaded plugin.
         const auto meta = host.metadata(QStringLiteral("phosphor"));
         QVERIFY(meta.has_value());
+        // The facts that the page About of the settings app shows.
+        QVERIFY(!meta->version.isEmpty());
+        QCOMPARE(meta->license, QStringLiteral("GPL-3.0-or-later"));
+        QCOMPARE(meta->sourceUrl, QStringLiteral("https://github.com/phosphorworks/Phosphor"));
+        QCOMPARE(meta->documentationUrl, QStringLiteral("https://phosphor-works.org/phosphor/"));
         QCOMPARE(meta->slotVersion(QStringLiteral("session"), QStringLiteral("idle-lock")), 1);
         QCOMPARE(meta->slotVersion(QStringLiteral("session"), QStringLiteral("tabs")), 1);
         const PhosphorControl::ModuleExtensionMetadata* const extMeta =
