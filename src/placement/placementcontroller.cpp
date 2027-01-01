@@ -52,6 +52,7 @@
 #include <PhosphorPaths/SuiteDirectories.h>
 #include <PhosphorEngine/PlacementModeDescriptor.h>
 #include <PhosphorEngine/PlacementModeRegistry.h>
+#include <PhosphorEngine/ScrollEngineBase.h>
 #include <PhosphorLayoutApi/ModeId.h>
 #include <PhosphorProtocol/AutotileTypes.h>
 #include <PhosphorProtocol/DragTypes.h>
@@ -63,7 +64,6 @@
 #include <PhosphorScreens/IPhysicalScreenSource.h>
 #include <PhosphorScreens/Manager.h>
 #include <PhosphorScreens/ScreenIdentity.h>
-#include <PhosphorScrollEngine/ScrollEngine.h>
 #include <PhosphorSnapEngine/SnapEngine.h>
 #include <PhosphorSnapEngine/SnapState.h>
 #include <PhosphorSurface/SurfacePackLocation.h>
@@ -4716,7 +4716,7 @@ bool PlacementController::takeMaximizeOfStrip(ViewId id, const QString& screenId
 bool PlacementController::giveMaximizeToStrip(ViewId id)
 {
     auto* const strip =
-        m_runtime ? qobject_cast<PhosphorScrollEngine::ScrollEngine*>(m_runtime->scrollEngine()) : nullptr;
+        m_runtime ? qobject_cast<PhosphorEngine::ScrollEngineBase*>(m_runtime->scrollEngine()) : nullptr;
     const QString windowId = engineWindowIdForView(id);
     // A column that scrolled away can lie over another output, so the strip tells where it is.
     const QString screenId = strip ? strip->screenForTrackedWindow(windowId) : QString();
@@ -9104,7 +9104,7 @@ void PlacementController::handleTabGroupsChanged()
             // A fullscreen tab gets no layout, so it can have missed a change of its column. The next layout after the
             // fullscreen state has it. When the states agree, the strip only hears which tab shows.
             const auto* const strip =
-                m_runtime ? qobject_cast<PhosphorScrollEngine::ScrollEngine*>(m_runtime->scrollEngine()) : nullptr;
+                m_runtime ? qobject_cast<PhosphorEngine::ScrollEngineBase*>(m_runtime->scrollEngine()) : nullptr;
             if (strip && m_compositor->isViewFullscreen(shown)
                 && strip->isInColumnMaximizedToEdges(engineWindowIdForView(shown))
                     != m_compositor->isViewMaximized(shown)) {
@@ -9712,7 +9712,7 @@ void PlacementController::collectStripPlaces(const QString& screenId, WorkspaceI
                                              std::vector<OverviewStripPlace>& out) const
 {
     const auto* const engine =
-        m_runtime ? qobject_cast<PhosphorScrollEngine::ScrollEngine*>(m_runtime->scrollEngine()) : nullptr;
+        m_runtime ? qobject_cast<PhosphorEngine::ScrollEngineBase*>(m_runtime->scrollEngine()) : nullptr;
     if (!engine) {
         return;
     }

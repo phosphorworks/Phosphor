@@ -8,6 +8,7 @@
 #include <gpu/Renderer.h>
 #include <placement/PlacementController.h>
 
+#include <PhosphorEngine/ScrollEngineBase.h>
 #include <PhosphorEngine/TouchpadGestures.h>
 #include <PhosphorEngineRuntime/ControlService.h>
 #include <PhosphorEngineRuntime/ScrollingService.h>
@@ -16,7 +17,6 @@
 #include <PhosphorIdentity/VirtualScreenId.h>
 #include <PhosphorScreens/Manager.h>
 #include <PhosphorScreens/VirtualScreen.h>
-#include <PhosphorScrollEngine/ScrollEngine.h>
 #include <PhosphorZones/LayoutRegistry.h>
 
 #include "pointer-gestures-unstable-v1-client-protocol.h"
@@ -1154,7 +1154,7 @@ void TestTouchpadGestures::scrollingContinuousPanAndAutotileDispatch()
     rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(), QStringLiteral("scrolling:"));
     QCoreApplication::processEvents();
 
-    auto* scrollEngine = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(rt->scrollEngine());
+    auto* scrollEngine = qobject_cast<PhosphorEngine::ScrollEngineBase*>(rt->scrollEngine());
     QVERIFY(scrollEngine != nullptr);
     QTRY_VERIFY(scrollEngine->isActiveOnScreen(QStringLiteral("OUT-1")));
     QTRY_VERIFY(controller.tilingHandler()->isScrollingScreen(QStringLiteral("OUT-1")));
