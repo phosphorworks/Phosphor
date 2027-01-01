@@ -220,8 +220,10 @@ private Q_SLOTS:
         QCOMPARE(ext->keywords, (QStringList{QStringLiteral("night light"), QStringLiteral("monitor")}));
 
         // The tabs on the pages of the placement module
-        QCOMPARE(meta.page(QStringLiteral("outputs")), nullptr);
-        QCOMPARE(meta.page(QStringLiteral("gestures")), nullptr);
+        for (const QString& page : {QStringLiteral("outputs"), QStringLiteral("gestures"), QStringLiteral("xwayland"),
+                                    QStringLiteral("plugins"), QStringLiteral("compatibility")}) {
+            QCOMPARE(meta.page(page), nullptr);
+        }
         const auto isTab = [&meta](const QString& id, const QString& page, const QString& name, int order) {
             const PhosphorControl::ModuleExtensionMetadata* const tab = meta.extension(id);
             return tab && tab->target == page && tab->slot == QLatin1String("tabs") && tab->targetVersion == 1
@@ -232,6 +234,14 @@ private Q_SLOTS:
         QVERIFY(isTab(QStringLiteral("screensColor"), screens, QStringLiteral("Color"), 40));
         QVERIFY(isTab(QStringLiteral("gesturesEdges"), QStringLiteral("placement:gestures"),
                       QStringLiteral("Screen edges"), 20));
+        const QString compatibility = QStringLiteral("placement:compatibility");
+        QVERIFY(isTab(QStringLiteral("compatibilityGraphics"), compatibility, QStringLiteral("X11 and graphics"), 10));
+        QVERIFY(isTab(QStringLiteral("compatibilityPlugins"), compatibility, QStringLiteral("Plugins"), 20));
+        const PhosphorControl::ModuleExtensionMetadata* const configuration =
+            meta.extension(QStringLiteral("compatibilityConfiguration"));
+        QVERIFY(configuration);
+        QCOMPARE(configuration->target, compatibility);
+        QCOMPARE(configuration->slot, QStringLiteral("configuration"));
         const PhosphorControl::ModuleExtensionMetadata* const touchpad =
             meta.extension(QStringLiteral("gesturesTouchpad"));
         QVERIFY(touchpad);

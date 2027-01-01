@@ -5,9 +5,12 @@
 // page Workspaces is here too, which the placement module has for other desktops. test_phase14_control_module_placement
 // loads both modules.
 
+#include <configurationdomain.h>
 #include <gesturesdomain.h>
+#include <graphicsdomain.h>
 #include <phosphorconfigstore.h>
 #include <phosphoripcbridge.h>
+#include <pluginsdomain.h>
 #include <screensdomain.h>
 #include <shareddomain.h>
 #include <workspacespagecontroller.h>
@@ -18,6 +21,7 @@
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QCoreApplication>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QGuiApplication>
@@ -27,10 +31,12 @@
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTranslator>
+#include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
 #include <QtQml/QQmlExtensionPlugin>
@@ -131,20 +137,52 @@ Q_SIGNALS:
     void changed();
 };
 
-/// A connection to a Phosphor that only has the screens
+class MockPlugins final : public QObject
+{
+    Q_OBJECT
+
+public:
+    QVariantList pluginList = {plugin("tags", "Window tags"), plugin("history", "Focus history")};
+    int reloads = 0;
+
+    static QVariantMap plugin(const char* id, const char* name, const char* error = "")
+    {
+        return {{QStringLiteral("id"), QString::fromLatin1(id)},
+                {QStringLiteral("name"), QString::fromLatin1(name)},
+                {QStringLiteral("lastError"), QString::fromLatin1(error)}};
+    }
+
+    Q_INVOKABLE QVariantMap status() const
+    {
+        return {{QStringLiteral("plugins"), pluginList}};
+    }
+
+    Q_INVOKABLE QVariantMap reload()
+    {
+        ++reloads;
+        return status();
+    }
+
+Q_SIGNALS:
+    void changed();
+};
+
+/// A connection to a Phosphor that only has the screens and the plugins
 struct MockPhosphor
 {
     QTemporaryDir dir;
     PhosphorIpc::IpcRouter router;
     MockOutputs outputs;
     MockConfig config;
+    MockPlugins plugins;
     std::unique_ptr<PhosphorIpcBridge> bridge;
 
     bool start()
     {
         const QString socket = dir.filePath(QStringLiteral("p.sock"));
         if (!dir.isValid() || !router.registerTarget(QStringLiteral("outputs"), &outputs)
-            || !router.registerTarget(QStringLiteral("config"), &config) || !router.start(socket)) {
+            || !router.registerTarget(QStringLiteral("config"), &config)
+            || !router.registerTarget(QStringLiteral("plugins"), &plugins) || !router.start(socket)) {
             return false;
         }
         bridge = std::make_unique<PhosphorIpcBridge>(socket);
@@ -160,6 +198,20 @@ struct MockPhosphor
             bridge->stop();
         }
         router.stop();
+    }
+};
+
+/// Takes the addresses that the desktop opens otherwise
+class UrlTaker final : public QObject
+{
+    Q_OBJECT
+
+public:
+    QList<QUrl> urls;
+
+    Q_INVOKABLE void take(const QUrl& url)
+    {
+        urls.append(url);
     }
 };
 
@@ -191,6 +243,15 @@ public:
         return false;
     }
 };
+
+/// The graphics cards that the story of the page Compatibility has
+QVariantList storyGraphicsCards()
+{
+    return {QVariantMap{{QStringLiteral("value"), QStringLiteral("/dev/dri/card1")},
+                        {QStringLiteral("text"), QStringLiteral("AMD Radeon RX 7800 XT")}},
+            QVariantMap{{QStringLiteral("value"), QStringLiteral("/dev/dri/card2")},
+                        {QStringLiteral("text"), QStringLiteral("Intel UHD 770")}}};
+}
 
 QVariantMap screenOf(const ScreensDomain& screens, const char* name)
 {
@@ -224,7 +285,9 @@ private Q_SLOTS:
               QStringLiteral("ScreensArrangeTab.qml"), QStringLiteral("ScreensColorTab.qml"),
               QStringLiteral("GesturesEdgesTab.qml"), QStringLiteral("GesturesTouchpadSection.qml"),
               QStringLiteral("ValueListRow.qml"), QStringLiteral("WorkspacesPage.qml"),
-              QStringLiteral("WorkspacesBehaviorTab.qml"), QStringLiteral("WorkspacesNamedTab.qml")}) {
+              QStringLiteral("WorkspacesBehaviorTab.qml"), QStringLiteral("WorkspacesNamedTab.qml"),
+              QStringLiteral("ConfigurationRows.qml"), QStringLiteral("GraphicsTab.qml"),
+              QStringLiteral("HistoryHold.qml"), QStringLiteral("PluginsTab.qml")}) {
             QFile file(folder.filePath(name));
             QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(name));
             const QString text = QString::fromUtf8(file.readAll());
@@ -863,6 +926,282 @@ private Q_SLOTS:
         QQuickItem* const field = PageHost::findQuickItem(host.page, QStringLiteral("newWorkspaceName"));
         QVERIFY(field && field->setProperty("text", QStringLiteral("Code")));
         host.captureShots(QStringLiteral("workspaces-named-taken"), folder, 520);
+        host.verifyNoWarnings();
+    }
+
+    void graphicsTab()
+    {
+        QTemporaryDir dir;
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        GraphicsDomain graphics(&store, storyGraphicsCards());
+        PhosphorControl::ApplicationController app;
+        PageHost host;
+        host.loadExtension(QStringLiteral("GraphicsTab.qml"), QStringLiteral("compatibilityGraphics"), &graphics, &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        const auto item = [&host](const char* name) {
+            return PageHost::findQuickItem(host.page, QString::fromLatin1(name));
+        };
+        QTRY_VERIFY(item("primaryGpuControl"));
+        const QStringList anchors = manifestAnchorsForExtension(QStringLiteral("compatibilityGraphics"));
+        QCOMPARE(anchors.size(), 5);
+        host.verifyAnchors(anchors);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QVERIFY(item("xwaylandNote")->isVisible());
+        for (const char* name : {"xwaylandEnabled", "explicitSync"}) {
+            QQuickItem* const control = item(QByteArray(name).append("Control").constData());
+            QVERIFY2(control && control->property("checked").toBool(), name);
+            QVERIFY(control->setProperty("checked", false));
+            QVERIFY(QMetaObject::invokeMethod(control, "toggled"));
+            QCOMPARE(graphics.property(name), QVariant(false));
+        }
+        for (const QString& mode : {QStringLiteral("compositor"), QStringLiteral("unscaled"), QStringLiteral("app")}) {
+            QVERIFY(QMetaObject::invokeMethod(item("xwaylandScaleModeControl"), "picked", Q_ARG(QVariant, mode)));
+            QCOMPARE(graphics.xwaylandScaleMode(), mode);
+        }
+        QVERIFY(QMetaObject::invokeMethod(item("cursorHardwarePolicyControl"), "picked",
+                                          Q_ARG(QVariant, QStringLiteral("software"))));
+        QCOMPARE(graphics.cursorHardwarePolicy(), QStringLiteral("software"));
+        QQuickItem* const cards = item("primaryGpuControl");
+        QCOMPARE(cards->property("displayText").toString(), QStringLiteral("Automatic"));
+        QCOMPARE(cards->property("count").toInt(), 3);
+        QVERIFY(QMetaObject::invokeMethod(cards, "activated", Q_ARG(int, 2)));
+        QCOMPARE(graphics.primaryGpu(), QStringLiteral("/dev/dri/card2"));
+        QCOMPARE(cards->property("displayText").toString(), QStringLiteral("Intel UHD 770"));
+        // A card that is not there stays as it is in the file.
+        graphics.setPrimaryGpu(QStringLiteral("/dev/dri/card9"));
+        QCOMPARE(cards->property("displayText").toString(), QStringLiteral("/dev/dri/card9"));
+        for (const char* row : {"xwaylandEnabledRow", "explicitSyncRow", "cursorHardwarePolicyRow", "primaryGpuRow"}) {
+            QVERIFY2(item(row) && item(row)->property("modified").toBool(), row);
+            QVERIFY(QMetaObject::invokeMethod(item(row), "reset"));
+            QVERIFY2(!item(row)->property("modified").toBool(), row);
+        }
+        QVERIFY(!graphics.isDirty());
+        host.verifyNoWarnings();
+    }
+
+    void pluginsTab()
+    {
+        MockPhosphor phosphor;
+        QVERIFY(phosphor.start());
+        QTemporaryDir dir;
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        QString error;
+        QVERIFY(store.writeSectionObject(
+            QStringLiteral("plugins"),
+            {{QStringLiteral("disabled"), QJsonArray{QStringLiteral("history"), QStringLiteral("old-one")}},
+             {QStringLiteral("paths"), QJsonArray{QStringLiteral("/opt/one"), QStringLiteral("/opt/two")}}},
+            error));
+        PluginsDomain plugins(&store, phosphor.bridge.get());
+        PhosphorControl::ApplicationController app;
+        PageHost host;
+        host.loadExtension(QStringLiteral("PluginsTab.qml"), QStringLiteral("compatibilityPlugins"), &plugins, &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        const auto item = [&host](const char* name) {
+            return PageHost::findQuickItem(host.page, QString::fromLatin1(name));
+        };
+        const auto turn = [&item](const char* name, bool on) {
+            QQuickItem* const control = item(name);
+            return control && control->setProperty("checked", on) && QMetaObject::invokeMethod(control, "toggled");
+        };
+        QTRY_VERIFY(item("plugin2"));
+        const QStringList anchors = manifestAnchorsForExtension(QStringLiteral("compatibilityPlugins"));
+        QCOMPARE(anchors.size(), 5);
+        host.verifyAnchors(anchors);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        // The address of a limit opens its row.
+        QTRY_VERIFY(item("pluginLimits")->property("expanded").toBool());
+
+        // The plugins of Phosphor come first, then the one that only the file names.
+        QCOMPARE(item("plugin0")->property("text").toString(), QStringLiteral("Window tags"));
+        QCOMPARE(item("plugin1")->property("text").toString(), QStringLiteral("Focus history"));
+        QCOMPARE(item("plugin2")->property("text").toString(), QStringLiteral("old-one"));
+        QVERIFY(item("pluginControl0")->property("checked").toBool());
+        QVERIFY(!item("pluginControl1")->property("checked").toBool());
+        QVERIFY(turn("pluginControl0", false));
+        QVERIFY(turn("pluginControl1", true));
+        QCOMPARE(plugins.disabled(), (QStringList{QStringLiteral("old-one"), QStringLiteral("tags")}));
+
+        const auto slide = [&item](const char* name, double value) {
+            QQuickItem* const slider = item(name);
+            return slider && slider->setProperty("value", value) && QMetaObject::invokeMethod(slider, "moved");
+        };
+        QVERIFY(slide("pluginTimeoutControl", 250));
+        QCOMPARE(plugins.timeoutMs(), 250);
+        QVERIFY(slide("pluginMemoryCapControl", 32));
+        QCOMPARE(plugins.memoryCapMiB(), 32);
+        QVERIFY(QMetaObject::invokeMethod(item("pluginMemoryCapRow"), "reset"));
+        QCOMPARE(plugins.memoryCapMiB(), 16);
+
+        QVERIFY(!item("pluginError"));
+        phosphor.plugins.pluginList[0] = MockPlugins::plugin("tags", "Window tags", "line 3: no value");
+        QVERIFY(QMetaObject::invokeMethod(item("pluginsReload"), "clicked"));
+        QTRY_COMPARE(phosphor.plugins.reloads, 1);
+        QTRY_VERIFY(item("pluginError"));
+        QCOMPARE(item("pluginError")->property("text").toString(), QStringLiteral("Window tags: line 3: no value"));
+
+        // Without plugins the rows cannot change, and the folders stay.
+        QVERIFY(turn("pluginsEnabledControl", false));
+        QVERIFY(!plugins.enabled());
+        QTRY_VERIFY(!item("pluginControl0")->isEnabled());
+        QVERIFY(item("pluginFolderAdd")->isEnabled());
+
+        host.window->requestActivate();
+        QTRY_VERIFY(host.window->isActive());
+        QCOMPARE(item("pluginFolder0")->property("text").toString(), QStringLiteral("/opt/one"));
+        QVERIFY(QMetaObject::invokeMethod(item("pluginFolderRemove0"), "clicked"));
+        QCOMPARE(plugins.paths(), QStringList{QStringLiteral("/opt/two")});
+        item("pluginFolderRemove0")->forceActiveFocus(Qt::TabFocusReason);
+        QVERIFY(QMetaObject::invokeMethod(item("pluginFolderRemove0"), "clicked"));
+        QVERIFY(plugins.paths().isEmpty());
+        QTRY_VERIFY(item("pluginFolderAdd")->hasActiveFocus());
+        host.verifyNoWarnings();
+    }
+
+    void configurationRows()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("config.json"));
+        PhosphorConfigStore store(path);
+        ConfigurationDomain configuration(&store);
+        PhosphorControl::ApplicationController app;
+        PageHost host;
+        host.loadExtension(QStringLiteral("ConfigurationRows.qml"), QStringLiteral("compatibilityConfiguration"),
+                           &configuration, &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        const auto item = [&host](const char* name) {
+            return PageHost::findQuickItem(host.page, QString::fromLatin1(name));
+        };
+        QTRY_VERIFY(item("configImport"));
+        const QStringList anchors = manifestAnchorsForExtension(QStringLiteral("compatibilityConfiguration"));
+        QCOMPARE(anchors.size(), 3);
+        host.verifyAnchors(anchors);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QVERIFY(!item("configFileControl")->isEnabled());
+        QVERIFY(!item("configurationMistake")->isVisible());
+        QQuickItem* const reload = item("configWatchReloadControl");
+        QVERIFY(reload && reload->setProperty("checked", false));
+        QVERIFY(QMetaObject::invokeMethod(reload, "toggled"));
+        QVERIFY(!configuration.configWatchReload());
+        configuration.apply();
+        QTRY_VERIFY(item("configFileControl")->isEnabled());
+
+        // The test takes the address, so no program of the desktop opens.
+        UrlTaker taker;
+        QDesktopServices::setUrlHandler(QStringLiteral("file"), &taker, "take");
+        const auto restore = qScopeGuard([] {
+            QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
+        });
+        QVERIFY(QMetaObject::invokeMethod(item("configFileControl"), "clicked"));
+        QCOMPARE(taker.urls, QList<QUrl>{QUrl::fromLocalFile(path)});
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write("{\n  \"render\": tru\n}\n");
+        file.close();
+        QTRY_VERIFY(item("configurationMistake")->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(item("configurationMistakeOpen"), "clicked"));
+        QCOMPARE(taker.urls.size(), 2);
+
+        // The result of an import or an export shows until the user closes it.
+        const QString good = dir.filePath(QStringLiteral("good.json"));
+        QFile backup(good);
+        QVERIFY(backup.open(QIODevice::WriteOnly));
+        backup.write("{}");
+        backup.close();
+        QVERIFY(!item("configurationResult")->isVisible());
+        QVERIFY(!configuration.importConfigFromFile(path));
+        QTRY_VERIFY(item("configurationResult")->isVisible());
+        QCOMPARE(item("configurationResult")->property("kind").toString(), QStringLiteral("error"));
+        QVERIFY(configuration.importConfigFromFile(good));
+        QCOMPARE(item("configurationResult")->property("kind").toString(), QStringLiteral("success"));
+        QVERIFY(configuration.configWatchReload());
+        QTRY_VERIFY(!item("configurationMistake")->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(item("configurationResult"), "dismissed"));
+        QTRY_VERIFY(!item("configurationResult")->isVisible());
+        host.verifyNoWarnings();
+    }
+
+    void compatibilityPictures()
+    {
+        const QString folder = qEnvironmentVariable("PHOSPHOR_W3_SHOT_DIR");
+        if (folder.isEmpty()) {
+            return;
+        }
+        MockPhosphor phosphor;
+        QVERIFY(phosphor.start());
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("config.json"));
+        PhosphorConfigStore store(path);
+        PhosphorControl::ApplicationController app;
+        {
+            GraphicsDomain graphics(&store, storyGraphicsCards());
+            PageHost host;
+            host.loadExtension(QStringLiteral("GraphicsTab.qml"), QStringLiteral("compatibilityGraphics"), &graphics,
+                               &app);
+            QTRY_VERIFY(PageHost::findQuickItem(host.page, QStringLiteral("primaryGpuControl")));
+            host.captureShots(QStringLiteral("compatibility-graphics"), folder, 480);
+            host.captureShots(QStringLiteral("compatibility-graphics-card-list"), folder, 480,
+                              QStringLiteral("primaryGpuControl"));
+            graphics.setXwaylandEnabled(false);
+            graphics.setXwaylandScaleMode(QStringLiteral("unscaled"));
+            graphics.setPrimaryGpu(QStringLiteral("/dev/dri/card1"));
+            graphics.setCursorHardwarePolicy(QStringLiteral("software"));
+            host.captureShots(QStringLiteral("compatibility-graphics-changed"), folder, 480);
+            host.verifyNoWarnings();
+        }
+        {
+            PluginsDomain plugins(&store, phosphor.bridge.get());
+            PageHost host;
+            host.loadExtension(QStringLiteral("PluginsTab.qml"), QStringLiteral("compatibilityPlugins"), &plugins,
+                               &app);
+            QTRY_VERIFY(PageHost::findQuickItem(host.page, QStringLiteral("plugin1")));
+            plugins.setPluginDisabled(QStringLiteral("history"), true);
+            QVERIFY(plugins.addSearchPath(QStringLiteral("/usr/share/phosphor/plugins")));
+            host.captureShots(QStringLiteral("compatibility-plugins"), folder, 480);
+            QQuickItem* const limits = PageHost::findQuickItem(host.page, QStringLiteral("pluginLimits"));
+            QVERIFY(limits && limits->setProperty("expanded", true));
+            phosphor.plugins.pluginList[0] = MockPlugins::plugin("tags", "Window tags", "line 3: no value");
+            plugins.reloadPlugins();
+            QTRY_VERIFY(PageHost::findQuickItem(host.page, QStringLiteral("pluginError")));
+            host.captureShots(QStringLiteral("compatibility-plugins-limits-error"), folder, 640);
+            plugins.setEnabled(false);
+            host.captureShots(QStringLiteral("compatibility-plugins-off"), folder, 640);
+            phosphor.plugins.pluginList.clear();
+            plugins.discard();
+            plugins.reloadPlugins();
+            QTRY_VERIFY(!PageHost::findQuickItem(host.page, QStringLiteral("plugin0")));
+            QVERIFY(limits->setProperty("expanded", false));
+            host.captureShots(QStringLiteral("compatibility-plugins-none"), folder, 480);
+            host.verifyNoWarnings();
+        }
+        ConfigurationDomain configuration(&store);
+        PageHost host;
+        host.loadExtension(QStringLiteral("ConfigurationRows.qml"), QStringLiteral("compatibilityConfiguration"),
+                           &configuration, &app);
+        QTRY_VERIFY(PageHost::findQuickItem(host.page, QStringLiteral("configImport")));
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write("{}");
+        file.close();
+        QTRY_VERIFY(configuration.hasFile());
+        host.captureShots(QStringLiteral("compatibility-configuration"), folder, 360);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write("{\n  \"render\": tru\n}\n");
+        file.close();
+        QTRY_VERIFY(!configuration.fileMessage().isEmpty());
+        QVERIFY(!configuration.importConfigFromFile(path));
+        host.captureShots(QStringLiteral("compatibility-configuration-mistake"), folder, 420);
         host.verifyNoWarnings();
     }
 

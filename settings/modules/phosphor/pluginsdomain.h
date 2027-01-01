@@ -3,11 +3,12 @@
 
 #pragma once
 
-#include <PhosphorControl/PageController.h>
+#include <PhosphorControl/StagingDomain.h>
 
 #include <QPointer>
 #include <QString>
 #include <QStringList>
+#include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
 
@@ -17,11 +18,10 @@ class PhosphorConfigStore;
 class PhosphorIpcBridge;
 
 /**
- * Controller for the Plugins page (`phosphor:plugins`), editing the `plugins`
- * section of config.json (`enabled`, `paths`, `disabled`, `timeoutMs`,
- * `memoryCapMiB`) and inspecting live Luau plugins via `PluginsIpcTarget`.
+ * The section `plugins` of config.json, for the tab Plugins of the page Compatibility, and the plugins of a running
+ * Phosphor.
  */
-class PluginsPageController final : public PhosphorControl::PageController
+class PluginsDomain final : public PhosphorControl::StagingDomain
 {
     Q_OBJECT
     Q_PROPERTY(bool ipcConnected READ isIpcConnected NOTIFY ipcConnectedChanged)
@@ -34,12 +34,14 @@ class PluginsPageController final : public PhosphorControl::PageController
     Q_PROPERTY(int maxTimeoutMs READ maxTimeoutMs CONSTANT)
     Q_PROPERTY(int minMemoryCapMiB READ minMemoryCapMiB CONSTANT)
     Q_PROPERTY(int maxMemoryCapMiB READ maxMemoryCapMiB CONSTANT)
-    Q_PROPERTY(QVariantList livePlugins READ livePlugins NOTIFY liveStatusChanged)
-    Q_PROPERTY(QVariantMap liveStatus READ liveStatus NOTIFY liveStatusChanged)
+    /// The plugins that Phosphor found, and after them the ones that are off and that it did not find. Each has `id`,
+    /// `name` and `error`, which is empty for a plugin without one.
+    Q_PROPERTY(QVariantList plugins READ plugins NOTIFY pluginsChanged)
+    /// The defaults of the settings, by the names of the properties
+    Q_PROPERTY(QVariantMap defaults READ defaults CONSTANT)
 
 public:
-    PluginsPageController(const QString& id, PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
-                          QObject* parent = nullptr);
+    explicit PluginsDomain(PhosphorConfigStore* store, PhosphorIpcBridge* ipc = nullptr, QObject* parent = nullptr);
 
     [[nodiscard]] bool isIpcConnected() const noexcept;
 
@@ -47,13 +49,12 @@ public:
     void setEnabled(bool enabled);
 
     [[nodiscard]] QStringList paths() const;
+    /// False for an empty path and for one that the list has
     Q_INVOKABLE bool addSearchPath(const QString& path);
+    Q_INVOKABLE bool addFolder(const QUrl& folder);
     Q_INVOKABLE bool removeSearchPath(int index);
 
     [[nodiscard]] QStringList disabled() const;
-    Q_INVOKABLE bool addDisabledPlugin(const QString& pluginId);
-    Q_INVOKABLE bool removeDisabledPlugin(const QString& pluginId);
-    Q_INVOKABLE bool isPluginDisabled(const QString& pluginId) const;
     Q_INVOKABLE void setPluginDisabled(const QString& pluginId, bool disabled);
 
     [[nodiscard]] int timeoutMs() const noexcept;
@@ -67,14 +68,13 @@ public:
     [[nodiscard]] int minMemoryCapMiB() const noexcept;
     [[nodiscard]] int maxMemoryCapMiB() const noexcept;
 
-    [[nodiscard]] QVariantList livePlugins() const;
-    [[nodiscard]] QVariantMap liveStatus() const;
+    [[nodiscard]] QVariantList plugins() const;
+    [[nodiscard]] QVariantMap defaults() const;
 
-    Q_INVOKABLE void refreshStatus();
+    void refreshStatus();
     Q_INVOKABLE void reloadPlugins();
 
     [[nodiscard]] bool isDirty() const override;
-    [[nodiscard]] bool supportsReset() const override;
 
 public Q_SLOTS:
     void apply() override;
@@ -84,7 +84,7 @@ public Q_SLOTS:
 Q_SIGNALS:
     void ipcConnectedChanged();
     void valuesChanged();
-    void liveStatusChanged();
+    void pluginsChanged();
 
 private:
     struct PluginsState
@@ -106,7 +106,8 @@ private:
     QPointer<PhosphorIpcBridge> m_ipc;
     PluginsState m_saved;
     PluginsState m_staged;
-    QVariantMap m_liveStatus;
+    QVariantMap m_defaults;
+    /// As the compositor gives them
     QVariantList m_livePlugins;
     quint64 m_statusGen = 0;
     bool m_dirty = false;

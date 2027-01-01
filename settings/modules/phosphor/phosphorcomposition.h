@@ -19,30 +19,29 @@ class AboutPageController;
 class AccessibilityPageController;
 class AppearancePageController;
 class BindsPageController;
-class CompatibilityPageController;
+class ConfigurationDomain;
 class DecorationsPageController;
 class EffectsPageController;
 class FocusPageController;
 class GesturesDomain;
+class GraphicsDomain;
 class WorkspacesPageController;
 class KeyboardPageController;
 class NightLightScreensDomain;
 class PhosphorConfigStore;
 class PhosphorIpcBridge;
-class PluginsPageController;
+class PluginsDomain;
 class PointerPageController;
 class PrivacyPageController;
 class ScreensDomain;
 class SessionPageController;
 class SharedDomain;
-class XwaylandPageController;
 
 /**
  * Owns one loaded instance of the `phosphor` control module for a host
- * ApplicationController. Creates the IPC bridge, config store, connection
- * notice, the tabs of the pages Screens and Gestures, and page controllers for Input, Cursor, Binds, Workspaces,
- * Decorations, Effects, Accessibility, XWayland, Session, Privacy, Plugins,
- * System and compatibility, and About.
+ * ApplicationController: the IPC bridge, the config store, the connection
+ * notice, the domains of the tabs and sections on pages of other modules, and
+ * the controllers of the pages of this module.
  */
 class PhosphorComposition final : public QObject
 {
@@ -64,17 +63,17 @@ public:
     [[nodiscard]] static QString appearancePageId();
     [[nodiscard]] static QString effectsPageId();
     [[nodiscard]] static QString accessibilityPageId();
-    [[nodiscard]] static QString xwaylandPageId();
     [[nodiscard]] static QString sessionPageId();
     [[nodiscard]] static QString privacyPageId();
-    [[nodiscard]] static QString pluginsPageId();
-    [[nodiscard]] static QString compatibilityPageId();
     [[nodiscard]] static QString aboutPageId();
     [[nodiscard]] static QString nightLightScreensExtensionId();
     [[nodiscard]] static QString screensArrangeExtensionId();
     [[nodiscard]] static QString screensColorExtensionId();
     [[nodiscard]] static QString gesturesEdgesExtensionId();
     [[nodiscard]] static QString gesturesTouchpadExtensionId();
+    [[nodiscard]] static QString compatibilityGraphicsExtensionId();
+    [[nodiscard]] static QString compatibilityPluginsExtensionId();
+    [[nodiscard]] static QString compatibilityConfigurationExtensionId();
 
 private:
     void refreshConnectionNotice();
@@ -99,11 +98,11 @@ private:
     AppearancePageController* m_appearance = nullptr;
     EffectsPageController* m_effects = nullptr;
     AccessibilityPageController* m_accessibility = nullptr;
-    XwaylandPageController* m_xwayland = nullptr;
     SessionPageController* m_session = nullptr;
     PrivacyPageController* m_privacy = nullptr;
-    PluginsPageController* m_plugins = nullptr;
-    CompatibilityPageController* m_compatibility = nullptr;
+    GraphicsDomain* m_graphics = nullptr;
+    PluginsDomain* m_plugins = nullptr;
+    ConfigurationDomain* m_configuration = nullptr;
     AboutPageController* m_about = nullptr;
     NightLightScreensDomain* m_nightLightScreens = nullptr;
 };

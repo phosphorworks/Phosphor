@@ -2,10 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # The `phosphor` control module: a plugin of the `control` seam that a
-# phosphor-control ModuleHost (Facet) loads. It exposes screens, keyboard, pointer,
-# focus, key bindings, gestures, workspaces, decorations, compositor effects,
-# accessibility, XWayland, session and power, privacy, plugins, system and
-# compatibility, and about pages backed by Phosphor's JSON config and live
+# phosphor-control ModuleHost (Facet) loads. It has pages of its own, and tabs and
+# sections on pages of other modules, for Phosphor's JSON config and live
 # PhosphorIpc socket.
 
 include("${PHOSPHOR_LIBS_CMAKE_DIR}/PhosphorSuite.cmake")
@@ -44,7 +42,7 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/AppearancePage.qml
         qml/BindsPage.qml
         qml/ChoiceRow.qml
-        qml/CompatibilityPage.qml
+        qml/ConfigurationRows.qml
         qml/DecorationsPage.qml
         qml/DeviceColumns.qml
         qml/EffectsPage.qml
@@ -53,6 +51,8 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/FocusPage.qml
         qml/GesturesEdgesTab.qml
         qml/GesturesTouchpadSection.qml
+        qml/GraphicsTab.qml
+        qml/HistoryHold.qml
         qml/IdleLockTab.qml
         qml/KeepSettingsDialog.qml
         qml/KeyboardPage.qml
@@ -61,7 +61,7 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/NumberField.qml
         qml/PageRow.qml
         qml/PickDialog.qml
-        qml/PluginsPage.qml
+        qml/PluginsTab.qml
         qml/PointerDevicesTab.qml
         qml/PointerLookTab.qml
         qml/PointerPage.qml
@@ -80,7 +80,6 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/WorkspacesBehaviorTab.qml
         qml/WorkspacesNamedTab.qml
         qml/WorkspacesPage.qml
-        qml/XwaylandPage.qml
 )
 foreach(_phosphor_qml_dep
     PhosphorControlQmlSharedplugin
@@ -113,8 +112,8 @@ add_library(phosphor_control_module_core STATIC
     bindspagecontroller.h
     commandtext.cpp
     commandtext.h
-    compatibilitypagecontroller.cpp
-    compatibilitypagecontroller.h
+    configurationdomain.cpp
+    configurationdomain.h
     decorationspagecontroller.cpp
     decorationspagecontroller.h
     effectspagecontroller.cpp
@@ -123,6 +122,10 @@ add_library(phosphor_control_module_core STATIC
     focuspagecontroller.h
     gesturesdomain.cpp
     gesturesdomain.h
+    graphicscards.cpp
+    graphicscards.h
+    graphicsdomain.cpp
+    graphicsdomain.h
     keyboardcatalog.cpp
     keyboardcatalog.h
     keyboardpagecontroller.cpp
@@ -140,8 +143,8 @@ add_library(phosphor_control_module_core STATIC
     phosphormodulelogging.h
     phosphorplacementhost.cpp
     phosphorplacementhost.h
-    pluginspagecontroller.cpp
-    pluginspagecontroller.h
+    pluginsdomain.cpp
+    pluginsdomain.h
     pointerlookdomain.cpp
     pointerlookdomain.h
     pointerpagecontroller.cpp
@@ -161,8 +164,6 @@ add_library(phosphor_control_module_core STATIC
     workspacespagecontroller.cpp
     workspacespagecontroller.h
     writablevalues.h
-    xwaylandpagecontroller.cpp
-    xwaylandpagecontroller.h
 )
 target_include_directories(phosphor_control_module_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(phosphor_control_module_core PRIVATE
@@ -176,6 +177,7 @@ target_link_libraries(phosphor_control_module_core
         PhosphorIpc::PhosphorIpc
         Qt6::Core
     PRIVATE
+        PhosphorFsLoader::PhosphorFsLoader
         Qt6::Gui
         PkgConfig::XKBCOMMON
         phosphor_config_checks

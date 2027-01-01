@@ -5,16 +5,18 @@
 #include <accessibilitypagecontroller.h>
 #include <appearancepagecontroller.h>
 #include <bindspagecontroller.h>
-#include <compatibilitypagecontroller.h>
+#include <configurationdomain.h>
 #include <decorationspagecontroller.h>
 #include <effectspagecontroller.h>
 #include <focuspagecontroller.h>
 #include <gesturesdomain.h>
+#include <graphicscards.h>
+#include <graphicsdomain.h>
 #include <keyboardcatalog.h>
 #include <keyboardpagecontroller.h>
 #include <phosphorconfigstore.h>
 #include <phosphoripcbridge.h>
-#include <pluginspagecontroller.h>
+#include <pluginsdomain.h>
 #include <pointerlookdomain.h>
 #include <pointerpagecontroller.h>
 #include <privacypagecontroller.h>
@@ -22,7 +24,6 @@
 #include <sessionpagecontroller.h>
 #include <startupdomain.h>
 #include <workspacespagecontroller.h>
-#include <xwaylandpagecontroller.h>
 
 #include "KeyboardData.h"
 
@@ -46,16 +47,19 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QList>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QSaveFile>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QUrl>
 
 #include <algorithm>
 #include <memory>
@@ -588,26 +592,121 @@ private Q_SLOTS:
         QCOMPARE(names.join(QLatin1Char(' ')), QStringLiteral("90 normal flipped-90 270 normal normal"));
     }
 
-    // Without a compositor, the check of the file finds the same mistakes as the compositor.
-    void theCheckWithoutTheCompositorFindsAWrongEntry()
+    void theConfigurationTellsWhatIsWrongInTheFile()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath(QStringLiteral("config.json"));
+        const auto save = [&path](const char* text) {
+            QSaveFile file(path);
+            return file.open(QIODevice::WriteOnly) && file.write(text) == static_cast<qint64>(qstrlen(text))
+                && file.commit();
+        };
+        PhosphorConfigStore store(path);
+        ConfigurationDomain configuration(&store);
+        QVERIFY(!configuration.hasFile());
+        QCOMPARE(configuration.fileMessage(), QString());
+
+        // A change in the editor of the user
+        QVERIFY(save("{\n  \"render\": {\n    \"explicitSync\": tru\n  }\n}\n"));
+        QTRY_COMPARE(configuration.fileMessage(),
+                     QStringLiteral("Line 3 of the file of Phosphor is not correct. Phosphor uses its last correct "
+                                    "values."));
+        QVERIFY(configuration.hasFile());
+        QVERIFY(save(R"({"binds": [{"combo": "Super+Foo", "action": "close"}]})"));
+        QTRY_COMPARE(configuration.fileMessage(),
+                     QStringLiteral("config.json: in the key binding \"Super+Foo\", combo is not a key combination. "
+                                    "Keeping the current value."));
+        QVERIFY(save(R"({"own": 1})"));
+        QTRY_COMPARE(configuration.fileMessage(), QString());
+
+        // The page opens with a faulty file.
+        QVERIFY(save("{"));
+        const ConfigurationDomain later(&store);
+        QVERIFY(!later.fileMessage().isEmpty());
+        QVERIFY(QFile::remove(path));
+        QTRY_VERIFY(!configuration.hasFile());
+        QTRY_COMPARE(configuration.fileMessage(), QString());
+    }
+
+    void graphicsCardsHaveTheirNames()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto write = [&dir](const QString& name, const QByteArray& text) {
+            const QString path = dir.filePath(name);
+            QFile file(path);
+            return QDir().mkpath(QFileInfo(path).path()) && file.open(QIODevice::WriteOnly)
+                && file.write(text) == text.size();
+        };
+        const auto card = [&write](const QString& name, const QByteArray& vendor, const QByteArray& device) {
+            return write(QStringLiteral("drm/%1/device/vendor").arg(name), vendor + '\n')
+                && write(QStringLiteral("drm/%1/device/device").arg(name), device + '\n');
+        };
+        QVERIFY(write(QStringLiteral("pci.ids"),
+                      "# A list\n"
+                      "1002  Advanced Micro Devices, Inc. [AMD/ATI]\n"
+                      "\t7480  Navi 33 [Radeon RX 7600]\n"
+                      "\t\t1002 747e  Navi 32 of a board\n"
+                      "\t747e  Navi 32 [Radeon RX 7800 XT]\n"
+                      "8086  Intel Corporation\n"
+                      "\t4680  AlderLake-S GT1 [UHD Graphics 770]\n"
+                      "\t9999  Plain\n"));
+        QVERIFY(card(QStringLiteral("card10"), "0x8086", "0x9999"));
+        QVERIFY(card(QStringLiteral("card1"), "0x1002", "0x747E"));
+        QVERIFY(card(QStringLiteral("card2"), "0x8086", "0x4680"));
+        QVERIFY(card(QStringLiteral("card3"), "0x8086", "0x4680"));
+        // The device of Intel is no device of AMD.
+        QVERIFY(card(QStringLiteral("card4"), "0x1002", "0x4680"));
+        QVERIFY(card(QStringLiteral("card1-DP-1"), "0x1002", "0x747e"));
+        QVERIFY(card(QStringLiteral("renderD128"), "0x1002", "0x747e"));
+        const auto texts = [](const QVariantList& cards) {
+            QStringList result;
+            for (const QVariant& one : cards) {
+                result.append(one.toMap().value(QStringLiteral("value")).toString() + QLatin1String(": ")
+                              + one.toMap().value(QStringLiteral("text")).toString());
+            }
+            return result;
+        };
+        QCOMPARE(
+            texts(graphicsCards(dir.filePath(QStringLiteral("drm")),
+                                {dir.filePath(QStringLiteral("none")), dir.filePath(QStringLiteral("pci.ids"))})),
+            (QStringList{QStringLiteral("/dev/dri/card1: AMD Radeon RX 7800 XT"),
+                         QStringLiteral("/dev/dri/card2: Intel UHD Graphics 770 (card2)"),
+                         QStringLiteral("/dev/dri/card3: Intel UHD Graphics 770 (card3)"),
+                         QStringLiteral("/dev/dri/card4: card4"), QStringLiteral("/dev/dri/card10: Intel Plain")}));
+        QCOMPARE(texts(graphicsCards(dir.filePath(QStringLiteral("drm")), {})).constFirst(),
+                 QStringLiteral("/dev/dri/card1: card1"));
+        QVERIFY(graphicsCards(dir.filePath(QStringLiteral("none")), {}).isEmpty());
+    }
+
+    void theListOfPluginsKeepsTheOnesThatAreOff()
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
         QString error;
-        QVERIFY(store.replaceRootDirect(
-            QJsonDocument::fromJson(R"({"binds": [{"combo": "Super+Foo", "action": "close"}], "own": 1})").object(),
-            QStringLiteral("test"), error));
-        CompatibilityPageController page(QStringLiteral("phosphor:compatibility"), &store, nullptr);
-        page.validateConfig();
-        QVERIFY(!page.validationValid());
-        QStringList messages;
-        for (const QVariant& line : page.validationDiagnostics()) {
-            messages.append(line.toMap().value(QLatin1String("message")).toString());
-        }
-        QVERIFY2(messages.contains(QStringLiteral("in the key binding \"Super+Foo\", combo is not a key combination.")),
-                 qPrintable(messages.join(QLatin1Char('\n'))));
-        QVERIFY(messages.contains(QStringLiteral("Unknown setting.")));
+        QVERIFY(store.writeSectionObject(QStringLiteral("plugins"),
+                                         {{QStringLiteral("disabled"), QJsonArray{QStringLiteral("history")}}}, error));
+        PluginsDomain plugins(&store);
+        const auto ids = [&plugins] {
+            QStringList result;
+            for (const QVariant& plugin : plugins.plugins()) {
+                result.append(plugin.toMap().value(QStringLiteral("id")).toString());
+            }
+            return result;
+        };
+        QCOMPARE(ids(), QStringList{QStringLiteral("history")});
+        // The user can change his mind before the save.
+        plugins.setPluginDisabled(QStringLiteral("history"), false);
+        QVERIFY(plugins.disabled().isEmpty());
+        QVERIFY(plugins.isDirty());
+        QCOMPARE(ids(), QStringList{QStringLiteral("history")});
+        plugins.apply();
+        QVERIFY(ids().isEmpty());
+        QVERIFY(plugins.addFolder(QUrl::fromLocalFile(QStringLiteral("/opt/my plugins/"))));
+        QCOMPARE(plugins.paths(), QStringList{QStringLiteral("/opt/my plugins")});
+        QVERIFY(!plugins.addFolder(QUrl(QStringLiteral("https://example.org/plugins"))));
     }
 
     void aSavedPageSendsNothing()
@@ -938,7 +1037,6 @@ private Q_SLOTS:
         cursorCtrl.setSize(32);
         cursorCtrl.setHideWhenTyping(true);
         cursorCtrl.setHideAfterInactiveMs(3000);
-        cursorCtrl.setHardwarePolicy(QStringLiteral("software"));
         cursorCtrl.setShakeToFind(true);
         QVERIFY(cursorCtrl.isDirty());
         QSignalSpy cursorApplySpy(&cursorCtrl, &PointerLookDomain::applyResult);
@@ -951,7 +1049,6 @@ private Q_SLOTS:
         QCOMPARE(mgr.data().cursor.size, 32);
         QCOMPARE(mgr.data().cursor.hideWhenTyping, true);
         QCOMPARE(mgr.data().cursor.hideAfterInactiveMs, 3000u);
-        QCOMPARE(mgr.data().cursor.hardwarePolicy, HardwareCursorPolicy::ForceSoftware);
         QCOMPARE(mgr.data().cursor.shakeToFind, true);
 
         // PointerLookDomain discard, resetToDefaults, sparse theme removal & unknown-key preservation.
@@ -1668,11 +1765,26 @@ private Q_SLOTS:
         QCOMPARE(PrivacyPageController(QStringLiteral("phosphor:privacy"), &store).screencastBlockAppIds(),
                  QStringList{QStringLiteral("org.keepassxc.KeePassXC")});
 
-        CompatibilityPageController compat(QStringLiteral("phosphor:compatibility"), &store, nullptr);
+        GraphicsDomain graphics(&store);
+        QVERIFY(!graphics.isDirty());
+        QVERIFY(graphics.xwaylandEnabled() && graphics.explicitSync());
+        QCOMPARE(graphics.defaults().size(), 5);
+        graphics.setPrimaryGpu(QStringLiteral("/dev/dri/card0"));
+        graphics.setExplicitSync(false);
+        graphics.setCursorHardwarePolicy(QStringLiteral("software"));
+        graphics.setXwaylandEnabled(false);
+        graphics.setXwaylandScaleMode(QStringLiteral("zero-scaling"));
+        QCOMPARE(graphics.xwaylandScaleMode(), QStringLiteral("unscaled"));
+        QVERIFY(graphics.isDirty());
+        QSignalSpy graphicsSpy(&graphics, &GraphicsDomain::valuesChanged);
+        graphics.apply();
+        QVERIFY(!graphics.isDirty());
+        QCOMPARE(graphicsSpy.count(), 0);
+
+        ConfigurationDomain compat(&store);
         QVERIFY(!compat.isDirty());
-        compat.setPrimaryGpu(QStringLiteral("/dev/dri/card0"));
-        compat.setExplicitSync(false);
         compat.setConfigWatchReload(false);
+        QVERIFY(compat.isDirty());
         compat.apply();
         QVERIFY(!compat.isDirty());
 
@@ -1694,6 +1806,10 @@ private Q_SLOTS:
         QCOMPARE(mgr.data().startup.xdgAutostart, false);
         QCOMPARE(mgr.data().privacy.screencastBlockAppIds.size(), 1);
         QCOMPARE(mgr.data().render.explicitSync, false);
+        QCOMPARE(mgr.data().render.primaryGpu, std::string("/dev/dri/card0"));
+        QCOMPARE(mgr.data().cursor.hardwarePolicy, HardwareCursorPolicy::ForceSoftware);
+        QCOMPARE(mgr.data().xwaylandEnabled, false);
+        QCOMPARE(mgr.data().xwaylandScaleMode, XwaylandScaleMode::Unscaled);
         QCOMPARE(mgr.data().configWatchReload, false);
 
         // About page controller
@@ -1701,7 +1817,7 @@ private Q_SLOTS:
         QVERIFY(!about.isDirty());
         QVERIFY(!about.version().isEmpty());
 
-        // Tier 1 controllers: Accessibility, XWayland, Session, Plugins, extended Decorations/Effects.
+        // Tier 1 controllers: Accessibility, Session, Plugins, extended Decorations/Effects.
         AccessibilityPageController a11y(QStringLiteral("phosphor:accessibility"), &store);
         QVERIFY(!a11y.isDirty());
         QCOMPARE(a11y.zoomFactor(), 1.0);
@@ -1736,38 +1852,6 @@ private Q_SLOTS:
         QCOMPARE(mgr.data().accessibility.grayscale, true);
         QCOMPARE(mgr.data().accessibility.reducedMotion, true);
 
-        XwaylandPageController xw(QStringLiteral("phosphor:xwayland"), &store);
-        QVERIFY(!xw.restartRequired());
-        xw.setEnabled(false);
-        QVERIFY(xw.restartRequired());
-        xw.setScaleMode(QStringLiteral("zero-scaling"));
-        QCOMPARE(xw.scaleMode(), QStringLiteral("unscaled"));
-        QSignalSpy xwValSpy(&xw, &XwaylandPageController::valuesChanged);
-        xw.apply();
-        QCOMPARE(xwValSpy.count(), 0);
-        QVERIFY(!xw.isDirty());
-        QVERIFY(xw.restartRequired());
-        QVERIFY(mgr.reload());
-        QCOMPARE(mgr.data().xwaylandEnabled, false);
-        QCOMPARE(mgr.data().xwaylandScaleMode, XwaylandScaleMode::Unscaled);
-
-        // Regression: discard must emit valuesChanged when restartRequired flips while staged matches reloaded.
-        xw.setEnabled(true);
-        {
-            QJsonObject xwObj;
-            QString err2;
-            QVERIFY(store.readSectionObject(QStringLiteral("xwayland"), xwObj, err2));
-            xwObj.insert(QLatin1String("enabled"), true);
-            QVERIFY(store.writeSectionObject(QStringLiteral("xwayland"), xwObj, err2));
-        }
-        xwValSpy.clear();
-        xw.discard();
-        QCOMPARE(xw.restartRequired(), false);
-        QCOMPARE(xwValSpy.count(), 1);
-        // Restore disabled/unscaled state for subsequent checks.
-        xw.setEnabled(false);
-        xw.apply();
-
         SessionPageController sess(QStringLiteral("phosphor:session"), &store, nullptr);
         QCOMPARE(sess.lockCommand(), QStringLiteral("lambentctl call lock.lock"));
         sess.setLockCommand(QStringLiteral("swaylock --image \"C:\\wall paper\\a\"\"\"b\" \"\""));
@@ -1785,11 +1869,11 @@ private Q_SLOTS:
         QCOMPARE(mgr.data().idleLockTimeoutSec, 180);
         QCOMPARE(mgr.data().idleDpmsTimeoutSec, 420);
 
-        PluginsPageController plugins(QStringLiteral("phosphor:plugins"), &store, nullptr);
+        PluginsDomain plugins(&store);
         plugins.setEnabled(false);
         QVERIFY(plugins.addSearchPath(QStringLiteral("/tmp/phosphor-extra-plugins")));
         QVERIFY(!plugins.addSearchPath(QStringLiteral("/tmp/phosphor-extra-plugins")));
-        QVERIFY(plugins.addDisabledPlugin(QStringLiteral("noisy-plugin")));
+        plugins.setPluginDisabled(QStringLiteral("noisy-plugin"), true);
         plugins.setTimeoutMs(250);
         plugins.setMemoryCapMiB(32);
         plugins.apply();
@@ -1952,38 +2036,17 @@ private Q_SLOTS:
             QCOMPARE(pSec.value(QLatin1String("customP")).toInt(), 3);
             QVERIFY(!pSec.contains(QLatin1String("screencastBlockAppIds")));
 
-            CompatibilityPageController compatCtrl(QStringLiteral("phosphor:compatibility"), &t2cStore, nullptr);
-            QSignalSpy gpuSpy(&compatCtrl, &CompatibilityPageController::gpuOptionsChanged);
-            compatCtrl.setPrimaryGpu(QStringLiteral("/dev/dri/card99"));
-            QCOMPARE(gpuSpy.count(), 1);
-            bool foundCustomGpu = false;
-            for (const QVariant& item : compatCtrl.gpuOptions()) {
-                if (item.toMap().value(QLatin1String("value")).toString() == QStringLiteral("/dev/dri/card99")) {
-                    foundCustomGpu = true;
-                }
-            }
-            QVERIFY(foundCustomGpu);
-            compatCtrl.setExplicitSync(false);
-            compatCtrl.apply();
-            compatCtrl.resetToDefaults();
-            compatCtrl.apply();
+            GraphicsDomain graphics(&t2cStore);
+            graphics.setExplicitSync(false);
+            graphics.apply();
+            graphics.resetToDefaults();
+            QVERIFY(graphics.isDirty());
+            graphics.apply();
             QJsonObject rSec;
             QVERIFY(t2cStore.readSectionObject(QStringLiteral("render"), rSec, err2));
             QCOMPARE(rSec.value(QLatin1String("customR")).toInt(), 4);
             QVERIFY(!rSec.contains(QLatin1String("explicitSync")));
-
-            // Offline validation catches invalid structured sections.
-            {
-                QVERIFY(t2cStore.mutateRoot(
-                    [](QJsonObject& root) {
-                        root.insert(QLatin1String("render"),
-                                    QJsonObject{{QLatin1String("directScanout"), QStringLiteral("bad")}});
-                    },
-                    QStringLiteral("bad"), err2));
-                compatCtrl.validateConfig();
-                QCOMPARE(compatCtrl.validationValid(), false);
-                QVERIFY(!compatCtrl.validationDiagnostics().isEmpty());
-            }
+            ConfigurationDomain compatCtrl(&t2cStore);
 
             // Invalid backup file is refused; valid backup file recovers a corrupt config.json!
             const QString badBackup = t2cDir.filePath(QStringLiteral("bad-backup.json"));
@@ -2008,8 +2071,9 @@ private Q_SLOTS:
                 f.write("{corrupt json");
             }
             QVERIFY(compatCtrl.importConfigFromFile(goodBackup));
-            QCOMPARE(compatCtrl.primaryGpu(), QStringLiteral("/dev/dri/card77"));
-            QCOMPARE(compatCtrl.explicitSync(), false);
+            const GraphicsDomain imported(&t2cStore);
+            QCOMPARE(imported.primaryGpu(), QStringLiteral("/dev/dri/card77"));
+            QCOMPARE(imported.explicitSync(), false);
         }
     }
 
@@ -2291,7 +2355,7 @@ private Q_SLOTS:
         BindsPageController bindsCtrl(QStringLiteral("phosphor:binds"), &store, &ipc);
         AccessibilityPageController a11yCtrl(QStringLiteral("phosphor:accessibility"), &store);
         SessionPageController sessionCtrl(QStringLiteral("phosphor:session"), &store, &ipc);
-        PluginsPageController pluginsCtrl(QStringLiteral("phosphor:plugins"), &store, &ipc);
+        PluginsDomain pluginsCtrl(&store, &ipc);
 
         ipc.start();
         QTRY_VERIFY_WITH_TIMEOUT(ipc.isConnected(), 2000);
@@ -2388,14 +2452,6 @@ private Q_SLOTS:
             QCOMPARE(inputStatus.value(QStringLiteral("cursorSize")).toInt(), 40);
             QVERIFY(router.invoke(QStringLiteral("input"), QStringLiteral("devices"), {}).isValid());
             QVERIFY(router.invoke(QStringLiteral("input"), QStringLiteral("cursorThemes"), {}).isValid());
-        }
-
-        // CompatibilityPageController live validation via config.validate IPC.
-        {
-            CompatibilityPageController liveCompat(QStringLiteral("phosphor:compatibility"), &store, &ipc);
-            liveCompat.validateConfig();
-            QTRY_VERIFY_WITH_TIMEOUT(!liveCompat.validationSummary().isEmpty(), 2000);
-            QCOMPARE(liveCompat.validationValid(), true);
         }
 
         ipc.stop();
@@ -2651,21 +2707,10 @@ private Q_SLOTS:
             QCOMPARE(normDeco.decorationTheme(), QString());
         }
 
-        // 3. Offline CompatibilityPageController validation accepts the Tier 2D keys without a warning,
-        //    and rejects invalid Tier 2D windows / newOutputFallback values.
+        // 3. The check of the file accepts the Tier 2D keys and the names that this test made up, and finds the wrong
+        //    values.
         {
-            CompatibilityPageController compat(QStringLiteral("phosphor:compatibility"), &store, nullptr);
-            compat.validateConfig();
-            QCOMPARE(compat.validationValid(), true);
-            // Only the names that this test made up, as the compositor reports them.
-            QStringList names;
-            for (const QVariant& line : compat.validationDiagnostics()) {
-                QCOMPARE(line.toMap().value(QStringLiteral("severity")).toString(), QStringLiteral("warning"));
-                names.append(line.toMap().value(QStringLiteral("path")).toString());
-            }
-            QCOMPARE(names,
-                     QStringList(
-                         {QStringLiteral("decorations.customUnknownDec"), QStringLiteral("windows.customUnknownWin")}));
+            QCOMPARE(ConfigurationDomain(&store).fileMessage(), QString());
 
             const QString badPath = dir.filePath(QStringLiteral("bad-tier2d.json"));
             QFile bf(badPath);
@@ -2676,10 +2721,9 @@ private Q_SLOTS:
             })json");
             bf.close();
             PhosphorConfigStore badStore(badPath);
-            CompatibilityPageController badCompat(QStringLiteral("phosphor:compatibility"), &badStore, nullptr);
-            badCompat.validateConfig();
-            QCOMPARE(badCompat.validationValid(), false);
-            QVERIFY(badCompat.validationDiagnostics().size() >= 3);
+            const QString message = ConfigurationDomain(&badStore).fileMessage();
+            QVERIFY2(message.startsWith(QLatin1String("bad-tier2d.json: ")), qPrintable(message));
+            QVERIFY2(message.contains(QLatin1String("2 more mistakes")), qPrintable(message));
         }
 
         // 4. Reverting newOutputFallback to defaults removes managed keys while preserving transform/unknown keys.
