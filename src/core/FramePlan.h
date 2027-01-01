@@ -385,6 +385,23 @@ struct WobblyMeshPixels
 {
     std::array<float, 16> posX{};
     std::array<float, 16> posY{};
+    RectI surfaceRect; ///< Where the main surface of the window is without the mesh. Empty for a mesh of one draw.
+    RectI oldPictureCrop; ///< The part without the mesh that shows the old picture of a morph (empty = no limit)
+
+    void translate(std::int32_t dx, std::int32_t dy) noexcept
+    {
+        for (std::size_t i = 0; i < posX.size(); ++i) {
+            posX[i] += static_cast<float>(dx);
+            posY[i] += static_cast<float>(dy);
+        }
+        surfaceRect = surfaceRect.isEmpty() ? surfaceRect : surfaceRect.translated(dx, dy);
+        oldPictureCrop = oldPictureCrop.isEmpty() ? oldPictureCrop : oldPictureCrop.translated(dx, dy);
+    }
+
+    /// The part of the mesh that holds @p rect, a rect without the mesh.
+    [[nodiscard]] WobblyMeshPixels partOf(const RectI& rect) const noexcept;
+    /// The pixels that a picture on the mesh can change. The control points hold a Bezier surface.
+    [[nodiscard]] RectI bounds() const noexcept;
 };
 
 /// Which picture of a crossfade a draw belongs to. See QuadDrawItem::crossfadeView.
@@ -428,7 +445,9 @@ struct QuadDrawItem
     BlurParams blur{};
     std::uint32_t blurClipRectOffset = 0; ///< Start index into OutputFramePlan::blurClipRectsPx
     std::uint32_t blurClipRectCount = 0; ///< Number of pixel clip rects (0 = use full dstPixels)
-    std::int32_t wobblyMeshIndex = -1; ///< Index into the wobblyMeshes of the pass when op == WobblySurface
+    /// Index into the wobblyMeshes of the pass. A WobblySurface has its own texture on the mesh. Another draw of a
+    /// crossfade is flat, and the renderer warps the mix of the crossfade.
+    std::int32_t wobblyMeshIndex = -1;
     std::int32_t customShaderIndex = -1; ///< Index into OutputFramePlan::customShaderDraws for custom shader ops
     std::int32_t quad3DIndex = -1; ///< Index into OutputFramePlan::quad3Ds when op == Quad3D
     std::int32_t bufferTransform = 0; ///< wl_output_transform 0..7
@@ -442,7 +461,8 @@ struct QuadDrawItem
     bool analyticShadow = true; ///< True -> render shadow with single-pass analytical erf shader
     bool isSoftwareCursor = false; ///< True for the compositor software cursor draw item
     /// The renderer mixes the old and the new picture of this view, and draws the result one time. One picture over the
-    /// other would show what is behind the window. The draws of the two pictures follow each other.
+    /// other would show what is behind the window. The draws of the two pictures follow each other. The surfaces of a
+    /// wobbling window are a crossfade without an old picture.
     ViewId crossfadeView;
     CrossfadePart crossfadePart = CrossfadePart::None;
     float crossfadeProgress = 1.0f; ///< The share of the new picture, from 0 to 1

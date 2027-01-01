@@ -542,10 +542,10 @@ bool Scene::setDrawnElsewhere(NodeId id, bool elsewhere)
     if (!h) {
         return false;
     }
+    // This changes no pixels alone, and the owner of the animation damages where the window is shown.
     if (hasNodeFlag(h->flags, NodeFlags::DrawnElsewhere) != elsewhere) {
         h->flags = static_cast<NodeFlags>(static_cast<std::uint16_t>(h->flags)
                                           ^ static_cast<std::uint16_t>(NodeFlags::DrawnElsewhere));
-        m_dirty = true;
     }
     return true;
 }

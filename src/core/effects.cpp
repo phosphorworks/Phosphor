@@ -488,8 +488,7 @@ void WobblyMesh::beginGrab(const RectI& geom, double pointerX, double pointerY, 
     if (!active || targetGeometry.isEmpty()) {
         init(view, geom, stiffness, drag);
     } else {
-        targetGeometry = geom;
-        fillRestPositions(geom, restX, restY);
+        rebase(geom);
     }
 
     // Anchor the control point closest to the pointer grab location.
@@ -525,6 +524,18 @@ void WobblyMesh::updateTarget(const RectI& newGeom) noexcept
         velY[grabIndex] = 0.0f;
     }
     active = true;
+}
+
+void WobblyMesh::rebase(const RectI& newGeom) noexcept
+{
+    const std::array<float, VertexCount> oldRestX = restX;
+    const std::array<float, VertexCount> oldRestY = restY;
+    targetGeometry = newGeom;
+    fillRestPositions(newGeom, restX, restY);
+    for (std::size_t i = 0; i < VertexCount; ++i) {
+        posX[i] += restX[i] - oldRestX[i];
+        posY[i] += restY[i] - oldRestY[i];
+    }
 }
 
 void WobblyMesh::endGrab() noexcept
@@ -658,6 +669,57 @@ RectI WobblyMesh::boundingBox() const noexcept
     return RectI::fromEdges(x0, y0, x1, y1);
 }
 
+void cutBicubic(std::array<float, 16>& points, float u0, float v0, float u1, float v1) noexcept
+{
+    // The blossom of a cubic gives the control points of each part of it.
+    const auto cut = [&points](std::size_t first, std::size_t step, float begin, float end) {
+        const std::array<float, 4> p{points[first], points[first + step], points[first + 2 * step],
+                                     points[first + 3 * step]};
+        const auto mix = [](float a, float b, float t) {
+            return a + (b - a) * t;
+        };
+        const auto blossom = [&](float r, float s, float t) {
+            const float a = mix(p[0], p[1], r);
+            const float b = mix(p[1], p[2], r);
+            const float c = mix(p[2], p[3], r);
+            return mix(mix(a, b, s), mix(b, c, s), t);
+        };
+        points[first] = blossom(begin, begin, begin);
+        points[first + step] = blossom(begin, begin, end);
+        points[first + 2 * step] = blossom(begin, end, end);
+        points[first + 3 * step] = blossom(end, end, end);
+    };
+    for (std::size_t i = 0; i < 4; ++i) {
+        cut(i * 4, 1, u0, u1);
+    }
+    for (std::size_t i = 0; i < 4; ++i) {
+        cut(i, 4, v0, v1);
+    }
+}
+
+WobblyMesh WobblyMesh::partOf(const RectI& rect, const RectI& surfaceRect) const noexcept
+{
+    WobblyMesh part = *this;
+    part.targetGeometry = rect;
+    if (surfaceRect.isEmpty() || rect == surfaceRect) {
+        return part;
+    }
+    const auto u = [&](std::int64_t x) {
+        return static_cast<float>(static_cast<double>(x - surfaceRect.x) / surfaceRect.width);
+    };
+    const auto v = [&](std::int64_t y) {
+        return static_cast<float>(static_cast<double>(y - surfaceRect.y) / surfaceRect.height);
+    };
+    cutBicubic(part.posX, u(rect.x), v(rect.y), u(rect.right64()), v(rect.bottom64()));
+    cutBicubic(part.posY, u(rect.x), v(rect.y), u(rect.right64()), v(rect.bottom64()));
+    return part;
+}
+
+RectI WobblyMesh::boundsOf(const RectI& rect, const RectI& surfaceRect) const noexcept
+{
+    return partOf(rect, surfaceRect).boundingBox();
+}
+
 void WobblyMesh::evaluateBicubic(float u, float v, float& outX, float& outY) const noexcept
 {
     std::array<float, 4> bu{};
@@ -679,8 +741,8 @@ void WobblyMesh::evaluateBicubic(float u, float v, float& outX, float& outY) con
     outY = y;
 }
 
-bool WobblyMesh::inverseEvaluate(double globalX, double globalY, double& outLocalGlobalX,
-                                 double& outLocalGlobalY) const noexcept
+bool WobblyMesh::inverseEvaluate(double globalX, double globalY, double& outLocalGlobalX, double& outLocalGlobalY,
+                                 bool mayBeOutside) const noexcept
 {
     if (!active || targetGeometry.isEmpty() || !std::isfinite(globalX) || !std::isfinite(globalY)) {
         return false;
@@ -691,10 +753,13 @@ bool WobblyMesh::inverseEvaluate(double globalX, double globalY, double& outLoca
         }
     }
     const RectI bbox = boundingBox();
-    if (bbox.isEmpty() || globalX < static_cast<double>(bbox.x) || globalY < static_cast<double>(bbox.y)
-        || globalX > static_cast<double>(bbox.right64()) || globalY > static_cast<double>(bbox.bottom64())) {
+    if (bbox.isEmpty()
+        || (!mayBeOutside
+            && (globalX < static_cast<double>(bbox.x) || globalY < static_cast<double>(bbox.y)
+                || globalX > static_cast<double>(bbox.right64()) || globalY > static_cast<double>(bbox.bottom64())))) {
         return false;
     }
+    const double limit = mayBeOutside ? 0.0 : 0.05;
 
     double u = std::clamp(
         (globalX - static_cast<double>(bbox.x)) / static_cast<double>(std::max<std::int32_t>(1, bbox.width)), 0.0, 1.0);
@@ -755,8 +820,8 @@ bool WobblyMesh::inverseEvaluate(double globalX, double globalY, double& outLoca
         if (!std::isfinite(du) || !std::isfinite(dv)) {
             return false;
         }
-        u = std::clamp(u - du, -0.05, 1.05);
-        v = std::clamp(v - dv, -0.05, 1.05);
+        u = std::clamp(u - du, -limit, 1.0 + limit);
+        v = std::clamp(v - dv, -limit, 1.0 + limit);
     }
 
     if (!std::isfinite(u) || !std::isfinite(v) || u < -1e-3 || u > 1.0 + 1e-3 || v < -1e-3 || v > 1.0 + 1e-3) {
@@ -771,12 +836,16 @@ bool WobblyMesh::inverseEvaluate(double globalX, double globalY, double& outLoca
     const double finalEx = static_cast<double>(finalX) - globalX;
     const double finalEy = static_cast<double>(finalY) - globalY;
     const double finalErrSq = finalEx * finalEx + finalEy * finalEy;
-    if (!std::isfinite(finalErrSq) || !(finalErrSq <= 0.25)) {
+    if (!std::isfinite(finalErrSq) || (!mayBeOutside && !(finalErrSq <= 0.25))) {
         return false;
     }
 
     outLocalGlobalX = static_cast<double>(targetGeometry.x) + uc * static_cast<double>(targetGeometry.width);
     outLocalGlobalY = static_cast<double>(targetGeometry.y) + vc * static_cast<double>(targetGeometry.height);
+    if (mayBeOutside) {
+        outLocalGlobalX -= finalEx;
+        outLocalGlobalY -= finalEy;
+    }
     return true;
 }
 

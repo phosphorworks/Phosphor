@@ -181,6 +181,7 @@ private Q_SLOTS:
     void renderTargetPoolExpiresIdleTargetsByTime();
     void crossfadesMixInAnOffscreenPassToo_data();
     void crossfadesMixInAnOffscreenPassToo();
+    void anOffscreenPassDrawsAWobblyMesh_data();
     void anOffscreenPassDrawsAWobblyMesh();
 };
 
@@ -442,8 +443,7 @@ void TestPhase14RenderGraph::chainedInverseHitTestingInCompositor()
     const SurfaceId subHit = comp.surfaceAt(220.0, 85.0, localX, localY, &hitView);
     QCOMPARE(subHit, childSurf);
 
-    // Stack Transform3D alongside Wobbly and verify hitTestNodeReverse inverts in strict reverse
-    // z-order (Wobbly in screen space first, then Transform3D).
+    // A wobbling window is drawn on its mesh without its Transform3D, so the hit test ignores that transform too.
     QVERIFY(comp.activeWobblyForView(sv.view) != nullptr);
     Transform3DState tr3dWithWobbly;
     tr3dWithWobbly.translateX = 100.0f;
@@ -451,17 +451,23 @@ void TestPhase14RenderGraph::chainedInverseHitTestingInCompositor()
     tr3dWithWobbly.active = true;
     comp.setViewTransform3D(sv.view, tr3dWithWobbly);
 
-    // (550, 250) lies inside the Wobbly screen lattice [200..600]. Wobbly^-1 keeps (550, 250) and
-    // Transform3D^-1 shifts to (450, 250), producing local (250, 150).
+    // (550, 250) lies inside the mesh at rest [200..600], which shows the local point (350, 150) there.
     const SurfaceId combinedHit = comp.surfaceAt(550.0, 250.0, localX, localY, &hitView);
     QCOMPARE(combinedHit, sv.surface);
     QCOMPARE(hitView, sv.view);
-    QVERIFY2(std::abs(localX - 250.0) < 0.5, qPrintable(QStringLiteral("combined localX=%1").arg(localX)));
+    QVERIFY2(std::abs(localX - 350.0) < 0.5, qPrintable(QStringLiteral("combined localX=%1").arg(localX)));
     QVERIFY2(std::abs(localY - 150.0) < 0.5, qPrintable(QStringLiteral("combined localY=%1").arg(localY)));
 
-    // (650, 250) lies outside Wobbly [200..600] in screen space even though Transform3D^-1(650) = 550.
-    // Because Wobbly^-1 runs first in screen space, this must miss.
+    // (650, 250) is outside the mesh [200..600], so it misses, although the transform alone would shift the window
+    // there.
     QVERIFY(!comp.surfaceAt(650.0, 250.0, localX, localY, &hitView).isValid());
+
+    // The back of a tilted window takes no input, but the mesh shows no tilt.
+    tr3dWithWobbly.translateX = 0.0f;
+    tr3dWithWobbly.rotateYDeg = 160.0f;
+    comp.setViewTransform3D(sv.view, tr3dWithWobbly);
+    QCOMPARE(comp.surfaceAt(550.0, 250.0, localX, localY, &hitView), sv.surface);
+    QVERIFY(std::abs(localX - 350.0) < 0.5);
 
     comp.shutdown();
 }
@@ -755,8 +761,16 @@ void TestPhase14RenderGraph::crossfadesMixInAnOffscreenPassToo()
     QVERIFY2(isNear(4, 60, 0, 255), qPrintable(image.pixelColor(4, 60).name()));
 }
 
+void TestPhase14RenderGraph::anOffscreenPassDrawsAWobblyMesh_data()
+{
+    QTest::addColumn<bool>("isOldPicture"); // The new picture of the morph is not in the pass.
+    QTest::newRow("one draw") << false;
+    QTest::newRow("the old picture alone") << true;
+}
+
 void TestPhase14RenderGraph::anOffscreenPassDrawsAWobblyMesh()
 {
+    QFETCH(bool, isOldPicture);
     Compositor comp;
     QVERIFY(comp.init(
         std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec("HEADLESS-1", 64, 64, 1.0, 0)})));
@@ -781,7 +795,6 @@ void TestPhase14RenderGraph::anOffscreenPassDrawsAWobblyMesh()
     pass.targetId = 1;
     pass.pixelWidth = 64;
     pass.pixelHeight = 64;
-    pass.clearColor = {0.0f, 0.0f, 1.0f, 1.0f};
     // Any texture that is one color. The first pass makes it.
     pass.clearColor = {1.0f, 0.0f, 0.0f, 1.0f};
     const std::unique_ptr<QRhiTexture> red(gpu.rhi()->newTexture(QRhiTexture::RGBA8, QSize(64, 64)));
@@ -805,6 +818,13 @@ void TestPhase14RenderGraph::anOffscreenPassDrawsAWobblyMesh()
     item.externalTextureId = redId;
     item.wobblyMeshIndex = 0;
     item.dstPixels = RectI{14, 14, 36, 36};
+    if (isOldPicture) {
+        item.op = DrawOpKind::ExternalTexture;
+        item.dstPixels = RectI{0, 0, 10, 10};
+        item.crossfadeView = ViewId::pack(1, 1);
+        item.crossfadePart = CrossfadePart::Old;
+        warped.wobblyMeshes.back().surfaceRect = item.dstPixels;
+    }
     warped.draws.push_back(item);
     auto& output = plan.outputPasses.emplace_back(comp.frameArena().resource());
     output.output = out;

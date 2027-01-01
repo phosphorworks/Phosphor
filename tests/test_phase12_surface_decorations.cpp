@@ -377,6 +377,7 @@ private Q_SLOTS:
     void singlePackAndPaddedOuterCanvasAndFrozenCloseGhost();
     void dualKawaseBackdropBlurTiledStaticAndFloatingLive();
     void multiPackChainAndLeadingStaticPrefixCacheAndPausedTime();
+    void aSecondPlanOfAFrameShowsTheSameTime();
     void scrollTabIndicatorsBarAndChipsModesAndClickHitTest();
     void unchangedFrameResolvesNoDecorationChain();
     void unchangedFrameTranslatesNoStageParams();
@@ -1500,9 +1501,12 @@ void Phase12SurfaceDecorationsTest::dualKawaseBackdropBlurTiledStaticAndFloating
     wobbly.animationsEnabled = true;
     wobbly.wobblyEnabled = true;
     rig.comp.setEffectsConfig(wobbly);
-    rig.comp.injectPointerMotionAbsolute(10, 320.0, 300.0);
+    rig.comp.injectPointerMotionAbsolute(10, 305.0, 310.0);
     QVERIFY(rig.comp.beginInteractiveMove(greenVid, 0x110 /* BTN_LEFT */));
     QVERIFY(rig.comp.activeWobblyForView(greenVid) != nullptr);
+    // The mesh stays behind the pointer, and the geometry of the window is not below the floating window any more.
+    rig.comp.injectPointerMotionAbsolute(20, 600.0, 310.0);
+    QVERIFY(rig.comp.views().hot(greenVid)->geometry.x > 450);
     rig.comp.focusView(floatVid);
     rig.comp.raiseView(floatVid);
     QVERIFY(rig.renderer.renderFrame(rig.comp, 40, /*forceRenderAll=*/true) >= 1u);
@@ -1510,9 +1514,26 @@ void Phase12SurfaceDecorationsTest::dualKawaseBackdropBlurTiledStaticAndFloating
     QImage imgWobbly;
     QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, imgWobbly));
     const QColor wobblyCenter = imgWobbly.pixelColor(430, 210);
-    QVERIFY2(std::abs(wobblyCenter.green() - floatCenter.green()) <= 3
-                 && std::abs(wobblyCenter.blue() - floatCenter.blue()) <= 3,
+    QVERIFY2(wobblyCenter.green() > 110 && wobblyCenter.green() > wobblyCenter.blue() + 50,
              qPrintable(wobblyCenter.name() + QStringLiteral(" and at rest ") + floatCenter.name()));
+    // A window that wobbles somewhere else needs one layer for itself, and none for the backdrop.
+    CommittedSurfaceHot& green = rig.comp.surfaces().hot(rig.comp.views().hot(greenVid)->surface)->committed;
+    green.hasColorDescription = true; // The mesh shader converts no colors, so the window needs a layer.
+    green.colorDescription = makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
+    rig.comp.injectPointerMotionAbsolute(30, 10.0, 470.0);
+    const auto isNearFloat = [&] {
+        return rig.comp.activeWobblyForView(greenVid)->boundingBox().outset(64).intersects(RectI{340, 140, 180, 140});
+    };
+    for (std::uint32_t frame = 48; frame < 2000 && isNearFloat(); frame += 8) {
+        QTest::qWait(8);
+        QVERIFY(rig.renderer.renderFrame(rig.comp, frame, /*forceRenderAll=*/true) >= 1u);
+    }
+    QVERIFY(!isNearFloat());
+    const std::uint64_t layersBefore = rig.renderer.stats().crossfadeLayers;
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 2000, /*forceRenderAll=*/true) >= 1u);
+    QCOMPARE(rig.renderer.stats().crossfadeLayers - layersBefore, std::uint64_t{1});
+    green.hasColorDescription = false;
+    green.colorDescription = {};
     rig.comp.endInteractiveGrab(false);
     rig.comp.setEffectsConfig(still);
     rig.comp.setViewGeometry(greenVid, RectI{300, 100, 260, 220});
@@ -1636,6 +1657,62 @@ void Phase12SurfaceDecorationsTest::multiPackChainAndLeadingStaticPrefixCacheAnd
     rig.surfaceCtrl.notifyActivity(rig.comp.currentMonotonicNs());
     (void)rig.renderer.renderFrame(rig.comp, 332, /*forceRenderAll=*/true);
     QVERIFY(rig.surfaceCtrl.isViewTimePaused(vid));
+}
+
+/// The renderer can plan a frame two times. The clock of an animated pack goes on by one step only.
+void Phase12SurfaceDecorationsTest::aSecondPlanOfAFrameShowsTheSameTime()
+{
+    TestRig rig;
+    QVERIFY(rig.init(640, 480));
+    QVERIFY(rig.waitForPackBaked(QStringLiteral("border-phosphor")));
+    PhosphorSurfaceShaders::DecorationProfile profile;
+    profile.chain = QStringList{QStringLiteral("border-phosphor")};
+    PhosphorSurfaceShaders::DecorationProfileTree tree;
+    tree.setOverride(QStringLiteral("window.tiled"), profile);
+    rig.surfaceCtrl.setDecorationTree(tree);
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 160, 0xFF101828u, "Clock"));
+    const auto clientGuard = qScopeGuard([&] {
+        client.destroyWindow(win);
+        client.disconnect();
+    });
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewGeometry(vid, RectI{180, 140, 220, 160});
+    rig.comp.setViewServerDecorations(vid, false);
+    rig.comp.focusView(vid);
+
+    struct Plans
+    {
+        bool expands = false; ///< Makes the damage full, so the renderer plans the frame again.
+        std::vector<std::pair<float, std::int32_t>> steps;
+    } plans;
+    const std::uint64_t stage = rig.renderer.addPassStage(
+        PassStageKind::Custom,
+        [](void* data, const Compositor&, FramePlan&, OutputFramePlan& plan) {
+            Plans& self = *static_cast<Plans*>(data);
+            if (!plan.customShaderDraws.empty()) {
+                self.steps.emplace_back(plan.customShaderDraws.front().timeDelta, plan.customShaderDraws.front().frame);
+            }
+            if (self.expands) {
+                plan.renderDamagePx.add(RectI{0, 0, plan.pixelWidth, plan.pixelHeight});
+            }
+        },
+        &plans);
+    // The real clock goes on between two plans.
+    for (std::uint32_t frame = 0; frame < 8; ++frame) {
+        plans.expands = frame == 7;
+        plans.steps.clear();
+        QTest::qSleep(16);
+        rig.surfaceCtrl.notifyActivity(rig.comp.currentMonotonicNs());
+        rig.comp.damageGlobalRect(RectI{180, 140, 220, 160});
+        QVERIFY(rig.renderer.renderFrame(rig.comp, frame * 16 + 1, /*forceRenderAll=*/false) >= 1u);
+    }
+    QVERIFY(rig.renderer.removePassStage(stage));
+    QCOMPARE(plans.steps.size(), std::size_t{2});
+    QVERIFY(plans.steps.front().first > 0.01f);
+    QCOMPARE(plans.steps.back(), plans.steps.front());
 }
 
 void Phase12SurfaceDecorationsTest::scrollTabIndicatorsBarAndChipsModesAndClickHitTest()

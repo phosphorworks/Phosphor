@@ -9,6 +9,7 @@
 #include <core/FramePlan.h>
 #include <gpu/DecorationThemePack.h>
 #include <gpu/GpuDevice.h>
+#include <gpu/HeadlessSwapchain.h>
 #include <gpu/Renderer.h>
 #include <gpu/SsdChromeCache.h>
 #include <ipc/EffectsIpcTarget.h>
@@ -28,6 +29,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QPolygonF>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
@@ -558,6 +560,21 @@ private Q_SLOTS:
     void aMorphOnTwoOutputsIsSolid();
     void aTiltedMorphStaysBehindANearerWindow();
     void aTiltedMorphThatIsTooLargeForALayerIsSolid();
+    void aTiltedMorphShowsThePartFromOutsideTheOutput();
+    void aPartOfAWobblyMeshIsTheSameSurface();
+    void aWobbleGoesWithTheWindow();
+    void aCroppedWindowWobblesInItsFrame();
+    void aWobbleKeepsItsLayerAtAFractionalScale();
+    void theOutputsOfASurfaceDoNotFollowTheWobble();
+    void aWindowThatAShaderDrawsIsNotOnItsMesh();
+    void eachOutputShowsAWobblingWindowInOneWay_data();
+    void eachOutputShowsAWobblingWindowInOneWay();
+    void aWobblingWindowHasTheShapeOfItsMesh_data();
+    void aWobblingWindowHasTheShapeOfItsMesh();
+    void aSubsurfaceOutsideOfAWobblingWindowIsRepainted_data();
+    void aSubsurfaceOutsideOfAWobblingWindowIsRepainted();
+    void theWholeWindowIsOnTheWobblyMesh_data();
+    void theWholeWindowIsOnTheWobblyMesh();
     void morphsThatOverlapShowEachOther();
     void theTwoPicturesOfAMorphFollowEachOther();
     void aMorphOfAWobblingWindowIsSolid_data();
@@ -764,6 +781,7 @@ struct MorphPixels
     OutputId out;
     std::uint32_t frameMs = 0;
     bool attached = false;
+    bool repaintsAll = false; ///< Each frame repaints all, and the buffers get no other care.
 
     ~MorphPixels()
     {
@@ -818,15 +836,51 @@ struct MorphPixels
     bool frame(std::uint64_t ms, bool all = false)
     {
         comp.setClockOverrideNs(kStartNs + ms * 1'000'000ULL);
-        return QTest::qWaitFor([&] {
-            return renderer.renderFrame(comp, ++frameMs, all) > 0;
-        });
+        const auto render = [&] {
+            return QTest::qWaitFor([&] {
+                return renderer.renderFrame(comp, ++frameMs, all || repaintsAll) > 0;
+            });
+        };
+        if (!all || repaintsAll) {
+            return render();
+        }
+        // A full repaint damages all of each other buffer. Repaint them too, or the next frames are also full.
+        if (!render()) {
+            return false;
+        }
+        all = false;
+        for (std::size_t buffer = 0; buffer < HeadlessSwapchain::BufferCount; ++buffer) {
+            for (const OutputId id : comp.outputs().ids()) {
+                const RectI& output = comp.outputs().hot(id)->logicalGeometry;
+                comp.damageGlobalRect(RectI{output.x, output.y, 1, 1});
+            }
+            if (!render()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     [[nodiscard]] QImage picture(OutputId of = {})
     {
         QImage image;
         return renderer.captureOutput(comp, of.isValid() ? of : out, image) ? image : QImage{};
+    }
+
+    /// True if a repaint of the whole outputs gives the pictures that the partial one gave.
+    bool fullRepaintIsTheSame(std::uint64_t ms)
+    {
+        std::vector<QImage> partial;
+        for (const OutputId id : comp.outputs().ids()) {
+            partial.push_back(picture(id));
+        }
+        if (!frame(ms, true)) {
+            return false;
+        }
+        std::size_t next = 0;
+        return std::ranges::all_of(comp.outputs().ids(), [&](OutputId id) {
+            return picture(id) == partial[next++];
+        });
     }
 
     [[nodiscard]] QPoint pixelAt(double x, double y) const
@@ -901,6 +955,31 @@ SolidCount countSolid(const QImage& image, std::uint32_t argb)
             const bool isWindow = difference(pixel, premultiplied(argb)) <= 1.0;
             count.window += isWindow ? 1 : 0;
             count.other += !isWindow && difference(pixel, premultiplied(0xFF0000FFu)) > 1.0 ? 1 : 0;
+        }
+    }
+    return count;
+}
+
+/// The pixels of a mix of the window and the background that are not at an edge of the window.
+int countSeeThrough(const QImage& image, const Premultiplied& window, const Premultiplied& background)
+{
+    const auto isBackground = [&](int x, int y) {
+        return x < 0 || y < 0 || x >= image.width() || y >= image.height()
+            || difference(image.pixel(x, y), background) <= 1.0;
+    };
+    int count = 0;
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            if (difference(image.pixel(x, y), window) <= 1.0 || isBackground(x, y)) {
+                continue;
+            }
+            bool isEdge = false;
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    isEdge |= isBackground(x + dx, y + dy);
+                }
+            }
+            count += isEdge ? 0 : 1;
         }
     }
     return count;
@@ -2540,20 +2619,30 @@ void Phase12EffectsTest::theTwoPicturesOfAMorphFollowEachOther()
 void Phase12EffectsTest::aMorphOfAWobblingWindowIsSolid_data()
 {
     QTest::addColumn<bool>("subsurfaceReachesOut"); // The snapshot is larger than the main surface then.
-    QTest::newRow("one surface") << false;
-    QTest::newRow("with a subsurface that reaches out") << true;
+    QTest::addColumn<bool>("hdr");
+    QTest::addColumn<bool>("colorDescription"); // The mesh shader does not convert colors.
+    QTest::newRow("one surface") << false << false << false;
+    QTest::newRow("with a subsurface that reaches out") << true << false << false;
+    QTest::newRow("hdr") << false << true << false;
+    QTest::newRow("color description") << false << false << true;
+    QTest::newRow("hdr, with a subsurface that reaches out") << true << true << false;
 }
 
 /// A window that the user dropped still wobbles when its tile moves it.
 void Phase12EffectsTest::aMorphOfAWobblingWindowIsSolid()
 {
     QFETCH(bool, subsurfaceReachesOut);
+    QFETCH(bool, hdr);
+    QFETCH(bool, colorDescription);
     MorphPixels scene;
     if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
         QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
     }
     QVERIFY(scene.init());
     Compositor& comp = scene.comp;
+    if (hdr) {
+        QVERIFY(comp.setOutputHdr(scene.out, true));
+    }
     TestToplevel win;
     QVERIFY(win.map(scene.client, comp, 240, 200, 0xFFCC3344u));
     ColorSurface sub;
@@ -2565,9 +2654,22 @@ void Phase12EffectsTest::aMorphOfAWobblingWindowIsSolid()
         QVERIFY(sub.show(scene.client, 80, 60, 0xFFCC3344u));
         scene.recolor(win, 0xFFCC3344u);
     }
+    if (colorDescription) {
+        for (const SurfaceId id : comp.surfaces().ids()) {
+            comp.surfaces().hot(id)->committed.hasColorDescription = true;
+            comp.surfaces().hot(id)->committed.colorDescription =
+                makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
+        }
+    }
     const ViewId vid = comp.views().ids().front();
     QVERIFY(comp.setViewGeometry(vid, RectI{80, 80, 240, 200}, false));
     QVERIFY(scene.frame(0, true));
+    const auto shownAt = [&](int x, int y) {
+        const QRgb pixel = scene.picture().pixel(x, y);
+        return Premultiplied{double(qRed(pixel)), double(qGreen(pixel)), double(qBlue(pixel)), 255.0};
+    };
+    const Premultiplied window = shownAt(200, 180);
+    const Premultiplied background = shownAt(600, 440);
     scene.animate();
     EffectsConfig fx = comp.effectsConfig();
     fx.wobblyEnabled = true;
@@ -2579,26 +2681,53 @@ void Phase12EffectsTest::aMorphOfAWobblingWindowIsSolid()
     comp.endInteractiveGrab(false);
     const RectI dropped = comp.views().hot(vid)->geometry;
     QVERIFY(comp.setViewGeometry(vid, RectI{dropped.x + 120, dropped.y + 60, 250, 210}, false));
-    int steps = 0;
-    for (const std::uint64_t ms : {48, 80, 112, 144}) {
+    int morphSteps = 0;
+    int laterSteps = 0;
+    for (const std::uint64_t ms : {48, 80, 112, 144, 240, 260, 280}) {
         QVERIFY(scene.frame(ms));
-        const LayoutCrossfadeState* const cf = comp.activeLayoutCrossfadeForView(vid);
-        QVERIFY(cf != nullptr);
-        if (!comp.activeWobblyForView(vid)) {
+        const bool inMorph = comp.activeLayoutCrossfadeForView(vid) != nullptr;
+        const WobblyMesh* const mesh = comp.activeWobblyForView(vid);
+        if (!mesh) {
             break;
         }
-        ++steps;
+        ++(inMorph ? morphSteps : laterSteps);
         const QImage image = scene.picture();
-        const WobblyMesh* const mesh = comp.activeWobblyForView(vid);
+        QVERIFY(scene.fullRepaintIsTheSame(ms));
         for (float v = 0.02f; v < 1.0f; v += 0.04f) {
             for (float u = 0.02f; u < 1.0f; u += 0.04f) {
                 float x = 0.0f;
                 float y = 0.0f;
                 mesh->evaluateBicubic(u, v, x, y);
                 const QRgb pixel = image.pixel(static_cast<int>(x), static_cast<int>(y));
-                QVERIFY2(difference(pixel, premultiplied(0xFFCC3344u)) <= 1.0,
-                         described(pixel, premultiplied(0xFFCC3344u)).constData());
+                QVERIFY2(difference(pixel, window) <= 1.0, described(pixel, window).constData());
             }
+        }
+        QCOMPARE(countSeeThrough(image, window, background), 0);
+        for (const float v : {0.4f, 0.7f, 0.95f}) {
+            for (const float u : {0.4f, 0.7f, 0.95f}) {
+                float x = 0.0f;
+                float y = 0.0f;
+                mesh->evaluateBicubic(u, v, x, y);
+                double localX = 0.0;
+                double localY = 0.0;
+                QVERIFY(comp.surfaceAt(x, y, localX, localY) == comp.views().hot(vid)->surface);
+                const CommittedSurfaceHot& committed = comp.surfaces().hot(comp.views().hot(vid)->surface)->committed;
+                QVERIFY2(std::abs(localX - u * committed.surfaceWidth) < 1.0
+                             && std::abs(localY - v * committed.surfaceHeight) < 1.0,
+                         qPrintable(QStringLiteral("%1 %2 at %3 %4 of %5x%6")
+                                        .arg(localX)
+                                        .arg(localY)
+                                        .arg(u)
+                                        .arg(v)
+                                        .arg(committed.surfaceWidth)
+                                        .arg(committed.surfaceHeight)));
+            }
+        }
+        if (!inMorph) {
+            // The wobble rests where the window is, and its end moves nothing.
+            const SurfaceHot* const surface = comp.surfaces().hot(comp.views().hot(vid)->surface);
+            QCOMPARE(mesh->targetGeometry, comp.scene().globalGeometry(surface->contentNode));
+            continue;
         }
         OutputDamageRing::DamageList full;
         full.add(RectI{0, 0, 640, 480});
@@ -2611,22 +2740,778 @@ void Phase12EffectsTest::aMorphOfAWobblingWindowIsSolid()
         const RectI warped = mesh->boundingBox().intersected(RectI{0, 0, 640, 480});
         int pictures = 0;
         for (std::size_t entry = 0; entry < list.size(); ++entry) {
-            if (list[entry].kind == NodeKind::Snapshot || list[entry].surface == comp.views().hot(vid)->surface) {
-                QCOMPARE(info[entry].shownRect, warped);
+            const bool isOld = list[entry].kind == NodeKind::Snapshot;
+            if (isOld || list[entry].surface == comp.views().hot(vid)->surface) {
+                // The old picture has the subsurface in it.
+                QCOMPARE(info[entry].shownRect.intersected(warped), warped);
+                QCOMPARE(info[entry].shownRect == warped, !(isOld && subsurfaceReachesOut));
                 ++pictures;
             }
         }
         QCOMPARE(pictures, 2);
-        if (!subsurfaceReachesOut) {
-            QCOMPARE(countSolid(image, 0xFFCC3344u).other, 0);
-        }
     }
-    QVERIFY(steps > 0);
+    QVERIFY(morphSteps > 0);
+    QVERIFY(laterSteps > 0);
     if (subsurface) {
         wl_subsurface_destroy(subsurface);
         wl_surface_destroy(sub.surface);
         sub.buffer.destroy();
     }
+    win.destroy();
+}
+
+void Phase12EffectsTest::aWobbleGoesWithTheWindow()
+{
+    WobblyMesh mesh;
+    mesh.init(ViewId{}, RectI{100, 50, 300, 200}, 0.15f, 0.8f);
+    mesh.active = true;
+    mesh.posX[5] += 9.0f;
+    mesh.posY[15] -= 7.0f;
+    mesh.rebase(RectI{400, 20, 600, 100});
+    for (std::size_t point = 0; point < WobblyMesh::VertexCount; ++point) {
+        QVERIFY(std::abs(mesh.posX[point] - mesh.restX[point] - (point == 5 ? 9.0f : 0.0f)) < 0.01f);
+        QVERIFY(std::abs(mesh.posY[point] - mesh.restY[point] + (point == 15 ? 7.0f : 0.0f)) < 0.01f);
+    }
+    QCOMPARE(mesh.restX[3], 1000.0f);
+    // A drag that leaves the surface goes on from its edge.
+    for (const bool mayBeOutside : {false, true}) {
+        double x = 0.0;
+        double y = 0.0;
+        QCOMPARE(mesh.inverseEvaluate(380.0, 70.0, x, y, mayBeOutside), mayBeOutside);
+        if (mayBeOutside) {
+            QVERIFY(std::abs(x - 380.0) < 1.5 && std::abs(y - 70.0) < 1.5);
+        }
+        float shownX = 0.0f;
+        float shownY = 0.0f;
+        mesh.evaluateBicubic(0.3f, 0.6f, shownX, shownY);
+        QVERIFY(mesh.inverseEvaluate(shownX, shownY, x, y, mayBeOutside));
+        QVERIFY(std::abs(x - 580.0) < 0.1 && std::abs(y - 80.0) < 0.1);
+    }
+}
+
+/// The client is late with a smaller size, and the crop shows only the frame of its surface.
+void Phase12EffectsTest::aCroppedWindowWobblesInItsFrame()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 300, 200, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{40, 40, 200, 200}, false));
+    comp.cropViewUntilLayoutCompletes(vid);
+    QVERIFY(comp.views().hot(vid)->croppedLateClient);
+    QVERIFY(scene.frame(0, true));
+    const auto windowWidth = [&](int y) {
+        const QImage image = scene.picture();
+        int width = 0;
+        for (int x = 0; x < image.width(); ++x) {
+            width += qRed(image.pixel(x, y)) > 150 ? 1 : 0;
+        }
+        return width;
+    };
+    QCOMPARE(windowWidth(140), 200);
+    scene.animate();
+    EffectsConfig fx = comp.effectsConfig();
+    fx.wobblyEnabled = true;
+    comp.setEffectsConfig(fx);
+    comp.injectPointerMotionAbsolute(10, 60.0, 60.0);
+    QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
+    QVERIFY(scene.frame(8));
+    QVERIFY(comp.views().hot(vid)->croppedLateClient);
+    QVERIFY(comp.activeWobblyForView(vid) != nullptr);
+    QVERIFY2(std::abs(windowWidth(140) - 200) <= 1, qPrintable(QString::number(windowWidth(140))));
+    comp.injectPointerMotionAbsolute(20, 260.0, 60.0);
+    QVERIFY(scene.frame(16));
+    const WobblyMesh* const mesh = comp.activeWobblyForView(vid);
+    QVERIFY(mesh != nullptr);
+    // The content of the surface from 0 to 200 of its 300 pixels is shown, wherever the mesh is.
+    for (const float u : {0.05f, 0.3f, 0.6f, 0.75f, 0.95f}) {
+        float x = 0.0f;
+        float y = 0.0f;
+        mesh->evaluateBicubic(u, 0.5f, x, y);
+        double localX = 0.0;
+        double localY = 0.0;
+        const SurfaceId hit = comp.surfaceAt(x, y, localX, localY);
+        QCOMPARE(hit.isValid(), u < 0.66f);
+        QCOMPARE(qRed(scene.picture().pixel(static_cast<int>(x), static_cast<int>(y))) > 150, u < 0.66f);
+        if (hit.isValid()) {
+            QVERIFY(std::abs(localX - u * 300.0) < 1.0);
+        }
+    }
+    // A morph shows more of the content than the frame at rest does, and the input goes with the picture.
+    comp.endInteractiveGrab(false);
+    const RectI dropped = comp.views().hot(vid)->geometry;
+    QVERIFY(comp.setViewGeometry(vid, RectI{dropped.x, dropped.y, 100, 200}, false));
+    comp.cropViewUntilLayoutCompletes(vid);
+    QVERIFY(scene.frame(24));
+    QVERIFY(comp.views().hot(vid)->croppedLateClient);
+    QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+    const WobblyMesh* const morphing = comp.activeWobblyForView(vid);
+    QVERIFY(morphing != nullptr);
+    const QImage image = scene.picture();
+    int beyondTheFrame = 0;
+    for (float u = 0.05f; u < 1.0f; u += 0.05f) {
+        float x = 0.0f;
+        float y = 0.0f;
+        morphing->evaluateBicubic(u, 0.5f, x, y);
+        const auto isWindow = [&](int at) {
+            return qRed(image.pixel(at, static_cast<int>(y))) > 150;
+        };
+        if (isWindow(static_cast<int>(x) - 3) != isWindow(static_cast<int>(x) + 3)) {
+            continue; // The edge
+        }
+        double localX = 0.0;
+        double localY = 0.0;
+        QCOMPARE(comp.surfaceAt(x, y, localX, localY).isValid(), isWindow(static_cast<int>(x)));
+        beyondTheFrame += isWindow(static_cast<int>(x)) && u * 300.0f > 101.0f ? 1 : 0;
+    }
+    QVERIFY(beyondTheFrame > 0);
+    win.destroy();
+}
+
+void Phase12EffectsTest::aWobbleKeepsItsLayerAtAFractionalScale()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init(1.25));
+    Compositor& comp = scene.comp;
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 121, 101, 0xFFCC3344u));
+    ColorSurface sub;
+    QVERIFY(sub.create(scene.client));
+    wl_subsurface* const subsurface =
+        wl_subcompositor_get_subsurface(scene.client.subcompositor, sub.surface, win.surface);
+    wl_subsurface_set_position(subsurface, 20, 20);
+    QVERIFY(sub.show(scene.client, 40, 30, 0xFF20E020u));
+    scene.recolor(win, 0xFFCC3344u);
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{20, 20, 121, 101}, false));
+    QVERIFY(scene.frame(0, true));
+    scene.animate();
+    EffectsConfig fx = comp.effectsConfig();
+    fx.wobblyEnabled = true;
+    comp.setEffectsConfig(fx);
+    comp.injectPointerMotionAbsolute(10, 40.0, 40.0);
+    QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
+    std::uint64_t allocations = 0;
+    for (int step = 0; step < 32; ++step) {
+        comp.injectPointerMotionAbsolute(20 + static_cast<std::uint32_t>(step), 41.0 + step, 41.0 + step / 3);
+        QVERIFY(scene.frame(8 + static_cast<std::uint64_t>(step) * 8));
+        // The first steps make a layer for each of the sizes.
+        if (step == 15) {
+            allocations = scene.renderer.renderTargetPool().allocationCount();
+        }
+    }
+    QCOMPARE(scene.renderer.renderTargetPool().allocationCount(), allocations);
+    wl_subsurface_destroy(subsurface);
+    wl_surface_destroy(sub.surface);
+    sub.buffer.destroy();
+    win.destroy();
+}
+
+void Phase12EffectsTest::theOutputsOfASurfaceDoNotFollowTheWobble()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 120, 100, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{20, 20, 120, 100}, false));
+    scene.animate();
+    EffectsConfig fx = comp.effectsConfig();
+    fx.wobblyEnabled = true;
+    comp.setEffectsConfig(fx);
+    comp.injectPointerMotionAbsolute(10, 30.0, 30.0);
+    QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
+    comp.injectPointerMotionAbsolute(20, 330.0, 130.0);
+    QVERIFY(scene.frame(8));
+    const RectI output{0, 0, 640, 480};
+    OutputDamageRing::DamageList full;
+    full.add(output);
+    auto list = comp.frameArena().makeVector<DrawListEntry>(64);
+    comp.scene().flatten(comp.scene().root(), output, list, RectI{}, FlattenCull::KeepDrawnElsewhere);
+    int surfaces = 0;
+    for (const VisibilityBasis basis : {VisibilityBasis::Shown, VisibilityBasis::Settled}) {
+        auto info = comp.frameArena().makeVector<DrawVisibilityInfo>(64);
+        OutputVisibilityResult result;
+        computeOutputVisibility(comp, scene.out, list, full, info, result, basis);
+        for (std::size_t entry = 0; entry < list.size(); ++entry) {
+            if (list[entry].surface == comp.views().hot(vid)->surface) {
+                QCOMPARE(info[entry].shownRect == comp.views().hot(vid)->geometry, basis == VisibilityBasis::Settled);
+                ++surfaces;
+            }
+        }
+    }
+    QCOMPARE(surfaces, 2);
+    win.destroy();
+}
+
+/// A decoration shader draws the main surface flat, so the subsurfaces and the input are flat too.
+void Phase12EffectsTest::aWindowThatAShaderDrawsIsNotOnItsMesh()
+{
+    // The same scene runs with partial and with full repaints, for the damage of each change.
+    std::vector<QImage> partial;
+    std::vector<QImage> full;
+    for (const bool repaintsAll : {false, true}) {
+        std::vector<QImage>& pictures = repaintsAll ? full : partial;
+        MorphPixels scene;
+        scene.repaintsAll = repaintsAll;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init());
+        Compositor& comp = scene.comp;
+        TestToplevel win;
+        win.windowGeometry = RectI{0, 0, 120, 100};
+        QVERIFY(win.map(scene.client, comp, 120, 100, 0xFFCC3344u));
+        ColorSurface sub;
+        QVERIFY(sub.create(scene.client));
+        wl_subsurface* const subsurface =
+            wl_subcompositor_get_subsurface(scene.client.subcompositor, sub.surface, win.surface);
+        wl_subsurface_set_position(subsurface, 100, 20); // It reaches out of the main surface.
+        QVERIFY(sub.show(scene.client, 80, 40, 0xFF20E020u));
+        scene.recolor(win, 0xFFCC3344u);
+        const ViewId vid = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{20, 20, 120, 100}, false));
+        QVERIFY(scene.frame(0, true));
+        // The shader takes the draw of the main surface out of the plan.
+        struct Shader
+        {
+            SurfaceId surface;
+            bool draws = false;
+        } shader{comp.views().hot(vid)->surface};
+        const std::uint64_t stage = scene.renderer.addPassStage(
+            PassStageKind::SurfaceDecoration,
+            [](void* data, const Compositor&, FramePlan&, OutputFramePlan& plan) {
+                const Shader& self = *static_cast<const Shader*>(data);
+                if (self.draws) {
+                    std::erase_if(plan.draws, [&](const QuadDrawItem& draw) {
+                        return draw.surface == self.surface;
+                    });
+                }
+            },
+            &shader);
+        scene.animate();
+        EffectsConfig fx = comp.effectsConfig();
+        fx.wobblyEnabled = true;
+        comp.setEffectsConfig(fx);
+        comp.injectPointerMotionAbsolute(10, 25.0, 25.0);
+        QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
+        comp.injectPointerMotionAbsolute(20, 365.0, 225.0);
+        const RectI geometry = comp.views().hot(vid)->geometry;
+        std::uint64_t ms = 8;
+        // The first frame after each change is right already.
+        for (const bool draws : {false, true, false}) {
+            shader.draws = draws;
+            for (std::size_t step = 0; step < HeadlessSwapchain::BufferCount + 2; ++step, ms += 8) {
+                QVERIFY(scene.frame(ms));
+                QVERIFY(comp.activeWobblyForView(vid) != nullptr);
+                QCOMPARE(comp.activeWobblyForView(vid)->isDrawnByShaderOn(comp.outputs().hot(scene.out)->bitIndex),
+                         draws);
+                pictures.push_back(scene.picture());
+                if (draws) {
+                    double localX = 0.0;
+                    double localY = 0.0;
+                    const SurfaceId hit = comp.surfaceAt(geometry.x + 150.0, geometry.y + 40.0, localX, localY);
+                    QVERIFY(hit.isValid() && hit != shader.surface);
+                    QVERIFY(std::abs(localX - 50.0) < 0.01 && std::abs(localY - 20.0) < 0.01);
+                    QCOMPARE(pictures.back().pixel(geometry.x + 150, geometry.y + 40), qRgb(0x20, 0xE0, 0x20));
+                }
+            }
+        }
+        QVERIFY(scene.renderer.removePassStage(stage));
+        wl_subsurface_destroy(subsurface);
+        wl_surface_destroy(sub.surface);
+        sub.buffer.destroy();
+        win.destroy();
+    }
+    QCOMPARE(partial.size(), full.size());
+    for (std::size_t i = 0; i < partial.size(); ++i) {
+        QVERIFY2(!partial[i].isNull() && partial[i] == full[i], qPrintable(QString::number(i)));
+    }
+}
+
+/// A shader can draw a window on one output only. Each output is right in the first frame, and the input goes with it.
+void Phase12EffectsTest::eachOutputShowsAWobblingWindowInOneWay_data()
+{
+    QTest::addColumn<bool>("isMirrored");
+    QTest::newRow("from the first output") << false;
+    QTest::newRow("from the second output") << true;
+}
+
+void Phase12EffectsTest::eachOutputShowsAWobblingWindowInOneWay()
+{
+    QFETCH(const bool, isMirrored); // The window starts on the output that is planned last.
+    std::vector<QImage> partial;
+    std::vector<QImage> full;
+    for (const bool repaintsAll : {false, true}) {
+        std::vector<QImage>& pictures = repaintsAll ? full : partial;
+        MorphPixels scene;
+        scene.repaintsAll = repaintsAll;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(1.0, /*twoOutputs=*/true));
+        Compositor& comp = scene.comp;
+        const std::vector<OutputId> outputs(comp.outputs().ids().begin(), comp.outputs().ids().end());
+        const OutputId start = isMirrored ? outputs[1] : outputs[0];
+        const OutputId other = isMirrored ? outputs[0] : outputs[1];
+        const auto moveTo = [&](std::uint32_t time, double x, double y) {
+            comp.injectPointerMotionAbsolute(time, isMirrored ? 1280.0 - x : x, y);
+        };
+        TestToplevel win;
+        win.windowGeometry = RectI{0, 0, 200, 120};
+        QVERIFY(win.map(scene.client, comp, 200, 120, 0xFFCC3344u));
+        ColorSurface sub;
+        QVERIFY(sub.create(scene.client));
+        wl_subsurface* const subsurface =
+            wl_subcompositor_get_subsurface(scene.client.subcompositor, sub.surface, win.surface);
+        wl_subsurface_set_position(subsurface, isMirrored ? -100 : 100, 60); // It reaches out of the main surface.
+        QVERIFY(sub.show(scene.client, 200, 100, 0xFF20E020u));
+        scene.recolor(win, 0xFFCC3344u);
+        const ViewId vid = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{isMirrored ? 660 : 420, 20, 200, 120}, false));
+        QVERIFY(scene.frame(0, true));
+        struct Shader
+        {
+            SurfaceId surface;
+            std::vector<OutputId> drawsOn;
+        } shader{comp.views().hot(vid)->surface, {}};
+        const std::uint64_t stage = scene.renderer.addPassStage(
+            PassStageKind::SurfaceDecoration,
+            [](void* data, const Compositor&, FramePlan&, OutputFramePlan& plan) {
+                const Shader& self = *static_cast<const Shader*>(data);
+                if (std::ranges::contains(self.drawsOn, plan.output)) {
+                    std::erase_if(plan.draws, [&](const QuadDrawItem& draw) {
+                        return draw.surface == self.surface;
+                    });
+                }
+            },
+            &shader);
+        scene.animate();
+        EffectsConfig fx = comp.effectsConfig();
+        fx.wobblyEnabled = true;
+        comp.setEffectsConfig(fx);
+
+        std::uint64_t ms = 8;
+        // Renders a frame. Each output has the subsurface in the place that its own shader gives, for the input too.
+        const auto isRight = [&](const std::vector<OutputId>& flatOn) {
+            const bool isRendered = scene.frame(ms);
+            ms += 8;
+            const WobblyMesh* const mesh = comp.activeWobblyForView(vid);
+            if (!isRendered || mesh == nullptr) {
+                return false;
+            }
+            for (const OutputId id : outputs) {
+                const OutputHot& output = *comp.outputs().hot(id);
+                if (mesh->isDrawnByShaderOn(output.bitIndex) != std::ranges::contains(flatOn, id)) {
+                    return false;
+                }
+                const QImage image = scene.picture(id);
+                pictures.push_back(image);
+                if (image.isNull()) {
+                    return false;
+                }
+                const auto isSub = [&](int x, int y) {
+                    return image.pixel(x, y) == qRgb(0x20, 0xE0, 0x20);
+                };
+                for (int y = 4; y < image.height() - 4; y += 7) {
+                    for (int x = 4; x < image.width() - 4; x += 7) {
+                        const bool shown = isSub(x, y);
+                        if (isSub(x - 3, y - 3) != shown || isSub(x + 3, y - 3) != shown || isSub(x - 3, y + 3) != shown
+                            || isSub(x + 3, y + 3) != shown) {
+                            continue; // The edge
+                        }
+                        double localX = 0.0;
+                        double localY = 0.0;
+                        const SurfaceId hit = comp.surfaceAt(output.logicalGeometry.x + x + 0.5,
+                                                             output.logicalGeometry.y + y + 0.5, localX, localY);
+                        if ((hit.isValid() && hit != shader.surface) != shown) {
+                            qWarning("output %u, %d ms: %d, %d", output.bitIndex, static_cast<int>(ms), x, y);
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        };
+
+        // Both surfaces are on both outputs. In the first frames, only the flat place of the main surface is.
+        moveTo(10, 430.0, 30.0);
+        QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
+        moveTo(20, 530.0, 230.0);
+        const std::vector<OutputId> none;
+        for (const std::vector<OutputId>& drawsOn :
+             {{start}, none, outputs, none, {start}, {other}, {start}, outputs}) {
+            shader.drawsOn = drawsOn;
+            for (int step = 0; step < 2; ++step) {
+                QVERIFY(isRight(drawsOn));
+            }
+        }
+        // The main surface leaves an output in the frame in which the shader ends. The old report of that output is
+        // void.
+        QVERIFY(comp.setWobblyMeshDrawnByShader(vid, start, false));
+        QVERIFY(comp.setWobblyMeshDrawnByShader(vid, other, std::nullopt));
+        QVERIFY(!comp.activeWobblyForView(vid)->isDrawnByShaderOn(comp.outputs().hot(other)->bitIndex));
+        // Only the subsurface is on the other output then, and that output follows the first one.
+        moveTo(30, 425.0, 230.0);
+        const auto mainIsOnTheOther = [&] {
+            const WobblyMesh* const mesh = comp.activeWobblyForView(vid);
+            return mesh && (isMirrored ? mesh->boundingBox().x < 640 : mesh->boundingBox().right64() > 640);
+        };
+        for (int step = 0; step < 300 && mainIsOnTheOther(); ++step, ms += 8) {
+            QVERIFY(scene.frame(ms));
+        }
+        moveTo(40, 425.0, 60.0);
+        QVERIFY(isRight(outputs));
+        QVERIFY(!mainIsOnTheOther());
+        QCOMPARE(comp.views().hot(vid)->geometry.intersects(comp.outputs().hot(other)->logicalGeometry), false);
+        for (const std::vector<OutputId>& drawsOn : {none, outputs, none, outputs}) {
+            shader.drawsOn = drawsOn;
+            for (int step = 0; step < 2; ++step) {
+                QVERIFY(isRight(drawsOn));
+            }
+        }
+        // The window leaves the other output, and nothing of it stays there.
+        moveTo(50, 150.0, 60.0);
+        for (int step = 0; step < 40; ++step) {
+            QVERIFY(scene.frame(ms));
+            ms += 8;
+            pictures.push_back(scene.picture(other));
+        }
+        QCOMPARE(pictures.back().pixel(isMirrored ? 629 : 10, 130), qRgb(0, 0, 0xFF));
+        QVERIFY(scene.renderer.removePassStage(stage));
+        wl_subsurface_destroy(subsurface);
+        wl_surface_destroy(sub.surface);
+        sub.buffer.destroy();
+        win.destroy();
+    }
+    QCOMPARE(partial.size(), full.size());
+    for (std::size_t i = 0; i < partial.size(); ++i) {
+        QVERIFY2(!partial[i].isNull() && partial[i] == full[i], qPrintable(QString::number(i)));
+    }
+}
+
+void Phase12EffectsTest::aPartOfAWobblyMeshIsTheSameSurface()
+{
+    WobblyMesh mesh;
+    mesh.init(ViewId{}, RectI{100, 50, 300, 200}, 0.15f, 0.8f);
+    for (std::size_t point = 0; point < WobblyMesh::VertexCount; ++point) {
+        mesh.posX[point] += static_cast<float>((point * 7) % 13);
+        mesh.posY[point] -= static_cast<float>((point * 5) % 11);
+    }
+    WobblyMesh part = mesh;
+    cutBicubic(part.posX, 0.2f, 0.3f, 0.7f, 0.9f);
+    cutBicubic(part.posY, 0.2f, 0.3f, 0.7f, 0.9f);
+    // The part of the part that is as large as the mesh. It goes outside of the part.
+    WobblyMesh back = part;
+    const auto whole = [](float begin, float end) {
+        return std::pair{-begin / (end - begin), (1.0f - begin) / (end - begin)};
+    };
+    const auto [u0, u1] = whole(0.2f, 0.7f);
+    const auto [v0, v1] = whole(0.3f, 0.9f);
+    cutBicubic(back.posX, u0, v0, u1, v1);
+    cutBicubic(back.posY, u0, v0, u1, v1);
+    for (float v = 0.0f; v <= 1.0f; v += 0.125f) {
+        for (float u = 0.0f; u <= 1.0f; u += 0.125f) {
+            float x = 0.0f;
+            float y = 0.0f;
+            float partX = 0.0f;
+            float partY = 0.0f;
+            mesh.evaluateBicubic(0.2f + 0.5f * u, 0.3f + 0.6f * v, x, y);
+            part.evaluateBicubic(u, v, partX, partY);
+            QVERIFY(std::abs(x - partX) < 0.01f && std::abs(y - partY) < 0.01f);
+            mesh.evaluateBicubic(u, v, x, y);
+            back.evaluateBicubic(u, v, partX, partY);
+            QVERIFY(std::abs(x - partX) < 0.05f && std::abs(y - partY) < 0.05f);
+        }
+    }
+}
+
+void Phase12EffectsTest::aWobblingWindowHasTheShapeOfItsMesh_data()
+{
+    QTest::addColumn<bool>("hdr");
+    QTest::addColumn<bool>("colorDescription");
+    QTest::newRow("sdr") << false << false;
+    QTest::newRow("hdr") << true << false;
+    QTest::newRow("color description") << false << true;
+}
+
+void Phase12EffectsTest::aWobblingWindowHasTheShapeOfItsMesh()
+{
+    QFETCH(bool, hdr);
+    QFETCH(bool, colorDescription);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    if (hdr) {
+        QVERIFY(comp.setOutputHdr(scene.out, true));
+    }
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 240, 200, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    if (colorDescription) {
+        SurfaceHot* const sh = comp.surfaces().hot(comp.views().hot(vid)->surface);
+        sh->committed.hasColorDescription = true;
+        sh->committed.colorDescription = makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
+    }
+    QVERIFY(comp.setViewGeometry(vid, RectI{40, 80, 240, 200}, false));
+    QVERIFY(scene.frame(0, true));
+    const QRgb color = scene.picture().pixel(100, 180);
+    scene.animate();
+    EffectsConfig fx = comp.effectsConfig();
+    fx.wobblyEnabled = true;
+    comp.setEffectsConfig(fx);
+    comp.injectPointerMotionAbsolute(10, 270.0, 270.0);
+    QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
+    comp.injectPointerMotionAbsolute(20, 420.0, 330.0);
+    QVERIFY(scene.frame(16));
+    const WobblyMesh* const mesh = comp.activeWobblyForView(vid);
+    QVERIFY(mesh != nullptr);
+    QPolygonF outline;
+    const auto add = [&](float u, float v) {
+        float x = 0.0f;
+        float y = 0.0f;
+        mesh->evaluateBicubic(u, v, x, y);
+        outline << QPointF(x, y);
+    };
+    for (int i = 0; i < 40; ++i) {
+        add(static_cast<float>(i) / 40.0f, 0.0f);
+    }
+    for (int i = 0; i < 40; ++i) {
+        add(1.0f, static_cast<float>(i) / 40.0f);
+    }
+    for (int i = 0; i < 40; ++i) {
+        add(1.0f - static_cast<float>(i) / 40.0f, 1.0f);
+    }
+    for (int i = 0; i < 40; ++i) {
+        add(0.0f, 1.0f - static_cast<float>(i) / 40.0f);
+    }
+    const QImage image = scene.picture();
+    int inside = 0;
+    int wrong = 0;
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            const bool isIn = outline.containsPoint(QPointF(x + 0.5, y + 0.5), Qt::OddEvenFill);
+            inside += isIn ? 1 : 0;
+            wrong += isIn != (image.pixel(x, y) == color) ? 1 : 0;
+        }
+    }
+    const RectI box = mesh->boundingBox();
+    QVERIFY(box.width * box.height > inside + 5000); // The mesh is far from a rectangle.
+    QVERIFY2(wrong < 1000, qPrintable(QString::number(wrong)));
+    comp.endInteractiveGrab(false);
+    win.destroy();
+}
+
+void Phase12EffectsTest::aSubsurfaceOutsideOfAWobblingWindowIsRepainted_data()
+{
+    QTest::addColumn<QString>("end");
+    QTest::newRow("at rest") << QStringLiteral("rest");
+    QTest::newRow("shaded") << QStringLiteral("shaded");
+    QTest::newRow("closed") << QStringLiteral("closed");
+    QTest::newRow("excluded") << QStringLiteral("excluded");
+}
+
+/// The bounds of the mesh do not hold a subsurface that reaches out of the main surface.
+void Phase12EffectsTest::aSubsurfaceOutsideOfAWobblingWindowIsRepainted()
+{
+    QFETCH(QString, end);
+    // The same scene runs two times. A full repaint between the partial frames would hide damage that is missing.
+    std::vector<QImage> partial;
+    std::vector<QImage> full;
+    for (const bool repaintsAll : {false, true}) {
+        std::vector<QImage>& pictures = repaintsAll ? full : partial;
+        MorphPixels scene;
+        scene.repaintsAll = repaintsAll;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init());
+        Compositor& comp = scene.comp;
+        TestToplevel win;
+        win.windowGeometry = RectI{0, 0, 120, 100};
+        QVERIFY(win.map(scene.client, comp, 120, 100, 0xFFCC3344u));
+        ColorSurface sub;
+        QVERIFY(sub.create(scene.client));
+        wl_subsurface* const subsurface =
+            wl_subcompositor_get_subsurface(scene.client.subcompositor, sub.surface, win.surface);
+        wl_subsurface_set_position(subsurface, 115, 20);
+        QVERIFY(sub.show(scene.client, 80, 60, 0xFF20E020u));
+        scene.recolor(win, 0xFFCC3344u);
+        const ViewId vid = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{20, 180, 120, 100}, false));
+        QVERIFY(scene.frame(0, true));
+        scene.animate();
+        EffectsConfig fx = comp.effectsConfig();
+        fx.wobblyEnabled = true;
+        comp.setEffectsConfig(fx);
+        comp.injectPointerMotionAbsolute(10, 25.0, 185.0);
+        QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
+        // The place of the subsurface without the mesh is outside the output, and the mesh follows late.
+        comp.injectPointerMotionAbsolute(20, 565.0, 185.0);
+        QVERIFY(comp.views().hot(vid)->geometry.x + 115 >= 640);
+        QVERIFY(scene.frame(8));
+        const QImage late = scene.picture();
+        QVERIFY(countSolid(late, 0xFF20E020u).window > 1000);
+        pictures.push_back(late);
+        double sumX = 0.0;
+        double sumY = 0.0;
+        int green = 0;
+        for (int y = 0; y < late.height(); ++y) {
+            for (int x = 0; x < late.width(); ++x) {
+                if (late.pixel(x, y) == qRgb(0x20, 0xE0, 0x20)) {
+                    sumX += x;
+                    sumY += y;
+                    ++green;
+                }
+            }
+        }
+        double localX = 0.0;
+        double localY = 0.0;
+        ViewId hitView;
+        const SurfaceId hit = comp.surfaceAt(sumX / green, sumY / green, localX, localY, &hitView);
+        QVERIFY(hit.isValid() && hit != comp.views().hot(vid)->surface);
+        QVERIFY(hitView == vid);
+        QVERIFY(localX > 10.0 && localX < 70.0 && localY > 10.0 && localY < 50.0);
+        // The mesh is still far from the new place when the wobble stops early.
+        comp.injectPointerMotionAbsolute(30, end == QStringLiteral("rest") ? 275.0 : 25.0, 185.0);
+        comp.endInteractiveGrab(false);
+        int steps = 0;
+        // The last pass shows the frame that ends the wobble.
+        std::uint64_t ms = 16;
+        for (; comp.activeWobblyForView(vid); ms += 8) {
+            QVERIFY(ms < 4000);
+            if (steps == 4 && end == QStringLiteral("shaded")) {
+                QVERIFY(comp.setViewShaded(vid, true));
+            } else if (steps == 4 && end == QStringLiteral("excluded")) {
+                QVERIFY(comp.setViewAnimationsExcluded(vid, true));
+            } else if (steps == 4 && end == QStringLiteral("closed")) {
+                wl_surface_attach(win.surface, nullptr, 0, 0);
+                wl_surface_commit(win.surface);
+                pumpWayland(scene.client.display, comp, 6);
+            }
+            QCOMPARE(comp.activeWobblyForView(vid) == nullptr, steps == 4 && end != QStringLiteral("rest"));
+            QVERIFY(scene.frame(ms));
+            pictures.push_back(scene.picture());
+            ++steps;
+        }
+        QVERIFY(end == QStringLiteral("rest") ? steps > 5 : steps == 5);
+        // Each buffer comes again, and none has a trail.
+        for (std::size_t buffer = 0; buffer < HeadlessSwapchain::BufferCount; ++buffer, ms += 8) {
+            comp.damageGlobalRect(RectI{0, 0, 1, 1});
+            QVERIFY(scene.frame(ms));
+            pictures.push_back(scene.picture());
+        }
+        wl_subsurface_destroy(subsurface);
+        wl_surface_destroy(sub.surface);
+        sub.buffer.destroy();
+        win.destroy();
+    }
+    QCOMPARE(partial.size(), full.size());
+    for (std::size_t i = 0; i < partial.size(); ++i) {
+        QVERIFY2(!partial[i].isNull() && partial[i] == full[i], qPrintable(QString::number(i)));
+    }
+}
+
+void Phase12EffectsTest::theWholeWindowIsOnTheWobblyMesh_data()
+{
+    QTest::addColumn<bool>("hdr");
+    QTest::newRow("sdr") << false;
+    QTest::newRow("hdr") << true;
+}
+
+/// A subsurface, for example a video, moves with the window around it. No morph runs here.
+void Phase12EffectsTest::theWholeWindowIsOnTheWobblyMesh()
+{
+    QFETCH(bool, hdr);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    if (hdr) {
+        QVERIFY(comp.setOutputHdr(scene.out, true));
+    }
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 240, 200, 0xFFCC3344u));
+    ColorSurface sub;
+    QVERIFY(sub.create(scene.client));
+    wl_subsurface* const subsurface =
+        wl_subcompositor_get_subsurface(scene.client.subcompositor, sub.surface, win.surface);
+    wl_subsurface_set_position(subsurface, 140, 120);
+    QVERIFY(sub.show(scene.client, 80, 60, 0xFF20E020u));
+    scene.recolor(win, 0xFFCC3344u);
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{80, 80, 240, 200}, false));
+    QVERIFY(scene.frame(0, true));
+    const QRgb windowColor = scene.picture().pixel(100, 100);
+    const QRgb subColor = scene.picture().pixel(260, 230);
+    QVERIFY(windowColor != subColor);
+    scene.animate();
+    EffectsConfig fx = comp.effectsConfig();
+    fx.wobblyEnabled = true;
+    comp.setEffectsConfig(fx);
+    comp.injectPointerMotionAbsolute(10, 100.0, 90.0);
+    QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
+    float farthest = 0.0f;
+    int hitsOfMain = 0;
+    int hitsOfSub = 0;
+    for (const std::uint64_t ms : {16, 32, 48, 64}) {
+        comp.injectPointerMotionAbsolute(static_cast<std::uint32_t>(10 + ms), 100.0 + 2.0 * static_cast<double>(ms),
+                                         90.0 + static_cast<double>(ms));
+        QVERIFY(scene.frame(ms));
+        const WobblyMesh* const mesh = comp.activeWobblyForView(vid);
+        QVERIFY(mesh != nullptr);
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
+        const QImage image = scene.picture();
+        QVERIFY(scene.fullRepaintIsTheSame(ms));
+        const auto colorAt = [&](float x, float y) {
+            float meshX = 0.0f;
+            float meshY = 0.0f;
+            mesh->evaluateBicubic(x / 240.0f, y / 200.0f, meshX, meshY);
+            // The pointer hits what the picture shows there.
+            double localX = 0.0;
+            double localY = 0.0;
+            const SurfaceId hit = comp.surfaceAt(meshX, meshY, localX, localY);
+            const bool isMain = hit == comp.views().hot(vid)->surface;
+            if (!hit.isValid() || std::abs(localX - (isMain ? x : x - 140.0f)) > 0.5
+                || std::abs(localY - (isMain ? y : y - 120.0f)) > 0.5) {
+                return qRgb(0, 0, 0);
+            }
+            ++(isMain ? hitsOfMain : hitsOfSub);
+            const RectI flat = comp.views().hot(vid)->geometry;
+            farthest = std::max(farthest, std::abs(meshX - (static_cast<float>(flat.x) + x)));
+            return image.pixel(static_cast<int>(meshX), static_cast<int>(meshY));
+        };
+        for (const auto& [x, y] : {std::pair{143.0f, 123.0f}, {217.0f, 123.0f}, {143.0f, 177.0f}, {180.0f, 150.0f}}) {
+            QCOMPARE(colorAt(x, y), subColor);
+        }
+        for (const auto& [x, y] : {std::pair{137.0f, 150.0f}, {180.0f, 117.0f}, {223.0f, 150.0f}, {180.0f, 183.0f}}) {
+            QCOMPARE(colorAt(x, y), windowColor);
+        }
+    }
+    QCOMPARE(hitsOfMain, 16);
+    QCOMPARE(hitsOfSub, 16);
+    QVERIFY(farthest > 8.0f); // A flat subsurface would miss its places.
+    comp.endInteractiveGrab(false);
+    wl_subsurface_destroy(subsurface);
+    wl_surface_destroy(sub.surface);
+    sub.buffer.destroy();
     win.destroy();
 }
 
@@ -3125,6 +4010,7 @@ void Phase12EffectsTest::aMorphOnTwoOutputsIsSolid()
         QCOMPARE(first.other, 0);
         QCOMPARE(next.other, 0);
         QVERIFY(first.window + next.window > 10'000);
+        QVERIFY(scene.fullRepaintIsTheSame(ms));
         onBoth |= first.window > 0 && next.window > 0;
     }
     QVERIFY(onBoth);
@@ -3205,6 +4091,40 @@ void Phase12EffectsTest::aTiltedMorphThatIsTooLargeForALayerIsSolid()
     const QRgb middle = scene.picture().pixel(320, 240);
     QVERIFY2(difference(middle, premultiplied(0xFFCC3344u)) <= 1.0,
              described(middle, premultiplied(0xFFCC3344u)).constData());
+    win.destroy();
+}
+
+/// The tilt moves a part of the window from the left of the output into it.
+void Phase12EffectsTest::aTiltedMorphShowsThePartFromOutsideTheOutput()
+{
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 160, 120, 0xFFCC3344u));
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{-100, 180, 240, 120}, false));
+    Transform3DState tr;
+    tr.view = vid;
+    tr.active = true;
+    tr.rotateYDeg = 60.0f;
+    comp.setViewTransform3D(vid, tr);
+    QVERIFY(scene.frame(0, true));
+    QCOMPARE(scene.picture().pixel(3, 240), qRgb(0xCC, 0x33, 0x44));
+    scene.animate();
+    QVERIFY(comp.setViewGeometry(vid, RectI{-100, 160, 240, 160}, false));
+    std::size_t targets = 0;
+    for (const std::uint64_t ms : {1, 20, 40, 60, 90, 120}) {
+        QVERIFY(scene.frame(ms));
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+        QCOMPARE(scene.picture().pixel(3, 240), qRgb(0xCC, 0x33, 0x44));
+        // The layer has a new size in each frame, and it replaces the last one.
+        targets = targets == 0 ? scene.renderer.renderTargetPool().size() : targets;
+        QCOMPARE(scene.renderer.renderTargetPool().size(), targets);
+    }
     win.destroy();
 }
 
@@ -4293,7 +5213,7 @@ void Phase12EffectsTest::windowGeometryEffectsCoverTheShadows()
     comp.endInteractiveGrab(false);
     QVERIFY(comp.setViewGeometry(vid, frame, /*interactive=*/false));
     pumpWayland(client.display, comp, 4);
-    // A crop draws only the frame, so the mesh of a grab during a crop rests on the frame.
+    // A crop shows only the frame, but the mesh still holds the whole surface.
     comp.cropViewUntilLayoutCompletes(vid);
     QVERIFY(comp.views().hot(vid)->croppedLateClient);
     comp.setClockOverrideNs(7'000'000'000ULL);
@@ -4301,7 +5221,7 @@ void Phase12EffectsTest::windowGeometryEffectsCoverTheShadows()
     QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
     mesh = comp.activeWobblyForView(vid);
     QVERIFY(mesh != nullptr);
-    QCOMPARE(mesh->targetGeometry, comp.views().hot(vid)->geometry);
+    QCOMPARE(mesh->targetGeometry, surfaceRectOf(comp.views().hot(vid)->geometry));
     comp.endInteractiveGrab(false);
     wl_surface_commit(win.surface);
     pumpWayland(client.display, comp, 4);

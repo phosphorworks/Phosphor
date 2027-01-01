@@ -1320,9 +1320,22 @@ bool Renderer::removePassStage(std::uint64_t stageId)
     return m_passStages.size() != before;
 }
 
-void Renderer::runRegisteredPassStages(const Compositor& compositor, FramePlan& framePlan,
-                                       OutputFramePlan& outputPlan) const
+void Renderer::runRegisteredPassStages(const Compositor& compositor, FramePlan& framePlan, OutputFramePlan& outputPlan)
 {
+    m_meshReports.clear();
+    const auto mainSurfaceOnMesh = [&](const QuadDrawItem& draw) -> ViewId {
+        if (draw.wobblyMeshIndex < 0 || isCustomShaderDrawOp(draw.op)) {
+            return {};
+        }
+        const ViewHot* const vh = compositor.views().hot(draw.crossfadeView);
+        return vh && draw.surface.isValid() && vh->surface == draw.surface ? draw.crossfadeView : ViewId{};
+    };
+    std::vector<ViewId> onMesh;
+    for (const QuadDrawItem& draw : outputPlan.draws) {
+        if (const ViewId view = mainSurfaceOnMesh(draw); view.isValid() && !std::ranges::contains(onMesh, view)) {
+            onMesh.push_back(view);
+        }
+    }
     if (m_surfaceAugmentCb) {
         m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, framePlan, outputPlan);
     }
@@ -1337,6 +1350,60 @@ void Renderer::runRegisteredPassStages(const Compositor& compositor, FramePlan& 
     }
     if (m_pointerAugmentCb) {
         m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outputPlan);
+    }
+    for (const WobblyMesh& mesh : compositor.activeWobblyMeshes()) {
+        MeshReport& report = m_meshReports.emplace_back(mesh.view);
+        if (std::ranges::contains(onMesh, mesh.view)) {
+            report.drawnByShader = !std::ranges::contains(outputPlan.draws, mesh.view, mainSurfaceOnMesh);
+        }
+    }
+}
+
+void Renderer::planOutput(Compositor& compositor, OutputId output, FramePlan& framePlan, OutputFramePlan& outputPlan,
+                          std::uint64_t bufferKey)
+{
+    const std::size_t offscreenCountBefore = framePlan.offscreenPasses.size();
+    compositor.buildOutputPlan(output, bufferKey, outputPlan);
+    if (!m_surfaceAugmentCb && !m_planAugmentCb && !m_pointerAugmentCb && m_passStages.empty()
+        && !compositor.hasWobblyMeshes()) {
+        return;
+    }
+    // A shader can make the damage larger, and then it can take over a window. Each of them needs a new plan.
+    for (int attempt = 0;; ++attempt) {
+        const bool wasFullDamage = outputPlan.hasFullDamage();
+        runRegisteredPassStages(compositor, framePlan, outputPlan);
+        const bool isFullNow = !wasFullDamage && outputPlan.hasFullDamage();
+        bool changesMesh = false;
+        if (!isFullNow) {
+            for (const MeshReport& report : m_meshReports) {
+                changesMesh |= compositor.setWobblyMeshDrawnByShader(report.view, output, report.drawnByShader);
+            }
+        }
+        if ((!isFullNow && !changesMesh) || attempt == 2) {
+            return;
+        }
+        if (isFullNow) {
+            // A surface-extent shader expanded partial damage to full output.
+            // Rebuild the plan with full output damage so undamaged windows and panels stay visible.
+            if (const OutputHot* const oh = compositor.outputs().hot(output)) {
+                compositor.damageGlobalRect(oh->logicalGeometry);
+            }
+        }
+        while (framePlan.offscreenPasses.size() > offscreenCountBefore) {
+            framePlan.offscreenPasses.pop_back();
+        }
+        outputPlan.draws.clear();
+        outputPlan.debugOverlays.clear();
+        outputPlan.staticBackdropDraws.clear();
+        outputPlan.wobblyMeshes.clear();
+        outputPlan.quad3Ds.clear();
+        outputPlan.needsDepthBuffer = false;
+        outputPlan.customShaderDraws.clear();
+        outputPlan.pointerTrailDraws.clear();
+        outputPlan.renderDamagePx.clear();
+        outputPlan.fbDamageClipsPx.clear();
+        outputPlan.clearDamagePx.clear();
+        compositor.buildOutputPlan(output, bufferKey, outputPlan);
     }
 }
 
@@ -2794,9 +2861,11 @@ void Renderer::emitDraw(QRhiCommandBuffer* cb, QRhiRenderPassDescriptor* rpDesc,
 
 QRhiShaderResourceBindings* Renderer::makeWobblySrb(const PreparedDraw& draw)
 {
-    QRhiTexture* const texture = draw.dmabufTex
-        ? draw.dmabufTex->texture.get()
-        : (draw.surfaceTex ? draw.surfaceTex->texture.get() : (draw.externalTex ? draw.externalTex->texture : nullptr));
+    QRhiTexture* const texture = draw.dmabufTex ? draw.dmabufTex->texture.get()
+        : draw.surfaceTex                       ? draw.surfaceTex->texture.get()
+        : draw.externalTex                      ? draw.externalTex->texture
+        : draw.offscreenSrc                     ? draw.offscreenSrc->texture.get()
+                                                : nullptr;
     if (!texture) {
         return nullptr;
     }
@@ -2847,8 +2916,10 @@ namespace {
 } // namespace
 
 std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& compositor,
-                                                          std::span<const QuadDrawItem> draws, const QSize& targetSize,
-                                                          const RectI& clip)
+                                                          std::span<const QuadDrawItem> draws,
+                                                          std::span<const WobblyMeshPixels> meshes,
+                                                          const QSize& targetSize, const RectI& clip, OutputId output,
+                                                          bool isHdr)
 {
     // An animation pack that took a draw over does the whole animation itself.
     const auto isIn = [](const QuadDrawItem& draw, ViewId view) {
@@ -2856,11 +2927,33 @@ std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& comp
             && !isCustomShaderDrawOp(draw.op);
     };
     // Two rounded shares of a color can miss it by one step in 8 bits.
-    const auto acquireLayer = [&](const QSize& size) -> PooledRenderTarget* {
+    // A layer with a key replaces the one of the last frame, whose size a morph can change in each frame.
+    const auto acquireLayer = [&](const QSize& size, OffscreenCacheKey key) -> PooledRenderTarget* {
         const int limit = m_device->rhi()->resourceLimit(QRhi::TextureSizeMax);
         return size.width() <= limit && size.height() <= limit
-            ? m_rtPool.acquire(m_device->rhi(), size, QRhiTexture::RGBA16F, m_frameSerial)
+            ? m_rtPool.acquireKeyed(m_device->rhi(), key, size, QRhiTexture::RGBA16F, m_frameSerial,
+                                    /*preserveContents=*/false, &m_device->deferredDestroy())
             : nullptr;
+    };
+    // The mesh shader draws one texture with square corners, and it converts no colors.
+    const auto fitsMeshShader = [&](const QuadDrawItem& draw) {
+        const ClientDmabufPool::ImportedEntry* const dmabuf =
+            draw.buffer.isValid() ? m_dmabufPool.entry(draw.buffer) : nullptr;
+        return draw.op == DrawOpKind::TexturedSurface && !hasRoundedCorners(draw.cornerRadiiPx) && !isHdr
+            && !(dmabuf && dmabuf->isYuv) && !(draw.hasColorDescription && !draw.colorDescription.isDefaultSrgb())
+            && draw.colorRepresentation.alphaMode == AlphaMode::PremultipliedElectrical;
+    };
+    const auto warpEachDraw = [&](Crossfade& fade, std::span<const QuadDrawItem> planned,
+                                  const WobblyMeshPixels& mesh) {
+        fade.ownLayer = false;
+        for (const QuadDrawItem& draw : planned) {
+            QuadDrawItem& warped = fade.flatDraws.emplace_back(draw);
+            fade.drawMeshes.push_back(mesh.partOf(draw.dstPixels));
+            if (draw.externalTextureId != 0 || fitsMeshShader(draw)) {
+                warped.op = DrawOpKind::WobblySurface;
+                warped.dstPixels = fade.drawMeshes.back().bounds();
+            }
+        }
     };
     struct SharedLayer
     {
@@ -2880,13 +2973,22 @@ std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& comp
         fade.begin = i;
         fade.progress = draws[i].crossfadeProgress;
         const bool isTilted = draws[i].op == DrawOpKind::Quad3D;
+        // A pack that took over the main surface moves it without this mesh, and the rest of the window stays flat.
+        const std::int32_t meshIndex = draws[i].op == DrawOpKind::WobblySurface ? -1 : draws[i].wobblyMeshIndex;
+        const bool isWarped = meshIndex >= 0 && static_cast<std::size_t>(meshIndex) < meshes.size()
+            && std::ranges::none_of(
+                                  draws,
+                                  [&](const QuadDrawItem& draw) {
+                                      return draw.crossfadeView == view && isCustomShaderDrawOp(draw.op);
+                                  });
+        fade.ownLayer = isTilted || isWarped;
         bool hasOld = false;
         const QuadDrawItem* firstNew = nullptr;
         for (; i < draws.size() && isIn(draws[i], view); ++i) {
             const QuadDrawItem& draw = draws[i];
-            // The tilt can move each pixel of the flat window into the clip.
+            // The tilt and the mesh can move each pixel of the flat window into the clip.
             fade.rect =
-                fade.rect.united(isTilted ? draw.dstPixels : croppedTo(draw, target.intersected(draw.dstPixels)));
+                fade.rect.united(fade.ownLayer ? draw.dstPixels : croppedTo(draw, target.intersected(draw.dstPixels)));
             if (draw.crossfadePart == CrossfadePart::Old) {
                 hasOld = true;
             } else if (!firstNew) {
@@ -2896,18 +2998,31 @@ std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& comp
             }
         }
         fade.end = i;
-        if (!firstNew) {
+        if (!firstNew && !isWarped) {
             continue; // The old picture alone has its share already.
         }
-        const bool needsLayer = hasOld || (!fade.newIsOneTexture && fade.progress < 1.0f);
+        const std::span<const QuadDrawItem> planned = draws.subspan(fade.begin, fade.end - fade.begin);
+        if (isWarped && planned.size() == 1 && firstNew && fade.progress >= 1.0f && fitsMeshShader(*firstNew)) {
+            warpEachDraw(fade, planned, meshes[static_cast<std::size_t>(meshIndex)]);
+            result.push_back(std::move(fade));
+            continue;
+        }
+        const bool needsLayer = hasOld || isWarped || (!fade.newIsOneTexture && fade.progress < 1.0f);
         if (!needsLayer || fade.rect.isEmpty()) {
+            fade.ownLayer = false;
             result.push_back(std::move(fade));
             continue;
         }
         const QSize rectSize(fade.rect.width, fade.rect.height);
         RectI at{0, 0, fade.rect.width, fade.rect.height};
-        if (isTilted) {
-            fade.layer = acquireLayer(rectSize);
+        if (fade.ownLayer) {
+            // At a fractional scale, a window that moves changes its size by one pixel and back. Each of these sizes
+            // has a layer that stays.
+            // A morph has a new size in each frame, so one layer is enough for it.
+            const bool keepsSize = isWarped && fade.progress >= 1.0f;
+            const auto variant =
+                static_cast<std::uint8_t>(keepsSize ? (rectSize.width() & 1) | ((rectSize.height() & 1) << 1) : 0);
+            fade.layer = acquireLayer(rectSize, OffscreenCacheKey{draws[fade.begin].node, output, variant});
             fade.place.size = rectSize;
         } else {
             for (SharedLayer& layer : layers) {
@@ -2920,7 +3035,7 @@ std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& comp
             }
             if (!fade.layer) {
                 at = fade.rect;
-                fade.layer = acquireLayer(targetSize);
+                fade.layer = acquireLayer(targetSize, {});
                 if (fade.layer) {
                     layers.push_back(SharedLayer{fade.layer, {at}});
                 }
@@ -2929,24 +3044,44 @@ std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& comp
         }
         if (!fade.layer) {
             // No memory is left for a layer. The old picture over the whole new one is the closest to the mix.
+            if (isWarped) {
+                fade.progress = 1.0f;
+                warpEachDraw(fade, planned, meshes[static_cast<std::size_t>(meshIndex)]);
+                result.push_back(std::move(fade));
+            }
             continue;
         }
-        fade.place.offset = QPoint(at.x - fade.rect.x, at.y - fade.rect.y);
-        fade.mixItem.op = isTilted ? DrawOpKind::Quad3D : DrawOpKind::OffscreenTexture;
+        if (!fade.ownLayer) {
+            fade.place.offset = QPoint(at.x - fade.rect.x, at.y - fade.rect.y);
+        }
+        fade.mixItem.op = isTilted ? DrawOpKind::Quad3D
+            : isWarped             ? DrawOpKind::WobblySurface
+                                   : DrawOpKind::OffscreenTexture;
         fade.mixItem.dstPixels = fade.rect;
         const auto width = static_cast<float>(fade.place.size.width());
         const auto height = static_cast<float>(fade.place.size.height());
         fade.mixItem.srcUv = {static_cast<float>(at.x) / width, static_cast<float>(at.y) / height,
                               static_cast<float>(at.right()) / width, static_cast<float>(at.bottom()) / height};
-        if (isTilted) {
+        if (isWarped) {
+            fade.mesh = meshes[static_cast<std::size_t>(meshIndex)].partOf(fade.rect);
+            fade.mixItem.dstPixels = fade.mesh.bounds();
+        }
+        if (fade.ownLayer) {
             fade.mixItem.quad3DIndex = draws[fade.begin].quad3DIndex;
             fade.mixItem.cropPixels = draws[fade.begin].cropPixels;
-            for (QuadDrawItem flat : draws.subspan(fade.begin, fade.end - fade.begin)) {
-                const SurfaceHot* const sh = compositor.surfaces().hot(flat.surface);
-                flat.op = flat.externalTextureId != 0   ? DrawOpKind::ExternalTexture
-                    : sh && sh->committed.isSinglePixel ? DrawOpKind::SolidRect
-                                                        : DrawOpKind::TexturedSurface;
-                flat.cropPixels = {};
+            for (QuadDrawItem flat : planned) {
+                if (isTilted) {
+                    const SurfaceHot* const sh = compositor.surfaces().hot(flat.surface);
+                    flat.op = flat.externalTextureId != 0   ? DrawOpKind::ExternalTexture
+                        : sh && sh->committed.isSinglePixel ? DrawOpKind::SolidRect
+                                                            : DrawOpKind::TexturedSurface;
+                }
+                flat.cropPixels =
+                    isWarped && flat.crossfadePart == CrossfadePart::Old ? fade.mesh.oldPictureCrop : RectI{};
+                if (!flat.cropPixels.isEmpty()) {
+                    flat.cropPixels = flat.cropPixels.translated(-fade.rect.x, -fade.rect.y);
+                }
+                flat.dstPixels = flat.dstPixels.translated(-fade.rect.x, -fade.rect.y);
                 fade.flatDraws.push_back(flat);
             }
         }
@@ -2962,19 +3097,23 @@ void Renderer::takeCrossfadeDraws(std::vector<Crossfade>& crossfades, std::vecto
     if (std::ranges::none_of(crossfades, &Crossfade::layer)) {
         return;
     }
-    const auto pushUbo = [&](const QuadDrawItem& item) {
+    const auto pushUbo = [&](const QuadDrawItem& item, const QSize& size, const WobblyMeshPixels& mesh) {
         const std::uint32_t slot = nextUboSlot++;
         const auto write = [&](const auto& params) {
             std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &params, sizeof(params));
         };
         if (item.op == DrawOpKind::Quad3D) {
             Quad3DParamsStd140 params{};
-            fillQuad3DParams(item, tilts[static_cast<std::size_t>(item.quad3DIndex)], targetSize.width(),
-                             targetSize.height(), params);
+            fillQuad3DParams(item, tilts[static_cast<std::size_t>(item.quad3DIndex)], size.width(), size.height(),
+                             params);
+            write(params);
+        } else if (item.op == DrawOpKind::WobblySurface) {
+            WobblyParamsStd140 params{};
+            fillWobblyParams(item, mesh, size.width(), size.height(), params);
             write(params);
         } else {
             QuadParamsStd140 params{};
-            fillQuadParams(item, targetSize.width(), targetSize.height(), params);
+            fillQuadParams(item, size.width(), size.height(), params);
             write(params);
         }
         return slot;
@@ -2997,14 +3136,14 @@ void Renderer::takeCrossfadeDraws(std::vector<Crossfade>& crossfades, std::vecto
             mix.blendEnabled = true;
             mix.quad3dBackfaceCull = fade->mixItem.op == DrawOpKind::Quad3D
                 && tilts[static_cast<std::size_t>(fade->mixItem.quad3DIndex)].backfaceCull;
-            mix.uboSlot = pushUbo(fade->mixItem);
+            mix.uboSlot = pushUbo(fade->mixItem, targetSize, fade->mesh);
             kept.push_back(mix);
-            if (!fade->newIsOneTexture) {
+            if (fade->fadesNewDraws()) {
                 fade->fadeItem.op = DrawOpKind::SolidRect;
-                fade->fadeItem.dstPixels = fade->rect;
+                fade->fadeItem.dstPixels = fade->drawRect();
                 fade->fadeItem.colorRgba = {0.0f, 0.0f, 0.0f, 1.0f};
                 fade->fadeItem.opacity = 1.0f - fade->progress;
-                fade->fadeUboSlot = pushUbo(fade->fadeItem);
+                fade->fadeUboSlot = pushUbo(fade->fadeItem, fade->drawSize(targetSize), fade->mesh);
             }
         }
         if (draw.item->crossfadePart == CrossfadePart::Old) {
@@ -3034,19 +3173,13 @@ void Renderer::encodeCrossfades(QRhiCommandBuffer* cb, const std::vector<Crossfa
             if (fade.layer != layer) {
                 continue;
             }
+            const QSize size = fade.drawSize(targetSize);
             const auto emit = [&](const PreparedDraw& draw) {
-                QRhiShaderResourceBindings* srb = nullptr;
-                if (draw.item->op == DrawOpKind::WobblySurface && !draw.useYuvShader && !draw.useColorShader) {
-                    srb = makeWobblySrb(draw);
-                    if (!srb) {
-                        return;
-                    }
-                }
-                emitDraw(cb, layer->renderPassDesc.get(), targetSize.width(), targetSize.height(), draw, srb, fade.rect,
+                emitDraw(cb, layer->renderPassDesc.get(), size.width(), size.height(), draw, nullptr, fade.drawRect(),
                          &fade.place);
             };
             std::ranges::for_each(fade.newDraws, emit);
-            if (!fade.newIsOneTexture) {
+            if (fade.fadesNewDraws()) {
                 PreparedDraw share;
                 share.item = &fade.fadeItem;
                 share.uboSlot = fade.fadeUboSlot;
@@ -3295,13 +3428,12 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         shared.opaque = false;
         return shared;
     };
-    // The draw without the tilt, when a layer takes it.
-    const auto inLayer = [](const QuadDrawItem& planned, std::size_t index,
-                            const std::vector<Crossfade>& crossfades) -> const QuadDrawItem& {
+    // The crossfade that has a draw of its own for this draw of the plan.
+    const auto replacedBy = [](std::size_t index, const std::vector<Crossfade>& crossfades) -> const Crossfade* {
         const auto fade = std::ranges::find_if(crossfades, [&](const Crossfade& candidate) {
             return !candidate.flatDraws.empty() && index >= candidate.begin && index < candidate.end;
         });
-        return fade == crossfades.end() ? planned : fade->flatDraws[index - fade->begin];
+        return fade == crossfades.end() ? nullptr : &*fade;
     };
     for (std::size_t p = 0; p < plan.offscreenPasses.size(); ++p) {
         const auto& off = plan.offscreenPasses[p];
@@ -3315,10 +3447,13 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         offSdrPlan.colorDescription = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
         const QSize offSize(off.pixelWidth, off.pixelHeight);
         offscreenCrossfades[p] =
-            planCrossfades(compositor, off.draws, offSize, RectI{0, 0, off.pixelWidth, off.pixelHeight});
+            planCrossfades(compositor, off.draws, off.wobblyMeshes, offSize,
+                           RectI{0, 0, off.pixelWidth, off.pixelHeight}, off.output, /*isHdr=*/false);
         QuadDrawItem shared;
         for (std::size_t drawIdx = 0; drawIdx < off.draws.size(); ++drawIdx) {
-            const QuadDrawItem& planned = off.draws[drawIdx];
+            const Crossfade* const fade = replacedBy(drawIdx, offscreenCrossfades[p]);
+            const QuadDrawItem& planned = fade ? fade->flatDraws[drawIdx - fade->begin] : off.draws[drawIdx];
+            const QSize drawSize = fade ? fade->drawSize(offSize) : offSize;
             const QuadDrawItem& item = withShare(planned, drawIdx, offscreenCrossfades[p], shared);
             PreparedDraw pd;
             pd.item = &planned;
@@ -3393,19 +3528,22 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 pd.useColorShader = wantColor;
                 const std::uint32_t slot = nextUboSlot++;
                 ColorParamsStd140 cParams{};
-                fillColorParams(uboItem, offSdrPlan, off.pixelWidth, off.pixelHeight, pd.useYuvShader, cParams,
+                fillColorParams(uboItem, offSdrPlan, drawSize.width(), drawSize.height(), pd.useYuvShader, cParams,
                                 pd.dmabufTex ? pd.dmabufTex->width : 0, pd.dmabufTex ? pd.dmabufTex->height : 0);
                 std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &cParams,
                             sizeof(cParams));
                 pd.uboSlot = slot;
             } else if (item.op == DrawOpKind::WobblySurface) {
-                if (item.wobblyMeshIndex < 0
-                    || static_cast<std::size_t>(item.wobblyMeshIndex) >= off.wobblyMeshes.size()) {
+                if (!fade
+                    && (item.wobblyMeshIndex < 0
+                        || static_cast<std::size_t>(item.wobblyMeshIndex) >= off.wobblyMeshes.size())) {
                     continue;
                 }
                 pd.uboSlot = nextUboSlot++;
                 WobblyParamsStd140 wParams{};
-                fillWobblyParams(uboItem, off.wobblyMeshes[static_cast<std::size_t>(item.wobblyMeshIndex)],
+                fillWobblyParams(uboItem,
+                                 fade ? fade->drawMeshes[drawIdx - fade->begin]
+                                      : off.wobblyMeshes[static_cast<std::size_t>(item.wobblyMeshIndex)],
                                  off.pixelWidth, off.pixelHeight, wParams);
                 std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(pd.uboSlot) * m_uboStride, &wParams,
                             sizeof(wParams));
@@ -3415,7 +3553,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                         || uboItem.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical)) {
                     uboItem.colorRgba = convertSolidColorForOutput(uboItem, offSdrPlan, /*effectiveHdr=*/false);
                 }
-                pd.uboSlot = pushUbo(uboItem, off.pixelWidth, off.pixelHeight);
+                pd.uboSlot = pushUbo(uboItem, drawSize.width(), drawSize.height());
             }
             list.push_back(pd);
         }
@@ -3568,10 +3706,13 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         std::uint16_t maxStaticBlurRadius = 0;
         po.draws.reserve(out.draws.size());
         const QSize sceneSize(out.pixelWidth, out.pixelHeight);
-        po.crossfades = planCrossfades(compositor, out.draws, sceneSize, out.renderDamagePx.extents());
+        po.crossfades = planCrossfades(compositor, out.draws, out.wobblyMeshes, sceneSize, out.renderDamagePx.extents(),
+                                       out.output, po.effectiveHdr);
         QuadDrawItem shared;
         for (std::size_t drawIdx = 0; drawIdx < out.draws.size(); ++drawIdx) {
-            const QuadDrawItem& planned = inLayer(out.draws[drawIdx], drawIdx, po.crossfades);
+            const Crossfade* const fade = replacedBy(drawIdx, po.crossfades);
+            const QuadDrawItem& planned = fade ? fade->flatDraws[drawIdx - fade->begin] : out.draws[drawIdx];
+            const QSize drawSize = fade ? fade->drawSize(sceneSize) : sceneSize;
             const QuadDrawItem& item = withShare(planned, drawIdx, po.crossfades, shared);
             PreparedDraw pd;
             pd.item = &planned;
@@ -3763,14 +3904,17 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     || (item.hasColorDescription && !item.colorDescription.isDefaultSrgb())
                     || item.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical);
             if (item.op == DrawOpKind::WobblySurface && !wobblyNeedsColorOrYuv) {
-                if (item.wobblyMeshIndex < 0
-                    || static_cast<std::size_t>(item.wobblyMeshIndex) >= out.wobblyMeshes.size()) {
+                if (!fade
+                    && (item.wobblyMeshIndex < 0
+                        || static_cast<std::size_t>(item.wobblyMeshIndex) >= out.wobblyMeshes.size())) {
                     continue;
                 }
                 const std::uint32_t slot = nextUboSlot++;
                 WobblyParamsStd140 wParams{};
-                fillWobblyParams(item, out.wobblyMeshes[static_cast<std::size_t>(item.wobblyMeshIndex)], out.pixelWidth,
-                                 out.pixelHeight, wParams);
+                fillWobblyParams(item,
+                                 fade ? fade->drawMeshes[drawIdx - fade->begin]
+                                      : out.wobblyMeshes[static_cast<std::size_t>(item.wobblyMeshIndex)],
+                                 out.pixelWidth, out.pixelHeight, wParams);
                 std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &wParams,
                             sizeof(wParams));
                 pd.uboSlot = slot;
@@ -3792,7 +3936,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 pd.useColorShader = wantColorShader;
                 const std::uint32_t slot = nextUboSlot++;
                 ColorParamsStd140 cParams{};
-                fillColorParams(uboItem, colorOutPlan, out.pixelWidth, out.pixelHeight, pd.useYuvShader, cParams,
+                fillColorParams(uboItem, colorOutPlan, drawSize.width(), drawSize.height(), pd.useYuvShader, cParams,
                                 pd.dmabufTex ? pd.dmabufTex->width : 0, pd.dmabufTex ? pd.dmabufTex->height : 0);
                 std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &cParams,
                             sizeof(cParams));
@@ -3803,7 +3947,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                         || uboItem.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical)) {
                     uboItem.colorRgba = convertSolidColorForOutput(uboItem, colorOutPlan, po.effectiveHdr);
                 }
-                pd.uboSlot = pushUbo(uboItem, out.pixelWidth, out.pixelHeight);
+                pd.uboSlot = pushUbo(uboItem, drawSize.width(), drawSize.height());
             }
             po.draws.push_back(pd);
         }
@@ -4986,7 +5130,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
     const bool gpuBusy = !forceRenderAll && !m_device->canStartNextFrame();
     bool deferredAnyOutputForGpuBusy = false;
 
-    compositor.outputs().forEach([&](OutputId outId, const OutputHot& oh, const OutputCold&) {
+    const auto prepareOutput = [&](OutputId outId, const OutputHot& oh) {
         if (!oh.enabled || oh.pixelWidth <= 0 || oh.pixelHeight <= 0) {
             return;
         }
@@ -5240,33 +5384,8 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             } else {
                 plan.outputPasses.emplace_back(compositor.frameArena().resource());
                 OutputFramePlan& outPlan = plan.outputPasses.back();
-                compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
+                planOutput(compositor, outId, plan, outPlan, slot->bufferKey);
                 if (m_surfaceAugmentCb || m_planAugmentCb || m_pointerAugmentCb || !m_passStages.empty()) {
-                    const bool wasFullDamage = outPlan.hasFullDamage();
-                    runRegisteredPassStages(compositor, plan, outPlan);
-                    if (!wasFullDamage && outPlan.hasFullDamage()) {
-                        // A surface-extent shader expanded partial damage to full output.
-                        // Rebuild the plan with full output damage so undamaged windows and panels stay visible.
-                        if (const OutputHot* const oh = compositor.outputs().hot(outId)) {
-                            compositor.damageGlobalRect(oh->logicalGeometry);
-                        }
-                        while (plan.offscreenPasses.size() > offscreenCountBefore) {
-                            plan.offscreenPasses.pop_back();
-                        }
-                        outPlan.draws.clear();
-                        outPlan.debugOverlays.clear();
-                        outPlan.staticBackdropDraws.clear();
-                        outPlan.wobblyMeshes.clear();
-                        outPlan.quad3Ds.clear();
-                        outPlan.needsDepthBuffer = false;
-                        outPlan.customShaderDraws.clear();
-                        outPlan.pointerTrailDraws.clear();
-                        outPlan.renderDamagePx.clear();
-                        outPlan.fbDamageClipsPx.clear();
-                        outPlan.clearDamagePx.clear();
-                        compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
-                        runRegisteredPassStages(compositor, plan, outPlan);
-                    }
                     if (!outPlan.customShaderDraws.empty() || plan.offscreenPasses.size() > offscreenCountBefore) {
                         outPlan.directScanoutEligible = false;
                         outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
@@ -5452,33 +5571,8 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             plan.outputPasses.emplace_back(compositor.frameArena().resource());
             OutputFramePlan& outPlan = plan.outputPasses.back();
             const std::size_t offscreenCountBefore = plan.offscreenPasses.size();
-            compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
+            planOutput(compositor, outId, plan, outPlan, slot->bufferKey);
             if (m_surfaceAugmentCb || m_planAugmentCb || m_pointerAugmentCb || !m_passStages.empty()) {
-                const bool wasFullDamage = outPlan.hasFullDamage();
-                runRegisteredPassStages(compositor, plan, outPlan);
-                if (!wasFullDamage && outPlan.hasFullDamage()) {
-                    // A surface-extent shader expanded partial damage to full output.
-                    // Rebuild the plan with full output damage so undamaged windows and panels stay visible.
-                    if (const OutputHot* const oh = compositor.outputs().hot(outId)) {
-                        compositor.damageGlobalRect(oh->logicalGeometry);
-                    }
-                    while (plan.offscreenPasses.size() > offscreenCountBefore) {
-                        plan.offscreenPasses.pop_back();
-                    }
-                    outPlan.draws.clear();
-                    outPlan.debugOverlays.clear();
-                    outPlan.staticBackdropDraws.clear();
-                    outPlan.wobblyMeshes.clear();
-                    outPlan.quad3Ds.clear();
-                    outPlan.needsDepthBuffer = false;
-                    outPlan.customShaderDraws.clear();
-                    outPlan.pointerTrailDraws.clear();
-                    outPlan.renderDamagePx.clear();
-                    outPlan.fbDamageClipsPx.clear();
-                    outPlan.clearDamagePx.clear();
-                    compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
-                    runRegisteredPassStages(compositor, plan, outPlan);
-                }
                 if (!outPlan.customShaderDraws.empty() || plan.offscreenPasses.size() > offscreenCountBefore) {
                     outPlan.directScanoutEligible = false;
                     outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
@@ -5504,7 +5598,25 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             }
         }
         m_acquiredTargetsScratch.push_back(AcquiredTarget{scPtr.get(), slot, nullptr, nullptr});
+    };
+    // An output that does not show the main surface of a wobbling window follows the outputs that do. They come first,
+    // and then the outputs that the mesh reaches, because a new mesh has no report.
+    std::uint64_t mainOutputs = 0;
+    std::uint64_t meshOutputs = 0;
+    compositor.outputs().forEach([&](OutputId, const OutputHot& oh, const OutputCold&) {
+        const std::uint64_t bit = oh.bitIndex < 64 ? std::uint64_t{1} << oh.bitIndex : 0;
+        for (const WobblyMesh& mesh : compositor.activeWobblyMeshes()) {
+            mainOutputs |= mesh.mainOutputs & bit;
+            meshOutputs |= mesh.boundingBox().intersects(oh.logicalGeometry) ? bit : 0;
+        }
     });
+    for (const std::uint64_t outputs : {mainOutputs, meshOutputs & ~mainOutputs, ~(mainOutputs | meshOutputs)}) {
+        compositor.outputs().forEach([&](OutputId outId, const OutputHot& oh, const OutputCold&) {
+            if (((outputs >> std::min<std::uint32_t>(oh.bitIndex, 63)) & 1) != 0) {
+                prepareOutput(outId, oh);
+            }
+        });
+    }
 
     if (compositor.pointerNeedsCursorSprite() && !gpuBusy) {
         const SoftwareCursorState& cur = compositor.softwareCursor();

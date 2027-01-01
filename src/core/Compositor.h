@@ -3229,11 +3229,23 @@ public:
 
     /// Query active transformers for a view (used by FramePlan, Visibility, and hit-testing).
     [[nodiscard]] const WobblyMesh* activeWobblyForView(ViewId viewId) const noexcept;
+    [[nodiscard]] bool hasWobblyMeshes() const noexcept
+    {
+        return !m_wobblyMeshes.empty();
+    }
     [[nodiscard]] const Transform2DState* activeTransform2DForView(ViewId viewId) const noexcept;
     [[nodiscard]] const Transform3DState* activeTransform3DForView(ViewId viewId) const noexcept;
     [[nodiscard]] const LayoutCrossfadeState* activeLayoutCrossfadeForView(ViewId viewId) const noexcept;
     /// The animation packs report here if a pack draws the layout crossfade of @p viewId.
     void setLayoutCrossfadeDrawnByPack(ViewId viewId, bool drawnByPack) noexcept;
+    [[nodiscard]] std::span<const WobblyMesh> activeWobblyMeshes() const noexcept
+    {
+        return m_wobblyMeshes;
+    }
+    /// The renderer reports here if a shader draws the main surface of @p viewId on @p outputId and not its wobbly
+    /// mesh. The report is empty if the output does not show the main surface. Returns true if this changes how the
+    /// output shows the window.
+    bool setWobblyMeshDrawnByShader(ViewId viewId, OutputId outputId, std::optional<bool> drawnByShader) noexcept;
     [[nodiscard]] const HeldMoveState* activeHeldMoveForView(ViewId viewId) const noexcept;
     [[nodiscard]] const TabSwitchState* activeTabSwitchForView(ViewId viewId) const noexcept;
     [[nodiscard]] const std::vector<Transform2DState>& activeTransform2Ds() const noexcept
@@ -3254,9 +3266,17 @@ public:
     [[nodiscard]] bool hasActiveViewTransformers(ViewId viewId) const noexcept;
     /// True when @p viewId can run a transformer directly on its single plain surface with zero offscreen capture.
     [[nodiscard]] bool canUseZeroCopyTransformerFastPath(ViewId viewId) const noexcept;
+    /// True if the wobbly mesh of @p viewId warps @p node at a global point: a surface of the window, but not one of a
+    /// popup.
+    [[nodiscard]] bool isOnWobblyMesh(ViewId viewId, NodeId node, double globalX, double globalY) const noexcept;
+    /// inverseTransformViewPoint() for the surface of @p viewId with the content node @p contentNode. With
+    /// @p mayBeOutside, a point outside of a surface on the mesh continues from its nearest edge, as a drag needs it.
+    [[nodiscard]] bool inverseTransformSurfacePoint(ViewId viewId, NodeId contentNode, double globalX, double globalY,
+                                                    double& outLocalGlobalX, double& outLocalGlobalY,
+                                                    bool mayBeOutside = false) const noexcept;
     /// Apply reverse z-order inverse transforms for @p viewId (Wobbly when @p includeWobbly is true,
-    /// then Transform3D and Transform2D). Returns false when the transformed point falls outside the view
-    /// or is back-face culled.
+    /// then Transform3D and Transform2D). Returns false when the transformed point falls outside the view or is
+    /// back-face culled.
     [[nodiscard]] bool inverseTransformViewPoint(ViewId viewId, double globalX, double globalY, double& outLocalGlobalX,
                                                  double& outLocalGlobalY, bool includeWobbly = true) const noexcept;
     /// Set or update a core Transform3D (z = 2) on @p viewId.
@@ -4059,8 +4079,15 @@ private:
     void holdTiledStates(ViewId viewId);
     void releaseTiledStates(ViewId viewId);
     [[nodiscard]] bool tiledStatesHeld(ViewId viewId) const noexcept;
-    /// The rest rectangle of the wobbly mesh of @p viewId for the frame @p frame (global logical).
-    [[nodiscard]] RectI wobblyMeshRect(ViewId viewId, const RectI& frame) const noexcept;
+    /// The rest rectangle of the wobbly mesh of @p viewId (global logical).
+    [[nodiscard]] RectI wobblyMeshRect(ViewId viewId) const noexcept;
+    /// True if the shown clips of the parents of @p node, up to its view, contain a point without the mesh.
+    [[nodiscard]] bool isInClips(NodeId node, double globalX, double globalY) const noexcept;
+    /// Ends the wobble of @p viewId, and damages where the window was and where it is now.
+    void removeWobblyMesh(ViewId viewId);
+    void removeAllWobblyMeshes();
+    /// A morph and a wobbly mesh show a window at another place than its geometry.
+    void syncDrawnElsewhere(ViewId viewId);
     /// Narrows the source of @p item, a draw of the whole surface of @p vh, to the frame (the window geometry).
     void cropSurfaceQuadToFrame(QuadDrawItem& item, const ViewHot& vh, const SurfaceHot& sh) const noexcept;
     /// Places the surface of @p popupId so that its window geometry is at the position of the positioner,
@@ -4077,7 +4104,7 @@ private:
     [[nodiscard]] bool isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView, ViewId decView) const noexcept;
     void startLayoutCrossfadeIfEligible(ViewId viewId, const RectI& oldGeom, const RectI& newGeom);
     void beginWobblyGrabIfEnabled(ViewId viewId, double pointerX, double pointerY);
-    void updateWobblyTargetIfActive(ViewId viewId, const RectI& newGeom);
+    void updateWobblyTargetIfActive(ViewId viewId);
     void endWobblyGrabIfActive(ViewId viewId);
     void initSceneLayers();
     void syncLockBackdrops();
@@ -4647,6 +4674,8 @@ private:
     [[nodiscard]] OutputId layoutModeOutput() const noexcept;
     /// The enabled output below the pointer, or an invalid one.
     [[nodiscard]] OutputId pointerOutput() const noexcept;
+    /// The enabled output at a global point
+    [[nodiscard]] OutputId outputAt(double globalX, double globalY) const noexcept;
     /// Create, rename and order the workspaces of the config. @p before has the names of the last config.
     void applyConfiguredWorkspaceNames(const std::vector<std::string>& before);
     void trimFixedWorkspaces();

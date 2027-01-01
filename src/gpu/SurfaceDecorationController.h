@@ -358,6 +358,7 @@ private:
     {
         double accumSec = 0.0;
         std::uint64_t lastTickNs = 0;
+        float lastDeltaSec = 0.0f;
         std::int32_t frameCount = 0;
         bool paused = false;
         bool initialized = false;
@@ -472,6 +473,7 @@ private:
     double m_lastPointerY = 0.0;
     ViewId m_lastActiveView{};
     std::uint64_t m_lastActivityNs = 0;
+    std::uint64_t m_frameNs = 0; ///< The time of the frame, the same in each plan and on each output
     std::uint64_t m_configRevision = 1;
     std::uint64_t m_augmentedChainCount = 0;
     std::uint64_t m_staticCompositeCacheHits = 0;

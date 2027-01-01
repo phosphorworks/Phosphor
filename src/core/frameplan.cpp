@@ -135,6 +135,33 @@ namespace {
 
 } // namespace
 
+WobblyMeshPixels WobblyMeshPixels::partOf(const RectI& rect) const noexcept
+{
+    const RectI& whole = surfaceRect;
+    if (whole.isEmpty() || rect == whole) {
+        return *this;
+    }
+    const auto u = [&](std::int64_t x) {
+        return static_cast<float>(static_cast<double>(x - whole.x) / whole.width);
+    };
+    const auto v = [&](std::int64_t y) {
+        return static_cast<float>(static_cast<double>(y - whole.y) / whole.height);
+    };
+    WobblyMeshPixels part = *this;
+    part.surfaceRect = rect;
+    cutBicubic(part.posX, u(rect.x), v(rect.y), u(rect.right64()), v(rect.bottom64()));
+    cutBicubic(part.posY, u(rect.x), v(rect.y), u(rect.right64()), v(rect.bottom64()));
+    return part;
+}
+
+RectI WobblyMeshPixels::bounds() const noexcept
+{
+    const auto [left, right] = std::ranges::minmax(posX);
+    const auto [top, bottom] = std::ranges::minmax(posY);
+    return RectI::fromEdges(static_cast<std::int64_t>(std::floor(left)), static_cast<std::int64_t>(std::floor(top)),
+                            static_cast<std::int64_t>(std::ceil(right)), static_cast<std::int64_t>(std::ceil(bottom)));
+}
+
 DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outputId,
                                      const std::pmr::vector<DrawListEntry>& drawList,
                                      const std::pmr::vector<DrawVisibilityInfo>& visInfo, bool cursorOnOutput,
@@ -745,8 +772,9 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     }
 
     const std::size_t activeOutputs = std::max<std::size_t>(1, compositor.outputs().size());
-    // Each output gets the nodes of every window that morphs.
-    const std::size_t drawListReserve = activeOutputs > 1 && compositor.activeLayoutCrossfades().empty()
+    // Each output gets the nodes of every window that morphs or wobbles.
+    const std::size_t drawListReserve =
+        activeOutputs > 1 && compositor.activeLayoutCrossfades().empty() && !compositor.hasWobblyMeshes()
         ? std::min(compositor.scene().nodeCount(), compositor.scene().nodeCount() / activeOutputs + 128)
         : compositor.scene().nodeCount();
     auto drawList = tempArena.makeVector<DrawListEntry>(drawListReserve);
@@ -917,7 +945,8 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             checkedOwner = e.owner;
             ownerMoves = compositor.activeLayoutCrossfadeForView(e.owner) != nullptr
                 || compositor.activeTransform2DForView(e.owner) != nullptr
-                || compositor.activeTransform3DForView(e.owner) != nullptr;
+                || compositor.activeTransform3DForView(e.owner) != nullptr
+                || compositor.activeWobblyForView(e.owner) != nullptr;
         }
         return e.owner.isValid() && ownerMoves;
     };
@@ -953,6 +982,8 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         }
     };
     ViewPlacement placement; // The entries of a view follow each other.
+    ViewId warpedView; // The view of the last mesh
+    std::int32_t warpedMeshIndex = -1;
     for (std::size_t i = 0; i < drawList.size(); ++i) {
         appendIndicatorsBelow(i);
         if (!visInfo[i].visible) {
@@ -1035,12 +1066,9 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 cutoutLogical = placement.projected(cutoutLogical);
             }
         }
-        const WobblyMesh* const wobblyMesh = wobblyMeshOf(compositor, e);
-        if (wobblyMesh != nullptr) {
-            const RectI wb = wobblyMesh->boundingBox();
-            if (!wb.isEmpty()) {
-                geomLogical = wb;
-            }
+        const WindowWarp warp = windowWarp(compositor, placement, e, oh->bitIndex);
+        if (warp.mesh) {
+            geomLogical = untransformedLogical;
             activeTr3d = nullptr;
         }
 
@@ -1059,13 +1087,14 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         // 1px clear expansion never leaves abutting surfaces unredrawn.
         // A pack that draws the morph replaces the draw of the surface, also on an output that the window left.
         const bool packDrawsHere = morph && morph->drawnByPack && e.kind == NodeKind::Surface;
-        if (dstPx.isEmpty() || (!packDrawsHere && !outPlan.renderDamagePx.intersects(dstPx))) {
+        const RectI shownPx = warp.mesh ? toOutputPx(warp.boundsOf(geomLogical)) : dstPx;
+        if (dstPx.isEmpty() || (!packDrawsHere && !outPlan.renderDamagePx.intersects(shownPx))) {
             continue;
         }
 
         // In a morph, the shadows, the borders, the corners and the title keep their size. Only the content stretches.
         const auto appendTextured = [&](const QuadDrawItem& textured) {
-            if (!morph || activeTr3d || wobblyMesh) {
+            if (!morph || activeTr3d) {
                 outPlan.draws.push_back(textured);
                 return;
             }
@@ -1131,8 +1160,13 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             outPlan.needsDepthBuffer = true;
         };
 
-        const auto warpWithMesh = [&](QuadDrawItem& warped) {
+        const auto meshIndex = [&]() -> std::int32_t {
+            if (warpedView == e.owner) {
+                return warpedMeshIndex;
+            }
+            const WobblyMesh* const wobblyMesh = warp.mesh;
             WobblyMeshPixels mesh;
+            mesh.surfaceRect = toOutputPx(warp.surfaceRect);
             for (std::size_t p = 0; p < WobblyMesh::VertexCount; ++p) {
                 mesh.posX[p] =
                     static_cast<float>((static_cast<double>(wobblyMesh->posX[p]) - static_cast<double>(outputBounds.x))
@@ -1141,10 +1175,13 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                     static_cast<float>((static_cast<double>(wobblyMesh->posY[p]) - static_cast<double>(outputBounds.y))
                                        * oh->fractionalScale);
             }
-            warped.op = DrawOpKind::WobblySurface;
-            warped.wobblyMeshIndex = static_cast<std::int32_t>(outPlan.wobblyMeshes.size());
-            warped.opaque = false;
+            if (placement.cropsSnapshot) {
+                mesh.oldPictureCrop = toOutputPx(placement.transformed(placement.pivot));
+            }
+            warpedView = e.owner;
+            warpedMeshIndex = static_cast<std::int32_t>(outPlan.wobblyMeshes.size());
             outPlan.wobblyMeshes.push_back(mesh);
+            return warpedMeshIndex;
         };
 
         QuadDrawItem item;
@@ -1152,7 +1189,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         item.surface = e.surface;
         item.dstPixels = dstPx;
         RectI crop = placement.cropOn(oh->bitIndex, e);
-        if (!activeTr3d && !wobblyMesh && placement.cropsSnapshot && e.kind == NodeKind::Snapshot
+        if (!activeTr3d && !warp.mesh && placement.cropsSnapshot && e.kind == NodeKind::Snapshot
             && e.owner == placement.view) {
             // Without a tilt, a scissor at the shown frame is the exact edge, also for the parts of a stretched draw.
             const RectI frame = placement.transformed(placement.pivot);
@@ -1171,6 +1208,12 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         item.srcUv = srcUv;
         item.opacity = e.opacity;
         item.opaque = visInfo[i].fullyOpaque;
+        if (warp.mesh) {
+            item.wobblyMeshIndex = meshIndex();
+            item.opaque = false;
+            item.crossfadeView = e.owner;
+            item.crossfadePart = CrossfadePart::New;
+        }
         // The decorations and the popups are not in the snapshot, so they do not fade.
         if (morph && (e.kind == NodeKind::Snapshot || (e.kind == NodeKind::Surface && !e.keepsSize))) {
             item.crossfadeView = e.owner;
@@ -1281,11 +1324,6 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 if (const LayoutCrossfadeState* const cf = compositor.activeLayoutCrossfadeForView(e.view)) {
                     item.bufferTransform = cf->snapshotBufferTransform;
                     item.formatFlags = cf->snapshotFormatFlags;
-                    if (wobblyMesh) {
-                        // The live picture is on this mesh, so the old one has to be there too.
-                        warpWithMesh(item);
-                        item.srcUv = cf->snapshotSurfaceUv;
-                    }
                 }
             }
             item.opaque = false;
@@ -1311,11 +1349,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 }
                 outPlan.draws.push_back(item);
             } else {
-                if (wobblyMesh != nullptr) {
-                    warpWithMesh(item);
-                } else {
-                    item.op = DrawOpKind::TexturedSurface;
-                }
+                item.op = DrawOpKind::TexturedSurface;
                 item.buffer = sh->committed.buffer;
                 item.bufferTransform = sh->committed.bufferTransform;
                 if (sh->committed.hasViewportSource && sh->committed.bufferWidth > 0
@@ -1359,7 +1393,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 item.colorDescription = sh->committed.colorDescription;
                 item.renderIntent = sh->committed.renderIntent;
                 item.colorRepresentation = sh->committed.colorRepresentation;
-                if (activeTr3d && wobblyMesh == nullptr) {
+                if (activeTr3d) {
                     item.colorRgba = {1.0f, 1.0f, 1.0f, 1.0f};
                     const bool surfOpaque = hasNodeFlag(e.flags, NodeFlags::Opaque)
                         || hasQuadFormatFlag(item.formatFlags, QuadFormatFlags::IgnoreAlpha);
