@@ -3,53 +3,53 @@
 
 #pragma once
 
-#include <PhosphorControl/PageController.h>
+#include <PhosphorControl/StagingDomain.h>
 
 #include <QJsonObject>
+#include <QList>
 #include <QMap>
 #include <QPointer>
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
+#include <QVariantMap>
 
 namespace Phosphor::ControlModule {
 
 class PhosphorConfigStore;
 
 /**
- * Controller for the Startup and privacy page (`phosphor:startup`).
- *
- * Manages startup commands (`execOnce`, `execOnReload`), XDG autostart,
- * session environment variables (`startup.environment`), and screencast
- * blocked app IDs (`privacy.screencastBlockAppIds`).
+ * The `startup` section of config.json, for the tabs Startup and Environment of the page Session and power: the
+ * commands (`execOnce`, `execOnReload`), the autostart of apps and the variables of the session.
  */
-class StartupPageController final : public PhosphorControl::PageController
+class StartupDomain final : public PhosphorControl::StagingDomain
 {
     Q_OBJECT
-    Q_PROPERTY(QStringList execOnce READ execOnce NOTIFY stateChanged)
-    Q_PROPERTY(QStringList execOnReload READ execOnReload NOTIFY stateChanged)
+    Q_PROPERTY(int commandCount READ commandCount NOTIFY stateChanged)
+    /// Each { command, everyReload }
+    Q_PROPERTY(QVariantList commands READ commands NOTIFY stateChanged)
     Q_PROPERTY(bool xdgAutostart READ xdgAutostart WRITE setXdgAutostart NOTIFY stateChanged)
-    Q_PROPERTY(QVariantList environment READ environment NOTIFY stateChanged)
-    Q_PROPERTY(QStringList screencastBlockAppIds READ screencastBlockAppIds NOTIFY stateChanged)
+    /// The values of the variables by name
+    Q_PROPERTY(QVariantMap environment READ environment NOTIFY stateChanged)
 
 public:
-    StartupPageController(const QString& id, PhosphorConfigStore* store, QObject* parent = nullptr);
+    explicit StartupDomain(PhosphorConfigStore* store, QObject* parent = nullptr);
 
+    [[nodiscard]] int commandCount() const noexcept;
+    [[nodiscard]] QVariantList commands() const;
     [[nodiscard]] QStringList execOnce() const;
     [[nodiscard]] QStringList execOnReload() const;
     [[nodiscard]] bool xdgAutostart() const noexcept;
     void setXdgAutostart(bool enabled);
-    [[nodiscard]] QVariantList environment() const;
-    [[nodiscard]] QStringList screencastBlockAppIds() const;
+    [[nodiscard]] QVariantMap environment() const;
 
-    Q_INVOKABLE bool addExecOnce(const QString& command);
-    Q_INVOKABLE bool removeExecOnce(int index);
-    Q_INVOKABLE bool addExecOnReload(const QString& command);
-    Q_INVOKABLE bool removeExecOnReload(int index);
-    Q_INVOKABLE bool setEnvVar(const QString& key, const QString& value);
-    Q_INVOKABLE bool removeEnvVar(const QString& key);
-    Q_INVOKABLE bool addBlockedAppId(const QString& appId);
-    Q_INVOKABLE bool removeBlockedAppId(int index);
+    /// Adds a command that runs one time, when the session starts. False for a text with no program.
+    Q_INVOKABLE bool addCommand(const QString& command);
+    Q_INVOKABLE bool removeCommand(int index);
+    Q_INVOKABLE bool setEveryReload(int index, bool everyReload);
+    Q_INVOKABLE bool isVariableName(const QString& name) const;
+    /// Replaces the variables. False, with no change, when the session cannot have one of them.
+    Q_INVOKABLE bool setEnvironment(const QVariantMap& variables);
 
     [[nodiscard]] bool isDirty() const override;
     [[nodiscard]] bool supportsReset() const override;
@@ -63,15 +63,21 @@ Q_SIGNALS:
     void stateChanged();
 
 private:
+    struct Command
+    {
+        QString text;
+        bool everyReload = false;
+    };
     struct State
     {
-        QStringList execOnce;
-        QStringList execOnReload;
+        /// The file has a list for each kind. A change of the kind leaves the command at its place here.
+        QList<Command> commands;
         bool xdgAutostart = true;
         QMap<QString, QString> environment;
-        QStringList screencastBlockAppIds;
 
-        bool operator==(const State&) const noexcept = default;
+        [[nodiscard]] QStringList texts(bool everyReload) const;
+        /// Equal in the file
+        bool operator==(const State& other) const;
     };
 
     /// @p outHasHidden tells whether the file has entries that the page does not show, because they are wrong.
@@ -80,6 +86,7 @@ private:
     [[nodiscard]] bool readAgain(QString& errorOut);
     /// Writes @p state over @p root, which has what the page showed as @p shown. The wrong entries stay.
     static void writeState(QJsonObject& root, const State& shown, const State& state);
+    void setStaged(const State& next);
     void updateDirty();
 
     QPointer<PhosphorConfigStore> m_store;

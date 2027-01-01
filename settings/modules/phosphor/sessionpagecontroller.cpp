@@ -3,13 +3,14 @@
 
 #include "sessionpagecontroller.h"
 
+#include "commandtext.h"
 #include "phosphorconfigstore.h"
 #include "phosphoripcbridge.h"
+#include "startupdomain.h"
 
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonObject>
-#include <QProcess>
 
 #include <algorithm>
 
@@ -25,6 +26,7 @@ SessionPageController::SessionPageController(const QString& id, PhosphorConfigSt
     : PageController(id, parent)
     , m_store(store)
     , m_ipc(ipc)
+    , m_startup(new StartupDomain(store, this))
 {
     QString err;
     SessionState initial;
@@ -65,19 +67,12 @@ bool SessionPageController::isIpcConnected() const noexcept
 
 QString SessionPageController::lockCommand() const
 {
-    return formatCommand(m_staged.lockCommand);
+    return commandText(m_staged.lockCommand);
 }
 
 void SessionPageController::setLockCommand(const QString& command)
 {
-    const QStringList rawParts = QProcess::splitCommand(command);
-    QStringList parts;
-    parts.reserve(rawParts.size());
-    for (const QString& p : rawParts) {
-        if (!p.isEmpty()) {
-            parts.append(p);
-        }
-    }
+    const QStringList parts = commandTokens(command);
     if (parts.isEmpty()) {
         return;
     }
@@ -122,19 +117,33 @@ void SessionPageController::setIdleDpmsTimeoutSec(int seconds)
     setStaged(next);
 }
 
-int SessionPageController::minIdleTimeoutSec() const noexcept
-{
-    return kMinIdleTimeoutSec;
-}
-
-int SessionPageController::maxIdleTimeoutSec() const noexcept
-{
-    return kMaxIdleTimeoutSec;
-}
-
 QVariantMap SessionPageController::liveStatus() const
 {
     return m_liveStatus;
+}
+
+QVariantMap SessionPageController::defaults() const
+{
+    const SessionState state;
+    return {{QStringLiteral("lockCommand"), commandText(state.lockCommand)},
+            {QStringLiteral("lockBeforeSleep"), state.lockBeforeSleep},
+            {QStringLiteral("idleLockTimeoutSec"), state.idleLockTimeoutSec},
+            {QStringLiteral("idleDpmsTimeoutSec"), state.idleDpmsTimeoutSec}};
+}
+
+StartupDomain* SessionPageController::startup() const noexcept
+{
+    return m_startup;
+}
+
+QObject* SessionPageController::startupObject() const
+{
+    return m_startup;
+}
+
+bool SessionPageController::isCommand(const QString& text) const
+{
+    return !commandTokens(text).isEmpty();
 }
 
 void SessionPageController::refreshStatus()
@@ -260,8 +269,8 @@ bool SessionPageController::loadFromStore(SessionState& outState, QString& error
             outState.lockCommand = args;
         }
     } else if (cmdVal.isString()) {
-        const QStringList parts = QProcess::splitCommand(cmdVal.toString());
-        if (!parts.isEmpty() && !parts.first().isEmpty()) {
+        const QStringList parts = commandTokens(cmdVal.toString());
+        if (!parts.isEmpty()) {
             outState.lockCommand = parts;
         }
     }
@@ -277,45 +286,6 @@ bool SessionPageController::loadFromStore(SessionState& outState, QString& error
                                                  kMinIdleTimeoutSec, kMaxIdleTimeoutSec);
     }
     return true;
-}
-
-QString SessionPageController::formatCommand(const QStringList& argv)
-{
-    QStringList formatted;
-    formatted.reserve(argv.size());
-    for (const QString& tok : argv) {
-        // Match QProcess::splitCommand() quoting rules: backslashes are literal
-        // characters, literal double-quotes are encoded as `"""`, and tokens
-        // containing whitespace are wrapped in double quotes.
-        bool hasSpace = false;
-        bool hasQuote = false;
-        for (const QChar ch : tok) {
-            if (ch.isSpace()) {
-                hasSpace = true;
-            } else if (ch == QLatin1Char('"')) {
-                hasQuote = true;
-            }
-        }
-        if (!hasSpace && !hasQuote) {
-            formatted.append(tok);
-            continue;
-        }
-        QString escaped = tok;
-        if (hasQuote) {
-            escaped.replace(QLatin1String("\""), QLatin1String("\"\"\""));
-        }
-        if (hasSpace) {
-            QString quoted;
-            quoted.reserve(escaped.size() + 2);
-            quoted.append(QLatin1Char('"'));
-            quoted.append(escaped);
-            quoted.append(QLatin1Char('"'));
-            formatted.append(quoted);
-        } else {
-            formatted.append(escaped);
-        }
-    }
-    return formatted.join(QLatin1Char(' '));
 }
 
 void SessionPageController::setStaged(const SessionState& next)

@@ -5,7 +5,9 @@
 #include <effectspagecontroller.h>
 #include <gesturespagecontroller.h>
 #include <phosphorconfigstore.h>
-#include <startuppagecontroller.h>
+#include <privacypagecontroller.h>
+#include <sessionpagecontroller.h>
+#include <startupdomain.h>
 #include <workspacespagecontroller.h>
 
 #include <PhosphorControl/ApplicationController.h>
@@ -267,9 +269,12 @@ private Q_SLOTS:
     void wave2QmlSourcesPassPurityChecks()
     {
         const QStringList files{
-            QStringLiteral("WorkspacesPage.qml"),  QStringLiteral("StartupPage.qml"),
-            QStringLiteral("GesturesPage.qml"),    QStringLiteral("EffectsPage.qml"),
-            QStringLiteral("DecorationsPage.qml"),
+            QStringLiteral("WorkspacesPage.qml"), QStringLiteral("PrivacyPage.qml"),
+            QStringLiteral("SessionPage.qml"),    QStringLiteral("IdleLockTab.qml"),
+            QStringLiteral("StartupTab.qml"),     QStringLiteral("EnvironmentTab.qml"),
+            QStringLiteral("RowPlaces.qml"),      QStringLiteral("PageRow.qml"),
+            QStringLiteral("SliderRow.qml"),      QStringLiteral("GesturesPage.qml"),
+            QStringLiteral("EffectsPage.qml"),    QStringLiteral("DecorationsPage.qml"),
         };
 
         const QRegularExpression unannotatedTypedFn(QStringLiteral(
@@ -475,27 +480,27 @@ private Q_SLOTS:
         QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
     }
 
-    void startupPageAnchorsListsAndValidation()
+    void sessionPageStartupTab()
     {
         armStrictQmlWarnings();
 
         const PhosphorControl::ModuleMetadata meta = loadModuleMetadata();
-        const PhosphorControl::ModulePageMetadata* const pageMeta = meta.page(QStringLiteral("startup"));
+        const PhosphorControl::ModulePageMetadata* const pageMeta = meta.page(QStringLiteral("session"));
         QVERIFY(pageMeta != nullptr);
-        QVERIFY(!pageMeta->anchors.isEmpty());
 
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
-        StartupPageController ctrl(QStringLiteral("phosphor:startup"), &store);
+        SessionPageController ctrl(QStringLiteral("phosphor:session"), &store, nullptr);
+        StartupDomain& startup = *ctrl.startup();
         PhosphorControl::ApplicationController app;
 
         PageHost host;
-        host.load(QStringLiteral("StartupPage"), &ctrl, &app);
+        host.load(QStringLiteral("SessionPage"), &ctrl, &app);
         if (QTest::currentTestFailed()) {
             return;
         }
-        host.verifySymmetricCentering(QStringLiteral("startupContentColumn"));
+        host.verifySymmetricCentering(QStringLiteral("sessionContentColumn"));
         if (QTest::currentTestFailed()) {
             return;
         }
@@ -503,63 +508,211 @@ private Q_SLOTS:
         if (QTest::currentTestFailed()) {
             return;
         }
+        const auto item = [&host](const QString& name) {
+            return findQuickItemByObjectName(host.window, name);
+        };
+        QQuickItem* const tabs = item(QStringLiteral("sessionTabSlot"));
+        QVERIFY(tabs);
+        QVERIFY(
+            QMetaObject::invokeMethod(host.page, "revealAnchor", Q_ARG(QVariant, QStringLiteral("startupCommands"))));
+        QCOMPARE(tabs->property("currentTabId").toString(), QStringLiteral("startup"));
 
-        auto* const autostartSwitch =
-            findQuickItemByObjectName(host.window, QStringLiteral("startupXdgAutostartSwitch"));
-        auto* const execOnceField = findQuickItemByObjectName(host.window, QStringLiteral("startupExecOnceField"));
-        auto* const addExecOnceBtn = findQuickItemByObjectName(host.window, QStringLiteral("startupAddExecOnceButton"));
-        auto* const execReloadField = findQuickItemByObjectName(host.window, QStringLiteral("startupExecReloadField"));
-        auto* const addExecReloadBtn =
-            findQuickItemByObjectName(host.window, QStringLiteral("startupAddExecReloadButton"));
-        auto* const envKeyField = findQuickItemByObjectName(host.window, QStringLiteral("startupEnvKeyField"));
-        auto* const envValField = findQuickItemByObjectName(host.window, QStringLiteral("startupEnvValField"));
-        auto* const setEnvBtn = findQuickItemByObjectName(host.window, QStringLiteral("startupSetEnvButton"));
-        auto* const envError = findQuickItemByObjectName(host.window, QStringLiteral("startupEnvError"));
-        auto* const blockAppField = findQuickItemByObjectName(host.window, QStringLiteral("startupBlockAppField"));
-        auto* const blockAppBtn = findQuickItemByObjectName(host.window, QStringLiteral("startupBlockAppButton"));
-        QVERIFY(autostartSwitch && execOnceField && addExecOnceBtn && execReloadField && addExecReloadBtn && envKeyField
-                && envValField && setEnvBtn && envError && blockAppField && blockAppBtn);
+        QQuickItem* const autostart = item(QStringLiteral("xdgAutostartControl"));
+        QVERIFY(autostart);
+        QVERIFY(QMetaObject::invokeMethod(autostart, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(autostart, "toggled"));
+        QCOMPARE(startup.xdgAutostart(), false);
+        QCOMPARE(item(QStringLiteral("xdgAutostartRow"))->property("modified").toBool(), true);
 
-        // Toggle autostart.
-        QVERIFY(QMetaObject::invokeMethod(autostartSwitch, "toggle"));
-        QVERIFY(QMetaObject::invokeMethod(autostartSwitch, "toggled"));
-        QCOMPARE(ctrl.xdgAutostart(), false);
+        // With no command there is only the button of the empty state. It opens the field.
+        QQuickItem* const empty = item(QStringLiteral("startupNoCommands"));
+        QQuickItem* const first = item(QStringLiteral("startupAddFirstCommand"));
+        QQuickItem* const field = item(QStringLiteral("startupCommandField"));
+        QQuickItem* const add = item(QStringLiteral("startupCommandAdd"));
+        QVERIFY(empty && first && field && add);
+        QVERIFY(empty->isVisible());
+        QVERIFY(!add->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(first, "clicked"));
+        QVERIFY(!empty->isVisible());
+        QVERIFY(field->isVisible());
+        QTRY_VERIFY(field->hasActiveFocus());
+        // Escape goes back to the empty state and its button.
+        QTest::keyClick(host.window, Qt::Key_Escape);
+        QVERIFY(empty->isVisible());
+        QTRY_VERIFY(first->hasActiveFocus());
 
-        // Add & remove execOnce and execOnReload.
-        execOnceField->setProperty("text", QStringLiteral("lambent"));
-        QVERIFY(QMetaObject::invokeMethod(addExecOnceBtn, "clicked"));
-        QCOMPARE(ctrl.execOnce(), QStringList{QStringLiteral("lambent")});
-        QCOMPARE(execOnceField->property("text").toString(), QString());
+        const auto type = [&](const QByteArray& text) {
+            for (const char character : text) {
+                QTest::keyClick(host.window, character);
+            }
+            QTest::keyClick(host.window, Qt::Key_Return);
+        };
+        QVERIFY(QMetaObject::invokeMethod(first, "clicked"));
+        QTRY_VERIFY(field->hasActiveFocus());
+        // Text with no program stays with its reason.
+        type("\"\"");
+        QCOMPARE(startup.commandCount(), 0);
+        QCOMPARE(field->property("errorText").toString(), QStringLiteral("Enter a command"));
+        QVERIFY(field->isVisible());
+        QTest::keyClick(host.window, Qt::Key_Backspace);
+        QTest::keyClick(host.window, Qt::Key_Backspace);
+        QCOMPARE(field->property("errorText").toString(), QString());
+        type("lambent --panel");
+        QCOMPARE(startup.execOnce(), QStringList{QStringLiteral("lambent --panel")});
+        QVERIFY(!field->isVisible());
+        QTRY_VERIFY(add->hasActiveFocus());
+        for (const char* const command : {"kanshictl reload", "mako"}) {
+            QVERIFY(QMetaObject::invokeMethod(add, "clicked"));
+            QTRY_VERIFY(field->hasActiveFocus());
+            type(command);
+        }
+        QCOMPARE(startup.commandCount(), 3);
 
-        execReloadField->setProperty("text", QStringLiteral("waybar"));
-        QVERIFY(QMetaObject::invokeMethod(addExecReloadBtn, "clicked"));
-        QCOMPARE(ctrl.execOnReload(), QStringList{QStringLiteral("waybar")});
+        // The list of a row moves its command, and the row and its control stay.
+        QQuickItem* const runs = item(QStringLiteral("startupCommandRuns1"));
+        QVERIFY(runs);
+        QCOMPARE(runs->property("displayText").toString(), QStringLiteral("Once"));
+        runs->forceActiveFocus();
+        QVERIFY(QMetaObject::invokeMethod(runs, "activated", Q_ARG(int, 1)));
+        QCOMPARE(startup.execOnReload(), QStringList{QStringLiteral("kanshictl reload")});
+        QCOMPARE(item(QStringLiteral("startupCommandRuns1")), runs);
+        QVERIFY(runs->hasActiveFocus());
+        QCOMPARE(runs->property("displayText").toString(), QStringLiteral("On every reload"));
+        // The list still follows the setting after a selection with the keys.
+        QTest::keyClick(host.window, Qt::Key_Up);
+        QTRY_VERIFY(startup.execOnReload().isEmpty());
+        QVERIFY(startup.setEveryReload(1, true));
+        QCOMPARE(runs->property("currentIndex").toInt(), 1);
+        QCOMPARE(item(QStringLiteral("startupCommand1"))->property("text").toString(),
+                 QStringLiteral("kanshictl reload"));
 
-        // Invalid POSIX env key shows inline error; valid key clears it.
-        envKeyField->setProperty("text", QStringLiteral("123BAD"));
-        envValField->setProperty("text", QStringLiteral("val"));
-        QVERIFY(QMetaObject::invokeMethod(setEnvBtn, "clicked"));
-        QCOMPARE(envError->isVisible(), true);
+        // The keys stay on the buttons of the rows, and go to "Add" after the last row.
+        QQuickItem* const remove = item(QStringLiteral("startupCommandRemove1"));
+        QVERIFY(remove);
+        remove->forceActiveFocus();
+        QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
+        QCOMPARE(startup.execOnce(), (QStringList{QStringLiteral("lambent --panel"), QStringLiteral("mako")}));
+        QVERIFY(remove->hasActiveFocus());
+        QCOMPARE(item(QStringLiteral("startupCommand1"))->property("text").toString(), QStringLiteral("mako"));
+        QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
+        QTRY_VERIFY(add->hasActiveFocus());
+        QQuickItem* const last = item(QStringLiteral("startupCommandRemove0"));
+        QVERIFY(last);
+        last->forceActiveFocus();
+        QVERIFY(QMetaObject::invokeMethod(last, "clicked"));
+        QVERIFY(empty->isVisible());
+        QTRY_VERIFY(first->hasActiveFocus());
 
-        envKeyField->setProperty("text", QStringLiteral("QT_SCALE_FACTOR"));
-        envValField->setProperty("text", QStringLiteral("1.25"));
-        QVERIFY(QMetaObject::invokeMethod(setEnvBtn, "clicked"));
-        QCOMPARE(envError->isVisible(), false);
-        QCOMPARE(ctrl.environment().size(), 1);
+        startup.discard();
+        QCOMPARE(autostart->property("checked").toBool(), true);
+        QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
+    }
 
-        // Add screencast blocked app.
-        blockAppField->setProperty("text", QStringLiteral("org.keepassxc.KeePassXC"));
-        QVERIFY(QMetaObject::invokeMethod(blockAppBtn, "clicked"));
+    void sessionPageEnvironmentTab()
+    {
+        armStrictQmlWarnings();
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        SessionPageController ctrl(QStringLiteral("phosphor:session"), &store, nullptr);
+        StartupDomain& startup = *ctrl.startup();
+        PhosphorControl::ApplicationController app;
+        PageHost host;
+        host.load(QStringLiteral("SessionPage"), &ctrl, &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        const auto item = [&host](const QString& name) {
+            return findQuickItemByObjectName(host.window, name);
+        };
+        QVERIFY(QMetaObject::invokeMethod(host.page, "revealAnchor",
+                                          Q_ARG(QVariant, QStringLiteral("sessionEnvironment"))));
+        QCOMPARE(item(QStringLiteral("sessionTabSlot"))->property("currentTabId").toString(),
+                 QStringLiteral("environment"));
+        QQuickItem* const name = item(QStringLiteral("pairName"));
+        QQuickItem* const value = item(QStringLiteral("pairValue"));
+        QQuickItem* const add = item(QStringLiteral("pairAdd"));
+        QVERIFY(name && value && add);
+
+        // A name that the session cannot have shows its reason.
+        QVERIFY(QMetaObject::invokeMethod(add, "clicked"));
+        value->setProperty("text", QStringLiteral("1.25"));
+        for (const QString& wrong : {QStringLiteral("123BAD"), QStringLiteral("WAYLAND_DISPLAY")}) {
+            name->setProperty("text", wrong);
+            QVERIFY(QMetaObject::invokeMethod(add, "clicked"));
+            QVERIFY(!name->property("errorText").toString().isEmpty());
+            QVERIFY(startup.environment().isEmpty());
+        }
+        name->setProperty("text", QStringLiteral("QT_SCALE_FACTOR"));
+        QVERIFY(QMetaObject::invokeMethod(add, "clicked"));
+        QCOMPARE(startup.environment(), (QVariantMap{{QStringLiteral("QT_SCALE_FACTOR"), QStringLiteral("1.25")}}));
+        QCOMPARE(item(QStringLiteral("pair_QT_SCALE_FACTOR"))->property("text").toString(),
+                 QStringLiteral("QT_SCALE_FACTOR = 1.25"));
+
+        QVERIFY(QMetaObject::invokeMethod(item(QStringLiteral("pairRemove_QT_SCALE_FACTOR")), "clicked"));
+        QVERIFY(startup.environment().isEmpty());
+        QVERIFY(!startup.isDirty());
+        QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
+    }
+
+    void privacyPageList()
+    {
+        armStrictQmlWarnings();
+
+        const PhosphorControl::ModuleMetadata meta = loadModuleMetadata();
+        const PhosphorControl::ModulePageMetadata* const pageMeta = meta.page(QStringLiteral("privacy"));
+        QVERIFY(pageMeta != nullptr);
+        QVERIFY(!pageMeta->anchors.isEmpty());
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        PrivacyPageController ctrl(QStringLiteral("phosphor:privacy"), &store);
+        PhosphorControl::ApplicationController app;
+        PageHost host;
+        host.load(QStringLiteral("PrivacyPage"), &ctrl, &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        host.verifySymmetricCentering(QStringLiteral("privacyContentColumn"));
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        host.verifyAnchors(pageMeta->anchors);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        auto* const field = findQuickItemByObjectName(host.window, QStringLiteral("privacyBlockAppField"));
+        auto* const block = findQuickItemByObjectName(host.window, QStringLiteral("privacyBlockAppButton"));
+        QVERIFY(field && block);
+        field->setProperty("text", QStringLiteral("org.keepassxc.KeePassXC"));
+        QVERIFY(QMetaObject::invokeMethod(block, "clicked"));
         QCOMPARE(ctrl.screencastBlockAppIds(), QStringList{QStringLiteral("org.keepassxc.KeePassXC")});
-
-        // Discard restores everything cleanly.
-        ctrl.discard();
-        QCOMPARE(ctrl.xdgAutostart(), true);
-        QCOMPARE(autostartSwitch->property("checked").toBool(), true);
-        QVERIFY(ctrl.execOnce().isEmpty());
-        QVERIFY(ctrl.execOnReload().isEmpty());
-        QVERIFY(ctrl.environment().isEmpty());
+        QCOMPARE(field->property("text").toString(), QString());
+        QQuickItem* const remove =
+            findQuickItemByObjectName(host.window, QStringLiteral("privacyRemoveBlockedAppButton:0"));
+        QVERIFY(remove);
+        QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
         QVERIFY(ctrl.screencastBlockAppIds().isEmpty());
+        QVERIFY(!ctrl.isDirty());
+
+        // The keys stay on the button at the place of the removed app, and go to the field after the last one.
+        for (const QString& appId : {QStringLiteral("org.example.One"), QStringLiteral("org.example.Two")}) {
+            QVERIFY(ctrl.addBlockedAppId(appId));
+        }
+        QQuickItem* const first =
+            findQuickItemByObjectName(host.window, QStringLiteral("privacyRemoveBlockedAppButton:0"));
+        QVERIFY(first);
+        first->forceActiveFocus();
+        QVERIFY(QMetaObject::invokeMethod(first, "clicked"));
+        QVERIFY(first->hasActiveFocus());
+        QCOMPARE(findQuickItemByObjectName(host.window, QStringLiteral("privacyBlockedAppRow:0"))
+                     ->property("text")
+                     .toString(),
+                 QStringLiteral("org.example.Two"));
+        QVERIFY(QMetaObject::invokeMethod(first, "clicked"));
+        QTRY_VERIFY(field->hasActiveFocus());
         QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
     }
 
@@ -921,11 +1074,21 @@ private Q_SLOTS:
         workspacesCtrl.addName(QStringLiteral("Code"));
         workspacesCtrl.addName(QStringLiteral("Web"));
 
-        StartupPageController startupCtrl(QStringLiteral("phosphor:startup"), &store);
-        startupCtrl.addExecOnce(QStringLiteral("lambent"));
-        startupCtrl.addExecOnReload(QStringLiteral("phosphorctl call config.reload"));
-        startupCtrl.setEnvVar(QStringLiteral("QT_SCALE_FACTOR"), QStringLiteral("1.25"));
-        startupCtrl.addBlockedAppId(QStringLiteral("org.keepassxc.KeePassXC"));
+        SessionPageController emptySession(QStringLiteral("phosphor:session"), &store, nullptr);
+        SessionPageController sessionCtrl(QStringLiteral("phosphor:session"), &store, nullptr);
+        StartupDomain& startup = *sessionCtrl.startup();
+        startup.addCommand(QStringLiteral("lambent"));
+        startup.addCommand(QStringLiteral("kanshictl reload"));
+        startup.setEveryReload(1, true);
+        startup.setEnvironment({{QStringLiteral("MOZ_ENABLE_WAYLAND"), QStringLiteral("1")},
+                                {QStringLiteral("SDL_VIDEODRIVER"), QStringLiteral("wayland")}});
+        SessionPageController ownLock(QStringLiteral("phosphor:session"), &store, nullptr);
+        ownLock.setLockCommand(QStringLiteral("swaylock --color 000000"));
+        ownLock.setIdleLockTimeoutSec(0);
+        ownLock.setIdleDpmsTimeoutSec(90);
+        PrivacyPageController emptyPrivacy(QStringLiteral("phosphor:privacy"), &store);
+        PrivacyPageController privacyCtrl(QStringLiteral("phosphor:privacy"), &store);
+        privacyCtrl.addBlockedAppId(QStringLiteral("org.keepassxc.KeePassXC"));
 
         GesturesPageController gesturesCtrl(QStringLiteral("phosphor:gestures"), &store);
         gesturesCtrl.setBinding(QStringLiteral("pinch:4:in"), QStringLiteral("overview"));
@@ -942,10 +1105,32 @@ private Q_SLOTS:
             QString slug;
             QObject* ctrl;
             int height;
+            /// The place that the page shows, as in a link to it
+            QString anchor = {};
+            /// An item that gets a click before the picture, and whether it is a list
+            QString pressed = {};
+            bool isList = false;
         };
+        const QString page = QStringLiteral("SessionPage");
         const QList<ShotSpec> specs{
             {QStringLiteral("WorkspacesPage"), QStringLiteral("workspaces"), &workspacesCtrl, 640},
-            {QStringLiteral("StartupPage"), QStringLiteral("startup"), &startupCtrl, 760},
+            {page, QStringLiteral("session-idle-lock"), &emptySession, 480},
+            {page, QStringLiteral("session-idle-lock-own"), &ownLock, 480},
+            {page, QStringLiteral("session-idle-lock-list"), &emptySession, 480, QStringLiteral("lockCommand"),
+             QStringLiteral("ownValueOptions"), true},
+            {page, QStringLiteral("session-startup"), &sessionCtrl, 480, QStringLiteral("startupCommands")},
+            {page, QStringLiteral("session-startup-add"), &sessionCtrl, 480, QStringLiteral("startupCommands"),
+             QStringLiteral("startupCommandAdd")},
+            {page, QStringLiteral("session-startup-list"), &sessionCtrl, 480, QStringLiteral("startupCommands"),
+             QStringLiteral("startupCommandRuns0"), true},
+            {page, QStringLiteral("session-startup-empty"), &emptySession, 480, QStringLiteral("startupCommands")},
+            {page, QStringLiteral("session-environment"), &sessionCtrl, 480, QStringLiteral("sessionEnvironment")},
+            {page, QStringLiteral("session-environment-add"), &sessionCtrl, 480, QStringLiteral("sessionEnvironment"),
+             QStringLiteral("pairAdd")},
+            {page, QStringLiteral("session-environment-empty"), &emptySession, 480,
+             QStringLiteral("sessionEnvironment")},
+            {QStringLiteral("PrivacyPage"), QStringLiteral("privacy"), &privacyCtrl, 360},
+            {QStringLiteral("PrivacyPage"), QStringLiteral("privacy-empty"), &emptyPrivacy, 360},
             {QStringLiteral("GesturesPage"), QStringLiteral("gestures"), &gesturesCtrl, 820},
             {QStringLiteral("EffectsPage"), QStringLiteral("effects"), &effectsCtrl, 880},
             {QStringLiteral("DecorationsPage"), QStringLiteral("decorations"), &decorationsCtrl, 900},
@@ -958,6 +1143,23 @@ private Q_SLOTS:
                 if (QTest::currentTestFailed()) {
                     return;
                 }
+                if (!spec.anchor.isEmpty()) {
+                    QVERIFY(QMetaObject::invokeMethod(host.page, "revealAnchor", Q_ARG(QVariant, spec.anchor)));
+                    QVERIFY(QMetaObject::invokeMethod(host.page, "_cancelRevealHighlight"));
+                }
+                if (!spec.pressed.isEmpty()) {
+                    QQuickItem* const pressed = findQuickItemByObjectName(host.window, spec.pressed);
+                    QVERIFY2(pressed, qPrintable(spec.pressed));
+                    if (spec.isList) {
+                        QObject* const popup = pressed->property("popup").value<QObject*>();
+                        QVERIFY(popup);
+                        QVERIFY(QMetaObject::invokeMethod(popup, "open"));
+                        QTRY_COMPARE(popup->property("opened").toBool(), true);
+                    } else {
+                        QVERIFY(QMetaObject::invokeMethod(pressed, "clicked"));
+                    }
+                }
+                QTest::qWait(100);
                 const QString path =
                     outDir + QLatin1Char('/') + spec.slug + QLatin1Char('-') + scheme + QStringLiteral(".png");
                 host.saveCleanScreenshot(path);

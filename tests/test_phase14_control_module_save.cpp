@@ -13,10 +13,12 @@
 
 #include <QDir>
 #include <QFile>
+#include <QHash>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QScopeGuard>
 #include <QString>
+#include <QStringList>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -97,6 +99,79 @@ private Q_SLOTS:
         QVERIFY(extensions.constFirst().domain != nullptr);
         QVERIFY(static_cast<QObject*>(extensions.constFirst().domain)
                 != app.registry()->controller(QStringLiteral("phosphor:outputs")));
+
+        // The pages of the heading System, and the addresses of before.
+        for (const QString& page :
+             {QStringLiteral("accessibility"), QStringLiteral("session"), QStringLiteral("privacy")}) {
+            const PhosphorControl::ModulePageMetadata* const pageMeta = meta->page(page);
+            QVERIFY2(pageMeta, qPrintable(page));
+            QCOMPARE(pageMeta->category, QStringLiteral("system"));
+        }
+        const QHash<QString, QString> addresses{
+            {QStringLiteral("phosphor:startup"), QStringLiteral("phosphor:session#startupCommands")},
+            {QStringLiteral("phosphor:startup#startupCommands"), QStringLiteral("phosphor:session#startupCommands")},
+            {QStringLiteral("phosphor:startup#xdgAutostart"), QStringLiteral("phosphor:session#xdgAutostart")},
+            {QStringLiteral("phosphor:startup#sessionEnvironment"),
+             QStringLiteral("phosphor:session#sessionEnvironment")},
+            {QStringLiteral("phosphor:startup#screencastPrivacy"),
+             QStringLiteral("phosphor:privacy#screencastPrivacy")},
+            {QStringLiteral("phosphor:accessibility#resetLiveZoom"),
+             QStringLiteral("phosphor:accessibility#zoomFactor")},
+            {QStringLiteral("phosphor:accessibility#followPointer"),
+             QStringLiteral("phosphor:accessibility#zoomTracking")},
+            {QStringLiteral("phosphor:accessibility#invertColors"),
+             QStringLiteral("phosphor:accessibility#colorFilter")},
+            {QStringLiteral("phosphor:accessibility#grayscale"), QStringLiteral("phosphor:accessibility#colorFilter")},
+        };
+        QVERIFY(!app.registry()->hasPage(QStringLiteral("phosphor:startup")));
+        for (auto it = addresses.cbegin(); it != addresses.cend(); ++it) {
+            const QString target = host.resolvePageAlias(it.key());
+            QCOMPARE(target, it.value());
+            const PhosphorControl::ModulePageMetadata* const pageMeta =
+                meta->page(target.section(QLatin1Char(':'), 1).section(QLatin1Char('#'), 0, 0));
+            QVERIFY2(pageMeta, qPrintable(target));
+            QVERIFY2(pageMeta->anchors.contains(target.section(QLatin1Char('#'), 1)), qPrintable(target));
+        }
+
+        // The settings of the tabs Startup and Environment are a part of the page Session and power.
+        auto* const startup = session->property("startup").value<QObject*>();
+        QVERIFY(startup);
+        const QString sessionPage = QStringLiteral("phosphor:session");
+        QVERIFY(!app.isPageOwnDirty(sessionPage));
+        QVERIFY(startup->setProperty("xdgAutostart", false));
+        QVERIFY(app.isPageOwnDirty(sessionPage));
+        QVERIFY(app.isDirty());
+        app.setCurrentPageId(sessionPage);
+        QVERIFY(app.canResetPage(sessionPage));
+        app.resetCurrentPage();
+        QCOMPARE(startup->property("xdgAutostart"), QVariant(true));
+        QVERIFY(!app.isPageOwnDirty(sessionPage));
+
+        // An import replaces what the user changed, also in the part of a page and on the page Privacy.
+        QObject* const privacy = app.registry()->controller(QStringLiteral("phosphor:privacy"));
+        QObject* const compatibility = app.registry()->controller(QStringLiteral("phosphor:compatibility"));
+        QVERIFY(privacy && compatibility);
+        QVERIFY(startup->setProperty("xdgAutostart", false));
+        bool isDone = false;
+        QVERIFY(QMetaObject::invokeMethod(privacy, "addBlockedAppId", Q_RETURN_ARG(bool, isDone),
+                                          Q_ARG(QString, QStringLiteral("org.example.Staged"))));
+        QVERIFY(isDone);
+        QVERIFY(app.isDirty());
+        const QString importPath = dir.filePath(QStringLiteral("import.json"));
+        QFile importFile(importPath);
+        QVERIFY(importFile.open(QIODevice::WriteOnly));
+        importFile.write(R"json({"startup": {"execOnce": [["waybar"]]},
+                                 "privacy": {"screencastBlockAppIds": ["org.example.Imported"]}})json");
+        importFile.close();
+        QVERIFY(QMetaObject::invokeMethod(compatibility, "importConfigFromFile", Q_RETURN_ARG(bool, isDone),
+                                          Q_ARG(QString, importPath)));
+        QVERIFY(isDone);
+        QCOMPARE(startup->property("xdgAutostart"), QVariant(true));
+        QCOMPARE(startup->property("commandCount"), QVariant(1));
+        QCOMPARE(privacy->property("screencastBlockAppIds").toStringList(),
+                 QStringList{QStringLiteral("org.example.Imported")});
+        QVERIFY(!app.isDirty());
+
         QTRY_VERIFY(received.contains("lockedChanged"));
         const qsizetype before = received.size();
         Q_EMIT app.applyAllComplete(true, {});

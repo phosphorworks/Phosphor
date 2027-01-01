@@ -19,8 +19,9 @@
 #include "phosphoripcbridge.h"
 #include "phosphormodulelogging.h"
 #include "pluginspagecontroller.h"
+#include "privacypagecontroller.h"
 #include "sessionpagecontroller.h"
-#include "startuppagecontroller.h"
+#include "startupdomain.h"
 #include "workspacespagecontroller.h"
 #include "xwaylandpagecontroller.h"
 
@@ -108,9 +109,9 @@ QString PhosphorComposition::sessionPageId()
     return QStringLiteral("session");
 }
 
-QString PhosphorComposition::startupPageId()
+QString PhosphorComposition::privacyPageId()
 {
-    return QStringLiteral("startup");
+    return QStringLiteral("privacy");
 }
 
 QString PhosphorComposition::pluginsPageId()
@@ -164,10 +165,10 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_decorations = new DecorationsPageController(context.pageId(decorationsPageId()), m_store, this);
     m_appearance = new AppearancePageController(context.pageId(appearancePageId()), m_store, this);
     m_effects = new EffectsPageController(context.pageId(effectsPageId()), m_store, m_ipc, this);
-    m_accessibility = new AccessibilityPageController(context.pageId(accessibilityPageId()), m_store, m_ipc, this);
+    m_accessibility = new AccessibilityPageController(context.pageId(accessibilityPageId()), m_store, this);
     m_xwayland = new XwaylandPageController(context.pageId(xwaylandPageId()), m_store, this);
     m_session = new SessionPageController(context.pageId(sessionPageId()), m_store, m_ipc, this);
-    m_startup = new StartupPageController(context.pageId(startupPageId()), m_store, this);
+    m_privacy = new PrivacyPageController(context.pageId(privacyPageId()), m_store, this);
     m_plugins = new PluginsPageController(context.pageId(pluginsPageId()), m_store, m_ipc, this);
     m_compatibility = new CompatibilityPageController(context.pageId(compatibilityPageId()), m_store, m_ipc, this);
     m_about = new AboutPageController(m_aboutScopedId, this);
@@ -183,14 +184,13 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
             return;
         }
         // Refresh every sibling page controller after a full config import.
-        PhosphorControl::PageController* const siblings[] = {
-            m_outputs, m_input,         m_cursor,   m_binds,   m_gestures, m_decorations, m_appearance,
-            m_effects, m_accessibility, m_xwayland, m_session, m_startup,  m_plugins,     m_workspaces,
+        PhosphorControl::StagingDomain* const siblings[] = {
+            m_outputs,    m_input,   m_cursor,        m_binds,    m_gestures, m_decorations,
+            m_appearance, m_effects, m_accessibility, m_xwayland, m_session,  m_session->startup(),
+            m_privacy,    m_plugins, m_workspaces,
         };
-        for (PhosphorControl::PageController* ctrl : siblings) {
-            if (ctrl) {
-                ctrl->discard();
-            }
+        for (PhosphorControl::StagingDomain* domain : siblings) {
+            domain->discard();
         }
         if (m_nightLightScreens) {
             m_nightLightScreens->discard();
@@ -211,7 +211,9 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     context.registerPage(accessibilityPageId(), m_accessibility, qmlSource("AccessibilityPage.qml"));
     context.registerPage(xwaylandPageId(), m_xwayland, qmlSource("XwaylandPage.qml"));
     context.registerPage(sessionPageId(), m_session, qmlSource("SessionPage.qml"));
-    context.registerPage(startupPageId(), m_startup, qmlSource("StartupPage.qml"));
+    context.registerDomain(m_session->startup());
+    context.attachDomainToPage(m_session->startup(), sessionPageId());
+    context.registerPage(privacyPageId(), m_privacy, qmlSource("PrivacyPage.qml"));
     context.registerPage(pluginsPageId(), m_plugins, qmlSource("PluginsPage.qml"));
     context.registerPage(compatibilityPageId(), m_compatibility, qmlSource("CompatibilityPage.qml"));
     context.registerPage(aboutPageId(), m_about, qmlSource("AboutPage.qml"));

@@ -73,8 +73,9 @@
             "Id": "accessibility",
             "Name": "Accessibility",
             "Icon": "eye",
-            "Keywords": ["accessibility", "zoom", "magnifier", "invert", "grayscale", "reduced motion"],
-            "Anchors": ["zoomFactor", "resetLiveZoom", "zoomStep", "zoomTracking", "followPointer", "invertColors", "grayscale", "reducedMotion"]
+            "Category": "system",
+            "Keywords": ["accessibility", "zoom", "magnifier", "invert", "grayscale", "color filter", "reduced motion"],
+            "Anchors": ["zoomFactor", "zoomStep", "zoomTracking", "colorFilter", "reducedMotion"]
         },
         {
             "Id": "xwayland",
@@ -88,15 +89,17 @@
             "Id": "session",
             "Name": "Session and power",
             "Icon": "power",
-            "Keywords": ["session", "power", "lock", "sleep", "idle", "dpms", "suspend"],
-            "Anchors": ["lockCommand", "lockBeforeSleep", "idleLockTimeout", "idleDpmsTimeout"]
+            "Category": "system",
+            "Keywords": ["session", "power", "lock", "sleep", "idle", "dpms", "suspend", "startup", "autostart", "exec", "environment", "env"],
+            "Anchors": ["lockCommand", "lockBeforeSleep", "idleLockTimeout", "idleDpmsTimeout", "xdgAutostart", "startupCommands", "sessionEnvironment"]
         },
         {
-            "Id": "startup",
-            "Name": "Startup and privacy",
-            "Icon": "flag",
-            "Keywords": ["startup", "autostart", "exec", "environment", "env", "screencast", "privacy", "capture", "block"],
-            "Anchors": ["startupCommands", "xdgAutostart", "sessionEnvironment", "screencastPrivacy"]
+            "Id": "privacy",
+            "Name": "Privacy",
+            "Icon": "eyeOff",
+            "Category": "system",
+            "Keywords": ["privacy", "screencast", "screen capture", "block", "hidden"],
+            "Anchors": ["screencastPrivacy"]
         },
         {
             "Id": "plugins",
@@ -121,6 +124,14 @@
             "Keywords": ["about", "version", "license", "credits"]
         }
     ],
+    "PageAliases": {
+        "phosphor:startup": "phosphor:session#startupCommands",
+        "phosphor:startup#screencastPrivacy": "phosphor:privacy#screencastPrivacy",
+        "phosphor:accessibility#resetLiveZoom": "phosphor:accessibility#zoomFactor",
+        "phosphor:accessibility#followPointer": "phosphor:accessibility#zoomTracking",
+        "phosphor:accessibility#invertColors": "phosphor:accessibility#colorFilter",
+        "phosphor:accessibility#grayscale": "phosphor:accessibility#colorFilter"
+    },
     "ExtensionPoints": [
         {
             "Page": "session",
@@ -183,18 +194,20 @@
         {"Page": "decorations", "Anchor": "windowBehavior", "Title": "Floating window placement and behavior", "Keywords": ["floating", "placement", "cascade", "smart", "center", "resize border", "snap", "dim", "inactive"]},
         {"Page": "effects", "Anchor": "blurEnabled", "Title": "Backdrop blur", "Keywords": ["blur", "kawase", "glass", "frost", "noise"]},
         {"Page": "effects", "Anchor": "wobblyEnabled", "Title": "Wobbly windows", "Keywords": ["wobbly", "spring", "physics", "stiffness", "drag"]},
-        {"Page": "accessibility", "Anchor": "zoomFactor", "Title": "Screen zoom", "Keywords": ["zoom", "magnifier", "accessibility", "scale"]},
-        {"Page": "accessibility", "Anchor": "invertColors", "Title": "Invert colors", "Keywords": ["invert", "color", "contrast", "accessibility"]},
-        {"Page": "accessibility", "Anchor": "grayscale", "Title": "Grayscale filter", "Keywords": ["grayscale", "monochrome", "accessibility"]},
+        {"Page": "accessibility", "Anchor": "zoomFactor", "Title": "Zoom level", "Keywords": ["zoom", "magnifier", "accessibility", "scale"]},
+        {"Page": "accessibility", "Anchor": "zoomTracking", "Title": "Pointer tracking", "Keywords": ["zoom", "follow pointer", "centered", "edge"]},
+        {"Page": "accessibility", "Anchor": "colorFilter", "Title": "Color filter", "Keywords": ["invert", "inverted", "color", "contrast", "grayscale", "monochrome", "accessibility"]},
         {"Page": "accessibility", "Anchor": "reducedMotion", "Title": "Reduced motion", "Keywords": ["reduced motion", "animation", "accessibility"]},
         {"Page": "xwayland", "Anchor": "xwaylandEnabled", "Title": "Rootless XWayland", "Keywords": ["xwayland", "x11", "legacy"]},
         {"Page": "xwayland", "Anchor": "xwaylandScaleMode", "Title": "X11 scaling mode", "Keywords": ["xwayland", "x11", "scale", "unscaled", "zero-scaling"]},
-        {"Page": "session", "Anchor": "lockCommand", "Title": "Screen lock command", "Keywords": ["lock", "locker", "lambentctl", "session"]},
-        {"Page": "session", "Anchor": "idleLockTimeout", "Title": "Idle lock timeout", "Keywords": ["idle", "lock", "timeout", "power"]},
-        {"Page": "session", "Anchor": "idleDpmsTimeout", "Title": "Idle display power-off", "Keywords": ["idle", "dpms", "screen off", "power"]},
-        {"Page": "startup", "Anchor": "startupCommands", "Title": "Startup and autostart commands", "Keywords": ["startup", "exec-once", "autostart", "launch"]},
-        {"Page": "startup", "Anchor": "sessionEnvironment", "Title": "Session environment variables", "Keywords": ["env", "environment", "variable", "export"]},
-        {"Page": "startup", "Anchor": "screencastPrivacy", "Title": "Screencast privacy rules", "Keywords": ["screencast", "privacy", "block", "redact", "capture"]},
+        {"Page": "session", "Anchor": "lockCommand", "Title": "Lock program", "Keywords": ["lock", "locker", "lambentctl", "session"]},
+        {"Page": "session", "Anchor": "lockBeforeSleep", "Title": "Lock before suspend", "Keywords": ["lock", "sleep", "suspend"]},
+        {"Page": "session", "Anchor": "idleLockTimeout", "Title": "Lock screen", "Keywords": ["idle", "lock", "timeout", "power"]},
+        {"Page": "session", "Anchor": "idleDpmsTimeout", "Title": "Turn off screens", "Keywords": ["idle", "dpms", "screen off", "power"]},
+        {"Page": "session", "Anchor": "xdgAutostart", "Title": "Autostart apps", "Keywords": ["autostart", "xdg", "launch", "startup"]},
+        {"Page": "session", "Anchor": "startupCommands", "Title": "Commands", "Keywords": ["startup", "exec-once", "command", "launch", "reload"]},
+        {"Page": "session", "Anchor": "sessionEnvironment", "Title": "Variables", "Keywords": ["env", "environment", "variable", "export"]},
+        {"Page": "privacy", "Anchor": "screencastPrivacy", "Title": "Hidden from screen capture", "Keywords": ["screencast", "privacy", "block", "redact", "capture"]},
         {"Page": "plugins", "Anchor": "pluginsEnabled", "Title": "Luau compositor plugins", "Keywords": ["plugin", "luau", "script", "sandbox"]},
         {"Page": "compatibility", "Anchor": "directScanout", "Title": "Direct scanout and GPU compatibility", "Keywords": ["gpu", "direct scanout", "explicit sync", "vfr"]},
         {"Page": "compatibility", "Anchor": "validateConfig", "Title": "Validate, import, or export configuration", "Keywords": ["validate", "schema", "import", "export", "json"]}

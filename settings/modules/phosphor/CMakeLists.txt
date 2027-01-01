@@ -4,7 +4,7 @@
 # The `phosphor` control module: a plugin of the `control` seam that a
 # phosphor-control ModuleHost (Facet) loads. It exposes outputs, input, cursor,
 # key bindings, gestures, workspaces, decorations, compositor effects, accessibility,
-# XWayland, session and power, startup and privacy, plugins, system and
+# XWayland, session and power, privacy, plugins, system and
 # compatibility, and about pages backed by Phosphor's JSON config and live
 # PhosphorIpc socket.
 
@@ -43,17 +43,26 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/AccessibilityPage.qml
         qml/AppearancePage.qml
         qml/BindsPage.qml
+        qml/ChoiceRow.qml
         qml/CompatibilityPage.qml
         qml/CursorPage.qml
         qml/DecorationsPage.qml
         qml/EffectsPage.qml
+        qml/EnvironmentTab.qml
         qml/GesturesPage.qml
+        qml/IdleLockTab.qml
         qml/InputPage.qml
         qml/NightLightScreensExtension.qml
         qml/OutputsPage.qml
+        qml/PageRow.qml
         qml/PluginsPage.qml
+        qml/PrivacyPage.qml
+        qml/RowPlaces.qml
         qml/SessionPage.qml
-        qml/StartupPage.qml
+        qml/SliderRow.qml
+        qml/StartupTab.qml
+        qml/SwitchRow.qml
+        qml/ValueList.qml
         qml/WorkspacesPage.qml
         qml/XwaylandPage.qml
 )
@@ -86,6 +95,8 @@ add_library(phosphor_control_module_core STATIC
     appearancepagecontroller.h
     bindspagecontroller.cpp
     bindspagecontroller.h
+    commandtext.cpp
+    commandtext.h
     compatibilitypagecontroller.cpp
     compatibilitypagecontroller.h
     cursorpagecontroller.cpp
@@ -115,10 +126,12 @@ add_library(phosphor_control_module_core STATIC
     phosphorplacementhost.h
     pluginspagecontroller.cpp
     pluginspagecontroller.h
+    privacypagecontroller.cpp
+    privacypagecontroller.h
     sessionpagecontroller.cpp
     sessionpagecontroller.h
-    startuppagecontroller.cpp
-    startuppagecontroller.h
+    startupdomain.cpp
+    startupdomain.h
     workspacespagecontroller.cpp
     workspacespagecontroller.h
     xwaylandpagecontroller.cpp

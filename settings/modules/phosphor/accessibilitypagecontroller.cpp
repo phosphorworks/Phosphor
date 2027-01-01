@@ -4,10 +4,8 @@
 #include "accessibilitypagecontroller.h"
 
 #include "phosphorconfigstore.h"
-#include "phosphoripcbridge.h"
 
 #include <QCoreApplication>
-#include <QJsonArray>
 #include <QJsonObject>
 
 #include <algorithm>
@@ -30,11 +28,9 @@ bool AccessibilityPageController::AccessibilityConfigState::operator==(
         && invertColors == other.invertColors && grayscale == other.grayscale && reducedMotion == other.reducedMotion;
 }
 
-AccessibilityPageController::AccessibilityPageController(const QString& id, PhosphorConfigStore* store,
-                                                         PhosphorIpcBridge* ipc, QObject* parent)
+AccessibilityPageController::AccessibilityPageController(const QString& id, PhosphorConfigStore* store, QObject* parent)
     : PageController(id, parent)
     , m_store(store)
-    , m_ipc(ipc)
 {
     QString err;
     AccessibilityConfigState initial;
@@ -42,40 +38,6 @@ AccessibilityPageController::AccessibilityPageController(const QString& id, Phos
         m_saved = initial;
     }
     m_staged = m_saved;
-
-    if (m_ipc) {
-        connect(m_ipc, &PhosphorIpcBridge::connectedChanged, this, [this] {
-            Q_EMIT ipcConnectedChanged();
-            if (isIpcConnected()) {
-                refreshStatus();
-            } else {
-                ++m_statusGen;
-                if (std::abs(m_liveZoomFactor - 1.0) >= 1e-3) {
-                    m_liveZoomFactor = 1.0;
-                    Q_EMIT liveStatusChanged();
-                }
-            }
-        });
-        connect(m_ipc, &PhosphorIpcBridge::eventReceived, this,
-                [this](const QString& target, const QString&, const QJsonArray&) {
-                    if (target == QLatin1String("accessibility") || target == QLatin1String("config")) {
-                        refreshStatus();
-                    }
-                });
-        if (m_ipc->isConnected()) {
-            refreshStatus();
-        }
-    }
-}
-
-bool AccessibilityPageController::isIpcConnected() const noexcept
-{
-    return !m_ipc.isNull() && m_ipc->isConnected();
-}
-
-double AccessibilityPageController::liveZoomFactor() const noexcept
-{
-    return m_liveZoomFactor;
 }
 
 double AccessibilityPageController::zoomFactor() const noexcept
@@ -102,51 +64,33 @@ void AccessibilityPageController::setZoomStep(double step)
     setStaged(next);
 }
 
-QString AccessibilityPageController::zoomTracking() const
+QString AccessibilityPageController::pointerTracking() const
 {
-    return m_staged.zoomTracking;
+    return m_staged.followPointer ? m_staged.zoomTracking : QStringLiteral("off");
 }
 
-void AccessibilityPageController::setZoomTracking(const QString& mode)
+void AccessibilityPageController::setPointerTracking(const QString& tracking)
 {
     AccessibilityConfigState next = m_staged;
-    next.zoomTracking = normalizeTrackingMode(mode);
+    next.followPointer = tracking != QLatin1String("off");
+    // The arrow keys go through the other values to "off". The file keeps the one that it has.
+    next.zoomTracking = next.followPointer ? normalizeTrackingMode(tracking) : m_saved.zoomTracking;
     setStaged(next);
 }
 
-bool AccessibilityPageController::followPointer() const noexcept
+QString AccessibilityPageController::colorFilter() const
 {
-    return m_staged.followPointer;
+    if (m_staged.invertColors) {
+        return m_staged.grayscale ? QStringLiteral("invertedGrayscale") : QStringLiteral("inverted");
+    }
+    return m_staged.grayscale ? QStringLiteral("grayscale") : QStringLiteral("none");
 }
 
-void AccessibilityPageController::setFollowPointer(bool follow)
+void AccessibilityPageController::setColorFilter(const QString& filter)
 {
     AccessibilityConfigState next = m_staged;
-    next.followPointer = follow;
-    setStaged(next);
-}
-
-bool AccessibilityPageController::invertColors() const noexcept
-{
-    return m_staged.invertColors;
-}
-
-void AccessibilityPageController::setInvertColors(bool invert)
-{
-    AccessibilityConfigState next = m_staged;
-    next.invertColors = invert;
-    setStaged(next);
-}
-
-bool AccessibilityPageController::grayscale() const noexcept
-{
-    return m_staged.grayscale;
-}
-
-void AccessibilityPageController::setGrayscale(bool enabled)
-{
-    AccessibilityConfigState next = m_staged;
-    next.grayscale = enabled;
+    next.invertColors = filter == QLatin1String("inverted") || filter == QLatin1String("invertedGrayscale");
+    next.grayscale = filter == QLatin1String("grayscale") || filter == QLatin1String("invertedGrayscale");
     setStaged(next);
 }
 
@@ -180,43 +124,6 @@ double AccessibilityPageController::minZoomStep() const noexcept
 double AccessibilityPageController::maxZoomStep() const noexcept
 {
     return kMaxStep;
-}
-
-void AccessibilityPageController::refreshStatus()
-{
-    if (!isIpcConnected()) {
-        return;
-    }
-    const quint64 gen = ++m_statusGen;
-    const QPointer<AccessibilityPageController> guard(this);
-    m_ipc->call(QStringLiteral("accessibility"), QStringLiteral("status"), {},
-                [guard, gen](const PhosphorIpc::IpcReply& reply) {
-                    if (!guard || !guard->isIpcConnected() || gen != guard->m_statusGen || reply.isError()
-                        || !reply.result.isObject()) {
-                        return;
-                    }
-                    const QJsonObject obj = reply.result.toObject();
-                    const double z = obj.value(QLatin1String("zoom")).toDouble(1.0);
-                    const double nextZoom = std::isfinite(z) ? std::clamp(z, kMinZoom, kMaxZoom) : 1.0;
-                    if (std::abs(guard->m_liveZoomFactor - nextZoom) >= 1e-3) {
-                        guard->m_liveZoomFactor = nextZoom;
-                        Q_EMIT guard->liveStatusChanged();
-                    }
-                });
-}
-
-void AccessibilityPageController::resetZoomLive()
-{
-    if (!isIpcConnected()) {
-        return;
-    }
-    const QPointer<AccessibilityPageController> guard(this);
-    m_ipc->call(QStringLiteral("accessibility"), QStringLiteral("resetZoom"), {},
-                [guard](const PhosphorIpc::IpcReply&) {
-                    if (guard) {
-                        guard->refreshStatus();
-                    }
-                });
 }
 
 bool AccessibilityPageController::isDirty() const

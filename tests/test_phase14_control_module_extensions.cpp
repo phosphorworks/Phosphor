@@ -42,6 +42,7 @@
 #include <QVariantMap>
 #include <QtQml/QQmlExtensionPlugin>
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 
@@ -144,12 +145,16 @@ bool renderItemToPng(QQuickWindow* window, const QString& path)
     if (!QTest::qWaitForWindowExposed(window, 3000)) {
         return false;
     }
-    QTest::qWait(80);
-    const QImage shot = window->grabWindow();
-    if (shot.isNull()) {
-        return false;
+    // The colors change for a short time after the scheme is set. The picture is ready when it stays the same.
+    QImage shot = window->grabWindow();
+    int same = 0;
+    for (int step = 0; step < 50 && same < 3; ++step) {
+        QTest::qWait(100);
+        const QImage next = window->grabWindow();
+        same = next == shot ? same + 1 : 0;
+        shot = next;
     }
-    return shot.save(path);
+    return same == 3 && !shot.isNull() && shot.save(path);
 }
 
 QQuickItem* findQuickItemByObjectName(QObject* root, const QString& objectName)
@@ -221,7 +226,9 @@ private Q_SLOTS:
         QVERIFY(sessionPage != nullptr);
         QCOMPARE(sessionPage->anchors,
                  (QStringList{QStringLiteral("lockCommand"), QStringLiteral("lockBeforeSleep"),
-                              QStringLiteral("idleLockTimeout"), QStringLiteral("idleDpmsTimeout")}));
+                              QStringLiteral("idleLockTimeout"), QStringLiteral("idleDpmsTimeout"),
+                              QStringLiteral("xdgAutostart"), QStringLiteral("startupCommands"),
+                              QStringLiteral("sessionEnvironment")}));
     }
 
     void qmlSourcesArePurePhosphorDesignAndSettings()
@@ -1001,9 +1008,30 @@ private Q_SLOTS:
         auto* const tabSlot = findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionTabSlot"));
         QVERIFY(tabSlot != nullptr);
 
-        // No external tabs: tab bar is hidden, single built-in "Idle and lock" tab active.
-        QTRY_COMPARE(tabSlot->property("shownCount").toInt(), 1);
-        QCOMPARE(tabSlot->property("tabBarVisible").toBool(), false);
+        // The tabs of the bar from the left to the right
+        const auto tabTitles = [&pageObj] {
+            QList<QQuickItem*> buttons;
+            for (const QString& id : {QStringLiteral("environment"), QStringLiteral("startup"),
+                                      QStringLiteral("lambent:battery"), QStringLiteral("session")}) {
+                QQuickItem* const button =
+                    findQuickItemByObjectName(pageObj.get(), QStringLiteral("tab-extension-button:") + id);
+                if (button && button->property("visible").toBool()) {
+                    buttons.append(button);
+                }
+            }
+            std::ranges::sort(buttons, {}, [](const QQuickItem* button) {
+                return button->property("index").toInt();
+            });
+            QStringList titles;
+            for (const QQuickItem* const button : std::as_const(buttons)) {
+                titles.append(button->property("text").toString());
+            }
+            return titles;
+        };
+
+        // With no desktop shell, the page has the tabs of Phosphor.
+        QTRY_COMPARE(tabSlot->property("shownCount").toInt(), 3);
+        QCOMPARE(tabSlot->property("tabBarVisible").toBool(), true);
         QCOMPARE(tabSlot->property("currentTabId").toString(), QStringLiteral("session"));
 
         auto* const sessionTabButton =
@@ -1041,10 +1069,10 @@ private Q_SLOTS:
         QVERIFY(tabChildren.indexOf(lockSection) > tabChildren.indexOf(idleSection));
 
         // Verify all 4 controls and anchors exist and resolve when !idleTimesInShell.
-        QTRY_VERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionLockCommandRow")) != nullptr);
-        QVERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionLockBeforeSleepRow")) != nullptr);
-        QVERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionIdleLockRow")) != nullptr);
-        QVERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionIdleDpmsRow")) != nullptr);
+        QTRY_VERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("lockCommandRow")) != nullptr);
+        QVERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("lockBeforeSleepRow")) != nullptr);
+        QVERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("idleLockTimeoutRow")) != nullptr);
+        QVERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("idleDpmsTimeoutRow")) != nullptr);
 
         for (const QString& anchor : {QStringLiteral("lockCommand"), QStringLiteral("lockBeforeSleep"),
                                       QStringLiteral("idleLockTimeout"), QStringLiteral("idleDpmsTimeout")}) {
@@ -1053,8 +1081,7 @@ private Q_SLOTS:
         }
 
         // Verify controls bind to controller.
-        auto* const sleepSwitch =
-            findQuickItemByObjectName(pageObj.get(), QStringLiteral("sessionLockBeforeSleepSwitch"));
+        auto* const sleepSwitch = findQuickItemByObjectName(pageObj.get(), QStringLiteral("lockBeforeSleepControl"));
         QVERIFY(sleepSwitch != nullptr);
         QCOMPARE(sleepSwitch->property("checked").toBool(), true);
         QVERIFY(QMetaObject::invokeMethod(sleepSwitch, "toggle"));
@@ -1092,7 +1119,7 @@ private Q_SLOTS:
                         {QStringLiteral("moduleName"), QStringLiteral("Lambent")},
                         {QStringLiteral("name"), QStringLiteral("Battery")},
                         {QStringLiteral("icon"), QString()},
-                        {QStringLiteral("order"), 20},
+                        {QStringLiteral("order"), 1},
                         {QStringLiteral("modulePageId"), QStringLiteral("lambent:idle")},
                         {QStringLiteral("qmlSource"), QUrl::fromLocalFile(mockBatteryPath)},
                         {QStringLiteral("domain"), QVariant::fromValue<QObject*>(&batteryDomain)},
@@ -1103,9 +1130,11 @@ private Q_SLOTS:
         }));
         app.notifyExtensionsChanged(QStringLiteral("phosphor:session"));
 
-        // Tab bar now shows "Idle and lock" + "Battery".
-        QTRY_COMPARE(tabSlot->property("shownCount").toInt(), 2);
-        QCOMPARE(tabSlot->property("tabBarVisible").toBool(), true);
+        // The battery tab of the shell goes after "Idle and lock".
+        QTRY_COMPARE(tabSlot->property("shownCount").toInt(), 4);
+        QTRY_COMPARE(tabTitles(),
+                     (QStringList{QStringLiteral("Idle and lock"), QStringLiteral("Battery"), QStringLiteral("Startup"),
+                                  QStringLiteral("Environment")}));
         QCOMPARE(tabSlot->property("extensionCount").toInt(), 1);
 
         // While idleClaimed is false, the `idle-lock` slot loads its extension frame, but its container stays hidden
@@ -1116,8 +1145,8 @@ private Q_SLOTS:
         QCOMPARE(idleSection->isVisible(), true);
         QVERIFY(tabColumn->childItems().indexOf(idleLockSlotContainer) < tabColumn->childItems().indexOf(lockSection));
 
-        // Claim idle in shell: fallback Phosphor idle section hides, its search anchors unregister, and the `idle-lock`
-        // extension container becomes visible.
+        // Claim idle in shell: fallback Phosphor idle section hides, and the `idle-lock` extension container becomes
+        // visible and takes its search anchors.
         fakeSession.idleClaimed = true;
         sessionCtrl.refreshStatus();
         QTRY_VERIFY(sessionCtrl.idleTimesInShell());
@@ -1134,12 +1163,20 @@ private Q_SLOTS:
         QCOMPARE(tabSlot->property("currentTabId").toString(), QStringLiteral("lambent:battery"));
         QTRY_VERIFY(findQuickItemByObjectName(pageObj.get(), QStringLiteral("mockBatteryLowRow")) != nullptr);
 
-        // Hidden fallback idle anchors are unregistered while idleTimesInShell is true.
+        // The search for a hidden time of Phosphor shows the times of the shell.
         for (const QString& anchor : {QStringLiteral("idleLockTimeout"), QStringLiteral("idleDpmsTimeout")}) {
+            QVERIFY(QMetaObject::invokeMethod(tabSlot, "selectTab", Q_RETURN_ARG(bool, selected),
+                                              Q_ARG(QString, QStringLiteral("lambent:battery"))));
+            QVERIFY(selected);
             QVERIFY(QMetaObject::invokeMethod(pageObj.get(), "revealAnchor", Q_ARG(QVariant, anchor)));
-            QCOMPARE(pageObj->property("_pendingRevealAnchor").toString(), anchor);
-            QCOMPARE(tabSlot->property("currentTabId").toString(), QStringLiteral("lambent:battery"));
+            QCOMPARE(pageObj->property("_pendingRevealAnchor").toString(), QString());
+            QCOMPARE(tabSlot->property("currentTabId").toString(), QStringLiteral("session"));
+            QCOMPARE(pageObj->property("_searchAnchors").toMap().value(anchor).value<QQuickItem*>(),
+                     idleLockSlotContainer);
         }
+        QVERIFY(QMetaObject::invokeMethod(tabSlot, "selectTab", Q_RETURN_ARG(bool, selected),
+                                          Q_ARG(QString, QStringLiteral("lambent:battery"))));
+        QVERIFY(selected);
 
         // Extension anchor inside idleLockSlot switches back to the "Idle and lock" tab.
         QVERIFY(QMetaObject::invokeMethod(pageObj.get(), "revealAnchor",
@@ -1172,13 +1209,18 @@ private Q_SLOTS:
         QCOMPARE(idleLockSlotContainer->isVisible(), false);
     }
 
-    void sessionPageLayoutTimeoutSpinBoxAndFocusedReset()
+    void sessionPageIdleTimesAndLockProgram()
     {
         QTest::failOnWarning(QRegularExpression(QStringLiteral("\\.qml:\\d+")));
 
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        const QString path = dir.filePath(QStringLiteral("config.json"));
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(R"({"session": {"idleDpmsTimeoutSec": 36000}})");
+        file.close();
+        PhosphorConfigStore store(path);
         SessionPageController sessionCtrl(QStringLiteral("phosphor:session"), &store, nullptr);
         PhosphorControl::ApplicationController app;
 
@@ -1192,13 +1234,11 @@ private Q_SLOTS:
             import org.phosphor.compositor.controlmodule
 
             Window {
-                id: win
                 width: 800
                 height: 600
                 visible: true
 
                 SessionPage {
-                    id: page
                     objectName: "testSessionPage"
                     anchors.fill: parent
                     controller: testController
@@ -1212,189 +1252,105 @@ private Q_SLOTS:
         QVERIFY2(winObj, qPrintable(component.errorString()));
         auto* const win = qobject_cast<QQuickWindow*>(winObj.get());
         QVERIFY(win != nullptr);
-        win->show();
         QVERIFY(QTest::qWaitForWindowExposed(win, 3000));
-
-        auto* const page = findQuickItemByObjectName(win, QStringLiteral("testSessionPage"));
-        auto* const contentColumn = findQuickItemByObjectName(win, QStringLiteral("sessionContentColumn"));
-        QVERIFY(page != nullptr);
-        QVERIFY(contentColumn != nullptr);
-
-        // Symmetric horizontal margins with pageMargin == 0.
-        QCOMPARE(page->property("pageMargin").toReal(), 0.0);
-        const qreal leftMargin = contentColumn->x();
-        const qreal rightMargin = page->width() - (contentColumn->x() + contentColumn->width());
-        QVERIFY2(std::abs(leftMargin - rightMargin) <= 1.0,
-                 qPrintable(QStringLiteral("Asymmetric margins: left=%1 right=%2").arg(leftMargin).arg(rightMargin)));
-
-        QTRY_VERIFY(findQuickItemByObjectName(win, QStringLiteral("sessionIdleLockSpin")) != nullptr);
-        auto* const idleSection = findQuickItemByObjectName(win, QStringLiteral("sessionIdleTimeoutsSection"));
-        auto* const lockSection = findQuickItemByObjectName(win, QStringLiteral("sessionLockSection"));
-        QVERIFY(idleSection != nullptr);
-        QVERIFY(lockSection != nullptr);
-        QTRY_VERIFY(idleSection->y() < lockSection->y());
-
-        auto* const lockSpin = findQuickItemByObjectName(win, QStringLiteral("sessionIdleLockSpin"));
-        auto* const dpmsSpin = findQuickItemByObjectName(win, QStringLiteral("sessionIdleDpmsSpin"));
-        auto* const lockField = findQuickItemByObjectName(win, QStringLiteral("sessionLockCommandField"));
-        auto* const lockRow = findQuickItemByObjectName(win, QStringLiteral("sessionLockCommandRow"));
-        QVERIFY(lockSpin != nullptr);
-        QVERIFY(dpmsSpin != nullptr);
-        QVERIFY(lockField != nullptr);
-        QVERIFY(lockRow != nullptr);
-
-        auto* const lockEditor = qobject_cast<QQuickItem*>(lockSpin->property("contentItem").value<QObject*>());
-        QVERIFY(lockEditor != nullptr);
-
-        // TimeoutSpinBox at 300s vs 0 ("Off"): suffix hides without shrinking width, "Off" is acceptableInput.
-        QCOMPARE(lockSpin->property("value").toInt(), 300);
-        QCOMPARE(lockSpin->property("suffix").toString(), QStringLiteral("s"));
-        const qreal widthAt300 = lockSpin->implicitWidth();
-
-        sessionCtrl.setIdleLockTimeoutSec(0);
-        QCOMPARE(lockSpin->property("value").toInt(), 0);
-        QCOMPARE(lockSpin->property("displayText").toString(), QStringLiteral("Off"));
-        QCOMPARE(lockSpin->property("suffix").toString(), QString());
-        QCOMPARE(lockEditor->property("text").toString(), QStringLiteral("Off"));
-        QCOMPARE(lockEditor->property("acceptableInput").toBool(), true);
-        QVERIFY2(std::abs(lockSpin->implicitWidth() - widthAt300) < 0.5,
-                 qPrintable(QStringLiteral("SpinBox width shifted: at300=%1 at0=%2")
-                                .arg(widthAt300)
-                                .arg(lockSpin->implicitWidth())));
-
-        // Invalid input "abc" keeps previous value with zero QML warnings under failOnWarning, and restores editor
-        // text.
-        sessionCtrl.setIdleLockTimeoutSec(300);
-        sessionCtrl.discard();
-        QCOMPARE(lockSpin->property("value").toInt(), 300);
-
-        lockSpin->forceActiveFocus();
-        QTRY_VERIFY(lockSpin->hasActiveFocus());
-
-        const auto typeKeys = [&](const QByteArray& chars) {
-            for (const char ch : chars) {
-                QTest::keyClick(win, ch);
-            }
+        const auto item = [win](const char* name) {
+            return findQuickItemByObjectName(win, QLatin1String(name));
+        };
+        const auto isModified = [&item](const char* row) {
+            return item(row)->property("modified").toBool();
         };
 
-        QVERIFY(QMetaObject::invokeMethod(lockEditor, "selectAll"));
-        typeKeys("abc");
-        QTest::keyClick(win, Qt::Key_Return);
-        QCOMPARE(lockSpin->property("value").toInt(), 300);
-        QCOMPARE(lockEditor->property("text").toString(), lockSpin->property("displayText").toString());
-        QCOMPARE(sessionCtrl.idleLockTimeoutSec(), 300);
-
-        // Stepping after invalid input must keep editor.text reactively bound to displayText.
-        QVERIFY(QMetaObject::invokeMethod(lockSpin, "increase"));
-        QCOMPARE(lockSpin->property("value").toInt(), 330);
-        QCOMPARE(lockEditor->property("text").toString(), lockSpin->property("displayText").toString());
-        QVERIFY(QMetaObject::invokeMethod(lockSpin, "decrease"));
-        QCOMPARE(lockSpin->property("value").toInt(), 300);
-        QCOMPARE(lockEditor->property("text").toString(), lockSpin->property("displayText").toString());
-
-        // Typing "off" commits 0 cleanly.
-        QVERIFY(QMetaObject::invokeMethod(lockEditor, "selectAll"));
-        typeKeys("off");
-        QTest::keyClick(win, Qt::Key_Return);
-        QCOMPARE(lockSpin->property("value").toInt(), 0);
-        QCOMPARE(lockSpin->property("displayText").toString(), QStringLiteral("Off"));
+        // The times are minutes, and "Never" is no time.
+        QTRY_VERIFY(item("idleLockTimeoutControl") != nullptr);
+        QQuickItem* const lockTime = item("idleLockTimeoutControl");
+        const auto shownText = [lockTime] {
+            QVariant text;
+            QMetaObject::invokeMethod(lockTime, "_text", Q_RETURN_ARG(QVariant, text),
+                                      Q_ARG(QVariant, lockTime->property("value")));
+            return text.toString() + QLatin1Char('|') + lockTime->property("suffix").toString();
+        };
+        QCOMPARE(lockTime->property("from").toReal(), 0.0);
+        QCOMPARE(lockTime->property("to").toReal(), 240.0);
+        QCOMPARE(lockTime->property("value").toReal(), 5.0);
+        QCOMPARE(shownText(), QStringLiteral("5|min"));
+        QVERIFY(!isModified("idleLockTimeoutRow"));
+        lockTime->setProperty("value", 12.0);
+        QVERIFY(QMetaObject::invokeMethod(lockTime, "moved"));
+        QCOMPARE(sessionCtrl.idleLockTimeoutSec(), 720);
+        QVERIFY(isModified("idleLockTimeoutRow"));
+        lockTime->setProperty("value", 0.0);
+        QVERIFY(QMetaObject::invokeMethod(lockTime, "moved"));
         QCOMPARE(sessionCtrl.idleLockTimeoutSec(), 0);
+        QVERIFY(shownText().startsWith(QLatin1String("Never|")));
 
-        // Focused SpinBox discard: reverts value and uncommitted text immediately; losing focus does not overwrite.
-        sessionCtrl.setIdleLockTimeoutSec(300);
-        sessionCtrl.discard();
-        lockSpin->forceActiveFocus();
-        QTRY_VERIFY(lockSpin->hasActiveFocus());
-
-        lockSpin->setProperty("value", 600);
-        QVERIFY(QMetaObject::invokeMethod(lockSpin, "valueModified"));
-        QCOMPARE(sessionCtrl.idleLockTimeoutSec(), 600);
-        QVERIFY(sessionCtrl.isDirty());
-
-        // Unrelated valuesChanged edits must NOT wipe or blur a focused SpinBox with uncommitted editor text.
-        lockSpin->forceActiveFocus();
-        QTRY_VERIFY(lockSpin->hasActiveFocus());
-        lockEditor->setProperty("text", QStringLiteral("450"));
-        sessionCtrl.setLockBeforeSleep(false);
-        QCOMPARE(lockSpin->hasActiveFocus(), true);
-        QCOMPARE(lockEditor->property("text").toString(), QStringLiteral("450"));
-        QCOMPARE(lockSpin->property("value").toInt(), 600);
-
-        // Failed discardResult(false) must NOT wipe or blur the focused SpinBox either.
-        Q_EMIT sessionCtrl.discardResult(false, QStringLiteral("Simulated failure"));
-        QCOMPARE(lockSpin->hasActiveFocus(), true);
-        QCOMPARE(lockEditor->property("text").toString(), QStringLiteral("450"));
-
-        // Successful discard restores uncommitted text and blurs the focused SpinBox.
-        sessionCtrl.discard();
-        QCOMPARE(lockSpin->property("value").toInt(), 300);
-        QCOMPARE(lockEditor->property("text").toString(), lockSpin->property("displayText").toString());
-        QCOMPARE(lockSpin->hasActiveFocus(), false);
-
-        // Also leave uncommitted text in the focused editor after modifying value before discard.
-        lockSpin->forceActiveFocus();
-        QTRY_VERIFY(lockSpin->hasActiveFocus());
-        lockSpin->setProperty("value", 600);
-        QVERIFY(QMetaObject::invokeMethod(lockSpin, "valueModified"));
-        QCOMPARE(sessionCtrl.idleLockTimeoutSec(), 600);
-        QVERIFY(sessionCtrl.isDirty());
-        lockEditor->setProperty("text", QStringLiteral("999"));
-        sessionCtrl.discard();
-        QCOMPARE(lockSpin->property("value").toInt(), 300);
-        QCOMPARE(lockEditor->property("text").toString(), lockSpin->property("displayText").toString());
-        QCOMPARE(lockSpin->hasActiveFocus(), false);
-
-        // Stepping after discard must keep editor.text reactively bound to displayText.
-        QVERIFY(QMetaObject::invokeMethod(lockSpin, "increase"));
-        QCOMPARE(lockSpin->property("value").toInt(), 330);
-        QCOMPARE(lockEditor->property("text").toString(), lockSpin->property("displayText").toString());
-        QVERIFY(QMetaObject::invokeMethod(lockSpin, "decrease"));
-        QCOMPARE(lockSpin->property("value").toInt(), 300);
-        QCOMPARE(lockEditor->property("text").toString(), lockSpin->property("displayText").toString());
-        sessionCtrl.discard();
-
-        // Move focus away -> must NOT overwrite the discarded value with stale text.
-        lockField->forceActiveFocus();
-        QTRY_VERIFY(lockField->hasActiveFocus());
+        // Seconds that are no whole minutes and a time above the range stay as they are in the file.
+        sessionCtrl.setIdleLockTimeoutSec(90);
+        QCOMPARE(lockTime->property("value").toReal(), 1.5);
+        QCOMPARE(shownText(), QStringLiteral("90|s"));
+        sessionCtrl.setIdleLockTimeoutSec(36000);
+        QCOMPARE(lockTime->property("value").toReal(), 600.0);
+        QCOMPARE(sessionCtrl.idleLockTimeoutSec(), 36000);
+        QVERIFY(QMetaObject::invokeMethod(item("idleLockTimeoutRow"), "reset"));
         QCOMPARE(sessionCtrl.idleLockTimeoutSec(), 300);
+        QCOMPARE(lockTime->property("value").toReal(), 5.0);
+
+        QQuickItem* const screensTime = item("idleDpmsTimeoutControl");
+        QVERIFY(screensTime);
+        // The page opened with a time above the range.
+        QCOMPARE(screensTime->property("value").toReal(), 600.0);
+        QCOMPARE(screensTime->property("to").toReal(), 600.0);
+        QVERIFY(!sessionCtrl.isDirty());
+        screensTime->setProperty("value", 20.0);
+        QVERIFY(QMetaObject::invokeMethod(screensTime, "moved"));
+        QCOMPARE(sessionCtrl.idleDpmsTimeoutSec(), 1200);
+        QVERIFY(QMetaObject::invokeMethod(item("idleDpmsTimeoutRow"), "reset"));
+        QCOMPARE(sessionCtrl.idleDpmsTimeoutSec(), 600);
+        sessionCtrl.discard();
+
+        // The lock program is the desktop shell or a command.
+        QQuickItem* const programs = item("ownValueOptions");
+        QQuickItem* const field = item("ownValueField");
+        QVERIFY(programs && field);
+        QCOMPARE(programs->property("displayText").toString(), QStringLiteral("Desktop shell"));
+        QVERIFY(!field->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(programs, "activated", Q_ARG(int, 1)));
+        QVERIFY(field->isVisible());
+        QTRY_VERIFY(field->hasActiveFocus());
+        const auto type = [win](const QByteArray& text) {
+            for (const char character : text) {
+                QTest::keyClick(win, character);
+            }
+        };
+        type("\"\"");
+        QCOMPARE(field->property("errorText").toString(), QStringLiteral("Enter a command"));
+        QVERIFY(!sessionCtrl.isDirty());
+        QTest::keyClick(win, Qt::Key_Backspace);
+        QTest::keyClick(win, Qt::Key_Backspace);
+        type("swaylock -f");
+        QCOMPARE(sessionCtrl.lockCommand(), QStringLiteral("swaylock -f"));
+        QCOMPARE(field->property("text").toString(), QStringLiteral("swaylock -f"));
+        QVERIFY(isModified("lockCommandRow"));
+        QCOMPARE(programs->property("displayText").toString(), QStringLiteral("Command…"));
+        item("lockBeforeSleepControl")->forceActiveFocus();
+        sessionCtrl.discard();
+        QCOMPARE(programs->property("displayText").toString(), QStringLiteral("Desktop shell"));
+        QVERIFY(!field->isVisible());
+        sessionCtrl.setLockCommand(QStringLiteral("swaylock"));
+        QVERIFY(QMetaObject::invokeMethod(programs, "activated", Q_ARG(int, 0)));
+        QCOMPARE(sessionCtrl.lockCommand(), QStringLiteral("lambentctl call lock.lock"));
         QVERIFY(!sessionCtrl.isDirty());
 
-        // Focused SpinBox resetToDefaults while focused.
-        lockSpin->forceActiveFocus();
-        QTRY_VERIFY(lockSpin->hasActiveFocus());
-        lockSpin->setProperty("value", 480);
-        QVERIFY(QMetaObject::invokeMethod(lockSpin, "valueModified"));
-        QCOMPARE(sessionCtrl.idleLockTimeoutSec(), 480);
-        QCOMPARE(lockEditor->property("text").toString(), QStringLiteral("480"));
-        sessionCtrl.resetToDefaults();
-        QCOMPARE(lockSpin->property("value").toInt(), 300);
-        QCOMPARE(lockEditor->property("text").toString(), lockSpin->property("displayText").toString());
+        // With no connection to Phosphor nothing can lock now.
+        QCOMPARE(item("lockNowButton")->isEnabled(), false);
 
-        // Focused lockCommandField discard (both modified command and cleared empty text).
-        lockField->forceActiveFocus();
-        QTRY_VERIFY(lockField->hasActiveFocus());
-        lockField->setProperty("text", QStringLiteral("swaylock -f"));
-        QVERIFY(QMetaObject::invokeMethod(lockField, "textEdited"));
-        QCOMPARE(sessionCtrl.lockCommand(), QStringLiteral("swaylock -f"));
-        sessionCtrl.discard();
-        QCOMPARE(lockField->property("text").toString(), QStringLiteral("lambentctl call lock.lock"));
-        QCOMPARE(lockField->hasActiveFocus(), false);
-
-        // Empty text is ignored by controller (valuesChanged not emitted), so discardResult must still restore field.
-        lockField->forceActiveFocus();
-        QTRY_VERIFY(lockField->hasActiveFocus());
-        lockField->setProperty("text", QString());
-        QVERIFY(QMetaObject::invokeMethod(lockField, "textEdited"));
-        QCOMPARE(lockField->property("text").toString(), QString());
-        sessionCtrl.discard();
-        QCOMPARE(lockField->property("text").toString(), QStringLiteral("lambentctl call lock.lock"));
-        QCOMPARE(lockField->hasActiveFocus(), false);
-
-        // Responsive lockCommandField width stays clamped to [120, 240] at narrow widths.
+        // The controls stay inside of their row in a narrow window.
+        sessionCtrl.setLockCommand(QStringLiteral("swaylock"));
         win->resize(420, 600);
+        QQuickItem* const page = item("testSessionPage");
         QTRY_VERIFY(page->width() <= 420.0);
-        QVERIFY(lockField->width() >= 120.0 && lockField->width() <= 240.0);
-        QVERIFY(lockField->width() < lockRow->width());
+        QQuickItem* const row = item("lockCommandRow");
+        QTRY_VERIFY(field->mapToItem(row, QPointF(0, 0)).x() >= 0.0);
+        QVERIFY(row->width() <= 420.0);
     }
 
     void renderVisualVerificationScreenshots()
@@ -1515,7 +1471,7 @@ private Q_SLOTS:
                         {QStringLiteral("moduleName"), QStringLiteral("Lambent")},
                         {QStringLiteral("name"), QStringLiteral("Battery")},
                         {QStringLiteral("icon"), QString()},
-                        {QStringLiteral("order"), 20},
+                        {QStringLiteral("order"), 1},
                         {QStringLiteral("modulePageId"), QStringLiteral("lambent:idle")},
                         {QStringLiteral("qmlSource"), QUrl::fromLocalFile(mockBatteryPath)},
                         {QStringLiteral("domain"), QVariant::fromValue<QObject*>(&batteryDomain)},
@@ -1568,14 +1524,14 @@ private Q_SLOTS:
         };
 
         const auto renderScheme = [&](const QString& schemeName) {
-            // 1. Standalone Phosphor SessionPage (no shell claim -> fallback idle section + Lock, hidden tab bar)
+            // 1. Standalone Phosphor SessionPage (no shell claim -> fallback idle section + Lock)
             renderSessionPage(&standaloneCtrl, &standaloneApp, schemeName, 480,
                               QStringLiteral("session-standalone-") + schemeName + QStringLiteral(".png"));
             if (QTest::currentTestFailed()) {
                 return;
             }
 
-            // 2. SessionPage with shell extensions ("Idle and lock" + "Battery" tabs, mock "When idle" + Lock)
+            // 2. SessionPage with shell extensions (the "Battery" tab, mock "When idle" + Lock)
             renderSessionPage(&claimedCtrl, &extApp, schemeName, 640,
                               QStringLiteral("session-with-extensions-") + schemeName + QStringLiteral(".png"));
             if (QTest::currentTestFailed()) {
