@@ -404,6 +404,16 @@ RectI LayoutCrossfadeState::interpolatedCanvasRect() const noexcept
     return canvasRectFor(interpolatedRect());
 }
 
+ExactRect TabSwitchState::oldCanvasFor(const RectI& geometry) const noexcept
+{
+    ExactRect canvas = oldCanvas;
+    if (!incomingPlace.isEmpty()) {
+        canvas.x += static_cast<double>(geometry.x) - incomingPlace.x;
+        canvas.y += static_cast<double>(geometry.y) - incomingPlace.y;
+    }
+    return canvas;
+}
+
 MorphMap LayoutCrossfadeState::liveMap(const RectI& frame, const RectI& committed) const noexcept
 {
     MorphMap map;

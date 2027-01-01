@@ -14865,6 +14865,9 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
         }
     }
 
+    // A window that still fades in goes on from the opacity that it shows.
+    const Transform2DState* const fading = activeTransform2DForView(viewId);
+    const float fadeOpacity = fading ? std::clamp(fading->curOpacity, 0.0f, 1.0f) : 1.0f;
     // Cancel any in-flight minimize/unminimize ghost, layout crossfade, or 2D transform on this view.
     cancelGhostsForView(viewId);
     cancelLayoutCrossfade(viewId);
@@ -14905,8 +14908,10 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
     bool spawnedMinimizeGhost = false;
     if (minimized && animate && wasVisibleOnWs && vh->viewRootNode.isValid()) {
         SnapshotCaptureResult cap;
-        if (captureViewComposite(viewId, SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::IncludeDecorations,
-                                 cap)) {
+        float pictureOpacity = 1.0f;
+        if (captureForAnimation(viewId, SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::IncludeDecorations, cap,
+                                pictureOpacity)) {
+            pictureOpacity *= fadeOpacity;
             if (cap.canvasRect.isEmpty()) {
                 cap.canvasRect = vh->geometry;
             }
@@ -14923,6 +14928,7 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
                 hot.sourceView = viewId;
                 hot.frameRect = cap.frameRect;
                 hot.canvasRect = cap.canvasRect;
+                hot.canvasExact = cap.canvasExact;
                 hot.iconRect = iconRect;
                 hot.snapshotTextureId = cap.textureId;
                 hot.bufferTransform = cap.bufferTransform;
@@ -14935,11 +14941,11 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
                 hot.fromOffsetY = 0.0f;
                 hot.toOffsetX = offsetToIconX;
                 hot.toOffsetY = offsetToIconY;
-                hot.fromOpacity = viewBaseOpacity;
+                hot.fromOpacity = pictureOpacity;
                 hot.toOpacity = 0.0f;
                 hot.curScaleX = 1.0f;
                 hot.curScaleY = 1.0f;
-                hot.curOpacity = viewBaseOpacity;
+                hot.curOpacity = pictureOpacity;
                 hot.progress = 0.0f;
                 hot.startTimeNs = currentMonotonicNs();
                 hot.durationNs = static_cast<std::uint64_t>(minDurMs) * 1'000'000ULL;
@@ -14967,7 +14973,7 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
                 m_scene.setCrop(ghostNode, leavesCrop && oh ? oh->logicalGeometry : crop);
                 m_scene.setExternalTextureId(ghostNode, cap.textureId);
                 m_scene.setGeometry(ghostNode, cap.canvasRect);
-                m_scene.setOpacity(ghostNode, viewBaseOpacity);
+                m_scene.setOpacity(ghostNode, pictureOpacity);
                 m_scene.setEnabled(ghostNode, true);
                 spawnedMinimizeGhost = true;
             } else if (m_snapshotHooks.onReleaseSnapshot) {
@@ -14992,11 +14998,11 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
         tr.fromOffsetY = 0.0f;
         tr.toOffsetX = offsetToIconX;
         tr.toOffsetY = offsetToIconY;
-        tr.fromOpacity = 1.0f;
+        tr.fromOpacity = fadeOpacity;
         tr.toOpacity = 0.0f;
         tr.curScaleX = 1.0f;
         tr.curScaleY = 1.0f;
-        tr.curOpacity = 1.0f;
+        tr.curOpacity = fadeOpacity;
         tr.progress = 0.0f;
         tr.startTimeNs = currentMonotonicNs();
         tr.durationNs = static_cast<std::uint64_t>(minDurMs) * 1'000'000ULL;

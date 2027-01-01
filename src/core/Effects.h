@@ -322,6 +322,37 @@ enum class GhostKind : std::uint8_t {
     Minimize = 1,
 };
 
+/// A logical rect that can lie between two pixels.
+struct ExactRect
+{
+    double x = 0.0;
+    double y = 0.0;
+    double width = 0.0;
+    double height = 0.0;
+
+    /// A rect that ends at a pixel must not reach the next one because of a rounding error.
+    static constexpr double kNoise = 1.0e-4;
+
+    bool operator==(const ExactRect&) const = default;
+    [[nodiscard]] bool isEmpty() const noexcept
+    {
+        return !(width > 0.0 && height > 0.0);
+    }
+    [[nodiscard]] static ExactRect from(const RectI& rect) noexcept
+    {
+        return {static_cast<double>(rect.x), static_cast<double>(rect.y), static_cast<double>(rect.width),
+                static_cast<double>(rect.height)};
+    }
+    /// The smallest rect of whole pixels around this one.
+    [[nodiscard]] RectI roundedOut() const noexcept
+    {
+        return isEmpty() ? RectI{}
+                         : RectI::fromEdges(std::llround(std::floor(x + kNoise)), std::llround(std::floor(y + kNoise)),
+                                            std::llround(std::ceil(x + width - kNoise)),
+                                            std::llround(std::ceil(y + height - kNoise)));
+    }
+};
+
 /// Hot per-ghost snapshot state decoupled from ViewId and wl_surface lifetime.
 struct GhostHot
 {
@@ -331,6 +362,7 @@ struct GhostHot
     ViewId sourceView; ///< Originating ViewId for minimize cancellation. Never dereference after destroy.
     RectI frameRect; ///< Logical window frame bounds at capture time
     RectI canvasRect; ///< Logical padded composite canvas bounds (includes SSD/shadow/decorations)
+    ExactRect canvasExact; ///< See SnapshotCaptureResult::canvasExact
     RectI iconRect; ///< Logical target icon rect for minimize legs (iIconRect)
     std::uint64_t snapshotTextureId = 0; ///< External GPU texture ID owned by Renderer
     std::uint64_t motionTrackId = 0; ///< Optional PhosphorAnimation track ID when MotionHooks is installed
@@ -395,6 +427,11 @@ enum class SnapshotCaptureFlags : std::uint8_t {
     IncludeDecorations = 1u << 1,
     /// Always draw an upright RGBA picture, never a raw copy of the buffer of the client.
     Upright = 1u << 2,
+    /// Take the content at the size that the running morph shows it at. Only for a picture with decorations. Without
+    /// one, the capture fails.
+    InMorph = 1u << 3,
+    /// No margin for a pack that smooths the edge of the window. A tab pack draws the whole picture as its card.
+    WithoutMargin = 1u << 4,
 };
 
 [[nodiscard]] constexpr SnapshotCaptureFlags operator|(SnapshotCaptureFlags a, SnapshotCaptureFlags b) noexcept
@@ -412,10 +449,19 @@ struct SnapshotCaptureResult
 {
     std::uint64_t textureId = 0; ///< External GPU texture ID owned by Renderer (0 on failure)
     RectI canvasRect; ///< Logical global bounds of the captured texture
+    ExactRect canvasExact; ///< The same at the edges of its pixels. Empty when canvasRect is exact.
     RectI frameRect; ///< Logical global window frame bounds inside canvasRect
+    /// The frame without the title bar and the border, when frameRect has them. Empty when both are the same.
+    RectI contentRect;
+    /// How much the content in the picture is stretched. See SnapshotCaptureFlags::InMorph.
+    double contentScaleX = 1.0;
+    double contentScaleY = 1.0;
     std::int32_t bufferTransform = 0; ///< Client wl_output_transform (0 when isComposite is true)
     QuadFormatFlags formatFlags = QuadFormatFlags::None;
     bool isComposite = false; ///< True when rendered into an upright pre-composited RGBA texture
+    /// The opacity of the view is in the picture. A glow or a glass shows through a translucent window, so the packs of
+    /// a decoration need it.
+    bool hasOpacity = false;
 };
 
 /// Where the parts of a live window are shown while a morph stretches it. A rect on the left (From) is where the scene
@@ -434,37 +480,6 @@ struct MorphMap
     /// How far a part that keeps its size moves (a button, a popup). @p part is the whole part. A part above or below
     /// the window keeps its distance from the nearest side, and another one stays at its point of the content.
     [[nodiscard]] std::array<std::int32_t, 2> movementOf(const RectI& part, bool isContent) const noexcept;
-};
-
-/// A logical rect that can lie between two pixels.
-struct ExactRect
-{
-    double x = 0.0;
-    double y = 0.0;
-    double width = 0.0;
-    double height = 0.0;
-
-    /// A rect that ends at a pixel must not reach the next one because of a rounding error.
-    static constexpr double kNoise = 1.0e-4;
-
-    bool operator==(const ExactRect&) const = default;
-    [[nodiscard]] bool isEmpty() const noexcept
-    {
-        return !(width > 0.0 && height > 0.0);
-    }
-    [[nodiscard]] static ExactRect from(const RectI& rect) noexcept
-    {
-        return {static_cast<double>(rect.x), static_cast<double>(rect.y), static_cast<double>(rect.width),
-                static_cast<double>(rect.height)};
-    }
-    /// The smallest rect of whole pixels around this one.
-    [[nodiscard]] RectI roundedOut() const noexcept
-    {
-        return isEmpty() ? RectI{}
-                         : RectI::fromEdges(std::llround(std::floor(x + kNoise)), std::llround(std::floor(y + kNoise)),
-                                            std::llround(std::ceil(x + width - kNoise)),
-                                            std::llround(std::ceil(y + height - kNoise)));
-    }
 };
 
 /// The time of one motion of a morph: a track of the motion runtime, or a start and a duration without one.
@@ -492,12 +507,21 @@ struct LayoutCrossfadeState
     std::int32_t canvasTop = 0;
     std::int32_t canvasRight = 0;
     std::int32_t canvasBottom = 0;
+    /// How far canvasLeft, canvasTop, canvasRight and canvasBottom are from the edges of the pixels of the snapshot.
+    std::array<double, 4> canvasRest{};
+    /// The border in the snapshot, which is as wide on each side and at the bottom, and the title bar with the border
+    /// at the top. Only a snapshot for an animation pack has them.
+    std::int32_t decorationSide = 0;
+    std::int32_t decorationTop = 0;
     /// The frame size that the client had committed at the capture.
     std::int32_t capturedWidth = 0;
     std::int32_t capturedHeight = 0;
-    /// The size of the content in the snapshot.
+    /// The size of the content in the snapshot, without the stretch of it.
     std::int32_t contentWidth = 0;
     std::int32_t contentHeight = 0;
+    bool hasOpacity = false; ///< See SnapshotCaptureResult::hasOpacity
+    double contentScaleX = 1.0; ///< See SnapshotCaptureResult::contentScaleX
+    double contentScaleY = 1.0;
     /// The share of the shown frame that the content of the snapshot fills now, and the share that the live content
     /// fills. They differ after the client drew a new size: the live content has its share at once, and the snapshot
     /// goes there. See advanceShare().
@@ -732,8 +756,9 @@ struct TabSwitchState
     ViewId incomingView;
     ViewId outgoingView;
     OutputId output;
-    RectI frameRect;
-    RectI canvasRect;
+    ExactRect oldCanvas; ///< Where the old picture was on the screen
+    /// The geometry of the incoming view when it came into its place. The old picture moves with it.
+    RectI incomingPlace;
     std::uint64_t oldSnapshotTextureId = 0;
     std::uint64_t motionTrackId = 0;
     std::uint64_t startTimeNs = 0;
@@ -747,6 +772,8 @@ struct TabSwitchState
 
     bool step(std::uint64_t nowNs) noexcept;
     bool applyProgress(float evaluatedProgress, bool stillActive) noexcept;
+    /// Where the old picture is while the incoming view has @p geometry.
+    [[nodiscard]] ExactRect oldCanvasFor(const RectI& geometry) const noexcept;
 };
 
 /// Pure motion sampler for scrolling.view strip shader passes.

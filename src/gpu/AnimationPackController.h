@@ -28,6 +28,7 @@ namespace Phosphor {
 class Compositor;
 class MotionRuntime;
 class Renderer;
+enum class PackDraw : std::uint8_t;
 
 /**
  * @brief Wires all 94 phosphor-shader-packs animation packs into Compositor and Renderer.
@@ -159,8 +160,11 @@ private:
     };
     [[nodiscard]] LiveLeg resolveLiveLeg(const Compositor& compositor, ViewId viewId, ResolvedPack& outPack);
     /// See Renderer::packDrawsView().
-    [[nodiscard]] bool drawsView(const Compositor& compositor, OutputId output, ViewId viewId);
-    static bool handlePackDrawsView(void* userData, const Compositor& compositor, OutputId output, ViewId viewId);
+    [[nodiscard]] PackDraw drawsView(const Compositor& compositor, OutputId output, ViewId viewId);
+    static PackDraw handlePackDrawsView(void* userData, const Compositor& compositor, OutputId output, ViewId viewId);
+    static bool handlePackDrawsMorph(void* userData, const Compositor& compositor, ViewId viewId,
+                                     LayoutCrossfadeKind kind);
+    static bool handlePackDrawsTabSwitch(void* userData, const Compositor& compositor, ViewId viewId);
     void seedAnimationPresets();
     void pruneClosingRuleOverrides(const Compositor& compositor);
     void bindPackUserTextures(const PhosphorAnimationShaders::AnimationShaderEffect& effect,

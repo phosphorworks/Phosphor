@@ -680,6 +680,55 @@ void linkBlurMask(const Compositor& compositor, const DrawListEntry& entry, Quad
     item.srcUv = maskUv;
 }
 
+namespace {
+
+/// A rounded corner is in one part, so a margin has at least the size of its corners.
+void keepCornersWhole(StretchMargins& margins, const std::array<std::uint16_t, 4>& cornerRadii) noexcept
+{
+    const auto fit = [&cornerRadii](std::int32_t& margin, std::size_t a, std::size_t b) noexcept {
+        if (margin > 0) {
+            margin = std::max<std::int32_t>(margin, std::max(cornerRadii[a], cornerRadii[b]));
+        }
+    };
+    fit(margins.left, 0, 3);
+    fit(margins.top, 0, 1);
+    fit(margins.right, 1, 2);
+    fit(margins.bottom, 2, 3);
+}
+
+} // namespace
+
+StretchMargins windowStretchMargins(const Compositor& compositor, ViewId viewId, const ViewHot* vh, NodeId node,
+                                    const RectI& geometry, const RectI& window,
+                                    const std::array<std::uint16_t, 4>& cornerRadii) noexcept
+{
+    StretchMargins margins;
+    if (vh && node == vh->ssdTitleBarTexNode) {
+        std::int32_t titleLeft = 0;
+        std::int32_t titleRight = 0;
+        (void)computeSsdButtonLayout(geometry.width, geometry.height, compositor.decorationStyle(), titleLeft,
+                                     titleRight);
+        margins = {titleRight, 0, geometry.width - titleRight, 0};
+    } else {
+        margins = {RectI::clampInt32(static_cast<std::int64_t>(window.x) - geometry.x),
+                   RectI::clampInt32(static_cast<std::int64_t>(window.y) - geometry.y),
+                   RectI::clampInt32(geometry.right64() - window.right64()),
+                   RectI::clampInt32(geometry.bottom64() - window.bottom64())};
+        if (vh && node == vh->ssdFrameTexNode) {
+            const WindowBorder border = compositor.decorationStyle().resolvedBorder(
+                vh->borderRule, compositor.isViewTiled(viewId), compositor.activeView() == viewId,
+                compositor.isViewMaximized(viewId), vh->urgent);
+            const std::int32_t reach = std::ranges::max(border.frameRadii);
+            margins.left += reach;
+            margins.top += reach;
+            margins.right += reach;
+            margins.bottom += reach;
+        }
+    }
+    keepCornersWhole(margins, cornerRadii);
+    return margins;
+}
+
 void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                           const OutputDamageRing::DamageList& bufferDamageLogical, const SoftwareCursorState& cursor,
                           DebugRenderMode debugMode, const std::array<float, 4>& backgroundColor, FrameArena& arena,
@@ -1105,42 +1154,17 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             const ViewHot* const vh = compositor.views().hot(e.owner);
             if (e.kind == NodeKind::Snapshot) {
                 margins = {morph->canvasLeft, morph->canvasTop, morph->canvasRight, morph->canvasBottom};
-                sourceWidth = morph->canvasLeft + morph->contentWidth + morph->canvasRight;
-                sourceHeight = morph->canvasTop + morph->contentHeight + morph->canvasBottom;
-            } else if (vh && e.node == vh->ssdTitleBarTexNode) {
-                std::int32_t titleLeft = 0;
-                std::int32_t titleRight = 0;
-                (void)computeSsdButtonLayout(sourceWidth, sourceHeight, compositor.decorationStyle(), titleLeft,
-                                             titleRight);
-                margins = {titleRight, 0, sourceWidth - titleRight, 0};
+                sourceWidth = morph->canvasLeft
+                    + RectI::clampInt32(std::llround(morph->contentWidth * morph->contentScaleX)) + morph->canvasRight;
+                sourceHeight = morph->canvasTop
+                    + RectI::clampInt32(std::llround(morph->contentHeight * morph->contentScaleY))
+                    + morph->canvasBottom;
+                keepCornersWhole(margins, e.cornerRadii);
             } else {
-                const RectI& inner =
-                    e.surface.isValid() ? placement.morphMap.contentFrom : placement.morphMap.frameFrom;
-                margins = {RectI::clampInt32(static_cast<std::int64_t>(inner.x) - e.globalGeometry.x),
-                           RectI::clampInt32(static_cast<std::int64_t>(inner.y) - e.globalGeometry.y),
-                           RectI::clampInt32(e.globalGeometry.right64() - inner.right64()),
-                           RectI::clampInt32(e.globalGeometry.bottom64() - inner.bottom64())};
-                if (vh && e.node == vh->ssdFrameTexNode) {
-                    const WindowBorder border = compositor.decorationStyle().resolvedBorder(
-                        vh->borderRule, compositor.isViewTiled(e.view), compositor.activeView() == e.view,
-                        compositor.isViewMaximized(e.view), vh->urgent);
-                    const std::int32_t reach = std::ranges::max(border.frameRadii);
-                    margins.left += reach;
-                    margins.top += reach;
-                    margins.right += reach;
-                    margins.bottom += reach;
-                }
+                const MorphMap& map = placement.morphMap;
+                margins = windowStretchMargins(compositor, e.view, vh, e.node, e.globalGeometry,
+                                               e.surface.isValid() ? map.contentFrom : map.frameFrom, e.cornerRadii);
             }
-            // A rounded corner is in one part, so a margin has at least the size of its corners.
-            const auto fitCorners = [&e](std::int32_t& margin, std::size_t a, std::size_t b) noexcept {
-                if (margin > 0) {
-                    margin = std::max<std::int32_t>(margin, std::max(e.cornerRadii[a], e.cornerRadii[b]));
-                }
-            };
-            fitCorners(margins.left, 0, 3);
-            fitCorners(margins.top, 0, 1);
-            fitCorners(margins.right, 1, 2);
-            fitCorners(margins.bottom, 2, 3);
             appendStretchedDraw(outPlan.draws, textured, morphedLogical, sourceWidth, sourceHeight, margins,
                                 [&](const RectI& rect) noexcept {
                                     return toOutputPx(placement.transformed(rect));
@@ -1225,6 +1249,11 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             item.crossfadeView = e.owner;
             item.crossfadePart = e.kind == NodeKind::Snapshot ? CrossfadePart::Old : CrossfadePart::New;
             item.crossfadeProgress = std::clamp(morph->progress, 0.0f, 1.0f);
+            if (const ViewHot* const owner = compositor.views().hot(e.owner);
+                item.crossfadePart == CrossfadePart::Old && morph->hasOpacity && owner) {
+                // A snapshot for a pack has the opacity of the window in it, and the pack is gone.
+                item.opacity = std::min(1.0f, item.opacity / std::clamp(owner->opacity, 0.001f, 1.0f));
+            }
         }
         item.analyticShadow = compositor.effectsConfig().analyticShadows;
         // The corners shrink with the box in an animation. A corner stays round when the two scales differ.

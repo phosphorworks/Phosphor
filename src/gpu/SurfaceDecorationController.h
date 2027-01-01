@@ -40,6 +40,8 @@ namespace Phosphor {
 class Compositor;
 class Renderer;
 
+struct ContentStretch;
+
 /**
  * @brief Wires all 25 phosphor-shader-packs surface shaders and cached SSD chrome into Compositor and Renderer.
  *
@@ -297,6 +299,17 @@ private:
         std::uint64_t programsHash = 0;
     };
 
+    /// The window with its title bar and its border, and what the picture of it covers.
+    struct FrameAndCanvas
+    {
+        RectI frame;
+        RectI canvas;
+    };
+    /// The place of a view without a chain that has more than its main surface: a title bar or subsurfaces. An
+    /// animation pack draws one picture, so it needs all of them in it. Nothing for a view with only its main surface.
+    [[nodiscard]] std::optional<FrameAndCanvas> plainViewPlace(const Compositor& compositor, ViewId viewId,
+                                                               const ContentStretch& stretch) const;
+
     struct ChainCacheKey
     {
         std::int32_t canvasPxW = 0;
@@ -400,7 +413,9 @@ private:
     /// pack of its own draws its own border.
     void syncBorderRules();
     [[nodiscard]] bool resolveViewChainUncached(const Compositor& compositor, ViewId viewId, ResolvedChain& outChain);
-    [[nodiscard]] RectI viewFrameLogical(const Compositor& compositor, ViewId viewId) const noexcept;
+    /// The window with its title bar. With @p stretch, as the picture for a pack shows it.
+    [[nodiscard]] RectI viewFrameLogical(const Compositor& compositor, ViewId viewId,
+                                         const ContentStretch* stretch = nullptr) const noexcept;
     [[nodiscard]] std::uint64_t computeViewContentFingerprint(const Compositor& compositor,
                                                               ViewId viewId) const noexcept;
     void bindPackUserTextures(const ResolvedStage& stage, CustomShaderDrawData& outData);
@@ -417,11 +432,10 @@ private:
                                                const std::optional<ColorImageDescription>& colors);
     /// Draws the chain of a view into a texture of its own, and returns null on a failure. @p wideColors asks for the
     /// colors of that HDR output in place of sRGB.
-    [[nodiscard]] std::unique_ptr<QRhiTexture> renderDecoratedView(Compositor& compositor, ViewId viewId,
-                                                                   const ResolvedChain& chain,
-                                                                   const OutputFramePlan& outputPlan,
-                                                                   const RectI& outputLogical, const RectI& canvasPx,
-                                                                   const RectI& framePx, OutputId wideColors);
+    [[nodiscard]] std::unique_ptr<QRhiTexture>
+    renderDecoratedView(Compositor& compositor, ViewId viewId, const ResolvedChain& chain,
+                        const OutputFramePlan& outputPlan, const RectI& outputLogical, const RectI& canvasPx,
+                        const RectI& framePx, OutputId wideColors, const ContentStretch& stretch);
     /// Compositor::hasWideStaticBackdrop(), which each revision of the backdrop asks once.
     [[nodiscard]] bool hasWideStaticBackdrop(const Compositor& compositor, OutputId outputId);
     void releaseChainCacheEntry(CachedChainEntry& entry, bool deferDestroy);
@@ -479,6 +493,7 @@ private:
         bool isWide = false;
     };
     std::unordered_map<OutputId, WideBackdrop> m_wideBackdrops;
+    const ResolvedChain m_noChain; ///< For the picture of a view without packs
     std::unordered_map<ViewId, RectI> m_lastPaddedCanvasByView;
     std::unordered_set<OutputId> m_outputsWithMovedChain; ///< The last frame had a decoration away from its rest
     std::unordered_map<ViewId, ViewAnimClock> m_viewClocks;

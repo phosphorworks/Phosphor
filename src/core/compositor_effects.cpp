@@ -458,6 +458,23 @@ bool Compositor::hasActiveMinimizeTransform(ViewId viewId) const noexcept
     return false;
 }
 
+bool Compositor::captureForAnimation(ViewId viewId, SnapshotCaptureFlags flags, SnapshotCaptureResult& outResult,
+                                     float& outOpacity)
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    const NodeHot* const root = vh ? m_scene.hot(vh->viewRootNode) : nullptr;
+    const float shownOpacity = root ? root->opacity : 1.0f;
+    if (shownOpacity < 1.0f) {
+        m_scene.setOpacity(vh->viewRootNode, 1.0f);
+    }
+    const bool isCaptured = captureViewComposite(viewId, flags, outResult);
+    if (shownOpacity < 1.0f) {
+        m_scene.setOpacity(vh->viewRootNode, shownOpacity);
+    }
+    outOpacity = vh && !outResult.hasOpacity ? std::clamp(vh->opacity, 0.0f, 1.0f) : 1.0f;
+    return isCaptured;
+}
+
 bool Compositor::captureViewComposite(ViewId viewId, SnapshotCaptureFlags flags, SnapshotCaptureResult& outResult) const
 {
     outResult = SnapshotCaptureResult{};
@@ -554,30 +571,20 @@ GhostId Compositor::spawnCloseGhostIfEligible(ViewId viewId)
         return {};
     }
     cancelLayoutCrossfade(viewId);
-    float initialOpacity = std::clamp(vh->opacity, 0.0f, 1.0f);
+    float initialOpacity = 1.0f;
     if (const Transform2DState* const tr = activeTransform2DForView(viewId)) {
-        initialOpacity = std::clamp(tr->curOpacity * vh->opacity, 0.0f, 1.0f);
-        if (initialOpacity < 0.01f) {
+        initialOpacity = std::clamp(tr->curOpacity, 0.0f, 1.0f);
+        if (initialOpacity * vh->opacity < 0.01f) {
             return {};
         }
     }
-    float savedRootOpacity = 1.0f;
-    if (const NodeHot* const rnh = m_scene.hot(vh->viewRootNode)) {
-        savedRootOpacity = rnh->opacity;
-    }
-    const bool temporarilyResetOpacity = (savedRootOpacity < 0.999f);
-    if (temporarilyResetOpacity) {
-        m_scene.setOpacity(vh->viewRootNode, 1.0f);
-    }
     SnapshotCaptureResult cap;
-    const bool captured =
-        captureViewComposite(viewId, SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::IncludeDecorations, cap);
-    if (temporarilyResetOpacity) {
-        m_scene.setOpacity(vh->viewRootNode, savedRootOpacity);
-    }
-    if (!captured) {
+    float pictureOpacity = 1.0f;
+    if (!captureForAnimation(viewId, SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::IncludeDecorations, cap,
+                             pictureOpacity)) {
         return {};
     }
+    initialOpacity *= pictureOpacity;
     if (cap.canvasRect.isEmpty()) {
         cap.canvasRect = vh->geometry;
     }
@@ -602,6 +609,7 @@ GhostId Compositor::spawnCloseGhostIfEligible(ViewId viewId)
     hot.sourceView = {}; // Detached from ViewId lifetime on close
     hot.frameRect = cap.frameRect;
     hot.canvasRect = cap.canvasRect;
+    hot.canvasExact = cap.canvasExact;
     hot.snapshotTextureId = cap.textureId;
     hot.bufferTransform = cap.bufferTransform;
     hot.formatFlags = cap.formatFlags;
@@ -1142,7 +1150,9 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
         const bool running = stepMotionTrack(it->motionTrackId, evalProgress, evalActive)
             ? it->applyProgress(evalProgress, evalActive)
             : it->step(nowNs);
-        damageGlobalRect(viewDamageBounds(it->incomingView, vh->geometry).united(vh->ssdBounds));
+        damageGlobalRect(viewDamageBounds(it->incomingView, vh->geometry)
+                             .united(vh->ssdBounds)
+                             .united(it->oldCanvasFor(vh->geometry).roundedOut()));
         if (!running) {
             destroyMotionTrack(it->motionTrackId);
             if (it->oldSnapshotTextureId != 0 && m_snapshotHooks.onReleaseSnapshot) {
@@ -1394,6 +1404,18 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
     const RectI departure = replaced ? replaced->interpolatedRect() : oldGeom;
     // The crop shows this part of the content now. The snapshot has to hold the same part.
     const RectI cropShown = contentClip(*vh);
+    // Without a pack, the decoration goes around the mix of the two pictures. A pack gets each picture with its own.
+    const bool isForPack =
+        m_snapshotHooks.packDrawsMorph && m_snapshotHooks.packDrawsMorph(m_snapshotHooks.userData, viewId, kind);
+    SnapshotCaptureResult cap;
+    float oldOpacity = 1.0f;
+    // The title bar and the border keep their size while the content of a late client is stretched. The new morph
+    // starts from that look, and only the running morph knows it.
+    bool isCaptured = replaced && isForPack
+        && captureForAnimation(viewId,
+                               SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::IncludeDecorations
+                                   | SnapshotCaptureFlags::InMorph,
+                               cap, oldOpacity);
     cancelLayoutCrossfade(viewId);
     const SurfaceHot* const cropped = vh->croppedLateClient ? m_surfaces.hot(vh->surface) : nullptr;
     if (cropped) {
@@ -1401,11 +1423,14 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
         m_scene.setClipChildrenRect(cropped->containerNode, cropShown.translated(wg.x, wg.y));
     }
 
-    std::uint64_t snapTexId = 0;
-    SnapshotCaptureResult cap;
-    if (captureViewComposite(viewId, SnapshotCaptureFlags::Immediate, cap)) {
-        snapTexId = cap.textureId;
+    if (!isCaptured) {
+        isCaptured =
+            captureForAnimation(viewId,
+                                isForPack ? SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::IncludeDecorations
+                                          : SnapshotCaptureFlags::Immediate,
+                                cap, oldOpacity);
     }
+    const std::uint64_t snapTexId = isCaptured ? cap.textureId : 0;
     if (cropped) {
         setViewContentClipped(*vh, true);
     }
@@ -1419,8 +1444,9 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
         vh->snapshotNode = m_scene.createNode(NodeKind::Snapshot, vh->viewRootNode, "layout-snapshot");
         m_scene.setView(vh->snapshotNode, viewId);
     }
-    const RectI capFrame = cap.frameRect.isEmpty() ? oldGeom : cap.frameRect;
-    const RectI capCanvas = cap.canvasRect.isEmpty() ? capFrame : cap.canvasRect;
+    const RectI decoratedFrame = cap.frameRect.isEmpty() ? oldGeom : cap.frameRect;
+    const RectI capFrame = cap.contentRect.isEmpty() ? decoratedFrame : cap.contentRect;
+    const RectI capCanvas = cap.canvasRect.isEmpty() ? decoratedFrame : cap.canvasRect;
     LayoutCrossfadeState cf;
     cf.fromRect = departure;
     cf.toRect = newGeom;
@@ -1478,8 +1504,19 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
     };
     cf.canvasLeft = inset(static_cast<std::int64_t>(capFrame.x) - capCanvas.x);
     cf.canvasTop = inset(static_cast<std::int64_t>(capFrame.y) - capCanvas.y);
-    cf.canvasRight = inset(capCanvas.right64() - (static_cast<std::int64_t>(capFrame.x) + cf.contentWidth));
-    cf.canvasBottom = inset(capCanvas.bottom64() - (static_cast<std::int64_t>(capFrame.y) + cf.contentHeight));
+    cf.contentScaleX = cap.contentScaleX;
+    cf.contentScaleY = cap.contentScaleY;
+    cf.canvasRight = inset(capCanvas.right64() - (capFrame.x + std::llround(cf.contentWidth * cf.contentScaleX)));
+    cf.canvasBottom = inset(capCanvas.bottom64() - (capFrame.y + std::llround(cf.contentHeight * cf.contentScaleY)));
+    if (const ExactRect& exact = cap.canvasExact; !exact.isEmpty()) {
+        cf.canvasRest = {capCanvas.x - exact.x, capCanvas.y - exact.y, exact.x + exact.width - capCanvas.right64(),
+                         exact.y + exact.height - capCanvas.bottom64()};
+    }
+    cf.hasOpacity = cap.hasOpacity;
+    if (!cap.contentRect.isEmpty()) {
+        cf.decorationSide = inset(static_cast<std::int64_t>(capFrame.x) - decoratedFrame.x);
+        cf.decorationTop = inset(static_cast<std::int64_t>(capFrame.y) - decoratedFrame.y);
+    }
     const RectI canvas = cf.canvasRectFor(departure);
     m_scene.setExternalTextureId(vh->snapshotNode, snapTexId);
     m_scene.setGeometry(vh->snapshotNode,
@@ -1500,7 +1537,7 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
     } else {
         m_scene.setCornerRadii(vh->snapshotNode, {0, 0, 0, 0});
     }
-    cf.oldWindowOpacity = 1.0f;
+    cf.oldWindowOpacity = oldOpacity;
     cf.legSeed = nextLegSeed();
     const MorphClock clock = startMorphClock(kind, viewId, vh->output);
     cf.motionTrackId = clock.trackId;
@@ -2530,10 +2567,21 @@ void Compositor::startTabSwitch(ViewId outgoingView, ViewId incomingView, bool r
     const std::uint32_t tabDurMs =
         m_accessibility.reducedMotion ? std::min<std::uint32_t>(effDuration, kReducedMotionFadeMs) : effDuration;
     cancelTabSwitch(incomingView);
+    if (m_snapshotHooks.packDrawsTabSwitch
+        && !m_snapshotHooks.packDrawsTabSwitch(m_snapshotHooks.userData, incomingView)) {
+        return;
+    }
 
     SnapshotCaptureResult cap;
+    float oldOpacity = 1.0f;
     if (outgoingView.isValid() && m_views.alive(outgoingView)) {
-        (void)captureViewComposite(outgoingView, SnapshotCaptureFlags::Immediate, cap);
+        (void)captureForAnimation(outgoingView,
+                                  SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::IncludeDecorations
+                                      | SnapshotCaptureFlags::WithoutMargin,
+                                  cap, oldOpacity);
+        if (const Transform2DState* const fading = activeTransform2DForView(outgoingView)) {
+            oldOpacity *= std::clamp(fading->curOpacity, 0.0f, 1.0f);
+        }
     }
     if (cap.textureId == 0) {
         return;
@@ -2543,10 +2591,11 @@ void Compositor::startTabSwitch(ViewId outgoingView, ViewId incomingView, bool r
     ts.incomingView = incomingView;
     ts.outgoingView = outgoingView;
     ts.output = inVh->output;
-    ts.frameRect = cap.frameRect.isEmpty() ? inVh->geometry : cap.frameRect;
-    ts.canvasRect = cap.canvasRect.isEmpty() ? ts.frameRect : cap.canvasRect;
+    const RectI oldFrame = cap.frameRect.isEmpty() ? inVh->geometry : cap.frameRect;
+    ts.oldCanvas = !cap.canvasExact.isEmpty() ? cap.canvasExact
+                                              : ExactRect::from(cap.canvasRect.isEmpty() ? oldFrame : cap.canvasRect);
     ts.oldSnapshotTextureId = cap.textureId;
-    ts.oldWindowOpacity = 1.0f;
+    ts.oldWindowOpacity = oldOpacity;
     ts.legSeed = nextLegSeed();
     ts.reversed = reversed;
     ts.motionTrackId = startMotionTrack(inVh->output, MotionEventKind::ScrollingTabSwitch, tabDurMs, incomingView);
@@ -2555,7 +2604,7 @@ void Compositor::startTabSwitch(ViewId outgoingView, ViewId incomingView, bool r
     ts.progress = 0.0f;
     ts.active = true;
     m_tabSwitches.push_back(ts);
-    damageGlobalRect(ts.canvasRect);
+    damageGlobalRect(ts.oldCanvas.roundedOut());
 }
 
 void Compositor::cancelTabSwitch(ViewId viewId)
@@ -3380,6 +3429,13 @@ bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
     m_layoutTransactions.cancelView(*this, prevActive, /*getsTarget=*/false);
 
     placeShownTab(viewId, groupGeom, groupOutput, groupWorkspace, /*skipAnimation=*/true);
+    if (const ViewHot* const shownVh = m_views.hot(viewId)) {
+        for (TabSwitchState& ts : m_tabSwitches) {
+            if (ts.incomingView == viewId) {
+                ts.incomingPlace = shownVh->geometry;
+            }
+        }
+    }
     if (TabGroupHot* const refreshedGh = m_tabGroups.hot(groupId)) {
         if (const ViewHot* const shownVh = m_views.hot(viewId);
             shownVh && shownVh->workspace.isValid() && m_workspaces.alive(shownVh->workspace)) {

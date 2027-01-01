@@ -546,6 +546,8 @@ void Renderer::attachCompositor(Compositor& compositor)
         &Renderer::handleCaptureViewSnapshot,
         &Renderer::handleReleaseSnapshot,
         &Renderer::handleCaptureViewComposite,
+        &Renderer::handlePackDrawsMorph,
+        &Renderer::handlePackDrawsTabSwitch,
     };
     compositor.setSnapshotHooks(snapHooks);
 
@@ -677,6 +679,20 @@ void Renderer::handleReleaseSnapshot(void* userData, std::uint64_t textureId)
     }
 }
 
+bool Renderer::handlePackDrawsMorph(void* userData, ViewId viewId, LayoutCrossfadeKind kind)
+{
+    const auto* const self = static_cast<const Renderer*>(userData);
+    return self && self->m_packDrawsMorphCb && self->m_attachedCompositor
+        && self->m_packDrawsMorphCb(self->m_packDrawsViewUserData, *self->m_attachedCompositor, viewId, kind);
+}
+
+bool Renderer::handlePackDrawsTabSwitch(void* userData, ViewId viewId)
+{
+    const auto* const self = static_cast<const Renderer*>(userData);
+    return self && self->m_packDrawsTabSwitchCb && self->m_attachedCompositor
+        && self->m_packDrawsTabSwitchCb(self->m_packDrawsViewUserData, *self->m_attachedCompositor, viewId);
+}
+
 bool Renderer::handleCaptureViewComposite(void* userData, ViewId viewId, SnapshotCaptureFlags flags,
                                           SnapshotCaptureResult* outResult)
 {
@@ -704,6 +720,9 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
     if (includeDecorations && m_surfaceCaptureCb
         && m_surfaceCaptureCb(m_surfaceCaptureUserData, compositor, viewId, flags, &outResult)) {
         return true;
+    }
+    if (hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::InMorph)) {
+        return false;
     }
     const bool hasDecorations = includeDecorations && !vh->ssdBounds.isEmpty();
     const RectI frameRect = vh->geometry;
@@ -3200,7 +3219,7 @@ std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& comp
                                                           std::span<const QuadDrawItem> draws,
                                                           std::span<const WobblyMeshPixels> meshes,
                                                           const QSize& targetSize, const RectI& clip, OutputId output,
-                                                          const TargetColors& target)
+                                                          const TargetColors& target, OffscreenCacheKey sharedKey)
 {
     // An animation pack that took a draw over does the whole animation itself.
     const auto isIn = [](const QuadDrawItem& draw, ViewId view) {
@@ -3338,7 +3357,7 @@ std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& comp
             }
             if (!fade.layer) {
                 at = fade.rect;
-                fade.layer = acquireLayer(targetSize, {});
+                fade.layer = acquireLayer(targetSize, layers.empty() ? sharedKey : OffscreenCacheKey{});
                 if (fade.layer) {
                     layers.push_back(SharedLayer{fade.layer, {at}});
                 }
@@ -3889,7 +3908,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             continue;
         }
         const auto acquire = [&](QRhiTexture::Format format) {
-            const OffscreenCacheKey cacheKey{off.cacheNode, off.output};
+            const OffscreenCacheKey cacheKey{off.cacheNode, off.output, off.cacheVariant};
             const QSize size(off.pixelWidth, off.pixelHeight);
             return cacheKey.isValid()
                 ? m_rtPool.acquireKeyed(rhi, cacheKey, size, format, m_frameSerial, /*preserveContents=*/false,
@@ -3954,8 +3973,9 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         const auto ownTarget = offscreenTargets.find(off.targetId);
         const TargetColors colors = ownTarget != offscreenTargets.end() ? ownTarget->second.colors : TargetColors{};
         const QSize offSize(off.pixelWidth, off.pixelHeight);
-        offscreenCrossfades[p] = planCrossfades(compositor, off.draws, off.wobblyMeshes, offSize,
-                                                RectI{0, 0, off.pixelWidth, off.pixelHeight}, off.output, colors);
+        offscreenCrossfades[p] = planCrossfades(
+            compositor, off.draws, off.wobblyMeshes, offSize, RectI{0, 0, off.pixelWidth, off.pixelHeight}, off.output,
+            colors, OffscreenCacheKey{off.cacheNode, off.output, OffscreenPassPlan::kCrossfadeVariant});
         QuadDrawItem shared;
         for (std::size_t drawIdx = 0; drawIdx < off.draws.size(); ++drawIdx) {
             const Crossfade* const fade = replacedBy(drawIdx, offscreenCrossfades[p]);
@@ -5848,6 +5868,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         outPlan.needsDepthBuffer = false;
                         outPlan.customShaderDraws.clear();
                         outPlan.pointerTrailDraws.clear();
+                        outPlan.viewLayers.clear();
                         compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
                         runRegisteredPassStages(compositor, plan, outPlan);
                     }
@@ -5877,6 +5898,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         outPlan.needsDepthBuffer = false;
                         outPlan.customShaderDraws.clear();
                         outPlan.pointerTrailDraws.clear();
+                        outPlan.viewLayers.clear();
                         compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
                         runRegisteredPassStages(compositor, plan, outPlan);
                         if (!outPlan.customShaderDraws.empty() || plan.offscreenPasses.size() > offscreenCountBefore) {

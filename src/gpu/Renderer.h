@@ -87,6 +87,14 @@ struct RendererStats
     std::uint64_t dmabufCaptures = 0;
 };
 
+/// What an animation pack draws of a window.
+enum class PackDraw : std::uint8_t {
+    None,
+    Morph, ///< The change of its size
+    TabSwitch,
+    Other, ///< The window at rest: an open, a focus or a move
+};
+
 /**
  * @brief Minimal QRhi compositor renderer (workspace#32 section 2).
  *
@@ -272,21 +280,31 @@ public:
         m_surfaceAugmentUserData = userData;
     }
 
-    using PackDrawsViewCallback = bool (*)(void* userData, const Compositor& compositor, OutputId output,
-                                           ViewId viewId);
+    using PackDrawsViewCallback = PackDraw (*)(void* userData, const Compositor& compositor, OutputId output,
+                                               ViewId viewId);
 
-    /// Register the answer to packDrawsView(). The animation controller gives it.
-    void setPackDrawsViewCallback(PackDrawsViewCallback cb, void* userData) noexcept
+    using PackDrawsMorphCallback = bool (*)(void* userData, const Compositor& compositor, ViewId viewId,
+                                            LayoutCrossfadeKind kind);
+
+    using PackDrawsTabSwitchCallback = bool (*)(void* userData, const Compositor& compositor, ViewId viewId);
+
+    /// Register the answers to packDrawsView(), to SnapshotHooks::packDrawsMorph and to
+    /// SnapshotHooks::packDrawsTabSwitch. The animation controller gives them.
+    void setPackDrawsCallbacks(PackDrawsViewCallback cb, PackDrawsMorphCallback morphCb,
+                               PackDrawsTabSwitchCallback tabSwitchCb, void* userData) noexcept
     {
         m_packDrawsViewCb = cb;
+        m_packDrawsMorphCb = morphCb;
+        m_packDrawsTabSwitchCb = tabSwitchCb;
         m_packDrawsViewUserData = userData;
     }
 
-    /// Whether an animation pack draws @p viewId on @p output now. The pack then needs the decorated window as one
+    /// What an animation pack draws of @p viewId on @p output now. The pack then needs the decorated window as one
     /// picture.
-    [[nodiscard]] bool packDrawsView(const Compositor& compositor, OutputId output, ViewId viewId) const
+    [[nodiscard]] PackDraw packDrawsView(const Compositor& compositor, OutputId output, ViewId viewId) const
     {
-        return m_packDrawsViewCb && m_packDrawsViewCb(m_packDrawsViewUserData, compositor, output, viewId);
+        return m_packDrawsViewCb ? m_packDrawsViewCb(m_packDrawsViewUserData, compositor, output, viewId)
+                                 : PackDraw::None;
     }
 
     /// Register an optional callback invoked by captureViewCompositeToTexture() when
@@ -900,6 +918,8 @@ private:
                          Quad3DParamsStd140& params) const noexcept;
     static std::uint64_t handleCaptureViewSnapshot(void* userData, ViewId viewId);
     static void handleReleaseSnapshot(void* userData, std::uint64_t textureId);
+    static bool handlePackDrawsMorph(void* userData, ViewId viewId, LayoutCrossfadeKind kind);
+    static bool handlePackDrawsTabSwitch(void* userData, ViewId viewId);
     static bool handleCaptureViewComposite(void* userData, ViewId viewId, SnapshotCaptureFlags flags,
                                            SnapshotCaptureResult* outResult);
     [[nodiscard]] bool captureViewCompositeToTexture(Compositor& compositor, ViewId viewId, SnapshotCaptureFlags flags,
@@ -966,12 +986,13 @@ private:
     [[nodiscard]] QRhiShaderResourceBindings* makeWobblySrb(const PreparedDraw& draw);
     /// The crossfades in @p draws, each with its layer and the part of @p clip that it changes. A layer has the size of
     /// the target, and it holds as many crossfades as it has room for. A tilted or wobbling window has a layer of its
-    /// own, which @p output keeps for the next frame.
+    /// own, which @p output keeps for the next frame. @p sharedKey keeps the first shared layer, for a target whose
+    /// size changes in each frame.
     [[nodiscard]] std::vector<Crossfade> planCrossfades(const Compositor& compositor,
                                                         std::span<const QuadDrawItem> draws,
                                                         std::span<const WobblyMeshPixels> meshes,
                                                         const QSize& targetSize, const RectI& clip, OutputId output,
-                                                        const TargetColors& target);
+                                                        const TargetColors& target, OffscreenCacheKey sharedKey = {});
     /// Moves the draws of each crossfade that has a layer out of @p draws. One draw of the layer takes their place.
     void takeCrossfadeDraws(std::vector<Crossfade>& crossfades, std::vector<PreparedDraw>& draws,
                             std::span<const Quad3DData> tilts, const QSize& targetSize, const TargetColors& target,
@@ -1075,6 +1096,8 @@ private:
     PlanAugmentCallback m_planAugmentCb = nullptr;
     void* m_planAugmentUserData = nullptr;
     PackDrawsViewCallback m_packDrawsViewCb = nullptr;
+    PackDrawsMorphCallback m_packDrawsMorphCb = nullptr;
+    PackDrawsTabSwitchCallback m_packDrawsTabSwitchCb = nullptr;
     void* m_packDrawsViewUserData = nullptr;
     FramePlanAugmentCallback m_surfaceAugmentCb = nullptr;
     void* m_surfaceAugmentUserData = nullptr;

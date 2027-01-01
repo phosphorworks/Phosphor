@@ -31,11 +31,14 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <ranges>
 #include <vector>
 
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
@@ -104,6 +107,7 @@ struct ShmClient
     wl_registry* registry = nullptr;
     wl_compositor* compositor = nullptr;
     wl_shm* shm = nullptr;
+    wl_subcompositor* subcompositor = nullptr;
     xdg_wm_base* wmBase = nullptr;
 
     static void onGlobal(void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t ver)
@@ -114,6 +118,9 @@ struct ShmClient
                 wl_registry_bind(reg, name, &wl_compositor_interface, std::min<std::uint32_t>(ver, 4)));
         } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
             self->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+        } else if (std::strcmp(iface, wl_subcompositor_interface.name) == 0) {
+            self->subcompositor =
+                static_cast<wl_subcompositor*>(wl_registry_bind(reg, name, &wl_subcompositor_interface, 1));
         } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
             self->wmBase = static_cast<xdg_wm_base*>(
                 wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min<std::uint32_t>(ver, 2)));
@@ -170,11 +177,15 @@ struct ShmClient
         comp.applyCommits();
     }
 
-    void disconnect()
+    void disconnect() noexcept
     {
         if (wmBase) {
             xdg_wm_base_destroy(wmBase);
             wmBase = nullptr;
+        }
+        if (subcompositor) {
+            wl_subcompositor_destroy(subcompositor);
+            subcompositor = nullptr;
         }
         if (shm) {
             wl_shm_destroy(shm);
@@ -200,6 +211,7 @@ struct ShmWindow
     wl_surface* surface = nullptr;
     xdg_surface* xdgSurface = nullptr;
     xdg_toplevel* toplevel = nullptr;
+    wl_subsurface* subsurface = nullptr;
     wl_shm_pool* pool = nullptr;
     wl_buffer* buffer = nullptr;
     void* mapped = nullptr;
@@ -233,7 +245,25 @@ struct ShmWindow
         xdg_toplevel_add_listener(toplevel, &tlListener, this);
         wl_surface_commit(surface);
         client.pump(comp);
+        return show(client, comp, w, h, argb, windowGeometry);
+    }
 
+    /// Maps the surface as a part of @p parent, at its top left corner.
+    bool createSubsurface(ShmClient& client, Compositor& comp, ShmWindow& parent, std::int32_t w, std::int32_t h,
+                          std::uint32_t argb)
+    {
+        surface = wl_compositor_create_surface(client.compositor);
+        subsurface = wl_subcompositor_get_subsurface(client.subcompositor, surface, parent.surface);
+        wl_subsurface_set_desync(subsurface);
+        const bool isShown = show(client, comp, w, h, argb);
+        wl_surface_commit(parent.surface);
+        client.pump(comp);
+        return isShown;
+    }
+
+    bool show(ShmClient& client, Compositor& comp, std::int32_t w, std::int32_t h, std::uint32_t argb,
+              const RectI& windowGeometry = RectI{})
+    {
         const std::size_t stride = static_cast<std::size_t>(w) * 4u;
         mappedBytes = stride * static_cast<std::size_t>(h);
         const int fd = createShmFile(mappedBytes);
@@ -308,8 +338,12 @@ struct ShmWindow
     std::vector<wl_shm_pool*> extraPools;
     std::vector<wl_buffer*> extraBuffers;
 
-    void destroy()
+    void destroy() noexcept
     {
+        if (subsurface) {
+            wl_subsurface_destroy(subsurface);
+            subsurface = nullptr;
+        }
         for (wl_buffer* const b : extraBuffers) {
             wl_buffer_destroy(b);
         }
@@ -351,6 +385,39 @@ void assignPack(MotionRuntime& motion, const QString& eventPath, const QString& 
     PhosphorAnimationShaders::ShaderProfile sp;
     sp.effectId = packId;
     motion.shaderProfileTree().setOverride(eventPath, sp);
+}
+
+void assignMorphPack(MotionRuntime& motion, const QString& packId)
+{
+    for (const QString& path :
+         {PhosphorAnimation::ProfilePaths::WindowLayoutSwitch, PhosphorAnimation::ProfilePaths::WindowPlaceIn,
+          PhosphorAnimation::ProfilePaths::WindowPlaceOut}) {
+        assignPack(motion, path, packId);
+    }
+}
+
+/// Square windows with a title bar of 24 and a border of @p border, without a shadow.
+void setPlainServerStyle(Compositor& comp, int border)
+{
+    DecorationStyle style = comp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 24;
+    style.borderWidth = border;
+    style.inactiveBorderWidth = border;
+    style.activeBorderColor = {0.0f, 1.0f, 1.0f, 1.0f};
+    style.inactiveBorderColor = style.activeBorderColor;
+    style.shadowEnabled = false;
+    comp.setDecorationStyle(style);
+    comp.setDecorationMode(DecorationMode::ServerSide);
+}
+
+void enableAnimations(Compositor& comp, std::uint32_t windowMs, std::uint32_t layoutMs)
+{
+    EffectsConfig cfg = comp.effectsConfig();
+    cfg.animationsEnabled = true;
+    cfg.windowAnimMs = windowMs;
+    cfg.layoutTransitionMs = layoutMs;
+    comp.setEffectsConfig(cfg);
 }
 
 void clearPack(MotionRuntime& motion, const QString& eventPath)
@@ -432,6 +499,14 @@ struct PackScene
             && client.connectTo(comp);
     }
 
+    /// The output after a frame.
+    QImage picture()
+    {
+        QImage image;
+        return renderer.renderFrame(comp, ++frameMs, true) != 0 && renderer.captureOutput(comp, out, image) ? image
+                                                                                                            : QImage();
+    }
+
     /// The pixel at @p x, @p y in the values that the output gets, after a frame.
     QColor shown(int x, int y)
     {
@@ -469,11 +544,7 @@ struct PackScene
             return hasGhost;
         }
         if (event == QLatin1StringView("morph")) {
-            for (const QString& path :
-                 {PhosphorAnimation::ProfilePaths::WindowPlaceIn, PhosphorAnimation::ProfilePaths::WindowPlaceOut,
-                  PhosphorAnimation::ProfilePaths::WindowLayoutSwitch}) {
-                assignPack(motion, path, pack);
-            }
+            assignMorphPack(motion, pack);
             controller.syncCompositorFlags();
             RectI taller = comp.views().hot(view)->geometry;
             taller.y -= 10;
@@ -528,6 +599,63 @@ void makeWindowsHdr(Compositor& comp)
         .arg(rest.green())
         .arg(rest.blue())
         .toUtf8();
+}
+
+/// The largest difference of a pixel between the two pictures, with its place, when it is more than @p tolerance.
+[[nodiscard]] QByteArray exactDifference(const QImage& now, const QImage& rest, int tolerance)
+{
+    if (now.isNull() || now.size() != rest.size()) {
+        return QByteArrayLiteral("no picture");
+    }
+    int worst = tolerance;
+    QByteArray result;
+    for (int y = 0; y < now.height(); ++y) {
+        for (int x = 0; x < now.width(); ++x) {
+            const QColor a = now.pixelColor(x, y);
+            const QColor b = rest.pixelColor(x, y);
+            const int off =
+                std::max({std::abs(a.red() - b.red()), std::abs(a.green() - b.green()), std::abs(a.blue() - b.blue())});
+            if (off > worst) {
+                worst = off;
+                result = QByteArray::number(x) + ", " + QByteArray::number(y) + ": " + describe(a, b);
+            }
+        }
+    }
+    return result;
+}
+
+/// The first pixel of @p now that is not between the pixels around it in @p rest. An edge can move by less than one
+/// pixel. Empty when the pictures are the same.
+[[nodiscard]] QByteArray differenceBetween(const QImage& now, const QImage& rest, int tolerance,
+                                           const QRect& area = QRect())
+{
+    if (now.isNull() || now.size() != rest.size()) {
+        return QByteArrayLiteral("no picture");
+    }
+    const QRect inside = now.rect().adjusted(1, 1, -1, -1);
+    const QRect part = area.isNull() ? inside : area.intersected(inside);
+    for (int y = part.top(); y <= part.bottom(); ++y) {
+        for (int x = part.left(); x <= part.right(); ++x) {
+            const QColor seen = now.pixelColor(x, y);
+            for (const auto channel : {&QColor::red, &QColor::green, &QColor::blue}) {
+                int low = 255;
+                int high = 0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int value = (rest.pixelColor(x + dx, y + dy).*channel)();
+                        low = std::min(low, value);
+                        high = std::max(high, value);
+                    }
+                }
+                const int value = (seen.*channel)();
+                if (value < low - tolerance || value > high + tolerance) {
+                    return QByteArray::number(x) + ", " + QByteArray::number(y) + ": "
+                        + describe(seen, rest.pixelColor(x, y));
+                }
+            }
+        }
+    }
+    return {};
 }
 
 } // namespace
@@ -2116,24 +2244,40 @@ private Q_SLOTS:
     void aDecorationStaysInAnAnimation_data()
     {
         QTest::addColumn<bool>("hdr");
-        QTest::addColumn<bool>("isStyle"); // The title bar and the border of the compositor, or a chain of packs
+        // A chain of packs, or the decoration of the compositor: with a shadow, without one, and only a title bar.
+        QTest::addColumn<QString>("look");
         QTest::addColumn<QString>("event");
         QTest::addColumn<QString>("pack");
+        QTest::addColumn<int>("atMs"); // How far the animation is, of 1000 ms
         for (const bool hdr : {false, true}) {
-            for (const bool isStyle : {false, true}) {
-                const auto add = [&](const char* event, const char* pack) {
-                    QTest::addRow("%s with %s, %s, %s", event, pack, isStyle ? "style" : "chain", hdr ? "HDR" : "SDR")
-                        << hdr << isStyle << QString::fromLatin1(event) << QString::fromLatin1(pack);
+            for (const char* const look : {"chain", "style", "flat style", "title bar"}) {
+                const auto add = [&](const char* event, const char* pack, int atMs) {
+                    QTest::addRow("%s with %s at %d, %s, %s", event, pack, atMs, look, hdr ? "HDR" : "SDR")
+                        << hdr << QString::fromLatin1(look) << QString::fromLatin1(event) << QString::fromLatin1(pack)
+                        << atMs;
                 };
-                add("focus", "fade");
-                add("open", "fade");
-                add("open", "none");
-                add("move", "wobble");
-                add("close", "fade");
-                add("tab", "tab-fade");
-                add("tab", "none");
-                add("morph", "window-morph");
-                add("morph", "none");
+                add("focus", "fade", 998);
+                add("open", "fade", 998);
+                add("open", "bounce", 998);
+                add("open", "none", 998);
+                add("open", "genie", 998);
+                add("open", "phosphor-siphon", 998);
+                add("restore", "genie", 998);
+                add("restore", "phosphor-siphon", 998);
+                add("minimize", "genie", 0);
+                add("minimize", "phosphor-siphon", 0);
+                add("move", "wobble", 16);
+                add("close", "fade", 0);
+                add("close", "bounce", 0);
+                add("tab", "tab-fade", 10);
+                add("tab", "tab-fade", 998);
+                add("tab", "none", 998);
+                add("morph", "window-morph", 2);
+                add("morph", "window-morph", 300);
+                add("morph", "window-morph", 998);
+                add("morph", "stretch", 2);
+                add("morph", "stretch", 998);
+                add("morph", "none", 300);
             }
         }
     }
@@ -2141,9 +2285,13 @@ private Q_SLOTS:
     void aDecorationStaysInAnAnimation()
     {
         QFETCH(const bool, hdr);
-        QFETCH(const bool, isStyle);
+        QFETCH(const QString, look);
         QFETCH(const QString, event);
         QFETCH(const QString, pack);
+        QFETCH(const int, atMs);
+        const bool isStyle = look != QLatin1StringView("chain");
+        const int border = look == QLatin1StringView("title bar") ? 0 : 4;
+        const bool hasHalo = !isStyle || look == QLatin1StringView("style");
         const bool hasPack = pack != QLatin1StringView("none");
         PackScene scene;
         if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
@@ -2166,10 +2314,13 @@ private Q_SLOTS:
             DecorationStyle style = comp.decorationStyle();
             style.enabled = true;
             style.titleBarHeight = 24;
-            style.borderWidth = 4;
-            style.inactiveBorderWidth = 4;
+            style.borderWidth = border;
+            style.inactiveBorderWidth = border;
             style.activeBorderColor = {0.0f, 1.0f, 1.0f, 1.0f};
-            style.shadowEnabled = true;
+            style.inactiveBorderColor = style.activeBorderColor;
+            style.activeTitleColor = {0.5f, 0.2f, 0.6f, 1.0f};
+            style.inactiveTitleColor = style.activeTitleColor;
+            style.shadowEnabled = hasHalo;
             style.shadowColor = {0.0f, 0.0f, 0.0f, 1.0f};
             comp.setDecorationStyle(style);
             comp.setDecorationMode(DecorationMode::ServerSide);
@@ -2216,11 +2367,20 @@ private Q_SLOTS:
         cfg.windowAnimMs = 1000;
         cfg.layoutTransitionMs = 1000;
         comp.setEffectsConfig(cfg);
-        // The left border, the glow or the shadow beside it, the window, and the title bar or the top border.
-        const std::array<QPoint, 4> points{QPoint(isStyle ? 59 : 62, 95), QPoint(isStyle ? 54 : 58, 95),
-                                           QPoint(120, 95), QPoint(90, isStyle ? 50 : 62)};
+        const bool isMorph = event == QLatin1StringView("morph");
+        // The left border, the glow or the shadow beside it, the window, the title bar or the top border, and the top.
+        std::vector<QPoint> points{
+            QPoint(isStyle ? 59 : 62, 95), QPoint(isStyle ? 54 : 58, 95), QPoint(120, 95),
+            QPoint(90, isStyle ? 50 : 62), QPoint(90, isStyle ? 37 : 61), QPoint(90, isStyle ? 34 : 57)};
+        // The window-morph pack shows the bottom of the new window at the end.
+        if (!isMorph || atMs == 998 || (atMs == 2 && pack != QLatin1StringView("window-morph"))) {
+            // The bottom border, and what is below it.
+            const int bottom = isMorph && atMs > 300 ? 150 : 130;
+            points.emplace_back(90, isStyle ? bottom + 2 : bottom - 3);
+            points.emplace_back(90, isStyle ? bottom + 6 : bottom + 2);
+        }
         const auto colorsAt = [&] {
-            std::array<QColor, 4> result;
+            std::vector<QColor> result(points.size());
             QImage image;
             if (scene.renderer.renderFrame(comp, ++scene.frameMs, true) != 0
                 && scene.renderer.captureOutput(comp, scene.out, image)) {
@@ -2230,47 +2390,55 @@ private Q_SLOTS:
             }
             return result;
         };
-        std::array<QColor, 4> closing;
+        std::vector<QColor> before = colorsAt();
         if (event == QLatin1StringView("focus")) {
             assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowFocus, pack);
             scene.controller.syncCompositorFlags();
             comp.focusView(view);
-            advanceSim(comp, scene.simNs, 998);
+            advanceSim(comp, scene.simNs, static_cast<std::uint64_t>(atMs));
         } else if (event == QLatin1StringView("open")) {
             assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowOpen, pack);
             comp.startViewTransform2D(view, 0.5f, 0.5f, 0.0f, 1000);
-            advanceSim(comp, scene.simNs, 998);
+            advanceSim(comp, scene.simNs, static_cast<std::uint64_t>(atMs));
         } else if (event == QLatin1StringView("move")) {
             assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowMove, pack);
             scene.controller.syncCompositorFlags();
             comp.beginHeldMove(view, 120, 90);
-            advanceSim(comp, scene.simNs, 16);
+            advanceSim(comp, scene.simNs, static_cast<std::uint64_t>(atMs));
             QVERIFY(comp.activeHeldMoveForView(view) != nullptr);
+        } else if (event == QLatin1StringView("minimize")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowMinimize, pack);
+            QVERIFY(comp.setViewMinimized(view, true));
+        } else if (event == QLatin1StringView("restore")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowMinimize, pack);
+            QVERIFY(comp.setViewMinimized(view, true));
+            QVERIFY(comp.setViewMinimized(view, false));
+            advanceSim(comp, scene.simNs, static_cast<std::uint64_t>(atMs));
+            QVERIFY(comp.activeTransform2DForView(view) != nullptr);
         } else if (event == QLatin1StringView("close")) {
             assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowClose, pack);
-            closing = colorsAt();
             QVERIFY(comp.spawnCloseGhostIfEligible(view).isValid());
             comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
         } else if (isTab) {
             const TabGroupId group = comp.createTabGroup(views[0]);
             QVERIFY(group.isValid() && comp.addViewToTabGroup(group, view) && comp.activateTabInGroup(group, views[0]));
             comp.focusView(views[0]);
+            before = colorsAt();
             assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, pack);
             QVERIFY(comp.activateTabInGroup(group, view));
-            advanceSim(comp, scene.simNs, 998);
-            QVERIFY(comp.activeTabSwitchForView(view) != nullptr);
+            advanceSim(comp, scene.simNs, static_cast<std::uint64_t>(atMs));
+            // Only a pack shows a switch.
+            QCOMPARE(comp.activeTabSwitchForView(view) != nullptr, pack != QLatin1StringView("none"));
         } else {
-            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowLayoutSwitch, pack);
-            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowPlaceIn, pack);
-            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowPlaceOut, pack);
+            assignMorphPack(scene.motion, pack);
             RectI taller = place;
             taller.height += 20;
             QVERIFY(comp.setViewGeometry(view, taller, false));
-            advanceSim(comp, scene.simNs, 300);
+            advanceSim(comp, scene.simNs, static_cast<std::uint64_t>(atMs));
             QVERIFY(comp.activeLayoutCrossfadeForView(view) != nullptr);
         }
         const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
-        const std::array<QColor, 4> now = colorsAt();
+        const std::vector<QColor> now = colorsAt();
         QCOMPARE(scene.controller.augmentedDrawCount() > drawsBefore, hasPack);
         if (event == QLatin1StringView("move")) {
             comp.endHeldMove(view);
@@ -2280,14 +2448,1625 @@ private Q_SLOTS:
         }
         QVERIFY(!comp.activeTransform2DForView(view) && !comp.activeHeldMoveForView(view)
                 && !comp.activeTabSwitchForView(view) && !comp.activeLayoutCrossfadeForView(view));
-        const std::array<QColor, 4> rest = closing[0].isValid() ? closing : colorsAt();
+        // The start of an animation looks as the window did before, and the rest looks as it does afterwards.
+        const std::vector<QColor> rest = atMs < 16 ? before : colorsAt();
         // Beside the window, the glow or the shadow must be visible. Else the point tests nothing.
         const QColor bare = scene.pixel(scene.out, 2, 2);
-        QVERIFY2(!isSameColor(rest[1], bare, hdr ? 5 : 8), describe(rest[1], bare).constData());
+        QCOMPARE(isSameColor(rest[1], bare, hdr ? 5 : 8), !hasHalo);
+        QVERIFY2(!isSameColor(rest[3], rest[2], 20), describe(rest[3], rest[2]).constData());
         for (std::size_t i = 0; i < points.size(); ++i) {
             const QByteArray text = QByteArray::number(points[i].x()) + ", " + QByteArray::number(points[i].y()) + ": "
                 + describe(now[i], rest[i]);
             QVERIFY2(isSameColor(now[i], rest[i], hdr ? 2 : 4), text.constData());
+        }
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// The new window has a shadow, and the old one had none, as when the user restores a maximized window.
+    void theOldWindowDoesNotSmearIntoTheShadowOfTheNewOne()
+    {
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("stretch")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        DecorationStyle style = comp.decorationStyle();
+        style.enabled = true;
+        style.titleBarHeight = 24;
+        style.borderWidth = 0;
+        style.inactiveBorderWidth = 0;
+        style.shadowEnabled = false;
+        comp.setDecorationStyle(style);
+        comp.setDecorationMode(DecorationMode::ServerSide);
+        (void)decorations.requestBakePack(QStringLiteral("shadow"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        QVERIFY(win.createAndMap(scene.client, comp, 120, 70, 0xFF102040u));
+        const ViewId view = comp.views().ids().front();
+        comp.setViewServerDecorations(view, true);
+        QVERIFY(comp.setViewGeometry(view, RectI{60, 60, 120, 70}, false, true, true));
+        const QColor bare = scene.shown(54, 95);
+
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.layoutTransitionMs = 1000;
+        comp.setEffectsConfig(cfg);
+        for (const QString& path :
+             {PhosphorAnimation::ProfilePaths::WindowLayoutSwitch, PhosphorAnimation::ProfilePaths::WindowPlaceIn,
+              PhosphorAnimation::ProfilePaths::WindowPlaceOut}) {
+            assignPack(scene.motion, path, QStringLiteral("stretch"));
+        }
+        QVERIFY(comp.setViewGeometry(view, RectI{60, 60, 120, 90}, false));
+        style.shadowEnabled = true;
+        comp.setDecorationStyle(style);
+        advanceSim(comp, scene.simNs, 2);
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const QColor now = scene.shown(54, 95);
+        QCOMPARE_GT(scene.controller.augmentedDrawCount(), drawsBefore);
+        // The window is dark. The shadow of the new window comes in slowly.
+        QVERIFY2(isSameColor(now, bare, 12), describe(now, bare).constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aWindowThatGetsWiderStaysInsideItsNewFrame_data()
+    {
+        QTest::addColumn<int>("border");
+        QTest::newRow("border") << 4;
+        QTest::newRow("only a title bar") << 0;
+    }
+
+    /// The client never draws the new size, so the pack gets its content stretched.
+    void aWindowThatGetsWiderStaysInsideItsNewFrame()
+    {
+        QFETCH(const int, border);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("stretch")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        setPlainServerStyle(comp, border);
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        QVERIFY(win.createAndMap(scene.client, comp, 80, 70, 0xFF102040u));
+        const ViewId view = comp.views().ids().front();
+        comp.setViewServerDecorations(view, true);
+        QVERIFY(comp.setViewGeometry(view, RectI{20, 60, 80, 70}, false, true, true));
+        const QColor bare = scene.shown(150, 95);
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 1000;
+        cfg.layoutTransitionMs = 1000;
+        comp.setEffectsConfig(cfg);
+        assignMorphPack(scene.motion, QStringLiteral("stretch"));
+        QVERIFY(comp.setViewGeometry(view, RectI{20, 60, 120, 70}, false));
+        advanceSim(comp, scene.simNs, 600);
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        QVERIFY(scene.renderer.renderFrame(comp, ++scene.frameMs, true) != 0);
+        QCOMPARE_GT(scene.controller.augmentedDrawCount(), drawsBefore);
+        QImage image;
+        QVERIFY(scene.renderer.captureOutput(comp, scene.out, image));
+        for (const int y : {45, 95}) {
+            QVERIFY(!isSameColor(image.pixelColor(60, y), bare, 20));
+            for (int x = 140 + border + 2; x < image.width(); ++x) {
+                QVERIFY2(isSameColor(image.pixelColor(x, y), bare, 4),
+                         (QByteArray::number(x) + ", " + QByteArray::number(y) + ": "
+                          + describe(image.pixelColor(x, y), bare))
+                             .constData());
+            }
+        }
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aLateClientStaysInsideItsFrameInAnAnimation_data()
+    {
+        QTest::addColumn<bool>("decorated");
+        QTest::addColumn<QString>("event");
+        for (const bool decorated : {false, true}) {
+            for (const char* const event : {"rest", "open", "close"}) {
+                QTest::addRow("%s, %s", event, decorated ? "decorated" : "subsurface")
+                    << decorated << QString::fromLatin1(event);
+            }
+        }
+    }
+
+    /// The client is larger than its frame, and the compositor crops it until the client draws the new size.
+    void aLateClientStaysInsideItsFrameInAnAnimation()
+    {
+        QFETCH(const bool, decorated);
+        QFETCH(const QString, event);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("fade")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        ShmWindow win;
+        ShmWindow child;
+        const auto cleanup = qScopeGuard([&] {
+            child.destroy();
+            win.destroy();
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        // A border pack cuts off all that is outside the border, so only a window without one can show too much.
+        setPlainServerStyle(comp, 0);
+        DecorationStyle style = comp.decorationStyle();
+        // The picture of the window has room for the shadow, where too much content would show.
+        style.shadowEnabled = true;
+        style.shadowColor = {0.0f, 0.0f, 0.0f, 1.0f};
+        comp.setDecorationStyle(style);
+        (void)decorations.requestBakePack(QStringLiteral("shadow"));
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        QVERIFY(win.createAndMap(scene.client, comp, 150, 100, 0xFF102040u));
+        QVERIFY(child.createSubsurface(scene.client, comp, win, 40, 30, 0xFFE02020u));
+        const ViewId view = comp.views().ids().front();
+        comp.setViewServerDecorations(view, decorated);
+        comp.applyTransactionViewGeometry(view, RectI{30, 50, 90, 60}, /*cropLateClient=*/true, 1);
+        QVERIFY(comp.views().hot(view)->croppedLateClient);
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 1000;
+        cfg.layoutTransitionMs = 1000;
+        comp.setEffectsConfig(cfg);
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        if (event == QLatin1StringView("open")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowOpen, QStringLiteral("fade"));
+            comp.startViewTransform2D(view, 0.5f, 0.5f, 0.0f, 1000);
+            advanceSim(comp, scene.simNs, 998);
+        } else if (event == QLatin1StringView("close")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowClose, QStringLiteral("fade"));
+            QVERIFY(comp.spawnCloseGhostIfEligible(view).isValid());
+            comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
+        }
+        QVERIFY(scene.renderer.renderFrame(comp, ++scene.frameMs, true) != 0);
+        QCOMPARE(scene.controller.augmentedDrawCount() > drawsBefore, event != QLatin1StringView("rest"));
+        QImage image;
+        QVERIFY(scene.renderer.captureOutput(comp, scene.out, image));
+        const QColor bare = image.pixelColor(2, 2);
+        QVERIFY(isSameColor(image.pixelColor(40, 60), QColor(0xE0, 0x20, 0x20), 4));
+        QVERIFY(isSameColor(image.pixelColor(115, 100), QColor(0x10, 0x20, 0x40), 4));
+        const QColor content = image.pixelColor(115, 100);
+        for (const QPoint at : {QPoint(122, 80), QPoint(140, 80), QPoint(80, 112), QPoint(80, 130), QPoint(140, 130)}) {
+            QVERIFY2(decorated ? !isSameColor(image.pixelColor(at), content, 30)
+                               : isSameColor(image.pixelColor(at), bare, 4),
+                     (QByteArray::number(at.x()) + ", " + QByteArray::number(at.y()) + ": "
+                      + describe(image.pixelColor(at), bare))
+                         .constData());
+        }
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aMorphThatReplacesAnotherOneStartsWhereThatOneIs_data()
+    {
+        QTest::addColumn<bool>("losesPack");
+        QTest::newRow("with its pack") << false;
+        QTest::newRow("its pack goes away") << true;
+    }
+
+    /// The client never draws the size of the first morph. The second one starts from what the first one shows.
+    void aMorphThatReplacesAnotherOneStartsWhereThatOneIs()
+    {
+        QFETCH(const bool, losesPack);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("stretch")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        setPlainServerStyle(comp, 4);
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        QVERIFY(win.createAndMap(scene.client, comp, 80, 50, 0xFF102040u));
+        const ViewId view = comp.views().ids().front();
+        comp.setViewServerDecorations(view, true);
+        QVERIFY(comp.setViewGeometry(view, RectI{30, 40, 80, 50}, false, true, true));
+        (void)scene.shown(0, 0);
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 1000;
+        cfg.layoutTransitionMs = 1000;
+        comp.setEffectsConfig(cfg);
+        assignMorphPack(scene.motion, QStringLiteral("stretch"));
+        QVERIFY(comp.setViewGeometry(view, RectI{30, 40, 80, 100}, false));
+        advanceSim(comp, scene.simNs, 500);
+        // The path glides to a new end. A change after the path, in the middle of the glide, starts a new morph.
+        QVERIFY(comp.setViewGeometry(view, RectI{30, 40, 80, 90}, false));
+        advanceSim(comp, scene.simNs, 300);
+        advanceSim(comp, scene.simNs, 300);
+        const LayoutCrossfadeState* const first = comp.activeLayoutCrossfadeForView(view);
+        QVERIFY(first != nullptr && first->pathDone && first->gliding);
+        const std::uint64_t firstStart = first->startTimeNs;
+        QImage before;
+        QVERIFY(scene.renderer.renderFrame(comp, ++scene.frameMs, true) != 0);
+        QVERIFY(scene.renderer.captureOutput(comp, scene.out, before));
+        QVERIFY(comp.setViewGeometry(view, RectI{30, 40, 80, 100}, false));
+        advanceSim(comp, scene.simNs, 2);
+        if (losesPack) {
+            assignMorphPack(scene.motion, QStringLiteral("none"));
+            scene.controller.syncCompositorFlags();
+        }
+        QImage after;
+        QVERIFY(scene.renderer.renderFrame(comp, ++scene.frameMs, true) != 0);
+        QVERIFY(scene.renderer.captureOutput(comp, scene.out, after));
+        const LayoutCrossfadeState* const morph = comp.activeLayoutCrossfadeForView(view);
+        QVERIFY(morph != nullptr && morph->startTimeNs != firstStart);
+        QVERIFY2(morph->shownShareY < 0.95, QByteArray::number(morph->shownShareY).constData());
+        // An edge can move by less than one pixel, so each row is between the rows around it in the picture before.
+        for (int y = 1; y < before.height() - 1; ++y) {
+            const QColor now = after.pixelColor(60, y);
+            const std::array<QColor, 3> around{before.pixelColor(60, y - 1), before.pixelColor(60, y),
+                                               before.pixelColor(60, y + 1)};
+            for (const auto channel : {&QColor::red, &QColor::green, &QColor::blue}) {
+                const auto [low, high] = std::ranges::minmax(around | std::views::transform([&](const QColor& color) {
+                                                                 return (color.*channel)();
+                                                             }));
+                const int value = (now.*channel)();
+                QVERIFY2(value >= low - 8 && value <= high + 8,
+                         (QByteArray::number(y) + ": " + describe(now, around[1])).constData());
+            }
+        }
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void anOpaqueRegionCountsInTheDecoratedPicture_data()
+    {
+        QTest::addColumn<bool>("isLate");
+        QTest::newRow("before the first picture") << false;
+        QTest::newRow("after it, without a new buffer") << true;
+    }
+
+    /// The client says that its surface is opaque, so the alpha in its buffer has no meaning.
+    void anOpaqueRegionCountsInTheDecoratedPicture()
+    {
+        QFETCH(const bool, isLate);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("fade")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        setPlainServerStyle(comp, 4);
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        QVERIFY(win.createAndMap(scene.client, comp, 120, 70, 0x00C02020u));
+        const auto makeOpaque = [&] {
+            wl_region* const region = wl_compositor_create_region(scene.client.compositor);
+            wl_region_add(region, 0, 0, 120, 70);
+            wl_surface_set_opaque_region(win.surface, region);
+            wl_region_destroy(region);
+            wl_surface_commit(win.surface);
+            scene.client.pump(comp);
+        };
+        if (!isLate) {
+            makeOpaque();
+        }
+        const ViewId view = comp.views().ids().front();
+        comp.setViewServerDecorations(view, true);
+        QVERIFY(comp.setViewGeometry(view, RectI{60, 60, 120, 70}, false, true, true));
+        const QColor red(0xC0, 0x20, 0x20);
+        const QColor rest = scene.shown(120, 95);
+        QCOMPARE(isSameColor(rest, red, 4), !isLate);
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 1000;
+        cfg.layoutTransitionMs = 1000;
+        comp.setEffectsConfig(cfg);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowOpen, QStringLiteral("fade"));
+        comp.startViewTransform2D(view, 0.5f, 0.5f, 0.0f, 1000);
+        advanceSim(comp, scene.simNs, 998);
+        if (isLate) {
+            const QColor early = scene.shown(120, 95);
+            QVERIFY2(!isSameColor(early, red, 40), describe(early, red).constData());
+            makeOpaque();
+        }
+        const QColor now = scene.shown(120, 95);
+        QVERIFY2(isSameColor(now, red, 4), describe(now, red).constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aWindowThatIsMinimizedInItsFadeKeepsItsOpacity_data()
+    {
+        QTest::addColumn<bool>("isDecorated");
+        QTest::newRow("plain") << false;
+        QTest::newRow("decorated") << true;
+    }
+
+    void aWindowThatIsMinimizedInItsFadeKeepsItsOpacity()
+    {
+        QFETCH(const bool, isDecorated);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("fade")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        setPlainServerStyle(comp, 4);
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        QVERIFY(win.createAndMap(scene.client, comp, 120, 70, 0xFF102040u));
+        const ViewId view = comp.views().ids().front();
+        comp.setViewServerDecorations(view, isDecorated);
+        QVERIFY(comp.setViewGeometry(view, RectI{60, 60, 120, 70}, false, true, true));
+        const QColor full = scene.shown(120, 95);
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 1000;
+        cfg.layoutTransitionMs = 1000;
+        comp.setEffectsConfig(cfg);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowOpen, QStringLiteral("none"));
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowMinimize, QStringLiteral("fade"));
+        comp.startViewTransform2D(view, 1.0f, 1.0f, 0.0f, 1000);
+        advanceSim(comp, scene.simNs, 150);
+        const QColor before = scene.shown(120, 95);
+        QVERIFY2(!isSameColor(before, full, 20), describe(before, full).constData());
+        QVERIFY(comp.setViewMinimized(view, true));
+        const QColor after = scene.shown(120, 95);
+        QVERIFY2(isSameColor(after, before, 4), describe(after, before).constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// The glass of a floating window shows a window that fades in behind it only as far as it has faded in.
+    void glassShowsTheFadeOfTheWindowBehindIt()
+    {
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("fade")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        std::array<ShmWindow, 2> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        PhosphorSurfaceShaders::DecorationProfileTree tree;
+        PhosphorSurfaceShaders::DecorationProfile glass;
+        glass.chain = QStringList{QStringLiteral("blur")};
+        tree.setOverride(QStringLiteral("window.floating"), glass);
+        PhosphorSurfaceShaders::DecorationProfile framed;
+        framed.chain = QStringList{QStringLiteral("border")};
+        tree.setOverride(QStringLiteral("window.tiled"), framed);
+        decorations.setDecorationTree(tree);
+        (void)decorations.requestBakePack(QStringLiteral("blur"));
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        QVERIFY(windows[0].createAndMap(scene.client, comp, 200, 120, 0xFF102040u));
+        const ViewId behind = comp.views().ids().front();
+        QVERIFY(windows[1].createAndMap(scene.client, comp, 80, 60, 0x10101010u));
+        const auto& ids = comp.views().ids();
+        const ViewId front = ids[0] == behind ? ids[1] : ids[0];
+        comp.setViewFloating(behind, false);
+        comp.setViewFloating(front, true);
+        QVERIFY(comp.setViewGeometry(behind, RectI{20, 20, 200, 120}, false, true, true));
+        QVERIFY(comp.setViewGeometry(front, RectI{80, 50, 80, 60}, false, true, true));
+        const auto settled = [&] {
+            QColor color;
+            for (int i = 0; i < 4; ++i) {
+                color = scene.shown(120, 80);
+            }
+            return color;
+        };
+        const QColor full = settled();
+        comp.scene().setEnabled(comp.views().hot(behind)->viewRootNode, false);
+        const QColor bare = settled();
+        QVERIFY2(!isSameColor(full, bare, 60), describe(full, bare).constData());
+        comp.scene().setEnabled(comp.views().hot(behind)->viewRootNode, true);
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 1000;
+        cfg.layoutTransitionMs = 1000;
+        comp.setEffectsConfig(cfg);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowOpen, QStringLiteral("fade"));
+        comp.startViewTransform2D(behind, 1.0f, 1.0f, 0.0f, 1000);
+        advanceSim(comp, scene.simNs, 2);
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const QColor start = settled();
+        QVERIFY(scene.controller.augmentedDrawCount() > drawsBefore);
+        QVERIFY2(isSameColor(start, bare, 12), describe(start, bare).constData());
+        advanceSim(comp, scene.simNs, 996);
+        const QColor end = settled();
+        QVERIFY2(isSameColor(end, full, 4), describe(end, full).constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void theMarginOfAWindowStaysInAnAnimation_data()
+    {
+        QTest::addColumn<bool>("isClientShadow");
+        QTest::addColumn<QString>("event");
+        QTest::addColumn<QString>("pack");
+        for (const bool isClientShadow : {false, true}) {
+            const auto add = [&](const char* event, const char* pack) {
+                QTest::addRow("%s with %s, %s", event, pack, isClientShadow ? "shadow of the client" : "shadow")
+                    << isClientShadow << QString::fromLatin1(event) << QString::fromLatin1(pack);
+            };
+            for (const char* const pack : {"genie", "phosphor-siphon", "fade"}) {
+                add("minimize", pack);
+                add("restore", pack);
+                add("close", pack);
+            }
+            add("morph", "stretch");
+            add("morph", "flow");
+        }
+    }
+
+    /// The icon is far from the window, and the window has a wide margin. At the start and at the end of an animation,
+    /// each pixel is where it is at rest.
+    void theMarginOfAWindowStaysInAnAnimation()
+    {
+        QFETCH(const bool, isClientShadow);
+        QFETCH(const QString, event);
+        QFETCH(const QString, pack);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {pack}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        const RectI place{30, 40, 70, 30};
+        if (isClientShadow) {
+            // A shadow of a different size on each side.
+            const RectI frame{9, 5, place.width, place.height};
+            QVERIFY(win.createAndMap(scene.client, comp, 92, 52, 0xFF505050u, frame));
+            QVERIFY(win.commitPainted(scene.client, comp, 92, 52, frame, [&](int x, int y) {
+                return frame.contains(x, y) ? 0xFF8090A0u : 0xFF503020u;
+            }));
+        } else {
+            setPlainServerStyle(comp, 4);
+            DecorationStyle style = comp.decorationStyle();
+            style.shadowEnabled = true;
+            style.shadowColor = {0.0f, 0.0f, 0.0f, 1.0f};
+            comp.setDecorationStyle(style);
+            (void)decorations.requestBakePack(QStringLiteral("border"));
+            (void)decorations.requestBakePack(QStringLiteral("shadow"));
+            QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+            QVERIFY(win.createAndMap(scene.client, comp, place.width, place.height, 0xFF8090A0u));
+        }
+        const ViewId view = comp.views().ids().front();
+        comp.setViewServerDecorations(view, !isClientShadow);
+        QVERIFY(comp.setViewGeometry(view, place, false, true, true));
+        QVERIFY(comp.setViewIconGeometry(view, RectI{210, 150, 16, 8}));
+        comp.focusView(ViewId{});
+        (void)scene.picture();
+        const QImage rest = scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        if (event == QLatin1StringView("close")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowClose, pack);
+            QVERIFY(comp.spawnCloseGhostIfEligible(view).isValid());
+            comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
+        } else if (event == QLatin1StringView("morph")) {
+            assignMorphPack(scene.motion, pack);
+            QVERIFY(comp.setViewGeometry(view, RectI{place.x, place.y, place.width, place.height + 1}, false));
+        } else {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowMinimize, pack);
+            QVERIFY(comp.setViewMinimized(view, true));
+            if (event == QLatin1StringView("restore")) {
+                QVERIFY(comp.setViewMinimized(view, false));
+                advanceSim(comp, scene.simNs, 999);
+                QVERIFY(comp.activeTransform2DForView(view) != nullptr);
+            }
+        }
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const QImage now = scene.picture();
+        QVERIFY(scene.controller.augmentedDrawCount() > drawsBefore);
+        const QByteArray difference = differenceBetween(now, rest, 6);
+        QVERIFY2(difference.isEmpty(), difference.constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aLateClientEndsAMorphWithoutAJump_data()
+    {
+        QTest::addColumn<int>("border");
+        QTest::newRow("border") << 4;
+        QTest::newRow("title bar") << 0;
+    }
+
+    /// No pack draws the morph, and the client never draws the new size. The decoration goes back with the content.
+    void aLateClientEndsAMorphWithoutAJump()
+    {
+        QFETCH(const int, border);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        setPlainServerStyle(comp, border);
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        QVERIFY(win.createAndMap(scene.client, comp, 80, 50, 0xFF102040u));
+        const ViewId view = comp.views().ids().front();
+        comp.setViewServerDecorations(view, true);
+        QVERIFY(comp.setViewGeometry(view, RectI{30, 40, 80, 50}, false, true, true));
+        (void)scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        assignMorphPack(scene.motion, QStringLiteral("none"));
+        QVERIFY(comp.setViewGeometry(view, RectI{30, 40, 110, 100}, false));
+        advanceSim(comp, scene.simNs, 999);
+        QVERIFY(comp.activeLayoutCrossfadeForView(view) != nullptr);
+        const QImage now = scene.picture();
+        for (int i = 0; i < 30; ++i) {
+            advanceSim(comp, scene.simNs, 100);
+        }
+        QVERIFY(comp.activeLayoutCrossfadeForView(view) == nullptr);
+        const QByteArray difference = differenceBetween(now, scene.picture(), 8);
+        QVERIFY2(difference.isEmpty(), difference.constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// The pack of a tab switch goes away while it runs, and the window changes its size. The client is late for it.
+    void aMorphInATabSwitchStartsWhereTheWindowIs()
+    {
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("stretch"), QStringLiteral("tab-fade")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        std::array<ShmWindow, 2> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        setPlainServerStyle(comp, 4);
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+        indicator.enabled = false;
+        comp.setTabIndicatorConfig(indicator);
+        for (ShmWindow& win : windows) {
+            QVERIFY(win.createAndMap(scene.client, comp, 80, 50, 0xFF102040u));
+        }
+        const std::vector<ViewId> views(comp.views().ids().begin(), comp.views().ids().end());
+        for (const ViewId view : views) {
+            comp.setViewServerDecorations(view, true);
+            QVERIFY(comp.setViewGeometry(view, RectI{30, 40, 80, 50}, false, true, true));
+        }
+        const TabGroupId group = comp.createTabGroup(views[0]);
+        QVERIFY(group.isValid() && comp.addViewToTabGroup(group, views[1]) && comp.activateTabInGroup(group, views[0]));
+        enableAnimations(comp, 1000, 1000);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QStringLiteral("tab-fade"));
+        assignMorphPack(scene.motion, QStringLiteral("stretch"));
+        QVERIFY(comp.activateTabInGroup(group, views[1]));
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QStringLiteral("none"));
+        scene.controller.syncCompositorFlags();
+        const QImage before = scene.picture();
+        QVERIFY(comp.setViewGeometry(views[1], RectI{30, 40, 80, 100}, false));
+        QVERIFY(comp.activeTabSwitchForView(views[1]) != nullptr);
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const QImage now = scene.picture();
+        QVERIFY(scene.controller.augmentedDrawCount() > drawsBefore);
+        const QByteArray difference = differenceBetween(now, before, 8);
+        QVERIFY2(difference.isEmpty(), difference.constData());
+        // Without a pack nothing shows the old tab, so a switch does not take its picture.
+        QVERIFY(comp.activateTabInGroup(group, views[0]));
+        QVERIFY(comp.activeTabSwitchForView(views[0]) == nullptr);
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aNewWidthDoesNotMakeTheTitleBarJump_data()
+    {
+        QTest::addColumn<QString>("pack");
+        QTest::addColumn<int>("width");
+        for (const char* const pack : {"stretch", "window-morph"}) {
+            QTest::addRow("%s, wider", pack) << QString::fromLatin1(pack) << 220;
+            QTest::addRow("%s, narrower", pack) << QString::fromLatin1(pack) << 90;
+        }
+    }
+
+    /// A window with a title bar gets a new width in the middle of a morph. The title bar glides there with the window.
+    void aNewWidthDoesNotMakeTheTitleBarJump()
+    {
+        QFETCH(const QString, pack);
+        QFETCH(const int, width);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {pack}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        setPlainServerStyle(comp, 4);
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        QVERIFY(win.createAndMap(scene.client, comp, 80, 50, 0xFF102040u));
+        const ViewId view = comp.views().ids().front();
+        comp.setViewServerDecorations(view, true);
+        QVERIFY(comp.setViewGeometry(view, RectI{20, 40, 80, 50}, false, true, true));
+        (void)scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        assignMorphPack(scene.motion, pack);
+        QVERIFY(comp.setViewGeometry(view, RectI{20, 40, 140, 50}, false));
+        advanceSim(comp, scene.simNs, 300);
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const QImage before = scene.picture();
+        QVERIFY(comp.setViewGeometry(view, RectI{20, 40, width, 50}, false));
+        advanceSim(comp, scene.simNs, 0);
+        QVERIFY(comp.activeLayoutCrossfadeForView(view) != nullptr);
+        QCOMPARE(comp.activeLayoutCrossfadeForView(view)->toRect.width, width);
+        const QImage after = scene.picture();
+        QVERIFY(scene.controller.augmentedDrawCount() >= drawsBefore + 2);
+        const QByteArray difference = differenceBetween(after, before, 8);
+        QVERIFY2(difference.isEmpty(), difference.constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aTabStartsWhereTheOldOneWas_data()
+    {
+        QTest::addColumn<double>("scale");
+        QTest::addColumn<int>("oldHeight");
+        QTest::addColumn<int>("newHeight");
+        QTest::addColumn<bool>("oldHasTitleBar");
+        QTest::addColumn<bool>("newHasTitleBar");
+        for (const double scale : {1.0, 1.25}) {
+            QTest::addRow("old tab is short, scale %.2f", scale) << scale << 50 << 100 << true << true;
+            QTest::addRow("new tab is short, scale %.2f", scale) << scale << 100 << 50 << true << true;
+            QTest::addRow("old tab has no title bar, scale %.2f", scale) << scale << 50 << 100 << false << true;
+            QTest::addRow("new tab has no title bar, scale %.2f", scale) << scale << 100 << 50 << true << false;
+        }
+    }
+
+    /// The two clients do not fill their place equally, or only one has a title bar. At the start of the switch the old
+    /// window is where it was, at its size.
+    void aTabStartsWhereTheOldOneWas()
+    {
+        QFETCH(const double, scale);
+        QFETCH(const int, oldHeight);
+        QFETCH(const int, newHeight);
+        QFETCH(const bool, oldHasTitleBar);
+        QFETCH(const bool, newHasTitleBar);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("tab-fade")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        std::array<ShmWindow, 2> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        QVERIFY(comp.setOutputScale(scene.out, scale));
+        setPlainServerStyle(comp, 4);
+        DecorationStyle style = comp.decorationStyle();
+        style.shadowEnabled = true;
+        style.shadowColor = {0.0f, 0.0f, 0.0f, 1.0f};
+        comp.setDecorationStyle(style);
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        (void)decorations.requestBakePack(QStringLiteral("shadow"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+        indicator.enabled = false;
+        comp.setTabIndicatorConfig(indicator);
+        QVERIFY(windows[0].createAndMap(scene.client, comp, 80, oldHeight, 0xFF102040u));
+        const ViewId oldView = comp.views().ids().front();
+        QVERIFY(windows[1].createAndMap(scene.client, comp, 80, newHeight, 0xFF90A060u));
+        const ViewId newView = comp.views().ids()[0] == oldView ? comp.views().ids()[1] : comp.views().ids()[0];
+        comp.setViewServerDecorations(oldView, oldHasTitleBar);
+        comp.setViewServerDecorations(newView, newHasTitleBar);
+        for (const ViewId view : {oldView, newView}) {
+            QVERIFY(comp.setViewGeometry(view, RectI{40, 50, 80, 100}, false, true, true));
+        }
+        const TabGroupId group = comp.createTabGroup(oldView);
+        QVERIFY(group.isValid() && comp.addViewToTabGroup(group, newView) && comp.activateTabInGroup(group, oldView));
+        (void)scene.picture();
+        const QImage before = scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QStringLiteral("tab-fade"));
+        QVERIFY(comp.activateTabInGroup(group, newView));
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const QImage after = scene.picture();
+        QVERIFY(scene.controller.augmentedDrawCount() > drawsBefore);
+        const QByteArray difference = exactDifference(after, before, 6);
+        QVERIFY2(difference.isEmpty(), difference.constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aWindowWithoutAMarginKeepsItsOuterPixels_data()
+    {
+        QTest::addColumn<QString>("pack");
+        QTest::addColumn<double>("scale");
+        QTest::addColumn<bool>("isDecorated");
+        QTest::addColumn<RectI>("to");
+        for (const char* const pack : {"stretch", "flow", "fold", "ripple-snap", "phosphor-stream", "window-morph",
+                                       "genie", "phosphor-siphon"}) {
+            for (const double scale : {1.0, 1.25, 1.5}) {
+                for (const bool isDecorated : {false, true}) {
+                    // At 1.25, the window starts between two pixels. It ends there or on whole pixels.
+                    for (const RectI& to : {RectI{101, 40, 72, 44}, RectI{100, 40, 72, 44}}) {
+                        if (to.x == 100 && qstrcmp(pack, "window-morph") == 0 && scale != 1.0) {
+                            // It shows only the new picture, which is a part of a pixel beside the old place.
+                            continue;
+                        }
+                        QTest::addRow("%s, %s, scale %.2f, to %d", pack, isDecorated ? "border" : "plain", scale, to.x)
+                            << QString::fromLatin1(pack) << scale << isDecorated << to;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The picture of a window without a shadow has no margin. Its outer pixels stay at the start of an animation, also
+    /// when its edges are at odd pixels or between two pixels.
+    void aWindowWithoutAMarginKeepsItsOuterPixels()
+    {
+        QFETCH(const QString, pack);
+        QFETCH(const double, scale);
+        QFETCH(const bool, isDecorated);
+        QFETCH(const RectI, to);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {pack}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        QVERIFY(comp.setOutputScale(scene.out, scale));
+        if (isDecorated) {
+            setPlainServerStyle(comp, scale == 1.5 ? 1 : 4);
+            (void)decorations.requestBakePack(QStringLiteral("border"));
+            QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        }
+        QVERIFY(win.createAndMap(scene.client, comp, 72, 44, 0xFF102040u));
+        const ViewId view = comp.views().ids().front();
+        comp.setViewServerDecorations(view, isDecorated);
+        QVERIFY(comp.setViewGeometry(view, RectI{21, 40, 72, 44}, false, true, true));
+        (void)scene.picture();
+        const QImage before = scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        if (pack == QLatin1StringView("genie") || pack == QLatin1StringView("phosphor-siphon")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowMinimize, pack);
+            QVERIFY(comp.setViewMinimized(view, true));
+        } else {
+            assignMorphPack(scene.motion, pack);
+            QVERIFY(comp.setViewGeometry(view, to, false));
+        }
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const QImage after = scene.picture();
+        QVERIFY(scene.controller.augmentedDrawCount() > drawsBefore);
+        const QByteArray difference = exactDifference(after, before, 6);
+        QVERIFY2(difference.isEmpty(), difference.constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void twoSlidingTabsLeaveNoGap_data()
+    {
+        QTest::addColumn<double>("scale");
+        QTest::addColumn<int>("border");
+        QTest::addColumn<RectI>("place");
+        for (const double scale : {1.0, 1.25, 1.5, 1.75}) {
+            for (const int border : {0, 1, 3}) {
+                // The edges of the two places are rounded in different directions.
+                for (const RectI& place : {RectI{23, 41, 60, 44}, RectI{8, 40, 61, 45}}) {
+                    QTest::addRow("scale %.2f, border %d, at %d", scale, border, place.x) << scale << border << place;
+                }
+            }
+        }
+    }
+
+    void twoSlidingTabsLeaveNoGap()
+    {
+        QFETCH(const double, scale);
+        QFETCH(const int, border);
+        QFETCH(const RectI, place);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("tab-slide")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        std::array<ShmWindow, 2> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        QVERIFY(comp.setOutputScale(scene.out, scale));
+        if (border > 0) {
+            // The border has the color of the window and the title bar is empty, so a slide changes no pixel.
+            setPlainServerStyle(comp, border);
+            DecorationStyle style = comp.decorationStyle();
+            style.titleBarHeight = 0;
+            style.cornerRadii = {0, 0, 0, 0};
+            style.activeBorderColor = {16.0f / 255.0f, 32.0f / 255.0f, 64.0f / 255.0f, 1.0f};
+            style.inactiveBorderColor = style.activeBorderColor;
+            comp.setDecorationStyle(style);
+            (void)decorations.requestBakePack(QStringLiteral("border"));
+            QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        }
+        TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+        indicator.enabled = false;
+        comp.setTabIndicatorConfig(indicator);
+        for (ShmWindow& win : windows) {
+            QVERIFY(win.createAndMap(scene.client, comp, place.width, place.height, 0xFF102040u));
+        }
+        const std::vector<ViewId> views(comp.views().ids().begin(), comp.views().ids().end());
+        for (const ViewId view : views) {
+            comp.setViewServerDecorations(view, border > 0);
+            QVERIFY(comp.setViewGeometry(view, place, false, true, true));
+        }
+        const TabGroupId group = comp.createTabGroup(views[0]);
+        QVERIFY(group.isValid() && comp.addViewToTabGroup(group, views[1]) && comp.activateTabInGroup(group, views[0]));
+        (void)scene.picture();
+        const QImage before = scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QStringLiteral("tab-slide"));
+        QVERIFY(comp.activateTabInGroup(group, views[1]));
+        for (int i = 0; i < 12; ++i) {
+            // Both tabs have the same color, so the place of the window looks as it does at rest.
+            const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+            const QByteArray difference = exactDifference(scene.picture(), before, 6);
+            QVERIFY(scene.controller.augmentedDrawCount() > drawsBefore);
+            QVERIFY2(difference.isEmpty(), difference.constData());
+            advanceSim(comp, scene.simNs, 40);
+        }
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aWindowThatFadesInKeepsItsOpacityInAnotherAnimation_data()
+    {
+        QTest::addColumn<bool>("isDecorated");
+        QTest::addColumn<QString>("event");
+        QTest::addColumn<QString>("pack");
+        for (const bool isDecorated : {false, true}) {
+            for (const auto& [event, pack] :
+                 {std::pair("morph", "stretch"), std::pair("move", "wobble"), std::pair("tab", "tab-fade")}) {
+                QTest::addRow("%s, %s", event, isDecorated ? "decorated" : "plain")
+                    << isDecorated << QString::fromLatin1(event) << QString::fromLatin1(pack);
+            }
+        }
+    }
+
+    /// The window is in the middle of its fade when a pack starts another animation. Its opacity does not jump.
+    void aWindowThatFadesInKeepsItsOpacityInAnotherAnimation()
+    {
+        QFETCH(const bool, isDecorated);
+        QFETCH(const QString, event);
+        QFETCH(const QString, pack);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {pack}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        std::array<ShmWindow, 2> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        setPlainServerStyle(comp, 4);
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+        indicator.enabled = false;
+        comp.setTabIndicatorConfig(indicator);
+        const bool isTab = event == QLatin1StringView("tab");
+        for (std::size_t i = 0; i < (isTab ? 2u : 1u); ++i) {
+            QVERIFY(windows[i].createAndMap(scene.client, comp, 120, 70, 0xFF102040u));
+        }
+        const std::vector<ViewId> views(comp.views().ids().begin(), comp.views().ids().end());
+        for (const ViewId view : views) {
+            comp.setViewServerDecorations(view, isDecorated);
+            QVERIFY(comp.setViewGeometry(view, RectI{60, 50, 120, 70}, false, true, true));
+        }
+        const ViewId view = views[0];
+        TabGroupId group;
+        if (isTab) {
+            group = comp.createTabGroup(view);
+            QVERIFY(group.isValid() && comp.addViewToTabGroup(group, views[1]) && comp.activateTabInGroup(group, view));
+        }
+        const QColor full = scene.shown(120, 85);
+        enableAnimations(comp, 1000, 1000);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowOpen, QStringLiteral("none"));
+        comp.startViewTransform2D(view, 1.0f, 1.0f, 0.0f, 1000);
+        advanceSim(comp, scene.simNs, 150);
+        const QColor before = scene.shown(120, 85);
+        QVERIFY2(!isSameColor(before, full, 20), describe(before, full).constData());
+        if (isTab) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, pack);
+            QVERIFY(comp.activateTabInGroup(group, views[1]));
+        } else if (event == QLatin1StringView("move")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowMove, pack);
+            scene.controller.syncCompositorFlags();
+            comp.beginHeldMove(view, 120, 85);
+        } else {
+            assignMorphPack(scene.motion, pack);
+            QVERIFY(comp.setViewGeometry(view, RectI{60, 50, 120, 80}, false));
+        }
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const QColor now = scene.shown(120, 85);
+        QVERIFY(scene.controller.augmentedDrawCount() > drawsBefore);
+        QVERIFY2(isSameColor(now, before, 5), describe(now, before).constData());
+        if (event == QLatin1StringView("move")) {
+            comp.endHeldMove(view);
+        }
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void glassShowsAScaledWindowAtItsSize_data()
+    {
+        QTest::addColumn<bool>("isMorph");
+        QTest::newRow("open") << false;
+        QTest::newRow("size change of a late client") << true;
+    }
+
+    /// The glass shows a window in a pack where the animation without a pack shows it.
+    void glassShowsAScaledWindowAtItsSize()
+    {
+        QFETCH(const bool, isMorph);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("fade"), QStringLiteral("stretch")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        std::array<ShmWindow, 2> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        PhosphorSurfaceShaders::DecorationProfileTree tree;
+        PhosphorSurfaceShaders::DecorationProfile glass;
+        glass.chain = QStringList{QStringLiteral("blur")};
+        glass.parameters =
+            QVariantMap{{QStringLiteral("blur"),
+                         QVariantMap{{QStringLiteral("blurRadius"), 2}, {QStringLiteral("noiseStrength"), 0.0}}}};
+        tree.setOverride(QStringLiteral("window.floating"), glass);
+        PhosphorSurfaceShaders::DecorationProfile framed;
+        // Only a margin. A border keeps its width without a pack, and a pack scales it with the picture.
+        framed.chain = QStringList{QStringLiteral("glow")};
+        framed.parameters = QVariantMap{{QStringLiteral("glow"), QVariantMap{{QStringLiteral("glowStrength"), 0.0}}}};
+        tree.setOverride(QStringLiteral("window.tiled"), framed);
+        decorations.setDecorationTree(tree);
+        for (const char* const id : {"blur", "glow"}) {
+            (void)decorations.requestBakePack(QString::fromLatin1(id));
+        }
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        QVERIFY(windows[0].createAndMap(scene.client, comp, 120, 50, 0xFF102040u));
+        const ViewId behind = comp.views().ids().front();
+        QVERIFY(windows[1].createAndMap(scene.client, comp, 220, 140, 0x10101010u));
+        const auto& ids = comp.views().ids();
+        const ViewId front = ids[0] == behind ? ids[1] : ids[0];
+        comp.setViewFloating(behind, false);
+        comp.setViewFloating(front, true);
+        QVERIFY(comp.setViewGeometry(behind, RectI{50, 30, 120, 50}, false, true, true));
+        QVERIFY(comp.setViewGeometry(front, RectI{10, 10, 220, 140}, false, true, true));
+        (void)scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        const auto assign = [&](bool hasPack) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowOpen,
+                       hasPack ? QStringLiteral("fade") : QStringLiteral("none"));
+            assignMorphPack(scene.motion, hasPack ? QStringLiteral("stretch") : QStringLiteral("none"));
+            scene.controller.syncCompositorFlags();
+        };
+        assign(true);
+        if (isMorph) {
+            QVERIFY(comp.setViewGeometry(behind, RectI{50, 30, 120, 100}, false));
+            advanceSim(comp, scene.simNs, 999);
+        } else {
+            comp.startViewTransform2D(behind, 0.3f, 0.3f, 1.0f, 1000);
+            advanceSim(comp, scene.simNs, 1);
+        }
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        (void)scene.picture();
+        const QImage withPack = scene.picture();
+        QVERIFY(scene.controller.augmentedDrawCount() > drawsBefore);
+        assign(false);
+        (void)scene.picture();
+        const QImage without = scene.picture();
+        const QByteArray difference = differenceBetween(withPack, without, 16, QRect(20, 20, 200, 120));
+        QVERIFY2(difference.isEmpty(), difference.constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aTranslucentMorphKeepsItsOpacityWithoutItsPack_data()
+    {
+        QTest::addColumn<bool>("isDecorated");
+        QTest::newRow("plain") << false;
+        QTest::newRow("decorated") << true;
+    }
+
+    /// The user takes the pack away in the middle of a morph. The compositor goes on with it.
+    void aTranslucentMorphKeepsItsOpacityWithoutItsPack()
+    {
+        QFETCH(const bool, isDecorated);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("stretch")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        setPlainServerStyle(comp, 4);
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        QVERIFY(win.createAndMap(scene.client, comp, 120, 70, 0xFF102040u));
+        const ViewId view = comp.views().ids().front();
+        comp.setViewServerDecorations(view, isDecorated);
+        QVERIFY(comp.setViewGeometry(view, RectI{60, 50, 120, 70}, false, true, true));
+        QVERIFY(comp.setViewOpacity(view, 0.5f));
+        QColor rest;
+        for (int i = 0; i < 4; ++i) {
+            rest = scene.shown(120, 85);
+        }
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 1000;
+        cfg.layoutTransitionMs = 1000;
+        comp.setEffectsConfig(cfg);
+        assignMorphPack(scene.motion, QStringLiteral("stretch"));
+        QVERIFY(comp.setViewGeometry(view, RectI{60, 50, 120, 90}, false));
+        advanceSim(comp, scene.simNs, 10);
+        std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const QColor withPack = scene.shown(120, 85);
+        QVERIFY(scene.controller.augmentedDrawCount() > drawsBefore);
+        QVERIFY2(isSameColor(withPack, rest, 4), describe(withPack, rest).constData());
+        assignMorphPack(scene.motion, QStringLiteral("none"));
+        scene.controller.syncCompositorFlags();
+        drawsBefore = scene.controller.augmentedDrawCount();
+        const QColor without = scene.shown(120, 85);
+        QCOMPARE(scene.controller.augmentedDrawCount(), drawsBefore);
+        QVERIFY(comp.activeLayoutCrossfadeForView(view) != nullptr);
+        QVERIFY2(isSameColor(without, rest, 5), describe(without, rest).constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// A morph without a pack runs, and the pack of an open draws the window. It shows the client at its own size.
+    void anOpenPackDoesNotStretchTheWindowOfAMorph()
+    {
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("fade")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        setPlainServerStyle(comp, 4);
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        QVERIFY(win.createAndMap(scene.client, comp, 80, 50, 0xFF102040u));
+        const ViewId view = comp.views().ids().front();
+        comp.setViewServerDecorations(view, true);
+        QVERIFY(comp.setViewGeometry(view, RectI{30, 40, 80, 50}, false, true, true));
+        (void)scene.shown(0, 0);
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 1000;
+        cfg.layoutTransitionMs = 4000;
+        comp.setEffectsConfig(cfg);
+        assignMorphPack(scene.motion, QStringLiteral("none"));
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowOpen, QStringLiteral("fade"));
+        QVERIFY(comp.setViewGeometry(view, RectI{30, 40, 80, 100}, false));
+        comp.startViewTransform2D(view, 1.0f, 1.0f, 0.0f, 1000);
+        advanceSim(comp, scene.simNs, 998);
+        QVERIFY(comp.activeLayoutCrossfadeForView(view) != nullptr && comp.activeTransform2DForView(view) != nullptr);
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        QVERIFY(scene.renderer.renderFrame(comp, ++scene.frameMs, true) != 0);
+        QVERIFY(scene.controller.augmentedDrawCount() > drawsBefore);
+        QImage now;
+        QVERIFY(scene.renderer.captureOutput(comp, scene.out, now));
+        for (int i = 0; i < 60; ++i) {
+            advanceSim(comp, scene.simNs, 100);
+        }
+        QVERIFY(!comp.activeLayoutCrossfadeForView(view) && !comp.activeTransform2DForView(view));
+        QVERIFY(scene.renderer.renderFrame(comp, ++scene.frameMs, true) != 0);
+        QImage rest;
+        QVERIFY(scene.renderer.captureOutput(comp, scene.out, rest));
+        for (const int y : {60, 84, 96, 120}) {
+            const QColor seen = now.pixelColor(70, y);
+            QVERIFY2(isSameColor(seen, rest.pixelColor(70, y), 4),
+                     (QByteArray::number(y) + ": " + describe(seen, rest.pixelColor(70, y))).constData());
+        }
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aPackStartsAtTheSamePixels_data()
+    {
+        QTest::addColumn<double>("scale");
+        QTest::addColumn<QString>("event");
+        QTest::addColumn<QString>("pack");
+        for (const double scale : {1.0, 1.25}) {
+            const auto add = [&](const char* event, const char* pack) {
+                QTest::addRow("%s at scale %.2f", event, scale)
+                    << scale << QString::fromLatin1(event) << QString::fromLatin1(pack);
+            };
+            add("close", "fade");
+            add("minimize", "fade");
+            add("tab", "tab-fade");
+            add("morph", "stretch");
+        }
+    }
+
+    /// Each pixel stays as it is at the start of an animation, also when an edge of the window is between two pixels.
+    void aPackStartsAtTheSamePixels()
+    {
+        QFETCH(const double, scale);
+        QFETCH(const QString, event);
+        QFETCH(const QString, pack);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {pack}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        std::array<ShmWindow, 2> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        QVERIFY(comp.setOutputScale(scene.out, scale));
+        setPlainServerStyle(comp, 4);
+        DecorationStyle style = comp.decorationStyle();
+        style.shadowEnabled = true;
+        style.shadowColor = {0.0f, 0.0f, 0.0f, 1.0f};
+        comp.setDecorationStyle(style);
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        (void)decorations.requestBakePack(QStringLiteral("shadow"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+        indicator.enabled = false;
+        comp.setTabIndicatorConfig(indicator);
+        const bool isTab = event == QLatin1StringView("tab");
+        for (std::size_t i = 0; i < (isTab ? 2u : 1u); ++i) {
+            QVERIFY(windows[i].createAndMap(scene.client, comp, 91, 47, 0xFF8090A0u));
+        }
+        const std::vector<ViewId> views(comp.views().ids().begin(), comp.views().ids().end());
+        for (const ViewId view : views) {
+            comp.setViewServerDecorations(view, true);
+            QVERIFY(comp.setViewGeometry(view, RectI{43, 47, 91, 47}, false, true, true));
+        }
+        const ViewId view = views.back();
+        TabGroupId group;
+        if (isTab) {
+            group = comp.createTabGroup(views[0]);
+            QVERIFY(group.isValid() && comp.addViewToTabGroup(group, view) && comp.activateTabInGroup(group, views[0]));
+        }
+        const auto picture = [&] {
+            QImage image;
+            return scene.renderer.renderFrame(comp, ++scene.frameMs, true) != 0
+                    && scene.renderer.captureOutput(comp, scene.out, image)
+                ? image
+                : QImage();
+        };
+        (void)picture();
+        const QImage before = picture();
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 1000;
+        cfg.layoutTransitionMs = 1000;
+        comp.setEffectsConfig(cfg);
+        if (event == QLatin1StringView("close")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowClose, pack);
+            QVERIFY(comp.spawnCloseGhostIfEligible(view).isValid());
+            comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
+        } else if (event == QLatin1StringView("minimize")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowMinimize, pack);
+            QVERIFY(comp.setViewMinimized(view, true));
+        } else if (isTab) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, pack);
+            QVERIFY(comp.activateTabInGroup(group, view));
+        } else {
+            assignMorphPack(scene.motion, pack);
+            QVERIFY(comp.setViewGeometry(view, RectI{43, 47, 91, 48}, false));
+        }
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const QImage after = picture();
+        QVERIFY(scene.controller.augmentedDrawCount() > drawsBefore);
+        QVERIFY(!before.isNull() && before.size() == after.size());
+        int worst = 0;
+        QPoint worstAt;
+        for (int y = 0; y < before.height(); ++y) {
+            for (int x = 0; x < before.width(); ++x) {
+                const QColor a = before.pixelColor(x, y);
+                const QColor b = after.pixelColor(x, y);
+                const int off = std::max(
+                    {std::abs(a.red() - b.red()), std::abs(a.green() - b.green()), std::abs(a.blue() - b.blue())});
+                if (off > worst) {
+                    worst = off;
+                    worstAt = QPoint(x, y);
+                }
+            }
+        }
+        QVERIFY2(worst <= 6,
+                 (QByteArray::number(worstAt.x()) + ", " + QByteArray::number(worstAt.y()) + ": "
+                  + describe(after.pixelColor(worstAt), before.pixelColor(worstAt)))
+                     .constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aTranslucentWindowKeepsItsOpacityInAnAnimation_data()
+    {
+        QTest::addColumn<bool>("isDecorated");
+        QTest::addColumn<QString>("event");
+        QTest::addColumn<QString>("pack");
+        for (const bool isDecorated : {false, true}) {
+            const auto add = [&](const char* event, const char* pack) {
+                QTest::addRow("%s with %s, %s", event, pack, isDecorated ? "decorated" : "plain")
+                    << isDecorated << QString::fromLatin1(event) << QString::fromLatin1(pack);
+            };
+            add("close", "fade");
+            add("minimize", "fade");
+            add("tab", "tab-fade");
+            add("morph", "stretch");
+            add("morph", "none");
+        }
+    }
+
+    /// The window has an opacity of 0.5, and an animation starts. The window must not change at its start.
+    void aTranslucentWindowKeepsItsOpacityInAnAnimation()
+    {
+        QFETCH(const bool, isDecorated);
+        QFETCH(const QString, event);
+        QFETCH(const QString, pack);
+        const bool hasPack = pack != QLatin1StringView("none");
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, hasPack ? QStringList{pack} : QStringList{}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        std::array<ShmWindow, 2> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        if (isDecorated) {
+            PhosphorSurfaceShaders::DecorationProfile profile;
+            profile.chain = QStringList{QStringLiteral("border"), QStringLiteral("glow")};
+            PhosphorSurfaceShaders::DecorationProfileTree tree;
+            tree.setOverride(QStringLiteral("window"), profile);
+            decorations.setDecorationTree(tree);
+            (void)decorations.requestBakePack(QStringLiteral("border"));
+            (void)decorations.requestBakePack(QStringLiteral("glow"));
+        }
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+        indicator.enabled = false;
+        comp.setTabIndicatorConfig(indicator);
+        const bool isTab = event == QLatin1StringView("tab");
+        const RectI place{60, 40, 120, 70};
+        for (std::size_t i = 0; i < (isTab ? 2u : 1u); ++i) {
+            QVERIFY(windows[i].createAndMap(scene.client, comp, 120, 70, 0xFF102040u));
+        }
+        const std::vector<ViewId> views(comp.views().ids().begin(), comp.views().ids().end());
+        for (const ViewId view : views) {
+            QVERIFY(comp.setViewGeometry(view, place, false, true, true));
+            QVERIFY(comp.setViewOpacity(view, 0.5f));
+        }
+        const ViewId view = views.back();
+        TabGroupId group;
+        if (isTab) {
+            group = comp.createTabGroup(views[0]);
+            QVERIFY(group.isValid() && comp.addViewToTabGroup(group, view) && comp.activateTabInGroup(group, views[0]));
+        }
+        // The saved picture of the chain is ready after some frames.
+        QColor rest;
+        for (int i = 0; i < 4; ++i) {
+            rest = scene.shown(120, 75);
+        }
+        const QColor bare = scene.pixel(scene.out, 5, 5);
+        QVERIFY2(!isSameColor(rest, bare, 40), describe(rest, bare).constData());
+
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 1000;
+        cfg.layoutTransitionMs = 1000;
+        comp.setEffectsConfig(cfg);
+        if (event == QLatin1StringView("close")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowClose, pack);
+            QVERIFY(comp.spawnCloseGhostIfEligible(view).isValid());
+            comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
+        } else if (event == QLatin1StringView("minimize")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowMinimize, pack);
+            QVERIFY(comp.setViewMinimized(view, true));
+        } else if (isTab) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, pack);
+            QVERIFY(comp.activateTabInGroup(group, view));
+            QVERIFY(comp.activeTabSwitchForView(view) != nullptr);
+        } else {
+            assignMorphPack(scene.motion, pack);
+            RectI taller = place;
+            taller.height += 20;
+            QVERIFY(comp.setViewGeometry(view, taller, false));
+            QVERIFY(comp.activeLayoutCrossfadeForView(view) != nullptr);
+        }
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const QColor now = scene.shown(120, 75);
+        QCOMPARE(scene.controller.augmentedDrawCount() > drawsBefore, hasPack);
+        QVERIFY2(isSameColor(now, rest, 4), describe(now, rest).constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aSubsurfaceStaysInAnAnimation_data()
+    {
+        QTest::addColumn<bool>("isFocus");
+        QTest::newRow("open") << false;
+        // Only the pack changes the window here. An open also has the fade of the compositor.
+        QTest::newRow("focus") << true;
+    }
+
+    void aSubsurfaceStaysInAnAnimation()
+    {
+        QFETCH(const bool, isFocus);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("fade")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        ShmWindow win;
+        ShmWindow child;
+        const auto cleanup = qScopeGuard([&] {
+            child.destroy();
+            win.destroy();
+            decorations.detach();
+        });
+        decorations.attach(comp, scene.renderer);
+        QVERIFY(win.createAndMap(scene.client, comp, 120, 70, 0xFF8090A0u));
+        QVERIFY(child.createSubsurface(scene.client, comp, win, 40, 30, 0xFFE02020u));
+        const ViewId view = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(view, RectI{60, 40, 120, 70}, false, true, true));
+        const QColor rest = scene.shown(75, 55);
+        QVERIFY2(rest.red() > 180 && rest.green() < 90, describe(rest, rest).constData());
+
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 1000;
+        comp.setEffectsConfig(cfg);
+        if (isFocus) {
+            comp.focusView(ViewId{});
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowFocus, QStringLiteral("fade"));
+            scene.controller.syncCompositorFlags();
+            comp.focusView(view);
+        } else {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowOpen, QStringLiteral("fade"));
+            comp.startViewTransform2D(view, 0.5f, 0.5f, 0.0f, 1000);
+        }
+        advanceSim(comp, scene.simNs, 2);
+        // The subsurface comes in with the window, and not before it.
+        const QColor first = scene.shown(75, 55);
+        const QColor bare = scene.shown(5, 5);
+        QVERIFY2(isSameColor(first, bare, 12), describe(first, bare).constData());
+        advanceSim(comp, scene.simNs, 996);
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const QColor now = scene.shown(75, 55);
+        QCOMPARE_GT(scene.controller.augmentedDrawCount(), drawsBefore);
+        QVERIFY2(isSameColor(now, rest, 4), describe(now, rest).constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// A morph without a pack gives the chain another size in each frame, and the window goes away in the middle of it.
+    void aDecoratedMorphLeavesNothingBehind_data()
+    {
+        QTest::addColumn<int>("frames");
+        // The picture is still near the old place of the window, where nothing else causes a repaint.
+        QTest::newRow("closed early") << 3;
+        QTest::newRow("closed late") << 30;
+    }
+
+    void aDecoratedMorphLeavesNothingBehind()
+    {
+        QFETCH(const int, frames);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        PhosphorSurfaceShaders::DecorationProfile profile;
+        profile.chain = QStringList{QStringLiteral("border"), QStringLiteral("glow")};
+        profile.parameters = QVariantMap{{QStringLiteral("glow"), QVariantMap{{QStringLiteral("glowStrength"), 2.0}}}};
+        PhosphorSurfaceShaders::DecorationProfileTree tree;
+        tree.setOverride(QStringLiteral("window"), profile);
+        decorations.setDecorationTree(tree);
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        (void)decorations.requestBakePack(QStringLiteral("glow"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        QVERIFY(win.createAndMap(scene.client, comp, 60, 40, 0xFF8090A0u));
+        const ViewId view = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(view, RectI{20, 20, 60, 40}, false, true, true));
+        for (int i = 0; i < 4; ++i) {
+            (void)scene.renderer.renderFrame(comp, ++scene.frameMs, false);
+        }
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 0;
+        cfg.layoutTransitionMs = 1000;
+        comp.setEffectsConfig(cfg);
+        assignMorphPack(scene.motion, QStringLiteral("none"));
+        const std::uint64_t packDraws = scene.controller.augmentedDrawCount();
+        QVERIFY(comp.setViewGeometry(view, RectI{60, 50, 140, 90}, false));
+        QVERIFY(comp.activeLayoutCrossfadeForView(view) != nullptr);
+        // The renderer puts a frame off while the GPU is busy with the ones before.
+        const auto draw = [&] {
+            return QTest::qWaitFor([&] {
+                return scene.renderer.renderFrame(comp, ++scene.frameMs, false) != 0;
+            });
+        };
+        for (int i = 0; i < frames; ++i) {
+            advanceSim(comp, scene.simNs, 16);
+            QVERIFY(draw());
+        }
+        // The targets of the last frame take the place of the ones before: the window, two packs, and the crossfade.
+        QCOMPARE_LE(scene.renderer.renderTargetPool().size(), std::size_t{6});
+        QCOMPARE(scene.controller.augmentedDrawCount(), packDraws);
+        QVERIFY(comp.activeLayoutCrossfadeForView(view) != nullptr);
+
+        win.destroy();
+        scene.client.pump(comp);
+        QVERIFY(comp.views().ids().empty());
+        for (int i = 0; i < 6; ++i) {
+            // Each buffer of the output comes up again, and none shows a part of the window.
+            comp.damageGlobalRect(RectI{0, 0, 1, 1});
+            QVERIFY(draw());
+            QImage image;
+            QVERIFY(scene.renderer.captureOutput(comp, scene.out, image));
+            const QColor bare = image.pixelColor(2, 155);
+            for (int y = 0; y < image.height(); ++y) {
+                for (int x = 0; x < image.width(); ++x) {
+                    QVERIFY2(isSameColor(image.pixelColor(x, y), bare, 2),
+                             (QByteArray::number(x) + ", " + QByteArray::number(y) + " in frame "
+                              + QByteArray::number(i) + ": " + describe(image.pixelColor(x, y), bare))
+                                 .constData());
+                }
+            }
         }
         QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
     }
