@@ -1002,10 +1002,8 @@ private Q_SLOTS:
         pointer.setTouchpadClickMethod(QStringLiteral("clickfinger"));
         pointer.setTabletOutputName(QStringLiteral("DP-1"));
         pointer.setTabletRotationDegrees(90);
-        pointer.setTabletAreaX(40);
-        pointer.setTabletAreaWidth(80); // Only 60 percent is left.
-        QCOMPARE(pointer.tabletAreaWidth(), 60);
-        pointer.setTabletAreaHeight(50);
+        pointer.setTabletArea(QRectF(0.4, 0.0, 0.8, 0.5)); // Only 60 percent of the width is left.
+        QCOMPARE(pointer.tabletArea(), QRectF(0.4, 0.0, 0.6, 0.5));
         pointer.addDeviceOverride(QStringLiteral("Logitech"));
         pointer.updateDeviceOverride(0, QVariantMap{{QStringLiteral("naturalScroll"), true}});
         QVERIFY(input.isDirty());

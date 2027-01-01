@@ -747,34 +747,28 @@ private Q_SLOTS:
         QVERIFY(QMetaObject::invokeMethod(turn, "activated", Q_ARG(int, 3)));
         QCOMPARE(ctrl.tabletRotationDegrees(), 270);
 
-        // The sides of the area depend on each other. In mouse mode there is no area.
-        QQuickItem* const areaWidth = item("tabletAreaWidthControl");
-        QQuickItem* const left = item("tabletAreaXControl");
-        QVERIFY(areaWidth && left);
-        left->setProperty("value", 40);
-        QVERIFY(QMetaObject::invokeMethod(left, "valueModified"));
-        QCOMPARE(ctrl.tabletAreaX(), 40);
-        QCOMPARE(areaWidth->property("value").toInt(), 60);
-        areaWidth->setProperty("value", 80);
-        QVERIFY(QMetaObject::invokeMethod(areaWidth, "valueModified"));
-        QCOMPARE(areaWidth->property("value").toInt(), 60);
-        // The width without a change is all that the left edge leaves, and a reset gives it back.
-        QQuickItem* const widthRow = item("tabletAreaWidthRow");
-        QVERIFY(widthRow);
-        QVERIFY(!widthRow->property("modified").toBool());
-        ctrl.setTabletAreaWidth(30);
-        QVERIFY(widthRow->property("modified").toBool());
-        QVERIFY(QMetaObject::invokeMethod(widthRow, "reset"));
-        QCOMPARE(ctrl.tabletAreaWidth(), 60);
-        QVERIFY(!widthRow->property("modified").toBool());
-        // The rows show each area that a file can have.
-        ctrl.setTabletAreaX(97);
-        QCOMPARE(left->property("value").toInt(), 97);
-        QCOMPARE(areaWidth->property("value").toInt(), 3);
-        ctrl.setTabletAreaX(40);
-        ctrl.setTabletAreaWidth(60);
+        // One control and one reset for the four values of the area. In mouse mode there is no area.
         QQuickItem* const area = item("tabletAreaRow");
-        QVERIFY(area && area->isVisible());
+        QQuickItem* const areaControl = item("tabletAreaControl");
+        QVERIFY(area && areaControl && area->isVisible());
+        QVERIFY(!area->property("modified").toBool());
+        QVERIFY(QMetaObject::invokeMethod(areaControl, "edited", Q_ARG(QRectF, QRectF(0.1, 0.2, 0.5, 0.25))));
+        QCOMPARE(ctrl.tabletArea(), QRectF(0.1, 0.2, 0.5, 0.25));
+        QCOMPARE(areaControl->property("area").toRectF(), ctrl.tabletArea());
+        QVERIFY(area->property("modified").toBool());
+        QVERIFY(QMetaObject::invokeMethod(area, "reset"));
+        QCOMPARE(ctrl.tabletArea(), QRectF(0, 0, 1, 1));
+        QVERIFY(!area->property("modified").toBool());
+        // The control gets each area that a file can have, with all its digits.
+        ctrl.setTabletArea(QRectF(0.97, 1.0 / 3.0, 0.03, 0.5));
+        QCOMPARE(areaControl->property("area").toRectF(), ctrl.tabletArea());
+        QCOMPARE(ctrl.tabletArea().y(), 1.0 / 3.0);
+        // A reset takes back each area that has the mark, also one that is almost the full tablet.
+        ctrl.setTabletArea(QRectF(0, 0, 1, 1));
+        ctrl.setTabletArea(QRectF(0, 0, 0.99995, 1));
+        QVERIFY(area->property("modified").toBool());
+        QVERIFY(QMetaObject::invokeMethod(area, "reset"));
+        QVERIFY(!area->property("modified").toBool());
         ctrl.setTabletRelativeMode(true);
         QVERIFY(!area->isVisible());
         ctrl.setTabletRelativeMode(false);
@@ -922,6 +916,8 @@ private Q_SLOTS:
             shoot("tabletArea", "pointer-tablet-screen-list", 980, "tabletOutputNameControl");
             shoot("tabletArea", "pointer-tablet-rotation-list", 980, "tabletRotationControl");
             shoot("tabletArea", "pointer-touch-screen-list", 980, "touchOutputNameControl");
+            ctrl.setTabletArea(QRectF(0.1, 0.2, 0.5, 0.25));
+            shoot("tabletArea", "pointer-tablet-changed", 980);
             shoot("cursorTheme", "pointer-look", 520);
             shoot("cursorTheme", "pointer-look-theme-list", 520, "cursorThemeControl");
             ctrl.look()->setTheme(QStringLiteral("Sunset"));
