@@ -5542,7 +5542,7 @@ void Compositor::appendWindowDraws(const OutputHot& oh, double scale, const View
 }
 
 void Compositor::appendTabDropTargetDraw(const OutputHot& oh, std::int32_t shiftX, std::int32_t shiftY,
-                                         std::pmr::vector<QuadDrawItem>& outDraws) const
+                                         std::pmr::vector<QuadDrawItem>& outDraws, const RectI& area) const
 {
     if (m_sessionLocked || oh.pixelWidth <= 0 || oh.pixelHeight <= 0) {
         return;
@@ -5568,7 +5568,8 @@ void Compositor::appendTabDropTargetDraw(const OutputHot& oh, std::int32_t shift
                     QuadDrawItem dropOverlay;
                     dropOverlay.op = DrawOpKind::SolidRect;
                     dropOverlay.dstPixels = bandPx;
-                    if (const RectI crop = viewCrop(m_interactiveGrab.tabDropTarget); !crop.isEmpty()) {
+                    if (const RectI crop = area.isEmpty() ? viewCrop(m_interactiveGrab.tabDropTarget) : area;
+                        !crop.isEmpty()) {
                         dropOverlay.cropPixels = logicalToOutputPixelsUnclamped(crop, oh.logicalGeometry, effScale);
                     }
                     dropOverlay.colorRgba = {m_decorationStyle.accentColor[0] * alpha,
@@ -7267,6 +7268,13 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
         const auto offset = strip ? static_cast<std::int32_t>(std::lround(strip->offsetLogicalPx)) : 0;
         return strip && strip->verticalAxis ? std::pair{0, offset} : std::pair{offset, 0};
     };
+    // At rest the layout keeps a column in its part. On the way it can be over the part beside it.
+    const auto partOfColumn = [&](ViewId view, const ViewHot& window) {
+        const OverviewStripPlace* const place = placeOf(view);
+        const bool isFree = window.interactiveMoving || window.interactiveResizing || isViewFullscreen(view)
+            || m_layoutTransactions.entryFor(view);
+        return place && !isFree && stripOf(place) ? place->area : RectI{};
+    };
     const auto [wholeX, wholeY] = shiftOf(activeStripScroll({outputId}));
     stripPass.windowShiftX = wholeX;
     stripPass.windowShiftY = wholeY;
@@ -7300,10 +7308,8 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
             x += place->x - frame.x;
             y += place->y - frame.y;
             area = place->area;
-        } else if (strip && place && !vh->interactiveMoving && !vh->interactiveResizing && !isViewFullscreen(vid)
-                   && !m_layoutTransactions.entryFor(vid)) {
-            // At rest the layout keeps the column in its part. On the way it can be over the part beside it.
-            area = place->area;
+        } else {
+            area = partOfColumn(vid, *vh);
         }
         if (x != wholeX || y != wholeY) {
             stripPass.stripShifts.push_back({.view = vid, .x = x - wholeX, .y = y - wholeY});
@@ -7360,7 +7366,8 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
     if (const ViewHot* const target = m_views.hot(m_interactiveGrab.tabDropTarget)) {
         const auto [x, y] =
             target->floating ? std::pair{0, 0} : shiftOf(stripOf(placeOf(m_interactiveGrab.tabDropTarget)));
-        appendTabDropTargetDraw(*oh, x, y, outPass.draws);
+        appendTabDropTargetDraw(*oh, x, y, outPass.draws,
+                                target->floating ? RectI{} : partOfColumn(m_interactiveGrab.tabDropTarget, *target));
     }
     auto topEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
     auto ovEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());

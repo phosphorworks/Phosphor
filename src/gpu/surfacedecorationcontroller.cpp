@@ -155,15 +155,6 @@ enum class ChainMotion : std::uint8_t {
     return placement.transformed(frame);
 }
 
-[[nodiscard]] std::uint32_t surfaceNextOffscreenTargetId(const FramePlan& framePlan) noexcept
-{
-    std::uint32_t maxId = 999u;
-    for (const OffscreenPassPlan& pass : framePlan.offscreenPasses) {
-        maxId = std::max(maxId, pass.targetId);
-    }
-    return maxId + 1u;
-}
-
 [[nodiscard]] bool isPopupOrOverrideRedirectSurface(const Compositor& compositor, SurfaceId sid) noexcept
 {
     if (!sid.isValid()) {
@@ -2661,7 +2652,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                                    });
     };
 
-    std::uint32_t nextTargetId = surfaceNextOffscreenTargetId(framePlan);
+    std::uint32_t nextTargetId = framePlan.nextStageTargetId();
     const std::uint64_t nowNs = m_frameNs;
     const bool idlePaused = m_policy.pauseWhenIdle && m_policy.idleTimeoutMs > 0 && nowNs > m_lastActivityNs
         && (nowNs - m_lastActivityNs) >= (m_policy.idleTimeoutMs * 1'000'000ULL);

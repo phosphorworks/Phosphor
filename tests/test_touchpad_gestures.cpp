@@ -531,6 +531,18 @@ void TestTouchpadGestures::motionRuntimeInteractivePanAndZeroJumpHandoff()
     QVERIFY(motion.isStripInteractivePanning({outId}));
     QVERIFY(std::abs(motion.stripOffset({outId}) - midFlightOffset) < 1e-6);
 
+    // A part with another area starts again, and the same area goes on.
+    const StripId part{.output = outId, .part = 1};
+    const RectI area{0, 0, 960, 1080};
+    QVERIFY(motion.applyStripBatchDelta(part, 400.0, /*verticalAxis=*/false, area, area));
+    QVERIFY(motion.applyStripBatchDelta(part, 100.0, /*verticalAxis=*/false, area, area));
+    QVERIFY(std::abs(motion.stripOffset(part) - 500.0) < 1e-3);
+    const RectI smaller{0, 0, 600, 1080};
+    QVERIFY(motion.applyStripBatchDelta(part, 100.0, /*verticalAxis=*/false, smaller, smaller));
+    QVERIFY(std::abs(motion.stripOffset(part) - 100.0) < 1e-3);
+    motion.forgetStrip(part);
+    QCOMPARE(motion.stripOffset(part), 0.0);
+
     // 5. Disabling animations clears StripScrollState cleanly on the next advanceEffects.
     motion.cancelStripInteractivePan({outId});
     QVERIFY(!motion.isStripInteractivePanning({outId}));
@@ -852,7 +864,10 @@ void TestTouchpadGestures::aSwipeScrollsOnlyThePartBelowThePointer()
     QVERIFY(env.dir.isValid());
 
     Compositor comp;
-    std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+    std::vector<OutputSpec> specs{
+        OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0},
+        OutputSpec{.name = "OUT-2", .width = 1200, .height = 800, .x = 1200, .scale = 1.0, .hasExplicitPosition = true},
+    };
     QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
     auto compGuard = qScopeGuard([&comp]() {
         comp.shutdown();
@@ -972,10 +987,83 @@ void TestTouchpadGestures::aSwipeScrollsOnlyThePartBelowThePointer()
         timeMs += 5000;
     }
 
+    const auto pan = [&] {
+        comp.injectPointerMotionAbsolute(timeMs, 300.0, 200.0);
+        comp.injectPointerFrame();
+        comp.injectPointerSwipeBegin(timeMs + 10, 3);
+        comp.injectPointerSwipeUpdate(timeMs + 26, -60.0, 0.0);
+        timeMs += 5000;
+        return motion.isStripInteractivePanning(left) && comp.activeStripScroll(left);
+    };
+    const auto isStopped = [&] {
+        return !motion.isStripInteractivePanning(left) && !comp.activeStripScrollForOutput(outId);
+    };
+    const auto setParts = [&](const QString& name, const QString& prefix, const QRectF& first, const QRectF& second) {
+        PhosphorScreens::VirtualScreenConfig parts{name, {}};
+        for (int i = 0; i < 2; ++i) {
+            parts.screens.append({PhosphorIdentity::VirtualScreenId::make(name, i), name, prefix + QString::number(i),
+                                  i == 0 ? first : second, i});
+        }
+        return rt->screenManager()->setVirtualScreenConfig(name, parts);
+    };
+    const QRectF leftHalf(0, 0, 0.5, 1);
+    const QRectF rightHalf(0.5, 0, 0.5, 1);
+    const QString nextOutput = QStringLiteral("OUT-2");
+    QVERIFY(setParts(nextOutput, QStringLiteral("n"), leftHalf, rightHalf));
+
+    // A change that leaves the part where it is does not stop its strip.
+    QVERIFY(pan());
+    QVERIFY(setParts(nextOutput, QStringLiteral("n"), QRectF(0, 0, 0.3, 1), QRectF(0.3, 0, 0.7, 1)));
+    QVERIFY2(!isStopped(), "the parts of another output changed");
+    QVERIFY(setParts(output, QStringLiteral("name "), leftHalf, rightHalf));
+    QVERIFY2(!isStopped(), "only the names changed");
+
+    // The divider between two other parts.
+    const auto setThreeParts = [&](double divider) {
+        PhosphorScreens::VirtualScreenConfig parts{output, {}};
+        const std::array<QRectF, 3> areas{leftHalf, QRectF(0.5, 0, divider - 0.5, 1),
+                                          QRectF(divider, 0, 1 - divider, 1)};
+        for (int i = 0; i < 3; ++i) {
+            parts.screens.append({PhosphorIdentity::VirtualScreenId::make(output, i), output, QString::number(i),
+                                  areas[static_cast<std::size_t>(i)], i});
+        }
+        return rt->screenManager()->setVirtualScreenConfig(output, parts);
+    };
+    QVERIFY(setThreeParts(0.75));
+    rest();
+    QVERIFY(pan());
+    QVERIFY(controller.motionRuntime()->applyStripBatchDelta({.output = outId, .part = 3}, 50.0, false, {},
+                                                             RectI{900, 0, 300, 800}));
+    QVERIFY(setThreeParts(0.8));
+    QVERIFY2(!isStopped(), "the divider of two other parts moved");
+    QCOMPARE(motion.stripOffset({.output = outId, .part = 3}), 0.0);
+    QVERIFY(setParts(output, QStringLiteral("name "), leftHalf, rightHalf));
+    rest();
+    QVERIFY(pan());
+
+    // Other areas stop it, also together with other names.
+    QVERIFY(setParts(output, QStringLiteral("name "), QRectF(0, 0, 0.4, 1), QRectF(0.4, 0, 0.6, 1)));
+    QVERIFY(isStopped());
+    QVERIFY(setParts(output, QStringLiteral("name "), leftHalf, rightHalf));
+    rest();
+    QVERIFY(pan());
+    QVERIFY(setParts(output, QStringLiteral("other "), QRectF(0, 0, 1, 0.5), QRectF(0, 0.5, 1, 0.5)));
+    QVERIFY(isStopped());
+    QVERIFY(setParts(output, QStringLiteral("other "), leftHalf, rightHalf));
+    rest();
+
+    // The next workspace does not take the movement of the last one.
+    const WorkspaceId first = comp.activeWorkspace();
+    const WorkspaceId second = comp.createWorkspace("second");
+    QVERIFY(pan());
+    QVERIFY(comp.activateWorkspace(second));
+    QVERIFY(isStopped());
+    QCOMPARE(motion.stripOffset(left), 0.0);
+    QVERIFY(comp.activateWorkspace(first));
+    rest();
+
     // A new split stops a strip, because a number can then belong to another part.
-    comp.injectPointerSwipeBegin(timeMs + 10, 3);
-    comp.injectPointerSwipeUpdate(timeMs + 26, -60.0, 0.0);
-    QVERIFY(motion.isStripInteractivePanning(left));
+    QVERIFY(pan());
     QVERIFY(rt->screenManager()->setVirtualScreenConfig(output, PhosphorScreens::VirtualScreenConfig{output, {}}));
     QVERIFY(!motion.isStripInteractivePanning(left));
     QVERIFY(!comp.activeStripScrollForOutput(outId));

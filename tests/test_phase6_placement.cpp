@@ -3586,6 +3586,28 @@ private Q_SLOTS:
         checkEach(0, -40);
         scrollTo(1, 30.0);
         checkEach(30, -40);
+
+        // The mark of a drop target moves with its column, and it stays in the part too.
+        const auto dragged = std::ranges::find_if(std::span(views).first(2), isOnScreen);
+        const auto target = std::ranges::find_if(std::span(views).last(3), isOnScreen);
+        QVERIFY(target != std::span(views).last(3).end());
+        f.comp.injectPointerMotionAbsolute(1, f.comp.viewFrameGeometry(*dragged).x + 20, 10);
+        QVERIFY(f.comp.beginInteractiveMove(*dragged));
+        const RectI targetFrame = f.comp.viewFrameGeometry(*target);
+        f.comp.injectPointerMotionAbsolute(2, targetFrame.x + 40, targetFrame.y + 10);
+        QCOMPARE(f.comp.interactiveGrab().tabDropTarget, *target);
+        {
+            FrameArena arena;
+            FramePlan plan(arena.resource());
+            f.comp.buildStripScrollPlan(id, arena, plan);
+            QVERIFY(!plan.outputPasses.empty());
+            QVERIFY(std::ranges::any_of(plan.outputPasses.back().draws, [&](const QuadDrawItem& item) {
+                return item.op == DrawOpKind::SolidRect && item.dstPixels.x == targetFrame.x - 40
+                    && item.dstPixels.width == targetFrame.width && item.cropPixels == right;
+            }));
+        }
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        QVERIFY(f.settle());
         f.comp.clearStripScrollState({.output = id, .part = 2});
         checkEach(30, 0);
     }

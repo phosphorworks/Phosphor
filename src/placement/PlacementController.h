@@ -369,8 +369,10 @@ public:
     [[nodiscard]] QStringList partsOf(OutputId output) const;
     /// The strip of a screen of the engine: a whole output or a part of it.
     [[nodiscard]] static StripId stripOf(OutputId output, const QString& screenId);
-    /// Stops the strips of an output that gets other parts.
+    /// Stops the strips of an output that gets other parts or shows another workspace.
     void forgetStrips(OutputId output);
+    /// Stops each strip of @p output whose part has another area than at the start of the movement.
+    void forgetStripsOfMovedParts(OutputId output);
     /// The area of a part of an output. Empty for a whole output.
     [[nodiscard]] RectI partArea(const QString& screenId) const;
     /// The name that the engines use for the screen of the window @p id, which is a part when its output is split.
@@ -1135,6 +1137,8 @@ private:
     std::size_t m_rowSize = 0; ///< The number of workspaces at the last change of the row
     /// Workspaces that showed, or got a part that is off, since the start. A spare one that comes and goes is not here.
     std::unordered_set<std::uint64_t> m_usedWorkspaces;
+    /// The workspace that each output showed at the last change, by the raw ID of the output.
+    std::unordered_map<std::uint64_t, WorkspaceId> m_shownWorkspaces;
     /// The parts of each split output, for the changes of the split.
     QHash<QString, QStringList> m_parts;
     /// Workspaces whose mode the engine did not save, or not completely. Only a saved choice of the user ends the mark.

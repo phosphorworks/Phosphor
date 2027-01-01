@@ -1251,13 +1251,12 @@ bool PlacementController::start()
                              handleSplitChanged(screenId);
                              reevaluateAllWindowRules();
                          });
-        QObject::connect(screens, &PhosphorScreens::ScreenManager::virtualScreenRegionsChanged, this, [this] {
-            m_stripCrops.reset();
-            for (const OutputId output : m_compositor->outputs().ids()) {
-                forgetStrips(output);
-            }
-            reevaluateAllWindowRules();
-        });
+        QObject::connect(screens, &PhosphorScreens::ScreenManager::virtualScreenRegionsChanged, this,
+                         [this](const QString& screenId) {
+                             m_stripCrops.reset();
+                             forgetStripsOfMovedParts(outputIdForScreenId(screenId));
+                             reevaluateAllWindowRules();
+                         });
         // The engine moves the lists to the new name of the monitor.
         QObject::connect(screens, &PhosphorScreens::ScreenManager::screenIdentifierChanged, this,
                          [this, screens](const QString& oldId, const QString& newId) {
@@ -5939,6 +5938,7 @@ void PlacementController::handleOutputUpdated(OutputId id, const OutputHot& hot,
     }
     if (isKnown) {
         reportPixelSize(hot, cold);
+        forgetStripsOfMovedParts(id);
     }
     if (hot.enabled && m_panelSource) {
         m_panelSource->notifyOutputOffsetsChanged(name);
@@ -6027,6 +6027,7 @@ void PlacementController::handleOutputRemoved(OutputId id)
     m_layoutModes.clear();
     m_stripCrops.reset();
     m_outputsWithModes.erase(id.raw);
+    m_shownWorkspaces.erase(id.raw);
     if (m_screenSource) {
         m_screenSource->onOutputRemoved(id);
     }
@@ -8302,6 +8303,11 @@ void PlacementController::noteShownWorkspaces()
     for (const OutputId oid : m_compositor->outputs().ids()) {
         if (const WorkspaceId shown = m_compositor->activeWorkspaceForOutput(oid); shown.isValid()) {
             m_usedWorkspaces.insert(shown.raw);
+            if (WorkspaceId& before = m_shownWorkspaces[oid.raw]; before != shown) {
+                before = shown;
+                // The movement belongs to the strip that went away.
+                forgetStrips(oid);
+            }
         }
     }
 }
@@ -9595,6 +9601,24 @@ void PlacementController::forgetStrips(OutputId output)
     }
 }
 
+void PlacementController::forgetStripsOfMovedParts(OutputId output)
+{
+    if (!m_motionRuntime) {
+        return;
+    }
+    for (const QString& part : partsOf(output)) {
+        const StripId strip = stripOf(output, part);
+        const std::optional<RectI> area = m_motionRuntime->movingStripPart(strip);
+        if (!area || *area == partArea(part)) {
+            continue;
+        }
+        if (m_gesturePanActive && strip == stripOf(m_gestureOutput, m_gestureScreenId)) {
+            cancelActiveTouchpadGesture();
+        }
+        m_motionRuntime->forgetStrip(strip);
+    }
+}
+
 RectI PlacementController::partArea(const QString& screenId) const
 {
     const auto* const screens = m_runtime ? m_runtime->screenManager() : nullptr;
@@ -10599,7 +10623,9 @@ void PlacementController::handleSplitChanged(const QString& screenId)
     const auto known = m_parts.constFind(screenId);
     const bool isFirst = known == m_parts.cend();
     if (!isFirst && *known == parts) {
-        return; // Only a name changed.
+        // The parts are the same ones, but they can have other names and areas.
+        forgetStripsOfMovedParts(outputIdForScreenId(screenId));
+        return;
     }
     m_parts.insert(screenId, parts);
     m_layoutModes.clear();
