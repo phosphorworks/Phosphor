@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include <aboutpagecontroller.h>
 #include <accessibilitypagecontroller.h>
 #include <appearancepagecontroller.h>
 #include <bindspagecontroller.h>
@@ -1809,11 +1808,6 @@ private Q_SLOTS:
         QCOMPARE(mgr.data().xwaylandEnabled, false);
         QCOMPARE(mgr.data().xwaylandScaleMode, XwaylandScaleMode::Unscaled);
         QCOMPARE(mgr.data().configWatchReload, false);
-
-        // About page controller
-        AboutPageController about(QStringLiteral("phosphor:about"));
-        QVERIFY(!about.isDirty());
-        QVERIFY(!about.version().isEmpty());
 
         // Tier 1 controllers: Accessibility, Session, Plugins, extended Decorations/Effects.
         AccessibilityPageController a11y(QStringLiteral("phosphor:accessibility"), &store);

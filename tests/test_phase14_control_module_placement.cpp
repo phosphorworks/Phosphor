@@ -215,11 +215,11 @@ private Q_SLOTS:
         PhosphorControl::StagingDomain* const screens = arrange->domain;
         QTRY_COMPARE(screens->property("screens").toList().size(), 1);
 
-        m_app.setCurrentPageId(QStringLiteral("phosphor:about"));
+        m_app.setCurrentPageId(QStringLiteral("phosphor:privacy"));
         QVERIFY(QMetaObject::invokeMethod(screens, "setScreenScale", Q_ARG(QString, QStringLiteral("DP-1")),
                                           Q_ARG(double, 1.5)));
         QVERIFY(screens->isDirty());
-        QCOMPARE(m_app.currentPageId(), QStringLiteral("phosphor:about"));
+        QCOMPARE(m_app.currentPageId(), QStringLiteral("phosphor:privacy"));
         screens->apply();
         QTRY_COMPARE(m_app.currentPageId(), QStringLiteral("placement:screens"));
         QVERIFY(screens->property("confirmSeconds").toInt() > 0);

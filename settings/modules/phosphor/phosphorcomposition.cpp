@@ -3,7 +3,6 @@
 
 #include "phosphorcomposition.h"
 
-#include "aboutpagecontroller.h"
 #include "accessibilitypagecontroller.h"
 #include "appearancepagecontroller.h"
 #include "bindspagecontroller.h"
@@ -109,11 +108,6 @@ QString PhosphorComposition::privacyPageId()
     return QStringLiteral("privacy");
 }
 
-QString PhosphorComposition::aboutPageId()
-{
-    return QStringLiteral("about");
-}
-
 QString PhosphorComposition::nightLightScreensExtensionId()
 {
     return QStringLiteral("nightLightScreens");
@@ -162,7 +156,7 @@ QString PhosphorComposition::shellSurfacesExtensionId()
 PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context, QObject* parent)
     : QObject(parent)
     , m_app(context.application())
-    , m_aboutScopedId(context.pageId(aboutPageId()))
+    , m_privacyScopedId(context.pageId(privacyPageId()))
 {
     // Open Phosphor's config.json through ModuleContext::configBackend so
     // ModuleHost / ModuleTestHost can redirect it to a staging file in tests.
@@ -196,12 +190,11 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_effects = new EffectsPageController(context.pageId(effectsPageId()), m_store, m_ipc, this);
     m_accessibility = new AccessibilityPageController(context.pageId(accessibilityPageId()), m_store, this);
     m_session = new SessionPageController(context.pageId(sessionPageId()), m_store, m_ipc, this);
-    m_privacy = new PrivacyPageController(context.pageId(privacyPageId()), m_store, this);
+    m_privacy = new PrivacyPageController(m_privacyScopedId, m_store, this);
     m_graphics = new GraphicsDomain(m_store, systemGraphicsCards(), this);
     m_plugins = new PluginsDomain(m_store, m_ipc, this);
     m_configuration = new ConfigurationDomain(m_store, this);
     m_shellSurfaces = new ShellSurfacesDomain(m_store, this);
-    m_about = new AboutPageController(m_aboutScopedId, this);
     m_nightLightScreens = new NightLightScreensDomain(m_store, m_ipc, this);
 
     // The pages of Lambent show the color scheme of the portal.
@@ -247,7 +240,6 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     context.registerDomain(m_session->startup());
     context.attachDomainToPage(m_session->startup(), sessionPageId());
     context.registerPage(privacyPageId(), m_privacy, qmlSource("PrivacyPage.qml"));
-    context.registerPage(aboutPageId(), m_about, qmlSource("AboutPage.qml"));
     context.registerExtension(nightLightScreensExtensionId(), m_nightLightScreens,
                               qmlSource("NightLightScreensExtension.qml"));
     context.registerExtension(screensArrangeExtensionId(), m_screens, qmlSource("ScreensArrangeTab.qml"));
@@ -272,7 +264,7 @@ PhosphorComposition::~PhosphorComposition()
 
 bool PhosphorComposition::isBound() const
 {
-    return m_app && m_about != nullptr && m_app->registry()->controller(m_aboutScopedId) == m_about;
+    return m_app && m_privacy != nullptr && m_app->registry()->controller(m_privacyScopedId) == m_privacy;
 }
 
 void PhosphorComposition::detachFrom(QObject* application)
