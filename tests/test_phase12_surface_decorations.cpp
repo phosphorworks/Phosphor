@@ -495,6 +495,8 @@ void Phase12SurfaceDecorationsTest::glassShowsTheSameBackdropOnAnHdrOutput()
     QVERIFY(rig.waitForPackBaked(pack));
     PhosphorSurfaceShaders::DecorationProfile profile;
     profile.chain = QStringList{pack};
+    // The grain of a pixel comes from a hash that magnifies a rounding error. The test compares the backdrop.
+    profile.parameters = QVariantMap{{pack, QVariantMap{{QStringLiteral("noiseStrength"), 0.0}}}};
     PhosphorSurfaceShaders::DecorationProfileTree tree;
     tree.setOverride(QStringLiteral("window"), profile);
     rig.surfaceCtrl.setDecorationTree(tree);
