@@ -146,7 +146,6 @@ stdenv.mkDerivation {
     qt6.qtshadertools
     qt6.qtsvg
     qt6.qtwayland
-    kdePackages.kirigami
     wayland
     wayland-protocols
     libdrm

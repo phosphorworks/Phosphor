@@ -16,8 +16,6 @@ qt6-declarative
 qt6-shadertools
 qt6-svg
 qt6-wayland
-# KF6: settings/modules/phosphor and phosphor-placement-settings use Kirigami.
-kirigami
 # Wayland server, client, protocols, and compositor hardware/session libraries.
 wayland
 wayland-protocols
