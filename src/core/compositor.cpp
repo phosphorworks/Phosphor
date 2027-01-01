@@ -3794,7 +3794,12 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         if (!isNullBufferUnmap) {
             layerSurf->initialCommitted = true;
         }
-        if ((!layerSurf->initialConfigureSent && !isNullBufferUnmap) || layerNeedsRecompute
+        // The place of a mapped surface depends on its committed size, which a client can change in a later commit than
+        // the one of its request.
+        const bool hasNewSize = sh->committed.mapped
+            && (layerSurf->geometry.width != sh->committed.surfaceWidth
+                || layerSurf->geometry.height != sh->committed.surfaceHeight);
+        if ((!layerSurf->initialConfigureSent && !isNullBufferUnmap) || layerNeedsRecompute || hasNewSize
             || (wasMapped != sh->committed.mapped)) {
             layerNeedsRecompute = true;
             layerRecomputeOutput = layerSurf->output;
