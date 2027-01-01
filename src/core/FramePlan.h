@@ -622,6 +622,11 @@ struct OffscreenPassPlan
     std::array<float, 4> clearColor{0.0f, 0.0f, 0.0f, 0.0f};
     /// Optional external Renderer texture ID to receive a GPU copy of this pass's color output.
     std::uint64_t copyToExternalTextureId = 0;
+    /// The pass is the picture of a desktop, and the pass stage SurfaceDecoration decorates its windows. They are at
+    /// rest, moved by this many logical pixels.
+    bool isDesktopPicture = false;
+    std::int32_t windowShiftX = 0;
+    std::int32_t windowShiftY = 0;
     /// Explicit producer target IDs that must finish before this pass executes.
     std::array<std::uint32_t, kMaxExplicitDependencies> dependsOnTargets{};
     std::uint8_t dependsOnCount = 0;
@@ -784,6 +789,12 @@ struct OutputFramePlan
     bool isOnlyViewShown = false; ///< The output shows a part of onlyView now.
     bool hasBackdropOfOnlyView = false; ///< The glass of onlyView shows the draws behind it.
     bool isPrivateBehindOnlyView = false; ///< One of the draws behind onlyView is hidden from a screencast.
+    /// The draws are those of an offscreen pass with a picture of a desktop. See OffscreenPassPlan::isDesktopPicture.
+    bool isDesktopPicture = false;
+    std::int32_t windowShiftX = 0;
+    std::int32_t windowShiftY = 0;
+    /// The plan has its windows where they are at rest, without a morph or a transform that runs.
+    bool hasWindowsAtRest = false;
     bool needsDepthBuffer = false;
     std::uint16_t maxStaticBlurRadiusPx = 0;
     std::uint64_t staticBlurCacheRevision = 0;

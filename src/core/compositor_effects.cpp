@@ -6438,6 +6438,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
             outPlan.offscreenPasses.push_back(std::move(offPass));
             return targetId;
         }
+        offPass.isDesktopPicture = true;
         for (const ViewId vid : m_stackingOrder) {
             const ViewHot* const vh = m_views.hot(vid);
             if (!vh || !vh->mapped || vh->minimized || !vh->viewRootNode.isValid()) {
@@ -6987,6 +6988,7 @@ void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, Fram
         windowsPass.pixelWidth = oh->pixelWidth;
         windowsPass.pixelHeight = oh->pixelHeight;
         windowsPass.clearColor = m_backgroundColor;
+        windowsPass.isDesktopPicture = true;
         for (const DrawListEntry& e : bgEntries) {
             appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
                                   windowsPass.draws);
@@ -7159,6 +7161,9 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
 
     const auto shiftX = ss->verticalAxis ? 0 : static_cast<std::int32_t>(std::lround(ss->offsetLogicalPx));
     const auto shiftY = ss->verticalAxis ? static_cast<std::int32_t>(std::lround(ss->offsetLogicalPx)) : 0;
+    stripPass.isDesktopPicture = true;
+    stripPass.windowShiftX = shiftX;
+    stripPass.windowShiftY = shiftY;
 
     auto childEntries = arena.makeVector<DrawListEntry>(32);
     for (const ViewId vid : m_stackingOrder) {
@@ -7202,6 +7207,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
     outPass.draws.push_back(stripItem);
 
     // 2. Sharp floating windows, TOP, OVERLAY, and software cursor on top.
+    outPass.hasWindowsAtRest = true;
     for (const ViewId vid : m_stackingOrder) {
         if (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(vid)) {
             continue;
