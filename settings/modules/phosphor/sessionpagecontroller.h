@@ -14,11 +14,13 @@ namespace Phosphor::ControlModule {
 
 class PhosphorConfigStore;
 class PhosphorIpcBridge;
+class StartupDomain;
 
 /**
  * Controller for the Session and power page (`phosphor:session`), editing the
  * `session` section of config.json (`lockCommand`, `lockBeforeSleep`,
  * `idleLockTimeoutSec`, `idleDpmsTimeoutSec`) and exposing live `session.status`.
+ * The tabs Startup and Environment edit startup(), which the module registers as a domain of this page.
  */
 class SessionPageController final : public PhosphorControl::PageController
 {
@@ -28,10 +30,11 @@ class SessionPageController final : public PhosphorControl::PageController
     Q_PROPERTY(bool lockBeforeSleep READ lockBeforeSleep WRITE setLockBeforeSleep NOTIFY valuesChanged)
     Q_PROPERTY(int idleLockTimeoutSec READ idleLockTimeoutSec WRITE setIdleLockTimeoutSec NOTIFY valuesChanged)
     Q_PROPERTY(int idleDpmsTimeoutSec READ idleDpmsTimeoutSec WRITE setIdleDpmsTimeoutSec NOTIFY valuesChanged)
-    Q_PROPERTY(int minIdleTimeoutSec READ minIdleTimeoutSec CONSTANT)
-    Q_PROPERTY(int maxIdleTimeoutSec READ maxIdleTimeoutSec CONSTANT)
     Q_PROPERTY(bool idleTimesInShell READ idleTimesInShell NOTIFY liveStatusChanged)
     Q_PROPERTY(QVariantMap liveStatus READ liveStatus NOTIFY liveStatusChanged)
+    /// The defaults of the settings of this page, by the names of the properties
+    Q_PROPERTY(QVariantMap defaults READ defaults CONSTANT)
+    Q_PROPERTY(QObject* startup READ startupObject CONSTANT)
 
 public:
     SessionPageController(const QString& id, PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
@@ -51,9 +54,6 @@ public:
     [[nodiscard]] int idleDpmsTimeoutSec() const noexcept;
     void setIdleDpmsTimeoutSec(int seconds);
 
-    [[nodiscard]] int minIdleTimeoutSec() const noexcept;
-    [[nodiscard]] int maxIdleTimeoutSec() const noexcept;
-
     /// True when another program claims the idle timers in this session (`session.claimIdle`). This page then hides its
     /// own idle timeout rows and shows the shell extension slot, and a reset keeps the stored values. When no program
     /// claims the idle timers, Phosphor runs them and this page shows its own rows.
@@ -61,6 +61,12 @@ public:
 
     [[nodiscard]] QVariantMap liveStatus() const;
 
+    [[nodiscard]] QVariantMap defaults() const;
+    [[nodiscard]] StartupDomain* startup() const noexcept;
+    [[nodiscard]] QObject* startupObject() const;
+
+    /// Whether @p text has a program to run
+    Q_INVOKABLE bool isCommand(const QString& text) const;
     Q_INVOKABLE void refreshStatus();
     Q_INVOKABLE void lockNow();
 
@@ -89,7 +95,6 @@ private:
     };
 
     [[nodiscard]] bool loadFromStore(SessionState& outState, QString& errorOut) const;
-    [[nodiscard]] static QString formatCommand(const QStringList& argv);
     void setStaged(const SessionState& next);
     void updateDirty();
 
@@ -97,6 +102,7 @@ private:
     QPointer<PhosphorIpcBridge> m_ipc;
     SessionState m_saved;
     SessionState m_staged;
+    StartupDomain* m_startup = nullptr;
     QVariantMap m_liveStatus;
     quint64 m_statusGen = 0;
     bool m_dirty = false;

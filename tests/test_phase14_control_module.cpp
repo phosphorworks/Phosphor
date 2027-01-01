@@ -15,8 +15,9 @@
 #include <phosphorconfigstore.h>
 #include <phosphoripcbridge.h>
 #include <pluginspagecontroller.h>
+#include <privacypagecontroller.h>
 #include <sessionpagecontroller.h>
-#include <startuppagecontroller.h>
+#include <startupdomain.h>
 #include <workspacespagecontroller.h>
 #include <xwaylandpagecontroller.h>
 
@@ -82,6 +83,20 @@ std::unique_ptr<ConfigFileWatcher> follow(PhosphorConfigManager& manager, Config
         watcher->onLoaded();
     });
     return watcher;
+}
+
+/// A change of the variables, as the list of the page makes it
+bool setVariable(StartupDomain& startup, const QString& name, const QString& value)
+{
+    QVariantMap variables = startup.environment();
+    variables.insert(name, value);
+    return startup.setEnvironment(variables);
+}
+
+bool removeVariable(StartupDomain& startup, const QString& name)
+{
+    QVariantMap variables = startup.environment();
+    return variables.remove(name) == 1 && startup.setEnvironment(variables);
 }
 
 class TestPhase14ControlModule final : public QObject
@@ -216,7 +231,7 @@ private Q_SLOTS:
         QVERIFY(!binds.isDirty());
     }
 
-    void theStartupPageSavesOnlyItsChanges()
+    void theStartupAndPrivacySettingsSaveOnlyTheirChanges()
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
@@ -244,13 +259,30 @@ private Q_SLOTS:
             },
             "privacy": {"screencastBlockAppIds": ["org.a", 7, ""]}
         })");
-        StartupPageController page(QStringLiteral("phosphor:startup"), &store);
+        StartupDomain page(&store);
+        PrivacyPageController privacy(QStringLiteral("phosphor:privacy"), &store);
+        const std::initializer_list<PhosphorControl::StagingDomain*> both{&page, &privacy};
+        const auto save = [&both] {
+            for (PhosphorControl::StagingDomain* const domain : both) {
+                domain->apply();
+            }
+        };
+        const auto discard = [&both] {
+            for (PhosphorControl::StagingDomain* const domain : both) {
+                domain->discard();
+            }
+        };
+        const auto reset = [&both] {
+            for (PhosphorControl::StagingDomain* const domain : both) {
+                domain->resetToDefaults();
+            }
+        };
         QCOMPARE(page.execOnce(), (QStringList{QStringLiteral("lambent --panel"), QStringLiteral("sh -c")}));
         QCOMPARE(page.execOnReload(), QStringList());
         QCOMPARE(page.environment().size(), 1);
-        QCOMPARE(page.screencastBlockAppIds(), QStringList{QStringLiteral("org.a")});
-        QVERIFY(page.setEnvVar(QStringLiteral("PAGER"), QStringLiteral("less")));
-        page.apply();
+        QCOMPARE(privacy.screencastBlockAppIds(), QStringList{QStringLiteral("org.a")});
+        QVERIFY(setVariable(page, QStringLiteral("PAGER"), QStringLiteral("less")));
+        save();
         QCOMPARE(root(), json(R"({
             "startup": {
                 "execOnce": [["sh", 5], "lambent --panel", ["sh", "-c", ""]],
@@ -262,9 +294,9 @@ private Q_SLOTS:
         })"));
 
         // The compositor takes no list with a wrong entry, so a change of the list leaves the wrong entry out.
-        QVERIFY(page.addExecOnce(QStringLiteral("afterglow")));
-        QVERIFY(page.addBlockedAppId(QStringLiteral("org.b")));
-        page.apply();
+        QVERIFY(page.addCommand(QStringLiteral("afterglow")));
+        QVERIFY(privacy.addBlockedAppId(QStringLiteral("org.b")));
+        save();
         QCOMPARE(root(), json(R"({
             "startup": {
                 "execOnce": ["lambent --panel", ["sh", "-c", ""], ["afterglow"]],
@@ -276,14 +308,14 @@ private Q_SLOTS:
         })"));
 
         // Back to a value of the defaults, but not with a reset: the wrong ones stay.
-        QVERIFY(page.removeEnvVar(QStringLiteral("EDITOR")));
-        QVERIFY(page.removeEnvVar(QStringLiteral("PAGER")));
+        QVERIFY(removeVariable(page, QStringLiteral("EDITOR")));
+        QVERIFY(removeVariable(page, QStringLiteral("PAGER")));
         for (int i = 0; i < 3; ++i) {
-            QVERIFY(page.removeExecOnce(0));
+            QVERIFY(page.removeCommand(0));
         }
-        QVERIFY(page.removeBlockedAppId(0));
-        QVERIFY(page.removeBlockedAppId(0));
-        page.apply();
+        QVERIFY(privacy.removeBlockedAppId(0));
+        QVERIFY(privacy.removeBlockedAppId(0));
+        save();
         QCOMPARE(root(), json(R"({
             "startup": {
                 "execOnReload": "sh 5",
@@ -292,69 +324,119 @@ private Q_SLOTS:
             }
         })"));
         QVERIFY(!page.isDirty());
-        page.resetToDefaults();
+        QVERIFY(!privacy.isDirty());
+        reset();
         QVERIFY(page.isDirty());
-        page.apply();
+        save();
         QCOMPARE(root(), QJsonObject());
 
         // The order of the commands is the order on the page. A name with a space around it is the same variable.
         write(R"({"startup": {"execOnce": ["a", "b"], "environment": {"FOO ": "1", " BAR": "2"}}})");
-        page.discard();
-        QVERIFY(page.removeExecOnce(0));
-        QVERIFY(page.addExecOnce(QStringLiteral("a")));
-        QVERIFY(page.setEnvVar(QStringLiteral("FOO"), QStringLiteral("3")));
-        QVERIFY(page.removeEnvVar(QStringLiteral("BAR")));
-        page.apply();
+        discard();
+        QVERIFY(page.removeCommand(0));
+        QVERIFY(page.addCommand(QStringLiteral("a")));
+        QVERIFY(setVariable(page, QStringLiteral("FOO"), QStringLiteral("3")));
+        QVERIFY(removeVariable(page, QStringLiteral("BAR")));
+        save();
         QCOMPARE(root(), json(R"({"startup": {"execOnce": ["b", "a"], "environment": {"FOO ": "3"}}})"));
 
         // A second entry that came later stays, and a section that is no object gets only the change.
         write(R"({"startup": {"execOnce": ["a"]}, "privacy": 5})");
-        page.discard();
+        discard();
         write(R"({"startup": {"execOnce": ["a", "a"]}, "privacy": 5})");
-        QVERIFY(page.addExecOnce(QStringLiteral("b")));
-        page.apply();
+        QVERIFY(page.addCommand(QStringLiteral("b")));
+        save();
         QCOMPARE(root(), json(R"({"startup": {"execOnce": ["a", "a", ["b"]]}, "privacy": 5})"));
-        page.resetToDefaults();
-        page.apply();
+        reset();
+        save();
         QCOMPARE(root(), QJsonObject());
         write(R"({"privacy": {"screencastBlockAppIds": ["org.a", "org.a", "org.b"]}})");
-        page.discard();
-        QVERIFY(page.removeBlockedAppId(0));
-        page.apply();
+        discard();
+        QVERIFY(privacy.removeBlockedAppId(0));
+        save();
         QCOMPARE(root(), json(R"({"privacy": {"screencastBlockAppIds": ["org.b"]}})"));
 
         // A reset that changes nothing does not count for a later save. It touches no other section.
         write(R"({"gestures": {"topLeft": "overview"}})");
-        page.discard();
-        page.resetToDefaults();
+        discard();
+        reset();
         QVERIFY(!page.isDirty());
         write(R"({"gestures": {"topLeft": "overview"}, "startup": {"exec": ["a"]}})");
-        QVERIFY(page.addExecOnce(QStringLiteral("b")));
-        page.apply();
+        QVERIFY(page.addCommand(QStringLiteral("b")));
+        save();
         QCOMPARE(root(), json(R"({"gestures": {"topLeft": "overview"},
                                   "startup": {"exec": ["a"], "execOnce": [["b"]]}})"));
-        page.resetToDefaults();
-        page.apply();
+        reset();
+        save();
         QCOMPARE(root(), json(R"({"gestures": {"topLeft": "overview"}})"));
 
         // A good value in the other spelling counts, and a removed one does not come back from there.
         write(R"({"startup": {"environment": 5, "env": {"EDITOR": "vi", "PAGER": "less"},
                               "exec_once": ["lambent"], "exec": ["afterglow"], "own": 1}})");
-        page.discard();
+        discard();
         QCOMPARE(page.environment().size(), 2);
-        QVERIFY(page.removeEnvVar(QStringLiteral("PAGER")));
-        QVERIFY(page.removeExecOnce(0));
-        page.apply();
+        QVERIFY(removeVariable(page, QStringLiteral("PAGER")));
+        QVERIFY(page.removeCommand(0));
+        save();
         QCOMPARE(root(), json(R"({"startup": {"environment": {"EDITOR": "vi"}, "exec": ["afterglow"], "own": 1}})"));
 
         // What the user changes in the file while the page is open stays.
         write(R"({"startup": {"environment": {"EDITOR": "nano", "PAGER": "less"}, "execOnce": ["lambent"]}})");
-        QVERIFY(page.setEnvVar(QStringLiteral("LEVEL"), QStringLiteral("6")));
-        page.apply();
+        QVERIFY(setVariable(page, QStringLiteral("LEVEL"), QStringLiteral("6")));
+        save();
         QCOMPARE(root(), json(R"({"startup": {"environment": {"EDITOR": "nano", "PAGER": "less", "LEVEL": "6"},
                                               "execOnce": ["lambent"]}})"));
         QCOMPARE(page.execOnce(), QStringList{QStringLiteral("lambent")});
         QCOMPARE(page.environment().size(), 3);
+    }
+
+    // A command keeps its place on the page when it changes the list, so the way back is no change.
+    void aStartupCommandChangesItsList()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        QString error;
+        const QJsonObject before{
+            {QLatin1String("startup"),
+             QJsonObject{{QLatin1String("execOnce"), QJsonArray{QStringLiteral("a"), QStringLiteral("b")}},
+                         {QLatin1String("execOnReload"), QJsonArray{QStringLiteral("c")}}}}};
+        QVERIFY(store.replaceRootDirect(before, QStringLiteral("test"), error));
+        StartupDomain startup(&store);
+        const auto shown = [&startup] {
+            QStringList rows;
+            for (const QVariant& entry : startup.commands()) {
+                const QVariantMap row = entry.toMap();
+                rows.append(row.value(QStringLiteral("command")).toString()
+                            + (row.value(QStringLiteral("everyReload")).toBool() ? QLatin1String(" each")
+                                                                                 : QLatin1String(" once")));
+            }
+            return rows;
+        };
+        QCOMPARE(shown(), (QStringList{QStringLiteral("a once"), QStringLiteral("b once"), QStringLiteral("c each")}));
+        QCOMPARE(startup.commandCount(), 3);
+        QVERIFY(!startup.setEveryReload(3, true));
+        QVERIFY(!startup.setEveryReload(-1, true));
+        QVERIFY(startup.setEveryReload(0, true));
+        QCOMPARE(shown(), (QStringList{QStringLiteral("a each"), QStringLiteral("b once"), QStringLiteral("c each")}));
+        QVERIFY(startup.isDirty());
+        QVERIFY(startup.setEveryReload(0, false));
+        QVERIFY(!startup.isDirty());
+
+        QVERIFY(startup.setEveryReload(0, true));
+        startup.apply();
+        QVERIFY(!startup.isDirty());
+        // The save does not move the row.
+        QCOMPARE(shown(), (QStringList{QStringLiteral("a each"), QStringLiteral("b once"), QStringLiteral("c each")}));
+        QJsonObject root;
+        QVERIFY(store.readRoot(root, error));
+        QCOMPARE(root,
+                 (QJsonObject{{QLatin1String("startup"),
+                               QJsonObject{{QLatin1String("execOnce"), QJsonArray{QStringLiteral("b")}},
+                                           {QLatin1String("execOnReload"),
+                                            QJsonArray{QJsonArray{QStringLiteral("a")}, QStringLiteral("c")}}}}}));
+        QVERIFY(!startup.addCommand(QStringLiteral(" \"\" ")));
+        QVERIFY(!startup.removeCommand(3));
     }
 
     // A change of one setting leaves each other one as the user wrote it, also a wrong one.
@@ -529,7 +611,7 @@ private Q_SLOTS:
         PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
         OutputsPageController outputs(QStringLiteral("phosphor:outputs"), &store, &ipc);
         EffectsPageController effects(QStringLiteral("phosphor:effects"), &store, &ipc);
-        AccessibilityPageController accessibility(QStringLiteral("phosphor:accessibility"), &store, &ipc);
+        AccessibilityPageController accessibility(QStringLiteral("phosphor:accessibility"), &store);
         CursorPageController cursor(QStringLiteral("phosphor:cursor"), &store, &ipc);
         ipc.start();
         QTRY_VERIFY(ipc.isConnected());
@@ -542,7 +624,7 @@ private Q_SLOTS:
         effects.setBlurRadiusPx(24);
         effects.setWobblyEnabled(true);
         accessibility.setZoomFactor(2.0);
-        accessibility.setGrayscale(true);
+        accessibility.setColorFilter(QStringLiteral("grayscale"));
         cursor.setSize(40);
         for (PhosphorControl::PageController* const page :
              std::initializer_list<PhosphorControl::PageController*>{&outputs, &effects, &accessibility, &cursor}) {
@@ -1312,9 +1394,9 @@ private Q_SLOTS:
                                                          {QLatin1String("EDITOR"), QStringLiteral("vi")}}}});
                 },
                 QStringLiteral("test"), error));
-            StartupPageController page(QStringLiteral("phosphor:startup"), &wrongStore);
+            StartupDomain page(&wrongStore);
             QCOMPARE(page.environment().size(), 1);
-            QVERIFY(page.setEnvVar(QStringLiteral("LEVEL"), QStringLiteral("6")));
+            QVERIFY(setVariable(page, QStringLiteral("LEVEL"), QStringLiteral("6")));
             page.apply();
             QJsonObject root;
             QVERIFY(wrongStore.readRoot(root, error));
@@ -1425,7 +1507,7 @@ private Q_SLOTS:
         QCOMPARE(mgr.data().binds[2].trigger, BindTriggerKind::MouseButton);
         QCOMPARE(mgr.data().binds[3].trigger, BindTriggerKind::Switch);
 
-        // Tier 2C controllers: Gestures, Startup & Privacy, and System & Compatibility.
+        // Tier 2C controllers: Gestures, Startup, Privacy, and System & Compatibility.
         GesturesPageController gestures(QStringLiteral("phosphor:gestures"), &store);
         QVERIFY(!gestures.isDirty());
         gestures.setSwipe3Horizontal(QStringLiteral("workspace-switch"));
@@ -1493,24 +1575,28 @@ private Q_SLOTS:
 
         QVERIFY(isValidEnvironmentName(QStringLiteral("MY_FLAG")));
         QVERIFY(!isValidEnvironmentName(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET")));
-        StartupPageController startup(QStringLiteral("phosphor:startup"), &store);
+        StartupDomain startup(&store);
+        PrivacyPageController privacy(QStringLiteral("phosphor:privacy"), &store);
         QVERIFY(!startup.isDirty());
-        QVERIFY(startup.addExecOnce(QStringLiteral("lambent --panel")));
-        QVERIFY(startup.addExecOnReload(QStringLiteral("notify-send reloaded")));
+        QVERIFY(startup.addCommand(QStringLiteral("lambent --panel")));
+        QVERIFY(startup.addCommand(QStringLiteral("notify-send reloaded")));
+        QVERIFY(startup.setEveryReload(1, true));
         startup.setXdgAutostart(false);
-        QVERIFY(!startup.setEnvVar(QStringLiteral("WAYLAND_DISPLAY"), QStringLiteral("bad")));
-        QVERIFY(!startup.setEnvVar(QStringLiteral("123BAD"), QStringLiteral("x")));
-        QVERIFY(startup.setEnvVar(QStringLiteral("MOZ_ENABLE_WAYLAND"), QStringLiteral("1")));
-        QVERIFY(startup.addBlockedAppId(QStringLiteral("org.keepassxc.KeePassXC")));
+        QVERIFY(!setVariable(startup, QStringLiteral("WAYLAND_DISPLAY"), QStringLiteral("bad")));
+        QVERIFY(!setVariable(startup, QStringLiteral("123BAD"), QStringLiteral("x")));
+        QVERIFY(setVariable(startup, QStringLiteral("MOZ_ENABLE_WAYLAND"), QStringLiteral("1")));
+        QVERIFY(privacy.addBlockedAppId(QStringLiteral("org.keepassxc.KeePassXC")));
         startup.apply();
+        privacy.apply();
         QVERIFY(!startup.isDirty());
 
-        StartupPageController startupReloaded(QStringLiteral("phosphor:startup"), &store);
+        StartupDomain startupReloaded(&store);
         QCOMPARE(startupReloaded.execOnce().size(), 1);
         QCOMPARE(startupReloaded.execOnReload().size(), 1);
         QCOMPARE(startupReloaded.xdgAutostart(), false);
         QCOMPARE(startupReloaded.environment().size(), 1);
-        QCOMPARE(startupReloaded.screencastBlockAppIds(), QStringList{QStringLiteral("org.keepassxc.KeePassXC")});
+        QCOMPARE(PrivacyPageController(QStringLiteral("phosphor:privacy"), &store).screencastBlockAppIds(),
+                 QStringList{QStringLiteral("org.keepassxc.KeePassXC")});
 
         CompatibilityPageController compat(QStringLiteral("phosphor:compatibility"), &store, nullptr);
         QVERIFY(!compat.isDirty());
@@ -1548,15 +1634,27 @@ private Q_SLOTS:
         QVERIFY(!about.version().isEmpty());
 
         // Tier 1 controllers: Accessibility, XWayland, Session, Plugins, extended Decorations/Effects/Outputs.
-        AccessibilityPageController a11y(QStringLiteral("phosphor:accessibility"), &store, nullptr);
+        AccessibilityPageController a11y(QStringLiteral("phosphor:accessibility"), &store);
         QVERIFY(!a11y.isDirty());
         QCOMPARE(a11y.zoomFactor(), 1.0);
         a11y.setZoomFactor(2.5);
         a11y.setZoomStep(0.5);
-        a11y.setZoomTracking(QStringLiteral("push"));
-        a11y.setFollowPointer(false);
-        a11y.setInvertColors(true);
-        a11y.setGrayscale(true);
+        a11y.setPointerTracking(QStringLiteral("push"));
+        a11y.apply();
+        a11y.setPointerTracking(QStringLiteral("off"));
+        QCOMPARE(a11y.pointerTracking(), QStringLiteral("off"));
+        a11y.apply();
+        QVERIFY(!a11y.isDirty());
+        // A value on the way back to the one of the file is no change.
+        a11y.setPointerTracking(QStringLiteral("proportional"));
+        QVERIFY(a11y.isDirty());
+        a11y.setPointerTracking(QStringLiteral("off"));
+        QVERIFY(!a11y.isDirty());
+        for (const QString& filter : {QStringLiteral("none"), QStringLiteral("grayscale"), QStringLiteral("inverted"),
+                                      QStringLiteral("invertedGrayscale")}) {
+            a11y.setColorFilter(filter);
+            QCOMPARE(a11y.colorFilter(), filter);
+        }
         a11y.setReducedMotion(true);
         QVERIFY(a11y.isDirty());
         a11y.apply();
@@ -1770,15 +1868,17 @@ private Q_SLOTS:
             QCOMPARE(gSec.value(QLatin1String("customG")).toInt(), 1);
             QVERIFY(!gSec.contains(QLatin1String("hotCorners")));
 
-            StartupPageController stCtrl(QStringLiteral("phosphor:startup"), &t2cStore);
-            QVERIFY(!stCtrl.setEnvVar(QStringLiteral("LD_PRELOAD"), QStringLiteral("/tmp/x.so")));
-            QVERIFY(!stCtrl.setEnvVar(QStringLiteral("DISPLAY"), QStringLiteral(":0")));
-            QVERIFY(stCtrl.setEnvVar(QStringLiteral("FOO_BAR"), QStringLiteral("baz")));
-            QVERIFY(stCtrl.removeEnvVar(QStringLiteral(" FOO_BAR ")));
-            QVERIFY(stCtrl.addBlockedAppId(QStringLiteral("org.keepassxc.KeePassXC")));
-            stCtrl.apply();
-            stCtrl.resetToDefaults();
-            stCtrl.apply();
+            StartupDomain stCtrl(&t2cStore);
+            PrivacyPageController prCtrl(QStringLiteral("phosphor:privacy"), &t2cStore);
+            QVERIFY(!setVariable(stCtrl, QStringLiteral("LD_PRELOAD"), QStringLiteral("/tmp/x.so")));
+            QVERIFY(!setVariable(stCtrl, QStringLiteral("DISPLAY"), QStringLiteral(":0")));
+            QVERIFY(setVariable(stCtrl, QStringLiteral("FOO_BAR"), QStringLiteral("baz")));
+            QVERIFY(removeVariable(stCtrl, QStringLiteral("FOO_BAR")));
+            QVERIFY(!stCtrl.isDirty());
+            QVERIFY(prCtrl.addBlockedAppId(QStringLiteral("org.keepassxc.KeePassXC")));
+            prCtrl.apply();
+            prCtrl.resetToDefaults();
+            prCtrl.apply();
             QJsonObject pSec;
             QVERIFY(t2cStore.readSectionObject(QStringLiteral("privacy"), pSec, err2));
             QCOMPARE(pSec.value(QLatin1String("customP")).toInt(), 3);
@@ -1992,7 +2092,7 @@ private Q_SLOTS:
         OutputsPageController outputsCtrl(QStringLiteral("phosphor:outputs"), &store, &ipc);
         EffectsPageController effectsCtrl(QStringLiteral("phosphor:effects"), &store, &ipc);
         BindsPageController bindsCtrl(QStringLiteral("phosphor:binds"), &store, &ipc);
-        AccessibilityPageController a11yCtrl(QStringLiteral("phosphor:accessibility"), &store, &ipc);
+        AccessibilityPageController a11yCtrl(QStringLiteral("phosphor:accessibility"), &store);
         SessionPageController sessionCtrl(QStringLiteral("phosphor:session"), &store, &ipc);
         PluginsPageController pluginsCtrl(QStringLiteral("phosphor:plugins"), &store, &ipc);
 
@@ -2041,18 +2141,14 @@ private Q_SLOTS:
         outputsCtrl.addOutputCustomMode(QStringLiteral("HEADLESS-1"), 1600, 900, 75000);
         QTRY_VERIFY_WITH_TIMEOUT(comp.outputs().cold(oid)->modes.size() >= 3, 2000);
 
-        // Accessibility live apply round-trip and live zoom reset decoupled from staged config.
+        // Accessibility live apply round-trip.
         a11yCtrl.setZoomFactor(2.0);
-        a11yCtrl.setGrayscale(true);
+        a11yCtrl.setColorFilter(QStringLiteral("grayscale"));
         a11yCtrl.setReducedMotion(true);
         a11yCtrl.apply();
         QTRY_VERIFY_WITH_TIMEOUT(std::abs(comp.accessibilityState().zoomFactor - 2.0f) < 1e-3f, 2000);
         QTRY_COMPARE_WITH_TIMEOUT(comp.accessibilityState().grayscale, true, 2000);
         QTRY_COMPARE_WITH_TIMEOUT(comp.accessibilityState().reducedMotion, true, 2000);
-        QTRY_VERIFY_WITH_TIMEOUT(std::abs(a11yCtrl.liveZoomFactor() - 2.0) < 1e-3, 2000);
-        a11yCtrl.resetZoomLive();
-        QTRY_VERIFY_WITH_TIMEOUT(std::abs(comp.accessibilityState().zoomFactor - 1.0f) < 1e-3f, 2000);
-        QTRY_VERIFY_WITH_TIMEOUT(std::abs(a11yCtrl.liveZoomFactor() - 1.0) < 1e-3, 2000);
         QVERIFY(!a11yCtrl.isDirty());
 
         // Session live apply pushes idle timeouts to SessionManager .

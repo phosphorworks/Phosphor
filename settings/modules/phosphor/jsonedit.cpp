@@ -167,4 +167,59 @@ QJsonArray withEntries(const QJsonArray& before, const QJsonArray& shown, const 
         nameOf);
 }
 
+QStringList shownTexts(const QJsonValue& list, ShownText shownText, bool& hasHidden)
+{
+    const QJsonArray entries = list.toArray();
+    QStringList texts;
+    for (const QJsonValue& entry : entries) {
+        const QString text = shownText(entry);
+        if (!text.isEmpty()) {
+            texts.append(text);
+        }
+    }
+    const bool isWhole = list.isUndefined() || (list.isArray() && texts.size() == entries.size());
+    hasHidden = hasHidden || !isWhole;
+    return texts;
+}
+
+void writeTexts(QJsonObject& section, QLatin1StringView key, const QStringList& shown, const QStringList& texts,
+                ShownText shownText, QJsonValue (*inFile)(const QString& text), bool isUnique)
+{
+    if (texts == shown) {
+        return;
+    }
+    QJsonArray before;
+    const QJsonArray inSection = section.value(key).toArray();
+    for (const QJsonValue& entry : inSection) {
+        const QString text = shownText(entry);
+        const bool isRepeated = isUnique && std::ranges::any_of(before, [&](const QJsonValue& other) {
+                                    return shownText(other) == text;
+                                });
+        if (!text.isEmpty() && !isRepeated) {
+            before.append(entry);
+        }
+    }
+    QStringList known = shown;
+    QList<ListEntry> entries;
+    for (const QString& text : texts) {
+        entries.append(known.removeOne(text) ? ListEntry{.key = text}
+                                             : ListEntry{.key = QString(), .changed = inFile(text)});
+    }
+    const QJsonArray list = withListChanges(before, shown, entries, shownText, shownText);
+    if (list.isEmpty()) {
+        section.remove(key);
+    } else {
+        section.insert(key, list);
+    }
+}
+
+void setSection(QJsonObject& root, QLatin1StringView name, const QJsonObject& section)
+{
+    if (section.isEmpty()) {
+        root.remove(name);
+    } else {
+        root.insert(name, section);
+    }
+}
+
 } // namespace Phosphor::ControlModule

@@ -5,6 +5,7 @@
 
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QLatin1StringView>
 #include <QList>
 #include <QString>
 #include <QStringList>
@@ -43,5 +44,20 @@ struct ListEntry
 [[nodiscard]] QJsonArray withEntries(const QJsonArray& before, const QJsonArray& shown, const QJsonArray& edited,
                                      const std::function<bool(const QJsonValue&)>& isShown,
                                      const std::function<QString(const QJsonValue&)>& nameOf);
+
+/// The text that a page shows for an entry of a list. It is empty for a wrong entry, which the page does not show.
+using ShownText = QString (*)(const QJsonValue& entry);
+
+/// The texts of @p list on a page. @p hasHidden becomes true when the list has something that the page does not show.
+[[nodiscard]] QStringList shownTexts(const QJsonValue& list, ShownText shownText, bool& hasHidden);
+
+/// Writes the list @p key of @p section, of which the page showed @p shown and now has @p texts. @p inFile gives the
+/// entry for a new text. With @p isUnique the page shows equal entries one time. The list is one setting: the
+/// compositor takes none of it when one entry is wrong. A change by the user thus leaves the wrong entries out.
+void writeTexts(QJsonObject& section, QLatin1StringView key, const QStringList& shown, const QStringList& texts,
+                ShownText shownText, QJsonValue (*inFile)(const QString& text), bool isUnique = false);
+
+/// Writes @p section as @p name of @p root. An empty section leaves the file.
+void setSection(QJsonObject& root, QLatin1StringView name, const QJsonObject& section);
 
 } // namespace Phosphor::ControlModule

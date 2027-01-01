@@ -335,7 +335,9 @@ private Q_SLOTS:
             QStringLiteral("AboutPage.qml"),         QStringLiteral("AccessibilityPage.qml"),
             QStringLiteral("AppearancePage.qml"),    QStringLiteral("CursorPage.qml"),
             QStringLiteral("XwaylandPage.qml"),      QStringLiteral("PluginsPage.qml"),
-            QStringLiteral("CompatibilityPage.qml"),
+            QStringLiteral("CompatibilityPage.qml"), QStringLiteral("ChoiceRow.qml"),
+            QStringLiteral("PageRow.qml"),           QStringLiteral("SliderRow.qml"),
+            QStringLiteral("SwitchRow.qml"),         QStringLiteral("ValueList.qml"),
         };
         const QRegularExpression hexColorRe(QStringLiteral(R"("#[0-9A-Fa-f]{3,8}")"));
 
@@ -364,7 +366,7 @@ private Q_SLOTS:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
-        AccessibilityPageController ctrl(QStringLiteral("phosphor:accessibility"), &store, nullptr);
+        AccessibilityPageController ctrl(QStringLiteral("phosphor:accessibility"), &store);
         PhosphorControl::ApplicationController app;
 
         PageHost host;
@@ -374,7 +376,7 @@ private Q_SLOTS:
         }
 
         const QStringList anchors = manifestAnchorsForPage(QStringLiteral("accessibility"));
-        QCOMPARE(anchors.size(), 8);
+        QCOMPARE(anchors.size(), 5);
         host.verifyAnchors(anchors);
         if (QTest::currentTestFailed()) {
             return;
@@ -388,50 +390,100 @@ private Q_SLOTS:
             return;
         }
 
-        auto* zoomSlider = host.page->findChild<QQuickItem*>(QStringLiteral("zoomFactorSlider"));
-        auto* stepSlider = host.page->findChild<QQuickItem*>(QStringLiteral("zoomStepSlider"));
-        auto* trackingSeg = host.page->findChild<QQuickItem*>(QStringLiteral("zoomTrackingSegmented"));
-        auto* followSwitch = host.page->findChild<QQuickItem*>(QStringLiteral("followPointerSwitch"));
-        auto* invertSwitch = host.page->findChild<QQuickItem*>(QStringLiteral("invertColorsSwitch"));
-        auto* grayscaleSwitch = host.page->findChild<QQuickItem*>(QStringLiteral("grayscaleSwitch"));
-        auto* reducedSwitch = host.page->findChild<QQuickItem*>(QStringLiteral("reducedMotionSwitch"));
-        auto* zoomRow = host.page->findChild<QQuickItem*>(QStringLiteral("rowZoomFactor"));
-        QVERIFY(zoomSlider && stepSlider && trackingSeg && followSwitch && invertSwitch && grayscaleSwitch
-                && reducedSwitch && zoomRow);
+        const auto item = [&host](const char* name) {
+            return host.page->findChild<QQuickItem*>(QLatin1String(name));
+        };
+        QQuickItem* const zoomSlider = item("zoomFactorControl");
+        QQuickItem* const stepSlider = item("zoomStepControl");
+        QQuickItem* const tracking = item("zoomTrackingControl");
+        QQuickItem* const filter = item("colorFilterControl");
+        QQuickItem* const reducedSwitch = item("reducedMotionControl");
+        QVERIFY(zoomSlider && stepSlider && tracking && filter && reducedSwitch);
+        const auto isModified = [&item](const char* row) {
+            return item(row)->property("modified").toBool();
+        };
+
+        // The range of the story. The word "Off" shows only with no zoom.
+        QCOMPARE(zoomSlider->property("from").toReal(), 100.0);
+        QCOMPARE(zoomSlider->property("to").toReal(), 1600.0);
+        QCOMPARE(zoomSlider->property("stepSize").toReal(), 25.0);
+        QCOMPARE(stepSlider->property("from").toReal(), 5.0);
+        QCOMPARE(stepSlider->property("to").toReal(), 400.0);
+        QCOMPARE(stepSlider->property("stepSize").toReal(), 5.0);
+        for (const char* row :
+             {"zoomFactorRow", "zoomStepRow", "zoomTrackingRow", "colorFilterRow", "reducedMotionRow"}) {
+            QVERIFY2(!isModified(row), row);
+        }
 
         zoomSlider->setProperty("value", 250.0);
         QVERIFY(QMetaObject::invokeMethod(zoomSlider, "moved"));
-        QTRY_VERIFY(std::abs(ctrl.zoomFactor() - 2.5) < 0.01);
-        QCOMPARE(zoomRow->property("modified").toBool(), true);
+        QCOMPARE(ctrl.zoomFactor(), 2.5);
+        QVERIFY(isModified("zoomFactorRow"));
+        stepSlider->setProperty("value", 50.0);
+        QVERIFY(QMetaObject::invokeMethod(stepSlider, "moved"));
+        QCOMPARE(ctrl.zoomStep(), 0.5);
 
-        QVERIFY(QMetaObject::invokeMethod(trackingSeg, "_step", Q_ARG(int, 1)));
-        QTRY_COMPARE(ctrl.zoomTracking(), QStringLiteral("proportional"));
-        QCOMPARE(trackingSeg->property("value").toString(), QStringLiteral("proportional"));
-
-        invertSwitch->setProperty("checked", true);
-        QVERIFY(QMetaObject::invokeMethod(invertSwitch, "toggled"));
-        QTRY_COMPARE(ctrl.invertColors(), true);
-
-        grayscaleSwitch->setProperty("checked", true);
-        QVERIFY(QMetaObject::invokeMethod(grayscaleSwitch, "toggled"));
-        QTRY_COMPARE(ctrl.grayscale(), true);
-
-        reducedSwitch->setProperty("checked", true);
+        // "Off" keeps the kind of the tracking in the file.
+        QVERIFY(QMetaObject::invokeMethod(tracking, "picked", Q_ARG(QVariant, QStringLiteral("push"))));
+        QCOMPARE(ctrl.pointerTracking(), QStringLiteral("push"));
+        QCOMPARE(tracking->property("value").toString(), QStringLiteral("push"));
+        ctrl.apply();
+        QVERIFY(QMetaObject::invokeMethod(tracking, "picked", Q_ARG(QVariant, QStringLiteral("proportional"))));
+        QVERIFY(QMetaObject::invokeMethod(tracking, "picked", Q_ARG(QVariant, QStringLiteral("off"))));
+        QCOMPARE(tracking->property("value").toString(), QStringLiteral("off"));
+        QVERIFY(QMetaObject::invokeMethod(filter, "picked", Q_ARG(QVariant, QStringLiteral("invertedGrayscale"))));
+        QCOMPARE(filter->property("value").toString(), QStringLiteral("invertedGrayscale"));
+        QVERIFY(QMetaObject::invokeMethod(reducedSwitch, "toggle"));
         QVERIFY(QMetaObject::invokeMethod(reducedSwitch, "toggled"));
-        QTRY_COMPARE(ctrl.reducedMotion(), true);
+        QCOMPARE(ctrl.reducedMotion(), true);
+        ctrl.apply();
+        QJsonObject saved;
+        QString error;
+        QVERIFY(store.readSectionObject(QStringLiteral("accessibility"), saved, error));
+        QCOMPARE(saved,
+                 (QJsonObject{{QLatin1String("zoom"), 2.5},
+                              {QLatin1String("zoomStep"), 0.5},
+                              {QLatin1String("zoomTracking"), QStringLiteral("push")},
+                              {QLatin1String("followPointer"), false},
+                              {QLatin1String("invertColors"), true},
+                              {QLatin1String("grayscale"), true},
+                              {QLatin1String("reducedMotion"), true}}));
 
-        // Row reset restores single field and keeps Binding alive.
-        QVERIFY(QMetaObject::invokeMethod(zoomRow, "reset"));
-        QTRY_VERIFY(std::abs(ctrl.zoomFactor() - 1.0) < 0.01);
-        QTRY_COMPARE(qRound(zoomSlider->property("value").toReal()), 100);
-
-        // Discard restores all fields and re-syncs controls.
+        // The button of a row takes only that row back, and the control follows.
+        QVERIFY(QMetaObject::invokeMethod(item("zoomFactorRow"), "reset"));
+        QCOMPARE(ctrl.zoomFactor(), 1.0);
+        QCOMPARE(zoomSlider->property("value").toReal(), 100.0);
+        QVERIFY(isModified("zoomStepRow"));
         ctrl.discard();
-        QTRY_COMPARE(ctrl.zoomTracking(), QStringLiteral("centered"));
-        QTRY_COMPARE(trackingSeg->property("value").toString(), QStringLiteral("centered"));
-        QTRY_COMPARE(invertSwitch->property("checked").toBool(), false);
-        QTRY_COMPARE(grayscaleSwitch->property("checked").toBool(), false);
-        QTRY_COMPARE(reducedSwitch->property("checked").toBool(), false);
+        QCOMPARE(zoomSlider->property("value").toReal(), 250.0);
+        for (const char* row :
+             {"zoomFactorRow", "zoomStepRow", "zoomTrackingRow", "colorFilterRow", "reducedMotionRow"}) {
+            QVERIFY2(isModified(row), row);
+            QVERIFY(QMetaObject::invokeMethod(item(row), "reset"));
+            QVERIFY2(!isModified(row), row);
+        }
+        QCOMPARE(tracking->property("value").toString(), QStringLiteral("centered"));
+        QCOMPARE(filter->property("value").toString(), QStringLiteral("none"));
+        QCOMPARE(reducedSwitch->property("checked").toBool(), false);
+
+        // A value between two steps shows as it is, and the file keeps it.
+        ctrl.setZoomFactor(1.1);
+        QCOMPARE(zoomSlider->property("value").toReal(), 110.0);
+        QCOMPARE(ctrl.zoomFactor(), 1.1);
+        const auto shownText = [](QQuickItem* slider) {
+            QVariant text;
+            QMetaObject::invokeMethod(slider, "_text", Q_RETURN_ARG(QVariant, text),
+                                      Q_ARG(QVariant, slider->property("value")));
+            return text.toString();
+        };
+        ctrl.setZoomFactor(1.004);
+        ctrl.setZoomStep(0.075);
+        QCOMPARE(shownText(zoomSlider), QLocale().toString(100.4, 'f', 1));
+        QCOMPARE(shownText(stepSlider), QLocale().toString(7.5, 'f', 1));
+        QVERIFY(isModified("zoomFactorRow") && isModified("zoomStepRow"));
+        ctrl.resetToDefaults();
+        QCOMPARE(shownText(zoomSlider), QStringLiteral("Off"));
+        QCOMPARE(shownText(stepSlider), QStringLiteral("25"));
 
         host.captureShots(QStringLiteral("accessibility"));
         if (QTest::currentTestFailed()) {
