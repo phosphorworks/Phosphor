@@ -3506,6 +3506,12 @@ void PhosphorConfigManager::applySdrBrightness(Compositor& compositor) const
     });
 }
 
+void PhosphorConfigManager::applyValuesForAllOutputs(Compositor& compositor) const
+{
+    applySdrBrightness(compositor);
+    compositor.setGlobalHdr(m_data.hdr); // applyOutputs() sets the values of single outputs.
+}
+
 void PhosphorConfigManager::applyHdr(Compositor& compositor) const
 {
     const OutputChangeScope outputChanges(compositor);
@@ -3722,8 +3728,12 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     compositor.setWorkspaceConfig(m_data.workspaces);
     compositor.setVrrMode(m_data.vrrMode);
     compositor.setAllowTearing(m_data.allowTearing);
-    applySdrBrightness(compositor);
-    compositor.setGlobalHdr(m_data.hdr); // applyOutputs() sets the values of single outputs.
+    // While a change waits for outputs.confirm, the user looks at it. OutputsIpcTarget applies the outputs when the old
+    // state is back.
+    const bool appliesOutputs = !compositor.hasUnconfirmedOutputChanges();
+    if (appliesOutputs) {
+        applyValuesForAllOutputs(compositor);
+    }
 
     {
         // The XWayland scale mode and every output of the configuration apply as one change.
@@ -3731,7 +3741,9 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
         if (xwayland) {
             xwayland->setScaleMode(m_data.xwaylandScaleMode);
         }
-        applyOutputs(compositor);
+        if (appliesOutputs) {
+            applyOutputs(compositor);
+        }
     }
     AccessibilityState nextAccessibility = m_data.accessibility;
     nextAccessibility.centerX = compositor.accessibilityState().centerX;

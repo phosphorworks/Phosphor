@@ -127,6 +127,8 @@ keeps changes only when `XDG_STATE_HOME` is explicitly set.
   primary monitor from these calls. When a monitor comes or goes before the confirmation, Phosphor keeps nothing.
 - Without `outputs.confirm`, the old state comes back after `revertAfter` seconds. A later choice of the user or of a
   display tool stays. While another virtual terminal is active, the old state comes back when Phosphor is active again.
+  A reload of the configuration leaves the monitors as they are until then. They get the new configuration when the old
+  state is back. After `outputs.confirm`, they get it with the next reload.
 - `outputs.applyProfile` changes all monitors to an entry of `displayProfiles` in the same way. `outputs.confirm` then
   saves only `activeDisplayProfile`. The kept values do not change, and they fill what the profile does not set. The
   settings for the night light, direct scanout, `vfrIdle` and the HDR luminance change with the confirmation. The place
