@@ -378,6 +378,8 @@ private Q_SLOTS:
     void dualKawaseBackdropBlurTiledStaticAndFloatingLive();
     void multiPackChainAndLeadingStaticPrefixCacheAndPausedTime();
     void aSecondPlanOfAFrameShowsTheSameTime();
+    void aTiltedDecoratedWindowHidesAFartherOne_data();
+    void aTiltedDecoratedWindowHidesAFartherOne();
     void scrollTabIndicatorsBarAndChipsModesAndClickHitTest();
     void unchangedFrameResolvesNoDecorationChain();
     void unchangedFrameTranslatesNoStageParams();
@@ -1716,6 +1718,90 @@ void Phase12SurfaceDecorationsTest::aSecondPlanOfAFrameShowsTheSameTime()
     QCOMPARE(plans.steps.size(), std::size_t{2});
     QVERIFY(plans.steps.front().first > 0.01f);
     QCOMPARE(plans.steps.back(), plans.steps.front());
+}
+
+void Phase12SurfaceDecorationsTest::aTiltedDecoratedWindowHidesAFartherOne_data()
+{
+    QTest::addColumn<QString>("pack");
+    QTest::addColumn<bool>("isSolid");
+    QTest::addColumn<bool>("isShaded"); // Only the title bar shows.
+    QTest::newRow("static pack") << QStringLiteral("glow") << true << false;
+    QTest::newRow("animated pack") << QStringLiteral("border-phosphor") << true << false;
+    QTest::newRow("static pack on a shaded window") << QStringLiteral("glow") << true << true;
+    QTest::newRow("animated pack on a shaded window") << QStringLiteral("border-phosphor") << true << true;
+    QTest::newRow("static pack on a see-through window") << QStringLiteral("glow") << false << false;
+    QTest::newRow("animated pack on a see-through window") << QStringLiteral("border-phosphor") << false << false;
+}
+
+/// The window below in the stack is nearer. A pack draws both windows.
+void Phase12SurfaceDecorationsTest::aTiltedDecoratedWindowHidesAFartherOne()
+{
+    QFETCH(const QString, pack);
+    QFETCH(const bool, isSolid);
+    QFETCH(const bool, isShaded);
+    TestRig rig;
+    QVERIFY(rig.init(640, 480));
+    QVERIFY(rig.waitForPackBaked(pack));
+    PhosphorSurfaceShaders::DecorationProfile profile;
+    profile.chain = QStringList{pack};
+    PhosphorSurfaceShaders::DecorationProfileTree tree;
+    tree.setOverride(QStringLiteral("window.tiled"), profile);
+    rig.surfaceCtrl.setDecorationTree(tree);
+
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    std::array<ShmClient::Window, 2> windows;
+    auto windowGuard = qScopeGuard([&]() {
+        for (ShmClient::Window& window : windows) {
+            client.destroyWindow(window);
+        }
+        client.disconnect();
+    });
+    std::array<ViewId, 2> views;
+    const std::array<RectI, 2> places{RectI{240, 180, 200, 160}, RectI{150, 120, 200, 160}};
+    for (std::size_t w = 0; w < windows.size(); ++w) {
+        QVERIFY(client.createWindow(rig.comp, windows[w], 200, 160, w == 0 ? 0xFF22BB44u : 0xFFCC3344u));
+        if (isSolid || w == 1) {
+            wl_region* const region = wl_compositor_create_region(client.compositor);
+            wl_region_add(region, 0, 0, 200, 160);
+            wl_surface_set_opaque_region(windows[w].surface, region);
+            wl_region_destroy(region);
+            wl_surface_commit(windows[w].surface);
+            client.pump(rig.comp);
+        }
+        for (const ViewId id : rig.comp.views().ids()) {
+            views[w] = w == 0 || id != views[0] ? id : views[w];
+        }
+        rig.comp.setViewServerDecorations(views[w], isShaded && w == 0);
+        rig.comp.setViewGeometry(views[w], places[w]);
+        if (isShaded && w == 0) {
+            QVERIFY(rig.comp.setViewShaded(views[w], true));
+        }
+        Transform3DState tilt;
+        tilt.view = views[w];
+        tilt.active = true;
+        tilt.rotateXDeg = 5.0f;
+        tilt.translateZ = w == 1 ? -200.0f : 0.0f;
+        rig.comp.setViewTransform3D(views[w], tilt);
+    }
+    // The second frame can use the picture that the first one saved.
+    for (const std::uint32_t time : {16u, 32u}) {
+        QVERIFY(rig.renderer.renderFrame(rig.comp, time, /*forceRenderAll=*/true) >= 1u);
+        QVERIFY(rig.surfaceCtrl.augmentedChainCount() >= std::uint64_t{1});
+        QImage image;
+        QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, image));
+        if (isShaded) {
+            const int barY = places[0].y - rig.comp.decorationStyle().titleBarHeight / 2;
+            for (int x = 260; x < 320; ++x) {
+                const QColor bar = image.pixelColor(x, barY);
+                QVERIFY2(bar.red() < bar.green() + 60, qPrintable(bar.name()));
+            }
+            continue;
+        }
+        const QColor overlap = image.pixelColor(300, 230);
+        QVERIFY2((isSolid ? overlap.green() : overlap.red()) > 150, qPrintable(overlap.name()));
+        QVERIFY2(image.pixelColor(210, 200).red() > 150, qPrintable(image.pixelColor(210, 200).name()));
+    }
 }
 
 void Phase12SurfaceDecorationsTest::scrollTabIndicatorsBarAndChipsModesAndClickHitTest()

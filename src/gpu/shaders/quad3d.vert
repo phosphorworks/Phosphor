@@ -16,7 +16,7 @@ layout(std140, binding = 0) uniform Quad3DParams {
     vec4 srcUv;          // u0, v0, u1, v1
     vec4 colorRgba;      // Premultiplied tint or solid color ({1, 1, 1, 1} for textured draws)
     vec4 cornerRadiiPx;  // TL, TR, BR, BL in framebuffer pixels
-    ivec4 flags;         // x = bufferTransform (0..7), y = formatFlags
+    ivec4 flags;         // x = bufferTransform (0..7), y = formatFlags, z = corner reach, w = 1: depth only
 };
 
 vec2 applyWaylandBufferTransform(vec2 uv, int t)

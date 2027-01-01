@@ -1605,6 +1605,23 @@ void Phase13bHdrColorYuvTest::multiPlaneYuvDmabufRendering()
                             .arg(qGreen(gPx))
                             .arg(qBlue(gPx))));
 
+    // The shader that converts YUV does not tilt. A tilted window is narrower, and it has the same color.
+    {
+        const QRgb background = nv12Img.pixel(100, 100);
+        Transform3DState tilt;
+        tilt.view = comp.views().ids().front();
+        tilt.active = true;
+        tilt.rotateYDeg = 60.0f;
+        comp.setViewTransform3D(tilt.view, tilt);
+        renderer.renderFrame(comp, 24, /*forceRenderAll=*/true);
+        QImage tilted;
+        QVERIFY(renderer.captureOutput(comp, outId, tilted));
+        QCOMPARE(tilted.pixel(4, 32), background);
+        QCOMPARE(tilted.pixel(60, 32), background);
+        QCOMPARE(tilted.pixel(32, 32), gPx);
+        comp.clearViewTransform3D(tilt.view);
+    }
+
     // Also test 10-bit P010 BT.709 limited-range pure red (R=1, G=0, B=0) when R16/RG16 dmabuf import is supported.
     if (hasP010) {
         // 10-bit BT.709 limited red: Y = 64 + round(876*0.2126)=250, Cb = 512 - round(448*0.2126/0.9278)=409, Cr = 960.

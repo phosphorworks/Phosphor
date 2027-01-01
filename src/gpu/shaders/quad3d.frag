@@ -16,7 +16,7 @@ layout(std140, binding = 0) uniform Quad3DParams {
     vec4 srcUv;
     vec4 colorRgba;
     vec4 cornerRadiiPx;
-    ivec4 flags;
+    ivec4 flags;         // w = 1: only the pixels that hide what is behind them
 };
 
 layout(binding = 1) uniform sampler2D uTexture;
@@ -72,10 +72,14 @@ void main()
     c.a = ((flags.y & 8) != 0) ? 0.0 : c.a;
     // Apply solid tint and directional face shading while preserving premultiplied alpha.
     c *= colorRgba;
-    c.rgb *= cameraParams.w;
+    // The factor is an sRGB value. Linear light gets the linear factor, so a face is as dark on each output.
+    c.rgb *= ((flags.y & 16) != 0) ? srgbEotf(vec3(cameraParams.w)) : vec3(cameraParams.w);
 
     vec4 outColor = c * mask;
     if (all(lessThanEqual(abs(outColor), vec4(1e-5)))) {
+        discard;
+    }
+    if (flags.w == 1 && outColor.a < 0.999) {
         discard;
     }
     fragColor = outColor;

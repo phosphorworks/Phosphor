@@ -78,6 +78,8 @@ struct CieXy
 {
     float x = 0.0f;
     float y = 0.0f;
+
+    [[nodiscard]] bool operator==(const CieXy&) const noexcept = default;
 };
 
 struct ColorPrimariesCoords
@@ -86,6 +88,8 @@ struct ColorPrimariesCoords
     CieXy g{0.30f, 0.60f};
     CieXy b{0.15f, 0.06f};
     CieXy w{0.3127f, 0.3290f};
+
+    [[nodiscard]] bool operator==(const ColorPrimariesCoords&) const noexcept = default;
 };
 
 /// Return standard CIE 1931 xy chromaticity coordinates for a named gamut.

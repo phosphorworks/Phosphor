@@ -6175,11 +6175,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
     // DPMS power off: blank the output to opaque black with no workspace offscreen passes.
     if (!oh->powerOn) {
         OutputFramePlan blankPass(arena.resource());
-        blankPass.output = outputId;
-        blankPass.pixelWidth = oh->pixelWidth;
-        blankPass.pixelHeight = oh->pixelHeight;
-        blankPass.scale = oh->fractionalScale;
-        blankPass.transform = oh->transform;
+        describeOutput(outputId, *oh, blankPass);
         blankPass.backgroundColor = {0.0f, 0.0f, 0.0f, 1.0f};
         const RectI fullPx{0, 0, oh->pixelWidth, oh->pixelHeight};
         blankPass.renderDamagePx.add(fullPx);
@@ -6362,12 +6358,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
         auto childEntries = arena.makeVector<DrawListEntry>(32);
 
         OutputFramePlan outPass(arena.resource());
-        outPass.output = outputId;
-        outPass.pixelWidth = oh->pixelWidth;
-        outPass.pixelHeight = oh->pixelHeight;
-        outPass.scale = oh->fractionalScale;
-        outPass.transform = oh->transform;
-        populatePlanAccessibilityFields(*oh, outPass);
+        describeOutput(outputId, *oh, outPass);
         outPass.backgroundColor = {0.03f, 0.04f, 0.07f, 1.0f};
         const RectI fullPx{0, 0, oh->pixelWidth, oh->pixelHeight};
         outPass.renderDamagePx.add(fullPx);
@@ -6422,6 +6413,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
             faceItem.colorRgba = {1.0f, 1.0f, 1.0f, 1.0f};
             faceItem.opacity = std::clamp(face.transform.opacity, 0.0f, 1.0f);
             faceItem.opaque = (!isOverview3D && faceItem.opacity >= 0.999f);
+            faceItem.hidesFarther = faceItem.opaque; // The cards of the overview are sorted.
             if (isOverview3D) {
                 const double scaledRad =
                     (8.0 * oh->fractionalScale) / static_cast<double>(std::max(face.transform.scaleX, 0.15f));
@@ -6488,12 +6480,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
 
     // Build final output pass compositing the workspace stream tiles.
     OutputFramePlan outPass(arena.resource());
-    outPass.output = outputId;
-    outPass.pixelWidth = oh->pixelWidth;
-    outPass.pixelHeight = oh->pixelHeight;
-    outPass.scale = oh->fractionalScale;
-    outPass.transform = oh->transform;
-    populatePlanAccessibilityFields(*oh, outPass);
+    describeOutput(outputId, *oh, outPass);
     outPass.backgroundColor = {0.03f, 0.04f, 0.07f, 1.0f};
     const RectI fullPx{0, 0, oh->pixelWidth, oh->pixelHeight};
     outPass.renderDamagePx.add(fullPx);
@@ -6694,8 +6681,16 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
     outPlan.outputPasses.push_back(std::move(outPass));
 }
 
-void Compositor::populatePlanAccessibilityFields(const OutputHot& oh, OutputFramePlan& outPass) const noexcept
+void Compositor::describeOutput(OutputId outputId, const OutputHot& oh, OutputFramePlan& outPass) const noexcept
 {
+    outPass.output = outputId;
+    outPass.pixelWidth = oh.pixelWidth;
+    outPass.pixelHeight = oh.pixelHeight;
+    outPass.scale = oh.fractionalScale;
+    outPass.transform = oh.transform;
+    outPass.hdrEnabled = oh.hdrEnabled;
+    outPass.sdrBrightnessNits = oh.sdrBrightnessNits;
+    outPass.colorDescription = oh.colorDescription;
     if (oh.powerOn) {
         outPass.accessibilityZoom = m_accessibility.zoomFactor;
         outPass.accessibilityCenterX = m_accessibility.centerX;
@@ -6851,12 +6846,7 @@ void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, Fram
     outPlan.offscreenPasses.push_back(std::move(barePass));
 
     OutputFramePlan outPass(arena.resource());
-    outPass.output = outputId;
-    outPass.pixelWidth = oh->pixelWidth;
-    outPass.pixelHeight = oh->pixelHeight;
-    outPass.scale = oh->fractionalScale;
-    outPass.transform = oh->transform;
-    populatePlanAccessibilityFields(*oh, outPass);
+    describeOutput(outputId, *oh, outPass);
     outPass.backgroundColor = m_backgroundColor;
     const RectI fullPx{0, 0, oh->pixelWidth, oh->pixelHeight};
     outPass.renderDamagePx.add(fullPx);
@@ -6996,12 +6986,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
     outPlan.offscreenPasses.push_back(std::move(stripPass));
 
     OutputFramePlan outPass(arena.resource());
-    outPass.output = outputId;
-    outPass.pixelWidth = oh->pixelWidth;
-    outPass.pixelHeight = oh->pixelHeight;
-    outPass.scale = oh->fractionalScale;
-    outPass.transform = oh->transform;
-    populatePlanAccessibilityFields(*oh, outPass);
+    describeOutput(outputId, *oh, outPass);
     outPass.backgroundColor = m_backgroundColor;
     outPass.renderDamagePx.add(fullPx);
     outPass.fbDamageClipsPx.add(fullPx);

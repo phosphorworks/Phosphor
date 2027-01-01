@@ -4,6 +4,7 @@
 #include <gpu/SurfaceDecorationController.h>
 #include <gpu/PixelReadback.h>
 
+#include <core/Visibility.h>
 #include <core/Compositor.h>
 #include <core/Trace.h>
 #include <gpu/GpuDevice.h>
@@ -2592,6 +2593,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             cachedQuad.opacity = hasActive3D ? std::clamp(tr3d->opacity, 0.0f, 1.0f) : 1.0f;
             cachedQuad.opaque = false;
             if (hasActive3D) {
+                cachedQuad.hidesFarther = isWindowSolid(compositor, grp.viewId);
                 cachedQuad.quad3DIndex = static_cast<std::int32_t>(outputPlan.quad3Ds.size());
                 outputPlan.quad3Ds.push_back(Quad3DData::fromTransform3D(*tr3d, vh->geometry, outLogical, effScale));
                 outputPlan.needsDepthBuffer = true;
@@ -2812,6 +2814,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                     presentQuad.opacity = hasActive3D ? std::clamp(tr3d->opacity, 0.0f, 1.0f) : 1.0f;
                     presentQuad.opaque = false;
                     if (hasActive3D) {
+                        presentQuad.hidesFarther = isWindowSolid(compositor, grp.viewId);
                         presentQuad.quad3DIndex = static_cast<std::int32_t>(outputPlan.quad3Ds.size());
                         outputPlan.quad3Ds.push_back(
                             Quad3DData::fromTransform3D(*tr3d, vh->geometry, outLogical, effScale));

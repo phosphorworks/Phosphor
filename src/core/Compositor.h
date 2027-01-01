@@ -4496,7 +4496,9 @@ private:
     [[nodiscard]] bool owesFrameSize(ViewId viewId) const noexcept;
     /// How far the tab indicator of @p viewId moves with a morph that no pack draws.
     [[nodiscard]] std::array<std::int32_t, 2> tabIndicatorMovement(ViewId viewId) const noexcept;
-    void populatePlanAccessibilityFields(const OutputHot& oh, OutputFramePlan& outPass) const noexcept;
+    /// What buildOutputFramePlan() takes from the output. The plans that show the whole desktop in another way need it
+    /// too.
+    void describeOutput(OutputId outputId, const OutputHot& oh, OutputFramePlan& outPass) const noexcept;
     void appendSoftwareCursorDraw(OutputId outputId, const OutputHot& oh, OutputFramePlan& outPass) const noexcept;
 
     SnapshotHooks m_snapshotHooks{};

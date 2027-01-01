@@ -458,6 +458,7 @@ struct QuadDrawItem
     RenderIntent renderIntent = RenderIntent::Perceptual;
     ColorRepresentationState colorRepresentation{};
     bool opaque = false; ///< True -> disable GPU alpha blending (BLEND_MODE_NONE)
+    bool hidesFarther = false; ///< The solid pixels of this tilted draw hide what is behind them, in any order.
     bool analyticShadow = true; ///< True -> render shadow with single-pass analytical erf shader
     bool isSoftwareCursor = false; ///< True for the compositor software cursor draw item
     /// The renderer mixes the old and the new picture of this view, and draws the result one time. One picture over the
