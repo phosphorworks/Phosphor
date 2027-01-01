@@ -15,6 +15,8 @@
 #include <PhosphorSurface/DecorationProfileTree.h>
 
 #include <QColor>
+#include <QDir>
+#include <QFile>
 #include <QGuiApplication>
 #include <QImage>
 #include <QScopeGuard>
@@ -84,6 +86,7 @@ OutputSpec makeOutputSpec(std::int32_t w, std::int32_t h)
     spec.height = h;
     spec.refreshMilliHz = 60000;
     spec.scale = 1.0;
+    spec.hdrCapable = true;
     return spec;
 }
 
@@ -384,7 +387,240 @@ private Q_SLOTS:
     void unchangedFrameResolvesNoDecorationChain();
     void unchangedFrameTranslatesNoStageParams();
     void shaderParamBlockDecodesTranslatedMapOnce();
+    void aDecorationKeepsTheColorsOfAnHdrWindow_data();
+    void aDecorationKeepsTheColorsOfAnHdrWindow();
+    void glassShowsTheSameBackdropOnAnHdrOutput_data();
+    void glassShowsTheSameBackdropOnAnHdrOutput();
+    void glassFollowsTheBrightnessOfTheOutput();
+    void aHighlightIsAsBrightInEachPlaceOfAChain();
 };
+
+void Phase12SurfaceDecorationsTest::aDecorationKeepsTheColorsOfAnHdrWindow_data()
+{
+    QTest::addColumn<QStringList>("chain");
+    QTest::addColumn<bool>("isTilted");
+    QTest::addColumn<bool>("hdr");
+    for (const bool hdr : {false, true}) {
+        const char* const output = hdr ? "HDR" : "SDR";
+        QTest::addRow("on the main pass, %s", output) << QStringList{QStringLiteral("border-rgb")} << false << hdr;
+        QTest::addRow("static, %s", output) << QStringList{QStringLiteral("border-gradient")} << false << hdr;
+        QTest::addRow("static and tilted, %s", output) << QStringList{QStringLiteral("border-gradient")} << true << hdr;
+        QTest::addRow("two stages, %s", output)
+            << QStringList{QStringLiteral("border-gradient"), QStringLiteral("border-sweep")} << false << hdr;
+    }
+}
+
+void Phase12SurfaceDecorationsTest::aDecorationKeepsTheColorsOfAnHdrWindow()
+{
+    QFETCH(const QStringList, chain);
+    QFETCH(const bool, isTilted);
+    QFETCH(const bool, hdr);
+    TestRig rig;
+    QVERIFY(rig.init(640, 480, /*enableValidation=*/true));
+    QVERIFY(rig.comp.setOutputHdr(rig.outId, hdr));
+    for (const QString& pack : chain) {
+        QVERIFY(rig.waitForPackBaked(pack));
+    }
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    ShmClient::Window win;
+    const auto cleanup = qScopeGuard([&] {
+        client.destroyWindow(win);
+        client.disconnect();
+    });
+    // An orange that is brighter than the white of SDR.
+    QVERIFY(client.createWindow(rig.comp, win, 240, 200, 0xFFB08860u));
+    const ViewId view = rig.comp.views().ids().front();
+    rig.comp.setViewGeometry(view, RectI{80, 80, 240, 200});
+    rig.comp.setViewServerDecorations(view, false);
+    for (const SurfaceId id : rig.comp.surfaces().ids()) {
+        rig.comp.surfaces().hot(id)->committed.hasColorDescription = true;
+        rig.comp.surfaces().hot(id)->committed.colorDescription =
+            makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
+    }
+    std::uint32_t ms = 0;
+    const auto shown = [&] {
+        QImage image;
+        return rig.renderer.renderFrame(rig.comp, ms += 16, /*forceRenderAll=*/true) >= 1u
+                && rig.renderer.captureOutput(rig.comp, rig.outId, image)
+            ? image.pixelColor(200, 180)
+            : QColor();
+    };
+    const QColor rest = shown();
+    PhosphorSurfaceShaders::DecorationProfile profile;
+    profile.chain = chain;
+    PhosphorSurfaceShaders::DecorationProfileTree tree;
+    tree.setOverride(QStringLiteral("window"), profile);
+    rig.surfaceCtrl.setDecorationTree(tree);
+    if (isTilted) {
+        Transform3DState tilt;
+        tilt.view = view;
+        tilt.active = true;
+        tilt.rotateYDeg = 20.0f;
+        rig.comp.setViewTransform3D(view, tilt);
+    }
+    // The first frame fills the cache of the static stages, and the next ones read it.
+    for (int frame = 0; frame < 3; ++frame) {
+        const std::uint64_t before = rig.surfaceCtrl.augmentedChainCount();
+        const QColor now = shown();
+        QCOMPARE_GT(rig.surfaceCtrl.augmentedChainCount(), before);
+        QVERIFY2(
+            std::abs(now.red() - rest.red()) <= 2 && std::abs(now.green() - rest.green()) <= 2
+                && std::abs(now.blue() - rest.blue()) <= 2,
+            qPrintable(QStringLiteral("frame %1: %2, without the pack %3").arg(frame).arg(now.name(), rest.name())));
+    }
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void Phase12SurfaceDecorationsTest::glassShowsTheSameBackdropOnAnHdrOutput_data()
+{
+    QTest::addColumn<QString>("pack");
+    QTest::addColumn<bool>("floating");
+    for (const QString& pack : {QStringLiteral("blur"), QStringLiteral("frosted-glass"), QStringLiteral("glass"),
+                                QStringLiteral("phosphor-glass"), QStringLiteral("rippled-glass")}) {
+        QTest::addRow("%s, tiled", qPrintable(pack)) << pack << false;
+        QTest::addRow("%s, floating", qPrintable(pack)) << pack << true;
+    }
+}
+
+void Phase12SurfaceDecorationsTest::glassShowsTheSameBackdropOnAnHdrOutput()
+{
+    QFETCH(const QString, pack);
+    QFETCH(const bool, floating);
+    TestRig rig;
+    QVERIFY(rig.init(640, 480, /*enableValidation=*/true));
+    QVERIFY(rig.waitForPackBaked(pack));
+    PhosphorSurfaceShaders::DecorationProfile profile;
+    profile.chain = QStringList{pack};
+    PhosphorSurfaceShaders::DecorationProfileTree tree;
+    tree.setOverride(QStringLiteral("window"), profile);
+    rig.surfaceCtrl.setDecorationTree(tree);
+    const NodeId wall = rig.comp.scene().createNode(NodeKind::Rect, rig.comp.layerRoot(0), "test-wallpaper");
+    rig.comp.scene().setGeometry(wall, RectI{0, 0, 640, 480});
+    rig.comp.scene().setColor(wall, {0.6f, 0.4f, 0.2f, 1.0f});
+    rig.comp.scene().setOpaque(wall, true);
+    rig.comp.scene().setEnabled(wall, true);
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    ShmClient::Window win;
+    const auto cleanup = qScopeGuard([&] {
+        client.destroyWindow(win);
+        client.disconnect();
+    });
+    QVERIFY(client.createWindow(rig.comp, win, 240, 200, 0x40101010u));
+    const ViewId view = rig.comp.views().ids().front();
+    rig.comp.setViewGeometry(view, RectI{80, 80, 240, 200});
+    rig.comp.setViewFloating(view, floating);
+    rig.comp.setViewServerDecorations(view, false);
+    std::array<QColor, 2> shown;
+    std::uint32_t ms = 0;
+    for (const bool hdr : {false, true}) {
+        QVERIFY(rig.comp.setOutputHdr(rig.outId, hdr));
+        QVERIFY(rig.renderer.renderFrame(rig.comp, ms += 16, /*forceRenderAll=*/true) >= 1u);
+        // A capture of the screen is sRGB on each output.
+        QImage image(640, 480, QImage::Format_RGBA8888);
+        const ImageCaptureHooks& hooks = rig.comp.imageCaptureHooks();
+        QVERIFY(hooks.captureOutputRgba(hooks.userData, rig.outId, /*paintCursors=*/false, image.bits(), 640, 480,
+                                        static_cast<int>(image.bytesPerLine())));
+        shown[hdr ? 1 : 0] = image.pixelColor(200, 180);
+    }
+    QVERIFY2(std::abs(shown[0].red() - shown[1].red()) <= 3 && std::abs(shown[0].green() - shown[1].green()) <= 3
+                 && std::abs(shown[0].blue() - shown[1].blue()) <= 3,
+             qPrintable(QStringLiteral("SDR %1, HDR %2").arg(shown[0].name(), shown[1].name())));
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void Phase12SurfaceDecorationsTest::glassFollowsTheBrightnessOfTheOutput()
+{
+    TestRig rig;
+    QVERIFY(rig.init(640, 480, /*enableValidation=*/true));
+    QVERIFY(rig.comp.setOutputHdr(rig.outId, true));
+    QVERIFY(rig.waitForPackBaked(QStringLiteral("frosted-glass")));
+    PhosphorSurfaceShaders::DecorationProfile profile;
+    profile.chain = QStringList{QStringLiteral("frosted-glass")};
+    PhosphorSurfaceShaders::DecorationProfileTree tree;
+    tree.setOverride(QStringLiteral("window"), profile);
+    rig.surfaceCtrl.setDecorationTree(tree);
+    const NodeId wall = rig.comp.scene().createNode(NodeKind::Rect, rig.comp.layerRoot(0), "test-wallpaper");
+    rig.comp.scene().setGeometry(wall, RectI{0, 0, 640, 480});
+    rig.comp.scene().setColor(wall, {0.6f, 0.4f, 0.2f, 1.0f});
+    rig.comp.scene().setEnabled(wall, true);
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    ShmClient::Window win;
+    const auto cleanup = qScopeGuard([&] {
+        client.destroyWindow(win);
+        client.disconnect();
+    });
+    QVERIFY(client.createWindow(rig.comp, win, 240, 200, 0x40101010u));
+    const ViewId view = rig.comp.views().ids().front();
+    rig.comp.setViewGeometry(view, RectI{80, 80, 240, 200});
+    rig.comp.setViewServerDecorations(view, false);
+    std::uint32_t ms = 0;
+    const auto rebuildsOfFrame = [&] {
+        const std::uint64_t before = rig.renderer.stats().staticBlurCacheRebuilds;
+        rig.renderer.renderFrame(rig.comp, ms += 16, /*forceRenderAll=*/true);
+        return rig.renderer.stats().staticBlurCacheRebuilds - before;
+    };
+    QCOMPARE(rebuildsOfFrame(), std::uint64_t{1});
+    QCOMPARE(rebuildsOfFrame(), std::uint64_t{0});
+    QVERIFY(rig.comp.setOutputSdrBrightness(rig.outId, 400.0f));
+    QCOMPARE(rebuildsOfFrame(), std::uint64_t{1});
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void Phase12SurfaceDecorationsTest::aHighlightIsAsBrightInEachPlaceOfAChain()
+{
+    QTemporaryDir packs;
+    QVERIFY(packs.isValid());
+    QVERIFY(QDir(packs.path()).mkpath(QStringLiteral("light")));
+    const auto write = [&](const QString& name, const QByteArray& text) {
+        QFile file(packs.filePath(QStringLiteral("light/") + name));
+        return file.open(QIODevice::WriteOnly) && file.write(text) == text.size();
+    };
+    QVERIFY(write(QStringLiteral("metadata.json"),
+                  R"({"id": "light", "name": "Light", "fragmentShader": "effect.frag", "usesHighlights": true})"));
+    QVERIFY(write(QStringLiteral("effect.frag"),
+                  "vec4 pSurface(vec2 uv) { return vec4(vec3(outputPeak()), surfaceTexel(uv).a); }\n"));
+    TestRig rig;
+    QVERIFY(rig.init(640, 480, /*enableValidation=*/true));
+    rig.surfaceCtrl.addPackSearchPath(packs.path());
+    QVERIFY(rig.comp.setOutputHdr(rig.outId, true));
+    const QString light = QStringLiteral("light");
+    const QString tint = QStringLiteral("opacity-tint");
+    QVERIFY(rig.waitForPackBaked(light));
+    QVERIFY(rig.waitForPackBaked(tint));
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    ShmClient::Window win;
+    const auto cleanup = qScopeGuard([&] {
+        client.destroyWindow(win);
+        client.disconnect();
+    });
+    QVERIFY(client.createWindow(rig.comp, win, 240, 200, 0xFFFFFFFFu));
+    const ViewId view = rig.comp.views().ids().front();
+    rig.comp.setViewGeometry(view, RectI{80, 80, 240, 200});
+    rig.comp.setViewServerDecorations(view, false);
+    std::uint32_t ms = 0;
+    const auto shown = [&](const QStringList& chain) {
+        PhosphorSurfaceShaders::DecorationProfile profile;
+        profile.chain = chain;
+        PhosphorSurfaceShaders::DecorationProfileTree tree;
+        tree.setOverride(QStringLiteral("window"), profile);
+        rig.surfaceCtrl.setDecorationTree(tree);
+        QImage image;
+        for (int frame = 0; frame < 2; ++frame) {
+            rig.renderer.renderFrame(rig.comp, ms += 16, /*forceRenderAll=*/true);
+        }
+        return rig.renderer.captureOutput(rig.comp, rig.outId, image) ? image.pixelColor(200, 180).green() : -1;
+    };
+    const int white = shown({tint});
+    const int last = shown({light});
+    QVERIFY2(last > white + 20, qPrintable(QStringLiteral("white %1, light %2").arg(white).arg(last)));
+    const int first = shown({light, tint, tint});
+    QVERIFY2(std::abs(first - last) <= 1, qPrintable(QStringLiteral("first %1, last %2").arg(first).arg(last)));
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
 
 void Phase12SurfaceDecorationsTest::unchangedFrameTranslatesNoStageParams()
 {

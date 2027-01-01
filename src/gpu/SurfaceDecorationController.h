@@ -323,6 +323,8 @@ private:
         bool isTiled = false;
         bool isUrgent = false;
         int prefixCount = 0;
+        /// What the pixels are when they hold colors that sRGB cannot. Nothing stands for sRGB.
+        std::optional<ColorImageDescription> colors;
 
         [[nodiscard]] bool operator==(const ChainCacheKey&) const noexcept = default;
     };
@@ -409,7 +411,18 @@ private:
                                                    const ResolvedChain& chain, const RectI& canvasPx,
                                                    const RectI& framePx, const RectI& outputLogical, double effScale,
                                                    std::uint64_t staticBackdropRev) const noexcept;
-    [[nodiscard]] bool ensureChainCacheTexture(CachedChainEntry& entry, const QSize& pixelSize);
+    /// @p colors is ChainCacheKey::colors.
+    [[nodiscard]] bool ensureChainCacheTexture(CachedChainEntry& entry, const QSize& pixelSize,
+                                               const std::optional<ColorImageDescription>& colors);
+    /// Draws the chain of a view into a texture of its own, and returns null on a failure. @p wideColors asks for the
+    /// colors of that HDR output in place of sRGB.
+    [[nodiscard]] std::unique_ptr<QRhiTexture> renderDecoratedView(Compositor& compositor, ViewId viewId,
+                                                                   const ResolvedChain& chain,
+                                                                   const OutputFramePlan& outputPlan,
+                                                                   const RectI& outputLogical, const RectI& canvasPx,
+                                                                   const RectI& framePx, OutputId wideColors);
+    /// Compositor::hasWideStaticBackdrop(), which each revision of the backdrop asks once.
+    [[nodiscard]] bool hasWideStaticBackdrop(const Compositor& compositor, OutputId outputId);
     void releaseChainCacheEntry(CachedChainEntry& entry, bool deferDestroy);
     void releaseChainCacheForViewOutput(ViewId viewId, OutputId outputId, bool deferDestroy);
     void releaseAllChainCaches(bool deferDestroy);
@@ -459,6 +472,12 @@ private:
     QHash<QString, std::uint64_t> m_sharedBackdropProgramIds;
     QHash<QString, std::uint64_t> m_cachedTextureHandles;
     std::unordered_map<ChainCacheMapKey, CachedChainEntry, ChainCacheMapKeyHash> m_chainCaches;
+    struct WideBackdrop
+    {
+        std::uint64_t revision = 0; ///< Compositor::staticBackdropRevision(), which starts at 1
+        bool isWide = false;
+    };
+    std::unordered_map<OutputId, WideBackdrop> m_wideBackdrops;
     std::unordered_map<ViewId, RectI> m_lastPaddedCanvasByView;
     std::unordered_map<ViewId, ViewAnimClock> m_viewClocks;
     std::unordered_map<ViewId, std::uint64_t> m_lastSeenContentSerials;

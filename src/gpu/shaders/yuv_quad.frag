@@ -12,17 +12,17 @@ layout(std140, binding = 0) uniform ColorParams {
     vec4 dstRectPx;
     vec4 outputSizePx;
     vec4 srcUv;
-    vec4 colorRgba;
+    vec4 encodeCol0;      // From the primaries of the output to sRGB, for colorFlags.y = 2
     vec4 cornerRadiiPx;
     ivec4 flags;          // x=bufferTransform, y=formatFlags
-    vec4 cutoutRectPx;
-    vec4 cutoutRadiiPx;
+    vec4 encodeCol1;
+    vec4 encodeCol2;
     vec4 shadowParams;
 
     vec4 primariesCol0;
     vec4 primariesCol1;
     vec4 primariesCol2;
-    ivec4 colorFlags;     // x=srcTransfer, y=dstTransfer, z=yuvCoeffs (1=709,2=601,3=2020), w=bit0:limited, bit1:biplanar, bit2:swapUV, bit3:windowsAbsHdr, bit4:10bitP010
+    ivec4 colorFlags;     // x=srcTransfer, y=target (0=sRGB, 1=linear scene, 2=extended sRGB of an HDR output), z=yuvCoeffs (1=709,2=601,3=2020), w=bit0:limited, bit1:biplanar, bit2:swapUV, bit3:windowsAbsHdr, bit4:10bitP010
     vec4 srcLuminance;    // x=minNits, y=maxNits, z=refNits, w=customPower
     vec4 dstLuminance;    // x=minNits, y=maxNits, z=refNits, w=dstPeakRel
     vec4 colorExtra;      // x=renderIntent, y=srcPeakRel, z=chromaOffsetU, w=chromaOffsetV
@@ -68,6 +68,26 @@ vec3 srgbOetf(vec3 x)
     vec3 lo = c * 12.92;
     vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
     return mix(lo, hi, greaterThan(c, vec3(0.0031308)));
+}
+
+vec3 extendedSrgbOetf(vec3 x)
+{
+    vec3 c = min(abs(x), vec3(65504.0));
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
+    return sign(x) * mix(lo, hi, greaterThan(c, vec3(0.0031308)));
+}
+
+// The light as the values of the target.
+vec3 encodeForTarget(vec3 lin)
+{
+    if (colorFlags.y == 1) {
+        return sanitizeNonNeg(lin);
+    }
+    if (colorFlags.y == 2) {
+        return extendedSrgbOetf(mat3(encodeCol0.xyz, encodeCol1.xyz, encodeCol2.xyz) * sanitizeNonNeg(lin));
+    }
+    return srgbOetf(lin);
 }
 
 vec3 pqEotfNits(vec3 e)
@@ -158,7 +178,7 @@ vec3 decodeTransferToRelLinear(vec3 rgb)
         return pow(max(rgb, vec3(0.0)), vec3(2.4)) * dispScale;
     }
     if (tf == 5) {
-        float denom = ((colorFlags.w & 8) != 0 && colorFlags.y == 1) ? max(dstLuminance.z, 1.0) : srcRef;
+        float denom = ((colorFlags.w & 8) != 0 && colorFlags.y != 0) ? max(dstLuminance.z, 1.0) : srcRef;
         return pqEotfNits(rgb) / denom;
     }
     if (tf == 6) {
@@ -235,14 +255,10 @@ void main()
     mat3 primMat = mat3(primariesCol0.xyz, primariesCol1.xyz, primariesCol2.xyz);
     lin = primMat * lin;
 
-    bool dstLinearHdr = (colorFlags.y == 1);
+    bool dstIsHdr = (colorFlags.y != 0);
     float dstPeakRel = max(dstLuminance.w, 1.0);
     float srcPeakRel = max(colorExtra.y, 1.0);
-    lin = toneMapLuminance(lin, srcPeakRel, dstPeakRel, dstLinearHdr);
+    lin = toneMapLuminance(lin, srcPeakRel, dstPeakRel, dstIsHdr);
 
-    if (dstLinearHdr) {
-        fragColor = vec4(sanitizeNonNeg(lin) * mask, mask);
-    } else {
-        fragColor = vec4(srgbOetf(lin) * mask, mask);
-    }
+    fragColor = vec4(encodeForTarget(lin) * mask, mask);
 }

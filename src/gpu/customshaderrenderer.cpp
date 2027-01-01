@@ -727,6 +727,9 @@ void CustomShaderRenderer::fillSinglePassUbo(const CustomShaderDrawData& data,
                 static_cast<float>(std::max(0, texSizes[static_cast<std::size_t>(i)].height()));
         }
         std::memcpy(surf.uBackdropRect, data.backdropRect.data(), sizeof(surf.uBackdropRect));
+        surf.uOutputInfo[0] = outputColor.isLinear ? 1.0f : 0.0f;
+        surf.uOutputInfo[1] = outputColor.peak;
+        std::memcpy(surf.uOutputColorMatrix, outputColor.matrix.data(), sizeof(surf.uOutputColorMatrix));
 
         std::memcpy(dstBytes, &surf, sizeof(surf));
         return;
@@ -935,11 +938,12 @@ bool CustomShaderRenderer::prepareFrameDraws(const OutputFramePlan& plan, QRhiCo
 
 bool CustomShaderRenderer::prepareOffscreenDraws(const OffscreenPassPlan& plan, QRhiCommandBuffer* cb,
                                                  QRhiRenderTarget* rt, QRhiRenderPassDescriptor* rpDesc,
+                                                 const PackOutputColor& outputColor,
                                                  const CustomTextureLookup& texLookup, std::uint64_t frameSerial)
 {
     PHOSPHOR_ZONE_SCOPED_N("CustomShaderRenderer::prepareOffscreenDraws");
-    return prepareDrawList(plan.draws, plan.customShaderDraws, {}, plan.targetId | (1u << 30u), plan.scale,
-                           PackOutputColor{}, cb, rt, rpDesc, texLookup, frameSerial);
+    return prepareDrawList(plan.draws, plan.customShaderDraws, {}, plan.targetId | (1u << 30u), plan.scale, outputColor,
+                           cb, rt, rpDesc, texLookup, frameSerial);
 }
 
 bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
@@ -1162,7 +1166,9 @@ bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
             } else {
                 pass.setBufferScales(QList<qreal>{});
             }
-            pass.setHalfFloatBuffers(data.halfFloatBuffers);
+            // Else the buffer passes cut off the highlights.
+            pass.setHalfFloatBuffers(data.halfFloatBuffers || outputColor.isWide);
+            pass.setOutputColor(outputColor.isLinear, outputColor.peak, outputColor.matrix);
             pass.setTime(static_cast<double>(data.time));
             pass.setTimeDelta(data.timeDelta);
             pass.setFrame(data.frame);

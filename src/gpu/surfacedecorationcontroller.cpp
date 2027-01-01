@@ -326,6 +326,33 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
     }
 }
 
+/// True if a surface that appendViewSubtreeCaptureDraws() draws has colors that sRGB cannot hold.
+[[nodiscard]] bool hasWideContent(const Compositor& compositor, NodeId nodeId)
+{
+    const NodeHot* const nh = compositor.scene().hot(nodeId);
+    if (!nh || !hasNodeFlag(nh->flags, NodeFlags::Enabled) || isPopupContainerNode(compositor, nodeId)) {
+        return false;
+    }
+    if (nh->kind == NodeKind::Surface) {
+        const SurfaceHot* const sh = nh->surface.isValid() ? compositor.surfaces().hot(nh->surface) : nullptr;
+        if (sh && sh->committed.mapped && sh->committed.hasColorDescription
+            && !sh->committed.colorDescription.isDefaultSrgb()) {
+            return true;
+        }
+    }
+    for (NodeId child = nh->firstChild; child.isValid();) {
+        const NodeHot* const cnh = compositor.scene().hot(child);
+        if (!cnh) {
+            break;
+        }
+        if (hasWideContent(compositor, child)) {
+            return true;
+        }
+        child = cnh->nextSibling;
+    }
+    return false;
+}
+
 [[nodiscard]] bool hasEngagedChainInTree(const PhosphorSurfaceShaders::DecorationProfileTree& tree, const QString& path)
 {
     if (tree.baseline().chain.has_value()) {
@@ -1646,7 +1673,18 @@ void SurfaceDecorationController::populateStageCustomDraw(const Compositor& comp
     bindPackUserTextures(stage, outData);
 }
 
-bool SurfaceDecorationController::ensureChainCacheTexture(CachedChainEntry& entry, const QSize& pixelSize)
+bool SurfaceDecorationController::hasWideStaticBackdrop(const Compositor& compositor, OutputId outputId)
+{
+    WideBackdrop& known = m_wideBackdrops[outputId];
+    if (known.revision != compositor.staticBackdropRevision()) {
+        known.revision = compositor.staticBackdropRevision();
+        known.isWide = compositor.hasWideStaticBackdrop(outputId);
+    }
+    return known.isWide;
+}
+
+bool SurfaceDecorationController::ensureChainCacheTexture(CachedChainEntry& entry, const QSize& pixelSize,
+                                                          const std::optional<ColorImageDescription>& colors)
 {
     if (!m_renderer || !m_renderer->isInitialized() || !m_renderer->device() || !m_renderer->device()->rhi()) {
         return false;
@@ -1654,18 +1692,20 @@ bool SurfaceDecorationController::ensureChainCacheTexture(CachedChainEntry& entr
     if (pixelSize.width() <= 0 || pixelSize.height() <= 0) {
         return false;
     }
-    if (entry.texture && entry.externalId != 0 && entry.texture->pixelSize() == pixelSize) {
+    if (entry.texture && entry.externalId != 0 && entry.texture->pixelSize() == pixelSize
+        && entry.key.colors == colors) {
         return true;
     }
     releaseChainCacheEntry(entry, /*deferDestroy=*/true);
 
     QRhi* const rhi = m_renderer->device()->rhi();
-    entry.texture.reset(rhi->newTexture(QRhiTexture::RGBA8, pixelSize, 1, QRhiTexture::UsedAsTransferSource));
+    entry.texture.reset(rhi->newTexture(colors ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8, pixelSize, 1,
+                                        QRhiTexture::UsedAsTransferSource));
     if (!entry.texture || !entry.texture->create()) {
         entry.texture.reset();
         return false;
     }
-    entry.externalId = m_renderer->registerExternalTexture(entry.texture.get(), rhi->isYUpInFramebuffer());
+    entry.externalId = m_renderer->registerExternalTexture(entry.texture.get(), rhi->isYUpInFramebuffer(), colors);
     if (entry.externalId == 0) {
         entry.texture.reset();
         return false;
@@ -2215,6 +2255,36 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         }
     }
 
+    const OutputHot* const outputHot = compositor.outputs().hot(outputPlan.output);
+    const bool isHdr = outputHot && outputHot->hdrEnabled;
+    // What a chain holds when it keeps the colors of an HDR window. An sRGB window needs no more than sRGB.
+    const std::optional<ColorImageDescription> wideColors =
+        TargetColors::ofPass(outputHot, PassColors::ExtendedSrgb).description();
+    const auto isWideDraw = [&](const QuadDrawItem& item, std::span<const CustomShaderDrawData> customDraws) {
+        const auto isWidePass = [&](std::uint32_t targetId) {
+            return targetId != 0
+                && std::ranges::any_of(framePlan.offscreenPasses, [targetId](const OffscreenPassPlan& pass) {
+                       return pass.targetId == targetId && pass.colors != PassColors::Srgb;
+                   });
+        };
+        if (!isCustomShaderDrawOp(item.op)) {
+            return hasWideColors(item) || isWidePass(item.offscreenTargetId)
+                || m_renderer->externalTextureHasWideColors(item.externalTextureId);
+        }
+        const SurfaceHot* const sh = item.surface.isValid() ? compositor.surfaces().hot(item.surface) : nullptr;
+        if (sh && sh->committed.hasColorDescription && !sh->committed.colorDescription.isDefaultSrgb()) {
+            return true;
+        }
+        if (item.customShaderIndex < 0 || static_cast<std::size_t>(item.customShaderIndex) >= customDraws.size()) {
+            return false;
+        }
+        const CustomShaderDrawData& cd = customDraws[static_cast<std::size_t>(item.customShaderIndex)];
+        return isWidePass(cd.sourceOffscreenTargetId) || isWidePass(cd.backdropOffscreenTargetId)
+            || m_renderer->externalTextureHasWideColors(cd.sourceTextureId)
+            || (cd.useStaticBackdrop && hasWideStaticBackdrop(compositor, outputPlan.output))
+            || std::ranges::any_of(cd.userTextureOffscreenTargets, isWidePass);
+    };
+
     std::uint32_t nextTargetId = surfaceNextOffscreenTargetId(framePlan);
     const std::uint64_t nowNs = m_frameNs;
     const bool idlePaused = m_policy.pauseWhenIdle && m_policy.idleTimeoutMs > 0 && nowNs > m_lastActivityNs
@@ -2572,8 +2642,21 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         }
 
         const int leadingStatic = grp.chain->leadingStaticCount;
-        const ChainCacheKey cacheKey = buildChainCacheKey(compositor, grp.viewId, *grp.chain, grp.canvasPx, grp.framePx,
-                                                          outLogical, effScale, liveStaticBackdropRev);
+        ChainCacheKey cacheKey = buildChainCacheKey(compositor, grp.viewId, *grp.chain, grp.canvasPx, grp.framePx,
+                                                    outLogical, effScale, liveStaticBackdropRev);
+        const bool isWideView = isHdr && hasWideContent(compositor, vh->viewRootNode);
+        // The targets are sRGB until a pack draws highlights or reads a picture that is wide.
+        const auto widensChain = [&](const ResolvedStage& stage) {
+            return isHdr
+                && (stage.effect.usesHighlights
+                    || (!vh->floating && stage.effect.needsBackdrop
+                        && hasWideStaticBackdrop(compositor, outputPlan.output)));
+        };
+        if (isWideView
+            || std::ranges::any_of(std::span(grp.chain->stages).first(static_cast<std::size_t>(leadingStatic)),
+                                   widensChain)) {
+            cacheKey.colors = wideColors;
+        }
 
         const ChainCacheMapKey mapKey{grp.viewId, outputPlan.output};
         auto& cacheEntry = m_chainCaches[mapKey];
@@ -2608,10 +2691,14 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         int startStage = 0;
         std::uint32_t prevStageTargetId = 0;
         std::uint64_t prevStageExternalId = 0;
+        PassColors chainColors = isWideView ? PassColors::ExtendedSrgb : PassColors::Srgb;
 
         if (cacheHit && leadingStatic > 0 && leadingStatic < stageCount) {
             startStage = leadingStatic;
             prevStageExternalId = cacheEntry.externalId;
+            if (cacheKey.colors) {
+                chainColors = PassColors::ExtendedSrgb;
+            }
             ++m_staticPrefixCacheHits;
         } else {
             // Emit base capture OffscreenPassPlan from the complete view subtree (NOT damage-culled draws)
@@ -2620,6 +2707,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             framePlan.offscreenPasses.emplace_back(framePlan.offscreenPasses.get_allocator().resource());
             OffscreenPassPlan& basePass = framePlan.offscreenPasses.back();
             basePass.output = outputPlan.output;
+            basePass.colors = chainColors;
             basePass.cacheNode = vh->viewRootNode;
             basePass.stageKind = PassStageKind::SurfaceDecoration;
             basePass.targetId = baseTargetId;
@@ -2651,6 +2739,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         }
 
         std::uint32_t liveBackdropTargetId = 0;
+        bool isLiveBackdropWide = false;
         if (remainingNeedsBackdrop) {
             if (vh->floating) {
                 // Floating window live backdrop: capture all draws stacked below this view over canvasPx.
@@ -2677,6 +2766,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                     if (belowItem.op == DrawOpKind::Quad3D || !isBehind) {
                         continue;
                     }
+                    isLiveBackdropWide |= isHdr && isWideDraw(belowItem, outputPlan.customShaderDraws);
                     QuadDrawItem copy = belowItem;
                     copy.dstPixels.x -= grp.canvasPx.x;
                     copy.dstPixels.y -= grp.canvasPx.y;
@@ -2703,6 +2793,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                     }
                     bgPass.draws.push_back(copy);
                 }
+                bgPass.colors = isLiveBackdropWide ? PassColors::ExtendedSrgb : PassColors::Srgb;
             } else {
                 // Tiled window fast static backdrop: request Stage 3a static backdrop cache (BACKGROUND + BOTTOM).
                 outputPlan.hasStaticBlur = true;
@@ -2718,7 +2809,8 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         // Prepare GPU cache texture if this miss should populate the static prefix or all-static composite cache.
         std::uint64_t cacheCopyExtId = 0;
         const bool willCachePrefix = (leadingStatic > 0) && !cacheHit;
-        if (willCachePrefix && ensureChainCacheTexture(cacheEntry, QSize(grp.canvasPx.width, grp.canvasPx.height))) {
+        if (willCachePrefix
+            && ensureChainCacheTexture(cacheEntry, QSize(grp.canvasPx.width, grp.canvasPx.height), cacheKey.colors)) {
             cacheCopyExtId = cacheEntry.externalId;
         }
 
@@ -2743,6 +2835,9 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 cd.sourceTextureId = prevStageExternalId;
             }
 
+            if (widensChain(stage) || (vh->floating && stage.effect.needsBackdrop && isLiveBackdropWide)) {
+                chainColors = PassColors::ExtendedSrgb;
+            }
             if (stage.effect.needsBackdrop) {
                 cd.hasBackdrop = true;
                 if (vh->floating && liveBackdropTargetId != 0) {
@@ -2774,6 +2869,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 framePlan.offscreenPasses.emplace_back(framePlan.offscreenPasses.get_allocator().resource());
                 OffscreenPassPlan& stagePass = framePlan.offscreenPasses.back();
                 stagePass.output = outputPlan.output;
+                stagePass.colors = chainColors;
                 stagePass.stageKind = PassStageKind::SurfaceDecoration;
                 stagePass.targetId = stageTargetId;
                 stagePass.pixelWidth = grp.canvasPx.width;
@@ -2839,6 +2935,109 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
 
     endGroup();
     outputPlan.draws = std::move(rebuiltDraws);
+}
+
+std::unique_ptr<QRhiTexture>
+SurfaceDecorationController::renderDecoratedView(Compositor& compositor, ViewId viewId, const ResolvedChain& chain,
+                                                 const OutputFramePlan& outputPlan, const RectI& outputLogical,
+                                                 const RectI& canvasPx, const RectI& framePx, OutputId wideColors)
+{
+    QRhi* const rhi = m_renderer->device()->rhi();
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    const double scale = outputPlan.scale;
+    const std::int32_t pxW = std::max<std::int32_t>(1, canvasPx.width);
+    const std::int32_t pxH = std::max<std::int32_t>(1, canvasPx.height);
+    const RectI localCanvasPx{0, 0, pxW, pxH};
+    const PassColors colors = wideColors.isValid() ? PassColors::ExtendedSrgb : PassColors::Srgb;
+
+    auto texture =
+        std::unique_ptr<QRhiTexture>(rhi->newTexture(wideColors.isValid() ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8,
+                                                     QSize(pxW, pxH), 1, QRhiTexture::UsedAsTransferSource));
+    if (!texture || !texture->create()) {
+        return nullptr;
+    }
+    const std::uint64_t tempExtId = m_renderer->registerExternalTexture(texture.get(), rhi->isYUpInFramebuffer());
+    if (tempExtId == 0) {
+        return nullptr;
+    }
+
+    FramePlan capPlan(std::pmr::get_default_resource());
+    std::uint32_t nextTargetId = 2000u;
+
+    // 1. Base surface + SSD titlebar chrome pass.
+    const std::uint32_t baseTargetId = nextTargetId++;
+    capPlan.offscreenPasses.emplace_back(capPlan.offscreenPasses.get_allocator().resource());
+    OffscreenPassPlan& basePass = capPlan.offscreenPasses.back();
+    basePass.output = outputPlan.output;
+    basePass.colors = colors;
+    basePass.colorOutput = wideColors;
+    basePass.targetId = baseTargetId;
+    basePass.pixelWidth = pxW;
+    basePass.pixelHeight = pxH;
+    basePass.scale = scale;
+    basePass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
+    appendViewSubtreeCaptureDraws(compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, outputLogical, canvasPx, scale,
+                                  basePass.draws);
+    const std::int32_t belowBandPx = windowBelowBandPx(chain, scale);
+    for (QuadDrawItem& item : basePass.draws) {
+        putCornersBelowBand(item, chain, framePx.translated(-canvasPx.x, -canvasPx.y), belowBandPx, scale);
+    }
+
+    const double timeSec = viewTimeSeconds(viewId);
+    std::uint32_t prevTargetId = baseTargetId;
+    const std::size_t stageCount = chain.stages.size();
+    for (std::size_t s = 0; s < stageCount; ++s) {
+        const ResolvedStage& stage = chain.stages[s];
+        const std::uint32_t stageTargetId = nextTargetId++;
+        capPlan.offscreenPasses.emplace_back(capPlan.offscreenPasses.get_allocator().resource());
+        OffscreenPassPlan& stagePass = capPlan.offscreenPasses.back();
+        stagePass.output = outputPlan.output;
+        stagePass.colors = colors;
+        stagePass.colorOutput = wideColors;
+        stagePass.targetId = stageTargetId;
+        stagePass.pixelWidth = pxW;
+        stagePass.pixelHeight = pxH;
+        stagePass.scale = scale;
+        stagePass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (s + 1 == stageCount) {
+            stagePass.copyToExternalTextureId = tempExtId;
+        }
+
+        CustomShaderDrawData cd;
+        populateStageCustomDraw(compositor, viewId, stage, s, canvasPx, framePx, outputPlan, timeSec, 0.0f, 0, cd);
+        cd.blendMode = CustomShaderBlendMode::OpaqueReplace;
+        cd.sourceOffscreenTargetId = prevTargetId;
+        if (stage.effect.needsBackdrop && outputPlan.output.isValid()
+            && m_renderer->hasStaticBackdropTexture(outputPlan.output)) {
+            const float outW = static_cast<float>(std::max<std::int32_t>(1, outputPlan.pixelWidth));
+            const float outH = static_cast<float>(std::max<std::int32_t>(1, outputPlan.pixelHeight));
+            cd.hasBackdrop = true;
+            cd.useStaticBackdrop = true;
+            cd.backdropRect = {
+                static_cast<float>(canvasPx.x) / outW,
+                static_cast<float>(canvasPx.y) / outH,
+                static_cast<float>(canvasPx.width) / outW,
+                static_cast<float>(canvasPx.height) / outH,
+            };
+        }
+
+        QuadDrawItem q;
+        q.op = DrawOpKind::SurfaceChainComposite;
+        q.dstPixels = localCanvasPx;
+        q.opacity = 1.0f;
+        q.opaque = false;
+        q.customShaderIndex = static_cast<std::int32_t>(stagePass.customShaderDraws.size());
+        stagePass.customShaderDraws.push_back(cd);
+        stagePass.draws.push_back(q);
+        prevTargetId = stageTargetId;
+    }
+
+    m_inCapture = true;
+    const bool isDrawn = m_renderer->executeFramePlan(compositor, capPlan, compositor.currentMonotonicNs())
+        && m_renderer->externalTextureCopySerial(tempExtId) > 0;
+    m_inCapture = false;
+    m_renderer->unregisterExternalTexture(tempExtId);
+    return isDrawn ? std::move(texture) : nullptr;
 }
 
 bool SurfaceDecorationController::captureDecoratedComposite(Compositor& compositor, ViewId viewId,
@@ -2911,14 +3110,38 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
     const auto [outFramePx, outCanvasPx] = chainPixels(chain, baseFrameLogical, canvasLogical, outLogical, scale);
     const std::int32_t pxW = std::max<std::int32_t>(1, outCanvasPx.width);
     const std::int32_t pxH = std::max<std::int32_t>(1, outCanvasPx.height);
-    const RectI localCanvasPx{0, 0, pxW, pxH};
-
     const bool immediate = hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::Immediate);
     const bool yInv = rhi->isYUpInFramebuffer();
 
+    // The sRGB picture is for screen captures and for SDR outputs. An animation on an HDR output needs the other
+    // colors.
+    std::vector<OutputId> wideOutputs;
+    if (hasWideContent(compositor, vh->viewRootNode)
+        || std::ranges::any_of(chain.stages,
+                               [](const ResolvedStage& stage) {
+                                   return stage.effect.usesHighlights;
+                               })
+        || (chain.anyNeedsBackdrop && outputId.isValid() && hasWideStaticBackdrop(compositor, outputId))) {
+        std::vector<ColorImageDescription> added;
+        for (const OutputId id : compositor.outputs().ids()) {
+            const OutputHot* const oh = compositor.outputs().hot(id);
+            if (!oh || !oh->enabled || !oh->hdrEnabled) {
+                continue;
+            }
+            const ColorImageDescription colors = *TargetColors::ofPass(oh, PassColors::ExtendedSrgb).description();
+            if (std::ranges::none_of(added, [&](const ColorImageDescription& other) {
+                    return haveSameColors(other, colors);
+                })) {
+                added.push_back(colors);
+                wideOutputs.push_back(id);
+            }
+        }
+    }
+
     // Fast path: copy the live all-static cached composite directly if its full ChainCacheKey matches and
     // its GPU copy has already completed.
-    if (outputId.isValid() && chain.leadingStaticCount == static_cast<int>(chain.stages.size())) {
+    if (wideOutputs.empty() && outputId.isValid()
+        && chain.leadingStaticCount == static_cast<int>(chain.stages.size())) {
         const ChainCacheKey expectedKey = buildChainCacheKey(compositor, viewId, chain, outCanvasPx, outFramePx,
                                                              outLogical, scale, compositor.staticBackdropRevision());
         const ChainCacheMapKey mapKey{viewId, outputId};
@@ -2964,105 +3187,29 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
         }
     }
 
-    // Offscreen capture path: execute the full decoration chain into a fresh owned snapshot texture.
-    m_inCapture = true;
-    auto resetGuard = [&]() {
-        m_inCapture = false;
-    };
-
-    auto snapTex = std::unique_ptr<QRhiTexture>(
-        rhi->newTexture(QRhiTexture::RGBA8, QSize(pxW, pxH), 1, QRhiTexture::UsedAsTransferSource));
-    if (!snapTex || !snapTex->create()) {
-        resetGuard();
+    // Offscreen capture path: execute the full decoration chain into fresh owned snapshot textures.
+    std::unique_ptr<QRhiTexture> picture =
+        renderDecoratedView(compositor, viewId, chain, syntheticOutPlan, outLogical, outCanvasPx, outFramePx, {});
+    if (!picture) {
         return false;
     }
-    const std::uint64_t tempExtId = m_renderer->registerExternalTexture(snapTex.get(), yInv);
-    if (tempExtId == 0) {
-        resetGuard();
-        return false;
+    std::vector<std::pair<OutputId, std::unique_ptr<QRhiTexture>>> widePictures;
+    for (const OutputId id : wideOutputs) {
+        widePictures.emplace_back(
+            id,
+            renderDecoratedView(compositor, viewId, chain, syntheticOutPlan, outLogical, outCanvasPx, outFramePx, id));
     }
-
-    FramePlan capPlan(std::pmr::get_default_resource());
-    std::uint32_t nextTargetId = 2000u;
-
-    // 1. Base surface + SSD titlebar chrome pass.
-    const std::uint32_t baseTargetId = nextTargetId++;
-    capPlan.offscreenPasses.emplace_back(capPlan.offscreenPasses.get_allocator().resource());
-    OffscreenPassPlan& basePass = capPlan.offscreenPasses.back();
-    basePass.output = outputId;
-    basePass.targetId = baseTargetId;
-    basePass.pixelWidth = pxW;
-    basePass.pixelHeight = pxH;
-    basePass.scale = scale;
-    basePass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
-    appendViewSubtreeCaptureDraws(compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, outLogical, outCanvasPx, scale,
-                                  basePass.draws);
-    const std::int32_t belowBandPx = windowBelowBandPx(chain, scale);
-    for (QuadDrawItem& item : basePass.draws) {
-        putCornersBelowBand(item, chain, outFramePx.translated(-outCanvasPx.x, -outCanvasPx.y), belowBandPx, scale);
-    }
-
-    const double timeSec = viewTimeSeconds(viewId);
-    std::uint32_t prevTargetId = baseTargetId;
-    const std::size_t stageCount = chain.stages.size();
-    for (std::size_t s = 0; s < stageCount; ++s) {
-        const ResolvedStage& stage = chain.stages[s];
-        const std::uint32_t stageTargetId = nextTargetId++;
-        capPlan.offscreenPasses.emplace_back(capPlan.offscreenPasses.get_allocator().resource());
-        OffscreenPassPlan& stagePass = capPlan.offscreenPasses.back();
-        stagePass.output = outputId;
-        stagePass.targetId = stageTargetId;
-        stagePass.pixelWidth = pxW;
-        stagePass.pixelHeight = pxH;
-        stagePass.scale = scale;
-        stagePass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (s + 1 == stageCount) {
-            stagePass.copyToExternalTextureId = tempExtId;
-        }
-
-        CustomShaderDrawData cd;
-        populateStageCustomDraw(compositor, viewId, stage, s, outCanvasPx, outFramePx, syntheticOutPlan, timeSec, 0.0f,
-                                0, cd);
-        cd.blendMode = CustomShaderBlendMode::OpaqueReplace;
-        cd.sourceOffscreenTargetId = prevTargetId;
-        if (stage.effect.needsBackdrop && outputId.isValid() && m_renderer->hasStaticBackdropTexture(outputId)) {
-            const float outW = static_cast<float>(std::max<std::int32_t>(1, syntheticOutPlan.pixelWidth));
-            const float outH = static_cast<float>(std::max<std::int32_t>(1, syntheticOutPlan.pixelHeight));
-            cd.hasBackdrop = true;
-            cd.useStaticBackdrop = true;
-            cd.backdropRect = {
-                static_cast<float>(outCanvasPx.x) / outW,
-                static_cast<float>(outCanvasPx.y) / outH,
-                static_cast<float>(outCanvasPx.width) / outW,
-                static_cast<float>(outCanvasPx.height) / outH,
-            };
-        }
-
-        QuadDrawItem q;
-        q.op = DrawOpKind::SurfaceChainComposite;
-        q.dstPixels = localCanvasPx;
-        q.opacity = 1.0f;
-        q.opaque = false;
-        q.customShaderIndex = static_cast<std::int32_t>(stagePass.customShaderDraws.size());
-        stagePass.customShaderDraws.push_back(cd);
-        stagePass.draws.push_back(q);
-        prevTargetId = stageTargetId;
-    }
-
-    const bool execOk = m_renderer->executeFramePlan(compositor, capPlan, compositor.currentMonotonicNs());
-    const bool copiedOk = execOk && (m_renderer->externalTextureCopySerial(tempExtId) > 0);
-    if (copiedOk && immediate) {
+    if (immediate) {
         rhi->finish();
     }
-    m_renderer->unregisterExternalTexture(tempExtId);
-    resetGuard();
-
-    if (!copiedOk) {
-        return false;
-    }
-    const std::uint64_t ownedExtId = m_renderer->adoptOwnedSnapshotTexture(std::move(snapTex), yInv);
+    const std::uint64_t ownedExtId = m_renderer->adoptOwnedSnapshotTexture(std::move(picture), yInv);
     if (ownedExtId == 0) {
         return false;
+    }
+    for (auto& [id, texture] : widePictures) {
+        const OutputHot* const oh = compositor.outputs().hot(id);
+        m_renderer->addWidePicture(ownedExtId, std::move(texture), yInv,
+                                   *TargetColors::ofPass(oh, PassColors::ExtendedSrgb).description());
     }
     outResult.textureId = ownedExtId;
     outResult.canvasRect = canvasLogical;

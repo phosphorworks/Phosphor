@@ -585,6 +585,8 @@ private Q_SLOTS:
     void aCaptureOfAnHdrOutputShowsTheHighlights();
     void whiteIsAsBrightInEachViewOfTheDesktop_data();
     void whiteIsAsBrightInEachViewOfTheDesktop();
+    void anHdrWindowKeepsItsColorInEachViewOfTheDesktop_data();
+    void anHdrWindowKeepsItsColorInEachViewOfTheDesktop();
     void aTiltedMorphThatIsTooLargeForALayerIsSolid();
     void aTiltedMorphShowsThePartFromOutsideTheOutput();
     void aPartOfAWobblyMeshIsTheSameSurface();
@@ -936,6 +938,40 @@ struct MorphPixels
         pumpWayland(client.display, comp, 6);
     }
 };
+
+/// Shows @p view of the desktop 60 ms after its start. @p other is a second workspace.
+bool showDesktopView(MorphPixels& scene, const QString& view, WorkspaceId other)
+{
+    Compositor& comp = scene.comp;
+    if (view == QLatin1String("switch") || view == QLatin1String("peek")) {
+        EffectsConfig fx = comp.effectsConfig();
+        fx.animationsEnabled = true;
+        fx.workspaceSwitchMs = 200;
+        comp.setEffectsConfig(fx);
+    }
+    if (view == QLatin1String("switch")) {
+        comp.activateWorkspace(other);
+        if (comp.workspaceStream().mode != WorkspaceStreamMode::SwitchSlide) {
+            return false;
+        }
+    } else if (view == QLatin1String("overview")) {
+        comp.setWorkspaceOverview(true);
+    } else if (view == QLatin1String("wall")) {
+        comp.setWorkspaceOverview3D(true);
+    } else if (view == QLatin1String("cube")) {
+        comp.setWorkspaceCube(true);
+    } else if (view == QLatin1String("peek")) {
+        comp.setDesktopPeek(true);
+    } else {
+        StripScrollState strip;
+        strip.active = true;
+        comp.setOutputStripScrollState(scene.out, strip);
+    }
+    // The peek fades the windows from its start on, so only its first frame shows them alone.
+    return scene.frame(view == QLatin1String("peek") ? 0 : 60, true)
+        && (comp.isWorkspaceStreamActiveForOutput(scene.out) || comp.isDesktopPeekActive()
+            || comp.activeStripScrollForOutput(scene.out) != nullptr);
+}
 
 using Premultiplied = std::array<double, 4>; ///< Red, green, blue, alpha from 0 to 255
 
@@ -4159,14 +4195,22 @@ void Phase12EffectsTest::aTiltedMorphHidesAFartherWindowAboveIt()
 void Phase12EffectsTest::aTiltedWindowWithOtherColorsIsTilted_data()
 {
     QTest::addColumn<bool>("hdr");
-    QTest::newRow("sdr output") << false;
-    QTest::newRow("hdr output") << true;
+    QTest::addColumn<bool>("isP3");
+    QTest::addColumn<bool>("isSrgbWindow");
+    QTest::newRow("sdr output") << false << false << false;
+    QTest::newRow("hdr output") << true << false << false;
+    QTest::newRow("hdr output with display p3") << true << true << false;
+    QTest::newRow("srgb window on an hdr output") << true << false << true;
+    QTest::newRow("srgb window on an hdr output with display p3") << true << true << true;
 }
 
-/// The shader that converts the colors does not tilt, so the renderer does the two things one after the other.
+/// The shader that converts the colors does not tilt, so the renderer does the two things one after the other. An sRGB
+/// window needs only the shader that tilts, which takes the primaries of the output.
 void Phase12EffectsTest::aTiltedWindowWithOtherColorsIsTilted()
 {
     QFETCH(const bool, hdr);
+    QFETCH(const bool, isP3);
+    QFETCH(const bool, isSrgbWindow);
     MorphPixels scene;
     if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
         QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
@@ -4174,11 +4218,16 @@ void Phase12EffectsTest::aTiltedWindowWithOtherColorsIsTilted()
     QVERIFY(scene.init());
     Compositor& comp = scene.comp;
     QVERIFY(comp.setOutputHdr(scene.out, hdr));
+    if (isP3) {
+        ColorImageDescription& color = comp.outputs().hot(scene.out)->colorDescription;
+        color.primaries = ColorPrimaries::DisplayP3;
+        color.primariesCoords = namedPrimariesCoords(ColorPrimaries::DisplayP3);
+    }
     TestToplevel win;
     QVERIFY(win.map(scene.client, comp, 300, 200, 0xFFB09060u));
     const ViewId vid = comp.views().ids().front();
     SurfaceHot* const sh = comp.surfaces().hot(comp.views().hot(vid)->surface);
-    sh->committed.hasColorDescription = true;
+    sh->committed.hasColorDescription = !isSrgbWindow;
     sh->committed.colorDescription = makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
     QVERIFY(comp.setViewGeometry(vid, RectI{170, 140, 300, 200}, false));
     QVERIFY(scene.frame(0, true));
@@ -5027,31 +5076,7 @@ void Phase12EffectsTest::whiteIsAsBrightInEachViewOfTheDesktop()
     };
     QVERIFY(captureOfScreen(captured));
     const int restInCapture = captured[(std::size_t{240} * 640 + 320) * 4 + 1];
-    if (shown == QLatin1String("switch") || shown == QLatin1String("peek")) {
-        EffectsConfig fx = comp.effectsConfig();
-        fx.animationsEnabled = true;
-        fx.workspaceSwitchMs = 200;
-        comp.setEffectsConfig(fx);
-    }
-    if (shown == QLatin1String("switch")) {
-        comp.activateWorkspace(workspaces[1]);
-        QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::SwitchSlide);
-    } else if (shown == QLatin1String("overview")) {
-        comp.setWorkspaceOverview(true);
-    } else if (shown == QLatin1String("wall")) {
-        comp.setWorkspaceOverview3D(true);
-    } else if (shown == QLatin1String("cube")) {
-        comp.setWorkspaceCube(true);
-    } else if (shown == QLatin1String("peek")) {
-        comp.setDesktopPeek(true);
-    } else {
-        StripScrollState strip;
-        strip.active = true;
-        comp.setOutputStripScrollState(scene.out, strip);
-    }
-    QVERIFY(scene.frame(60, true));
-    QVERIFY(comp.isWorkspaceStreamActiveForOutput(scene.out) || comp.isDesktopPeekActive()
-            || comp.activeStripScrollForOutput(scene.out) != nullptr);
+    QVERIFY(showDesktopView(scene, shown, workspaces[1]));
     const QImage image = scene.picture();
     int brightest = 0;
     int sameAsAtRest = 0;
@@ -5070,6 +5095,78 @@ void Phase12EffectsTest::whiteIsAsBrightInEachViewOfTheDesktop()
     QCOMPARE_GT(sameInCapture, 640 * 480 / 20);
     QVERIFY(isGray || brightest <= rest + 1); // The overview has lines that are brighter than gray.
     QCOMPARE_GT(sameAsAtRest, 640 * 480 / 20);
+    win.destroy();
+}
+
+void Phase12EffectsTest::anHdrWindowKeepsItsColorInEachViewOfTheDesktop_data()
+{
+    QTest::addColumn<QString>("shown");
+    QTest::addColumn<bool>("isTranslucent");
+    QTest::addColumn<bool>("isP3");
+    for (const char* const shown : {"switch", "overview", "wall", "cube", "peek", "strip"}) {
+        QTest::addRow("%s", shown) << QString::fromLatin1(shown) << false << false;
+        QTest::addRow("%s, translucent", shown) << QString::fromLatin1(shown) << true << false;
+        QTest::addRow("%s on a Display P3 output", shown) << QString::fromLatin1(shown) << false << true;
+    }
+}
+
+void Phase12EffectsTest::anHdrWindowKeepsItsColorInEachViewOfTheDesktop()
+{
+    QFETCH(const QString, shown);
+    QFETCH(const bool, isTranslucent);
+    QFETCH(const bool, isP3);
+    MorphPixels scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+    }
+    QVERIFY(scene.init());
+    Compositor& comp = scene.comp;
+    QVERIFY(comp.setOutputHdr(scene.out, true));
+    if (isP3) {
+        ColorImageDescription& color = comp.outputs().hot(scene.out)->colorDescription;
+        color.primaries = ColorPrimaries::DisplayP3;
+        color.primariesCoords = namedPrimariesCoords(ColorPrimaries::DisplayP3);
+    }
+    std::vector<WorkspaceId> workspaces = comp.workspaces().ids();
+    while (workspaces.size() < 4) {
+        workspaces.push_back(comp.createWorkspace());
+        QVERIFY(workspaces.back().isValid());
+    }
+    // The ground of the overview, which shows through a translucent window.
+    comp.setBackgroundColor({0.03f, 0.04f, 0.07f, 1.0f});
+    DecorationStyle style = comp.decorationStyle();
+    style.desktopColor = {0.03f, 0.04f, 0.07f, 1.0f};
+    style.accentColor = {0.03f, 0.04f, 0.07f, 1.0f};
+    style.shadeColor = {0.03f, 0.04f, 0.07f, 0.0f};
+    comp.setDecorationStyle(style);
+    // An orange that is brighter than the white of SDR.
+    TestToplevel win;
+    QVERIFY(win.map(scene.client, comp, 640, 480, isTranslucent ? 0x80584430u : 0xFFB08860u));
+    QVERIFY(comp.setViewGeometry(comp.views().ids().front(), RectI{0, 0, 640, 480}, false));
+    for (const SurfaceId id : comp.surfaces().ids()) {
+        comp.surfaces().hot(id)->committed.hasColorDescription = true;
+        comp.surfaces().hot(id)->committed.colorDescription =
+            makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
+    }
+    QVERIFY(scene.frame(0, true));
+    const QColor rest = scene.picture().pixelColor(320, 240);
+    QVERIFY(showDesktopView(scene, shown, workspaces[1]));
+    const QImage image = scene.picture();
+    int same = 0;
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            const QColor now = image.pixelColor(x, y);
+            same += std::abs(now.red() - rest.red()) <= 1 && std::abs(now.green() - rest.green()) <= 1
+                    && std::abs(now.blue() - rest.blue()) <= 1
+                ? 1
+                : 0;
+        }
+    }
+    QVERIFY2(same > 640 * 480 / 20,
+             qPrintable(QStringLiteral("%1 pixels have the color %2, the middle has %3")
+                            .arg(same)
+                            .arg(rest.name(), image.pixelColor(320, 240).name())));
+    QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
     win.destroy();
 }
 
