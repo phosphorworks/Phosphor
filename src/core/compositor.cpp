@@ -2417,7 +2417,7 @@ void Compositor::destroySurface(SurfaceId id)
             m_foreignToplevel.onViewClosed(unmappedView);
             m_extImageCopyCapture.onViewClosed(unmappedView);
             if (m_input.activeView() == unmappedView) {
-                focusTopmostMappedView();
+                focusTopmostMappedView(focusHeirOf(unmappedView));
             }
             if (m_placementObserver.onViewUnmapped) {
                 m_placementObserver.onViewUnmapped(m_placementObserver.userData, unmappedView);
@@ -2791,6 +2791,7 @@ bool Compositor::commitSurface(SurfaceId id)
     if (XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(sh->xdgSurface)) {
         if (XdgToplevelHot* const tl = xdg->toplevel.isValid() ? m_xdgToplevels.hot(xdg->toplevel) : nullptr) {
             tl->committedAfterCreate = true;
+            tl->wasModal = tl->wasModal && isNullBufferCommit;
         }
         if (isNullBufferCommit) {
             // A reset that is queued after another one discards the requests that came between them.
@@ -4096,7 +4097,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     m_foreignToplevel.onViewClosed(tl->view);
                     m_extImageCopyCapture.onViewClosed(tl->view);
                     if (m_input.activeView() == tl->view) {
-                        focusTopmostMappedView();
+                        focusTopmostMappedView(focusHeirOf(tl->view));
                     }
                     if (m_placementObserver.onViewUnmapped) {
                         m_placementObserver.onViewUnmapped(m_placementObserver.userData, tl->view);
@@ -5584,6 +5585,7 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
     }
     const ViewId viewId = tl->view;
     const bool wasActive = (m_input.activeView() == viewId);
+    const ViewId heir = focusHeirOf(viewId);
     bool wasMapped = false;
     if (const ViewHot* const vh = m_views.hot(viewId); vh && vh->mapped) {
         (void)spawnCloseGhostIfEligible(viewId);
@@ -5683,7 +5685,7 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
     m_views.erase(viewId);
     m_xdgToplevels.erase(id);
     if (wasActive || m_input.activeView() == viewId) {
-        focusTopmostMappedView();
+        focusTopmostMappedView(heir);
     }
 }
 
@@ -8058,10 +8060,15 @@ SurfaceId Compositor::topOrOverlayLayerSurfaceAt(double globalX, double globalY,
     return hitTestLayer(m_layerTop);
 }
 
-void Compositor::focusTopmostMappedView()
+void Compositor::focusTopmostMappedView(ViewId heir)
 {
     // The compositor chooses here, also when the user closed a window.
     const UserAct userActs(*this, false);
+    if (isViewVisibleOnActiveWorkspace(heir)) {
+        raiseView(heir);
+        focusView(heir);
+        return;
+    }
     // The window that came to the front last, and not one that only stays above.
     for (auto it = m_raiseOrder.rbegin(); it != m_raiseOrder.rend(); ++it) {
         if (isViewVisibleOnActiveWorkspace(*it)) {
@@ -8219,8 +8226,80 @@ bool Compositor::showAndFocusView(ViewId viewId)
     return true;
 }
 
+ViewId Compositor::focusTargetOf(ViewId viewId) const
+{
+    return isViewVisibleOnActiveWorkspace(viewId) ? lastModalDialogOf(viewId) : viewId;
+}
+
+ViewId Compositor::lastModalDialogOf(ViewId viewId) const
+{
+    ViewId target = viewId;
+    for (int depth = 0; depth < MaxParentDepth; ++depth) {
+        // The dialog that came to the front last, when the window has more than one.
+        const auto dialog = std::find_if(m_raiseOrder.crbegin(), m_raiseOrder.crend(), [this, target](ViewId id) {
+            return isModalView(id) && parentViewOf(id) == target && canTakeFocus(id);
+        });
+        if (dialog == m_raiseOrder.crend()) {
+            break;
+        }
+        // An X11 client can make a ring of parents.
+        if (*dialog == viewId) {
+            return viewId;
+        }
+        target = *dialog;
+    }
+    return target;
+}
+
+bool Compositor::canKeepFocus(ViewId viewId) const
+{
+    return canTakeFocus(viewId) && focusTargetOf(viewId) == viewId;
+}
+
+bool Compositor::isModalView(ViewId viewId) const
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    const XdgToplevelHot* const tl = vh ? m_xdgToplevels.hot(vh->toplevel) : nullptr;
+    return tl && tl->isModal;
+}
+
+ViewId Compositor::windowBlockedBy(ViewId viewId) const
+{
+    return isModalView(viewId) ? parentViewOf(viewId) : ViewId{};
+}
+
+ViewId Compositor::focusHeirOf(ViewId closing) const
+{
+    const ViewHot* const vh = m_views.hot(closing);
+    const XdgToplevelHot* const tl = vh ? m_xdgToplevels.hot(vh->toplevel) : nullptr;
+    return tl && tl->wasModal ? parentViewOf(closing) : windowBlockedBy(closing);
+}
+
+bool Compositor::isBlockedByActiveView(ViewId viewId) const
+{
+    ViewId window = windowBlockedBy(activeView());
+    for (int depth = 0; window.isValid() && depth < MaxParentDepth; ++depth) {
+        if (window == viewId) {
+            return true;
+        }
+        window = windowBlockedBy(window);
+    }
+    return false;
+}
+
+void Compositor::answerBlockedWindows()
+{
+    ViewId window = windowBlockedBy(activeView());
+    for (int depth = 0; window.isValid() && depth < MaxParentDepth; ++depth) {
+        (void)setViewUrgent(window, false);
+        window = windowBlockedBy(window);
+    }
+}
+
 void Compositor::focusView(ViewId viewId)
 {
+    // The client ignores the input of a window with a modal dialog.
+    viewId = focusTargetOf(viewId);
     // During a session lock, this records the active view. The keyboard stays with the lock surface that has it, and
     // setSessionLocked() gives the view the rest.
     const bool suppressWaylandKb =
@@ -8354,6 +8433,7 @@ void Compositor::focusView(ViewId viewId)
     if (wasUrgent && m_views.alive(viewId) && m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
+    answerBlockedWindows();
 }
 
 void Compositor::moveActiveViewToAdjacentWorkspace(WorkspaceDirection direction)
@@ -8440,7 +8520,7 @@ bool Compositor::focusLastView()
     }
     const bool fromLayer = layerGivesKeyboardBack();
     const auto it = std::find_if(m_focusHistory.cbegin(), m_focusHistory.cend(), [this, fromLayer](ViewId id) {
-        return (fromLayer || id != activeView()) && canTakeFocus(id);
+        return (fromLayer || id != activeView()) && canKeepFocus(id);
     });
     if (it == m_focusHistory.cend()) {
         return false;
@@ -8494,6 +8574,22 @@ const WindowSwitch& Compositor::windowSwitch()
     if (!run.active) {
         return run;
     }
+    for (auto& [window, dialog] : run.standIns) {
+        // The dialog closed or is minimized, so its window takes the place back, or the next dialog of the window does.
+        const ViewId shown = lastModalDialogOf(window);
+        if (shown == dialog || !canSwitchTo(shown)) {
+            continue;
+        }
+        const ViewId before = std::exchange(dialog, shown);
+        const auto place = std::ranges::find(run.views, before);
+        if (place == run.views.end() || std::ranges::contains(run.views, shown)) {
+            continue;
+        }
+        *place = shown;
+        if (canSwitchTo(before)) {
+            run.views.push_back(before);
+        }
+    }
     const auto before = static_cast<std::size_t>(std::count_if(
         run.views.cbegin(), run.views.cbegin() + static_cast<std::ptrdiff_t>(run.current), [this](ViewId id) {
             return canSwitchTo(id);
@@ -8528,9 +8624,16 @@ bool Compositor::stepWindowSwitch(int step, bool sameApp)
             return cold ? std::string_view(cold->appId) : std::string_view();
         };
         const auto add = [&](ViewId id) {
-            if (canSwitchTo(id) && (!sameApp || appOf(id) == appOf(activeView()))
-                && std::find(run.views.cbegin(), run.views.cend(), id) == run.views.cend()) {
-                run.views.push_back(id);
+            if (!canSwitchTo(id) || (sameApp && appOf(id) != appOf(activeView()))) {
+                return;
+            }
+            // A modal dialog takes the place of its window, as in KWin. The choice of the window gives it the focus.
+            const ViewId shown = lastModalDialogOf(id);
+            if (shown != id) {
+                run.standIns.push_back({.window = id, .dialog = shown});
+            }
+            if (std::find(run.views.cbegin(), run.views.cend(), shown) == run.views.cend()) {
+                run.views.push_back(shown);
             }
         };
         std::for_each(m_focusHistory.cbegin(), m_focusHistory.cend(), add);
@@ -8646,7 +8749,8 @@ bool Compositor::focusAdjacentView(int step)
     }
     std::vector<ViewId> order;
     for (const ViewId id : m_stackingOrder) {
-        if (canTakeFocus(id)) {
+        // A window with a modal dialog gives the focus to the dialog, which has its own step.
+        if (canKeepFocus(id)) {
             order.push_back(id);
         }
     }
@@ -8673,7 +8777,7 @@ bool Compositor::focusViewInDirection(WorkspaceDirection direction)
     }
 
     auto isCandidate = [this](ViewId vid) {
-        return canTakeFocus(vid);
+        return canKeepFocus(vid);
     };
 
     auto effectiveRect = [this](ViewId vid) -> RectI {
@@ -9476,7 +9580,7 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
             if (focusTargetView.isValid()) {
                 // The active window can be without the keyboard. It gets it back when the pointer comes from the
                 // desktop or a panel, but not for a motion inside the window.
-                if (m_input.activeView() != focusTargetView
+                if (m_input.activeView() != focusTargetOf(focusTargetView)
                     || (((sendMotion && entersView) || m_pendingFfmView == focusTargetView)
                         && layerGivesKeyboardBack())) {
                     wantChange = true;
@@ -9533,7 +9637,7 @@ void Compositor::applyDeferredFocusTarget(ViewId target, bool clearFocus, bool b
             focusView(ViewId{});
         }
     } else if (target.isValid() && m_views.alive(target)
-               && (m_input.activeView() != target || (byMotion && layerGivesKeyboardBack()))) {
+               && (m_input.activeView() != focusTargetOf(target) || (byMotion && layerGivesKeyboardBack()))) {
         focusView(target);
         if (m_input.raiseOnFocus()) {
             raiseView(target);
@@ -10214,7 +10318,9 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                             raiseView(decView);
                         }
                         if (hitGh->activeView != hitTabView) {
+                            const bool prevInPointerUpdate = std::exchange(m_inPointerFocusUpdate, true);
                             (void)activateTabInGroup(hitTabGroup, hitTabView);
+                            m_inPointerFocusUpdate = prevInPointerUpdate;
                         } else {
                             const bool prevInPointerUpdate = m_inPointerFocusUpdate;
                             m_inPointerFocusUpdate = true;
@@ -10254,7 +10360,9 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                     raiseView(tabOwnerView);
                 }
                 if (hitGh->activeView != hitTabView) {
+                    const bool prevInPointerUpdate = std::exchange(m_inPointerFocusUpdate, true);
                     (void)activateTabInGroup(hitTabGroup, hitTabView);
+                    m_inPointerFocusUpdate = prevInPointerUpdate;
                 } else {
                     const bool prevInPointerUpdate = m_inPointerFocusUpdate;
                     m_inPointerFocusUpdate = true;
@@ -15919,6 +16027,9 @@ bool Compositor::setViewUrgent(ViewId viewId, bool urgent)
     if (vh->urgent == urgent) {
         return true;
     }
+    if (urgent && isBlockedByActiveView(viewId)) {
+        return false;
+    }
     vh->urgent = urgent;
     ++vh->titlebarCacheRevision;
     if (vh->tabGroup.isValid()) {
@@ -19215,6 +19326,7 @@ void Compositor::setToplevelParent(XdgToplevelId childToplevel, XdgToplevelId pa
     }
     releaseTiledStates(view);
     syncViewTiledStates(view);
+    answerBlockedWindows();
 }
 
 void Compositor::setToplevelDialog(XdgToplevelId toplevelId, bool isDialog)
@@ -19237,10 +19349,14 @@ void Compositor::setToplevelDialog(XdgToplevelId toplevelId, bool isDialog)
     syncViewTiledStates(view);
 }
 
-void Compositor::setToplevelModal(XdgToplevelId toplevelId, bool isModal)
+void Compositor::setToplevelModal(XdgToplevelId toplevelId, bool isModal, bool roleEnds)
 {
     XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
-    if (!tl || tl->isModal == isModal) {
+    if (!tl) {
+        return;
+    }
+    tl->wasModal = roleEnds && tl->isModal;
+    if (tl->isModal == isModal) {
         return;
     }
     tl->isModal = isModal;
@@ -19252,6 +19368,7 @@ void Compositor::setToplevelModal(XdgToplevelId toplevelId, bool isModal)
     }
     releaseTiledStates(view);
     syncViewTiledStates(view);
+    answerBlockedWindows();
 }
 
 void Compositor::setToplevelIcon(XdgToplevelId toplevelId, ToplevelIconData icon)
@@ -19397,6 +19514,7 @@ void Compositor::setForeignParent(XdgToplevelId childToplevel, XdgToplevelId par
     }
     releaseTiledStates(view);
     syncViewTiledStates(view);
+    answerBlockedWindows();
 }
 
 void Compositor::clearForeignParent(XdgToplevelId childToplevel, XdgToplevelId expectedParent)
@@ -21759,14 +21877,18 @@ void Compositor::injectTabletToolTip(std::uint32_t toolId, bool down, std::uint3
         ViewId tab;
         if (tabIndicatorUnder(m_input.pointerX(), m_input.pointerY(), hitSurf, hitView, tabGroup, tab)) {
             // The pen has no surface here, as over a title bar. A tap shows the tab.
+            const bool prevInPointerUpdate = std::exchange(m_inPointerFocusUpdate, true);
             (void)activateTabInGroup(tabGroup, tab);
+            m_inPointerFocusUpdate = prevInPointerUpdate;
             hitView = tab;
         }
         if (!m_sessionLocked && hitView.isValid()) {
             if (m_input.raiseOnClick()) {
                 raiseView(hitView);
             }
+            const bool prevInPointerUpdate = std::exchange(m_inPointerFocusUpdate, true);
             focusView(hitView);
+            m_inPointerFocusUpdate = prevInPointerUpdate;
         } else if (m_sessionLocked) {
             if (const SurfaceHot* const sh = m_surfaces.hot(hitSurf); sh && sh->role == SurfaceRole::SessionLock) {
                 m_wlSeat.setKeyboardFocus(hitSurf);

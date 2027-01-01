@@ -5410,7 +5410,7 @@ Result: boolean. True.
 | --- | --- |
 | `NO_WINDOW` | There is no such window, or no window is active. |
 | `INVALID_ARG` | A property has a different name or a value that is not possible. |
-| `NOT_SUPPORTED` | The window has no content yet, window rules cannot change it, it decides about its border itself, or it has the focus and cannot be urgent. |
+| `NOT_SUPPORTED` | The window has no content yet, window rules cannot change it, it decides about its border itself, or it or its modal dialog has the focus, so it cannot be urgent. |
 
 The value is temporary. While the session is locked, the call fails.
 

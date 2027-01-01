@@ -410,6 +410,9 @@ struct XdgToplevelHot
     bool lastConfiguredTiled = false;
     bool isDialog = false;
     bool isModal = false;
+    /// The dialog was modal when its role ended. A client ends the role just before it closes the window. The next
+    /// commit that does not remove the content ends this state, because the window goes on without the role.
+    bool wasModal = false;
     bool autoFloatedByDialog = false;
     /// True once wl_surface.commit has been called at least once after xdg_toplevel creation.
     bool committedAfterCreate = false;
@@ -1366,6 +1369,13 @@ struct WindowSwitch
     std::uint32_t heldMods = 0; ///< The switch ends when the user releases one of these modifiers
     OutputId output; ///< The output that shows the switcher
     std::vector<ViewId> views; ///< The last used window first
+    /// A modal dialog that is in `views` at the place of the window that it blocks
+    struct StandIn
+    {
+        ViewId window;
+        ViewId dialog;
+    };
+    std::vector<StandIn> standIns;
     std::size_t current = 0;
 };
 
@@ -2327,7 +2337,8 @@ public:
                                       ViewId* outView = nullptr, ViewId excludeView = {}) const noexcept;
 
     /// Set the active view (updates XDG_TOPLEVEL_STATE_ACTIVATED and keyboard focus). During a session lock, this
-    /// only records the view, and the unlock updates the clients.
+    /// only records the view, and the unlock updates the clients. A window with an open modal dialog gives the focus to
+    /// the dialog, see focusTargetOf().
     void focusView(ViewId viewId);
     /// Bring a window to the front and focus it. A minimized window, a hidden tab and a window on another workspace
     /// show first. False when there is no such window.
@@ -2832,7 +2843,8 @@ public:
     /// True when @p viewId renders its tab group as an integrated SSD titlebar tab strip.
     [[nodiscard]] bool hasIntegratedSsdTabStrip(ViewId viewId) const noexcept;
 
-    /// Mark or clear the urgent attention flag on @p viewId, updating titlebar chrome and tab indicators.
+    /// Mark or clear the urgent attention flag on @p viewId, updating titlebar chrome and tab indicators. False when
+    /// there is no such window, and for a mark on a window that the active modal dialog blocks: the user is there.
     bool setViewUrgent(ViewId viewId, bool urgent);
 
     /// Emit the indicator of the tabs of @p group, shifted by (@p shiftX, @p shiftY). An offscreen pass has no blur, so
@@ -3531,7 +3543,12 @@ public:
                                         bool byUserAction);
     void setToplevelParent(XdgToplevelId childToplevel, XdgToplevelId parentToplevel);
     void setToplevelDialog(XdgToplevelId toplevelId, bool isDialog);
-    void setToplevelModal(XdgToplevelId toplevelId, bool isModal);
+    /// @p roleEnds tells that the client did not ask for the end of the modal state, but ended the role of the dialog.
+    void setToplevelModal(XdgToplevelId toplevelId, bool isModal, bool roleEnds = false);
+    /// The window that the modal dialog @p viewId blocks. It is not valid for each other window.
+    [[nodiscard]] ViewId windowBlockedBy(ViewId viewId) const;
+    /// True when the active window is a modal dialog of @p viewId, or a modal dialog of such a dialog.
+    [[nodiscard]] bool isBlockedByActiveView(ViewId viewId) const;
     [[nodiscard]] bool isEffectiveDialog(XdgToplevelId toplevelId) const noexcept;
     void setToplevelIcon(XdgToplevelId toplevelId, ToplevelIconData icon);
     void setToplevelTag(XdgToplevelId toplevelId, std::string_view tag);
@@ -3969,7 +3986,8 @@ private:
     void updateAccessibilityZoomForPointer(double globalX, double globalY, bool notify = true) noexcept;
     void notifyAccessibilityChanged() noexcept;
     void clampPointerToOutputs(double& globalX, double& globalY) const noexcept;
-    void focusTopmostMappedView();
+    /// A valid @p heir, a window that the user can see, comes first.
+    void focusTopmostMappedView(ViewId heir = {});
     void sendToplevelActivation(XdgToplevelId toplevelId, bool activated);
     /// Tell a window that it is active or no longer active. During a session lock, the unlock does it.
     void sendViewActivation(ViewId viewId, bool activated);
@@ -4434,6 +4452,18 @@ private:
     void handleWindowSwitchKey(std::uint32_t evdevKeycode, std::uint32_t mods, std::uint64_t nowNs);
     void windowSwitchChanged();
     [[nodiscard]] bool canTakeFocus(ViewId viewId) const;
+    /// The window that gets the focus for @p viewId: the last one in the chain of its open modal dialogs, or the window
+    /// itself. A dialog that the user cannot see does not count.
+    [[nodiscard]] ViewId focusTargetOf(ViewId viewId) const;
+    /// As focusTargetOf(), also for a window that is minimized.
+    [[nodiscard]] ViewId lastModalDialogOf(ViewId viewId) const;
+    /// True when the focus can go to the window and not to a dialog of it.
+    [[nodiscard]] bool canKeepFocus(ViewId viewId) const;
+    [[nodiscard]] bool isModalView(ViewId viewId) const;
+    /// The window of the modal dialog @p closing, which gets the focus back.
+    [[nodiscard]] ViewId focusHeirOf(ViewId closing) const;
+    /// The windows that the active modal dialog blocks no longer ask for attention. The user is there with the dialog.
+    void answerBlockedWindows();
     /// Move the active window one workspace forward or back, and go there with it.
     void moveActiveViewToAdjacentWorkspace(WorkspaceDirection direction);
     ViewId m_unmappingXwaylandView;

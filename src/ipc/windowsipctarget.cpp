@@ -768,10 +768,12 @@ bool WindowsIpcTarget::setProperties(const QString& windowId, const QVariantMap&
         return fail(PhosphorIpc::ErrorCode::NotSupported,
                     QStringLiteral("The window decides about its title bar and border itself: %1").arg(windowId));
     }
-    if (change->urgent == std::optional(std::optional(true)) && m_compositor->activeView() == vid) {
+    if (change->urgent == std::optional(std::optional(true))
+        && (m_compositor->activeView() == vid || m_compositor->isBlockedByActiveView(vid))) {
         return fail(
             PhosphorIpc::ErrorCode::NotSupported,
-            QStringLiteral("The window has the focus already, so it cannot ask for attention: %1").arg(windowId));
+            QStringLiteral("The window or its modal dialog has the focus already, so it cannot ask for attention: %1")
+                .arg(windowId));
     }
     const WindowProperties before = m_placement ? m_placement->windowProperties(vid) : WindowProperties{};
     WindowProperties next = before;

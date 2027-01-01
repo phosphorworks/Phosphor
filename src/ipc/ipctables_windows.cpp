@@ -201,7 +201,7 @@ namespace {
             result("True."),
             {noWindow(), invalidArgument("A property has a different name or a value that is not possible."),
              notSupported("The window has no content yet, window rules cannot change it, it decides about its border "
-                          "itself, or it has the focus and cannot be urgent.")},
+                          "itself, or it or its modal dialog has the focus, so it cannot be urgent.")},
             Temporary),
         function("setPrivate", Refused, "Hides a window from screen capture, or shows it again.",
                  {window(), argument("isPrivate", "True hides it.")}, result("True."),
