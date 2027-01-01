@@ -7,13 +7,6 @@
     "PrepareOrder": 10,
     "Pages": [
         {
-            "Id": "outputs",
-            "Name": "Outputs",
-            "Icon": "screen",
-            "Keywords": ["output", "monitor", "display", "resolution", "scale", "transform", "position", "vrr", "tearing", "hdr", "edid", "mirror", "primary", "profile", "night light", "modeline"],
-            "Anchors": ["vrrMode", "allowTearing", "hdr", "sdrBrightness", "monitorArrangement", "displayProfiles", "connectedOutputs", "savedOutputs"]
-        },
-        {
             "Id": "keyboard",
             "Name": "Keyboard",
             "Icon": "keyboard",
@@ -127,8 +120,8 @@
             "Name": "System and compatibility",
             "Icon": "gpu",
             "Visibility": "AdvancedOnly",
-            "Keywords": ["gpu", "scanout", "sync", "vfr", "validate", "schema", "import", "export", "watch", "reload"],
-            "Anchors": ["primaryGpu", "directScanout", "explicitSync", "vfrIdle", "configManagement", "configWatchReload", "validateConfig"]
+            "Keywords": ["gpu", "sync", "validate", "schema", "import", "export", "watch", "reload"],
+            "Anchors": ["primaryGpu", "explicitSync", "configManagement", "configWatchReload", "validateConfig"]
         },
         {
             "Id": "about",
@@ -138,6 +131,17 @@
         }
     ],
     "PageAliases": {
+        "phosphor:outputs": "placement:screens#phosphor:monitorArrangement",
+        "phosphor:outputs#monitorArrangement": "placement:screens#phosphor:monitorArrangement",
+        "phosphor:outputs#vrrMode": "placement:screens#phosphor:vrrMode",
+        "phosphor:outputs#allowTearing": "placement:screens#phosphor:allowTearing",
+        "phosphor:outputs#hdr": "placement:screens#phosphor:hdr",
+        "phosphor:outputs#sdrBrightness": "placement:screens#phosphor:sdrBrightness",
+        "phosphor:outputs#displayProfiles": "placement:screens#phosphor:displayProfiles",
+        "phosphor:outputs#connectedOutputs": "placement:screens#phosphor:connectedOutputs",
+        "phosphor:outputs#savedOutputs": "placement:screens#phosphor:savedOutputs",
+        "phosphor:compatibility#directScanout": "placement:screens#phosphor:directScanout",
+        "phosphor:compatibility#vfrIdle": "placement:screens#phosphor:vfrIdle",
         "phosphor:input": "phosphor:pointer",
         "phosphor:input#focusPolicy": "phosphor:focus#focusPolicy",
         "phosphor:input#raiseOnClick": "phosphor:focus#raiseOnClick",
@@ -183,15 +187,49 @@
             "TargetVersion": 1,
             "Name": "Screens",
             "Keywords": ["night light", "monitor"]
+        },
+        {
+            "Id": "screensArrange",
+            "Target": "placement:screens",
+            "Slot": "tabs",
+            "TargetVersion": 1,
+            "Name": "Size and position",
+            "Order": 30,
+            "Keywords": ["output", "monitor", "display", "resolution", "scale", "transform", "position", "vrr", "tearing", "edid", "mirror", "primary", "profile", "modeline"],
+            "Anchors": ["monitorArrangement", "primaryScreen", "allowTearing", "connectedOutputs", "screenEnabled", "screenMode", "customMode", "screenScale", "screenRotation", "screenPosition", "screenMirror", "vrrMode", "directScanout", "vfrIdle", "newScreenPosition", "newScreenScale", "displayProfiles", "savedOutputs"]
+        },
+        {
+            "Id": "screensColor",
+            "Target": "placement:screens",
+            "Slot": "tabs",
+            "TargetVersion": 1,
+            "Name": "Color",
+            "Order": 40,
+            "Keywords": ["monitor", "display", "hdr", "brightness", "luminance"],
+            "Anchors": ["hdr", "sdrBrightness", "luminanceRange"]
         }
     ],
     "Search": [
-        {"Page": "outputs", "Anchor": "vrrMode", "Title": "Variable refresh rate", "Keywords": ["vrr", "freesync", "adaptive sync", "refresh"]},
-        {"Page": "outputs", "Anchor": "allowTearing", "Title": "Allow tearing", "Keywords": ["tearing", "vsync", "async flip", "latency"]},
-        {"Page": "outputs", "Anchor": "hdr", "Title": "HDR output", "Keywords": ["hdr", "pq", "brightness", "color"]},
-        {"Page": "outputs", "Anchor": "monitorArrangement", "Title": "Monitor arrangement", "Keywords": ["arrange", "monitor", "position", "layout", "drag", "snap"]},
-        {"Page": "outputs", "Anchor": "displayProfiles", "Title": "Display profiles and new monitors", "Keywords": ["profile", "dock", "laptop", "fallback", "mirror", "hotplug"]},
-        {"Page": "outputs", "Anchor": "savedOutputs", "Title": "Saved output configurations", "Keywords": ["output", "monitor", "edid", "persist", "layout"]},
+        {"Extension": "screensArrange", "Anchor": "monitorArrangement", "Title": "Screen arrangement", "Keywords": ["arrange", "monitor", "position", "layout", "drag", "snap"]},
+        {"Extension": "screensArrange", "Anchor": "primaryScreen", "Title": "Primary screen", "Keywords": ["monitor", "main", "output"]},
+        {"Extension": "screensArrange", "Anchor": "allowTearing", "Title": "Tearing in fullscreen apps", "Keywords": ["tearing", "vsync", "async flip", "latency"]},
+        {"Extension": "screensArrange", "Anchor": "screenEnabled", "Title": "Enable screen", "Keywords": ["monitor", "output", "turn off", "disable"]},
+        {"Extension": "screensArrange", "Anchor": "screenMode", "Title": "Resolution and refresh rate", "Keywords": ["monitor", "mode", "hz", "pixels"]},
+        {"Extension": "screensArrange", "Anchor": "customMode", "Title": "Custom resolution", "Keywords": ["modeline", "mode", "hz"]},
+        {"Extension": "screensArrange", "Anchor": "screenScale", "Title": "Scale", "Keywords": ["monitor", "zoom", "hidpi", "dpi", "fractional"]},
+        {"Extension": "screensArrange", "Anchor": "screenRotation", "Title": "Rotation", "Keywords": ["monitor", "transform", "portrait", "flip"]},
+        {"Extension": "screensArrange", "Anchor": "screenPosition", "Title": "Position", "Keywords": ["monitor", "arrange", "x", "y"]},
+        {"Extension": "screensArrange", "Anchor": "screenMirror", "Title": "Mirroring", "Keywords": ["monitor", "clone", "duplicate", "projector"]},
+        {"Extension": "screensArrange", "Anchor": "vrrMode", "Title": "Variable refresh rate", "Keywords": ["vrr", "freesync", "adaptive sync", "refresh"]},
+        {"Extension": "screensArrange", "Anchor": "directScanout", "Title": "Direct scanout", "Keywords": ["gpu", "scanout", "plane", "fullscreen"]},
+        {"Extension": "screensArrange", "Anchor": "vfrIdle", "Title": "Lower frame rate when idle", "Keywords": ["vfr", "power", "battery", "idle"]},
+        {"Extension": "screensArrange", "Anchor": "newScreenPosition", "Title": "Default position", "Keywords": ["new monitor", "fallback", "hotplug", "mirror"]},
+        {"Extension": "screensArrange", "Anchor": "newScreenScale", "Title": "Default scale", "Keywords": ["new monitor", "fallback", "hotplug"]},
+        {"Extension": "screensArrange", "Anchor": "displayProfiles", "Title": "Saved arrangements", "Keywords": ["profile", "dock", "laptop", "monitor"]},
+        {"Extension": "screensArrange", "Anchor": "savedOutputs", "Title": "Saved output configurations", "Keywords": ["output", "monitor", "edid", "persist"]},
+        {"Extension": "screensColor", "Anchor": "hdr", "Title": "HDR", "Keywords": ["hdr", "pq", "brightness", "color"]},
+        {"Extension": "screensColor", "Anchor": "sdrBrightness", "Title": "SDR brightness in HDR", "Keywords": ["hdr", "sdr", "nits", "white"]},
+        {"Extension": "screensColor", "Anchor": "luminanceRange", "Title": "Luminance range", "Keywords": ["hdr", "nits", "minimum", "maximum"]},
         {"Page": "focus", "Anchor": "focusPolicy", "Title": "Window focus policy", "Keywords": ["focus", "click", "follow mouse", "sloppy"]},
         {"Page": "focus", "Anchor": "warpMouseToFocus", "Title": "Warp pointer to focused window", "Keywords": ["warp", "cursor", "pointer", "focus"]},
         {"Page": "focus", "Anchor": "focusStealingPrevention", "Title": "Focus-stealing prevention", "Keywords": ["focus stealing", "activation", "urgent"]},
@@ -270,7 +308,7 @@
         {"Page": "session", "Anchor": "sessionEnvironment", "Title": "Variables", "Keywords": ["env", "environment", "variable", "export"]},
         {"Page": "privacy", "Anchor": "screencastPrivacy", "Title": "Hidden from screen capture", "Keywords": ["screencast", "privacy", "block", "redact", "capture"]},
         {"Page": "plugins", "Anchor": "pluginsEnabled", "Title": "Luau compositor plugins", "Keywords": ["plugin", "luau", "script", "sandbox"]},
-        {"Page": "compatibility", "Anchor": "directScanout", "Title": "Direct scanout and GPU compatibility", "Keywords": ["gpu", "direct scanout", "explicit sync", "vfr"]},
+        {"Page": "compatibility", "Anchor": "primaryGpu", "Title": "Primary GPU device", "Keywords": ["gpu", "graphics card", "render", "explicit sync"]},
         {"Page": "compatibility", "Anchor": "validateConfig", "Title": "Validate, import, or export configuration", "Keywords": ["validate", "schema", "import", "export", "json"]}
     ]
 }

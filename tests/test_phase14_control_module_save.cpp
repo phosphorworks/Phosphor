@@ -22,6 +22,8 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <algorithm>
+
 class TestPhase14ControlModuleSave final : public QObject
 {
     Q_OBJECT
@@ -94,11 +96,14 @@ private Q_SLOTS:
 
         const QList<PhosphorControl::ModuleHost::ModuleExtension> extensions =
             host.moduleExtensions(QStringLiteral("phosphor"));
-        QCOMPARE(extensions.size(), 1);
-        QCOMPARE(extensions.constFirst().id, QStringLiteral("nightLightScreens"));
-        QVERIFY(extensions.constFirst().domain != nullptr);
-        QVERIFY(static_cast<QObject*>(extensions.constFirst().domain)
-                != app.registry()->controller(QStringLiteral("phosphor:outputs")));
+        QStringList extensionIds;
+        for (const PhosphorControl::ModuleHost::ModuleExtension& extension : extensions) {
+            extensionIds.append(extension.id);
+            QVERIFY2(extension.domain, qPrintable(extension.id));
+        }
+        QCOMPARE(extensionIds,
+                 (QStringList{QStringLiteral("nightLightScreens"), QStringLiteral("screensArrange"),
+                              QStringLiteral("screensColor")}));
 
         // The pages of the headings System and Input, and the addresses of before.
         for (const QString& page :
@@ -162,12 +167,40 @@ private Q_SLOTS:
                          QStringLiteral("phosphor:pointer#naturalScrolling"));
         addresses.insert(QStringLiteral("phosphor:cursor"), QStringLiteral("phosphor:pointer#cursorTheme"));
         QCOMPARE(host.resolvePageAlias(QStringLiteral("phosphor:input")), QStringLiteral("phosphor:pointer"));
-        for (const QString& page : {QStringLiteral("startup"), QStringLiteral("input"), QStringLiteral("cursor")}) {
+        for (const QString& page : {QStringLiteral("startup"), QStringLiteral("input"), QStringLiteral("cursor"),
+                                    QStringLiteral("outputs")}) {
             QVERIFY(!app.registry()->hasPage(QStringLiteral("phosphor:") + page));
         }
+        // The old pages with the screens are tabs of the page Screens of the placement module now.
+        const auto moveToScreens = [&addresses](const QString& from, const QStringList& anchors) {
+            for (const QString& anchor : anchors) {
+                addresses.insert(from + QLatin1Char('#') + anchor,
+                                 QStringLiteral("placement:screens#phosphor:") + anchor);
+            }
+        };
+        addresses.insert(QStringLiteral("phosphor:outputs"),
+                         QStringLiteral("placement:screens#phosphor:monitorArrangement"));
+        moveToScreens(QStringLiteral("phosphor:outputs"),
+                      {QStringLiteral("monitorArrangement"), QStringLiteral("vrrMode"), QStringLiteral("allowTearing"),
+                       QStringLiteral("hdr"), QStringLiteral("sdrBrightness"), QStringLiteral("displayProfiles"),
+                       QStringLiteral("connectedOutputs"), QStringLiteral("savedOutputs")});
+        moveToScreens(QStringLiteral("phosphor:compatibility"),
+                      {QStringLiteral("directScanout"), QStringLiteral("vfrIdle")});
         for (auto it = addresses.cbegin(); it != addresses.cend(); ++it) {
             const QString target = host.resolvePageAlias(it.key());
             QCOMPARE(target, it.value());
+            const QString targetPage = target.section(QLatin1Char('#'), 0, 0);
+            if (!targetPage.startsWith(QLatin1String("phosphor:"))) {
+                const QString anchor = target.section(QLatin1Char('#'), 1).section(QLatin1Char(':'), 1);
+                QVERIFY2(std::ranges::any_of(extensions,
+                                             [&](const PhosphorControl::ModuleHost::ModuleExtension& extension) {
+                                                 const auto* const section = meta->extension(extension.id);
+                                                 return section && section->target == targetPage
+                                                     && section->anchors.contains(anchor);
+                                             }),
+                         qPrintable(target));
+                continue;
+            }
             const PhosphorControl::ModulePageMetadata* const pageMeta =
                 meta->page(target.section(QLatin1Char(':'), 1).section(QLatin1Char('#'), 0, 0));
             QVERIFY2(pageMeta, qPrintable(target));

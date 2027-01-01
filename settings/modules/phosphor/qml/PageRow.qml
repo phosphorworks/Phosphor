@@ -5,14 +5,14 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import Phosphor.Design
-import Phosphor.Settings
 
 // A row for the setting at the search anchor `anchor` of `page`. The controls of the rows show `value` and send
 // `edited`. They never change `value`, so a value that a control cannot show exactly stays in the file as it is.
 SettingRow {
     id: root
 
-    required property SettingsFlickable page
+    // The SettingsFlickable of the page, or the ExtensionPage of a tab on a page of another module
+    required property var page
     required property string anchor
     // The search finds the row. It does not when the row is hidden.
     property bool searchable: true

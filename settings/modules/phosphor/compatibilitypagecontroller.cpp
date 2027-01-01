@@ -65,21 +65,6 @@ void CompatibilityPageController::setPrimaryGpu(const QString& value)
     Q_EMIT stateChanged();
 }
 
-bool CompatibilityPageController::directScanout() const noexcept
-{
-    return m_staged.directScanout;
-}
-
-void CompatibilityPageController::setDirectScanout(bool value)
-{
-    if (m_staged.directScanout == value) {
-        return;
-    }
-    m_staged.directScanout = value;
-    updateDirty();
-    Q_EMIT stateChanged();
-}
-
 bool CompatibilityPageController::explicitSync() const noexcept
 {
     return m_staged.explicitSync;
@@ -91,21 +76,6 @@ void CompatibilityPageController::setExplicitSync(bool value)
         return;
     }
     m_staged.explicitSync = value;
-    updateDirty();
-    Q_EMIT stateChanged();
-}
-
-bool CompatibilityPageController::vfrIdle() const noexcept
-{
-    return m_staged.vfrIdle;
-}
-
-void CompatibilityPageController::setVfrIdle(bool value)
-{
-    if (m_staged.vfrIdle == value) {
-        return;
-    }
-    m_staged.vfrIdle = value;
     updateDirty();
     Q_EMIT stateChanged();
 }
@@ -361,20 +331,10 @@ void CompatibilityPageController::apply()
             } else {
                 renObj.insert(QLatin1String("primaryGpu"), state.primaryGpu);
             }
-            if (state.directScanout == defaults.directScanout) {
-                renObj.remove(QLatin1String("directScanout"));
-            } else {
-                renObj.insert(QLatin1String("directScanout"), state.directScanout);
-            }
             if (state.explicitSync == defaults.explicitSync) {
                 renObj.remove(QLatin1String("explicitSync"));
             } else {
                 renObj.insert(QLatin1String("explicitSync"), state.explicitSync);
-            }
-            if (state.vfrIdle == defaults.vfrIdle) {
-                renObj.remove(QLatin1String("vfrIdle"));
-            } else {
-                renObj.insert(QLatin1String("vfrIdle"), state.vfrIdle);
             }
 
             if (renObj.isEmpty()) {
@@ -454,14 +414,8 @@ bool CompatibilityPageController::loadFromStore(State& outState, QString& errorO
     if (renObj.value(QLatin1String("primaryGpu")).isString()) {
         outState.primaryGpu = renObj.value(QLatin1String("primaryGpu")).toString().trimmed();
     }
-    if (renObj.value(QLatin1String("directScanout")).isBool()) {
-        outState.directScanout = renObj.value(QLatin1String("directScanout")).toBool();
-    }
     if (renObj.value(QLatin1String("explicitSync")).isBool()) {
         outState.explicitSync = renObj.value(QLatin1String("explicitSync")).toBool();
-    }
-    if (renObj.value(QLatin1String("vfrIdle")).isBool()) {
-        outState.vfrIdle = renObj.value(QLatin1String("vfrIdle")).toBool();
     }
     if (root.value(QLatin1String("configWatchReload")).isBool()) {
         outState.configWatchReload = root.value(QLatin1String("configWatchReload")).toBool();

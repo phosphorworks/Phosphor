@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <nightlightscreensdomain.h>
-#include <outputspagecontroller.h>
 #include <phosphorconfigstore.h>
 #include <phosphoripcbridge.h>
+#include <screensdomain.h>
 #include <sessionpagecontroller.h>
 
 #include <backend/HeadlessBackend.h>
@@ -218,6 +218,16 @@ private Q_SLOTS:
         QCOMPARE(ext->targetVersion, 1);
         QCOMPARE(ext->name, QStringLiteral("Screens"));
         QCOMPARE(ext->keywords, (QStringList{QStringLiteral("night light"), QStringLiteral("monitor")}));
+
+        // The tabs of the page Screens of the placement module
+        QCOMPARE(meta.page(QStringLiteral("outputs")), nullptr);
+        const auto isScreensTab = [&meta](const QString& id, const QString& name, int order) {
+            const PhosphorControl::ModuleExtensionMetadata* const tab = meta.extension(id);
+            return tab && tab->target == QLatin1String("placement:screens") && tab->slot == QLatin1String("tabs")
+                && tab->targetVersion == 1 && tab->name == name && tab->order == order;
+        };
+        QVERIFY(isScreensTab(QStringLiteral("screensArrange"), QStringLiteral("Size and position"), 30));
+        QVERIFY(isScreensTab(QStringLiteral("screensColor"), QStringLiteral("Color"), 40));
 
         // Request 2: session / idle-lock v1 and tabs v1 extension points + preserved anchors
         QCOMPARE(meta.slotVersion(QStringLiteral("session"), QStringLiteral("idle-lock")), 1);
@@ -776,7 +786,7 @@ private Q_SLOTS:
         QCOMPARE(compositor.outputs().hot(dp2Id)->nightLightEnabled, false);
     }
 
-    void outputsPageControllerReloadsSilentlyAfterNightLightApply()
+    void screensDomainReloadsSilentlyAfterNightLightApply()
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
@@ -792,39 +802,39 @@ private Q_SLOTS:
             ]
         })");
 
-        OutputsPageController outputsCtrl(QStringLiteral("phosphor:outputs"), &store, nullptr);
+        ScreensDomain screens(&store, nullptr);
         NightLightScreensDomain nlDomain(&store, nullptr);
         nlDomain.setConnectedOutputs({
             QVariantMap{{QStringLiteral("name"), QStringLiteral("DP-1")}, {QStringLiteral("nightLight"), true}},
         });
 
-        QSignalSpy valuesSpy(&outputsCtrl, &OutputsPageController::valuesChanged);
-        QSignalSpy discardSpy(&outputsCtrl, &PhosphorControl::StagingDomain::discardResult);
+        QSignalSpy valuesSpy(&screens, &ScreensDomain::valuesChanged);
+        QSignalSpy discardSpy(&screens, &PhosphorControl::StagingDomain::discardResult);
 
         nlDomain.setScreenNightLight(QStringLiteral("DP-1"), false);
         nlDomain.apply();
 
-        // OutputsPageController silently reloaded without emitting discardResult.
+        // ScreensDomain silently reloaded without emitting discardResult.
         QCOMPARE(valuesSpy.count(), 1);
         QCOMPARE(discardSpy.count(), 0);
-        QVERIFY(!outputsCtrl.isDirty());
-        QCOMPARE(outputsCtrl.savedOutputs().size(), 1);
-        QCOMPARE(outputsCtrl.savedOutputs().at(0).toMap().value(QLatin1String("nightLight")).toBool(), false);
+        QVERIFY(!screens.isDirty());
+        QCOMPARE(screens.savedScreens().size(), 1);
+        QCOMPARE(screens.savedScreens().at(0).toMap().value(QLatin1String("nightLight")).toBool(), false);
 
         // Removing the entry updated by NightLightScreensDomain::apply() must succeed cleanly on disk.
-        QVERIFY(outputsCtrl.removeSavedOutput(0));
-        QVERIFY(outputsCtrl.isDirty());
-        outputsCtrl.apply();
-        QVERIFY(!outputsCtrl.isDirty());
+        QVERIFY(screens.removeSavedScreen(0));
+        QVERIFY(screens.isDirty());
+        screens.apply();
+        QVERIFY(!screens.isDirty());
         QVERIFY(readConfigRoot(store).value(QLatin1String("outputs")).toArray().isEmpty());
 
-        // When OutputsPageController is dirty, a NightLightScreensDomain write must NOT clobber staged edits.
-        outputsCtrl.setHdr(true);
-        QVERIFY(outputsCtrl.isDirty());
+        // When ScreensDomain is dirty, a NightLightScreensDomain write must NOT clobber staged edits.
+        screens.setHdr(true);
+        QVERIFY(screens.isDirty());
         nlDomain.setScreenNightLight(QStringLiteral("DP-1"), false);
         nlDomain.apply();
-        QVERIFY(outputsCtrl.isDirty());
-        QCOMPARE(outputsCtrl.hdr(), true);
+        QVERIFY(screens.isDirty());
+        QCOMPARE(screens.hdr(), true);
     }
 
     void nightLightScreensQmlSectionShownAndStaging()
@@ -856,7 +866,7 @@ private Q_SLOTS:
                     width: parent.width
                     extensionId: "phosphor:nightLightScreens"
                     moduleName: "Phosphor"
-                    modulePageId: "phosphor:outputs"
+                    modulePageId: ""
                     qmlSource: "qrc:/qt/qml/org/phosphor/compositor/controlmodule/qml/NightLightScreensExtension.qml"
                     domain: testDomain
                     failed: false
@@ -1586,7 +1596,7 @@ private Q_SLOTS:
                                     width: parent.width
                                     extensionId: "phosphor:nightLightScreens"
                                     moduleName: "Phosphor"
-                                    modulePageId: "phosphor:outputs"
+                                    modulePageId: ""
                                     qmlSource: "qrc:/qt/qml/org/phosphor/compositor/controlmodule/qml/NightLightScreensExtension.qml"
                                     domain: shotDomain
                                     failed: false

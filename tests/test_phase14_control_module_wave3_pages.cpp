@@ -3,35 +3,25 @@
 
 #include <bindspagecontroller.h>
 #include <focuspagecontroller.h>
-#include <outputspagecontroller.h>
 #include <phosphorconfigstore.h>
 #include <phosphoripcbridge.h>
 #include <pointerlookdomain.h>
 #include <pointerpagecontroller.h>
 
+#include "ControlModulePage.h"
+
 #include <PhosphorControl/ApplicationController.h>
 #include <PhosphorIpc/IpcRouter.h>
 
-#include <QColor>
 #include <QDir>
 #include <QFile>
 #include <QGuiApplication>
-#include <QImage>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QQmlComponent>
-#include <QQmlEngine>
-#include <QQmlError>
 #include <QQuickItem>
 #include <QQuickStyle>
-#include <QQuickWindow>
 #include <QRegularExpression>
-#include <QSignalSpy>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QTest>
-#include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
 #include <QtQml/QQmlExtensionPlugin>
@@ -55,252 +45,18 @@ class MockOutputsTarget final : public QObject
 
 public:
     QVariantList outputList;
-    bool rejectNext = false;
-    QString lastMethod;
-    QVariantList lastArgs;
 
     Q_INVOKABLE QVariantList list() const
     {
         return outputList;
     }
 
-    Q_INVOKABLE bool setMode(const QString& name, int width, int height, int refreshMilliHz)
-    {
-        lastMethod = QStringLiteral("setMode");
-        lastArgs = {name, width, height, refreshMilliHz};
-        if (rejectNext) {
-            rejectNext = false;
-            return false;
-        }
-        for (QVariant& item : outputList) {
-            QVariantMap m = item.toMap();
-            if (m.value(QLatin1String("name")).toString() == name) {
-                m.insert(QStringLiteral("pixelWidth"), width);
-                m.insert(QStringLiteral("pixelHeight"), height);
-                m.insert(QStringLiteral("refreshMilliHz"), refreshMilliHz);
-                const double scale = std::max(0.1, m.value(QLatin1String("scale"), 1.0).toDouble());
-                m.insert(QStringLiteral("width"), static_cast<int>(std::lround(width / scale)));
-                m.insert(QStringLiteral("height"), static_cast<int>(std::lround(height / scale)));
-                item = m;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    Q_INVOKABLE bool setScale(const QString& name, double scale)
-    {
-        lastMethod = QStringLiteral("setScale");
-        lastArgs = {name, scale};
-        if (rejectNext) {
-            rejectNext = false;
-            return false;
-        }
-        for (QVariant& item : outputList) {
-            QVariantMap m = item.toMap();
-            if (m.value(QLatin1String("name")).toString() == name) {
-                m.insert(QStringLiteral("scale"), scale);
-                const int pw = m.value(QLatin1String("pixelWidth"), 1920).toInt();
-                const int ph = m.value(QLatin1String("pixelHeight"), 1080).toInt();
-                m.insert(QStringLiteral("width"), static_cast<int>(std::lround(pw / scale)));
-                m.insert(QStringLiteral("height"), static_cast<int>(std::lround(ph / scale)));
-                item = m;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    Q_INVOKABLE bool setTransform(const QString& name, const QString& transform)
-    {
-        lastMethod = QStringLiteral("setTransform");
-        lastArgs = {name, transform};
-        if (rejectNext) {
-            rejectNext = false;
-            return false;
-        }
-        for (QVariant& item : outputList) {
-            QVariantMap m = item.toMap();
-            if (m.value(QLatin1String("name")).toString() == name) {
-                m.insert(QStringLiteral("transform"), transform);
-                item = m;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    Q_INVOKABLE bool setPosition(const QString& name, int x, int y)
-    {
-        lastMethod = QStringLiteral("setPosition");
-        lastArgs = {name, x, y};
-        if (rejectNext) {
-            rejectNext = false;
-            return false;
-        }
-        for (QVariant& item : outputList) {
-            QVariantMap m = item.toMap();
-            if (m.value(QLatin1String("name")).toString() == name) {
-                m.insert(QStringLiteral("x"), x);
-                m.insert(QStringLiteral("y"), y);
-                item = m;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    Q_INVOKABLE bool setEnabled(const QString& name, bool enabled)
-    {
-        lastMethod = QStringLiteral("setEnabled");
-        lastArgs = {name, enabled};
-        if (rejectNext) {
-            rejectNext = false;
-            return false;
-        }
-        for (QVariant& item : outputList) {
-            QVariantMap m = item.toMap();
-            if (m.value(QLatin1String("name")).toString() == name) {
-                m.insert(QStringLiteral("enabled"), enabled);
-                item = m;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    Q_INVOKABLE bool setHdr(const QString& name, bool enabled)
-    {
-        lastMethod = QStringLiteral("setHdr");
-        lastArgs = {name, enabled};
-        if (rejectNext) {
-            rejectNext = false;
-            return false;
-        }
-        for (QVariant& item : outputList) {
-            QVariantMap m = item.toMap();
-            if (m.value(QLatin1String("name")).toString() == name) {
-                m.insert(QStringLiteral("hdrEnabled"), enabled);
-                item = m;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    Q_INVOKABLE bool setSdrBrightness(const QString& name, double nits)
-    {
-        lastMethod = QStringLiteral("setSdrBrightness");
-        lastArgs = {name, nits};
-        if (rejectNext) {
-            rejectNext = false;
-            return false;
-        }
-        for (QVariant& item : outputList) {
-            QVariantMap m = item.toMap();
-            if (m.value(QLatin1String("name")).toString() == name) {
-                m.insert(QStringLiteral("sdrBrightnessNits"), nits);
-                item = m;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    Q_INVOKABLE bool setPrimary(const QString& name)
-    {
-        lastMethod = QStringLiteral("setPrimary");
-        lastArgs = {name};
-        if (rejectNext) {
-            rejectNext = false;
-            return false;
-        }
-        for (QVariant& item : outputList) {
-            QVariantMap m = item.toMap();
-            m.insert(QStringLiteral("primary"), m.value(QLatin1String("name")).toString() == name);
-            item = m;
-        }
-        return true;
-    }
-
-    Q_INVOKABLE bool setMirror(const QString& name, const QString& sourceName)
-    {
-        lastMethod = QStringLiteral("setMirror");
-        lastArgs = {name, sourceName};
-        if (rejectNext) {
-            rejectNext = false;
-            return false;
-        }
-        for (QVariant& item : outputList) {
-            QVariantMap m = item.toMap();
-            if (m.value(QLatin1String("name")).toString() == name) {
-                m.insert(QStringLiteral("mirrorOf"), sourceName);
-                item = m;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    Q_INVOKABLE bool setVrr(const QString& name, const QString& mode)
-    {
-        lastMethod = QStringLiteral("setVrr");
-        lastArgs = {name, mode};
-        if (rejectNext) {
-            rejectNext = false;
-            return false;
-        }
-        for (QVariant& item : outputList) {
-            QVariantMap m = item.toMap();
-            if (m.value(QLatin1String("name")).toString() == name) {
-                m.insert(QStringLiteral("vrrOverride"), mode);
-                item = m;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    Q_INVOKABLE bool setDirectScanout(const QString& name, const QString& mode)
-    {
-        lastMethod = QStringLiteral("setDirectScanout");
-        lastArgs = {name, mode};
-        return !rejectNext;
-    }
-
-    Q_INVOKABLE bool setVfr(const QString& name, const QString& mode)
-    {
-        lastMethod = QStringLiteral("setVfr");
-        lastArgs = {name, mode};
-        return !rejectNext;
-    }
-
-    Q_INVOKABLE bool setColorManagement(const QString& name, double minLum, double maxLum, bool nightLight)
-    {
-        lastMethod = QStringLiteral("setColorManagement");
-        lastArgs = {name, minLum, maxLum, nightLight};
-        for (QVariant& item : outputList) {
-            QVariantMap m = item.toMap();
-            if (m.value(QLatin1String("name")).toString() == name) {
-                m.insert(QStringLiteral("nightLight"), nightLight);
-                item = m;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    Q_INVOKABLE bool addCustomMode(const QString& name, int width, int height, int refreshMilliHz)
-    {
-        lastMethod = QStringLiteral("addCustomMode");
-        lastArgs = {name, width, height, refreshMilliHz};
-        return !rejectNext;
-    }
-
 Q_SIGNALS:
     void outputAdded();
     void outputChanged();
     void outputRemoved();
+    void configurationReverted();
+    void profileChanged();
 };
 
 class MockBindsTarget final : public QObject
@@ -497,270 +253,6 @@ QVariantList mockPointerDevices()
             device("Sample Touchpad", "touchpad")};
 }
 
-struct PageHost
-{
-    QStringList warnings;
-    QQmlEngine engine;
-    std::unique_ptr<QQuickWindow> window;
-    QQuickItem* page = nullptr;
-    QObject* theme = nullptr;
-    QObject* motion = nullptr;
-
-    PageHost()
-    {
-        QObject::connect(&engine, &QQmlEngine::warnings, &engine, [this](const QList<QQmlError>& list) {
-            for (const QQmlError& error : list) {
-                warnings.append(error.toString());
-            }
-        });
-    }
-
-    ~PageHost()
-    {
-        if (window) {
-            window->hide();
-            window->close();
-        }
-    }
-
-    void load(const QString& qmlFile, QObject* controller, PhosphorControl::ApplicationController* app, int width = 920,
-              int height = 760)
-    {
-        const QString wrapper =
-            QStringLiteral(
-                "import QtQuick\n"
-                "import Phosphor.Design\n"
-                "import org.phosphor.compositor.controlmodule\n"
-                "Window {\n"
-                "    id: win\n"
-                "    required property QtObject pageController\n"
-                "    required property QtObject settingsApp\n"
-                "    property alias page: pageLoader.item\n"
-                "    readonly property QtObject themeObj: Theme\n"
-                "    readonly property QtObject motionObj: Motion\n"
-                "    width: %1\n"
-                "    height: %2\n"
-                "    color: Theme.surface\n"
-                "    Component.onCompleted: {\n"
-                "        Theme.followDesktop = false;\n"
-                "        Theme.scheme = \"dark\";\n"
-                "        Motion.reduced = true;\n"
-                "        Motion.slow = 0;\n"
-                "    }\n"
-                "    Loader {\n"
-                "        id: pageLoader\n"
-                "        anchors.fill: parent\n"
-                "        anchors.margins: Metrics.pageMargin\n"
-                "        Component.onCompleted: {\n"
-                "            setSource(\"qrc:/qt/qml/org/phosphor/compositor/controlmodule/qml/%3\", {\n"
-                "                \"controller\": win.pageController,\n"
-                "                \"settingsApp\": win.settingsApp\n"
-                "            });\n"
-                "        }\n"
-                "    }\n"
-                "}\n")
-                .arg(width)
-                .arg(height)
-                .arg(qmlFile);
-
-        QQmlComponent component(&engine);
-        component.setData(wrapper.toUtf8(), QUrl(QStringLiteral("qrc:/test_wave3_host.qml")));
-        QVERIFY2(component.status() == QQmlComponent::Ready, qPrintable(component.errorString()));
-
-        QObject* created = component.createWithInitialProperties({
-            {QStringLiteral("pageController"), QVariant::fromValue(controller)},
-            {QStringLiteral("settingsApp"), QVariant::fromValue(app)},
-        });
-        QVERIFY2(created != nullptr, qPrintable(component.errorString()));
-        window.reset(qobject_cast<QQuickWindow*>(created));
-        QVERIFY(window != nullptr);
-        window->show();
-        QVERIFY(QTest::qWaitForWindowExposed(window.get()));
-
-        QTRY_VERIFY(window->property("page").value<QQuickItem*>() != nullptr);
-        page = window->property("page").value<QQuickItem*>();
-        theme = window->property("themeObj").value<QObject*>();
-        motion = window->property("motionObj").value<QObject*>();
-        QVERIFY(page != nullptr);
-        QVERIFY(theme != nullptr);
-        QVERIFY(motion != nullptr);
-        QTRY_VERIFY(page->width() > 0 && page->height() > 0);
-        polishAll(page);
-    }
-
-    static void polishAll(QQuickItem* item)
-    {
-        if (!item) {
-            return;
-        }
-        item->ensurePolished();
-        for (QQuickItem* child : item->childItems()) {
-            polishAll(child);
-        }
-    }
-
-    static QQuickItem* findQuickItem(QQuickItem* root, const QString& objectName)
-    {
-        if (!root) {
-            return nullptr;
-        }
-        if (root->objectName() == objectName) {
-            return root;
-        }
-        for (QQuickItem* child : root->childItems()) {
-            if (QQuickItem* found = findQuickItem(child, objectName)) {
-                return found;
-            }
-        }
-        return nullptr;
-    }
-
-    void verifyCentered(int windowWidth)
-    {
-        window->resize(windowWidth, window->height());
-        QTRY_VERIFY(std::abs(page->width() - (windowWidth - 48)) < 2.0);
-        polishAll(page);
-        QQuickItem* col = page->findChild<QQuickItem*>(QStringLiteral("pageColumn"));
-        QVERIFY(col != nullptr);
-        QTRY_VERIFY(col->width() > 0);
-        const qreal leftMargin = col->x();
-        const qreal rightMargin = page->width() - (col->x() + col->width());
-        QVERIFY2(
-            std::abs(leftMargin - rightMargin) <= 1.5,
-            qPrintable(QStringLiteral("Asymmetric centering at width %1: left=%2 right=%3 pageWidth=%4 colWidth=%5")
-                           .arg(windowWidth)
-                           .arg(leftMargin)
-                           .arg(rightMargin)
-                           .arg(page->width())
-                           .arg(col->width())));
-    }
-
-    void verifyAnchors(const QStringList& expectedAnchors)
-    {
-        const QVariantMap registered = page->property("_searchAnchors").toMap();
-        for (const QString& anchor : expectedAnchors) {
-            QVERIFY2(registered.contains(anchor), qPrintable(QStringLiteral("Missing search anchor: %1").arg(anchor)));
-            QVERIFY2(registered.value(anchor).value<QQuickItem*>() != nullptr,
-                     qPrintable(QStringLiteral("Null search anchor target: %1").arg(anchor)));
-            QVERIFY(QMetaObject::invokeMethod(page, "revealAnchor", Q_ARG(QVariant, QVariant(anchor))));
-            QTRY_VERIFY(page->property("_pendingRevealAnchor").toString().isEmpty());
-        }
-    }
-
-    /// Pictures of the page in both color schemes. @p listName is a list that is open on them.
-    void captureShots(const QString& pageKey, const QString& dirPath, int height = 760, const QString& listName = {})
-    {
-        QDir dir(dirPath);
-        QVERIFY(dir.mkpath(QStringLiteral(".")));
-
-        window->resize(920, height);
-        QTRY_VERIFY(std::abs(page->width() - (920 - 48)) < 2.0);
-        page->setProperty("contentY", 0.0);
-        QVERIFY(QMetaObject::invokeMethod(page, "_cancelRevealHighlight"));
-        window->contentItem()->forceActiveFocus();
-        QObject* popup = nullptr;
-        if (!listName.isEmpty()) {
-            QQuickItem* const list = findQuickItem(window->contentItem(), listName);
-            QVERIFY2(list, qPrintable(listName));
-            popup = list->property("popup").value<QObject*>();
-            QVERIFY(popup);
-            QVERIFY(QMetaObject::invokeMethod(popup, "open"));
-            QTRY_VERIFY(popup->property("opened").toBool());
-        }
-
-        // The scheme is dark here, so the light one first paints the whole window again. The software renderer of Qt
-        // leaves old pixels of a Shape in a clipped Flickable that scrolls after a resize.
-        for (const QString& scheme : {QStringLiteral("light"), QStringLiteral("dark")}) {
-            theme->setProperty("scheme", scheme);
-            QTRY_COMPARE(theme->property("dark").toBool(), scheme == QLatin1String("dark"));
-            QTRY_COMPARE(window->color(), theme->property("surface").value<QColor>());
-            polishAll(window->contentItem());
-            QSignalSpy frameSwapped(window.get(), &QQuickWindow::afterSynchronizing);
-            window->requestUpdate();
-            QTRY_VERIFY(frameSwapped.count() >= 1);
-            // Colors and the mark of the tab move for a short time. The picture is ready when it stays the same.
-            QImage img = window->grabWindow();
-            int same = 0;
-            for (int step = 0; step < 50 && same < 3; ++step) {
-                QTest::qWait(100);
-                const QImage next = window->grabWindow();
-                same = next == img ? same + 1 : 0;
-                img = next;
-            }
-            QCOMPARE(same, 3);
-            QVERIFY(!img.isNull());
-            const QString outPath = dir.filePath(QStringLiteral("%1-%2.png").arg(pageKey, scheme));
-            QVERIFY2(img.save(outPath), qPrintable(QStringLiteral("Failed to save screenshot: %1").arg(outPath)));
-        }
-        theme->setProperty("scheme", QStringLiteral("dark"));
-        QTRY_COMPARE(theme->property("dark").toBool(), true);
-        if (popup) {
-            QVERIFY(QMetaObject::invokeMethod(popup, "close"));
-            QTRY_VERIFY(!popup->property("visible").toBool());
-        }
-    }
-
-    void verifyNoWarnings()
-    {
-        QVERIFY2(warnings.isEmpty(), qPrintable(QStringLiteral("QML warnings:\n") + warnings.join(QLatin1Char('\n'))));
-    }
-};
-
-QStringList manifestAnchorsForPage(const QString& pageId)
-{
-    QFile file(QStringLiteral(PHOSPHOR_MODULE_JSON_PATH));
-    if (!file.open(QIODevice::ReadOnly)) {
-        return {};
-    }
-    const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
-    QStringList out;
-    for (const QJsonValue& pageVal : root.value(QLatin1String("Pages")).toArray()) {
-        const QJsonObject pageObj = pageVal.toObject();
-        if (pageObj.value(QLatin1String("Id")).toString() != pageId) {
-            continue;
-        }
-        for (const QJsonValue& anchorVal : pageObj.value(QLatin1String("Anchors")).toArray()) {
-            const QString a = anchorVal.toString();
-            if (!a.isEmpty() && !out.contains(a)) {
-                out.append(a);
-            }
-        }
-    }
-    for (const QJsonValue& searchVal : root.value(QLatin1String("Search")).toArray()) {
-        const QJsonObject searchObj = searchVal.toObject();
-        if (searchObj.value(QLatin1String("Page")).toString() != pageId) {
-            continue;
-        }
-        const QString a = searchObj.value(QLatin1String("Anchor")).toString();
-        if (!a.isEmpty() && !out.contains(a)) {
-            out.append(a);
-        }
-    }
-    return out;
-}
-
-void verifyRightAlignedWiderPopup(QQuickItem* combo)
-{
-    QVERIFY(combo != nullptr);
-    QObject* popup = combo->property("popup").value<QObject*>();
-    QVERIFY(popup != nullptr);
-    QVERIFY(QMetaObject::invokeMethod(popup, "open"));
-    QTRY_COMPARE(popup->property("visible").toBool(), true);
-    const qreal comboWidth = combo->width();
-    const qreal popupWidth = popup->property("width").toReal();
-    const qreal popupX = popup->property("x").toReal();
-    if (popupWidth > comboWidth) {
-        QVERIFY2(
-            std::abs(popupX - (comboWidth - popupWidth)) <= 1.0,
-            qPrintable(
-                QStringLiteral("Popup not right-aligned: x=%1 expected=%2").arg(popupX).arg(comboWidth - popupWidth)));
-        QCOMPARE(popup->property("leftMargin").toReal(), 8.0);
-        QCOMPARE(popup->property("rightMargin").toReal(), 8.0);
-    }
-    QVERIFY(QMetaObject::invokeMethod(popup, "close"));
-    QTRY_COMPARE(popup->property("visible").toBool(), false);
-}
-
 } // namespace
 
 class TestPhase14ControlModuleWave3Pages final : public QObject
@@ -776,11 +268,10 @@ private Q_SLOTS:
     void sourcePurity()
     {
         const QStringList files = {
-            QStringLiteral("BindsPage.qml"),        QStringLiteral("DeviceColumns.qml"),
-            QStringLiteral("FocusPage.qml"),        QStringLiteral("NumberField.qml"),
-            QStringLiteral("OutputsPage.qml"),      QStringLiteral("PointerDevicesTab.qml"),
-            QStringLiteral("PointerLookTab.qml"),   QStringLiteral("PointerPage.qml"),
-            QStringLiteral("PointerTabletTab.qml"),
+            QStringLiteral("BindsPage.qml"),         QStringLiteral("DeviceColumns.qml"),
+            QStringLiteral("FocusPage.qml"),         QStringLiteral("NumberField.qml"),
+            QStringLiteral("PointerDevicesTab.qml"), QStringLiteral("PointerLookTab.qml"),
+            QStringLiteral("PointerPage.qml"),       QStringLiteral("PointerTabletTab.qml"),
         };
         const QRegularExpression hexColorRe(QStringLiteral(R"("#[0-9A-Fa-f]{3,8}")"));
         const QRegularExpression typedFnNoReturnRe(
@@ -1306,148 +797,6 @@ private Q_SLOTS:
         host.verifyNoWarnings();
     }
 
-    void outputsPage()
-    {
-        MockIpcEnv ipcEnv;
-        ipcEnv.outputsTarget.outputList = realisticMockOutputs();
-        QVERIFY(ipcEnv.start());
-        QTRY_VERIFY(ipcEnv.bridge->isConnected());
-
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
-        OutputsPageController ctrl(QStringLiteral("phosphor:outputs"), &store, ipcEnv.bridge.get());
-        PhosphorControl::ApplicationController app;
-        QTRY_COMPARE(ctrl.outputs().size(), 2);
-
-        PageHost host;
-        host.load(QStringLiteral("OutputsPage.qml"), &ctrl, &app);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-
-        const QStringList anchors = manifestAnchorsForPage(QStringLiteral("outputs"));
-        QCOMPARE(anchors.size(), 8);
-        host.verifyAnchors(anchors);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-        host.verifyCentered(920);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-        host.verifyCentered(520);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-
-        auto* vrrCombo = PageHost::findQuickItem(host.page, QStringLiteral("vrrModeCombo"));
-        auto* tearingSwitch = PageHost::findQuickItem(host.page, QStringLiteral("allowTearingSwitch"));
-        auto* hdrSwitch = PageHost::findQuickItem(host.page, QStringLiteral("hdrSwitch"));
-        auto* sdrSpin = PageHost::findQuickItem(host.page, QStringLiteral("sdrBrightnessSpin"));
-        auto* canvas = PageHost::findQuickItem(host.page, QStringLiteral("arrangementCanvas"));
-        auto* dp1Tile = PageHost::findQuickItem(host.page, QStringLiteral("monitorTile:DP-1"));
-        auto* hdmiTile = PageHost::findQuickItem(host.page, QStringLiteral("monitorTile:HDMI-A-1"));
-        auto* profileCombo = PageHost::findQuickItem(host.page, QStringLiteral("activeDisplayProfileCombo"));
-        auto* profileField = PageHost::findQuickItem(host.page, QStringLiteral("profileNameField"));
-        auto* saveProfileBtn = PageHost::findQuickItem(host.page, QStringLiteral("saveProfileButton"));
-        auto* dp1ModeCombo = PageHost::findQuickItem(host.page, QStringLiteral("outputModeCombo:DP-1"));
-        auto* dp1ScaleSlider = PageHost::findQuickItem(host.page, QStringLiteral("outputScaleSlider:DP-1"));
-        auto* dp1MirrorCombo = PageHost::findQuickItem(host.page, QStringLiteral("outputMirrorCombo:DP-1"));
-        auto* errorBanner = PageHost::findQuickItem(host.page, QStringLiteral("liveActionErrorBanner"));
-        QVERIFY(vrrCombo && tearingSwitch && hdrSwitch && sdrSpin && canvas && dp1Tile && hdmiTile && profileCombo
-                && profileField && saveProfileBtn && dp1ModeCombo && dp1ScaleSlider && dp1MirrorCombo && errorBanner);
-
-        QCOMPARE(canvas->isVisible(), true);
-        QVERIFY(dp1Tile->width() > 20 && dp1Tile->height() > 20);
-        QVERIFY(hdmiTile->width() > 20 && hdmiTile->height() > 20);
-        QVariant snapRes;
-        QVERIFY(QMetaObject::invokeMethod(canvas, "snapLogicalPosition", Q_RETURN_ARG(QVariant, snapRes),
-                                          Q_ARG(QString, QStringLiteral("HDMI-A-1")), Q_ARG(qreal, 2060.0),
-                                          Q_ARG(qreal, 12.0), Q_ARG(qreal, 1920.0), Q_ARG(qreal, 1080.0)));
-        const QVariantMap snapMap = snapRes.toMap();
-        QCOMPARE(snapMap.value(QLatin1String("x")).toInt(), 2048);
-        QCOMPARE(snapMap.value(QLatin1String("y")).toInt(), 0);
-        verifyRightAlignedWiderPopup(profileCombo);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-        verifyRightAlignedWiderPopup(dp1ModeCombo);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-        verifyRightAlignedWiderPopup(dp1MirrorCombo);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-
-        // Global policy controls update controller.
-        QVERIFY(QMetaObject::invokeMethod(vrrCombo, "activated", Q_ARG(int, 1)));
-        QTRY_COMPARE(ctrl.vrrMode(), QStringLiteral("fullscreen"));
-        tearingSwitch->setProperty("checked", true);
-        QVERIFY(QMetaObject::invokeMethod(tearingSwitch, "toggled"));
-        QTRY_COMPARE(ctrl.allowTearing(), true);
-        hdrSwitch->setProperty("checked", true);
-        QVERIFY(QMetaObject::invokeMethod(hdrSwitch, "toggled"));
-        QTRY_COMPARE(ctrl.hdr(), true);
-
-        // Save display profile via TextField + Button.
-        profileField->setProperty("text", QStringLiteral("Desk Dock"));
-        QVERIFY(QMetaObject::invokeMethod(profileField, "textEdited"));
-        QTRY_COMPARE(saveProfileBtn->isEnabled(), true);
-        QVERIFY(QMetaObject::invokeMethod(saveProfileBtn, "clicked"));
-        QTRY_COMPARE(ctrl.displayProfiles().size(), 1);
-        QCOMPARE(ctrl.activeDisplayProfile(), QStringLiteral("Desk Dock"));
-        QCOMPARE(profileField->property("text").toString(), QString());
-
-        // Live action rejection shows dismissable error banner and reverts combo and live switches.
-        QCOMPARE(errorBanner->isVisible(), false);
-        ipcEnv.outputsTarget.rejectNext = true;
-        dp1ModeCombo->setProperty("currentIndex", 1);
-        QVERIFY(QMetaObject::invokeMethod(dp1ModeCombo, "activated", Q_ARG(int, 1)));
-        QTRY_COMPARE(errorBanner->isVisible(), true);
-        QTRY_COMPARE(dp1ModeCombo->property("currentIndex").toInt(), 0);
-        QVERIFY(QMetaObject::invokeMethod(errorBanner, "dismissed"));
-        QTRY_COMPARE(errorBanner->isVisible(), false);
-
-        QQuickItem* dp1EnabledSwitch = PageHost::findQuickItem(host.page, QStringLiteral("outputEnabledSwitch:DP-1"));
-        QVERIFY(dp1EnabledSwitch != nullptr);
-        QCOMPARE(dp1EnabledSwitch->property("checked").toBool(), true);
-        ipcEnv.outputsTarget.rejectNext = true;
-        dp1EnabledSwitch->setProperty("checked", false);
-        QVERIFY(QMetaObject::invokeMethod(dp1EnabledSwitch, "toggled"));
-        QTRY_COMPARE(errorBanner->isVisible(), true);
-        QTRY_COMPARE(dp1EnabledSwitch->property("checked").toBool(), true);
-        QVERIFY(QMetaObject::invokeMethod(errorBanner, "dismissed"));
-        QTRY_COMPARE(errorBanner->isVisible(), false);
-
-        // Focused SpinBox uncommitted text + focused profile draft reset cleanly on discard().
-        QQuickItem* sdrEditor = sdrSpin->property("contentItem").value<QQuickItem*>();
-        QVERIFY(sdrEditor != nullptr);
-        sdrSpin->forceActiveFocus();
-        sdrEditor->setProperty("text", QStringLiteral("450"));
-
-        profileField->forceActiveFocus();
-        profileField->setProperty("text", QStringLiteral("Unsaved Profile"));
-        QVERIFY(QMetaObject::invokeMethod(profileField, "textEdited"));
-
-        ctrl.discard();
-        QTRY_COMPARE(ctrl.vrrMode(), QStringLiteral("off"));
-        QTRY_COMPARE(ctrl.allowTearing(), false);
-        QTRY_COMPARE(ctrl.hdr(), false);
-        QTRY_COMPARE(sdrSpin->property("value").toInt(), 200);
-        QTRY_COMPARE(sdrEditor->property("text").toString(), QStringLiteral("200"));
-        QTRY_COMPARE(profileField->property("text").toString(), QString());
-        QTRY_COMPARE(ctrl.displayProfiles().size(), 0);
-
-        // Reactive SpinBox binding still updates after discard().
-        ctrl.setSdrBrightnessNits(320.0);
-        QTRY_COMPARE(sdrSpin->property("value").toInt(), 320);
-        QTRY_COMPARE(sdrEditor->property("text").toString(), QStringLiteral("320"));
-
-        host.verifyNoWarnings();
-    }
-
     void renderWave3Screenshots()
     {
         const QString dirPath = qEnvironmentVariable("PHOSPHOR_W3_SHOT_DIR");
@@ -1566,37 +915,6 @@ private Q_SLOTS:
             if (QTest::currentTestFailed()) {
                 return;
             }
-        }
-
-        // 3. OutputsPage with live 2-monitor arrangement canvas, display profile, and saved output.
-        {
-            MockIpcEnv ipcEnv;
-            ipcEnv.outputsTarget.outputList = realisticMockOutputs();
-            QVERIFY(ipcEnv.start());
-            QTRY_VERIFY(ipcEnv.bridge->isConnected());
-
-            QTemporaryDir dir;
-            QVERIFY(dir.isValid());
-            PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
-            OutputsPageController ctrl(QStringLiteral("phosphor:outputs"), &store, ipcEnv.bridge.get());
-            QTRY_COMPARE(ctrl.outputs().size(), 2);
-            ctrl.setVrrMode(QStringLiteral("fullscreen"));
-            ctrl.setHdr(true);
-            ctrl.setSdrBrightnessNits(240.0);
-            QVERIFY(ctrl.saveDisplayProfile(QStringLiteral("Desk Dock")));
-            QVERIFY(ctrl.saveOutputConfig(QStringLiteral("DP-1")));
-
-            PhosphorControl::ApplicationController app;
-            PageHost host;
-            host.load(QStringLiteral("OutputsPage.qml"), &ctrl, &app);
-            if (QTest::currentTestFailed()) {
-                return;
-            }
-            host.captureShots(QStringLiteral("outputs"), dirPath);
-            if (QTest::currentTestFailed()) {
-                return;
-            }
-            host.verifyNoWarnings();
         }
     }
 };
