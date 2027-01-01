@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <optional>
 
 namespace Phosphor {
 
@@ -729,6 +731,11 @@ StretchMargins windowStretchMargins(const Compositor& compositor, ViewId viewId,
     return margins;
 }
 
+namespace {
+/// Larger than each place of a window, and small enough for the coordinates in pixels.
+constexpr RectI kEverywhere{-(1 << 28), -(1 << 28), 1 << 29, 1 << 29};
+} // namespace
+
 void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                           const OutputDamageRing::DamageList& bufferDamageLogical, const SoftwareCursorState& cursor,
                           DebugRenderMode debugMode, const std::array<float, 4>& backgroundColor, FrameArena& arena,
@@ -827,11 +834,35 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         ? std::min(compositor.scene().nodeCount(), compositor.scene().nodeCount() / activeOutputs + 128)
         : compositor.scene().nodeCount();
     auto drawList = tempArena.makeVector<DrawListEntry>(drawListReserve);
-    compositor.scene().flatten(compositor.scene().root(), outputBounds, drawList, RectI{},
+    const bool isWholeScene = !outPlan.onlyView.isValid();
+    compositor.scene().flatten(compositor.scene().root(), isWholeScene ? outputBounds : RectI{}, drawList, RectI{},
                                FlattenCull::KeepDrawnElsewhere);
+    std::size_t firstOfOnlyView = 0;
+    outPlan.firstDrawOfOnlyView = std::numeric_limits<std::size_t>::max();
+    if (!isWholeScene) {
+        const auto isOfOnlyView = [&](const DrawListEntry& e) {
+            const GhostHot* const ghost = e.ghost.isValid() ? compositor.activeGhost(e.ghost) : nullptr;
+            return (ghost ? ghost->sourceView : e.owner) == outPlan.onlyView;
+        };
+        auto first = std::ranges::find_if(drawList, isOfOnlyView);
+        // Only the glass of a floating window shows the windows behind it. A tiled window uses the static backdrop.
+        const ViewHot* const view = compositor.views().hot(outPlan.onlyView);
+        if (!view || !view->floating) {
+            first = drawList.erase(drawList.begin(), first);
+        }
+        drawList.erase(std::remove_if(first, drawList.end(),
+                                      [&](const DrawListEntry& e) {
+                                          return !isOfOnlyView(e) || e.keepsSize || e.kind == NodeKind::Blur;
+                                      }),
+                       drawList.end());
+        firstOfOnlyView = static_cast<std::size_t>(first - drawList.begin());
+    }
 
     // Only the final frame has the content of the windows, so the chips blur here and not in an offscreen pass.
     auto tabIndicators = compositor.tabIndicatorPlaces(*oh, drawList);
+    if (!isWholeScene) {
+        tabIndicators.clear();
+    }
     auto chipBlurs = tempArena.makeVector<DrawListEntry>(0);
     std::size_t insertedBlurs = 0;
     for (TabIndicatorPlace& place : tabIndicators) {
@@ -959,6 +990,21 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     auto visInfo = tempArena.makeVector<DrawVisibilityInfo>(drawList.size());
     OutputVisibilityResult visResult;
     computeOutputVisibility(compositor, outputId, drawList, renderDamageLogical, visInfo, visResult);
+    if (!isWholeScene) {
+        for (std::size_t i = 0; i < drawList.size(); ++i) {
+            const DrawListEntry& e = drawList[i];
+            if (i < firstOfOnlyView) {
+                outPlan.isPrivateBehindOnlyView = outPlan.isPrivateBehindOnlyView
+                    || (visInfo[i].visible && compositor.isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost));
+                continue;
+            }
+            outPlan.isOnlyViewShown = outPlan.isOnlyViewShown || visInfo[i].visible;
+            visInfo[i].visible = true;
+            visInfo[i].fullyOpaque = false;
+        }
+        outPlan.renderDamagePx.clear();
+        outPlan.renderDamagePx.add(kEverywhere);
+    }
 
     for (std::size_t i = 0; i < visResult.clearDamage.size(); ++i) {
         outPlan.clearDamagePx.add(logicalToOutputPixels(visResult.clearDamage[i], outputBounds, oh->pixelWidth,
@@ -974,7 +1020,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     // reserves tightly inside FrameArena instead of over-reserving for occluded or undamaged nodes.
     // Pad logical damage extents enough to cover pixel-space rounding and fractional-filter expansion
     // (1 px each side in output pixels, which can exceed 1 logical unit at fractional scales below 1.0).
-    const RectI damageExtentsLogical = renderDamageLogical.extents();
+    const RectI damageExtentsLogical = isWholeScene ? renderDamageLogical.extents() : kEverywhere;
     const std::int64_t logicalPad =
         std::max<std::int64_t>(2, static_cast<std::int64_t>(std::ceil(3.0 / std::max(0.01, oh->fractionalScale))));
     const RectI damageExtentsPadded = damageExtentsLogical.isEmpty()
@@ -1026,7 +1072,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 outPlan.draws[d].cropPixels = logicalToOutputPixelsUnclamped(crop, outputBounds, oh->fractionalScale);
             }
         }
-        if (entry == firstAbove) {
+        if (isWholeScene && entry == firstAbove) {
             compositor.appendTabDropTargetDraw(*oh, 0, 0, outPlan.draws);
         }
     };
@@ -1036,6 +1082,9 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     std::pair<ViewId, bool> solidity; // isWindowSolid() of the last tilted window
     for (std::size_t i = 0; i < drawList.size(); ++i) {
         appendIndicatorsBelow(i);
+        if (i == firstOfOnlyView) {
+            outPlan.firstDrawOfOnlyView = outPlan.draws.size();
+        }
         if (!visInfo[i].visible) {
             continue;
         }
@@ -1056,32 +1105,13 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         const LayoutCrossfadeState* morph = nullptr;
         const Transform2DState* activeTr2d = nullptr;
         const Transform3DState* activeTr3d = nullptr;
+        std::optional<ExactRect> picture; // Of a ghost. Its edges can be between two logical coordinates.
+        const GhostHot* const ghost = e.ghost.isValid() ? compositor.activeGhost(e.ghost) : nullptr;
         if (e.ghost.isValid()) {
-            if (const GhostHot* const gh = compositor.activeGhost(e.ghost)) {
-                const bool hasScale =
-                    (std::abs(gh->curScaleX - 1.0f) > 1e-3f || std::abs(gh->curScaleY - 1.0f) > 1e-3f);
-                const bool hasOffset = (std::abs(gh->curOffsetX) > 1e-3f || std::abs(gh->curOffsetY) > 1e-3f);
-                if (hasScale || hasOffset) {
-                    const RectI pivot = gh->frameRect.isEmpty() ? e.globalGeometry : gh->frameRect;
-                    const double cx = static_cast<double>(pivot.x) + static_cast<double>(pivot.width) * 0.5;
-                    const double cy = static_cast<double>(pivot.y) + static_cast<double>(pivot.height) * 0.5;
-                    const auto xformRect = [&](const RectI& r) noexcept -> RectI {
-                        if (r.isEmpty()) {
-                            return r;
-                        }
-                        const double nx0 = cx + (static_cast<double>(r.x) - cx) * gh->curScaleX + gh->curOffsetX;
-                        const double ny0 = cy + (static_cast<double>(r.y) - cy) * gh->curScaleY + gh->curOffsetY;
-                        const double nx1 =
-                            cx + (static_cast<double>(r.right64()) - cx) * gh->curScaleX + gh->curOffsetX;
-                        const double ny1 =
-                            cy + (static_cast<double>(r.bottom64()) - cy) * gh->curScaleY + gh->curOffsetY;
-                        return RectI::fromEdges(
-                            static_cast<std::int64_t>(std::lround(nx0)), static_cast<std::int64_t>(std::lround(ny0)),
-                            static_cast<std::int64_t>(std::lround(nx1)), static_cast<std::int64_t>(std::lround(ny1)));
-                    };
-                    geomLogical = xformRect(geomLogical);
-                    cutoutLogical = xformRect(cutoutLogical);
-                }
+            if (ghost) {
+                picture = ghost->transformed(ghost->canvasExact.isEmpty() ? ExactRect::from(geomLogical)
+                                                                          : ghost->canvasExact);
+                geomLogical = picture->roundedOut();
             }
         } else if (e.owner.isValid()) {
             if (placement.view != e.owner) {
@@ -1131,7 +1161,14 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 static_cast<std::int64_t>(std::lround(rx0)), static_cast<std::int64_t>(std::lround(ry0)),
                 static_cast<std::int64_t>(std::lround(rx1)), static_cast<std::int64_t>(std::lround(ry1)));
         };
-        const RectI dstPx = toOutputPx(geomLogical);
+        const auto pictureToOutputPx = [&](const ExactRect& rect) noexcept {
+            const double left = (rect.x - outputBounds.x) * oh->fractionalScale;
+            const double top = (rect.y - outputBounds.y) * oh->fractionalScale;
+            return RectI::fromEdges(std::llround(left), std::llround(top),
+                                    std::llround(left + rect.width * oh->fractionalScale),
+                                    std::llround(top + rect.height * oh->fractionalScale));
+        };
+        const RectI dstPx = picture ? pictureToOutputPx(*picture) : toOutputPx(geomLogical);
         const RectI quad3dBasePx = activeTr3d ? toOutputPx(untransformedLogical) : dstPx;
         // Filter against expanded framebuffer-pixel damage so fractional-scale
         // 1px clear expansion never leaves abutting surfaces unredrawn.
@@ -1218,7 +1255,9 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         item.node = e.node;
         item.surface = e.surface;
         item.dstPixels = dstPx;
-        RectI crop = placement.cropOn(oh->bitIndex, e);
+        const bool isUncropped =
+            (!isWholeScene && i >= firstOfOnlyView) || (ghost && ghost->isUncroppedOn(oh->bitIndex));
+        RectI crop = isUncropped ? RectI{} : placement.cropOn(oh->bitIndex, e);
         if (!activeTr3d && !warp.mesh && placement.cropsSnapshot && e.kind == NodeKind::Snapshot
             && e.owner == placement.view) {
             // Without a tilt, a scissor at the shown frame is the exact edge, also for the parts of a stretched draw.
@@ -1473,7 +1512,9 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     }
 
     // Zero-copy live PiP corner portals above all layers, below software cursor.
-    compositor.appendPortalMirrorDraws(outputId, *oh, outPlan.draws);
+    if (isWholeScene) {
+        compositor.appendPortalMirrorDraws(outputId, *oh, outPlan.draws);
+    }
 
     // Software cursor drawn on top of all scene layers when intersecting this output
     // (omitted when the backend is actively displaying the hardware cursor plane).

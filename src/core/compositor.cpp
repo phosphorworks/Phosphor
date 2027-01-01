@@ -2095,6 +2095,9 @@ bool Compositor::removeOutput(OutputId id)
         for (LayoutCrossfadeState& cf : m_layoutCrossfades) {
             cf.leftOutputs &= ~bit;
         }
+        for (const GhostId ghost : m_ghosts.ids()) {
+            m_ghosts.hot(ghost)->uncroppedOutputs &= ~bit;
+        }
     }
 
     for (const SurfaceId sid : m_surfaces.ids()) {
@@ -7220,7 +7223,7 @@ void Compositor::setPrivacyRedactionMode(PrivacyRedactionMode mode)
 bool Compositor::hasBlockedTabSwitch() const noexcept
 {
     for (const TabSwitchState& ts : m_tabSwitches) {
-        if (ts.active && isViewBlockedFromScreencast(ts.outgoingView)) {
+        if (ts.active && (ts.blockedFromScreencast || isViewBlockedFromScreencast(ts.outgoingView))) {
             return true;
         }
     }
@@ -14992,6 +14995,14 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
     // A window that still fades in goes on from the opacity that it shows.
     const Transform2DState* const fading = activeTransform2DForView(viewId);
     const float fadeOpacity = fading ? std::clamp(fading->curOpacity, 0.0f, 1.0f) : 1.0f;
+    const bool animate = m_effectsConfig.animationsEnabled && m_effectsConfig.windowAnimMs > 0 && !m_shuttingDown
+        && vh->mapped && !vh->geometry.isEmpty() && !vh->animationsExcluded;
+    const bool wasVisibleOnWs = isViewVisibleOnActiveWorkspace(viewId);
+    const bool needsGhost = minimized && animate && wasVisibleOnWs && vh->viewRootNode.isValid();
+    SnapshotCaptureResult cap;
+    const bool isShownPicture = needsGhost
+        && captureShownView(viewId, SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::IncludeDecorations, cap);
+    const std::uint64_t uncropped = isShownPicture ? uncroppedOutputs(viewId) : 0;
     // Cancel any in-flight minimize/unminimize ghost, layout crossfade, or 2D transform on this view.
     cancelGhostsForView(viewId);
     cancelLayoutCrossfade(viewId);
@@ -15009,20 +15020,18 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
         m_scene.setOpacity(vh->viewRootNode, vh->opacity);
     }
 
-    const bool animate = m_effectsConfig.animationsEnabled && m_effectsConfig.windowAnimMs > 0 && !m_shuttingDown
-        && vh->mapped && !vh->geometry.isEmpty() && !vh->animationsExcluded;
     const std::uint32_t minDurMs = m_accessibility.reducedMotion
         ? std::min<std::uint32_t>(m_effectsConfig.windowAnimMs, kReducedMotionFadeMs)
         : m_effectsConfig.windowAnimMs;
     const float viewBaseOpacity = std::clamp(vh->opacity, 0.0f, 1.0f);
-    const bool wasVisibleOnWs = isViewVisibleOnActiveWorkspace(viewId);
     const RectI iconRect = resolveMinimizeIconRect(viewId);
+    const RectI departure = isShownPicture && !cap.frameRect.isEmpty() ? cap.frameRect : vh->geometry;
 
     float offsetToIconX = 0.0f;
     float offsetToIconY = 0.0f;
     if (!m_accessibility.reducedMotion && !iconRect.isEmpty() && !vh->geometry.isEmpty()) {
-        const float frameCx = static_cast<float>(vh->geometry.x) + static_cast<float>(vh->geometry.width) * 0.5f;
-        const float frameCy = static_cast<float>(vh->geometry.y) + static_cast<float>(vh->geometry.height) * 0.5f;
+        const float frameCx = static_cast<float>(departure.x) + static_cast<float>(departure.width) * 0.5f;
+        const float frameCy = static_cast<float>(departure.y) + static_cast<float>(departure.height) * 0.5f;
         const float iconCx = static_cast<float>(iconRect.x) + static_cast<float>(iconRect.width) * 0.5f;
         const float iconCy = static_cast<float>(iconRect.y) + static_cast<float>(iconRect.height) * 0.5f;
         offsetToIconX = iconCx - frameCx;
@@ -15030,12 +15039,14 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
     }
 
     bool spawnedMinimizeGhost = false;
-    if (minimized && animate && wasVisibleOnWs && vh->viewRootNode.isValid()) {
-        SnapshotCaptureResult cap;
+    if (needsGhost) {
         float pictureOpacity = 1.0f;
-        if (captureForAnimation(viewId, SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::IncludeDecorations, cap,
-                                pictureOpacity)) {
-            pictureOpacity *= fadeOpacity;
+        if (isShownPicture
+            || captureForAnimation(viewId, SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::IncludeDecorations,
+                                   cap, pictureOpacity)) {
+            if (!isShownPicture) {
+                pictureOpacity *= fadeOpacity;
+            }
             if (cap.canvasRect.isEmpty()) {
                 cap.canvasRect = vh->geometry;
             }
@@ -15079,7 +15090,8 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
                 hot.isReversed = true;
                 hot.isCompositeTexture = cap.isComposite;
                 hot.sticky = vh->sticky;
-                hot.blockedFromScreencast = isViewBlockedFromScreencast(viewId);
+                hot.blockedFromScreencast = cap.isPrivate || isViewBlockedFromScreencast(viewId);
+                hot.uncroppedOutputs = uncropped;
                 hot.active = true;
 
                 GhostCold cold;
@@ -15095,6 +15107,7 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
                 const bool leavesCrop =
                     !crop.isEmpty() && !iconRect.isEmpty() && iconRect.intersected(crop) != iconRect;
                 m_scene.setCrop(ghostNode, leavesCrop && oh ? oh->logicalGeometry : crop);
+                m_scene.setDrawnElsewhere(ghostNode, uncropped != 0);
                 m_scene.setExternalTextureId(ghostNode, cap.textureId);
                 m_scene.setGeometry(ghostNode, cap.canvasRect);
                 m_scene.setOpacity(ghostNode, pictureOpacity);

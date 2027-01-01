@@ -396,6 +396,14 @@ struct GhostHot
     bool sticky = false;
     bool blockedFromScreencast = false; ///< True when originating view was private/blocked from screen capture
     bool active = false;
+    /// A bit for each output that a morph left when the ghost took its place. The crop of the node does not count
+    /// there.
+    std::uint64_t uncroppedOutputs = 0;
+
+    [[nodiscard]] constexpr bool isUncroppedOn(std::uint32_t outputBit) const noexcept
+    {
+        return outputBit < 64 && (uncroppedOutputs & (std::uint64_t{1} << outputBit)) != 0;
+    }
 
     /// Advance ghost animation to @p nowNs. Returns true while still running.
     bool step(std::uint64_t nowNs) noexcept;
@@ -409,7 +417,9 @@ struct GhostHot
         return isReversed ? (1.0f - progress) : progress;
     }
 
-    /// Current transformed logical bounds around frameRect center.
+    /// Where @p rect of the picture is now. The picture scales around the center of frameRect.
+    [[nodiscard]] ExactRect transformed(const ExactRect& rect) const noexcept;
+    /// Where the whole picture is now.
     [[nodiscard]] RectI transformedBounds() const noexcept;
 };
 
@@ -432,6 +442,9 @@ enum class SnapshotCaptureFlags : std::uint8_t {
     InMorph = 1u << 3,
     /// No margin for a pack that smooths the edge of the window. A tab pack draws the whole picture as its card.
     WithoutMargin = 1u << 4,
+    /// Take the window where its running animation shows it now, with its opacity. The capture fails when an output
+    /// cannot draw it.
+    AsShown = 1u << 5,
 };
 
 [[nodiscard]] constexpr SnapshotCaptureFlags operator|(SnapshotCaptureFlags a, SnapshotCaptureFlags b) noexcept
@@ -462,6 +475,7 @@ struct SnapshotCaptureResult
     /// The opacity of the view is in the picture. A glow or a glass shows through a translucent window, so the packs of
     /// a decoration need it.
     bool hasOpacity = false;
+    bool isPrivate = false; ///< The glass of the window shows a window that is hidden from a screencast.
 };
 
 /// Where the parts of a live window are shown while a morph stretches it. A rect on the left (From) is where the scene
@@ -769,6 +783,7 @@ struct TabSwitchState
     std::int32_t frameCounter = 0;
     bool reversed = false;
     bool active = false;
+    bool blockedFromScreencast = false; ///< The old picture shows a private window.
 
     bool step(std::uint64_t nowNs) noexcept;
     bool applyProgress(float evaluatedProgress, bool stillActive) noexcept;

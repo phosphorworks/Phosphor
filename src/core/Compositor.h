@@ -2667,6 +2667,8 @@ public:
     bool setViewIconGeometry(ViewId viewId, const RectI& iconRect);
     [[nodiscard]] RectI viewIconGeometry(ViewId viewId) const noexcept;
     [[nodiscard]] RectI resolveMinimizeIconRect(ViewId viewId) const noexcept;
+    /// The geometry of the view where its running morph, transform or minimize shows it now.
+    [[nodiscard]] RectI shownGeometry(ViewId viewId) const noexcept;
     bool setViewSticky(ViewId viewId, bool sticky);
     bool setViewKeepAbove(ViewId viewId, bool keepAbove);
     bool setViewKeepBelow(ViewId viewId, bool keepBelow);
@@ -3418,6 +3420,12 @@ public:
     /// Capture a view composite snapshot using the installed SnapshotHooks.
     [[nodiscard]] bool captureViewComposite(ViewId viewId, SnapshotCaptureFlags flags,
                                             SnapshotCaptureResult& outResult) const;
+    /// The view as its running animation shows it, for an animation that replaces that one. False when nothing moves
+    /// the view, or when the capture fails. Call it before the running animation is canceled. isPrivate in the result
+    /// tells if the picture also shows a private window.
+    [[nodiscard]] bool captureShownView(ViewId viewId, SnapshotCaptureFlags flags, SnapshotCaptureResult& outResult);
+    /// See GhostHot::uncroppedOutputs, for a ghost that takes the place of the running animation.
+    [[nodiscard]] std::uint64_t uncroppedOutputs(ViewId viewId) const noexcept;
     /// Spawn a detached close ghost if animations are enabled and @p viewId is visible.
     GhostId spawnCloseGhostIfEligible(ViewId viewId);
     /// Cancel any active minimize/unminimize ghosts referencing @p viewId.

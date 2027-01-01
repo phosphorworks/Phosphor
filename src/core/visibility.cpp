@@ -403,8 +403,9 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
             continue;
         }
         RectI entryGeom = entry.globalGeometry;
+        const GhostHot* const gh = entry.ghost.isValid() ? compositor.activeGhost(entry.ghost) : nullptr;
         if (entry.ghost.isValid()) {
-            if (const GhostHot* const gh = compositor.activeGhost(entry.ghost)) {
+            if (gh) {
                 const RectI gb = gh->transformedBounds();
                 if (!gb.isEmpty()) {
                     entryGeom = gb;
@@ -427,7 +428,8 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
         }
         const bool packDraws = entry.kind == NodeKind::Surface && entry.view.isValid() && placement.view == entry.view
             && placement.morph && placement.morph->drawnByPack;
-        const RectI crop = placement.cropOn(outHot->bitIndex, entry);
+        const RectI crop =
+            gh && gh->isUncroppedOn(outHot->bitIndex) ? RectI{} : placement.cropOn(outHot->bitIndex, entry);
         const RectI shownIn = crop.isEmpty() ? outputBounds : outputBounds.intersected(crop);
         RectI clippedGeom = entryGeom.intersected(shownIn);
         if (packDraws) {

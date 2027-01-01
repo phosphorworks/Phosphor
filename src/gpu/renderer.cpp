@@ -298,6 +298,25 @@ Q_LOGGING_CATEGORY(lcPhosphorRenderer, "phosphor.gpu.renderer")
     return item.cropPixels.isEmpty() ? area : area.intersected(item.cropPixels);
 }
 
+/// The smallest rect around the pixels of an RGBA8888 image that are not fully transparent.
+[[nodiscard]] RectI visibleBounds(const QImage& image)
+{
+    RectI bounds;
+    for (int y = 0; y < image.height(); ++y) {
+        const auto* const line = image.constScanLine(y);
+        int first = 0;
+        int end = image.width();
+        while (first < end && line[first * 4 + 3] == 0) {
+            ++first;
+        }
+        while (end > first && line[end * 4 - 1] == 0) {
+            --end;
+        }
+        bounds = bounds.united(RectI{first, y, end - first, end > first ? 1 : 0});
+    }
+    return bounds;
+}
+
 [[nodiscard]] QRhiScissor toRhiScissor(const RectI& topLeftRect, std::int32_t rtHeight) noexcept
 {
     // Qt RHI scissor coordinates use bottom-left origin; QRhiVulkan converts to top-left.
@@ -713,6 +732,10 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
     const ViewHot* const vh = compositor.views().hot(viewId);
     if (!vh || !vh->viewRootNode.isValid() || vh->geometry.isEmpty()) {
         return false;
+    }
+
+    if (hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::AsShown)) {
+        return captureShownViewToTexture(compositor, viewId, flags, outResult);
     }
 
     const bool immediate = hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::Immediate);
@@ -1194,6 +1217,444 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
     outResult.formatFlags = QuadFormatFlags::None;
     outResult.isComposite = true;
     return true;
+}
+
+bool Renderer::captureShownViewToTexture(Compositor& compositor, ViewId viewId, SnapshotCaptureFlags flags,
+                                         SnapshotCaptureResult& outResult)
+{
+    QRhi* const rhi = m_device->rhi();
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    if (!vh || rhi->isRecordingFrame()) {
+        return false;
+    }
+
+    // Each output draws the window on its own, with the stages of a frame.
+    struct Part
+    {
+        OutputId output;
+        const OutputHot* hot = nullptr;
+        OutputFramePlan plan;
+        RectI reachPx; ///< What the draws reach, in the pixels of the output. It can go past the output.
+        std::uint32_t targetId = 0;
+    };
+    FrameArena arena;
+    FramePlan plan(arena.resource());
+    std::vector<Part> parts;
+    std::optional<ViewLayer> layer;
+    bool drawsAnywhere = false;
+    std::vector<OutputId> outputs(compositor.outputs().ids().begin(), compositor.outputs().ids().end());
+    // The output of the window comes first. The edges of the picture are at its pixels.
+    std::ranges::stable_partition(outputs, [&](OutputId id) {
+        return id == vh->output;
+    });
+    for (const OutputId outputId : outputs) {
+        const OutputHot* const oh = compositor.outputs().hot(outputId);
+        if (!oh || !oh->enabled || !oh->powerOn || oh->pixelWidth <= 0 || oh->pixelHeight <= 0
+            || oh->fractionalScale <= 0.01) {
+            continue;
+        }
+        OutputFramePlan outPlan(arena.resource());
+        outPlan.isOffscreenCapture = true;
+        outPlan.onlyView = viewId;
+        OutputDamageRing::DamageList all;
+        all.add(oh->logicalGeometry);
+        buildOutputFramePlan(compositor, outputId, all, SoftwareCursorState{}, DebugRenderMode::None,
+                             compositor.backgroundColor(), arena, outPlan);
+        if (!outPlan.isOnlyViewShown && !parts.empty()) {
+            continue;
+        }
+        if (m_surfaceAugmentCb) {
+            m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, plan, outPlan);
+        }
+        if (m_planAugmentCb) {
+            m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+        }
+        bool hasBackdrop = false;
+        const auto takeOnlyView = [&] {
+            // The glass of the window has its backdrop now, so nothing needs the draws behind the window.
+            hasBackdrop = true;
+            const std::size_t behind = std::min(outPlan.firstDrawOfOnlyView, outPlan.draws.size());
+            outPlan.draws.erase(outPlan.draws.begin(), outPlan.draws.begin() + static_cast<std::ptrdiff_t>(behind));
+        };
+        const std::vector<RegisteredPassStage> stages = m_passStages;
+        for (const RegisteredPassStage& stage : stages) {
+            if (!stage.callback || stage.kind == PassStageKind::Pointer) {
+                continue;
+            }
+            if (!hasBackdrop && stage.kind > PassStageKind::SurfaceDecoration) {
+                takeOnlyView();
+            }
+            stage.callback(stage.userData, compositor, plan, outPlan);
+        }
+        if (!hasBackdrop) {
+            takeOnlyView();
+        }
+        outResult.isPrivate = outResult.isPrivate || (outPlan.hasBackdropOfOnlyView && outPlan.isPrivateBehindOnlyView);
+        if (outPlan.draws.empty()) {
+            continue;
+        }
+
+        RectI reachPx;
+        for (const QuadDrawItem& item : outPlan.draws) {
+            if (item.op == DrawOpKind::Quad3D) {
+                return false; // Only an output pass has the depth for a tilted window.
+            }
+            const bool isPackDraw = isCustomShaderDrawOp(item.op) && item.customShaderIndex >= 0
+                && static_cast<std::size_t>(item.customShaderIndex) < outPlan.customShaderDraws.size();
+            drawsAnywhere = drawsAnywhere
+                || (isPackDraw
+                    && outPlan.customShaderDraws[static_cast<std::size_t>(item.customShaderIndex)].fboExtent
+                        == CustomShaderFboExtent::Surface);
+            const bool isOnMesh = item.wobblyMeshIndex >= 0 && !isCustomShaderDrawOp(item.op);
+            reachPx =
+                reachPx.united(croppedTo(item,
+                                         isOnMesh ? outPlan.wobblyMeshes[static_cast<std::size_t>(item.wobblyMeshIndex)]
+                                                        .partOf(item.dstPixels)
+                                                        .bounds()
+                                                  : item.dstPixels));
+        }
+        if (const auto own = std::ranges::find(outPlan.viewLayers, viewId, &ViewLayer::view);
+            own != outPlan.viewLayers.end()) {
+            layer = *own;
+        }
+        parts.push_back({.output = outputId, .hot = oh, .plan = std::move(outPlan), .reachPx = reachPx});
+    }
+    if (drawsAnywhere) {
+        // The pack draws on the whole output, so it cannot draw anything outside it.
+        std::erase_if(parts, [](const Part& part) {
+            return !part.plan.isOnlyViewShown;
+        });
+    }
+    if (parts.empty()) {
+        return false;
+    }
+
+    const std::int32_t maxSize = rhi->resourceLimit(QRhi::TextureSizeMax);
+    std::uint32_t nextTargetId = 0;
+    for (const OffscreenPassPlan& pass : plan.offscreenPasses) {
+        nextTargetId = std::max(nextTargetId, pass.targetId);
+    }
+    for (Part& part : parts) {
+        if (drawsAnywhere) {
+            part.reachPx = {0, 0, part.hot->pixelWidth, part.hot->pixelHeight};
+        }
+        if (part.reachPx.isEmpty() || part.reachPx.width > maxSize || part.reachPx.height > maxSize) {
+            return false;
+        }
+        part.targetId = ++nextTargetId;
+        OffscreenPassPlan& pass = plan.offscreenPasses.emplace_back(arena.resource());
+        pass.output = part.output;
+        pass.colors = part.hot->hdrEnabled ? PassColors::Scene : PassColors::Srgb;
+        pass.targetId = part.targetId;
+        pass.pixelWidth = part.reachPx.width;
+        pass.pixelHeight = part.reachPx.height;
+        pass.scale = part.hot->fractionalScale;
+        pass.draws = std::move(part.plan.draws);
+        pass.customShaderDraws = std::move(part.plan.customShaderDraws);
+        pass.wobblyMeshes = std::move(part.plan.wobblyMeshes);
+        const std::int32_t dx = -part.reachPx.x;
+        const std::int32_t dy = -part.reachPx.y;
+        for (QuadDrawItem& item : pass.draws) {
+            item.dstPixels = item.dstPixels.translated(dx, dy);
+            item.cutoutPixels = item.cutoutPixels.isEmpty() ? item.cutoutPixels : item.cutoutPixels.translated(dx, dy);
+            item.cropPixels = item.cropPixels.isEmpty() ? item.cropPixels : item.cropPixels.translated(dx, dy);
+        }
+        for (WobblyMeshPixels& mesh : pass.wobblyMeshes) {
+            mesh.translate(dx, dy);
+        }
+    }
+
+    // The window with its title bar and its border keeps them at their size while its content stretches.
+    const RectI shown = compositor.shownGeometry(viewId);
+    RectI frame = shown;
+    if (layer && !layer->frameLogical.isEmpty()) {
+        const std::int32_t side = std::max(0, vh->geometry.x - layer->frameLogical.x);
+        const std::int32_t top = std::max(0, vh->geometry.y - layer->frameLogical.y);
+        frame = RectI::fromEdges(shown.x - side, shown.y - top, shown.right64() + side, shown.bottom64() + side);
+    }
+
+    const RectI mainPlace = parts.front().hot->logicalGeometry;
+    const double scale = parts.front().hot->fractionalScale;
+    // Where the target of a part is, in the pixels of the first output.
+    const auto placeOf = [&](const Part& part) {
+        const double ratio = scale / part.hot->fractionalScale;
+        const double left = (part.hot->logicalGeometry.x - mainPlace.x) * scale + part.reachPx.x * ratio;
+        const double top = (part.hot->logicalGeometry.y - mainPlace.y) * scale + part.reachPx.y * ratio;
+        return RectI::fromEdges(std::llround(left), std::llround(top), std::llround(left + part.reachPx.width * ratio),
+                                std::llround(top + part.reachPx.height * ratio));
+    };
+    RectI drawnPx;
+    for (const Part& part : parts) {
+        drawnPx = drawnPx.united(placeOf(part));
+    }
+
+    // The packs expect the picture to reach equally far past opposite sides of the window.
+    const bool hasMargin = !hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::WithoutMargin);
+    const auto canvasAround = [&](ExactRect content) {
+        if (hasMargin) {
+            const double beside = std::max({frame.x - content.x, content.x + content.width - frame.right64(), 0.0});
+            const double above = std::max({frame.y - content.y, content.y + content.height - frame.bottom64(), 0.0});
+            content = {frame.x - beside, frame.y - above, frame.width + 2.0 * beside, frame.height + 2.0 * above};
+        }
+        const double marginPx = hasMargin ? 2.0 : 0.0;
+        const auto floorPx = [&](double logical) {
+            return static_cast<std::int64_t>(std::floor(logical * scale + ExactRect::kNoise) - marginPx);
+        };
+        const auto ceilPx = [&](double logical) {
+            return static_cast<std::int64_t>(std::ceil(logical * scale - ExactRect::kNoise) + marginPx);
+        };
+        return RectI::fromEdges(floorPx(content.x - mainPlace.x), floorPx(content.y - mainPlace.y),
+                                ceilPx(content.x + content.width - mainPlace.x),
+                                ceilPx(content.y + content.height - mainPlace.y));
+    };
+    const auto toLogical = [&](const RectI& px) {
+        return ExactRect{mainPlace.x + px.x / scale, mainPlace.y + px.y / scale, px.width / scale, px.height / scale};
+    };
+    const auto isTooLarge = [maxSize](const RectI& px) {
+        return px.isEmpty() || px.width > maxSize || px.height > maxSize;
+    };
+    // The pixels that a pack drew on the whole output are known only after the draw. See below.
+    constexpr std::int32_t kBlock = 4;
+    const auto blocks = [](std::int32_t length) {
+        return (length + kBlock - 1) / kBlock * kBlock;
+    };
+    RectI canvasPx = drawsAnywhere ? RectI{drawnPx.x, drawnPx.y, blocks(drawnPx.width), blocks(drawnPx.height)}
+                                   : canvasAround(toLogical(drawnPx));
+    if (isTooLarge(canvasPx)) {
+        return false;
+    }
+
+    // One picture in sRGB, and one for each HDR output that shows the window.
+    struct Picture
+    {
+        std::unique_ptr<QRhiTexture> texture;
+        OutputId wideOutput;
+        std::uint64_t temporaryId = 0;
+    };
+    std::vector<Picture> pictures;
+    const auto unregister = qScopeGuard([&] {
+        for (const Picture& picture : pictures) {
+            unregisterExternalTexture(picture.temporaryId);
+        }
+    });
+    const bool isYUp = rhi->isYUpInFramebuffer();
+    const auto newPass = [&](QRhiTexture::Format format, const QSize& size, OutputId wideOutput) -> OffscreenPassPlan* {
+        Picture picture;
+        picture.wideOutput = wideOutput;
+        picture.texture.reset(rhi->newTexture(format, size, 1, QRhiTexture::UsedAsTransferSource));
+        if (!picture.texture || !picture.texture->create()) {
+            return nullptr;
+        }
+        picture.temporaryId = registerExternalTexture(picture.texture.get(), isYUp);
+        if (picture.temporaryId == 0) {
+            return nullptr;
+        }
+        OffscreenPassPlan& pass = plan.offscreenPasses.emplace_back(arena.resource());
+        pass.output = parts.front().output;
+        pass.colors = wideOutput.isValid() ? PassColors::ExtendedSrgb : PassColors::Srgb;
+        pass.colorOutput = wideOutput;
+        pass.targetId = ++nextTargetId;
+        pass.pixelWidth = size.width();
+        pass.pixelHeight = size.height();
+        pass.scale = scale;
+        pass.copyToExternalTextureId = picture.temporaryId;
+        pictures.push_back(std::move(picture));
+        return &pass;
+    };
+    const auto drawTarget = [](OffscreenPassPlan& pass, std::uint32_t targetId, const RectI& dst, const RectI& crop) {
+        QuadDrawItem item;
+        item.op = DrawOpKind::OffscreenTexture;
+        item.offscreenTargetId = targetId;
+        item.dstPixels = dst;
+        item.cropPixels = crop;
+        item.opaque = false;
+        pass.draws.push_back(item);
+    };
+    const auto addPicture = [&](const Part& own, OutputId wideOutput) {
+        OffscreenPassPlan* const pass = newPass(wideOutput.isValid() ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8,
+                                                QSize(canvasPx.width, canvasPx.height), wideOutput);
+        if (!pass) {
+            return false;
+        }
+        // A part has the whole window, unless a pack draws it on each output. Outputs that mirror each other show the
+        // same place, and the picture has each place one time.
+        OutputDamageRing::DamageList rest;
+        rest.add(RectI{0, 0, canvasPx.width, canvasPx.height});
+        const auto add = [&](const Part& part) {
+            const RectI dst = placeOf(part).translated(-canvasPx.x, -canvasPx.y);
+            for (std::size_t i = 0; i < rest.size(); ++i) {
+                if (const RectI crop = rest[i].intersected(dst); !crop.isEmpty()) {
+                    drawTarget(*pass, part.targetId, dst, crop);
+                }
+            }
+            rest.subtract(dst);
+        };
+        add(own);
+        for (const Part& part : parts) {
+            if (drawsAnywhere && &part != &own) {
+                add(part);
+            }
+        }
+        return true;
+    };
+    if (!addPicture(parts.front(), {})) {
+        return false;
+    }
+    const std::uint32_t srgbTargetId = nextTargetId;
+    for (const Part& part : parts) {
+        if (part.hot->hdrEnabled && !addPicture(part, part.output)) {
+            return false;
+        }
+    }
+    if (drawsAnywhere) {
+        // Two steps to a quarter of the size. Each pixel is the mean of a block, so no content is lost.
+        const QSize half(canvasPx.width / 2, canvasPx.height / 2);
+        OffscreenPassPlan& pass = plan.offscreenPasses.emplace_back(arena.resource());
+        pass.output = parts.front().output;
+        pass.targetId = ++nextTargetId;
+        pass.pixelWidth = half.width();
+        pass.pixelHeight = half.height();
+        pass.scale = scale;
+        drawTarget(pass, srgbTargetId, RectI{0, 0, half.width(), half.height()}, {});
+        const std::uint32_t halfTargetId = nextTargetId;
+        OffscreenPassPlan* const small = newPass(QRhiTexture::RGBA8, half / 2, {});
+        if (!small) {
+            return false;
+        }
+        drawTarget(*small, halfTargetId, RectI{0, 0, half.width() / 2, half.height() / 2}, {});
+    }
+
+    if (!executeFramePlan(compositor, plan, /*presentTimeNs=*/0)
+        || std::ranges::any_of(pictures, [this](const Picture& picture) {
+               return externalTextureCopySerial(picture.temporaryId) == 0;
+           })) {
+        return false;
+    }
+
+    bool isWindowFrame = true;
+    if (drawsAnywhere) {
+        QImage small;
+        if (!readBackTexture(pictures.back().texture.get(), /*swizzle10Rb=*/false, small)) {
+            return false;
+        }
+        unregisterExternalTexture(pictures.back().temporaryId);
+        pictures.pop_back();
+        RectI content = visibleBounds(small);
+        if (!content.isEmpty()) {
+            // The blocks tell where to look for the exact edges, so that only this part comes back from the GPU.
+            const RectI around =
+                RectI{content.x * kBlock, content.y * kBlock, content.width * kBlock, content.height * kBlock}
+                    .outset(kBlock)
+                    .intersected(RectI{0, 0, canvasPx.width, canvasPx.height});
+            const std::unique_ptr<QRhiTexture> texture = copyPart(*pictures.front().texture, around);
+            QImage whole;
+            if (!texture || !readBackTexture(texture.get(), /*swizzle10Rb=*/false, whole)) {
+                return false;
+            }
+            content = visibleBounds(whole).translated(canvasPx.x + around.x, canvasPx.y + around.y);
+        }
+        // The window at rest in its place, with the shadow and the glow of its decoration.
+        ExactRect place = ExactRect::from(frame);
+        if (layer && !layer->canvasLogical.isEmpty()) {
+            const ExactRect& around = layer->canvasLogical;
+            const RectI& rest = layer->frameLogical;
+            place = {frame.x + around.x - rest.x, frame.y + around.y - rest.y, frame.width + around.width - rest.width,
+                     frame.height + around.height - rest.height};
+        }
+        const ExactRect found = content.isEmpty() ? place : toLogical(content);
+        // A pack can show the window far from its place. Then the picture itself is the window of the next animation.
+        const double right = found.x + found.width;
+        const double bottom = found.y + found.height;
+        const double near = 2.0; // For a soft edge
+        const double lean = std::abs((frame.x - found.x) - (right - frame.right64()));
+        const double rise = std::abs((frame.y - found.y) - (bottom - frame.bottom64()));
+        isWindowFrame = found.x <= frame.x + near && right >= frame.right64() - near && found.y <= frame.y + near
+            && bottom >= frame.bottom64() - near && lean <= frame.width / 4.0 + near
+            && rise <= frame.height / 4.0 + near;
+        ExactRect exact = found;
+        if (isWindowFrame) {
+            const double x = std::min(found.x, place.x);
+            const double y = std::min(found.y, place.y);
+            exact = {x, y, std::max(right, place.x + place.width) - x, std::max(bottom, place.y + place.height) - y};
+        } else {
+            frame = found.roundedOut();
+        }
+        const RectI wholePx = canvasPx;
+        canvasPx = canvasAround(exact);
+        if (isTooLarge(canvasPx)) {
+            return false;
+        }
+        for (Picture& picture : pictures) {
+            std::unique_ptr<QRhiTexture> part = copyPart(*picture.texture, canvasPx.translated(-wholePx.x, -wholePx.y));
+            if (!part) {
+                return false;
+            }
+            unregisterExternalTexture(picture.temporaryId);
+            picture.temporaryId = 0;
+            picture.texture = std::move(part);
+        }
+    }
+    if (hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::Immediate)) {
+        rhi->finish();
+    }
+    const std::uint64_t id = adoptOwnedSnapshotTexture(std::move(pictures.front().texture), isYUp);
+    if (id == 0) {
+        return false;
+    }
+    for (Picture& picture : pictures | std::views::drop(1)) {
+        addWidePicture(id, std::move(picture.texture), isYUp,
+                       *TargetColors::ofPass(compositor.outputs().hot(picture.wideOutput), PassColors::ExtendedSrgb)
+                            .description());
+    }
+    outResult.textureId = id;
+    outResult.canvasExact = toLogical(canvasPx);
+    outResult.canvasRect = outResult.canvasExact.roundedOut();
+    outResult.frameRect = frame;
+    outResult.contentRect = !isWindowFrame || frame == shown ? RectI{} : shown;
+    outResult.hasOpacity = true;
+    outResult.isComposite = true;
+    return true;
+}
+
+std::unique_ptr<QRhiTexture> Renderer::copyPart(QRhiTexture& source, const RectI& part)
+{
+    QRhi* const rhi = m_device->rhi();
+    const QSize size(part.width, part.height);
+    std::unique_ptr<QRhiTexture> texture(
+        rhi->newTexture(source.format(), size, 1, QRhiTexture::RenderTarget | QRhiTexture::UsedAsTransferSource));
+    if (!texture || !texture->create()) {
+        return nullptr;
+    }
+    // The part can reach past the source. It is transparent there.
+    const std::unique_ptr<QRhiTextureRenderTarget> target(
+        rhi->newTextureRenderTarget(QRhiTextureRenderTargetDescription(QRhiColorAttachment(texture.get()))));
+    const std::unique_ptr<QRhiRenderPassDescriptor> pass(target->newCompatibleRenderPassDescriptor());
+    target->setRenderPassDescriptor(pass.get());
+    const auto isDone = [this](QRhi::FrameOpResult result) {
+        if (result == QRhi::FrameOpDeviceLost) {
+            m_pendingDeviceLost = true;
+            ++m_stats.deviceLostCount;
+        }
+        return result == QRhi::FrameOpSuccess;
+    };
+    QRhiCommandBuffer* cb = nullptr;
+    if (!target->create() || !isDone(rhi->beginOffscreenFrame(&cb)) || !cb) {
+        return nullptr;
+    }
+    QRhiResourceUpdateBatch* const copy = rhi->nextResourceUpdateBatch();
+    const QSize sourceSize = source.pixelSize();
+    if (const RectI from = part.intersected(RectI{0, 0, sourceSize.width(), sourceSize.height()}); !from.isEmpty()) {
+        const RectI to = from.translated(-part.x, -part.y);
+        const bool isYUp = rhi->isYUpInFramebuffer();
+        QRhiTextureCopyDescription description;
+        description.setPixelSize(QSize(from.width, from.height));
+        description.setSourceTopLeft(QPoint(from.x, isYUp ? sourceSize.height() - from.y - from.height : from.y));
+        description.setDestinationTopLeft(QPoint(to.x, isYUp ? size.height() - to.y - to.height : to.y));
+        copy->copyTexture(texture.get(), &source, description);
+    }
+    cb->beginPass(target.get(), QColor(0, 0, 0, 0), {1.0f, 0});
+    cb->endPass(copy);
+    return isDone(rhi->endOffscreenFrame()) ? std::move(texture) : nullptr;
 }
 
 std::uint64_t Renderer::adoptOwnedSnapshotTexture(std::unique_ptr<QRhiTexture> texture, bool yInverted)
@@ -3775,7 +4236,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         m_frameDmabufScratch.clear();
         for (const auto& off : plan.offscreenPasses) {
             for (const auto& item : off.draws) {
-                if ((item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface)
+                if ((item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface
+                     || isCustomShaderDrawOp(item.op))
                     && item.buffer.isValid() && m_dmabufPool.entry(item.buffer)) {
                     m_frameDmabufScratch.push_back(item.buffer);
                 }
@@ -3849,11 +4311,12 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
     // Stage 1: Upload dirty SHM surfaces before encoding any render pass.
     for (const auto& off : plan.offscreenPasses) {
         for (const auto& item : off.draws) {
-            if ((item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface)
+            if ((item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface
+                 || isCustomShaderDrawOp(item.op))
                 && item.surface.isValid() && !(item.buffer.isValid() && m_dmabufPool.entry(item.buffer))) {
                 (void)uploadSurfaceShm(compositor, item.surface, cb);
-            } else if ((item.op == DrawOpKind::CursorSprite || isCustomShaderDrawOp(item.op))
-                       && item.cursorShape != 0) {
+            }
+            if ((item.op == DrawOpKind::CursorSprite || isCustomShaderDrawOp(item.op)) && item.cursorShape != 0) {
                 (void)uploadCursorSprite(compositor, item.cursorShape, off.scale, cb);
             }
         }

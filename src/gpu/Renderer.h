@@ -924,6 +924,11 @@ private:
                                            SnapshotCaptureResult* outResult);
     [[nodiscard]] bool captureViewCompositeToTexture(Compositor& compositor, ViewId viewId, SnapshotCaptureFlags flags,
                                                      SnapshotCaptureResult& outResult);
+    /// See SnapshotCaptureFlags::AsShown.
+    [[nodiscard]] bool captureShownViewToTexture(Compositor& compositor, ViewId viewId, SnapshotCaptureFlags flags,
+                                                 SnapshotCaptureResult& outResult);
+    /// A new texture with the pixels of @p part of @p source. What is outside the source is transparent.
+    [[nodiscard]] std::unique_ptr<QRhiTexture> copyPart(QRhiTexture& source, const RectI& part);
     static bool handleCaptureOutputRgba(void* userData, OutputId outputId, bool paintCursors, std::uint8_t* dstRgba,
                                         std::int32_t width, std::int32_t height, std::int32_t dstStride);
     static bool handleCaptureViewRgba(void* userData, ViewId viewId, std::uint8_t* dstRgba, std::int32_t width,
