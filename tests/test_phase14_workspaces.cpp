@@ -3529,12 +3529,13 @@ void TestPhase14Workspaces::universalWindowGroupsDragMergeAndTearOff()
             comp.destroySurface(comp.views().hot(high)->surface);
         }
 
-        // The scroll of a strip draws in an offscreen pass with no blur: the glass is on its solid color.
+        // A picture with no blur below the chips, such as a tile of the overview: the glass is on its solid color.
         const auto offscreen = [&](std::int32_t shiftX) {
             FrameArena arena;
             std::pmr::vector<QuadDrawItem> draws(arena.resource());
             const OutputHot& shownOn = *comp.outputs().hot(dp1);
-            comp.appendTabIndicatorDraws(shownOn, shownOn.fractionalScale, gid, shiftX, 0, draws);
+            comp.appendTabIndicatorDraws(shownOn, shownOn.fractionalScale, gid, shiftX, 0, draws,
+                                         /*blurredBelow=*/false, /*anyWorkspace=*/true);
             return std::vector<QuadDrawItem>(draws.begin(), draws.end());
         };
         const std::vector<QuadDrawItem> still = offscreen(0);

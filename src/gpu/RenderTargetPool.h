@@ -89,6 +89,10 @@ public:
                                                    RetireTextureCallback retireCb = nullptr,
                                                    void* retireUserData = nullptr, bool withDepth = false);
 
+    /// Return @p target of acquire() to the pool before the frame ends, when no later command of the frame reads its
+    /// present contents. Null does nothing.
+    static void release(PooledRenderTarget* target) noexcept;
+
     /// Return all acquired targets to the pool at frame end, trimming depth targets unused
     /// this frame and color entries idle for more than @p maxIdleFrames frames.
     void endFrame(std::uint64_t frameSerial, std::uint64_t maxIdleFrames = 60,

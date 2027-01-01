@@ -631,7 +631,7 @@ struct OffscreenPassPlan
     /// Optional external Renderer texture ID to receive a GPU copy of this pass's color output.
     std::uint64_t copyToExternalTextureId = 0;
     /// The pass is the picture of a desktop, and the pass stage SurfaceDecoration decorates its windows. They are at
-    /// rest, moved by this many logical pixels.
+    /// rest, moved by this many logical pixels. Of the offscreen passes, only such a picture shows a blur.
     bool isDesktopPicture = false;
     std::int32_t windowShiftX = 0;
     std::int32_t windowShiftY = 0;
@@ -642,12 +642,14 @@ struct OffscreenPassPlan
     std::pmr::vector<CustomShaderDrawData> customShaderDraws;
     std::pmr::vector<QuadDrawItem> draws;
     std::pmr::vector<WobblyMeshPixels> wobblyMeshes; ///< See QuadDrawItem::wobblyMeshIndex
+    std::pmr::vector<RectI> blurClipRectsPx; ///< See OutputFramePlan::blurClipRectsPx
 
     explicit OffscreenPassPlan(std::pmr::memory_resource* mr)
         : stripShifts(mr)
         , customShaderDraws(mr)
         , draws(mr)
         , wobblyMeshes(mr)
+        , blurClipRectsPx(mr)
     {
     }
 
@@ -878,8 +880,9 @@ using BlurRectList = FixedRectList<64, RectListOverflow::CollapseToBounds>;
 
 /// Writes the parts of the blur node @p entry inside @p clipBounds to @p outRects: the blur region of its client, or
 /// the bounds of the node when it has no region.
+/// With @p isAtRest without the morph and the transform of the window.
 void collectBlurLogicalRects(const Compositor& compositor, const DrawListEntry& entry, const RectI& clipBounds,
-                             BlurRectList& outRects) noexcept;
+                             BlurRectList& outRects, bool isAtRest = false) noexcept;
 
 /// Gives the blur draw @p item the alpha of its client surface as a mask. A blur node with no surface has no mask.
 void linkBlurMask(const Compositor& compositor, const DrawListEntry& entry, QuadDrawItem& item) noexcept;

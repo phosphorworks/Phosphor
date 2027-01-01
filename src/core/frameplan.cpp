@@ -579,10 +579,10 @@ RectI logicalToOutputPixelsUnclamped(const RectI& logical, const RectI& outputLo
 }
 
 void collectBlurLogicalRects(const Compositor& compositor, const DrawListEntry& entry, const RectI& clipBounds,
-                             BlurRectList& outRects) noexcept
+                             BlurRectList& outRects, bool isAtRest) noexcept
 {
     outRects.clear();
-    const ViewPlacement placement = viewPlacement(compositor, entry.owner);
+    const ViewPlacement placement = isAtRest ? ViewPlacement{} : viewPlacement(compositor, entry.owner);
     const auto shown = [&](const RectI& rect) noexcept {
         return placement.transformed(placement.morphed(entry, rect));
     };
@@ -1066,7 +1066,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         for (; nextIndicator != tabIndicators.cend() && nextIndicator->index == entry; ++nextIndicator) {
             const std::size_t first = outPlan.draws.size();
             compositor.appendTabIndicatorDraws(*oh, oh->fractionalScale, nextIndicator->group, 0, 0, outPlan.draws,
-                                               /*blurredBelow=*/true);
+                                               /*blurredBelow=*/true, /*anyWorkspace=*/false);
             const RectI crop = compositor.viewCropOn(compositor.tabGroups().hot(nextIndicator->group)->activeView, *oh);
             for (std::size_t d = first; !crop.isEmpty() && d < outPlan.draws.size(); ++d) {
                 outPlan.draws[d].cropPixels = logicalToOutputPixelsUnclamped(crop, outputBounds, oh->fractionalScale);

@@ -232,6 +232,54 @@ void appendScreenEntry(const Compositor& compositor, const DrawListEntry& e, con
     pass.draws.push_back(item);
 }
 
+/// Adds the blur behind a window to the picture of a desktop. @p e is the blur node at its own place, and the picture
+/// shows it moved by (@p shiftX, @p shiftY). @p outClips gets the parts of the blur.
+void appendBlurDraws(const Compositor& compositor, const DrawListEntry& e, std::int32_t shiftX, std::int32_t shiftY,
+                     const OutputHot& output, double effScale, std::pmr::vector<QuadDrawItem>& outDraws,
+                     std::pmr::vector<RectI>& outClips) noexcept
+{
+    if (!e.blur.isActive() || e.opacity <= 0.0f) {
+        return;
+    }
+    DrawListEntry moved = e;
+    moved.globalGeometry = e.globalGeometry.translated(shiftX, shiftY);
+    if (!e.cutoutGlobalGeometry.isEmpty()) {
+        moved.cutoutGlobalGeometry = e.cutoutGlobalGeometry.translated(shiftX, shiftY);
+    }
+    QuadDrawItem item = scaledDrawItem(moved, output.logicalGeometry, effScale, /*analyticShadows=*/false);
+    if (item.dstPixels.isEmpty()) {
+        return;
+    }
+    item.op = DrawOpKind::BlurBackdrop;
+    item.opaque = false;
+    item.blur = e.blur;
+    // The static backdrop has the size of the output, also for a smaller picture.
+    const double blurScale = e.blur.optimizedStaticBackdrop ? output.fractionalScale : effScale;
+    item.blur.radiusPx = static_cast<std::uint16_t>(
+        std::clamp<long>(std::lround(static_cast<double>(e.blur.radiusPx) * blurScale), 1, 64));
+    linkBlurMask(compositor, e, item);
+    BlurRectList parts;
+    collectBlurLogicalRects(compositor, e, e.globalGeometry, parts, /*isAtRest=*/true);
+    BlurRectList clips;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const RectI clip =
+            logicalToOutputPixelsUnclamped(parts[i].translated(shiftX, shiftY), output.logicalGeometry, effScale)
+                .intersected(item.dstPixels);
+        if (!clip.isEmpty()) {
+            clips.add(clip);
+        }
+    }
+    if (clips.isEmpty()) {
+        return;
+    }
+    item.blurClipRectOffset = static_cast<std::uint32_t>(outClips.size());
+    item.blurClipRectCount = static_cast<std::uint32_t>(clips.size());
+    for (std::size_t i = 0; i < clips.size(); ++i) {
+        outClips.push_back(clips[i]);
+    }
+    outDraws.push_back(item);
+}
+
 } // namespace
 
 void Compositor::setAnimationsForcedOff(bool forcedOff)
@@ -5264,22 +5312,24 @@ bool Compositor::isGlassChip(const TabGroupHot& group, ViewId tab) const
         && tab != group.activeView && !(view && view->urgent);
 }
 
-void Compositor::appendTabChipBlurs(const OutputHot& oh, TabGroupId group,
-                                    std::pmr::vector<DrawListEntry>& outEntries) const
+void Compositor::appendTabChipBlurs(const OutputHot& oh, TabGroupId group, std::pmr::vector<DrawListEntry>& outEntries,
+                                    std::int32_t shiftX, std::int32_t shiftY, bool anyWorkspace) const
 {
     RectI bar;
     std::vector<RectI> segments;
-    if (m_sessionLocked || !m_tabIndicatorConfig.enabled || !tabIndicatorLayoutOn(oh, group, 0, 0, bar, segments)) {
+    if (m_sessionLocked || !m_tabIndicatorConfig.enabled
+        || !tabIndicatorLayoutOn(oh, group, shiftX, shiftY, bar, segments, anyWorkspace)) {
         return;
     }
     const std::vector<ViewId>& tabs = m_tabGroups.cold(group)->views;
     for (std::size_t s = 0; s < segments.size() && s < tabs.size(); ++s) {
-        if (!isGlassChip(*m_tabGroups.hot(group), tabs[s]) || !segments[s].intersects(oh.logicalGeometry)) {
+        const RectI place = segments[s].translated(shiftX, shiftY);
+        if (!isGlassChip(*m_tabGroups.hot(group), tabs[s]) || !place.intersects(oh.logicalGeometry)) {
             continue;
         }
         DrawListEntry entry;
         entry.kind = NodeKind::Blur;
-        entry.globalGeometry = segments[s];
+        entry.globalGeometry = place;
         entry.blur = blurParams(m_effectsConfig);
         entry.cornerRadii.fill(m_tabIndicatorConfig.chipRadiusPx);
         entry.crop = viewCropOn(m_tabGroups.hot(group)->activeView, oh);
@@ -5289,13 +5339,13 @@ void Compositor::appendTabChipBlurs(const OutputHot& oh, TabGroupId group,
 
 void Compositor::appendTabIndicatorDraws(const OutputHot& oh, double scale, TabGroupId group, std::int32_t shiftX,
                                          std::int32_t shiftY, std::pmr::vector<QuadDrawItem>& outDraws,
-                                         bool blurredBelow, const OverviewMove& move) const
+                                         bool blurredBelow, bool anyWorkspace, const OverviewMove& move) const
 {
     std::vector<RectI> segments;
     RectI shiftedBar;
     if (m_sessionLocked || oh.pixelWidth <= 0 || oh.pixelHeight <= 0 || !m_tabIndicatorConfig.enabled
         || !tabIndicatorLayoutOn(oh, group, shiftX - move.scrollX, shiftY - move.scrollY, shiftedBar, segments,
-                                 /*anyWorkspace=*/!blurredBelow)) {
+                                 anyWorkspace)) {
         return;
     }
     const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
@@ -5401,8 +5451,8 @@ void Compositor::appendTabIndicatorDraws(const OutputHot& oh, double scale, TabG
 
 void Compositor::appendWindowDraws(const OutputHot& oh, double scale, const ViewHot& window, std::int32_t shiftX,
                                    std::int32_t shiftY, std::pmr::vector<DrawListEntry>& scratch,
-                                   std::pmr::vector<QuadDrawItem>& outDraws, const OverviewMove& move, bool cropped,
-                                   const RectI& area) const
+                                   std::pmr::vector<QuadDrawItem>& outDraws, std::pmr::vector<RectI>* blurClips,
+                                   const OverviewMove& move, bool cropped, const RectI& area) const
 {
     const NodeHot* const rootHot = m_scene.hot(window.viewRootNode);
     if (!rootHot) {
@@ -5421,9 +5471,17 @@ void Compositor::appendWindowDraws(const OutputHot& oh, double scale, const View
     bool indicatorPending = true;
     const auto appendIndicator = [&] {
         if (std::exchange(indicatorPending, false)) {
+            if (blurClips) {
+                std::pmr::vector<DrawListEntry> chips(scratch.get_allocator());
+                appendTabChipBlurs(oh, window.tabGroup, chips, shiftX, shiftY, /*anyWorkspace=*/true);
+                for (DrawListEntry& chip : chips) {
+                    chip.crop = shownIn;
+                    appendBlurDraws(*this, chip, 0, 0, oh, scale, outDraws, *blurClips);
+                }
+            }
             const std::size_t first = outDraws.size();
-            appendTabIndicatorDraws(oh, scale, window.tabGroup, shiftX, shiftY, outDraws,
-                                    /*blurredBelow=*/false, move);
+            appendTabIndicatorDraws(oh, scale, window.tabGroup, shiftX, shiftY, outDraws, blurClips != nullptr,
+                                    /*anyWorkspace=*/true, move);
             for (std::size_t i = first; !crop.isEmpty() && i < outDraws.size(); ++i) {
                 outDraws[i].cropPixels = logicalToOutputPixelsUnclamped(shownIn, oh.logicalGeometry, scale);
             }
@@ -5432,7 +5490,7 @@ void Compositor::appendWindowDraws(const OutputHot& oh, double scale, const View
     NodeId child = rootHot->firstChild;
     while (child.isValid()) {
         const NodeHot* const ch = m_scene.hot(child);
-        if (ch && ch->kind != NodeKind::Blur && ch->kind != NodeKind::Snapshot) {
+        if (ch && (blurClips || ch->kind != NodeKind::Blur) && ch->kind != NodeKind::Snapshot) {
             m_scene.flatten(child, localClip, scratch, crop);
             for (DrawListEntry& de : scratch) {
                 if (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(de.view, de.surface, de.ghost)) {
@@ -5440,6 +5498,20 @@ void Compositor::appendWindowDraws(const OutputHot& oh, double scale, const View
                 }
                 if (isAboveTabIndicator(window, de)) {
                     appendIndicator();
+                }
+                if (de.kind == NodeKind::Blur) {
+                    de.globalGeometry =
+                        de.globalGeometry.translated(rootHot->localGeometry.x, rootHot->localGeometry.y);
+                    if (!de.cutoutGlobalGeometry.isEmpty()) {
+                        de.cutoutGlobalGeometry =
+                            de.cutoutGlobalGeometry.translated(rootHot->localGeometry.x, rootHot->localGeometry.y);
+                    }
+                    if (!de.crop.isEmpty()) {
+                        de.crop = de.crop.translated(vx, vy);
+                    }
+                    de.opacity *= rootHot->opacity;
+                    appendBlurDraws(*this, de, shiftX, shiftY, oh, scale, outDraws, *blurClips);
+                    continue;
                 }
                 de.globalGeometry = de.globalGeometry.translated(vx, vy);
                 if (!de.cutoutGlobalGeometry.isEmpty()) {
@@ -6408,7 +6480,8 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
             }
             const auto appendCard = [&](const OverviewWindow& card) {
                 const std::size_t first = offPass.draws.size();
-                appendWindowDraws(*oh, effScale, *m_views.hot(card.view), 0, 0, childScratch, offPass.draws);
+                appendWindowDraws(*oh, effScale, *m_views.hot(card.view), 0, 0, childScratch, offPass.draws,
+                                  /*blurClips=*/nullptr);
                 for (std::size_t i = first; i < offPass.draws.size(); ++i) {
                     offPass.draws[i].opacity *= shown;
                     offPass.draws[i].opaque = false;
@@ -6427,7 +6500,8 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                         .translated(-overviewPixel(stripX, 0, effScale), -overviewPixel(stripY, 0, effScale));
                 const std::size_t first = offPass.draws.size();
                 appendWindowDraws(*oh, effScale, *m_views.hot(window.view), window.shiftX, window.shiftY, childScratch,
-                                  offPass.draws, OverviewMove{stripX, stripY, lowered}, /*cropped=*/false);
+                                  offPass.draws, /*blurClips=*/nullptr, OverviewMove{stripX, stripY, lowered},
+                                  /*cropped=*/false);
                 lowerOverviewContent(*oh, effScale, window, framePx, first, offPass.draws);
                 roundOverviewCorners(*oh, framePx, first, offPass.draws);
                 appendOverviewWindowEdge(*oh, effScale, window.view, window.view == overview->selectedView, framePx,
@@ -6457,7 +6531,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                     continue;
                 }
             }
-            appendWindowDraws(*oh, effScale, *vh, 0, 0, childScratch, offPass.draws);
+            appendWindowDraws(*oh, effScale, *vh, 0, 0, childScratch, offPass.draws, &offPass.blurClipRectsPx);
         }
         outPlan.offscreenPasses.push_back(std::move(offPass));
         return targetId;
@@ -7016,7 +7090,8 @@ void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, Fram
                     continue;
                 }
             }
-            appendWindowDraws(*oh, oh->fractionalScale, *vh, 0, 0, childEntries, windowsPass.draws);
+            appendWindowDraws(*oh, oh->fractionalScale, *vh, 0, 0, childEntries, windowsPass.draws,
+                              &windowsPass.blurClipRectsPx);
         }
         outPlan.offscreenPasses.push_back(std::move(windowsPass));
     }
@@ -7211,7 +7286,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
             area = place->area;
         }
         appendWindowDraws(*oh, oh->fractionalScale, *vh, shiftX + parked.x, shiftY + parked.y, childEntries,
-                          stripPass.draws, OverviewMove{}, /*cropped=*/true, area);
+                          stripPass.draws, &stripPass.blurClipRectsPx, OverviewMove{}, /*cropped=*/true, area);
     }
     outPlan.offscreenPasses.push_back(std::move(stripPass));
 
@@ -7253,8 +7328,12 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
                 continue;
             }
         }
-        appendWindowDraws(*oh, oh->fractionalScale, *vh, 0, 0, childEntries, outPass.draws);
+        appendWindowDraws(*oh, oh->fractionalScale, *vh, 0, 0, childEntries, outPass.draws, &outPass.blurClipRectsPx);
     }
+    // The pass keeps its picture, which the blur behind a floating window reads.
+    outPass.hasLiveBlur = std::ranges::any_of(outPass.draws, [](const QuadDrawItem& item) {
+        return item.op == DrawOpKind::BlurBackdrop && !item.blur.optimizedStaticBackdrop;
+    });
     if (const ViewHot* const target = m_views.hot(m_interactiveGrab.tabDropTarget)) {
         appendTabDropTargetDraw(*oh, target->floating ? 0 : shiftX, target->floating ? 0 : shiftY, outPass.draws);
     }

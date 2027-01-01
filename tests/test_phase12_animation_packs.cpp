@@ -27,6 +27,9 @@
 #include <wayland-client.h>
 
 #include "VulkanDmabuf.h"
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+#include "ext-background-effect-v1-client-protocol.h"
+#endif
 #include "xdg-shell-client-protocol.h"
 
 #include <fcntl.h>
@@ -114,6 +117,9 @@ struct ShmClient
     wl_subcompositor* subcompositor = nullptr;
     xdg_wm_base* wmBase = nullptr;
     zwp_linux_dmabuf_v1* dmabuf = nullptr;
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+    ext_background_effect_manager_v1* backgroundEffects = nullptr;
+#endif
 
     static void onGlobal(void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t ver)
     {
@@ -133,6 +139,12 @@ struct ShmClient
             self->dmabuf = static_cast<zwp_linux_dmabuf_v1*>(
                 wl_registry_bind(reg, name, &zwp_linux_dmabuf_v1_interface, std::min<std::uint32_t>(ver, 3)));
         }
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+        else if (std::strcmp(iface, ext_background_effect_manager_v1_interface.name) == 0) {
+            self->backgroundEffects = static_cast<ext_background_effect_manager_v1*>(
+                wl_registry_bind(reg, name, &ext_background_effect_manager_v1_interface, 1));
+        }
+#endif
     }
 
     static void onGlobalRemove(void*, wl_registry*, std::uint32_t)
@@ -187,6 +199,12 @@ struct ShmClient
 
     void disconnect() noexcept
     {
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+        if (backgroundEffects) {
+            ext_background_effect_manager_v1_destroy(backgroundEffects);
+            backgroundEffects = nullptr;
+        }
+#endif
         if (dmabuf) {
             zwp_linux_dmabuf_v1_destroy(dmabuf);
             dmabuf = nullptr;
@@ -2484,9 +2502,15 @@ private Q_SLOTS:
         QTest::addColumn<QString>("look");
         QTest::addColumn<QString>("motion");
         for (const auto& [hdr, scale] : {std::pair(false, 1.0), {true, 1.0}, {false, 1.5}, {false, 2.0}}) {
-            for (const char* const look : {"chain", "style", "glass"}) {
+            for (const char* const look : {"chain", "style", "glass", "chips", "client blur", "client blur, chain",
+                                           "client blur, style", "client blur, glass"}) {
                 for (const char* const motion :
                      {"leave", "arrive", "peek", "strip", "parked strip", "floating strip"}) {
+                    // The glass is above the other window, and a strip has one window.
+                    if (QLatin1StringView(look).endsWith(QLatin1StringView("blur, glass"))
+                        && QLatin1StringView(motion).endsWith(QLatin1StringView("strip"))) {
+                        continue;
+                    }
                     QTest::addRow("%s, %s, %s at %.1f", motion, look, hdr ? "HDR" : "SDR", scale)
                         << hdr << scale << QString::fromLatin1(look) << QString::fromLatin1(motion);
                 }
@@ -2501,7 +2525,15 @@ private Q_SLOTS:
         QFETCH(const double, scale);
         QFETCH(const QString, look);
         QFETCH(const QString, motion);
-        const bool isStyle = look == QLatin1StringView("style");
+        const bool isStyle = look.endsWith(QLatin1StringView("style"));
+        const bool isClientBlur = look.startsWith(QLatin1StringView("client blur"));
+        const bool isBelowGlass = look == QLatin1StringView("client blur, glass");
+        const bool isChips = look == QLatin1StringView("chips");
+#ifndef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+        if (isClientBlur) {
+            QSKIP("Built without ext-background-effect-v1");
+        }
+#endif
         const bool isStrip = motion.endsWith(QLatin1StringView("strip"));
         PackScene scene;
         if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
@@ -2518,8 +2550,16 @@ private Q_SLOTS:
         SurfaceDecorationController decorations;
         std::array<ShmWindow, 2> windows;
         OverviewStripPlace stripPlace;
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+        std::vector<ext_background_effect_surface_v1*> effects;
+#endif
         const auto cleanup = qScopeGuard([&] {
             comp.setPlacementObserver(PlacementObserver{});
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+            for (ext_background_effect_surface_v1* const effect : effects) {
+                ext_background_effect_surface_v1_destroy(effect);
+            }
+#endif
             for (ShmWindow& win : windows) {
                 win.destroy();
             }
@@ -2527,19 +2567,31 @@ private Q_SLOTS:
         });
         decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
         decorations.attach(comp, scene.renderer);
+        if (isClientBlur || isChips) {
+            EffectsConfig blur = comp.effectsConfig();
+            blur.blurEnabled = true;
+            blur.blurRadiusPx = 12;
+            blur.blurStrength = 1.0f;
+            comp.setEffectsConfig(blur);
+            TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+            indicator.enabled = true;
+            indicator.style = TabIndicatorStyle::Chips;
+            indicator.edge = TabIndicatorEdge::Left;
+            comp.setTabIndicatorConfig(indicator);
+        }
         if (isStyle) {
             setPlainServerStyle(comp, 4);
             DecorationStyle style = comp.decorationStyle();
             style.shadowEnabled = true;
             style.shadowColor = {0.0f, 0.0f, 0.0f, 1.0f};
             comp.setDecorationStyle(style);
-        } else {
+        } else if (look != QLatin1StringView("client blur") && !isChips) {
             PhosphorSurfaceShaders::DecorationProfile profile;
-            profile.chain = look == QLatin1StringView("glass")
+            profile.chain = look.endsWith(QLatin1StringView("glass"))
                 ? QStringList{QStringLiteral("blur")}
                 : QStringList{QStringLiteral("border"), QStringLiteral("glow")};
             PhosphorSurfaceShaders::DecorationProfileTree tree;
-            tree.setOverride(QStringLiteral("window"), profile);
+            tree.setOverride(isBelowGlass ? QStringLiteral("window.floating") : QStringLiteral("window"), profile);
             decorations.setDecorationTree(tree);
         }
         for (const char* const id : {"border", "shadow", "glow", "blur"}) {
@@ -2554,20 +2606,51 @@ private Q_SLOTS:
         const std::array<RectI, 2> places{RectI{50, 40, 90, 80}, RectI{100, 64, 90, 60}};
         std::vector<ViewId> views;
         for (std::size_t i = 0; i < windows.size(); ++i) {
-            const bool isFloating = i == 1;
-            if (isStrip && isFloating != motion.startsWith(QLatin1StringView("floating"))) {
+            // The chips belong to a group of both.
+            const bool isFloatingMotion = motion.startsWith(QLatin1StringView("floating"));
+            const bool isFloating = isChips ? isFloatingMotion : i == 1;
+            if (isStrip && !isChips && isFloating != isFloatingMotion) {
                 continue;
             }
-            QVERIFY(windows[i].createAndMap(scene.client, comp, places[i].width, places[i].height,
-                                            isStyle ? 0xFF8090A0u : 0x50203050u));
+            const RectI& place = places[isFloating ? 1 : 0];
+            QVERIFY(windows[i].createAndMap(scene.client, comp, place.width, place.height,
+                                            isStyle && !isClientBlur ? 0xFF8090A0u : 0x50203050u));
             const auto& ids = comp.views().ids();
             const ViewId view = *std::ranges::find_if(ids, [&](ViewId id) {
                 return !std::ranges::contains(views, id);
             });
             views.push_back(view);
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+            if (isClientBlur && !(isBelowGlass && isFloating)) {
+                // Two parts, and the right of the window below them has no blur. The blur is there before the title
+                // bar.
+                ext_background_effect_surface_v1* const effect = ext_background_effect_manager_v1_get_background_effect(
+                    scene.client.backgroundEffects, windows[i].surface);
+                wl_region* const region = wl_compositor_create_region(scene.client.compositor);
+                wl_region_add(region, 0, 0, 40, place.height);
+                wl_region_add(region, 40, 0, 30, 40);
+                ext_background_effect_surface_v1_set_blur_region(effect, region);
+                wl_region_destroy(region);
+                wl_surface_commit(windows[i].surface);
+                scene.client.pump(comp);
+                effects.push_back(effect);
+                QVERIFY(comp.views().hot(view)->blurNode.isValid());
+            }
+#endif
             comp.setViewServerDecorations(view, isStyle);
             comp.setViewFloating(view, isFloating);
-            QVERIFY(comp.setViewGeometry(view, places[i], false, true, true));
+            QVERIFY(comp.setViewGeometry(view, place, false, true, true));
+        }
+        RectI glassChip;
+        if (isChips) {
+            const TabGroupId group = comp.createTabGroup(views[0]);
+            QVERIFY(comp.addViewToTabGroup(group, views[1]) && comp.activateTabInGroup(group, views[0]));
+            scene.client.pump(comp);
+            RectI bar;
+            std::vector<RectI> segments;
+            QVERIFY(comp.computeTabIndicatorLayout(group, bar, segments));
+            QCOMPARE(segments.size(), std::size_t{2});
+            glassChip = segments[1];
         }
         comp.focusView(ViewId{});
         QImage rest;
@@ -2577,13 +2660,16 @@ private Q_SLOTS:
         // At the edge of the lower window is its border, or the blurred wallpaper in its glass. Else the test shows
         // nothing.
         const RectI& lower = places[motion.startsWith(QLatin1StringView("floating")) ? 1 : 0];
-        const QPoint at = (QPointF(lower.x
-                                       + (isStyle                                  ? -3
-                                              : look == QLatin1StringView("glass") ? 10
-                                                                                   : 1),
-                                   look == QLatin1StringView("glass") ? 82 : 110)
-                           * scale)
-                              .toPoint();
+        const bool showsWallpaper = look == QLatin1StringView("glass") || isClientBlur;
+        const QPoint at = isChips
+            ? (QPointF(glassChip.x + glassChip.width / 2.0, glassChip.y + glassChip.height / 2.0) * scale).toPoint()
+            : (QPointF(lower.x
+                           + (isStyle              ? -3
+                                  : showsWallpaper ? 10
+                                                   : 1),
+                       showsWallpaper ? 82 : 110)
+               * scale)
+                  .toPoint();
         const QColor bare = rest.pixelColor(4, at.y());
         QVERIFY2(!isSameColor(rest.pixelColor(at), bare, 10), describe(rest.pixelColor(at), bare).constData());
 
@@ -2800,6 +2886,241 @@ private Q_SLOTS:
         QCOMPARE(decorations.staticCompositeCacheHits() > cacheHits, isCube);
         QVERIFY2(difference.isEmpty(), difference.constData());
         QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void theBlurOfAClientIsInASmallPicture_data()
+    {
+        QTest::addColumn<bool>("isCube");
+        QTest::addColumn<bool>("isFloating");
+        QTest::newRow("cube, tiled") << true << false;
+        QTest::newRow("cube, floating") << true << true;
+        QTest::newRow("3D overview, tiled") << false << false;
+        QTest::newRow("3D overview, floating") << false << true;
+    }
+
+    /// The window blurs the stripes behind it, also on the sides of the cube and in the pictures of the 3D overview.
+    void theBlurOfAClientIsInASmallPicture()
+    {
+#ifndef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+        QSKIP("Built without ext-background-effect-v1");
+#else
+        QFETCH(const bool, isCube);
+        QFETCH(const bool, isFloating);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.5f, 0.5f, 0.5f, 1.0f});
+        const NodeId background = comp.scene().hot(comp.scene().root())->firstChild;
+        for (int y = 50; y < 100; y += 8) {
+            const NodeId stripe = comp.scene().createNode(NodeKind::Rect, background);
+            QVERIFY(comp.scene().setGeometry(stripe, RectI{70, y, 100, 4}));
+            QVERIFY(comp.scene().setColor(stripe, {1.0f, 1.0f, 1.0f, 1.0f}));
+        }
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.blurEnabled = true;
+        cfg.blurRadiusPx = 12;
+        cfg.blurStrength = 1.0f;
+        comp.setEffectsConfig(cfg);
+        for (const char* const name : {"2", "3", "4"}) {
+            QVERIFY(comp.createWorkspace(name).isValid());
+        }
+        ShmWindow win;
+        ext_background_effect_surface_v1* effect = nullptr;
+        const auto cleanup = qScopeGuard([&] {
+            if (effect) {
+                ext_background_effect_surface_v1_destroy(effect);
+            }
+            win.destroy();
+        });
+        QVERIFY(win.createAndMap(scene.client, comp, 140, 90, 0x20101010u));
+        const ViewId view = comp.views().ids().front();
+        comp.setViewFloating(view, isFloating);
+        QVERIFY(comp.setViewGeometry(view, RectI{50, 30, 140, 90}, false, true, true));
+        QVERIFY(comp.setViewSticky(view, true));
+        effect = ext_background_effect_manager_v1_get_background_effect(scene.client.backgroundEffects, win.surface);
+        const auto setBlur = [&](bool isBlurred) {
+            wl_region* const region = wl_compositor_create_region(scene.client.compositor);
+            if (isBlurred) {
+                wl_region_add(region, 0, 0, 140, 90);
+            }
+            ext_background_effect_surface_v1_set_blur_region(effect, region);
+            wl_region_destroy(region);
+            wl_surface_commit(win.surface);
+            scene.client.pump(comp);
+        };
+        // The stripes are the only sharp edges behind the window.
+        const auto stripes = [&] {
+            (void)scene.picture();
+            const QImage image = scene.picture();
+            std::int64_t sum = 0;
+            for (int y = 1; y < image.height(); ++y) {
+                for (int x = 0; x < image.width(); ++x) {
+                    sum += std::abs(image.pixelColor(x, y).green() - image.pixelColor(x, y - 1).green());
+                }
+            }
+            return sum;
+        };
+        // No frame comes before this one, so the small pictures need a blurred backdrop that is not there yet.
+        setBlur(true);
+        if (isCube) {
+            comp.setWorkspaceCube(true);
+            comp.rotateWorkspaceCubeBy(45.0f, 0.0f);
+            advanceSim(comp, scene.simNs, 5000);
+        } else {
+            comp.setWorkspaceOverview3D(true);
+        }
+        const std::int64_t blurred = stripes();
+        setBlur(false);
+        const std::int64_t sharp = stripes();
+        QVERIFY2(blurred * 3 < sharp * 2,
+                 qPrintable(QStringLiteral("%1 with blur, %2 without").arg(blurred).arg(sharp)));
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+#endif
+    }
+
+    /// A blur behind glass does not bring another part of the desktop into the glass.
+    void aBlurBelowGlassShowsNoOtherPlace_data()
+    {
+        QTest::addColumn<bool>("isChips");
+        QTest::addColumn<bool>("isMoving");
+        for (const bool isMoving : {false, true}) {
+            const char* const when = isMoving ? "in a switch" : "at rest";
+            QTest::addRow("client blur %s", when) << false << isMoving;
+            QTest::addRow("chips %s", when) << true << isMoving;
+        }
+    }
+
+    void aBlurBelowGlassShowsNoOtherPlace()
+    {
+        QFETCH(const bool, isChips);
+        QFETCH(const bool, isMoving);
+#ifndef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+        if (!isChips) {
+            QSKIP("Built without ext-background-effect-v1");
+        }
+#endif
+        RectI glass{50, 60, 60, 60};
+        // The right of the desktop, far from the windows, is dark in the first picture and bright in the second one.
+        std::array<QImage, 2> pictures;
+        for (const std::size_t isBright : {0u, 1u}) {
+            PackScene scene;
+            if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+                QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+            }
+            QVERIFY(scene.init(false, {}));
+            Compositor& comp = scene.comp;
+            comp.setBackgroundColor({0.1f, 0.1f, 0.1f, 1.0f});
+            const NodeId side =
+                comp.scene().createNode(NodeKind::Rect, comp.scene().hot(comp.scene().root())->firstChild);
+            QVERIFY(comp.scene().setGeometry(side, RectI{180, 0, 60, PackScene::kHeight}));
+            const float light = isBright ? 1.0f : 0.1f;
+            QVERIFY(comp.scene().setColor(side, {light, light, light, 1.0f}));
+            EffectsConfig cfg = comp.effectsConfig();
+            cfg.blurEnabled = true;
+            cfg.blurRadiusPx = 6;
+            cfg.blurStrength = 1.0f;
+            comp.setEffectsConfig(cfg);
+            TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+            indicator.enabled = true;
+            indicator.style = TabIndicatorStyle::Chips;
+            indicator.edge = TabIndicatorEdge::Left;
+            comp.setTabIndicatorConfig(indicator);
+            SurfaceDecorationController decorations;
+            std::array<ShmWindow, 3> windows;
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+            ext_background_effect_surface_v1* effect = nullptr;
+#endif
+            const auto cleanup = qScopeGuard([&] {
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+                if (effect) {
+                    ext_background_effect_surface_v1_destroy(effect);
+                }
+#endif
+                std::ranges::for_each(windows, &ShmWindow::destroy);
+                decorations.detach();
+            });
+            decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR),
+                                          PhosphorFsLoader::LiveReload::Off);
+            decorations.attach(comp, scene.renderer);
+            PhosphorSurfaceShaders::DecorationProfile profile;
+            profile.chain = QStringList{QStringLiteral("blur")};
+            PhosphorSurfaceShaders::DecorationProfileTree tree;
+            tree.setOverride(QStringLiteral("window.floating"), profile);
+            decorations.setDecorationTree(tree);
+            (void)decorations.requestBakePack(QStringLiteral("blur"));
+            QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+            const WorkspaceId other = comp.createWorkspace("other");
+            QVERIFY(other.isValid());
+
+            const RectI tiled{40, 20, 90, 120};
+            std::array<ViewId, 3> views;
+            const auto open = [&](std::size_t i, const RectI& place) {
+                if (!windows[i].createAndMap(scene.client, comp, place.width, place.height, 0x20101010u)) {
+                    return false;
+                }
+                views[i] = comp.stackingOrder().back();
+                comp.setViewFloating(views[i], i == 2);
+                return comp.setViewGeometry(views[i], place, false, true, true);
+            };
+            QVERIFY(!isChips || open(0, tiled));
+            QVERIFY(open(1, tiled));
+            if (isChips) {
+                const TabGroupId group = comp.createTabGroup(views[0]);
+                QVERIFY(comp.addViewToTabGroup(group, views[1]));
+                scene.client.pump(comp);
+                RectI bar;
+                std::vector<RectI> segments;
+                QVERIFY(comp.computeTabIndicatorLayout(group, bar, segments));
+                // The chips are at the right of the glass. A blur that takes the glass for the whole desktop shows the
+                // bright side there.
+                glass = RectI{bar.right() - 58, bar.y - 10, 60, std::max(60, bar.height + 20)};
+            }
+            // It opens last, so it is above the chips.
+            QVERIFY(open(2, glass));
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+            if (!isChips) {
+                effect = ext_background_effect_manager_v1_get_background_effect(scene.client.backgroundEffects,
+                                                                                windows[1].surface);
+                wl_region* const region = wl_compositor_create_region(scene.client.compositor);
+                wl_region_add(region, 0, 0, tiled.width, tiled.height);
+                ext_background_effect_surface_v1_set_blur_region(effect, region);
+                wl_region_destroy(region);
+                wl_surface_commit(windows[1].surface);
+                scene.client.pump(comp);
+            }
+#endif
+            comp.focusView(ViewId{});
+            for (int i = 0; i < 4; ++i) {
+                pictures[isBright] = scene.picture();
+            }
+            if (isMoving) {
+                // Not before: a window that opens is not in the picture at once.
+                cfg = comp.effectsConfig();
+                cfg.animationsEnabled = true;
+                cfg.workspaceSwitchMs = 1000;
+                comp.setEffectsConfig(cfg);
+                QVERIFY(comp.activateWorkspace(other));
+                QVERIFY(comp.isWorkspaceStreamActive());
+                (void)scene.picture();
+                pictures[isBright] = scene.picture();
+            }
+            QCOMPARE(pictures[isBright].pixelColor(210, 80).green() > 200, isBright == 1);
+            // The pack makes the glass lighter than the desktop.
+            const QColor edge = pictures[isBright].pixelColor(glass.x + 6, glass.bottom() - 6);
+            QVERIFY2(!isSameColor(edge, pictures[isBright].pixelColor(4, 4), 6),
+                     describe(edge, pictures[isBright].pixelColor(4, 4)).constData());
+            QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+        }
+        for (int y = glass.y; y < glass.bottom(); ++y) {
+            for (int x = glass.x; x < glass.right(); ++x) {
+                const QColor dark = pictures[0].pixelColor(x, y);
+                const QColor bright = pictures[1].pixelColor(x, y);
+                QVERIFY2(isSameColor(bright, dark, 2), describe(bright, dark).constData());
+            }
+        }
     }
 
     /// The window of the workspace that goes away keeps its moving border.
