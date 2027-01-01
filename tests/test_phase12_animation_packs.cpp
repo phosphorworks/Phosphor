@@ -26,9 +26,11 @@
 
 #include <wayland-client.h>
 
+#include "VulkanDmabuf.h"
 #include "xdg-shell-client-protocol.h"
 
 #include <fcntl.h>
+#include <linux/input-event-codes.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -111,6 +113,7 @@ struct ShmClient
     wl_shm* shm = nullptr;
     wl_subcompositor* subcompositor = nullptr;
     xdg_wm_base* wmBase = nullptr;
+    zwp_linux_dmabuf_v1* dmabuf = nullptr;
 
     static void onGlobal(void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t ver)
     {
@@ -126,6 +129,9 @@ struct ShmClient
         } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
             self->wmBase = static_cast<xdg_wm_base*>(
                 wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min<std::uint32_t>(ver, 2)));
+        } else if (std::strcmp(iface, zwp_linux_dmabuf_v1_interface.name) == 0) {
+            self->dmabuf = static_cast<zwp_linux_dmabuf_v1*>(
+                wl_registry_bind(reg, name, &zwp_linux_dmabuf_v1_interface, std::min<std::uint32_t>(ver, 3)));
         }
     }
 
@@ -181,6 +187,10 @@ struct ShmClient
 
     void disconnect() noexcept
     {
+        if (dmabuf) {
+            zwp_linux_dmabuf_v1_destroy(dmabuf);
+            dmabuf = nullptr;
+        }
         if (wmBase) {
             xdg_wm_base_destroy(wmBase);
             wmBase = nullptr;
@@ -3569,6 +3579,774 @@ private Q_SLOTS:
             advanceSim(comp, scene.simNs, 40);
         }
         QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void anAnimationThatReplacesAnotherStartsFromTheScreen_data()
+    {
+        QTest::addColumn<QString>("running");
+        QTest::addColumn<QString>("next");
+        QTest::addColumn<bool>("isDecorated");
+        QTest::addColumn<double>("scale");
+        QTest::addColumn<bool>("isHdr");
+        for (const char* const running : {"tab", "morph", "stretch", "no pack", "open"}) {
+            for (const char* const next : {"tab", "tab back", "close", "minimize"}) {
+                if (qstrcmp(next, "tab back") == 0 && qstrcmp(running, "tab") != 0) {
+                    continue;
+                }
+                for (const bool isDecorated : {false, true}) {
+                    for (const double scale : {1.0, 1.5}) {
+                        for (const bool isHdr : {false, true}) {
+                            QTest::addRow("%s, %s, %s, %.1f, %s", running, next, isDecorated ? "decorated" : "plain",
+                                          scale, isHdr ? "HDR" : "SDR")
+                                << QString::fromLatin1(running) << QString::fromLatin1(next) << isDecorated << scale
+                                << isHdr;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The first frame of the new animation shows what the last frame of the old one showed.
+    void anAnimationThatReplacesAnotherStartsFromTheScreen()
+    {
+        QFETCH(const QString, running);
+        QFETCH(const QString, next);
+        QFETCH(const bool, isDecorated);
+        QFETCH(const double, scale);
+        QFETCH(const bool, isHdr);
+        namespace Paths = PhosphorAnimation::ProfilePaths;
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(isHdr,
+                           {QStringLiteral("tab-fade"), QStringLiteral("window-morph"), QStringLiteral("stretch"),
+                            QStringLiteral("popin"), QStringLiteral("fade")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        std::array<ShmWindow, 3> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        QVERIFY(comp.setOutputScale(scene.out, scale));
+        setPlainServerStyle(comp, 2);
+        (void)decorations.requestBakePack(QStringLiteral("border"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+        indicator.enabled = false;
+        comp.setTabIndicatorConfig(indicator);
+        const std::array colors{0xFF102040u, 0xFF90A060u, 0xFF803020u};
+        std::vector<ViewId> views;
+        for (std::size_t i = 0; i < windows.size(); ++i) {
+            QVERIFY(windows[i].createAndMap(scene.client, comp, 48, 36, colors[i]));
+            for (const ViewId view : comp.views().ids()) {
+                if (!std::ranges::contains(views, view)) {
+                    views.push_back(view);
+                }
+            }
+            comp.setViewServerDecorations(views.back(), isDecorated);
+            QVERIFY(comp.setViewGeometry(views.back(), RectI{12, 36, 48, 36}, false, true, true));
+        }
+        const TabGroupId group = comp.createTabGroup(views[0]);
+        QVERIFY(group.isValid() && comp.addViewToTabGroup(group, views[1]) && comp.addViewToTabGroup(group, views[2])
+                && comp.activateTabInGroup(group, views[0]));
+        (void)scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        assignPack(scene.motion, Paths::ScrollingTabSwitch, QStringLiteral("tab-fade"));
+        assignMorphPack(scene.motion,
+                        running == QLatin1StringView("stretch")       ? QStringLiteral("stretch")
+                            : running == QLatin1StringView("no pack") ? QStringLiteral("none")
+                                                                      : QStringLiteral("window-morph"));
+        assignPack(scene.motion, Paths::WindowOpen, QStringLiteral("popin"));
+        assignPack(scene.motion, Paths::WindowClose, QStringLiteral("fade"));
+        assignPack(scene.motion, Paths::WindowMinimize, QStringLiteral("none"));
+        scene.controller.syncCompositorFlags();
+
+        ViewId view = views[0];
+        if (running == QLatin1StringView("tab")) {
+            QVERIFY(comp.activateTabInGroup(group, views[1]));
+            view = views[1];
+        } else if (running == QLatin1StringView("open")) {
+            comp.startViewTransform2D(view, 0.8f, 0.8f, 0.0f, 1000);
+        } else {
+            QVERIFY(comp.setViewGeometry(view, RectI{80, 40, 48, 36}, false));
+            QVERIFY(comp.activeLayoutCrossfadeForView(view));
+        }
+        advanceSim(comp, scene.simNs, 250);
+        const QImage before = scene.picture();
+        QVERIFY(!before.isNull());
+        if (next == QLatin1StringView("tab")) {
+            QVERIFY(comp.activateTabInGroup(group, views[2]));
+            QCOMPARE(comp.activeTabSwitches().size(), std::size_t{1});
+        } else if (next == QLatin1StringView("tab back")) {
+            QVERIFY(comp.activateTabInGroup(group, views[0]));
+            QCOMPARE(comp.activeTabSwitches().size(), std::size_t{1});
+        } else if (next == QLatin1StringView("close")) {
+            QVERIFY(comp.spawnCloseGhostIfEligible(view).isValid());
+            comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
+        } else {
+            QVERIFY(comp.setViewMinimized(view, true));
+            QVERIFY(!comp.ghosts().empty());
+        }
+        const QByteArray difference = exactDifference(scene.picture(), before, 8);
+        QVERIFY2(difference.isEmpty(), difference.constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// Each output shows a part of the window.
+    void aCloseInAMorphStartsFromTheScreenOfEachOutput()
+    {
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("fade"), QStringLiteral("window-morph")}, /*twoOutputs=*/true));
+        Compositor& comp = scene.comp;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+        });
+        QVERIFY(win.createAndMap(scene.client, comp, 100, 60, 0xFF102040u));
+        const ViewId view = comp.views().ids().front();
+        const std::int32_t edge = comp.outputs().hot(scene.out)->logicalGeometry.width;
+        QVERIFY(comp.setViewGeometry(view, RectI{edge - 90, 30, 100, 60}, false, true, true));
+        (void)scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        assignMorphPack(scene.motion, QStringLiteral("window-morph"));
+        scene.controller.syncCompositorFlags();
+        QVERIFY(comp.setViewGeometry(view, RectI{edge - 20, 50, 100, 60}, false));
+        advanceSim(comp, scene.simNs, 300);
+        const auto pictures = [&] {
+            std::vector<QImage> all;
+            if (scene.renderer.renderFrame(comp, ++scene.frameMs, true) != 0) {
+                for (const OutputId id : comp.outputs().ids()) {
+                    (void)scene.renderer.captureOutput(comp, id, all.emplace_back());
+                }
+            }
+            return all;
+        };
+        const std::vector<QImage> before = pictures();
+        QVERIFY(comp.spawnCloseGhostIfEligible(view).isValid());
+        comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
+        const std::vector<QImage> after = pictures();
+        QCOMPARE(before.size(), std::size_t{2});
+        QCOMPARE(after.size(), before.size());
+        for (std::size_t i = 0; i < before.size(); ++i) {
+            const QByteArray difference = exactDifference(after[i], before[i], 8);
+            QVERIFY2(difference.isEmpty(), difference.constData());
+        }
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// The picture of the closing window is complete, also where another window hides it.
+    void aCoveredWindowClosesWithItsWholePicture()
+    {
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("fade"), QStringLiteral("window-morph")}));
+        Compositor& comp = scene.comp;
+        std::array<ShmWindow, 2> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+        });
+        QVERIFY(windows[0].createAndMap(scene.client, comp, 60, 40, 0xFF90A060u));
+        const ViewId below = comp.views().ids().front();
+        QVERIFY(windows[1].createAndMap(scene.client, comp, 200, 120, 0xFF102040u));
+        const ViewId above = comp.views().ids()[0] == below ? comp.views().ids()[1] : comp.views().ids()[0];
+        QVERIFY(comp.setViewGeometry(below, RectI{30, 40, 60, 40}, false, true, true));
+        QVERIFY(comp.setViewGeometry(above, RectI{10, 20, 200, 120}, false, true, true));
+        comp.raiseView(above);
+        enableAnimations(comp, 1000, 1000);
+        assignMorphPack(scene.motion, QStringLiteral("window-morph"));
+        scene.controller.syncCompositorFlags();
+        QVERIFY(comp.setViewGeometry(below, RectI{90, 50, 60, 40}, false));
+        advanceSim(comp, scene.simNs, 300);
+        const RectI shown = comp.shownGeometry(below);
+        const int x = shown.x + shown.width / 2;
+        const int y = shown.y + shown.height / 2;
+        comp.scene().setEnabled(comp.views().hot(above)->viewRootNode, false);
+        const QColor visible = scene.shown(x, y);
+        comp.scene().setEnabled(comp.views().hot(above)->viewRootNode, true);
+        QVERIFY(!isSameColor(scene.shown(x, y), visible, 20));
+        QVERIFY(comp.spawnCloseGhostIfEligible(below).isValid());
+        comp.scene().setEnabled(comp.views().hot(below)->viewRootNode, false);
+        comp.scene().setEnabled(comp.views().hot(above)->viewRootNode, false);
+        const QColor closing = scene.shown(x, y);
+        QVERIFY2(isSameColor(closing, visible, 6), describe(closing, visible).constData());
+    }
+
+    void aCloseStartsWithAllThatTheAnimationShows_data()
+    {
+        QTest::addColumn<QString>("pack");
+        QTest::addColumn<int>("atMs");
+        QTest::addColumn<double>("scale");
+        QTest::addColumn<bool>("isHdr");
+        struct Case
+        {
+            const char* pack;
+            std::array<int, 2> times;
+        };
+        for (const Case& test :
+             {Case{"fly-in", {250, 600}}, Case{"bounce", {150, 500}}, Case{"broken-glass", {300, 700}},
+              Case{"stretch", {300, 800}}, Case{"fold", {300, 700}}, Case{"phosphor-stream", {300, 700}}}) {
+            for (const int atMs : test.times) {
+                for (const double scale : {1.0, 1.5}) {
+                    for (const bool isHdr : {false, true}) {
+                        QTest::addRow("%s, %d ms, %.1f, %s", test.pack, atMs, scale, isHdr ? "HDR" : "SDR")
+                            << QString::fromLatin1(test.pack) << atMs << scale << isHdr;
+                    }
+                }
+            }
+        }
+    }
+
+    /// These packs draw far outside the place of the window.
+    void aCloseStartsWithAllThatTheAnimationShows()
+    {
+        QFETCH(const QString, pack);
+        QFETCH(const int, atMs);
+        QFETCH(const double, scale);
+        QFETCH(const bool, isHdr);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(isHdr, {pack, QStringLiteral("fade")}));
+        Compositor& comp = scene.comp;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+        });
+        QVERIFY(comp.setOutputScale(scene.out, scale));
+        QVERIFY(win.createAndMap(scene.client, comp, 48, 36, 0xFF90A060u));
+        const ViewId view = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(view, RectI{80, 44, 48, 36}, false, true, true));
+        const QImage empty = [&] {
+            comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
+            QImage image = scene.picture();
+            comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, true);
+            return image;
+        }();
+        (void)scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        const bool isOpen = pack == QLatin1StringView("fly-in") || pack == QLatin1StringView("bounce")
+            || pack == QLatin1StringView("broken-glass");
+        assignMorphPack(scene.motion, isOpen ? QStringLiteral("none") : pack);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowOpen, pack);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowClose, QStringLiteral("fade"));
+        scene.controller.syncCompositorFlags();
+        if (isOpen) {
+            comp.startViewTransform2D(view, 1.0f, 1.0f, 0.0f, 1000);
+        } else {
+            QVERIFY(comp.setViewGeometry(view, RectI{20, 30, 60, 50}, false));
+        }
+        advanceSim(comp, scene.simNs, static_cast<std::uint64_t>(atMs));
+        const std::uint64_t packDraws = scene.controller.augmentedDrawCount();
+        const QImage before = scene.picture();
+        QVERIFY(scene.controller.augmentedDrawCount() > packDraws);
+        QVERIFY2(!exactDifference(before, empty, 8).isEmpty(), "The pack shows nothing");
+        const GhostId ghost = comp.spawnCloseGhostIfEligible(view);
+        QVERIFY(ghost.isValid());
+        comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
+        const QByteArray difference = exactDifference(scene.picture(), before, 8);
+        QVERIFY2(difference.isEmpty(), difference.constData());
+
+        // The next pack gets a picture without a wide empty border.
+        QRect visible;
+        for (int y = 0; y < before.height(); ++y) {
+            for (int x = 0; x < before.width(); ++x) {
+                if (before.pixel(x, y) != empty.pixel(x, y)) {
+                    visible |= QRect(x, y, 1, 1);
+                }
+            }
+        }
+        const RectI canvas = comp.activeGhost(ghost)->canvasRect;
+        QVERIFY2(canvas.width * scale <= visible.width() * 1.5 + 40.0 * scale
+                     && canvas.height * scale <= visible.height() * 1.5 + 40.0 * scale,
+                 qPrintable(QStringLiteral("canvas %1 x %2, visible %3 x %4")
+                                .arg(canvas.width)
+                                .arg(canvas.height)
+                                .arg(visible.width())
+                                .arg(visible.height())));
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aCloseInAWobbleStartsFromTheScreen_data()
+    {
+        QTest::addColumn<QString>("pack");
+        QTest::addColumn<double>("scale");
+        for (const char* const pack : {"none", "wobble", "phosphor-vortex"}) {
+            for (const double scale : {1.0, 1.5}) {
+                QTest::addRow("%s, %.1f", pack, scale) << QString::fromLatin1(pack) << scale;
+            }
+        }
+    }
+
+    void aCloseInAWobbleStartsFromTheScreen()
+    {
+        QFETCH(const QString, pack);
+        QFETCH(const double, scale);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(
+            scene.init(false, {QStringLiteral("wobble"), QStringLiteral("phosphor-vortex"), QStringLiteral("fade")}));
+        Compositor& comp = scene.comp;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+        });
+        QVERIFY(comp.setOutputScale(scene.out, scale));
+        QVERIFY(win.createAndMap(scene.client, comp, 60, 40, 0xFF90A060u));
+        const ViewId view = comp.views().ids().front();
+        comp.setViewFloating(view, true);
+        QVERIFY(comp.setViewGeometry(view, RectI{20, 30, 60, 40}, false, true, true));
+        (void)scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        EffectsConfig config = comp.effectsConfig();
+        config.wobblyEnabled = true;
+        comp.setEffectsConfig(config);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowMove, pack);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowClose, QStringLiteral("fade"));
+        scene.controller.syncCompositorFlags();
+        comp.injectPointerMotionAbsolute(10, 25.0, 35.0);
+        QVERIFY(comp.beginInteractiveMove(view, BTN_LEFT));
+        comp.injectPointerMotionAbsolute(20, 75.0, 55.0);
+        advanceSim(comp, scene.simNs, 32);
+        QVERIFY(comp.activeWobblyForView(view));
+        const QImage before = scene.picture();
+        QVERIFY(comp.spawnCloseGhostIfEligible(view).isValid());
+        comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
+        const QByteArray difference = exactDifference(scene.picture(), before, 8);
+        QVERIFY2(difference.isEmpty(), difference.constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void glassStaysInAnAnimationThatReplacesAnother_data()
+    {
+        QTest::addColumn<QString>("pack");
+        QTest::addColumn<bool>("isPrivate");
+        for (const char* const pack : {"none", "window-morph"}) {
+            for (const bool isPrivate : {false, true}) {
+                QTest::addRow("%s, %s", pack, isPrivate ? "private" : "public")
+                    << QString::fromLatin1(pack) << isPrivate;
+            }
+        }
+    }
+
+    /// The glass of a floating window shows the window behind it, also in the picture of the closing window.
+    void glassStaysInAnAnimationThatReplacesAnother()
+    {
+        QFETCH(const QString, pack);
+        QFETCH(const bool, isPrivate);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("fade"), QStringLiteral("window-morph")}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        std::array<ShmWindow, 2> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        PhosphorSurfaceShaders::DecorationProfileTree tree;
+        PhosphorSurfaceShaders::DecorationProfile glass;
+        glass.chain = QStringList{QStringLiteral("blur")};
+        tree.setOverride(QStringLiteral("window.floating"), glass);
+        decorations.setDecorationTree(tree);
+        (void)decorations.requestBakePack(QStringLiteral("blur"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        QVERIFY(windows[0].createAndMap(scene.client, comp, 110, 120, 0xFF90A060u));
+        const ViewId behind = comp.views().ids().front();
+        QVERIFY(windows[1].createAndMap(scene.client, comp, 80, 60, 0x10101010u));
+        const auto& ids = comp.views().ids();
+        const ViewId front = ids[0] == behind ? ids[1] : ids[0];
+        comp.setViewFloating(behind, false);
+        comp.setViewFloating(front, true);
+        QVERIFY(comp.setViewGeometry(behind, RectI{20, 20, 110, 120}, false, true, true));
+        QVERIFY(comp.setViewGeometry(front, RectI{60, 40, 80, 60}, false, true, true));
+        QVERIFY(comp.setViewPrivate(behind, isPrivate));
+        for (int i = 0; i < 4; ++i) {
+            (void)scene.picture();
+        }
+        enableAnimations(comp, 1000, 1000);
+        assignMorphPack(scene.motion, pack);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowClose, QStringLiteral("fade"));
+        scene.controller.syncCompositorFlags();
+        QVERIFY(comp.setViewGeometry(front, RectI{100, 60, 80, 60}, false));
+        advanceSim(comp, scene.simNs, 300);
+        const QImage before = scene.picture();
+        const GhostId ghost = comp.spawnCloseGhostIfEligible(front);
+        QVERIFY(ghost.isValid());
+        QCOMPARE(comp.activeGhost(ghost)->blockedFromScreencast, isPrivate);
+        comp.scene().setEnabled(comp.views().hot(front)->viewRootNode, false);
+        const QByteArray difference = exactDifference(scene.picture(), before, 8);
+        QVERIFY2(difference.isEmpty(), difference.constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// The part of the window outside the output comes into view on the way to the icon.
+    void aWindowAtTheEdgeKeepsItsHiddenPart()
+    {
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {}));
+        Compositor& comp = scene.comp;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+        });
+        QVERIFY(win.createAndMap(scene.client, comp, 80, 60, 0xFF90A060u));
+        const ViewId view = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(view, RectI{-50, 20, 80, 60}, false, true, true));
+        (void)scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        assignMorphPack(scene.motion, QStringLiteral("none"));
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowMinimize, QStringLiteral("none"));
+        scene.controller.syncCompositorFlags();
+        QVERIFY(comp.setViewGeometry(view, RectI{-50, 40, 80, 60}, false));
+        advanceSim(comp, scene.simNs, 300);
+        QVERIFY(comp.setViewMinimized(view, true));
+        QCOMPARE(comp.ghosts().size(), std::size_t{1});
+        advanceSim(comp, scene.simNs, 400);
+        const RectI shown = comp.shownGeometry(view);
+        QVERIFY2(shown.x >= 0 && shown.width > 8, qPrintable(QStringLiteral("x %1").arg(shown.x)));
+        const int y = shown.y + shown.height / 2;
+        const QColor left = scene.shown(shown.x + 3, y);
+        const QColor right = scene.shown(shown.x + shown.width - 4, y);
+        QVERIFY2(isSameColor(left, right, 6), describe(left, right).constData());
+        QVERIFY(!isSameColor(left, scene.shown(200, 10), 20));
+    }
+
+    void aMirroredWindowClosesWithItsOpacity_data()
+    {
+        QTest::addColumn<QString>("pack");
+        QTest::newRow("no pack") << QStringLiteral("none");
+        QTest::newRow("window-morph") << QStringLiteral("window-morph");
+    }
+
+    /// Two outputs at the same place both draw the window.
+    void aMirroredWindowClosesWithItsOpacity()
+    {
+        QFETCH(const QString, pack);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("window-morph"), QStringLiteral("fade")}, /*twoOutputs=*/true));
+        Compositor& comp = scene.comp;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+        });
+        QVERIFY(comp.setOutputMirror(comp.outputs().ids()[1], comp.outputs().ids()[0]));
+        QVERIFY(win.createAndMap(scene.client, comp, 60, 40, 0xFF90A060u));
+        const ViewId view = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(view, RectI{20, 30, 60, 40}, false, true, true));
+        comp.setViewOpacity(view, 0.5f);
+        (void)scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        assignMorphPack(scene.motion, pack);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowClose, QStringLiteral("fade"));
+        scene.controller.syncCompositorFlags();
+        QVERIFY(comp.setViewGeometry(view, RectI{80, 50, 60, 40}, false));
+        advanceSim(comp, scene.simNs, 300);
+        const QImage before = scene.picture();
+        QVERIFY(comp.spawnCloseGhostIfEligible(view).isValid());
+        comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
+        const QByteArray difference = exactDifference(scene.picture(), before, 8);
+        QVERIFY2(difference.isEmpty(), difference.constData());
+    }
+
+    void aCroppedWindowClosesOnTheOutputThatItLeaves_data()
+    {
+        aMirroredWindowClosesWithItsOpacity_data();
+    }
+
+    /// A tile of a strip goes to another output. Its crop there does not count on the first one.
+    void aCroppedWindowClosesOnTheOutputThatItLeaves()
+    {
+        QFETCH(const QString, pack);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("window-morph"), QStringLiteral("fade")}, /*twoOutputs=*/true));
+        Compositor& comp = scene.comp;
+        ShmWindow win;
+        RectI crop{0, 0, PackScene::kWidth, PackScene::kHeight};
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+            comp.setPlacementObserver({});
+        });
+        QVERIFY(win.createAndMap(scene.client, comp, 80, 60, 0xFF90A060u));
+        const ViewId view = comp.views().ids().front();
+        comp.setViewFloating(view, false);
+        comp.setPlacementObserver(PlacementObserver{
+            .userData = &crop,
+            .viewCrop =
+                [](void* data, ViewId) {
+                    return *static_cast<const RectI*>(data);
+                },
+        });
+        QVERIFY(comp.setViewGeometry(view, RectI{150, 40, 80, 60}, false, true, true));
+        (void)scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        assignMorphPack(scene.motion, pack);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowClose, QStringLiteral("fade"));
+        scene.controller.syncCompositorFlags();
+        crop = RectI{PackScene::kWidth, 0, PackScene::kWidth, PackScene::kHeight};
+        QVERIFY(comp.setViewGeometry(view, RectI{PackScene::kWidth + 20, 40, 80, 60}, false));
+        comp.applyCommits();
+        QCOMPARE(comp.viewCrop(view), crop);
+        QVERIFY(comp.views().hot(view)->output != scene.out);
+        advanceSim(comp, scene.simNs, 200);
+        const QImage before = scene.picture();
+        const QColor bare = before.pixelColor(10, 10);
+        const RectI shown = comp.shownGeometry(view);
+        QVERIFY(shown.x < PackScene::kWidth - 10);
+        QVERIFY(!isSameColor(before.pixelColor(shown.x + 5, shown.y + 20), bare, 20));
+        const GhostId ghost = comp.spawnCloseGhostIfEligible(view);
+        QVERIFY(ghost.isValid());
+        comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
+        const QByteArray difference = exactDifference(scene.picture(), before, 8);
+        QVERIFY2(difference.isEmpty(), difference.constData());
+
+        // The next new output can get the bit of the first one.
+        const std::uint32_t bit = comp.outputs().hot(scene.out)->bitIndex;
+        QVERIFY(comp.activeGhost(ghost)->isUncroppedOn(bit));
+        scene.renderer.onOutputRemoved(scene.out);
+        QVERIFY(comp.removeOutput(scene.out));
+        QVERIFY(comp.activeGhost(ghost));
+        QVERIFY(!comp.activeGhost(ghost)->isUncroppedOn(bit));
+    }
+
+    void aNewBufferIsInThePictureOfTheClosingWindow_data()
+    {
+        QTest::addColumn<bool>("isDmabuf");
+        QTest::newRow("shm") << false;
+        QTest::newRow("dma-buf") << true;
+    }
+
+    /// The client shows a new buffer after the last frame of the morph.
+    void aNewBufferIsInThePictureOfTheClosingWindow()
+    {
+        QFETCH(const bool, isDmabuf);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/!isDmabuf)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        if (isDmabuf && (!scene.gpu.canImportDmabuf() || !scene.gpu.canExportDmabuf())) {
+            QSKIP("The device has no dma-buf");
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("window-morph"), QStringLiteral("fade")}));
+        Compositor& comp = scene.comp;
+        ShmWindow win;
+        std::array<VulkanDmabuf, 2> buffers;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+            for (VulkanDmabuf& buffer : buffers) {
+                buffer.reset();
+            }
+        });
+        QVERIFY(win.createAndMap(scene.client, comp, 80, 60, 0xFF90A060u));
+        const ViewId view = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(view, RectI{20, 40, 80, 60}, false, true, true));
+        const auto commit = [&](std::size_t index, std::uint32_t color) {
+            if (!isDmabuf) {
+                return win.commitPainted(scene.client, comp, 80, 60, RectI{0, 0, 80, 60}, [color](int, int) {
+                    return color;
+                });
+            }
+            VulkanDmabuf& buffer = buffers[index];
+            if (!buffer.create(scene.gpu, 80, 60, DRM_FORMAT_ARGB8888, color)
+                || !buffer.importToWayland(scene.client.dmabuf)) {
+                return false;
+            }
+            wl_surface_attach(win.surface, buffer.wlBuffer, 0, 0);
+            wl_surface_damage_buffer(win.surface, 0, 0, 80, 60);
+            wl_surface_commit(win.surface);
+            scene.client.pump(comp);
+            return true;
+        };
+        QVERIFY(commit(0, 0xFF90A060u));
+        (void)scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        assignMorphPack(scene.motion, QStringLiteral("window-morph"));
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowClose, QStringLiteral("fade"));
+        scene.controller.syncCompositorFlags();
+        QVERIFY(comp.setViewGeometry(view, RectI{120, 50, 80, 60}, false));
+        advanceSim(comp, scene.simNs, 900);
+        const RectI shown = comp.shownGeometry(view);
+        const int x = shown.x + shown.width / 2;
+        const int y = shown.y + shown.height / 2;
+        const QColor first = scene.shown(x, y);
+        QVERIFY2(isSameColor(first, QColor(0x90, 0xA0, 0x60), 40),
+                 describe(first, QColor(0x90, 0xA0, 0x60)).constData());
+        QVERIFY(commit(1, 0xFF2030D0u));
+        QVERIFY(comp.activeLayoutCrossfadeForView(view));
+        QVERIFY(comp.spawnCloseGhostIfEligible(view).isValid());
+        comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
+        const QColor second = scene.shown(x, y);
+        QVERIFY2(isSameColor(second, QColor(0x20, 0x30, 0xD0), 40),
+                 describe(second, QColor(0x20, 0x30, 0xD0)).constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// A tab pack draws the whole picture as its card, so an empty edge would be a gap between two cards.
+    void thePictureOfATabInAMorphHasNoEmptyEdge()
+    {
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("window-morph"), QStringLiteral("tab-slide")}));
+        Compositor& comp = scene.comp;
+        std::array<ShmWindow, 2> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+        });
+        QVERIFY(windows[0].createAndMap(scene.client, comp, 60, 40, 0xFF90A060u));
+        const ViewId first = comp.views().ids().front();
+        QVERIFY(windows[1].createAndMap(scene.client, comp, 60, 40, 0xFF803020u));
+        const ViewId second = comp.views().ids()[0] == first ? comp.views().ids()[1] : comp.views().ids()[0];
+        for (const ViewId view : {first, second}) {
+            QVERIFY(comp.setViewGeometry(view, RectI{30, 40, 60, 40}, false, true, true));
+        }
+        const TabGroupId group = comp.createTabGroup(first);
+        QVERIFY(group.isValid() && comp.addViewToTabGroup(group, second) && comp.activateTabInGroup(group, first));
+        (void)scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        assignMorphPack(scene.motion, QStringLiteral("window-morph"));
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QStringLiteral("tab-slide"));
+        scene.controller.syncCompositorFlags();
+        QVERIFY(comp.setViewGeometry(first, RectI{100, 60, 60, 40}, false));
+        advanceSim(comp, scene.simNs, 300);
+        (void)scene.picture();
+        const RectI shown = comp.shownGeometry(first);
+        QVERIFY(comp.activateTabInGroup(group, second));
+        QCOMPARE(comp.activeTabSwitches().size(), std::size_t{1});
+        const RectI canvas = comp.activeTabSwitches().front().oldCanvas.roundedOut();
+        QVERIFY2(shown.outset(1).intersected(canvas) == canvas,
+                 qPrintable(QStringLiteral("window %1, %2, %3 x %4, picture %5, %6, %7 x %8")
+                                .arg(shown.x)
+                                .arg(shown.y)
+                                .arg(shown.width)
+                                .arg(shown.height)
+                                .arg(canvas.x)
+                                .arg(canvas.y)
+                                .arg(canvas.width)
+                                .arg(canvas.height)));
+    }
+
+    /// A window without draws gives no picture of what is behind it.
+    void aHiddenTabDoesNotShowTheWindowBehindIt()
+    {
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("tab-fade")}));
+        Compositor& comp = scene.comp;
+        std::array<ShmWindow, 4> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+        });
+        const std::array colors{0xFF2030D0u, 0xFF90A060u, 0xFF90A060u, 0xFF90A060u};
+        std::vector<ViewId> views;
+        for (std::size_t i = 0; i < windows.size(); ++i) {
+            QVERIFY(windows[i].createAndMap(scene.client, comp, 60, 40, colors[i]));
+            for (const ViewId view : comp.views().ids()) {
+                if (!std::ranges::contains(views, view)) {
+                    views.push_back(view);
+                }
+            }
+            comp.setViewFloating(views.back(), i != 0);
+            QVERIFY(comp.setViewGeometry(views.back(), RectI{30, 40, 60, 40}, false, true, true));
+        }
+        const TabGroupId group = comp.createTabGroup(views[1]);
+        QVERIFY(group.isValid() && comp.addViewToTabGroup(group, views[2]) && comp.addViewToTabGroup(group, views[3])
+                && comp.activateTabInGroup(group, views[1]));
+        (void)scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QStringLiteral("tab-fade"));
+        scene.controller.syncCompositorFlags();
+        QVERIFY(comp.activateTabInGroup(group, views[2]));
+        advanceSim(comp, scene.simNs, 250);
+        comp.scene().setEnabled(comp.views().hot(views[2])->viewRootNode, false);
+        QVERIFY(comp.activateTabInGroup(group, views[3]));
+        const QColor start = scene.shown(60, 60);
+        QVERIFY2(isSameColor(start, QColor(0x90, 0xA0, 0x60), 20),
+                 describe(start, QColor(0x90, 0xA0, 0x60)).constData());
+    }
+
+    /// The picture of a tab can show the private tab that it replaces. It then stays private.
+    void aPictureWithAPrivateTabStaysPrivate()
+    {
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {QStringLiteral("tab-fade"), QStringLiteral("fade")}));
+        Compositor& comp = scene.comp;
+        std::array<ShmWindow, 3> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+        });
+        std::vector<ViewId> views;
+        for (ShmWindow& win : windows) {
+            QVERIFY(win.createAndMap(scene.client, comp, 60, 40, 0xFF102040u));
+            for (const ViewId view : comp.views().ids()) {
+                if (!std::ranges::contains(views, view)) {
+                    views.push_back(view);
+                }
+            }
+            QVERIFY(comp.setViewGeometry(views.back(), RectI{30, 40, 60, 40}, false, true, true));
+        }
+        const TabGroupId group = comp.createTabGroup(views[0]);
+        QVERIFY(group.isValid() && comp.addViewToTabGroup(group, views[1]) && comp.addViewToTabGroup(group, views[2])
+                && comp.activateTabInGroup(group, views[0]));
+        QVERIFY(comp.setViewPrivate(views[0], true));
+        enableAnimations(comp, 1000, 1000);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QStringLiteral("tab-fade"));
+        scene.controller.syncCompositorFlags();
+        QVERIFY(comp.activateTabInGroup(group, views[1]));
+        advanceSim(comp, scene.simNs, 250);
+        QVERIFY(comp.activateTabInGroup(group, views[2]));
+        QCOMPARE(comp.activeTabSwitches().size(), std::size_t{1});
+        QVERIFY(comp.activeTabSwitches().front().blockedFromScreencast);
+        QVERIFY(comp.hasBlockedTabSwitch());
+        advanceSim(comp, scene.simNs, 250);
+        const GhostId ghost = comp.spawnCloseGhostIfEligible(views[2]);
+        QVERIFY(ghost.isValid());
+        QVERIFY(comp.activeGhost(ghost)->blockedFromScreencast);
     }
 
     void aWindowThatFadesInKeepsItsOpacityInAnotherAnimation_data()

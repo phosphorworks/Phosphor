@@ -211,21 +211,25 @@ RectI Transform2DState::apply(const RectI& rect, const RectI& pivot) const noexc
     return RectI::fromEdges(mapX(rect.x), mapY(rect.y), mapX(rect.right64()), mapY(rect.bottom64()));
 }
 
-RectI GhostHot::transformedBounds() const noexcept
+ExactRect GhostHot::transformed(const ExactRect& rect) const noexcept
 {
-    const RectI base = canvasRect.isEmpty() ? frameRect : canvasRect;
-    if (base.isEmpty()) {
-        return base;
+    if (rect.isEmpty()) {
+        return rect;
     }
-    const RectI pivot = frameRect.isEmpty() ? base : frameRect;
+    const RectI pivot = frameRect.isEmpty() ? canvasRect : frameRect;
     const double cx = static_cast<double>(pivot.x) + static_cast<double>(pivot.width) * 0.5;
     const double cy = static_cast<double>(pivot.y) + static_cast<double>(pivot.height) * 0.5;
-    const double nx0 = cx + (static_cast<double>(base.x) - cx) * curScaleX + curOffsetX;
-    const double ny0 = cy + (static_cast<double>(base.y) - cy) * curScaleY + curOffsetY;
-    const double nx1 = cx + (static_cast<double>(base.right64()) - cx) * curScaleX + curOffsetX;
-    const double ny1 = cy + (static_cast<double>(base.bottom64()) - cy) * curScaleY + curOffsetY;
-    return RectI::fromEdges(static_cast<std::int64_t>(std::lround(nx0)), static_cast<std::int64_t>(std::lround(ny0)),
-                            static_cast<std::int64_t>(std::lround(nx1)), static_cast<std::int64_t>(std::lround(ny1)));
+    return {cx + (rect.x - cx) * curScaleX + curOffsetX, cy + (rect.y - cy) * curScaleY + curOffsetY,
+            rect.width * curScaleX, rect.height * curScaleY};
+}
+
+RectI GhostHot::transformedBounds() const noexcept
+{
+    const ExactRect bounds = transformed(ExactRect::from(canvasRect.isEmpty() ? frameRect : canvasRect));
+    return bounds.isEmpty()
+        ? RectI{}
+        : RectI::fromEdges(std::llround(bounds.x), std::llround(bounds.y), std::llround(bounds.x + bounds.width),
+                           std::llround(bounds.y + bounds.height));
 }
 
 bool LayoutCrossfadeState::applyProgress(float evaluatedProgress, bool stillActive) noexcept

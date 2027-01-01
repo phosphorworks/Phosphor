@@ -775,6 +775,15 @@ struct OutputFramePlan
     bool hasStaticBlur = false;
     bool rebuildStaticBlurCache = false;
     bool isOffscreenCapture = false;
+    /// The plan draws only this view, with its running animation and without its popups. What other windows cover or
+    /// what is outside the output is in the plan too. No crop of a strip counts.
+    ViewId onlyView;
+    /// The draws before this one are behind onlyView, for the glass of a floating window. Past the end when onlyView
+    /// has no draws.
+    std::size_t firstDrawOfOnlyView = 0;
+    bool isOnlyViewShown = false; ///< The output shows a part of onlyView now.
+    bool hasBackdropOfOnlyView = false; ///< The glass of onlyView shows the draws behind it.
+    bool isPrivateBehindOnlyView = false; ///< One of the draws behind onlyView is hidden from a screencast.
     bool needsDepthBuffer = false;
     std::uint16_t maxStaticBlurRadiusPx = 0;
     std::uint64_t staticBlurCacheRevision = 0;

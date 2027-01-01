@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory_resource>
 #include <mutex>
 #include <ranges>
@@ -2685,8 +2686,12 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         cropOfGroup = RectI{};
     };
 
+    std::size_t firstDrawOfOnlyView = std::numeric_limits<std::size_t>::max();
     for (std::size_t drawIdx = 0; drawIdx < outputPlan.draws.size(); ++drawIdx) {
         endGroup();
+        if (drawIdx == outputPlan.firstDrawOfOnlyView) {
+            firstDrawOfOnlyView = rebuiltDraws.size();
+        }
         const std::int32_t gIdx = drawToGroup[drawIdx];
         if (gIdx < 0) {
             rebuiltDraws.push_back(outputPlan.draws[drawIdx]);
@@ -3195,6 +3200,8 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             if (vh->floating) {
                 // Floating window live backdrop: capture all draws stacked below this view over canvasPx.
                 liveBackdropTargetId = nextTargetId++;
+                outputPlan.hasBackdropOfOnlyView =
+                    outputPlan.hasBackdropOfOnlyView || grp.viewId == outputPlan.onlyView;
                 framePlan.offscreenPasses.emplace_back(framePlan.offscreenPasses.get_allocator().resource());
                 OffscreenPassPlan& bgPass = framePlan.offscreenPasses.back();
                 bgPass.output = outputPlan.output;
@@ -3387,6 +3394,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
 
     endGroup();
     outputPlan.draws = std::move(rebuiltDraws);
+    outputPlan.firstDrawOfOnlyView = firstDrawOfOnlyView;
 }
 
 std::unique_ptr<QRhiTexture>

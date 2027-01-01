@@ -560,6 +560,61 @@ RectI Compositor::resolveMinimizeIconRect(ViewId viewId) const noexcept
     return RectI{clampedX, outGeom.y + outGeom.height - h, w, h};
 }
 
+RectI Compositor::shownGeometry(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return {};
+    }
+    for (const GhostId id : m_ghosts.ids()) {
+        if (const GhostHot* const gh = activeGhost(id); gh && gh->sourceView == viewId) {
+            return gh->transformed(ExactRect::from(gh->frameRect)).roundedOut();
+        }
+    }
+    const LayoutCrossfadeState* const cf = activeLayoutCrossfadeForView(viewId);
+    const RectI rect = cf ? cf->interpolatedRect() : vh->geometry;
+    const Transform2DState* const tr = activeTransform2DForView(viewId);
+    return tr ? tr->apply(rect, rect) : rect;
+}
+
+std::uint64_t Compositor::uncroppedOutputs(ViewId viewId) const noexcept
+{
+    for (const GhostId id : m_ghosts.ids()) {
+        if (const GhostHot* const gh = activeGhost(id); gh && gh->sourceView == viewId) {
+            return gh->uncroppedOutputs;
+        }
+    }
+    const LayoutCrossfadeState* const cf = activeLayoutCrossfadeForView(viewId);
+    const ViewHot* const vh = m_views.hot(viewId);
+    const OutputHot* const oh = vh ? m_outputs.hot(vh->output) : nullptr;
+    const std::uint64_t own = oh && oh->bitIndex < 64 ? std::uint64_t{1} << oh->bitIndex : 0;
+    return cf ? cf->leftOutputs & ~own : 0;
+}
+
+bool Compositor::captureShownView(ViewId viewId, SnapshotCaptureFlags flags, SnapshotCaptureResult& outResult)
+{
+    outResult = SnapshotCaptureResult{};
+    const auto running = std::ranges::find(m_tabSwitches, viewId, &TabSwitchState::incomingView);
+    const bool isInSwitch = running != m_tabSwitches.end();
+    const GhostHot* ghost = nullptr;
+    for (const GhostId id : m_ghosts.ids()) {
+        if (const GhostHot* const gh = activeGhost(id); gh && gh->sourceView == viewId) {
+            ghost = gh;
+        }
+    }
+    if (!isInSwitch && !ghost && !activeLayoutCrossfadeForView(viewId) && !activeTransform2DForView(viewId)
+        && !activeHeldMoveForView(viewId) && !activeWobblyForView(viewId)) {
+        return false;
+    }
+    if (!m_snapshotHooks.onCaptureViewComposite
+        || !captureViewComposite(viewId, flags | SnapshotCaptureFlags::AsShown, outResult)) {
+        return false;
+    }
+    outResult.isPrivate = outResult.isPrivate || (ghost && ghost->blockedFromScreencast)
+        || (isInSwitch && (running->blockedFromScreencast || isViewBlockedFromScreencast(running->outgoingView)));
+    return true;
+}
+
 GhostId Compositor::spawnCloseGhostIfEligible(ViewId viewId)
 {
     if (!m_effectsConfig.animationsEnabled || m_effectsConfig.windowAnimMs == 0 || m_shuttingDown) {
@@ -570,21 +625,29 @@ GhostId Compositor::spawnCloseGhostIfEligible(ViewId viewId)
         || !isViewVisibleOnActiveWorkspace(viewId) || vh->animationsExcluded) {
         return {};
     }
-    cancelLayoutCrossfade(viewId);
+    constexpr SnapshotCaptureFlags kFlags = SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::IncludeDecorations;
     float initialOpacity = 1.0f;
     if (const Transform2DState* const tr = activeTransform2DForView(viewId)) {
         initialOpacity = std::clamp(tr->curOpacity, 0.0f, 1.0f);
         if (initialOpacity * vh->opacity < 0.01f) {
+            cancelLayoutCrossfade(viewId);
             return {};
         }
     }
     SnapshotCaptureResult cap;
-    float pictureOpacity = 1.0f;
-    if (!captureForAnimation(viewId, SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::IncludeDecorations, cap,
-                             pictureOpacity)) {
-        return {};
+    std::uint64_t uncropped = 0;
+    if (captureShownView(viewId, kFlags, cap)) {
+        initialOpacity = 1.0f;
+        uncropped = uncroppedOutputs(viewId);
+        cancelLayoutCrossfade(viewId);
+    } else {
+        cancelLayoutCrossfade(viewId);
+        float pictureOpacity = 1.0f;
+        if (!captureForAnimation(viewId, kFlags, cap, pictureOpacity)) {
+            return {};
+        }
+        initialOpacity *= pictureOpacity;
     }
-    initialOpacity *= pictureOpacity;
     if (cap.canvasRect.isEmpty()) {
         cap.canvasRect = vh->geometry;
     }
@@ -635,7 +698,8 @@ GhostId Compositor::spawnCloseGhostIfEligible(ViewId viewId)
     hot.kind = GhostKind::Close;
     hot.isReversed = true;
     hot.isCompositeTexture = cap.isComposite;
-    hot.blockedFromScreencast = isViewBlockedFromScreencast(viewId);
+    hot.blockedFromScreencast = cap.isPrivate || isViewBlockedFromScreencast(viewId);
+    hot.uncroppedOutputs = uncropped;
     hot.sticky = vh->sticky;
     hot.active = true;
 
@@ -648,6 +712,7 @@ GhostId Compositor::spawnCloseGhostIfEligible(ViewId viewId)
     m_scene.setView(ghostNode, ViewId{}); // Non-interactive
     m_scene.setGhost(ghostNode, gid);
     m_scene.setCrop(ghostNode, viewCrop(viewId));
+    m_scene.setDrawnElsewhere(ghostNode, uncropped != 0);
     m_scene.setExternalTextureId(ghostNode, cap.textureId);
     m_scene.setGeometry(ghostNode, cap.canvasRect);
     m_scene.setOpacity(ghostNode, initialOpacity);
@@ -2458,7 +2523,8 @@ const TabSwitchState* Compositor::activeTabSwitchForView(ViewId viewId) const no
 {
     for (const TabSwitchState& ts : m_tabSwitches) {
         if (ts.incomingView == viewId && ts.active) {
-            if (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(ts.outgoingView)) {
+            if (m_capturingWithoutPrivateViews
+                && (ts.blockedFromScreencast || isViewBlockedFromScreencast(ts.outgoingView))) {
                 return nullptr;
             }
             return &ts;
@@ -2566,22 +2632,28 @@ void Compositor::startTabSwitch(ViewId outgoingView, ViewId incomingView, bool r
     }
     const std::uint32_t tabDurMs =
         m_accessibility.reducedMotion ? std::min<std::uint32_t>(effDuration, kReducedMotionFadeMs) : effDuration;
-    cancelTabSwitch(incomingView);
     if (m_snapshotHooks.packDrawsTabSwitch
         && !m_snapshotHooks.packDrawsTabSwitch(m_snapshotHooks.userData, incomingView)) {
+        cancelTabSwitch(incomingView);
         return;
     }
 
     SnapshotCaptureResult cap;
     float oldOpacity = 1.0f;
     if (outgoingView.isValid() && m_views.alive(outgoingView)) {
-        (void)captureForAnimation(outgoingView,
-                                  SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::IncludeDecorations
-                                      | SnapshotCaptureFlags::WithoutMargin,
-                                  cap, oldOpacity);
-        if (const Transform2DState* const fading = activeTransform2DForView(outgoingView)) {
-            oldOpacity *= std::clamp(fading->curOpacity, 0.0f, 1.0f);
+        constexpr SnapshotCaptureFlags kFlags = SnapshotCaptureFlags::Immediate
+            | SnapshotCaptureFlags::IncludeDecorations | SnapshotCaptureFlags::WithoutMargin;
+        if (!captureShownView(outgoingView, kFlags, cap)) {
+            (void)captureForAnimation(outgoingView, kFlags, cap, oldOpacity);
+            if (const Transform2DState* const fading = activeTransform2DForView(outgoingView)) {
+                oldOpacity *= std::clamp(fading->curOpacity, 0.0f, 1.0f);
+            }
         }
+    }
+    // The capture above needs the switch that still runs.
+    cancelTabSwitch(incomingView);
+    if (outgoingView.isValid()) {
+        cancelTabSwitch(outgoingView);
     }
     if (cap.textureId == 0) {
         return;
@@ -2598,6 +2670,7 @@ void Compositor::startTabSwitch(ViewId outgoingView, ViewId incomingView, bool r
     ts.oldWindowOpacity = oldOpacity;
     ts.legSeed = nextLegSeed();
     ts.reversed = reversed;
+    ts.blockedFromScreencast = cap.isPrivate || isViewBlockedFromScreencast(outgoingView);
     ts.motionTrackId = startMotionTrack(inVh->output, MotionEventKind::ScrollingTabSwitch, tabDurMs, incomingView);
     ts.startTimeNs = currentMonotonicNs();
     ts.durationNs = static_cast<std::uint64_t>(tabDurMs) * 1'000'000ULL;
