@@ -506,7 +506,7 @@ private Q_SLOTS:
             return;
         }
         const QStringList anchors = manifestAnchorsForPage(QStringLiteral("pointer"));
-        QCOMPARE(anchors.size(), 32);
+        QCOMPARE(anchors.size(), 31);
         host.verifyAnchors(anchors);
         if (QTest::currentTestFailed()) {
             return;
@@ -790,10 +790,6 @@ private Q_SLOTS:
         paste->setProperty("checked", false);
         QVERIFY(QMetaObject::invokeMethod(paste, "toggled"));
         QVERIFY(!ctrl.middleClickPaste());
-        QQuickItem* const policy = item("cursorHardwarePolicyControl");
-        QVERIFY(policy);
-        QVERIFY(QMetaObject::invokeMethod(policy, "activated", Q_ARG(int, 1)));
-        QCOMPARE(look.hardwarePolicy(), QStringLiteral("software"));
         host.verifyNoWarnings();
     }
 
@@ -896,7 +892,6 @@ private Q_SLOTS:
             shoot("tabletArea", "pointer-touch-screen-list", 980, "touchOutputNameControl");
             shoot("cursorTheme", "pointer-look", 520);
             shoot("cursorTheme", "pointer-look-theme-list", 520, "cursorThemeControl");
-            shoot("cursorTheme", "pointer-look-policy-list", 520, "cursorHardwarePolicyControl");
             ctrl.look()->setTheme(QStringLiteral("Sunset"));
             shoot("cursorTheme", "pointer-look-missing", 520);
             ctrl.setMouseAccelSpeed(0.25);

@@ -104,7 +104,8 @@ private Q_SLOTS:
         QCOMPARE(extensionIds,
                  (QStringList{QStringLiteral("nightLightScreens"), QStringLiteral("screensArrange"),
                               QStringLiteral("screensColor"), QStringLiteral("gesturesTouchpad"),
-                              QStringLiteral("gesturesEdges")}));
+                              QStringLiteral("gesturesEdges"), QStringLiteral("compatibilityGraphics"),
+                              QStringLiteral("compatibilityPlugins"), QStringLiteral("compatibilityConfiguration")}));
 
         // The pages of the headings System and Input, and the addresses of before.
         for (const QString& page :
@@ -158,8 +159,7 @@ private Q_SLOTS:
               QStringLiteral("tabletArea"), QStringLiteral("deviceOverrides")});
         move(QStringLiteral("phosphor:cursor"), QStringLiteral("phosphor:pointer"),
              {QStringLiteral("cursorTheme"), QStringLiteral("cursorSize"), QStringLiteral("hideWhenTyping"),
-              QStringLiteral("hideAfterInactiveMs"), QStringLiteral("cursorHardwarePolicy"),
-              QStringLiteral("shakeToFind")});
+              QStringLiteral("hideAfterInactiveMs"), QStringLiteral("shakeToFind")});
         addresses.insert(QStringLiteral("phosphor:input#mouseAccelSpeed"),
                          QStringLiteral("phosphor:pointer#pointerSpeed"));
         addresses.insert(QStringLiteral("phosphor:input#mouseNaturalScroll"),
@@ -169,7 +169,8 @@ private Q_SLOTS:
         addresses.insert(QStringLiteral("phosphor:cursor"), QStringLiteral("phosphor:pointer#cursorTheme"));
         QCOMPARE(host.resolvePageAlias(QStringLiteral("phosphor:input")), QStringLiteral("phosphor:pointer"));
         for (const QString& page : {QStringLiteral("startup"), QStringLiteral("input"), QStringLiteral("cursor"),
-                                    QStringLiteral("outputs"), QStringLiteral("gestures")}) {
+                                    QStringLiteral("outputs"), QStringLiteral("gestures"), QStringLiteral("xwayland"),
+                                    QStringLiteral("plugins"), QStringLiteral("compatibility")}) {
             QVERIFY(!app.registry()->hasPage(QStringLiteral("phosphor:") + page));
         }
         // The old pages with the screens and the gestures are on pages of the placement module now.
@@ -193,6 +194,26 @@ private Q_SLOTS:
                    QStringLiteral("swipe4Horizontal"), QStringLiteral("swipe4Vertical"),
                    QStringLiteral("swipeDistancePx"), QStringLiteral("gestureBindings"),
                    QStringLiteral("dndEdgeWorkspaceSwitch")});
+        const QString compatibilityPage = QStringLiteral("placement:compatibility");
+        addresses.insert(QStringLiteral("phosphor:xwayland"),
+                         compatibilityPage + QStringLiteral("#phosphor:xwaylandEnabled"));
+        moveToTab(QStringLiteral("phosphor:xwayland"), compatibilityPage,
+                  {QStringLiteral("xwaylandEnabled"), QStringLiteral("xwaylandScaleMode")});
+        addresses.insert(QStringLiteral("phosphor:plugins"),
+                         compatibilityPage + QStringLiteral("#phosphor:pluginsEnabled"));
+        moveToTab(QStringLiteral("phosphor:plugins"), compatibilityPage,
+                  {QStringLiteral("pluginsEnabled"), QStringLiteral("pluginTimeout"), QStringLiteral("pluginMemoryCap"),
+                   QStringLiteral("pluginPaths"), QStringLiteral("pluginsDisabled")});
+        addresses.insert(QStringLiteral("phosphor:compatibility"),
+                         compatibilityPage + QStringLiteral("#phosphor:primaryGpu"));
+        moveToTab(QStringLiteral("phosphor:compatibility"), compatibilityPage,
+                  {QStringLiteral("primaryGpu"), QStringLiteral("explicitSync"), QStringLiteral("configManagement"),
+                   QStringLiteral("configWatchReload")});
+        addresses.insert(QStringLiteral("phosphor:compatibility#validateConfig"),
+                         compatibilityPage + QStringLiteral("#phosphor:configFile"));
+        for (const QString& page : {QStringLiteral("phosphor:pointer"), QStringLiteral("phosphor:cursor")}) {
+            moveToTab(page, compatibilityPage, {QStringLiteral("cursorHardwarePolicy")});
+        }
         for (const QString& anchor : {QStringLiteral("hotCorners"), QStringLiteral("screenEdges")}) {
             addresses.insert(QStringLiteral("phosphor:gestures#") + anchor,
                              QStringLiteral("placement:gestures#phosphor:screenEdgeActions"));
@@ -248,7 +269,10 @@ private Q_SLOTS:
 
         // An import replaces what the user changed, also in the part of a page and on the page Privacy.
         QObject* const privacy = app.registry()->controller(QStringLiteral("phosphor:privacy"));
-        QObject* const compatibility = app.registry()->controller(QStringLiteral("phosphor:compatibility"));
+        const auto configuration = std::ranges::find(extensions, QStringLiteral("compatibilityConfiguration"),
+                                                     &PhosphorControl::ModuleHost::ModuleExtension::id);
+        QVERIFY(configuration != extensions.cend());
+        QObject* const compatibility = configuration->domain;
         QVERIFY(privacy && compatibility);
         QVERIFY(startup->setProperty("xdgAutostart", false));
         QVERIFY(look->setProperty("size", 48));

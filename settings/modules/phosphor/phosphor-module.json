@@ -21,8 +21,8 @@
             "Icon": "mouse",
             "Category": "input",
             "Order": 30,
-            "Keywords": ["pointer", "cursor", "mouse", "touchpad", "trackpoint", "tablet", "touch", "scroll", "theme", "xcursor", "paste", "software"],
-            "Anchors": ["pointerSpeed", "pointerAcceleration", "naturalScrolling", "scrollSpeed", "leftHanded", "middleEmulation", "scrollButton", "scrollButtonLock", "touchpadEnable", "touchpadTapToClick", "touchpadTapDrag", "touchpadTapButtonMap", "touchpadScrollMethod", "touchpadClickMethod", "touchpadDisableWhileTyping", "deviceOverrides", "tabletOutputName", "tabletRotation", "tabletLeftHanded", "tabletRelativeMode", "tabletArea", "tabletPressureMin", "tabletPressureMax", "tabletPressureGamma", "touchOutputName", "cursorTheme", "cursorSize", "hideWhenTyping", "hideAfterInactiveMs", "shakeToFind", "middleClickPaste", "cursorHardwarePolicy"]
+            "Keywords": ["pointer", "cursor", "mouse", "touchpad", "trackpoint", "tablet", "touch", "scroll", "theme", "xcursor", "paste"],
+            "Anchors": ["pointerSpeed", "pointerAcceleration", "naturalScrolling", "scrollSpeed", "leftHanded", "middleEmulation", "scrollButton", "scrollButtonLock", "touchpadEnable", "touchpadTapToClick", "touchpadTapDrag", "touchpadTapButtonMap", "touchpadScrollMethod", "touchpadClickMethod", "touchpadDisableWhileTyping", "deviceOverrides", "tabletOutputName", "tabletRotation", "tabletLeftHanded", "tabletRelativeMode", "tabletArea", "tabletPressureMin", "tabletPressureMax", "tabletPressureGamma", "touchOutputName", "cursorTheme", "cursorSize", "hideWhenTyping", "hideAfterInactiveMs", "shakeToFind", "middleClickPaste"]
         },
         {
             "Id": "focus",
@@ -78,14 +78,6 @@
             "Anchors": ["zoomFactor", "zoomStep", "zoomTracking", "colorFilter", "reducedMotion"]
         },
         {
-            "Id": "xwayland",
-            "Name": "XWayland",
-            "Icon": "window",
-            "Visibility": "AdvancedOnly",
-            "Keywords": ["xwayland", "x11", "scaling", "unscaled", "zero-scaling", "hidpi"],
-            "Anchors": ["xwaylandEnabled", "xwaylandScaleMode"]
-        },
-        {
             "Id": "session",
             "Name": "Session and power",
             "Icon": "power",
@@ -101,22 +93,6 @@
             "Category": "system",
             "Keywords": ["privacy", "screencast", "screen capture", "block", "hidden"],
             "Anchors": ["screencastPrivacy"]
-        },
-        {
-            "Id": "plugins",
-            "Name": "Plugins",
-            "Icon": "plug",
-            "Visibility": "AdvancedOnly",
-            "Keywords": ["plugin", "luau", "script", "sandbox", "watchdog", "memory"],
-            "Anchors": ["pluginsEnabled", "pluginTimeout", "pluginMemoryCap", "pluginPaths", "pluginsDisabled"]
-        },
-        {
-            "Id": "compatibility",
-            "Name": "System and compatibility",
-            "Icon": "gpu",
-            "Visibility": "AdvancedOnly",
-            "Keywords": ["gpu", "sync", "validate", "schema", "import", "export", "watch", "reload"],
-            "Anchors": ["primaryGpu", "explicitSync", "configManagement", "configWatchReload", "validateConfig"]
         },
         {
             "Id": "about",
@@ -137,6 +113,23 @@
         "phosphor:outputs#savedOutputs": "placement:screens#phosphor:savedOutputs",
         "phosphor:compatibility#directScanout": "placement:screens#phosphor:directScanout",
         "phosphor:compatibility#vfrIdle": "placement:screens#phosphor:vfrIdle",
+        "phosphor:xwayland": "placement:compatibility#phosphor:xwaylandEnabled",
+        "phosphor:xwayland#xwaylandEnabled": "placement:compatibility#phosphor:xwaylandEnabled",
+        "phosphor:xwayland#xwaylandScaleMode": "placement:compatibility#phosphor:xwaylandScaleMode",
+        "phosphor:plugins": "placement:compatibility#phosphor:pluginsEnabled",
+        "phosphor:plugins#pluginsEnabled": "placement:compatibility#phosphor:pluginsEnabled",
+        "phosphor:plugins#pluginTimeout": "placement:compatibility#phosphor:pluginTimeout",
+        "phosphor:plugins#pluginMemoryCap": "placement:compatibility#phosphor:pluginMemoryCap",
+        "phosphor:plugins#pluginPaths": "placement:compatibility#phosphor:pluginPaths",
+        "phosphor:plugins#pluginsDisabled": "placement:compatibility#phosphor:pluginsDisabled",
+        "phosphor:compatibility": "placement:compatibility#phosphor:primaryGpu",
+        "phosphor:compatibility#primaryGpu": "placement:compatibility#phosphor:primaryGpu",
+        "phosphor:compatibility#explicitSync": "placement:compatibility#phosphor:explicitSync",
+        "phosphor:compatibility#configManagement": "placement:compatibility#phosphor:configManagement",
+        "phosphor:compatibility#configWatchReload": "placement:compatibility#phosphor:configWatchReload",
+        "phosphor:compatibility#validateConfig": "placement:compatibility#phosphor:configFile",
+        "phosphor:pointer#cursorHardwarePolicy": "placement:compatibility#phosphor:cursorHardwarePolicy",
+        "phosphor:cursor#cursorHardwarePolicy": "placement:compatibility#phosphor:cursorHardwarePolicy",
         "phosphor:gestures": "placement:gestures#phosphor:swipe3Horizontal",
         "phosphor:gestures#swipe3Horizontal": "placement:gestures#phosphor:swipe3Horizontal",
         "phosphor:gestures#swipe3Vertical": "placement:gestures#phosphor:swipe3Vertical",
@@ -231,6 +224,35 @@
             "Order": 20,
             "Keywords": ["hot corner", "corner", "edge", "drag", "overview", "workspace", "barrier"],
             "Anchors": ["screenEdgeActions", "hotCornerDelayMs", "hotCornerBarrierPx", "dndEdgeWorkspaceSwitch", "dndEdgeDelayMs"]
+        },
+        {
+            "Id": "compatibilityGraphics",
+            "Target": "placement:compatibility",
+            "Slot": "tabs",
+            "TargetVersion": 1,
+            "Name": "X11 and graphics",
+            "Order": 10,
+            "Keywords": ["xwayland", "x11", "gpu", "graphics card", "sync", "software cursor"],
+            "Anchors": ["xwaylandEnabled", "xwaylandScaleMode", "primaryGpu", "explicitSync", "cursorHardwarePolicy"]
+        },
+        {
+            "Id": "compatibilityPlugins",
+            "Target": "placement:compatibility",
+            "Slot": "tabs",
+            "TargetVersion": 1,
+            "Name": "Plugins",
+            "Order": 20,
+            "Keywords": ["plugin", "luau", "script", "sandbox", "watchdog", "memory"],
+            "Anchors": ["pluginsEnabled", "pluginsDisabled", "pluginTimeout", "pluginMemoryCap", "pluginPaths"]
+        },
+        {
+            "Id": "compatibilityConfiguration",
+            "Target": "placement:compatibility",
+            "Slot": "configuration",
+            "TargetVersion": 1,
+            "Name": "Phosphor",
+            "Keywords": ["file", "json", "import", "export", "watch", "reload"],
+            "Anchors": ["configFile", "configWatchReload", "configManagement"]
         }
     ],
     "Search": [
@@ -266,6 +288,18 @@
         {"Extension": "gesturesEdges", "Anchor": "hotCornerBarrierPx", "Title": "Push distance", "Keywords": ["hot corner", "screen edge", "barrier", "pressure"]},
         {"Extension": "gesturesEdges", "Anchor": "dndEdgeWorkspaceSwitch", "Title": "Switch workspace at edge", "Keywords": ["drag", "window", "workspace", "screen edge"]},
         {"Extension": "gesturesEdges", "Anchor": "dndEdgeDelayMs", "Title": "Switch delay", "Keywords": ["drag", "workspace", "screen edge", "time"]},
+        {"Extension": "compatibilityGraphics", "Anchor": "xwaylandEnabled", "Title": "X11 apps", "Keywords": ["xwayland", "x11", "legacy"]},
+        {"Extension": "compatibilityGraphics", "Anchor": "xwaylandScaleMode", "Title": "X11 apps scaled by", "Keywords": ["xwayland", "x11", "scale", "unscaled", "zero-scaling"]},
+        {"Extension": "compatibilityGraphics", "Anchor": "primaryGpu", "Title": "Graphics card", "Keywords": ["gpu", "render", "device"]},
+        {"Extension": "compatibilityGraphics", "Anchor": "explicitSync", "Title": "Explicit sync", "Keywords": ["gpu", "graphics", "flicker"]},
+        {"Extension": "compatibilityGraphics", "Anchor": "cursorHardwarePolicy", "Title": "Hardware pointer", "Keywords": ["cursor", "hardware", "software", "plane"]},
+        {"Extension": "compatibilityPlugins", "Anchor": "pluginsEnabled", "Title": "Plugins", "Keywords": ["plugin", "luau", "script", "sandbox"]},
+        {"Extension": "compatibilityPlugins", "Anchor": "pluginTimeout", "Title": "Plugin time limit", "Keywords": ["plugin", "watchdog", "timeout"]},
+        {"Extension": "compatibilityPlugins", "Anchor": "pluginMemoryCap", "Title": "Plugin memory limit", "Keywords": ["plugin", "memory"]},
+        {"Extension": "compatibilityPlugins", "Anchor": "pluginPaths", "Title": "Plugin folders", "Keywords": ["plugin", "folder", "search path"]},
+        {"Extension": "compatibilityConfiguration", "Anchor": "configFile", "Title": "File of Phosphor", "Keywords": ["config", "json", "open", "mistake"]},
+        {"Extension": "compatibilityConfiguration", "Anchor": "configWatchReload", "Title": "Reload when files change", "Keywords": ["config", "watch", "live"]},
+        {"Extension": "compatibilityConfiguration", "Anchor": "configManagement", "Title": "Import or export JSON", "Keywords": ["config", "backup", "import", "export"]},
         {"Page": "focus", "Anchor": "focusPolicy", "Title": "Window focus policy", "Keywords": ["focus", "click", "follow mouse", "sloppy"]},
         {"Page": "focus", "Anchor": "warpMouseToFocus", "Title": "Warp pointer to focused window", "Keywords": ["warp", "cursor", "pointer", "focus"]},
         {"Page": "focus", "Anchor": "focusStealingPrevention", "Title": "Focus-stealing prevention", "Keywords": ["focus stealing", "activation", "urgent"]},
@@ -307,7 +341,6 @@
         {"Page": "pointer", "Anchor": "hideAfterInactiveMs", "Title": "Hide after inactivity", "Keywords": ["cursor", "hide", "inactive"]},
         {"Page": "pointer", "Anchor": "shakeToFind", "Title": "Shake to find", "Keywords": ["shake", "find", "cursor", "enlarge"]},
         {"Page": "pointer", "Anchor": "middleClickPaste", "Title": "Middle-click paste", "Keywords": ["middle click", "paste", "primary selection", "clipboard"]},
-        {"Page": "pointer", "Anchor": "cursorHardwarePolicy", "Title": "Cursor rendering policy", "Keywords": ["cursor", "hardware", "software", "plane"]},
         {"Page": "binds", "Anchor": "addBind", "Title": "Add key, mouse, or switch binding", "Keywords": ["bind", "shortcut", "record", "action", "submap", "mouse", "wheel", "switch", "lid"]},
         {"Page": "binds", "Anchor": "bindsList", "Title": "Configured bindings", "Keywords": ["bind", "shortcut", "command", "action", "key", "submap"]},
         {"Page": "workspaces", "Anchor": "workspaceCount", "Title": "Number of workspaces", "Keywords": ["workspace", "desktop", "count", "fixed", "number"]},
@@ -329,8 +362,6 @@
         {"Page": "accessibility", "Anchor": "zoomTracking", "Title": "Pointer tracking", "Keywords": ["zoom", "follow pointer", "centered", "edge"]},
         {"Page": "accessibility", "Anchor": "colorFilter", "Title": "Color filter", "Keywords": ["invert", "inverted", "color", "contrast", "grayscale", "monochrome", "accessibility"]},
         {"Page": "accessibility", "Anchor": "reducedMotion", "Title": "Reduced motion", "Keywords": ["reduced motion", "animation", "accessibility"]},
-        {"Page": "xwayland", "Anchor": "xwaylandEnabled", "Title": "Rootless XWayland", "Keywords": ["xwayland", "x11", "legacy"]},
-        {"Page": "xwayland", "Anchor": "xwaylandScaleMode", "Title": "X11 scaling mode", "Keywords": ["xwayland", "x11", "scale", "unscaled", "zero-scaling"]},
         {"Page": "session", "Anchor": "lockCommand", "Title": "Lock program", "Keywords": ["lock", "locker", "lambentctl", "session"]},
         {"Page": "session", "Anchor": "lockBeforeSleep", "Title": "Lock before suspend", "Keywords": ["lock", "sleep", "suspend"]},
         {"Page": "session", "Anchor": "idleLockTimeout", "Title": "Lock screen", "Keywords": ["idle", "lock", "timeout", "power"]},
@@ -338,9 +369,6 @@
         {"Page": "session", "Anchor": "xdgAutostart", "Title": "Autostart apps", "Keywords": ["autostart", "xdg", "launch", "startup"]},
         {"Page": "session", "Anchor": "startupCommands", "Title": "Commands", "Keywords": ["startup", "exec-once", "command", "launch", "reload"]},
         {"Page": "session", "Anchor": "sessionEnvironment", "Title": "Variables", "Keywords": ["env", "environment", "variable", "export"]},
-        {"Page": "privacy", "Anchor": "screencastPrivacy", "Title": "Hidden from screen capture", "Keywords": ["screencast", "privacy", "block", "redact", "capture"]},
-        {"Page": "plugins", "Anchor": "pluginsEnabled", "Title": "Luau compositor plugins", "Keywords": ["plugin", "luau", "script", "sandbox"]},
-        {"Page": "compatibility", "Anchor": "primaryGpu", "Title": "Primary GPU device", "Keywords": ["gpu", "graphics card", "render", "explicit sync"]},
-        {"Page": "compatibility", "Anchor": "validateConfig", "Title": "Validate, import, or export configuration", "Keywords": ["validate", "schema", "import", "export", "json"]}
+        {"Page": "privacy", "Anchor": "screencastPrivacy", "Title": "Hidden from screen capture", "Keywords": ["screencast", "privacy", "block", "redact", "capture"]}
     ]
 }

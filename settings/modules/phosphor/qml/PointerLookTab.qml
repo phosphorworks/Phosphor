@@ -131,33 +131,6 @@ Column {
                 onReset: root.controller.middleClickPaste = true
                 onEdited: on => root.controller.middleClickPaste = on
             }
-
-            PageRow {
-                id: policy
-
-                page: root.page
-                anchor: "cursorHardwarePolicy"
-                text: PhosphorI18n.i18n("Cursor rendering policy")
-                modified: root._look.hardwarePolicy !== "auto"
-                onReset: root._look.hardwarePolicy = "auto"
-
-                ValueList {
-                    objectName: "cursorHardwarePolicyControl"
-                    options: [
-                        {
-                            "value": "auto",
-                            "text": PhosphorI18n.i18n("Automatic (hardware when available)")
-                        },
-                        {
-                            "value": "software",
-                            "text": PhosphorI18n.i18n("Force software cursor")
-                        }
-                    ]
-                    value: root._look.hardwarePolicy
-                    Accessible.name: policy.text
-                    onPicked: picked => root._look.hardwarePolicy = picked
-                }
-            }
         }
     }
 }

@@ -16,7 +16,7 @@ class PhosphorIpcBridge;
 
 /**
  * The `cursor` section of config.json, for the tab Look of the page Pointer (`theme`, `size`, `hideAfterInactiveMs`,
- * `hideWhenTyping`, `hardwarePolicy`, `shakeToFind`).
+ * `hideWhenTyping`, `shakeToFind`).
  */
 class PointerLookDomain final : public PhosphorControl::StagingDomain
 {
@@ -25,7 +25,6 @@ class PointerLookDomain final : public PhosphorControl::StagingDomain
     Q_PROPERTY(int size READ size WRITE setSize NOTIFY valuesChanged)
     Q_PROPERTY(int hideAfterInactiveMs READ hideAfterInactiveMs WRITE setHideAfterInactiveMs NOTIFY valuesChanged)
     Q_PROPERTY(bool hideWhenTyping READ hideWhenTyping WRITE setHideWhenTyping NOTIFY valuesChanged)
-    Q_PROPERTY(QString hardwarePolicy READ hardwarePolicy WRITE setHardwarePolicy NOTIFY valuesChanged)
     Q_PROPERTY(bool shakeToFind READ shakeToFind WRITE setShakeToFind NOTIFY valuesChanged)
     /// The names of the installed themes
     Q_PROPERTY(QStringList availableThemes READ availableThemes NOTIFY availableThemesChanged)
@@ -50,9 +49,6 @@ public:
 
     [[nodiscard]] bool hideWhenTyping() const noexcept;
     void setHideWhenTyping(bool enabled);
-
-    [[nodiscard]] QString hardwarePolicy() const;
-    void setHardwarePolicy(const QString& policy);
 
     [[nodiscard]] bool shakeToFind() const noexcept;
     void setShakeToFind(bool enabled);
@@ -88,14 +84,12 @@ private:
         int size = 24;
         int hideAfterInactiveMs = 0;
         bool hideWhenTyping = false;
-        QString hardwarePolicy = QStringLiteral("auto");
         bool shakeToFind = false;
 
         bool operator==(const CursorState& other) const = default;
     };
 
     [[nodiscard]] bool loadFromStore(CursorState& outState, QString& errorOut) const;
-    [[nodiscard]] static QString normalizeHardwarePolicy(const QString& policy);
     [[nodiscard]] static QStringList themeFolders();
     [[nodiscard]] static QStringList discoverLocalCursorThemes();
     void setAvailableThemes(const QStringList& themes, bool isFromPhosphor);

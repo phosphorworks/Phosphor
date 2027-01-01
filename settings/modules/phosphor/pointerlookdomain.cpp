@@ -103,18 +103,6 @@ void PointerLookDomain::setHideWhenTyping(bool enabled)
     setStaged(next);
 }
 
-QString PointerLookDomain::hardwarePolicy() const
-{
-    return m_staged.hardwarePolicy;
-}
-
-void PointerLookDomain::setHardwarePolicy(const QString& policy)
-{
-    CursorState next = m_staged;
-    next.hardwarePolicy = normalizeHardwarePolicy(policy);
-    setStaged(next);
-}
-
 bool PointerLookDomain::shakeToFind() const noexcept
 {
     return m_staged.shakeToFind;
@@ -221,7 +209,6 @@ void PointerLookDomain::apply()
         obj.insert(QLatin1String("size"), state.size);
         obj.insert(QLatin1String("hideAfterInactiveMs"), state.hideAfterInactiveMs);
         obj.insert(QLatin1String("hideWhenTyping"), state.hideWhenTyping);
-        obj.insert(QLatin1String("hardwarePolicy"), state.hardwarePolicy);
         obj.insert(QLatin1String("shakeToFind"), state.shakeToFind);
     };
     if (!m_store->saveSection(QStringLiteral("cursor"), m_saved, m_staged, write, err)) {
@@ -276,23 +263,10 @@ bool PointerLookDomain::loadFromStore(CursorState& outState, QString& errorOut) 
     if (obj.contains(QLatin1String("hideWhenTyping"))) {
         outState.hideWhenTyping = obj.value(QLatin1String("hideWhenTyping")).toBool(false);
     }
-    if (obj.contains(QLatin1String("hardwarePolicy"))) {
-        outState.hardwarePolicy = normalizeHardwarePolicy(obj.value(QLatin1String("hardwarePolicy")).toString());
-    }
     if (obj.contains(QLatin1String("shakeToFind"))) {
         outState.shakeToFind = obj.value(QLatin1String("shakeToFind")).toBool(false);
     }
     return true;
-}
-
-QString PointerLookDomain::normalizeHardwarePolicy(const QString& policy)
-{
-    const QString lower = policy.trimmed().toLower();
-    if (lower == QLatin1String("software") || lower == QLatin1String("force-software")
-        || lower == QLatin1String("force_software")) {
-        return QStringLiteral("software");
-    }
-    return QStringLiteral("auto");
 }
 
 QStringList PointerLookDomain::themeFolders()

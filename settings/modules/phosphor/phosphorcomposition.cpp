@@ -7,17 +7,19 @@
 #include "accessibilitypagecontroller.h"
 #include "appearancepagecontroller.h"
 #include "bindspagecontroller.h"
-#include "compatibilitypagecontroller.h"
+#include "configurationdomain.h"
 #include "decorationspagecontroller.h"
 #include "effectspagecontroller.h"
 #include "focuspagecontroller.h"
 #include "gesturesdomain.h"
+#include "graphicscards.h"
+#include "graphicsdomain.h"
 #include "keyboardpagecontroller.h"
 #include "nightlightscreensdomain.h"
 #include "phosphorconfigstore.h"
 #include "phosphoripcbridge.h"
 #include "phosphormodulelogging.h"
-#include "pluginspagecontroller.h"
+#include "pluginsdomain.h"
 #include "pointerlookdomain.h"
 #include "pointerpagecontroller.h"
 #include "privacypagecontroller.h"
@@ -26,7 +28,6 @@
 #include "shareddomain.h"
 #include "startupdomain.h"
 #include "workspacespagecontroller.h"
-#include "xwaylandpagecontroller.h"
 
 #include <PhosphorConfig/JsonBackend.h>
 #include <PhosphorControl/ApplicationController.h>
@@ -97,11 +98,6 @@ QString PhosphorComposition::accessibilityPageId()
     return QStringLiteral("accessibility");
 }
 
-QString PhosphorComposition::xwaylandPageId()
-{
-    return QStringLiteral("xwayland");
-}
-
 QString PhosphorComposition::sessionPageId()
 {
     return QStringLiteral("session");
@@ -110,16 +106,6 @@ QString PhosphorComposition::sessionPageId()
 QString PhosphorComposition::privacyPageId()
 {
     return QStringLiteral("privacy");
-}
-
-QString PhosphorComposition::pluginsPageId()
-{
-    return QStringLiteral("plugins");
-}
-
-QString PhosphorComposition::compatibilityPageId()
-{
-    return QStringLiteral("compatibility");
 }
 
 QString PhosphorComposition::aboutPageId()
@@ -150,6 +136,21 @@ QString PhosphorComposition::gesturesEdgesExtensionId()
 QString PhosphorComposition::gesturesTouchpadExtensionId()
 {
     return QStringLiteral("gesturesTouchpad");
+}
+
+QString PhosphorComposition::compatibilityGraphicsExtensionId()
+{
+    return QStringLiteral("compatibilityGraphics");
+}
+
+QString PhosphorComposition::compatibilityPluginsExtensionId()
+{
+    return QStringLiteral("compatibilityPlugins");
+}
+
+QString PhosphorComposition::compatibilityConfigurationExtensionId()
+{
+    return QStringLiteral("compatibilityConfiguration");
 }
 
 PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context, QObject* parent)
@@ -188,11 +189,11 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_appearance = new AppearancePageController(context.pageId(appearancePageId()), m_store, this);
     m_effects = new EffectsPageController(context.pageId(effectsPageId()), m_store, m_ipc, this);
     m_accessibility = new AccessibilityPageController(context.pageId(accessibilityPageId()), m_store, this);
-    m_xwayland = new XwaylandPageController(context.pageId(xwaylandPageId()), m_store, this);
     m_session = new SessionPageController(context.pageId(sessionPageId()), m_store, m_ipc, this);
     m_privacy = new PrivacyPageController(context.pageId(privacyPageId()), m_store, this);
-    m_plugins = new PluginsPageController(context.pageId(pluginsPageId()), m_store, m_ipc, this);
-    m_compatibility = new CompatibilityPageController(context.pageId(compatibilityPageId()), m_store, m_ipc, this);
+    m_graphics = new GraphicsDomain(m_store, systemGraphicsCards(), this);
+    m_plugins = new PluginsDomain(m_store, m_ipc, this);
+    m_configuration = new ConfigurationDomain(m_store, this);
     m_about = new AboutPageController(m_aboutScopedId, this);
     m_nightLightScreens = new NightLightScreensDomain(m_store, m_ipc, this);
 
@@ -208,7 +209,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
         // Refresh every sibling page controller after a full config import.
         PhosphorControl::StagingDomain* const siblings[] = {
             m_screens,  m_keyboard,           m_pointer,    m_pointer->look(), m_focus,         m_binds,
-            m_gestures, m_decorations,        m_appearance, m_effects,         m_accessibility, m_xwayland,
+            m_gestures, m_decorations,        m_appearance, m_effects,         m_accessibility, m_graphics,
             m_session,  m_session->startup(), m_privacy,    m_plugins,         m_workspaces,
         };
         for (PhosphorControl::StagingDomain* domain : siblings) {
@@ -235,13 +236,10 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     context.registerPage(appearancePageId(), m_appearance, qmlSource("AppearancePage.qml"));
     context.registerPage(effectsPageId(), m_effects, qmlSource("EffectsPage.qml"));
     context.registerPage(accessibilityPageId(), m_accessibility, qmlSource("AccessibilityPage.qml"));
-    context.registerPage(xwaylandPageId(), m_xwayland, qmlSource("XwaylandPage.qml"));
     context.registerPage(sessionPageId(), m_session, qmlSource("SessionPage.qml"));
     context.registerDomain(m_session->startup());
     context.attachDomainToPage(m_session->startup(), sessionPageId());
     context.registerPage(privacyPageId(), m_privacy, qmlSource("PrivacyPage.qml"));
-    context.registerPage(pluginsPageId(), m_plugins, qmlSource("PluginsPage.qml"));
-    context.registerPage(compatibilityPageId(), m_compatibility, qmlSource("CompatibilityPage.qml"));
     context.registerPage(aboutPageId(), m_about, qmlSource("AboutPage.qml"));
     context.registerExtension(nightLightScreensExtensionId(), m_nightLightScreens,
                               qmlSource("NightLightScreensExtension.qml"));
@@ -250,6 +248,10 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     context.registerExtension(gesturesEdgesExtensionId(), m_gestures, qmlSource("GesturesEdgesTab.qml"));
     context.registerExtension(gesturesTouchpadExtensionId(), m_touchpadGestures,
                               qmlSource("GesturesTouchpadSection.qml"));
+    context.registerExtension(compatibilityGraphicsExtensionId(), m_graphics, qmlSource("GraphicsTab.qml"));
+    context.registerExtension(compatibilityPluginsExtensionId(), m_plugins, qmlSource("PluginsTab.qml"));
+    context.registerExtension(compatibilityConfigurationExtensionId(), m_configuration,
+                              qmlSource("ConfigurationRows.qml"));
     context.registerNotice(m_connectionNotice);
 }
 

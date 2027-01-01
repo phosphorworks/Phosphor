@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "pluginspagecontroller.h"
+#include "pluginsdomain.h"
 
 #include "phosphorconfigstore.h"
 #include "phosphoripcbridge.h"
+#include "writablevalues.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -22,11 +23,11 @@ constexpr int kMinMemoryCapMiB = 1;
 constexpr int kMaxMemoryCapMiB = 256;
 } // namespace
 
-PluginsPageController::PluginsPageController(const QString& id, PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
-                                             QObject* parent)
-    : PageController(id, parent)
+PluginsDomain::PluginsDomain(PhosphorConfigStore* store, PhosphorIpcBridge* ipc, QObject* parent)
+    : StagingDomain(parent)
     , m_store(store)
     , m_ipc(ipc)
+    , m_defaults(writableValues(*this, staticMetaObject))
 {
     QString err;
     PluginsState initial;
@@ -42,10 +43,9 @@ PluginsPageController::PluginsPageController(const QString& id, PhosphorConfigSt
                 refreshStatus();
             } else {
                 ++m_statusGen;
-                if (!m_liveStatus.isEmpty() || !m_livePlugins.isEmpty()) {
-                    m_liveStatus.clear();
+                if (!m_livePlugins.isEmpty()) {
                     m_livePlugins.clear();
-                    Q_EMIT liveStatusChanged();
+                    Q_EMIT pluginsChanged();
                 }
             }
         });
@@ -61,29 +61,29 @@ PluginsPageController::PluginsPageController(const QString& id, PhosphorConfigSt
     }
 }
 
-bool PluginsPageController::isIpcConnected() const noexcept
+bool PluginsDomain::isIpcConnected() const noexcept
 {
     return !m_ipc.isNull() && m_ipc->isConnected();
 }
 
-bool PluginsPageController::enabled() const noexcept
+bool PluginsDomain::enabled() const noexcept
 {
     return m_staged.enabled;
 }
 
-void PluginsPageController::setEnabled(bool enabled)
+void PluginsDomain::setEnabled(bool enabled)
 {
     PluginsState next = m_staged;
     next.enabled = enabled;
     setStaged(next);
 }
 
-QStringList PluginsPageController::paths() const
+QStringList PluginsDomain::paths() const
 {
     return m_staged.paths;
 }
 
-bool PluginsPageController::addSearchPath(const QString& path)
+bool PluginsDomain::addSearchPath(const QString& path)
 {
     const QString trimmed = path.trimmed();
     if (trimmed.isEmpty()) {
@@ -99,7 +99,12 @@ bool PluginsPageController::addSearchPath(const QString& path)
     return true;
 }
 
-bool PluginsPageController::removeSearchPath(int index)
+bool PluginsDomain::addFolder(const QUrl& folder)
+{
+    return addSearchPath(folder.toLocalFile());
+}
+
+bool PluginsDomain::removeSearchPath(int index)
 {
     if (index < 0 || index >= m_staged.paths.size()) {
         return false;
@@ -110,133 +115,127 @@ bool PluginsPageController::removeSearchPath(int index)
     return true;
 }
 
-QStringList PluginsPageController::disabled() const
+QStringList PluginsDomain::disabled() const
 {
     return m_staged.disabled;
 }
 
-bool PluginsPageController::addDisabledPlugin(const QString& pluginId)
+void PluginsDomain::setPluginDisabled(const QString& pluginId, bool disabled)
 {
-    const QString trimmed = pluginId.trimmed();
-    if (trimmed.isEmpty() || m_staged.disabled.contains(trimmed)) {
-        return false;
+    if (pluginId.isEmpty() || m_staged.disabled.contains(pluginId) == disabled) {
+        return;
     }
     PluginsState next = m_staged;
-    next.disabled.append(trimmed);
-    setStaged(next);
-    return true;
-}
-
-bool PluginsPageController::removeDisabledPlugin(const QString& pluginId)
-{
-    const QString trimmed = pluginId.trimmed();
-    const int idx = m_staged.disabled.indexOf(trimmed);
-    if (idx < 0) {
-        return false;
-    }
-    PluginsState next = m_staged;
-    next.disabled.removeAt(idx);
-    setStaged(next);
-    return true;
-}
-
-bool PluginsPageController::isPluginDisabled(const QString& pluginId) const
-{
-    return m_staged.disabled.contains(pluginId.trimmed());
-}
-
-void PluginsPageController::setPluginDisabled(const QString& pluginId, bool disabled)
-{
     if (disabled) {
-        (void)addDisabledPlugin(pluginId);
+        next.disabled.append(pluginId);
     } else {
-        (void)removeDisabledPlugin(pluginId);
+        next.disabled.removeAll(pluginId);
     }
+    setStaged(next);
 }
 
-int PluginsPageController::timeoutMs() const noexcept
+int PluginsDomain::timeoutMs() const noexcept
 {
     return m_staged.timeoutMs;
 }
 
-void PluginsPageController::setTimeoutMs(int ms)
+void PluginsDomain::setTimeoutMs(int ms)
 {
     PluginsState next = m_staged;
     next.timeoutMs = std::clamp(ms, kMinTimeoutMs, kMaxTimeoutMs);
     setStaged(next);
 }
 
-int PluginsPageController::memoryCapMiB() const noexcept
+int PluginsDomain::memoryCapMiB() const noexcept
 {
     return m_staged.memoryCapMiB;
 }
 
-void PluginsPageController::setMemoryCapMiB(int mib)
+void PluginsDomain::setMemoryCapMiB(int mib)
 {
     PluginsState next = m_staged;
     next.memoryCapMiB = std::clamp(mib, kMinMemoryCapMiB, kMaxMemoryCapMiB);
     setStaged(next);
 }
 
-int PluginsPageController::minTimeoutMs() const noexcept
+int PluginsDomain::minTimeoutMs() const noexcept
 {
     return kMinTimeoutMs;
 }
 
-int PluginsPageController::maxTimeoutMs() const noexcept
+int PluginsDomain::maxTimeoutMs() const noexcept
 {
     return kMaxTimeoutMs;
 }
 
-int PluginsPageController::minMemoryCapMiB() const noexcept
+int PluginsDomain::minMemoryCapMiB() const noexcept
 {
     return kMinMemoryCapMiB;
 }
 
-int PluginsPageController::maxMemoryCapMiB() const noexcept
+int PluginsDomain::maxMemoryCapMiB() const noexcept
 {
     return kMaxMemoryCapMiB;
 }
 
-QVariantList PluginsPageController::livePlugins() const
+QVariantList PluginsDomain::plugins() const
 {
-    return m_livePlugins;
+    QVariantList result;
+    QStringList ids;
+    const auto add = [&](const QString& id, const QString& name, const QString& error) {
+        if (id.isEmpty() || ids.contains(id)) {
+            return;
+        }
+        ids.append(id);
+        result.append(QVariantMap{{QStringLiteral("id"), id},
+                                  {QStringLiteral("name"), name.isEmpty() ? id : name},
+                                  {QStringLiteral("error"), error}});
+    };
+    for (const QVariant& plugin : m_livePlugins) {
+        const QVariantMap map = plugin.toMap();
+        add(map.value(QStringLiteral("id")).toString(), map.value(QStringLiteral("name")).toString(),
+            map.value(QStringLiteral("lastError")).toString());
+    }
+    // A plugin that the user turns on again stays in the list until the save.
+    for (const QString& id : m_saved.disabled + m_staged.disabled) {
+        add(id, id, QString());
+    }
+    return result;
 }
 
-QVariantMap PluginsPageController::liveStatus() const
+QVariantMap PluginsDomain::defaults() const
 {
-    return m_liveStatus;
+    return m_defaults;
 }
 
-void PluginsPageController::refreshStatus()
+void PluginsDomain::refreshStatus()
 {
     if (!isIpcConnected()) {
         return;
     }
     const quint64 gen = ++m_statusGen;
-    const QPointer<PluginsPageController> guard(this);
+    const QPointer<PluginsDomain> guard(this);
     m_ipc->call(QStringLiteral("plugins"), QStringLiteral("status"), {},
                 [guard, gen](const PhosphorIpc::IpcReply& reply) {
                     if (!guard || !guard->isIpcConnected() || gen != guard->m_statusGen || reply.isError()
                         || !reply.result.isObject()) {
                         return;
                     }
-                    const QVariantMap nextStatus = reply.result.toObject().toVariantMap();
-                    const QVariantList nextPlugins = nextStatus.value(QLatin1String("plugins")).toList();
-                    if (guard->m_liveStatus != nextStatus || guard->m_livePlugins != nextPlugins) {
-                        guard->m_liveStatus = nextStatus;
-                        guard->m_livePlugins = nextPlugins;
-                        Q_EMIT guard->liveStatusChanged();
+                    const QVariantList plugins =
+                        reply.result.toObject().value(QLatin1String("plugins")).toArray().toVariantList();
+                    if (guard->m_livePlugins != plugins) {
+                        guard->m_livePlugins = plugins;
+                        Q_EMIT guard->pluginsChanged();
                     }
                 });
 }
 
-void PluginsPageController::reloadPlugins()
+void PluginsDomain::reloadPlugins()
 {
     if (!isIpcConnected()) {
         return;
     }
-    const QPointer<PluginsPageController> guard(this);
+    const QPointer<PluginsDomain> guard(this);
     m_ipc->call(QStringLiteral("plugins"), QStringLiteral("reload"), {}, [guard](const PhosphorIpc::IpcReply&) {
         if (guard) {
             guard->refreshStatus();
@@ -244,17 +243,12 @@ void PluginsPageController::reloadPlugins()
     });
 }
 
-bool PluginsPageController::isDirty() const
+bool PluginsDomain::isDirty() const
 {
     return m_dirty;
 }
 
-bool PluginsPageController::supportsReset() const
-{
-    return true;
-}
-
-void PluginsPageController::apply()
+void PluginsDomain::apply()
 {
     if (!m_dirty) {
         Q_EMIT applyResult(true, QString());
@@ -288,10 +282,11 @@ void PluginsPageController::apply()
 
     m_saved = m_staged;
     updateDirty();
+    Q_EMIT pluginsChanged();
     Q_EMIT applyResult(true, QString());
 }
 
-void PluginsPageController::discard()
+void PluginsDomain::discard()
 {
     PluginsState reloaded;
     QString err;
@@ -301,15 +296,16 @@ void PluginsPageController::discard()
     }
     m_saved = reloaded;
     setStaged(m_saved);
+    Q_EMIT pluginsChanged();
     Q_EMIT discardResult(true, QString());
 }
 
-void PluginsPageController::resetToDefaults()
+void PluginsDomain::resetToDefaults()
 {
     setStaged(PluginsState{});
 }
 
-bool PluginsPageController::loadFromStore(PluginsState& outState, QString& errorOut) const
+bool PluginsDomain::loadFromStore(PluginsState& outState, QString& errorOut) const
 {
     outState = PluginsState{};
     if (!m_store) {
@@ -349,18 +345,22 @@ bool PluginsPageController::loadFromStore(PluginsState& outState, QString& error
     return true;
 }
 
-void PluginsPageController::setStaged(const PluginsState& next)
+void PluginsDomain::setStaged(const PluginsState& next)
 {
     if (m_staged == next) {
         updateDirty();
         return;
     }
+    const bool hasOtherPlugins = m_staged.disabled != next.disabled;
     m_staged = next;
     updateDirty();
     Q_EMIT valuesChanged();
+    if (hasOtherPlugins) {
+        Q_EMIT pluginsChanged();
+    }
 }
 
-void PluginsPageController::updateDirty()
+void PluginsDomain::updateDirty()
 {
     const bool nextDirty = !(m_staged == m_saved);
     if (m_dirty == nextDirty) {
