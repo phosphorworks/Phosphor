@@ -2456,6 +2456,9 @@ public:
     void setHostTouchCapability(bool hasTouch);
     [[nodiscard]] bool hasTouchCapability() const noexcept;
     [[nodiscard]] std::uint32_t touchDeviceCount() const noexcept;
+    /// What the active touch point @p touchId went to: TouchTargetKind::None when no client and no part of the desktop
+    /// took it, and no value when no such point is down.
+    [[nodiscard]] std::optional<TouchTargetKind> touchTarget(std::int32_t touchId) const noexcept;
     [[nodiscard]] std::uint32_t activeTouchPointCount() const noexcept
     {
         return m_activeTouchCount;

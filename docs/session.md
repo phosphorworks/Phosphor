@@ -517,8 +517,11 @@ after the unlock.
 
 `--test-mode` registers the `test` IPC target with `test.capture`, `test.dump`, `test.setDebugMode`, `test.renderNow`,
 `test.recordStart`, and `test.recordStop` (see [capture-and-display.md](capture-and-display.md#test-recording)). It
-also exposes virtual touch calls: `test.touchDown`, `test.touchMotion`, `test.touchUp`, `test.touchFrame`, and
-`test.touchCancel`. Test mode also changes three defaults, so that a
+also exposes virtual touch calls: `test.setTouchConnected`, `test.touchDown`, `test.touchMotion`, `test.touchUp`,
+`test.touchFrame`, and `test.touchCancel`. Connect the touch screen with `test.setTouchConnected` before the first
+touch. An app listens for touches only after Phosphor announces a touch screen. The `target` field of `test.touchDown`
+is `client`, `compositor`, or `none`. When it is `none` directly after the connection, release the touch and try again.
+Test mode also changes three defaults, so that a
 test does not depend on animation timing or on how long it runs, and does not touch the user's desktop:
 
 - Without a config file, test mode keeps the animations of windows and overlays off, also after `config.reload` and

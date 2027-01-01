@@ -574,6 +574,9 @@ namespace {
                         field("readbackMsAverage", "number", "", "ms"), field("error", "string")}),
                 {noRenderer, error(IpcErrorCode::NoRecording, "There is no such recording."),
                  error(PhosphorIpc::ErrorCode::WriteFailed, "The recording ended early. The detail has the totals.")}),
+            function("setTouchConnected", Allowed, "Connects or removes the virtual touch screen.",
+                     {argument("connected", "Connect the touch screen, or remove it and cancel its touches.")},
+                     result("The touch screens.", {field("ok", "boolean"), field("touchDeviceCount", "integer")})),
             function(
                 "touchDown", Allowed, "Starts a virtual touch point at logical coordinates.",
                 {number("touchId", "The touch slot ID, from 0.", 0, {}),
@@ -582,8 +585,13 @@ namespace {
                  output("The name of the target output. Empty uses global logical coordinates."),
                  argument("sendFrame", "Send wl_touch.frame immediately after the event.", true)},
                 result("The touch state.",
-                       {field("ok", "boolean"), field("touchId", "integer"), field("activeTouchPoints", "integer")}),
-                {noOutput(), invalidArgument("touchId is negative or a coordinate is not finite.")}),
+                       {field("ok", "boolean"), field("touchId", "integer"),
+                        field("target", "string",
+                              "What took the touch: client, compositor, or none. An app that did not "
+                              "react to a new touch screen yet gives none."),
+                        field("activeTouchPoints", "integer")}),
+                {noOutput(), invalidArgument("touchId is negative or down already, or a coordinate is not finite."),
+                 error(IpcErrorCode::NoTouchScreen, "No touch screen is connected.")}),
             function(
                 "touchMotion", Allowed, "Moves an active virtual touch point to logical coordinates.",
                 {number("touchId", "The touch slot ID, from 0.", 0, {}),

@@ -28,6 +28,8 @@ inline constexpr auto NoPortal = "NO_PORTAL";
 inline constexpr auto NoScratchpad = "NO_SCRATCHPAD";
 inline constexpr auto NoSubmap = "NO_SUBMAP";
 inline constexpr auto NoRecording = "NO_RECORDING";
+/// No touch screen is connected, so a virtual touch cannot reach a client.
+inline constexpr auto NoTouchScreen = "NO_TOUCH_SCREEN";
 inline constexpr auto NoShortcutSession = "NO_SHORTCUT_SESSION";
 inline constexpr auto NoIdleHold = "NO_IDLE_HOLD";
 /// No change of the outputs waits for a confirmation.

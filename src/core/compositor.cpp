@@ -21864,6 +21864,16 @@ void Compositor::removeTouchDevice(std::uint32_t touchDeviceId)
     }
 }
 
+std::optional<TouchTargetKind> Compositor::touchTarget(std::int32_t touchId) const noexcept
+{
+    for (const ActiveTouchPoint& pt : m_activeTouchPoints) {
+        if (pt.active && pt.id == touchId) {
+            return pt.kind;
+        }
+    }
+    return std::nullopt;
+}
+
 void Compositor::setVirtualTouchConnected(bool connected)
 {
     if (connected) {

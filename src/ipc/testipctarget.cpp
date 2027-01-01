@@ -357,6 +357,39 @@ QVariantMap TestIpcTarget::renderNow()
     return result;
 }
 
+namespace {
+
+QString touchTargetName(TouchTargetKind kind)
+{
+    switch (kind) {
+    case TouchTargetKind::None:
+        return QStringLiteral("none");
+    case TouchTargetKind::ClientSurface:
+        return QStringLiteral("client");
+    case TouchTargetKind::Overview:
+    case TouchTargetKind::SsdButton:
+    case TouchTargetKind::SsdTitleBar:
+    case TouchTargetKind::SsdResize:
+        break;
+    }
+    return QStringLiteral("compositor");
+}
+
+} // namespace
+
+QVariantMap TestIpcTarget::setTouchConnected(bool connected)
+{
+    if (!requireCompositor()) {
+        return {};
+    }
+    m_compositor->setVirtualTouchConnected(connected);
+    m_compositor->display().flushClients();
+    return {
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("touchDeviceCount"), static_cast<int>(m_compositor->touchDeviceCount())},
+    };
+}
+
 QVariantMap TestIpcTarget::touchDown(int touchId, double x, double y, const QString& output, bool sendFrame)
 {
     if (!requireCompositor()) {
@@ -389,8 +422,16 @@ QVariantMap TestIpcTarget::touchDown(int touchId, double x, double y, const QStr
             gy = static_cast<double>(oh->logicalGeometry.y) + y;
         }
     }
+    // A client makes its wl_touch only after the seat announces a touch screen. A touch that connects the screen
+    // itself would reach no client.
     if (!m_compositor->hasTouchCapability()) {
-        m_compositor->setVirtualTouchConnected(true);
+        fail(IpcErrorCode::NoTouchScreen,
+             QStringLiteral("No touch screen is connected. Call test.setTouchConnected first"));
+        return {};
+    }
+    if (m_compositor->touchTarget(touchId)) {
+        failArgument(QLatin1StringView("touchId"), QStringLiteral("This touch point is down already"));
+        return {};
     }
     const std::uint32_t ts =
         m_clockMsFn ? m_clockMsFn() : static_cast<std::uint32_t>(m_compositor->currentMonotonicNs() / 1'000'000ULL);
@@ -402,6 +443,7 @@ QVariantMap TestIpcTarget::touchDown(int touchId, double x, double y, const QStr
     return {
         {QStringLiteral("ok"), true},
         {QStringLiteral("touchId"), touchId},
+        {QStringLiteral("target"), touchTargetName(m_compositor->touchTarget(touchId).value_or(TouchTargetKind::None))},
         {QStringLiteral("activeTouchPoints"), static_cast<int>(m_compositor->activeTouchPointCount())},
     };
 }

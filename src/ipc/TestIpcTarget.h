@@ -33,6 +33,7 @@ class Renderer;
  *   - test.recordStart(output, path): stream every frame of an output to a file or FIFO as raw RGBA8888 at
  *     the output's refresh rate, for video capture (see OutputRecorder)
  *   - test.recordStop(output): end the stream and return its totals. An empty name stops the only recording
+ *   - test.setTouchConnected(connected): connect or remove the virtual touch screen
  *   - test.touchDown(touchId, x, y, output, sendFrame): inject a virtual touch contact down event
  *   - test.touchMotion(touchId, x, y, output, sendFrame): inject a virtual touch contact motion event
  *   - test.touchUp(touchId, sendFrame): inject a virtual touch contact release event
@@ -54,6 +55,7 @@ public:
     Q_INVOKABLE QVariantMap renderNow();
     Q_INVOKABLE QVariantMap recordStart(const QString& output, const QString& path);
     Q_INVOKABLE QVariantMap recordStop(const QString& output = {});
+    Q_INVOKABLE QVariantMap setTouchConnected(bool connected);
     Q_INVOKABLE QVariantMap touchDown(int touchId, double x, double y, const QString& output = {},
                                       bool sendFrame = true);
     Q_INVOKABLE QVariantMap touchMotion(int touchId, double x, double y, const QString& output = {},

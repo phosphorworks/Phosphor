@@ -715,6 +715,52 @@ private Q_SLOTS:
         comp.shutdown();
     }
 
+    /// The seat announces a touch screen only when one is connected, and a client makes its wl_touch after that. So a
+    /// virtual touch must not connect the screen itself: no client would get it, and the call would still succeed.
+    void theFirstVirtualTouchReachesTheClient()
+    {
+        TestRuntimeDir rt;
+        QVERIFY(rt.dir.isValid());
+        Compositor comp;
+        QVERIFY(initHeadless(comp));
+        TouchClient client;
+        QVERIFY(client.connect(comp));
+        auto win = client.createWindow(comp, 300, 200, "A");
+        QVERIFY(win != nullptr);
+        QCOMPARE(comp.views().ids().size(), std::size_t{1});
+        QVERIFY(comp.setViewGeometry(comp.views().ids().front(), RectI{100, 100, 300, 200}));
+        TestIpcTarget testIpc(&comp, nullptr, nullptr, []() {
+            return 1000u;
+        });
+
+        QVERIFY(testIpc.touchDown(0, 250.0, 160.0).isEmpty());
+        QVERIFY(!comp.hasTouchCapability());
+        QCOMPARE(comp.activeTouchPointCount(), 0u);
+
+        QCOMPARE(testIpc.setTouchConnected(true).value(QStringLiteral("touchDeviceCount")).toInt(), 1);
+        // The client did not see the touch screen yet, and the answer says so.
+        QCOMPARE(testIpc.touchDown(0, 250.0, 160.0).value(QStringLiteral("target")).toString(), QStringLiteral("none"));
+        (void)testIpc.touchUp(0);
+        pumpSingle(client.display, comp);
+        QVERIFY(client.touch != nullptr);
+        QCOMPARE(client.downs.size(), std::size_t{0});
+        QCOMPARE(testIpc.touchDown(0, 250.0, 160.0).value(QStringLiteral("target")).toString(),
+                 QStringLiteral("client"));
+        // A second touch with the same ID sends nothing, so it must not report a client.
+        QVERIFY(testIpc.touchDown(0, 250.0, 160.0).isEmpty());
+        pumpSingle(client.display, comp);
+        QCOMPARE(client.downs.size(), std::size_t{1});
+
+        QCOMPARE(testIpc.setTouchConnected(false).value(QStringLiteral("touchDeviceCount")).toInt(), 0);
+        QCOMPARE(comp.activeTouchPointCount(), 0u);
+        pumpSingle(client.display, comp);
+        QCOMPARE(client.cancelCount, 1);
+        QVERIFY(testIpc.touchDown(0, 250.0, 160.0).isEmpty());
+        win.reset();
+        client.disconnect();
+        comp.shutdown();
+    }
+
     void testSingleMultiFingerAndSubsurface()
     {
         TestRuntimeDir rt;
