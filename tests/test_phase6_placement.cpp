@@ -15,6 +15,7 @@
 #include <placement/PlacementController.h>
 #include <scripting/PluginHost.h>
 
+#include <PhosphorEngine/ScrollEngineBase.h>
 #include <PhosphorEngine/WindowPlacement.h>
 #include <PhosphorEngineRules/ActionParams.h>
 #include <PhosphorEngineRules/ActionTypes.h>
@@ -38,7 +39,6 @@
 #include <PhosphorRules/RuleSet.h>
 #include <PhosphorScreens/Manager.h>
 #include <PhosphorScreens/VirtualScreen.h>
-#include <PhosphorScrollEngine/ScrollEngine.h>
 #include <PhosphorSnapEngine/SnapEngine.h>
 #include <PhosphorSnapEngine/SnapState.h>
 #include <PhosphorTileEngine/AutotileEngine.h>
@@ -3392,7 +3392,7 @@ private Q_SLOTS:
         f.placement->runtime()->settings()->setScrollingStripAxis(isVertical ? 2 : 1);
         QVERIFY(f.useMode(QStringLiteral("scrolling")));
         const QString name = QStringLiteral("OUT-1");
-        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(f.placement->runtime()->scrollEngine());
+        auto* const strip = qobject_cast<PhosphorEngine::ScrollEngineBase*>(f.placement->runtime()->scrollEngine());
         QVERIFY(strip);
         std::array<ViewId, 4> views;
         for (std::size_t i = 0; i < 2; ++i) {
@@ -3416,7 +3416,7 @@ private Q_SLOTS:
         const auto tiles = strip->stripTilesForDesktop(name, 0);
         const auto tileOf = [&](ViewId view) {
             return *std::ranges::find(tiles, f.placement->canonicalIdForView(view),
-                                      &PhosphorScrollEngine::ScrollStripPlacedTile::windowId);
+                                      &PhosphorEngine::ScrollStripPlacedTile::windowId);
         };
         QCOMPARE(tiles.size(), qsizetype(views.size()));
         QVERIFY(!tileOf(views[0]).overflows);
@@ -3484,7 +3484,7 @@ private Q_SLOTS:
 
         const QRect part = runtime->screenManager()->screenGeometry(right);
         const auto tiles =
-            qobject_cast<PhosphorScrollEngine::ScrollEngine*>(runtime->scrollEngine())->stripTilesForDesktop(right, 0);
+            qobject_cast<PhosphorEngine::ScrollEngineBase*>(runtime->scrollEngine())->stripTilesForDesktop(right, 0);
         QCOMPARE(tiles.size(), qsizetype(views.size()));
         // The offset at which the column is over both parts.
         const QRect column = tiles.front().rect;
@@ -5787,7 +5787,7 @@ private Q_SLOTS:
         QVERIFY(scrollService != nullptr);
         auto* tilingService = rt->tilingService();
         QVERIFY(tilingService != nullptr);
-        auto* scrollEngine = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(rt->scrollEngine());
+        auto* scrollEngine = qobject_cast<PhosphorEngine::ScrollEngineBase*>(rt->scrollEngine());
         QVERIFY(scrollEngine != nullptr);
 
         // Enable scrolling mode on OUT-1 with 50% default column width so 3 columns overflow the 1200 px viewport.
@@ -9443,7 +9443,7 @@ private Q_SLOTS:
             QVERIFY(rt != nullptr);
             QVERIFY(rt->settings() != nullptr);
             QVERIFY(rt->layoutManager() != nullptr);
-            auto* scrollEngine = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(rt->scrollEngine());
+            auto* scrollEngine = qobject_cast<PhosphorEngine::ScrollEngineBase*>(rt->scrollEngine());
             QVERIFY(scrollEngine != nullptr);
 
             rt->settings()->setScrollingEnabled(true);
@@ -11711,7 +11711,7 @@ private Q_SLOTS:
 
         auto* rt = placement.runtime();
         QVERIFY(rt != nullptr);
-        auto* scrollEngine = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(rt->scrollEngine());
+        auto* scrollEngine = qobject_cast<PhosphorEngine::ScrollEngineBase*>(rt->scrollEngine());
         QVERIFY(scrollEngine != nullptr);
         rt->settings()->setScrollingEnabled(true);
         rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(), QStringLiteral("scrolling:"));
@@ -11901,7 +11901,7 @@ private Q_SLOTS:
 
         auto* rt = placement.runtime();
         QVERIFY(rt != nullptr);
-        auto* scrollEngine = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(rt->scrollEngine());
+        auto* scrollEngine = qobject_cast<PhosphorEngine::ScrollEngineBase*>(rt->scrollEngine());
         QVERIFY(scrollEngine != nullptr);
         rt->settings()->setScrollingEnabled(true);
         rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(), QStringLiteral("scrolling:"));
@@ -11991,7 +11991,7 @@ private Q_SLOTS:
 
         auto* rt = placement.runtime();
         QVERIFY(rt != nullptr);
-        auto* scrollEngine = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(rt->scrollEngine());
+        auto* scrollEngine = qobject_cast<PhosphorEngine::ScrollEngineBase*>(rt->scrollEngine());
         QVERIFY(scrollEngine != nullptr);
         rt->settings()->setScrollingEnabled(true);
         rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(), QStringLiteral("scrolling:"));
@@ -12080,7 +12080,7 @@ private Q_SLOTS:
 
         auto* rt = placement.runtime();
         QVERIFY(rt != nullptr);
-        auto* scrollEngine = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(rt->scrollEngine());
+        auto* scrollEngine = qobject_cast<PhosphorEngine::ScrollEngineBase*>(rt->scrollEngine());
         QVERIFY(scrollEngine != nullptr);
         rt->settings()->setScrollingEnabled(true);
         rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(), QStringLiteral("scrolling:"));
@@ -17193,8 +17193,7 @@ private Q_SLOTS:
         };
         if (isMaximized && mode == QStringLiteral("scrolling")) {
             // It is a part of the strip from the start.
-            auto* const strip =
-                qobject_cast<PhosphorScrollEngine::ScrollEngine*>(f.placement->runtime()->scrollEngine());
+            auto* const strip = qobject_cast<PhosphorEngine::ScrollEngineBase*>(f.placement->runtime()->scrollEngine());
             QVERIFY(strip);
             const QString id = f.placement->canonicalIdForView(vid);
             QCOMPARE(strip->screenForTrackedWindow(id), ruled);
@@ -17374,7 +17373,7 @@ private Q_SLOTS:
         QTRY_VERIFY(isSettled());
         const QString name = QStringLiteral("OUT-2");
         auto* const runtime = f.placement->runtime();
-        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(runtime->scrollEngine());
+        auto* const strip = qobject_cast<PhosphorEngine::ScrollEngineBase*>(runtime->scrollEngine());
         QVERIFY(strip);
         runtime->layoutService()->setAssignmentEntry(name, 1, QString(), 2, QString(), QString());
         runtime->layoutService()->applyAssignmentChanges();
@@ -17450,7 +17449,7 @@ private Q_SLOTS:
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-othertab")));
         QVERIFY(f.useMode(QStringLiteral("scrolling")));
         const QString name = QStringLiteral("OUT-1");
-        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(f.placement->runtime()->scrollEngine());
+        auto* const strip = qobject_cast<PhosphorEngine::ScrollEngineBase*>(f.placement->runtime()->scrollEngine());
         QVERIFY(strip);
         QVERIFY(f.open(0, "app.othertab0", 300, 200));
         const ViewId first = f.comp.stackingOrder().back();
@@ -17494,7 +17493,7 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QVERIFY(f.setRule("app.part", QString(PhosphorEngineRules::ActionType::RouteToScreen),
                           {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), f.left}}));
-        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(f.placement->runtime()->scrollEngine());
+        auto* const strip = qobject_cast<PhosphorEngine::ScrollEngineBase*>(f.placement->runtime()->scrollEngine());
         QVERIFY(strip);
         TestToplevel& w = f.windows[0];
         QVERIFY(w.createUnmapped(f.client, f.comp, "", "Part"));
@@ -17588,7 +17587,7 @@ private Q_SLOTS:
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-fulltab")));
         QVERIFY(f.useMode(QStringLiteral("scrolling")));
         const QString name = QStringLiteral("OUT-1");
-        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(f.placement->runtime()->scrollEngine());
+        auto* const strip = qobject_cast<PhosphorEngine::ScrollEngineBase*>(f.placement->runtime()->scrollEngine());
         QVERIFY(strip);
         std::array<ViewId, 4> views;
         const std::array<const char*, 4> apps{"app.fulltab0", "app.fulltab1", "app.fulltab2", "app.fulltab3"};
@@ -17704,7 +17703,7 @@ private Q_SLOTS:
         };
         QCOMPARE(outputOf(window), second);
 
-        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(runtime->scrollEngine());
+        auto* const strip = qobject_cast<PhosphorEngine::ScrollEngineBase*>(runtime->scrollEngine());
         QVERIFY(strip);
         const QString id = f.placement->canonicalIdForView(window);
         QCOMPARE(strip->screenForTrackedWindow(id), name);
@@ -17811,7 +17810,7 @@ private Q_SLOTS:
         const ViewId window = f.comp.stackingOrder().back();
         QCOMPARE(f.comp.views().hot(window)->output, first);
         const QString id = f.placement->canonicalIdForView(window);
-        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(runtime->scrollEngine());
+        auto* const strip = qobject_cast<PhosphorEngine::ScrollEngineBase*>(runtime->scrollEngine());
         QVERIFY(strip);
         QCOMPARE(strip->screenForTrackedWindow(id), QStringLiteral("OUT-1"));
 
@@ -17920,7 +17919,7 @@ private Q_SLOTS:
         QVERIFY(f.comp.setViewGeometry(below, RectI{beside.right() - 400, 60, 390, 600}));
         QVERIFY(f.settle());
 
-        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(runtime->scrollEngine());
+        auto* const strip = qobject_cast<PhosphorEngine::ScrollEngineBase*>(runtime->scrollEngine());
         QVERIFY(strip);
         QVERIFY(f.setRule("app.crop", QString(PhosphorEngineRules::ActionType::RouteToScreen),
                           {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), name}}));
@@ -18157,7 +18156,7 @@ private Q_SLOTS:
         QVERIFY(f.init(QStringLiteral("phosphor-test-p6-laterstrip")));
         QVERIFY(f.useMode(QStringLiteral("scrolling")));
         const QString name = QStringLiteral("OUT-1");
-        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(f.placement->runtime()->scrollEngine());
+        auto* const strip = qobject_cast<PhosphorEngine::ScrollEngineBase*>(f.placement->runtime()->scrollEngine());
         QVERIFY(strip);
         const QSize area(1200, 800);
         const auto sizeNow = [&f](ViewId view) {

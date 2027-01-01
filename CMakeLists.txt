@@ -781,7 +781,6 @@ target_link_libraries(phosphor_placement
         Qt6::Qml
         Qt6::Quick
     PRIVATE
-        PhosphorScrollEngine::PhosphorScrollEngine
         PhosphorSnapEngine::PhosphorSnapEngine
         phosphor_version
 )

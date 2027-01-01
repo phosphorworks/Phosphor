@@ -465,7 +465,6 @@ target_link_libraries(test_phase6_placement
         PhosphorEngineRuntime::PhosphorEngineRuntime
         PhosphorIpc::PhosphorIpc
         PhosphorRules::PhosphorRules
-        PhosphorScrollEngine::PhosphorScrollEngine
         PhosphorTileEngine::PhosphorTileEngine
         PhosphorTiles::PhosphorTiles
         PkgConfig::WAYLAND_SERVER
@@ -1931,7 +1930,6 @@ target_link_libraries(test_touchpad_gestures
         phosphor_placement
         PhosphorEngine::PhosphorEngine
         PhosphorEngineRuntime::PhosphorEngineRuntime
-        PhosphorScrollEngine::PhosphorScrollEngine
         PhosphorZones::PhosphorZones
         PkgConfig::WAYLAND_SERVER
         PkgConfig::WAYLAND_CLIENT
