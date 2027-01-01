@@ -532,6 +532,20 @@ private:
             return source == PackSource::StaticBlur ? blurForPacks : noBlurForPacks;
         }
 
+        /// The colors of the copies for the packs.
+        [[nodiscard]] TargetColors colorsForPacks() const
+        {
+            return hasWideContent ? colors.ofPackPictures() : TargetColors{};
+        }
+
+        /// Whether a pack that reads pictures in @p wanted can read the copies. A window capture is sRGB, or has the
+        /// colors of another output, so it needs a picture of its own.
+        [[nodiscard]] bool canServe(const TargetColors& wanted) const
+        {
+            const std::optional<ColorImageDescription> own = colorsForPacks().description();
+            return wanted.takesUnchanged(own ? &*own : nullptr);
+        }
+
         /// Whether the cache can serve a frame that asks for @p radiusPx. A frame asks only for what its damage
         /// touches, so one that asks for less uses the wider blur. Else two users with different radii would make the
         /// cache again in every frame. A change of the settings is a new revision, which starts with the radius asked
@@ -680,12 +694,13 @@ private:
         PackSource source = PackSource::Surface;
         std::uint64_t id = 0;
         OutputId colors; ///< The HDR output that the picture is for. Invalid for an sRGB picture.
+        bool isStaticCopy = false; ///< The copy of a static backdrop that stays in its cache
 
         [[nodiscard]] bool operator==(const PackPictureKey&) const noexcept = default;
     };
 
     /// A picture that a pack reads in place of a texture with another encoding or format. It lives for one frame, but
-    /// the target of a static backdrop stays in its cache.
+    /// the copy of a static backdrop for its own output stays in the cache.
     struct PackPicture
     {
         PackPictureKey key;

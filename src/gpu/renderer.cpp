@@ -2672,8 +2672,9 @@ void Renderer::setQuad3DColors(const ColorImageDescription* source, const Target
         return;
     }
     params.flags[1] |= 16;
-    const std::array<float, 12> matrix =
+    std::array<float, 12> matrix =
         computePrimariesMatrixStd140(namedPrimariesCoords(ColorPrimaries::Srgb), target.output.primariesCoords);
+    matrix[3] = source && source->transfer == TransferFunction::ExtSrgb ? 100.0f : 1.0f;
     static_assert(sizeof(params.primaries) == sizeof(matrix));
     std::memcpy(params.primaries, matrix.data(), sizeof(params.primaries));
 }
@@ -3490,29 +3491,34 @@ void Renderer::planPackPictures(const Compositor& compositor, std::span<const Qu
             return;
         }
         StaticBlurCacheEntry& cache = it->second;
+        // SDR content needs no more than 8 bits, and white stays white.
+        const TargetColors copyColors = cache.colorsForPacks();
+        const bool takesCopy = cache.canServe(reader.colors);
         PackPicture picture;
-        picture.key = PackPictureKey{kind, reader.backdropOutput.raw, {}};
+        picture.key = takesCopy ? PackPictureKey{kind, reader.backdropOutput.raw, {}, true}
+                                : keyFor(kind, reader.backdropOutput.raw, reader.colors);
         StaticBlurCacheEntry::PackCopy& copy = cache.copyForPacks(kind);
-        const bool isCurrent = copy.texture && cache.valid && copy.contentSerial == cache.contentSerial;
+        const bool isCurrent = takesCopy && copy.texture && cache.valid && copy.contentSerial == cache.contentSerial;
         QRhiTexture* const texture = (kind == PackSource::StaticBlur ? cache.blurTex : cache.noBlurTex).get();
         if (isPlanned(picture.key) || isCurrent || !texture) {
             return;
         }
-        // SDR content needs no more than 8 bits, and white stays white.
-        const TargetColors colors = cache.hasWideContent ? cache.colors.ofPackPictures() : TargetColors{};
+        const TargetColors colors = takesCopy ? copyColors : reader.colors;
+        const QRhiTexture::Format format = colors.isWide() ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8;
         ColorImageDescription source = *cache.colors.description();
         if (!cache.hasWideContent) {
             source.masteringMaxLuminanceNits = source.referenceLuminanceNits;
         }
-        if (!ensurePackCopy(copy, cache.pixelSize, colors.isWide() ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8)) {
-            return;
-        }
         picture.staticCacheOutput = reader.backdropOutput;
         picture.item.op = DrawOpKind::OffscreenTexture;
         picture.source = texture;
-        picture.texture = copy.texture.get();
-        picture.target = copy.target.get();
-        picture.rpDesc = copy.rpDesc.get();
+        if (!takesCopy) {
+            takePooled(picture, cache.pixelSize, format);
+        } else if (ensurePackCopy(copy, cache.pixelSize, format)) {
+            picture.texture = copy.texture.get();
+            picture.target = copy.target.get();
+            picture.rpDesc = copy.rpDesc.get();
+        }
         add(std::move(picture), &source, colors, cache.pixelSize);
     };
 
@@ -4666,7 +4672,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             continue;
         }
         encodePackPicture(picture);
-        if (picture.isReady) {
+        if (picture.isReady && picture.key.isStaticCopy) {
             cache->second.copyForPacks(picture.key.source).contentSerial = cache->second.contentSerial;
         }
     }
@@ -4713,6 +4719,9 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 const bool isBlur = source == PackSource::StaticBlur;
                 if (isBlur && cache.cachedRadiusPx == 0) {
                     return false;
+                }
+                if (cache.colors.isLinear() && !cache.canServe(reader.colors)) {
+                    return findConverted(source, outputId.raw, outTex, outSampler);
                 }
                 const StaticBlurCacheEntry::PackCopy& copy = cache.copyForPacks(source);
                 *outTex = !cache.colors.isLinear()              ? (isBlur ? cache.blurTex : cache.noBlurTex).get()
