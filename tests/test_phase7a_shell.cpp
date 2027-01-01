@@ -45,6 +45,7 @@
 #include <QDir>
 #include <QGuiApplication>
 #include <QImage>
+#include <QPoint>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
@@ -507,6 +508,57 @@ struct ToplevelClient
     }
 };
 
+/// A popup of a layer surface.
+struct PopupClient
+{
+    wl_surface* surface = nullptr;
+    xdg_surface* xdgSurf = nullptr;
+    xdg_popup* popup = nullptr;
+    std::uint32_t configuredSerial = 0;
+
+    ~PopupClient()
+    {
+        if (popup) {
+            xdg_popup_destroy(popup);
+        }
+        if (xdgSurf) {
+            xdg_surface_destroy(xdgSurf);
+        }
+        if (surface) {
+            wl_surface_destroy(surface);
+        }
+    }
+
+    /// Puts the top left corner of the popup at @p x and @p y of @p parent.
+    void create(ClientConn& c, zwlr_layer_surface_v1* parent, int x, int y, int width, int height)
+    {
+        surface = wl_compositor_create_surface(c.compositor);
+        xdgSurf = xdg_wm_base_get_xdg_surface(c.wmBase, surface);
+        xdg_positioner* const positioner = xdg_wm_base_create_positioner(c.wmBase);
+        xdg_positioner_set_size(positioner, width, height);
+        xdg_positioner_set_anchor_rect(positioner, x, y, 1, 1);
+        xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+        xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+        popup = xdg_surface_get_popup(xdgSurf, nullptr, positioner);
+        xdg_positioner_destroy(positioner);
+        static const xdg_surface_listener kSurfListener = {
+            .configure =
+                [](void* d, xdg_surface*, std::uint32_t serial) {
+                    static_cast<PopupClient*>(d)->configuredSerial = serial;
+                },
+        };
+        static const xdg_popup_listener kPopupListener = {
+            .configure = [](void*, xdg_popup*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) { },
+            .popup_done = [](void*, xdg_popup*) { },
+            .repositioned = [](void*, xdg_popup*, std::uint32_t) { },
+        };
+        xdg_surface_add_listener(xdgSurf, &kSurfListener, this);
+        xdg_popup_add_listener(popup, &kPopupListener, this);
+        zwlr_layer_surface_v1_get_popup(parent, popup);
+        wl_surface_commit(surface);
+    }
+};
+
 } // namespace Phase7aTest
 
 using namespace Phase7aTest;
@@ -834,6 +886,141 @@ private Q_SLOTS:
         beside.createOn(c, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "active-window");
         pump(comp, {&c});
         QCOMPARE(outputOf("active-window"), first);
+
+        comp.shutdown();
+    }
+
+    void testLayerSurfaceKeepsItsPlaceWhenItsBufferChangesSize_data()
+    {
+        constexpr std::uint32_t top = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP;
+        constexpr std::uint32_t bottom = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
+        constexpr std::uint32_t left = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+        constexpr std::uint32_t right = ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+        QTest::addColumn<std::uint32_t>("anchor");
+        QTest::addColumn<int>("zone");
+        // The corner of the surface on an output of 1280x720, with 200x100 and then with 300x160.
+        QTest::addColumn<QPoint>("before");
+        QTest::addColumn<QPoint>("after");
+        QTest::newRow("top edge") << top << 40 << QPoint(540, 0) << QPoint(490, 0);
+        QTest::newRow("bottom edge") << bottom << 40 << QPoint(540, 620) << QPoint(490, 560);
+        QTest::newRow("left edge") << left << 40 << QPoint(0, 310) << QPoint(0, 280);
+        QTest::newRow("right edge") << right << 40 << QPoint(1080, 310) << QPoint(980, 280);
+        QTest::newRow("bottom right corner") << (bottom | right) << 0 << QPoint(1080, 620) << QPoint(980, 560);
+        QTest::newRow("center") << 0u << 0 << QPoint(540, 310) << QPoint(490, 280);
+        QTest::newRow("center, over the panels") << 0u << -1 << QPoint(540, 310) << QPoint(490, 280);
+    }
+
+    /// A layer surface keeps its edge or its center when a commit brings a buffer of another size. A client requests
+    /// the new size in one commit and draws it in a later one, which changes no state of the layer. Its popup moves
+    /// with it, and the work area of the windows stays the same.
+    void testLayerSurfaceKeepsItsPlaceWhenItsBufferChangesSize()
+    {
+        QFETCH(const std::uint32_t, anchor);
+        QFETCH(const int, zone);
+        QFETCH(const QPoint, before);
+        QFETCH(const QPoint, after);
+
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        OutputSpec spec;
+        spec.name = "HEADLESS-1";
+        spec.width = 1280;
+        spec.height = 720;
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec})));
+        ClientConn c;
+        QVERIFY(c.connect(comp.display().socketName()));
+        pump(comp, {&c});
+        QVERIFY(c.layerShell != nullptr);
+
+        LayerSurfaceClient panel;
+        panel.create(c, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "panel");
+        zwlr_layer_surface_v1_set_anchor(panel.layerSurf, anchor);
+        zwlr_layer_surface_v1_set_exclusive_zone(panel.layerSurf, zone);
+        zwlr_layer_surface_v1_set_size(panel.layerSurf, 200, 100);
+        wl_surface_commit(panel.surface);
+        pump(comp, {&c});
+        ShmBuf small;
+        QVERIFY(small.create(c.shm, 200, 100));
+        zwlr_layer_surface_v1_ack_configure(panel.layerSurf, panel.configuredSerial);
+        wl_surface_attach(panel.surface, small.buffer, 0, 0);
+        wl_surface_commit(panel.surface);
+        pump(comp, {&c});
+
+        PopupClient popup;
+        popup.create(c, panel.layerSurf, 10, 5, 60, 40);
+        pump(comp, {&c});
+        QVERIFY(popup.configuredSerial != 0);
+        ShmBuf popupBuf;
+        QVERIFY(popupBuf.create(c.shm, 60, 40));
+        xdg_surface_ack_configure(popup.xdgSurf, popup.configuredSerial);
+        wl_surface_attach(popup.surface, popupBuf.buffer, 0, 0);
+        wl_surface_commit(popup.surface);
+        pump(comp, {&c});
+
+        QCOMPARE(comp.layerSurfaces().ids().size(), std::size_t{1});
+        const LayerSurfaceId id = comp.layerSurfaces().ids().front();
+        QCOMPARE(comp.xdgPopups().ids().size(), std::size_t{1});
+        const XdgPopupId popupId = comp.xdgPopups().ids().front();
+        const auto geometry = [&comp, id] {
+            return comp.layerSurfaces().hot(id)->geometry;
+        };
+        const auto drawnAt = [&comp](SurfaceId surface) {
+            return comp.scene().globalGeometry(comp.surfaces().hot(surface)->contentNode);
+        };
+        const auto verifyPlace = [&](const RectI& place) {
+            QCOMPARE(geometry(), place);
+            QCOMPARE(drawnAt(comp.layerSurfaces().hot(id)->surface), place);
+            const RectI popupPlace{place.x + 10, place.y + 5, 60, 40};
+            QCOMPARE(drawnAt(comp.xdgPopups().hot(popupId)->surface), popupPlace);
+        };
+        const RectI smallPlace{before.x(), before.y(), 200, 100};
+        const RectI largePlace{after.x(), after.y(), 300, 160};
+        verifyPlace(smallPlace);
+
+        int workAreaChanges = 0;
+        PlacementObserver observer;
+        observer.userData = &workAreaChanges;
+        observer.onOutputWorkAreaChanged = [](void* d, OutputId, const OutputHot&, const OutputCold&) {
+            ++*static_cast<int*>(d);
+        };
+        comp.setPlacementObserver(observer);
+        const auto resetObserver = qScopeGuard([&comp] {
+            comp.setPlacementObserver(PlacementObserver{});
+        });
+        const OutputId output = comp.outputs().ids().front();
+        const RectI workArea = comp.outputs().hot(output)->usableArea;
+
+        // The request alone moves nothing, because the surface still has its old buffer.
+        zwlr_layer_surface_v1_set_size(panel.layerSurf, 300, 160);
+        wl_surface_commit(panel.surface);
+        pump(comp, {&c});
+        QCOMPARE(panel.configuredHeight, 160u);
+        verifyPlace(smallPlace);
+
+        ShmBuf large;
+        QVERIFY(large.create(c.shm, 300, 160));
+        zwlr_layer_surface_v1_ack_configure(panel.layerSurf, panel.configuredSerial);
+        wl_surface_attach(panel.surface, large.buffer, 0, 0);
+        wl_surface_commit(panel.surface);
+        pump(comp, {&c});
+        verifyPlace(largePlace);
+
+        // An animation that changes only the drawn size. It gets no new configure, and the windows stay.
+        const int configures = panel.configureCount;
+        for (int frame = 0; frame < 5; ++frame) {
+            wl_surface_attach(panel.surface, small.buffer, 0, 0);
+            wl_surface_commit(panel.surface);
+            pump(comp, {&c});
+            verifyPlace(smallPlace);
+            wl_surface_attach(panel.surface, large.buffer, 0, 0);
+            wl_surface_commit(panel.surface);
+            pump(comp, {&c});
+            verifyPlace(largePlace);
+        }
+        QCOMPARE(panel.configureCount, configures);
+        QCOMPARE(workAreaChanges, 0);
+        QCOMPARE(comp.outputs().hot(output)->usableArea, workArea);
 
         comp.shutdown();
     }
