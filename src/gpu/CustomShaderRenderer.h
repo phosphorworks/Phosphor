@@ -36,6 +36,7 @@ namespace Phosphor {
 struct PackOutputColor
 {
     bool isLinear = false; ///< The linear scene of an HDR output. Otherwise the target holds sRGB values.
+    bool isWide = false; ///< The target holds highlights above SDR white.
     float peak = 1.0f; ///< The brightest white relative to SDR white.
     /// From linear light with sRGB primaries to the primaries of a linear target, as a std140 mat3.
     std::array<float, 12> matrix{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
@@ -144,8 +145,8 @@ public:
 
     /// Prepare all custom shader draws in an offscreen pass @p plan outside an active render pass.
     bool prepareOffscreenDraws(const OffscreenPassPlan& plan, QRhiCommandBuffer* cb, QRhiRenderTarget* rt,
-                               QRhiRenderPassDescriptor* rpDesc, const CustomTextureLookup& texLookup,
-                               std::uint64_t frameSerial);
+                               QRhiRenderPassDescriptor* rpDesc, const PackOutputColor& outputColor,
+                               const CustomTextureLookup& texLookup, std::uint64_t frameSerial);
 
     /// Emit one prepared custom shader draw (corresponding to @p drawIndex in @p plan.draws) inside an active pass.
     bool emitCustomDraw(std::size_t drawIndex, QRhiCommandBuffer* cb, QRhiRenderTarget* rt,

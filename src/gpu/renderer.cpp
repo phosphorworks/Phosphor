@@ -38,23 +38,24 @@ Q_LOGGING_CATEGORY(lcPhosphorRenderer, "phosphor.gpu.renderer")
     return (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
 }
 
-/// What a pack that draws into the scene of @p outPlan must know about it.
-[[nodiscard]] PackOutputColor packOutputColor(const OutputFramePlan& outPlan, bool effectiveHdr) noexcept
+/// What a pack that draws into a target must know about it.
+[[nodiscard]] PackOutputColor packOutputColor(const TargetColors& target) noexcept
 {
     PackOutputColor color;
-    if (effectiveHdr) {
-        color.isLinear = true;
-        color.peak =
-            std::max(outPlan.colorDescription.maxLuminanceNits / std::max(outPlan.sdrBrightnessNits, 1.0f), 1.0f);
-        color.matrix = computePrimariesMatrixStd140(namedPrimariesCoords(ColorPrimaries::Srgb),
-                                                    outPlan.colorDescription.primariesCoords);
+    color.isLinear = target.isLinear();
+    color.isWide = target.isWide();
+    color.peak = target.peak();
+    if (target.isLinear()) {
+        color.matrix =
+            computePrimariesMatrixStd140(namedPrimariesCoords(ColorPrimaries::Srgb), target.output.primariesCoords);
     }
     return color;
 }
 
-[[nodiscard]] std::array<float, 4> convertSolidColorForOutput(const QuadDrawItem& item, const OutputFramePlan& outPlan,
-                                                              bool effectiveHdr) noexcept
+[[nodiscard]] std::array<float, 4> convertSolidColorForOutput(const QuadDrawItem& item,
+                                                              const TargetColors& target) noexcept
 {
+    const bool effectiveHdr = target.isWide();
     std::array<float, 4> rgba = item.colorRgba;
     const float a = std::clamp(rgba[3], 0.0f, 1.0f);
     if (a <= 1e-6f) {
@@ -65,8 +66,8 @@ Q_LOGGING_CATEGORY(lcPhosphorRenderer, "phosphor.gpu.renderer")
         item.hasColorDescription ? item.colorDescription : makeDefaultSdrImageDescription(80.0f, 1);
     const float srcRef = std::max(srcDesc.referenceLuminanceNits, 1.0f);
     const float dispScale = std::max(srcDesc.maxLuminanceNits, 1.0f) / srcRef;
-    const float dstRef = std::max(outPlan.sdrBrightnessNits, 1.0f);
-    const float dstMax = effectiveHdr ? std::max(outPlan.colorDescription.maxLuminanceNits, dstRef) : dstRef;
+    const float dstRef = std::max(target.sdrBrightnessNits, 1.0f);
+    const float dstMax = effectiveHdr ? std::max(target.output.maxLuminanceNits, dstRef) : dstRef;
     const float dstPeakRel = effectiveHdr ? std::max(dstMax / dstRef, 1.0f) : 1.0f;
 
     auto decodeCh = [&](float v) noexcept -> float {
@@ -146,7 +147,7 @@ Q_LOGGING_CATEGORY(lcPhosphorRenderer, "phosphor.gpu.renderer")
     }
 
     const ColorPrimariesCoords dstPrim =
-        effectiveHdr ? outPlan.colorDescription.primariesCoords : namedPrimariesCoords(ColorPrimaries::Srgb);
+        effectiveHdr ? target.output.primariesCoords : namedPrimariesCoords(ColorPrimaries::Srgb);
     const bool adaptWhitePoint =
         (item.renderIntent != RenderIntent::Absolute && item.renderIntent != RenderIntent::AbsoluteNoAdaptation);
     const std::array<float, 12> m = computePrimariesMatrixStd140(srcDesc.primariesCoords, dstPrim, adaptWhitePoint);
@@ -186,6 +187,17 @@ Q_LOGGING_CATEGORY(lcPhosphorRenderer, "phosphor.gpu.renderer")
         }
     }
 
+    if (target.encoding == PassColors::ExtendedSrgb) {
+        const std::array<float, 12> encode =
+            computePrimariesMatrixStd140(dstPrim, namedPrimariesCoords(ColorPrimaries::Srgb));
+        const auto channel = [&](std::size_t row) {
+            const float linear = encode[row] * r + encode[4 + row] * g + encode[8 + row] * b;
+            const float c = std::min(std::abs(linear), 65504.0f);
+            const float encoded = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+            return std::copysign(encoded, linear) * a;
+        };
+        return {channel(0), channel(1), channel(2), a};
+    }
     if (effectiveHdr) {
         return {std::clamp(r, 0.0f, 65504.0f) * a, std::clamp(g, 0.0f, 65504.0f) * a, std::clamp(b, 0.0f, 65504.0f) * a,
                 a};
@@ -193,30 +205,63 @@ Q_LOGGING_CATEGORY(lcPhosphorRenderer, "phosphor.gpu.renderer")
     return {linearToSrgbScalar(r) * a, linearToSrgbScalar(g) * a, linearToSrgbScalar(b) * a, a};
 }
 
-/// True for the colors that an sRGB picture cannot hold.
-[[nodiscard]] bool hasWideColors(const QuadDrawItem& item) noexcept
+/// @p rgba, a premultiplied sRGB color, as the values that @p target holds.
+[[nodiscard]] std::array<float, 4> colorInTarget(const std::array<float, 4>& rgba, const TargetColors& target) noexcept
 {
-    return item.hasColorDescription && !item.colorDescription.isDefaultSrgb();
+    if (!target.isLinear()) {
+        return rgba;
+    }
+    QuadDrawItem item;
+    item.colorRgba = rgba;
+    return convertSolidColorForOutput(item, target);
 }
 
-/// The colors of an HDR output. The peak, the primaries and the SDR brightness of two outputs can differ.
-[[nodiscard]] bool haveSameColors(const ColorImageDescription& a, const ColorImageDescription& b) noexcept
+/// The color that a pass of the scene starts with. Nothing shows through it.
+[[nodiscard]] QColor backgroundIn(const OutputFramePlan& plan, const TargetColors& target) noexcept
 {
-    return a.referenceLuminanceNits == b.referenceLuminanceNits
-        && a.masteringMaxLuminanceNits == b.masteringMaxLuminanceNits && a.primariesCoords == b.primariesCoords;
+    const auto& bg = plan.backgroundColor;
+    const std::array<float, 4> c = colorInTarget({bg[0], bg[1], bg[2], 1.0f}, target);
+    return QColor::fromRgbF(c[0], c[1], c[2], 1.0f);
 }
 
-/// What the pixels of the linear scene of an HDR output are.
-[[nodiscard]] ColorImageDescription linearDescriptionOf(float sdrBrightnessNits, const ColorImageDescription& output)
+/// True if the pixels of a draw need a conversion before they can go into @p target. @p source is what the picture of
+/// another pass or of a cache holds. Without one, the pixels are what @p item says.
+[[nodiscard]] bool needsColorShader(const QuadDrawItem& item, const ColorImageDescription* source,
+                                    const TargetColors& target)
 {
-    const float reference = std::max(sdrBrightnessNits, 1.0f);
-    ColorImageDescription color = output;
-    color.transfer = TransferFunction::ExtLinear;
-    color.hasMasteringDisplay = true;
-    color.masteringMaxLuminanceNits = std::max(color.maxLuminanceNits, reference);
-    color.maxLuminanceNits = reference;
-    color.referenceLuminanceNits = reference;
-    return color;
+    if (source) {
+        return !target.takesUnchanged(source);
+    }
+    return target.isLinear() || hasWideColors(item)
+        || item.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical;
+}
+
+/// How the pixels of the buffer of a client differ from premultiplied RGBA.
+[[nodiscard]] QuadFormatFlags clientFormatFlags(const CommittedSurfaceHot& committed) noexcept
+{
+    QuadFormatFlags flags = QuadFormatFlags::None;
+    if (committed.isShm) {
+        if (committed.shmFormat == WL_SHM_FORMAT_XRGB8888 || committed.shmFormat == WL_SHM_FORMAT_XBGR8888) {
+            flags = flags | QuadFormatFlags::IgnoreAlpha;
+        }
+    } else if (committed.isDmabuf) {
+        if (isDrmFormatOpaque(committed.drmFormat)) {
+            flags = flags | QuadFormatFlags::IgnoreAlpha;
+        }
+        if (isSwizzled10BitDrmFormat(committed.drmFormat)) {
+            flags = flags | QuadFormatFlags::SwizzleRB;
+        }
+        if ((committed.dmabufFlags & kDmabufFlagYInvert) != 0) {
+            flags = flags | QuadFormatFlags::YInvert;
+        }
+    }
+    return flags;
+}
+
+[[nodiscard]] bool hasEightBitChannels(QRhiTexture::Format format) noexcept
+{
+    return format == QRhiTexture::RGBA8 || format == QRhiTexture::BGRA8 || format == QRhiTexture::R8
+        || format == QRhiTexture::RG8;
 }
 
 [[nodiscard]] bool hasRoundedCorners(const std::array<std::uint16_t, 4>& radii) noexcept
@@ -589,6 +634,7 @@ std::uint64_t Renderer::handleCaptureViewSnapshot(void* userData, ViewId viewId)
     if (extId == 0) {
         return 0;
     }
+    self->describeRawSnapshot(extId, *self->m_attachedCompositor, vh->surface);
     self->m_ownedSnapshots.emplace(extId, std::move(copyTex));
     self->m_pendingSnapshotCopies.push_back(PendingSnapshotCopy{extId, vh->surface, srcTex, dstRaw});
     return extId;
@@ -690,24 +736,8 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
 
     QRhi* const rhi = m_device->rhi();
     const auto computeClientFormatFlags = [&compositor](SurfaceId surface, const SurfaceHot& sh) noexcept {
-        QuadFormatFlags ff =
-            opaqueRegionCoversSurface(compositor, surface) ? QuadFormatFlags::IgnoreAlpha : QuadFormatFlags::None;
-        if (sh.committed.isShm) {
-            if (sh.committed.shmFormat == WL_SHM_FORMAT_XRGB8888 || sh.committed.shmFormat == WL_SHM_FORMAT_XBGR8888) {
-                ff = ff | QuadFormatFlags::IgnoreAlpha;
-            }
-        } else if (sh.committed.isDmabuf) {
-            if (isDrmFormatOpaque(sh.committed.drmFormat)) {
-                ff = ff | QuadFormatFlags::IgnoreAlpha;
-            }
-            if (isSwizzled10BitDrmFormat(sh.committed.drmFormat)) {
-                ff = ff | QuadFormatFlags::SwizzleRB;
-            }
-            if ((sh.committed.dmabufFlags & kDmabufFlagYInvert) != 0) {
-                ff = ff | QuadFormatFlags::YInvert;
-            }
-        }
-        return ff;
+        return clientFormatFlags(sh.committed)
+            | (opaqueRegionCoversSurface(compositor, surface) ? QuadFormatFlags::IgnoreAlpha : QuadFormatFlags::None);
     };
 
     // Fast zero-render-pass GPU copy when the view is plain, undecorated, single-surface,
@@ -757,6 +787,7 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
             if (copied) {
                 const std::uint64_t extId = registerExternalTexture(dstRaw, /*yInverted=*/false);
                 if (extId != 0) {
+                    describeRawSnapshot(extId, compositor, vh->surface);
                     m_ownedSnapshots.emplace(extId, std::move(copyTex));
                     if (!immediate) {
                         m_pendingSnapshotCopies.push_back(PendingSnapshotCopy{extId, vh->surface, plainSrcTex, dstRaw});
@@ -960,7 +991,7 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
         std::unique_ptr<QRhiTexture> texture;
         std::unique_ptr<QRhiTextureRenderTarget> target;
         QRhiRenderPassDescriptor* rpDesc = nullptr;
-        OutputFramePlan plan{std::pmr::get_default_resource()}; ///< The colors of the target
+        TargetColors colors;
         std::vector<PreparedDraw> draws;
     };
     const auto createTarget = [&](CaptureTarget& target, QRhiTexture::Format format,
@@ -979,36 +1010,30 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
         }
         target.rpDesc = rpDesc.get();
         target.target->setRenderPassDescriptor(rpDesc.get());
-        target.plan.pixelWidth = pixW;
-        target.plan.pixelHeight = pixH;
         return rpDesc && target.target->create();
     };
     std::vector<CaptureTarget> targets(1);
     if (!createTarget(targets.front(), QRhiTexture::RGBA8, m_compositeCompatRpDesc)) {
         return false;
     }
-    targets.front().plan.hdrEnabled = false;
-    targets.front().plan.sdrBrightnessNits = kDefaultSdrBrightnessNits;
-    targets.front().plan.colorDescription = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
 
     // An animation shader and an SDR output read the sRGB picture. An HDR output draws one that lost no colors.
     const bool isForReadback = hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::Upright);
     // Two HDR outputs can show the same window with other values, so each kind of output has a picture of its own.
     if (!isForReadback && std::ranges::any_of(items, hasWideColors)) {
         compositor.outputs().forEach([&](OutputId, const OutputHot& output, const OutputCold&) {
-            const auto isOfOutput = [&](const CaptureTarget& other) {
-                return other.plan.hdrEnabled
-                    && haveSameColors(linearDescriptionOf(other.plan.sdrBrightnessNits, other.plan.colorDescription),
-                                      linearDescriptionOf(output.sdrBrightnessNits, output.colorDescription));
-            };
+            const TargetColors colors = TargetColors::ofPass(&output, PassColors::Scene);
             CaptureTarget wide;
-            if (!output.enabled || !output.hdrEnabled || std::ranges::any_of(targets, isOfOutput)
+            if (!output.enabled || !colors.isWide()
+                || std::ranges::any_of(targets,
+                                       [&](const CaptureTarget& other) {
+                                           const auto description = other.colors.description();
+                                           return description && colors.takesUnchanged(&*description);
+                                       })
                 || !createTarget(wide, QRhiTexture::RGBA16F, m_wideCompatRpDesc)) {
                 return;
             }
-            wide.plan.hdrEnabled = true;
-            wide.plan.sdrBrightnessNits = output.sdrBrightnessNits;
-            wide.plan.colorDescription = output.colorDescription;
+            wide.colors = colors;
             targets.push_back(std::move(wide));
         });
     }
@@ -1063,69 +1088,28 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
 
     std::uint32_t nextUboSlot = 0;
     const auto prepare = [&](const QuadDrawItem& item, CaptureTarget& target) {
-        const bool isHdr = target.plan.hdrEnabled;
         PreparedDraw pd;
         pd.item = &item;
         pd.blendEnabled = !item.opaque || item.opacity < 0.999f || hasRoundedCorners(item.cornerRadiiPx)
             || item.shadowSoftnessPx > 0.0f || !item.cutoutPixels.isEmpty();
+        const ColorImageDescription* source = nullptr;
         if (item.op == DrawOpKind::TexturedSurface) {
-            if (ClientDmabufPool::ImportedEntry* dmabuf =
-                    item.buffer.isValid() ? m_dmabufPool.entry(item.buffer) : nullptr) {
-                if (!dmabuf->acquired) {
-                    return;
-                }
-                if (dmabuf->isYuv) {
-                    if (!ensureDmabufYuvSrb(*dmabuf)) {
-                        return;
-                    }
-                    pd.useYuvShader = true;
-                } else if (!ensureDmabufSrb(*dmabuf)) {
-                    return;
-                }
-                pd.dmabufTex = dmabuf;
-            } else {
-                const BufferHot* const bh = item.buffer.isValid() ? compositor.buffers().hot(item.buffer) : nullptr;
-                if (bh && bh->isDmabuf) {
-                    return;
-                }
-                auto sit = m_surfaceTextures.find(item.surface);
-                if (sit == m_surfaceTextures.end() || !ensureSurfaceSrb(sit->second)) {
-                    return;
-                }
-                pd.surfaceTex = &sit->second;
-            }
-        } else if (item.op == DrawOpKind::ExternalTexture) {
-            auto eit = m_externalTextures.find(item.externalTextureId);
-            if (eit == m_externalTextures.end() || !ensureExternalSrb(eit->second)) {
+            if (!bindClientTexture(compositor, item, pd)) {
                 return;
             }
-            pd.externalTex = &eit->second;
+        } else if (item.op == DrawOpKind::ExternalTexture) {
+            const ExternalPicture picture = externalPictureFor(item.externalTextureId, target.colors);
+            if (!picture.entry || !ensureExternalSrb(*picture.entry)) {
+                return;
+            }
+            pd.externalTex = picture.entry;
+            source = picture.color;
         }
-        const bool wantColor = !pd.useYuvShader && item.op != DrawOpKind::SolidRect
-            && (isHdr || (item.hasColorDescription && !item.colorDescription.isDefaultSrgb())
-                || item.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical);
         QuadDrawItem uboItem = item;
         if (pd.externalTex && pd.externalTex->yInverted) {
             uboItem.formatFlags = uboItem.formatFlags | QuadFormatFlags::YInvert;
         }
-        const std::uint32_t slot = nextUboSlot++;
-        if (pd.useYuvShader || wantColor) {
-            pd.useColorShader = wantColor;
-            ColorParamsStd140 cParams{};
-            fillColorParams(uboItem, target.plan, pixW, pixH, pd.useYuvShader, cParams,
-                            pd.dmabufTex ? pd.dmabufTex->width : 0, pd.dmabufTex ? pd.dmabufTex->height : 0);
-            std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &cParams, sizeof(cParams));
-        } else {
-            if (uboItem.op == DrawOpKind::SolidRect
-                && (isHdr || uboItem.hasColorDescription
-                    || uboItem.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical)) {
-                uboItem.colorRgba = convertSolidColorForOutput(uboItem, target.plan, isHdr);
-            }
-            QuadParamsStd140 qParams{};
-            fillQuadParams(uboItem, pixW, pixH, qParams);
-            std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &qParams, sizeof(qParams));
-        }
-        pd.uboSlot = slot;
+        pushFlatDraw(uboItem, source, target.colors, QSize(pixW, pixH), pd, nextUboSlot);
         target.draws.push_back(pd);
     };
     for (CaptureTarget& target : targets) {
@@ -1179,11 +1163,7 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
     }
     m_ownedSnapshots.emplace(extId, std::move(targets.front().texture));
     for (CaptureTarget& target : targets | std::views::drop(1)) {
-        WidePicture& picture = m_widePictures[extId].emplace_back();
-        picture.texture = std::move(target.texture);
-        picture.entry.texture = picture.texture.get();
-        picture.entry.yInverted = rhi->isYUpInFramebuffer();
-        picture.color = linearDescriptionOf(target.plan.sdrBrightnessNits, target.plan.colorDescription);
+        addWidePicture(extId, std::move(target.texture), rhi->isYUpInFramebuffer(), *target.colors.description());
     }
     outResult.textureId = extId;
     outResult.canvasRect = canvasRect;
@@ -1245,6 +1225,8 @@ GpuMemoryStats Renderer::gpuMemoryStats() const
     for (const auto& [outputId, cache] : m_staticBlurCaches) {
         add(out.staticBlurCaches, cache.noBlurTex.get());
         add(out.staticBlurCaches, cache.blurTex.get());
+        add(out.staticBlurCaches, cache.noBlurForPacks.texture.get());
+        add(out.staticBlurCaches, cache.blurForPacks.texture.get());
     }
     for (const auto& [id, texture] : m_ownedSnapshots) {
         add(out.snapshots, texture.get());
@@ -1629,7 +1611,8 @@ void Renderer::onSurfaceDestroyed(SurfaceId id)
     m_surfaceTextures.erase(it);
 }
 
-std::uint64_t Renderer::registerExternalTexture(QRhiTexture* texture, bool yInverted)
+std::uint64_t Renderer::registerExternalTexture(QRhiTexture* texture, bool yInverted,
+                                                std::optional<ColorImageDescription> color)
 {
     if (!m_initialized) {
         return 0;
@@ -1638,8 +1621,114 @@ std::uint64_t Renderer::registerExternalTexture(QRhiTexture* texture, bool yInve
     ExternalTextureEntry entry;
     entry.texture = texture;
     entry.yInverted = yInverted;
+    entry.color = std::move(color);
     m_externalTextures.emplace(id, std::move(entry));
     return id;
+}
+
+void Renderer::addWidePicture(std::uint64_t id, std::unique_ptr<QRhiTexture> texture, bool yInverted,
+                              const ColorImageDescription& color)
+{
+    if (!texture || !m_externalTextures.contains(id)) {
+        return;
+    }
+    WidePicture& picture = m_widePictures[id].emplace_back();
+    picture.texture = std::move(texture);
+    picture.entry.texture = picture.texture.get();
+    picture.entry.yInverted = yInverted;
+    picture.entry.color = color;
+}
+
+bool Renderer::externalTextureHasWideColors(std::uint64_t id) const noexcept
+{
+    const auto it = m_externalTextures.find(id);
+    return m_widePictures.contains(id) || (it != m_externalTextures.end() && it->second.color);
+}
+
+void Renderer::describeRawSnapshot(std::uint64_t id, const Compositor& compositor, SurfaceId surface)
+{
+    const SurfaceHot* const sh = compositor.surfaces().hot(surface);
+    const auto it = m_externalTextures.find(id);
+    if (!sh || it == m_externalTextures.end()) {
+        return;
+    }
+    it->second.formatFlags = clientFormatFlags(sh->committed);
+    if (sh->committed.hasColorDescription && !sh->committed.colorDescription.isDefaultSrgb()) {
+        it->second.color = sh->committed.colorDescription;
+    }
+}
+
+Renderer::ExternalPicture Renderer::externalPictureFor(std::uint64_t id, const TargetColors& target)
+{
+    const auto it = m_externalTextures.find(id);
+    if (it == m_externalTextures.end()) {
+        return {};
+    }
+    ExternalTextureEntry* entry = &it->second;
+    if (const auto wide = m_widePictures.find(id); target.isWide() && wide != m_widePictures.end()) {
+        // The output can get other settings after the capture. Then a conversion of the first picture is the closest.
+        const auto exact = std::ranges::find_if(wide->second, [&](const WidePicture& picture) {
+            return target.takesUnchanged(&*picture.entry.color);
+        });
+        const auto ofOutput =
+            exact != wide->second.end() ? exact : std::ranges::find_if(wide->second, [&](const WidePicture& picture) {
+                return target.isOfSameOutput(*picture.entry.color);
+            });
+        entry = &(ofOutput != wide->second.end() ? ofOutput : wide->second.begin())->entry;
+    }
+    return {entry, entry->color ? &*entry->color : nullptr};
+}
+
+bool Renderer::bindClientTexture(const Compositor& compositor, const QuadDrawItem& item, PreparedDraw& draw)
+{
+    if (ClientDmabufPool::ImportedEntry* const dmabuf =
+            item.buffer.isValid() ? m_dmabufPool.entry(item.buffer) : nullptr) {
+        if (!dmabuf->acquired || (dmabuf->isYuv ? !ensureDmabufYuvSrb(*dmabuf) : !ensureDmabufSrb(*dmabuf))) {
+            return false;
+        }
+        draw.useYuvShader = dmabuf->isYuv;
+        draw.dmabufTex = dmabuf;
+        return true;
+    }
+    const BufferHot* const buffer = item.buffer.isValid() ? compositor.buffers().hot(item.buffer) : nullptr;
+    if (buffer && buffer->isDmabuf) {
+        // Never fall back to a stale SHM texture for a scanout-only or unimported dma-buf.
+        return false;
+    }
+    const auto it = m_surfaceTextures.find(item.surface);
+    if (it == m_surfaceTextures.end() || !ensureSurfaceSrb(it->second)) {
+        return false;
+    }
+    draw.surfaceTex = &it->second;
+    return true;
+}
+
+void Renderer::pushFlatDraw(QuadDrawItem item, const ColorImageDescription* source, const TargetColors& target,
+                            const QSize& targetSize, PreparedDraw& draw, std::uint32_t& nextUboSlot)
+{
+    if (source) {
+        item.hasColorDescription = true;
+        item.colorDescription = *source;
+    }
+    draw.useColorShader = !draw.useYuvShader && item.op != DrawOpKind::SolidRect && item.op != DrawOpKind::BlurBackdrop
+        && needsColorShader(item, source, target);
+    draw.uboSlot = nextUboSlot++;
+    std::byte* const ubo = m_uboStaging.data() + static_cast<std::size_t>(draw.uboSlot) * m_uboStride;
+    if (draw.useYuvShader || draw.useColorShader) {
+        ColorParamsStd140 params{};
+        fillColorParams(item, target, targetSize.width(), targetSize.height(), draw.useYuvShader, params,
+                        draw.dmabufTex ? draw.dmabufTex->width : 0, draw.dmabufTex ? draw.dmabufTex->height : 0);
+        std::memcpy(ubo, &params, sizeof(params));
+        return;
+    }
+    if (item.op == DrawOpKind::SolidRect
+        && (target.isLinear() || item.hasColorDescription
+            || item.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical)) {
+        item.colorRgba = convertSolidColorForOutput(item, target);
+    }
+    QuadParamsStd140 params{};
+    fillQuadParams(item, targetSize.width(), targetSize.height(), params);
+    std::memcpy(ubo, &params, sizeof(params));
 }
 
 void Renderer::updateExternalTexture(std::uint64_t id, QRhiTexture* texture, bool yInverted)
@@ -2163,6 +2252,19 @@ QRhiGraphicsPipeline* Renderer::pipelineFor(QRhiRenderPassDescriptor* rpDesc, Pi
     return raw;
 }
 
+void Renderer::releasePackCopy(StaticBlurCacheEntry::PackCopy& copy)
+{
+    if (copy.texture) {
+        m_customShaders.invalidateExternalTexture(copy.texture.get());
+    }
+    if (m_device) {
+        m_device->deferredDestroy().enqueue(std::move(copy.target), m_frameSerial);
+        m_device->deferredDestroy().enqueue(std::move(copy.rpDesc), m_frameSerial);
+        m_device->deferredDestroy().enqueue(std::move(copy.texture), m_frameSerial);
+    }
+    copy = {};
+}
+
 void Renderer::releaseStaticBlurCache(StaticBlurCacheEntry& cache)
 {
     if (cache.noBlurTex) {
@@ -2171,6 +2273,8 @@ void Renderer::releaseStaticBlurCache(StaticBlurCacheEntry& cache)
     if (cache.blurTex) {
         m_customShaders.invalidateExternalTexture(cache.blurTex.get());
     }
+    releasePackCopy(cache.noBlurForPacks);
+    releasePackCopy(cache.blurForPacks);
     if (m_device) {
         if (cache.noBlurRt) {
             m_device->deferredDestroy().enqueue(std::move(cache.noBlurRt), m_frameSerial);
@@ -2202,6 +2306,28 @@ void Renderer::releaseStaticBlurCache(StaticBlurCacheEntry& cache)
     cache.cachedRevision = 0;
     cache.cachedRadiusPx = 0;
     cache.valid = false;
+}
+
+bool Renderer::ensurePackCopy(StaticBlurCacheEntry::PackCopy& copy, const QSize& size, QRhiTexture::Format format)
+{
+    if (copy.texture && copy.texture->pixelSize() == size && copy.texture->format() == format) {
+        return true;
+    }
+    releasePackCopy(copy);
+    QRhi* const rhi = m_device->rhi();
+    copy.texture.reset(rhi->newTexture(format, size, 1, QRhiTexture::RenderTarget));
+    if (!copy.texture || !copy.texture->create()) {
+        copy = {};
+        return false;
+    }
+    copy.target.reset(rhi->newTextureRenderTarget({copy.texture.get()}));
+    copy.rpDesc.reset(copy.target->newCompatibleRenderPassDescriptor());
+    copy.target->setRenderPassDescriptor(copy.rpDesc.get());
+    if (!copy.target->create()) {
+        copy = {};
+        return false;
+    }
+    return true;
 }
 
 bool Renderer::ensureStaticBlurCacheTargets(StaticBlurCacheEntry& cache, const QSize& size, QRhiTexture::Format format)
@@ -2531,6 +2657,23 @@ void Renderer::fillQuad3DParams(const QuadDrawItem& item, const Quad3DData& data
     outParams.flags[3] = 0;
 }
 
+void Renderer::setQuad3DColors(const ColorImageDescription* source, const TargetColors& target,
+                               Quad3DParamsStd140& params) const noexcept
+{
+    if (!target.isLinear()) {
+        return;
+    }
+    if (source && source->transfer == TransferFunction::ExtLinear) {
+        params.flags[1] |= 32;
+        return;
+    }
+    params.flags[1] |= 16;
+    const std::array<float, 12> matrix =
+        computePrimariesMatrixStd140(namedPrimariesCoords(ColorPrimaries::Srgb), target.output.primariesCoords);
+    static_assert(sizeof(params.primaries) == sizeof(matrix));
+    std::memcpy(params.primaries, matrix.data(), sizeof(params.primaries));
+}
+
 Renderer::SurfaceTextureEntry* Renderer::uploadSurfaceShm(Compositor& compositor, SurfaceId surfaceId,
                                                           QRhiCommandBuffer* cb)
 {
@@ -2720,10 +2863,11 @@ void Renderer::fillQuadParams(const QuadDrawItem& item, std::int32_t rtWidth, st
     outParams.shadowParams[3] = static_cast<float>(item.cornerReachPx);
 }
 
-void Renderer::fillColorParams(const QuadDrawItem& item, const OutputFramePlan& outPlan, std::int32_t rtWidth,
+void Renderer::fillColorParams(const QuadDrawItem& item, const TargetColors& target, std::int32_t rtWidth,
                                std::int32_t rtHeight, bool isYuv, ColorParamsStd140& outParams,
                                std::int32_t bufferWidth, std::int32_t bufferHeight) const noexcept
 {
+    const bool isWide = target.isWide();
     QuadParamsStd140 base{};
     fillQuadParams(item, rtWidth, rtHeight, base);
     std::memcpy(&outParams, &base, sizeof(base));
@@ -2732,7 +2876,7 @@ void Renderer::fillColorParams(const QuadDrawItem& item, const OutputFramePlan& 
     const ColorImageDescription srcDesc =
         item.hasColorDescription ? item.colorDescription : makeDefaultSdrImageDescription(80.0f, 1);
     const ColorPrimariesCoords dstPrim =
-        outPlan.hdrEnabled ? outPlan.colorDescription.primariesCoords : namedPrimariesCoords(ColorPrimaries::Srgb);
+        isWide ? target.output.primariesCoords : namedPrimariesCoords(ColorPrimaries::Srgb);
     const bool adaptWhitePoint =
         (item.renderIntent != RenderIntent::Absolute && item.renderIntent != RenderIntent::AbsoluteNoAdaptation);
     const std::array<float, 12> mat = computePrimariesMatrixStd140(srcDesc.primariesCoords, dstPrim, adaptWhitePoint);
@@ -2740,8 +2884,16 @@ void Renderer::fillColorParams(const QuadDrawItem& item, const OutputFramePlan& 
     std::memcpy(outParams.primariesCol1, &mat[4], sizeof(float) * 4);
     std::memcpy(outParams.primariesCol2, &mat[8], sizeof(float) * 4);
 
+    if (target.encoding == PassColors::ExtendedSrgb) {
+        // The shader has no use for the color and the cutout of a solid draw.
+        const std::array<float, 12> encode = computePrimariesMatrixStd140(dstPrim, srgbPrimariesCoords());
+        std::memcpy(outParams.colorRgba, &encode[0], sizeof(float) * 4);
+        std::memcpy(outParams.cutoutRectPx, &encode[4], sizeof(float) * 4);
+        std::memcpy(outParams.cutoutRadiiPx, &encode[8], sizeof(float) * 4);
+    }
+
     outParams.colorFlags[0] = static_cast<std::int32_t>(srcDesc.transfer);
-    outParams.colorFlags[1] = outPlan.hdrEnabled ? 1 : 0; // 1 = linear RGBA16F scene, 0 = SDR sRGB
+    outParams.colorFlags[1] = target.isLinear() ? 1 : isWide ? 2 : 0;
 
     YuvCoefficients yuvCoeff = YuvCoefficients::Identity;
     std::int32_t yuvFlags = 0;
@@ -2806,20 +2958,20 @@ void Renderer::fillColorParams(const QuadDrawItem& item, const OutputFramePlan& 
     const float srcPeakNits = (srcDesc.hasMasteringDisplay && srcDesc.masteringMaxLuminanceNits > 0.0f)
         ? srcDesc.masteringMaxLuminanceNits
         : srcDesc.maxLuminanceNits;
-    const float dstRef = std::max(outPlan.sdrBrightnessNits, 1.0f);
-    const float dstMax = outPlan.hdrEnabled ? std::max(outPlan.colorDescription.maxLuminanceNits, dstRef) : dstRef;
+    const float dstRef = std::max(target.sdrBrightnessNits, 1.0f);
+    const float dstMax = isWide ? std::max(target.output.maxLuminanceNits, dstRef) : dstRef;
 
     outParams.srcLuminance[0] = srcDesc.minLuminanceNits;
     outParams.srcLuminance[1] = std::max(srcDesc.maxLuminanceNits, 1.0f);
     outParams.srcLuminance[2] = srcRef;
     outParams.srcLuminance[3] = srcDesc.customPower;
 
-    outParams.dstLuminance[0] = outPlan.colorDescription.minLuminanceNits;
+    outParams.dstLuminance[0] = target.output.minLuminanceNits;
     outParams.dstLuminance[1] = dstMax;
     outParams.dstLuminance[2] = dstRef;
-    outParams.dstLuminance[3] = outPlan.hdrEnabled ? std::max(dstMax / dstRef, 1.0f) : 1.0f;
+    outParams.dstLuminance[3] = isWide ? std::max(dstMax / dstRef, 1.0f) : 1.0f;
 
-    const float srcPeakRel = (windowsAbsHdr && outPlan.hdrEnabled)
+    const float srcPeakRel = (windowsAbsHdr && isWide)
         ? std::max(srcPeakNits / dstRef, 1.0f)
         : (srcDesc.isHdr() ? std::max(srcPeakNits / srcRef, 1.0f) : 1.0f);
     outParams.colorExtra[0] = static_cast<float>(item.renderIntent);
@@ -3042,7 +3194,7 @@ std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& comp
                                                           std::span<const QuadDrawItem> draws,
                                                           std::span<const WobblyMeshPixels> meshes,
                                                           const QSize& targetSize, const RectI& clip, OutputId output,
-                                                          bool isHdr)
+                                                          const TargetColors& target)
 {
     // An animation pack that took a draw over does the whole animation itself.
     const auto isIn = [](const QuadDrawItem& draw, ViewId view) {
@@ -3062,9 +3214,8 @@ std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& comp
     const auto fitsMeshShader = [&](const QuadDrawItem& draw) {
         const ClientDmabufPool::ImportedEntry* const dmabuf =
             draw.buffer.isValid() ? m_dmabufPool.entry(draw.buffer) : nullptr;
-        return draw.op == DrawOpKind::TexturedSurface && !hasRoundedCorners(draw.cornerRadiiPx) && !isHdr
-            && !(dmabuf && dmabuf->isYuv) && !(draw.hasColorDescription && !draw.colorDescription.isDefaultSrgb())
-            && draw.colorRepresentation.alphaMode == AlphaMode::PremultipliedElectrical;
+        return draw.op == DrawOpKind::TexturedSurface && !hasRoundedCorners(draw.cornerRadiiPx)
+            && !(dmabuf && dmabuf->isYuv) && !needsColorShader(draw, nullptr, target);
     };
     // The shaders that convert colors do not tilt. A layer gets the converted window, and the layer is tilted.
     const auto needsFlatLayer = [&](const QuadDrawItem& draw) {
@@ -3072,7 +3223,9 @@ std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& comp
             return false;
         }
         if (draw.externalTextureId != 0) {
-            return isHdr && m_widePictures.contains(draw.externalTextureId);
+            // The tilt shader reads sRGB values and the light of this output.
+            const ColorImageDescription* const source = externalPictureFor(draw.externalTextureId, target).color;
+            return !target.canTilt(source);
         }
         const SurfaceHot* const sh = compositor.surfaces().hot(draw.surface);
         if (draw.offscreenTargetId != 0 || !sh || sh->committed.isSinglePixel) {
@@ -3080,7 +3233,7 @@ std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& comp
         }
         const ClientDmabufPool::ImportedEntry* const dmabuf =
             draw.buffer.isValid() ? m_dmabufPool.entry(draw.buffer) : nullptr;
-        return (dmabuf && dmabuf->isYuv) || (draw.hasColorDescription && !draw.colorDescription.isDefaultSrgb())
+        return (dmabuf && dmabuf->isYuv) || hasWideColors(draw)
             || draw.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical;
     };
     const auto warpEachDraw = [&](Crossfade& fade, std::span<const QuadDrawItem> planned,
@@ -3102,7 +3255,7 @@ std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& comp
     };
     std::vector<SharedLayer> layers;
     std::vector<Crossfade> result;
-    const RectI target = clampToTarget(clip, targetSize.width(), targetSize.height());
+    const RectI visible = clampToTarget(clip, targetSize.width(), targetSize.height());
     for (std::size_t i = 0; i < draws.size();) {
         const ViewId view = draws[i].crossfadeView;
         const bool isMorph = isIn(draws[i], view);
@@ -3132,7 +3285,7 @@ std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& comp
             fade.hidesFarther |= draw.hidesFarther;
             // The tilt and the mesh can move each pixel of the flat window into the clip.
             fade.rect =
-                fade.rect.united(fade.ownLayer ? draw.dstPixels : croppedTo(draw, target.intersected(draw.dstPixels)));
+                fade.rect.united(fade.ownLayer ? draw.dstPixels : croppedTo(draw, visible.intersected(draw.dstPixels)));
             if (draw.crossfadePart == CrossfadePart::Old) {
                 hasOld = true;
             } else if (!firstNew) {
@@ -3234,6 +3387,167 @@ std::vector<Renderer::Crossfade> Renderer::planCrossfades(const Compositor& comp
     return result;
 }
 
+void Renderer::planPackPictures(const Compositor& compositor, std::span<const QuadDrawItem> draws,
+                                std::span<const CustomShaderDrawData> customDraws, const PackReader& reader,
+                                const OffscreenTargets& offscreenTargets, PackPictures& pictures,
+                                std::uint32_t& nextUboSlot)
+{
+    const auto isPlanned = [&](const PackPictureKey& key) {
+        return std::ranges::contains(pictures, key, &PackPicture::key);
+    };
+    const auto keyFor = [&](PackSource source, std::uint64_t id, const TargetColors& colors) {
+        return PackPictureKey{source, id, colors.isWide() ? reader.colorOutput : OutputId{}};
+    };
+    // Adds the picture when it has a target. The draw has its texture already.
+    const auto add = [&](PackPicture&& planned, const ColorImageDescription* source, const TargetColors& colors,
+                         const QSize& size) {
+        if (!planned.target) {
+            return;
+        }
+        PackPicture& picture = pictures.emplace_back(std::move(planned));
+        picture.item.dstPixels = RectI{0, 0, size.width(), size.height()};
+        picture.draw.item = &picture.item;
+        pushFlatDraw(picture.item, source, colors, size, picture.draw, nextUboSlot);
+    };
+    const auto takePooled = [&](PackPicture& picture, const QSize& size, QRhiTexture::Format format) {
+        if (PooledRenderTarget* const rt = m_rtPool.acquire(m_device->rhi(), size, format, m_frameSerial)) {
+            picture.texture = rt->texture.get();
+            picture.target = rt->renderTarget.get();
+            picture.rpDesc = rt->renderPassDesc.get();
+        }
+    };
+
+    const auto planSurface = [&](const QuadDrawItem& draw) {
+        const SurfaceHot* const sh = compositor.surfaces().hot(draw.surface);
+        if (!sh || !sh->committed.mapped || sh->committed.isSinglePixel) {
+            return;
+        }
+        PackPicture picture;
+        QuadDrawItem& item = picture.item;
+        item.surface = draw.surface;
+        item.buffer = draw.buffer;
+        item.formatFlags = clientFormatFlags(sh->committed);
+        item.drmFormat = sh->committed.drmFormat;
+        item.hasColorDescription = sh->committed.hasColorDescription;
+        item.colorDescription = sh->committed.colorDescription;
+        item.renderIntent = sh->committed.renderIntent;
+        item.colorRepresentation = sh->committed.colorRepresentation;
+        const TargetColors colors = hasWideColors(item) ? reader.colors : TargetColors{};
+        picture.key = keyFor(PackSource::Surface, draw.surface.raw, colors);
+        if (isPlanned(picture.key) || !bindClientTexture(compositor, item, picture.draw)) {
+            return;
+        }
+        if (!picture.draw.useYuvShader && item.formatFlags == QuadFormatFlags::None
+            && !needsColorShader(item, nullptr, colors)) {
+            return; // The pack can read the texture of the window.
+        }
+        const ClientDmabufPool::ImportedEntry* const dmabuf = picture.draw.dmabufTex;
+        const QRhiTexture* const texture = dmabuf ? dmabuf->texture.get() : picture.draw.surfaceTex->texture.get();
+        const QSize size = dmabuf ? QSize(dmabuf->width, dmabuf->height) : texture->pixelSize();
+        takePooled(picture, size,
+                   colors.isWide() || !hasEightBitChannels(texture->format()) ? QRhiTexture::RGBA16F
+                                                                              : QRhiTexture::RGBA8);
+        add(std::move(picture), nullptr, colors, size);
+    };
+    const auto planTexture = [&](PackSource kind, std::uint64_t id, QRhiTexture* texture,
+                                 const ColorImageDescription* source, QuadFormatFlags formatFlags) {
+        if (!texture || (reader.colors.takesUnchanged(source) && formatFlags == QuadFormatFlags::None)) {
+            return;
+        }
+        PackPicture picture;
+        const TargetColors colors = source ? reader.colors : TargetColors{};
+        picture.key = keyFor(kind, id, colors);
+        if (isPlanned(picture.key)) {
+            return;
+        }
+        picture.item.op = DrawOpKind::OffscreenTexture;
+        picture.item.formatFlags = formatFlags;
+        picture.source = texture;
+        takePooled(picture, texture->pixelSize(),
+                   colors.isWide() || !hasEightBitChannels(texture->format()) ? QRhiTexture::RGBA16F
+                                                                              : QRhiTexture::RGBA8);
+        add(std::move(picture), source, colors, texture->pixelSize());
+    };
+    const auto planExternal = [&](std::uint64_t id) {
+        if (const ExternalPicture picture = externalPictureFor(id, reader.colors); picture.entry) {
+            planTexture(PackSource::External, id, picture.entry->texture, picture.color, picture.entry->formatFlags);
+        }
+    };
+    const auto planOffscreen = [&](std::uint32_t id) {
+        if (const auto it = offscreenTargets.find(id); it != offscreenTargets.end()) {
+            planTexture(PackSource::Offscreen, id, it->second.rt->texture.get(), it->second.source(),
+                        QuadFormatFlags::None);
+        }
+    };
+    const auto planStatic = [&](PackSource kind) {
+        const auto it = m_staticBlurCaches.find(reader.backdropOutput);
+        if (it == m_staticBlurCaches.end() || !it->second.colors.isLinear()) {
+            return;
+        }
+        StaticBlurCacheEntry& cache = it->second;
+        PackPicture picture;
+        picture.key = PackPictureKey{kind, reader.backdropOutput.raw, {}};
+        StaticBlurCacheEntry::PackCopy& copy = cache.copyForPacks(kind);
+        const bool isCurrent = copy.texture && cache.valid && copy.contentSerial == cache.contentSerial;
+        QRhiTexture* const texture = (kind == PackSource::StaticBlur ? cache.blurTex : cache.noBlurTex).get();
+        if (isPlanned(picture.key) || isCurrent || !texture) {
+            return;
+        }
+        // SDR content needs no more than 8 bits, and white stays white.
+        const TargetColors colors = cache.hasWideContent ? cache.colors.ofPackPictures() : TargetColors{};
+        ColorImageDescription source = *cache.colors.description();
+        if (!cache.hasWideContent) {
+            source.masteringMaxLuminanceNits = source.referenceLuminanceNits;
+        }
+        if (!ensurePackCopy(copy, cache.pixelSize, colors.isWide() ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8)) {
+            return;
+        }
+        picture.staticCacheOutput = reader.backdropOutput;
+        picture.item.op = DrawOpKind::OffscreenTexture;
+        picture.source = texture;
+        picture.texture = copy.texture.get();
+        picture.target = copy.target.get();
+        picture.rpDesc = copy.rpDesc.get();
+        add(std::move(picture), &source, colors, cache.pixelSize);
+    };
+
+    // The same order as in CustomShaderRenderer::resolveSlotTextures().
+    for (const QuadDrawItem& draw : draws) {
+        if (!isCustomShaderDrawOp(draw.op) || draw.customShaderIndex < 0
+            || static_cast<std::size_t>(draw.customShaderIndex) >= customDraws.size()) {
+            continue;
+        }
+        const CustomShaderDrawData& data = customDraws[static_cast<std::size_t>(draw.customShaderIndex)];
+        if (draw.surface.isValid()) {
+            planSurface(draw);
+        } else if (draw.cursorShape == 0 && data.sourceOffscreenTargetId != 0) {
+            planOffscreen(data.sourceOffscreenTargetId);
+        } else if (draw.cursorShape == 0 && data.sourceTextureId != 0) {
+            planExternal(data.sourceTextureId);
+        }
+        for (std::size_t i = 0; i < data.userTextureHandles.size(); ++i) {
+            if (data.userTextureOffscreenTargets[i] != 0) {
+                planOffscreen(data.userTextureOffscreenTargets[i]);
+            } else if (data.userTextureHandles[i] != 0 && !data.userTextureIsCached[i]) {
+                planExternal(data.userTextureHandles[i]);
+            }
+        }
+        if (!data.needsBackdrop) {
+            continue;
+        }
+        if (data.useSharedBlurredBackdrop) {
+            planStatic(PackSource::StaticBlur);
+        }
+        if (data.backdropOffscreenTargetId != 0) {
+            planOffscreen(data.backdropOffscreenTargetId);
+        } else if (data.useStaticBackdrop) {
+            planStatic(PackSource::StaticBackdrop);
+        } else if (data.backdropTextureId != 0) {
+            planExternal(data.backdropTextureId);
+        }
+    }
+}
+
 std::uint32_t Renderer::pushDepthUbo(Quad3DParamsStd140 params, std::uint32_t& nextUboSlot)
 {
     const std::uint32_t slot = nextUboSlot++;
@@ -3244,8 +3558,10 @@ std::uint32_t Renderer::pushDepthUbo(Quad3DParamsStd140 params, std::uint32_t& n
 
 void Renderer::takeCrossfadeDraws(std::vector<Crossfade>& crossfades, std::vector<PreparedDraw>& draws,
                                   std::span<const Quad3DData> tilts, const QSize& targetSize,
-                                  std::uint32_t& nextUboSlot)
+                                  const TargetColors& target, std::uint32_t& nextUboSlot)
 {
+    // A layer holds the same kind of values as the target.
+    const std::optional<ColorImageDescription> layerColors = target.description();
     if (std::ranges::none_of(crossfades, &Crossfade::layer)) {
         return;
     }
@@ -3259,6 +3575,7 @@ void Renderer::takeCrossfadeDraws(std::vector<Crossfade>& crossfades, std::vecto
             Quad3DParamsStd140 params{};
             fillQuad3DParams(item, tilts[static_cast<std::size_t>(item.quad3DIndex)], size.width(), size.height(),
                              params);
+            setQuad3DColors(layerColors ? &*layerColors : nullptr, target, params);
             write(params);
             if (depthSlot) {
                 *depthSlot = pushDepthUbo(params, nextUboSlot);
@@ -3407,6 +3724,16 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             }
         }
     }
+    // A pack reads its source, four textures, a backdrop and its blur. Each can need a conversion.
+    const auto packPictureUboSlots = [](std::span<const CustomShaderDrawData> draws) {
+        return draws.size() * 7;
+    };
+    for (const auto& off : plan.offscreenPasses) {
+        totalUboSlots += packPictureUboSlots(off.customShaderDraws);
+    }
+    for (const auto& out : plan.outputPasses) {
+        totalUboSlots += packPictureUboSlots(out.customShaderDraws);
+    }
     if (!ensureUboCapacity(std::max<std::size_t>(1, totalUboSlots))) {
         return 0;
     }
@@ -3543,20 +3870,32 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
     };
 
-    std::unordered_map<std::uint32_t, PooledRenderTarget*> offscreenTargets;
+    OffscreenTargets offscreenTargets;
     for (const std::size_t p : offscreenOrder) {
         const auto& off = plan.offscreenPasses[p];
         if (off.targetId == 0 || off.pixelWidth <= 0 || off.pixelHeight <= 0) {
             continue;
         }
-        const OffscreenCacheKey cacheKey{off.cacheNode, off.output};
-        PooledRenderTarget* rt = cacheKey.isValid()
-            ? m_rtPool.acquireKeyed(rhi, cacheKey, QSize(off.pixelWidth, off.pixelHeight), QRhiTexture::RGBA8,
-                                    m_frameSerial, /*preserveContents=*/false, &m_device->deferredDestroy(),
-                                    retirePoolTex, &m_customShaders)
-            : m_rtPool.acquire(rhi, QSize(off.pixelWidth, off.pixelHeight), QRhiTexture::RGBA8, m_frameSerial);
-        if (rt) {
-            offscreenTargets[off.targetId] = rt;
+        const auto acquire = [&](QRhiTexture::Format format) {
+            const OffscreenCacheKey cacheKey{off.cacheNode, off.output};
+            const QSize size(off.pixelWidth, off.pixelHeight);
+            return cacheKey.isValid()
+                ? m_rtPool.acquireKeyed(rhi, cacheKey, size, format, m_frameSerial, /*preserveContents=*/false,
+                                        &m_device->deferredDestroy(), retirePoolTex, &m_customShaders)
+                : m_rtPool.acquire(rhi, size, format, m_frameSerial);
+        };
+        OffscreenTarget target;
+        target.colorOutput = off.colorOutput.isValid() ? off.colorOutput : off.output;
+        target.colors = TargetColors::ofPass(compositor.outputs().hot(target.colorOutput), off.colors);
+        target.rt = acquire(target.colors.isWide() ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8);
+        if (!target.rt && target.colors.isWide()) {
+            // The picture without its highlights is better than none.
+            target.colors = {};
+            target.rt = acquire(QRhiTexture::RGBA8);
+        }
+        if (target.rt) {
+            target.description = target.colors.description();
+            offscreenTargets[off.targetId] = std::move(target);
         }
     }
 
@@ -3599,16 +3938,11 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         const auto& off = plan.offscreenPasses[p];
         auto& list = offscreenPrepared[p];
         list.reserve(off.draws.size());
-        OutputFramePlan offSdrPlan(std::pmr::get_default_resource());
-        offSdrPlan.pixelWidth = off.pixelWidth;
-        offSdrPlan.pixelHeight = off.pixelHeight;
-        offSdrPlan.hdrEnabled = false;
-        offSdrPlan.sdrBrightnessNits = kDefaultSdrBrightnessNits;
-        offSdrPlan.colorDescription = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
+        const auto ownTarget = offscreenTargets.find(off.targetId);
+        const TargetColors colors = ownTarget != offscreenTargets.end() ? ownTarget->second.colors : TargetColors{};
         const QSize offSize(off.pixelWidth, off.pixelHeight);
-        offscreenCrossfades[p] =
-            planCrossfades(compositor, off.draws, off.wobblyMeshes, offSize,
-                           RectI{0, 0, off.pixelWidth, off.pixelHeight}, off.output, /*isHdr=*/false);
+        offscreenCrossfades[p] = planCrossfades(compositor, off.draws, off.wobblyMeshes, offSize,
+                                                RectI{0, 0, off.pixelWidth, off.pixelHeight}, off.output, colors);
         QuadDrawItem shared;
         for (std::size_t drawIdx = 0; drawIdx < off.draws.size(); ++drawIdx) {
             const Crossfade* const fade = replacedBy(drawIdx, offscreenCrossfades[p]);
@@ -3629,45 +3963,25 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 || solidMaskOrShadow || item.op == DrawOpKind::WobblySurface;
             const bool isExternal = item.op == DrawOpKind::ExternalTexture
                 || (item.op == DrawOpKind::WobblySurface && item.externalTextureId != 0);
+            const ColorImageDescription* source = nullptr;
             if (!isExternal && (item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface)) {
-                if (ClientDmabufPool::ImportedEntry* dmabuf =
-                        item.buffer.isValid() ? m_dmabufPool.entry(item.buffer) : nullptr) {
-                    if (!dmabuf->acquired) {
-                        continue;
-                    }
-                    if (dmabuf->isYuv) {
-                        if (!ensureDmabufYuvSrb(*dmabuf)) {
-                            continue;
-                        }
-                        pd.useYuvShader = true;
-                    } else if (!ensureDmabufSrb(*dmabuf)) {
-                        continue;
-                    }
-                    pd.dmabufTex = dmabuf;
-                } else {
-                    const BufferHot* const bh = item.buffer.isValid() ? compositor.buffers().hot(item.buffer) : nullptr;
-                    if (bh && bh->isDmabuf) {
-                        // Never fall back to a stale SHM texture for a scanout-only or unimported dma-buf.
-                        continue;
-                    }
-                    auto it = m_surfaceTextures.find(item.surface);
-                    if (it == m_surfaceTextures.end() || !ensureSurfaceSrb(it->second)) {
-                        continue;
-                    }
-                    pd.surfaceTex = &it->second;
+                if (!bindClientTexture(compositor, item, pd)) {
+                    continue;
                 }
             } else if (item.op == DrawOpKind::OffscreenTexture) {
                 auto it = offscreenTargets.find(item.offscreenTargetId);
                 if (it == offscreenTargets.end()) {
                     continue;
                 }
-                pd.offscreenSrc = it->second;
+                pd.offscreenSrc = it->second.rt;
+                source = it->second.source();
             } else if (isExternal) {
-                auto it = m_externalTextures.find(item.externalTextureId);
-                if (it == m_externalTextures.end() || !ensureExternalSrb(it->second)) {
+                const ExternalPicture picture = externalPictureFor(item.externalTextureId, colors);
+                if (!picture.entry || !ensureExternalSrb(*picture.entry)) {
                     continue;
                 }
-                pd.externalTex = &it->second;
+                pd.externalTex = picture.entry;
+                source = picture.color;
             } else if (item.op == DrawOpKind::CursorSprite) {
                 const CursorBitmap& bmp = compositor.resolveCursorSprite(item.cursorShape, off.scale);
                 auto it = m_cursorSpriteTextures.find(bmp.contentSerial);
@@ -3680,20 +3994,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             if (pd.externalTex && pd.externalTex->yInverted) {
                 uboItem.formatFlags = uboItem.formatFlags | QuadFormatFlags::YInvert;
             }
-            const bool wantColor = !pd.useYuvShader
-                && (item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface)
-                && ((item.hasColorDescription && !item.colorDescription.isDefaultSrgb())
-                    || item.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical);
-            if (pd.useYuvShader || wantColor) {
-                pd.useColorShader = wantColor;
-                const std::uint32_t slot = nextUboSlot++;
-                ColorParamsStd140 cParams{};
-                fillColorParams(uboItem, offSdrPlan, drawSize.width(), drawSize.height(), pd.useYuvShader, cParams,
-                                pd.dmabufTex ? pd.dmabufTex->width : 0, pd.dmabufTex ? pd.dmabufTex->height : 0);
-                std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &cParams,
-                            sizeof(cParams));
-                pd.uboSlot = slot;
-            } else if (item.op == DrawOpKind::WobblySurface) {
+            if (item.op == DrawOpKind::WobblySurface && !pd.useYuvShader && !needsColorShader(item, source, colors)) {
                 if (!fade
                     && (item.wobblyMeshIndex < 0
                         || static_cast<std::size_t>(item.wobblyMeshIndex) >= off.wobblyMeshes.size())) {
@@ -3708,16 +4009,11 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(pd.uboSlot) * m_uboStride, &wParams,
                             sizeof(wParams));
             } else {
-                if (uboItem.op == DrawOpKind::SolidRect
-                    && (uboItem.hasColorDescription
-                        || uboItem.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical)) {
-                    uboItem.colorRgba = convertSolidColorForOutput(uboItem, offSdrPlan, /*effectiveHdr=*/false);
-                }
-                pd.uboSlot = pushUbo(uboItem, drawSize.width(), drawSize.height());
+                pushFlatDraw(uboItem, source, colors, drawSize, pd, nextUboSlot);
             }
             list.push_back(pd);
         }
-        takeCrossfadeDraws(offscreenCrossfades[p], list, {}, offSize, nextUboSlot);
+        takeCrossfadeDraws(offscreenCrossfades[p], list, {}, offSize, colors, nextUboSlot);
     }
 
     struct PreparedOutput
@@ -3739,6 +4035,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         QRhiGraphicsPipeline* hdrPipe = nullptr;
         QRhiShaderResourceBindings* hdrSrb = nullptr;
         bool effectiveHdr = false;
+        TargetColors colors; ///< Of the scene
         std::uint32_t hdrEncodeUboSlot = 0;
         PooledRenderTarget* depthSceneRt = nullptr;
         QRhiGraphicsPipeline* depthBlitPipe = nullptr;
@@ -3749,6 +4046,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         std::vector<Crossfade> crossfades;
         std::vector<PreparedDraw> debugOverlays;
         bool rebuildStaticCache = false;
+        bool reuseStaticNoBlur = false; ///< Only the blur of the static backdrop is new
         std::uint16_t staticBlurRadiusPx = 0;
         long staticSettingsRadiusPx = 0;
         std::uint32_t staticKawaseFirstSlot = 0;
@@ -3832,29 +4130,14 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 }
             }
         }
-        OutputFramePlan fallbackSdrPlan(std::pmr::get_default_resource());
-        if (out.hdrEnabled && !po.effectiveHdr) {
-            fallbackSdrPlan.pixelWidth = out.pixelWidth;
-            fallbackSdrPlan.pixelHeight = out.pixelHeight;
-            fallbackSdrPlan.hdrEnabled = false;
-            fallbackSdrPlan.sdrBrightnessNits = out.sdrBrightnessNits;
-            fallbackSdrPlan.colorDescription = makeDefaultSdrImageDescription(out.sdrBrightnessNits, 1);
-        }
-        const OutputFramePlan& colorOutPlan = (out.hdrEnabled && !po.effectiveHdr) ? fallbackSdrPlan : out;
+        po.colors = TargetColors::ofScene(out, po.effectiveHdr);
+        const TargetColors& colors = po.colors;
 
         if (out.needsBackgroundClear && !out.clearDamagePx.isEmpty()) {
             po.clearItem.op = DrawOpKind::SolidRect;
             po.clearItem.dstPixels = RectI{0, 0, out.pixelWidth, out.pixelHeight};
-            po.clearItem.colorRgba = out.backgroundColor;
-            if (po.effectiveHdr) {
-                const float lr = srgbToLinearScalar(out.backgroundColor[0]);
-                const float lg = srgbToLinearScalar(out.backgroundColor[1]);
-                const float lb = srgbToLinearScalar(out.backgroundColor[2]);
-                const std::array<float, 12> m = computePrimariesMatrixStd140(namedPrimariesCoords(ColorPrimaries::Srgb),
-                                                                             out.colorDescription.primariesCoords);
-                po.clearItem.colorRgba[0] = std::max(0.0f, m[0] * lr + m[4] * lg + m[8] * lb);
-                po.clearItem.colorRgba[1] = std::max(0.0f, m[1] * lr + m[5] * lg + m[9] * lb);
-                po.clearItem.colorRgba[2] = std::max(0.0f, m[2] * lr + m[6] * lg + m[10] * lb);
+            po.clearItem.colorRgba = colorInTarget(out.backgroundColor, colors);
+            if (colors.isLinear()) {
                 po.clearItem.colorRgba[3] = 1.0f;
             }
             po.clearItem.opacity = 1.0f;
@@ -3867,7 +4150,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         po.draws.reserve(out.draws.size());
         const QSize sceneSize(out.pixelWidth, out.pixelHeight);
         po.crossfades = planCrossfades(compositor, out.draws, out.wobblyMeshes, sceneSize, out.renderDamagePx.extents(),
-                                       out.output, po.effectiveHdr);
+                                       out.output, colors);
         QuadDrawItem shared;
         for (std::size_t drawIdx = 0; drawIdx < out.draws.size(); ++drawIdx) {
             const Crossfade* const fade = replacedBy(drawIdx, po.crossfades);
@@ -3886,47 +4169,27 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 if (item.quad3DIndex < 0 || static_cast<std::size_t>(item.quad3DIndex) >= out.quad3Ds.size()) {
                     continue;
                 }
+                const ColorImageDescription* source = nullptr;
                 if (item.offscreenTargetId != 0) {
                     auto it = offscreenTargets.find(item.offscreenTargetId);
                     if (it == offscreenTargets.end()) {
                         continue;
                     }
-                    pd.offscreenSrc = it->second;
+                    pd.offscreenSrc = it->second.rt;
+                    source = it->second.source();
                 } else if (item.externalTextureId != 0) {
-                    auto it = m_externalTextures.find(item.externalTextureId);
-                    if (it == m_externalTextures.end() || !ensureExternalSrb(it->second)) {
+                    const ExternalPicture picture = externalPictureFor(item.externalTextureId, colors);
+                    if (!picture.entry || !ensureExternalSrb(*picture.entry)) {
                         continue;
                     }
-                    pd.externalTex = &it->second;
+                    pd.externalTex = picture.entry;
+                    source = picture.color;
                 } else if (item.surface.isValid()) {
                     const SurfaceHot* const sh = compositor.surfaces().hot(item.surface);
                     if (sh && sh->committed.isSinglePixel) {
                         pd.useWhiteFallback = true;
-                    } else if (ClientDmabufPool::ImportedEntry* dmabuf =
-                                   item.buffer.isValid() ? m_dmabufPool.entry(item.buffer) : nullptr) {
-                        if (!dmabuf->acquired) {
-                            continue;
-                        }
-                        if (dmabuf->isYuv) {
-                            if (!ensureDmabufYuvSrb(*dmabuf)) {
-                                continue;
-                            }
-                            pd.useYuvShader = true;
-                        } else if (!ensureDmabufSrb(*dmabuf)) {
-                            continue;
-                        }
-                        pd.dmabufTex = dmabuf;
-                    } else {
-                        const BufferHot* const bh =
-                            item.buffer.isValid() ? compositor.buffers().hot(item.buffer) : nullptr;
-                        if (bh && bh->isDmabuf) {
-                            continue;
-                        }
-                        auto it = m_surfaceTextures.find(item.surface);
-                        if (it == m_surfaceTextures.end() || !ensureSurfaceSrb(it->second)) {
-                            continue;
-                        }
-                        pd.surfaceTex = &it->second;
+                    } else if (!bindClientTexture(compositor, item, pd)) {
+                        continue;
                     }
                 } else {
                     pd.useWhiteFallback = true;
@@ -3938,31 +4201,29 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 if ((pd.externalTex && pd.externalTex->yInverted) || (pd.offscreenSrc && rhi->isYUpInFramebuffer())) {
                     uboItem.formatFlags = uboItem.formatFlags | QuadFormatFlags::YInvert;
                 }
-                const bool quad3dNeedsColorOrYuv = !pd.useWhiteFallback
-                    && (pd.useYuvShader || (item.hasColorDescription && !item.colorDescription.isDefaultSrgb())
-                        || item.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical);
-                if (quad3dNeedsColorOrYuv) {
-                    pd.useColorShader = !pd.useYuvShader;
-                    const std::uint32_t slot = nextUboSlot++;
-                    ColorParamsStd140 cParams{};
-                    fillColorParams(uboItem, colorOutPlan, out.pixelWidth, out.pixelHeight, pd.useYuvShader, cParams,
-                                    pd.dmabufTex ? pd.dmabufTex->width : 0, pd.dmabufTex ? pd.dmabufTex->height : 0);
-                    std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &cParams,
-                                sizeof(cParams));
-                    pd.uboSlot = slot;
+                // Without memory for the layer, a window that needs a conversion stays flat.
+                if (!pd.useWhiteFallback
+                    && (pd.useYuvShader || hasWideColors(item)
+                        || item.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical
+                        || !colors.canTilt(source))) {
+                    pushFlatDraw(uboItem, source, colors, sceneSize, pd, nextUboSlot);
                     po.draws.push_back(pd);
                     continue;
                 }
                 if (pd.useWhiteFallback
-                    && (po.effectiveHdr || uboItem.hasColorDescription
+                    && (colors.isLinear() || uboItem.hasColorDescription
                         || uboItem.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical)) {
-                    uboItem.colorRgba = convertSolidColorForOutput(uboItem, colorOutPlan, po.effectiveHdr);
+                    uboItem.colorRgba = convertSolidColorForOutput(uboItem, colors);
                 }
                 const std::uint32_t slot = nextUboSlot++;
                 Quad3DParamsStd140 q3dParams{};
                 fillQuad3DParams(uboItem, q3d, out.pixelWidth, out.pixelHeight, q3dParams);
-                if (po.effectiveHdr && !pd.useWhiteFallback) {
-                    q3dParams.flags[1] |= 16;
+                if (pd.useWhiteFallback) {
+                    // The color of the draw has the light of the scene already.
+                    const std::optional<ColorImageDescription> own = colors.description();
+                    setQuad3DColors(own ? &*own : nullptr, colors, q3dParams);
+                } else {
+                    setQuad3DColors(source, colors, q3dParams);
                 }
                 std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &q3dParams,
                             sizeof(q3dParams));
@@ -3973,7 +4234,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 po.draws.push_back(pd);
                 continue;
             }
-            const ColorImageDescription* wideColor = nullptr;
+            const ColorImageDescription* source = nullptr;
             const bool solidMaskOrShadow =
                 item.op == DrawOpKind::SolidRect && (!item.cutoutPixels.isEmpty() || item.shadowSoftnessPx > 0.0f);
             pd.blendEnabled = !item.opaque || item.opacity < 0.999f || hasRoundedCorners(item.cornerRadiiPx)
@@ -3981,31 +4242,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             const bool isExternal = item.op == DrawOpKind::ExternalTexture
                 || (item.op == DrawOpKind::WobblySurface && item.externalTextureId != 0);
             if (!isExternal && (item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface)) {
-                if (ClientDmabufPool::ImportedEntry* dmabuf =
-                        item.buffer.isValid() ? m_dmabufPool.entry(item.buffer) : nullptr) {
-                    if (!dmabuf->acquired) {
-                        continue;
-                    }
-                    if (dmabuf->isYuv) {
-                        if (!ensureDmabufYuvSrb(*dmabuf)) {
-                            continue;
-                        }
-                        pd.useYuvShader = true;
-                    } else if (!ensureDmabufSrb(*dmabuf)) {
-                        continue;
-                    }
-                    pd.dmabufTex = dmabuf;
-                } else {
-                    const BufferHot* const bh = item.buffer.isValid() ? compositor.buffers().hot(item.buffer) : nullptr;
-                    if (bh && bh->isDmabuf) {
-                        // Never fall back to a stale SHM texture for a scanout-only or unimported dma-buf.
-                        continue;
-                    }
-                    auto it = m_surfaceTextures.find(item.surface);
-                    if (it == m_surfaceTextures.end() || !ensureSurfaceSrb(it->second)) {
-                        continue;
-                    }
-                    pd.surfaceTex = &it->second;
+                if (!bindClientTexture(compositor, item, pd)) {
+                    continue;
                 }
             } else if (item.op == DrawOpKind::BlurBackdrop) {
                 if (!item.blur.isActive()) {
@@ -4048,26 +4286,15 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 if (it == offscreenTargets.end()) {
                     continue;
                 }
-                pd.offscreenSrc = it->second;
+                pd.offscreenSrc = it->second.rt;
+                source = it->second.source();
             } else if (isExternal) {
-                auto it = m_externalTextures.find(item.externalTextureId);
-                if (it == m_externalTextures.end() || !ensureExternalSrb(it->second)) {
+                const ExternalPicture picture = externalPictureFor(item.externalTextureId, colors);
+                if (!picture.entry || !ensureExternalSrb(*picture.entry)) {
                     continue;
                 }
-                pd.externalTex = &it->second;
-                if (const auto wide = m_widePictures.find(item.externalTextureId);
-                    po.effectiveHdr && wide != m_widePictures.end()) {
-                    // The output can get other settings after the capture. Then the shader converts the first picture.
-                    const ColorImageDescription own = linearDescriptionOf(out.sdrBrightnessNits, out.colorDescription);
-                    const auto exact = std::ranges::find_if(wide->second, [&](const WidePicture& picture) {
-                        return haveSameColors(picture.color, own);
-                    });
-                    WidePicture& picture = exact != wide->second.end() ? *exact : wide->second.front();
-                    if (ensureExternalSrb(picture.entry)) {
-                        pd.externalTex = &picture.entry;
-                        wideColor = &picture.color;
-                    }
-                }
+                pd.externalTex = picture.entry;
+                source = picture.color;
             } else if (item.op == DrawOpKind::CursorSprite) {
                 const CursorBitmap& bmp = compositor.resolveCursorSprite(item.cursorShape, out.scale);
                 auto it = m_cursorSpriteTextures.find(bmp.contentSerial);
@@ -4076,11 +4303,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 }
                 pd.surfaceTex = &it->second;
             }
-            const bool wobblyNeedsColorOrYuv = item.op == DrawOpKind::WobblySurface
-                && (po.effectiveHdr || pd.useYuvShader
-                    || (item.hasColorDescription && !item.colorDescription.isDefaultSrgb())
-                    || item.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical);
-            if (item.op == DrawOpKind::WobblySurface && !wobblyNeedsColorOrYuv) {
+            if (item.op == DrawOpKind::WobblySurface && !pd.useYuvShader && !needsColorShader(item, source, colors)) {
                 if (!fade
                     && (item.wobblyMeshIndex < 0
                         || static_cast<std::size_t>(item.wobblyMeshIndex) >= out.wobblyMeshes.size())) {
@@ -4102,37 +4325,10 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             if (pd.externalTex && pd.externalTex->yInverted) {
                 uboItem.formatFlags = uboItem.formatFlags | QuadFormatFlags::YInvert;
             }
-            if (wideColor) {
-                uboItem.hasColorDescription = true;
-                uboItem.colorDescription = *wideColor;
-            }
-            const bool isTexturedDraw =
-                (item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface
-                 || item.op == DrawOpKind::ExternalTexture || item.op == DrawOpKind::OffscreenTexture
-                 || item.op == DrawOpKind::CursorSprite);
-            const bool wantColorShader = !pd.useYuvShader && isTexturedDraw
-                && (po.effectiveHdr || (item.hasColorDescription && !item.colorDescription.isDefaultSrgb())
-                    || item.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical);
-            if (pd.useYuvShader || wantColorShader) {
-                pd.useColorShader = wantColorShader;
-                const std::uint32_t slot = nextUboSlot++;
-                ColorParamsStd140 cParams{};
-                fillColorParams(uboItem, colorOutPlan, drawSize.width(), drawSize.height(), pd.useYuvShader, cParams,
-                                pd.dmabufTex ? pd.dmabufTex->width : 0, pd.dmabufTex ? pd.dmabufTex->height : 0);
-                std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &cParams,
-                            sizeof(cParams));
-                pd.uboSlot = slot;
-            } else {
-                if (uboItem.op == DrawOpKind::SolidRect
-                    && (po.effectiveHdr || uboItem.hasColorDescription
-                        || uboItem.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical)) {
-                    uboItem.colorRgba = convertSolidColorForOutput(uboItem, colorOutPlan, po.effectiveHdr);
-                }
-                pd.uboSlot = pushUbo(uboItem, drawSize.width(), drawSize.height());
-            }
+            pushFlatDraw(uboItem, source, colors, drawSize, pd, nextUboSlot);
             po.draws.push_back(pd);
         }
-        takeCrossfadeDraws(po.crossfades, po.draws, out.quad3Ds, sceneSize, nextUboSlot);
+        takeCrossfadeDraws(po.crossfades, po.draws, out.quad3Ds, sceneSize, colors, nextUboSlot);
 
         // Check whether this output's cached static-background blur buffer needs a rebuild.
         std::uint16_t targetStaticRadius = std::max(maxStaticBlurRadius, out.maxStaticBlurRadiusPx);
@@ -4153,62 +4349,23 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 po.rebuildStaticCache = true;
                 po.staticBlurRadiusPx = targetStaticRadius;
                 po.staticSettingsRadiusPx = settingsRadius;
+                po.reuseStaticNoBlur = cache.valid && cache.cachedRevision == out.staticBlurCacheRevision
+                    && out.staticBackdropDraws.empty();
+                cache.colors = colors;
+                ++cache.contentSerial;
+                if (!po.reuseStaticNoBlur) {
+                    cache.hasWideContent = std::ranges::any_of(out.staticBackdropDraws, hasWideColors);
+                }
                 po.staticBackdropPrepared.reserve(out.staticBackdropDraws.size());
                 for (const auto& sItem : out.staticBackdropDraws) {
                     PreparedDraw spd;
                     spd.item = &sItem;
                     spd.blendEnabled =
                         !sItem.opaque || sItem.opacity < 0.999f || hasRoundedCorners(sItem.cornerRadiiPx);
-                    if (sItem.op == DrawOpKind::TexturedSurface) {
-                        if (ClientDmabufPool::ImportedEntry* dmabuf =
-                                sItem.buffer.isValid() ? m_dmabufPool.entry(sItem.buffer) : nullptr) {
-                            if (!dmabuf->acquired) {
-                                continue;
-                            }
-                            if (dmabuf->isYuv) {
-                                if (!ensureDmabufYuvSrb(*dmabuf)) {
-                                    continue;
-                                }
-                                spd.useYuvShader = true;
-                            } else if (!ensureDmabufSrb(*dmabuf)) {
-                                continue;
-                            }
-                            spd.dmabufTex = dmabuf;
-                        } else {
-                            const BufferHot* const bh =
-                                sItem.buffer.isValid() ? compositor.buffers().hot(sItem.buffer) : nullptr;
-                            if (bh && bh->isDmabuf) {
-                                continue;
-                            }
-                            auto sit = m_surfaceTextures.find(sItem.surface);
-                            if (sit == m_surfaceTextures.end() || !ensureSurfaceSrb(sit->second)) {
-                                continue;
-                            }
-                            spd.surfaceTex = &sit->second;
-                        }
+                    if (sItem.op == DrawOpKind::TexturedSurface && !bindClientTexture(compositor, sItem, spd)) {
+                        continue;
                     }
-                    const bool wantStaticColor = !spd.useYuvShader && sItem.op == DrawOpKind::TexturedSurface
-                        && (po.effectiveHdr || (sItem.hasColorDescription && !sItem.colorDescription.isDefaultSrgb())
-                            || sItem.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical);
-                    if (spd.useYuvShader || wantStaticColor) {
-                        spd.useColorShader = wantStaticColor;
-                        const std::uint32_t slot = nextUboSlot++;
-                        ColorParamsStd140 cParams{};
-                        fillColorParams(sItem, colorOutPlan, out.pixelWidth, out.pixelHeight, spd.useYuvShader, cParams,
-                                        spd.dmabufTex ? spd.dmabufTex->width : 0,
-                                        spd.dmabufTex ? spd.dmabufTex->height : 0);
-                        std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &cParams,
-                                    sizeof(cParams));
-                        spd.uboSlot = slot;
-                    } else {
-                        QuadDrawItem uboSItem = sItem;
-                        if (uboSItem.op == DrawOpKind::SolidRect
-                            && (po.effectiveHdr || uboSItem.hasColorDescription
-                                || uboSItem.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical)) {
-                            uboSItem.colorRgba = convertSolidColorForOutput(uboSItem, colorOutPlan, po.effectiveHdr);
-                        }
-                        spd.uboSlot = pushUbo(uboSItem, out.pixelWidth, out.pixelHeight);
-                    }
+                    pushFlatDraw(sItem, nullptr, colors, outSz, spd, nextUboSlot);
                     po.staticBackdropPrepared.push_back(spd);
                 }
                 BlurParams tmpBp;
@@ -4226,8 +4383,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             pd.item = &item;
             pd.blendEnabled = true;
             QuadDrawItem dbgItem = item;
-            if (po.effectiveHdr && dbgItem.op == DrawOpKind::SolidRect) {
-                dbgItem.colorRgba = convertSolidColorForOutput(dbgItem, colorOutPlan, /*effectiveHdr=*/true);
+            if (colors.isLinear() && dbgItem.op == DrawOpKind::SolidRect) {
+                dbgItem.colorRgba = convertSolidColorForOutput(dbgItem, colors);
             }
             pd.uboSlot = pushUbo(dbgItem, out.pixelWidth, out.pixelHeight);
             po.debugOverlays.push_back(pd);
@@ -4384,6 +4541,21 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         preparedOutputs.push_back(std::move(po));
     }
 
+    PackPictures packPictures;
+    for (const std::size_t p : offscreenOrder) {
+        const auto& off = plan.offscreenPasses[p];
+        if (const auto it = offscreenTargets.find(off.targetId); it != offscreenTargets.end()) {
+            const PackReader reader{it->second.colors.ofPackPictures(), it->second.colorOutput, off.output};
+            planPackPictures(compositor, off.draws, off.customShaderDraws, reader, offscreenTargets, packPictures,
+                             nextUboSlot);
+        }
+    }
+    for (const PreparedOutput& po : preparedOutputs) {
+        const PackReader reader{po.colors.ofPackPictures(), po.plan->output, po.plan->output};
+        planPackPictures(compositor, po.plan->draws, po.plan->customShaderDraws, reader, offscreenTargets, packPictures,
+                         nextUboSlot);
+    }
+
     if (nextUboSlot > 0) {
         QRhiResourceUpdateBatch* uboBatch = rhi->nextResourceUpdateBatch();
         uboBatch->updateDynamicBuffer(m_ubo.get(), 0, static_cast<quint32>(nextUboSlot * m_uboStride),
@@ -4391,13 +4563,13 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         cb->resourceUpdate(uboBatch);
     }
 
-    std::unordered_map<PooledRenderTarget*, QRhiShaderResourceBindings*> offscreenSrbs;
-    auto srbForOffscreen = [&](PooledRenderTarget* rt) -> QRhiShaderResourceBindings* {
-        if (!rt || !rt->texture) {
+    std::unordered_map<QRhiTexture*, QRhiShaderResourceBindings*> textureSrbs;
+    auto srbForTexture = [&](QRhiTexture* texture) -> QRhiShaderResourceBindings* {
+        if (!texture) {
             return nullptr;
         }
-        auto it = offscreenSrbs.find(rt);
-        if (it != offscreenSrbs.end()) {
+        auto it = textureSrbs.find(texture);
+        if (it != textureSrbs.end()) {
             return it->second;
         }
         const auto uboStages = QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage;
@@ -4405,17 +4577,36 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         srb->setBindings({
             QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, uboStages, m_ubo.get(),
                                                                       sizeof(ColorParamsStd140)),
-            QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage, rt->texture.get(),
+            QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage, texture,
                                                       m_sampler.get()),
         });
         if (!srb->create()) {
             return nullptr;
         }
         QRhiShaderResourceBindings* raw = srb.get();
-        offscreenSrbs[rt] = raw;
+        textureSrbs[texture] = raw;
         m_transientOffscreenSrbs.push_back(std::move(srb));
         return raw;
     };
+
+    const auto encodePackPicture = [&](PackPicture& picture) {
+        QRhiShaderResourceBindings* const srb = picture.source ? srbForTexture(picture.source) : nullptr;
+        if (picture.source && !srb) {
+            return;
+        }
+        PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::PackPicture");
+        const RectI& all = picture.item.dstPixels;
+        cb->beginPass(picture.target, QColor(0, 0, 0, 0), {1.0f, 0});
+        emitDraw(cb, picture.rpDesc, all.width, all.height, picture.draw, srb, all);
+        cb->endPass();
+        picture.isReady = true;
+        ++m_stats.packPictures;
+    };
+    for (PackPicture& picture : packPictures) {
+        if (picture.key.source == PackSource::Surface || picture.key.source == PackSource::External) {
+            encodePackPicture(picture);
+        }
+    }
 
     // Stage 3a: Rebuild stale per-output static-background caches (BACKGROUND + BOTTOM) before
     // offscreen surface-chain passes so tiled/panel surface packs can bind noBlurTex immediately.
@@ -4430,23 +4621,9 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
         StaticBlurCacheEntry& cache = cacheIt->second;
         const QSize outSz(out.pixelWidth, out.pixelHeight);
-        const bool reuseNoBlur = cache.valid && cache.pixelSize == outSz
-            && cache.cachedRevision == out.staticBlurCacheRevision && out.staticBackdropDraws.empty();
-        if (!reuseNoBlur) {
-            QColor bgClear =
-                QColor::fromRgbF(out.backgroundColor[0], out.backgroundColor[1], out.backgroundColor[2], 1.0f);
-            if (po.effectiveHdr) {
-                const float lr = srgbToLinearScalar(out.backgroundColor[0]);
-                const float lg = srgbToLinearScalar(out.backgroundColor[1]);
-                const float lb = srgbToLinearScalar(out.backgroundColor[2]);
-                const std::array<float, 12> m = computePrimariesMatrixStd140(namedPrimariesCoords(ColorPrimaries::Srgb),
-                                                                             out.colorDescription.primariesCoords);
-                bgClear = QColor::fromRgbF(std::max(0.0f, m[0] * lr + m[4] * lg + m[8] * lb),
-                                           std::max(0.0f, m[1] * lr + m[5] * lg + m[9] * lb),
-                                           std::max(0.0f, m[2] * lr + m[6] * lg + m[10] * lb), 1.0f);
-            }
+        if (!po.reuseStaticNoBlur) {
             PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::StaticBackdrop");
-            cb->beginPass(cache.noBlurRt.get(), bgClear, {1.0f, 0});
+            cb->beginPass(cache.noBlurRt.get(), backgroundIn(out, po.colors), {1.0f, 0});
             const RectI fullScissor{0, 0, out.pixelWidth, out.pixelHeight};
             for (const auto& spd : po.staticBackdropPrepared) {
                 emitDraw(cb, cache.noBlurRpDesc.get(), out.pixelWidth, out.pixelHeight, spd, nullptr, fullScissor);
@@ -4474,16 +4651,73 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
     }
 
-    auto makeCustomLookup = [&](OutputId outForBackdrop) {
+    for (PackPicture& picture : packPictures) {
+        if (picture.key.source != PackSource::StaticBackdrop && picture.key.source != PackSource::StaticBlur) {
+            continue;
+        }
+        const auto cache = m_staticBlurCaches.find(picture.staticCacheOutput);
+        if (cache == m_staticBlurCaches.end() || !cache->second.valid) {
+            continue;
+        }
+        encodePackPicture(picture);
+        if (picture.isReady) {
+            cache->second.copyForPacks(picture.key.source).contentSerial = cache->second.contentSerial;
+        }
+    }
+
+    auto makeCustomLookup = [&](const PackReader& packReader) {
         struct LookupCtx
         {
             Renderer* renderer = nullptr;
             const Compositor* compositor = nullptr;
-            const std::unordered_map<std::uint32_t, PooledRenderTarget*>* offscreenTargets = nullptr;
-            OutputId outputId;
+            const OffscreenTargets* offscreenTargets = nullptr;
+            const PackPictures* pictures = nullptr;
+            PackReader reader;
+            OutputId outputId; ///< Of the backdrop
+
+            /// The converted picture, if the pack cannot read the texture itself.
+            [[nodiscard]] bool findConverted(PackSource source, std::uint64_t id, QRhiTexture** outTex,
+                                             QRhiSampler** outSampler) const
+            {
+                const auto find = [&](OutputId colors) {
+                    return std::ranges::find_if(*pictures, [&](const PackPicture& picture) {
+                        return picture.isReady && picture.key == PackPictureKey{source, id, colors};
+                    });
+                };
+                auto it = reader.colors.isWide() ? find(reader.colorOutput) : pictures->end();
+                if (it == pictures->end()) {
+                    it = find(OutputId{}); // sRGB, which each reader can take
+                }
+                if (it == pictures->end()) {
+                    return false;
+                }
+                *outTex = it->texture;
+                *outSampler = renderer->m_sampler.get();
+                return true;
+            }
+
+            /// The static backdrop or its blur. The cache of an HDR output has a copy for the packs.
+            [[nodiscard]] bool findStatic(PackSource source, QRhiTexture** outTex, QRhiSampler** outSampler) const
+            {
+                const auto it = renderer->m_staticBlurCaches.find(outputId);
+                if (!outputId.isValid() || it == renderer->m_staticBlurCaches.end() || !it->second.valid) {
+                    return false;
+                }
+                StaticBlurCacheEntry& cache = it->second;
+                const bool isBlur = source == PackSource::StaticBlur;
+                if (isBlur && cache.cachedRadiusPx == 0) {
+                    return false;
+                }
+                const StaticBlurCacheEntry::PackCopy& copy = cache.copyForPacks(source);
+                *outTex = !cache.colors.isLinear()              ? (isBlur ? cache.blurTex : cache.noBlurTex).get()
+                    : copy.contentSerial == cache.contentSerial ? copy.texture.get()
+                                                                : nullptr;
+                *outSampler = renderer->m_sampler.get();
+                return *outTex != nullptr;
+            }
         };
         return std::pair<LookupCtx, CustomTextureLookup>{
-            LookupCtx{this, &compositor, &offscreenTargets, outForBackdrop},
+            LookupCtx{this, &compositor, &offscreenTargets, &packPictures, packReader, packReader.backdropOutput},
             CustomTextureLookup{
                 nullptr,
                 [](void* ud, SurfaceId surfId, BufferId bufId, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
@@ -4491,6 +4725,9 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     Renderer* const self = ctx ? ctx->renderer : nullptr;
                     if (!self || !outTex || !outSampler) {
                         return false;
+                    }
+                    if (ctx->findConverted(PackSource::Surface, surfId.raw, outTex, outSampler)) {
+                        return true;
                     }
                     if (bufId.isValid()) {
                         if (ClientDmabufPool::ImportedEntry* dm = self->m_dmabufPool.entry(bufId);
@@ -4516,9 +4753,12 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     if (!self || !outTex || !outSampler) {
                         return false;
                     }
-                    if (const auto eit = self->m_externalTextures.find(extId);
-                        eit != self->m_externalTextures.end() && eit->second.texture) {
-                        *outTex = eit->second.texture;
+                    if (ctx->findConverted(PackSource::External, extId, outTex, outSampler)) {
+                        return true;
+                    }
+                    if (const ExternalPicture picture = self->externalPictureFor(extId, ctx->reader.colors);
+                        picture.entry && picture.entry->texture) {
+                        *outTex = picture.entry->texture;
                         *outSampler = self->m_sampler.get();
                         return true;
                     }
@@ -4529,9 +4769,12 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     if (!ctx || !ctx->renderer || !ctx->offscreenTargets || !outTex || !outSampler) {
                         return false;
                     }
+                    if (ctx->findConverted(PackSource::Offscreen, targetId, outTex, outSampler)) {
+                        return true;
+                    }
                     if (const auto oit = ctx->offscreenTargets->find(targetId);
-                        oit != ctx->offscreenTargets->end() && oit->second && oit->second->texture) {
-                        *outTex = oit->second->texture.get();
+                        oit != ctx->offscreenTargets->end() && oit->second.rt->texture) {
+                        *outTex = oit->second.rt->texture.get();
                         *outSampler = ctx->renderer->m_sampler.get();
                         return true;
                     }
@@ -4542,32 +4785,14 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     if (!ctx || !ctx->renderer || !outTex || !outSampler) {
                         return false;
                     }
-                    if (ctx->outputId.isValid()) {
-                        if (const auto cit = ctx->renderer->m_staticBlurCaches.find(ctx->outputId);
-                            cit != ctx->renderer->m_staticBlurCaches.end() && cit->second.valid
-                            && cit->second.noBlurTex) {
-                            *outTex = cit->second.noBlurTex.get();
-                            *outSampler = ctx->renderer->m_sampler.get();
-                            return true;
-                        }
-                    }
-                    return false;
+                    return ctx->findStatic(PackSource::StaticBackdrop, outTex, outSampler);
                 },
                 [](void* ud, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
                     auto* ctx = static_cast<LookupCtx*>(ud);
                     if (!ctx || !ctx->renderer || !outTex || !outSampler) {
                         return false;
                     }
-                    if (ctx->outputId.isValid()) {
-                        if (const auto cit = ctx->renderer->m_staticBlurCaches.find(ctx->outputId);
-                            cit != ctx->renderer->m_staticBlurCaches.end() && cit->second.valid && cit->second.blurTex
-                            && cit->second.cachedRadiusPx > 0) {
-                            *outTex = cit->second.blurTex.get();
-                            *outSampler = ctx->renderer->m_sampler.get();
-                            return true;
-                        }
-                    }
-                    return false;
+                    return ctx->findStatic(PackSource::StaticBlur, outTex, outSampler);
                 },
                 [](void* ud, std::uint32_t shape, double scale, QRhiTexture** outTex,
                    QRhiSampler** outSampler) -> bool {
@@ -4594,21 +4819,23 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
     for (const std::size_t p : offscreenOrder) {
         const auto& off = plan.offscreenPasses[p];
         auto it = offscreenTargets.find(off.targetId);
-        if (it == offscreenTargets.end() || !it->second || !it->second->renderTarget) {
+        if (it == offscreenTargets.end() || !it->second.rt->renderTarget) {
             if (off.copyToExternalTextureId != 0) {
                 allOffscreenCopiesOk = false;
             }
             continue;
         }
-        PooledRenderTarget* rt = it->second;
+        PooledRenderTarget* rt = it->second.rt;
+        const TargetColors& colors = it->second.colors;
         if (!off.customShaderDraws.empty()) {
-            auto [offLookupCtx, offTexLookup] = makeCustomLookup(off.output);
+            auto [offLookupCtx, offTexLookup] =
+                makeCustomLookup(PackReader{colors.ofPackPictures(), it->second.colorOutput, off.output});
             offTexLookup.userData = &offLookupCtx;
             (void)m_customShaders.prepareOffscreenDraws(off, cb, rt->renderTarget.get(), rt->renderPassDesc.get(),
-                                                        offTexLookup, m_frameSerial);
+                                                        packOutputColor(colors), offTexLookup, m_frameSerial);
         }
-        const QColor clearCol =
-            QColor::fromRgbF(off.clearColor[0], off.clearColor[1], off.clearColor[2], off.clearColor[3]);
+        const std::array<float, 4> clear = colorInTarget(off.clearColor, colors);
+        const QColor clearCol = QColor::fromRgbF(clear[0], clear[1], clear[2], clear[3]);
         {
             encodeCrossfades(cb, offscreenCrossfades[p], QSize(off.pixelWidth, off.pixelHeight));
             PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::OffscreenPass");
@@ -4621,7 +4848,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                                                          croppedTo(*pd.item, fullScissor));
                     continue;
                 }
-                QRhiShaderResourceBindings* overrideSrb = pd.offscreenSrc ? srbForOffscreen(pd.offscreenSrc) : nullptr;
+                QRhiShaderResourceBindings* overrideSrb =
+                    pd.offscreenSrc ? srbForTexture(pd.offscreenSrc->texture.get()) : nullptr;
                 if (pd.item->op == DrawOpKind::WobblySurface && !pd.useYuvShader && !pd.useColorShader) {
                     overrideSrb = makeWobblySrb(pd);
                     if (!overrideSrb) {
@@ -4632,13 +4860,19 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             }
             cb->endPass();
         }
+        for (PackPicture& picture : packPictures) {
+            if (picture.key.source == PackSource::Offscreen && picture.key.id == off.targetId) {
+                encodePackPicture(picture);
+            }
+        }
 
         if (off.copyToExternalTextureId != 0) {
             bool copiedThisPass = false;
             if (rt->texture) {
                 if (const auto eit = m_externalTextures.find(off.copyToExternalTextureId);
                     eit != m_externalTextures.end() && eit->second.texture
-                    && eit->second.texture->pixelSize() == rt->texture->pixelSize()) {
+                    && eit->second.texture->pixelSize() == rt->texture->pixelSize()
+                    && eit->second.texture->format() == rt->texture->format()) {
                     if (QRhiResourceUpdateBatch* copyBatch = rhi->nextResourceUpdateBatch()) {
                         copyBatch->copyTexture(eit->second.texture, rt->texture.get());
                         cb->resourceUpdate(copyBatch);
@@ -4729,16 +4963,9 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         QRhiTexture* const sceneTex = useIntermediateScene ? intermediateRt->texture.get() : po.target.texture();
         QColor passClear(0, 0, 0, 0);
         if (useHdrEncodePass) {
-            const float lr = srgbToLinearScalar(out.backgroundColor[0]);
-            const float lg = srgbToLinearScalar(out.backgroundColor[1]);
-            const float lb = srgbToLinearScalar(out.backgroundColor[2]);
-            const std::array<float, 12> m = computePrimariesMatrixStd140(namedPrimariesCoords(ColorPrimaries::Srgb),
-                                                                         out.colorDescription.primariesCoords);
-            passClear = QColor::fromRgbF(std::max(0.0f, m[0] * lr + m[4] * lg + m[8] * lb),
-                                         std::max(0.0f, m[1] * lr + m[5] * lg + m[9] * lb),
-                                         std::max(0.0f, m[2] * lr + m[6] * lg + m[10] * lb), 1.0f);
+            passClear = backgroundIn(out, po.colors);
         } else if (useGammaPass || useZoomPass || useDepthBlitPass) {
-            passClear = QColor::fromRgbF(out.backgroundColor[0], out.backgroundColor[1], out.backgroundColor[2], 1.0f);
+            passClear = backgroundIn(out, po.colors);
         }
 
         // Save blurPaddingPx before rendering expanded live-blur backdrop (skipped when full output is damaged
@@ -4755,10 +4982,11 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
 
         if (!out.customShaderDraws.empty()) {
-            auto [lookupCtx, texLookup] = makeCustomLookup(out.output);
+            auto [lookupCtx, texLookup] =
+                makeCustomLookup(PackReader{po.colors.ofPackPictures(), out.output, out.output});
             texLookup.userData = &lookupCtx;
-            (void)m_customShaders.prepareFrameDraws(out, cb, sceneRt, sceneRpDesc,
-                                                    packOutputColor(out, po.effectiveHdr), texLookup, m_frameSerial);
+            (void)m_customShaders.prepareFrameDraws(out, cb, sceneRt, sceneRpDesc, packOutputColor(po.colors),
+                                                    texLookup, m_frameSerial);
         }
 
         encodeCrossfades(cb, po.crossfades, QSize(out.pixelWidth, out.pixelHeight));
@@ -4925,7 +5153,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     continue;
                 }
 
-                QRhiShaderResourceBindings* overrideSrb = pd.offscreenSrc ? srbForOffscreen(pd.offscreenSrc) : nullptr;
+                QRhiShaderResourceBindings* overrideSrb =
+                    pd.offscreenSrc ? srbForTexture(pd.offscreenSrc->texture.get()) : nullptr;
                 if (pd.item->op == DrawOpKind::WobblySurface && !pd.useYuvShader && !pd.useColorShader) {
                     overrideSrb = makeWobblySrb(pd);
                     if (!overrideSrb) {
@@ -7005,13 +7234,6 @@ PooledRenderTarget* Renderer::renderViewOffscreenToTarget(Compositor& compositor
         }
     }
 
-    OutputFramePlan capSdrPlan(std::pmr::get_default_resource());
-    capSdrPlan.pixelWidth = width;
-    capSdrPlan.pixelHeight = height;
-    capSdrPlan.hdrEnabled = false;
-    capSdrPlan.sdrBrightnessNits = kDefaultSdrBrightnessNits;
-    capSdrPlan.colorDescription = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
-
     std::uint32_t nextUboSlot = 0;
     std::vector<PreparedDraw> prepared;
     prepared.reserve(items.size());
@@ -7019,55 +7241,10 @@ PooledRenderTarget* Renderer::renderViewOffscreenToTarget(Compositor& compositor
         PreparedDraw pd;
         pd.item = &item;
         pd.blendEnabled = !item.opaque || item.opacity < 0.999f || hasRoundedCorners(item.cornerRadiiPx);
-        if (item.op == DrawOpKind::TexturedSurface) {
-            if (ClientDmabufPool::ImportedEntry* dmabuf =
-                    item.buffer.isValid() ? m_dmabufPool.entry(item.buffer) : nullptr) {
-                if (!dmabuf->acquired) {
-                    continue;
-                }
-                if (dmabuf->isYuv) {
-                    if (!ensureDmabufYuvSrb(*dmabuf)) {
-                        continue;
-                    }
-                    pd.useYuvShader = true;
-                } else if (!ensureDmabufSrb(*dmabuf)) {
-                    continue;
-                }
-                pd.dmabufTex = dmabuf;
-            } else {
-                const BufferHot* const bh = item.buffer.isValid() ? compositor.buffers().hot(item.buffer) : nullptr;
-                if (bh && bh->isDmabuf) {
-                    continue;
-                }
-                auto sit = m_surfaceTextures.find(item.surface);
-                if (sit == m_surfaceTextures.end() || !ensureSurfaceSrb(sit->second)) {
-                    continue;
-                }
-                pd.surfaceTex = &sit->second;
-            }
+        if (item.op == DrawOpKind::TexturedSurface && !bindClientTexture(compositor, item, pd)) {
+            continue;
         }
-        const bool wantColor = !pd.useYuvShader && item.op == DrawOpKind::TexturedSurface
-            && ((item.hasColorDescription && !item.colorDescription.isDefaultSrgb())
-                || item.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical);
-        const std::uint32_t slot = nextUboSlot++;
-        if (pd.useYuvShader || wantColor) {
-            pd.useColorShader = wantColor;
-            ColorParamsStd140 cParams{};
-            fillColorParams(item, capSdrPlan, width, height, pd.useYuvShader, cParams,
-                            pd.dmabufTex ? pd.dmabufTex->width : 0, pd.dmabufTex ? pd.dmabufTex->height : 0);
-            std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &cParams, sizeof(cParams));
-        } else {
-            QuadDrawItem uboItem = item;
-            if (uboItem.op == DrawOpKind::SolidRect
-                && (uboItem.hasColorDescription
-                    || uboItem.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical)) {
-                uboItem.colorRgba = convertSolidColorForOutput(uboItem, capSdrPlan, /*effectiveHdr=*/false);
-            }
-            QuadParamsStd140 qParams{};
-            fillQuadParams(uboItem, width, height, qParams);
-            std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &qParams, sizeof(qParams));
-        }
-        pd.uboSlot = slot;
+        pushFlatDraw(item, nullptr, TargetColors{}, QSize(width, height), pd, nextUboSlot);
         prepared.push_back(pd);
     }
 
@@ -7260,14 +7437,8 @@ bool Renderer::renderDmabufTextureToRgba(ClientDmabufPool::ImportedEntry& entry,
     if (entry.isYuv || needsColorShader) {
         pd.useYuvShader = entry.isYuv;
         pd.useColorShader = !entry.isYuv && needsColorShader;
-        OutputFramePlan dummyPlan(std::pmr::get_default_resource());
-        dummyPlan.pixelWidth = width;
-        dummyPlan.pixelHeight = height;
-        dummyPlan.hdrEnabled = false;
-        dummyPlan.sdrBrightnessNits = kDefaultSdrBrightnessNits;
-        dummyPlan.colorDescription = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
         ColorParamsStd140 cParams{};
-        fillColorParams(item, dummyPlan, width, height, entry.isYuv, cParams, entry.width, entry.height);
+        fillColorParams(item, TargetColors{}, width, height, entry.isYuv, cParams, entry.width, entry.height);
         std::memcpy(m_uboStaging.data(), &cParams, sizeof(cParams));
     } else {
         QuadParamsStd140 qParams{};

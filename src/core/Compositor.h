@@ -3345,6 +3345,9 @@ public:
     /// Populate BACKGROUND + BOTTOM draws for @p outputId (called by Renderer only on cache miss).
     void buildStaticBackdropDraws(OutputId outputId, FrameArena& arena,
                                   std::pmr::vector<QuadDrawItem>& outDraws) const noexcept;
+    /// True if the static backdrop of @p outputId has a surface with colors that sRGB cannot hold. The answer stays
+    /// the same while staticBackdropRevision() does.
+    [[nodiscard]] bool hasWideStaticBackdrop(OutputId outputId) const;
 
     /// Build a multi-pass FramePlan for an active workspace stream (overview or switch slide).
     /// An accent edge around @p target in the overview.

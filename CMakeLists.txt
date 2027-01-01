@@ -630,6 +630,7 @@ add_library(phosphor_gpu STATIC
     src/gpu/outputrecorder.cpp
     src/gpu/PixelReadback.h
     src/gpu/pixelreadback.cpp
+    src/gpu/TargetColors.h
     src/gpu/Renderer.h
     src/gpu/renderer.cpp
 )

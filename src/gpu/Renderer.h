@@ -14,6 +14,7 @@
 #include <gpu/OutputRecorder.h>
 #include <gpu/RenderTargetPool.h>
 #include <gpu/SecondaryGpuBlitter.h>
+#include <gpu/TargetColors.h>
 
 #include <QImage>
 #include <QVector>
@@ -22,6 +23,7 @@
 #include <rhi/qshader.h>
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <span>
@@ -77,6 +79,7 @@ struct RendererStats
     std::uint64_t wobblyDraws = 0;
     std::uint64_t hdrFramesRendered = 0;
     std::uint64_t colorManagedDraws = 0;
+    std::uint64_t packPictures = 0; ///< Render passes that make a picture that a shader pack can read
     std::uint64_t yuvDraws = 0;
     std::uint64_t overlayPlaneFrames = 0;
     std::uint64_t secondaryGpuBlitFrames = 0;
@@ -184,8 +187,16 @@ public:
     [[nodiscard]] bool recoverFromDeviceLoss(Compositor& compositor);
     /// Register a host-owned QRhiTexture (such as an offscreen QQuickRenderControl
     /// overlay target) for sampling by DrawOpKind::ExternalTexture scene nodes.
-    /// Returns a monotonic non-zero external texture ID (0 if uninitialized).
-    [[nodiscard]] std::uint64_t registerExternalTexture(QRhiTexture* texture, bool yInverted = false);
+    /// Returns a monotonic non-zero external texture ID (0 if uninitialized). @p color says what the pixels are.
+    /// Without it, they are sRGB.
+    [[nodiscard]] std::uint64_t registerExternalTexture(QRhiTexture* texture, bool yInverted = false,
+                                                        std::optional<ColorImageDescription> color = std::nullopt);
+    /// The same picture as the one of @p id, with colors that sRGB cannot hold. An HDR output draws it in place of the
+    /// sRGB one. The renderer owns @p texture until the ID goes away.
+    void addWidePicture(std::uint64_t id, std::unique_ptr<QRhiTexture> texture, bool yInverted,
+                        const ColorImageDescription& color);
+    /// True if an HDR output can get colors from the texture that sRGB cannot hold.
+    [[nodiscard]] bool externalTextureHasWideColors(std::uint64_t id) const noexcept;
     void updateExternalTexture(std::uint64_t id, QRhiTexture* texture, bool yInverted = false);
     void unregisterExternalTexture(std::uint64_t id);
 
@@ -457,8 +468,9 @@ private:
         float colorRgba[4];
         float cornerRadiiPx[4];
         std::int32_t flags[4];
+        float primaries[3][4]; ///< From sRGB to the primaries of a linear target
     };
-    static_assert(sizeof(Quad3DParamsStd140) == 176);
+    static_assert(sizeof(Quad3DParamsStd140) == 224);
 
     enum class PipelineKind : std::uint8_t {
         Solid = 0,
@@ -477,6 +489,15 @@ private:
         Quad3DNoCull = 13,
     };
 
+    /// What a pack reads.
+    enum class PackSource : std::uint8_t {
+        Surface = 0,
+        External = 1,
+        Offscreen = 2,
+        StaticBackdrop = 3,
+        StaticBlur = 4,
+    };
+
     struct StaticBlurCacheEntry
     {
         std::unique_ptr<QRhiTexture> noBlurTex;
@@ -491,6 +512,25 @@ private:
         std::uint16_t cachedRadiusPx = 0;
         long settingsRadiusPx = 0; ///< The blur radius of the settings when the cache was made
         bool valid = false;
+
+        /// A pack cannot read the linear cache of an HDR output. It gets a copy, which stays until the cache changes.
+        struct PackCopy
+        {
+            std::unique_ptr<QRhiTexture> texture;
+            std::unique_ptr<QRhiRenderPassDescriptor> rpDesc;
+            std::unique_ptr<QRhiTextureRenderTarget> target;
+            std::uint64_t contentSerial = 0; ///< Of the cache when the copy was made
+        };
+        PackCopy noBlurForPacks;
+        PackCopy blurForPacks;
+        std::uint64_t contentSerial = 0; ///< Counts the rebuilds
+        TargetColors colors;
+        bool hasWideContent = false; ///< A surface in the cache has colors that sRGB cannot hold
+
+        [[nodiscard]] PackCopy& copyForPacks(PackSource source) noexcept
+        {
+            return source == PackSource::StaticBlur ? blurForPacks : noBlurForPacks;
+        }
 
         /// Whether the cache can serve a frame that asks for @p radiusPx. A frame asks only for what its damage
         /// touches, so one that asks for less uses the wider blur. Else two users with different radii would make the
@@ -542,14 +582,24 @@ private:
         std::unique_ptr<QRhiShaderResourceBindings> srb;
         std::uint64_t srbUboGeneration = 0;
         bool yInverted = false;
+        std::optional<ColorImageDescription> color; ///< Of the pixels. Nothing stands for sRGB.
+        /// How the pixels of a raw copy of a client buffer differ from premultiplied RGBA. The draws of such a copy
+        /// have the flags already, so only the pictures for packs use them.
+        QuadFormatFlags formatFlags = QuadFormatFlags::None;
     };
 
-    /// The same picture as a snapshot, but with the colors that sRGB cannot hold. Only an HDR scene draws it.
+    /// The picture of an external texture that fits one target best.
+    struct ExternalPicture
+    {
+        ExternalTextureEntry* entry = nullptr;
+        const ColorImageDescription* color = nullptr; ///< Null for sRGB
+    };
+
+    /// See addWidePicture().
     struct WidePicture
     {
         std::unique_ptr<QRhiTexture> texture;
         ExternalTextureEntry entry;
-        ColorImageDescription color; ///< Linear light, multiplied by the alpha
     };
 
     /// What a draw does with the pixels below it.
@@ -600,6 +650,54 @@ private:
         bool quad3dBackfaceCull = true;
         bool useWhiteFallback = false;
     };
+
+    /// The target of an offscreen pass in this frame.
+    struct OffscreenTarget
+    {
+        PooledRenderTarget* rt = nullptr;
+        TargetColors colors;
+        OutputId colorOutput; ///< The output that the colors are for
+        std::optional<ColorImageDescription> description; ///< Of the pixels. Nothing stands for sRGB.
+
+        [[nodiscard]] const ColorImageDescription* source() const noexcept
+        {
+            return description ? &*description : nullptr;
+        }
+    };
+    using OffscreenTargets = std::unordered_map<std::uint32_t, OffscreenTarget>; ///< By the ID in the plan
+
+    /// The pass that a pack draws into, as far as it decides what the pack reads.
+    struct PackReader
+    {
+        TargetColors colors; ///< Of the pictures that the pack gets
+        OutputId colorOutput;
+        OutputId backdropOutput;
+    };
+
+    struct PackPictureKey
+    {
+        PackSource source = PackSource::Surface;
+        std::uint64_t id = 0;
+        OutputId colors; ///< The HDR output that the picture is for. Invalid for an sRGB picture.
+
+        [[nodiscard]] bool operator==(const PackPictureKey&) const noexcept = default;
+    };
+
+    /// A picture that a pack reads in place of a texture with another encoding or format. It lives for one frame, but
+    /// the target of a static backdrop stays in its cache.
+    struct PackPicture
+    {
+        PackPictureKey key;
+        OutputId staticCacheOutput; ///< Only for a static backdrop
+        QuadDrawItem item;
+        PreparedDraw draw;
+        QRhiTexture* source = nullptr; ///< Null when the draw has the texture of a window
+        QRhiTexture* texture = nullptr;
+        QRhiTextureRenderTarget* target = nullptr;
+        QRhiRenderPassDescriptor* rpDesc = nullptr;
+        bool isReady = false;
+    };
+    using PackPictures = std::deque<PackPicture>; ///< The draws point at their items, so no picture moves.
 
     /// Where the pixels of a target are in a layer.
     struct LayerPlace
@@ -735,6 +833,22 @@ private:
     [[nodiscard]] bool ensureStaticBlurCacheTargets(StaticBlurCacheEntry& cache, const QSize& size,
                                                     QRhiTexture::Format format);
     void releaseStaticBlurCache(StaticBlurCacheEntry& cache);
+    [[nodiscard]] bool ensurePackCopy(StaticBlurCacheEntry::PackCopy& copy, const QSize& size,
+                                      QRhiTexture::Format format);
+    void releasePackCopy(StaticBlurCacheEntry::PackCopy& copy);
+    /// Notes the format and the colors of a raw copy of the buffer of @p surface.
+    void describeRawSnapshot(std::uint64_t id, const Compositor& compositor, SurfaceId surface);
+    [[nodiscard]] ExternalPicture externalPictureFor(std::uint64_t id, const TargetColors& target);
+    /// Gives @p draw the texture of the client buffer of @p item. False when there is none.
+    [[nodiscard]] bool bindClientTexture(const Compositor& compositor, const QuadDrawItem& item, PreparedDraw& draw);
+    /// Writes the uniforms of a flat draw that converts its pixels to @p target, and picks the shader. @p source says
+    /// what the pixels are when @p item does not.
+    void pushFlatDraw(QuadDrawItem item, const ColorImageDescription* source, const TargetColors& target,
+                      const QSize& targetSize, PreparedDraw& draw, std::uint32_t& nextUboSlot);
+    /// Adds the pictures that the packs of one pass need to @p pictures, with their uniforms.
+    void planPackPictures(const Compositor& compositor, std::span<const QuadDrawItem> draws,
+                          std::span<const CustomShaderDrawData> customDraws, const PackReader& reader,
+                          const OffscreenTargets& offscreenTargets, PackPictures& pictures, std::uint32_t& nextUboSlot);
     [[nodiscard]] bool encodeKawaseChain(QRhiCommandBuffer* cb, QRhiTexture* srcTex, QRhiTextureRenderTarget* dstRt,
                                          QRhiRenderPassDescriptor* dstRpDesc, const QSize& fullSize,
                                          std::uint32_t passCount, std::uint32_t firstUboSlot);
@@ -748,6 +862,9 @@ private:
     [[nodiscard]] std::uint32_t pushDepthUbo(Quad3DParamsStd140 params, std::uint32_t& nextUboSlot);
     void fillQuad3DParams(const QuadDrawItem& item, const Quad3DData& data, std::int32_t rtWidth, std::int32_t rtHeight,
                           Quad3DParamsStd140& outParams) const noexcept;
+    /// Tells the shader of a tilted draw how to get from the pixels of @p source to @p target.
+    void setQuad3DColors(const ColorImageDescription* source, const TargetColors& target,
+                         Quad3DParamsStd140& params) const noexcept;
     static std::uint64_t handleCaptureViewSnapshot(void* userData, ViewId viewId);
     static void handleReleaseSnapshot(void* userData, std::uint64_t textureId);
     static bool handleCaptureViewComposite(void* userData, ViewId viewId, SnapshotCaptureFlags flags,
@@ -802,7 +919,7 @@ private:
                                          std::uint64_t releasePoint, bool releaseOwnership);
     void fillQuadParams(const QuadDrawItem& item, std::int32_t rtWidth, std::int32_t rtHeight,
                         QuadParamsStd140& outParams) const noexcept;
-    void fillColorParams(const QuadDrawItem& item, const OutputFramePlan& outPlan, std::int32_t rtWidth,
+    void fillColorParams(const QuadDrawItem& item, const TargetColors& target, std::int32_t rtWidth,
                          std::int32_t rtHeight, bool isYuv, ColorParamsStd140& outParams, std::int32_t bufferWidth = 0,
                          std::int32_t bufferHeight = 0) const noexcept;
     void fillHdrEncodeParams(const OutputFramePlan& outPlan, bool encodeToSrgbCapture, bool swizzleRb,
@@ -821,10 +938,11 @@ private:
                                                         std::span<const QuadDrawItem> draws,
                                                         std::span<const WobblyMeshPixels> meshes,
                                                         const QSize& targetSize, const RectI& clip, OutputId output,
-                                                        bool isHdr);
+                                                        const TargetColors& target);
     /// Moves the draws of each crossfade that has a layer out of @p draws. One draw of the layer takes their place.
     void takeCrossfadeDraws(std::vector<Crossfade>& crossfades, std::vector<PreparedDraw>& draws,
-                            std::span<const Quad3DData> tilts, const QSize& targetSize, std::uint32_t& nextUboSlot);
+                            std::span<const Quad3DData> tilts, const QSize& targetSize, const TargetColors& target,
+                            std::uint32_t& nextUboSlot);
     /// Mixes the pictures in the layers. Call it between two render passes.
     void encodeCrossfades(QRhiCommandBuffer* cb, const std::vector<Crossfade>& crossfades, const QSize& targetSize);
     [[nodiscard]] std::uint32_t submitFramePlan(Compositor& compositor, const FramePlan& plan,

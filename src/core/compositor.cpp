@@ -23581,6 +23581,7 @@ bool Compositor::setOutputHdr(OutputId id, bool enabled)
 
     oh->hdrEnabled = enabled;
     oh->colorDescription = nextDesc;
+    markStaticBackdropDirty();
     m_wpColorManagement.notifyOutputImageDescriptionChanged(id, nextDesc.identity);
     m_outputManager.notifyOutputUpdated(id);
     invalidateOutputBuffers(id);
@@ -23613,6 +23614,7 @@ bool Compositor::setOutputSdrBrightness(OutputId id, float nits)
         ? makeHdrPqImageDescription(oh->hdrMaxLuminanceNits, oh->hdrMaxFallNits, oh->hdrMinLuminanceNits, clamped,
                                     m_wpColorManagement.allocateIdentity())
         : makeDefaultSdrImageDescription(clamped, m_wpColorManagement.allocateIdentity());
+    markStaticBackdropDirty();
     const bool drmMetadataChanged = prevDesc.maxCll != oh->colorDescription.maxCll
         || prevDesc.maxFall != oh->colorDescription.maxFall
         || std::abs(prevDesc.masteringMaxLuminanceNits - oh->colorDescription.masteringMaxLuminanceNits) > 1e-3f

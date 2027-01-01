@@ -468,6 +468,12 @@ struct QuadDrawItem
     float crossfadeProgress = 1.0f; ///< The share of the new picture, from 0 to 1
 };
 
+/// True for the colors that an sRGB picture cannot hold.
+[[nodiscard]] inline bool hasWideColors(const QuadDrawItem& item) noexcept
+{
+    return item.hasColorDescription && !item.colorDescription.isDefaultSrgb();
+}
+
 /// The parts of a texture that keep their size while the rest stretches, in logical pixels from each edge.
 struct StretchMargins
 {
@@ -563,12 +569,23 @@ enum class PassStageKind : std::uint8_t {
     Custom = 6,
 };
 
+/// What the pixels of an offscreen pass hold. The two wide kinds need an HDR output, and a pass for another output
+/// is sRGB.
+enum class PassColors : std::uint8_t {
+    Srgb = 0,
+    /// sRGB values with highlights above 1, and below 0 for the colors outside sRGB. A pack can read these pixels.
+    ExtendedSrgb = 1,
+    Scene = 2, ///< The linear light of the scene of the output
+};
+
 /// Offscreen pass entry in the frame graph (runs before output passes).
 struct OffscreenPassPlan
 {
     static constexpr std::size_t kMaxExplicitDependencies = 8;
 
     OutputId output;
+    PassColors colors = PassColors::Srgb;
+    OutputId colorOutput; ///< The HDR output that the colors are for, when it is not @ref output
     /// Optional scene node for per-(node, output) mixed-DPI render target cache keying.
     NodeId cacheNode;
     std::uint32_t targetId = 0;

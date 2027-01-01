@@ -1623,6 +1623,19 @@ void Phase13bHdrColorYuvTest::multiPlaneYuvDmabufRendering()
         comp.clearViewTransform3D(tilt.view);
     }
 
+    // The views of the desktop build their own draws. A strip that does not scroll shows the window at its place.
+    {
+        StripScrollState strip;
+        strip.active = true;
+        comp.setOutputStripScrollState(outId, strip);
+        QVERIFY(comp.activeStripScrollForOutput(outId) != nullptr);
+        renderer.renderFrame(comp, 32, /*forceRenderAll=*/true);
+        QImage inStrip;
+        QVERIFY(renderer.captureOutput(comp, outId, inStrip));
+        QVERIFY2(inStrip.pixel(32, 32) == gPx, qPrintable(QColor(inStrip.pixel(32, 32)).name()));
+        comp.setOutputStripScrollState(outId, StripScrollState{});
+    }
+
     // Also test 10-bit P010 BT.709 limited-range pure red (R=1, G=0, B=0) when R16/RG16 dmabuf import is supported.
     if (hasP010) {
         // 10-bit BT.709 limited red: Y = 64 + round(876*0.2126)=250, Cb = 512 - round(448*0.2126/0.9278)=409, Cr = 960.

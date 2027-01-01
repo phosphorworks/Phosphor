@@ -93,6 +93,38 @@ constexpr float kOverviewDesktopAlpha = 0.94f;
     return item;
 }
 
+/// The part of its buffer that the client shows.
+[[nodiscard]] std::array<float, 4> clientSourceUv(const CommittedSurfaceHot& committed) noexcept
+{
+    if (!committed.hasViewportSource || committed.bufferWidth <= 0 || committed.bufferHeight <= 0) {
+        return {0.0f, 0.0f, 1.0f, 1.0f};
+    }
+    const double scale = static_cast<double>(std::max<std::int32_t>(1, committed.bufferScale));
+    double width = static_cast<double>(committed.bufferWidth) / scale;
+    double height = static_cast<double>(committed.bufferHeight) / scale;
+    if (committed.bufferTransform == WL_OUTPUT_TRANSFORM_90 || committed.bufferTransform == WL_OUTPUT_TRANSFORM_270
+        || committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_90
+        || committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_270) {
+        std::swap(width, height);
+    }
+    return {
+        static_cast<float>(committed.viewportSrcX / width),
+        static_cast<float>(committed.viewportSrcY / height),
+        static_cast<float>((committed.viewportSrcX + committed.viewportSrcW) / width),
+        static_cast<float>((committed.viewportSrcY + committed.viewportSrcH) / height),
+    };
+}
+
+/// What the client says about the colors of its pixels.
+void takeClientColors(QuadDrawItem& item, const CommittedSurfaceHot& committed) noexcept
+{
+    item.hasColorDescription = committed.hasColorDescription;
+    item.colorDescription = committed.colorDescription;
+    item.renderIntent = committed.renderIntent;
+    item.colorRepresentation = committed.colorRepresentation;
+    item.drmFormat = committed.isDmabuf ? committed.drmFormat : 0; // Says where the planes of YUV are
+}
+
 void appendDrawEntryScaled(const Compositor& compositor, const DrawListEntry& e, const RectI& outputBounds,
                            double effScale, bool analyticShadows, std::pmr::vector<QuadDrawItem>& outDraws) noexcept
 {
@@ -117,6 +149,7 @@ void appendDrawEntryScaled(const Compositor& compositor, const DrawListEntry& e,
         if (!sh || !sh->committed.mapped) {
             return;
         }
+        takeClientColors(item, sh->committed);
         if (sh->committed.isSinglePixel) {
             item.op = DrawOpKind::SolidRect;
             item.colorRgba = sh->committed.singlePixelRgba;
@@ -130,31 +163,15 @@ void appendDrawEntryScaled(const Compositor& compositor, const DrawListEntry& e,
         item.op = DrawOpKind::TexturedSurface;
         item.buffer = sh->committed.buffer;
         item.bufferTransform = sh->committed.bufferTransform;
-        if (sh->committed.hasViewportSource && sh->committed.bufferWidth > 0 && sh->committed.bufferHeight > 0) {
-            const double scale = static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale));
-            double baseW = static_cast<double>(sh->committed.bufferWidth) / scale;
-            double baseH = static_cast<double>(sh->committed.bufferHeight) / scale;
-            if (sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_90
-                || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_270
-                || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_90
-                || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_270) {
-                std::swap(baseW, baseH);
-            }
-            if (baseW > 0.0 && baseH > 0.0) {
-                const float vu0 = static_cast<float>(sh->committed.viewportSrcX / baseW);
-                const float vv0 = static_cast<float>(sh->committed.viewportSrcY / baseH);
-                const float vu1 = static_cast<float>((sh->committed.viewportSrcX + sh->committed.viewportSrcW) / baseW);
-                const float vv1 = static_cast<float>((sh->committed.viewportSrcY + sh->committed.viewportSrcH) / baseH);
-                const float vw = vu1 - vu0;
-                const float vh = vv1 - vv0;
-                item.srcUv = {
-                    vu0 + e.srcUv[0] * vw,
-                    vv0 + e.srcUv[1] * vh,
-                    vu0 + e.srcUv[2] * vw,
-                    vv0 + e.srcUv[3] * vh,
-                };
-            }
-        }
+        const std::array<float, 4> source = clientSourceUv(sh->committed);
+        const float width = source[2] - source[0];
+        const float height = source[3] - source[1];
+        item.srcUv = {
+            source[0] + item.srcUv[0] * width,
+            source[1] + item.srcUv[1] * height,
+            source[0] + item.srcUv[2] * width,
+            source[1] + item.srcUv[3] * height,
+        };
         if (sh->committed.isShm) {
             item.formatFlags = shmFormatFlags(sh->committed.shmFormat);
         } else if (sh->committed.isDmabuf) {
@@ -4702,6 +4719,24 @@ void Compositor::buildStaticBackdropDraws(OutputId outputId, FrameArena& arena,
     }
 }
 
+bool Compositor::hasWideStaticBackdrop(OutputId outputId) const
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || !oh->enabled) {
+        return false;
+    }
+    std::pmr::vector<DrawListEntry> entries(std::pmr::get_default_resource());
+    for (const NodeId layer : {m_layerBackground, m_layerBottom}) {
+        if (layer.isValid()) {
+            m_scene.flatten(layer, oh->logicalGeometry, entries);
+        }
+    }
+    return std::ranges::any_of(entries, [this](const DrawListEntry& entry) {
+        const SurfaceHot* const sh = entry.surface.isValid() ? m_surfaces.hot(entry.surface) : nullptr;
+        return sh && sh->committed.hasColorDescription && !sh->committed.colorDescription.isDefaultSrgb();
+    });
+}
+
 bool Compositor::computeTabIndicatorLayout(TabGroupId groupId, RectI& outBarRect, std::vector<RectI>& outSegmentRects,
                                            bool anyWorkspace) const
 {
@@ -5396,10 +5431,7 @@ bool populateSurfaceQuadDrawItem(QuadDrawItem& item, SurfaceId surfaceId, const 
         }
         item.formatFlags = flags;
     }
-    item.hasColorDescription = sh.committed.hasColorDescription;
-    item.colorDescription = sh.committed.colorDescription;
-    item.renderIntent = sh.committed.renderIntent;
-    item.colorRepresentation = sh.committed.colorRepresentation;
+    takeClientColors(item, sh.committed);
     return true;
 }
 
@@ -6162,6 +6194,16 @@ void Compositor::appendOverviewWindowEdge(const OutputHot& oh, double scale, Vie
     appendRing(inner, colorOver(m_decorationStyle.inactiveBorderColor, ground));
 }
 
+namespace {
+
+/// A picture of the desktop goes back into the scene of the same output, so it has the colors of that scene.
+[[nodiscard]] PassColors scenePassColors(const OutputHot& output) noexcept
+{
+    return output.hdrEnabled ? PassColors::Scene : PassColors::Srgb;
+}
+
+} // namespace
+
 void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, FramePlan& outPlan) const noexcept
 {
     if (m_sessionLocked) {
@@ -6194,6 +6236,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
         const std::uint32_t targetId = static_cast<std::uint32_t>(outPlan.offscreenPasses.size()) + 1u;
         OffscreenPassPlan offPass(arena.resource());
         offPass.output = outputId;
+        offPass.colors = scenePassColors(*oh);
         offPass.targetId = targetId;
         offPass.stageKind = stageKind;
         offPass.pixelWidth = rtW;
@@ -6729,6 +6772,7 @@ void Compositor::appendSoftwareCursorDraw(OutputId outputId, const OutputHot& oh
     cursorItem.isSoftwareCursor = true;
     if (m_cursor.surface.isValid()) {
         if (const SurfaceHot* const csh = m_surfaces.hot(m_cursor.surface); csh && csh->committed.mapped) {
+            takeClientColors(cursorItem, csh->committed);
             if (csh->committed.isSinglePixel) {
                 cursorItem.op = DrawOpKind::SolidRect;
                 cursorItem.colorRgba = csh->committed.singlePixelRgba;
@@ -6737,6 +6781,7 @@ void Compositor::appendSoftwareCursorDraw(OutputId outputId, const OutputHot& oh
                 cursorItem.op = DrawOpKind::TexturedSurface;
                 cursorItem.surface = m_cursor.surface;
                 cursorItem.buffer = csh->committed.buffer;
+                cursorItem.srcUv = clientSourceUv(csh->committed);
                 cursorItem.bufferTransform = csh->committed.bufferTransform;
                 cursorItem.opacity = csh->committed.alphaMultiplier;
                 if (csh->committed.isShm) {
@@ -6744,6 +6789,10 @@ void Compositor::appendSoftwareCursorDraw(OutputId outputId, const OutputHot& oh
                 } else if (csh->committed.isDmabuf) {
                     if (isDrmFormatOpaque(csh->committed.drmFormat)) {
                         cursorItem.formatFlags = QuadFormatFlags::IgnoreAlpha;
+                    }
+                    if (csh->committed.drmFormat == DRM_FORMAT_ARGB2101010
+                        || csh->committed.drmFormat == DRM_FORMAT_XRGB2101010) {
+                        cursorItem.formatFlags = cursorItem.formatFlags | QuadFormatFlags::SwizzleRB;
                     }
                     if ((csh->committed.dmabufFlags & kDmabufFlagYInvert) != 0) {
                         cursorItem.formatFlags = cursorItem.formatFlags | QuadFormatFlags::YInvert;
@@ -6794,6 +6843,8 @@ void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, Fram
         // Target 1 (uFromDesktop): full windows scene on active workspace.
         windowsTargetId = static_cast<std::uint32_t>(outPlan.offscreenPasses.size()) + 1u;
         OffscreenPassPlan windowsPass(arena.resource());
+        windowsPass.output = outputId;
+        windowsPass.colors = scenePassColors(*oh);
         windowsPass.targetId = windowsTargetId;
         windowsPass.pixelWidth = oh->pixelWidth;
         windowsPass.pixelHeight = oh->pixelHeight;
@@ -6831,6 +6882,8 @@ void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, Fram
     // Target 2 (uToDesktop): bare desktop (BACKGROUND + BOTTOM layers only).
     const std::uint32_t bareTargetId = static_cast<std::uint32_t>(outPlan.offscreenPasses.size()) + 1u;
     OffscreenPassPlan barePass(arena.resource());
+    barePass.output = outputId;
+    barePass.colors = scenePassColors(*oh);
     barePass.targetId = bareTargetId;
     barePass.pixelWidth = oh->pixelWidth;
     barePass.pixelHeight = oh->pixelHeight;
@@ -6928,6 +6981,8 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
     }
     const std::uint32_t belowTargetId = static_cast<std::uint32_t>(outPlan.offscreenPasses.size()) + 1u;
     OffscreenPassPlan belowPass(arena.resource());
+    belowPass.output = outputId;
+    belowPass.colors = scenePassColors(*oh);
     belowPass.targetId = belowTargetId;
     belowPass.pixelWidth = oh->pixelWidth;
     belowPass.pixelHeight = oh->pixelHeight;
@@ -6947,6 +7002,8 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
     // including translucent columns and strip-chromatic fringe compensation over uBelow.
     const std::uint32_t stripTargetId = static_cast<std::uint32_t>(outPlan.offscreenPasses.size()) + 1u;
     OffscreenPassPlan stripPass(arena.resource());
+    stripPass.output = outputId;
+    stripPass.colors = scenePassColors(*oh);
     stripPass.targetId = stripTargetId;
     stripPass.pixelWidth = oh->pixelWidth;
     stripPass.pixelHeight = oh->pixelHeight;

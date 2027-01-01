@@ -140,6 +140,8 @@ struct ColorImageDescription
             || maxLuminanceNits > referenceLuminanceNits * 1.05f;
     }
 
+    [[nodiscard]] bool operator==(const ColorImageDescription&) const noexcept = default;
+
     /// True when two color image descriptions are close enough for zero-copy direct scanout.
     [[nodiscard]] bool matchesForDirectScanout(const ColorImageDescription& other) const noexcept;
 };

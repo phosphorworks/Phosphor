@@ -17,6 +17,9 @@ layout(std140, binding = 0) uniform Quad3DParams {
     vec4 colorRgba;
     vec4 cornerRadiiPx;
     ivec4 flags;         // w = 1: only the pixels that hide what is behind them
+    vec4 primariesCol0;  // From linear sRGB to the primaries of a linear target
+    vec4 primariesCol1;
+    vec4 primariesCol2;
 };
 
 layout(binding = 1) uniform sampler2D uTexture;
@@ -26,6 +29,12 @@ vec3 srgbEotf(vec3 x)
     vec3 lo = x / 12.92;
     vec3 hi = pow(max((x + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
     return mix(lo, hi, greaterThan(x, vec3(0.04045)));
+}
+
+// Also for the values above 1 and below 0 of extended sRGB.
+vec3 extendedSrgbEotf(vec3 x)
+{
+    return sign(x) * srgbEotf(abs(x));
 }
 
 float roundedBoxSdf(vec2 p, vec2 halfSize, vec4 radii)
@@ -57,23 +66,19 @@ void main()
     c = ((flags.y & 2) != 0) ? c.bgra : c;
     // Bit 0: force opaque alpha for X* or opaque surfaces.
     c.a = ((flags.y & 1) != 0) ? 1.0 : c.a;
-    // Bit 4: decode premultiplied sRGB RGBA8 to linear BT.2020 for HDR RGBA16F targets.
+    // Bit 4: decode premultiplied sRGB to the linear light of an HDR scene.
     if ((flags.y & 16) != 0) {
-        const mat3 kSrgbToBt2020 = mat3(
-            vec3(0.6274039, 0.0690973, 0.0163914),
-            vec3(0.3292830, 0.9195404, 0.0880133),
-            vec3(0.0433131, 0.0113623, 0.8955953)
-        );
-        vec3 straight = max(c.rgb / max(c.a, 1e-5), vec3(0.0));
-        vec3 linBt2020 = max(kSrgbToBt2020 * srgbEotf(straight), vec3(0.0));
-        c.rgb = linBt2020 * c.a;
+        mat3 toTarget = mat3(primariesCol0.xyz, primariesCol1.xyz, primariesCol2.xyz);
+        vec3 straight = c.rgb / max(c.a, 1e-5);
+        c.rgb = max(toTarget * extendedSrgbEotf(straight), vec3(0.0)) * c.a;
     }
     // Bit 3: zero alpha while preserving RGB (strip backdrop base before column composite).
     c.a = ((flags.y & 8) != 0) ? 0.0 : c.a;
     // Apply solid tint and directional face shading while preserving premultiplied alpha.
     c *= colorRgba;
     // The factor is an sRGB value. Linear light gets the linear factor, so a face is as dark on each output.
-    c.rgb *= ((flags.y & 16) != 0) ? srgbEotf(vec3(cameraParams.w)) : vec3(cameraParams.w);
+    // Bit 5: the texture is linear light already.
+    c.rgb *= ((flags.y & 48) != 0) ? srgbEotf(vec3(cameraParams.w)) : vec3(cameraParams.w);
 
     vec4 outColor = c * mask;
     if (all(lessThanEqual(abs(outColor), vec4(1e-5)))) {
