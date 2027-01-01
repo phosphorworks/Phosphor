@@ -103,11 +103,44 @@ void ensurePhosphorDecorationSurfacesRegistered()
     return -1;
 }
 
-[[nodiscard]] bool surfaceIsViewDrivenByAnimation(const Compositor& compositor, ViewId viewId) noexcept
+/// What moves or fades a decorated view in this frame.
+enum class ChainMotion : std::uint8_t {
+    None,
+    Pack, ///< An animation pack. It gets the decorated window at rest as one picture.
+    BuiltIn, ///< A morph or a transform without a pack. The chain goes around the window where it is shown.
+};
+
+[[nodiscard]] ChainMotion chainMotion(const Renderer& renderer, const Compositor& compositor, OutputId output,
+                                      ViewId viewId)
 {
-    return compositor.activeHeldMoveForView(viewId) != nullptr || compositor.activeTabSwitchForView(viewId) != nullptr
-        || compositor.activeLayoutCrossfadeForView(viewId) != nullptr
-        || compositor.activeTransform2DForView(viewId) != nullptr;
+    if (renderer.packDrawsView(compositor, output, viewId)) {
+        return ChainMotion::Pack;
+    }
+    const Transform2DState* const tr = compositor.activeTransform2DForView(viewId);
+    const bool isTransformed = tr && (tr->movesOrScales() || tr->curOpacity < 0.999f);
+    return isTransformed || compositor.activeLayoutCrossfadeForView(viewId) ? ChainMotion::BuiltIn : ChainMotion::None;
+}
+
+[[nodiscard]] bool isSinglePixelSurface(const Compositor& compositor, SurfaceId surface) noexcept
+{
+    const SurfaceHot* const sh = compositor.surfaces().hot(surface);
+    return sh && sh->committed.isSinglePixel;
+}
+
+/// Where a morph or a transform without a pack shows @p restFrame, the frame of the window with its title bar.
+[[nodiscard]] RectI shownFrameLogical(const Compositor& compositor, ViewId viewId, const RectI& restFrame) noexcept
+{
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    const ViewPlacement placement = viewPlacement(compositor, viewId);
+    RectI frame = restFrame;
+    if (vh && placement.morph) {
+        if (!vh->shaded) {
+            // A client can be late for the size of the window. The morph ends at that size.
+            frame = RectI::fromEdges(vh->geometry.x, restFrame.y, vh->geometry.right64(), vh->geometry.bottom64());
+        }
+        frame = placement.morphMap.stretched(frame, /*isContent=*/false);
+    }
+    return placement.transformed(frame);
 }
 
 [[nodiscard]] std::uint32_t surfaceNextOffscreenTargetId(const FramePlan& framePlan) noexcept
@@ -195,7 +228,8 @@ void hashSurfaceSubtreeFingerprint(const Compositor& compositor, NodeId nodeId, 
 void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& vh, NodeId nodeId,
                                    std::int32_t parentOriginX, std::int32_t parentOriginY, float parentOpacity,
                                    const RectI& outputLogical, const RectI& canvasPx, double scale,
-                                   std::pmr::vector<QuadDrawItem>& outDraws)
+                                   std::pmr::vector<QuadDrawItem>& outDraws,
+                                   std::optional<float> opacityOfNode = std::nullopt)
 {
     if (!nodeId.isValid()) {
         return;
@@ -204,7 +238,7 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
     if (!nh || !hasNodeFlag(nh->flags, NodeFlags::Enabled) || isPopupContainerNode(compositor, nodeId)) {
         return;
     }
-    const float accumOpacity = parentOpacity * std::clamp(nh->opacity, 0.0f, 1.0f);
+    const float accumOpacity = parentOpacity * std::clamp(opacityOfNode.value_or(nh->opacity), 0.0f, 1.0f);
     if (accumOpacity <= 0.001f) {
         return;
     }
@@ -461,6 +495,7 @@ void SurfaceDecorationController::detach()
     m_tickTiled.clear();
     m_cachedTextureHandles.clear();
     m_lastPaddedCanvasByView.clear();
+    m_outputsWithMovedChain.clear();
     m_viewClocks.clear();
     m_lastSeenContentSerials.clear();
     m_lastViewLiftTier.clear();
@@ -2117,6 +2152,8 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         RectI canvasLogical;
         RectI framePx;
         RectI canvasPx;
+        RectI windowPx; ///< The window with its title bar, without the border of the style
+        ChainMotion motion = ChainMotion::None;
     };
 
     std::pmr::unordered_map<ViewId, std::size_t> viewToGroupIdx(frameMemory);
@@ -2144,9 +2181,6 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             grp.drawIndices.push_back(i);
             continue;
         }
-        if (surfaceIsViewDrivenByAnimation(compositor, vid)) {
-            continue;
-        }
         // The cache owns the chain. The pointer holds for this call: nothing below resolves this view again.
         const ResolvedChain* const chainPtr = cachedViewChain(compositor, vid);
         if (!chainPtr) {
@@ -2156,9 +2190,16 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             continue;
         }
         const ResolvedChain& chain = *chainPtr;
-        const RectI baseFrameLogical = viewFrameLogical(compositor, vid);
+        RectI baseFrameLogical = viewFrameLogical(compositor, vid);
         if (baseFrameLogical.isEmpty()) {
             continue;
+        }
+        const ChainMotion motion = chainMotion(*m_renderer, compositor, outputPlan.output, vid);
+        if (motion == ChainMotion::BuiltIn) {
+            baseFrameLogical = shownFrameLogical(compositor, vid, baseFrameLogical);
+            if (baseFrameLogical.isEmpty()) {
+                continue;
+            }
         }
         const std::int32_t ssdBw = chain.fromBuiltinSsd ? std::max<std::int32_t>(0, chain.builtinSsdBorderWidth) : 0;
         const RectI frameLogical = expandBuiltInSsdFrame(baseFrameLogical, chain);
@@ -2170,7 +2211,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             continue;
         }
 
-        if (pad > 0 || ssdBw > 0) {
+        if (motion == ChainMotion::None && (pad > 0 || ssdBw > 0)) {
             m_lastPaddedCanvasByView[vid] = canvasLogical;
         } else {
             m_lastPaddedCanvasByView.erase(vid);
@@ -2186,8 +2227,23 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         grp.canvasLogical = canvasLogical;
         grp.framePx = framePx;
         grp.canvasPx = canvasPx;
+        grp.windowPx = logicalToOutputPixelsUnclamped(baseFrameLogical, outLogical, effScale);
+        grp.motion = motion;
         viewToGroupIdx.emplace(vid, groups.size());
         groups.push_back(std::move(grp));
+    }
+
+    // A pack or a morph can draw a decoration away from its window. The frame after the last one repaints the output.
+    if (!outputPlan.isOffscreenCapture) {
+        if (std::ranges::any_of(groups, [](const ViewDrawGroup& grp) {
+                return grp.motion != ChainMotion::None;
+            })) {
+            m_outputsWithMovedChain.insert(outputPlan.output);
+        } else if (m_outputsWithMovedChain.erase(outputPlan.output) > 0 && !outputPlan.hasFullDamage()) {
+            outputPlan.renderDamagePx.clear();
+            outputPlan.renderDamagePx.add(RectI{0, 0, outputPlan.pixelWidth, outputPlan.pixelHeight});
+            return;
+        }
     }
 
     if (groups.empty()) {
@@ -2215,7 +2271,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             if (!vh) {
                 continue;
             }
-            if (vh->floating && grp.chain->anyNeedsBackdrop) {
+            if (grp.motion != ChainMotion::None || (vh->floating && grp.chain->anyNeedsBackdrop)) {
                 needFullRebuild = true;
                 break;
             }
@@ -2365,9 +2421,13 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         }
         groupEmitted[gi] = true;
         firstOfGroup = rebuiltDraws.size();
-        cropOfGroup = outputPlan.draws[drawIdx].cropPixels;
-
         const ViewDrawGroup& grp = groups[gi];
+        // The old picture of a morph has a crop of its own.
+        const auto isOldPicture = [&](std::size_t rawIdx) {
+            return outputPlan.draws[rawIdx].crossfadePart == CrossfadePart::Old;
+        };
+        const auto croppedIdx = std::ranges::find_if_not(grp.drawIndices, isOldPicture);
+        cropOfGroup = outputPlan.draws[croppedIdx != grp.drawIndices.end() ? *croppedIdx : drawIdx].cropPixels;
         const ViewHot* const vh = compositor.views().hot(grp.viewId);
         if (!vh) {
             continue;
@@ -2402,9 +2462,45 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
 
         const Transform3DState* const tr3d = compositor.activeTransform3DForView(grp.viewId);
         const bool hasActive3D = (tr3d != nullptr && !tr3d->isIdentity());
+        const bool isMoved = grp.motion != ChainMotion::None;
+        const bool isForPack = grp.motion == ChainMotion::Pack;
+        const bool isBuiltInMotion = grp.motion == ChainMotion::BuiltIn;
+        const Transform2DState* const tr2d = isMoved ? compositor.activeTransform2DForView(grp.viewId) : nullptr;
+        // The opacity of an animation fades the decoration too, so it is not in the picture of the window.
+        const float motionOpacity = tr2d ? std::clamp(tr2d->curOpacity, 0.0f, 1.0f) : 1.0f;
+        const auto present = [&](QuadDrawItem quad) {
+            quad.dstPixels = grp.canvasPx;
+            quad.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
+            quad.opaque = false;
+            quad.opacity =
+                (hasActive3D ? std::clamp(tr3d->opacity, 0.0f, 1.0f) : 1.0f) * (isBuiltInMotion ? motionOpacity : 1.0f);
+            if (hasActive3D) {
+                quad.op = DrawOpKind::Quad3D;
+                quad.hidesFarther = isWindowSolid(compositor, grp.viewId);
+                quad.quad3DIndex = static_cast<std::int32_t>(outputPlan.quad3Ds.size());
+                const RectI pivot = isBuiltInMotion ? viewPlacement(compositor, grp.viewId).pivot : vh->geometry;
+                outputPlan.quad3Ds.push_back(Quad3DData::fromTransform3D(*tr3d, pivot, outLogical, effScale));
+                outputPlan.needsDepthBuffer = true;
+            }
+            if (isForPack) {
+                // The animation controller puts the pack in place of this draw.
+                const SurfaceHot* const sh = compositor.surfaces().hot(vh->surface);
+                quad.node = sh ? sh->contentNode : vh->viewRootNode;
+                quad.surface = vh->surface;
+                outputPlan.viewLayers.push_back(ViewLayer{
+                    .view = grp.viewId,
+                    .offscreenTargetId = quad.offscreenTargetId,
+                    .externalTextureId = quad.externalTextureId,
+                    .canvasLogical = {outLogical.x + grp.canvasPx.x / effScale,
+                                      outLogical.y + grp.canvasPx.y / effScale, grp.canvasPx.width / effScale,
+                                      grp.canvasPx.height / effScale},
+                });
+            }
+            rebuiltDraws.push_back(quad);
+        };
 
         // Lift a single non-distorting stage or tiled shared Dual-Kawase glass directly onto the main pass.
-        if (!hasActive3D && stageCount == 1 && !grp.chain->fromBuiltinSsd && grp.chain->paddingLogical == 0
+        if (!hasActive3D && !isMoved && stageCount == 1 && !grp.chain->fromBuiltinSsd && grp.chain->paddingLogical == 0
             && grp.drawIndices.size() == 1 && canLiftDirectSurface(compositor, grp.viewId)) {
             const QuadDrawItem& rawItem = outputPlan.draws[grp.drawIndices[0]];
             const bool identityUv = std::abs(rawItem.srcUv[0]) <= 1e-4f && std::abs(rawItem.srcUv[1]) <= 1e-4f
@@ -2474,7 +2570,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         // pass.
         bool canLiftMainPassLayers = false;
         bool emitNonSsdBorderOverlay = true;
-        if (hasActive3D) {
+        if (hasActive3D || isMoved) {
             canLiftMainPassLayers = false;
         } else if (grp.chain->fromBuiltinSsd) {
             canLiftMainPassLayers = (viewOpacity >= 0.999f);
@@ -2651,10 +2747,15 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             }
         }
 
-        const int leadingStatic = grp.chain->leadingStaticCount;
+        // A window that moves without a pack has another picture in each frame.
+        const int leadingStatic = isBuiltInMotion ? 0 : grp.chain->leadingStaticCount;
         ChainCacheKey cacheKey = buildChainCacheKey(compositor, grp.viewId, *grp.chain, grp.canvasPx, grp.framePx,
                                                     outLogical, effScale, liveStaticBackdropRev);
-        const bool isWideView = isHdr && hasWideContent(compositor, vh->viewRootNode);
+        const bool isWideView = isHdr
+            && (hasWideContent(compositor, vh->viewRootNode)
+                || (isBuiltInMotion && std::ranges::any_of(grp.drawIndices, [&](std::size_t rawIdx) {
+                        return isWideDraw(outputPlan.draws[rawIdx], outputPlan.customShaderDraws);
+                    })));
         // The targets are sRGB until a pack draws highlights or reads a picture that is wide.
         const auto widensChain = [&](const ResolvedStage& stage) {
             return isHdr
@@ -2679,19 +2780,9 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         // Fast path 1: All-static composite cache hit -> single quad, zero shader stages.
         if (cacheHit && leadingStatic == stageCount) {
             QuadDrawItem cachedQuad;
-            cachedQuad.op = hasActive3D ? DrawOpKind::Quad3D : DrawOpKind::ExternalTexture;
+            cachedQuad.op = DrawOpKind::ExternalTexture;
             cachedQuad.externalTextureId = cacheEntry.externalId;
-            cachedQuad.dstPixels = grp.canvasPx;
-            cachedQuad.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
-            cachedQuad.opacity = hasActive3D ? std::clamp(tr3d->opacity, 0.0f, 1.0f) : 1.0f;
-            cachedQuad.opaque = false;
-            if (hasActive3D) {
-                cachedQuad.hidesFarther = isWindowSolid(compositor, grp.viewId);
-                cachedQuad.quad3DIndex = static_cast<std::int32_t>(outputPlan.quad3Ds.size());
-                outputPlan.quad3Ds.push_back(Quad3DData::fromTransform3D(*tr3d, vh->geometry, outLogical, effScale));
-                outputPlan.needsDepthBuffer = true;
-            }
-            rebuiltDraws.push_back(cachedQuad);
+            present(cachedQuad);
             ++m_staticCompositeCacheHits;
             ++m_augmentedChainCount;
             continue;
@@ -2725,8 +2816,52 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             basePass.pixelHeight = grp.canvasPx.height;
             basePass.scale = effScale;
             basePass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
-            appendViewSubtreeCaptureDraws(compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, outLogical, grp.canvasPx,
-                                          effScale, basePass.draws);
+            if (isBuiltInMotion) {
+                // The plan has the window where the animation shows it, with the old picture of a morph.
+                for (const std::size_t rawIdx : grp.drawIndices) {
+                    QuadDrawItem item = outputPlan.draws[rawIdx];
+                    if (item.op == DrawOpKind::BlurBackdrop || motionOpacity <= 0.001f) {
+                        continue;
+                    }
+                    if (item.op == DrawOpKind::Quad3D) {
+                        // The chain is flat, and the picture of it is tilted.
+                        item.op = item.externalTextureId != 0 ? DrawOpKind::ExternalTexture
+                            : item.surface.isValid() && !isSinglePixelSurface(compositor, item.surface)
+                            ? DrawOpKind::TexturedSurface
+                            : DrawOpKind::SolidRect;
+                        item.quad3DIndex = -1;
+                        item.hidesFarther = false;
+                        item.opacity /= std::max(0.001f, std::clamp(tr3d ? tr3d->opacity : 1.0f, 0.0f, 1.0f));
+                    } else if (item.op == DrawOpKind::WobblySurface) {
+                        item.op = DrawOpKind::TexturedSurface;
+                    }
+                    item.wobblyMeshIndex = -1;
+                    item.opacity = std::min(1.0f, item.opacity / motionOpacity);
+                    item.opaque = false;
+                    if (isOldPicture(rawIdx)) {
+                        // The old picture has the old decoration around it, and the chain draws the new one.
+                        item.cropPixels =
+                            item.cropPixels.isEmpty() ? grp.windowPx : item.cropPixels.intersected(grp.windowPx);
+                        if (item.cropPixels.isEmpty()) {
+                            continue;
+                        }
+                    } else {
+                        item.cropPixels = RectI{};
+                    }
+                    item.dstPixels = item.dstPixels.translated(-grp.canvasPx.x, -grp.canvasPx.y);
+                    if (!item.cutoutPixels.isEmpty()) {
+                        item.cutoutPixels = item.cutoutPixels.translated(-grp.canvasPx.x, -grp.canvasPx.y);
+                    }
+                    if (!item.cropPixels.isEmpty()) {
+                        item.cropPixels = item.cropPixels.translated(-grp.canvasPx.x, -grp.canvasPx.y);
+                    }
+                    basePass.draws.push_back(item);
+                }
+            } else {
+                appendViewSubtreeCaptureDraws(compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, outLogical, grp.canvasPx,
+                                              effScale, basePass.draws,
+                                              isForPack ? std::optional<float>(vh->opacity) : std::nullopt);
+            }
             const std::int32_t belowBandPx = windowBelowBandPx(*grp.chain, effScale);
             for (QuadDrawItem& item : basePass.draws) {
                 putCornersBelowBand(item, *grp.chain, grp.framePx.translated(-grp.canvasPx.x, -grp.canvasPx.y),
@@ -2829,7 +2964,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             const ResolvedStage& stage = grp.chain->stages[static_cast<std::size_t>(s)];
             const bool isFinalStage = (s + 1 == stageCount);
             const bool isCacheCopyStage = willCachePrefix && (s + 1 == leadingStatic) && (cacheCopyExtId != 0);
-            const bool renderIntoOffscreen = !isFinalStage || isCacheCopyStage || hasActive3D;
+            const bool renderIntoOffscreen = !isFinalStage || isCacheCopyStage || hasActive3D || isMoved;
 
             CustomShaderDrawData cd;
             populateStageCustomDraw(compositor, grp.viewId, stage, static_cast<std::size_t>(s), grp.canvasPx,
@@ -2913,20 +3048,9 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
 
                 if (isFinalStage) {
                     QuadDrawItem presentQuad;
-                    presentQuad.op = hasActive3D ? DrawOpKind::Quad3D : DrawOpKind::OffscreenTexture;
+                    presentQuad.op = DrawOpKind::OffscreenTexture;
                     presentQuad.offscreenTargetId = stageTargetId;
-                    presentQuad.dstPixels = grp.canvasPx;
-                    presentQuad.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
-                    presentQuad.opacity = hasActive3D ? std::clamp(tr3d->opacity, 0.0f, 1.0f) : 1.0f;
-                    presentQuad.opaque = false;
-                    if (hasActive3D) {
-                        presentQuad.hidesFarther = isWindowSolid(compositor, grp.viewId);
-                        presentQuad.quad3DIndex = static_cast<std::int32_t>(outputPlan.quad3Ds.size());
-                        outputPlan.quad3Ds.push_back(
-                            Quad3DData::fromTransform3D(*tr3d, vh->geometry, outLogical, effScale));
-                        outputPlan.needsDepthBuffer = true;
-                    }
-                    rebuiltDraws.push_back(presentQuad);
+                    present(presentQuad);
                 }
             } else {
                 QuadDrawItem finalQuad;

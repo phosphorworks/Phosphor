@@ -1477,6 +1477,7 @@ void Renderer::planOutput(Compositor& compositor, OutputId output, FramePlan& fr
         outputPlan.needsDepthBuffer = false;
         outputPlan.customShaderDraws.clear();
         outputPlan.pointerTrailDraws.clear();
+        outputPlan.viewLayers.clear();
         outputPlan.renderDamagePx.clear();
         outputPlan.fbDamageClipsPx.clear();
         outputPlan.clearDamagePx.clear();

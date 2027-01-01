@@ -9,6 +9,7 @@
 #include <gpu/GpuDevice.h>
 #include <gpu/MotionRuntime.h>
 #include <gpu/Renderer.h>
+#include <gpu/SurfaceDecorationController.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
 #include <PhosphorAnimation/ProfilePaths.h>
@@ -2109,6 +2110,185 @@ private Q_SLOTS:
         QVERIFY2(isSameColor(now, rest, 3), describe(now, rest).constData());
         QFETCH(const int, pictures);
         QCOMPARE(scene.renderer.stats().packPictures - picturesBefore, static_cast<std::uint64_t>(pictures));
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aDecorationStaysInAnAnimation_data()
+    {
+        QTest::addColumn<bool>("hdr");
+        QTest::addColumn<bool>("isStyle"); // The title bar and the border of the compositor, or a chain of packs
+        QTest::addColumn<QString>("event");
+        QTest::addColumn<QString>("pack");
+        for (const bool hdr : {false, true}) {
+            for (const bool isStyle : {false, true}) {
+                const auto add = [&](const char* event, const char* pack) {
+                    QTest::addRow("%s with %s, %s, %s", event, pack, isStyle ? "style" : "chain", hdr ? "HDR" : "SDR")
+                        << hdr << isStyle << QString::fromLatin1(event) << QString::fromLatin1(pack);
+                };
+                add("focus", "fade");
+                add("open", "fade");
+                add("open", "none");
+                add("move", "wobble");
+                add("close", "fade");
+                add("tab", "tab-fade");
+                add("tab", "none");
+                add("morph", "window-morph");
+                add("morph", "none");
+            }
+        }
+    }
+
+    void aDecorationStaysInAnAnimation()
+    {
+        QFETCH(const bool, hdr);
+        QFETCH(const bool, isStyle);
+        QFETCH(const QString, event);
+        QFETCH(const QString, pack);
+        const bool hasPack = pack != QLatin1StringView("none");
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(hdr, hasPack ? QStringList{pack} : QStringList{}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        std::array<ShmWindow, 2> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        if (isStyle) {
+            DecorationStyle style = comp.decorationStyle();
+            style.enabled = true;
+            style.titleBarHeight = 24;
+            style.borderWidth = 4;
+            style.inactiveBorderWidth = 4;
+            style.activeBorderColor = {0.0f, 1.0f, 1.0f, 1.0f};
+            style.shadowEnabled = true;
+            style.shadowColor = {0.0f, 0.0f, 0.0f, 1.0f};
+            comp.setDecorationStyle(style);
+            comp.setDecorationMode(DecorationMode::ServerSide);
+        } else {
+            PhosphorSurfaceShaders::DecorationProfile profile;
+            profile.chain = QStringList{QStringLiteral("border"), QStringLiteral("glow")};
+            profile.parameters =
+                QVariantMap{{QStringLiteral("border"),
+                             QVariantMap{{QStringLiteral("borderWidth"), 6},
+                                         {QStringLiteral("useSystemAccent"), false},
+                                         {QStringLiteral("activeColor"), QStringLiteral("#ffe02020")},
+                                         {QStringLiteral("inactiveColor"), QStringLiteral("#ffe02020")}}},
+                            {QStringLiteral("glow"),
+                             QVariantMap{{QStringLiteral("glowStrength"), 2.0},
+                                         {QStringLiteral("glowColor"), QStringLiteral("#ff20e040")}}}};
+            PhosphorSurfaceShaders::DecorationProfileTree tree;
+            tree.setOverride(QStringLiteral("window"), profile);
+            decorations.setDecorationTree(tree);
+        }
+        for (const char* const id : {"border", "shadow", "glow"}) {
+            (void)decorations.requestBakePack(QString::fromLatin1(id));
+        }
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+        indicator.enabled = false;
+        comp.setTabIndicatorConfig(indicator);
+
+        const bool isTab = event == QLatin1StringView("tab");
+        const RectI place{60, 60, 120, 70};
+        for (std::size_t i = 0; i < (isTab ? 2u : 1u); ++i) {
+            QVERIFY(windows[i].createAndMap(scene.client, comp, 120, 70, 0xFF8090A0u));
+        }
+        const std::vector<ViewId> views(comp.views().ids().begin(), comp.views().ids().end());
+        for (const ViewId view : views) {
+            comp.setViewServerDecorations(view, isStyle);
+            QVERIFY(comp.setViewGeometry(view, place, false, true, true));
+        }
+        const ViewId view = views.back();
+        comp.focusView(isTab ? view : ViewId{});
+        scene.shown(0, 0);
+
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 1000;
+        cfg.layoutTransitionMs = 1000;
+        comp.setEffectsConfig(cfg);
+        // The left border, the glow or the shadow beside it, the window, and the title bar or the top border.
+        const std::array<QPoint, 4> points{QPoint(isStyle ? 59 : 62, 95), QPoint(isStyle ? 54 : 58, 95),
+                                           QPoint(120, 95), QPoint(90, isStyle ? 50 : 62)};
+        const auto colorsAt = [&] {
+            std::array<QColor, 4> result;
+            QImage image;
+            if (scene.renderer.renderFrame(comp, ++scene.frameMs, true) != 0
+                && scene.renderer.captureOutput(comp, scene.out, image)) {
+                std::ranges::transform(points, result.begin(), [&](const QPoint& at) {
+                    return image.pixelColor(at);
+                });
+            }
+            return result;
+        };
+        std::array<QColor, 4> closing;
+        if (event == QLatin1StringView("focus")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowFocus, pack);
+            scene.controller.syncCompositorFlags();
+            comp.focusView(view);
+            advanceSim(comp, scene.simNs, 998);
+        } else if (event == QLatin1StringView("open")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowOpen, pack);
+            comp.startViewTransform2D(view, 0.5f, 0.5f, 0.0f, 1000);
+            advanceSim(comp, scene.simNs, 998);
+        } else if (event == QLatin1StringView("move")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowMove, pack);
+            scene.controller.syncCompositorFlags();
+            comp.beginHeldMove(view, 120, 90);
+            advanceSim(comp, scene.simNs, 16);
+            QVERIFY(comp.activeHeldMoveForView(view) != nullptr);
+        } else if (event == QLatin1StringView("close")) {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowClose, pack);
+            closing = colorsAt();
+            QVERIFY(comp.spawnCloseGhostIfEligible(view).isValid());
+            comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
+        } else if (isTab) {
+            const TabGroupId group = comp.createTabGroup(views[0]);
+            QVERIFY(group.isValid() && comp.addViewToTabGroup(group, view) && comp.activateTabInGroup(group, views[0]));
+            comp.focusView(views[0]);
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, pack);
+            QVERIFY(comp.activateTabInGroup(group, view));
+            advanceSim(comp, scene.simNs, 998);
+            QVERIFY(comp.activeTabSwitchForView(view) != nullptr);
+        } else {
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowLayoutSwitch, pack);
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowPlaceIn, pack);
+            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowPlaceOut, pack);
+            RectI taller = place;
+            taller.height += 20;
+            QVERIFY(comp.setViewGeometry(view, taller, false));
+            advanceSim(comp, scene.simNs, 300);
+            QVERIFY(comp.activeLayoutCrossfadeForView(view) != nullptr);
+        }
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const std::array<QColor, 4> now = colorsAt();
+        QCOMPARE(scene.controller.augmentedDrawCount() > drawsBefore, hasPack);
+        if (event == QLatin1StringView("move")) {
+            comp.endHeldMove(view);
+        }
+        for (int i = 0; i < 40; ++i) {
+            advanceSim(comp, scene.simNs, 100);
+        }
+        QVERIFY(!comp.activeTransform2DForView(view) && !comp.activeHeldMoveForView(view)
+                && !comp.activeTabSwitchForView(view) && !comp.activeLayoutCrossfadeForView(view));
+        const std::array<QColor, 4> rest = closing[0].isValid() ? closing : colorsAt();
+        // Beside the window, the glow or the shadow must be visible. Else the point tests nothing.
+        const QColor bare = scene.pixel(scene.out, 2, 2);
+        QVERIFY2(!isSameColor(rest[1], bare, hdr ? 5 : 8), describe(rest[1], bare).constData());
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            const QByteArray text = QByteArray::number(points[i].x()) + ", " + QByteArray::number(points[i].y()) + ": "
+                + describe(now[i], rest[i]);
+            QVERIFY2(isSameColor(now[i], rest[i], hdr ? 2 : 4), text.constData());
+        }
         QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
     }
 
