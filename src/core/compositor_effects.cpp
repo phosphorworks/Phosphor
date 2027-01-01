@@ -2803,47 +2803,52 @@ void Compositor::setOutputStripScrollState(OutputId outputId, const StripScrollS
     if (!outputId.isValid()) {
         return;
     }
-    for (StripScrollState& s : m_stripScrollStates) {
-        if (s.output == outputId) {
-            s = state;
-            s.output = outputId;
-            if (const OutputHot* const oh = m_outputs.hot(outputId)) {
-                damageGlobalRect(oh->logicalGeometry);
-            }
-            return;
-        }
-    }
-    StripScrollState copy = state;
-    copy.output = outputId;
-    m_stripScrollStates.push_back(copy);
+    const auto known = std::ranges::find_if(m_stripScrollStates, [&](const StripScrollState& s) {
+        return s.output == outputId && s.part == state.part;
+    });
+    StripScrollState& stored =
+        known != m_stripScrollStates.end() ? *known : m_stripScrollStates.emplace_back(StripScrollState{});
+    stored = state;
+    stored.output = outputId;
     if (const OutputHot* const oh = m_outputs.hot(outputId)) {
+        damageGlobalRect(oh->logicalGeometry);
+    }
+}
+
+void Compositor::clearStripScrollState(const StripId& strip)
+{
+    const auto cleared = std::erase_if(m_stripScrollStates, [&](const StripScrollState& s) {
+        return s.output == strip.output && s.part == strip.part;
+    });
+    if (const OutputHot* const oh = m_outputs.hot(strip.output); cleared > 0 && oh) {
         damageGlobalRect(oh->logicalGeometry);
     }
 }
 
 void Compositor::clearOutputStripScrollState(OutputId outputId)
 {
-    const std::size_t prev = m_stripScrollStates.size();
-    m_stripScrollStates.erase(std::remove_if(m_stripScrollStates.begin(), m_stripScrollStates.end(),
-                                             [outputId](const StripScrollState& s) {
-                                                 return s.output == outputId;
-                                             }),
-                              m_stripScrollStates.end());
-    if (m_stripScrollStates.size() != prev) {
-        if (const OutputHot* const oh = m_outputs.hot(outputId)) {
-            damageGlobalRect(oh->logicalGeometry);
-        }
+    const auto cleared = std::erase_if(m_stripScrollStates, [outputId](const StripScrollState& s) {
+        return s.output == outputId;
+    });
+    if (const OutputHot* const oh = m_outputs.hot(outputId); cleared > 0 && oh) {
+        damageGlobalRect(oh->logicalGeometry);
     }
 }
 
 const StripScrollState* Compositor::activeStripScrollForOutput(OutputId outputId) const noexcept
 {
-    for (const StripScrollState& s : m_stripScrollStates) {
-        if (s.output == outputId && s.active) {
-            return &s;
-        }
-    }
-    return nullptr;
+    const auto it = std::ranges::find_if(m_stripScrollStates, [outputId](const StripScrollState& s) {
+        return s.output == outputId && s.active;
+    });
+    return it == m_stripScrollStates.end() ? nullptr : &*it;
+}
+
+const StripScrollState* Compositor::activeStripScroll(const StripId& strip) const noexcept
+{
+    const auto it = std::ranges::find_if(m_stripScrollStates, [&strip](const StripScrollState& s) {
+        return s.output == strip.output && s.part == strip.part && s.active;
+    });
+    return it == m_stripScrollStates.end() ? nullptr : &*it;
 }
 
 bool Compositor::viewHasNonOpaqueEffect(ViewId viewId) const noexcept
@@ -7180,9 +7185,9 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
     if (m_sessionLocked) {
         return;
     }
-    const StripScrollState* const ss = activeStripScrollForOutput(outputId);
     const OutputHot* const oh = m_outputs.hot(outputId);
-    if (!ss || !oh || !oh->enabled || oh->pixelWidth <= 0 || oh->pixelHeight <= 0) {
+    if (activeStripScrollForOutput(outputId) == nullptr || !oh || !oh->enabled || oh->pixelWidth <= 0
+        || oh->pixelHeight <= 0) {
         return;
     }
 
@@ -7239,8 +7244,6 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
     belowBase.formatFlags = QuadFormatFlags::ZeroAlpha;
     stripPass.draws.push_back(belowBase);
 
-    const auto shiftX = ss->verticalAxis ? 0 : static_cast<std::int32_t>(std::lround(ss->offsetLogicalPx));
-    const auto shiftY = ss->verticalAxis ? static_cast<std::int32_t>(std::lround(ss->offsetLogicalPx)) : 0;
     stripPass.isDesktopPicture = true;
     std::vector<OverviewStripPlace> places;
     if (m_placementObserver.stripPlaces) {
@@ -7252,8 +7255,21 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
             return output && output->enabled && frame.intersects(output->logicalGeometry);
         });
     };
-    stripPass.windowShiftX = shiftX;
-    stripPass.windowShiftY = shiftY;
+    // The strip that has the window, and how far it is from its place at rest. A strip that stands still has no state.
+    const auto placeOf = [&places](ViewId view) -> const OverviewStripPlace* {
+        const auto place = std::ranges::find(places, view, &OverviewStripPlace::view);
+        return place == places.end() ? nullptr : &*place;
+    };
+    const auto stripOf = [&](const OverviewStripPlace* place) {
+        return activeStripScroll({outputId, place ? place->part : 0});
+    };
+    const auto shiftOf = [](const StripScrollState* strip) {
+        const auto offset = strip ? static_cast<std::int32_t>(std::lround(strip->offsetLogicalPx)) : 0;
+        return strip && strip->verticalAxis ? std::pair{0, offset} : std::pair{offset, 0};
+    };
+    const auto [wholeX, wholeY] = shiftOf(activeStripScroll({outputId}));
+    stripPass.windowShiftX = wholeX;
+    stripPass.windowShiftY = wholeY;
 
     auto childEntries = arena.makeVector<DrawListEntry>(32);
     for (const ViewId vid : m_stackingOrder) {
@@ -7272,21 +7288,28 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
                 continue;
             }
         }
-        StripShift parked{.view = vid};
+        const OverviewStripPlace* const place = placeOf(vid);
+        const StripScrollState* const strip = stripOf(place);
+        auto [x, y] = shiftOf(strip);
         RectI area;
         if (const RectI frame = viewFrameGeometry(vid); isOutOfView(frame)) {
             // The layout also hides windows below the outputs that the strip did not carry there.
-            const auto place = std::ranges::find(places, vid, &OverviewStripPlace::view);
-            if (place == places.end() || place->overflows) {
+            if (!strip || !place || place->overflows) {
                 continue;
             }
-            parked.x = place->x - frame.x;
-            parked.y = place->y - frame.y;
-            stripPass.stripShifts.push_back(parked);
+            x += place->x - frame.x;
+            y += place->y - frame.y;
+            area = place->area;
+        } else if (strip && place && !vh->interactiveMoving && !vh->interactiveResizing && !isViewFullscreen(vid)
+                   && !m_layoutTransactions.entryFor(vid)) {
+            // At rest the layout keeps the column in its part. On the way it can be over the part beside it.
             area = place->area;
         }
-        appendWindowDraws(*oh, oh->fractionalScale, *vh, shiftX + parked.x, shiftY + parked.y, childEntries,
-                          stripPass.draws, &stripPass.blurClipRectsPx, OverviewMove{}, /*cropped=*/true, area);
+        if (x != wholeX || y != wholeY) {
+            stripPass.stripShifts.push_back({.view = vid, .x = x - wholeX, .y = y - wholeY});
+        }
+        appendWindowDraws(*oh, oh->fractionalScale, *vh, x, y, childEntries, stripPass.draws,
+                          &stripPass.blurClipRectsPx, OverviewMove{}, /*cropped=*/true, area);
     }
     outPlan.offscreenPasses.push_back(std::move(stripPass));
 
@@ -7335,7 +7358,9 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
         return item.op == DrawOpKind::BlurBackdrop && !item.blur.optimizedStaticBackdrop;
     });
     if (const ViewHot* const target = m_views.hot(m_interactiveGrab.tabDropTarget)) {
-        appendTabDropTargetDraw(*oh, target->floating ? 0 : shiftX, target->floating ? 0 : shiftY, outPass.draws);
+        const auto [x, y] =
+            target->floating ? std::pair{0, 0} : shiftOf(stripOf(placeOf(m_interactiveGrab.tabDropTarget)));
+        appendTabDropTargetDraw(*oh, x, y, outPass.draws);
     }
     auto topEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
     auto ovEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());

@@ -13,6 +13,9 @@
 #include <PhosphorEngineRuntime/ScrollingService.h>
 #include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/TilingService.h>
+#include <PhosphorIdentity/VirtualScreenId.h>
+#include <PhosphorScreens/Manager.h>
+#include <PhosphorScreens/VirtualScreen.h>
 #include <PhosphorScrollEngine/ScrollEngine.h>
 #include <PhosphorZones/LayoutRegistry.h>
 
@@ -458,6 +461,7 @@ private Q_SLOTS:
     void motionRuntimeInteractivePanAndZeroJumpHandoff();
     void placementControllerClaimingAndPassthrough();
     void scrollingContinuousPanAndAutotileDispatch();
+    void aSwipeScrollsOnlyThePartBelowThePointer();
 };
 
 void TestTouchpadGestures::motionRuntimeInteractivePanAndZeroJumpHandoff()
@@ -490,46 +494,46 @@ void TestTouchpadGestures::motionRuntimeInteractivePanAndZeroJumpHandoff()
     motion.tickOutputClock(outId, simNs, 60.0);
 
     // 1. Begin interactive pan and update 1:1.
-    motion.beginStripInteractivePan(outId, /*verticalAxis=*/false, RectI{0, 0, 1920, 1080});
-    QVERIFY(motion.isStripInteractivePanning(outId));
+    motion.beginStripInteractivePan({outId}, /*verticalAxis=*/false, RectI{0, 0, 1920, 1080});
+    QVERIFY(motion.isStripInteractivePanning({outId}));
     QVERIFY(motion.hasActiveStripAnimations());
 
-    motion.updateStripInteractivePan(outId, 150.0);
-    QVERIFY(std::abs(motion.stripOffsetForOutput(outId) - (-150.0)) < 1e-6);
+    motion.updateStripInteractivePan({outId}, 150.0);
+    QVERIFY(std::abs(motion.stripOffset({outId}) - (-150.0)) < 1e-6);
     QVERIFY(comp.activeStripScrollForOutput(outId) != nullptr);
     QVERIFY(std::abs(comp.activeStripScrollForOutput(outId)->offsetLogicalPx - (-150.0)) < 1e-6);
 
     // 2. End interactive pan and verify zero-jump handoff to applyStripBatchDelta(+400).
-    motion.endStripInteractivePan(outId);
-    QVERIFY(!motion.isStripInteractivePanning(outId));
-    QVERIFY(std::abs(motion.stripOffsetForOutput(outId) - (-150.0)) < 1e-3);
+    motion.endStripInteractivePan({outId});
+    QVERIFY(!motion.isStripInteractivePanning({outId}));
+    QVERIFY(std::abs(motion.stripOffset({outId}) - (-150.0)) < 1e-3);
 
-    QVERIFY(motion.applyStripBatchDelta(outId, 400.0, /*verticalAxis=*/false, RectI{0, 0, 1920, 1080}));
-    QVERIFY(std::abs(motion.stripOffsetForOutput(outId) - 250.0) < 1e-3);
+    QVERIFY(motion.applyStripBatchDelta({outId}, 400.0, /*verticalAxis=*/false, RectI{0, 0, 1920, 1080}));
+    QVERIFY(std::abs(motion.stripOffset({outId}) - 250.0) < 1e-3);
 
     // 3. Exact landing (pan +400 then commit +400) stops the leg cleanly without replaying a slide.
-    motion.beginStripInteractivePan(outId, /*verticalAxis=*/false, RectI{0, 0, 1920, 1080});
-    motion.updateStripInteractivePan(outId, 400.0 + motion.stripOffsetForOutput(outId));
-    motion.endStripInteractivePan(outId);
-    QVERIFY(!motion.applyStripBatchDelta(outId, 400.0, /*verticalAxis=*/false, RectI{0, 0, 1920, 1080}));
-    QCOMPARE(motion.stripOffsetForOutput(outId), 0.0);
+    motion.beginStripInteractivePan({outId}, /*verticalAxis=*/false, RectI{0, 0, 1920, 1080});
+    motion.updateStripInteractivePan({outId}, 400.0 + motion.stripOffset({outId}));
+    motion.endStripInteractivePan({outId});
+    QVERIFY(!motion.applyStripBatchDelta({outId}, 400.0, /*verticalAxis=*/false, RectI{0, 0, 1920, 1080}));
+    QCOMPARE(motion.stripOffset({outId}), 0.0);
     QVERIFY(comp.activeStripScrollForOutput(outId) == nullptr);
 
     // 4. Mid-flight grab captures exact current spring offset without discontinuity.
-    QVERIFY(motion.applyStripBatchDelta(outId, 250.0, /*verticalAxis=*/false, RectI{0, 0, 1920, 1080}));
+    QVERIFY(motion.applyStripBatchDelta({outId}, 250.0, /*verticalAxis=*/false, RectI{0, 0, 1920, 1080}));
     simNs += 32'000'000ULL;
     comp.setClockOverrideNs(simNs);
     (void)comp.advanceEffects(simNs);
-    const double midFlightOffset = motion.stripOffsetForOutput(outId);
+    const double midFlightOffset = motion.stripOffset({outId});
     QVERIFY(midFlightOffset > 1.0 && midFlightOffset < 250.0);
 
-    motion.beginStripInteractivePan(outId, /*verticalAxis=*/false, RectI{0, 0, 1920, 1080});
-    QVERIFY(motion.isStripInteractivePanning(outId));
-    QVERIFY(std::abs(motion.stripOffsetForOutput(outId) - midFlightOffset) < 1e-6);
+    motion.beginStripInteractivePan({outId}, /*verticalAxis=*/false, RectI{0, 0, 1920, 1080});
+    QVERIFY(motion.isStripInteractivePanning({outId}));
+    QVERIFY(std::abs(motion.stripOffset({outId}) - midFlightOffset) < 1e-6);
 
     // 5. Disabling animations clears StripScrollState cleanly on the next advanceEffects.
-    motion.cancelStripInteractivePan(outId);
-    QVERIFY(!motion.isStripInteractivePanning(outId));
+    motion.cancelStripInteractivePan({outId});
+    QVERIFY(!motion.isStripInteractivePanning({outId}));
     fx.animationsEnabled = false;
     comp.setEffectsConfig(fx);
     simNs += 16'000'000ULL;
@@ -541,8 +545,8 @@ void TestTouchpadGestures::motionRuntimeInteractivePanAndZeroJumpHandoff()
     // 6. Detach while panning clears StripScrollState on Compositor so no state sticks.
     fx.animationsEnabled = true;
     comp.setEffectsConfig(fx);
-    motion.beginStripInteractivePan(outId, /*verticalAxis=*/false, RectI{0, 0, 1920, 1080});
-    motion.updateStripInteractivePan(outId, 80.0);
+    motion.beginStripInteractivePan({outId}, /*verticalAxis=*/false, RectI{0, 0, 1920, 1080});
+    motion.updateStripInteractivePan({outId}, 80.0);
     QVERIFY(comp.activeStripScrollForOutput(outId) != nullptr);
     motion.detachCompositor(comp);
     motionGuard.dismiss();
@@ -842,6 +846,141 @@ void TestTouchpadGestures::placementControllerClaimingAndPassthrough()
     QCOMPARE(actions[0].action, static_cast<int>(TG::GestureAction::SnapFocusDirection));
 }
 
+void TestTouchpadGestures::aSwipeScrollsOnlyThePartBelowThePointer()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    auto compGuard = qScopeGuard([&comp]() {
+        comp.shutdown();
+    });
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+    QVERIFY(outId.isValid());
+    comp.setClockOverrideNs(1'000'000'000ULL);
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/false)) {
+        QSKIP("Vulkan device unavailable in test environment");
+    }
+    auto gpuGuard = qScopeGuard([&gpu]() {
+        gpu.shutdown();
+    });
+
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.onOutputAdded(outId, 1200, 800);
+    renderer.attachCompositor(comp);
+    auto rendererGuard = qScopeGuard([&renderer, &comp]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+    });
+
+    PlacementControllerOptions opts;
+    opts.enableInProcessOverlays = false;
+    opts.enableEffectsRuntime = true;
+    opts.discoverSystemEffectPacks = false;
+    opts.gpuDevice = &gpu;
+    opts.renderer = &renderer;
+    PlacementController controller(&comp, opts);
+    QVERIFY(controller.start());
+    auto controllerGuard = qScopeGuard([&controller]() {
+        controller.stop();
+    });
+    QVERIFY(controller.motionRuntime() != nullptr);
+
+    auto* rt = controller.runtime();
+    QVERIFY(rt != nullptr);
+
+    namespace TG = PhosphorEngine::TouchpadGestures;
+    const QVector<TG::GestureBinding> bindings{{TG::PlacementMode::Scroll, TG::GestureType::Swipe, 3,
+                                                TG::GestureDirection::AlongAxis, TG::GestureAction::ScrollPanStrip}};
+    auto* settings = rt->settings();
+    settings->setAnimationsEnabled(true);
+    settings->setGesturesEnabled(true);
+    settings->setGesturesNaturalScroll(false);
+    settings->setGesturesAxisLockDeadzone(12.0);
+    settings->setGesturesPanSensitivity(1.0);
+    settings->setGesturesBindings(TG::bindingsToVariantList(bindings));
+    settings->setScrollingEnabled(true);
+    settings->setScrollingStripAxis(1); // Horizontal. A part that is higher than wide has a vertical strip.
+    settings->setScrollingDefaultColumnWidthKind(0);
+    settings->setScrollingDefaultColumnWidthValue(0.5);
+    const QString output = QStringLiteral("OUT-1");
+    PhosphorScreens::VirtualScreenConfig config{output, {}};
+    for (int i = 0; i < 2; ++i) {
+        config.screens.append({PhosphorIdentity::VirtualScreenId::make(output, i), output, QString::number(i),
+                               QRectF(i / 2.0, 0, 0.5, 1), i});
+    }
+    QVERIFY(rt->screenManager()->setVirtualScreenConfig(output, config));
+    for (const int i : {0, 1}) {
+        const QString part = PhosphorIdentity::VirtualScreenId::make(output, i);
+        rt->layoutManager()->assignLayoutById(part, 0, QString(), QStringLiteral("scrolling:"));
+        QTRY_VERIFY(controller.tilingHandler()->isScrollingScreen(part));
+    }
+
+    // Three columns of half the part, in each part.
+    GestureClientState c;
+    for (const double x : {900.0, 300.0}) {
+        comp.injectPointerMotionAbsolute(10, x, 200.0);
+        comp.injectPointerFrame();
+        for (const char* const app : {"a", "b", "c"}) {
+            QVERIFY(connectAndMapWindow(comp, c, app, 300, 800));
+        }
+    }
+    std::uint64_t simNs = 1'000'000'000ULL;
+    const auto rest = [&] {
+        for (int i = 0; i < 120; ++i) {
+            simNs += 16'000'000ULL;
+            comp.setClockOverrideNs(simNs);
+            (void)comp.advanceEffects(simNs);
+        }
+    };
+    rest();
+    const StripId left{.output = outId, .part = 1};
+    const StripId right{.output = outId, .part = 2};
+    const MotionRuntime& motion = *controller.motionRuntime();
+    std::uint32_t timeMs = 100;
+    for (const bool isRight : {true, false}) {
+        const StripId& moving = isRight ? right : left;
+        const StripId& still = isRight ? left : right;
+        comp.injectPointerMotionAbsolute(timeMs, isRight ? 900.0 : 300.0, 200.0);
+        comp.injectPointerFrame();
+        comp.injectPointerSwipeBegin(timeMs + 10, 3);
+        comp.injectPointerSwipeUpdate(timeMs + 26, -60.0, 0.0);
+        comp.injectPointerSwipeUpdate(timeMs + 42, -140.0, 0.0);
+        QVERIFY(motion.isStripInteractivePanning(moving));
+        QVERIFY(!motion.isStripInteractivePanning(still));
+        const StripScrollState* const state = comp.activeStripScroll(moving);
+        QVERIFY(state);
+        QCOMPARE(state->partLogical, (isRight ? RectI{600, 0, 600, 800} : RectI{0, 0, 600, 800}));
+        QVERIFY(!comp.activeStripScroll(still) && !comp.activeStripScroll({.output = outId}));
+
+        // The layout then scrolls to a column, which goes on in the same strip.
+        const double atEnd = motion.stripOffset(moving);
+        QVERIFY(atEnd > 100.0);
+        comp.injectPointerSwipeEnd(timeMs + 58, false);
+        pumpWayland(comp, c.display);
+        QVERIFY(motion.stripOffset(moving) != 0.0);
+        QCOMPARE(motion.stripOffset(still), 0.0);
+        QVERIFY(!comp.activeStripScroll(still));
+        rest();
+        QVERIFY(!comp.activeStripScrollForOutput(outId));
+        timeMs += 5000;
+    }
+
+    // A new split stops a strip, because a number can then belong to another part.
+    comp.injectPointerSwipeBegin(timeMs + 10, 3);
+    comp.injectPointerSwipeUpdate(timeMs + 26, -60.0, 0.0);
+    QVERIFY(motion.isStripInteractivePanning(left));
+    QVERIFY(rt->screenManager()->setVirtualScreenConfig(output, PhosphorScreens::VirtualScreenConfig{output, {}}));
+    QVERIFY(!motion.isStripInteractivePanning(left));
+    QVERIFY(!comp.activeStripScrollForOutput(outId));
+}
+
 void TestTouchpadGestures::scrollingContinuousPanAndAutotileDispatch()
 {
     ScopedTestEnv env;
@@ -945,7 +1084,7 @@ void TestTouchpadGestures::scrollingContinuousPanAndAutotileDispatch()
         comp.setClockOverrideNs(simNs);
         (void)comp.advanceEffects(simNs);
     }
-    QCOMPARE(controller.motionRuntime()->stripOffsetForOutput(outId), 0.0);
+    QCOMPARE(controller.motionRuntime()->stripOffset({outId}), 0.0);
 
     const auto readViewOffsetPx = [&rt]() -> int {
         const QJsonObject obj =
@@ -976,12 +1115,12 @@ void TestTouchpadGestures::scrollingContinuousPanAndAutotileDispatch()
     // 1. 3-finger horizontal swipe in Scrolling mode drives 1:1 MotionRuntime interactive pan.
     comp.injectPointerSwipeBegin(100, 3);
     comp.injectPointerSwipeUpdate(116, -40.0, 0.0);
-    QVERIFY(controller.motionRuntime()->isStripInteractivePanning(outId));
-    QVERIFY(controller.motionRuntime()->stripOffsetForOutput(outId) > 10.0);
+    QVERIFY(controller.motionRuntime()->isStripInteractivePanning({outId}));
+    QVERIFY(controller.motionRuntime()->stripOffset({outId}) > 10.0);
 
     // 2. Cancelling the scrolling pan rolls back via cancelStripInteractivePan without committing a column advance.
     comp.injectPointerSwipeEnd(132, true);
-    QVERIFY(!controller.motionRuntime()->isStripInteractivePanning(outId));
+    QVERIFY(!controller.motionRuntime()->isStripInteractivePanning({outId}));
     QCoreApplication::processEvents();
     QCOMPARE(readViewOffsetPx(), offsetBeforeCancel);
     QVERIFY(observedViewDeltas.isEmpty());
@@ -990,7 +1129,7 @@ void TestTouchpadGestures::scrollingContinuousPanAndAutotileDispatch()
         comp.setClockOverrideNs(simNs);
         (void)comp.advanceEffects(simNs);
     }
-    QCOMPARE(controller.motionRuntime()->stripOffsetForOutput(outId), 0.0);
+    QCOMPARE(controller.motionRuntime()->stripOffset({outId}), 0.0);
     QVERIFY(comp.activeStripScrollForOutput(outId) == nullptr);
 
     // 3. Committed negative 3-finger horizontal pan from the rightmost column triggers commitScrollPan,
@@ -999,12 +1138,12 @@ void TestTouchpadGestures::scrollingContinuousPanAndAutotileDispatch()
     comp.injectPointerSwipeBegin(200, 3);
     comp.injectPointerSwipeUpdate(216, -120.0, 0.0);
     comp.injectPointerSwipeUpdate(232, -220.0, 0.0);
-    QVERIFY(controller.motionRuntime()->isStripInteractivePanning(outId));
-    const double preEndPanOffset = controller.motionRuntime()->stripOffsetForOutput(outId);
+    QVERIFY(controller.motionRuntime()->isStripInteractivePanning({outId}));
+    const double preEndPanOffset = controller.motionRuntime()->stripOffset({outId});
     QVERIFY(preEndPanOffset > 300.0);
 
     comp.injectPointerSwipeEnd(248, false);
-    QVERIFY(!controller.motionRuntime()->isStripInteractivePanning(outId));
+    QVERIFY(!controller.motionRuntime()->isStripInteractivePanning({outId}));
     pumpWayland(comp, c.display);
 
     const int offsetAfterCommit = readViewOffsetPx();
@@ -1016,7 +1155,7 @@ void TestTouchpadGestures::scrollingContinuousPanAndAutotileDispatch()
     const int committedDelta = observedViewDeltas.last();
     QCOMPARE(committedDelta, offsetAfterCommit - offsetBeforeCancel);
     // Continuous handoff: immediately after commit, strip offset equals preEndPanOffset + committedDelta.
-    const double postCommitOffset = controller.motionRuntime()->stripOffsetForOutput(outId);
+    const double postCommitOffset = controller.motionRuntime()->stripOffset({outId});
     QVERIFY2(std::abs(postCommitOffset - (preEndPanOffset + static_cast<double>(committedDelta))) < 5.0,
              qPrintable(QStringLiteral("Expected continuous handoff ~%1, got %2")
                             .arg(preEndPanOffset + static_cast<double>(committedDelta))
@@ -1026,7 +1165,7 @@ void TestTouchpadGestures::scrollingContinuousPanAndAutotileDispatch()
         comp.setClockOverrideNs(simNs);
         (void)comp.advanceEffects(simNs);
     }
-    QCOMPARE(controller.motionRuntime()->stripOffsetForOutput(outId), 0.0);
+    QCOMPARE(controller.motionRuntime()->stripOffset({outId}), 0.0);
 
     // 4. Switch to Autotile mode and verify 3-finger horizontal swipe dispatches TileFocusDirection.
     settings->setAutotileEnabled(true);

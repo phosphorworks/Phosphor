@@ -1253,6 +1253,9 @@ bool PlacementController::start()
                          });
         QObject::connect(screens, &PhosphorScreens::ScreenManager::virtualScreenRegionsChanged, this, [this] {
             m_stripCrops.reset();
+            for (const OutputId output : m_compositor->outputs().ids()) {
+                forgetStrips(output);
+            }
             reevaluateAllWindowRules();
         });
         // The engine moves the lists to the new name of the monitor.
@@ -1658,34 +1661,37 @@ void PlacementController::connectRuntimeSignals()
                     takeSkippedTiles(targets);
                 }
                 if (m_motionRuntime && !targets.empty()) {
-                    QSet<std::uint64_t> seededOutputs;
+                    std::vector<StripId> seeded;
                     for (const auto& req : requests) {
                         if (!req.validationError().isEmpty() || req.floating || req.viewDelta == 0
                             || req.screenId.isEmpty()) {
                             continue;
                         }
                         const OutputId oid = outputIdForScreenId(req.screenId);
+                        const StripId strip = stripOf(oid, req.screenId);
                         if (!oid.isValid() || (activeResizeOutput.isValid() && oid == activeResizeOutput)
-                            || seededOutputs.contains(oid.raw)) {
+                            || std::ranges::contains(seeded, strip)) {
                             continue;
                         }
-                        seededOutputs.insert(oid.raw);
-                        if (m_gesturePanActive && oid == m_gestureOutput) {
+                        seeded.push_back(strip);
+                        if (m_gesturePanActive && strip == stripOf(m_gestureOutput, m_gestureScreenId)) {
                             cancelActiveTouchpadGesture();
                         }
                         const OutputHot* const oh = m_compositor->outputs().hot(oid);
-                        const RectI workArea = oh ? oh->workArea() : RectI{};
+                        const RectI part = partArea(req.screenId);
+                        const RectI whole = oh ? oh->workArea() : RectI{};
+                        const RectI workArea = part.isEmpty() ? whole : whole.intersected(part);
                         const bool vertical = scrollAxisVerticalForScreen(req.screenId);
                         // The overview has its own scroll position. Without this, the strip would
                         // still move when the overview is closed.
                         const WorkspaceStreamMode shown = m_compositor->workspaceStream().mode;
                         if (req.viewImmediate || shown == WorkspaceStreamMode::Overview
                             || !m_compositor->effectsConfig().animationsEnabled) {
-                            m_motionRuntime->applyStripImmediateDelta(oid, static_cast<double>(req.viewDelta), vertical,
-                                                                      workArea);
+                            m_motionRuntime->applyStripImmediateDelta(strip, static_cast<double>(req.viewDelta),
+                                                                      vertical, workArea, part);
                         } else {
-                            (void)m_motionRuntime->applyStripBatchDelta(oid, static_cast<double>(req.viewDelta),
-                                                                        vertical, workArea);
+                            (void)m_motionRuntime->applyStripBatchDelta(strip, static_cast<double>(req.viewDelta),
+                                                                        vertical, workArea, part);
                         }
                     }
                 }
@@ -5601,11 +5607,10 @@ void PlacementController::cbStripPlaces(void* userData, OutputId output, std::ve
         }
         const std::size_t first = out.size();
         self->collectStripPlaces(screenId, workspace, leftOut, out);
-        if (!parts.isEmpty()) {
-            const QRect part = self->m_runtime->screenManager()->screenGeometry(screenId);
-            for (OverviewStripPlace& place : std::span(out).subspan(first)) {
-                place.area = RectI{part.x(), part.y(), part.width(), part.height()};
-            }
+        const RectI area = self->partArea(screenId);
+        for (OverviewStripPlace& place : std::span(out).subspan(first)) {
+            place.area = area;
+            place.part = stripOf(output, screenId).part;
         }
     }
 }
@@ -9574,6 +9579,32 @@ bool PlacementController::runPlacementAction(const QString& action, OutputId out
     return true;
 }
 
+StripId PlacementController::stripOf(OutputId output, const QString& screenId)
+{
+    return {.output = output,
+            .part = static_cast<std::uint32_t>(PhosphorIdentity::VirtualScreenId::extractIndex(screenId) + 1)};
+}
+
+void PlacementController::forgetStrips(OutputId output)
+{
+    if (m_gesturePanActive && output == m_gestureOutput) {
+        cancelActiveTouchpadGesture();
+    }
+    if (m_motionRuntime) {
+        m_motionRuntime->forgetStripOutput(output);
+    }
+}
+
+RectI PlacementController::partArea(const QString& screenId) const
+{
+    const auto* const screens = m_runtime ? m_runtime->screenManager() : nullptr;
+    if (!screens || !PhosphorIdentity::VirtualScreenId::isVirtual(screenId)) {
+        return {};
+    }
+    const QRect part = screens->screenGeometry(screenId);
+    return {part.x(), part.y(), part.width(), part.height()};
+}
+
 QStringList PlacementController::partsOf(OutputId output) const
 {
     const auto* const screens = m_runtime ? m_runtime->screenManager() : nullptr;
@@ -10572,6 +10603,7 @@ void PlacementController::handleSplitChanged(const QString& screenId)
     }
     m_parts.insert(screenId, parts);
     m_layoutModes.clear();
+    forgetStrips(outputIdForScreenId(screenId));
     // A part has a number, so a new split gives the number of an old part to a different one. The first call only
     // looks for parts that went away while this program did not run.
     // "Off" of a whole workspace stays on each part that there still is.
@@ -11134,7 +11166,7 @@ void PlacementController::cancelActiveTouchpadGesture()
     const auto outcome = m_gestureMachine.cancel();
     if (outcome.kind == PhosphorEngine::TouchpadGestures::OutcomeKind::CancelScrollPan || m_gesturePanActive) {
         if (m_motionRuntime && m_gestureOutput.isValid()) {
-            m_motionRuntime->cancelStripInteractivePan(m_gestureOutput);
+            m_motionRuntime->cancelStripInteractivePan(stripOf(m_gestureOutput, m_gestureScreenId));
         }
     }
     resetTouchpadGestureState();
@@ -11174,13 +11206,13 @@ void PlacementController::finishAndDispatchGestureOutcome(
     case TG::OutcomeKind::CancelScrollPan:
     case TG::OutcomeKind::TriggerAction:
         if (hadPan && m_motionRuntime && output.isValid()) {
-            m_motionRuntime->cancelStripInteractivePan(output);
+            m_motionRuntime->cancelStripInteractivePan(stripOf(output, screenId));
         }
         break;
     case TG::OutcomeKind::CommitScrollPan:
         if (hadPan && m_motionRuntime && output.isValid()) {
-            commitDeltaPx = -m_motionRuntime->stripOffsetForOutput(output);
-            m_motionRuntime->endStripInteractivePan(output);
+            commitDeltaPx = -m_motionRuntime->stripOffset(stripOf(output, screenId));
+            m_motionRuntime->endStripInteractivePan(stripOf(output, screenId));
         }
         break;
     }
@@ -11291,7 +11323,8 @@ bool PlacementController::resolveGestureTarget(GestureTarget& out) const
     }
     out.output = oid;
     out.screenId = effectiveId;
-    out.workArea = oh->workArea();
+    const RectI part = partArea(effectiveId);
+    out.workArea = part.isEmpty() ? oh->workArea() : oh->workArea().intersected(part);
     out.mode = mode;
     out.stripVertical = (mode == TG::PlacementMode::Scroll) && scrollAxisVerticalForScreen(effectiveId);
     return true;
@@ -11368,10 +11401,12 @@ bool PlacementController::handlePointerSwipeUpdate(std::uint32_t timeMs, double 
     m_bufferedSwipeUpdates.clear();
     if (upd.continuousPan && m_motionRuntime && m_gestureOutput.isValid()) {
         if (!m_gesturePanActive) {
-            m_motionRuntime->beginStripInteractivePan(m_gestureOutput, m_gestureStripVertical, m_gestureWorkArea);
+            m_motionRuntime->beginStripInteractivePan(stripOf(m_gestureOutput, m_gestureScreenId),
+                                                      m_gestureStripVertical, m_gestureWorkArea,
+                                                      partArea(m_gestureScreenId));
             m_gesturePanActive = true;
         }
-        m_motionRuntime->updateStripInteractivePan(m_gestureOutput, upd.panDeltaPx);
+        m_motionRuntime->updateStripInteractivePan(stripOf(m_gestureOutput, m_gestureScreenId), upd.panDeltaPx);
     }
     return true;
 }

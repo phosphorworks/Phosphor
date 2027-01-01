@@ -3491,6 +3491,8 @@ private Q_SLOTS:
         f.comp.setOutputStripScrollState(
             id,
             StripScrollState{.output = id,
+                             .part = 2,
+                             .partLogical = {},
                              .workAreaLogical = {},
                              .offsetLogicalPx = double(part.x() - column.width() / 2 - column.x()),
                              .active = true});
@@ -3504,6 +3506,88 @@ private Q_SLOTS:
         QVERIFY(draw != picture->draws.end());
         QVERIFY(draw->dstPixels.x < part.x() && draw->dstPixels.right() > part.x());
         QCOMPARE(draw->cropPixels, (RectI{part.x(), part.y(), part.width(), part.height()}));
+    }
+
+    /// Each part of an output has its own strip, and a scroll of one leaves the windows of the others in place.
+    void testAPartScrollsAlone()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-partscroll")));
+        auto* const runtime = f.placement->runtime();
+        const QString output = QStringLiteral("OUT-1");
+        PhosphorScreens::VirtualScreenConfig config{output, {}};
+        for (int i = 0; i < 2; ++i) {
+            config.screens.append({PhosphorIdentity::VirtualScreenId::make(output, i), output, QString::number(i),
+                                   QRectF(i / 2.0, 0, 0.5, 1), i});
+        }
+        QVERIFY(runtime->screenManager()->setVirtualScreenConfig(output, config));
+        runtime->settings()->setScrollingStripAxis(1); // Horizontal.
+        // Without this setting, the windows have no crop of their own.
+        runtime->settings()->setScrollingCropStraddlers(false);
+        for (const int i : {0, 1}) {
+            const QString part = PhosphorIdentity::VirtualScreenId::make(output, i);
+            runtime->layoutService()->setAssignmentEntry(part, 1, QString(), 2, QString(), QString());
+            runtime->layoutService()->applyAssignmentChanges();
+            QVERIFY(f.settle());
+            QVERIFY(f.setRule(QStringLiteral("app.partscroll%1").arg(i).toLatin1().constData(),
+                              QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                              {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), part}}));
+        }
+        std::array<ViewId, 5> views; // Two in the left part, three in the right one.
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, i < 2 ? "app.partscroll0" : "app.partscroll1", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        QVERIFY(f.settle());
+        const OutputId id = f.comp.outputs().ids().front();
+        const RectI left{0, 0, 600, 800};
+        const RectI right{600, 0, 600, 800};
+        const auto isOnScreen = [&](ViewId view) {
+            return f.comp.viewFrameGeometry(view).intersects(f.comp.outputs().hot(id)->logicalGeometry);
+        };
+        QVERIFY(std::ranges::any_of(std::span(views).first(2), isOnScreen));
+        QVERIFY(!isOnScreen(views[2]));
+
+        const auto drawOf = [&](const FramePlan& plan, ViewId view) -> const QuadDrawItem* {
+            const auto picture = std::ranges::find_if(plan.offscreenPasses, &OffscreenPassPlan::isDesktopPicture);
+            if (picture == plan.offscreenPasses.end()) {
+                return nullptr;
+            }
+            const auto draw =
+                std::ranges::find(picture->draws, f.comp.views().hot(view)->surface, &QuadDrawItem::surface);
+            return draw == picture->draws.end() ? nullptr : &*draw;
+        };
+        const auto scrollTo = [&](std::uint32_t part, double offset) {
+            f.comp.setOutputStripScrollState(id,
+                                             StripScrollState{.output = id,
+                                                              .part = part,
+                                                              .partLogical = {},
+                                                              .workAreaLogical = {},
+                                                              .offsetLogicalPx = offset,
+                                                              .active = true});
+        };
+        const auto checkEach = [&](int leftShift, int rightShift) {
+            FrameArena arena;
+            FramePlan plan(arena.resource());
+            f.comp.buildStripScrollPlan(id, arena, plan);
+            for (std::size_t i = 0; i < views.size(); ++i) {
+                const int shift = i < 2 ? leftShift : rightShift;
+                const QuadDrawItem* const draw = drawOf(plan, views[i]);
+                if (!isOnScreen(views[i])) {
+                    QVERIFY(draw == nullptr || shift != 0);
+                    continue;
+                }
+                QVERIFY(draw);
+                QCOMPARE(draw->dstPixels.x, f.comp.viewFrameGeometry(views[i]).x + shift);
+                QCOMPARE(draw->cropPixels, shift == 0 ? RectI{} : i < 2 ? left : right);
+            }
+        };
+        scrollTo(2, -40.0);
+        checkEach(0, -40);
+        scrollTo(1, 30.0);
+        checkEach(30, -40);
+        f.comp.clearStripScrollState({.output = id, .part = 2});
+        checkEach(30, 0);
     }
 
     /// The overview gets the whole strip, with the columns that the screen does not show.

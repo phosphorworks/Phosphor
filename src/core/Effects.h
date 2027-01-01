@@ -826,10 +826,21 @@ struct StripMotionSampler
     double sampleSettleFade(std::int64_t nowMs) noexcept;
 };
 
-/// Per-output scrolling strip visual state consumed by Renderer and AnimationPackController.
+/// One strip. An output that the user split has a strip for each of its parts.
+struct StripId
+{
+    OutputId output;
+    std::uint32_t part = 0; ///< 0 = the whole output, or the number of the part, from 1
+
+    [[nodiscard]] bool operator==(const StripId&) const noexcept = default;
+};
+
+/// The scrolling visual state of one strip, consumed by Renderer and AnimationPackController.
 struct StripScrollState
 {
     OutputId output;
+    std::uint32_t part = 0; ///< See StripId::part
+    RectI partLogical{}; ///< The part of the output that has the strip, in global logical pixels (empty = full output)
     RectI workAreaLogical; ///< Strip work area in global logical pixels (empty = full output)
     double offsetLogicalPx = 0.0;
     double velocityLogicalPxPerSec = 0.0;

@@ -191,22 +191,25 @@ public:
     void runStaggered(int count, PhosphorAnimation::SequenceMode mode, int staggerIntervalMs,
                       const std::function<void(int)>& applyFn, const std::function<void()>& onComplete = nullptr);
 
-    /// Scrolling strip view animator (one velocity-preserving spring and StripMotionSampler per output).
+    /// Scrolling strip view animator (one velocity-preserving spring and StripMotionSampler per strip).
+    /// @p partLogical is the part of the output that has the strip, empty for the whole output.
     static constexpr double kMaxStripDeltaPx = 100000.0;
-    bool applyStripBatchDelta(OutputId outputId, double deltaPx, bool verticalAxis,
-                              const RectI& workAreaLogical = RectI{});
-    void applyStripImmediateDelta(OutputId outputId, double deltaPx, bool verticalAxis,
-                                  const RectI& workAreaLogical = RectI{});
+    bool applyStripBatchDelta(const StripId& strip, double deltaPx, bool verticalAxis,
+                              const RectI& workAreaLogical = RectI{}, const RectI& partLogical = RectI{});
+    void applyStripImmediateDelta(const StripId& strip, double deltaPx, bool verticalAxis,
+                                  const RectI& workAreaLogical = RectI{}, const RectI& partLogical = RectI{});
     /// Interactive 1:1 touchpad pan for a scrolling strip (workspace#130).
     /// Captures any in-flight spring offset without discontinuity; endStripInteractivePan()
     /// hands off continuously to the settle spring or a following applyStripBatchDelta().
-    void beginStripInteractivePan(OutputId outputId, bool verticalAxis, const RectI& workAreaLogical = RectI{});
-    void updateStripInteractivePan(OutputId outputId, double panDeltaAlongAxisPx);
-    void endStripInteractivePan(OutputId outputId);
-    void cancelStripInteractivePan(OutputId outputId);
-    [[nodiscard]] bool isStripInteractivePanning(OutputId outputId) const noexcept;
-    [[nodiscard]] double stripOffsetForOutput(OutputId outputId) const noexcept;
+    void beginStripInteractivePan(const StripId& strip, bool verticalAxis, const RectI& workAreaLogical = RectI{},
+                                  const RectI& partLogical = RectI{});
+    void updateStripInteractivePan(const StripId& strip, double panDeltaAlongAxisPx);
+    void endStripInteractivePan(const StripId& strip);
+    void cancelStripInteractivePan(const StripId& strip);
+    [[nodiscard]] bool isStripInteractivePanning(const StripId& strip) const noexcept;
+    [[nodiscard]] double stripOffset(const StripId& strip) const noexcept;
     [[nodiscard]] bool hasActiveStripAnimations() const noexcept;
+    /// Stops each strip of the output, when the output goes away or gets other parts.
     void forgetStripOutput(OutputId outputId);
     /// Step all active strip springs and settle fades, pushing updated StripScrollState into @p compositor.
     bool advanceStripAnimations(Compositor& compositor, std::uint64_t nowNs);
@@ -281,13 +284,20 @@ private:
     Compositor* m_compositor = nullptr;
     bool m_reducedMotion = false;
 
+    struct StripIdHash
+    {
+        [[nodiscard]] std::size_t operator()(const StripId& strip) const noexcept
+        {
+            return std::hash<OutputId>{}(strip.output) ^ (std::size_t{strip.part} * 0x9e3779b97f4a7c15ULL);
+        }
+    };
     struct StripEntry
     {
-        OutputId output;
         double committedView = 0.0;
         PhosphorAnimation::AnimatedValue<double> animatedView;
         StripMotionSampler sampler;
         RectI workAreaLogical;
+        RectI partLogical;
         float legSeed = 0.0f;
         std::int32_t frameCounter = 0;
         bool verticalAxis = false;
@@ -303,7 +313,11 @@ private:
     std::uint64_t m_nextTrackId = 1;
     std::unordered_map<std::uint64_t, Track> m_tracks;
     std::unordered_map<ViewId, QHash<QString, EventMotionOverride>> m_viewMotionOverrides;
-    std::unordered_map<OutputId, StripEntry> m_stripEntries;
+    /// Gives the compositor the present state of a strip.
+    void showStrip(Compositor& compositor, const StripId& strip, StripEntry& entry, double offsetPx, double velocityPx);
+    void hideStrip(const StripId& strip, StripEntry& entry);
+
+    std::unordered_map<StripId, StripEntry, StripIdHash> m_stripEntries;
     std::uint64_t m_stripSeedCounter = 1;
 };
 

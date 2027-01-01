@@ -890,8 +890,8 @@ void AnimationPackController::augmentDesktopPeekPass(const Compositor& composito
 
 void AnimationPackController::augmentStripScrollPass(const Compositor& compositor, OutputFramePlan& plan)
 {
-    const StripScrollState* const ss = compositor.activeStripScrollForOutput(plan.output);
-    if (!ss || plan.transitionFromTargetId == 0 || plan.transitionToTargetId == 0) {
+    if (compositor.activeStripScrollForOutput(plan.output) == nullptr || plan.transitionFromTargetId == 0
+        || plan.transitionToTargetId == 0) {
         return;
     }
     ResolvedPack pack;
@@ -914,55 +914,66 @@ void AnimationPackController::augmentStripScrollPass(const Compositor& composito
     }
 
     const double effScale = (std::isfinite(plan.scale) && plan.scale > 0.01) ? plan.scale : 1.0;
-    const float offDev = static_cast<float>(ss->offsetLogicalPx * effScale);
-    const float velDev = static_cast<float>(ss->velocityLogicalPxPerSec * effScale);
-    const float axisExtent =
-        static_cast<float>(std::max<std::int32_t>(1, ss->verticalAxis ? plan.pixelHeight : plan.pixelWidth));
-
     const RectI outLogical = outputLogicalBounds(compositor, plan.output, plan);
-    std::array<float, 4> stripRectDev{0.0f, 0.0f, static_cast<float>(plan.pixelWidth),
-                                      static_cast<float>(plan.pixelHeight)};
-    if (!ss->workAreaLogical.isEmpty()) {
-        stripRectDev = {
-            static_cast<float>((ss->workAreaLogical.x - outLogical.x) * effScale),
-            static_cast<float>((ss->workAreaLogical.y - outLogical.y) * effScale),
-            static_cast<float>(ss->workAreaLogical.width * effScale),
-            static_cast<float>(ss->workAreaLogical.height * effScale),
-        };
-    }
-
-    CustomShaderDrawData cd;
-    cd.programId = pack.programId;
-    cd.programGeneration = pack.programGeneration;
-    cd.blendMode = CustomShaderBlendMode::OpaqueReplace;
-    cd.fboExtent = CustomShaderFboExtent::Anchor;
-    cd.time = ss->timeSeconds;
-    cd.frame = ss->frameCounter;
-    cd.legSeed = ss->legSeed;
-    cd.resolution = {static_cast<float>(plan.pixelWidth), static_cast<float>(plan.pixelHeight)};
-    cd.stripAxis = ss->verticalAxis ? std::array<float, 2>{0.0f, 1.0f} : std::array<float, 2>{1.0f, 0.0f};
-    cd.stripMotion = {offDev, velDev, offDev / axisExtent, velDev / axisExtent};
-    cd.stripRect = stripRectDev;
-    cd.userTextureOffscreenTargets[1] = stripTargetId; // uStrip
-    cd.userTextureOffscreenTargets[2] = belowTargetId; // uBelow
-    cd.needsAudio = pack.effect.useAudio;
-    pack.params.applyTo(cd);
-
-    const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
-    plan.customShaderDraws.push_back(cd);
-    ++m_augmentedDrawCount;
-
     const RectI fullPx{0, 0, plan.pixelWidth, plan.pixelHeight};
+    std::size_t next = stripDrawIdx;
+    for (const StripScrollState& strip : compositor.stripScrollStates()) {
+        if (strip.output != plan.output || !strip.active) {
+            continue;
+        }
+        const float offDev = static_cast<float>(strip.offsetLogicalPx * effScale);
+        const float velDev = static_cast<float>(strip.velocityLogicalPxPerSec * effScale);
+        const float axisExtent =
+            static_cast<float>(std::max<std::int32_t>(1, strip.verticalAxis ? plan.pixelHeight : plan.pixelWidth));
 
-    // strip_transition.glsl already composites pack output over uBelow via stripComposite().
-    QuadDrawItem passItem;
-    passItem.op = DrawOpKind::FullscreenTransitionPass;
-    passItem.dstPixels = fullPx;
-    passItem.customShaderIndex = cdIdx;
-    passItem.opacity = 1.0f;
-    passItem.opaque = true;
+        std::array<float, 4> stripRectDev{0.0f, 0.0f, static_cast<float>(plan.pixelWidth),
+                                          static_cast<float>(plan.pixelHeight)};
+        if (!strip.workAreaLogical.isEmpty()) {
+            stripRectDev = {
+                static_cast<float>((strip.workAreaLogical.x - outLogical.x) * effScale),
+                static_cast<float>((strip.workAreaLogical.y - outLogical.y) * effScale),
+                static_cast<float>(strip.workAreaLogical.width * effScale),
+                static_cast<float>(strip.workAreaLogical.height * effScale),
+            };
+        }
 
-    plan.draws[stripDrawIdx] = passItem;
+        CustomShaderDrawData cd;
+        cd.programId = pack.programId;
+        cd.programGeneration = pack.programGeneration;
+        cd.blendMode = CustomShaderBlendMode::OpaqueReplace;
+        cd.fboExtent = CustomShaderFboExtent::Anchor;
+        cd.time = strip.timeSeconds;
+        cd.frame = strip.frameCounter;
+        cd.legSeed = strip.legSeed;
+        cd.resolution = {static_cast<float>(plan.pixelWidth), static_cast<float>(plan.pixelHeight)};
+        cd.stripAxis = strip.verticalAxis ? std::array<float, 2>{0.0f, 1.0f} : std::array<float, 2>{1.0f, 0.0f};
+        cd.stripMotion = {offDev, velDev, offDev / axisExtent, velDev / axisExtent};
+        cd.stripRect = stripRectDev;
+        cd.userTextureOffscreenTargets[1] = stripTargetId; // uStrip
+        cd.userTextureOffscreenTargets[2] = belowTargetId; // uBelow
+        cd.needsAudio = pack.effect.useAudio;
+        pack.params.applyTo(cd);
+
+        const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
+        plan.customShaderDraws.push_back(cd);
+        ++m_augmentedDrawCount;
+
+        // strip_transition.glsl already composites pack output over uBelow via stripComposite().
+        QuadDrawItem passItem;
+        passItem.op = DrawOpKind::FullscreenTransitionPass;
+        passItem.dstPixels = fullPx;
+        passItem.customShaderIndex = cdIdx;
+        passItem.opacity = 1.0f;
+        passItem.opaque = true;
+
+        if (strip.partLogical.isEmpty()) {
+            plan.draws[stripDrawIdx] = passItem;
+            return;
+        }
+        // The pack draws one part, above the picture that has all of them.
+        passItem.cropPixels = logicalToOutputPixelsUnclamped(strip.partLogical, outLogical, effScale);
+        plan.draws.insert(plan.draws.begin() + static_cast<std::ptrdiff_t>(++next), passItem);
+    }
 }
 
 void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compositor, OutputFramePlan& plan)
