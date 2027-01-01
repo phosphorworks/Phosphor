@@ -1525,6 +1525,42 @@ set_property(TEST test_phase14_control_module_shell APPEND PROPERTY ENVIRONMENT_
     "XDG_SESSION_ID=unset:"
 )
 
+# The module of the window placement comes from the phosphor-engine-libs that this tree builds.
+add_executable(test_phase14_control_module_placement
+    test_phase14_control_module_placement.cpp
+)
+add_dependencies(test_phase14_control_module_placement phosphor_control_module PhosphorPlacementSettingsModule)
+target_link_libraries(test_phase14_control_module_placement
+    PRIVATE
+        PhosphorControl::PhosphorControl
+        PhosphorIpc::PhosphorIpc
+        Qt6::Gui
+        Qt6::Test
+)
+target_compile_definitions(test_phase14_control_module_placement
+    PRIVATE
+        PHOSPHOR_CONTROL_MODULE_PATH="$<TARGET_FILE:phosphor_control_module>"
+        PLACEMENT_MODULE_PATH="$<TARGET_FILE:PhosphorPlacementSettingsModule>"
+        PHOSPHOR_PLACEMENT_HOST_FILE="${PROJECT_SOURCE_DIR}/data/placement-hosts/phosphor.json"
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase14_control_module_placement PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase14_control_module_placement COMMAND test_phase14_control_module_placement)
+phosphor_configure_test_properties(test_phase14_control_module_placement)
+set_property(TEST test_phase14_control_module_placement APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase14_control_module_placement/config"
+)
+set_property(TEST test_phase14_control_module_placement APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORM=set:offscreen"
+    "PHOSPHOR_CONTROL_SOCKET=unset:"
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
+
 add_executable(test_phase14_control_module
     test_phase14_control_module.cpp
 )
