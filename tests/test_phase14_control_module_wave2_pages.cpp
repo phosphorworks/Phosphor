@@ -8,7 +8,6 @@
 #include <privacypagecontroller.h>
 #include <sessionpagecontroller.h>
 #include <startupdomain.h>
-#include <workspacespagecontroller.h>
 
 #include "KeyboardData.h"
 
@@ -278,13 +277,12 @@ private Q_SLOTS:
     void wave2QmlSourcesPassPurityChecks()
     {
         const QStringList files{
-            QStringLiteral("WorkspacesPage.qml"),  QStringLiteral("PrivacyPage.qml"),
-            QStringLiteral("SessionPage.qml"),     QStringLiteral("IdleLockTab.qml"),
-            QStringLiteral("StartupTab.qml"),      QStringLiteral("EnvironmentTab.qml"),
-            QStringLiteral("RowPlaces.qml"),       QStringLiteral("PageRow.qml"),
-            QStringLiteral("SliderRow.qml"),       QStringLiteral("EffectsPage.qml"),
-            QStringLiteral("DecorationsPage.qml"), QStringLiteral("KeyboardPage.qml"),
-            QStringLiteral("PickDialog.qml"),
+            QStringLiteral("PrivacyPage.qml"),    QStringLiteral("SessionPage.qml"),
+            QStringLiteral("IdleLockTab.qml"),    QStringLiteral("StartupTab.qml"),
+            QStringLiteral("EnvironmentTab.qml"), QStringLiteral("RowPlaces.qml"),
+            QStringLiteral("PageRow.qml"),        QStringLiteral("SliderRow.qml"),
+            QStringLiteral("EffectsPage.qml"),    QStringLiteral("DecorationsPage.qml"),
+            QStringLiteral("KeyboardPage.qml"),   QStringLiteral("PickDialog.qml"),
         };
 
         const QRegularExpression unannotatedTypedFn(QStringLiteral(
@@ -314,193 +312,6 @@ private Q_SLOTS:
             QVERIFY2(!colorMatch.hasMatch(),
                      qPrintable(QStringLiteral("%1 has hardcoded hex color: %2").arg(name, colorMatch.captured(0))));
         }
-    }
-
-    void workspacesPageAnchorsControlsAndDiscard()
-    {
-        armStrictQmlWarnings();
-
-        const PhosphorControl::ModuleMetadata meta = loadModuleMetadata();
-        const PhosphorControl::ModulePageMetadata* const pageMeta = meta.page(QStringLiteral("workspaces"));
-        QVERIFY(pageMeta != nullptr);
-        QVERIFY(!pageMeta->anchors.isEmpty());
-
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
-        WorkspacesPageController ctrl(QStringLiteral("phosphor:workspaces"), &store);
-        PhosphorControl::ApplicationController app;
-
-        PageHost host;
-        host.load(QStringLiteral("WorkspacesPage"), &ctrl, &app);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-        host.verifySymmetricCentering(QStringLiteral("workspacesContentColumn"));
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-        host.verifyAnchors(pageMeta->anchors);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-
-        auto* const dynamicSwitch = findQuickItemByObjectName(host.window, QStringLiteral("workspacesDynamicSwitch"));
-        auto* const countRow = findQuickItemByObjectName(host.window, QStringLiteral("workspacesCountRow"));
-        auto* const countSpin = findQuickItemByObjectName(host.window, QStringLiteral("workspacesCountSpin"));
-        auto* const perScreenSwitch =
-            findQuickItemByObjectName(host.window, QStringLiteral("workspacesPerScreenSwitch"));
-        auto* const wrapSegmented = findQuickItemByObjectName(host.window, QStringLiteral("workspacesWrapSegmented"));
-        auto* const newNameField = findQuickItemByObjectName(host.window, QStringLiteral("workspacesNewNameField"));
-        auto* const newNameError = findQuickItemByObjectName(host.window, QStringLiteral("workspacesNewNameError"));
-        auto* const addButton = findQuickItemByObjectName(host.window, QStringLiteral("workspacesAddButton"));
-        QVERIFY(dynamicSwitch && countRow && countSpin && perScreenSwitch && wrapSegmented && newNameField
-                && newNameError && addButton);
-
-        QCOMPARE(dynamicSwitch->property("checked").toBool(), true);
-        QCOMPARE(countRow->isVisible(), false);
-
-        // Toggle dynamic off -> count row becomes visible and SpinBox binds cleanly.
-        QVERIFY(QMetaObject::invokeMethod(dynamicSwitch, "toggle"));
-        QVERIFY(QMetaObject::invokeMethod(dynamicSwitch, "toggled"));
-        QCOMPARE(ctrl.dynamic(), false);
-        QCOMPARE(countRow->isVisible(), true);
-        host.verifyAnchors(QStringList{QStringLiteral("workspaceCount")});
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-
-        auto* const countEditor = qobject_cast<QQuickItem*>(countSpin->property("contentItem").value<QObject*>());
-        QVERIFY(countEditor != nullptr);
-        countSpin->forceActiveFocus();
-        QTRY_VERIFY(countSpin->hasActiveFocus());
-
-        countSpin->setProperty("value", 7);
-        QVERIFY(QMetaObject::invokeMethod(countSpin, "valueModified"));
-        QCOMPARE(ctrl.count(), 7);
-        countEditor->setProperty("text", QStringLiteral("29"));
-
-        // Discard while focused reverts value and uncommitted text; stepping stays reactive.
-        ctrl.discard();
-        QCOMPARE(ctrl.dynamic(), true);
-        QCOMPARE(ctrl.count(), 4);
-        QCOMPARE(countSpin->property("value").toInt(), 4);
-        QCOMPARE(countEditor->property("text").toString(), countSpin->property("displayText").toString());
-
-        QVERIFY(QMetaObject::invokeMethod(countSpin, "increase"));
-        QCOMPARE(countSpin->property("value").toInt(), 5);
-        QCOMPARE(countEditor->property("text").toString(), countSpin->property("displayText").toString());
-        ctrl.discard();
-
-        // Segmented + per-screen switch + named workspaces list CRUD and duplicate rejection.
-        QVERIFY(QMetaObject::invokeMethod(perScreenSwitch, "toggle"));
-        QVERIFY(QMetaObject::invokeMethod(perScreenSwitch, "toggled"));
-        QCOMPARE(ctrl.perOutput(), true);
-
-        QVERIFY(QMetaObject::invokeMethod(wrapSegmented, "picked", Q_ARG(QVariant, true)));
-        QCOMPARE(ctrl.wrap(), true);
-        QCOMPARE(wrapSegmented->property("value").toBool(), true);
-
-        newNameField->setProperty("text", QStringLiteral("Code"));
-        QVERIFY(QMetaObject::invokeMethod(addButton, "clicked"));
-        newNameField->setProperty("text", QStringLiteral("Web"));
-        QVERIFY(QMetaObject::invokeMethod(addButton, "clicked"));
-        QCOMPARE(ctrl.names(), (QStringList{QStringLiteral("Code"), QStringLiteral("Web")}));
-
-        // Duplicate name shows the inline error below the add field and above row 0 without a floating popup.
-        newNameField->setProperty("text", QStringLiteral("Code"));
-        QVERIFY(QMetaObject::invokeMethod(addButton, "clicked"));
-        QCOMPARE(newNameField->property("errorText").toString(), QString());
-        QCOMPARE(newNameError->isVisible(), true);
-        QCOMPARE(newNameError->property("text").toString(), QStringLiteral("Enter a unique workspace name."));
-
-        auto* const row0 = findQuickItemByObjectName(host.window, QStringLiteral("workspacesNameRow:0"));
-        QVERIFY(row0 != nullptr);
-        auto polishPostOrder = [](auto& self, QQuickItem* item) -> void {
-            if (!item) {
-                return;
-            }
-            for (QQuickItem* child : item->childItems()) {
-                self(self, child);
-            }
-            item->ensurePolished();
-        };
-        polishPostOrder(polishPostOrder, host.window->contentItem());
-        QCoreApplication::processEvents();
-        polishPostOrder(polishPostOrder, host.window->contentItem());
-        QTRY_VERIFY(newNameError->width() > 0.0 && newNameError->height() > 0.0 && row0->height() > 0.0);
-        const QRectF fieldScene =
-            newNameField->mapRectToScene(QRectF(0.0, 0.0, newNameField->width(), newNameField->height()));
-        const QRectF errorScene =
-            newNameError->mapRectToScene(QRectF(0.0, 0.0, newNameError->width(), newNameError->height()));
-        const QRectF row0Scene = row0->mapRectToScene(QRectF(0.0, 0.0, row0->width(), row0->height()));
-        QVERIFY2(fieldScene.bottom() <= errorScene.top(),
-                 qPrintable(QStringLiteral("Add field (%1..%2) overlapped inline error (%3..%4)")
-                                .arg(fieldScene.top())
-                                .arg(fieldScene.bottom())
-                                .arg(errorScene.top())
-                                .arg(errorScene.bottom())));
-        QVERIFY2(errorScene.bottom() <= row0Scene.top(),
-                 qPrintable(QStringLiteral("Inline error (%1..%2) overlapped row 0 (%3..%4)")
-                                .arg(errorScene.top())
-                                .arg(errorScene.bottom())
-                                .arg(row0Scene.top())
-                                .arg(row0Scene.bottom())));
-
-        // Editing the field clears the inline error and Accessible.description.
-        QVERIFY(QMetaObject::invokeMethod(newNameField, "textEdited"));
-        QCOMPARE(newNameError->isVisible(), false);
-        QCOMPARE(newNameError->property("text").toString(), QString());
-
-        // Re-trigger duplicate error and verify dismissing it clears the error.
-        newNameField->setProperty("text", QStringLiteral("Code"));
-        QVERIFY(QMetaObject::invokeMethod(addButton, "clicked"));
-        QCOMPARE(newNameError->isVisible(), true);
-        QVERIFY(QMetaObject::invokeMethod(newNameError, "dismissed"));
-        QCOMPARE(newNameError->isVisible(), false);
-        QCOMPARE(newNameError->property("text").toString(), QString());
-
-        // Re-trigger duplicate error and confirm Applying clears it when applyResult(true, "") fires.
-        newNameField->setProperty("text", QStringLiteral("Code"));
-        QVERIFY(QMetaObject::invokeMethod(addButton, "clicked"));
-        QCOMPARE(newNameError->isVisible(), true);
-        QSignalSpy applySpy(&ctrl, &PhosphorControl::PageController::applyResult);
-        ctrl.apply();
-        QCOMPARE(applySpy.count(), 1);
-        QCOMPARE(applySpy.first().at(0).toBool(), true);
-        QCOMPARE(newNameError->isVisible(), false);
-        QCOMPARE(newNameError->property("text").toString(), QString());
-
-        // Re-trigger duplicate error and confirm discard also clears it cleanly.
-        newNameField->setProperty("text", QStringLiteral("Code"));
-        QVERIFY(QMetaObject::invokeMethod(addButton, "clicked"));
-        QCOMPARE(newNameError->isVisible(), true);
-
-        auto* const moveDown0 = findQuickItemByObjectName(host.window, QStringLiteral("workspacesMoveDownButton:0"));
-        QVERIFY(moveDown0 != nullptr);
-        QVERIFY(QMetaObject::invokeMethod(moveDown0, "clicked"));
-        QCOMPARE(ctrl.names(), (QStringList{QStringLiteral("Web"), QStringLiteral("Code")}));
-        QCOMPARE(newNameError->isVisible(), true);
-
-        ctrl.discard();
-        QCOMPARE(ctrl.names(), (QStringList{QStringLiteral("Code"), QStringLiteral("Web")}));
-        QCOMPARE(newNameError->isVisible(), false);
-        QCOMPARE(newNameError->property("text").toString(), QString());
-        QCOMPARE(wrapSegmented->property("value").toBool(), true);
-
-        // The keys stay on the button at the same place, and go to the field for a new name with the last row.
-        auto* const remove0 = findQuickItemByObjectName(host.window, QStringLiteral("workspacesRemoveButton:0"));
-        QVERIFY(remove0 != nullptr);
-        remove0->forceActiveFocus();
-        QVERIFY(QMetaObject::invokeMethod(remove0, "clicked"));
-        QCOMPARE(ctrl.names(), QStringList{QStringLiteral("Web")});
-        QCOMPARE(findQuickItemByObjectName(host.window, QStringLiteral("workspacesRemoveButton:0")), remove0);
-        QVERIFY(remove0->hasActiveFocus());
-        QVERIFY(QMetaObject::invokeMethod(remove0, "clicked"));
-        QVERIFY(ctrl.names().isEmpty());
-        QVERIFY(newNameField->hasActiveFocus());
-        ctrl.discard();
-        QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
     }
 
     void sessionPageStartupTab()
@@ -1241,11 +1052,6 @@ private Q_SLOTS:
         PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
         PhosphorControl::ApplicationController app;
 
-        WorkspacesPageController workspacesCtrl(QStringLiteral("phosphor:workspaces"), &store);
-        workspacesCtrl.setDynamic(false);
-        workspacesCtrl.addName(QStringLiteral("Code"));
-        workspacesCtrl.addName(QStringLiteral("Web"));
-
         SessionPageController emptySession(QStringLiteral("phosphor:session"), &store, nullptr);
         SessionPageController sessionCtrl(QStringLiteral("phosphor:session"), &store, nullptr);
         StartupDomain& startup = *sessionCtrl.startup();
@@ -1293,7 +1099,6 @@ private Q_SLOTS:
         const QString page = QStringLiteral("SessionPage");
         const QString keyboardPage = QStringLiteral("KeyboardPage");
         const QList<ShotSpec> specs{
-            {QStringLiteral("WorkspacesPage"), QStringLiteral("workspaces"), &workspacesCtrl, 640},
             {page, QStringLiteral("session-idle-lock"), &emptySession, 480},
             {page, QStringLiteral("session-idle-lock-own"), &ownLock, 480},
             {page, QStringLiteral("session-idle-lock-list"), &emptySession, 480, QStringLiteral("lockCommand"),

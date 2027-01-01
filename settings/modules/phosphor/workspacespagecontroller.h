@@ -50,7 +50,9 @@ public:
         return kMaxCount;
     }
 
-    /// False when the name is empty, too long or in the list, or when the list is full.
+    /// Why the workspace at @p index cannot have @p name, or an empty text. A new workspace has the index -1.
+    Q_INVOKABLE QString refusal(const QString& name, int index) const;
+    /// False when refusal() has a text
     Q_INVOKABLE bool addName(const QString& name);
     Q_INVOKABLE bool renameAt(int index, const QString& name);
     Q_INVOKABLE bool removeAt(int index);
