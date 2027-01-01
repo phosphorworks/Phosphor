@@ -5,7 +5,9 @@
 
 #include <QtCore/QDir>
 #include <QtCore/QLoggingCategory>
+#include <QtCore/QPointer>
 #include <QtCore/QStandardPaths>
+#include <QtGui/QGuiApplication>
 #include <QtGui/QWindow>
 #include <QtGui/private/qgenericunixeventdispatcher_p.h>
 #include <QtGui/private/qgenericunixfontdatabase_p.h>
@@ -344,6 +346,20 @@ void PhosphorPlatformIntegration::syncOutputUpdated(OutputId id, const OutputHot
         QWindowSystemInterface::handleScreenGeometryChange(screen->screen(), screen->geometry(),
                                                            screen->availableGeometry());
         QWindowSystemInterface::handleScreenRefreshRateChange(screen->screen(), screen->refreshRate());
+        // A window keeps its own copy of the scale. Qt updates it only when the platform tells it to. The next frame
+        // can start before the event loop runs again, so this does not wait. A window can delete another one here.
+        QList<QPointer<QWindow>> windows;
+        for (QWindow* const window : QGuiApplication::topLevelWindows()) {
+            if (window->handle() && window->screen() == screen->screen()) {
+                windows.append(window);
+            }
+        }
+        for (const QPointer<QWindow>& window : std::as_const(windows)) {
+            if (window && window->handle()) {
+                QWindowSystemInterface::handleWindowDevicePixelRatioChanged<
+                    QWindowSystemInterface::SynchronousDelivery>(window);
+            }
+        }
     }
 }
 
