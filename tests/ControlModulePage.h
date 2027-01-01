@@ -248,8 +248,6 @@ struct PageHost
             QTRY_VERIFY(popup->property("opened").toBool());
         }
 
-        // The scheme is dark here, so the light one first paints the whole window again. The software renderer of Qt
-        // leaves old pixels of a Shape in a clipped Flickable that scrolls after a resize.
         for (const QString& scheme : {QStringLiteral("light"), QStringLiteral("dark")}) {
             theme->setProperty("scheme", scheme);
             QTRY_COMPARE(theme->property("dark").toBool(), scheme == QLatin1String("dark"));
@@ -268,6 +266,13 @@ struct PageHost
                 img = next;
             }
             QCOMPARE(same, 3);
+            // The software renderer of Qt leaves old pixels of a Shape in a clipped Flickable that scrolls after a
+            // resize. The page can scroll until now. Another color of the window paints each pixel again.
+            const QColor surface = window->color();
+            window->setColor(QColor(255 - surface.red(), 255 - surface.green(), 255 - surface.blue()));
+            window->grabWindow();
+            window->setColor(surface);
+            img = window->grabWindow();
             QVERIFY(!img.isNull());
             const QString outPath = dir.filePath(QStringLiteral("%1-%2.png").arg(pageKey, scheme));
             QVERIFY2(img.save(outPath), qPrintable(QStringLiteral("Failed to save screenshot: %1").arg(outPath)));
