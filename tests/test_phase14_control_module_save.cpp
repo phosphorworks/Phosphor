@@ -100,13 +100,16 @@ private Q_SLOTS:
         QVERIFY(static_cast<QObject*>(extensions.constFirst().domain)
                 != app.registry()->controller(QStringLiteral("phosphor:outputs")));
 
-        // The pages of the heading System, and the addresses of before.
+        // The pages of the headings System and Input, and the addresses of before.
         for (const QString& page :
              {QStringLiteral("accessibility"), QStringLiteral("session"), QStringLiteral("privacy")}) {
             const PhosphorControl::ModulePageMetadata* const pageMeta = meta->page(page);
             QVERIFY2(pageMeta, qPrintable(page));
             QCOMPARE(pageMeta->category, QStringLiteral("system"));
         }
+        const PhosphorControl::ModulePageMetadata* const keyboardMeta = meta->page(QStringLiteral("keyboard"));
+        QVERIFY(keyboardMeta);
+        QCOMPARE(keyboardMeta->category, QStringLiteral("input"));
         const QHash<QString, QString> addresses{
             {QStringLiteral("phosphor:startup"), QStringLiteral("phosphor:session#startupCommands")},
             {QStringLiteral("phosphor:startup#startupCommands"), QStringLiteral("phosphor:session#startupCommands")},
@@ -122,6 +125,14 @@ private Q_SLOTS:
             {QStringLiteral("phosphor:accessibility#invertColors"),
              QStringLiteral("phosphor:accessibility#colorFilter")},
             {QStringLiteral("phosphor:accessibility#grayscale"), QStringLiteral("phosphor:accessibility#colorFilter")},
+            {QStringLiteral("phosphor:input#xkbLayout"), QStringLiteral("phosphor:keyboard#keyboardLayouts")},
+            {QStringLiteral("phosphor:input#layoutToggleShortcut"),
+             QStringLiteral("phosphor:keyboard#layoutToggleShortcut")},
+            {QStringLiteral("phosphor:input#composeKey"), QStringLiteral("phosphor:keyboard#composeKey")},
+            {QStringLiteral("phosphor:input#numlockOnStartup"), QStringLiteral("phosphor:keyboard#numlockOnStartup")},
+            {QStringLiteral("phosphor:input#perWindowLayout"), QStringLiteral("phosphor:keyboard#perWindowLayout")},
+            {QStringLiteral("phosphor:input#repeatRate"), QStringLiteral("phosphor:keyboard#repeatRate")},
+            {QStringLiteral("phosphor:input#repeatDelayMs"), QStringLiteral("phosphor:keyboard#repeatDelayMs")},
         };
         QVERIFY(!app.registry()->hasPage(QStringLiteral("phosphor:startup")));
         for (auto it = addresses.cbegin(); it != addresses.cend(); ++it) {

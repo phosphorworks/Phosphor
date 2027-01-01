@@ -18,10 +18,6 @@
 namespace Phosphor::ControlModule {
 
 namespace {
-constexpr int kMinRepeatRate = 0;
-constexpr int kMaxRepeatRate = 200;
-constexpr int kMinRepeatDelayMs = 100;
-constexpr int kMaxRepeatDelayMs = 5000;
 constexpr int kMinFfmDelayMs = 0;
 constexpr int kMaxFfmDelayMs = 2000;
 constexpr double kMaxFfmScrollAmount = 1000.0;
@@ -42,18 +38,6 @@ constexpr double kFloatEps = 1e-4;
 [[nodiscard]] double clampFinite(double value, double lo, double hi, double fallback)
 {
     return std::isfinite(value) ? std::clamp(value, lo, hi) : fallback;
-}
-
-[[nodiscard]] int parseClampedInt(const QJsonValue& val, int minVal, int maxVal, int fallback)
-{
-    if (!val.isDouble()) {
-        return fallback;
-    }
-    const double d = val.toDouble(std::numeric_limits<double>::quiet_NaN());
-    if (!std::isfinite(d)) {
-        return fallback;
-    }
-    return static_cast<int>(std::lround(std::clamp(d, static_cast<double>(minVal), static_cast<double>(maxVal))));
 }
 
 [[nodiscard]] int normalizeRotation(int degrees)
@@ -85,14 +69,6 @@ constexpr double kFloatEps = 1e-4;
     return false;
 }
 
-void writeOptionalString(QJsonObject& obj, QLatin1String key, const QString& value)
-{
-    if (value.isEmpty()) {
-        obj.remove(key);
-    } else {
-        obj.insert(key, value);
-    }
-}
 } // namespace
 
 bool InputPageController::InputState::mouseEqual(const InputState& other) const noexcept
@@ -150,13 +126,8 @@ bool InputPageController::InputState::operator==(const InputState& other) const 
         && warpMouseToFocus == other.warpMouseToFocus && focusFollowsMouseDelayMs == other.focusFollowsMouseDelayMs
         && approxEqual(focusFollowsMouseMaxScrollAmount, other.focusFollowsMouseMaxScrollAmount)
         && middleClickPaste == other.middleClickPaste && focusStealingPrevention == other.focusStealingPrevention
-        && xkbRules == other.xkbRules && xkbModel == other.xkbModel && xkbLayout == other.xkbLayout
-        && xkbVariant == other.xkbVariant && xkbOptions == other.xkbOptions && repeatRate == other.repeatRate
-        && repeatDelayMs == other.repeatDelayMs && numlockOnStartup == other.numlockOnStartup
-        && layoutToggleShortcut == other.layoutToggleShortcut && composeKey == other.composeKey
-        && perWindowLayout == other.perWindowLayout && mouseEqual(other) && touchpadEqual(other)
-        && trackpointEqual(other) && tabletEqual(other) && touchEqual(other)
-        && deviceOverrides == other.deviceOverrides;
+        && mouseEqual(other) && touchpadEqual(other) && trackpointEqual(other) && tabletEqual(other)
+        && touchEqual(other) && deviceOverrides == other.deviceOverrides;
 }
 
 InputPageController::InputPageController(const QString& id, PhosphorConfigStore* store, QObject* parent)
@@ -295,200 +266,6 @@ void InputPageController::setFocusStealingPrevention(const QString& level)
 {
     InputState next = m_staged;
     next.focusStealingPrevention = normalizeFocusStealingPrevention(level);
-    setStaged(next);
-}
-
-QString InputPageController::xkbRules() const
-{
-    return m_staged.xkbRules;
-}
-
-void InputPageController::setXkbRules(const QString& rules)
-{
-    InputState next = m_staged;
-    next.xkbRules = rules.trimmed();
-    setStaged(next);
-}
-
-QString InputPageController::xkbModel() const
-{
-    return m_staged.xkbModel;
-}
-
-void InputPageController::setXkbModel(const QString& model)
-{
-    InputState next = m_staged;
-    next.xkbModel = model.trimmed();
-    setStaged(next);
-}
-
-QString InputPageController::xkbLayout() const
-{
-    return m_staged.xkbLayout;
-}
-
-void InputPageController::setXkbLayout(const QString& layout)
-{
-    InputState next = m_staged;
-    next.xkbLayout = layout.trimmed();
-    setStaged(next);
-}
-
-QString InputPageController::xkbVariant() const
-{
-    return m_staged.xkbVariant;
-}
-
-void InputPageController::setXkbVariant(const QString& variant)
-{
-    InputState next = m_staged;
-    next.xkbVariant = variant.trimmed();
-    setStaged(next);
-}
-
-QString InputPageController::xkbOptions() const
-{
-    return m_staged.xkbOptions;
-}
-
-void InputPageController::setXkbOptions(const QString& options)
-{
-    InputState next = m_staged;
-    next.xkbOptions = options.trimmed();
-    setStaged(next);
-}
-
-int InputPageController::repeatRate() const noexcept
-{
-    return m_staged.repeatRate;
-}
-
-void InputPageController::setRepeatRate(int rate)
-{
-    InputState next = m_staged;
-    next.repeatRate = std::clamp(rate, kMinRepeatRate, kMaxRepeatRate);
-    setStaged(next);
-}
-
-int InputPageController::repeatDelayMs() const noexcept
-{
-    return m_staged.repeatDelayMs;
-}
-
-void InputPageController::setRepeatDelayMs(int delayMs)
-{
-    InputState next = m_staged;
-    next.repeatDelayMs = std::clamp(delayMs, kMinRepeatDelayMs, kMaxRepeatDelayMs);
-    setStaged(next);
-}
-
-bool InputPageController::numlockOnStartup() const noexcept
-{
-    return m_staged.numlockOnStartup;
-}
-
-void InputPageController::setNumlockOnStartup(bool enabled)
-{
-    InputState next = m_staged;
-    next.numlockOnStartup = enabled;
-    setStaged(next);
-}
-
-QString InputPageController::layoutToggleShortcut() const
-{
-    return m_staged.layoutToggleShortcut;
-}
-
-void InputPageController::setLayoutToggleShortcut(const QString& shortcut)
-{
-    InputState next = m_staged;
-    next.layoutToggleShortcut = shortcut.trimmed();
-    setStaged(next);
-}
-
-QVariantList InputPageController::layoutToggleOptions() const
-{
-    QVariantList items = {
-        QVariantMap{{QStringLiteral("text"), QCoreApplication::translate("phosphor", "None")},
-                    {QStringLiteral("value"), QString()}},
-        QVariantMap{{QStringLiteral("text"), QCoreApplication::translate("phosphor", "Alt + Shift")},
-                    {QStringLiteral("value"), QStringLiteral("grp:alt_shift_toggle")}},
-        QVariantMap{{QStringLiteral("text"), QCoreApplication::translate("phosphor", "Ctrl + Shift")},
-                    {QStringLiteral("value"), QStringLiteral("grp:ctrl_shift_toggle")}},
-        QVariantMap{{QStringLiteral("text"), QCoreApplication::translate("phosphor", "Super + Space")},
-                    {QStringLiteral("value"), QStringLiteral("grp:win_space_toggle")}},
-        QVariantMap{{QStringLiteral("text"), QCoreApplication::translate("phosphor", "Caps Lock")},
-                    {QStringLiteral("value"), QStringLiteral("grp:caps_toggle")}},
-    };
-    if (!m_staged.layoutToggleShortcut.isEmpty()) {
-        bool found = false;
-        for (const QVariant& item : items) {
-            if (item.toMap().value(QLatin1String("value")).toString() == m_staged.layoutToggleShortcut) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            items.append(QVariantMap{{QStringLiteral("text"), m_staged.layoutToggleShortcut},
-                                     {QStringLiteral("value"), m_staged.layoutToggleShortcut}});
-        }
-    }
-    return items;
-}
-
-QString InputPageController::composeKey() const
-{
-    return m_staged.composeKey;
-}
-
-void InputPageController::setComposeKey(const QString& key)
-{
-    InputState next = m_staged;
-    next.composeKey = key.trimmed();
-    setStaged(next);
-}
-
-QVariantList InputPageController::composeKeyOptions() const
-{
-    QVariantList items = {
-        QVariantMap{{QStringLiteral("text"), QCoreApplication::translate("phosphor", "None")},
-                    {QStringLiteral("value"), QString()}},
-        QVariantMap{{QStringLiteral("text"), QCoreApplication::translate("phosphor", "Right Alt")},
-                    {QStringLiteral("value"), QStringLiteral("compose:ralt")}},
-        QVariantMap{{QStringLiteral("text"), QCoreApplication::translate("phosphor", "Right Super")},
-                    {QStringLiteral("value"), QStringLiteral("compose:rwin")}},
-        QVariantMap{{QStringLiteral("text"), QCoreApplication::translate("phosphor", "Menu")},
-                    {QStringLiteral("value"), QStringLiteral("compose:menu")}},
-        QVariantMap{{QStringLiteral("text"), QCoreApplication::translate("phosphor", "Right Ctrl")},
-                    {QStringLiteral("value"), QStringLiteral("compose:rctrl")}},
-        QVariantMap{{QStringLiteral("text"), QCoreApplication::translate("phosphor", "Caps Lock")},
-                    {QStringLiteral("value"), QStringLiteral("compose:caps")}},
-    };
-    if (!m_staged.composeKey.isEmpty()) {
-        bool found = false;
-        for (const QVariant& item : items) {
-            if (item.toMap().value(QLatin1String("value")).toString() == m_staged.composeKey) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            items.append(QVariantMap{{QStringLiteral("text"), m_staged.composeKey},
-                                     {QStringLiteral("value"), m_staged.composeKey}});
-        }
-    }
-    return items;
-}
-
-bool InputPageController::perWindowLayout() const noexcept
-{
-    return m_staged.perWindowLayout;
-}
-
-void InputPageController::setPerWindowLayout(bool enabled)
-{
-    InputState next = m_staged;
-    next.perWindowLayout = enabled;
     setStaged(next);
 }
 
@@ -1090,7 +867,7 @@ void InputPageController::updateDeviceOverride(int index, const QVariantMap& fie
                    || key == QLatin1String("tapToClick") || key == QLatin1String("disableWhileTyping")) {
             entry.insert(key, val.toBool());
         } else if (key == QLatin1String("outputName")) {
-            writeOptionalString(entry, QLatin1String("outputName"), val.toString().trimmed());
+            writeOptionalText(entry, QLatin1String("outputName"), val.toString().trimmed());
         }
     }
     if (!hasValidOverrideMatcher(entry)) {
@@ -1108,26 +885,6 @@ void InputPageController::removeDeviceOverride(int index)
     InputState next = m_staged;
     next.deviceOverrides.removeAt(index);
     setStaged(next);
-}
-
-int InputPageController::minRepeatRate() const noexcept
-{
-    return kMinRepeatRate;
-}
-
-int InputPageController::maxRepeatRate() const noexcept
-{
-    return kMaxRepeatRate;
-}
-
-int InputPageController::minRepeatDelayMs() const noexcept
-{
-    return kMinRepeatDelayMs;
-}
-
-int InputPageController::maxRepeatDelayMs() const noexcept
-{
-    return kMaxRepeatDelayMs;
 }
 
 int InputPageController::minFfmDelayMs() const noexcept
@@ -1202,18 +959,6 @@ void InputPageController::apply()
         obj.insert(QLatin1String("middleClickPaste"), state.middleClickPaste);
         obj.insert(QLatin1String("focusStealingPrevention"), state.focusStealingPrevention);
 
-        writeOptionalString(obj, QLatin1String("xkbRules"), state.xkbRules);
-        writeOptionalString(obj, QLatin1String("xkbModel"), state.xkbModel);
-        obj.insert(QLatin1String("xkbLayout"), state.xkbLayout);
-        writeOptionalString(obj, QLatin1String("xkbVariant"), state.xkbVariant);
-        writeOptionalString(obj, QLatin1String("xkbOptions"), state.xkbOptions);
-        obj.insert(QLatin1String("repeatRate"), state.repeatRate);
-        obj.insert(QLatin1String("repeatDelayMs"), state.repeatDelayMs);
-        obj.insert(QLatin1String("numlockOnStartup"), state.numlockOnStartup);
-        writeOptionalString(obj, QLatin1String("layoutToggleShortcut"), state.layoutToggleShortcut);
-        writeOptionalString(obj, QLatin1String("composeKey"), state.composeKey);
-        obj.insert(QLatin1String("perWindowLayout"), state.perWindowLayout);
-
         QJsonObject mo = obj.value(QLatin1String("mouse")).toObject();
         mo.insert(QLatin1String("accelSpeed"), state.mouseAccelSpeed);
         mo.insert(QLatin1String("accelProfile"), state.mouseAccelProfile);
@@ -1253,7 +998,7 @@ void InputPageController::apply()
         obj.insert(QLatin1String("trackpoint"), trk);
 
         QJsonObject tab = obj.value(QLatin1String("tablet")).toObject();
-        writeOptionalString(tab, QLatin1String("outputName"), state.tabletOutputName);
+        writeOptionalText(tab, QLatin1String("outputName"), state.tabletOutputName);
         tab.insert(QLatin1String("leftHanded"), state.tabletLeftHanded);
         tab.insert(QLatin1String("rotationDegrees"), state.tabletRotationDegrees);
         tab.insert(QLatin1String("relativeMode"), state.tabletRelativeMode);
@@ -1267,7 +1012,7 @@ void InputPageController::apply()
         obj.insert(QLatin1String("tablet"), tab);
 
         QJsonObject touch = obj.value(QLatin1String("touch")).toObject();
-        writeOptionalString(touch, QLatin1String("outputName"), state.touchOutputName);
+        writeOptionalText(touch, QLatin1String("outputName"), state.touchOutputName);
         if (touch.isEmpty()) {
             obj.remove(QLatin1String("touch"));
         } else {
@@ -1345,7 +1090,7 @@ bool InputPageController::loadFromStore(InputState& outState, QString& errorOut)
     }
     if (obj.contains(QLatin1String("focusFollowsMouseDelayMs"))) {
         outState.focusFollowsMouseDelayMs =
-            parseClampedInt(obj.value(QLatin1String("focusFollowsMouseDelayMs")), kMinFfmDelayMs, kMaxFfmDelayMs, 0);
+            wholeNumber(obj.value(QLatin1String("focusFollowsMouseDelayMs")), kMinFfmDelayMs, kMaxFfmDelayMs, 0);
     }
     if (obj.contains(QLatin1String("focusFollowsMouseMaxScrollAmount"))) {
         outState.focusFollowsMouseMaxScrollAmount = clampFinite(
@@ -1358,42 +1103,6 @@ bool InputPageController::loadFromStore(InputState& outState, QString& errorOut)
         outState.focusStealingPrevention =
             normalizeFocusStealingPrevention(obj.value(QLatin1String("focusStealingPrevention")).toString());
     }
-    if (obj.value(QLatin1String("xkbRules")).isString()) {
-        outState.xkbRules = obj.value(QLatin1String("xkbRules")).toString().trimmed();
-    }
-    if (obj.value(QLatin1String("xkbModel")).isString()) {
-        outState.xkbModel = obj.value(QLatin1String("xkbModel")).toString().trimmed();
-    }
-    if (obj.value(QLatin1String("xkbLayout")).isString()) {
-        outState.xkbLayout = obj.value(QLatin1String("xkbLayout")).toString().trimmed();
-    }
-    if (obj.value(QLatin1String("xkbVariant")).isString()) {
-        outState.xkbVariant = obj.value(QLatin1String("xkbVariant")).toString().trimmed();
-    }
-    if (obj.value(QLatin1String("xkbOptions")).isString()) {
-        outState.xkbOptions = obj.value(QLatin1String("xkbOptions")).toString().trimmed();
-    }
-    if (obj.contains(QLatin1String("repeatRate"))) {
-        outState.repeatRate =
-            parseClampedInt(obj.value(QLatin1String("repeatRate")), kMinRepeatRate, kMaxRepeatRate, 25);
-    }
-    if (obj.contains(QLatin1String("repeatDelayMs"))) {
-        outState.repeatDelayMs =
-            parseClampedInt(obj.value(QLatin1String("repeatDelayMs")), kMinRepeatDelayMs, kMaxRepeatDelayMs, 600);
-    }
-    if (obj.contains(QLatin1String("numlockOnStartup"))) {
-        outState.numlockOnStartup = obj.value(QLatin1String("numlockOnStartup")).toBool(false);
-    }
-    if (obj.value(QLatin1String("layoutToggleShortcut")).isString()) {
-        outState.layoutToggleShortcut = obj.value(QLatin1String("layoutToggleShortcut")).toString().trimmed();
-    }
-    if (obj.value(QLatin1String("composeKey")).isString()) {
-        outState.composeKey = obj.value(QLatin1String("composeKey")).toString().trimmed();
-    }
-    if (obj.contains(QLatin1String("perWindowLayout"))) {
-        outState.perWindowLayout = obj.value(QLatin1String("perWindowLayout")).toBool(false);
-    }
-
     if (obj.value(QLatin1String("mouse")).isObject()) {
         const QJsonObject mo = obj.value(QLatin1String("mouse")).toObject();
         outState.mouseAccelSpeed =
@@ -1406,7 +1115,7 @@ bool InputPageController::loadFromStore(InputState& outState, QString& errorOut)
             clampFinite(mo.value(QLatin1String("scrollFactor")).toDouble(1.0), kMinScrollFactor, kMaxScrollFactor, 1.0);
         outState.mouseScrollMethod =
             normalizeScrollMethod(mo.value(QLatin1String("scrollMethod")).toString(), QStringLiteral("none"));
-        outState.mouseScrollButton = parseClampedInt(mo.value(QLatin1String("scrollButton")), 0, kMaxScrollButton, 0);
+        outState.mouseScrollButton = wholeNumber(mo.value(QLatin1String("scrollButton")), 0, kMaxScrollButton, 0);
         outState.mouseScrollButtonLock = mo.value(QLatin1String("scrollButtonLock")).toBool(false);
     }
 
@@ -1440,7 +1149,7 @@ bool InputPageController::loadFromStore(InputState& outState, QString& errorOut)
         outState.trackpointScrollFactor = clampFinite(trk.value(QLatin1String("scrollFactor")).toDouble(1.0),
                                                       kMinScrollFactor, kMaxScrollFactor, 1.0);
         outState.trackpointScrollButton =
-            parseClampedInt(trk.value(QLatin1String("scrollButton")), 0, kMaxScrollButton, 274);
+            wholeNumber(trk.value(QLatin1String("scrollButton")), 0, kMaxScrollButton, 274);
         outState.trackpointScrollButtonLock = trk.value(QLatin1String("scrollButtonLock")).toBool(false);
     }
 
@@ -1594,19 +1303,11 @@ void InputPageController::setStaged(const InputState& next)
         return;
     }
     const bool overridesChanged = (m_staged.deviceOverrides != next.deviceOverrides);
-    const bool toggleChanged = (m_staged.layoutToggleShortcut != next.layoutToggleShortcut);
-    const bool composeChanged = (m_staged.composeKey != next.composeKey);
     m_staged = next;
     updateDirty();
     Q_EMIT valuesChanged();
     if (overridesChanged) {
         Q_EMIT deviceOverridesChanged();
-    }
-    if (toggleChanged) {
-        Q_EMIT layoutToggleOptionsChanged();
-    }
-    if (composeChanged) {
-        Q_EMIT composeKeyOptionsChanged();
     }
 }
 

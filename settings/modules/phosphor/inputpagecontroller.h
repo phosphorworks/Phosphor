@@ -18,7 +18,7 @@ class PhosphorIpcBridge;
 
 /**
  * Controller for the Input page (`phosphor:input`), editing the `input`
- * section of Phosphor's config.json (window focus, keyboard, mouse,
+ * section of Phosphor's config.json (window focus, mouse,
  * touchpad, trackpoint, tablet, touch, and per-device overrides).
  */
 class InputPageController final : public PhosphorControl::PageController
@@ -36,22 +36,6 @@ class InputPageController final : public PhosphorControl::PageController
     Q_PROPERTY(bool middleClickPaste READ middleClickPaste WRITE setMiddleClickPaste NOTIFY valuesChanged)
     Q_PROPERTY(QString focusStealingPrevention READ focusStealingPrevention WRITE setFocusStealingPrevention NOTIFY
                    valuesChanged)
-
-    // Keyboard
-    Q_PROPERTY(QString xkbRules READ xkbRules WRITE setXkbRules NOTIFY valuesChanged)
-    Q_PROPERTY(QString xkbModel READ xkbModel WRITE setXkbModel NOTIFY valuesChanged)
-    Q_PROPERTY(QString xkbLayout READ xkbLayout WRITE setXkbLayout NOTIFY valuesChanged)
-    Q_PROPERTY(QString xkbVariant READ xkbVariant WRITE setXkbVariant NOTIFY valuesChanged)
-    Q_PROPERTY(QString xkbOptions READ xkbOptions WRITE setXkbOptions NOTIFY valuesChanged)
-    Q_PROPERTY(int repeatRate READ repeatRate WRITE setRepeatRate NOTIFY valuesChanged)
-    Q_PROPERTY(int repeatDelayMs READ repeatDelayMs WRITE setRepeatDelayMs NOTIFY valuesChanged)
-    Q_PROPERTY(bool numlockOnStartup READ numlockOnStartup WRITE setNumlockOnStartup NOTIFY valuesChanged)
-    Q_PROPERTY(
-        QString layoutToggleShortcut READ layoutToggleShortcut WRITE setLayoutToggleShortcut NOTIFY valuesChanged)
-    Q_PROPERTY(QVariantList layoutToggleOptions READ layoutToggleOptions NOTIFY layoutToggleOptionsChanged)
-    Q_PROPERTY(QString composeKey READ composeKey WRITE setComposeKey NOTIFY valuesChanged)
-    Q_PROPERTY(QVariantList composeKeyOptions READ composeKeyOptions NOTIFY composeKeyOptionsChanged)
-    Q_PROPERTY(bool perWindowLayout READ perWindowLayout WRITE setPerWindowLayout NOTIFY valuesChanged)
 
     // Mouse
     Q_PROPERTY(double mouseAccelSpeed READ mouseAccelSpeed WRITE setMouseAccelSpeed NOTIFY valuesChanged)
@@ -119,10 +103,6 @@ class InputPageController final : public PhosphorControl::PageController
     Q_PROPERTY(QVariantList deviceOverrides READ deviceOverrides NOTIFY deviceOverridesChanged)
 
     // Bounds
-    Q_PROPERTY(int minRepeatRate READ minRepeatRate CONSTANT)
-    Q_PROPERTY(int maxRepeatRate READ maxRepeatRate CONSTANT)
-    Q_PROPERTY(int minRepeatDelayMs READ minRepeatDelayMs CONSTANT)
-    Q_PROPERTY(int maxRepeatDelayMs READ maxRepeatDelayMs CONSTANT)
     Q_PROPERTY(int minFfmDelayMs READ minFfmDelayMs CONSTANT)
     Q_PROPERTY(int maxFfmDelayMs READ maxFfmDelayMs CONSTANT)
     Q_PROPERTY(int minAccelSpeedPercent READ minAccelSpeedPercent CONSTANT)
@@ -153,31 +133,6 @@ public:
     void setMiddleClickPaste(bool enabled);
     [[nodiscard]] QString focusStealingPrevention() const;
     void setFocusStealingPrevention(const QString& level);
-
-    [[nodiscard]] QString xkbRules() const;
-    void setXkbRules(const QString& rules);
-    [[nodiscard]] QString xkbModel() const;
-    void setXkbModel(const QString& model);
-    [[nodiscard]] QString xkbLayout() const;
-    void setXkbLayout(const QString& layout);
-    [[nodiscard]] QString xkbVariant() const;
-    void setXkbVariant(const QString& variant);
-    [[nodiscard]] QString xkbOptions() const;
-    void setXkbOptions(const QString& options);
-    [[nodiscard]] int repeatRate() const noexcept;
-    void setRepeatRate(int rate);
-    [[nodiscard]] int repeatDelayMs() const noexcept;
-    void setRepeatDelayMs(int delayMs);
-    [[nodiscard]] bool numlockOnStartup() const noexcept;
-    void setNumlockOnStartup(bool enabled);
-    [[nodiscard]] QString layoutToggleShortcut() const;
-    void setLayoutToggleShortcut(const QString& shortcut);
-    [[nodiscard]] QVariantList layoutToggleOptions() const;
-    [[nodiscard]] QString composeKey() const;
-    void setComposeKey(const QString& key);
-    [[nodiscard]] QVariantList composeKeyOptions() const;
-    [[nodiscard]] bool perWindowLayout() const noexcept;
-    void setPerWindowLayout(bool enabled);
 
     [[nodiscard]] double mouseAccelSpeed() const noexcept;
     void setMouseAccelSpeed(double speed);
@@ -273,10 +228,6 @@ public:
     Q_INVOKABLE void updateDeviceOverride(int index, const QVariantMap& fields);
     Q_INVOKABLE void removeDeviceOverride(int index);
 
-    [[nodiscard]] int minRepeatRate() const noexcept;
-    [[nodiscard]] int maxRepeatRate() const noexcept;
-    [[nodiscard]] int minRepeatDelayMs() const noexcept;
-    [[nodiscard]] int maxRepeatDelayMs() const noexcept;
     [[nodiscard]] int minFfmDelayMs() const noexcept;
     [[nodiscard]] int maxFfmDelayMs() const noexcept;
     [[nodiscard]] int minAccelSpeedPercent() const noexcept;
@@ -298,8 +249,6 @@ Q_SIGNALS:
     void valuesChanged();
     void connectedDevicesChanged();
     void deviceOverridesChanged();
-    void layoutToggleOptionsChanged();
-    void composeKeyOptionsChanged();
 
 private:
     struct InputState
@@ -312,18 +261,6 @@ private:
         double focusFollowsMouseMaxScrollAmount = 0.0;
         bool middleClickPaste = true;
         QString focusStealingPrevention = QStringLiteral("low");
-
-        QString xkbRules;
-        QString xkbModel;
-        QString xkbLayout = QStringLiteral("us");
-        QString xkbVariant;
-        QString xkbOptions;
-        int repeatRate = 25;
-        int repeatDelayMs = 600;
-        bool numlockOnStartup = false;
-        QString layoutToggleShortcut;
-        QString composeKey;
-        bool perWindowLayout = false;
 
         double mouseAccelSpeed = 0.0;
         QString mouseAccelProfile = QStringLiteral("adaptive");

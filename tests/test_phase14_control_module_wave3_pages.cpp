@@ -889,7 +889,7 @@ private Q_SLOTS:
         }
 
         const QStringList anchors = manifestAnchorsForPage(QStringLiteral("input"));
-        QCOMPARE(anchors.size(), 22);
+        QCOMPARE(anchors.size(), 15);
         host.verifyAnchors(anchors);
         if (QTest::currentTestFailed()) {
             return;
@@ -905,11 +905,7 @@ private Q_SLOTS:
 
         auto* focusSeg = host.page->findChild<QQuickItem*>(QStringLiteral("focusPolicySegmented"));
         auto* ffmSpin = host.page->findChild<QQuickItem*>(QStringLiteral("ffmDelaySpin"));
-        auto* xkbLayoutField = host.page->findChild<QQuickItem*>(QStringLiteral("xkbLayoutField"));
-        auto* layoutToggleCombo = host.page->findChild<QQuickItem*>(QStringLiteral("layoutToggleCombo"));
-        auto* composeCombo = host.page->findChild<QQuickItem*>(QStringLiteral("composeKeyCombo"));
-        auto* repeatRateSpin = host.page->findChild<QQuickItem*>(QStringLiteral("repeatRateSpin"));
-        auto* repeatDelaySpin = host.page->findChild<QQuickItem*>(QStringLiteral("repeatDelaySpin"));
+        auto* outputField = host.page->findChild<QQuickItem*>(QStringLiteral("tabletOutputField"));
         auto* mouseSpeedSlider = host.page->findChild<QQuickItem*>(QStringLiteral("mouseAccelSpeedSlider"));
         auto* mouseProfileSeg = host.page->findChild<QQuickItem*>(QStringLiteral("mouseAccelProfileSegmented"));
         auto* touchpadEventsCombo = host.page->findChild<QQuickItem*>(QStringLiteral("touchpadSendEventsCombo"));
@@ -918,18 +914,9 @@ private Q_SLOTS:
         auto* areaWidthSpin = host.page->findChild<QQuickItem*>(QStringLiteral("tabletAreaWidthSpin"));
         auto* overrideField = host.page->findChild<QQuickItem*>(QStringLiteral("newOverrideNameField"));
         auto* addOverrideBtn = host.page->findChild<QQuickItem*>(QStringLiteral("addDeviceOverrideButton"));
-        QVERIFY(focusSeg && ffmSpin && xkbLayoutField && layoutToggleCombo && composeCombo && repeatRateSpin
-                && repeatDelaySpin && mouseSpeedSlider && mouseProfileSeg && touchpadEventsCombo && tabletRelSwitch
-                && areaXRow && areaWidthSpin && overrideField && addOverrideBtn);
+        QVERIFY(focusSeg && ffmSpin && outputField && mouseSpeedSlider && mouseProfileSeg && touchpadEventsCombo
+                && tabletRelSwitch && areaXRow && areaWidthSpin && overrideField && addOverrideBtn);
 
-        verifyRightAlignedWiderPopup(layoutToggleCombo);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-        verifyRightAlignedWiderPopup(composeCombo);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
         verifyRightAlignedWiderPopup(touchpadEventsCombo);
         if (QTest::currentTestFailed()) {
             return;
@@ -945,10 +932,6 @@ private Q_SLOTS:
 
         QVERIFY(QMetaObject::invokeMethod(mouseProfileSeg, "_step", Q_ARG(int, 1)));
         QTRY_COMPARE(ctrl.mouseAccelProfile(), QStringLiteral("flat"));
-
-        // Dynamic custom layout toggle option resyncs combo.
-        ctrl.setLayoutToggleShortcut(QStringLiteral("grp:lalt_lshift_toggle"));
-        QTRY_COMPARE(layoutToggleCombo->property("displayText").toString(), QStringLiteral("grp:lalt_lshift_toggle"));
 
         // Tablet relative mode hides tablet area rows; toggling off shows them again.
         QCOMPARE(areaXRow->isVisible(), true);
@@ -973,32 +956,32 @@ private Q_SLOTS:
         QCOMPARE(overrideField->property("text").toString(), QString());
 
         // Focused SpinBox uncommitted text + focused TextField reset cleanly on discard() and keep reactive bindings.
-        QQuickItem* rateEditor = repeatRateSpin->property("contentItem").value<QQuickItem*>();
-        QVERIFY(rateEditor != nullptr);
-        repeatRateSpin->forceActiveFocus();
-        rateEditor->setProperty("text", QStringLiteral("188"));
+        QQuickItem* delayEditor = ffmSpin->property("contentItem").value<QQuickItem*>();
+        QVERIFY(delayEditor != nullptr);
+        ffmSpin->forceActiveFocus();
+        delayEditor->setProperty("text", QStringLiteral("188"));
 
-        xkbLayoutField->forceActiveFocus();
-        xkbLayoutField->setProperty("text", QStringLiteral("de,fr"));
-        QVERIFY(QMetaObject::invokeMethod(xkbLayoutField, "textEdited"));
-        QTRY_COMPARE(ctrl.xkbLayout(), QStringLiteral("de,fr"));
+        outputField->forceActiveFocus();
+        outputField->setProperty("text", QStringLiteral("DP-1"));
+        QVERIFY(QMetaObject::invokeMethod(outputField, "textEdited"));
+        QTRY_COMPARE(ctrl.tabletOutputName(), QStringLiteral("DP-1"));
 
         ctrl.discard();
-        QTRY_COMPARE(ctrl.repeatRate(), 25);
-        QTRY_COMPARE(repeatRateSpin->property("value").toInt(), 25);
-        QTRY_COMPARE(rateEditor->property("text").toString(), QStringLiteral("25"));
-        QTRY_COMPARE(ctrl.xkbLayout(), QStringLiteral("us"));
-        QTRY_COMPARE(xkbLayoutField->property("text").toString(), QStringLiteral("us"));
+        QTRY_COMPARE(ctrl.focusFollowsMouseDelayMs(), 0);
+        QTRY_COMPARE(ffmSpin->property("value").toInt(), 0);
+        QTRY_COMPARE(delayEditor->property("text").toString(), QStringLiteral("0"));
+        QTRY_COMPARE(ctrl.tabletOutputName(), QString());
+        QTRY_COMPARE(outputField->property("text").toString(), QString());
         QTRY_COMPARE(ctrl.deviceOverrides().size(), 0);
         QTRY_COMPARE(focusSeg->property("value").toString(), QStringLiteral("click"));
         QTRY_COMPARE(qRound(mouseSpeedSlider->property("value").toReal()), 0);
 
         // Reactive SpinBox + TextField bindings remain alive after discard().
-        ctrl.setRepeatRate(40);
-        QTRY_COMPARE(repeatRateSpin->property("value").toInt(), 40);
-        QTRY_COMPARE(rateEditor->property("text").toString(), QStringLiteral("40"));
-        ctrl.setXkbLayout(QStringLiteral("gb"));
-        QTRY_COMPARE(xkbLayoutField->property("text").toString(), QStringLiteral("gb"));
+        ctrl.setFocusFollowsMouseDelayMs(40);
+        QTRY_COMPARE(ffmSpin->property("value").toInt(), 40);
+        QTRY_COMPARE(delayEditor->property("text").toString(), QStringLiteral("40"));
+        ctrl.setTabletOutputName(QStringLiteral("DP-2"));
+        QTRY_COMPARE(outputField->property("text").toString(), QStringLiteral("DP-2"));
 
         host.verifyNoWarnings();
     }
@@ -1200,11 +1183,6 @@ private Q_SLOTS:
             InputPageController ctrl(QStringLiteral("phosphor:input"), &store);
             ctrl.setFocusPolicy(QStringLiteral("sloppy"));
             ctrl.setFocusFollowsMouseDelayMs(50);
-            ctrl.setXkbLayout(QStringLiteral("us,de"));
-            ctrl.setLayoutToggleShortcut(QStringLiteral("grp:win_space_toggle"));
-            ctrl.setComposeKey(QStringLiteral("compose:ralt"));
-            ctrl.setRepeatRate(35);
-            ctrl.setRepeatDelayMs(400);
             ctrl.setMouseAccelSpeed(0.25);
             ctrl.setMouseAccelProfile(QStringLiteral("flat"));
             ctrl.setTouchpadNaturalScroll(true);

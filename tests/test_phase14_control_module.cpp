@@ -11,6 +11,8 @@
 #include <effectspagecontroller.h>
 #include <gesturespagecontroller.h>
 #include <inputpagecontroller.h>
+#include <keyboardcatalog.h>
+#include <keyboardpagecontroller.h>
 #include <outputspagecontroller.h>
 #include <phosphorconfigstore.h>
 #include <phosphoripcbridge.h>
@@ -20,6 +22,8 @@
 #include <startupdomain.h>
 #include <workspacespagecontroller.h>
 #include <xwaylandpagecontroller.h>
+
+#include "KeyboardData.h"
 
 #include <backend/HeadlessBackend.h>
 #include <config/ConfigFileWatcher.h>
@@ -779,12 +783,8 @@ private Q_SLOTS:
         InputPageController input(QStringLiteral("phosphor:input"), &store);
         QVERIFY(!input.isDirty());
         QVERIFY(input.supportsReset());
-        QCOMPARE(input.xkbLayout(), QStringLiteral("us"));
         input.setFocusPolicy(QStringLiteral("follow_mouse"));
         QCOMPARE(input.focusPolicy(), QStringLiteral("follow-mouse"));
-        input.setRepeatRate(40);
-        input.setRepeatDelayMs(300);
-        input.setXkbLayout(QStringLiteral("de"));
         QVERIFY(input.isDirty());
 
         QSignalSpy inputApplySpy(&input, &InputPageController::applyResult);
@@ -797,9 +797,6 @@ private Q_SLOTS:
         PhosphorConfigManager mgr(cfgPath);
         QVERIFY(mgr.reload());
         QCOMPARE(mgr.data().focusPolicy, FocusPolicy::FollowMouse);
-        QCOMPARE(mgr.data().keyboard.repeatRate, 40);
-        QCOMPARE(mgr.data().keyboard.repeatDelayMs, 300);
-        QCOMPARE(QString::fromStdString(mgr.data().keyboard.layout), QStringLiteral("de"));
 
         // Discard restores saved state.
         input.setFocusPolicy(QStringLiteral("click"));
@@ -815,18 +812,12 @@ private Q_SLOTS:
         input.resetToDefaults();
         QVERIFY(input.isDirty());
         QCOMPARE(input.focusPolicy(), QStringLiteral("click"));
-        QCOMPARE(input.xkbLayout(), QStringLiteral("us"));
-        QCOMPARE(input.repeatRate(), 25);
 
         // Extended Tier 2 InputPageController + CursorPageController round-trip.
         input.setWarpMouseToFocus(true);
         input.setFocusFollowsMouseDelayMs(150);
         input.setMiddleClickPaste(false);
         input.setFocusStealingPrevention(QStringLiteral("high"));
-        input.setNumlockOnStartup(true);
-        input.setLayoutToggleShortcut(QStringLiteral("grp:alt_shift_toggle"));
-        input.setComposeKey(QStringLiteral("compose:ralt"));
-        input.setPerWindowLayout(true);
         input.setMouseAccelProfile(QStringLiteral("flat"));
         input.setMouseNaturalScroll(true);
         input.setTouchpadTapToClick(false);
@@ -849,11 +840,9 @@ private Q_SLOTS:
         QCOMPARE(mgr.data().focus.focusFollowsMouseDelayMs, 150u);
         QCOMPARE(mgr.data().focus.middleClickPaste, false);
         QCOMPARE(mgr.data().focus.focusStealingPrevention, FocusStealingPrevention::High);
-        QCOMPARE(mgr.data().keyboard.numlockOnStartup, true);
         QCOMPARE(mgr.data().inputDevices.tablet.regionX, 0.4);
         QCOMPARE(mgr.data().inputDevices.tablet.regionW, 0.6);
         QCOMPARE(mgr.data().inputDevices.tablet.regionH, 0.5);
-        QCOMPARE(mgr.data().keyboard.perWindowLayout, true);
         QCOMPARE(mgr.data().inputDevices.mouse.accelProfile, AccelProfile::Flat);
         QCOMPARE(mgr.data().inputDevices.touchpad.clickMethod, ClickMethod::Clickfinger);
         QCOMPARE(mgr.data().inputDevices.overrides.size(), std::size_t{1});
@@ -910,7 +899,7 @@ private Q_SLOTS:
             QCOMPARE(curObj.value(QLatin1String("customExtra")).toString(), QStringLiteral("preserve-me"));
         }
 
-        // Enum alias parity, unknown XKB option preservation, float-epsilon dirty, and deviceOverridesChanged
+        // Enum alias parity, float-epsilon dirty, and deviceOverridesChanged
         // isolation.
         {
             QTemporaryDir aliasDir;
@@ -921,8 +910,6 @@ private Q_SLOTS:
             f.write(R"json({
                 "input": {
                     "focusStealingPrevention": "normal",
-                    "layoutToggleShortcut": "grp:shifts_toggle",
-                    "composeKey": "compose:lwin",
                     "mouse": { "scrollMethod": "button", "scrollButton": 704 },
                     "touchpad": { "scrollMethod": "2fg", "clickMethod": "click-finger", "sendEventsMode": "off" },
                     "tablet": { "calibrationMatrix": [1, 0, 0, 0, 1, 0], "rotationDegrees": 360 },
@@ -949,21 +936,6 @@ private Q_SLOTS:
             QCOMPARE(aliasCtrl.touchpadScrollMethod(), QStringLiteral("two-finger"));
             QCOMPARE(aliasCtrl.touchpadClickMethod(), QStringLiteral("clickfinger"));
             QCOMPARE(aliasCtrl.touchpadSendEventsMode(), QStringLiteral("disabled"));
-            // Unknown XKB toggle/compose options must be preserved in combo models.
-            bool foundCustomToggle = false;
-            for (const QVariant& item : aliasCtrl.layoutToggleOptions()) {
-                if (item.toMap().value(QLatin1String("value")).toString() == QLatin1String("grp:shifts_toggle")) {
-                    foundCustomToggle = true;
-                }
-            }
-            QVERIFY(foundCustomToggle);
-            bool foundCustomCompose = false;
-            for (const QVariant& item : aliasCtrl.composeKeyOptions()) {
-                if (item.toMap().value(QLatin1String("value")).toString() == QLatin1String("compose:lwin")) {
-                    foundCustomCompose = true;
-                }
-            }
-            QVERIFY(foundCustomCompose);
 
             // Float-epsilon dirty check + deviceOverridesChanged must NOT emit on unrelated edits.
             QSignalSpy overridesSpy(&aliasCtrl, &InputPageController::deviceOverridesChanged);
@@ -2017,6 +1989,135 @@ private Q_SLOTS:
             QCOMPARE(appearance.portalColorScheme(), inShell ? QStringLiteral("dark") : QStringLiteral("follow"));
             QVERIFY(appearance.iconTheme() != QLatin1String("Papirus"));
         }
+    }
+
+    void theKeyboardPageHasTheLayoutsOfTheSystem()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString cfgPath = dir.filePath(QStringLiteral("config.json"));
+        const QString data = dir.filePath(QStringLiteral("xkb"));
+        QVERIFY(writeKeyboardData(data));
+        const auto write = [&cfgPath](const QByteArray& json) {
+            QFile file(cfgPath);
+            return file.open(QIODevice::WriteOnly) && file.write(json) == json.size();
+        };
+        PhosphorConfigStore store(cfgPath);
+        const auto saved = [&store] {
+            QJsonObject input;
+            QString error;
+            return store.readSectionObject(QStringLiteral("input"), input, error) ? input : QJsonObject();
+        };
+
+        // A folder with no data has no effect, and a second one adds nothing twice.
+        const KeyboardCatalog catalog = KeyboardCatalog::read({dir.filePath(QStringLiteral("none")), data, data});
+        QCOMPARE(catalog.layouts.size(), 6);
+        QCOMPARE(catalog.models.size(), 2);
+        QCOMPARE(catalog.optionGroups.size(), 3);
+        QCOMPARE(catalog.layouts.constFirst().text, QStringLiteral("English (Dvorak)"));
+        QCOMPARE(catalog.optionGroups.at(0).options.size(), 2);
+        QVERIFY(catalog.optionGroups.at(0).isMultiple);
+        QVERIFY(!catalog.optionGroups.at(1).isMultiple);
+
+        // The second layout has no variant, and the last part is no layout. The system does not know the third one.
+        QVERIFY(write(R"({"input": {"xkbLayout": "us, de,xx,", "xkbVariant": "dvorak,,yy", "xkbRules": "evdev",
+                                    "xkbOptions": "own:option,caps:escape,own:other,own:option",
+                                    "layoutToggleShortcut": "grp:shifts_toggle",
+                                    "composeKey": "compose:own", "repeatRate": "fast", "focusPolicy": "sloppy",
+                                    "own": 1}})"));
+        KeyboardPageController keyboard(QStringLiteral("phosphor:keyboard"), &store, {data});
+        QVERIFY(!keyboard.isDirty());
+        QCOMPARE(
+            keyboard.layouts(),
+            (QStringList{QStringLiteral("English (Dvorak)"), QStringLiteral("German"), QStringLiteral("xx (yy)")}));
+        QCOMPARE(keyboard.optionText(keyboard.layoutToggleShortcut()), QStringLiteral("Both Shifts together"));
+        QCOMPARE(keyboard.optionText(keyboard.composeKey()), QStringLiteral("compose:own"));
+        QCOMPARE(keyboard.keyboardModel(), QString());
+        QVERIFY(keyboard.hasKeyboardModel());
+        QCOMPARE(keyboard.keyboardModelText(), QStringLiteral("evdev"));
+        QCOMPARE(keyboard.repeatRate(), 25);
+
+        // The options that the system does not have come first.
+        const QVariantList options = keyboard.otherOptions();
+        QCOMPARE(options.size(), 9);
+        QCOMPARE(options.at(0).toMap().value(QStringLiteral("text")).toString(), QStringLiteral("own:option"));
+        QCOMPARE(options.at(1).toMap().value(QStringLiteral("text")).toString(), QStringLiteral("own:other"));
+
+        // Another setting does not write the texts again.
+        const QJsonObject before = saved();
+        keyboard.setNumlockOnStartup(true);
+        keyboard.apply();
+        QJsonObject expected = before;
+        expected.insert(QLatin1String("numlockOnStartup"), true);
+        QCOMPARE(saved(), expected);
+
+        // Each layout keeps its variant when the list changes.
+        QVERIFY(keyboard.moveLayout(0, 1));
+        QVERIFY(!keyboard.moveLayout(0, 3));
+        QVERIFY(!keyboard.addLayout(QStringLiteral("de,")));
+        QVERIFY(!keyboard.addLayout(QStringLiteral("unknown,")));
+        QVERIFY(keyboard.addLayout(QStringLiteral("de,nodeadkeys")));
+        QVERIFY(!keyboard.canAddLayout());
+        QVERIFY(!keyboard.addLayout(QStringLiteral("fr,")));
+        keyboard.apply();
+        QCOMPARE(saved().value(QLatin1String("xkbLayout")).toString(), QStringLiteral("de,us,xx,de"));
+        QCOMPARE(saved().value(QLatin1String("xkbVariant")).toString(), QStringLiteral(",dvorak,yy,nodeadkeys"));
+        QCOMPARE(saved().value(QLatin1String("xkbOptions")).toString(),
+                 QStringLiteral("own:option,caps:escape,own:other,own:option"));
+        QCOMPARE(saved().value(QLatin1String("repeatRate")).toString(), QStringLiteral("fast"));
+        PhosphorConfigManager mgr(cfgPath);
+        QVERIFY(mgr.reload());
+        QCOMPARE(mgr.data().keyboard.layout, std::string("de,us,xx,de"));
+        QCOMPARE(mgr.data().keyboard.variant, std::string(",dvorak,yy,nodeadkeys"));
+        QCOMPARE(mgr.data().keyboard.numlockOnStartup, true);
+
+        // With no variant left the key goes. The last layout stays.
+        QVERIFY(keyboard.removeLayout(3));
+        QVERIFY(keyboard.removeLayout(2));
+        QVERIFY(keyboard.removeLayout(1));
+        QVERIFY(!keyboard.removeLayout(0));
+        // The model replaces nothing but itself, and "Automatic" also clears the rules.
+        keyboard.setKeyboardModel(QStringLiteral("thinkpad"));
+        QCOMPARE(keyboard.keyboardModelText(), QStringLiteral("ThinkPad"));
+        keyboard.setRepeatRate(40);
+        keyboard.setRepeatDelayMs(300);
+        keyboard.setPerWindowLayout(true);
+        keyboard.apply();
+        QCOMPARE(saved().value(QLatin1String("xkbLayout")).toString(), QStringLiteral("de"));
+        QVERIFY(!saved().contains(QLatin1String("xkbVariant")));
+        QCOMPARE(saved().value(QLatin1String("xkbRules")).toString(), QStringLiteral("evdev"));
+        QVERIFY(mgr.reload());
+        QCOMPARE(mgr.data().keyboard.model, std::string("thinkpad"));
+        QCOMPARE(mgr.data().keyboard.repeatRate, 40);
+        QCOMPARE(mgr.data().keyboard.repeatDelayMs, 300);
+        QCOMPARE(mgr.data().keyboard.perWindowLayout, true);
+        keyboard.setKeyboardModel(QString());
+        QVERIFY(!keyboard.hasKeyboardModel());
+
+        // Discard goes back to the file, and a reset changes only the settings of this page.
+        keyboard.discard();
+        QCOMPARE(keyboard.keyboardModel(), QStringLiteral("thinkpad"));
+        QVERIFY(!keyboard.isDirty());
+        keyboard.resetToDefaults();
+        QCOMPARE(keyboard.layouts(), QStringList{QStringLiteral("English (US)")});
+        keyboard.apply();
+        QCOMPARE(saved().value(QLatin1String("xkbLayout")).toString(), QStringLiteral("us"));
+        for (const char* const key : {"xkbModel", "xkbRules", "xkbOptions", "composeKey", "layoutToggleShortcut"}) {
+            QVERIFY2(!saved().contains(QLatin1String(key)), key);
+        }
+        QCOMPARE(saved().value(QLatin1String("focusPolicy")).toString(), QStringLiteral("sloppy"));
+        QCOMPARE(saved().value(QLatin1String("own")).toInt(), 1);
+
+        // libxkbcommon takes the layout "us" for an empty text, so the page shows and keeps it.
+        QVERIFY(write(R"({"input": {"xkbLayout": ""}})"));
+        keyboard.discard();
+        QCOMPARE(keyboard.layouts(), QStringList{QStringLiteral("English (US)")});
+        QVERIFY(!keyboard.isDirty());
+        QVERIFY(keyboard.addLayout(QStringLiteral("de,")));
+        keyboard.apply();
+        QCOMPARE(saved().value(QLatin1String("xkbLayout")).toString(), QStringLiteral("us,de"));
+
+        QVERIFY(!KeyboardCatalog::systemFolders().isEmpty());
     }
 
     void testLiveIpcRoundTripWithHeadlessCompositor()

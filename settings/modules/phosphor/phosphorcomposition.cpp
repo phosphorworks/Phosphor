@@ -13,6 +13,7 @@
 #include "effectspagecontroller.h"
 #include "gesturespagecontroller.h"
 #include "inputpagecontroller.h"
+#include "keyboardpagecontroller.h"
 #include "nightlightscreensdomain.h"
 #include "outputspagecontroller.h"
 #include "phosphorconfigstore.h"
@@ -52,6 +53,11 @@ QUrl qmlSource(const char* file)
 QString PhosphorComposition::outputsPageId()
 {
     return QStringLiteral("outputs");
+}
+
+QString PhosphorComposition::keyboardPageId()
+{
+    return QStringLiteral("keyboard");
 }
 
 QString PhosphorComposition::inputPageId()
@@ -157,6 +163,8 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_connectionNotice = new PhosphorControl::Notice(this);
 
     m_outputs = new OutputsPageController(context.pageId(outputsPageId()), m_store, m_ipc, this);
+    m_keyboard =
+        new KeyboardPageController(context.pageId(keyboardPageId()), m_store, KeyboardCatalog::systemFolders(), this);
     m_input = new InputPageController(context.pageId(inputPageId()), m_store, m_ipc, this);
     m_cursor = new CursorPageController(context.pageId(cursorPageId()), m_store, m_ipc, this);
     m_binds = new BindsPageController(context.pageId(bindsPageId()), m_store, m_ipc, this);
@@ -185,9 +193,9 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
         }
         // Refresh every sibling page controller after a full config import.
         PhosphorControl::StagingDomain* const siblings[] = {
-            m_outputs,    m_input,   m_cursor,        m_binds,    m_gestures, m_decorations,
-            m_appearance, m_effects, m_accessibility, m_xwayland, m_session,  m_session->startup(),
-            m_privacy,    m_plugins, m_workspaces,
+            m_outputs,    m_keyboard,   m_input,         m_cursor,   m_binds,   m_gestures,           m_decorations,
+            m_appearance, m_effects,    m_accessibility, m_xwayland, m_session, m_session->startup(), m_privacy,
+            m_plugins,    m_workspaces,
         };
         for (PhosphorControl::StagingDomain* domain : siblings) {
             domain->discard();
@@ -200,6 +208,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     refreshConnectionNotice();
 
     context.registerPage(outputsPageId(), m_outputs, qmlSource("OutputsPage.qml"));
+    context.registerPage(keyboardPageId(), m_keyboard, qmlSource("KeyboardPage.qml"));
     context.registerPage(inputPageId(), m_input, qmlSource("InputPage.qml"));
     context.registerPage(cursorPageId(), m_cursor, qmlSource("CursorPage.qml"));
     context.registerPage(bindsPageId(), m_binds, qmlSource("BindsPage.qml"));

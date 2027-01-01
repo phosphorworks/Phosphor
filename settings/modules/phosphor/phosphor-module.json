@@ -14,11 +14,19 @@
             "Anchors": ["vrrMode", "allowTearing", "hdr", "sdrBrightness", "monitorArrangement", "displayProfiles", "connectedOutputs", "savedOutputs"]
         },
         {
+            "Id": "keyboard",
+            "Name": "Keyboard",
+            "Icon": "keyboard",
+            "Category": "input",
+            "Keywords": ["keyboard", "layout", "xkb", "keymap", "variant", "model", "compose", "repeat", "num lock", "options"],
+            "Anchors": ["keyboardLayouts", "layoutToggleShortcut", "perWindowLayout", "keyboardModel", "composeKey", "keyboardOptions", "numlockOnStartup", "repeatRate", "repeatDelayMs"]
+        },
+        {
             "Id": "input",
             "Name": "Input",
             "Icon": "keyboard",
-            "Keywords": ["input", "focus", "keyboard", "xkb", "layout", "repeat", "mouse", "touchpad", "trackpoint", "tablet", "touch", "numlock", "compose", "paste"],
-            "Anchors": ["focusPolicy", "raiseOnClick", "raiseOnFocus", "warpMouseToFocus", "focusFollowsMouseDelayMs", "middleClickPaste", "focusStealingPrevention", "xkbLayout", "layoutToggleShortcut", "composeKey", "numlockOnStartup", "perWindowLayout", "repeatRate", "repeatDelayMs", "mouseAccelSpeed", "mouseNaturalScroll", "touchpadTapToClick", "touchpadNaturalScroll", "touchpadDisableWhileTyping", "tabletOutputName", "deviceOverrides", "tabletArea"]
+            "Keywords": ["input", "focus", "mouse", "touchpad", "trackpoint", "tablet", "touch", "paste"],
+            "Anchors": ["focusPolicy", "raiseOnClick", "raiseOnFocus", "warpMouseToFocus", "focusFollowsMouseDelayMs", "middleClickPaste", "focusStealingPrevention", "mouseAccelSpeed", "mouseNaturalScroll", "touchpadTapToClick", "touchpadNaturalScroll", "touchpadDisableWhileTyping", "tabletOutputName", "deviceOverrides", "tabletArea"]
         },
         {
             "Id": "cursor",
@@ -127,6 +135,13 @@
         }
     ],
     "PageAliases": {
+        "phosphor:input#xkbLayout": "phosphor:keyboard#keyboardLayouts",
+        "phosphor:input#layoutToggleShortcut": "phosphor:keyboard#layoutToggleShortcut",
+        "phosphor:input#composeKey": "phosphor:keyboard#composeKey",
+        "phosphor:input#numlockOnStartup": "phosphor:keyboard#numlockOnStartup",
+        "phosphor:input#perWindowLayout": "phosphor:keyboard#perWindowLayout",
+        "phosphor:input#repeatRate": "phosphor:keyboard#repeatRate",
+        "phosphor:input#repeatDelayMs": "phosphor:keyboard#repeatDelayMs",
         "phosphor:startup": "phosphor:session#startupCommands",
         "phosphor:startup#screencastPrivacy": "phosphor:privacy#screencastPrivacy",
         "phosphor:accessibility#resetLiveZoom": "phosphor:accessibility#zoomFactor",
@@ -167,7 +182,15 @@
         {"Page": "input", "Anchor": "warpMouseToFocus", "Title": "Warp pointer to focused window", "Keywords": ["warp", "cursor", "pointer", "focus"]},
         {"Page": "input", "Anchor": "middleClickPaste", "Title": "Middle-click paste", "Keywords": ["middle click", "paste", "primary selection", "clipboard"]},
         {"Page": "input", "Anchor": "focusStealingPrevention", "Title": "Focus-stealing prevention", "Keywords": ["focus stealing", "activation", "urgent"]},
-        {"Page": "input", "Anchor": "xkbLayout", "Title": "Keyboard layout", "Keywords": ["xkb", "keymap", "keyboard", "layout", "variant", "compose", "numlock"]},
+        {"Page": "keyboard", "Anchor": "keyboardLayouts", "Title": "Layouts", "Keywords": ["xkb", "keymap", "keyboard", "layout", "variant", "language"]},
+        {"Page": "keyboard", "Anchor": "layoutToggleShortcut", "Title": "Layout switch shortcut", "Keywords": ["xkb", "keyboard", "layout", "switch", "toggle"]},
+        {"Page": "keyboard", "Anchor": "perWindowLayout", "Title": "Separate layout for each window", "Keywords": ["keyboard", "layout", "window"]},
+        {"Page": "keyboard", "Anchor": "keyboardModel", "Title": "Keyboard model", "Keywords": ["xkb", "keyboard", "model", "rules"]},
+        {"Page": "keyboard", "Anchor": "composeKey", "Title": "Compose key", "Keywords": ["xkb", "compose", "accent"]},
+        {"Page": "keyboard", "Anchor": "keyboardOptions", "Title": "More options", "Keywords": ["xkb", "keyboard", "options", "caps lock", "ctrl"]},
+        {"Page": "keyboard", "Anchor": "numlockOnStartup", "Title": "Num Lock on startup", "Keywords": ["numlock", "keypad"]},
+        {"Page": "keyboard", "Anchor": "repeatRate", "Title": "Repeat rate", "Keywords": ["keyboard", "key repeat", "speed"]},
+        {"Page": "keyboard", "Anchor": "repeatDelayMs", "Title": "Repeat delay", "Keywords": ["keyboard", "key repeat"]},
         {"Page": "input", "Anchor": "mouseAccelSpeed", "Title": "Mouse pointer speed", "Keywords": ["mouse", "acceleration", "speed", "flat", "adaptive"]},
         {"Page": "input", "Anchor": "touchpadTapToClick", "Title": "Touchpad tap to click", "Keywords": ["touchpad", "tap", "natural scroll", "palm", "libinput"]},
         {"Page": "input", "Anchor": "tabletArea", "Title": "Tablet area", "Keywords": ["tablet", "stylus", "pen", "area", "region", "map"]},

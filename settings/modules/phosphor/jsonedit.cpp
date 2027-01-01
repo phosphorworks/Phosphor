@@ -6,6 +6,7 @@
 #include <QJsonDocument>
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace Phosphor::ControlModule {
@@ -36,6 +37,21 @@ QJsonObject withChanges(QJsonObject before, const QJsonObject& shown, const QJso
         }
     }
     return before;
+}
+
+int wholeNumber(const QJsonValue& value, int from, int to, int fallback)
+{
+    // JSON has no infinity and no NaN.
+    return value.isDouble() ? static_cast<int>(std::lround(std::clamp<double>(value.toDouble(), from, to))) : fallback;
+}
+
+void writeOptionalText(QJsonObject& section, QLatin1StringView key, const QString& text)
+{
+    if (text.isEmpty()) {
+        section.remove(key);
+    } else {
+        section.insert(key, text);
+    }
 }
 
 QJsonArray withListChanges(const QJsonArray& before, const QStringList& shownKeys, const QList<ListEntry>& entries,

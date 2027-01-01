@@ -26,6 +26,7 @@ class EffectsPageController;
 class GesturesPageController;
 class WorkspacesPageController;
 class InputPageController;
+class KeyboardPageController;
 class NightLightScreensDomain;
 class OutputsPageController;
 class PhosphorConfigStore;
@@ -54,6 +55,7 @@ public:
     void detachFrom(QObject* application);
 
     [[nodiscard]] static QString outputsPageId();
+    [[nodiscard]] static QString keyboardPageId();
     [[nodiscard]] static QString inputPageId();
     [[nodiscard]] static QString cursorPageId();
     [[nodiscard]] static QString bindsPageId();
@@ -80,6 +82,7 @@ private:
     PhosphorConfigStore* m_store = nullptr;
     PhosphorControl::Notice* m_connectionNotice = nullptr;
     OutputsPageController* m_outputs = nullptr;
+    KeyboardPageController* m_keyboard = nullptr;
     InputPageController* m_input = nullptr;
     CursorPageController* m_cursor = nullptr;
     BindsPageController* m_binds = nullptr;
