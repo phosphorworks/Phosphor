@@ -80,7 +80,7 @@ bool isKioskAllowedFunction(QStringView target, QStringView function, bool testM
         return function == u"capture" || function == u"dump" || function == u"setDebugMode" || function == u"renderNow"
             || function == u"recordStart" || function == u"recordStop" || function == u"touchDown"
             || function == u"touchMotion" || function == u"touchUp" || function == u"touchFrame"
-            || function == u"touchCancel";
+            || function == u"touchCancel" || function == u"setTouchConnected";
     }
     return false;
 }

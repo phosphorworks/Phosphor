@@ -787,6 +787,7 @@ private Q_SLOTS:
             {"session.activeProject"},
             {"test.dump"},
             {"test.setDebugMode", {QStringLiteral("none")}},
+            {"test.setTouchConnected", {true}},
             {"test.touchDown", {0, 100.0, 100.0, f.outputName(), false}},
             {"test.touchMotion", {0, 120.0, 120.0, f.outputName(), false}},
             {"test.touchFrame"},
@@ -1464,6 +1465,7 @@ private Q_SLOTS:
         row("accessibility.setZoomTracking", {none}, "INVALID_ARG", "mode");
         row("session.lock", {}, "UNAVAILABLE");
         row("test.touchDown", {0, 10.0, 20.0, none, true}, "NO_OUTPUT");
+        row("test.touchDown", {0, 10.0, 20.0, QString(), true}, "NO_TOUCH_SCREEN");
         row("test.touchMotion", {0, 10.0, 20.0, none, true}, "NO_OUTPUT");
         row("session.inhibitIdle", {QStringLiteral(" "), 0, false}, "INVALID_ARG", "reason");
         row("session.inhibitIdle", {QStringLiteral("a film"), -1, false}, "INVALID_ARG", "minutes");
