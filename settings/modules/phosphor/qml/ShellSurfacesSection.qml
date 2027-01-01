@@ -41,6 +41,23 @@ SettingSection {
         row?.removeButton.forceActiveFocus(Qt.TabFocusReason);
     }
 
+    function _isInside(item: Item): bool {
+        for (let one = item; one; one = one.parent) {
+            if (one === root)
+                return true;
+        }
+        return false;
+    }
+
+    // The section goes with its last row, so the keys go to the control before it.
+    function _leave(): void {
+        let item = root.nextItemInFocusChain(false);
+        for (let i = 0; i < 64 && item && _isInside(item); ++i)
+            item = item.nextItemInFocusChain(false);
+        if (item && !_isInside(item))
+            item.forceActiveFocus(Qt.TabFocusReason);
+    }
+
     text: PhosphorI18n.i18n("Shell surfaces")
     source: "Phosphor"
     on_NamesChanged: _follow()
@@ -100,6 +117,8 @@ SettingSection {
                 const index = row.index;
                 const hadFocus = activeFocus;
                 place.holdContentHeight();
+                if (hadFocus && rows.count === 1)
+                    root._leave();
                 root.domain.removeAt(index);
                 if (hadFocus)
                     Qt.callLater(root._focusRow, index);

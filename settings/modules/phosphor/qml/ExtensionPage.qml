@@ -11,6 +11,8 @@ QtObject {
     id: root
 
     required property Item tab
+    // The rows that came before the tab was on its page
+    property var _waiting: []
 
     // The SettingsFlickable, which the page gives no type
     function _page(): var {
@@ -27,10 +29,16 @@ QtObject {
 
     function registerSearchAnchor(anchor: string, item: Item): void {
         // A tab is complete before it is on its page.
-        if (_page())
+        if (_page()) {
             _register(anchor, item);
-        else
-            Qt.callLater(root._register, anchor, item);
+            return;
+        }
+        _waiting.push([anchor, item]);
+        Qt.callLater(_registerWaiting);
+    }
+
+    function _registerWaiting(): void {
+        _waiting.splice(0).forEach(([anchor, item]) => _register(anchor, item));
     }
 
     function unregisterSearchAnchor(anchor: string, item: Item): void {

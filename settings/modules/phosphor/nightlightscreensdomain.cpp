@@ -284,7 +284,15 @@ void NightLightScreensDomain::apply()
                     existing.insert(QStringLiteral("nightLight"), targetNightLight);
                     outputsArr.replace(place.index, existing);
                 } else {
-                    QJsonObject shortEntry{{QStringLiteral("name"), place.identity.name}};
+                    QJsonObject shortEntry;
+                    if (place.sharedIndex >= 0) {
+                        // The entry of the equal screen counted for this one too, so its settings stay.
+                        shortEntry = outputsArr.at(place.sharedIndex).toObject();
+                        for (const char* key : {"make", "model", "serial", "x", "y", "primary", "mirrorOf"}) {
+                            shortEntry.remove(QLatin1String(key));
+                        }
+                    }
+                    shortEntry.insert(QStringLiteral("name"), place.identity.name);
                     const auto insertText = [&shortEntry](const QString& key, const QString& text) {
                         if (!text.isEmpty()) {
                             shortEntry.insert(key, text);

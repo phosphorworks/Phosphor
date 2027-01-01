@@ -132,6 +132,11 @@ bool GraphicsDomain::isDirty() const
     return m_staged != m_saved;
 }
 
+bool GraphicsDomain::supportsReset() const
+{
+    return true;
+}
+
 void GraphicsDomain::apply()
 {
     if (!isDirty()) {

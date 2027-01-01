@@ -3,6 +3,7 @@
 
 #include "workspacespagecontroller.h"
 
+#include "jsonedit.h"
 #include "phosphorconfigstore.h"
 
 #include <QCoreApplication>
@@ -169,7 +170,7 @@ void WorkspacesPageController::apply()
         return;
     }
     QString err;
-    const auto write = [](const State& state, QJsonObject& obj) {
+    const auto write = [this](const State& state, QJsonObject& obj) {
         const State defaults{};
         const auto setOrRemove = [&obj](QLatin1String key, const QJsonValue& value, const QJsonValue& standard) {
             if (value == standard) {
@@ -183,14 +184,26 @@ void WorkspacesPageController::apply()
         setOrRemove(QLatin1String("mode"), state.perOutput ? QStringLiteral("per-output") : QStringLiteral("global"),
                     QStringLiteral("global"));
         setOrRemove(QLatin1String("wrap"), state.wrap, defaults.wrap);
-        setOrRemove(QLatin1String("names"), QJsonArray::fromStringList(state.names), QJsonArray());
+        writeTexts(
+            obj, QLatin1StringView("names"), m_saved.names, state.names,
+            [](const QJsonValue& entry) {
+                const QString name = entry.toString().trimmed();
+                return isUsableName(name, {}) ? name : QString();
+            },
+            [](const QString& name) {
+                return QJsonValue(name);
+            },
+            true);
     };
     const bool ok = m_store->saveSection(QStringLiteral("workspaces"), m_saved, m_staged, write, err);
     if (!ok) {
         Q_EMIT applyResult(false, err);
         return;
     }
-    m_saved = m_staged;
+    // The file can have names that came after the page read it.
+    State reloaded;
+    m_saved = loadFromStore(reloaded, err) ? reloaded : m_staged;
+    stage(m_saved);
     updateDirty();
     Q_EMIT applyResult(true, QString());
 }

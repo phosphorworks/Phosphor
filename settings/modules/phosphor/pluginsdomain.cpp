@@ -3,6 +3,7 @@
 
 #include "pluginsdomain.h"
 
+#include "jsonedit.h"
 #include "phosphorconfigstore.h"
 #include "phosphoripcbridge.h"
 #include "writablevalues.h"
@@ -21,6 +22,16 @@ constexpr int kMinTimeoutMs = 10;
 constexpr int kMaxTimeoutMs = 5000;
 constexpr int kMinMemoryCapMiB = 1;
 constexpr int kMaxMemoryCapMiB = 256;
+
+QString shownFolder(const QJsonValue& entry)
+{
+    return QDir::cleanPath(entry.toString().trimmed());
+}
+
+QString shownId(const QJsonValue& entry)
+{
+    return entry.toString().trimmed();
+}
 } // namespace
 
 PluginsDomain::PluginsDomain(PhosphorConfigStore* store, PhosphorIpcBridge* ipc, QObject* parent)
@@ -248,6 +259,11 @@ bool PluginsDomain::isDirty() const
     return m_dirty;
 }
 
+bool PluginsDomain::supportsReset() const
+{
+    return true;
+}
+
 void PluginsDomain::apply()
 {
     if (!m_dirty) {
@@ -260,18 +276,13 @@ void PluginsDomain::apply()
     }
 
     QString err;
-    const auto write = [](const PluginsState& state, QJsonObject& obj) {
+    const auto write = [this](const PluginsState& state, QJsonObject& obj) {
+        const auto inFile = [](const QString& text) {
+            return QJsonValue(text);
+        };
         obj.insert(QLatin1String("enabled"), state.enabled);
-        QJsonArray pathArr;
-        for (const QString& p : state.paths) {
-            pathArr.append(p);
-        }
-        obj.insert(QLatin1String("paths"), pathArr);
-        QJsonArray disabledArr;
-        for (const QString& idStr : state.disabled) {
-            disabledArr.append(idStr);
-        }
-        obj.insert(QLatin1String("disabled"), disabledArr);
+        writeTexts(obj, QLatin1StringView("paths"), m_saved.paths, state.paths, &shownFolder, inFile, true);
+        writeTexts(obj, QLatin1StringView("disabled"), m_saved.disabled, state.disabled, &shownId, inFile, true);
         obj.insert(QLatin1String("timeoutMs"), state.timeoutMs);
         obj.insert(QLatin1String("memoryCapMiB"), state.memoryCapMiB);
     };
@@ -280,8 +291,10 @@ void PluginsDomain::apply()
         return;
     }
 
-    m_saved = m_staged;
-    updateDirty();
+    // The file can have entries that came after the page read it.
+    PluginsState reloaded;
+    m_saved = loadFromStore(reloaded, err) ? reloaded : m_staged;
+    setStaged(m_saved);
     Q_EMIT pluginsChanged();
     Q_EMIT applyResult(true, QString());
 }
@@ -321,7 +334,7 @@ bool PluginsDomain::loadFromStore(PluginsState& outState, QString& errorOut) con
     }
     if (obj.value(QLatin1String("paths")).isArray()) {
         for (const QJsonValue& item : obj.value(QLatin1String("paths")).toArray()) {
-            const QString cleaned = QDir::cleanPath(item.toString().trimmed());
+            const QString cleaned = shownFolder(item);
             if (!cleaned.isEmpty() && !outState.paths.contains(cleaned)) {
                 outState.paths.append(cleaned);
             }
@@ -329,18 +342,19 @@ bool PluginsDomain::loadFromStore(PluginsState& outState, QString& errorOut) con
     }
     if (obj.value(QLatin1String("disabled")).isArray()) {
         for (const QJsonValue& item : obj.value(QLatin1String("disabled")).toArray()) {
-            const QString trimmed = item.toString().trimmed();
+            const QString trimmed = shownId(item);
             if (!trimmed.isEmpty() && !outState.disabled.contains(trimmed)) {
                 outState.disabled.append(trimmed);
             }
         }
     }
     if (obj.contains(QLatin1String("timeoutMs"))) {
-        outState.timeoutMs = std::clamp(obj.value(QLatin1String("timeoutMs")).toInt(100), kMinTimeoutMs, kMaxTimeoutMs);
+        outState.timeoutMs =
+            usableNumber(obj.value(QLatin1String("timeoutMs")), kMinTimeoutMs, kMaxTimeoutMs, outState.timeoutMs);
     }
     if (obj.contains(QLatin1String("memoryCapMiB"))) {
-        outState.memoryCapMiB =
-            std::clamp(obj.value(QLatin1String("memoryCapMiB")).toInt(16), kMinMemoryCapMiB, kMaxMemoryCapMiB);
+        outState.memoryCapMiB = usableNumber(obj.value(QLatin1String("memoryCapMiB")), kMinMemoryCapMiB,
+                                             kMaxMemoryCapMiB, outState.memoryCapMiB);
     }
     return true;
 }

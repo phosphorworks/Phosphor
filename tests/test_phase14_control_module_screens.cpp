@@ -382,6 +382,322 @@ private Q_SLOTS:
         QCOMPARE(session.file(), QJsonObject());
     }
 
+    void aConnectionThatEndsBeforeTheQuestionEndsTheSave()
+    {
+        Session session;
+        QVERIFY(session.start());
+        ScreensDomain& screens = *session.screens;
+        QSignalSpy results(&screens, &ScreensDomain::applyResult);
+        screens.setScreenScale(First, 1.5);
+        screens.apply();
+        session.router.stop();
+        QTRY_COMPARE(results.count(), 1);
+        QCOMPARE(results.first().first().toBool(), false);
+        QCOMPARE(results.first().at(1).toString(), QStringLiteral("Phosphor is not connected."));
+        QCOMPARE(screens.confirmSeconds(), 0);
+        QCOMPARE(session.file(), QJsonObject());
+    }
+
+    // The save of the page can write other settings too, and Phosphor reads the file again then.
+    void aWriteOfTheFileLeavesTheQuestion()
+    {
+        for (const bool isKept : {true, false}) {
+            Session session;
+            QVERIFY(session.start());
+            ScreensDomain& screens = *session.screens;
+            QSignalSpy results(&screens, &ScreensDomain::applyResult);
+            screens.setScreenScale(First, 1.5);
+            screens.apply();
+            QTRY_VERIFY(screens.confirmSeconds() > 0);
+            QVERIFY(writeFile(session.path(), R"({"outputs": [{"name": "HEADLESS-2", "scale": 2}]})"));
+            QTRY_VERIFY(session.reloads > 0);
+            QCOMPARE(session.live(First, "scale").toDouble(), 1.5);
+            QVERIFY(screens.confirmSeconds() > 0);
+            if (isKept) {
+                screens.keepSettings();
+            } else {
+                screens.goBack();
+            }
+            QTRY_COMPARE_WITH_TIMEOUT(results.count(), 1, 5000);
+            QVERIFY2(results.first().first().toBool(), qPrintable(results.first().at(1).toString()));
+            // The other screen gets what the file has for it now.
+            QTRY_COMPARE(session.live(Second, "scale").toDouble(), 2.0);
+            QCOMPARE(
+                named(session.file().value(QLatin1String("outputs")), Second).value(QLatin1String("scale")).toDouble(),
+                2.0);
+            QCOMPARE(session.live(First, "scale").toDouble(), isKept ? 1.5 : 1.0);
+            QCOMPARE(named(session.file().value(QLatin1String("outputs")), First).isEmpty(), !isKept);
+        }
+    }
+
+    void aKeptChangeSurvivesALostConnection()
+    {
+        Session session;
+        QVERIFY(session.start());
+        ScreensDomain& screens = *session.screens;
+        QSignalSpy results(&screens, &ScreensDomain::applyResult);
+        screens.setScreenScale(First, 1.5);
+        screens.apply();
+        QTRY_VERIFY(screens.confirmSeconds() > 0);
+        screens.keepSettings();
+        session.router.stop();
+        QTRY_COMPARE(results.count(), 1);
+        QCOMPARE(results.first().first().toBool(), true);
+        QCOMPARE(named(session.file().value(QLatin1String("outputs")), First).value(QLatin1String("scale")).toDouble(),
+                 1.5);
+    }
+
+    void aKeptChangeThatTheFileDidNotGetStaysAChange()
+    {
+        Session session;
+        QVERIFY(session.start());
+        ScreensDomain& screens = *session.screens;
+        QSignalSpy results(&screens, &ScreensDomain::applyResult);
+        screens.setScreenScale(First, 1.5);
+        screens.apply();
+        QTRY_VERIFY(screens.confirmSeconds() > 0);
+        QFile broken(session.path());
+        QVERIFY(broken.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        broken.write("{");
+        broken.close();
+        screens.keepSettings();
+        QTRY_COMPARE(results.count(), 1);
+        QCOMPARE(results.first().first().toBool(), false);
+        QVERIFY(screens.isDirty());
+
+        QVERIFY(writeFile(session.path(), "{}"));
+        screens.apply();
+        QTRY_COMPARE(results.count(), 2);
+        QCOMPARE(results.last().first().toBool(), true);
+        QVERIFY(!screens.isDirty());
+        QCOMPARE(named(session.file().value(QLatin1String("outputs")), First).value(QLatin1String("scale")).toDouble(),
+                 1.5);
+    }
+
+    // No event tells the page of an arrangement that came into use while there was no connection.
+    void aNewConnectionFollowsTheFile()
+    {
+        const auto json = [](const char* inUse) {
+            QByteArray text = R"({"activeDisplayProfile": "IN-USE", "displayProfiles": [
+                {"name": "Desk", "outputs": [{"name": "HEADLESS-1", "scale": 1}, {"name": "HEADLESS-2", "scale": 1}]},
+                {"name": "Couch", "outputs": [{"name": "HEADLESS-1", "scale": 2}, {"name": "HEADLESS-2", "scale": 1}]}
+            ]})";
+            return text.replace("IN-USE", inUse);
+        };
+        const auto inUse = [](const ScreensDomain& screens) {
+            for (const QVariant& arrangement : screens.arrangements()) {
+                if (arrangement.toMap().value(QLatin1String("active")).toBool()) {
+                    return arrangement.toMap().value(QLatin1String("name")).toString();
+                }
+            }
+            return QString();
+        };
+        for (const bool hasChange : {false, true}) {
+            Session session;
+            QVERIFY(session.start(json("Desk")));
+            ScreensDomain& screens = *session.screens;
+            QCOMPARE(inUse(screens), QStringLiteral("Desk"));
+            screens.setAllowTearing(hasChange);
+            session.bridge->stop();
+            QTRY_VERIFY(!screens.isIpcConnected());
+            QVERIFY(writeFile(session.path(), json("Couch")));
+            QTRY_VERIFY(session.reloads > 0);
+            QCOMPARE(inUse(screens), QStringLiteral("Desk"));
+            session.bridge->start();
+            QTRY_COMPARE(inUse(screens), QStringLiteral("Couch"));
+            QCOMPARE(screens.isDirty(), hasChange);
+        }
+    }
+
+    // Phosphor shows an arrangement before the user keeps it, so it must know it.
+    void anArrangementThatIsNotSavedIsNotUsable()
+    {
+        const QByteArray json = R"({"activeDisplayProfile": "Desk", "displayProfiles": [
+            {"name": "Desk", "outputs": [{"name": "HEADLESS-1", "scale": 1}]},
+            {"name": "Couch", "outputs": [{"name": "HEADLESS-1", "scale": 2}, {"name": "HEADLESS-2", "scale": 1}]}
+        ]})";
+        Session session;
+        QVERIFY(session.start(json));
+        ScreensDomain& screens = *session.screens;
+        const QString sofa = QStringLiteral("Sofa");
+        const auto has = [&screens](const QString& name, const char* key) {
+            return shown(screens.arrangements(), name).value(QLatin1String(key)).toBool();
+        };
+        QVERIFY(has(QStringLiteral("Couch"), "usable"));
+        QVERIFY(screens.renameArrangement(QStringLiteral("Couch"), sofa));
+        QVERIFY(!has(sofa, "usable"));
+        screens.useArrangement(sofa);
+        QVERIFY(!has(sofa, "active"));
+        session.reloads = 0;
+        screens.apply();
+        QVERIFY(has(sofa, "usable"));
+        QTRY_VERIFY(session.reloads > 0);
+        screens.useArrangement(sofa);
+        QTRY_VERIFY(screens.confirmSeconds() > 0);
+        QCOMPARE(session.live(First, "scale").toDouble(), 2.0);
+
+        session.router.stop();
+        QTRY_VERIFY(!has(sofa, "usable"));
+    }
+
+    // Phosphor then uses `outputs`, which can have other values, and entries that name the monitors better.
+    void theScreensStayWithoutTheArrangementInUse()
+    {
+        Session session;
+        QVERIFY(session.start(R"({"activeDisplayProfile": "Couch",
+            "outputs": [{"name": "HEADLESS-1", "make": "Acme", "model": "M1", "scale": 1, "own": 5},
+                        {"name": "HEADLESS-2", "scale": 1.25, "vrr": "on"}, {"name": "DP-9", "scale": 3}],
+            "displayProfiles": [{"name": "Couch", "outputs": [{"name": "HEADLESS-1", "scale": 2}]}]})"));
+        ScreensDomain& screens = *session.screens;
+        QCOMPARE(session.live(First, "scale").toDouble(), 2.0);
+        const double second = session.live(Second, "scale").toDouble();
+        const QVariant place = session.live(Second, "x");
+        QVERIFY(screens.removeArrangement(QStringLiteral("Couch")));
+        session.reloads = 0;
+        screens.apply();
+        QTRY_VERIFY(session.reloads > 0);
+        QCOMPARE(session.live(First, "scale").toDouble(), 2.0);
+        QCOMPARE(session.live(Second, "scale").toDouble(), second);
+        QCOMPARE(session.live(Second, "x"), place);
+        QVERIFY(!session.file().contains(QLatin1String("activeDisplayProfile")));
+        const QJsonValue outputs = session.file().value(QLatin1String("outputs"));
+        QCOMPARE(outputs.toArray().size(), 3);
+        QCOMPARE(named(outputs, First).value(QLatin1String("own")).toInt(), 5);
+        QCOMPARE(named(outputs, Second).value(QLatin1String("vrr")).toString(), QStringLiteral("on"));
+        QCOMPARE(named(outputs, QStringLiteral("DP-9")).value(QLatin1String("scale")).toDouble(), 3.0);
+    }
+
+    // Two docks can use one connector, and the rule for new screens ends with an entry.
+    void withoutAnArrangementEachMonitorKeepsItsEntry()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("config.json"));
+        QVERIFY(writeFile(path, R"({"activeDisplayProfile": "Dock", "outputs": [{"name": "DP-1", "scale": 1}],
+            "display": {"newOutputFallback": {"vrr": "fullscreen"}},
+            "displayProfiles": [{"name": "Dock", "outputs": [
+                {"name": "DP-1", "make": "Acme", "model": "M1", "scale": 1},
+                {"name": "DP-1", "make": "Other", "model": "X", "scale": 3},
+                {"name": "DP-2", "nightLight": false}]}]})"));
+        PhosphorConfigStore store(path);
+        ScreensDomain screens(&store, nullptr);
+        QVariantMap second = connected(QStringLiteral("DP-2"), 1920);
+        second.insert(QStringLiteral("model"), QStringLiteral("M2"));
+        screens.setConnectedScreens({connected(QStringLiteral("DP-1")), second});
+        QVERIFY(screens.removeArrangement(QStringLiteral("Dock")));
+        screens.apply();
+        const QJsonArray outputs = readFile(path).value(QLatin1String("outputs")).toArray();
+        QCOMPARE(outputs.size(), 3);
+        QCOMPARE(outputs.first().toObject().value(QLatin1String("name")).toString(), QStringLiteral("DP-1"));
+        QCOMPARE(outputs.first().toObject().value(QLatin1String("scale")).toDouble(), 1.0);
+        int others = 0;
+        for (const QJsonValue& entry : outputs) {
+            if (entry.toObject().value(QLatin1String("make")).toString() == QLatin1String("Other")) {
+                ++others;
+                QCOMPARE(entry.toObject().value(QLatin1String("scale")).toDouble(), 3.0);
+            }
+        }
+        QCOMPARE(others, 1);
+        QCOMPARE(named(outputs, QStringLiteral("DP-2")).value(QLatin1String("vrr")).toString(),
+                 QStringLiteral("fullscreen"));
+    }
+
+    void theRuleForNewScreensStaysForAScreenBeside()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("config.json"));
+        QVERIFY(writeFile(path, R"({"display": {"newOutputFallback": {"scale": 2}},
+                                    "outputs": [{"name": "DP-2", "nightLight": false}]})"));
+        PhosphorConfigStore store(path);
+        ScreensDomain screens(&store, nullptr);
+        QVariantMap second = connected(QStringLiteral("DP-2"), 1920);
+        second.insert(QStringLiteral("scale"), 2.0);
+        screens.setConnectedScreens({connected(QStringLiteral("DP-1")), second});
+        screens.setScreenPosition(QStringLiteral("DP-1"), 0, 40);
+        screens.apply();
+        const QJsonObject entry = named(readFile(path).value(QLatin1String("outputs")), QStringLiteral("DP-2"));
+        QCOMPARE(entry.value(QLatin1String("x")).toInt(), 1920);
+        QCOMPARE(entry.value(QLatin1String("scale")).toDouble(), 2.0);
+        QCOMPARE(entry.value(QLatin1String("nightLight")), QJsonValue(false));
+    }
+
+    void aNewerValueOfTheSameEntryStays()
+    {
+        Session session;
+        QVERIFY(session.start(R"({"outputs": [{"name": "HEADLESS-1", "scale": 1, "transform": "normal",
+                                                         "width": 1920, "height": 1080}]})"));
+        ScreensDomain& screens = *session.screens;
+        QSignalSpy results(&screens, &ScreensDomain::applyResult);
+        screens.setScreenScale(First, 1.5);
+        screens.apply();
+        QTRY_VERIFY(screens.confirmSeconds() > 0);
+        session.reloads = 0;
+        QVERIFY(writeFile(session.path(), R"({"outputs": [{"name": "HEADLESS-1", "scale": 1, "transform": "180",
+                                                               "width": 1920, "height": 1200}]})"));
+        QTRY_VERIFY(session.reloads > 0);
+        // The page hears of the new file from Phosphor.
+        QTest::qWait(200);
+        screens.keepSettings();
+        QTRY_COMPARE(results.count(), 1);
+        const QJsonObject entry = named(session.file().value(QLatin1String("outputs")), First);
+        QCOMPARE(entry.value(QLatin1String("scale")).toDouble(), 1.5);
+        QCOMPARE(entry.value(QLatin1String("transform")).toString(), QStringLiteral("180"));
+        QCOMPARE(entry.value(QLatin1String("width")).toInt(), 1920);
+        QCOMPARE(entry.value(QLatin1String("height")).toInt(), 1200);
+        QTRY_COMPARE(session.live(First, "transform").toString(), QStringLiteral("180"));
+    }
+
+    // The save must not write the picture that the user did not want.
+    void aSaveWhileAnArrangementGoesBackHasTheOldPicture()
+    {
+        Session session;
+        QVERIFY(session.start(R"({"outputs": [{"name": "HEADLESS-1", "scale": 1}],
+            "displayProfiles": [{"name": "Couch", "outputs": [{"name": "HEADLESS-1", "scale": 2}, {"name": "HEADLESS-2", "scale": 1}]}]})"));
+        ScreensDomain& screens = *session.screens;
+        QSignalSpy results(&screens, &ScreensDomain::applyResult);
+        screens.setScreenVrr(First, QStringLiteral("on"));
+        screens.useArrangement(QStringLiteral("Couch"));
+        QTRY_VERIFY(screens.confirmSeconds() > 0);
+        QTRY_COMPARE(shown(screens.screens(), First).value(QLatin1String("scale")).toDouble(), 2.0);
+        screens.goBack();
+        screens.apply();
+        QTRY_COMPARE_WITH_TIMEOUT(results.count(), 1, 5000);
+        QCOMPARE(results.first().first().toBool(), true);
+        const QJsonObject entry = named(session.file().value(QLatin1String("outputs")), First);
+        QCOMPARE(entry.value(QLatin1String("vrr")).toString(), QStringLiteral("on"));
+        QCOMPARE(entry.value(QLatin1String("scale")).toDouble(), 1.0);
+        QCOMPARE(session.live(First, "scale").toDouble(), 1.0);
+    }
+
+    void aSaveDuringTheQuestionForAnArrangementEnds()
+    {
+        const QByteArray json =
+            R"({"displayProfiles": [{"name": "Couch", "outputs": [{"name": "HEADLESS-1", "scale": 2}, {"name": "HEADLESS-2", "scale": 1}]}]})";
+        Session session;
+        QVERIFY(session.start(json));
+        ScreensDomain& screens = *session.screens;
+        QSignalSpy results(&screens, &ScreensDomain::applyResult);
+        screens.setAllowTearing(true);
+        screens.useArrangement(QStringLiteral("Couch"));
+        QTRY_VERIFY(screens.confirmSeconds() > 0);
+        screens.apply();
+        QCOMPARE(results.count(), 0);
+        screens.keepSettings();
+        QTRY_COMPARE(results.count(), 1);
+        QCOMPARE(results.first().first().toBool(), true);
+        QVERIFY(!screens.isDirty());
+        QCOMPARE(session.file().value(QLatin1String("activeDisplayProfile")).toString(), QStringLiteral("Couch"));
+        QCOMPARE(session.file().value(QLatin1String("display")).toObject().value(QLatin1String("allowTearing")),
+                 QJsonValue(true));
+
+        // Without a save, a discard gives the answer.
+        screens.setAllowTearing(false);
+        screens.useArrangement(QStringLiteral("Couch"));
+        screens.apply();
+        screens.discard();
+        QCOMPARE(results.count(), 2);
+        QCOMPARE(results.last().first().toBool(), false);
+    }
+
     void aRefusedChangeStaysAChange()
     {
         Session session;
@@ -589,6 +905,72 @@ private Q_SLOTS:
                  QJsonValue(parsed(rule)));
     }
 
+    // A new entry for the second monitor ends what the shared one gave it.
+    void nightLightOfAnEqualMonitorKeepsItsSettings()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("config.json"));
+        QVERIFY(writeFile(path, R"({"outputs": [{"name": "DP-1", "make": "Acme", "model": "M1", "scale": 1.5,
+                                                 "vrr": "on", "x": 10, "y": 20, "primary": true}]})"));
+        PhosphorConfigStore store(path);
+        NightLightScreensDomain nightLight(&store, nullptr);
+        const QString second = QStringLiteral("DP-2");
+        nightLight.setConnectedOutputs({connected(QStringLiteral("DP-1")), connected(second, 1920)});
+        nightLight.setScreenNightLight(second, false);
+        nightLight.apply();
+        const QJsonObject entry = named(readFile(path).value(QLatin1String("outputs")), second);
+        QCOMPARE(entry.value(QLatin1String("nightLight")), QJsonValue(false));
+        QCOMPARE(entry.value(QLatin1String("scale")).toDouble(), 1.5);
+        QCOMPARE(entry.value(QLatin1String("vrr")).toString(), QStringLiteral("on"));
+        QVERIFY(!entry.contains(QLatin1String("x")) && !entry.contains(QLatin1String("primary")));
+    }
+
+    // A save of another page and the user can write the file while the page has changes.
+    void aSaveKeepsWhatCameIntoTheSameEntry()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("config.json"));
+        const QString name = QStringLiteral("DP-1");
+        const auto profiles = [](const char* more) {
+            return R"({"activeDisplayProfile": "Desk", "displayProfiles": [{"name": "Desk", "outputs": [
+                          {"name": "DP-1", "make": "Acme", "model": "M1", "scale": 1)"
+                + QByteArray(more) + R"(}]}, {"name": "Couch", "outputs": []}]})";
+        };
+        QVERIFY(writeFile(path, profiles("")));
+        PhosphorConfigStore store(path);
+        ScreensDomain screens(&store, nullptr);
+        screens.setConnectedScreens({connected(name)});
+        screens.setScreenVrr(name, QStringLiteral("on"));
+        // This one is in the staged entries, and not only a change of the screen.
+        QVERIFY(screens.renameArrangement(QStringLiteral("Couch"), QStringLiteral("Sofa")));
+
+        NightLightScreensDomain nightLight(&store, nullptr);
+        nightLight.setConnectedOutputs({connected(name)});
+        nightLight.setScreenNightLight(name, false);
+        nightLight.apply();
+        QVERIFY(screens.isDirty());
+        screens.apply();
+        const QJsonValue saved = readFile(path).value(QLatin1String("displayProfiles"));
+        QCOMPARE(saved.toArray().size(), 2);
+        QVERIFY(!named(saved, QStringLiteral("Sofa")).isEmpty());
+        const QJsonObject entry = named(named(saved, QStringLiteral("Desk")).value(QLatin1String("outputs")), name);
+        QCOMPARE(entry.value(QLatin1String("vrr")).toString(), QStringLiteral("on"));
+        QCOMPARE(entry.value(QLatin1String("nightLight")), QJsonValue(false));
+
+        // An editor wrote the same entry, and the page heard nothing of it.
+        QVERIFY(writeFile(path, R"({"outputs": [{"name": "DP-1", "make": "Acme", "model": "M1", "scale": 1}]})"));
+        screens.discard();
+        screens.setScreenVrr(name, QStringLiteral("fullscreen"));
+        QVERIFY(writeFile(path, R"({"outputs": [{"name": "DP-1", "make": "Acme", "model": "M1", "scale": 1,
+                                                 "own": 5, "hdr": true}, {"name": "DP-7"}]})"));
+        screens.apply();
+        const QJsonValue outputs = readFile(path).value(QLatin1String("outputs"));
+        QCOMPARE(outputs.toArray().size(), 2);
+        QCOMPARE(named(outputs, name).value(QLatin1String("own")).toInt(), 5);
+        QCOMPARE(named(outputs, name).value(QLatin1String("hdr")), QJsonValue(true));
+        QCOMPARE(named(outputs, name).value(QLatin1String("vrr")).toString(), QStringLiteral("fullscreen"));
+    }
+
     void oneScreenIsThePrimaryOne()
     {
         QTemporaryDir dir;
@@ -656,14 +1038,13 @@ private Q_SLOTS:
                      .size(),
                  1);
 
-        // Without a connection the choice of an arrangement is a change like any other.
+        // Without a connection, Phosphor cannot show an arrangement.
         screens.useArrangement(QStringLiteral("Desk"));
-        QCOMPARE(screens.confirmSeconds(), 0);
-        QVERIFY(screens.isDirty());
+        QVERIFY(!screens.isDirty());
         QVERIFY(screens.removeArrangement(QStringLiteral("Sofa")));
         screens.apply();
         file = readFile(path);
-        QCOMPARE(file.value(QLatin1String("activeDisplayProfile")).toString(), QStringLiteral("Desk"));
+        QVERIFY(!file.contains(QLatin1String("activeDisplayProfile")));
         QCOMPARE(file.value(QLatin1String("displayProfiles")).toArray().size(), 1);
     }
 };

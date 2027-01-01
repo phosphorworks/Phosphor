@@ -57,6 +57,7 @@ public:
     [[nodiscard]] QVariantList graphicsCards() const;
     [[nodiscard]] QVariantMap defaults() const;
     [[nodiscard]] bool isDirty() const override;
+    [[nodiscard]] bool supportsReset() const override;
 
 public Q_SLOTS:
     void apply() override;
