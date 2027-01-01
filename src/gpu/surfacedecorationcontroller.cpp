@@ -1819,21 +1819,23 @@ void SurfaceDecorationController::tickViewClock(ViewId viewId, std::uint64_t now
     clock.paused = shouldPause;
     if (shouldPause) {
         clock.lastTickNs = nowNs;
+        clock.lastDeltaSec = 0.0f;
         outTimeSec = clock.accumSec;
         outDeltaSec = 0.0f;
         outFrameNum = clock.frameCount;
         return;
     }
 
-    double dt = 0.0;
+    // A second plan, or a second output, at the same time shows the same step.
     if (nowNs > clock.lastTickNs) {
-        dt = std::clamp(static_cast<double>(nowNs - clock.lastTickNs) * 1.0e-9, 0.0, 0.25);
+        const double dt = std::clamp(static_cast<double>(nowNs - clock.lastTickNs) * 1.0e-9, 0.0, 0.25);
+        clock.lastTickNs = nowNs;
+        clock.lastDeltaSec = static_cast<float>(dt);
+        clock.accumSec += dt;
+        ++clock.frameCount;
     }
-    clock.lastTickNs = nowNs;
-    clock.accumSec += dt;
-    ++clock.frameCount;
     outTimeSec = clock.accumSec;
-    outDeltaSec = static_cast<float>(dt);
+    outDeltaSec = clock.lastDeltaSec;
     outFrameNum = clock.frameCount;
 }
 
@@ -1867,6 +1869,7 @@ void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
         return;
     }
     const std::uint64_t nowNs = m_compositor->currentMonotonicNs();
+    m_frameNs = nowNs;
     if (m_lastActivityNs == 0) {
         m_lastActivityNs = nowNs;
     }
@@ -2212,7 +2215,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
     }
 
     std::uint32_t nextTargetId = surfaceNextOffscreenTargetId(framePlan);
-    const std::uint64_t nowNs = compositor.currentMonotonicNs();
+    const std::uint64_t nowNs = m_frameNs;
     const bool idlePaused = m_policy.pauseWhenIdle && m_policy.idleTimeoutMs > 0 && nowNs > m_lastActivityNs
         && (nowNs - m_lastActivityNs) >= (m_policy.idleTimeoutMs * 1'000'000ULL);
     const std::uint64_t liveStaticBackdropRev = compositor.staticBackdropRevision();
@@ -2325,7 +2328,8 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             const QuadDrawItem& rawItem = outputPlan.draws[grp.drawIndices[0]];
             const bool identityUv = std::abs(rawItem.srcUv[0]) <= 1e-4f && std::abs(rawItem.srcUv[1]) <= 1e-4f
                 && std::abs(rawItem.srcUv[2] - 1.0f) <= 1e-4f && std::abs(rawItem.srcUv[3] - 1.0f) <= 1e-4f;
-            if (rawItem.op == DrawOpKind::TexturedSurface && rawItem.dstPixels == grp.canvasPx && identityUv) {
+            if (rawItem.op == DrawOpKind::TexturedSurface && rawItem.wobblyMeshIndex < 0
+                && rawItem.dstPixels == grp.canvasPx && identityUv) {
                 const ResolvedStage& stage = grp.chain->stages[0];
                 const bool directNonDistort = (stage.effect.id == QLatin1StringView("border")
                                                || stage.effect.id == QLatin1StringView("border-rgb")
@@ -2661,7 +2665,14 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                                      outputPlan.backgroundColor[2], 1.0f};
 
                 for (const QuadDrawItem& belowItem : rebuiltDraws) {
-                    if (belowItem.op == DrawOpKind::Quad3D || !belowItem.dstPixels.intersects(grp.canvasPx)) {
+                    // The mesh can move a draw into the canvas.
+                    const RectI shown = belowItem.wobblyMeshIndex >= 0 && !isCustomShaderDrawOp(belowItem.op)
+                        ? outputPlan.wobblyMeshes[static_cast<std::size_t>(belowItem.wobblyMeshIndex)]
+                              .partOf(belowItem.dstPixels)
+                              .bounds()
+                        : belowItem.dstPixels;
+                    const bool isBehind = shown.intersects(grp.canvasPx);
+                    if (belowItem.op == DrawOpKind::Quad3D || !isBehind) {
                         continue;
                     }
                     QuadDrawItem copy = belowItem;
@@ -2682,12 +2693,9 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                         copy.customShaderIndex = static_cast<std::int32_t>(bgPass.customShaderDraws.size());
                         bgPass.customShaderDraws.push_back(cdCopy);
                     }
-                    if (copy.op == DrawOpKind::WobblySurface) {
+                    if (copy.wobblyMeshIndex >= 0) {
                         WobblyMeshPixels mesh = outputPlan.wobblyMeshes[static_cast<std::size_t>(copy.wobblyMeshIndex)];
-                        for (std::size_t point = 0; point < mesh.posX.size(); ++point) {
-                            mesh.posX[point] -= static_cast<float>(grp.canvasPx.x);
-                            mesh.posY[point] -= static_cast<float>(grp.canvasPx.y);
-                        }
+                        mesh.translate(-grp.canvasPx.x, -grp.canvasPx.y);
                         copy.wobblyMeshIndex = static_cast<std::int32_t>(bgPass.wobblyMeshes.size());
                         bgPass.wobblyMeshes.push_back(mesh);
                     }

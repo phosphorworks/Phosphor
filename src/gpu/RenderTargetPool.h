@@ -25,6 +25,7 @@ struct OffscreenCacheKey
 {
     NodeId node;
     OutputId output;
+    std::uint8_t variant = 0; ///< Tells apart the targets of a node that has more than one for an output
 
     [[nodiscard]] constexpr bool isValid() const noexcept
     {

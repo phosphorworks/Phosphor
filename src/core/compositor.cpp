@@ -7863,9 +7863,14 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
     if (nh->kind == NodeKind::ViewRoot && nh->view.isValid() && nh->view != currentView
         && hasActiveViewTransformers(nh->view)) {
         // Apply view-wide transforms (Transform3D, Transform2D) at the ViewRoot for non-wobbly children.
-        // Wobbly deforms only the primary surface in screen space and is inverted in full reverse z-order below.
+        // Wobbly deforms the surfaces of the window in screen space and is inverted in full reverse z-order below.
         if (!inverseTransformViewPoint(nh->view, globalX, globalY, testX, testY, /*includeWobbly=*/false)) {
-            return {};
+            if (activeWobblyForView(nh->view) == nullptr) {
+                return {};
+            }
+            // The surfaces on the mesh have no transform. No point is in the other nodes.
+            testX = std::numeric_limits<double>::quiet_NaN();
+            testY = testX;
         }
     }
     if (!nh->crop.isEmpty() && !containsPoint(nh->crop, screenX, screenY)) {
@@ -7877,8 +7882,10 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
     }
     if (hasNodeFlag(nh->flags, NodeFlags::ClipChildren)) {
         const RectI clip = Scene::childClipRect(*nh, gx, gy);
-        if (testX < static_cast<double>(clip.x) || testY < static_cast<double>(clip.y)
-            || testX >= static_cast<double>(clip.right64()) || testY >= static_cast<double>(clip.bottom64())) {
+        const bool isOutside = testX < static_cast<double>(clip.x) || testY < static_cast<double>(clip.y)
+            || testX >= static_cast<double>(clip.right64()) || testY >= static_cast<double>(clip.bottom64());
+        // The mesh moves the clip too. Each surface of a wobbling window checks its clips below.
+        if (isOutside && (!effectiveView.isValid() || activeWobblyForView(effectiveView) == nullptr)) {
             return {};
         }
     }
@@ -7931,17 +7938,15 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
         if (sh && sc && sh->committed.mapped && sh->role != SurfaceRole::Cursor && sh->role != SurfaceRole::DragIcon) {
             double surfX = testX;
             double surfY = testY;
-            if (effectiveView.isValid()) {
-                if (const ViewHot* const vh = m_views.hot(effectiveView); vh && vh->surface == nh->surface) {
-                    if (activeWobblyForView(effectiveView) != nullptr) {
-                        // Invert the full stack from untransformed screen coordinates in strict reverse z-order
-                        // (Wobbly -> Transform3D -> Transform2D).
-                        if (!inverseTransformViewPoint(effectiveView, screenX, screenY, surfX, surfY,
-                                                       /*includeWobbly=*/true)) {
-                            return {};
-                        }
-                    }
+            if (effectiveView.isValid() && isOnWobblyMesh(effectiveView, nodeId, screenX, screenY)) {
+                // The mesh starts from the untransformed screen coordinates.
+                if (!inverseTransformSurfacePoint(effectiveView, nodeId, screenX, screenY, surfX, surfY)) {
+                    return {};
                 }
+            }
+            if (effectiveView.isValid() && activeWobblyForView(effectiveView) != nullptr
+                && !isInClips(nodeId, surfX, surfY)) {
+                return {};
             }
             const double lx = surfX - static_cast<double>(gx);
             const double ly = surfY - static_cast<double>(gy);
@@ -11452,8 +11457,13 @@ OutputId Compositor::defaultWorkspaceOutput() const noexcept
 
 OutputId Compositor::pointerOutput() const noexcept
 {
-    const auto x = static_cast<std::int32_t>(std::floor(m_input.pointerX()));
-    const auto y = static_cast<std::int32_t>(std::floor(m_input.pointerY()));
+    return outputAt(m_input.pointerX(), m_input.pointerY());
+}
+
+OutputId Compositor::outputAt(double globalX, double globalY) const noexcept
+{
+    const auto x = static_cast<std::int32_t>(std::floor(globalX));
+    const auto y = static_cast<std::int32_t>(std::floor(globalY));
     for (const OutputId oid : m_outputs.ids()) {
         if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->enabled && oh->logicalGeometry.contains(x, y)) {
             return oid;
@@ -15307,19 +15317,7 @@ bool Compositor::setViewAnimationsExcluded(ViewId viewId, bool excluded)
                 syncViewVisibility(viewId);
             }
         }
-        for (const WobblyMesh& m : m_wobblyMeshes) {
-            if (m.view == viewId) {
-                const RectI dmg = m.boundingBox();
-                if (!dmg.isEmpty()) {
-                    damageGlobalRect(dmg);
-                }
-            }
-        }
-        m_wobblyMeshes.erase(std::remove_if(m_wobblyMeshes.begin(), m_wobblyMeshes.end(),
-                                            [viewId](const WobblyMesh& m) {
-                                                return m.view == viewId;
-                                            }),
-                             m_wobblyMeshes.end());
+        removeWobblyMesh(viewId);
         syncBuiltInViewTransformers(viewId);
     }
     return true;
@@ -18596,7 +18594,7 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
             if (activeHeldMoveForView(m_interactiveGrab.view)) {
                 updateHeldMove(m_interactiveGrab.view, moved, globalX, globalY);
             } else {
-                updateWobblyTargetIfActive(m_interactiveGrab.view, moved);
+                updateWobblyTargetIfActive(m_interactiveGrab.view);
             }
             if (!oldGeom.isEmpty()) {
                 damageGlobalRect(viewDamageBounds(m_interactiveGrab.view, oldGeom));
@@ -22580,13 +22578,10 @@ void Compositor::injectTouchDownGlobal(std::uint32_t timeMs, std::int32_t touchI
     const RectI surfRect = m_scene.globalGeometry(sh->contentNode);
     double surfGlobalX = globalX;
     double surfGlobalY = globalY;
-    const ViewHot* const tvh = hitView.isValid() ? m_views.hot(hitView) : nullptr;
-    const bool isPrimarySurf = (tvh && tvh->surface == hitSurf);
-    if (hitView.isValid()
-        && (hasActiveViewTransformers(hitView) || (isPrimarySurf && activeWobblyForView(hitView) != nullptr))) {
+    if (hitView.isValid() && hasActiveViewTransformers(hitView)) {
         double invX = globalX;
         double invY = globalY;
-        if (inverseTransformViewPoint(hitView, globalX, globalY, invX, invY, /*includeWobbly=*/isPrimarySurf)) {
+        if (inverseTransformSurfacePoint(hitView, sh->contentNode, globalX, globalY, invX, invY)) {
             surfGlobalX = invX;
             surfGlobalY = invY;
         }
@@ -22634,15 +22629,11 @@ void Compositor::injectTouchMotionGlobal(std::uint32_t timeMs, std::int32_t touc
         const RectI surfRect = m_scene.globalGeometry(sh->contentNode);
         double surfGlobalX = globalX;
         double surfGlobalY = globalY;
-        const ViewHot* const tvh = activePt->view.isValid() ? m_views.hot(activePt->view) : nullptr;
-        const bool isPrimarySurf = (tvh && tvh->surface == activePt->surface);
-        if (activePt->view.isValid()
-            && (hasActiveViewTransformers(activePt->view)
-                || (isPrimarySurf && activeWobblyForView(activePt->view) != nullptr))) {
+        if (activePt->view.isValid() && hasActiveViewTransformers(activePt->view)) {
             double invX = globalX;
             double invY = globalY;
-            if (inverseTransformViewPoint(activePt->view, globalX, globalY, invX, invY,
-                                          /*includeWobbly=*/isPrimarySurf)) {
+            if (inverseTransformSurfacePoint(activePt->view, sh->contentNode, globalX, globalY, invX, invY,
+                                             /*mayBeOutside=*/true)) {
                 surfGlobalX = invX;
                 surfGlobalY = invY;
             }
@@ -23769,10 +23760,7 @@ void Compositor::setAccessibilityState(const AccessibilityState& state)
     m_accessibility = sanitized;
     if (!wasReducedMotion && m_accessibility.reducedMotion) {
         // Disable decorative wobbly and held-move physics immediately under reduced motion.
-        for (const WobblyMesh& mesh : m_wobblyMeshes) {
-            damageGlobalRect(mesh.boundingBox());
-        }
-        m_wobblyMeshes.clear();
+        removeAllWobblyMeshes();
         m_heldMoves.clear();
         snapOverviewAnimationToTarget();
         syncAllBuiltInViewTransformers();

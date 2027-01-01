@@ -37,9 +37,6 @@ struct DrawVisibilityInfo
 /// buffer has no meaning then, also while an effect blends the surface.
 [[nodiscard]] bool opaqueRegionCoversSurface(const Compositor& compositor, SurfaceId surface) noexcept;
 
-/// The mesh that warps @p entry: the main surface of a wobbling window, or its old picture in a morph.
-[[nodiscard]] const WobblyMesh* wobblyMeshOf(const Compositor& compositor, const DrawListEntry& entry) noexcept;
-
 /// Which places of the windows computeOutputVisibility() uses.
 enum class VisibilityBasis : std::uint8_t {
     Shown, ///< Where the window is shown now
@@ -75,6 +72,32 @@ struct ViewPlacement
 
 [[nodiscard]] ViewPlacement viewPlacement(const Compositor& compositor, ViewId viewId,
                                           VisibilityBasis basis = VisibilityBasis::Shown) noexcept;
+
+/// How the mesh of a wobbling window warps a draw entry. The surfaces of the window and its old picture in a morph are
+/// one picture on the mesh. The popups and the decorations are not on it.
+struct WindowWarp
+{
+    const WobblyMesh* mesh = nullptr; ///< Null for an entry that is not on a mesh
+    RectI surfaceRect; ///< Where the main surface is without the mesh
+    bool isAlsoFlat = false; ///< A shader draws the entry on an output, with or without the mesh.
+
+    /// The bounds of @p rect, a rect without the mesh, on the mesh. A shader can also draw it without the mesh.
+    [[nodiscard]] RectI boundsOf(const RectI& rect) const noexcept
+    {
+        const RectI bounds = mesh->boundsOf(rect, surfaceRect);
+        return isAlsoFlat ? bounds.united(rect) : bounds;
+    }
+};
+
+/// Where the main surface of the view of @p placement is shown without its mesh. The mesh rests there.
+[[nodiscard]] RectI mainSurfaceRect(const Compositor& compositor, const ViewPlacement& placement) noexcept;
+
+/// The warp of @p entry on the output with @p outputBit. @p placement is the placement of its owner.
+[[nodiscard]] WindowWarp windowWarp(const Compositor& compositor, const ViewPlacement& placement,
+                                    const DrawListEntry& entry, std::uint32_t outputBit) noexcept;
+
+/// The bounds of the whole wobbling window of @p mesh on the mesh, and without it if a shader draws the window.
+[[nodiscard]] RectI warpedWindowBounds(const Compositor& compositor, const WobblyMesh& mesh);
 
 /// Result of running visibility, occlusion, and background-clear culling for
 /// one output's flattened draw list.

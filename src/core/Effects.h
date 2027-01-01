@@ -537,8 +537,6 @@ struct LayoutCrossfadeState
     std::uint64_t snapshotTextureId = 0; ///< Optional offscreen snapshot captured by Renderer
     std::int32_t snapshotBufferTransform = 0; ///< See SnapshotCaptureResult::bufferTransform
     QuadFormatFlags snapshotFormatFlags = QuadFormatFlags::None;
-    /// The part of the snapshot that holds the main surface (u0, v0, u1, v1). A wobbly mesh warps the main surface.
-    std::array<float, 4> snapshotSurfaceUv{0.0f, 0.0f, 1.0f, 1.0f};
     std::uint64_t motionTrackId = 0; ///< Optional PhosphorAnimation track ID when MotionHooks is installed
     std::uint64_t startTimeNs = 0;
     std::uint64_t durationNs = 0;
@@ -594,6 +592,10 @@ struct LayoutCrossfadeState
     [[nodiscard]] MorphMap liveMap(const RectI& frame, const RectI& committed) const noexcept;
 };
 
+/// Changes the 4x4 control points @p points of a bicubic Bezier surface to those of its part from (@p u0, @p v0) to
+/// (@p u1, @p v1). The surface continues smoothly outside 0 to 1.
+void cutBicubic(std::array<float, 16>& points, float u0, float v0, float u1, float v1) noexcept;
+
 /**
  * @brief 4x4 damped spring-mass lattice for wobbly window dragging (z = 500).
  *
@@ -623,25 +625,45 @@ struct WobblyMesh
     std::int32_t zOrder = kTransformerZOrderWobbly;
     bool grabbed = false;
     bool active = false;
+    /// The bits of the outputs where a pack or a decoration shader draws the main surface. The others are flat there.
+    std::uint64_t shaderOutputs = 0;
+    std::uint64_t mainOutputs = 0; ///< The bits of the outputs that showed the main surface in their last plan
+    RectI shownBounds; ///< Where the last step showed the whole window, with its subsurfaces
+    RectI staleBounds; ///< What the next step has to repaint too, because outputs were already planned
 
     void init(ViewId viewId, const RectI& geom, float stiff, float damp) noexcept;
     void beginGrab(const RectI& geom, double pointerX, double pointerY, std::uint64_t nowNs) noexcept;
     void updateTarget(const RectI& newGeom) noexcept;
+    /// Moves the rest rect to @p newGeom and takes each point along, so only the wobble that was there goes on.
+    void rebase(const RectI& newGeom) noexcept;
     void endGrab() noexcept;
 
     /// Advance spring physics to @p nowNs. Returns true while mesh is still moving.
     bool step(std::uint64_t nowNs) noexcept;
 
+    /// True if a shader draws the main surface on the output with @p bitIndex. An output that does not show the main
+    /// surface follows the outputs that do.
+    [[nodiscard]] bool isDrawnByShaderOn(std::uint32_t bitIndex) const noexcept
+    {
+        const std::uint64_t bit = bitIndex < 64 ? std::uint64_t{1} << bitIndex : 0;
+        return (shaderOutputs & ((mainOutputs & bit) != 0 ? bit : ~std::uint64_t{0})) != 0;
+    }
+
     [[nodiscard]] bool isAtRest() const noexcept;
     [[nodiscard]] RectI boundingBox() const noexcept;
+    /// The mesh of @p rect alone. Without the mesh, the main surface is at @p surfaceRect.
+    [[nodiscard]] WobblyMesh partOf(const RectI& rect, const RectI& surfaceRect) const noexcept;
+    /// The bounds of @p rect on the mesh. Without the mesh, the main surface is at @p surfaceRect.
+    [[nodiscard]] RectI boundsOf(const RectI& rect, const RectI& surfaceRect) const noexcept;
 
     /// Evaluate the bicubic Bezier surface at normalized (u, v) in [0, 1]^2.
     void evaluateBicubic(float u, float v, float& outX, float& outY) const noexcept;
 
     /// Invert the bicubic Bezier surface for hit-testing. Maps a deformed global coordinate
     /// back into the untransformed targetGeometry global space using 2D Newton-Raphson.
-    [[nodiscard]] bool inverseEvaluate(double globalX, double globalY, double& outLocalGlobalX,
-                                       double& outLocalGlobalY) const noexcept;
+    /// A point that is not on the surface gives false. With @p mayBeOutside, it continues from the nearest edge.
+    [[nodiscard]] bool inverseEvaluate(double globalX, double globalY, double& outLocalGlobalX, double& outLocalGlobalY,
+                                       bool mayBeOutside = false) const noexcept;
 };
 
 /// Held interactive drag state for window.movement.move packs (wobble, phosphor-vortex).

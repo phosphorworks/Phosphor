@@ -918,7 +918,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
             continue;
         }
 
-        // 2. Live views on their primary TexturedSurface or WobblySurface draw.
+        // 2. Live views on the draw of their main surface.
         const ViewId vid = nh->view.isValid()
             ? nh->view
             : (item.surface.isValid() ? compositor.viewIdFromSurface(item.surface) : ViewId{});

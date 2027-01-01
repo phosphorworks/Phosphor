@@ -130,19 +130,6 @@ bool opaqueRegionCoversSurface(const Compositor& compositor, SurfaceId surface) 
     return !whole.isEmpty() && regionCoversRect(opaque, whole);
 }
 
-const WobblyMesh* wobblyMeshOf(const Compositor& compositor, const DrawListEntry& entry) noexcept
-{
-    const ViewHot* const vh = entry.view.isValid() ? compositor.views().hot(entry.view) : nullptr;
-    if (!vh) {
-        return nullptr;
-    }
-    const bool isMainSurface =
-        entry.kind == NodeKind::Surface && entry.surface.isValid() && vh->surface == entry.surface;
-    const bool isOldPicture = entry.kind == NodeKind::Snapshot && !entry.ghost.isValid()
-        && compositor.activeLayoutCrossfadeForView(entry.view) != nullptr;
-    return isMainSurface || isOldPicture ? compositor.activeWobblyForView(entry.view) : nullptr;
-}
-
 void subtractCornerSquares(UnderApproxRectList& region, const RectI& bounds,
                            const std::array<std::uint16_t, 4>& radii) noexcept
 {
@@ -243,6 +230,76 @@ ViewPlacement viewPlacement(const Compositor& compositor, ViewId viewId, Visibil
     return placement;
 }
 
+RectI mainSurfaceRect(const Compositor& compositor, const ViewPlacement& placement) noexcept
+{
+    const ViewHot* const vh = placement.view.isValid() ? compositor.views().hot(placement.view) : nullptr;
+    const SurfaceHot* const sh = vh && vh->surface.isValid() ? compositor.surfaces().hot(vh->surface) : nullptr;
+    if (!sh) {
+        return {};
+    }
+    DrawListEntry main;
+    main.surface = vh->surface;
+    return placement.transformed(placement.morphed(main, compositor.scene().globalGeometry(sh->contentNode)));
+}
+
+/// The warp of @p entry if no shader draws the window.
+static WindowWarp meshWarp(const Compositor& compositor, const ViewPlacement& placement,
+                           const DrawListEntry& entry) noexcept
+{
+    const bool isSurface = entry.kind == NodeKind::Surface && entry.surface.isValid() && !entry.keepsSize;
+    const bool isOldPicture = entry.kind == NodeKind::Snapshot && placement.morph != nullptr;
+    if (entry.ghost.isValid() || !entry.owner.isValid() || placement.view != entry.owner
+        || !(isSurface || isOldPicture)) {
+        return {};
+    }
+    const WobblyMesh* const mesh = compositor.activeWobblyForView(entry.owner);
+    if (!mesh || mesh->boundingBox().isEmpty()) {
+        return {};
+    }
+    const RectI surfaceRect = mainSurfaceRect(compositor, placement);
+    return surfaceRect.isEmpty() ? WindowWarp{} : WindowWarp{.mesh = mesh, .surfaceRect = surfaceRect};
+}
+
+WindowWarp windowWarp(const Compositor& compositor, const ViewPlacement& placement, const DrawListEntry& entry,
+                      std::uint32_t outputBit) noexcept
+{
+    WindowWarp warp = meshWarp(compositor, placement, entry);
+    if (warp.mesh && warp.mesh->shaderOutputs != 0) {
+        const ViewHot* const vh = compositor.views().hot(entry.owner);
+        // The bounds are the same on each output, so the plan of an output does not depend on its own report.
+        warp.isAlsoFlat = vh && entry.surface == vh->surface;
+        if (!warp.isAlsoFlat && warp.mesh->isDrawnByShaderOn(outputBit)) {
+            return {};
+        }
+    }
+    return warp;
+}
+
+RectI warpedWindowBounds(const Compositor& compositor, const WobblyMesh& mesh)
+{
+    RectI bounds = mesh.boundingBox();
+    const ViewHot* const vh = compositor.views().hot(mesh.view);
+    if (!vh) {
+        return bounds;
+    }
+    const ViewPlacement placement = viewPlacement(compositor, mesh.view);
+    std::array<std::byte, 16 * 1024> buffer;
+    std::pmr::monotonic_buffer_resource resource(buffer.data(), buffer.size());
+    std::pmr::vector<DrawListEntry> entries(&resource);
+    entries.reserve(16);
+    compositor.scene().flatten(vh->viewRootNode, {}, entries, RectI{}, FlattenCull::KeepDrawnElsewhere);
+    for (const DrawListEntry& entry : entries) {
+        if (const WindowWarp warp = meshWarp(compositor, placement, entry); warp.mesh == &mesh) {
+            const RectI flat = placement.transformed(placement.morphed(entry, entry.globalGeometry));
+            bounds = bounds.united(warp.boundsOf(flat));
+            if (mesh.shaderOutputs != 0) {
+                bounds = bounds.united(placement.projected(flat));
+            }
+        }
+    }
+    return bounds;
+}
+
 void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
                              const std::pmr::vector<DrawListEntry>& drawList,
                              const OutputDamageRing::DamageList& outputDamage,
@@ -289,17 +346,19 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
             if (placement.view != entry.owner) {
                 placement = viewPlacement(compositor, entry.owner, basis);
             }
-            entryGeom = placement.projected(
-                placement.transformed(placement.snapshotPart(entry, placement.morphed(entry, entryGeom))));
+            entryGeom = placement.transformed(placement.snapshotPart(entry, placement.morphed(entry, entryGeom)));
+            // The outputs of a surface do not follow the wobble.
+            const WindowWarp warp = basis == VisibilityBasis::Shown
+                ? windowWarp(compositor, placement, entry, outHot->bitIndex)
+                : WindowWarp{};
+            if (warp.mesh && !entryGeom.isEmpty()) {
+                entryGeom = warp.boundsOf(entryGeom);
+            } else {
+                entryGeom = placement.projected(entryGeom);
+            }
         }
         const bool packDraws = entry.kind == NodeKind::Surface && entry.view.isValid() && placement.view == entry.view
             && placement.morph && placement.morph->drawnByPack;
-        if (const WobblyMesh* const mesh = wobblyMeshOf(compositor, entry)) {
-            const RectI bounds = mesh->boundingBox();
-            if (!bounds.isEmpty()) {
-                entryGeom = bounds;
-            }
-        }
         const RectI crop = placement.cropOn(outHot->bitIndex, entry);
         const RectI shownIn = crop.isEmpty() ? outputBounds : outputBounds.intersected(crop);
         RectI clippedGeom = entryGeom.intersected(shownIn);

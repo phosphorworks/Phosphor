@@ -606,15 +606,38 @@ private:
         bool newIsOneTexture = true;
         PooledRenderTarget* layer =
             nullptr; ///< Where the two pictures are mixed. Without one, there is nothing to mix.
+        bool ownLayer =
+            false; ///< The layer holds only this crossfade, and its draws have the coordinates of the layer.
         RectI rect; ///< The pixels of the target that belong to this crossfade
         LayerPlace place;
-        /// The draws of a tilted window without the tilt. The mix gets the tilt. Empty for other windows.
+        /// What the renderer draws for a tilted or a wobbling window in place of the draws of the plan: the flat window
+        /// in its own layer. The mix gets the tilt or the mesh. Empty for other windows.
         std::vector<QuadDrawItem> flatDraws;
+        WobblyMeshPixels mesh; ///< The mesh of the mix
+        std::vector<WobblyMeshPixels> drawMeshes; ///< The mesh of each of the flatDraws, when no layer is the mix
         std::vector<PreparedDraw> newDraws;
         std::vector<PreparedDraw> oldDraws;
         QuadDrawItem fadeItem; ///< Gives the new picture its share, when it has more than one texture.
         std::uint32_t fadeUboSlot = 0;
         QuadDrawItem mixItem; ///< Draws the layer.
+
+        /// The size of the target that the draws have the coordinates of.
+        [[nodiscard]] QSize drawSize(const QSize& targetSize) const noexcept
+        {
+            return ownLayer ? place.size : targetSize;
+        }
+
+        /// The pixels of this crossfade in the coordinates of its draws.
+        [[nodiscard]] RectI drawRect() const noexcept
+        {
+            return ownLayer ? RectI{0, 0, rect.width, rect.height} : rect;
+        }
+
+        /// A draw over all of the new picture gives it its share. The whole share needs none.
+        [[nodiscard]] bool fadesNewDraws() const noexcept
+        {
+            return !newIsOneTexture && progress < 1.0f;
+        }
 
         /// What the opacity of the draws of the new picture is multiplied by.
         [[nodiscard]] float newDrawOpacity() const noexcept
@@ -777,10 +800,13 @@ private:
     /// The bindings of a wobbly draw. They live until the end of the frame.
     [[nodiscard]] QRhiShaderResourceBindings* makeWobblySrb(const PreparedDraw& draw);
     /// The crossfades in @p draws, each with its layer and the part of @p clip that it changes. A layer has the size of
-    /// the target, and it holds as many crossfades as it has room for. A tilted window has a layer of its own.
+    /// the target, and it holds as many crossfades as it has room for. A tilted or wobbling window has a layer of its
+    /// own, which @p output keeps for the next frame.
     [[nodiscard]] std::vector<Crossfade> planCrossfades(const Compositor& compositor,
-                                                        std::span<const QuadDrawItem> draws, const QSize& targetSize,
-                                                        const RectI& clip);
+                                                        std::span<const QuadDrawItem> draws,
+                                                        std::span<const WobblyMeshPixels> meshes,
+                                                        const QSize& targetSize, const RectI& clip, OutputId output,
+                                                        bool isHdr);
     /// Moves the draws of each crossfade that has a layer out of @p draws. One draw of the layer takes their place.
     void takeCrossfadeDraws(std::vector<Crossfade>& crossfades, std::vector<PreparedDraw>& draws,
                             std::span<const Quad3DData> tilts, const QSize& targetSize, std::uint32_t& nextUboSlot);
@@ -904,8 +930,17 @@ private:
         void* userData = nullptr;
     };
     std::vector<RegisteredPassStage> m_passStages;
+    struct MeshReport
+    {
+        ViewId view;
+        std::optional<bool> drawnByShader; ///< Empty if the plan does not have the main surface
+    };
+    std::vector<MeshReport> m_meshReports; ///< From the last run of the pass stages, for planOutput()
     std::uint64_t m_nextPassStageId = 1;
-    void runRegisteredPassStages(const Compositor& compositor, FramePlan& framePlan, OutputFramePlan& outputPlan) const;
+    void runRegisteredPassStages(const Compositor& compositor, FramePlan& framePlan, OutputFramePlan& outputPlan);
+    /// Builds the plan of one output for the buffer @p bufferKey, with the pass stages.
+    void planOutput(Compositor& compositor, OutputId output, FramePlan& framePlan, OutputFramePlan& outputPlan,
+                    std::uint64_t bufferKey);
     CustomShaderRenderer m_customShaders;
     GpuTraceContext m_gpuTrace;
     bool m_pendingDeviceLost = false;

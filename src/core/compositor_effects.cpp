@@ -260,10 +260,7 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
     notifyStateChanged(StatePart::Effects);
 
     if (!m_effectsConfig.wobblyEnabled && !m_heldMoveAnimationEnabled) {
-        for (const WobblyMesh& mesh : m_wobblyMeshes) {
-            damageGlobalRect(mesh.boundingBox());
-        }
-        m_wobblyMeshes.clear();
+        removeAllWobblyMeshes();
     }
     if (!m_effectsConfig.animationsEnabled) {
         for (Transform2DState& tr : m_transform2Ds) {
@@ -1038,7 +1035,6 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
             }
             ++it;
         } else {
-            m_scene.setDrawnElsewhere(vh->viewRootNode, false);
             if (vh->snapshotNode.isValid()) {
                 m_scene.setEnabled(vh->snapshotNode, false);
                 m_scene.setExternalTextureId(vh->snapshotNode, 0);
@@ -1048,30 +1044,42 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
             }
             destroyMotionTrack(it->motionTrackId);
             destroyMotionTrack(it->glideClock.trackId);
+            const ViewId finishedView = it->view;
             it = m_layoutCrossfades.erase(it);
+            syncDrawnElsewhere(finishedView);
         }
     }
 
     // 3. Wobbly 4x4 spring-mass meshes (z = 500).
-    for (auto it = m_wobblyMeshes.begin(); it != m_wobblyMeshes.end();) {
-        if (!m_views.alive(it->view)) {
-            const ViewId deadView = it->view;
-            it = m_wobblyMeshes.erase(it);
-            syncBuiltInViewTransformers(deadView);
+    for (std::size_t i = 0; i < m_wobblyMeshes.size();) {
+        WobblyMesh& mesh = m_wobblyMeshes[i];
+        damageGlobalRect(mesh.boundingBox());
+        damageGlobalRect(mesh.shownBounds);
+        damageGlobalRect(std::exchange(mesh.staleBounds, {}));
+        // A morph, a layout or a commit moves the window without a wobble.
+        if (const RectI rect = wobblyMeshRect(mesh.view); !rect.isEmpty() && rect != mesh.targetGeometry) {
+            mesh.rebase(rect);
+        }
+        if (!m_views.alive(mesh.view) || !mesh.step(nowNs)) {
+            const ViewId finishedView = mesh.view;
+            removeWobblyMesh(finishedView);
             continue;
         }
-        const RectI oldBounds = it->boundingBox();
-        const bool running = it->step(nowNs);
-        const RectI newBounds = it->boundingBox();
-        damageGlobalRect(oldBounds);
-        damageGlobalRect(newBounds);
-        if (!running) {
-            const ViewId finishedView = it->view;
-            it = m_wobblyMeshes.erase(it);
-            syncBuiltInViewTransformers(finishedView);
-        } else {
-            ++it;
+        if (mesh.shaderOutputs != 0) {
+            // An output that the window left, or that is gone, gives no new report.
+            std::uint64_t reached = 0;
+            for (const OutputId id : m_outputs.ids()) {
+                const OutputHot* const oh = m_outputs.hot(id);
+                if (oh && oh->enabled && oh->bitIndex < 64 && oh->logicalGeometry.intersects(mesh.shownBounds)) {
+                    reached |= std::uint64_t{1} << oh->bitIndex;
+                }
+            }
+            mesh.mainOutputs &= reached;
+            mesh.shaderOutputs &= mesh.mainOutputs != 0 ? mesh.mainOutputs : reached;
         }
+        mesh.shownBounds = warpedWindowBounds(*this, mesh);
+        damageGlobalRect(mesh.shownBounds);
+        ++i;
     }
 
     // 3b. Held interactive move states (window.movement.move: wobble / phosphor-vortex).
@@ -1467,16 +1475,6 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
     cf.snapshotTextureId = snapTexId;
     cf.snapshotBufferTransform = cap.isComposite ? 0 : cap.bufferTransform;
     cf.snapshotFormatFlags = cap.isComposite ? QuadFormatFlags::None : cap.formatFlags;
-    const RectI meshRect = wobblyMeshRect(viewId, capFrame);
-    if (cap.isComposite && !capCanvas.isEmpty()) {
-        const auto u = [&](std::int64_t x) {
-            return static_cast<float>(static_cast<double>(x - capCanvas.x) / capCanvas.width);
-        };
-        const auto v = [&](std::int64_t y) {
-            return static_cast<float>(static_cast<double>(y - capCanvas.y) / capCanvas.height);
-        };
-        cf.snapshotSurfaceUv = {u(meshRect.x), v(meshRect.y), u(meshRect.right64()), v(meshRect.bottom64())};
-    }
     // A copy of the client texture has square corners. A composite has the corners of the window in it.
     const SurfaceHot* const mainSurface = m_surfaces.hot(vh->surface);
     const NodeHot* const content = mainSurface ? m_scene.hot(mainSurface->contentNode) : nullptr;
@@ -1495,7 +1493,7 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
     cf.active = true;
     cf.drawnByPack = replaced && replaced->drawnByPack;
     m_layoutCrossfades.push_back(cf);
-    m_scene.setDrawnElsewhere(vh->viewRootNode, true);
+    syncDrawnElsewhere(viewId);
 }
 
 MorphClock Compositor::startMorphClock(LayoutCrossfadeKind kind, ViewId viewId, OutputId output)
@@ -1704,7 +1702,6 @@ void Compositor::cancelLayoutCrossfade(ViewId viewId)
                 m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, it->snapshotTextureId);
             }
             if (const ViewHot* const vh = m_views.hot(viewId)) {
-                m_scene.setDrawnElsewhere(vh->viewRootNode, false);
                 if (vh->snapshotNode.isValid()) {
                     m_scene.setEnabled(vh->snapshotNode, false);
                     m_scene.setExternalTextureId(vh->snapshotNode, 0);
@@ -1712,6 +1709,7 @@ void Compositor::cancelLayoutCrossfade(ViewId viewId)
             }
             damageLayoutCrossfade(*it);
             it = m_layoutCrossfades.erase(it);
+            syncDrawnElsewhere(viewId);
             if (ViewHot* const vh = m_views.hot(viewId); vh && vh->croppedLateClient) {
                 setViewContentClipped(*vh, true);
             }
@@ -1742,17 +1740,50 @@ void Compositor::beginWobblyGrabIfEnabled(ViewId viewId, double pointerX, double
         if (mesh.view == viewId) {
             mesh.stiffness = m_effectsConfig.wobblyStiffness;
             mesh.drag = m_effectsConfig.wobblyDrag;
-            mesh.beginGrab(wobblyMeshRect(viewId, vh->geometry), pointerX, pointerY, nowNs);
+            mesh.beginGrab(wobblyMeshRect(viewId), pointerX, pointerY, nowNs);
             syncBuiltInViewTransformers(viewId);
             return;
         }
     }
-    const RectI meshRect = wobblyMeshRect(viewId, vh->geometry);
+    const RectI meshRect = wobblyMeshRect(viewId);
     WobblyMesh mesh;
     mesh.init(viewId, meshRect, m_effectsConfig.wobblyStiffness, m_effectsConfig.wobblyDrag);
     mesh.beginGrab(meshRect, pointerX, pointerY, nowNs);
     m_wobblyMeshes.push_back(mesh);
+    syncDrawnElsewhere(viewId);
     syncBuiltInViewTransformers(viewId);
+}
+
+void Compositor::removeWobblyMesh(ViewId viewId)
+{
+    const auto mesh = std::ranges::find(m_wobblyMeshes, viewId, &WobblyMesh::view);
+    if (mesh == m_wobblyMeshes.end()) {
+        return;
+    }
+    damageGlobalRect(mesh->boundingBox());
+    damageGlobalRect(mesh->shownBounds);
+    damageGlobalRect(mesh->staleBounds);
+    m_wobblyMeshes.erase(mesh);
+    // The window is at its geometry now.
+    damageGlobalRect(shownViewBounds(viewId));
+    syncDrawnElsewhere(viewId);
+    syncBuiltInViewTransformers(viewId);
+}
+
+void Compositor::removeAllWobblyMeshes()
+{
+    while (!m_wobblyMeshes.empty()) {
+        removeWobblyMesh(m_wobblyMeshes.back().view);
+    }
+}
+
+void Compositor::syncDrawnElsewhere(ViewId viewId)
+{
+    if (const ViewHot* const vh = m_views.hot(viewId); vh && vh->viewRootNode.isValid()) {
+        m_scene.setDrawnElsewhere(vh->viewRootNode,
+                                  std::ranges::contains(m_layoutCrossfades, viewId, &LayoutCrossfadeState::view)
+                                      || std::ranges::contains(m_wobblyMeshes, viewId, &WobblyMesh::view));
+    }
 }
 
 RectI Compositor::viewSurfaceTextureRect(ViewId viewId, const RectI& frame) const noexcept
@@ -1790,19 +1821,54 @@ ExactRect Compositor::morphTexture(const LayoutCrossfadeState& cf) const noexcep
             sh->committed.surfaceHeight * scaleY};
 }
 
-RectI Compositor::wobblyMeshRect(ViewId viewId, const RectI& frame) const noexcept
+RectI Compositor::wobblyMeshRect(ViewId viewId) const noexcept
 {
-    // The mesh warps the whole surface texture, so it spans the surface rect when that differs from the frame.
-    const RectI surfaceRect = viewSurfaceTextureRect(viewId, frame);
-    return surfaceRect.isEmpty() ? frame : surfaceRect;
+    const RectI surfaceRect = mainSurfaceRect(*this, viewPlacement(*this, viewId));
+    const ViewHot* const vh = m_views.hot(viewId);
+    return surfaceRect.isEmpty() && vh ? vh->geometry : surfaceRect;
 }
 
-void Compositor::updateWobblyTargetIfActive(ViewId viewId, const RectI& newGeom)
+bool Compositor::setWobblyMeshDrawnByShader(ViewId viewId, OutputId outputId,
+                                            std::optional<bool> drawnByShader) noexcept
+{
+    const auto mesh = std::ranges::find(m_wobblyMeshes, viewId, &WobblyMesh::view);
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (mesh == m_wobblyMeshes.end() || !oh || oh->bitIndex >= 64) {
+        return false;
+    }
+    const std::uint64_t bit = std::uint64_t{1} << oh->bitIndex;
+    const bool wasDrawnByShader = mesh->isDrawnByShaderOn(oh->bitIndex);
+    if (drawnByShader) {
+        mesh->mainOutputs |= bit;
+        mesh->shaderOutputs = *drawnByShader ? mesh->shaderOutputs | bit : mesh->shaderOutputs & ~bit;
+    } else {
+        mesh->mainOutputs &= ~bit;
+    }
+    if (mesh->mainOutputs != 0) {
+        mesh->shaderOutputs &= mesh->mainOutputs;
+    }
+    if (mesh->isDrawnByShaderOn(oh->bitIndex) == wasDrawnByShader) {
+        return false;
+    }
+    // The subsurfaces leave the mesh, or they go back to it.
+    const RectI before = mesh->shownBounds;
+    mesh->shownBounds = warpedWindowBounds(*this, *mesh);
+    mesh->staleBounds = mesh->staleBounds.united(before).united(mesh->shownBounds);
+    damageGlobalRect(mesh->staleBounds);
+    return true;
+}
+
+void Compositor::updateWobblyTargetIfActive(ViewId viewId)
 {
     for (WobblyMesh& mesh : m_wobblyMeshes) {
         if (mesh.view == viewId) {
             const RectI oldBounds = mesh.boundingBox();
-            mesh.updateTarget(wobblyMeshRect(viewId, newGeom));
+            const RectI rect = wobblyMeshRect(viewId);
+            if (rect.width != mesh.targetGeometry.width || rect.height != mesh.targetGeometry.height) {
+                mesh.rebase(rect);
+            } else {
+                mesh.updateTarget(rect);
+            }
             damageGlobalRect(oldBounds);
             damageGlobalRect(mesh.boundingBox());
             return;
@@ -2171,6 +2237,69 @@ bool Compositor::canUseZeroCopyTransformerFastPath(ViewId viewId) const noexcept
     return primarySurfaceNodes == 1;
 }
 
+bool Compositor::isOnWobblyMesh(ViewId viewId, NodeId node, double globalX, double globalY) const noexcept
+{
+    const WobblyMesh* const mesh = activeWobblyForView(viewId);
+    if (mesh == nullptr) {
+        return false;
+    }
+    const OutputHot* oh = m_outputs.hot(outputAt(globalX, globalY));
+    if (oh == nullptr) {
+        oh = m_outputs.hot(m_views.hot(viewId)->output); // A drag can leave the outputs.
+    }
+    if (mesh->isDrawnByShaderOn(oh ? oh->bitIndex : 64)) {
+        // Only a pack of a held move bends the main surface as the mesh does.
+        const NodeHot* const nh = m_scene.hot(node);
+        if (!nh || nh->surface != m_views.hot(viewId)->surface || activeHeldMoveForView(viewId) == nullptr) {
+            return false;
+        }
+    }
+    const NodeId root = m_views.hot(viewId)->viewRootNode;
+    while (node.isValid() && node != root) {
+        const NodeHot* const nh = m_scene.hot(node);
+        if (!nh || hasNodeFlag(nh->flags, NodeFlags::KeepsSize)) {
+            return false; // The popups are not on the mesh.
+        }
+        node = nh->parent;
+    }
+    return node.isValid();
+}
+
+bool Compositor::inverseTransformSurfacePoint(ViewId viewId, NodeId contentNode, double globalX, double globalY,
+                                              double& outLocalGlobalX, double& outLocalGlobalY,
+                                              bool mayBeOutside) const noexcept
+{
+    if (!isOnWobblyMesh(viewId, contentNode, globalX, globalY)) {
+        return inverseTransformViewPoint(viewId, globalX, globalY, outLocalGlobalX, outLocalGlobalY,
+                                         /*includeWobbly=*/false);
+    }
+    // The mesh has the morph and the transform of the window in it.
+    const SurfaceHot* const main = m_surfaces.hot(m_views.hot(viewId)->surface);
+    return main
+        && activeWobblyForView(viewId)
+               ->partOf(m_scene.globalGeometry(contentNode), m_scene.globalGeometry(main->contentNode))
+               .inverseEvaluate(globalX, globalY, outLocalGlobalX, outLocalGlobalY, mayBeOutside);
+}
+
+bool Compositor::isInClips(NodeId node, double globalX, double globalY) const noexcept
+{
+    const NodeHot* nh = m_scene.hot(node);
+    while (nh && nh->kind != NodeKind::ViewRoot) {
+        node = nh->parent;
+        nh = m_scene.hot(node);
+        if (nh && hasNodeFlag(nh->flags, NodeFlags::ClipChildren)) {
+            const RectI at = m_scene.globalGeometry(node);
+            const RectI clip = nh->shownClipLocalGeometry.isEmpty() ? Scene::childClipRect(*nh, at.x, at.y)
+                                                                    : nh->shownClipLocalGeometry.translated(at.x, at.y);
+            if (globalX < static_cast<double>(clip.x) || globalY < static_cast<double>(clip.y)
+                || globalX >= static_cast<double>(clip.right64()) || globalY >= static_cast<double>(clip.bottom64())) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool Compositor::inverseTransformViewPoint(ViewId viewId, double globalX, double globalY, double& outLocalGlobalX,
                                            double& outLocalGlobalY, bool includeWobbly) const noexcept
 {
@@ -2293,10 +2422,7 @@ void Compositor::setHeldMoveAnimationEnabled(bool enabled) noexcept
     if (!m_heldMoveAnimationEnabled) {
         m_heldMoves.clear();
         if (!m_effectsConfig.wobblyEnabled) {
-            for (const WobblyMesh& mesh : m_wobblyMeshes) {
-                damageGlobalRect(mesh.boundingBox());
-            }
-            m_wobblyMeshes.clear();
+            removeAllWobblyMeshes();
             syncAllBuiltInViewTransformers();
         }
     }
@@ -2319,17 +2445,18 @@ void Compositor::beginHeldMove(ViewId viewId, double pointerX, double pointerY)
         if (mesh.view == viewId) {
             mesh.stiffness = m_effectsConfig.wobblyStiffness;
             mesh.drag = m_effectsConfig.wobblyDrag;
-            mesh.beginGrab(wobblyMeshRect(viewId, vh->geometry), pointerX, pointerY, nowNs);
+            mesh.beginGrab(wobblyMeshRect(viewId), pointerX, pointerY, nowNs);
             foundMesh = true;
             break;
         }
     }
     if (!foundMesh) {
-        const RectI meshRect = wobblyMeshRect(viewId, vh->geometry);
+        const RectI meshRect = wobblyMeshRect(viewId);
         WobblyMesh mesh;
         mesh.init(viewId, meshRect, m_effectsConfig.wobblyStiffness, m_effectsConfig.wobblyDrag);
         mesh.beginGrab(meshRect, pointerX, pointerY, nowNs);
         m_wobblyMeshes.push_back(mesh);
+        syncDrawnElsewhere(viewId);
     }
     syncBuiltInViewTransformers(viewId);
     for (HeldMoveState& hm : m_heldMoves) {
@@ -2348,7 +2475,7 @@ void Compositor::beginHeldMove(ViewId viewId, double pointerX, double pointerY)
 void Compositor::updateHeldMove(ViewId viewId, const RectI& newGeom, double pointerX, double pointerY)
 {
     const std::uint64_t nowNs = currentMonotonicNs();
-    updateWobblyTargetIfActive(viewId, newGeom);
+    updateWobblyTargetIfActive(viewId);
     for (HeldMoveState& hm : m_heldMoves) {
         if (hm.view == viewId) {
             hm.updateMove(newGeom, pointerX, pointerY, nowNs);
@@ -2610,11 +2737,7 @@ void Compositor::clearViewEffects(ViewId viewId)
             m_scene.setOpacity(vh->viewRootNode, vh->opacity);
         }
     }
-    m_wobblyMeshes.erase(std::remove_if(m_wobblyMeshes.begin(), m_wobblyMeshes.end(),
-                                        [viewId](const WobblyMesh& m) {
-                                            return m.view == viewId;
-                                        }),
-                         m_wobblyMeshes.end());
+    removeWobblyMesh(viewId);
     m_transform3Ds.erase(std::remove_if(m_transform3Ds.begin(), m_transform3Ds.end(),
                                         [viewId](const Transform3DState& tr) {
                                             return tr.view == viewId;
@@ -2653,11 +2776,7 @@ bool Compositor::setViewShaded(ViewId viewId, bool shaded)
     vh->shaded = shaded;
     if (shaded) {
         cancelLayoutCrossfade(viewId);
-        m_wobblyMeshes.erase(std::remove_if(m_wobblyMeshes.begin(), m_wobblyMeshes.end(),
-                                            [viewId](const WobblyMesh& m) {
-                                                return m.view == viewId;
-                                            }),
-                             m_wobblyMeshes.end());
+        removeWobblyMesh(viewId);
         syncBuiltInViewTransformers(viewId);
     }
 
