@@ -18,6 +18,12 @@ namespace Phosphor::ControlModule {
 /// is in @p before, also when it is wrong or came after the page read the file.
 [[nodiscard]] QJsonObject withChanges(QJsonObject before, const QJsonObject& shown, const QJsonObject& edited);
 
+/// A number of the file as a whole number from @p from to @p to. A value that is no number gives @p fallback.
+[[nodiscard]] int wholeNumber(const QJsonValue& value, int from, int to, int fallback);
+
+/// Writes a text that the file has only when it is not empty
+void writeOptionalText(QJsonObject& section, QLatin1StringView key, const QString& text);
+
 /// One entry of a list on a page
 struct ListEntry
 {

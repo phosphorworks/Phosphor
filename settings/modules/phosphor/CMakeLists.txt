@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # The `phosphor` control module: a plugin of the `control` seam that a
-# phosphor-control ModuleHost (Facet) loads. It exposes outputs, input, cursor,
-# key bindings, gestures, workspaces, decorations, compositor effects, accessibility,
-# XWayland, session and power, privacy, plugins, system and
+# phosphor-control ModuleHost (Facet) loads. It exposes outputs, keyboard, input,
+# cursor, key bindings, gestures, workspaces, decorations, compositor effects,
+# accessibility, XWayland, session and power, privacy, plugins, system and
 # compatibility, and about pages backed by Phosphor's JSON config and live
 # PhosphorIpc socket.
 
@@ -52,9 +52,11 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/GesturesPage.qml
         qml/IdleLockTab.qml
         qml/InputPage.qml
+        qml/KeyboardPage.qml
         qml/NightLightScreensExtension.qml
         qml/OutputsPage.qml
         qml/PageRow.qml
+        qml/PickDialog.qml
         qml/PluginsPage.qml
         qml/PrivacyPage.qml
         qml/RowPlaces.qml
@@ -109,6 +111,10 @@ add_library(phosphor_control_module_core STATIC
     gesturespagecontroller.h
     inputpagecontroller.cpp
     inputpagecontroller.h
+    keyboardcatalog.cpp
+    keyboardcatalog.h
+    keyboardpagecontroller.cpp
+    keyboardpagecontroller.h
     nightlightscreensdomain.cpp
     nightlightscreensdomain.h
     outputspagecontroller.cpp
@@ -150,6 +156,7 @@ target_link_libraries(phosphor_control_module_core
         Qt6::Core
     PRIVATE
         Qt6::Gui
+        PkgConfig::XKBCOMMON
         phosphor_config_checks
 )
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

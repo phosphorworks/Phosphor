@@ -4,11 +4,14 @@
 #include <decorationspagecontroller.h>
 #include <effectspagecontroller.h>
 #include <gesturespagecontroller.h>
+#include <keyboardpagecontroller.h>
 #include <phosphorconfigstore.h>
 #include <privacypagecontroller.h>
 #include <sessionpagecontroller.h>
 #include <startupdomain.h>
 #include <workspacespagecontroller.h>
+
+#include "KeyboardData.h"
 
 #include <PhosphorControl/ApplicationController.h>
 #include <PhosphorControl/ModuleMetadata.h>
@@ -227,6 +230,13 @@ class TestPhase14ControlModuleWave2Pages final : public QObject
 {
     Q_OBJECT
 
+public:
+    /// The offscreen platform has no hover effects, and a control then ignores the pointer.
+    static void initMain()
+    {
+        qputenv("QT_QUICK_CONTROLS_HOVER_ENABLED", "1");
+    }
+
 private Q_SLOTS:
     /// The sidebar draws the symbols of Phosphor.Design only. A name that it does not know leaves an
     /// empty space in front of the page.
@@ -275,6 +285,7 @@ private Q_SLOTS:
             QStringLiteral("RowPlaces.qml"),      QStringLiteral("PageRow.qml"),
             QStringLiteral("SliderRow.qml"),      QStringLiteral("GesturesPage.qml"),
             QStringLiteral("EffectsPage.qml"),    QStringLiteral("DecorationsPage.qml"),
+            QStringLiteral("KeyboardPage.qml"),   QStringLiteral("PickDialog.qml"),
         };
 
         const QRegularExpression unannotatedTypedFn(QStringLiteral(
@@ -653,6 +664,267 @@ private Q_SLOTS:
         QVERIFY(QMetaObject::invokeMethod(item(QStringLiteral("pairRemove_QT_SCALE_FACTOR")), "clicked"));
         QVERIFY(startup.environment().isEmpty());
         QVERIFY(!startup.isDirty());
+        QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
+    }
+
+    void keyboardPageLayoutsAndOptions()
+    {
+        armStrictQmlWarnings();
+
+        const PhosphorControl::ModuleMetadata meta = loadModuleMetadata();
+        const PhosphorControl::ModulePageMetadata* const pageMeta = meta.page(QStringLiteral("keyboard"));
+        QVERIFY(pageMeta != nullptr);
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QVERIFY(writeKeyboardData(dir.path()));
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        KeyboardPageController ctrl(QStringLiteral("phosphor:keyboard"), &store, {dir.path()});
+        PhosphorControl::ApplicationController app;
+        PageHost host;
+        host.load(QStringLiteral("KeyboardPage"), &ctrl, &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        host.verifySymmetricCentering(QStringLiteral("pageColumn"));
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        host.verifyAnchors(pageMeta->anchors);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        const auto item = [&host](const QString& name) {
+            return findQuickItemByObjectName(host.window, name);
+        };
+        const auto texts = [&item](int count) {
+            QStringList list;
+            for (int i = 0; i < count; ++i) {
+                QQuickItem* const row = item(QStringLiteral("keyboardLayout%1").arg(i));
+                list.append(row ? row->property("text").toString() : QString());
+            }
+            return list;
+        };
+        const auto type = [&host](const QByteArray& text) {
+            for (const char character : text) {
+                QTest::keyClick(host.window, character);
+            }
+        };
+
+        // The only layout stays.
+        QQuickItem* const add = item(QStringLiteral("keyboardLayoutAdd"));
+        QVERIFY(add);
+        QCOMPARE(texts(1), QStringList{QStringLiteral("English (US)")});
+        QVERIFY(!item(QStringLiteral("keyboardLayoutRemove0"))->isEnabled());
+
+        // The dialog finds a layout by parts of its name. Return adds it, and the keys go back to the button.
+        QVERIFY(QMetaObject::invokeMethod(add, "clicked"));
+        QTRY_VERIFY(item(QStringLiteral("layoutDialogSearch")));
+        QQuickItem* const search = item(QStringLiteral("layoutDialogSearch"));
+        QTRY_VERIFY(search->hasActiveFocus());
+        QQuickItem* const list = item(QStringLiteral("layoutDialogList"));
+        QVERIFY(list);
+        QCOMPARE(list->property("count").toInt(), 5);
+        // A row that the search hides is no answer.
+        QQuickItem* const dialog = item(QStringLiteral("layoutDialogCard"));
+        QVERIFY(dialog);
+        QVERIFY(!dialog->property("acceptEnabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(item(QStringLiteral("pickRow_fr,")), "clicked"));
+        QVERIFY(dialog->property("acceptEnabled").toBool());
+        type("dead ger");
+        QVERIFY(!dialog->property("acceptEnabled").toBool());
+        QCOMPARE(list->property("count").toInt(), 1);
+        QTest::keyClick(host.window, Qt::Key_Return);
+        QCOMPARE(texts(2), (QStringList{QStringLiteral("English (US)"), QStringLiteral("German (no dead keys)")}));
+        QTRY_VERIFY(add->hasActiveFocus());
+
+        // The arrow keys move in the list, which starts again with all layouts.
+        QVERIFY(QMetaObject::invokeMethod(add, "clicked"));
+        QTRY_VERIFY(search->hasActiveFocus());
+        QCOMPARE(list->property("count").toInt(), 4);
+        QTest::keyClick(host.window, Qt::Key_Down);
+        QVERIFY(QMetaObject::invokeMethod(dialog, "accepted"));
+        QCOMPARE(texts(3).constLast(), QStringLiteral("English (UK)"));
+        QTRY_VERIFY(add->hasActiveFocus());
+
+        // With four layouts the button is off, and the keys go to the new one.
+        QVERIFY(QMetaObject::invokeMethod(add, "clicked"));
+        QTRY_VERIFY(search->hasActiveFocus());
+        type("fr");
+        QTest::keyClick(host.window, Qt::Key_Return);
+        QCOMPARE(texts(4).constLast(), QStringLiteral("French"));
+        QVERIFY(!add->isEnabled());
+        QTRY_VERIFY(item(QStringLiteral("keyboardLayoutRemove3"))->hasActiveFocus());
+
+        // Alt and an arrow key move a layout, and the keys stay on it.
+        QQuickItem* const grip = item(QStringLiteral("keyboardLayoutGrip0"));
+        QVERIFY(grip);
+        grip->forceActiveFocus();
+        QTest::keyClick(host.window, Qt::Key_Down, Qt::AltModifier);
+        QCOMPARE(texts(2), (QStringList{QStringLiteral("German (no dead keys)"), QStringLiteral("English (US)")}));
+        QVERIFY(item(QStringLiteral("keyboardLayoutGrip1"))->hasActiveFocus());
+        QTest::keyClick(host.window, Qt::Key_Up, Qt::AltModifier);
+        QTest::keyClick(host.window, Qt::Key_Up, Qt::AltModifier);
+        QCOMPARE(texts(1), QStringList{QStringLiteral("English (US)")});
+        QVERIFY(grip->hasActiveFocus());
+
+        // The pointer moves a layout over more than one row.
+        QVERIFY(
+            QMetaObject::invokeMethod(host.page, "revealAnchor", Q_ARG(QVariant, QStringLiteral("keyboardLayouts"))));
+        const qreal rowHeight = item(QStringLiteral("keyboardLayout0"))->height();
+        // A new row lies above the first one until the next frame, and takes the press.
+        QTRY_COMPARE(item(QStringLiteral("keyboardLayout3"))->y(), 3 * rowHeight);
+        const QPoint start = grip->mapToScene(grip->boundingRect().center()).toPoint();
+        QTest::mousePress(host.window, Qt::LeftButton, {}, start);
+        QVERIFY(grip->property("pressed").toBool());
+        for (int step = 1; step <= 10; ++step) {
+            QTest::mouseMove(host.window, start + QPoint(0, qRound(2 * rowHeight * step / 10)));
+        }
+        QTest::mouseRelease(host.window, Qt::LeftButton, {}, start + QPoint(0, qRound(2 * rowHeight)));
+        QCOMPARE(texts(4),
+                 (QStringList{QStringLiteral("German (no dead keys)"), QStringLiteral("English (UK)"),
+                              QStringLiteral("English (US)"), QStringLiteral("French")}));
+        QVERIFY(item(QStringLiteral("keyboardLayoutGrip2"))->hasActiveFocus());
+
+        // The keys stay on the button at the place of the removed layout, and go to "Add" after the last row.
+        QQuickItem* const remove = item(QStringLiteral("keyboardLayoutRemove2"));
+        QVERIFY(remove);
+        remove->forceActiveFocus();
+        QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
+        QVERIFY(remove->hasActiveFocus());
+        QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
+        QTRY_VERIFY(add->hasActiveFocus());
+        QCOMPARE(ctrl.layouts().size(), 2);
+        QQuickItem* const removeSecond = item(QStringLiteral("keyboardLayoutRemove1"));
+        QVERIFY(removeSecond);
+        removeSecond->forceActiveFocus();
+        QVERIFY(QMetaObject::invokeMethod(removeSecond, "clicked"));
+        QCOMPARE(ctrl.layouts().size(), 1);
+        QTRY_VERIFY(add->hasActiveFocus());
+        QVERIFY(ctrl.addLayout(QStringLiteral("gb,")));
+        QCOMPARE(texts(2).constLast(), QStringLiteral("English (UK)"));
+        QQuickItem* const removeFirst = item(QStringLiteral("keyboardLayoutRemove0"));
+        QVERIFY(removeFirst);
+        removeFirst->forceActiveFocus();
+        QVERIFY(QMetaObject::invokeMethod(removeFirst, "clicked"));
+        QCOMPARE(texts(1), QStringList{QStringLiteral("English (UK)")});
+        QVERIFY(!removeFirst->isEnabled());
+        QTRY_VERIFY(add->hasActiveFocus());
+
+        // A shortcut that is not in the list shows with its name.
+        QQuickItem* const shortcut = item(QStringLiteral("layoutToggleShortcutControl"));
+        QVERIFY(shortcut);
+        QCOMPARE(shortcut->property("displayText").toString(), QStringLiteral("None"));
+        ctrl.setLayoutToggleShortcut(QStringLiteral("grp:shifts_toggle"));
+        QCOMPARE(shortcut->property("displayText").toString(), QStringLiteral("Both Shifts together"));
+        QVERIFY(QMetaObject::invokeMethod(shortcut, "activated", Q_ARG(int, 3)));
+        QCOMPARE(ctrl.layoutToggleShortcut(), QStringLiteral("grp:win_space_toggle"));
+        QQuickItem* const model = item(QStringLiteral("keyboardModelControl"));
+        QVERIFY(model);
+        QVERIFY(QMetaObject::invokeMethod(model, "activated", Q_ARG(int, 2)));
+        QCOMPARE(ctrl.keyboardModel(), QStringLiteral("thinkpad"));
+
+        // Of a group with one answer, a new option replaces the old one. An option that the system does not have stays.
+        ctrl.setKeyboardOptions({QStringLiteral("own:option"), QStringLiteral("caps:escape")});
+        QQuickItem* const options = item(QStringLiteral("keyboardOptionsControl"));
+        QVERIFY(options);
+        QVERIFY(QMetaObject::invokeMethod(options, "clicked"));
+        QTRY_VERIFY(item(QStringLiteral("pickRow_caps:none")));
+        QVERIFY(item(QStringLiteral("pickRow_caps:escape"))->property("selected").toBool());
+        for (const QString& option : {QStringLiteral("caps:none"), QStringLiteral("grp:alt_shift_toggle"),
+                                      QStringLiteral("grp:shifts_toggle"), QStringLiteral("grp:alt_shift_toggle")}) {
+            QQuickItem* const row = item(QStringLiteral("pickRow_") + option);
+            QVERIFY2(row, qPrintable(option));
+            QVERIFY(QMetaObject::invokeMethod(row, "clicked"));
+        }
+        QVERIFY(!item(QStringLiteral("pickRow_caps:escape"))->property("selected").toBool());
+        // The page changes when the user accepts.
+        QCOMPARE(ctrl.keyboardOptions().constLast(), QStringLiteral("caps:escape"));
+        QVERIFY(QMetaObject::invokeMethod(item(QStringLiteral("optionDialogCard")), "accepted"));
+        QCOMPARE(ctrl.keyboardOptions(),
+                 (QStringList{QStringLiteral("own:option"), QStringLiteral("caps:none"),
+                              QStringLiteral("grp:shifts_toggle")}));
+        QTRY_VERIFY(!item(QStringLiteral("optionDialogCard"))->isVisible());
+
+        // The tooltip has the full name of a row that cuts it, for the arrow keys and for the pointer.
+        QVERIFY(QMetaObject::invokeMethod(options, "clicked"));
+        QQuickItem* const optionSearch = item(QStringLiteral("optionDialogSearch"));
+        QVERIFY(optionSearch);
+        QTRY_VERIFY(optionSearch->hasActiveFocus());
+        auto* const tip =
+            item(QStringLiteral("optionDialogList"))->findChild<QObject*>(QStringLiteral("optionDialogTip"));
+        QVERIFY(tip);
+        const QString longName =
+            QStringLiteral("Make Caps Lock an additional Esc, but Shift + Caps Lock is the regular Caps Lock");
+        type("caps lock");
+        QCOMPARE(item(QStringLiteral("optionDialogList"))->property("count").toInt(), 3);
+        QTest::qWait(50);
+        QVERIFY(!tip->property("visible").toBool());
+        QTest::keyClick(host.window, Qt::Key_Down);
+        QTRY_VERIFY(tip->property("opened").toBool());
+        QCOMPARE(tip->property("text").toString(), longName);
+        QTest::keyClick(host.window, Qt::Key_Down);
+        QTRY_VERIFY(!tip->property("visible").toBool());
+        const auto hover = [&host, &item](const QString& option) {
+            QQuickItem* const row = item(QStringLiteral("pickRow_") + option);
+            const QPoint center = row->mapToScene(row->boundingRect().center()).toPoint();
+            QTest::mouseMove(host.window, center - QPoint(5, 0));
+            QTest::mouseMove(host.window, center);
+        };
+        hover(QStringLiteral("caps:escape_shifted_capslock"));
+        QTRY_VERIFY(tip->property("opened").toBool());
+        QCOMPARE(tip->property("text").toString(), longName);
+        hover(QStringLiteral("caps:escape"));
+        QTRY_VERIFY(!tip->property("visible").toBool());
+        // The pointer does not move, so the tooltip follows the arrow keys again.
+        QTest::keyClick(host.window, Qt::Key_Up);
+        QTRY_VERIFY(tip->property("opened").toBool());
+
+        // A row that is scrolled out of the list has no tooltip.
+        QQuickItem* const optionList = item(QStringLiteral("optionDialogList"));
+        const qreal contentY = optionList->property("contentY").toReal();
+        optionList->setProperty("contentY", contentY + optionList->height());
+        QTRY_VERIFY(!tip->property("visible").toBool());
+        optionList->setProperty("contentY", contentY);
+        QTRY_VERIFY(tip->property("opened").toBool());
+
+        // The first Escape removes the text of the search. All options show again, from the first one.
+        QTest::keyClick(host.window, Qt::Key_Escape);
+        QCOMPARE(optionList->property("count").toInt(), 8);
+        QCOMPARE(optionList->property("currentIndex").toInt(), 0);
+        QTRY_VERIFY(!tip->property("visible").toBool());
+        for (int i = 0; i < 4; ++i) {
+            QTest::keyClick(host.window, Qt::Key_Down);
+        }
+        QTRY_VERIFY(tip->property("opened").toBool());
+        QCOMPARE(tip->property("text").toString(), longName);
+
+        // Escape leaves the settings as they are, and closes the dialog also while the tooltip shows.
+        QTest::keyClick(host.window, Qt::Key_Escape);
+        QTRY_VERIFY(!item(QStringLiteral("optionDialogCard"))->isVisible());
+        QCOMPARE(ctrl.keyboardOptions().size(), 3);
+        QVERIFY(QMetaObject::invokeMethod(options, "clicked"));
+        QTRY_VERIFY(item(QStringLiteral("pickRow_caps:none")));
+        QVERIFY(QMetaObject::invokeMethod(item(QStringLiteral("pickRow_caps:none")), "clicked"));
+        QTest::keyClick(host.window, Qt::Key_Escape);
+        QCOMPARE(ctrl.keyboardOptions().size(), 3);
+
+        // The user can remove an option that the system does not have.
+        QVERIFY(QMetaObject::invokeMethod(options, "clicked"));
+        QTRY_VERIFY(item(QStringLiteral("pickRow_own:option")));
+        QVERIFY(QMetaObject::invokeMethod(item(QStringLiteral("pickRow_own:option")), "clicked"));
+        QVERIFY(QMetaObject::invokeMethod(item(QStringLiteral("optionDialogCard")), "accepted"));
+        QCOMPARE(ctrl.keyboardOptions(),
+                 (QStringList{QStringLiteral("caps:none"), QStringLiteral("grp:shifts_toggle")}));
+
+        QQuickItem* const rate = item(QStringLiteral("repeatRateControl"));
+        QVERIFY(rate);
+        ctrl.setRepeatRate(40);
+        QCOMPARE(rate->property("value").toReal(), 40.0);
+        ctrl.discard();
+        QCOMPARE(rate->property("value").toReal(), 25.0);
+        QCOMPARE(texts(1), QStringList{QStringLiteral("English (US)")});
+        QVERIFY(!ctrl.isDirty());
         QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join(QLatin1Char('\n'))));
     }
 
@@ -1090,6 +1362,13 @@ private Q_SLOTS:
         PrivacyPageController privacyCtrl(QStringLiteral("phosphor:privacy"), &store);
         privacyCtrl.addBlockedAppId(QStringLiteral("org.keepassxc.KeePassXC"));
 
+        // The names are the ones of the system, as the user sees them.
+        KeyboardPageController keyboardCtrl(QStringLiteral("phosphor:keyboard"), &store,
+                                            KeyboardCatalog::systemFolders());
+        keyboardCtrl.addLayout(QStringLiteral("de,nodeadkeys"));
+        keyboardCtrl.setLayoutToggleShortcut(QStringLiteral("grp:alt_shift_toggle"));
+        keyboardCtrl.setKeyboardOptions({QStringLiteral("caps:escape")});
+
         GesturesPageController gesturesCtrl(QStringLiteral("phosphor:gestures"), &store);
         gesturesCtrl.setBinding(QStringLiteral("pinch:4:in"), QStringLiteral("overview"));
 
@@ -1110,8 +1389,11 @@ private Q_SLOTS:
             /// An item that gets a click before the picture, and whether it is a list
             QString pressed = {};
             bool isList = false;
+            /// What the user types then, before one press of the Down key
+            QByteArray typed = {};
         };
         const QString page = QStringLiteral("SessionPage");
+        const QString keyboardPage = QStringLiteral("KeyboardPage");
         const QList<ShotSpec> specs{
             {QStringLiteral("WorkspacesPage"), QStringLiteral("workspaces"), &workspacesCtrl, 640},
             {page, QStringLiteral("session-idle-lock"), &emptySession, 480},
@@ -1131,6 +1413,43 @@ private Q_SLOTS:
              QStringLiteral("sessionEnvironment")},
             {QStringLiteral("PrivacyPage"), QStringLiteral("privacy"), &privacyCtrl, 360},
             {QStringLiteral("PrivacyPage"), QStringLiteral("privacy-empty"), &emptyPrivacy, 360},
+            {keyboardPage, QStringLiteral("keyboard"), &keyboardCtrl, 760},
+            {keyboardPage, QStringLiteral("keyboard-add"), &keyboardCtrl, 760, {}, QStringLiteral("keyboardLayoutAdd")},
+            {keyboardPage,
+             QStringLiteral("keyboard-options"),
+             &keyboardCtrl,
+             760,
+             {},
+             QStringLiteral("keyboardOptionsControl")},
+            {keyboardPage,
+             QStringLiteral("keyboard-options-cut"),
+             &keyboardCtrl,
+             760,
+             {},
+             QStringLiteral("keyboardOptionsControl"),
+             false,
+             "additional esc"},
+            {keyboardPage,
+             QStringLiteral("keyboard-shortcut-list"),
+             &keyboardCtrl,
+             760,
+             {},
+             QStringLiteral("layoutToggleShortcutControl"),
+             true},
+            {keyboardPage,
+             QStringLiteral("keyboard-model-list"),
+             &keyboardCtrl,
+             760,
+             {},
+             QStringLiteral("keyboardModelControl"),
+             true},
+            {keyboardPage,
+             QStringLiteral("keyboard-compose-list"),
+             &keyboardCtrl,
+             760,
+             {},
+             QStringLiteral("composeKeyControl"),
+             true},
             {QStringLiteral("GesturesPage"), QStringLiteral("gestures"), &gesturesCtrl, 820},
             {QStringLiteral("EffectsPage"), QStringLiteral("effects"), &effectsCtrl, 880},
             {QStringLiteral("DecorationsPage"), QStringLiteral("decorations"), &decorationsCtrl, 900},
@@ -1158,6 +1477,14 @@ private Q_SLOTS:
                     } else {
                         QVERIFY(QMetaObject::invokeMethod(pressed, "clicked"));
                     }
+                }
+                if (!spec.typed.isEmpty()) {
+                    QTRY_VERIFY(host.window->activeFocusItem()
+                                && host.window->activeFocusItem()->inherits("QQuickTextInput"));
+                    for (const char character : spec.typed) {
+                        QTest::keyClick(host.window, character);
+                    }
+                    QTest::keyClick(host.window, Qt::Key_Down);
                 }
                 QTest::qWait(100);
                 const QString path =

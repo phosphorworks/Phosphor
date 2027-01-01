@@ -3,6 +3,7 @@
 
 #include "cursorpagecontroller.h"
 
+#include "jsonedit.h"
 #include "phosphorconfigstore.h"
 #include "phosphoripcbridge.h"
 
@@ -16,8 +17,6 @@
 #include <QVariantMap>
 
 #include <algorithm>
-#include <cmath>
-#include <limits>
 #include <set>
 
 namespace Phosphor::ControlModule {
@@ -27,18 +26,6 @@ constexpr int kMinCursorSize = 16;
 constexpr int kMaxCursorSize = 96;
 constexpr int kMinHideAfterInactiveMs = 0;
 constexpr int kMaxHideAfterInactiveMs = 600000;
-
-[[nodiscard]] int parseClampedInt(const QJsonValue& val, int minVal, int maxVal, int fallback)
-{
-    if (!val.isDouble()) {
-        return fallback;
-    }
-    const double d = val.toDouble(std::numeric_limits<double>::quiet_NaN());
-    if (!std::isfinite(d)) {
-        return fallback;
-    }
-    return static_cast<int>(std::lround(std::clamp(d, static_cast<double>(minVal), static_cast<double>(maxVal))));
-}
 } // namespace
 
 CursorPageController::CursorPageController(const QString& id, PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
@@ -298,11 +285,11 @@ bool CursorPageController::loadFromStore(CursorState& outState, QString& errorOu
         outState.theme = obj.value(QLatin1String("theme")).toString().trimmed();
     }
     if (obj.contains(QLatin1String("size"))) {
-        outState.size = parseClampedInt(obj.value(QLatin1String("size")), kMinCursorSize, kMaxCursorSize, 24);
+        outState.size = wholeNumber(obj.value(QLatin1String("size")), kMinCursorSize, kMaxCursorSize, 24);
     }
     if (obj.contains(QLatin1String("hideAfterInactiveMs"))) {
-        outState.hideAfterInactiveMs = parseClampedInt(obj.value(QLatin1String("hideAfterInactiveMs")),
-                                                       kMinHideAfterInactiveMs, kMaxHideAfterInactiveMs, 0);
+        outState.hideAfterInactiveMs = wholeNumber(obj.value(QLatin1String("hideAfterInactiveMs")),
+                                                   kMinHideAfterInactiveMs, kMaxHideAfterInactiveMs, 0);
     }
     if (obj.contains(QLatin1String("hideWhenTyping"))) {
         outState.hideWhenTyping = obj.value(QLatin1String("hideWhenTyping")).toBool(false);
