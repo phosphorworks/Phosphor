@@ -476,9 +476,12 @@ struct PackScene
     }
 
     /// The GPU must be ready. @p packs are ready to draw afterwards.
-    bool init(bool hdr, const QStringList& packs, bool twoOutputs = false)
+    /// The output has the logical size kWidth x kHeight at each @p scale.
+    bool init(bool hdr, const QStringList& packs, bool twoOutputs = false, double scale = 1.0)
     {
-        OutputSpec spec = makeOutputSpec(kWidth, kHeight);
+        const auto widthPx = static_cast<std::int32_t>(std::lround(kWidth * scale));
+        const auto heightPx = static_cast<std::int32_t>(std::lround(kHeight * scale));
+        OutputSpec spec = makeOutputSpec(widthPx, heightPx, scale);
         spec.hdrCapable = true;
         std::vector<OutputSpec> specs{spec};
         if (twoOutputs) {
@@ -496,7 +499,7 @@ struct PackScene
         comp.setClockOverrideNs(simNs);
         renderer.attachCompositor(comp);
         for (const OutputId id : comp.outputs().ids()) {
-            renderer.onOutputAdded(id, kWidth, kHeight);
+            renderer.onOutputAdded(id, widthPx, heightPx);
         }
         motion.attachCompositor(comp);
         controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
@@ -2477,13 +2480,14 @@ private Q_SLOTS:
     void aDecorationStaysWhileTheDesktopMoves_data()
     {
         QTest::addColumn<bool>("hdr");
+        QTest::addColumn<double>("scale");
         QTest::addColumn<QString>("look");
         QTest::addColumn<QString>("motion");
-        for (const bool hdr : {false, true}) {
+        for (const auto& [hdr, scale] : {std::pair(false, 1.0), {true, 1.0}, {false, 1.5}, {false, 2.0}}) {
             for (const char* const look : {"chain", "style", "glass"}) {
                 for (const char* const motion : {"leave", "arrive", "peek", "strip", "floating strip"}) {
-                    QTest::addRow("%s, %s, %s", motion, look, hdr ? "HDR" : "SDR")
-                        << hdr << QString::fromLatin1(look) << QString::fromLatin1(motion);
+                    QTest::addRow("%s, %s, %s at %.1f", motion, look, hdr ? "HDR" : "SDR", scale)
+                        << hdr << scale << QString::fromLatin1(look) << QString::fromLatin1(motion);
                 }
             }
         }
@@ -2493,6 +2497,7 @@ private Q_SLOTS:
     void aDecorationStaysWhileTheDesktopMoves()
     {
         QFETCH(const bool, hdr);
+        QFETCH(const double, scale);
         QFETCH(const QString, look);
         QFETCH(const QString, motion);
         const bool isStyle = look == QLatin1StringView("style");
@@ -2501,7 +2506,7 @@ private Q_SLOTS:
         if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
             QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
         }
-        QVERIFY(scene.init(hdr, {}));
+        QVERIFY(scene.init(hdr, {}, /*twoOutputs=*/false, scale));
         Compositor& comp = scene.comp;
         comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
         // A wallpaper that is the same at each x, so the glass of a strip stays the same when it moves.
@@ -2566,20 +2571,24 @@ private Q_SLOTS:
         for (int i = 0; i < 4; ++i) {
             rest = scene.picture();
         }
-        // At the edge of the tiled window is its border, or the blurred wallpaper in its glass. Else the test shows
+        // At the edge of the lower window is its border, or the blurred wallpaper in its glass. Else the test shows
         // nothing.
-        const QPoint at = look == QLatin1StringView("glass") ? QPoint(60, 82)
-                                                             : QPoint(isStyle ? places[0].x - 3 : places[0].x + 1, 110);
-        if (views.size() == 2) {
-            const QColor bare = rest.pixelColor(4, at.y());
-            QVERIFY2(!isSameColor(rest.pixelColor(at), bare, 10), describe(rest.pixelColor(at), bare).constData());
-        }
+        const RectI& lower = places[motion.startsWith(QLatin1StringView("floating")) ? 1 : 0];
+        const QPoint at = (QPointF(lower.x
+                                       + (isStyle                                  ? -3
+                                              : look == QLatin1StringView("glass") ? 10
+                                                                                   : 1),
+                                   look == QLatin1StringView("glass") ? 82 : 110)
+                           * scale)
+                              .toPoint();
+        const QColor bare = rest.pixelColor(4, at.y());
+        QVERIFY2(!isSameColor(rest.pixelColor(at), bare, 10), describe(rest.pixelColor(at), bare).constData());
 
         EffectsConfig cfg = comp.effectsConfig();
         cfg.animationsEnabled = true;
         cfg.workspaceSwitchMs = 1000;
         comp.setEffectsConfig(cfg);
-        int shift = 0;
+        double shift = 0.0;
         if (motion == QLatin1StringView("leave")) {
             QVERIFY(comp.activateWorkspace(other));
             QVERIFY(comp.isWorkspaceStreamActive());
@@ -2603,11 +2612,14 @@ private Q_SLOTS:
             QVERIFY(scene.motion.advanceStripAnimations(comp, scene.simNs));
             const StripScrollState* const strip = comp.activeStripScrollForOutput(scene.out);
             QVERIFY(strip != nullptr);
-            shift = motion == QLatin1StringView("strip") ? static_cast<int>(std::lround(strip->offsetLogicalPx)) : 0;
+            shift = motion == QLatin1StringView("strip") ? std::lround(strip->offsetLogicalPx) * scale : 0.0;
             QVERIFY(motion != QLatin1StringView("strip") || std::abs(shift) > 8);
         }
         // The second frame has the cached picture of a chain.
-        const std::array<QImage, 2> pictures{scene.picture(), scene.picture()};
+        const QImage firstPicture = scene.picture();
+        const std::uint64_t cacheHits = decorations.staticCompositeCacheHits();
+        const std::array<QImage, 2> pictures{firstPicture, scene.picture()};
+        QVERIFY(look != QLatin1StringView("chain") || decorations.staticCompositeCacheHits() > cacheHits);
         if (motion == QLatin1StringView("arrive")) {
             // The switch gives a window the focus, so it looks as it does afterwards.
             for (int i = 0; i < 20; ++i) {
@@ -2622,13 +2634,75 @@ private Q_SLOTS:
             for (int y = 0; y < expected.height(); ++y) {
                 for (int x = 0; x < expected.width(); ++x) {
                     // Far from the window, each column has the wallpaper only.
-                    const int from = x - shift;
+                    const int from = x - static_cast<int>(std::floor(shift));
                     expected.setPixelColor(x, y, rest.pixelColor(from >= 0 && from < rest.width() ? from : 0, y));
                 }
             }
-            const QByteArray difference = exactDifference(now, expected, 3);
+            // A strip between two pixels draws each window on the nearest ones.
+            const QByteArray difference =
+                shift == std::floor(shift) ? exactDifference(now, expected, 3) : differenceBetween(now, expected, 3);
             QVERIFY2(difference.isEmpty(), difference.constData());
         }
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// The first glass is on the workspace that the switch brings, so the switch makes the blurred backdrop.
+    void theGlassOfASwitchShowsTheColorOfTheDesktop()
+    {
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        SurfaceDecorationController decorations;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        decorations.attach(comp, scene.renderer);
+        PhosphorSurfaceShaders::DecorationProfile profile;
+        profile.chain = QStringList{QStringLiteral("blur")};
+        PhosphorSurfaceShaders::DecorationProfileTree tree;
+        tree.setOverride(QStringLiteral("window"), profile);
+        decorations.setDecorationTree(tree);
+        (void)decorations.requestBakePack(QStringLiteral("blur"));
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = false;
+        comp.setEffectsConfig(cfg);
+        const WorkspaceId here = comp.activeWorkspace();
+        const WorkspaceId other = comp.createWorkspace("other");
+        QVERIFY(comp.activateWorkspace(other));
+        QVERIFY(win.createAndMap(scene.client, comp, 140, 90, 0x10101010u));
+        const ViewId view = comp.views().ids().front();
+        comp.setViewFloating(view, false);
+        QVERIFY(comp.setViewGeometry(view, RectI{50, 30, 140, 90}, false, true, true));
+        QVERIFY(comp.activateWorkspace(here));
+        (void)scene.picture();
+
+        cfg.animationsEnabled = true;
+        cfg.workspaceSwitchMs = 1000;
+        comp.setEffectsConfig(cfg);
+        QVERIFY(comp.activateWorkspace(other));
+        advanceSim(comp, scene.simNs, 500);
+        QVERIFY(comp.isWorkspaceStreamActive());
+        (void)scene.picture();
+        for (int i = 0; i < 20; ++i) {
+            advanceSim(comp, scene.simNs, 100);
+        }
+        QVERIFY(!comp.isWorkspaceStreamActive());
+        const QColor after = scene.shown(120, 75);
+        // Another color makes the backdrop again, and the first color once more.
+        comp.setBackgroundColor({0.1f, 0.1f, 0.1f, 1.0f});
+        (void)scene.picture();
+        comp.setBackgroundColor({0.8f, 0.8f, 0.8f, 1.0f});
+        const QColor fresh = scene.shown(120, 75);
+        QVERIFY2(isSameColor(after, fresh, 2), describe(after, fresh).constData());
+        QVERIFY2(after.green() > 120, describe(after, fresh).constData());
         QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
     }
 
@@ -2702,8 +2776,10 @@ private Q_SLOTS:
         }
         QVERIFY2(green[0] > 60 && green[1] > 60,
                  qPrintable(QStringLiteral("%1 and %2 pixels").arg(green[0]).arg(green[1])));
-        // The second frame has the cached picture of the chain.
+        // In the second frame, the cube has the cached picture of the chain. The small pictures have no cache.
+        const std::uint64_t cacheHits = decorations.staticCompositeCacheHits();
         const QByteArray difference = exactDifference(scene.picture(), first, 1);
+        QCOMPARE(decorations.staticCompositeCacheHits() > cacheHits, isCube);
         QVERIFY2(difference.isEmpty(), difference.constData());
         QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
     }

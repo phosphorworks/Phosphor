@@ -217,9 +217,8 @@ Q_LOGGING_CATEGORY(lcPhosphorRenderer, "phosphor.gpu.renderer")
 }
 
 /// The color that a pass of the scene starts with. Nothing shows through it.
-[[nodiscard]] QColor backgroundIn(const OutputFramePlan& plan, const TargetColors& target) noexcept
+[[nodiscard]] QColor backgroundIn(const std::array<float, 4>& bg, const TargetColors& target) noexcept
 {
-    const auto& bg = plan.backgroundColor;
     const std::array<float, 4> c = colorInTarget({bg[0], bg[1], bg[2], 1.0f}, target);
     return QColor::fromRgbF(c[0], c[1], c[2], 1.0f);
 }
@@ -5234,7 +5233,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         const QSize outSz(out.pixelWidth, out.pixelHeight);
         if (!po.reuseStaticNoBlur) {
             PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::StaticBackdrop");
-            cb->beginPass(cache.noBlurRt.get(), backgroundIn(out, po.colors), {1.0f, 0});
+            // The cache also serves later frames. Around the pictures of a moving desktop, the plan has another color.
+            cb->beginPass(cache.noBlurRt.get(), backgroundIn(compositor.backgroundColor(), po.colors), {1.0f, 0});
             const RectI fullScissor{0, 0, out.pixelWidth, out.pixelHeight};
             for (const auto& spd : po.staticBackdropPrepared) {
                 emitDraw(cb, cache.noBlurRpDesc.get(), out.pixelWidth, out.pixelHeight, spd, nullptr, fullScissor);
@@ -5577,9 +5577,9 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         QRhiTexture* const sceneTex = useIntermediateScene ? intermediateRt->texture.get() : po.target.texture();
         QColor passClear(0, 0, 0, 0);
         if (useHdrEncodePass) {
-            passClear = backgroundIn(out, po.colors);
+            passClear = backgroundIn(out.backgroundColor, po.colors);
         } else if (useGammaPass || useZoomPass || useDepthBlitPass) {
-            passClear = backgroundIn(out, po.colors);
+            passClear = backgroundIn(out.backgroundColor, po.colors);
         }
 
         // Save blurPaddingPx before rendering expanded live-blur backdrop (skipped when full output is damaged

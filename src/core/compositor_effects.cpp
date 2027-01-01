@@ -6987,6 +6987,7 @@ void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, Fram
         windowsPass.targetId = windowsTargetId;
         windowsPass.pixelWidth = oh->pixelWidth;
         windowsPass.pixelHeight = oh->pixelHeight;
+        windowsPass.scale = oh->fractionalScale;
         windowsPass.clearColor = m_backgroundColor;
         windowsPass.isDesktopPicture = true;
         for (const DrawListEntry& e : bgEntries) {
@@ -7027,6 +7028,7 @@ void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, Fram
     barePass.targetId = bareTargetId;
     barePass.pixelWidth = oh->pixelWidth;
     barePass.pixelHeight = oh->pixelHeight;
+    barePass.scale = oh->fractionalScale;
     barePass.clearColor = m_backgroundColor;
     for (const DrawListEntry& e : bgEntries) {
         appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
@@ -7126,6 +7128,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
     belowPass.targetId = belowTargetId;
     belowPass.pixelWidth = oh->pixelWidth;
     belowPass.pixelHeight = oh->pixelHeight;
+    belowPass.scale = oh->fractionalScale;
     belowPass.clearColor = m_backgroundColor;
     for (const DrawListEntry& e : bgEntries) {
         appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
@@ -7148,6 +7151,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
     stripPass.targetId = stripTargetId;
     stripPass.pixelWidth = oh->pixelWidth;
     stripPass.pixelHeight = oh->pixelHeight;
+    stripPass.scale = oh->fractionalScale;
     stripPass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
 
     QuadDrawItem belowBase;

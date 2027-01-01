@@ -539,10 +539,14 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
     return RectI::fromEdges(framePx.x - side, framePx.y - above, framePx.right64() + side, framePx.bottom64() + above);
 }
 
-/// True while the animation of a workspace switch runs. The overview is not one.
-[[nodiscard]] bool isSwitching(const Compositor& compositor) noexcept
+/// True while the animation of a workspace switch shows @p viewId on the workspace that goes away.
+[[nodiscard]] bool leavesWithWorkspace(const Compositor& compositor, ViewId viewId) noexcept
 {
-    return compositor.isWorkspaceStreamActive() && !compositor.isWorkspaceOverviewShown();
+    const WorkspaceStreamState& stream = compositor.workspaceStream();
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    return vh && stream.mode == WorkspaceStreamMode::SwitchSlide
+        && compositor.isWorkspaceStreamActiveForOutput(vh->output)
+        && compositor.isViewOnWorkspace(viewId, stream.fromWorkspace);
 }
 
 /// True if a surface that appendViewSubtreeCaptureDraws() draws has colors that sRGB cannot hold.
@@ -2295,9 +2299,8 @@ void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
         const ResolvedChain& chain = *chainPtr;
         const SurfaceHot* const sh = vh->surface.isValid() ? m_compositor->surfaces().hot(vh->surface) : nullptr;
         const bool surfaceVisible = (!sh || sh->committed.visible);
-        // A switch shows the windows of more than one workspace.
-        const bool isOffScreen =
-            !isSwitching(*m_compositor) && (!m_compositor->isViewVisibleOnActiveWorkspace(vid) || !surfaceVisible);
+        const bool isOffScreen = !leavesWithWorkspace(*m_compositor, vid)
+            && (!m_compositor->isViewVisibleOnActiveWorkspace(vid) || !surfaceVisible);
         const bool isOccludedOrHidden = m_policy.pauseWhenOccluded && (vh->minimized || vh->shaded || isOffScreen);
         const bool unfocusedPaused = m_policy.animateFocusedOnly && m_compositor->activeView() != vid;
         const bool pauseNow = reducedMotionPaused || idlePaused || isOccludedOrHidden || unfocusedPaused;
@@ -2752,7 +2755,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         std::int32_t frameNum = 0;
         if (grp.chain->anyAnimated) {
             const SurfaceHot* const sh = vh->surface.isValid() ? compositor.surfaces().hot(vh->surface) : nullptr;
-            const bool surfaceVisible = !sh || sh->committed.visible || isSwitching(compositor);
+            const bool surfaceVisible = !sh || sh->committed.visible || leavesWithWorkspace(compositor, grp.viewId);
             const bool reducedMotionPaused = m_policy.reducedMotion || compositor.isReducedMotion();
             const bool unfocusedPaused = m_policy.animateFocusedOnly && compositor.activeView() != grp.viewId;
             const bool pauseView = reducedMotionPaused || idlePaused || unfocusedPaused
